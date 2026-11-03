@@ -8,6 +8,9 @@
 //! -> start(config)                      natives + engine + SIGPIPE ignored
 //! -> observe_signals()                  optional: SIGINT/SIGTERM to PHP, then the exit
 //!    or observe_signals_within(bound)   the same with the host's own stop bound
+//!    or observe_signals_for_shutdown()  default drain and cleanup deadlines
+//!    or observe_signals_with_cleanup(drain, cleanup)
+//!                                      separate host drain and cleanup deadlines
 //! -> … run PHP …
 //! -> shutdown(grace)                    close every handle, join duplex handlers
 //! ```
@@ -17,36 +20,71 @@
 use std::error::Error;
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use ripht_host::process::ObservedSignal;
+#[cfg(all(unix, feature = "serve"))]
+use ripht_host::process::capabilities::CapabilityRuntime;
+#[cfg(unix)]
+use ripht_host::process::capabilities::{CapabilityError, CapabilityScope};
 use ripht_php_sapi::{RiphtSapi, SapiConfig, SapiError};
 
-use super::duplex;
-use super::fork;
-use super::mac::{self, FingerprintSecret, SecretError};
 #[cfg(unix)]
-use super::signals::{self, ObserveError, SignalWatch};
+use super::SignalSubscribers;
+use super::fork;
+use super::mac::{FingerprintSecret, SecretError};
+#[cfg(unix)]
+use super::signals::{self, ObserveError, SignalShutdownWatch, SignalWatch};
+use super::{Floor, ProcessFacts};
 use crate::extension::RegisteredExtensions;
 
 /// How long [`Drop`] waits for duplex handlers when [`EngineProcess::shutdown`] was
 /// not called.
 const DROP_GRACE: Duration = Duration::from_secs(1);
 
-/// Set by the first [`EngineProcess::enter`] that returns.
+/// The first process signal and the absolute deadline fixed for its stop window.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SignalStop {
+    /// The signal that started the stop.
+    pub signal: ObservedSignal,
+    /// The absolute deadline established when the signal was framed.
+    pub deadline: Instant,
+}
+
+/// A signal-triggered host shutdown with separate absolute drain and cleanup
+/// deadlines.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SignalShutdown {
+    /// The signal that started the shutdown.
+    pub signal: ObservedSignal,
+    /// The last instant admitted work may continue.
+    pub drain_deadline: Instant,
+    /// The last instant shared by cleanup, joins, and reaping.
+    pub cleanup_deadline: Instant,
+}
+
+/// Set by the first [`EngineProcess::enter`] that returns: it mirrors the engine,
+/// which runs once per process.
 static ENTERED: AtomicBool = AtomicBool::new(false);
 
 /// The process that runs PHP with the runtime floor.
 ///
 /// [`enter`](Self::enter) must be the first call in `main`, before any thread is
 /// spawned: a process spawned by `ripht_process_run` is this same binary, and it
-/// boots as a fork child from inside `enter`. Everything the floor keeps
-/// process-wide — the endpoint and job tables, the fork boot, the fingerprint secret — is
-/// set through this handle once, and [`shutdown`](Self::shutdown) (or `Drop`)
-/// closes what PHP left open.
+/// boots as a fork child from inside `enter`. The handle owns the runtime floor
+/// the set registered — its reactor, offload pool, and duplex endpoints — and the
+/// rest of what the floor keeps per process (the fork boot, the fingerprint secret)
+/// is set through it once; [`shutdown`](Self::shutdown) (or `Drop`) closes what PHP
+/// left open.
 #[derive(Debug)]
 pub struct EngineProcess {
-    registered: &'static RegisteredExtensions,
+    registered: RegisteredExtensions,
+    floor: Option<Floor>,
+    facts: Arc<ProcessFacts>,
+    #[cfg(unix)]
+    signal_subscribers: Arc<SignalSubscribers>,
     finished: bool,
 }
 
@@ -54,10 +92,11 @@ impl EngineProcess {
     /// Enters the engine process with the extension set this binary links.
     ///
     /// In a process spawned by `ripht_process_run` this boots the fork child and
-    /// exits with its PHP's status; it never returns. Otherwise the set is frozen
-    /// for the life of the process, its duplex endpoints become openable and its
-    /// offload jobs callable, and
-    /// `ripht_process_run` stops refusing `fork_entry_unwired`.
+    /// exits with its PHP's status; it never returns. Otherwise the handle takes the
+    /// set's runtime floor, its duplex endpoints become openable and its offload jobs
+    /// callable, and `ripht_process_run` stops refusing `fork_entry_unwired`. A
+    /// second call is refused and its set dropped: the natives keep the first set's
+    /// floor.
     ///
     /// Call it first in `main`, before any thread exists: the fork child removes
     /// its fork markers from the process environment here.
@@ -65,22 +104,37 @@ impl EngineProcess {
     /// # Errors
     ///
     /// Returns [`EngineProcessError::AlreadyEntered`] on a second call.
-    pub fn enter(registered: RegisteredExtensions) -> Result<Self, EngineProcessError> {
+    pub fn enter(mut registered: RegisteredExtensions) -> Result<Self, EngineProcessError> {
+        let floor = registered.take_floor();
+        let facts = floor
+            .as_ref()
+            .map(Floor::facts)
+            .unwrap_or_else(|| Arc::new(ProcessFacts::default()));
+        #[cfg(unix)]
+        let signal_subscribers = registered
+            .take_signal_subscribers()
+            .unwrap_or_else(|| Arc::new(SignalSubscribers::default()));
+
         if fork::is_fork_child() {
-            fork::run_child(Box::leak(Box::new(registered)));
+            fork::run_child(registered, floor, &facts);
         }
 
         if ENTERED.swap(true, Ordering::AcqRel) {
             return Err(EngineProcessError::AlreadyEntered);
         }
 
-        let registered: &'static RegisteredExtensions = Box::leak(Box::new(registered));
+        if let Some(floor) = &floor {
+            floor.install(&registered);
+        }
 
-        super::install(registered).map_err(|_| EngineProcessError::AlreadyEntered)?;
-        fork::wire_entry();
+        fork::wire_entry(&facts.fork);
 
         Ok(Self {
             registered,
+            floor,
+            facts,
+            #[cfg(unix)]
+            signal_subscribers,
             finished: false,
         })
     }
@@ -108,11 +162,11 @@ impl EngineProcess {
             )));
         }
 
-        if !fork::recorded_ini_fits() {
+        if !fork::recorded_ini_fits(&self.facts.fork) {
             return Err(EngineProcessError::ForkIniBound);
         }
 
-        if !fork::set_boot(&autoload) {
+        if !fork::set_boot(&self.facts.fork, &autoload) {
             return Err(EngineProcessError::ForkBootAlreadySet);
         }
 
@@ -127,7 +181,10 @@ impl EngineProcess {
     ///
     /// Returns [`EngineProcessError::Secret`] when a secret is already installed.
     pub fn fingerprint_secret(&self, secret: FingerprintSecret) -> Result<(), EngineProcessError> {
-        mac::install(secret).map_err(EngineProcessError::Secret)
+        self.facts
+            .fingerprints
+            .install(secret)
+            .map_err(EngineProcessError::Secret)
     }
 
     /// Registers the set's native functions with `config`, starts the engine, and
@@ -151,12 +208,12 @@ impl EngineProcess {
     pub fn start(&self, config: SapiConfig) -> Result<(), EngineProcessError> {
         let inherited = config.clone();
 
-        if fork::boot_is_set() && !fork::InheritedIni::of(&inherited).fits() {
+        if fork::boot_is_set(&self.facts.fork) && !fork::InheritedIni::of(&inherited).fits() {
             return Err(EngineProcessError::ForkIniBound);
         }
 
-        configure_engine(config, self.registered).map_err(EngineProcessError::Engine)?;
-        fork::set_ini(&inherited);
+        configure_engine(config, &self.registered).map_err(EngineProcessError::Engine)?;
+        fork::set_ini(&self.facts.fork, &inherited);
         RiphtSapi::start().map_err(EngineProcessError::Engine)?;
         #[cfg(unix)]
         ignore_sigpipe();
@@ -167,6 +224,10 @@ impl EngineProcess {
     /// How long PHP has to end its run after the first signal, unless the host
     /// sets its own with [`observe_signals_within`](Self::observe_signals_within).
     pub const DEFAULT_STOP_BOUND: Duration = Duration::from_secs(2);
+
+    /// How long a signal-triggered host cleanup gets after admitted work ends,
+    /// unless the host supplies its own bound.
+    pub const DEFAULT_CLEANUP_BOUND: Duration = Duration::from_secs(1);
 
     /// The longest stop bound [`observe_signals_within`](Self::observe_signals_within)
     /// accepts. Past an hour the forced exit no longer bounds a stop in any
@@ -217,7 +278,64 @@ impl EngineProcess {
     ) -> Result<SignalWatch, EngineProcessError> {
         let stop_bound = checked_stop_bound(stop_bound)?;
 
-        signals::observe(stop_bound).map_err(|error| match error {
+        signals::observe(
+            stop_bound,
+            None,
+            self.floor.as_ref(),
+            Arc::clone(&self.signal_subscribers),
+        )
+        .map_err(|error| match error {
+            ObserveError::AlreadyObserved => EngineProcessError::SignalsObserved,
+            ObserveError::Setup(error) => EngineProcessError::Signals(error),
+        })
+    }
+
+    /// Observes SIGINT and SIGTERM with the default two-budget host shutdown:
+    /// two seconds for admitted work and one second for cleanup.
+    ///
+    /// This is
+    /// `observe_signals_with_cleanup(DEFAULT_STOP_BOUND, DEFAULT_CLEANUP_BOUND)`.
+    ///
+    /// # Errors
+    ///
+    /// Errors match [`observe_signals`](Self::observe_signals).
+    #[cfg(unix)]
+    pub fn observe_signals_for_shutdown(&self) -> Result<SignalShutdownWatch, EngineProcessError> {
+        self.observe_signals_with_cleanup(Self::DEFAULT_STOP_BOUND, Self::DEFAULT_CLEANUP_BOUND)
+    }
+
+    /// Observes SIGINT and SIGTERM with separate drain and cleanup budgets.
+    ///
+    /// The first framed signal fixes the drain deadline. The watcher initially
+    /// allows both complete budgets, so reaching the drain deadline does not skip
+    /// cleanup. When [`SignalShutdownWatch::settle`] is called, it fixes the
+    /// cleanup deadline at `min(now, drain_deadline) + cleanup_bound` and shortens
+    /// the watcher's forced-exit deadline to that instant. A second signal forces
+    /// the exit in either phase.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineProcessError::StopBound`] or
+    /// [`EngineProcessError::CleanupBound`] when the corresponding budget is zero
+    /// or longer than [`MAX_STOP_BOUND`](Self::MAX_STOP_BOUND), before signal
+    /// handlers are installed. Other errors match [`observe_signals`](Self::observe_signals).
+    #[cfg(unix)]
+    pub fn observe_signals_with_cleanup(
+        &self,
+        stop_bound: Duration,
+        cleanup_bound: Duration,
+    ) -> Result<SignalShutdownWatch, EngineProcessError> {
+        let stop_bound = checked_stop_bound(stop_bound)?;
+        let cleanup_bound = checked_cleanup_bound(cleanup_bound)?;
+
+        signals::observe(
+            stop_bound,
+            Some(cleanup_bound),
+            self.floor.as_ref(),
+            Arc::clone(&self.signal_subscribers),
+        )
+        .map(|watch| SignalShutdownWatch::new(watch, cleanup_bound))
+        .map_err(|error| match error {
             ObserveError::AlreadyObserved => EngineProcessError::SignalsObserved,
             ObserveError::Setup(error) => EngineProcessError::Signals(error),
         })
@@ -226,27 +344,64 @@ impl EngineProcess {
     /// The extension set this process entered with.
     #[must_use]
     pub fn registered(&self) -> &RegisteredExtensions {
-        self.registered
+        &self.registered
+    }
+
+    /// Opens the process-event capability scope for one PHP execution.
+    ///
+    /// Keep the returned guard through request shutdown. Sender callbacks may
+    /// use the floor's captured runtime from serialized carrier threads; waiter
+    /// operations remain bound to this calling thread.
+    ///
+    /// # Errors
+    ///
+    /// Returns the capability runtime's scope, identity, or exhaustion error.
+    #[cfg(unix)]
+    pub fn capability_scope(&self) -> Result<CapabilityScope, CapabilityError> {
+        self.facts.capabilities.enter()
+    }
+
+    #[cfg(feature = "serve")]
+    pub(crate) fn capability_runtime(&self) -> CapabilityRuntime {
+        self.facts.capabilities.clone()
+    }
+
+    /// The runtime floor this process took from its set, when the set registered
+    /// one.
+    #[cfg(feature = "serve")]
+    pub(crate) fn floor(&self) -> Option<&Floor> {
+        self.floor.as_ref()
     }
 
     /// Closes every floor handle PHP left open, restores the standard descriptors'
     /// original flags, and waits up to `grace` for duplex handlers to finish.
     pub fn shutdown(mut self, grace: Duration) {
-        self.finish(grace);
-    }
-
-    fn finish(&mut self, grace: Duration) {
         self.finished = true;
 
-        super::reset();
-        duplex::join_handlers(grace);
+        if let Some(floor) = &self.floor {
+            floor.shutdown(grace);
+        }
+    }
+
+    /// Closes every floor handle PHP left open, restores the standard descriptors'
+    /// original flags, and waits until `deadline` for duplex handlers to finish.
+    pub fn shutdown_by(mut self, deadline: Instant) {
+        self.finish(deadline);
+    }
+
+    fn finish(&mut self, deadline: Instant) {
+        self.finished = true;
+
+        if let Some(floor) = &self.floor {
+            floor.shutdown_by(deadline);
+        }
     }
 }
 
 impl Drop for EngineProcess {
     fn drop(&mut self) {
         if !self.finished {
-            self.finish(DROP_GRACE);
+            self.finish(super::deadline_after(DROP_GRACE));
         }
     }
 }
@@ -302,6 +457,8 @@ pub enum EngineProcessError {
     Signals(std::io::Error),
     /// The stop bound is zero or longer than [`EngineProcess::MAX_STOP_BOUND`].
     StopBound(Duration),
+    /// The cleanup bound is zero or longer than [`EngineProcess::MAX_STOP_BOUND`].
+    CleanupBound(Duration),
 }
 
 impl fmt::Display for EngineProcessError {
@@ -320,6 +477,11 @@ impl fmt::Display for EngineProcessError {
             Self::StopBound(bound) => write!(
                 formatter,
                 "stop bound {bound:?}: must be more than zero and at most {:?}",
+                EngineProcess::MAX_STOP_BOUND
+            ),
+            Self::CleanupBound(bound) => write!(
+                formatter,
+                "cleanup bound {bound:?}: must be more than zero and at most {:?}",
                 EngineProcess::MAX_STOP_BOUND
             ),
         }
@@ -346,6 +508,17 @@ fn checked_stop_bound(stop_bound: Duration) -> Result<Duration, EngineProcessErr
     }
 
     Ok(stop_bound)
+}
+
+/// `cleanup_bound` when it is more than zero and at most
+/// [`EngineProcess::MAX_STOP_BOUND`].
+#[cfg(unix)]
+fn checked_cleanup_bound(cleanup_bound: Duration) -> Result<Duration, EngineProcessError> {
+    if cleanup_bound.is_zero() || cleanup_bound > EngineProcess::MAX_STOP_BOUND {
+        return Err(EngineProcessError::CleanupBound(cleanup_bound));
+    }
+
+    Ok(cleanup_bound)
 }
 
 /// Configures the engine with the set's native functions, or plainly when it has
@@ -379,7 +552,7 @@ pub(crate) fn ignore_sigpipe() {
 mod tests {
     use std::time::Duration;
 
-    use super::{EngineProcess, EngineProcessError, checked_stop_bound};
+    use super::{EngineProcess, EngineProcessError, checked_cleanup_bound, checked_stop_bound};
 
     #[test]
     fn the_default_stop_bound_is_two_seconds() {
@@ -387,6 +560,15 @@ mod tests {
         assert_eq!(
             checked_stop_bound(EngineProcess::DEFAULT_STOP_BOUND).ok(),
             Some(EngineProcess::DEFAULT_STOP_BOUND)
+        );
+    }
+
+    #[test]
+    fn the_default_cleanup_bound_is_one_second() {
+        assert_eq!(EngineProcess::DEFAULT_CLEANUP_BOUND, Duration::from_secs(1));
+        assert_eq!(
+            checked_cleanup_bound(EngineProcess::DEFAULT_CLEANUP_BOUND).ok(),
+            Some(EngineProcess::DEFAULT_CLEANUP_BOUND)
         );
     }
 
@@ -415,6 +597,30 @@ mod tests {
                 "{refused:?}"
             );
             assert!(refused.to_string().starts_with("stop bound "), "{refused}");
+        }
+    }
+
+    #[test]
+    fn cleanup_bounds_have_the_same_finite_positive_limit() {
+        for bound in [Duration::from_nanos(1), EngineProcess::MAX_STOP_BOUND] {
+            assert_eq!(checked_cleanup_bound(bound).ok(), Some(bound));
+        }
+
+        for bound in [
+            Duration::ZERO,
+            EngineProcess::MAX_STOP_BOUND + Duration::from_nanos(1),
+            Duration::MAX,
+        ] {
+            let refused = checked_cleanup_bound(bound).expect_err("the bound is refused");
+
+            assert!(
+                matches!(refused, EngineProcessError::CleanupBound(refused) if refused == bound),
+                "{refused:?}"
+            );
+            assert!(
+                refused.to_string().starts_with("cleanup bound "),
+                "{refused}"
+            );
         }
     }
 }

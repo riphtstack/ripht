@@ -9,7 +9,7 @@ declare(strict_types=1);
  *   - `Runtime::run`: an `Unwind($v)` from `$main` returns `$v` once every child has been
  *     awaited; any other throw cancels the tree, awaits it, reaps it, and is rethrown.
  *   - `parallelProcess`: every work runs in its own framed child, so a caller's deadline
- *     cancels it (the forked child is killed and reaped) and a parent-side defect settles
+ *     cancels it (the spawned child is killed and reaped) and a parent-side defect settles
  *     its slot. Each slot is the raw `runProcess` return on success, or the frame's own
  *     completion otherwise; only a parent-side defect cancels the siblings.
  *
@@ -46,6 +46,17 @@ $assert = static function (bool $cond, string $label) use (&$failures): void {
     if (!$cond) {
         $failures[] = $label;
     }
+};
+
+$windows = PHP_OS_FAMILY === 'Windows';
+$gone = static function (int $pid) use ($windows): bool {
+    if ($windows) {
+        $listed = (string) shell_exec("tasklist /FI \"PID eq {$pid}\" /FO CSV /NH");
+
+        return ripht_process_reap($pid) === ['ok' => true] && !str_contains($listed, "\"{$pid}\"");
+    }
+
+    return posix_kill($pid, 0) === false && posix_get_last_error() === 3;
 };
 
 $crossing = static fn (bool $deterministic): Runtime => new Runtime(
@@ -129,13 +140,11 @@ $assert(
 );
 
 /**
- * 5) A caller's deadline cancels a `parallelProcess` batch over real forks. Each far-side
+ * 5) A caller's deadline cancels a `parallelProcess` batch over real child processes. Each far-side
  *    unit records its pid and sleeps 6 s; the 1 s deadline settles both slots `Cancelled`. The deadline
- *    leaves room for a loaded machine to fork and boot each child before it is cancelled.
- *    `posix_kill($pid, 0)` fails only once a pid is gone from the process table, which a
- *    zombie is not, so it proves each child was killed AND reaped; `pcntl_waitpid(-1, …,
- *    WNOHANG)` returning `-1` (no children) or `0` (none exited) proves no exited child
- *    of this process is left unreaped.
+ *    leaves room for a loaded machine to spawn and boot each child before it is cancelled.
+ *    Each pid must be absent from the OS process list and accepted as already reaped by
+ *    Ripht's floor. Unix additionally checks that no exited child is waiting to be reaped.
  */
 $pidFiles = [];
 foreach ([0, 1] as $slot) {
@@ -165,14 +174,16 @@ foreach ($pidFiles as $slot => $pidFile) {
     unlink($pidFile);
     $assert($pid > 0, "parallel_process_deadline_settles_cancelled: child {$slot} recorded its pid");
     $assert(
-        $pid > 0 && posix_kill($pid, 0) === false,
+        $pid > 0 && $gone($pid),
         "parallel_process_deadline_settles_cancelled: child {$slot} was killed and reaped",
     );
 }
-$assert(
-    pcntl_waitpid(-1, $status, WNOHANG) <= 0,
-    'parallel_process_deadline_settles_cancelled: no exited child is left unreaped',
-);
+if (function_exists('pcntl_waitpid')) {
+    $assert(
+        pcntl_waitpid(-1, $status, WNOHANG) <= 0,
+        'parallel_process_deadline_settles_cancelled: no exited child is left unreaped',
+    );
+}
 
 /**
  * 6) A work that cannot be projected settles its own slot as `Threw` and the call returns;
@@ -289,8 +300,8 @@ $assert(
 );
 
 /**
- * 11) A caller's deadline under `maxInFlight: 1` over real forks: the in-flight child is
- *     killed and reaped, the waiting work never forks, and both slots settle `Cancelled`.
+ * 11) A caller's deadline under `maxInFlight: 1` over real child processes: the in-flight child is
+ *     killed and reaped, the waiting work never spawns, and both slots settle `Cancelled`.
  */
 $windowPidFiles = [];
 foreach ([0, 1] as $slot) {
@@ -319,14 +330,16 @@ $firstPid = (int) file_get_contents($windowPidFiles[0]);
 $secondPid = (string) file_get_contents($windowPidFiles[1]);
 array_map(unlink(...), $windowPidFiles);
 $assert(
-    $firstPid > 0 && posix_kill($firstPid, 0) === false,
+    $firstPid > 0 && $gone($firstPid),
     'parallel_process_max_in_flight_deadline: the in-flight child was killed and reaped',
 );
-$assert($secondPid === '', 'parallel_process_max_in_flight_deadline: the waiting work never forked');
-$assert(
-    pcntl_waitpid(-1, $status, WNOHANG) <= 0,
-    'parallel_process_max_in_flight_deadline: no exited child is left unreaped',
-);
+$assert($secondPid === '', 'parallel_process_max_in_flight_deadline: the waiting work never spawned');
+if (function_exists('pcntl_waitpid')) {
+    $assert(
+        pcntl_waitpid(-1, $status, WNOHANG) <= 0,
+        'parallel_process_max_in_flight_deadline: no exited child is left unreaped',
+    );
+}
 
 echo json_encode(['ok' => $failures === [], 'failures' => $failures], JSON_PRETTY_PRINT), "\n";
 exit($failures === [] ? 0 : 1);

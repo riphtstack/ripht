@@ -20,10 +20,10 @@ final class Filtering
         if ($filter === '') {
             return array_keys($labels);
         }
-        $needle = mb_strtolower($filter);
+        $needle = mb_strtolower($filter, 'UTF-8');
         $indices = [];
         foreach ($labels as $index => $label) {
-            if (str_contains(mb_strtolower($label), $needle)) {
+            if (str_contains(mb_strtolower($label, 'UTF-8'), $needle)) {
                 $indices[] = $index;
             }
         }

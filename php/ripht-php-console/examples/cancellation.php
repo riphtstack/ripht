@@ -4,30 +4,29 @@ declare(strict_types=1);
 
 namespace Ripht\Console\Examples;
 
-/**
+/*
  * CANCELLATION — one model. A deadline and a Ctrl-C both surface as the SAME `Cancelled`
  * outcome, and the terminal is restored either way (the console session's handler restores it). Under `ripht run`:
  *
  *   new Runtime()->run(static function (Context $c): void {
  *       DuplexConsole::session($c, SessionMode::Inline, null, static fn (Context $ctx, Console $console): array
  *           => $ctx->withDeadline(5.0)->parallel([
- *               static fn (Context $x): string => Input::fromEnv($console, 'Name (5s)')->run($x),
+ *               static fn (Context $x): string => new Input($console, 'Name (5s)')->run($x),
  *           ]));
- *       // whether the 5s elapsed or the user hit Ctrl-C, the outcome is Cancelled — and the terminal is restored.
  *   });
  *
  * Here we draw one representative frame of that bounded prompt with a note on the single cancellation
  * model; the live deadline/Ctrl-C behavior needs the Ripht runtime's console session.
  *
  * Run (from the package root):
- *   ~/.ripht/php/bin/php examples/cancellation.php
- *   composer run example:cancellation
+ *   ripht run examples/cancellation.php
+ *   bin/ripht run examples/cancellation.php
  */
 
-require __DIR__ . '/../vendor/autoload.php';
+require_once __DIR__ . '/../vendor/autoload.php';
+require_once __DIR__ . '/session.php';
 
 use Ripht\Console\Contract\Element;
-use Ripht\Console\Native\Renderer;
 use Ripht\Console\Render\InputField;
 use Ripht\Console\Render\Message;
 use Ripht\Console\Render\Tone;
@@ -44,5 +43,5 @@ function cancellation_demo(): array
 }
 
 if ((get_included_files()[0] ?? '') === __FILE__) {
-    Renderer::draw(cancellation_demo());
+    example_session(cancellation_demo());
 }

@@ -11,5 +11,6 @@ final readonly class RefusedFrame implements Inbound
 {
     public function __construct(
         public Refusal $refusal,
-    ) {}
+    ) {
+    }
 }

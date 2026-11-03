@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-/**
+/*
  * Opening a console session off a terminal is refused. The runner starts this case with stdin on
  * /dev/null and stdout on a pipe, so the handler answers the config frame with a refusal and
  * `open()` throws. When the session opens anyway it is closed at once, so the case still ends.

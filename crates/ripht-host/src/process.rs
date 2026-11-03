@@ -31,6 +31,15 @@ pub use registry::{
 };
 pub use topology::{ProcessSignal, ProcessSignalError, ProcessTopology, ProcessTopologyError};
 
+/// One process-directed signal observed by a process-event waiter.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum ObservedSignal {
+    /// An interrupt request (`SIGINT`).
+    Interrupt,
+    /// A graceful termination request (`SIGTERM`).
+    Terminate,
+}
+
 /// One exact operating-system process instance.
 #[derive(Clone, Copy, Debug)]
 pub struct ProcessIdentity {

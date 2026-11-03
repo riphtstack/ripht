@@ -54,6 +54,7 @@ use super::{ChildBootError, FORK_CHILD_FD, PREAMBLE_TIMEOUT, Preamble, read_prea
 
 /// Serializes this process's spawns, so a listed handle is inheritable for one
 /// `CreateProcessW` at a time.
+/// It mirrors the process's one handle table, which every spawn inherits from.
 static SPAWN: Mutex<()> = Mutex::new(());
 
 /// Spawns `program` with `args`, the parent's environment plus `env` and

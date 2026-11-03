@@ -96,9 +96,12 @@ pub(super) struct OffloadRegistrations {
 }
 
 impl OffloadRegistrations {
-    /// Returns the job registered for `name`, if any.
-    pub(crate) fn job(&self, name: &str) -> Option<OffloadJob> {
-        self.jobs.get(name).map(|(_, job)| *job)
+    /// Returns every registered job by name.
+    pub(crate) fn table(&self) -> BTreeMap<String, OffloadJob> {
+        self.jobs
+            .iter()
+            .map(|(name, (_, job))| (name.clone(), *job))
+            .collect()
     }
 }
 

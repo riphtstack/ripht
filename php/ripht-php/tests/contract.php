@@ -48,6 +48,12 @@ if (!enum_exists(CompletionStatus::class)) {
 if (!trait_exists('Ripht\\Outcome\\CompletionMarks')) {
     $failures[] = 'missing trait CompletionMarks';
 }
+if (!method_exists(Ripht\Contract\Context::class, 'effectiveCancelCause')) {
+    $failures[] = 'Context::effectiveCancelCause';
+}
+if (!class_exists(Ripht\Duplex\EmitOnClosed::class)) {
+    $failures[] = 'missing class Duplex\\EmitOnClosed';
+}
 
 /** The value variants construct and expose their marks. */
 $completed = new Completed('payload', 'id-1', 10, 20);

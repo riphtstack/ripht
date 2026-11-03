@@ -20,7 +20,8 @@ declare(strict_types=1);
  *   bin/ripht run tests/local_static_audit.php
  */
 
-$root = dirname(__DIR__);
+$normalize = static fn (string $path): string => str_replace('\\', '/', $path);
+$root = $normalize(dirname(__DIR__));
 $allowedStaticProperties = [
     'src/Runtime/Scheduler.php' => ['Scheduler::$current'],
     'src/Runtime/BootFile.php' => ['BootFile::$loaded', 'BootFile::$faults', 'BootFile::$evaluating', 'BootFile::$next'],
@@ -36,7 +37,7 @@ $assert = static function (bool $cond, string $label) use (&$failures): void {
 $files = [];
 foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator("{$root}/src", FilesystemIterator::SKIP_DOTS)) as $file) {
     if ($file instanceof SplFileInfo && $file->getExtension() === 'php') {
-        $files[] = $file->getPathname();
+        $files[] = $normalize($file->getPathname());
     }
 }
 sort($files);

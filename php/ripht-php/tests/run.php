@@ -10,8 +10,8 @@ declare(strict_types=1);
  * gate is always the whole suite.
  *
  * Every `tests/*.php` except this runner is a stage, discovered by glob and run in name
- * order. Stages run under the real host (`bin/ripht run`) except the ten that need the
- * test host: `duplex`, `duplex_finish`, `duplex_flush`, `duplex_virtual_time` and
+ * order. Stages run under the real host (`bin/ripht run`) except the eleven that need the
+ * test host: `duplex`, `duplex_finish`, `duplex_flush`, `duplex_release`, `duplex_virtual_time` and
  * `endpoint_registry` open its `echo` endpoint, `hold` injects signal frames through its own watch, `offload` calls its offload jobs, `signals` and
  * `shielded_signals` need a host with no `signals` endpoint, and `fingerprint_fail_closed` needs a host started without a
  * fingerprint secret.
@@ -61,6 +61,7 @@ $specialStages = [
     'duplex' => Stage::report('tests/duplex.php', Host::TestHost),
     'duplex_finish' => Stage::report('tests/duplex_finish.php', Host::TestHost),
     'duplex_flush' => Stage::report('tests/duplex_flush.php', Host::TestHost),
+    'duplex_release' => Stage::report('tests/duplex_release.php', Host::TestHost),
     'duplex_virtual_time' => Stage::report('tests/duplex_virtual_time.php', Host::TestHost),
     'endpoint_registry' => Stage::report('tests/endpoint_registry.php', Host::TestHost),
     'hold' => Stage::report('tests/hold.php', Host::TestHost, timeoutSeconds: 20),

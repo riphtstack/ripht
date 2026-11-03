@@ -1,9 +1,10 @@
-# Analyzes src and examples at level max @ PHP 8.4 (this lib's floor). Prompt-component
-# behavior is verified by executing the tests, not by static analysis.
+# Analyzes production, example, and test code at level max @ PHP 8.4 (this lib's floor).
 parameters:
     level: max
     phpVersion: 80400
     paths:
         - src
         - examples
-    treatPhpDocTypesAsCertain: true
+        - tools
+        - tests
+    treatPhpDocTypesAsCertain: false

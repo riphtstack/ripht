@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Ripht\Console\Render;
 
 use Ripht\Console\Contract\Element;
+use Ripht\Console\Validation;
 
 /**
  * Something addressed to the person running the command, with an optional next step — the
@@ -21,5 +22,8 @@ final class Message implements Element
         public readonly Tone $tone,
         public readonly string $text,
         public readonly ?string $hint = null,
-    ) {}
+    ) {
+        Validation::utf8('text', $text);
+        Validation::nullableUtf8('hint', $hint);
+    }
 }

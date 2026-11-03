@@ -9,7 +9,6 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 #[cfg(target_os = "linux")]
 use std::os::unix::io::AsRawFd;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
@@ -33,7 +32,6 @@ use crate::{
     directory_sync,
 };
 
-static PREFIX_PATH_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 const STATIC_PHP_CLI_PREFIX_IDENTITY_SCHEMA_VERSION: u32 = 1;
 const MAX_PREFIX_TREE_DEPTH: usize = 256;
 const MAX_PREFIX_TREE_ENTRIES: usize = 250_000;
@@ -1750,8 +1748,7 @@ fn unique_sibling_name(
 ) -> Result<OsString, StaticPhpCliPrefixActivationError> {
     let stem = name.to_string_lossy();
 
-    for _ in 0..128 {
-        let sequence = PREFIX_PATH_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    for sequence in 1..=128 {
         let candidate =
             OsString::from(format!(".{stem}.{label}-{}-{sequence}", std::process::id()));
         match parent.symlink_metadata(&candidate) {

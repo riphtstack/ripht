@@ -18,5 +18,6 @@ final class FocusEvent implements TerminalEvent
 
     public function __construct(
         public readonly bool $gained,
-    ) {}
+    ) {
+    }
 }

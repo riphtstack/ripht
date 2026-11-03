@@ -10,8 +10,6 @@
 //! Ripht's other boundaries follow the same reified-value discipline: the worker
 //! protocol v7 handshake and the host facts.
 
-#[cfg(unix)]
-use std::sync::OnceLock;
 use std::time::Duration;
 #[cfg(unix)]
 use std::time::Instant;
@@ -27,16 +25,29 @@ use ripht_php_sapi::native::PhpValue;
 /// a mismatched `PROTOCOL_VERSION`.
 pub const PROTOCOL_VERSION: i64 = 1;
 
+#[derive(Debug)]
+pub(crate) struct ProtocolClock {
+    #[cfg(unix)]
+    base: Instant,
+}
+
+impl Default for ProtocolClock {
+    fn default() -> Self {
+        Self {
+            #[cfg(unix)]
+            base: Instant::now(),
+        }
+    }
+}
+
 /// A monotonic nanosecond reading, comparable within this process only.
 ///
 /// The reified-value spec requires cross-process deadlines to be minted from a
 /// source that cannot move backward; `Instant` is that source. This
 /// is a display/ordering field, not a wall-clock timestamp.
 #[cfg(unix)]
-pub fn now_ns() -> i64 {
-    static BASE: OnceLock<Instant> = OnceLock::new();
-    let base = BASE.get_or_init(Instant::now);
-    i64::try_from(base.elapsed().as_nanos()).unwrap_or(i64::MAX)
+pub fn now_ns(clock: &ProtocolClock) -> i64 {
+    i64::try_from(clock.base.elapsed().as_nanos()).unwrap_or(i64::MAX)
 }
 
 /// Clamps a PHP-requested relative-ns timeout to the request's remaining
@@ -94,10 +105,10 @@ fn event_value(event: &Event) -> PhpValue {
 /// Projects the batch of events that woke the waiter into a versioned
 /// `EventBatch` value.
 #[cfg(unix)]
-pub fn batch_value(events: &[Event]) -> PhpValue {
+pub fn batch_value(clock: &ProtocolClock, events: &[Event]) -> PhpValue {
     PhpValue::assoc([
         ("protocol", PhpValue::from(PROTOCOL_VERSION)),
-        ("woke_at", PhpValue::from(now_ns())),
+        ("woke_at", PhpValue::from(now_ns(clock))),
         (
             "events",
             PhpValue::List(events.iter().map(event_value).collect()),

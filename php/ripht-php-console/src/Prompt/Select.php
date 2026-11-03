@@ -8,10 +8,10 @@ use Ripht\Console\Contract\Console;
 use Ripht\Console\Contract\Element;
 use Ripht\Console\Contract\Prompt;
 use Ripht\Console\Contract\TerminalEvent;
-use Ripht\Console\Native\ConsoleFault;
 use Ripht\Console\Render\ChoiceList;
 use Ripht\Console\Terminal\KeyCode;
 use Ripht\Console\Terminal\KeyEvent;
+use Ripht\Console\Validation;
 use Ripht\Contract\Context;
 
 /**
@@ -36,22 +36,34 @@ final class Select implements Prompt
         private readonly string $label,
         array $choices,
     ) {
-        $this->choices = $choices;
+        $this->choices = Validation::instances('choices', $choices, Choice::class, false);
     }
 
     /**
-     * @param  list<Choice<T2>> $choices
-     * @return self<T2>
+     * The pure reducer. `$labels` are all choice labels, so filtering + clamping happen here without a
+     * terminal.
      *
-     * @template T2
+     * @param list<string> $labels
      */
-    public static function fromEnv(mixed $carried, string $label, array $choices): self
+    public static function reduce(SelectState $state, TerminalEvent $event, array $labels): SelectState
     {
-        if (!$carried instanceof Console) {
-            throw ConsoleFault::noConsole();
+        if (!$event instanceof KeyEvent) {
+            return $state;
+        }
+        if ($event->ctrl && $event->char === 'c') {
+            return new SelectState($state->active, $state->filter, aborted: true);
         }
 
-        return new self($carried, $label, $choices);
+        $count = count(Filtering::matches($labels, $state->filter));
+
+        return match (true) {
+            $event->code === KeyCode::Enter => new SelectState($state->active, $state->filter, submitted: true),
+            $event->code === KeyCode::Up => new SelectState(max(0, $state->active - 1), $state->filter),
+            $event->code === KeyCode::Down => new SelectState(min(max(0, $count - 1), $state->active + 1), $state->filter),
+            $event->code === KeyCode::Backspace => new SelectState(0, self::dropLast($state->filter)),
+            $event->code === null && $event->char !== null => new SelectState(0, $state->filter . $event->char),
+            default => $state,
+        };
     }
 
     /**
@@ -82,6 +94,14 @@ final class Select implements Prompt
         }
     }
 
+    private static function dropLast(string $filter): string
+    {
+        $chars = mb_str_split($filter, 1, 'UTF-8');
+        array_pop($chars);
+
+        return implode('', $chars);
+    }
+
     private function view(SelectState $state): Element
     {
         $matches = Filtering::matches($this->labels(), $state->filter);
@@ -99,40 +119,5 @@ final class Select implements Prompt
     private function labels(): array
     {
         return array_map(static fn (Choice $choice): string => $choice->label, $this->choices);
-    }
-
-    /**
-     * The pure reducer. `$labels` are all choice labels, so filtering + clamping happen here without a
-     * terminal.
-     *
-     * @param list<string> $labels
-     */
-    public static function reduce(SelectState $state, TerminalEvent $event, array $labels): SelectState
-    {
-        if (!$event instanceof KeyEvent) {
-            return $state;
-        }
-        if ($event->ctrl && $event->char === 'c') {
-            return new SelectState($state->active, $state->filter, aborted: true);
-        }
-
-        $count = count(Filtering::matches($labels, $state->filter));
-
-        return match (true) {
-            $event->code === KeyCode::Enter => new SelectState($state->active, $state->filter, submitted: true),
-            $event->code === KeyCode::Up => new SelectState(max(0, $state->active - 1), $state->filter),
-            $event->code === KeyCode::Down => new SelectState(min(max(0, $count - 1), $state->active + 1), $state->filter),
-            $event->code === KeyCode::Backspace => new SelectState(0, self::dropLast($state->filter)),
-            $event->code === null && $event->char !== null => new SelectState(0, $state->filter . $event->char),
-            default => $state,
-        };
-    }
-
-    private static function dropLast(string $filter): string
-    {
-        $chars = mb_str_split($filter);
-        array_pop($chars);
-
-        return implode('', $chars);
     }
 }

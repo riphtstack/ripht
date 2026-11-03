@@ -4,24 +4,24 @@ declare(strict_types=1);
 
 namespace Ripht\Console\Examples;
 
-/**
+/*
  * NUMBER — a bounded number stepper. Under `ripht run`:
  *
- *   $workers = Number::fromEnv($console, 'workers', min: 1.0, max: 16.0, step: 1.0)->run($ctx);
+ *   $workers = new Number($console, 'workers', min: 1.0, max: 16.0, step: 1.0)->run($ctx);
  *
  * The reducer owns the value text and stepping/validation against the bounds; the engine draws the
  * label, the value, and a muted bounds hint. Here we draw one representative frame. Live stepping
  * needs the Ripht runtime.
  *
  * Run (from the package root):
- *   ~/.ripht/php/bin/php examples/number.php
- *   composer run example:number
+ *   ripht run examples/number.php
+ *   bin/ripht run examples/number.php
  */
 
-require __DIR__ . '/../vendor/autoload.php';
+require_once __DIR__ . '/../vendor/autoload.php';
+require_once __DIR__ . '/session.php';
 
 use Ripht\Console\Contract\Element;
-use Ripht\Console\Native\Renderer;
 use Ripht\Console\Render\NumberField;
 
 /**
@@ -33,5 +33,5 @@ function number_demo(): array
 }
 
 if ((get_included_files()[0] ?? '') === __FILE__) {
-    Renderer::draw(number_demo());
+    example_session(number_demo());
 }

@@ -9,6 +9,7 @@ const LEASE_IDLE: u8 = 0;
 const LEASE_OWNED: u8 = 1;
 const LEASE_POISONED: u8 = 2;
 
+/// It mirrors the process's one controlling terminal.
 static TERMINAL_LEASE: AtomicU8 = AtomicU8::new(LEASE_IDLE);
 
 struct TerminalLease {

@@ -4,25 +4,24 @@ declare(strict_types=1);
 
 namespace Ripht\Console\Examples;
 
-/**
+/*
  * THEMING — a Brand plus the chrome it drives. A tool supplies its own accent ladder and
  * mark glyphs; the engine renders every prompt and report with them. Semantic COLORS (green=success)
  * and box-drawing stay engine-owned — a brand is chrome + markers only, never a hex for a verdict.
  *
  * The Brand reaches the engine through the console session's config frame
- * ({@see \Ripht\Console\Contract\Console::brand()}), not on the render-intent wire — so through the
- * standalone renderer the engine draws the chrome showcase with its own default brand. The Facts block below reads back the custom
- * brand's configured values so you can see what a consumer supplies.
+ * ({@see \Ripht\Console\Contract\Console::brand()}), not on the render-intent wire. The Facts block below
+ * reads back the custom brand's configured values so you can see what a consumer supplies.
  *
  * Run (from the package root):
- *   ~/.ripht/php/bin/php examples/theming.php
- *   composer run example:theming
+ *   ripht run examples/theming.php
+ *   bin/ripht run examples/theming.php
  */
 
-require __DIR__ . '/../vendor/autoload.php';
+require_once __DIR__ . '/../vendor/autoload.php';
+require_once __DIR__ . '/session.php';
 
 use Ripht\Console\Contract\Element;
-use Ripht\Console\Native\Renderer;
 use Ripht\Console\Render\Facts;
 use Ripht\Console\Render\Heading;
 use Ripht\Console\Render\Level;
@@ -43,8 +42,6 @@ use Ripht\Console\Theme\Swatch;
  */
 function theming_demo(): array
 {
-    // An indigo brand — hand-tuned rungs per ground, its own marker glyphs. This is what a consumer
-    // builds and injects (Brand VALUES are the consumer's; the type is the lib's).
     $brand = new Brand(
         accent: new AccentLadder(
             dark: new GroundRamp(
@@ -80,7 +77,6 @@ function theming_demo(): array
             ['success glyph', new Text($brand->marks->success->unicode)],
             ['cursor glyph', new Text($brand->marks->cursor->unicode)],
         ], 'custom brand'),
-        // Chrome the theme system draws — one status per verdict, then a rule.
         new Status(Tone::Success, 'built'),
         new Status(Tone::Info, 'coherent prefix'),
         new Status(Tone::Warn, '1 extension out of date'),
@@ -90,5 +86,5 @@ function theming_demo(): array
 }
 
 if ((get_included_files()[0] ?? '') === __FILE__) {
-    Renderer::draw(theming_demo());
+    example_session(theming_demo());
 }

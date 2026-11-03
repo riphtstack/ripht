@@ -7,8 +7,8 @@ namespace Ripht\Console\Prompt;
 use Ripht\Console\Contract\Console;
 use Ripht\Console\Contract\Element;
 use Ripht\Console\Contract\Prompt;
-use Ripht\Console\Native\ConsoleFault;
 use Ripht\Console\Render\PathField;
+use Ripht\Console\Validation;
 use Ripht\Contract\Context;
 
 /**
@@ -24,29 +24,19 @@ use Ripht\Contract\Context;
  */
 final class Path implements Prompt
 {
-    /** @var \Closure(string): list<string> */
-    private readonly \Closure $completer;
-
     /** Max suggestions shown at once. */
     private const int MAX_COMPLETIONS = 8;
 
-    /** @param callable(string): list<string> $completer */
+    /** @var \Closure(string): list<string> */
+    private readonly \Closure $completer;
+
+    /** @param (callable(string): list<string>)|null $completer */
     public function __construct(
         private readonly Console $console,
         private readonly string $label,
-        callable $completer,
+        ?callable $completer = null,
     ) {
-        $this->completer = $completer(...);
-    }
-
-    /** @param (callable(string): list<string>)|null $completer */
-    public static function fromEnv(mixed $carried, string $label, ?callable $completer = null): self
-    {
-        if (!$carried instanceof Console) {
-            throw ConsoleFault::noConsole();
-        }
-
-        return new self($carried, $label, $completer ?? self::filesystem());
+        $this->completer = ($completer ?? self::filesystem())(...);
     }
 
     /** Text editing reuses {@see Input::reduce()}; Path differs only in what it shows. */
@@ -68,13 +58,6 @@ final class Path implements Prompt
         }
     }
 
-    private function view(InputState $state): Element
-    {
-        $completions = array_slice(($this->completer)($state->value), 0, self::MAX_COMPLETIONS);
-
-        return new PathField($this->label, $state->value, $state->cursor, $completions);
-    }
-
     /**
      * The default completer: filesystem entries beginning with the current value, directories marked
      * with a trailing slash.
@@ -91,5 +74,16 @@ final class Path implements Prompt
 
             return $matches === false ? [] : $matches;
         };
+    }
+
+    private function view(InputState $state): Element
+    {
+        $completions = array_slice(
+            Validation::strings('completions', ($this->completer)($state->value)),
+            0,
+            self::MAX_COMPLETIONS,
+        );
+
+        return new PathField($this->label, $state->value, $state->cursor, $completions);
     }
 }

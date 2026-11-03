@@ -4,10 +4,10 @@ declare(strict_types=1);
 
 namespace Ripht\Console\Examples;
 
-/**
+/*
  * SPINNER — a spinner animating while background work runs. Under `ripht run`:
  *
- *   $result = Spinner::fromEnv($console)->run($ctx, 'building the runtime store',
+ *   $result = new Spinner($console)->run($ctx, 'building the runtime store',
  *       static fn (Context $c): string => build_the_store($c));
  *
  * The caller supplies reified state — a message only. Inside a session the engine owns the braille frame
@@ -19,14 +19,14 @@ namespace Ripht\Console\Examples;
  * Ripht repository root: `cargo run -p ripht-console --example gallery`.
  *
  * Run (from the package root):
- *   ~/.ripht/php/bin/php examples/spinner.php
- *   composer run example:spinner
+ *   ripht run examples/spinner.php
+ *   bin/ripht run examples/spinner.php
  */
 
-require __DIR__ . '/../vendor/autoload.php';
+require_once __DIR__ . '/../vendor/autoload.php';
+require_once __DIR__ . '/session.php';
 
 use Ripht\Console\Contract\Element;
-use Ripht\Console\Native\Renderer;
 use Ripht\Console\Render\Spinner;
 
 /**
@@ -34,10 +34,9 @@ use Ripht\Console\Render\Spinner;
  */
 function spinner_demo(): array
 {
-    // Frame 7 of the engine's braille set — the number is all PHP supplies; the glyph is the engine's.
     return [new Spinner('building the runtime store')];
 }
 
 if ((get_included_files()[0] ?? '') === __FILE__) {
-    Renderer::draw(spinner_demo());
+    example_session(spinner_demo());
 }

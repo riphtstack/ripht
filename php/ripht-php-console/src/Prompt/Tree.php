@@ -8,11 +8,13 @@ use Ripht\Console\Contract\Console;
 use Ripht\Console\Contract\Element;
 use Ripht\Console\Contract\Prompt;
 use Ripht\Console\Contract\TerminalEvent;
-use Ripht\Console\Native\ConsoleFault;
+use Ripht\Console\Exception\InvalidArgument;
+use Ripht\Console\Exception\LogicFault;
 use Ripht\Console\Render\Tree as TreeElement;
 use Ripht\Console\Render\TreeNode;
 use Ripht\Console\Terminal\KeyCode;
 use Ripht\Console\Terminal\KeyEvent;
+use Ripht\Console\Validation;
 use Ripht\Contract\Context;
 
 /**
@@ -29,6 +31,8 @@ use Ripht\Contract\Context;
  */
 final class Tree implements Prompt
 {
+    private const int MAX_DEPTH = 500;
+
     /** @var list<TreeItem<T>> */
     private readonly array $items;
 
@@ -37,22 +41,36 @@ final class Tree implements Prompt
         private readonly Console $console,
         array $items,
     ) {
-        $this->items = $items;
+        $this->items = Validation::instances('items', $items, TreeItem::class, false);
+        self::validateDepth($this->items);
     }
 
     /**
-     * @param  list<TreeItem<T2>> $items
-     * @return self<T2>
+     * The pure reducer. `$rows` are the visible rows' ids + expandability, so cursor movement and
+     * expand/collapse resolve without a terminal.
      *
-     * @template T2
+     * @param list<array{id: string, expandable: bool}> $rows
      */
-    public static function fromEnv(mixed $carried, array $items): self
+    public static function reduce(TreeState $state, TerminalEvent $event, array $rows): TreeState
     {
-        if (!$carried instanceof Console) {
-            throw ConsoleFault::noConsole();
+        if (!$event instanceof KeyEvent) {
+            return $state;
+        }
+        if ($event->ctrl && $event->char === 'c') {
+            return new TreeState($state->cursor, $state->expanded, aborted: true);
         }
 
-        return new self($carried, $items);
+        $count = count($rows);
+        $active = $rows[$state->cursor] ?? null;
+
+        return match (true) {
+            $event->code === KeyCode::Enter => new TreeState($state->cursor, $state->expanded, submitted: true),
+            $event->code === KeyCode::Up => new TreeState(max(0, $state->cursor - 1), $state->expanded),
+            $event->code === KeyCode::Down => new TreeState(min(max(0, $count - 1), $state->cursor + 1), $state->expanded),
+            $event->code === KeyCode::Right || $event->char === ' ' => self::expand($state, $active),
+            $event->code === KeyCode::Left => self::collapse($state, $active),
+            default => $state,
+        };
     }
 
     /** @return T */
@@ -73,13 +91,62 @@ final class Tree implements Prompt
 
             if ($state->submitted) {
                 if (!isset($rows[$state->cursor])) {
-                    throw new ConsoleFault('tree submitted with no active node');
+                    throw LogicFault::treeSelection();
                 }
 
                 return $rows[$state->cursor]['value'];
             }
             if ($state->aborted) {
                 $ctx->interrupt();
+            }
+        }
+    }
+
+    /**
+     * @param array{id: string, expandable: bool}|null $active
+     */
+    private static function expand(TreeState $state, ?array $active): TreeState
+    {
+        if ($active === null || !$active['expandable'] || in_array($active['id'], $state->expanded, true)) {
+            return $state;
+        }
+
+        return new TreeState($state->cursor, [...$state->expanded, $active['id']]);
+    }
+
+    /**
+     * @param array{id: string, expandable: bool}|null $active
+     */
+    private static function collapse(TreeState $state, ?array $active): TreeState
+    {
+        if ($active === null) {
+            return $state;
+        }
+        $at = array_search($active['id'], $state->expanded, true);
+        if ($at === false) {
+            return $state;
+        }
+        $expanded = $state->expanded;
+        array_splice($expanded, $at, 1);
+
+        return new TreeState($state->cursor, $expanded);
+    }
+
+    /** @param list<TreeItem<T>> $items */
+    private static function validateDepth(array $items): void
+    {
+        /** @var list<array{TreeItem<T>, int}> $pending */
+        $pending = [];
+        foreach ($items as $item) {
+            $pending[] = [$item, 0];
+        }
+        while (($next = array_pop($pending)) !== null) {
+            [$item, $depth] = $next;
+            if ($depth > self::MAX_DEPTH) {
+                throw InvalidArgument::value('items', 'must not exceed ' . self::MAX_DEPTH . ' nested levels');
+            }
+            foreach ($item->children as $child) {
+                $pending[] = [$child, $depth + 1];
             }
         }
     }
@@ -123,63 +190,5 @@ final class Tree implements Prompt
         }
 
         return $rows;
-    }
-
-    /**
-     * The pure reducer. `$rows` are the visible rows' ids + expandability, so cursor movement and
-     * expand/collapse resolve without a terminal.
-     *
-     * @param list<array{id: string, expandable: bool}> $rows
-     */
-    public static function reduce(TreeState $state, TerminalEvent $event, array $rows): TreeState
-    {
-        if (!$event instanceof KeyEvent) {
-            return $state;
-        }
-        if ($event->ctrl && $event->char === 'c') {
-            return new TreeState($state->cursor, $state->expanded, aborted: true);
-        }
-
-        $count = count($rows);
-        $active = $rows[$state->cursor] ?? null;
-
-        return match (true) {
-            $event->code === KeyCode::Enter => new TreeState($state->cursor, $state->expanded, submitted: true),
-            $event->code === KeyCode::Up => new TreeState(max(0, $state->cursor - 1), $state->expanded),
-            $event->code === KeyCode::Down => new TreeState(min(max(0, $count - 1), $state->cursor + 1), $state->expanded),
-            $event->code === KeyCode::Right || $event->char === ' ' => self::expand($state, $active),
-            $event->code === KeyCode::Left => self::collapse($state, $active),
-            default => $state,
-        };
-    }
-
-    /**
-     * @param array{id: string, expandable: bool}|null $active
-     */
-    private static function expand(TreeState $state, ?array $active): TreeState
-    {
-        if ($active === null || !$active['expandable'] || in_array($active['id'], $state->expanded, true)) {
-            return $state;
-        }
-
-        return new TreeState($state->cursor, [...$state->expanded, $active['id']]);
-    }
-
-    /**
-     * @param array{id: string, expandable: bool}|null $active
-     */
-    private static function collapse(TreeState $state, ?array $active): TreeState
-    {
-        if ($active === null) {
-            return $state;
-        }
-        $at = array_search($active['id'], $state->expanded, true);
-        if ($at === false) {
-            return $state;
-        }
-        $expanded = $state->expanded;
-        array_splice($expanded, $at, 1);
-
-        return new TreeState($state->cursor, $expanded);
     }
 }

@@ -2,19 +2,19 @@
 
 declare(strict_types=1);
 
-/**
+/*
  * RENDER VALUES — styled text built from markup, layouts, and their wire shapes.
  *
  * Markup parses once, into the same spans value Text::spans() builds, so the cases compare the parsed
- * spans. Bad markup throws a ConsoleFault naming the problem. A plain Text keeps its `{text, muted}`
+ * spans. Bad markup throws the package InvalidArgument naming the problem. A plain Text keeps its `{text, muted}`
  * wire shape, and styled text sends `{spans}`, which the Rust decoder reads. No natives, no terminal.
  *
- * Run (from the package root): ~/.ripht/php/bin/php tests/text_markup.php
+ * Run from the package root with `composer run test:wire`.
  */
 
 require __DIR__ . '/../vendor/autoload.php';
 
-use Ripht\Console\Native\ConsoleFault;
+use Ripht\Console\Exception\InvalidArgument;
 use Ripht\Console\Render\Child;
 use Ripht\Console\Render\Layout;
 use Ripht\Console\Render\Line;
@@ -63,8 +63,8 @@ $bad = [
 foreach ($bad as $label => [$markup, $reason]) {
     try {
         Text::markup($markup);
-        $check(false, "{$label}: throws ConsoleFault");
-    } catch (ConsoleFault $fault) {
+        $check(false, "{$label}: throws InvalidArgument");
+    } catch (InvalidArgument $fault) {
         $check(str_contains($fault->getMessage(), $reason), "{$label}: names the problem");
     }
 }
@@ -112,7 +112,6 @@ $check(
     ],
     'a fit pane encodes as {"fit": true}',
 );
-// A screen: a styled hint line, the list taking the rest, and a status line under it.
 $screen = Layout::column([
     Pane::fit(Line::of(Text::spans([new Span('q', Role::Accent), new Span(' quit', Role::Muted)]))),
     Pane::grow(1, new Listing([new Text('alert one'), new Text('alert two')], title: 'open')),

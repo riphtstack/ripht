@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Ripht\Console\Terminal;
 
 use Ripht\Console\Contract\TerminalEvent;
+use Ripht\Console\Exception\InvalidArgument;
 
 /**
  * A process-lifecycle signal surfaced onto the channel while a prompt owns the terminal
@@ -20,5 +21,9 @@ final class InterruptEvent implements TerminalEvent
 
     public function __construct(
         public readonly int $signal,
-    ) {}
+    ) {
+        if ($signal <= 0) {
+            throw InvalidArgument::value('signal', 'must be positive');
+        }
+    }
 }

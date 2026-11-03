@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace Ripht\Console\Render;
 
 use Ripht\Console\Contract\Element;
+use Ripht\Console\Exception\InvalidArgument;
+use Ripht\Console\Validation;
 
 /**
  * A navigable tree: the visible nodes (flattened by the reducer, honoring the expanded set) and the
@@ -21,5 +23,10 @@ final class Tree implements Element
     public function __construct(
         public readonly array $nodes,
         public readonly int $cursor,
-    ) {}
+    ) {
+        Validation::instances('nodes', $nodes, TreeNode::class);
+        if ($cursor < 0 || ($nodes === [] ? $cursor !== 0 : $cursor >= count($nodes))) {
+            throw InvalidArgument::value('cursor', 'must index the visible nodes');
+        }
+    }
 }

@@ -8,8 +8,8 @@ use tokio::task::JoinSet;
 
 use super::{
     ControlCommand, FailureLedger, FailureSubject, OperationAllocator, OperationId,
-    RETAINED_RETRY_DELAY, ShutdownScope, SlotEventContext, SpawnIntent, StopIntent, Supervisor,
-    SupervisorRuntime, cleanup_bootstrap_children, finalize_shutdown_lifecycle,
+    RETAINED_RETRY_DELAY, ShutdownScope, SlotEventContext, SpawnIntent, StopIntent, StopRecord,
+    Supervisor, SupervisorRuntime, cleanup_bootstrap_children, finalize_shutdown_lifecycle,
     flush_pending_spawns, handle_slot_event, host_status, publish_status_if_changed,
     publish_terminal_shutdown, send_stop, test_snapshot_origin,
 };
@@ -47,6 +47,15 @@ fn published_phase(status: &watch::Receiver<HostSnapshotPublication>) -> Option<
         HostSnapshotPublication::Snapshot(snapshot) => Some(snapshot.phase()),
         HostSnapshotPublication::Unavailable(_) => None,
     }
+}
+
+fn immediate_stop_deadline() -> watch::Receiver<tokio::time::Instant> {
+    watch::channel(tokio::time::Instant::now()).1
+}
+
+fn stop_record(intent: StopIntent) -> StopRecord {
+    let (deadline, _receiver) = watch::channel(tokio::time::Instant::now() + intent.grace);
+    StopRecord { intent, deadline }
 }
 
 impl super::WorkerMemoryProbe for FakeMemoryProbe {
@@ -312,6 +321,7 @@ fn deadline_runtime(
         retained_failure_ops: BTreeMap::new(),
         retained_retry_at: None,
         shutdown_started: None,
+        shutdown_cleanup_deadline: None,
         shutdown_waiters: Vec::new(),
         completed_shutdown: None,
         abandoned_request_ids: Vec::new(),
@@ -381,7 +391,7 @@ fn unchanged_status_is_not_published() {
         &test_fact_publisher(),
         &pool,
         &test_background_failures(),
-        test_snapshot_origin(),
+        &test_snapshot_origin(),
     );
 
     assert!(!status.has_changed().expect("status channel"));
@@ -399,7 +409,7 @@ fn first_complete_status_uses_initial_revision() {
         &test_fact_publisher(),
         &pool,
         &test_background_failures(),
-        test_snapshot_origin(),
+        &test_snapshot_origin(),
     );
 
     let HostSnapshotPublication::Snapshot(snapshot) = &*status.borrow() else {
@@ -422,7 +432,7 @@ fn background_failure_commits_in_the_next_snapshot_revision() {
         &test_fact_publisher(),
         &pool,
         &failures,
-        test_snapshot_origin(),
+        &test_snapshot_origin(),
     );
 
     let HostSnapshotPublication::Snapshot(snapshot) = &*status.borrow() else {
@@ -474,7 +484,7 @@ fn revision_exhaustion_replaces_the_cached_snapshot_with_a_typed_failure() {
         &test_fact_publisher(),
         &pool,
         &test_background_failures(),
-        test_snapshot_origin(),
+        &test_snapshot_origin(),
     );
 
     assert_eq!(
@@ -499,7 +509,7 @@ fn changed_worker_and_shutdown_facts_follow_supervisor_order() {
         &facts,
         &pool,
         &test_background_failures(),
-        test_snapshot_origin(),
+        &test_snapshot_origin(),
     );
     let worker = match subscriber.try_receive().expect("worker fact") {
         crate::HostFact::WorkerChanged(worker) => worker,
@@ -514,7 +524,7 @@ fn changed_worker_and_shutdown_facts_follow_supervisor_order() {
         &facts,
         &pool,
         &test_background_failures(),
-        test_snapshot_origin(),
+        &test_snapshot_origin(),
     );
 
     assert!(matches!(
@@ -792,6 +802,7 @@ fn runtime_with_real_children(
         retained_failure_ops: BTreeMap::new(),
         retained_retry_at: None,
         shutdown_started: None,
+        shutdown_cleanup_deadline: None,
         shutdown_waiters: Vec::new(),
         completed_shutdown: None,
         abandoned_request_ids: Vec::new(),
@@ -969,26 +980,34 @@ async fn bootstrap_cleanup_retries_exact_children_with_capped_progress_backoff()
 
 #[cfg(unix)]
 async fn wait_for_process_attempts(faults: &crate::runtime::ProcessFaultControl, expected: usize) {
-    for _ in 0..32 {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+
+    loop {
         if faults.wait_attempts() >= expected {
             return;
         }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "cleanup attempt {expected} was not observed"
+        );
         tokio::task::yield_now().await;
     }
-
-    panic!("cleanup attempt {expected} was not observed");
 }
 
 #[cfg(unix)]
 async fn wait_for_process_exit(pid: u32) {
-    for _ in 0..32 {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+
+    loop {
         if !process_exists(pid) {
             return;
         }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "process {pid} remained live after cleanup progress"
+        );
         tokio::task::yield_now().await;
     }
-
-    panic!("process {pid} remained live after cleanup progress");
 }
 
 #[tokio::test(start_paused = true)]
@@ -1421,7 +1440,7 @@ async fn stale_stop_rejection_never_mutates_or_commands_replacement() {
         grace: Duration::ZERO,
         exit: WorkerExit::Crash,
     };
-    let mut stopping = BTreeMap::from([(stale.into(), intent)]);
+    let mut stopping = BTreeMap::from([(stale.into(), stop_record(intent))]);
     let mut cancellations = BTreeMap::new();
     let mut idle_since = BTreeMap::new();
     let mut pending_spawns = BTreeMap::new();
@@ -1751,6 +1770,7 @@ async fn matching_spawn_rejection_reconciles_different_live_generation() {
         retained_failure_ops: BTreeMap::new(),
         retained_retry_at: None,
         shutdown_started: None,
+        shutdown_cleanup_deadline: None,
         shutdown_waiters: Vec::new(),
         completed_shutdown: None,
         abandoned_request_ids: Vec::new(),
@@ -1822,7 +1842,7 @@ async fn confirmed_exact_exit_resolves_prior_stop_failure() {
         grace: Duration::ZERO,
         exit: WorkerExit::Crash,
     };
-    let mut stopping = BTreeMap::from([(identity.into(), intent)]);
+    let mut stopping = BTreeMap::from([(identity.into(), stop_record(intent))]);
     let mut failures = FailureLedger::default();
     failures.record(
         operation,
@@ -1885,7 +1905,7 @@ async fn exact_worker_exit_fact_precedes_the_resulting_status_fact() {
         &runtime.facts,
         &runtime.pool,
         &runtime.background_failures,
-        runtime.snapshot_origin,
+        &runtime.snapshot_origin,
     );
 
     assert_eq!(
@@ -1918,7 +1938,7 @@ fn cleanup_worker_exit_fact_precedes_the_resulting_status_fact() {
         &runtime.facts,
         &runtime.pool,
         &runtime.background_failures,
-        runtime.snapshot_origin,
+        &runtime.snapshot_origin,
     );
 
     assert_eq!(
@@ -2014,7 +2034,7 @@ async fn full_stop_channel_remains_retryable() {
         .try_send(SlotCommand::Stop {
             operation: OperationId(99),
             expected: identity,
-            grace: Duration::ZERO,
+            deadline: immediate_stop_deadline(),
             exit: WorkerExit::Recycle,
         })
         .expect("fill channel");
@@ -2043,9 +2063,60 @@ async fn full_stop_channel_remains_retryable() {
     assert_eq!(
         stopping
             .get(&identity.into())
-            .map(|intent| intent.operation),
+            .map(|record| record.intent.operation),
         Some(OperationId(1))
     );
+}
+
+#[tokio::test]
+async fn later_force_shortens_an_in_flight_stop_without_replacing_its_attribution() {
+    let identity = WorkerIdentity::new(0, NonZeroU64::MIN, NonZeroU32::MIN);
+    let (sender, mut receiver) = mpsc::channel::<SlotCommand<()>>(1);
+    let slots = BTreeMap::from([(0, sender)]);
+    let mut stopping = BTreeMap::new();
+    let first = StopIntent {
+        operation: OperationId(1),
+        expected: identity,
+        grace: Duration::from_secs(30),
+        exit: WorkerExit::Recycle,
+    };
+    send_stop(first, &slots, &mut stopping)
+        .await
+        .expect("initial stop");
+    let SlotCommand::Stop {
+        operation,
+        exit,
+        deadline,
+        ..
+    } = receiver.recv().await.expect("stop command")
+    else {
+        panic!("unexpected slot command");
+    };
+    let initial_deadline = *deadline.borrow();
+
+    send_stop(
+        StopIntent {
+            operation: OperationId(2),
+            expected: identity,
+            grace: Duration::ZERO,
+            exit: WorkerExit::Crash,
+        },
+        &slots,
+        &mut stopping,
+    )
+    .await
+    .expect("forced upgrade");
+
+    let record = stopping.get(&identity.into()).expect("original stop");
+    assert_eq!(record.intent.operation, operation);
+    assert_eq!(record.intent.exit, exit);
+    assert!(*deadline.borrow() < initial_deadline);
+
+    let forced_deadline = *deadline.borrow();
+    send_stop(first, &slots, &mut stopping)
+        .await
+        .expect("weaker repeat");
+    assert_eq!(*deadline.borrow(), forced_deadline);
 }
 
 #[tokio::test]
@@ -2094,7 +2165,7 @@ async fn full_spawn_channel_remains_pending_until_capacity_returns() {
         .try_send(SlotCommand::Stop {
             operation: OperationId(99),
             expected: identity,
-            grace: Duration::ZERO,
+            deadline: immediate_stop_deadline(),
             exit: WorkerExit::Recycle,
         })
         .expect("fill slot mailbox");
@@ -2280,7 +2351,7 @@ async fn terminal_snapshot_seals_the_background_failure_aggregate() {
         &runtime.facts,
         &runtime.pool,
         &runtime.background_failures,
-        runtime.snapshot_origin,
+        &runtime.snapshot_origin,
     );
     let HostSnapshotPublication::Snapshot(snapshot) = &*status.borrow() else {
         panic!("terminal snapshot was not preserved");
@@ -2378,7 +2449,7 @@ async fn a_recycle_request_is_answered_while_the_slot_channel_is_full() {
     slot.try_send(SlotCommand::Stop {
         operation: OperationId(99),
         expected: identity,
-        grace: Duration::ZERO,
+        deadline: immediate_stop_deadline(),
         exit: WorkerExit::Recycle,
     })
     .expect("fill the slot channel");

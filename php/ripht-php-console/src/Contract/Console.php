@@ -10,7 +10,7 @@ use Ripht\Contract\Context;
 
 /**
  * The terminal capability a prompt runs against — the one seam between the pure prompt components and
- * the terminal. A component takes the `Console` a session hands its work (`fromEnv($console)`), reads events
+ * the terminal. A component takes the `Console` a session hands its work through its constructor, reads events
  * off {@see Console::events()}, and emits render-intents through {@see Console::render()}; it never
  * touches a native directly.
  *

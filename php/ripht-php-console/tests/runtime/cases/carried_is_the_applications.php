@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-/**
+/*
  * The scope's carried value belongs to the application. A session opened on a scope that carries
  * `'app-env'` hands `$work` that same scope, so `carried()` inside the work still reads `'app-env'`.
  */

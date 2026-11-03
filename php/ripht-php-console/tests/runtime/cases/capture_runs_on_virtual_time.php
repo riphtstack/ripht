@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-/**
+/*
  * A capture session under the deterministic runtime. With the session open and nothing owed, a
  * one-second sleep returns at once with the virtual clock one second on. A press then frame, with a
  * virtual timer due half a second later, gets the key and the frame before that timer fires: the

@@ -4,24 +4,24 @@ declare(strict_types=1);
 
 namespace Ripht\Console\Examples;
 
-/**
+/*
  * PATH — a path prompt with filesystem completions. Under `ripht run`:
  *
- *   $dir = Path::fromEnv($console, 'project directory', $completer)->run($ctx); // string
+ *   $dir = new Path($console, 'project directory', $completer)->run($ctx);
  *
  * A text field plus completion suggestions the reducer computed (the `$completer` maps a partial path to
  * candidates); the engine draws the field, the cursor, and the muted completions beneath it. Here we
  * draw one representative frame. Live completion needs the Ripht runtime.
  *
  * Run (from the package root):
- *   ~/.ripht/php/bin/php examples/path.php
- *   composer run example:path
+ *   ripht run examples/path.php
+ *   bin/ripht run examples/path.php
  */
 
-require __DIR__ . '/../vendor/autoload.php';
+require_once __DIR__ . '/../vendor/autoload.php';
+require_once __DIR__ . '/session.php';
 
 use Ripht\Console\Contract\Element;
-use Ripht\Console\Native\Renderer;
 use Ripht\Console\Render\PathField;
 
 /**
@@ -33,5 +33,5 @@ function path_demo(): array
 }
 
 if ((get_included_files()[0] ?? '') === __FILE__) {
-    Renderer::draw(path_demo());
+    example_session(path_demo());
 }

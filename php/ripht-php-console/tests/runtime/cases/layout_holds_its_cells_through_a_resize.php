@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-/**
+/*
  * Two panes side by side (a 50-item list that grows, and a 24-column facts panel) above a full-width
  * row, on a 100-column terminal. The runner types ten Downs once the frame is drawn; the case then
  * narrows the terminal to 60 columns and draws nothing more, so the last frame is the handler's own
@@ -12,8 +12,8 @@ declare(strict_types=1);
 require __DIR__ . '/../../../vendor/autoload.php';
 
 use Ripht\Console\Contract\Console;
-use Ripht\Console\Render\ChoiceList;
 use Ripht\Console\Render\Child;
+use Ripht\Console\Render\ChoiceList;
 use Ripht\Console\Render\Facts;
 use Ripht\Console\Render\Layout;
 use Ripht\Console\Render\Pane;

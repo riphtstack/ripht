@@ -81,5 +81,24 @@ new Runtime()->run(static function (Context $c) use (&$flag): void {
 });
 $assert($flag === 'child-ran', 'structured close awaited the spawned child (no orphan)');
 
+/** 6) Five fresh runs settle cleanly, and a bare parallel leaves no collectable cycle. */
+gc_collect_cycles();
+for ($run = 0; $run < 5; $run++) {
+    $repeat = new Runtime()->run(static fn (Context $c): array => $c->parallel([
+        static fn (Context $x): int => 20,
+        static fn (Context $x): int => 22,
+    ]));
+    $assert(
+        $repeat[0] instanceof Completed
+            && $repeat[0]->value === 20
+            && $repeat[1] instanceof Completed
+            && $repeat[1]->value === 22,
+        "fresh parallel run {$run} settled both slots",
+    );
+    unset($repeat);
+}
+$collected = gc_collect_cycles();
+$assert($collected === 0, "five bare parallel runs left zero collectable cycles (collected {$collected})");
+
 echo json_encode(['ok' => $failures === [], 'failures' => $failures], JSON_PRETTY_PRINT), "\n";
 exit($failures === [] ? 0 : 1);

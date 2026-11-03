@@ -684,6 +684,74 @@ const _: fn(
 ) -> &'static [ripht::advanced::execution::native::Function] =
     ripht::advanced::extension::native_functions;
 
+#[cfg(feature = "consumer-contract")]
+const _: fn(ripht_console::session::SessionSocket) = ripht_console::session::console_session;
+
+#[cfg(feature = "consumer-contract")]
+/// Accepts the public process, floor, duplex, allocator, and console types a downstream consumer relies on.
+pub fn accepts_consumer_contract(
+    _: ripht::advanced::extension::EngineProcess,
+    _: ripht::advanced::extension::EngineProcessError,
+    _: ripht::advanced::extension::FingerprintSecret,
+    _: ripht::advanced::extension::ForkBoot,
+    _: ripht::advanced::extension::RuntimeFloorExtension,
+    _: ripht::advanced::extension::SignalShutdown,
+    _: ripht::advanced::extension::SignalStop,
+    _: ripht::advanced::extension::DuplexSocket,
+    _: ripht::alloc::CountingAllocator<std::alloc::System>,
+    _: ripht_console::element::Element,
+    _: ripht_console::session::Config,
+    _: ripht_console::theme::Brand,
+) {
+}
+
+#[cfg(all(feature = "consumer-contract", unix))]
+/// Accepts Unix signal observation and exit through facade-owned paths.
+pub fn accepts_consumer_signal_contract(
+    _: ripht::advanced::extension::CapabilityError,
+    _: ripht::advanced::extension::CapabilityScope,
+    _: ripht::advanced::extension::SignalEndpoint,
+    watch: ripht::advanced::extension::SignalWatch,
+) -> Option<ripht::advanced::extension::SignalStop> {
+    watch.settle()
+}
+
+#[cfg(all(feature = "consumer-contract", unix))]
+/// Issues the process-event pair through the exact scope captured by the floor natives.
+pub fn opens_consumer_process_event_channel(
+    scope: &ripht::advanced::extension::CapabilityScope,
+) -> Result<(String, String), ripht::advanced::extension::CapabilityError> {
+    scope.create_channel()
+}
+
+#[cfg(all(feature = "consumer-contract", unix))]
+/// Accepts separate signal drain and cleanup deadlines through facade-owned paths.
+pub fn accepts_consumer_signal_shutdown_contract(
+    watch: ripht::advanced::extension::SignalShutdownWatch,
+) -> Option<ripht::advanced::extension::SignalShutdown> {
+    watch.settle()
+}
+
+#[cfg(all(feature = "consumer-contract", unix))]
+/// Starts separate signal drain and cleanup observation through the facade.
+pub fn observes_consumer_signal_shutdown(
+    process: &ripht::advanced::extension::EngineProcess,
+    drain: std::time::Duration,
+    cleanup: std::time::Duration,
+) -> Result<ripht::advanced::extension::SignalShutdownWatch, ripht::advanced::extension::EngineProcessError>
+{
+    process.observe_signals_with_cleanup(drain, cleanup)
+}
+
+#[cfg(all(feature = "consumer-contract", unix))]
+/// Starts signal shutdown observation with Ripht's default two budgets.
+pub fn observes_default_consumer_signal_shutdown(
+    process: &ripht::advanced::extension::EngineProcess,
+) -> Result<ripht::advanced::extension::SignalShutdownWatch, ripht::advanced::extension::EngineProcessError>
+{
+    process.observe_signals_for_shutdown()
+}
+
 #[cfg(all(test, feature = "extension"))]
 mod tests {
     #[test]

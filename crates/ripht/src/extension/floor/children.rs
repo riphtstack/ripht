@@ -31,6 +31,8 @@ use std::os::windows::io::{AsRawHandle, OwnedHandle};
 use std::sync::Arc;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use super::reactor::Reactor;
+
 /// The refusal for a pid this process did not spawn, or reaped too long ago to
 /// remember.
 pub(crate) const UNKNOWN_PROCESS: &str = "unknown_process";
@@ -101,6 +103,8 @@ impl Table {
     }
 }
 
+/// The children this process spawned: it mirrors the operating system's one child
+/// table per process.
 static TABLE: Mutex<Table> = Mutex::new(Table::new());
 
 fn table() -> MutexGuard<'static, Table> {
@@ -403,7 +407,7 @@ pub(crate) fn reap(pid: i64) -> Result<Exit, String> {
 /// Ends this process at once, without engine teardown, destructors, or exit
 /// handlers: `SIGKILL` to itself, as a parent's kill would.
 #[cfg(unix)]
-pub(crate) fn hard_exit() -> ! {
+pub(crate) fn hard_exit(_reactor: &Reactor) -> ! {
     // SAFETY: `kill` and `getpid` take and return plain integers. A process that
     // signals itself has an unblocked signal delivered before `kill` returns, and
     // `SIGKILL` cannot be blocked or caught.
@@ -420,15 +424,15 @@ pub(crate) fn hard_exit() -> ! {
 /// detach: `TerminateProcess` on itself, as a parent's kill would.
 ///
 /// The floor's handles are closed and its standard-stream relays drained first
-/// ([`super::reset`]). A terminated Windows process resets every socket it still
+/// ([`Reactor::reset`]). A terminated Windows process resets every socket it still
 /// holds, so its peer reads `10054` and loses whatever it had not read yet, such
 /// as a reply written just before this call; a socket closed beforehand ends with
 /// its data and a FIN, as a Unix socket does when `SIGKILL` closes it.
 #[cfg(windows)]
-pub(crate) fn hard_exit() -> ! {
+pub(crate) fn hard_exit(reactor: &Reactor) -> ! {
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
 
-    super::reset();
+    reactor.reset();
 
     // SAFETY: `GetCurrentProcess` returns a pseudo-handle that is always valid for
     // this process, and `TerminateProcess` on it does not return on success.
@@ -612,7 +616,7 @@ mod tests {
         assert!(pid >= 0, "fork failed");
 
         if pid == 0 {
-            hard_exit();
+            hard_exit(&Reactor::new());
         }
 
         let mut status = 0;

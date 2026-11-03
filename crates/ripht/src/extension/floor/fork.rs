@@ -9,7 +9,7 @@
 //! child   EngineProcess::enter sees RIPHT_FORK_CHILD=1
 //!         -> strip both markers from environ
 //!         -> check the socket, read exactly the preamble (bounded wait)
-//!         -> install endpoints + secret, start the engine, adopt the socket
+//!         -> fill its floor's tables + secret, start the engine, adopt the socket
 //!         -> require ini_get('auto_prepend_file') when it is non-empty
 //!         -> require_once <autoload>; exit(\Ripht\Runtime\ForkChild::main())
 //! ```
@@ -45,9 +45,10 @@ use std::time::Duration;
 use ripht_php_sapi::{CliRequest, RiphtSapi, SapiConfig};
 
 use super::children;
-use super::mac::{self, FingerprintSecret};
+use super::mac::{self, FingerprintSecret, FingerprintState};
 use super::process;
-use super::reactor;
+use super::reactor::Reactor;
+use super::{Floor, ProcessFacts};
 use crate::extension::RegisteredExtensions;
 
 #[cfg(unix)]
@@ -122,39 +123,39 @@ const EXECUTION_FAILED: i32 = 97;
 
 /// Set once `EngineProcess::enter` has installed the endpoint table in this
 /// process. Until then `ripht_process_run` refuses `fork_entry_unwired`.
-static ENTRY_WIRED: AtomicBool = AtomicBool::new(false);
-
-/// The autoload file every child of this process requires, set once.
-static FORK_BOOT: OnceLock<Vec<u8>> = OnceLock::new();
-
-/// The INI every child of this process starts with, set once: the host's own
-/// `SapiConfig` in a root process, the preamble's copy in a fork child.
-static FORK_INI: OnceLock<InheritedIni> = OnceLock::new();
+/// It moves with the process-facts row.
+#[derive(Debug, Default)]
+pub(crate) struct ForkState {
+    entry_wired: AtomicBool,
+    boot: OnceLock<Vec<u8>>,
+    ini: OnceLock<InheritedIni>,
+}
 
 /// Whether a fork boot is set.
-pub(crate) fn boot_is_set() -> bool {
-    FORK_BOOT.get().is_some()
+pub(crate) fn boot_is_set(state: &ForkState) -> bool {
+    state.boot.get().is_some()
 }
 
 /// Whether the INI recorded so far, if any, fits the preamble.
-pub(crate) fn recorded_ini_fits() -> bool {
-    FORK_INI.get().is_none_or(InheritedIni::fits)
+pub(crate) fn recorded_ini_fits(state: &ForkState) -> bool {
+    state.ini.get().is_none_or(InheritedIni::fits)
 }
 
 /// Records the INI children inherit from `config`. The first call wins.
-pub(crate) fn set_ini(config: &SapiConfig) {
-    let _ = FORK_INI.set(InheritedIni::of(config));
+pub(crate) fn set_ini(state: &ForkState, config: &SapiConfig) {
+    let _ = state.ini.set(InheritedIni::of(config));
 }
 
 /// Marks this process's engine entry as wired.
-pub(crate) fn wire_entry() {
-    ENTRY_WIRED.store(true, Ordering::Release);
+pub(crate) fn wire_entry(state: &ForkState) {
+    state.entry_wired.store(true, Ordering::Release);
 }
 
 /// Records the autoload file children require. The first call wins; a later call
 /// returns `false` and changes nothing. The path is validated by the caller.
-pub(crate) fn set_boot(autoload: &Path) -> bool {
-    FORK_BOOT
+pub(crate) fn set_boot(state: &ForkState, autoload: &Path) -> bool {
+    state
+        .boot
         .set(autoload.as_os_str().as_encoded_bytes().to_vec())
         .is_ok()
 }
@@ -175,23 +176,27 @@ pub(crate) fn is_fork_child() -> bool {
 /// opened without `CLOEXEC` during the spawn. The pid is recorded in the children
 /// table before it is returned, so `ripht_process_kill` and `ripht_process_reap`
 /// accept it; PHP reaps it through that table.
-pub(crate) fn spawn_child() -> Result<(u64, i64), String> {
-    if !ENTRY_WIRED.load(Ordering::Acquire) {
+pub(crate) fn spawn_child(
+    state: &ForkState,
+    fingerprints: &FingerprintState,
+    reactor: &Reactor,
+) -> Result<(u64, i64), String> {
+    if !state.entry_wired.load(Ordering::Acquire) {
         return Err("fork_entry_unwired".to_string());
     }
 
-    let Some(autoload) = FORK_BOOT.get() else {
+    let Some(autoload) = state.boot.get() else {
         return Err("fork_boot_unavailable".to_string());
     };
 
     let exe = env::current_exe().map_err(|error| format!("current_exe: {error}"))?;
-    let Some(ini) = FORK_INI.get() else {
+    let Some(ini) = state.ini.get() else {
         return Err("fork_ini_unavailable".to_string());
     };
-    let preamble = encode_preamble(autoload, mac::transfer_key().as_deref(), ini)?;
+    let preamble = encode_preamble(autoload, fingerprints.transfer_key().as_deref(), ini)?;
 
-    reactor::open()?;
-    let (handle, child_end) = reactor::spawn_socketpair(&preamble)?;
+    reactor.open()?;
+    let (handle, child_end) = reactor.spawn_socketpair(&preamble)?;
 
     let spawned = platform::spawn(&exe, &[], &[(FORK_CHILD_MARKER, "1")], &child_end);
 
@@ -214,7 +219,7 @@ pub(crate) fn spawn_child() -> Result<(u64, i64), String> {
             Ok((handle, i64::from(pid)))
         }
         Err(error) => {
-            let _ = reactor::close(handle);
+            let _ = reactor.close(handle);
 
             Err(format!("spawn: {error}"))
         }
@@ -543,6 +548,8 @@ enum ChildBootError {
     Preamble(PreambleError),
     Engine(String),
     Reactor(String),
+    #[cfg(unix)]
+    Capabilities(String),
 }
 
 impl fmt::Display for ChildBootError {
@@ -552,6 +559,8 @@ impl fmt::Display for ChildBootError {
             Self::Preamble(error) => error.fmt(formatter),
             Self::Engine(reason) => write!(formatter, "engine: {reason}"),
             Self::Reactor(reason) => write!(formatter, "reactor: {reason}"),
+            #[cfg(unix)]
+            Self::Capabilities(reason) => write!(formatter, "capabilities: {reason}"),
         }
     }
 }
@@ -559,9 +568,14 @@ impl fmt::Display for ChildBootError {
 /// Boots this fork child and exits with its PHP's status. Never returns.
 ///
 /// Only `EngineProcess::enter` calls this, as the first call in `main`, so this
-/// process is still single-threaded. The floor state is reset before every exit,
-/// which restores any standard descriptor flags the child's PHP changed.
-pub(crate) fn run_child(registered: &'static RegisteredExtensions) -> ! {
+/// process is still single-threaded. The child's own floor, taken from `registered`
+/// like a root process's, is reset before every exit, which restores any standard
+/// descriptor flags the child's PHP changed.
+pub(crate) fn run_child(
+    registered: RegisteredExtensions,
+    floor: Option<Floor>,
+    facts: &ProcessFacts,
+) -> ! {
     let named = env::var_os(FORK_CHILD_FD);
 
     // SAFETY: `remove_var` is unsound only while another thread reads or writes the
@@ -573,7 +587,7 @@ pub(crate) fn run_child(registered: &'static RegisteredExtensions) -> ! {
         env::remove_var(FORK_CHILD_FD);
     }
 
-    let status = match boot_child(named.as_deref(), registered) {
+    let status = match boot_child(named.as_deref(), &registered, floor.as_ref(), facts) {
         Ok(status) => status,
         Err(error) => {
             let _ = writeln!(io::stderr(), "ripht fork child refused to boot: {error}");
@@ -582,32 +596,40 @@ pub(crate) fn run_child(registered: &'static RegisteredExtensions) -> ! {
         }
     };
 
-    super::reset();
+    if let Some(floor) = &floor {
+        floor.reset();
+    }
 
     std::process::exit(status);
 }
 
 fn boot_child(
     named: Option<&std::ffi::OsStr>,
-    registered: &'static RegisteredExtensions,
+    registered: &RegisteredExtensions,
+    floor: Option<&Floor>,
+    facts: &ProcessFacts,
 ) -> Result<i32, ChildBootError> {
     let socket = platform::inherited_socket(named)?;
     let (socket, preamble) = platform::consume_preamble(socket)?;
+    let floor =
+        floor.ok_or_else(|| ChildBootError::Reactor("the set has no runtime floor".to_string()))?;
 
     // A child is an engine process of its own: it serves the same endpoints and
     // offload jobs, and may fork again with the same autoload file and key.
-    let _ = super::install(registered);
-    wire_entry();
-    let _ = FORK_BOOT.set(preamble.autoload.clone());
+    floor.install(registered);
+    wire_entry(&facts.fork);
+    let _ = facts.fork.boot.set(preamble.autoload.clone());
 
     if let Some(secret) = preamble.secret {
-        let _ = mac::install(FingerprintSecret::from_transferred(secret));
+        let _ = facts
+            .fingerprints
+            .install(FingerprintSecret::from_transferred(secret));
     }
 
     // The same INI the host started with, so a child sees what its parent sees:
     // `auto_prepend_file` names a virtual file the host's compile hook (installed
     // at MINIT by the host's `main`, which a child re-runs) resolves.
-    let _ = FORK_INI.set(preamble.ini.clone());
+    let _ = facts.fork.ini.set(preamble.ini.clone());
     let config = preamble.ini.clone().child_config();
 
     process::configure_engine(config, registered)
@@ -616,8 +638,15 @@ fn boot_child(
     #[cfg(unix)]
     process::ignore_sigpipe();
 
-    reactor::open().map_err(ChildBootError::Reactor)?;
-    let handle = reactor::adopt(socket).map_err(ChildBootError::Reactor)?;
+    let reactor = floor.reactor();
+
+    reactor.open().map_err(ChildBootError::Reactor)?;
+    let handle = reactor.adopt(socket).map_err(ChildBootError::Reactor)?;
+    #[cfg(unix)]
+    let _capabilities = facts
+        .capabilities
+        .enter()
+        .map_err(|error| ChildBootError::Capabilities(error.to_string()))?;
 
     Ok(run_boot_php(&preamble.autoload, handle))
 }

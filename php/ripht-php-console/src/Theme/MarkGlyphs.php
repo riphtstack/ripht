@@ -15,17 +15,29 @@ namespace Ripht\Console\Theme;
  */
 final readonly class MarkGlyphs
 {
+    /**
+     * @param Glyph $wedge Primary mark glyph
+     * @param Glyph $chevron Directional glyph for headings and rules
+     * @param Glyph $star Finished-well glyph
+     * @param Glyph $success Successful status glyph
+     * @param Glyph $error Failed status glyph
+     * @param Glyph $warn Warning status glyph
+     * @param Glyph $info Informational status glyph
+     * @param Glyph $prompt Prompt marker glyph
+     * @param Glyph $cursor Prompt insertion-point glyph
+     */
     public function __construct(
-        public Glyph $wedge,    // the mark's primary glyph
-        public Glyph $chevron,  // the mark's directional glyph (headings, rule lead)
-        public Glyph $star,     // the mark's finished-well glyph
-        public Glyph $success,  // status: finished well  (colored green by the engine)
-        public Glyph $error,    // status: stopped the run (red)
-        public Glyph $warn,     // status: not ignorable   (yellow)
-        public Glyph $info,     // status: a note          (blue)
-        public Glyph $prompt,   // the marker a prompt draws beside its question
-        public Glyph $cursor,   // the insertion-point glyph a prompt draws
-    ) {}
+        public Glyph $wedge,
+        public Glyph $chevron,
+        public Glyph $star,
+        public Glyph $success,
+        public Glyph $error,
+        public Glyph $warn,
+        public Glyph $info,
+        public Glyph $prompt,
+        public Glyph $cursor,
+    ) {
+    }
 
     /** The engine's own glyph set — the default a brand starts from and overrides selectively. */
     public static function default(): self

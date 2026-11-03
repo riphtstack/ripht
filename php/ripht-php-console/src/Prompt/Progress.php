@@ -5,7 +5,6 @@ declare(strict_types=1);
 namespace Ripht\Console\Prompt;
 
 use Ripht\Console\Contract\Console;
-use Ripht\Console\Native\ConsoleFault;
 use Ripht\Console\Render\Progress as ProgressElement;
 use Ripht\Contract\Context;
 
@@ -24,15 +23,8 @@ final class Progress
     /** The least time between two flushes of reported progress, in nanoseconds (about 20 per second). */
     private const int FLUSH_INTERVAL_NS = 50_000_000;
 
-    public function __construct(private readonly Console $console) {}
-
-    public static function fromEnv(mixed $carried): self
+    public function __construct(private readonly Console $console)
     {
-        if (!$carried instanceof Console) {
-            throw ConsoleFault::noConsole();
-        }
-
-        return new self($carried);
     }
 
     /**
@@ -55,12 +47,37 @@ final class Progress
                 $flushed = $now;
             }
         };
-        $report(0.0);
-
         try {
-            return $work($ctx, $report);
-        } finally {
+            $report(0.0);
+            $result = $work($ctx, $report);
+        } catch (\Throwable $fault) {
+            try {
+                $this->cleanup();
+            } catch (\Throwable) {
+            }
+
+            throw $fault;
+        }
+        $this->cleanup();
+
+        return $result;
+    }
+
+    private function cleanup(): void
+    {
+        $fault = null;
+        try {
             $this->console->clear();
+        } catch (\Throwable $caught) {
+            $fault = $caught;
+        }
+        try {
+            $this->console->flush();
+        } catch (\Throwable $caught) {
+            $fault ??= $caught;
+        }
+        if ($fault !== null) {
+            throw $fault;
         }
     }
 }

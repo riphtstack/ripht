@@ -186,8 +186,7 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::{DuplexSocket, sys};
-    use crate::extension::floor::reactor;
-    use crate::extension::floor::test_globals;
+    use crate::extension::floor::reactor::Reactor;
 
     /// How long a blocking read with a timeout must wait before it gives up.
     const READ_TIMEOUT: Duration = Duration::from_millis(100);
@@ -320,21 +319,21 @@ mod tests {
 
     /// Reads the PHP end through the reactor until end-of-file, collecting what
     /// arrived before it. Panics when end-of-file does not arrive within 5 s.
-    fn read_php_end_to_eof(handle: u64) -> Vec<u8> {
+    fn read_php_end_to_eof(reactor: &Reactor, handle: u64) -> Vec<u8> {
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut received = Vec::new();
 
-        reactor::arm(handle, true, false).expect("arm");
+        reactor.arm(handle, true, false).expect("arm");
 
         loop {
             assert!(Instant::now() < deadline, "the PHP end never read EOF");
-            let ready = reactor::poll(Some(Duration::from_millis(50))).expect("poll");
+            let ready = reactor.poll(Some(Duration::from_millis(50))).expect("poll");
 
             if !ready.iter().any(|fact| fact.id == handle && fact.readable) {
                 continue;
             }
 
-            let bytes = reactor::read(handle, 4096).expect("PHP-end read");
+            let bytes = reactor.read(handle, 4096).expect("PHP-end read");
 
             if bytes.is_empty() {
                 return received;
@@ -349,11 +348,11 @@ mod tests {
     /// still reaches the read half.
     #[test]
     fn a_shut_down_write_half_is_eof_to_php_while_the_read_half_keeps_reading() {
-        let _globals = test_globals();
         let runtime = runtime();
+        let reactor = Reactor::new();
 
-        reactor::open().expect("open reactor");
-        let (php, endpoint) = reactor::duplex_pair().expect("duplex_pair");
+        reactor.open().expect("open reactor");
+        let (php, endpoint) = reactor.duplex_pair().expect("duplex_pair");
         let (mut reader, mut writer) = {
             let _context = runtime.enter();
 
@@ -371,14 +370,14 @@ mod tests {
             received
         });
 
-        assert_eq!(read_php_end_to_eof(php), b"last words");
+        assert_eq!(read_php_end_to_eof(&reactor, php), b"last words");
         runtime.block_on(writes).expect("writer task");
 
-        assert_eq!(reactor::write(php, b"after").expect("PHP write"), 5);
-        reactor::shutdown_write(php).expect("PHP half-close");
+        assert_eq!(reactor.write(php, b"after").expect("PHP write"), 5);
+        reactor.shutdown_write(php).expect("PHP half-close");
 
         assert_eq!(runtime.block_on(reads).expect("reader task"), b"after");
 
-        reactor::close(php).expect("close the PHP end");
+        reactor.close(php).expect("close the PHP end");
     }
 }

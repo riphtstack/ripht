@@ -1,4 +1,4 @@
-# ripht-php SURFACE contract — v1.36
+# ripht-php SURFACE contract — v1.38
 
 The PHP seam between **ripht-php (mechanism)** and its **consumers** (a plain PHP app or any framework).
 This file IS the boundary: consumers code to it, ripht-php implements it, and any change is agreed by both
@@ -73,7 +73,9 @@ consumers  →  ripht-php SURFACE (this file)  →  ripht_* native contract (CON
   on `Scheduler::now()`: under the deterministic runtime the wait jumps virtual time to the idle due
   point when it comes before the next wake, so the callback reads `now()` exactly there. While a period
   is open, the poll, `usleep`, and virtual-jump waits are bounded by the sooner of the next wake and the
-  idle due point. The hook is not a park: it never keeps `run()` alive, never fires while the loop
+  idle due point. If `now() + afterNs` exceeds `PHP_INT_MAX`, `Runtime::run()` cancels, drains, and
+  reaps the root tree before throwing `ClockRefused`; the deadline is never saturated or truncated.
+  The hook is not a park: it never keeps `run()` alive, never fires while the loop
   settles a deadlock, and never fires after the loop drained. The callback takes no arguments and runs
   on the loop outside every fiber (like the signal callback): a park inside it throws, and any throw is
   caught into `Scheduler::faults()` with the hook left installed. Fiber-local storage is out of reach
@@ -122,8 +124,16 @@ consumers  →  ripht-php SURFACE (this file)  →  ripht_* native contract (CON
   - `parallel(list<callable(Context): mixed>, ?int $maxInFlight = null): list<Completion>` — throws
     `LogicException` outside a scheduled fiber (as does `parallelProcess`, below) — concurrent,
     raw completions positional, cancelled backfilled, **never throws**; optional bounded concurrency.
+    Once every slot settles, both fan-out methods release their recursive launcher and its captured
+    work list before returning; completed work callables and projected work objects are not retained.
   - `child(): Context` · `withDeadline(float): Context` (min-only) · `cancel()` · `cancelled(): bool` ·
-    `remaining(): float`.
+    `remaining(): float`. `withDeadline` preserves its existing immediate deadline for zero or a
+    negative finite value; a non-finite, unrepresentable, or absolute-overflowing deadline throws
+    `Ripht\Runtime\ClockRefused` before the node is derived.
+  - `effectiveCancelCause(): ?CancelCause` (v1.37) — the effective cause at this context, or `null`
+    while it is not cancelled. Its own elapsed deadline reads `Deadline` (`Grace` under a shield),
+    its own cancel keeps its exact cause, and an ancestor's explicit cancel reads `ParentCancel`.
+    A shield stops the ancestor walk.
   - <a id="diagnostics"></a>`diagnostics(): Ripht\Runtime\Diagnostics` (v1.36) — a snapshot of this context's
     subtree (this context and every context derived from it), for tests and diagnostics, not a metrics API.
     `Diagnostics` is `final readonly` with two `int` fields:
@@ -418,7 +428,12 @@ Static facades over the ambient scheduler; the caller writes straight-line code:
   `ReactorFault('offload: job_panicked')`, an unregistered name `ReactorFault('offload_call: unknown_job')`
   (both settle `HostFault`). Cancellable: a deadline or cancel releases the park and closes the handle; the
   job runs to its end and its result is discarded. Under `ripht run` no jobs are registered.
-- `Time::sleep(float $seconds): void` (reactor timer) · `Clock::nowNs(): int` (monotonic) ·
+- `Time::sleep(float $seconds): void` (reactor timer) preserves zero and negative finite values as an
+  immediate scheduled yield; a non-finite, unrepresentable, or absolute-overflowing duration throws
+  `Ripht\Runtime\ClockRefused` before parking. `Time::sleepNanoseconds(int $nanoseconds): void` (v1.38)
+  preserves every integer nanosecond exactly, including `PHP_INT_MAX` when the absolute due point fits;
+  zero is a scheduled yield, and a negative or absolute-overflowing value throws `ClockRefused`. ·
+  `Clock::nowNs(): int` (monotonic) ·
   `Clock::now(): float` (seconds) · `Clock::elapsedNs(int $sinceNs): int` · `Clock::elapsed(int $sinceNs): float`.
 - `Net::connect(string $host, int $port, bool $tls = false): int` — an outbound reactor handle, then used
   with `Io`. **Non-blocking + deadline-cancellable:** it parks on writability (the connect-complete signal)
@@ -835,7 +850,7 @@ empty; `ChannelClosed` when closed+drained), `close()`, `closeWith(T $last): boo
   `$context` (it cannot outlive its scope). `onEvent(\Closure $handler)` registers the inbound consumer
   (events buffered before it are flushed to it) · `onClose(\Closure $restore)` the observable close hook ·
   `emit(string $commandBody)` · `close()` (idempotent) · `finish(float $timeoutSeconds = 2.0)` — the
-  graceful half-close: later emits throw `LogicException`, every accepted frame is written, the write
+  graceful half-close: later emits throw `Ripht\Duplex\EmitOnClosed`, every accepted frame is written, the write
   side shuts, inbound keeps flowing until the endpoint's EOF, and the caller parks until teardown. It
   throws `ReactorFault('duplex_finish_timeout')` when the bound expires (the channel is closed), and on
   an already-closed channel it returns at once; a refused half-close closes the channel and is rethrown.
@@ -846,6 +861,10 @@ empty; `ChannelClosed` when closed+drained), `close()`, `closeWith(T $last): boo
   unwritten, and after a cancellation's drain discarded accepted output (though nothing is pending
   then; `close()` keeps unwritten output pending, so it falls under the first case); a cancel on the
   caller's scope propagates; from the channel's own inbound handler it throws `LogicException`.
+  Both methods validate and resolve their timeout before checking whether the current channel state
+  would return immediately, so an invalid or overflowing timeout is always refused with `ClockRefused`.
+  `emit()` also throws `EmitOnClosed` after `close()` or cancellation begins. The typed failure keeps
+  the existing `Duplex::emit after finish` and `Duplex::emit on a closed channel` messages.
   A cancel or deadline on the caller's scope or on the channel's owning scope closes gracefully: pending
   output is dropped, the write side shuts, and the endpoint's EOF is awaited for at most 1.5 s in a scope
   the cancellation cannot reach; then the channel tears down and the original cancellation propagates
@@ -870,6 +889,11 @@ empty; `ChannelClosed` when closed+drained), `close()`, `closeWith(T $last): boo
   `inbound_overflow`. Null while the channel is up and after a clean `close()`, `finish()`, endpoint
   EOF, or cancellation. It is set before teardown, so the close hook can read it, and it is a value:
   nothing rethrows it.
+- `takeClosedBy(): ?\Throwable` (v1.38) — after teardown and the close hook finish, return that same
+  original throwable (or `null` after a clean end) and clear the Duplex's reference. `closedBy()` keeps
+  returning the same object until this call and returns `null` afterward. Calling it before teardown
+  completes, including from the close hook, throws `LogicException`. Teardown also releases the event
+  handler, close hook, loop fiber/context, drain shield, timer scopes, and owning Context reference.
 - An inbound handler that THROWS tears the whole duplex down (both streams, the handle, the endpoint's
   EOF). Resilience to a bad frame is the consumer handler's job: recover inside it, let only
   unrecoverable state escape.

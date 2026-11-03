@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Ripht\Console\Render;
 
 use Ripht\Console\Contract\Element;
+use Ripht\Console\Validation;
 
 /**
  * A heading line, at a {@see Level}. Mirrors the Rust engine's `Element::Heading`.
@@ -20,5 +21,7 @@ final class Heading implements Element
     public function __construct(
         public readonly string $text,
         public readonly Level $level,
-    ) {}
+    ) {
+        Validation::utf8('text', $text);
+    }
 }

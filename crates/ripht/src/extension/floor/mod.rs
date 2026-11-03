@@ -7,7 +7,7 @@
 //!
 //! ```text
 //! natives    the 28 registered functions and their arginfo
-//! reactor    process-global fd reactor behind opaque integer handles
+//! reactor    the floor's fd reactor behind opaque integer handles
 //! protocol   the versioned values the natives answer with
 //! mac        operation fingerprint over an installed secret
 //! duplex     opens a registered duplex endpoint for PHP
@@ -49,39 +49,138 @@ mod sys;
 
 pub use endpoint::{DuplexReadHalf, DuplexSocket, DuplexStdStream, DuplexStream, DuplexWriteHalf};
 pub use mac::{FingerprintSecret, SecretError};
-pub use process::{EngineProcess, EngineProcessError, ForkBoot};
+pub use process::{EngineProcess, EngineProcessError, ForkBoot, SignalShutdown, SignalStop};
 #[cfg(unix)]
-pub use signals::{SignalEndpoint, SignalWatch, exit_by_signal, signal_subscriber};
+pub use ripht_host::process::capabilities::{
+    CapabilityError, CapabilityScope, Event as CapabilityEvent,
+};
+#[cfg(unix)]
+pub(crate) use signals::SignalSubscribers;
+#[cfg(unix)]
+pub use signals::{
+    SignalEndpoint, SignalShutdownWatch, SignalWatch, exit_by_signal, signal_subscriber,
+};
 
-use std::sync::OnceLock;
+use std::fmt;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use super::descriptor::{Capability, ExtensionDescriptor, ExtensionName, ExtensionVersion};
 use super::error::ExtensionError;
 use super::set::{EngineExtension, ExtensionRegistry, RegisteredExtensions};
+use duplex::DuplexEndpoints;
+use offload::OffloadPool;
+use reactor::Reactor;
 
-/// The extension set whose duplex endpoints and offload jobs this process serves,
-/// set once.
-static INSTALLED: OnceLock<&'static RegisteredExtensions> = OnceLock::new();
-
-/// A second [`install`] in one process.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct AlreadyInstalled;
-
-/// Freezes `registered` as the duplex endpoint and offload job tables this process
-/// serves. The engine entry calls it once, before any PHP runs; the first install
-/// wins.
-///
-/// # Errors
-///
-/// Returns [`AlreadyInstalled`] when a set is already installed; the installed set
-/// is unchanged.
-pub(crate) fn install(registered: &'static RegisteredExtensions) -> Result<(), AlreadyInstalled> {
-    INSTALLED.set(registered).map_err(|_| AlreadyInstalled)
+#[derive(Debug, Default)]
+pub(crate) struct ProcessFacts {
+    fork: fork::ForkState,
+    fingerprints: mac::FingerprintState,
+    clock: protocol::ProtocolClock,
+    #[cfg(unix)]
+    capabilities: ripht_host::process::capabilities::CapabilityRuntime,
 }
 
-/// The installed extension set, or `None` before [`install`].
-fn installed() -> Option<&'static RegisteredExtensions> {
-    INSTALLED.get().copied()
+/// An absolute deadline for a relative grace. An unrepresentable grace is
+/// reduced until it names the longest practical wait this clock can express.
+fn deadline_after(grace: Duration) -> Instant {
+    let now = Instant::now();
+    let mut bounded = grace;
+
+    loop {
+        if let Some(deadline) = now.checked_add(bounded) {
+            return deadline;
+        }
+
+        bounded /= 2;
+    }
+}
+
+/// The floor's parts. [`RuntimeFloorExtension`] creates them as it registers, its
+/// natives capture the parts they reach, and the registered set holds the floor
+/// until [`EngineProcess::enter`] takes it.
+pub(crate) struct Floor {
+    reactor: Arc<Reactor>,
+    offload: Arc<OffloadPool>,
+    duplex: Arc<DuplexEndpoints>,
+    facts: Arc<ProcessFacts>,
+}
+
+impl fmt::Debug for Floor {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.debug_struct("Floor").finish_non_exhaustive()
+    }
+}
+
+impl Floor {
+    fn new() -> Self {
+        Self {
+            reactor: Arc::new(Reactor::new()),
+            offload: Arc::new(OffloadPool::new()),
+            duplex: Arc::new(DuplexEndpoints::new()),
+            facts: Arc::new(ProcessFacts::default()),
+        }
+    }
+
+    fn reactor(&self) -> Arc<Reactor> {
+        Arc::clone(&self.reactor)
+    }
+
+    fn offload(&self) -> Arc<OffloadPool> {
+        Arc::clone(&self.offload)
+    }
+
+    fn duplex(&self) -> Arc<DuplexEndpoints> {
+        Arc::clone(&self.duplex)
+    }
+
+    fn facts(&self) -> Arc<ProcessFacts> {
+        Arc::clone(&self.facts)
+    }
+
+    /// Fills the endpoint and job tables from the set `registered`, once; a later
+    /// fill changes nothing. Until then the floor's natives refuse every endpoint
+    /// `unknown_endpoint` and every job `unknown_job`.
+    pub(crate) fn install(&self, registered: &RegisteredExtensions) {
+        self.duplex.fill(registered.duplex_registrations().table());
+        self.offload
+            .fill(registered.offload_registrations().table());
+    }
+
+    /// Ends the request-scoped floor state: wakes any thread parked in the
+    /// reactor's poll, closes every reactor handle, and restores the standard
+    /// descriptors' original flags. Idempotent. Runs at shutdown, before a fork
+    /// child exits, and after every request a serve worker runs.
+    pub(crate) fn reset(&self) {
+        self.reactor.reset();
+    }
+
+    /// [`reset`](Self::reset), then waits up to `grace` for duplex handlers.
+    pub(crate) fn shutdown(&self, grace: Duration) {
+        self.shutdown_by(deadline_after(grace));
+    }
+
+    /// [`reset`](Self::reset), then waits until `deadline` for duplex handlers.
+    pub(crate) fn shutdown_by(&self, deadline: Instant) {
+        self.reset();
+        self.duplex.join_handlers_until(deadline);
+    }
+
+    /// The serve worker's after-request hook: [`reset`](Self::reset), so no
+    /// handle a request opened — including one a PHP fatal abandoned — can be named
+    /// by the next.
+    #[cfg(feature = "serve")]
+    pub(crate) fn request_reset(&self) -> impl Fn() + Send + Sync + 'static {
+        let reactor = self.reactor();
+
+        move || reactor.reset()
+    }
+
+    /// The parts the signal watcher's forced exit releases.
+    #[cfg(unix)]
+    pub(crate) fn release_parts(&self) -> (Arc<Reactor>, Arc<DuplexEndpoints>) {
+        (self.reactor(), self.duplex())
+    }
 }
 
 /// Registers the PHP-runtime floor's native functions.
@@ -121,15 +220,13 @@ impl EngineExtension for RuntimeFloorExtension {
     }
 
     fn register(&self, registry: &mut ExtensionRegistry<'_>) -> Result<(), ExtensionError> {
-        registry.php()?.functions(&natives::FUNCTIONS)
-    }
-}
+        let floor = Floor::new();
 
-/// Spawns the child behind `ripht_process_run`, returning its parent-end handle and
-/// pid, or a refusal reason: `fork_entry_unwired` until [`EngineProcess::enter`] ran
-/// and `fork_boot_unavailable` until [`EngineProcess::fork_boot`] was set.
-pub(crate) fn process_run() -> Result<(u64, i64), String> {
-    fork::spawn_child()
+        natives::register(&mut registry.php()?, &floor)?;
+        registry.hand_floor(floor);
+
+        Ok(())
+    }
 }
 
 /// Ends the live spawned child `pid` behind `ripht_process_kill`: `SIGKILL` on
@@ -145,25 +242,6 @@ pub(crate) fn process_reap(pid: i64) -> Result<children::Exit, String> {
     children::reap(pid)
 }
 
-/// Ends this process behind `ripht_process_hard_exit`, without engine teardown.
-pub(crate) fn process_hard_exit() -> ! {
-    children::hard_exit()
-}
-
-/// Opens the registered duplex endpoint `endpoint` behind `ripht_duplex_open`,
-/// returning its handle or a refusal reason.
-pub(crate) fn duplex_open(endpoint: &str) -> Result<u64, String> {
-    duplex::open(endpoint)
-}
-
-/// Ends the request-scoped floor state: wakes any thread parked in the reactor's
-/// poll, closes every reactor handle, and restores the standard descriptors'
-/// original flags. Idempotent. Runs at shutdown, before a fork child exits, and
-/// after every request a serve worker runs.
-pub(crate) fn reset() {
-    reactor::reset();
-}
-
 /// Waits up to `bound` for the stdout relay to deliver every byte PHP's stdout
 /// handles accepted, so a write to stdout made next lands after them. Gives up
 /// silently when the bound passes, as when the reader of stdout stalls.
@@ -172,14 +250,8 @@ pub(crate) fn stdout_barrier(bound: std::time::Duration) {
     let _ = sys::std_barrier(1, bound);
 }
 
-/// The serve worker's after-request hook: [`reset`], so no handle a request
-/// opened — including one a PHP fatal abandoned — can be named by the next.
-#[cfg(feature = "serve")]
-pub(crate) fn request_reset() {
-    reset();
-}
-
-/// Serializes the unit tests that touch the floor's process-global state.
+/// Serializes the unit tests that touch the floor's process-wide state: the
+/// standard descriptors' flags, the children table, and the test statics.
 #[cfg(test)]
 pub(crate) fn test_globals() -> std::sync::MutexGuard<'static, ()> {
     static GLOBALS: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -191,33 +263,46 @@ pub(crate) fn test_globals() -> std::sync::MutexGuard<'static, ()> {
 
 #[cfg(test)]
 mod tests {
-    use super::process_run;
-    use super::{RuntimeFloorExtension, reset, test_globals};
+    use super::reactor::Reactor;
+    use super::{Floor, ProcessFacts, RuntimeFloorExtension, fork, test_globals};
     use crate::extension::{EngineExtension, ExtensionSet};
 
     #[test]
     fn process_run_refuses_until_the_entry_is_wired() {
-        assert_eq!(process_run(), Err("fork_entry_unwired".to_string()));
+        let facts = ProcessFacts::default();
+
+        assert_eq!(
+            fork::spawn_child(&facts.fork, &facts.fingerprints, &Reactor::new()),
+            Err("fork_entry_unwired".to_string())
+        );
     }
 
     #[test]
-    fn the_floor_registers_as_a_php_native_extension() {
+    fn the_floor_registers_as_a_php_native_extension_and_hands_over_its_parts() {
         let descriptor = RuntimeFloorExtension.descriptor();
+        let mut registered = ExtensionSet::default()
+            .extension(RuntimeFloorExtension)
+            .build()
+            .expect("the floor builds");
 
         assert_eq!(descriptor.name().as_str(), "ripht-runtime-floor");
-        assert!(
-            ExtensionSet::default()
-                .extension(RuntimeFloorExtension)
-                .build()
-                .is_ok()
-        );
+        assert!(registered.take_floor().is_some());
+        assert!(registered.take_floor().is_none(), "the floor is taken once");
+    }
+
+    #[test]
+    fn a_set_without_the_floor_hands_over_no_floor() {
+        let mut registered = ExtensionSet::default().build().expect("the set builds");
+
+        assert!(registered.take_floor().is_none());
     }
 
     #[test]
     fn reset_before_anything_opened_is_a_no_op() {
         let _globals = test_globals();
+        let floor = Floor::new();
 
-        reset();
-        reset();
+        floor.reset();
+        floor.reset();
     }
 }

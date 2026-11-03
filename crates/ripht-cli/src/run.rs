@@ -12,11 +12,11 @@ use clap::Args;
 use ripht::Engine;
 use ripht::advanced::app::{ComposerManifestMatch, locate_composer_from, parse_composer};
 use ripht::advanced::execution::SapiConfig;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use ripht::advanced::extension::SignalStop;
 use ripht::advanced::extension::{EngineProcess, FingerprintSecret, ForkBoot};
 use ripht::command::{self, Command, CommandAction, CommandStartup, IniSelection};
 use ripht::execution::FunctionTrace;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-use ripht::process::ObservedSignal;
 
 const MAX_DISPLAY_NODES: usize = 200;
 const MAX_DISPLAY_DEPTH: u32 = 32;
@@ -83,6 +83,8 @@ pub(super) fn execute(
         process.fork_boot(boot)?;
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let _capabilities = process.capability_scope()?;
     let result = prepared.execute_to_stdout();
 
     // Once a signal arrived, the exit is the signal's, whatever PHP returned.
@@ -113,12 +115,12 @@ pub(super) fn execute(
 /// engine process dropped.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[derive(Debug)]
-pub(super) struct SignalExit(pub(super) ObservedSignal);
+pub(super) struct SignalExit(pub(super) SignalStop);
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 impl fmt::Display for SignalExit {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "ended by {:?}", self.0)
+        write!(formatter, "ended by {:?}", self.0.signal)
     }
 }
 

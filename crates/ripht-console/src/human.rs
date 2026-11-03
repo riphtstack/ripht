@@ -10,12 +10,15 @@
 //! at a glance, cheap to scan, and the same layout the interactive prompts
 //! draw, so a run that mixes the two looks like one tool.
 
+use std::borrow::Cow;
 use std::fmt::Write;
 
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-use crate::element::{Align, Column, Element, Level, Role, RuleStatus, StatusEmphasis, Text, Tone};
+use crate::element::{
+    Align, Column, Element, Level, Role, RuleStatus, StatusEmphasis, Text, Tone, layout_depth_error,
+};
 use crate::layout;
 use crate::terminal::Viewport;
 use crate::theme::{Glyphs, Theme};
@@ -28,38 +31,6 @@ const UNMEASURED_CHILD_ROOM: usize = 88;
 /// The fewest columns a body folds into. With less room, folding stacks a word a few letters per
 /// line down the screen, so the body is cut to one line ending in the theme's ellipsis instead.
 const MIN_FOLD_ROOM: usize = 8;
-
-/// Shortens `value` to `width` display columns, ending in `ellipsis` when it had
-/// to cut.
-///
-/// Held here beside the folding so every width decision stays in one module.
-#[allow(dead_code)] // No caller in this crate.
-pub(crate) fn truncate(value: &str, width: usize, ellipsis: &str) -> String {
-    if value.width() <= width {
-        return value.to_string();
-    }
-
-    let ellipsis_width = ellipsis.width();
-    if width == 0 || ellipsis_width > width {
-        return String::new();
-    }
-    if ellipsis_width == width {
-        return ellipsis.to_string();
-    }
-
-    let room = width - ellipsis_width;
-    let mut truncated = String::new();
-    for grapheme in value.graphemes(true) {
-        if truncated.width().saturating_add(grapheme.width()) > room {
-            break;
-        }
-
-        truncated.push_str(grapheme);
-    }
-    truncated.push_str(ellipsis);
-
-    truncated
-}
 
 /// Returns byte ranges whose ends are grapheme boundaries.
 ///
@@ -227,9 +198,24 @@ fn write_field(out: &mut String, label: &str, widest: usize, value: &Text, viewp
 /// viewport's decision, so a native caller and a terminal are handed the same
 /// bytes for the same content.
 pub fn render(elements: &[Element], viewport: Viewport) -> String {
-    match viewport.height {
-        None => whole(elements, viewport),
-        Some(height) => fit(elements, viewport.with_height(None), height),
+    let needs_flattening = elements.iter().try_fold(false, |needed, element| {
+        element
+            .needs_flattening(0)
+            .map(|element_needs_it| needed || element_needs_it)
+    });
+    let elements: Cow<'_, [Element]> = match needs_flattening {
+        Ok(false) => Cow::Borrowed(elements),
+        Ok(true) => Cow::Owned(elements.iter().cloned().map(Element::flattened).collect()),
+        Err(_) => Cow::Owned(vec![Element::message(Tone::Error, layout_depth_error())]),
+    };
+    let rendered = match viewport.height {
+        None => whole(&elements, viewport),
+        Some(height) => fit(&elements, viewport.with_height(None), height),
+    };
+
+    match viewport.width {
+        Some(width) => layout::fitted_lines(rendered, width, viewport.theme.ellipsis()),
+        None => rendered,
     }
 }
 
@@ -277,11 +263,11 @@ fn fit(elements: &[Element], viewport: Viewport, height: usize) -> String {
         })
         .collect();
 
-    if natural.iter().sum::<usize>() > height {
-        let fixed: usize = (0..elements.len())
+    if natural.iter().copied().fold(0_usize, usize::saturating_add) > height {
+        let fixed = (0..elements.len())
             .filter(|&index| !windowed(&elements[index]))
             .map(|index| natural[index])
-            .sum();
+            .fold(0_usize, usize::saturating_add);
         let mut lists: Vec<usize> = (0..elements.len())
             .filter(|&index| windowed(&elements[index]))
             .collect();
@@ -346,7 +332,7 @@ fn windowed_piece(
 fn listed_lines(element: &Element, viewport: Viewport) -> (usize, Option<layout::Measured>) {
     match element {
         Element::ChoiceList { items, .. } | Element::MultiChoiceList { items, .. } => {
-            (1 + items.len(), None)
+            (items.len().saturating_add(1), None)
         }
         Element::Tree { nodes, .. } => (nodes.len(), None),
         Element::Layout {
@@ -698,9 +684,10 @@ fn write_table(
 
 /// The columns a grid needs: the gutter, every column, and the gaps between.
 fn grid_width(widths: &[usize]) -> usize {
-    let gaps = widths.len().saturating_sub(1) * 2;
+    let gaps = widths.len().saturating_sub(1).saturating_mul(2);
+    let cells = widths.iter().copied().fold(0_usize, usize::saturating_add);
 
-    GUTTER.width() + widths.iter().sum::<usize>() + gaps
+    GUTTER.width().saturating_add(cells).saturating_add(gaps)
 }
 
 /// A table too wide for its terminal, as one record per row.
@@ -935,9 +922,8 @@ fn write_message(out: &mut String, tone: Tone, text: &str, hint: Option<&str>, v
         out.push('\n');
     }
 
-    // The hint is left whole even when it runs past the edge, since it is a
-    // command to copy. A line break inside it would break the command, while
-    // a terminal wrapping it leaves the text intact.
+    // The hint stays on one logical line. The final physical-width pass clips it instead of inserting
+    // a line break that would turn one command into two shell lines.
     if let Some(hint) = hint {
         let accent = viewport.style(theme.accent());
         let _ = writeln!(out, "{GUTTER}   {accent}{hint}{accent:#}");
@@ -1346,17 +1332,21 @@ mod tests {
         assert!(stripped.contains("🇺🇸"), "{stripped:?}");
     }
 
-    /// A hint is a command to copy. Breaking it produces a command that does not
-    /// run, where letting the terminal wrap it leaves the text intact.
+    /// A hint is one command line even when the terminal is too narrow to show all of it.
     #[test]
-    fn a_hint_is_never_broken() {
+    fn a_hint_is_clipped_without_becoming_two_lines() {
         let hint = "ripht build --from-source --with-a-very-long-flag=value";
         let rendered = laid_out_in(
             &[Element::message(Tone::Error, "no runtime").hinting(hint)],
             narrow(20),
         );
 
-        assert!(rendered.contains(hint), "the hint was broken: {rendered}");
+        assert_eq!(rendered.lines().count(), 2, "{rendered}");
+        assert!(
+            rendered.lines().all(|line| line.width() <= 20),
+            "{rendered}"
+        );
+        assert!(rendered.contains("ripht build ..."), "{rendered}");
     }
 
     /// No measurement means no narrowing: a pipe or a file gets the unnarrowed
@@ -2127,5 +2117,145 @@ mod tests {
             rendered.contains(&format!("{muted}...{muted:#}")),
             "{rendered:?}"
         );
+    }
+
+    #[test]
+    fn render_boundary_normalizes_direct_and_nested_element_literals() {
+        let rendered = render(
+            &[Element::Layout {
+                direction: element::Direction::Column,
+                gap: 0,
+                children: vec![(
+                    element::Size::Fit,
+                    Element::Message {
+                        tone: Tone::Info,
+                        text: "first\nsecond\u{1b}[31m".to_owned(),
+                        hint: Some("run\tthis".to_owned()),
+                    },
+                )],
+            }],
+            narrow(80),
+        );
+
+        assert!(!rendered.contains('\u{1b}'), "{rendered:?}");
+        assert!(rendered.contains("first second?[31m"), "{rendered:?}");
+        assert!(rendered.contains("run this"), "{rendered:?}");
+    }
+
+    #[test]
+    fn direct_layout_nesting_uses_the_wire_limit_and_draws_a_diagnostic_one_over() {
+        use crate::element::{Direction, MAX_LAYOUT_DEPTH, Size};
+
+        let nested = |depth| {
+            let mut element = Element::line("leaf");
+            for _ in 0..depth {
+                element = Element::Layout {
+                    direction: Direction::Column,
+                    gap: 0,
+                    children: vec![(Size::Fit, element)],
+                };
+            }
+
+            element
+        };
+
+        let accepted = render(&[nested(MAX_LAYOUT_DEPTH)], narrow(80));
+        assert!(accepted.contains("leaf"), "{accepted:?}");
+
+        let refused = render(&[nested(MAX_LAYOUT_DEPTH + 1)], narrow(80));
+        assert!(
+            refused.contains("render layouts nest deeper than 16"),
+            "{refused:?}"
+        );
+        assert!(!refused.contains("leaf"), "{refused:?}");
+    }
+
+    #[test]
+    fn every_render_path_respects_the_final_physical_width() {
+        use crate::element::{Direction, RuleStatus, Size, StatusEmphasis, TreeNode};
+
+        let elements = vec![
+            Element::title("a title"),
+            element::facts(Some("facts"), [("key", Text::new("value"))]),
+            Element::Table {
+                columns: vec![Column::new("column")],
+                rows: vec![vec![Text::new("cell")]],
+                hidden: 0,
+            },
+            Element::Status {
+                tone: Tone::Success,
+                emphasis: StatusEmphasis::Subject,
+                subject: "subject".into(),
+                detail: Some("detail".into()),
+            },
+            element::listing(Some("items"), ["one", "two"]),
+            Element::Child {
+                text: Text::new("child"),
+            },
+            Element::line(Text::styled([("styled", Role::Accent)])),
+            Element::Rule {
+                status: Some(RuleStatus {
+                    tone: Tone::Warn,
+                    subject: "rule".into(),
+                    detail: Some("detail".into()),
+                }),
+            },
+            Element::message(Tone::Error, "message").hinting("a very long copyable command"),
+            Element::spinner("waiting", 2),
+            Element::progress("working", 0.5),
+            Element::input("name", "value", 2, false),
+            Element::confirm("continue", true),
+            Element::choice_list("pick", ["one".into(), "two".into()], 0, None),
+            Element::MultiChoiceList {
+                label: "pick".into(),
+                items: vec!["one".into(), "two".into()],
+                active: 1,
+                selected: vec![0],
+            },
+            Element::NumberField {
+                label: "count".into(),
+                value: "5".into(),
+                min: Some(0.0),
+                max: Some(10.0),
+                step: Some(1.0),
+            },
+            Element::PathField {
+                label: "file".into(),
+                value: "src/".into(),
+                cursor: 4,
+                completions: vec!["src/lib.rs".into()],
+            },
+            Element::Tree {
+                nodes: vec![TreeNode {
+                    label: "leaf".into(),
+                    depth: usize::MAX,
+                    expandable: false,
+                    expanded: false,
+                }],
+                cursor: 0,
+            },
+            Element::Layout {
+                direction: Direction::Row,
+                gap: usize::MAX,
+                children: vec![
+                    (Size::Grow(1), Element::line("left")),
+                    (Size::Grow(1), Element::line("right")),
+                ],
+            },
+        ];
+
+        for width in [0, 1, 5, 80] {
+            let viewport = Viewport {
+                color: true,
+                ..narrow(width)
+            };
+            let rendered = render(&elements, viewport);
+            assert!(
+                rendered
+                    .lines()
+                    .all(|line| layout::visible_width(line) <= width),
+                "width {width}: {rendered:?}"
+            );
+        }
     }
 }

@@ -9,7 +9,7 @@ test-host.exe, judged the way tests/run.php judges them:
                     test-host.exe tests\<stage>.php [args], judged the same way
     examples        ripht.exe run examples\<name>.php exits 0 and stdout holds the example's marker
     std_streaming   the stdin sentinel is written and stdin closed, stderr stays unread for 150 ms,
-                    the stdout sentinels precede the report, and the 256 KiB i % 251 stderr
+                    the stdout sentinels precede the report, and the 2 MiB i % 251 stderr
                     payload is compared byte-exact
 
 Every stage runs in its own process from -Root with a 60 s timeout. Every tests\*.php except
@@ -31,27 +31,34 @@ $TailBytes = 2048
 
 # The report stages the Windows floor runs.
 $ReportStages = @(
-    'boot_file', 'caps_enums', 'carried_scope', 'channel', 'config_root_boot', 'config_secrets', 'console_endpoint',
-    'contract', 'crossing_fidelity', 'debug_redaction',
-    'duplex', 'duplex_finish', 'duplex_virtual_time', 'duplex_flush', 'endpoint_registry', 'fd_read_cap',
+    'boot_file', 'cancel_cleanup', 'caps_enums', 'carried_scope', 'carrier', 'channel', 'channel_close_with', 'channel_reap',
+    'checkpoint', 'child_apps', 'clock_exactness', 'config_root_boot', 'config_secrets', 'console_endpoint',
+    'contract', 'crossing_fidelity', 'debug_redaction', 'diagnostics',
+    'duplex', 'duplex_finish', 'duplex_virtual_time', 'duplex_flush', 'duplex_release', 'endpoint_registry', 'fd_read_cap',
     'fiber_local', 'fiber_local_bench', 'fiber_local_cancel', 'fiber_local_churn', 'fingerprint',
-    'fingerprint_fail_closed', 'generality', 'idle', 'interrupt_exit', 'memory', 'native_registration', 'net_local',
-    'offload', 'parallel_guard', 'primitives', 'process_natives', 'progress', 'runprocess', 'scheduler', 'scope_reap',
-    'secret_out_of_band', 'signals', 'supervision_context', 'teardown_fault', 'testing', 'threw_trace', 'unwind'
+    'fingerprint_fail_closed', 'generality', 'hold', 'hold_children', 'idle', 'interrupt_exit', 'io_robustness', 'local_static_audit',
+    'memory', 'native_registration', 'net_local',
+    'offload', 'parallel_guard', 'parallel_release', 'primitives', 'process_natives', 'progress', 'runprocess', 'scheduler', 'scope_reap',
+    'secret_out_of_band', 'shielded', 'shielded_signals', 'signal_base', 'signals', 'supervision_context', 'supervision_edges',
+    'teardown_fault', 'testing', 'threw_trace', 'transport', 'unwind', 'wall_epoch'
 )
 
 # The report stages that run under the test host, each with the arguments after its script, as
 # tests/run.php assigns them: the duplex stages and endpoint_registry open its echo endpoint,
-# offload calls its offload jobs, signals needs a host with no signals endpoint, and
-# fingerprint_fail_closed needs a host started without a fingerprint secret.
+# hold injects signal frames through its own watch, offload calls its offload jobs, signals and
+# shielded_signals need a host with no signals endpoint, and fingerprint_fail_closed needs a host
+# started without a fingerprint secret.
 $TestHostStages = @{
     'duplex'                  = @()
     'duplex_finish'           = @()
     'duplex_virtual_time'     = @()
     'duplex_flush'            = @()
+    'duplex_release'          = @()
     'endpoint_registry'       = @()
     'fingerprint_fail_closed' = @('--no-fp-secret')
+    'hold'                    = @()
     'offload'                 = @()
+    'shielded_signals'        = @()
     'signals'                 = @()
 }
 
@@ -69,21 +76,15 @@ $Examples = [ordered]@{
     'worker_pool'       = '"refused"'
     'supervision'       = 'cancelled:Deadline'
     'capabilities'      = 'Good day, Grace.'
+    'remote_call'       = 'PONG:PING'
     'interop'           = 'amp-coroutine-ran'
     'config_resolution' = '"secret_masked"'
     'fiber_local'       = '"mixed": false'
 }
 
 # Scripts the Windows floor does not run yet, with the reason each waits.
-$forkFixture = 'starts its TCP fixture server with pcntl_fork and ends it with posix_kill'
 $Deferred = @{
-    'tests\signals_host'            = 'opens the signals endpoint, which Windows does not register'
-    'tests\cancel_cleanup'          = 'checks the cancelled child is gone with posix_kill($pid, 0)'
-    'tests\carrier'                 = 'crosses its process boundary with pcntl_fork and pcntl_waitpid'
-    'tests\io_robustness'           = $forkFixture
-    'tests\supervision_edges'       = 'checks children are gone with posix_kill($pid, 0) and pcntl_waitpid(-1)'
-    'tests\transport'               = $forkFixture
-    'examples\remote_call'          = $forkFixture
+    'tests\signals_host' = 'opens the signals endpoint, which Windows does not register'
 }
 
 $Latin1 = [Text.Encoding]::GetEncoding(28591)
@@ -123,7 +124,7 @@ if ($unclassified.Count -gt 0 -or $missing.Count -gt 0) {
 
 # A stage runs as `ripht.exe run <script>`, or with -OnTestHost as `test-host.exe <script>
 # [arguments]`. The std-streaming stage (-Std) gets the stdin sentinel and a 150 ms stderr hold,
-# so its 256 KiB stderr write parks; every other stage sees stdin EOF at once.
+# so its 2 MiB stderr write parks; every other stage sees stdin EOF at once.
 function Invoke-Stage(
     [string] $Script, [switch] $Std, [hashtable] $Environment = @{},
     [switch] $OnTestHost, [string[]] $Arguments = @()
@@ -217,7 +218,7 @@ function Get-StdStreamingFailure($Result, [string] $Text) {
     $report = $Text.LastIndexOf("`n{", [StringComparison]::Ordinal)
     if ($marker -gt $report) { return "the stdout marker at $marker follows the report at $report" }
 
-    $payloadLength = 262144
+    $payloadLength = 2 * 1024 * 1024
     $err = $Latin1.GetString($Result.Stderr)
     $beginMark = "STD-ERR-BEGIN`n"
     $begin = $err.IndexOf($beginMark, [StringComparison]::Ordinal)

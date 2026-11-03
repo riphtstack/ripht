@@ -17,6 +17,8 @@
 use std::ffi::{OsStr, OsString};
 
 use anstyle::{AnsiColor, Color, RgbColor, Style};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 /// The neutral grey that carries offered-not-asserted detail on a dark ground.
 const MUTED: RgbColor = RgbColor(0x88, 0x88, 0x88);
@@ -26,6 +28,11 @@ const MUTED_DARK: RgbColor = RgbColor(0x6E, 0x6E, 0x6E);
 const MUTED_INDEXED_DARK: u8 = 244;
 /// The xterm-256 grey nearest [`MUTED_DARK`] on a light ground.
 const MUTED_INDEXED_LIGHT: u8 = 242;
+/// The largest accepted Unicode brand glyph, in UTF-8 bytes.
+///
+/// A Unicode mark is one printable, one-column grapheme within this byte bound. Its ASCII fallback is
+/// exactly one printable ASCII byte.
+pub const MAX_BRAND_GLYPH_BYTES: usize = 32;
 
 /// One rung of the chrome ladder, before a color is picked for a ground.
 ///
@@ -275,17 +282,17 @@ impl Theme {
 
     /// The mark's primary glyph.
     pub fn wedge(self) -> &'static str {
-        self.pick(self.brand.wedge)
+        self.brand_pick(self.brand.wedge)
     }
 
     /// The mark's directional glyph.
     pub fn chevron(self) -> &'static str {
-        self.pick(self.brand.chevron)
+        self.brand_pick(self.brand.chevron)
     }
 
     /// The mark's finished-well glyph.
     pub fn star(self) -> &'static str {
-        self.pick(self.brand.star)
+        self.brand_pick(self.brand.star)
     }
 
     /// The vertical rule glyph.
@@ -316,32 +323,32 @@ impl Theme {
 
     /// Something finished, and finished well. Brand-supplied (defaults to the star).
     pub fn success_glyph(self) -> &'static str {
-        self.pick(self.brand.success)
+        self.brand_pick(self.brand.success)
     }
 
     /// Something worth saying that is not a verdict. Brand-supplied.
     pub fn info_glyph(self) -> &'static str {
-        self.pick(self.brand.info)
+        self.brand_pick(self.brand.info)
     }
 
     /// Something that has not stopped the run, but should not be ignored. Brand-supplied.
     pub fn warn_glyph(self) -> &'static str {
-        self.pick(self.brand.warn)
+        self.brand_pick(self.brand.warn)
     }
 
     /// Something that stopped the run. Brand-supplied.
     pub fn error_glyph(self) -> &'static str {
-        self.pick(self.brand.error)
+        self.brand_pick(self.brand.error)
     }
 
     /// The marker a prompt draws beside its question. Brand-supplied.
     pub fn prompt_glyph(self) -> &'static str {
-        self.pick(self.brand.prompt)
+        self.brand_pick(self.brand.prompt)
     }
 
     /// The insertion-point glyph a prompt draws. Brand-supplied.
     pub fn cursor_glyph(self) -> &'static str {
-        self.pick(self.brand.cursor)
+        self.brand_pick(self.brand.cursor)
     }
 
     fn glyph(self, unicode: &'static str, ascii: &'static str) -> &'static str {
@@ -352,6 +359,16 @@ impl Theme {
         match self.glyphs {
             Glyphs::Unicode => glyph.0,
             Glyphs::Ascii => glyph.1,
+        }
+    }
+
+    /// Selects and validates a caller-supplied mark without changing engine-owned glyph selection.
+    fn brand_pick(self, glyph: (&'static str, &'static str)) -> &'static str {
+        let selected = self.pick(glyph);
+        if brand_glyph_is_valid(selected, self.glyphs) {
+            selected
+        } else {
+            "?"
         }
     }
 
@@ -379,6 +396,27 @@ impl Theme {
                 Ink::Rule => Style::new().dimmed(),
                 Ink::Mark | Ink::Accent => Style::new().bold(),
             },
+        }
+    }
+}
+
+/// Whether a caller-supplied mark is one printable, one-column glyph for its selected glyph set.
+pub(crate) fn brand_glyph_is_valid(text: &str, glyphs: Glyphs) -> bool {
+    match glyphs {
+        Glyphs::Ascii => matches!(text.as_bytes(), [0x21..=0x7e]),
+        Glyphs::Unicode => {
+            if text.is_empty() || text.len() > MAX_BRAND_GLYPH_BYTES {
+                return false;
+            }
+            if text
+                .chars()
+                .any(|character| character.is_control() || character.is_whitespace())
+            {
+                return false;
+            }
+
+            let mut graphemes = text.graphemes(true);
+            graphemes.next() == Some(text) && graphemes.next().is_none() && text.width() == 1
         }
     }
 }
@@ -662,8 +700,8 @@ mod tests {
     #[test]
     fn a_brand_supplies_the_semantic_marker_glyphs() {
         let branded = Brand {
-            success: ("\u{2714}", "OK"),
-            error: ("\u{2718}", "ERR"),
+            success: ("\u{2714}", "+"),
+            error: ("\u{2718}", "x"),
             ..Brand::default()
         };
         let theme = Theme::new(Depth::Full, Glyphs::Unicode, Ground::Dark, branded);
@@ -680,7 +718,7 @@ mod tests {
     #[test]
     fn a_brand_never_moves_the_semantic_colors() {
         let branded = Brand {
-            success: ("\u{2714}", "OK"),
+            success: ("\u{2714}", "+"),
             ..Brand::default()
         };
         let theme = Theme::new(Depth::Full, Glyphs::Unicode, Ground::Dark, branded);
@@ -698,5 +736,55 @@ mod tests {
         assert_eq!(theme.info_glyph(), "\u{2022}");
         assert_eq!(theme.warn_glyph(), "\u{25b2}");
         assert_eq!(theme.error_glyph(), "\u{2715}");
+    }
+
+    #[test]
+    fn invalid_brand_marks_fall_back_without_changing_engine_glyphs() {
+        for invalid in ["", " ", "\n", "ab", "界"] {
+            let theme = Theme::new(
+                Depth::Full,
+                Glyphs::Unicode,
+                Ground::Dark,
+                Brand {
+                    wedge: (invalid, "v"),
+                    ..Brand::default()
+                },
+            );
+            assert_eq!(theme.wedge(), "?", "{invalid:?}");
+        }
+
+        let combining = Theme::new(
+            Depth::Full,
+            Glyphs::Unicode,
+            Ground::Dark,
+            Brand {
+                wedge: ("e\u{301}", "v"),
+                ..Brand::default()
+            },
+        );
+        assert_eq!(combining.wedge(), "e\u{301}");
+
+        let ascii = Theme::new(
+            Depth::Full,
+            Glyphs::Ascii,
+            Ground::Dark,
+            Brand {
+                wedge: ("v", "OK"),
+                ..Brand::default()
+            },
+        );
+        assert_eq!(ascii.wedge(), "?");
+        assert_eq!(ascii.ellipsis(), "...");
+    }
+
+    #[test]
+    fn a_unicode_brand_mark_respects_the_utf8_byte_limit() {
+        let within = format!("e{}", "\u{301}".repeat(15));
+        let over = format!("e{}", "\u{301}".repeat(16));
+
+        assert_eq!(within.len(), 31);
+        assert!(brand_glyph_is_valid(&within, Glyphs::Unicode));
+        assert_eq!(over.len(), MAX_BRAND_GLYPH_BYTES + 1);
+        assert!(!brand_glyph_is_valid(&over, Glyphs::Unicode));
     }
 }

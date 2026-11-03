@@ -30,6 +30,7 @@ enum Growth {
     Fixed(usize),
 }
 
+/// Read from the environment once; mirrors the process environment the engine starts in.
 static BUFFER_POLICY: OnceLock<BufferPolicy> = OnceLock::new();
 
 fn buffer_policy() -> &'static BufferPolicy {

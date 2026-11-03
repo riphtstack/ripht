@@ -48,16 +48,22 @@ use crate::execution::{
 };
 use config::ResolvedConfig;
 
+/// The engine's startup outcome; mirrors PHP's one engine per process.
 static PHP_INIT_RESULT: OnceLock<Result<(), SapiError>> = OnceLock::new();
+/// The configuration the engine starts with; mirrors PHP's one engine per process.
 static SAPI_CONFIG: OnceLock<SapiConfig> = OnceLock::new();
+/// The configuration MINIT and the SAPI callbacks read; mirrors PHP's one engine per
+/// process.
 pub(crate) static RESOLVED_CONFIG: OnceLock<ResolvedConfig> = OnceLock::new();
 
 /// Latched by [`RiphtSapi::shutdown`]; the engine never restarts in-process.
+/// It mirrors the engine, which shuts down once per process.
 static ENGINE_SHUT_DOWN: AtomicBool = AtomicBool::new(false);
 /// Set when the first initialization begins, before `php_module_startup`.
 /// `PHP_INIT_RESULT` is written only once startup returns, so this is what
 /// closes the startup-only seams to a call made while modules start, such as
 /// one from a host startup hook.
+/// It mirrors the engine, which starts once per process.
 static ENGINE_STARTUP_BEGUN: AtomicBool = AtomicBool::new(false);
 
 struct StartupEnvironmentMask {
@@ -126,6 +132,7 @@ enum Occupancy {
     InPhp,
 }
 
+/// Which caller is inside the engine; mirrors PHP's one non-ZTS engine per process.
 static OCCUPANCY: Mutex<Occupancy> = Mutex::new(Occupancy::Idle);
 
 #[cfg(test)]

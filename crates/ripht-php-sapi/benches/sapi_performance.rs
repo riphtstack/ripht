@@ -20,9 +20,11 @@ mod shared;
 use criterion::{
     Criterion, Throughput, black_box, criterion_group, criterion_main,
 };
+#[cfg(unix)]
+use shared::FpmBackend;
 use shared::{
-    Backend, BenchSuite, FpmBackend, FrankenPhpBackend, Method, Pool,
-    PooledBackend, SapiBackend,
+    Backend, BenchSuite, FrankenPhpBackend, Method, Pool, PooledBackend,
+    SapiBackend,
 };
 
 const SUITES: &[BenchSuite] = &[
@@ -85,6 +87,7 @@ fn run_suite(c: &mut Criterion, suite: &BenchSuite) {
         });
     }
 
+    #[cfg(unix)]
     if shared::should_run_fpm_sapi()
         && let Some(mut backend) = FpmBackend::start()
     {

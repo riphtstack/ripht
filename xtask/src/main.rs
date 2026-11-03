@@ -21,6 +21,7 @@ use clap::{Args, Parser, Subcommand};
 use ripht_php_protocol::WorkerResponseFrame;
 use serde::Deserialize;
 
+mod beta_package;
 mod nginx_proxy;
 mod php_runtime;
 mod provider_rebuild;
@@ -65,6 +66,8 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Task {
+    /// Build deterministic source-pinned PHP beta archives.
+    PackageBeta(beta_package::PackageBeta),
     /// Validate every production crate from the cohesive workspace root.
     CheckWorkspace,
     /// Prove early HTTP completion while PHP retains its worker lease.
@@ -215,6 +218,7 @@ fn main() {
 
 fn run(cli: Cli) -> DynResult<()> {
     match cli.command {
+        Task::PackageBeta(args) => beta_package::run(args),
         Task::CheckWorkspace => run_check_workspace(),
         Task::FinishHttp(args) => run_finish_http(args),
         Task::NginxProxy(args) => nginx_proxy::run(args),
@@ -569,6 +573,11 @@ fn run_minimal_consumer_matrix(workspace: &Path) -> DynResult<()> {
             &["--no-default-features", "--features", "full"],
             &[],
         ),
+        (
+            "consumer-contract",
+            &["--no-default-features", "--features", "consumer-contract"],
+            &[],
+        ),
     ];
 
     for &(name, features, forbidden_packages) in matrix {
@@ -591,7 +600,7 @@ fn run_minimal_consumer_matrix(workspace: &Path) -> DynResult<()> {
         if !matches!(name, "build" | "full" | "runtime-bundle" | "serve") {
             forbidden_packages.push("ripht-build");
         }
-        if !matches!(name, "terminal" | "full") {
+        if !matches!(name, "terminal" | "full" | "consumer-contract") {
             forbidden_packages.push("ripht-terminal");
         }
         assert_minimal_consumer_closure(workspace, &manifest, features, &forbidden_packages)?;

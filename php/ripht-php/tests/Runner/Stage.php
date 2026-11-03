@@ -56,7 +56,7 @@ class Stage
 
     /**
      * The std-streaming stage: stdin is fed and closed, stderr is left unread long enough
-     * for a 256 KiB write to park on a full pipe, and the payload is compared byte-exact.
+     * for a 2 MiB write to park on a full pipe, and the payload is compared byte-exact.
      */
     public static function stdStreaming(string $script): self
     {

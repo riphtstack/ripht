@@ -38,6 +38,7 @@ use Ripht\Duplex;
 use Ripht\Duplex\Policy;
 use Ripht\Native\Duplex as NativeDuplex;
 use Ripht\Native\ReactorFault;
+use Ripht\Runtime\ClockRefused;
 use Ripht\Runtime\Runtime;
 use Ripht\Runtime\Scheduler;
 use Ripht\Time;
@@ -187,10 +188,21 @@ $e = Runtime::deterministic(heldClockLimit: 0.5)->run(static function (Context $
     [$duplex] = $openEcho($c);
     $closedRealNs = null;
     $closedBy = null;
+    $takeInsideHook = null;
+    try {
+        $duplex->takeClosedBy();
+    } catch (\LogicException $error) {
+        $takeBeforeClose = $error;
+    }
     $real = hrtime(true);
-    $duplex->onClose(static function () use ($duplex, $real, &$closedRealNs, &$closedBy): void {
+    $duplex->onClose(static function () use ($duplex, $real, &$closedRealNs, &$closedBy, &$takeInsideHook): void {
         $closedRealNs = hrtime(true) - $real;
         $closedBy = $duplex->closedBy();
+        try {
+            $duplex->takeClosedBy();
+        } catch (\LogicException $error) {
+            $takeInsideHook = $error;
+        }
     });
     $duplex->holdTime(true);
     $scheduler = Scheduler::current();
@@ -200,6 +212,9 @@ $e = Runtime::deterministic(heldClockLimit: 0.5)->run(static function (Context $
     return [
         'closedRealNs' => $closedRealNs,
         'closedBy' => $closedBy,
+        'duplex' => $duplex,
+        'takeBeforeClose' => $takeBeforeClose ?? null,
+        'takeInsideHook' => $takeInsideHook,
         'advancedNs' => $scheduler->now() - $virtual,
         'realNs' => hrtime(true) - $real,
     ];
@@ -209,6 +224,12 @@ $assert(
     $e['closedBy'] instanceof ReactorFault && $e['closedBy']->getMessage() === 'duplex held the virtual clock for 0.5 s without input',
     'E: inside onClose, closedBy() is the held-clock ReactorFault (' . var_export($e['closedBy']?->getMessage(), true) . ')',
 );
+$assert($e['takeBeforeClose'] instanceof \LogicException, 'E: takeClosedBy() refuses before teardown');
+$assert($e['takeInsideHook'] instanceof \LogicException, 'E: takeClosedBy() refuses until the close hook finishes');
+$assert($e['duplex']->closedBy() === $e['closedBy'], 'E: closedBy() keeps the exact throwable until it is taken');
+$taken = $e['duplex']->takeClosedBy();
+$assert($taken === $e['closedBy'], 'E: takeClosedBy() returns the exact original throwable');
+$assert($e['duplex']->closedBy() === null, 'E: takeClosedBy() clears the duplex reference');
 $assert($e['advancedNs'] === 5 * SECOND_NS, "E: once the channel was down, virtual time advanced to the timer ({$e['advancedNs']} ns)");
 $assert($e['realNs'] < 2 * SECOND_NS, "E: the whole wait stayed within 2 s of real time ({$e['realNs']} ns)");
 
@@ -232,6 +253,85 @@ foreach (['finish', 'close'] as $end) {
     });
     $assert($clean['inHook'] === null && $clean['after'] === null, "E: a clean {$end}() leaves closedBy() null (in hook: " . get_debug_type($clean['inHook']) . ', after: ' . get_debug_type($clean['after']) . ')');
 }
+
+/* ---- H) teardown releases callback and scope references -------------------------- */
+$handlerToken = new \stdClass();
+$closeToken = new \stdClass();
+$ownerToken = new \stdClass();
+$handlerReference = \WeakReference::create($handlerToken);
+$closeReference = \WeakReference::create($closeToken);
+$ownerReference = \WeakReference::create($ownerToken);
+$released = Runtime::deterministic()->run(static function (Context $c) use ($openEcho, $handlerToken, $closeToken, $ownerToken): Duplex {
+    [$duplex] = $openEcho($c);
+    $duplex->onEvent(static function () use ($handlerToken): void {
+        assert($handlerToken instanceof \stdClass);
+    });
+    $duplex->onClose(static function () use ($closeToken): void {
+        assert($closeToken instanceof \stdClass);
+    });
+    $c->onReap(static function () use ($ownerToken): void {
+        assert($ownerToken instanceof \stdClass);
+    });
+    $duplex->close();
+    Time::sleep(0.1);
+
+    return $duplex;
+});
+unset($handlerToken, $closeToken, $ownerToken);
+gc_collect_cycles();
+$assert($handlerReference->get() === null, 'H: a completed duplex releases its event handler');
+$assert($closeReference->get() === null, 'H: a completed duplex releases its close hook');
+$assert($ownerReference->get() === null, 'H: a completed duplex releases its owner context graph');
+$assert($released->takeClosedBy() === null, 'H: a clean completed duplex transfers no throwable');
+
+/* ---- I) invalid and overflowing bounds refuse before channel state changes ------- */
+$i = Runtime::deterministic()->run(static function (Context $c) use ($openEcho, $receiveUntil): array {
+    [$duplex, $frames] = $openEcho($c);
+    $duplex->holdTime(false);
+    $refused = [];
+    foreach ([['finish', NAN], ['flush', INF]] as [$method, $seconds]) {
+        try {
+            $duplex->{$method}($seconds);
+        } catch (ClockRefused) {
+            $refused[] = $method;
+        }
+    }
+    $duplex->emit('CMD:still-open');
+    $receiveUntil($frames, 'ACK:CMD:still-open');
+    Time::sleepNanoseconds(PHP_INT_MAX - 1);
+    try {
+        $duplex->finish(0.000_000_002);
+    } catch (ClockRefused) {
+        $refused[] = 'overflow';
+    }
+    $duplex->close();
+
+    return $refused;
+});
+$assert($i === ['finish', 'flush', 'overflow'], 'I: invalid bounds and absolute overflow refuse before the channel changes state');
+
+$noOpRefusals = Runtime::deterministic()->run(static function (Context $c) use ($openEcho): array {
+    [$duplex] = $openEcho($c);
+    $refused = [];
+    try {
+        $duplex->flush(INF);
+    } catch (ClockRefused) {
+        $refused[] = 'empty-flush';
+    }
+    $duplex->close();
+    Time::sleep(0.1);
+    try {
+        $duplex->finish(NAN);
+    } catch (ClockRefused) {
+        $refused[] = 'closed-finish';
+    }
+
+    return $refused;
+});
+$assert(
+    $noOpRefusals === ['empty-flush', 'closed-finish'],
+    'I: invalid bounds are refused before empty or closed no-op state checks',
+);
 
 /* ---- G) finish and flush hold the clock while they wait on the peer --------------- */
 $g = Runtime::deterministic()->run(static function (Context $c) use ($openEcho): array {

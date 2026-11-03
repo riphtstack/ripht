@@ -12,7 +12,7 @@ declare(strict_types=1);
  *      REAL process stdout (the gate finds it there).
  *   2) stdin read — the gate feeds bytes on stdin; `Io::read(Std::in())` PARKS and reads
  *      them back byte-exact.
- *   3) backpressure park — a 256 KiB `Io::writeAll(Std::err())` fills the pipe and PARKS
+ *   3) backpressure park — a 2 MiB `Io::writeAll(Std::err())` fills the pipe and PARKS
  *      on writable (the gate delays draining), while a concurrent ticker fiber keeps
  *      advancing; the full payload then arrives byte-exact on the child's REAL stderr.
  *   4) the floor's one handle — repeated `Std::out()` returns the request's one handle;
@@ -40,8 +40,8 @@ const STDIN_INPUT = 'STD-STDIN-INPUT-bytes';
 const STDOUT_MARKER = 'STD-STDOUT-MARKER;';
 const ERR_BEGIN = "STD-ERR-BEGIN\n";
 const ERR_END = "\nSTD-ERR-END";
-/** 256 KiB — far larger than any OS pipe buffer, so the writeAll MUST park. */
-const PAYLOAD_LEN = 262144;
+/** 2 MiB — above the largest native pipe capacity on every supported host. */
+const PAYLOAD_LEN = 2 * 1024 * 1024;
 
 $failures = [];
 $assert = static function (bool $cond, string $label) use (&$failures): void {
@@ -90,7 +90,7 @@ $outcomes = new Runtime()->run(static function (Context $c) use (
         static fn (Context $x): int => Io::writeAll($out, STDOUT_MARKER),
 
         /**
-         * 2) stderr backpressure writer: a 256 KiB writeAll that fills the pipe and
+         * 2) stderr backpressure writer: a 2 MiB writeAll that fills the pipe and
          *    PARKS on writable (the gate delays draining), recording the ticker
          *    before and after so the park's concurrency is provable, then signalling
          *    the ticker to stop.
@@ -127,7 +127,7 @@ $assert(
 );
 $assert(
     $outcomes[2] instanceof Completed && $outcomes[2]->value === strlen($framed),
-    'stderr 256 KiB payload written in full over Std::err()',
+    'stderr 2 MiB payload written in full over Std::err()',
 );
 $assert($outcomes[3] instanceof Completed, 'ticker fiber completed');
 $assert(

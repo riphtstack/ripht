@@ -135,6 +135,7 @@ pub fn counters() -> Option<AllocCounters> {
 }
 
 /// The process-wide counters every [`CountingAllocator`] updates.
+/// It mirrors the process's one heap, which `#[global_allocator]` reaches without context.
 static PROCESS: Counters = Counters::new();
 
 /// How many shards the counters are split into. A power of two, so reducing an index
@@ -143,11 +144,13 @@ const SHARDS: usize = 16;
 const _: () = assert!(SHARDS.is_power_of_two());
 
 /// The shard index the next thread to allocate is assigned, before reduction.
+/// It mirrors the process's one heap.
 static NEXT_SHARD: AtomicUsize = AtomicUsize::new(0);
 
 /// A thread's index before its first allocation.
 const UNASSIGNED: usize = usize::MAX;
 
+// A thread's shard of the counters; it mirrors the process's one heap.
 std::thread_local! {
     static SHARD: Cell<usize> = const { Cell::new(UNASSIGNED) };
 }

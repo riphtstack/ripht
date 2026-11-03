@@ -358,7 +358,7 @@ fn ini_path_wins_over_ignore_regardless_of_option_order() {
 }
 
 #[test]
-fn operands_can_look_like_options_and_consumer_names_are_not_special() {
+fn operands_can_look_like_options_and_subcommand_names_are_not_special() {
     assert_eq!(
         parse(&["-r", "-v"]).action,
         CommandAction::Inline {

@@ -12,5 +12,6 @@ final readonly class EventFrame implements Inbound
 {
     public function __construct(
         public TerminalEvent $event,
-    ) {}
+    ) {
+    }
 }

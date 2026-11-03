@@ -128,9 +128,13 @@ $init = json_decode(ProcessCodec::encodeInit('main', $main, Wire::project(new Re
 $crafted = static fn (array $fields, array $drop = []): mixed => $exchange(Frame::encode((string) json_encode(array_diff_key([...$init, ...$fields], array_flip($drop)))));
 
 $empty = (string) tempnam(sys_get_temp_dir(), 'ripht-boot-empty');
-$unreadable = (string) tempnam(sys_get_temp_dir(), 'ripht-boot-unreadable');
-file_put_contents($unreadable, "<?php return null;\n");
-chmod($unreadable, 0o000);
+$readFailure = (string) tempnam(sys_get_temp_dir(), 'ripht-boot-read-failure');
+$missingDependency = var_export($readFailure . '.missing', true);
+file_put_contents($readFailure, <<<PHP
+    <?php
+
+    @require {$missingDependency};
+    PHP);
 
 $declares = static fn (?array $apps, ?array $secretKeys = []): Closure => static fn (mixed $seen): bool => is_array($seen) && $seen['apps'] === $apps && $seen['secretKeys'] === $secretKeys && $seen['config'] === ['app' => 'main'];
 $bare = $declares(null, null);
@@ -154,7 +158,7 @@ $cases = [
     'boot_path empty' => [$crafted(['boot_path' => '']), $is('Refused:boot_missing')],
     'boot_path directory' => [$crafted(['boot_path' => __DIR__]), $is('Refused:boot_missing')],
     'boot_path not PHP' => [$crafted(['boot_path' => $empty]), $is('Refused:boot_invalid')],
-    'boot_path unreadable' => [$crafted(['boot_path' => $unreadable]), $is('Refused:boot_failed')],
+    'boot dependency read failure' => [$crafted(['boot_path' => $readFailure]), $is('Refused:boot_failed')],
     'protocol skew' => [$crafted(['protocol' => ProcessCodec::PROTOCOL - 1]), $is('Refused:init_protocol_mismatch')],
     'protocol skew, app "0"' => [$crafted(['protocol' => ProcessCodec::PROTOCOL - 1, 'app' => '0']), $is('Refused:init_protocol_mismatch')],
     'app with a trailing newline' => [$crafted(['app' => "indexer\n"]), $bare],
@@ -168,8 +172,7 @@ $cases = [
     'oversized frame' => [$exchange(pack('N', Frame::MAX_BODY + 1)), $is('HostFault:child_boot_failed: frame_too_large: ' . (Frame::MAX_BODY + 1))],
     'EOF before a full frame' => [$exchange(substr(Frame::encode('{"protocol":8}'), 0, 6), halfClose: true), $is('HostFault:init_frame_eof')],
 ];
-chmod($unreadable, 0o600);
-unlink($unreadable);
+unlink($readFailure);
 unlink($empty);
 foreach ($cases as $label => [$answer, $expect]) {
     $assert($expect($answer), "crafted init, {$label}: the child answers: " . json_encode($answer));

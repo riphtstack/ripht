@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-/**
+/*
  * A session whose events are never read ends rather than drop one. The work never touches
  * `events()` and sleeps, which keeps the duplex loop delivering; meanwhile the runner types 3000
  * keys, more than the event channel holds. The render after the sleep must fail with a

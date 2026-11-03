@@ -1,48 +1,57 @@
 //! Immutable host status snapshots.
 
 use std::fmt;
+use std::hash::{Hash, Hasher};
 use std::num::NonZeroU64;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use tokio::sync::watch;
 
 use crate::{ShutdownPhase, WorkerStatus};
 
-static NEXT_HOST_SEQUENCE: AtomicU64 = AtomicU64::new(1);
-
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub(crate) struct HostSnapshotOrigin {
+#[derive(Debug)]
+struct HostSnapshotMarker {
     process_id: u32,
-    sequence: NonZeroU64,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct HostSnapshotOrigin {
+    marker: Arc<HostSnapshotMarker>,
+}
+
+impl PartialEq for HostSnapshotOrigin {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.marker, &other.marker)
+    }
+}
+
+impl Eq for HostSnapshotOrigin {}
+
+impl Hash for HostSnapshotOrigin {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        Arc::as_ptr(&self.marker).hash(state);
+    }
 }
 
 impl HostSnapshotOrigin {
-    pub(crate) fn allocate() -> Option<Self> {
-        let sequence = NEXT_HOST_SEQUENCE
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-                current.checked_add(1)
-            })
-            .ok()
-            .and_then(NonZeroU64::new)?;
-
-        Some(Self {
-            process_id: std::process::id(),
-            sequence,
-        })
-    }
-
-    #[cfg(test)]
-    pub(crate) const fn test(process_id: u32, sequence: NonZeroU64) -> Self {
+    pub(crate) fn allocate() -> Self {
         Self {
-            process_id,
-            sequence,
+            marker: Arc::new(HostSnapshotMarker {
+                process_id: std::process::id(),
+            }),
         }
     }
 
-    pub(crate) const fn initial_cursor(self) -> HostSnapshotCursor {
+    #[cfg(test)]
+    pub(crate) fn test(process_id: u32, _sequence: NonZeroU64) -> Self {
+        Self {
+            marker: Arc::new(HostSnapshotMarker { process_id }),
+        }
+    }
+
+    pub(crate) fn initial_cursor(&self) -> HostSnapshotCursor {
         HostSnapshotCursor {
-            origin: self,
+            origin: self.clone(),
             revision: NonZeroU64::MIN,
         }
     }
@@ -76,13 +85,13 @@ impl HostSnapshotCursor {
 
     pub(crate) fn next(&self) -> Option<Self> {
         self.revision.checked_add(1).map(|revision| Self {
-            origin: self.origin,
+            origin: self.origin.clone(),
             revision,
         })
     }
 
     fn has_origin(&self, other: &Self) -> bool {
-        self.origin.process_id == std::process::id() && self.origin == other.origin
+        self.origin.marker.process_id == std::process::id() && self.origin == other.origin
     }
 }
 

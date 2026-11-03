@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-/**
+/*
  * A screen in one column layout: a fit hint line, a 50-item listing that grows, and a fit footer
  * line, on a 30-line terminal. The case then shortens the terminal to 12 lines and draws nothing
  * more, so the last frame is the handler's own re-layout: one line each for the hint and the footer,

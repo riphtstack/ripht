@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-/**
+/*
  * The frame rendered last before a session ends reaches the terminal, and output echoed inside the
  * session lands only after the terminal is restored. The work renders one heading and echoes one line,
  * then returns at once, with no park in between for the duplex to flush on.

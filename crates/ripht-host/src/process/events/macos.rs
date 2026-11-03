@@ -18,6 +18,7 @@ use super::{
     ProcessEventOptions, ProcessIdentity, WakeReceiver, WatchToken,
 };
 
+/// The waiter that owns signal delivery; mirrors the process's one signal disposition.
 static SIGNAL_AUTHORITY_OWNER: AtomicU32 = AtomicU32::new(0);
 const INTERRUPTED_READ_LIMIT: usize = 8;
 
@@ -36,7 +37,7 @@ pub(super) struct PlatformBackend {
     signal_authority: Option<SignalAuthority>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct WatchedProcess {
     token: WatchToken,
     process: ProcessIdentity,
@@ -146,7 +147,7 @@ impl PlatformBackend {
         self.validate_initial_identity(process)?;
 
         let pid = process.pid().get();
-        if let Some(watched) = self.watched_by_pid.get(&pid).copied() {
+        if let Some(watched) = self.watched_by_pid.get(&pid).cloned() {
             match watched.state {
                 ProcessWatchState::Active => {
                     return Err(ProcessEventError::AlreadyWatched(watched.process));
@@ -164,7 +165,7 @@ impl PlatformBackend {
             EvFlags::EV_ADD | EvFlags::EV_ENABLE | EvFlags::EV_ONESHOT,
             FilterFlag::NOTE_EXIT,
             0,
-            watch_generation(token),
+            watch_generation(&token),
         );
         if let Err(error) = submit_filter(self.queue(), registration) {
             if error == Errno::ESRCH {
@@ -891,7 +892,7 @@ fn observed_signal(ident: usize) -> Option<ObservedSignal> {
     }
 }
 
-fn watch_generation(token: WatchToken) -> libc::intptr_t {
+fn watch_generation(token: &WatchToken) -> libc::intptr_t {
     libc::intptr_t::from_ne_bytes(token.generation.get().to_ne_bytes())
 }
 
@@ -995,7 +996,7 @@ fn kernel_error(operation: ProcessEventOperation, error: Errno) -> ProcessEventE
 mod tests {
     use std::collections::BTreeMap;
     use std::io;
-    use std::num::{NonZeroU32, NonZeroU64};
+    use std::num::NonZeroU64;
     use std::process::{Command, Stdio};
     use std::thread;
     use std::time::{Duration, Instant};
@@ -1006,8 +1007,8 @@ mod tests {
     use nix::unistd::Pid;
 
     use super::super::{
-        BackendEvent, ProcessEventError, ProcessEventOperation, ProcessEventOptions, WakeStatus,
-        WatchToken, wake_channel,
+        BackendEvent, ProcessEventError, ProcessEventOperation, ProcessEventOptions, WaiterOwner,
+        WakeStatus, WatchToken, wake_channel,
     };
     use super::{
         EvFlags, EventFilter, FilterFlag, KEvent, KernelFact, Kqueue, ObservedSignal,
@@ -1152,6 +1153,7 @@ mod tests {
             .remove(&73)
             .expect("create represented process watch");
         watched.state = ProcessWatchState::Quarantined;
+        let watch_token = watched.token.clone();
         backend.watched_by_pid.insert(73, watched);
         let event = KEvent::new(
             73,
@@ -1159,7 +1161,7 @@ mod tests {
             EvFlags::empty(),
             FilterFlag::NOTE_EXIT,
             0,
-            watch_generation(watched.token),
+            watch_generation(&watch_token),
         );
         let (facts, error) = backend.decode_kernel_batch(&[event]);
         assert!(error.is_none());
@@ -1184,6 +1186,7 @@ mod tests {
         let old_watch = pending_watch(old_process, 4)
             .remove(&74)
             .expect("create the old represented process watch");
+        let old_token = old_watch.token.clone();
         backend.watched_by_pid.insert(74, old_watch);
 
         let failure = finish_failed_registration(
@@ -1214,8 +1217,9 @@ mod tests {
             .remove(&74)
             .expect("create the reused-PID process watch");
         new_watch.state = ProcessWatchState::Active;
+        let new_token = new_watch.token.clone();
         backend.watched_by_pid.insert(74, new_watch);
-        let stale_event = process_exit_event(74, old_watch.token);
+        let stale_event = process_exit_event(74, &old_token);
         let (facts, error) = backend.decode_kernel_batch(&[stale_event]);
         assert!(error.is_none());
         backend.pending_kernel_facts = facts;
@@ -1224,11 +1228,14 @@ mod tests {
             .expect("reject the quarantined registration's stale generation");
         assert!(events.is_empty());
         assert_eq!(
-            backend.watched_by_pid.get(&74).map(|watch| watch.token),
-            Some(new_watch.token)
+            backend
+                .watched_by_pid
+                .get(&74)
+                .map(|watch| watch.token.clone()),
+            Some(new_token.clone())
         );
 
-        let live_event = process_exit_event(74, new_watch.token);
+        let live_event = process_exit_event(74, &new_token);
         let (facts, error) = backend.decode_kernel_batch(&[live_event]);
         assert!(error.is_none());
         backend.pending_kernel_facts = facts;
@@ -1237,7 +1244,7 @@ mod tests {
             .expect("accept the reused PID's live generation");
         assert!(matches!(
             events.as_slice(),
-            [BackendEvent::ProcessExited(token)] if *token == new_watch.token
+            [BackendEvent::ProcessExited(token)] if token == &new_token
         ));
         assert!(!backend.watched_by_pid.contains_key(&74));
     }
@@ -1255,6 +1262,7 @@ mod tests {
             .remove(&75)
             .expect("create represented process watch");
         watch.state = ProcessWatchState::Active;
+        let watch_token = watch.token.clone();
         backend.watched_by_pid.insert(75, watch);
         let closed_wake = KEvent::new(
             backend.wake_ident().expect("resolve the wake descriptor"),
@@ -1274,7 +1282,7 @@ mod tests {
         );
 
         let (facts, error) = backend.decode_kernel_batch(&[
-            process_exit_event(75, watch.token),
+            process_exit_event(75, &watch_token),
             closed_wake,
             malformed,
         ]);
@@ -1287,8 +1295,11 @@ mod tests {
             }) if source.kind() == io::ErrorKind::InvalidData
         ));
         assert_eq!(
-            backend.watched_by_pid.get(&75).map(|watched| watched.token),
-            Some(watch.token)
+            backend
+                .watched_by_pid
+                .get(&75)
+                .map(|watched| watched.token.clone()),
+            Some(watch_token.clone())
         );
         assert!(backend.wake_registered);
 
@@ -1300,7 +1311,7 @@ mod tests {
         assert!(matches!(
             events.as_slice(),
             [BackendEvent::ProcessExited(token), BackendEvent::WorkSourceClosed]
-                if *token == watch.token
+                if token == &watch_token
         ));
         assert!(!backend.watched_by_pid.contains_key(&75));
         assert!(!backend.wake_registered);
@@ -1536,7 +1547,7 @@ mod tests {
 
     extern "C" fn proof_signal_handler(_: libc::c_int) {}
 
-    fn process_exit_event(pid: usize, token: WatchToken) -> KEvent {
+    fn process_exit_event(pid: usize, token: &WatchToken) -> KEvent {
         KEvent::new(
             pid,
             EventFilter::EVFILT_PROC,
@@ -1561,9 +1572,9 @@ mod tests {
             pid,
             WatchedProcess {
                 token: WatchToken {
-                    owner: NonZeroU32::new(std::process::id())
-                        .expect("the test PID must be nonzero"),
-                    waiter: NonZeroU64::new(1).expect("the waiter id must be nonzero"),
+                    owner: WaiterOwner::new(
+                        ProcessIdentity::current().expect("current test identity"),
+                    ),
                     generation: NonZeroU64::new(generation)
                         .expect("the watch generation must be nonzero"),
                 },

@@ -11,7 +11,6 @@ use std::fs::{self, DirBuilder, File, OpenOptions, TryLockError};
 use std::io::{self, Read};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
@@ -26,8 +25,6 @@ const STAGE_MODE: u32 = 0o755;
 const ROOT_MODE: u32 = 0o700;
 const LOCK_MODE: u32 = 0o600;
 const CREATE_ATTEMPTS: usize = 16;
-
-static STAGE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Creates `root` with mode `0700` when absent, requires it to be private to
 /// the effective user, and proves it accepts new files.
@@ -62,8 +59,8 @@ pub(super) struct Stage {
 impl Stage {
     /// Creates a locked, empty stage directory under `root`.
     pub(super) fn create(root: &Path) -> Result<Self, ApplicationBundleError> {
-        for _ in 0..CREATE_ATTEMPTS {
-            let name = next_stage_name();
+        for attempt in 0..CREATE_ATTEMPTS {
+            let name = next_stage_name(attempt);
             let lock_path = root.join(format!("{name}{LOCK_SUFFIX}"));
             let path = root.join(&name);
             let lock = match open_new_lock(&lock_path) {
@@ -248,14 +245,12 @@ impl<R: Read> Read for DigestReader<R> {
     }
 }
 
-fn next_stage_name() -> String {
+fn next_stage_name(attempt: usize) -> String {
     let nanoseconds = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_nanos());
-    let sequence = STAGE_COUNTER.fetch_add(1, Ordering::Relaxed);
-
     format!(
-        "{STAGE_PREFIX}{}-{nanoseconds:x}-{sequence}",
+        "{STAGE_PREFIX}{}-{nanoseconds:x}-{attempt}",
         std::process::id()
     )
 }

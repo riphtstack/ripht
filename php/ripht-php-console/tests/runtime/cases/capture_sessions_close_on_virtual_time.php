@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-/**
+/*
  * 100 capture sessions in a row under the deterministic runtime, each rendering, taking a frame and
  * closing. Each close waits on the handler, and the session holds the virtual clock through it, so no
  * close times out on a deadline the clock jumped to.

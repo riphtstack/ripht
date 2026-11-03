@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-/**
+/*
  * SESSION WIRE — the PHP half of the console session protocol, checked against the Rust handler.
  *
  * The config body is compared, decoded, against the fixture the Rust handler's own tests decode, so a
@@ -12,12 +12,13 @@ declare(strict_types=1);
  * content, and an oversized render is refused before it would reach the transport. No natives, no
  * terminal.
  *
- * Run (from the package root): ~/.ripht/php/bin/php tests/session_wire.php
+ * Run from the package root with `composer run test:wire`.
  */
 
 require __DIR__ . '/../vendor/autoload.php';
 
 use Ripht\Console\Native\ConsoleFault;
+use Ripht\Console\Render\InputField;
 use Ripht\Console\Render\Message;
 use Ripht\Console\Render\Spinner;
 use Ripht\Console\Render\Tone;
@@ -39,6 +40,16 @@ $check = static function (bool $cond, string $label) use (&$failures): void {
     if (!$cond) {
         $failures[] = $label;
     }
+};
+
+/** @return array<string, mixed> */
+$decodeObject = static function (string $json): array {
+    $decoded = json_decode($json, true, 512, JSON_THROW_ON_ERROR);
+    if (!is_array($decoded) || array_is_list($decoded)) {
+        throw new \LogicException('expected a JSON object');
+    }
+
+    return $decoded;
 };
 
 /** Every malformed frame carries the word `sentinel`; a refusal reason must never repeat it. */
@@ -73,9 +84,9 @@ $check(
     'config(Inline, Brand::default(), fixture env) matches the Rust fixture 1:1',
 );
 
-$processEnv = json_decode(SessionWire::config(SessionMode::Inline, Brand::default()), true, 512, JSON_THROW_ON_ERROR);
+$processEnv = $decodeObject(SessionWire::config(SessionMode::Inline, Brand::default()));
 $check(
-    is_array($processEnv) && is_array($processEnv['env'] ?? null)
+    is_array($processEnv['env'] ?? null)
         && array_keys($processEnv['env']) === SessionWire::ENV_NAMES
         && array_all($processEnv['env'], static fn (mixed $value): bool => $value === null || is_string($value)),
     'config() without env reads every ENV_NAMES name, in order, as null or a string',
@@ -191,6 +202,17 @@ $check(
     'a spinner encodes its message only: the engine owns the frame',
 );
 
+$secret = 'sëcret-value';
+$masked = json_encode(Wire::encode([new InputField('Password', $secret, 12, mask: true)]), JSON_THROW_ON_ERROR);
+$check(!str_contains($masked, $secret), 'a masked input never places its secret on the render wire');
+$maskedFrame = $decodeObject($masked);
+$maskedElements = $maskedFrame['elements'] ?? null;
+$maskedInput = is_array($maskedElements) ? ($maskedElements[0] ?? null) : null;
+$check(
+    is_array($maskedInput) && ($maskedInput['value'] ?? null) === str_repeat('*', 12),
+    'a masked input sends one placeholder per UTF-8 character',
+);
+
 $small = [new Message(Tone::Info, 'hello')];
 $check(
     SessionWire::render($small) === json_encode(Wire::encode($small), JSON_THROW_ON_ERROR),
@@ -209,8 +231,7 @@ try {
     );
 }
 
-// Capture mode: the config, the three controls, and the frame and seq-carrying events coming back.
-$capture = json_decode(SessionWire::capture(80, 24, Brand::default()), true, 512, JSON_THROW_ON_ERROR);
+$capture = $decodeObject(SessionWire::capture(80, 24, Brand::default()));
 $check($capture['mode'] === 'capture' && $capture['columns'] === 80 && $capture['rows'] === 24, 'a capture config carries its mode and size');
 $check($capture['env'] === array_fill_keys(SessionWire::ENV_NAMES, null), 'a capture config sends no environment');
 $check($capture['brand'] === $processEnv['brand'], 'a capture config carries the brand as a terminal config does');
@@ -225,10 +246,9 @@ $check(
     json_decode(SessionWire::press(3, new KeyEvent(KeyCode::PageDown, null, ctrl: true)), true) === ['v' => 3, 'press' => ['id' => 3, 'code' => 'pagedown', 'char' => null, 'ctrl' => true, 'alt' => false, 'shift' => false, 'meta' => false]],
     'a press body names its key as a key event does',
 );
-$check(
-    json_decode(SessionWire::press(4, new KeyEvent(null, 'é')), true)['press']['char'] === 'é',
-    'a press body carries a character',
-);
+$pressed = $decodeObject(SessionWire::press(4, new KeyEvent(null, 'é')));
+$press = $pressed['press'] ?? null;
+$check(is_array($press) && ($press['char'] ?? null) === 'é', 'a press body carries a character');
 foreach ([[null, null], [KeyCode::Down, 'x'], [null, 'ab'], [null, '']] as [$code, $char]) {
     try {
         SessionWire::press(9, new KeyEvent($code, $char));

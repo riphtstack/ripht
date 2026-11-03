@@ -9,15 +9,19 @@
 //! process without waiting on that drain.
 //! `--signals-stop-bound` sets how long a shield parked after the first signal
 //! may run before the exit is forced; the default is 2 s.
+//! `--signals-cleanup-bound` gives cleanup its own absolute budget after admitted
+//! work ends, without donating unused stop time.
 //!
 //! Run serially: `cargo test -p ripht-php-test-host -- --test-threads=1`.
 
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
+use std::fs;
 use std::io::{BufRead, BufReader, Read};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -46,6 +50,34 @@ fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures")
         .join(name)
+}
+
+struct TestScript(PathBuf);
+
+impl TestScript {
+    fn create(contents: &str) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+
+        let path = std::env::temp_dir().join(format!(
+            "ripht-stop-deadline-{}-{}.php",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+
+        fs::write(&path, contents).expect("write deadline test script");
+
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TestScript {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
 }
 
 /// The repository's `Ripht\` library sources.
@@ -150,6 +182,200 @@ fn a_second_signal_preempts_an_in_flight_duplex_drain() {
 }
 
 #[test]
+fn a_cooperative_exit_joins_handlers_only_until_the_signal_deadline() {
+    let script = TestScript::create(
+        r#"<?php
+
+declare(strict_types=1);
+
+spl_autoload_register(static function (string $class): void {
+    if (str_starts_with($class, 'Ripht\\')) {
+        require getenv('RIPHT_PHP_SOURCES') . '/' . str_replace('\\', '/', substr($class, 6)) . '.php';
+    }
+});
+
+use Ripht\Contract\Context;
+use Ripht\Duplex;
+use Ripht\Duplex\Policy;
+use Ripht\Runtime\Runtime;
+use Ripht\Time;
+
+new Runtime()->run(static function (Context $c): void {
+    $ready = false;
+    $duplex = Duplex::open($c, 'echo', Policy::lossless());
+    $duplex->onEvent(static function (string $frame) use (&$ready): void {
+        $ready = $ready || $frame === 'RDY';
+    });
+    $duplex->emit('events=0 drain_us=0 hold_on_eof=1');
+    while (!$ready) {
+        Time::sleep(0.002);
+    }
+    $c->onReap(static function () use ($duplex): void {
+        $duplex->close();
+        fwrite(STDERR, "REAPED\n");
+    });
+    fwrite(STDERR, "READY\n");
+    Time::sleep(30.0);
+});
+"#,
+    );
+    let sources = ripht_php_sources();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_test-host"))
+        .arg(script.path())
+        .arg(format!(
+            "RIPHT_PHP_SOURCES={}",
+            sources
+                .to_str()
+                .expect("the ripht-php sources path is UTF-8")
+        ))
+        .arg("--signals-stop-bound=2000")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn test-host");
+    let stderr = child.stderr.take().expect("stderr pipe");
+    let (ready, readied) = mpsc::channel();
+    let drain = thread::spawn(move || {
+        let mut reader = BufReader::new(stderr);
+        let mut line = String::new();
+        let mut text = String::new();
+
+        while reader.read_line(&mut line).is_ok_and(|read| read > 0) {
+            if line.trim_end() == "READY" {
+                let _ = ready.send(());
+            }
+
+            text.push_str(&line);
+            line.clear();
+        }
+
+        text
+    });
+
+    if readied.recv_timeout(READY_DEADLINE).is_err() {
+        let _ = child.kill();
+        let status = child.wait().expect("reap test-host");
+
+        panic!(
+            "test-host did not open the lingering endpoint: {status:?}; stderr {}",
+            drain.join().expect("stderr reader")
+        );
+    }
+
+    send(&child, libc::SIGTERM);
+    let signalled = Instant::now();
+    let status = wait_bounded(&mut child);
+    let elapsed = signalled.elapsed();
+    let stderr = drain.join().expect("stderr reader");
+
+    assert_eq!(status.signal(), Some(libc::SIGTERM), "{status:?}; {stderr}");
+    assert!(stderr.lines().any(|line| line == REAPED_LINE), "{stderr}");
+    assert!(!stderr.contains(FORCED_EXIT_LINE), "{stderr}");
+    assert!(
+        elapsed >= Duration::from_millis(1_500) && elapsed < Duration::from_millis(2_700),
+        "the 2 s absolute deadline ended after {elapsed:?}"
+    );
+}
+
+#[test]
+fn cleanup_gets_its_own_budget_without_borrowing_unused_stop_time() {
+    let script = TestScript::create(
+        r#"<?php
+
+declare(strict_types=1);
+
+spl_autoload_register(static function (string $class): void {
+    if (str_starts_with($class, 'Ripht\\')) {
+        require getenv('RIPHT_PHP_SOURCES') . '/' . str_replace('\\', '/', substr($class, 6)) . '.php';
+    }
+});
+
+use Ripht\Contract\Context;
+use Ripht\Duplex;
+use Ripht\Duplex\Policy;
+use Ripht\Runtime\Runtime;
+use Ripht\Time;
+
+new Runtime()->run(static function (Context $c): void {
+    $ready = false;
+    $duplex = Duplex::open($c, 'echo', Policy::lossless());
+    $duplex->onEvent(static function (string $frame) use (&$ready): void {
+        $ready = $ready || $frame === 'RDY';
+    });
+    $duplex->emit('events=0 drain_us=0 hold_on_eof=1');
+    while (!$ready) {
+        Time::sleep(0.002);
+    }
+    $duplex->close();
+    $c->onReap(static function (): void {
+        fwrite(STDERR, "REAPED\n");
+    });
+    fwrite(STDERR, "READY\n");
+    Time::sleep(30.0);
+});
+"#,
+    );
+    let sources = ripht_php_sources();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_test-host"))
+        .arg(script.path())
+        .arg(format!(
+            "RIPHT_PHP_SOURCES={}",
+            sources
+                .to_str()
+                .expect("the ripht-php sources path is UTF-8")
+        ))
+        .arg("--signals-stop-bound=2000")
+        .arg("--signals-cleanup-bound=400")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn test-host");
+    let stderr = child.stderr.take().expect("stderr pipe");
+    let (ready, readied) = mpsc::channel();
+    let drain = thread::spawn(move || {
+        let mut reader = BufReader::new(stderr);
+        let mut line = String::new();
+        let mut text = String::new();
+
+        while reader.read_line(&mut line).is_ok_and(|read| read > 0) {
+            if line.trim_end() == "READY" {
+                let _ = ready.send(());
+            }
+
+            text.push_str(&line);
+            line.clear();
+        }
+
+        text
+    });
+
+    if readied.recv_timeout(READY_DEADLINE).is_err() {
+        let _ = child.kill();
+        let status = child.wait().expect("reap test-host");
+
+        panic!(
+            "test-host did not open the lingering endpoint: {status:?}; stderr {}",
+            drain.join().expect("stderr reader")
+        );
+    }
+
+    send(&child, libc::SIGTERM);
+    let signalled = Instant::now();
+    let status = wait_bounded(&mut child);
+    let elapsed = signalled.elapsed();
+    let stderr = drain.join().expect("stderr reader");
+
+    assert_eq!(status.signal(), Some(libc::SIGTERM), "{status:?}; {stderr}");
+    assert!(stderr.lines().any(|line| line == REAPED_LINE), "{stderr}");
+    assert!(
+        elapsed >= Duration::from_millis(300) && elapsed < Duration::from_millis(1_200),
+        "the 400 ms cleanup budget ended after {elapsed:?}"
+    );
+}
+
+#[test]
 fn a_signal_as_main_starts_is_cooperative() {
     self_signal_runs(SUBSCRIBE_DELAY);
     self_signal_runs("--signals");
@@ -223,9 +449,9 @@ impl Stopped {
     }
 }
 
-/// Runs `signals_shielded_stop.php` with a shield of `shield_ms` under `flag`, sends SIGTERM once
+/// Runs `signals_shielded_stop.php` with a shield of `shield_ms` under `flags`, sends SIGTERM once
 /// the shield runs, and again after `second` when it is given.
-fn stop_shielded(flag: &str, shield_ms: u64, second: Option<Duration>) -> Stopped {
+fn stop_shielded(flags: &[&str], shield_ms: u64, second: Option<Duration>) -> Stopped {
     let sources = ripht_php_sources();
     let mut child = Command::new(env!("CARGO_BIN_EXE_test-host"))
         .arg(fixture("signals_shielded_stop.php"))
@@ -236,7 +462,7 @@ fn stop_shielded(flag: &str, shield_ms: u64, second: Option<Duration>) -> Stoppe
                 .expect("the ripht-php sources path is UTF-8")
         ))
         .arg(format!("SHIELD_MS={shield_ms}"))
-        .arg(flag)
+        .args(flags)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -266,7 +492,7 @@ fn stop_shielded(flag: &str, shield_ms: u64, second: Option<Duration>) -> Stoppe
         let status = child.wait().expect("reap test-host");
 
         panic!(
-            "{flag}: test-host did not park in its shield: {status:?}; stderr {}",
+            "{flags:?}: test-host did not park in its shield: {status:?}; stderr {}",
             drain.join().expect("stderr reader")
         );
     }
@@ -283,7 +509,7 @@ fn stop_shielded(flag: &str, shield_ms: u64, second: Option<Duration>) -> Stoppe
     let elapsed = signalled.elapsed();
     let stderr = drain.join().expect("stderr reader");
 
-    eprintln!("[stop bound] {flag}, shield {shield_ms} ms, second {second:?}: {elapsed:?}");
+    eprintln!("[stop bound] {flags:?}, shield {shield_ms} ms, second {second:?}: {elapsed:?}");
 
     Stopped {
         status,
@@ -294,7 +520,7 @@ fn stop_shielded(flag: &str, shield_ms: u64, second: Option<Duration>) -> Stoppe
 
 #[test]
 fn a_longer_stop_bound_lets_the_shield_finish() {
-    let stopped = stop_shielded("--signals-stop-bound=4000", 3_000, None);
+    let stopped = stop_shielded(&["--signals-stop-bound=4000"], 3_000, None);
 
     assert_eq!(
         stopped.status.signal(),
@@ -318,7 +544,7 @@ fn a_longer_stop_bound_lets_the_shield_finish() {
 
 #[test]
 fn a_shorter_stop_bound_forces_the_exit_at_the_bound() {
-    let stopped = stop_shielded("--signals-stop-bound=500", 1_500, None);
+    let stopped = stop_shielded(&["--signals-stop-bound=500"], 1_500, None);
 
     assert_eq!(
         stopped.status.signal(),
@@ -342,9 +568,59 @@ fn a_shorter_stop_bound_forces_the_exit_at_the_bound() {
 }
 
 #[test]
+fn separate_cleanup_starts_at_the_drain_deadline_and_ends_at_the_shared_cap() {
+    let stopped = stop_shielded(
+        &["--signals-stop-bound=500", "--signals-cleanup-bound=500"],
+        1_500,
+        None,
+    );
+
+    assert_eq!(
+        stopped.status.signal(),
+        Some(libc::SIGTERM),
+        "{:?}; stderr {}",
+        stopped.status,
+        stopped.stderr
+    );
+    assert!(
+        stopped.forced() && !stopped.unit_done(),
+        "the separate cleanup cap did not force the shield: {:?}; stderr {}",
+        stopped.elapsed,
+        stopped.stderr
+    );
+    assert!(
+        stopped.elapsed >= Duration::from_millis(900)
+            && stopped.elapsed < Duration::from_millis(1_700),
+        "the 0.5 s drain plus 0.5 s cleanup ended after {:?}",
+        stopped.elapsed
+    );
+}
+
+#[test]
+fn a_second_signal_forces_during_separate_cleanup() {
+    let stopped = stop_shielded(
+        &["--signals-stop-bound=200", "--signals-cleanup-bound=2000"],
+        3_000,
+        Some(Duration::from_millis(500)),
+    );
+
+    assert!(
+        stopped.forced() && !stopped.unit_done(),
+        "the second signal did not force cleanup: {:?}; stderr {}",
+        stopped.elapsed,
+        stopped.stderr
+    );
+    assert!(
+        stopped.elapsed < Duration::from_millis(1_300),
+        "the second signal waited on the cleanup budget: {:?}",
+        stopped.elapsed
+    );
+}
+
+#[test]
 fn a_second_signal_forces_at_once_whatever_the_bound() {
     let stopped = stop_shielded(
-        "--signals-stop-bound=4000",
+        &["--signals-stop-bound=4000"],
         3_000,
         Some(Duration::from_millis(200)),
     );
@@ -371,7 +647,7 @@ fn a_second_signal_forces_at_once_whatever_the_bound() {
 
 #[test]
 fn the_default_stop_bound_is_two_seconds() {
-    let stopped = stop_shielded("--signals", 3_000, None);
+    let stopped = stop_shielded(&["--signals"], 3_000, None);
 
     assert!(
         stopped.forced() && !stopped.unit_done(),
@@ -407,5 +683,28 @@ fn a_zero_stop_bound_is_refused() {
     assert!(
         !stderr.contains(PARKED_LINE),
         "a refused bound still ran the script: {stderr}"
+    );
+}
+
+#[test]
+fn a_zero_cleanup_bound_is_refused() {
+    let output = Command::new(env!("CARGO_BIN_EXE_test-host"))
+        .arg(fixture("signals_shielded_stop.php"))
+        .arg("--signals-cleanup-bound=0")
+        .stdin(Stdio::null())
+        .output()
+        .expect("run test-host");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "{:?}; stderr {stderr}",
+        output.status
+    );
+    assert!(stderr.contains("cleanup bound"), "{stderr}");
+    assert!(
+        !stderr.contains(PARKED_LINE),
+        "a refused cleanup bound still ran the script: {stderr}"
     );
 }

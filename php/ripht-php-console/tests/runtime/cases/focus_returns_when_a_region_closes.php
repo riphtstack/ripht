@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-/**
+/*
  * Keys go to the region that subscribed last, and back to the one before it once that region closes.
  * The runner types `x` when B-READY is drawn and `y` when A-READY is drawn.
  */

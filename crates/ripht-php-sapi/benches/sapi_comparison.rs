@@ -24,9 +24,10 @@ use std::sync::Once;
 use criterion::{
     Criterion, Throughput, black_box, criterion_group, criterion_main,
 };
+#[cfg(unix)]
+use shared::FpmBackend;
 use shared::{
-    Backend, BenchSuite, FpmBackend, FrankenPhpBackend, Method, PooledBackend,
-    SapiBackend,
+    Backend, BenchSuite, FrankenPhpBackend, Method, PooledBackend, SapiBackend,
 };
 
 fn ensure_comparison_mode() {
@@ -129,6 +130,7 @@ fn run_suite(c: &mut Criterion, suite: &BenchSuite) {
         });
     }
 
+    #[cfg(unix)]
     if shared::should_run_fpm_sapi() {
         if let Some(mut backend) = FpmBackend::start() {
             group.bench_function(backend.name(), |b| {

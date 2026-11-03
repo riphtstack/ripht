@@ -1,87 +1,297 @@
-//! How the session's reader and writer wait on a quiet socket, which is the one place the platforms
-//! differ.
-//!
-//! Both loops tick: the writer to notice the session closing while PHP is not reading, the reader to
-//! re-read a socket whose half-close a blocked `recv` can miss on macOS. On Unix the tick is the
-//! socket's own send and receive timeout, so a read or write returns `WouldBlock` once a tick passes
-//! and the idle waits do nothing.
-//!
-//! Windows sets no socket timeout at all. A send that `SO_SNDTIMEO` interrupts reports `WSAETIMEDOUT`
-//! after its whole buffer has reached the peer, so resuming from the reported offset would send those
-//! bytes twice. The socket is non-blocking instead: a write returns exactly what it took, and a read or
-//! write that finds nothing waits in `WSAPoll` for one tick. Any nonzero `revents` — `POLLHUP` or
-//! `POLLERR` alone included — falls through to the next read or write, which returns the data, `Ok(0)`,
-//! or the reset.
+//! Event-driven socket readiness and explicit cancellation for session I/O.
 
 use std::io;
+use std::time::Instant;
 
 use super::SessionSocket;
 
-/// Sets `socket` up for the session's loops: blocking, with the [`super::WRITE_TICK`] send timeout and
-/// the [`super::READ_TICK`] receive timeout.
-#[cfg(unix)]
-pub(super) fn prepare(socket: &SessionSocket) -> io::Result<()> {
-    socket.set_nonblocking(false)?;
-    socket.set_write_timeout(Some(super::WRITE_TICK))?;
-    socket.set_read_timeout(Some(super::READ_TICK))
+#[derive(Clone, Copy)]
+pub(super) enum Interest {
+    Read,
+    Write,
 }
 
-/// Sets `socket` up for the session's loops: non-blocking, with no socket timeout.
-#[cfg(windows)]
+#[derive(Clone)]
+pub(super) struct SocketWaker(platform::Waker);
+
+impl SocketWaker {
+    pub(super) fn wake(&self) {
+        let _ = self.0.wake();
+    }
+}
+
+pub(super) struct SocketWait(platform::Wait);
+
+impl SocketWait {
+    pub(super) fn new(
+        socket: &SessionSocket,
+        interest: Interest,
+    ) -> io::Result<(Self, SocketWaker)> {
+        let (wait, waker) = platform::Wait::new(socket, interest)?;
+
+        Ok((Self(wait), SocketWaker(waker)))
+    }
+
+    pub(super) fn wait(
+        &mut self,
+        socket: &SessionSocket,
+        deadline: Option<Instant>,
+    ) -> io::Result<()> {
+        self.0.wait(socket, deadline)
+    }
+}
+
 pub(super) fn prepare(socket: &SessionSocket) -> io::Result<()> {
     socket.set_nonblocking(true)
 }
 
-/// Waits after a read found nothing. The receive timeout already waited, so this returns at once.
 #[cfg(unix)]
-pub(super) fn idle_read(_socket: &SessionSocket) {}
+mod platform {
+    use std::io::{self, Read, Write};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::UnixStream;
+    use std::sync::Arc;
+    use std::time::Instant;
 
-/// Waits after a read found nothing, until `socket` is readable or [`super::READ_TICK`] passes.
-#[cfg(windows)]
-pub(super) fn idle_read(socket: &SessionSocket) {
-    use windows_sys::Win32::Networking::WinSock::{POLLRDBAND, POLLRDNORM};
-
-    windows::poll(socket, POLLRDNORM | POLLRDBAND, super::READ_TICK);
-}
-
-/// Waits after a write took nothing. The send timeout already waited, so this returns at once.
-#[cfg(unix)]
-pub(super) fn idle_write(_socket: &SessionSocket) {}
-
-/// Waits after a write took nothing, until `socket` is writable or [`super::WRITE_TICK`] passes.
-#[cfg(windows)]
-pub(super) fn idle_write(socket: &SessionSocket) {
-    use windows_sys::Win32::Networking::WinSock::POLLWRNORM;
-
-    windows::poll(socket, POLLWRNORM, super::WRITE_TICK);
-}
-
-#[cfg(windows)]
-mod windows {
-    use std::os::windows::io::AsRawSocket;
-    use std::time::Duration;
-
-    use windows_sys::Win32::Networking::WinSock::{
-        SOCKET, WSAPOLL_EVENT_FLAGS, WSAPOLLFD, WSAPoll,
+    use rustix::event::{
+        FdSetElement, FdSetIter, Timespec, fd_set_insert, fd_set_num_elements, select,
     };
 
-    use super::SessionSocket;
+    use super::{Interest, SessionSocket};
 
-    /// Waits until `socket` reports any of `events`, a hang-up, or an error, or until `tick` passes.
-    ///
-    /// The result is not inspected: whatever woke the wait, or a failed wait, the caller's next read or
-    /// write reports the socket's real state. The system timer rounds the wait up, to about 16, 63 and
-    /// 111 ms for 10, 50 and 100 ms.
-    pub(super) fn poll(socket: &SessionSocket, events: WSAPOLL_EVENT_FLAGS, tick: Duration) {
-        let mut probe = WSAPOLLFD {
-            fd: socket.as_raw_socket() as SOCKET,
-            events,
-            revents: 0,
-        };
-        let timeout = i32::try_from(tick.as_millis()).unwrap_or(i32::MAX);
+    #[derive(Clone)]
+    pub(super) struct Waker(Arc<UnixStream>);
 
-        // SAFETY: `probe` is one valid `WSAPOLLFD` naming a socket `socket` keeps open for the call,
-        // and the count is 1. `WSAPoll` writes only `probe.revents`.
-        let _ = unsafe { WSAPoll(&raw mut probe, 1, timeout) };
+    impl Waker {
+        pub(super) fn wake(&self) -> io::Result<()> {
+            let mut writer = self.0.as_ref();
+            match writer.write(&[1]) {
+                Ok(_) => Ok(()),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(()),
+                Err(error) => Err(error),
+            }
+        }
+    }
+
+    pub(super) struct Wait {
+        wake: UnixStream,
+        interest: Interest,
+    }
+
+    impl Wait {
+        pub(super) fn new(
+            _socket: &SessionSocket,
+            interest: Interest,
+        ) -> io::Result<(Self, Waker)> {
+            let (wake, signal) = UnixStream::pair()?;
+            wake.set_nonblocking(true)?;
+            signal.set_nonblocking(true)?;
+            Ok((Self { wake, interest }, Waker(Arc::new(signal))))
+        }
+
+        pub(super) fn wait(
+            &mut self,
+            socket: &SessionSocket,
+            deadline: Option<Instant>,
+        ) -> io::Result<()> {
+            let socket_fd = socket.as_raw_fd();
+            let wake_fd = self.wake.as_raw_fd();
+            let nfds = socket_fd.max(wake_fd) + 1;
+            let elements = fd_set_num_elements(2, nfds);
+            let mut read = vec![FdSetElement::default(); elements];
+            let mut write = vec![FdSetElement::default(); elements];
+            fd_set_insert(&mut read, wake_fd);
+            match self.interest {
+                Interest::Read => fd_set_insert(&mut read, socket_fd),
+                Interest::Write => fd_set_insert(&mut write, socket_fd),
+            }
+            let timeout = deadline
+                .map(|deadline| deadline.saturating_duration_since(Instant::now()))
+                .map(Timespec::try_from)
+                .transpose()
+                .map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "socket wait deadline is too large",
+                    )
+                })?;
+            // SAFETY: both descriptors remain owned and open for the call, and
+            // the sets were sized from the greatest descriptor plus one.
+            let selected = unsafe {
+                select(
+                    nfds,
+                    Some(&mut read),
+                    matches!(self.interest, Interest::Write).then_some(write.as_mut_slice()),
+                    None,
+                    timeout.as_ref(),
+                )
+            };
+            if let Err(error) = selected {
+                let error = io::Error::from(error);
+                if error.kind() == io::ErrorKind::Interrupted {
+                    return Ok(());
+                }
+                return Err(error);
+            }
+            if FdSetIter::new(&read).any(|fd| fd == wake_fd) {
+                let mut bytes = [0_u8; 64];
+                loop {
+                    match self.wake.read(&mut bytes) {
+                        Ok(0) => break,
+                        Ok(_) => {}
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                        Err(error) => return Err(error),
+                    }
+                }
+            }
+
+            Ok(())
+        }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use std::io::{Read, Write};
+    use std::net::{Ipv4Addr, TcpListener, TcpStream};
+    use std::time::{Duration, Instant};
+
+    use super::{Interest, SocketWait, prepare};
+
+    fn pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("loopback listener");
+        let peer = TcpStream::connect(listener.local_addr().expect("listener address"))
+            .expect("peer connects");
+        let (endpoint, _) = listener.accept().expect("endpoint accepts");
+
+        (peer, endpoint)
+    }
+
+    #[test]
+    fn reader_wait_survives_a_writer_wait_for_the_same_socket() {
+        let (mut peer, endpoint) = pair();
+        prepare(&endpoint).expect("endpoint is non-blocking");
+        let mut reader = endpoint.try_clone().expect("reader socket");
+        let writer = endpoint.try_clone().expect("writer socket");
+        let (mut reader_wait, _reader_wake) =
+            SocketWait::new(&reader, Interest::Read).expect("reader wait");
+        let (_writer_wait, _writer_wake) =
+            SocketWait::new(&writer, Interest::Write).expect("writer wait");
+
+        peer.write_all(&[7]).expect("peer writes");
+        let started = Instant::now();
+        reader_wait
+            .wait(&reader, Some(started + Duration::from_secs(2)))
+            .expect("reader wakes");
+
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "reader wait slept until its deadline"
+        );
+        let mut byte = [0_u8; 1];
+        reader.read_exact(&mut byte).expect("reader reads");
+        assert_eq!(byte, [7]);
+    }
+}
+
+#[cfg(windows)]
+mod platform {
+    use std::io::{self, Read, Write};
+    use std::net::{Ipv4Addr, TcpListener, TcpStream};
+    use std::os::windows::io::AsRawSocket;
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    use windows_sys::Win32::Networking::WinSock::{
+        POLLRDBAND, POLLRDNORM, POLLWRNORM, SOCKET, SOCKET_ERROR, WSAPOLL_EVENT_FLAGS, WSAPOLLFD,
+        WSAPoll,
+    };
+
+    use super::{Interest, SessionSocket};
+
+    #[derive(Clone)]
+    pub(super) struct Waker(Arc<TcpStream>);
+
+    impl Waker {
+        pub(super) fn wake(&self) -> io::Result<()> {
+            let mut signal = self.0.as_ref();
+            match signal.write(&[1]) {
+                Ok(_) => Ok(()),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(()),
+                Err(error) => Err(error),
+            }
+        }
+    }
+
+    pub(super) struct Wait {
+        wake: TcpStream,
+        interest: Interest,
+    }
+
+    impl Wait {
+        pub(super) fn new(
+            _socket: &SessionSocket,
+            interest: Interest,
+        ) -> io::Result<(Self, Waker)> {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+            let signal = TcpStream::connect(listener.local_addr()?)?;
+            let (wake, _) = listener.accept()?;
+            wake.set_nonblocking(true)?;
+            signal.set_nonblocking(true)?;
+            let signal = Arc::new(signal);
+
+            Ok((Self { wake, interest }, Waker(signal)))
+        }
+
+        pub(super) fn wait(
+            &mut self,
+            socket: &SessionSocket,
+            deadline: Option<Instant>,
+        ) -> io::Result<()> {
+            let events: WSAPOLL_EVENT_FLAGS = match self.interest {
+                Interest::Read => POLLRDNORM | POLLRDBAND,
+                Interest::Write => POLLWRNORM,
+            };
+            let mut probes = [
+                WSAPOLLFD {
+                    fd: socket.as_raw_socket() as SOCKET,
+                    events,
+                    revents: 0,
+                },
+                WSAPOLLFD {
+                    fd: self.wake.as_raw_socket() as SOCKET,
+                    events: POLLRDNORM | POLLRDBAND,
+                    revents: 0,
+                },
+            ];
+            let timeout = deadline.map_or(-1, |deadline| {
+                i32::try_from(
+                    deadline
+                        .saturating_duration_since(Instant::now())
+                        .as_millis()
+                        .saturating_add(1),
+                )
+                .unwrap_or(i32::MAX)
+            });
+            // SAFETY: both entries name live sockets, and `probes` is writable for both entries.
+            let ready = unsafe { WSAPoll(probes.as_mut_ptr(), probes.len() as u32, timeout) };
+            if ready == SOCKET_ERROR {
+                return Err(io::Error::last_os_error());
+            }
+
+            if probes[1].revents != 0 {
+                let mut bytes = [0_u8; 64];
+                loop {
+                    match self.wake.read(&mut bytes) {
+                        Ok(0) => break,
+                        Ok(_) => {}
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                        Err(error) => return Err(error),
+                    }
+                }
+            }
+
+            Ok(())
+        }
     }
 }

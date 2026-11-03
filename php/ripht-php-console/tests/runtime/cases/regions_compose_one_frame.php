@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-/**
+/*
  * A spinner and a multi-select in two regions of one session. The spinner's region is created first,
  * so each engine tick repaints from the spinner down through the list; its region closes after one
  * second while the list keeps focus, and the keys typed after that reach the list.
@@ -33,7 +33,7 @@ new Runtime()->run(static function (Context $c): void {
         $outcomes = $ctx->parallel([
             static function (Context $x) use ($picking, &$answeredAt): mixed {
                 try {
-                    $answer = MultiSelect::fromEnv($picking, 'PICK-FEATURES', [
+                    $answer = new MultiSelect($picking, 'PICK-FEATURES', [
                         new Choice('auth', 'auth'),
                         new Choice('cache', 'cache'),
                     ])->run($x);
@@ -46,7 +46,7 @@ new Runtime()->run(static function (Context $c): void {
             },
             static function (Context $x) use ($spinning, &$spinnerClosedAt): null {
                 try {
-                    Spinner::fromEnv($spinning)->run($x, 'LOADING-DEFAULTS', static function (Context $w): void {
+                    new Spinner($spinning)->run($x, 'LOADING-DEFAULTS', static function (Context $w): void {
                         Time::sleep(1.0);
                     });
                 } finally {

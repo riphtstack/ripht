@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-/**
+/*
  * RENDER MEASUREMENTS — numbers for how the console spends frames, bytes and wakeups, taken from the real
  * runtime on a real pseudo-terminal. Not a pass/fail suite: it prints one JSON document so a change's
  * effect is shown by comparing two runs.
@@ -80,7 +80,7 @@ preg_match_all('/\x1b\[(\d+)F/', $output, $rewinds);
 $report['tall_list'] = $r + [
     'terminal_rows' => 24,
     'tallest_frame_lines' => max(array_map(static fn (string $p): int => substr_count($p, "\n"), $frames($output) ?: [''])),
-    'deepest_rewind' => $rewinds[1] === [] ? 0 : max(array_map('intval', $rewinds[1])),
+    'deepest_rewind' => $rewinds[1] === [] ? 0 : max(array_map(intval(...), $rewinds[1])),
 ];
 
 [, $r] = $measure('list_payload', false);

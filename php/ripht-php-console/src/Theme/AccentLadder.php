@@ -15,7 +15,8 @@ final readonly class AccentLadder
     public function __construct(
         public GroundRamp $dark,
         public GroundRamp $light,
-    ) {}
+    ) {
+    }
 
     /**
      * The neutral teal placeholder — a usable accent distinct from the reserved four semantic

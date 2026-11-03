@@ -15,9 +15,9 @@ use std::time::{Duration, Instant};
 
 use ripht_terminal::{
     KeyboardEnhancementFlags, RawMode, TerminalEvent, TerminalFacts, TerminalInput,
-    TerminalInputConfig, TerminalInputError, TerminalInputModes, TerminalKeyCode,
-    TerminalKeyEventKind, TerminalKeyModifiers, TerminalMouseButton, TerminalMouseEventKind,
-    UnsupportedInputMode, inspect_terminal,
+    TerminalInputConfig, TerminalInputError, TerminalInputModes, TerminalInputWait,
+    TerminalKeyCode, TerminalKeyEventKind, TerminalKeyModifiers, TerminalMouseButton,
+    TerminalMouseEventKind, UnsupportedInputMode, inspect_terminal,
 };
 use support::windows::{
     DEADLINE, PseudoConsoleChild, StandardHandleRestorer, bind_console_handles,
@@ -413,15 +413,17 @@ fn prove_unrequested_focus_is_filtered(
 }
 
 fn read_terminal_event(input: &mut TerminalInput) -> io::Result<TerminalEvent> {
-    input
-        .read(DEADLINE)
+    match input
+        .wait(Some(Instant::now() + DEADLINE))
         .map_err(io::Error::other)?
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::TimedOut,
-                "deadline waiting for native Windows input event",
-            )
-        })
+    {
+        TerminalInputWait::Event(event) => Ok(event),
+        TerminalInputWait::Woken | TerminalInputWait::Deadline => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "deadline waiting for native Windows input event",
+        )),
+        _ => Err(io::Error::other("unknown terminal input wait result")),
+    }
 }
 
 fn read_resize_event(input: &mut TerminalInput) -> io::Result<ripht_terminal::TerminalSize> {

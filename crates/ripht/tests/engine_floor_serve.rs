@@ -271,6 +271,10 @@ async fn drive() -> Result<bool, Box<dyn Error>> {
             a_fatal_request_cannot_leak_a_handle_id_to_the_next(address).await,
         ),
         (
+            "each_worker_request_has_a_capability_scope",
+            each_worker_request_has_a_capability_scope(address).await,
+        ),
+        (
             "sigpipe_ignored_in_the_worker",
             sigpipe_ignored_in_the_worker(address).await,
         ),
@@ -390,6 +394,21 @@ async fn a_fatal_request_cannot_leak_a_handle_id_to_the_next(address: SocketAddr
         write["kind"] == "refused" && write["reason"] == "unknown_handle",
         || format!("handle {handle} from the fatal request was still usable: {write}"),
     )
+}
+
+/// Each request opens a fresh capability scope before PHP enters. A malformed
+/// handle reaches validation instead of being refused for having no scope, and
+/// the same worker can open the next scope after the first request completes.
+async fn each_worker_request_has_a_capability_scope(address: SocketAddr) -> CaseResult {
+    for request_number in 1..=2 {
+        let reported = get_json(address, "/?case=reactor_scope").await?;
+
+        ensure(reported["reason"] == "invalid_handle", || {
+            format!("request {request_number} had no usable capability scope: {reported}")
+        })?;
+    }
+
+    Ok(())
 }
 
 /// The worker started the engine through `EngineProcess::start`, which ignores
@@ -621,6 +640,9 @@ switch ($_GET['case'] ?? '') {
         break;
     case 'write':
         echo json_encode(ripht_fd_write((int) $_GET['handle'], 'x'));
+        break;
+    case 'reactor_scope':
+        echo json_encode(ripht_reactor_close('bad'));
         break;
     case 'sigpipe':
         echo json_encode(['sigpipe_ignored' => ripht_test_sigpipe_ignored()]);

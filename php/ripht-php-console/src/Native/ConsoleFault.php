@@ -4,41 +4,18 @@ declare(strict_types=1);
 
 namespace Ripht\Console\Native;
 
+use Ripht\Console\Exception\Failure;
 use Ripht\Console\Session\DuplexConsole;
 use Ripht\Console\Session\Refusal;
 use Ripht\Console\Session\SessionWire;
 
 /**
- * A fault at the terminal/native boundary — no `Console` capability in the scope, a raw-mode failure,
- * a render-intent the engine refused. Distinct from a unit throwing: a consumer routes it the way it
- * routes a `HostFault`, not as a prompt's own outcome.
+ * A fault at the terminal/native boundary: a refused session, a broken transport, or a render intent
+ * the engine refused. Distinct from a unit throwing: a consumer routes it the way it routes a
+ * `HostFault`, not as a prompt's own outcome.
  */
-final class ConsoleFault extends \RuntimeException
+final class ConsoleFault extends \RuntimeException implements Failure
 {
-    /** No `Console` was carried into the scope a prompt was dispatched in. */
-    public static function noConsole(): self
-    {
-        return new self(
-            'no Console capability in scope; dispatch the prompt where a Console is carried '
-            . '(e.g. $ctx->withCarried($env)) or pass one to fromEnv()',
-        );
-    }
-
-    /** The compiled render engine is missing from the package's `bin/`. */
-    public static function rendererUnavailable(): self
-    {
-        return new self(
-            'the render engine bin/ripht-console-render is missing; build it by running '
-            . '`cargo xtask php-runtime` from the Ripht repository root',
-        );
-    }
-
-    /** The render engine exited non-zero — a drawing it could not complete. */
-    public static function rendererFailed(int $status): self
-    {
-        return new self("the render engine exited with status {$status}");
-    }
-
     /** A render body past the console frame cap — refused here, before it reaches the session. */
     public static function frameTooLarge(int $bytes): self
     {
@@ -49,19 +26,15 @@ final class ConsoleFault extends \RuntimeException
         ));
     }
 
-    /** Markup given to {@see \Ripht\Console\Render\Text::markup()} that does not parse. */
-    public static function badMarkup(string $reason): self
-    {
-        return new self("console text markup: {$reason}");
-    }
-
     /**
      * An inbound session body that is not a frame this side understands. `$reason` names fields only,
      * never a value from the frame, the same discipline as the Rust decoder's refusal detail.
      */
-    public static function badFrame(string $reason): self
-    {
-        return new self("malformed console session frame: {$reason}");
+    public static function badFrame(
+        string $reason,
+        ?\Throwable $previous = null,
+    ): self {
+        return new self("malformed console session frame: {$reason}", 0, $previous);
     }
 
     /**

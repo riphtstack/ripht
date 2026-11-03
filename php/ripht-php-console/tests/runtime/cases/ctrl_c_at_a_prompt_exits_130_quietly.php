@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-/**
+/*
  * An `Input` prompt in a capture session, and Ctrl-C pressed while it waits. The prompt interrupts its
  * scope, nothing catches it, and the process ends quietly with status 130, the shell's status for an
  * interrupt: no fatal error and no stack trace.

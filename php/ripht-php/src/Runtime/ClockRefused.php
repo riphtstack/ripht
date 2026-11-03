@@ -4,9 +4,24 @@ declare(strict_types=1);
 
 namespace Ripht\Runtime;
 
-/** A deterministic clock setting that cannot be used. */
+/** A clock duration or absolute deadline that cannot be represented safely. */
 final class ClockRefused extends \LogicException
 {
+    public static function duration(string $operation, float $seconds): self
+    {
+        return new self(sprintf('%s needs a finite duration representable as integer nanoseconds; got %s s', $operation, var_export($seconds, true)));
+    }
+
+    public static function nanoseconds(string $operation, int $nanoseconds): self
+    {
+        return new self(sprintf('%s needs a non-negative integer duration; got %d ns', $operation, $nanoseconds));
+    }
+
+    public static function deadlineOverflow(string $operation, int $nowNs, int $delayNs): self
+    {
+        return new self(sprintf('%s would exceed %d ns: %d ns now plus a %d ns delay', $operation, PHP_INT_MAX, $nowNs, $delayNs));
+    }
+
     public static function heldLimit(float $seconds): self
     {
         return new self(sprintf('a held-clock limit must be a positive, finite duration of at least 1 ns; got %s s', var_export($seconds, true)));

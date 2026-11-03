@@ -55,8 +55,10 @@ const EPHEMERAL_LENGTH: usize = 32;
 /// installed secret crosses as that digest and MACs identically.
 pub(crate) const MAX_TRANSFER_LENGTH: usize = 64;
 
-/// The secret the process's natives mint and verify with, set once.
-static INSTALLED: OnceLock<FingerprintSecret> = OnceLock::new();
+#[derive(Debug, Default)]
+pub(crate) struct FingerprintState {
+    installed: OnceLock<FingerprintSecret>,
+}
 
 /// The key the operation-fingerprint natives MAC with.
 ///
@@ -214,8 +216,26 @@ impl std::error::Error for SecretError {
 ///
 /// Returns [`SecretError::AlreadyInstalled`] when a secret is already installed;
 /// the installed secret is unchanged.
-pub(crate) fn install(secret: FingerprintSecret) -> Result<(), SecretError> {
-    install_into(&INSTALLED, secret)
+impl FingerprintState {
+    pub(crate) fn install(&self, secret: FingerprintSecret) -> Result<(), SecretError> {
+        install_into(&self.installed, secret)
+    }
+
+    pub(crate) fn transfer_key(&self) -> Option<Vec<u8>> {
+        self.installed.get().map(FingerprintSecret::transfer_key)
+    }
+
+    fn installed_secret(&self) -> Option<&[u8]> {
+        self.installed.get().map(|secret| secret.bytes.as_slice())
+    }
+
+    pub(crate) fn mint(&self, body: &[u8]) -> Option<String> {
+        mint_with(self.installed_secret(), body)
+    }
+
+    pub(crate) fn verify(&self, body: &[u8], fp: &str) -> VerifyOutcome {
+        verify_with(self.installed_secret(), body, fp)
+    }
 }
 
 fn install_into(
@@ -235,17 +255,6 @@ pub enum VerifyOutcome {
     Invalid,
     /// No secret is installed — mint and verify both refuse (fail-closed).
     SecretUnavailable,
-}
-
-/// The installed secret as the key a fork child is sent, or `None` when no secret
-/// is installed. At most [`MAX_TRANSFER_LENGTH`] bytes.
-pub(crate) fn transfer_key() -> Option<Vec<u8>> {
-    INSTALLED.get().map(FingerprintSecret::transfer_key)
-}
-
-/// The installed secret's bytes, or `None` (fail-closed).
-fn installed_secret() -> Option<&'static [u8]> {
-    INSTALLED.get().map(|secret| secret.bytes.as_slice())
 }
 
 /// HMAC-SHA256(secret, body) as lowercase hex. `new_from_slice` is infallible for
@@ -280,18 +289,6 @@ pub fn verify_with(secret: Option<&[u8]>, body: &[u8], fp: &str) -> VerifyOutcom
     }
 }
 
-/// Mint a fingerprint for `body` under the installed secret, or `None` when no
-/// secret is installed (fail-closed).
-pub fn mint(body: &[u8]) -> Option<String> {
-    mint_with(installed_secret(), body)
-}
-
-/// Verify `fp` against `body` under the installed secret, constant-time and
-/// fail-closed when no secret is installed.
-pub fn verify(body: &[u8], fp: &str) -> VerifyOutcome {
-    verify_with(installed_secret(), body, fp)
-}
-
 #[cfg(test)]
 mod tests {
     #[cfg(unix)]
@@ -303,13 +300,14 @@ mod tests {
 
     const KEY: &[u8] = b"a-test-secret";
 
-    /// No test in this binary installs into the process slot, so the global path
-    /// must refuse: a missing secret is never a default MAC.
+    /// A fresh owner has no secret, so it never falls back to a default MAC.
     #[test]
     fn mint_refuses_when_no_secret_is_installed() {
-        assert_eq!(mint(b"canonical-body"), None);
+        let state = FingerprintState::default();
+
+        assert_eq!(state.mint(b"canonical-body"), None);
         assert_eq!(
-            verify(b"canonical-body", "deadbeef"),
+            state.verify(b"canonical-body", "deadbeef"),
             VerifyOutcome::SecretUnavailable
         );
     }

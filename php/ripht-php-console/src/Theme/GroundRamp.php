@@ -16,5 +16,6 @@ final readonly class GroundRamp
         public Swatch $rule,
         public Swatch $mark,
         public Swatch $accent,
-    ) {}
+    ) {
+    }
 }

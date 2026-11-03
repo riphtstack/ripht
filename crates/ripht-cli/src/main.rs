@@ -30,6 +30,7 @@ mod runtime_args;
 const DEFAULT_PROBE_PATH: &str = "/";
 
 /// Counts the Rust heap so `ripht_process_memory` can report it beside the resident size.
+/// A static because `#[global_allocator]` takes nothing else.
 #[global_allocator]
 static ALLOCATOR: ripht::alloc::CountingAllocator<std::alloc::System> =
     ripht::alloc::CountingAllocator::new(std::alloc::System);
@@ -291,12 +292,12 @@ fn main() -> ExitCode {
     let outcome = run(Cli::parse(), &process);
 
     if let Err(error) = &outcome
-        && let Some(run::SignalExit(signal)) = error.downcast_ref::<run::SignalExit>()
+        && let Some(run::SignalExit(stop)) = error.downcast_ref::<run::SignalExit>()
     {
-        let signal = *signal;
+        let stop = *stop;
 
-        drop(process);
-        exit_by_signal(signal);
+        process.shutdown_by(stop.deadline);
+        exit_by_signal(stop.signal);
     }
 
     let code = exit_code(outcome);

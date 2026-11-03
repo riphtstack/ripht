@@ -254,6 +254,7 @@ final class Context implements ContextContract
             $launch();
         }
         \Fiber::suspend();
+        $launch = null;
 
         /**
          * Every slot is filled by the time the last child resumes us above.
@@ -270,7 +271,8 @@ final class Context implements ContextContract
 
     public function withDeadline(float $seconds): ContextContract
     {
-        $at = $this->scheduler->now() + (int) (max(0.0, $seconds) * 1_000_000_000);
+        $nanoseconds = Scheduler::timerNanoseconds($seconds, 'Context::withDeadline');
+        $at = $this->scheduler->deadlineAfter($nanoseconds, 'Context::withDeadline');
         $min = $this->deadlineAt === null ? $at : min($this->deadlineAt, $at);
         $node = $this->derive($min);
         $node->graceBound = $this->graceBound && $min === $this->deadlineAt;
@@ -287,8 +289,7 @@ final class Context implements ContextContract
         $inherit = Scheduler::currentBindings() ?? throw Unbound::noFiberFor('Context::shielded');
         $caller = \Fiber::getCurrent() ?? throw Unbound::noFiberFor('Context::shielded');
 
-        $now = $this->scheduler->now();
-        $at = $now > PHP_INT_MAX - (int) $ns ? PHP_INT_MAX : $now + (int) $ns;
+        $at = $this->scheduler->deadlineAfter((int) $ns, 'Context::shielded');
         $enclosing = $this->enclosingShieldDeadline();
         $shield = $this->shieldUntil($enclosing === null ? $at : min($enclosing, $at));
         $shield->graceBound = true;
@@ -419,8 +420,18 @@ final class Context implements ContextContract
     /** Cancel this context with a known cause (internal — `parallel` uses SiblingFault). */
     public function cancelWith(CancelCause $cause): void
     {
+        if ($this->cancelled) {
+            return;
+        }
+        if (
+            $cause === CancelCause::Explicit
+            && $this->deadlineAt !== null
+            && $this->scheduler->now() >= $this->deadlineAt
+        ) {
+            $cause = $this->graceBound ? CancelCause::Grace : CancelCause::Deadline;
+        }
         $this->cancelled = true;
-        $this->cancelCause ??= $cause;
+        $this->cancelCause = $cause;
     }
 
     public function cancelled(): bool
@@ -448,18 +459,20 @@ final class Context implements ContextContract
 
     /**
      * WHY this context is cancelled, resolved from the nearest cancelled/deadlined
-     * point in the chain. A deadline (own or inherited) reads as `Deadline`, or as
-     * `Grace` when it is a shield's grace; an ancestor's explicit cancel reads as
-     * `ParentCancel` for a descendant; a `SiblingFault` teardown keeps its cause down
-     * the subtree. The walk stops at a shield, as {@see cancelled} does.
+     * point in the chain. A direct cancel keeps its cause if the same context's deadline
+     * later elapses. A deadline (own or inherited) reads as `Deadline`, or as `Grace`
+     * when it is a shield's grace; an ancestor's explicit cancel reads as `ParentCancel`
+     * for a descendant; a `SiblingFault` teardown keeps its cause down the subtree. The
+     * walk stops at a shield, as {@see cancelled} does.
      */
+    #[\Override]
     public function effectiveCancelCause(): ?CancelCause
     {
-        if ($this->deadlineAt !== null && $this->scheduler->now() >= $this->deadlineAt) {
-            return $this->graceBound ? CancelCause::Grace : CancelCause::Deadline;
-        }
         if ($this->cancelled) {
             return $this->cancelCause ?? CancelCause::Explicit;
+        }
+        if ($this->deadlineAt !== null && $this->scheduler->now() >= $this->deadlineAt) {
+            return $this->graceBound ? CancelCause::Grace : CancelCause::Deadline;
         }
         if ($this->shield) {
             return null;
@@ -868,6 +881,7 @@ final class Context implements ContextContract
             $launch();
         }
         \Fiber::suspend();
+        $launch = null;
 
         /**
          * Every slot is filled by the time the last child resumes us above.
@@ -991,7 +1005,7 @@ final class Context implements ContextContract
             $child->join();
             $completion = new Completed($unwind->value, null, $started, $this->scheduler->now());
         } catch (CancelSignal $signal) {
-            $child->cancel();
+            $child->cancelWith($signal->cause);
             $child->join();
             $completion = new Cancelled($signal->cause, $signal->detail, null, $started, $this->scheduler->now());
         } catch (ReactorFault $fault) {

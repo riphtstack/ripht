@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace Ripht\Console\Render;
 
 use Ripht\Console\Contract\Element;
+use Ripht\Console\Exception\InvalidArgument;
+use Ripht\Console\Validation;
 
 /**
  * A single-choice list: a label, the already-filtered visible items, the active index into them, and
@@ -24,5 +26,14 @@ final class ChoiceList implements Element
         public readonly array $items,
         public readonly int $active,
         public readonly ?string $filter = null,
-    ) {}
+    ) {
+        Validation::utf8('label', $label);
+        Validation::strings('items', $items);
+        if ($filter !== null) {
+            Validation::utf8('filter', $filter);
+        }
+        if ($active < 0 || ($items === [] ? $active !== 0 : $active >= count($items))) {
+            throw InvalidArgument::value('active', 'must index the visible items');
+        }
+    }
 }

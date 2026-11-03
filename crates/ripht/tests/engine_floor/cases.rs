@@ -26,8 +26,8 @@ use ripht::advanced::execution::SapiConfig;
 use ripht::advanced::execution::native;
 use ripht::advanced::execution::native::{ArgInfo, NativeType, PhpValue};
 use ripht::advanced::extension::{
-    DuplexSocket, EngineProcess, FingerprintSecret, ForkBoot, RuntimeFloorExtension,
-    native_functions,
+    DuplexSocket, EngineProcess, EngineProcessError, FingerprintSecret, ForkBoot,
+    RuntimeFloorExtension, native_functions, owned_native_functions,
 };
 use ripht::execution::CliRequest;
 use ripht::extension::{
@@ -47,6 +47,9 @@ const MARKER_ENV: &str = "RIPHT_TEST_FLOOR_MARKER";
 
 /// The duplex endpoint whose handler writes the marker file on EOF.
 const EOF_ENDPOINT: &str = "eof-marker";
+
+/// The duplex endpoint whose handler remains alive after its peer closes.
+const LINGER_ENDPOINT: &str = "linger-after-eof";
 
 /// How long one case subprocess may run.
 const CASE_BOUND: Duration = Duration::from_secs(60);
@@ -105,6 +108,19 @@ const CASES: &[Case] = &[
     (
         "shutdown_closes_duplex_handles_before_exit",
         shutdown_closes_duplex_handles_before_exit,
+    ),
+    (
+        "shutdown_by_spends_only_the_absolute_deadline",
+        shutdown_by_spends_only_the_absolute_deadline,
+    ),
+    (
+        "a_second_enter_is_refused_and_the_natives_keep_the_first_floor",
+        a_second_enter_is_refused_and_the_natives_keep_the_first_floor,
+    ),
+    #[cfg(unix)]
+    (
+        "capability_scope_issues_for_the_floor_natives",
+        capability_scope_issues_for_the_floor_natives,
     ),
     #[cfg(unix)]
     ("start_ignores_sigpipe", start_ignores_sigpipe),
@@ -171,6 +187,16 @@ fn mark_on_eof(endpoint: DuplexSocket) {
     }
 }
 
+fn linger_after_eof(endpoint: DuplexSocket) {
+    let mut sink = Vec::new();
+
+    if let Ok(mut stream) = endpoint.into_std() {
+        let _ = stream.read_to_end(&mut sink);
+    }
+
+    std::thread::sleep(Duration::from_secs(3));
+}
+
 /// Declares `Duplex` and serves [`EOF_ENDPOINT`].
 struct EofMarker;
 
@@ -184,7 +210,10 @@ impl EngineExtension for EofMarker {
     }
 
     fn register(&self, registry: &mut ExtensionRegistry<'_>) -> Result<(), ExtensionError> {
-        registry.duplex()?.endpoint(EOF_ENDPOINT, mark_on_eof)
+        let mut duplex = registry.duplex()?;
+
+        duplex.endpoint(EOF_ENDPOINT, mark_on_eof)?;
+        duplex.endpoint(LINGER_ENDPOINT, linger_after_eof)
     }
 }
 
@@ -217,6 +246,26 @@ impl EngineExtension for OwnedNative {
                 move |_| Ok(PhpValue::from(built_by.as_str())),
             )
         }
+    }
+}
+
+/// The endpoint only the second, refused set registers.
+const SECOND_ENDPOINT: &str = "second-only";
+
+/// Declares `Duplex` and serves [`SECOND_ENDPOINT`].
+struct SecondEndpoint;
+
+impl EngineExtension for SecondEndpoint {
+    fn descriptor(&self) -> ExtensionDescriptor {
+        ExtensionDescriptor::new(
+            ExtensionName::new("floor-test-second").expect("the extension name is valid"),
+            ONE,
+        )
+        .declares(Capability::Duplex)
+    }
+
+    fn register(&self, registry: &mut ExtensionRegistry<'_>) -> Result<(), ExtensionError> {
+        registry.duplex()?.endpoint(SECOND_ENDPOINT, drop)
     }
 }
 
@@ -498,7 +547,11 @@ fn ensure(condition: bool, message: impl FnOnce() -> String) -> CaseResult {
 fn process_run_refuses_when_the_entry_is_not_wired() -> CaseResult {
     let set = extensions();
 
-    native::configure(cli_config(), native_functions(&set))?;
+    native::configure_owned(
+        cli_config(),
+        native_functions(&set),
+        owned_native_functions(&set),
+    )?;
     Engine::start()?;
 
     let value = run_json("echo json_encode(ripht_process_run());")?;
@@ -806,6 +859,109 @@ fn shutdown_closes_duplex_handles_before_exit(process: EngineProcess) -> CaseRes
 
     ensure(marker.exists(), || {
         "shutdown returned with the duplex handle still open".to_string()
+    })
+}
+
+/// `shutdown_by` closes the PHP end, but a handler that stays alive after EOF can
+/// consume only the time left before the one absolute deadline. Consuming the
+/// process must not add `Drop`'s one-second grace afterward.
+fn shutdown_by_spends_only_the_absolute_deadline(process: EngineProcess) -> CaseResult {
+    process.start(cli_config())?;
+
+    let opened = run_json(&format!(
+        "echo json_encode(ripht_duplex_open('{LINGER_ENDPOINT}'));"
+    ))?;
+
+    ensure(opened["ok"] == true, || format!("open refused: {opened}"))?;
+
+    let started = Instant::now();
+    process.shutdown_by(started + Duration::from_millis(50));
+    let elapsed = started.elapsed();
+
+    ensure(elapsed >= Duration::from_millis(25), || {
+        format!("shutdown returned before waiting on the live handler: {elapsed:?}")
+    })?;
+    ensure(elapsed < Duration::from_millis(500), || {
+        format!("shutdown added time after the absolute deadline: {elapsed:?}")
+    })
+}
+
+/// A second `enter` with a set of its own floor is refused, and the natives keep
+/// the first floor: they open the first set's endpoint, refuse the second set's,
+/// and the first process's `shutdown` closes the handle they opened.
+fn a_second_enter_is_refused_and_the_natives_keep_the_first_floor(
+    process: EngineProcess,
+) -> CaseResult {
+    let directory = tempfile::tempdir()?;
+    let marker = directory.path().join("eof.marker");
+
+    // SAFETY: this case process is single-threaded here: no duplex handler has been
+    // spawned yet, and nothing else reads the environment concurrently.
+    unsafe {
+        env::set_var(MARKER_ENV, &marker);
+    }
+
+    let second = ExtensionSet::default()
+        .extension(RuntimeFloorExtension)
+        .extension(SecondEndpoint)
+        .build()?;
+
+    ensure(
+        matches!(
+            EngineProcess::enter(second),
+            Err(EngineProcessError::AlreadyEntered)
+        ),
+        || "a second enter was not refused".to_string(),
+    )?;
+
+    process.start(cli_config())?;
+
+    let opened = run_json(&format!(
+        "echo json_encode(['first' => ripht_duplex_open('{EOF_ENDPOINT}'), 'second' => ripht_duplex_open('{SECOND_ENDPOINT}')]);"
+    ))?;
+
+    ensure(opened["first"]["ok"] == true, || {
+        format!("the first set's endpoint was refused: {opened}")
+    })?;
+    ensure(opened["second"]["reason"] == "unknown_endpoint", || {
+        format!("the second set's endpoint answered: {opened}")
+    })?;
+
+    process.shutdown(SHUTDOWN_GRACE);
+
+    ensure(marker.exists(), || {
+        "the first floor's shutdown left the natives' handle open".to_string()
+    })
+}
+
+#[cfg(unix)]
+fn capability_scope_issues_for_the_floor_natives(process: EngineProcess) -> CaseResult {
+    process.start(cli_config())?;
+
+    let sender = {
+        let scope = process.capability_scope()?;
+        let (sender, receiver) = scope.create_channel()?;
+        let encoded = serde_json::to_string(&sender)?;
+        let notified = run_json(&format!(
+            "echo json_encode(ripht_reactor_notify({encoded}));"
+        ))?;
+
+        ensure(
+            notified["ok"] == true && notified["status"] == "signaled",
+            || format!("the floor native refused its process scope handle: {notified}"),
+        )?;
+        scope.close(&receiver)?;
+        sender
+    };
+
+    let _next = process.capability_scope()?;
+    let encoded = serde_json::to_string(&sender)?;
+    let stale = run_json(&format!(
+        "echo json_encode(ripht_reactor_notify({encoded}));"
+    ))?;
+
+    ensure(stale["reason"] == "stale_handle", || {
+        format!("a handle from the previous execution was not stale: {stale}")
     })
 }
 

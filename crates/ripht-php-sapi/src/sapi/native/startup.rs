@@ -11,6 +11,8 @@ use std::sync::OnceLock;
 use super::{Call, ffi};
 use crate::SapiError;
 
+/// The hook MINIT runs; mirrors PHP's one module startup per process, whose C entry
+/// takes no context.
 static STARTUP_HOOK: OnceLock<extern "C" fn()> = OnceLock::new();
 
 /// Runs `hook` once while the engine starts, inside Ripht's module MINIT and

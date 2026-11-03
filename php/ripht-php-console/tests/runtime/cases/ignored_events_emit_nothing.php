@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-/**
+/*
  * A three-item select given five Downs, a resize and Enter: only the frames that change the view are
  * sent, so the Downs past the last item and the resize send nothing.
  */
@@ -24,7 +24,7 @@ new Runtime()->run(static function (Context $c): void {
             return [];
         }
         $outcomes = $ctx->parallel([
-            static fn (Context $x): mixed => Select::fromEnv($console, 'IGNORE-LIST', [
+            static fn (Context $x): mixed => new Select($console, 'IGNORE-LIST', [
                 new Choice('one', 'one'),
                 new Choice('two', 'two'),
                 new Choice('three', 'three'),

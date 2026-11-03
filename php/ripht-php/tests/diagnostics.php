@@ -40,11 +40,23 @@ $assert = static function (bool $cond, string $label) use (&$failures): void {
     }
 };
 
+$waitFor = static function (callable $condition, string $label) use (&$failures): void {
+    $started = hrtime(true);
+    while (!$condition()) {
+        if ((hrtime(true) - $started) / 1e9 > 2.0) {
+            $failures[] = "timed out waiting for {$label}";
+
+            return;
+        }
+        Time::sleep(0.001);
+    }
+};
+
 /** @return array<string, mixed> */
-$scenario = static function (Runtime $runtime): array {
+$scenario = static function (Runtime $runtime) use ($waitFor): array {
     $r = [];
 
-    $runtime->run(static function (Context $c) use (&$r): void {
+    $runtime->run(static function (Context $c) use (&$r, $waitFor): void {
         $before = $c->diagnostics()->liveBindings;
         $c->spawn(static fn (): null => null);
         $r['root_live_counts_a_spawn_before_it_runs'] = $c->diagnostics()->liveBindings - $before;
@@ -61,13 +73,23 @@ $scenario = static function (Runtime $runtime): array {
             $clean = $unit;
             Time::sleep(0.001);
         });
-        Time::sleep(0.01);
+        $waitFor(
+            static function () use (&$leaky, &$clean): bool {
+                return $leaky instanceof Context
+                    && $clean instanceof Context
+                    && $clean->diagnostics()->liveBindings === 0;
+            },
+            'the short sibling to settle',
+        );
         assert($leaky instanceof Context && $clean instanceof Context);
         $r['leaky_live_while_parked'] = $leaky->diagnostics()->liveBindings;
         $r['sibling_live'] = $clean->diagnostics()->liveBindings;
         $r['root_live_while_parked'] = $c->diagnostics()->liveBindings;
         $gate->send('release');
-        Time::sleep(0.01);
+        $waitFor(
+            static fn (): bool => $leaky->diagnostics()->liveBindings === 0,
+            'the parked child to settle',
+        );
         $r['leaky_live_after_settling'] = $leaky->diagnostics()->liveBindings;
         $r['root_live_after_settling'] = $c->diagnostics()->liveBindings;
 
@@ -91,7 +113,17 @@ $scenario = static function (Runtime $runtime): array {
                 $sum += $i;
             }
         });
-        Time::sleep(0.02);
+        $waitFor(
+            static function () use (&$once, &$looped, &$neverParks): bool {
+                return $once instanceof Context
+                    && $looped instanceof Context
+                    && $neverParks instanceof Context
+                    && $once->diagnostics()->liveBindings === 0
+                    && $looped->diagnostics()->liveBindings === 0
+                    && $neverParks->diagnostics()->liveBindings === 0;
+            },
+            'the wake-count children to settle',
+        );
         assert($once instanceof Context && $looped instanceof Context && $neverParks instanceof Context);
         $r['wakes_slept_once'] = $once->diagnostics()->wakes;
         $r['wakes_looped'] = $looped->diagnostics()->wakes;
@@ -112,17 +144,21 @@ $scenario = static function (Runtime $runtime): array {
 
         $live = null;
         $liveGate = $c->channel(1);
-        $c->spawn(static function (Context $unit) use ($liveGate, &$live): void {
-            $unit->spawn(static function () use ($liveGate): void {
+        $liveReady = $c->channel(1);
+        $c->spawn(static function (Context $unit) use ($liveGate, $liveReady, &$live): void {
+            $unit->spawn(static function () use ($liveGate, $liveReady): void {
                 Time::sleep(0.0005);
                 Time::sleep(0.0005);
+                $liveReady->send('ready');
                 $liveGate->receive();
             });
-            Time::sleep(0.005);
+            $liveReady->receive();
             $live = $unit->diagnostics()->wakes;
             $liveGate->send('release');
         });
-        Time::sleep(0.01);
+        $waitFor(static function () use (&$live): bool {
+            return $live !== null;
+        }, 'the live wake reading');
         $r['wakes_read_while_fibers_live'] = $live;
 
         $rebound = null;
@@ -144,7 +180,12 @@ $scenario = static function (Runtime $runtime): array {
             $rootReads[] = $c->diagnostics()->wakes;
             $rebound = [$during, $unit->diagnostics()->wakes];
         });
-        Time::sleep(0.01);
+        $waitFor(
+            static function () use (&$rebound, &$rootReads): bool {
+                return $rebound !== null && count($rootReads) === 3;
+            },
+            'the rebound wake readings',
+        );
         $r['wakes_rebound_during_and_after'] = $rebound;
         $r['root_wakes_never_decrease_across_rebind'] = count($rootReads) === 3
             && $rootReads[0] <= $rootReads[1] && $rootReads[1] <= $rootReads[2];
@@ -163,7 +204,11 @@ $scenario = static function (Runtime $runtime): array {
         assert($cancelled instanceof Context && $held instanceof Context);
         $cancelled->cancel();
         $held->cancel();
-        Time::sleep(0.001);
+        $waitFor(
+            static fn (): bool => $cancelled->diagnostics()->wakes === 1
+                && $held->diagnostics()->wakes === 1,
+            'the cancelled fibers to wake',
+        );
         $r['wakes_cancelled_sleep'] = $cancelled->diagnostics()->wakes;
         $r['wakes_cancelled_hold'] = $held->diagnostics()->wakes;
 

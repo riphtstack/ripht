@@ -43,7 +43,8 @@ final class Region implements Console
     public function __construct(
         private readonly DuplexConsole $session,
         private readonly Channel $events,
-    ) {}
+    ) {
+    }
 
     /**
      * This region's event channel; subscribing makes this region the focused one. `$ctx` is unused:
@@ -90,6 +91,8 @@ final class Region implements Console
 
     public function brand(): Brand
     {
+        $this->guard();
+
         return $this->session->brand();
     }
 

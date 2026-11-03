@@ -19,7 +19,8 @@ final readonly class Brand
     public function __construct(
         public AccentLadder $accent,
         public MarkGlyphs $marks,
-    ) {}
+    ) {
+    }
 
     /**
      * The neutral placeholder brand — a usable teal accent + the engine's glyph set, matching the

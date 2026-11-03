@@ -24,7 +24,7 @@ use taffy::prelude::{
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-use crate::element::{Direction, Element, Size};
+use crate::element::{Direction, Element, MAX_GAP, Size};
 use crate::human;
 use crate::terminal::Viewport;
 
@@ -39,6 +39,7 @@ pub(crate) fn render(
     children: &[(Size, Element)],
     viewport: Viewport,
 ) {
+    let gap = gap.min(MAX_GAP);
     render_measured(
         out,
         direction,
@@ -62,6 +63,7 @@ pub(crate) fn render_measured(
         return;
     }
 
+    let gap = gap.min(MAX_GAP);
     let width = viewport.width.unwrap_or(UNMEASURED_WIDTH);
     let boxes = boxes(direction, gap, children, width, viewport, measured);
     let cells: Vec<String> = children
@@ -163,12 +165,13 @@ pub(crate) fn natural_lines(
         return 0;
     }
 
+    let gap = gap.min(MAX_GAP);
     let viewport = viewport.with_height(None);
     let width = viewport.width.unwrap_or(UNMEASURED_WIDTH);
 
     match direction {
         Direction::Column => {
-            let lines: usize = children
+            let lines = children
                 .iter()
                 .enumerate()
                 .map(|(index, (size, child))| match size {
@@ -176,9 +179,9 @@ pub(crate) fn natural_lines(
                     Size::Fit => measured.lines(index, child, width, viewport).max(1),
                     Size::Grow(_) => measured.lines(index, child, width, viewport),
                 })
-                .sum();
+                .fold(0_usize, usize::saturating_add);
 
-            lines + gap * (children.len() - 1)
+            lines.saturating_add(gap.saturating_mul(children.len() - 1))
         }
         Direction::Row => {
             // A box at least as tall as its child draws all of the child's lines, so each cell is the
@@ -261,7 +264,7 @@ fn solve(
 ) -> Option<Vec<(usize, usize)>> {
     // Taffy's default tree reserves sixteen nodes, each a full style and layout cache: sized to the
     // leaves and their root instead, a solve allocates a fraction of that.
-    let mut tree: TaffyTree<usize> = TaffyTree::with_capacity(children.len() + 1);
+    let mut tree: TaffyTree<usize> = TaffyTree::with_capacity(children.len().saturating_add(1));
     let leaves = children
         .iter()
         .enumerate()
@@ -458,9 +461,52 @@ pub(crate) fn visible_width(line: &str) -> usize {
 /// the box beside it.
 pub(crate) fn fitted(line: &str, columns: usize) -> String {
     let mut out = String::with_capacity(line.len() + columns);
-    push_fitted(&mut out, line, columns);
+    push_width(&mut out, line, columns, true);
 
     out
+}
+
+/// Constrains every line in `rendered` to `columns`, preserving its newline structure and marking a
+/// cut with `ellipsis` when at least one of its columns is available.
+pub(crate) fn fitted_lines(rendered: String, columns: usize, ellipsis: &str) -> String {
+    if rendered
+        .split('\n')
+        .all(|line| visible_width(line) <= columns)
+    {
+        return rendered;
+    }
+
+    let mut out = String::with_capacity(rendered.len());
+    for segment in rendered.split_inclusive('\n') {
+        let (line, newline) = segment
+            .strip_suffix('\n')
+            .map_or((segment, ""), |line| (line, "\n"));
+        if visible_width(line) > columns {
+            push_clipped(&mut out, line, columns, ellipsis);
+        } else {
+            out.push_str(line);
+        }
+        out.push_str(newline);
+    }
+
+    out
+}
+
+/// Writes a clipped line, reserving its last columns for the selected ellipsis. When the viewport is
+/// narrower than that glyph, its fitting prefix is the only possible width-safe marker.
+fn push_clipped(out: &mut String, line: &str, columns: usize, ellipsis: &str) {
+    let ellipsis_width = visible_width(ellipsis);
+    if ellipsis_width > columns {
+        push_width(out, ellipsis, columns, false);
+
+        return;
+    }
+
+    let content_width = columns - ellipsis_width;
+    if content_width > 0 {
+        push_width(out, line, content_width, false);
+    }
+    out.push_str(ellipsis);
 }
 
 /// Ends the line `out` holds from `start` on: its trailing spaces dropped, then a newline.
@@ -472,6 +518,11 @@ fn end_line(out: &mut String, start: usize) {
 
 /// [`fitted`], written onto the end of `out`.
 fn push_fitted(out: &mut String, line: &str, columns: usize) {
+    push_width(out, line, columns, true);
+}
+
+/// `line` constrained to `columns`, optionally padded to fill the remaining columns.
+fn push_width(out: &mut String, line: &str, columns: usize, pad: bool) {
     let mut used = 0;
     let mut styled = false;
     let mut rest = line;
@@ -493,7 +544,9 @@ fn push_fitted(out: &mut String, line: &str, columns: usize) {
         used += grapheme.width();
         rest = &rest[grapheme.len()..];
     }
-    out.extend(std::iter::repeat_n(' ', columns.saturating_sub(used)));
+    if pad {
+        out.extend(std::iter::repeat_n(' ', columns.saturating_sub(used)));
+    }
 }
 
 /// The escape sequence `text` starts with, if any: a CSI sequence through its final byte, or an
@@ -875,6 +928,31 @@ mod tests {
         );
         assert_eq!(fitted("ab", 4), "ab  ");
         assert_eq!(visible_width("\u{1b}[1;34mdesk\u{1b}[0m"), 4);
+    }
+
+    #[test]
+    fn final_width_pass_preserves_lines_and_resets_cut_styles() {
+        let rendered = "\u{1b}[31mabcdef\u{1b}[0m\nshort\nlast".to_owned();
+        let fitted = fitted_lines(rendered, 4, "...");
+
+        assert_eq!(fitted, "\u{1b}[31ma\u{1b}[0m...\ns...\nlast");
+        assert!(fitted.lines().all(|line| visible_width(line) <= 4));
+        assert_eq!(fitted_lines("abcdef\n".to_owned(), 4, "…"), "abc…\n");
+        assert_eq!(fitted_lines("abcdef\n".to_owned(), 2, "..."), "..\n");
+    }
+
+    #[test]
+    fn direct_layout_gaps_are_clamped() {
+        let children = vec![(Size::Fit, note("a")), (Size::Fit, note("b"))];
+        let lines = natural_lines(
+            Direction::Column,
+            usize::MAX,
+            &children,
+            plain(20, None),
+            &mut Measured::default(),
+        );
+
+        assert_eq!(lines, MAX_GAP + 2);
     }
 
     #[test]

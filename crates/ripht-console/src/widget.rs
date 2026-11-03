@@ -10,6 +10,7 @@
 
 use std::fmt::Write;
 
+use crate::element::MAX_TREE_DEPTH;
 use crate::terminal::Viewport;
 use crate::theme::Glyphs;
 
@@ -34,10 +35,10 @@ const SPINNER_ASCII: [&str; 4] = ["-", "\\", "|", "/"];
 
 /// A spinner: the accent-styled current frame glyph, then the message.
 ///
-/// The caller supplies a monotonic `frame` counter; the engine picks the glyph set for the resolved
-/// [`Glyphs`] and renders `frames[frame % frames.len()]`. The two sets have different lengths, so each
-/// cycles at its own rate — the caller never needs to know which set is in play. The message is body
-/// text and is never repainted.
+/// A direct render supplies a frame snapshot; a console session replaces it from the engine's clock.
+/// The engine picks the glyph set for the resolved [`Glyphs`] and renders
+/// `frames[frame % frames.len()]`. The two sets have different lengths, so each cycles at its own
+/// rate. The message is body text and is never repainted.
 pub(crate) fn render_spinner(out: &mut String, message: &str, frame: usize, viewport: Viewport) {
     let frames: &[&str] = match viewport.theme.glyphs {
         Glyphs::Unicode => &SPINNER_UNICODE,
@@ -413,7 +414,7 @@ pub(crate) fn render_tree(
         } else {
             pick(viewport, TREE_LEAF.0, TREE_LEAF.1)
         };
-        let indent = "  ".repeat(node.depth);
+        let indent = "  ".repeat(node.depth.min(MAX_TREE_DEPTH));
         if index == cursor {
             let _ = writeln!(
                 out,
@@ -792,6 +793,27 @@ mod tests {
 
         // src expanded (v), lib.rs a leaf (-) + active, vendor collapsed (>).
         assert_eq!(out, "  v src\n    - lib.rs\n  > vendor\n");
+    }
+
+    #[test]
+    fn direct_tree_depth_is_clamped_before_indent_allocation() {
+        use crate::element::TreeNode;
+
+        let mut out = String::new();
+        render_tree(
+            &mut out,
+            &[TreeNode {
+                label: "leaf".into(),
+                depth: usize::MAX,
+                expandable: false,
+                expanded: false,
+            }],
+            0,
+            viewport(Glyphs::Ascii, false),
+        );
+
+        assert_eq!(out.matches("  ").count(), MAX_TREE_DEPTH + 1);
+        assert!(out.ends_with("- leaf\n"));
     }
 
     #[test]

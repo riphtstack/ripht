@@ -324,6 +324,19 @@ pointer. The low-level capability and event modules remain available under
 `ripht::internals::process_events` behind `private-process-events` for advanced
 hosts. The typed PHP `Ripht\ProcessEvents` companion is forthcoming.
 
+On Unix, a host that exposes the `ripht_reactor_*` natives opens
+`EngineProcess::capability_scope()` immediately before each PHP execution and
+keeps the returned `CapabilityScope` through request shutdown. `ripht run`, the
+test host, and a re-executed crossing child do this at their execution entry
+points. `run_application_worker_in` opens one per request; a custom `PhpWorker`
+uses `request_scope`. The returned scope issues channels and operates their
+sender, receiver, waiter, watch, and work-token handles against the same runtime
+the floor natives captured. Sender callbacks may use cloned senders from
+serialized carrier threads; receiver and waiter operations remain on the
+execution thread. Nested scopes, wrong-process use, wrong-thread use, callback
+re-entry, unavailable process identity, and exhausted identities return a typed
+`CapabilityError`.
+
 ## Register Rust extensions
 
 These are Rust extensions linked into your binary, not PHP extensions (`ripht ext`
@@ -589,6 +602,25 @@ that closure plus the core extensions PHP registers itself.
 
 ## Inspect and serve a runtime bundle
 
+The `0.3.0-beta.1` source release uses one immutable Git revision for both public Rust crates.
+Read `rust_git_revision` from the release `manifest.json` and use the full 40-character value:
+
+```toml
+[dependencies]
+ripht = { git = "https://github.com/riphtstack/ripht", rev = "<rust_git_revision>", version = "=0.3.0-beta.1" }
+ripht-console = { git = "https://github.com/riphtstack/ripht", rev = "<rust_git_revision>", version = "=0.3.0-beta.1" }
+```
+
+Release preparation builds the two PHP archives, their checksums, and that manifest from a clean
+tree. Two new or empty output directories against the same revision must be byte-identical:
+
+```bash
+cargo xtask package-beta --version 0.3.0-beta.1 --output target/ripht-beta-a
+cargo xtask package-beta --version 0.3.0-beta.1 --output target/ripht-beta-b
+cmp target/ripht-beta-a/ripht-php-0.3.0-beta.1.zip target/ripht-beta-b/ripht-php-0.3.0-beta.1.zip
+cmp target/ripht-beta-a/ripht-php-console-0.3.0-beta.1.zip target/ripht-beta-b/ripht-php-console-0.3.0-beta.1.zip
+```
+
 Install the local CLI package; the installed binary is named `ripht`:
 
 ```bash
@@ -711,6 +743,17 @@ argument bytes. A host can configure `ripht::Engine`, then call
 same command execution with its own output writer. Reflection and extension
 inspection flags (`--rf`, `--rc`, `--re`, `--rz`, and `--ri`) execute through
 Ripht; `--ini`, help, and version still need host-specific output policy.
+
+`ripht run` gives a signal-cancelled PHP run one absolute two-second stop
+window. An embedding host can instead call
+`EngineProcess::observe_signals_for_shutdown()` for the default two-second drain
+and one-second cleanup, or set both with
+`EngineProcess::observe_signals_with_cleanup(drain, cleanup)`, then settle the
+returned `SignalShutdownWatch`; its `SignalShutdown` carries the independently
+bounded drain and cleanup deadlines for `EngineProcess::shutdown_by`. While
+admitted work is still draining, `SignalShutdownWatch::observed_stop()` reads
+the first signal and its already-fixed drain deadline without consuming the
+watch or starting cleanup.
 
 ```bash
 ripht serve --addr 127.0.0.1:8080 --workers 4 .
@@ -867,9 +910,8 @@ cargo doc -p ripht --all-features --locked --offline --no-deps
 
 The workspace is in active migration. The facade, CLI, runtime construction,
 runtime metadata, source intelligence, application planning, execution,
-serving, and worker surfaces described here exist in the current source.
-Installed runtime management, stable Process Events, and the final package
-surface remain roadmap work.
+serving, worker, and source-pinned beta package surfaces described here exist
+in the current source.
 
 Ripht's Rust crates declare the MIT license. This repository does not currently
 distribute a PHP runtime. PHP and extension artifacts supplied by a runtime

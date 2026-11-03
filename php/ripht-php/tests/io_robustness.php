@@ -7,9 +7,9 @@ declare(strict_types=1);
  * library owes. `Io::writeAll` delivers EVERY byte through backpressure (a single
  * `write` under-delivers on a full or non-blocking buffer); `Io::readAll` reassembles
  * to EOF; `Io::readExactly` collects a fixed length or throws on a short stream; the
- * `Clock` helpers scale `nowNs()`. Proven against a LOCAL fixture TCP server (a forked
- * process, plain sockets — it never touches the reactor) that drains SLOWLY, forcing
- * the parent's non-blocking send to hit backpressure and `writeAll` to park and resume.
+ * `Clock` helpers scale `nowNs()`. Proven against a LOCAL fixture TCP server in a
+ * sibling fiber (plain sockets — it never touches the reactor) that drains SLOWLY,
+ * forcing the client's non-blocking send to hit backpressure and `writeAll` to park and resume.
  * No live calls.
  *
  * Run (from php/ripht-php): `composer test` runs every stage; this one alone:
@@ -22,8 +22,10 @@ use Ripht\Clock;
 use Ripht\Contract\Context;
 use Ripht\Io;
 use Ripht\Net;
+use Ripht\Outcome\Completed;
 use Ripht\Runtime\Runtime;
 use Ripht\Runtime\Scheduler;
+use Ripht\Time;
 
 $failures = [];
 $assert = static function (bool $cond, string $label) use (&$failures): void {
@@ -32,61 +34,111 @@ $assert = static function (bool $cond, string $label) use (&$failures): void {
     }
 };
 
-/**
- * Fork a local fixture TCP server: accept one connection, read EXACTLY `$bodyLen`
- * bytes (draining `$drainDelayUs` between 64 KiB reads to throttle the peer and
- * force backpressure on the writer), then echo back the first `$echoLen` bytes and
- * close. `$echoLen < $bodyLen` produces a short stream for the EOF-throw case.
- * Returns [pid, port]. Plain sockets only — the child never touches the reactor.
- *
- * @return array{0: int, 1: int}
- */
-$startFixture = static function (int $bodyLen, int $echoLen, int $drainDelayUs) use ($assert): array {
+const IO_FIXTURE_PATIENCE_SECONDS = 8.0;
+
+/** @return array{0: resource, 1: int} */
+$listen = static function (): array {
     $server = stream_socket_server('tcp://127.0.0.1:0', $errno, $errstr);
     if ($server === false) {
-        $assert(false, "fixture listen failed: {$errstr}");
-
-        return [0, 0];
+        throw new RuntimeException("fixture listen failed: {$errstr}");
     }
-    $name = stream_socket_get_name($server, false);
-    $port = (int) substr((string) $name, (int) strrpos((string) $name, ':') + 1);
 
-    $pid = pcntl_fork();
-    if ($pid === 0) {
-        $conn = stream_socket_accept($server, 5.0);
-        if ($conn !== false) {
-            stream_set_blocking($conn, true);
-            $got = '';
-            while (strlen($got) < $bodyLen) {
-                $want = min(65536, $bodyLen - strlen($got));
-                $chunk = fread($conn, $want);
-                if ($chunk === false || $chunk === '') {
-                    /** Peer closed early — echo whatever arrived. */
-                    break;
-                }
-                $got .= $chunk;
-                if ($drainDelayUs > 0) {
-                    usleep($drainDelayUs);
-                }
-            }
-            $out = substr($got, 0, $echoLen);
-            $sent = 0;
-            while ($sent < strlen($out)) {
-                $n = fwrite($conn, substr($out, $sent));
-                if ($n === false || $n === 0) {
-                    break;
-                }
-                $sent += $n;
-            }
-            fclose($conn);
+    $name = (string) stream_socket_get_name($server, false);
+
+    return [$server, (int) substr($name, (int) strrpos($name, ':') + 1)];
+};
+
+$readable = static function ($stream): bool {
+    $read = [$stream];
+    $write = null;
+    $except = null;
+
+    return stream_select($read, $write, $except, 0) === 1;
+};
+
+$writable = static function ($stream): bool {
+    $read = null;
+    $write = [$stream];
+    $except = null;
+
+    return stream_select($read, $write, $except, 0) === 1;
+};
+
+$accept = static function ($server) use ($readable) {
+    $started = hrtime(true);
+    while (!$readable($server)) {
+        if ((hrtime(true) - $started) / 1e9 > IO_FIXTURE_PATIENCE_SECONDS) {
+            throw new RuntimeException('no fixture connection arrived');
         }
-        /** No PHP shutdown in the fixture fork. */
-        posix_kill(posix_getpid(), SIGKILL);
+        Time::sleep(0.002);
     }
-    /** Parent's listener copy; the fixture child keeps its own. */
-    fclose($server);
+    $connection = stream_socket_accept($server, 0.0);
+    if ($connection === false) {
+        throw new RuntimeException('fixture accept failed');
+    }
 
-    return [$pid, $port];
+    return $connection;
+};
+
+/** @return array{received: int, sent: int} */
+$serve = static function ($server, int $bodyLen, int $echoLen, int $drainDelayUs) use ($accept, $readable, $writable): array {
+    $connection = $accept($server);
+    try {
+        stream_set_blocking($connection, false);
+        $received = '';
+        $started = hrtime(true);
+        while (strlen($received) < $bodyLen) {
+            if ((hrtime(true) - $started) / 1e9 > IO_FIXTURE_PATIENCE_SECONDS) {
+                throw new RuntimeException('the fixture request never arrived');
+            }
+            if (!$readable($connection)) {
+                Time::sleep(0.002);
+
+                continue;
+            }
+            $chunk = fread($connection, min(65536, $bodyLen - strlen($received)));
+            if ($chunk === false || ($chunk === '' && feof($connection))) {
+                throw new RuntimeException('the fixture request ended early');
+            }
+            if ($chunk === '') {
+                Time::sleep(0.002);
+
+                continue;
+            }
+            $received .= $chunk;
+            if ($drainDelayUs > 0) {
+                Time::sleep($drainDelayUs / 1_000_000);
+            }
+        }
+
+        $output = substr($received, 0, $echoLen);
+        $sent = 0;
+        $started = hrtime(true);
+        while ($sent < strlen($output)) {
+            if ((hrtime(true) - $started) / 1e9 > IO_FIXTURE_PATIENCE_SECONDS) {
+                throw new RuntimeException('the fixture response never drained');
+            }
+            if (!$writable($connection)) {
+                Time::sleep(0.002);
+
+                continue;
+            }
+            $written = fwrite($connection, substr($output, $sent));
+            if ($written === false) {
+                throw new RuntimeException('the fixture response write failed');
+            }
+            if ($written === 0) {
+                Time::sleep(0.002);
+
+                continue;
+            }
+            $sent += $written;
+        }
+
+        return ['received' => strlen($received), 'sent' => $sent];
+    } finally {
+        fclose($connection);
+    }
 };
 
 /** A byte-exact, non-trivial payload of `$len` bytes (deterministic, non-repeating enough to catch reorder/loss). */
@@ -99,9 +151,20 @@ $makePayload = static function (int $len): string {
     return substr($block, 0, $len);
 };
 
-/** Drive one client work through the host on a real socket to a fresh fixture. */
-$run = static function (callable $work): void {
-    new Runtime()->run(static fn (Context $c): array => $c->parallel([$work]));
+/**
+ * @param callable(Context, int): void $work
+ * @return list<\Ripht\Contract\Completion>
+ */
+$run = static function (int $bodyLen, int $echoLen, int $drainDelayUs, callable $work) use ($listen, $serve): array {
+    [$server, $port] = $listen();
+    try {
+        return new Runtime()->run(static fn (Context $c): array => $c->withDeadline(IO_FIXTURE_PATIENCE_SECONDS)->parallel([
+            static fn (Context $x): mixed => $work($x, $port),
+            static fn (Context $x): array => $serve($server, $bodyLen, $echoLen, $drainDelayUs),
+        ]));
+    } finally {
+        fclose($server);
+    }
 };
 
 /**
@@ -112,9 +175,8 @@ $run = static function (callable $work): void {
  *    byte-exact 2 MiB round-trip IS the proof the loop delivers every byte.
  */
 $body1 = $makePayload(2 * 1024 * 1024);
-[$pid1, $port1] = $startFixture(strlen($body1), strlen($body1), 200);
-$run(static function (Context $x) use ($assert, $body1, $port1): void {
-    $h = Net::connect('127.0.0.1', $port1);
+$case1 = $run(strlen($body1), strlen($body1), 200, static function (Context $x, int $port) use ($assert, $body1): void {
+    $h = Net::connect('127.0.0.1', $port);
     try {
         $written = Io::writeAll($h, $body1);
         $assert($written === strlen($body1), "writeAll returns the full length ({$written} of " . strlen($body1) . ')');
@@ -126,13 +188,17 @@ $run(static function (Context $x) use ($assert, $body1, $port1): void {
         Scheduler::current()->closeHandle($h);
     }
 });
-pcntl_waitpid($pid1, $status1);
+$assert(
+    $case1[1] instanceof Completed
+        && is_array($case1[1]->value)
+        && $case1[1]->value === ['received' => strlen($body1), 'sent' => strlen($body1)],
+    'the non-blocking fixture received and echoed every case 1 byte',
+);
 
 /** 2) readExactly collects a fixed length across several parks (no over- or under-read). */
 $body2 = $makePayload(256 * 1024);
-[$pid2, $port2] = $startFixture(strlen($body2), strlen($body2), 100);
-$run(static function (Context $x) use ($assert, $body2, $port2): void {
-    $h = Net::connect('127.0.0.1', $port2);
+$case2 = $run(strlen($body2), strlen($body2), 100, static function (Context $x, int $port) use ($assert, $body2): void {
+    $h = Net::connect('127.0.0.1', $port);
     try {
         Io::writeAll($h, $body2);
         $exact = Io::readExactly($h, strlen($body2));
@@ -143,15 +209,19 @@ $run(static function (Context $x) use ($assert, $body2, $port2): void {
         Scheduler::current()->closeHandle($h);
     }
 });
-pcntl_waitpid($pid2, $status2);
+$assert(
+    $case2[1] instanceof Completed
+        && is_array($case2[1]->value)
+        && $case2[1]->value === ['received' => strlen($body2), 'sent' => strlen($body2)],
+    'the non-blocking fixture received and echoed every case 2 byte',
+);
 
 /** 3) readExactly throws on EOF before the requested length (short stream is a real error). */
 $body3 = $makePayload(64 * 1024);
 /** Fixture echoes back only half, then closes. */
 $echo3 = 32 * 1024;
-[$pid3, $port3] = $startFixture(strlen($body3), $echo3, 0);
-$run(static function (Context $x) use ($assert, $body3, $echo3, $port3): void {
-    $h = Net::connect('127.0.0.1', $port3);
+$case3 = $run(strlen($body3), $echo3, 0, static function (Context $x, int $port) use ($assert, $body3): void {
+    $h = Net::connect('127.0.0.1', $port);
     try {
         Io::writeAll($h, $body3);
         try {
@@ -169,7 +239,12 @@ $run(static function (Context $x) use ($assert, $body3, $echo3, $port3): void {
         Scheduler::current()->closeHandle($h);
     }
 });
-pcntl_waitpid($pid3, $status3);
+$assert(
+    $case3[1] instanceof Completed
+        && is_array($case3[1]->value)
+        && $case3[1]->value === ['received' => strlen($body3), 'sent' => $echo3],
+    'the non-blocking fixture sent the configured short case 3 response',
+);
 
 /** 4) readExactly guards a negative length before it ever touches a handle. */
 try {

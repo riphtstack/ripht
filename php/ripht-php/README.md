@@ -61,7 +61,21 @@ php/ripht-php/
   bin/ripht · tests/bin/test-host                      hosts built by `cargo xtask php-runtime` (not in VCS)
 ```
 
-## Running it
+## Installing the source-pinned beta
+
+The release directory contains both PHP archives, `SHA256SUMS`, and `manifest.json`. Verify the
+checksums, register that directory as a Composer artifact repository, then require the exact beta:
+
+```bash
+(cd /path/to/ripht-beta && shasum -a 256 -c SHA256SUMS)
+composer config repositories.ripht artifact /path/to/ripht-beta
+composer require ripht/ripht-php:0.3.0-beta.1
+```
+
+The archive's root `composer.json` declares `version: 0.3.0-beta.1`; `SOURCE.json` names the exact
+Git commit. Installation does not require a Ripht checkout or a Composer path repository.
+
+## Developing it
 
 PHP floor **8.4+**. The library statically links a Ripht PHP build; the `ripht` host registers the
 `ripht_*` native contract (the floor lives in `crates/ripht`).

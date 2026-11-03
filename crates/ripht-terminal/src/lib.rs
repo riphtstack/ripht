@@ -36,7 +36,8 @@ pub use facts::{
 pub use feed::{EventReceiver, EventSender, PublishError, ReceiveError, event_feed};
 pub use input::{
     KeyboardEnhancementFlags, TerminalInput, TerminalInputConfig, TerminalInputError,
-    TerminalInputModes, TerminalInputState, UnsupportedInputMode,
+    TerminalInputModes, TerminalInputState, TerminalInputWait, TerminalInputWaker,
+    UnsupportedInputMode,
 };
 #[cfg(unix)]
 pub use output::DRAIN_BOUND;
