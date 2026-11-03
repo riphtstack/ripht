@@ -179,7 +179,12 @@ pub struct SapiConfig {
     pub phpinfo_as_text: bool,
     /// Explicit `php.ini` path or directory, like `PHPRC`.
     pub ini_path: Option<String>,
-    /// Path PHP reports as the executable location (`PHP_BINARY`).
+    /// Path PHP reports as the executable location (`PHP_BINARY`), as given.
+    ///
+    /// It must name an executable file (on Windows, an existing one), else
+    /// `PHP_BINARY` is empty, and PHP looks for `php.ini` beside the file it
+    /// resolves to. Unlike stock PHP, symlinks in the reported path are kept:
+    /// a `php` symlink to the host stays `php`.
     pub executable_location: Option<String>,
     /// Register the per-function tracer at engine startup. Default: `false`.
     ///
@@ -427,7 +432,8 @@ impl SapiConfig {
         self
     }
 
-    /// Sets the path PHP reports as `PHP_BINARY`.
+    /// Sets the path PHP reports as `PHP_BINARY`; see
+    /// [`executable_location`](Self::executable_location).
     #[must_use]
     pub fn executable_location(mut self, path: impl Into<String>) -> Self {
         self.executable_location = Some(path.into());

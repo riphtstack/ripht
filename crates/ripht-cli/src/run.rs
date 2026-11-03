@@ -1,11 +1,11 @@
 //! PHP-compatible execution through the Ripht facade.
 
 use std::error::Error;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::fmt;
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::Args;
@@ -49,7 +49,111 @@ pub(super) fn execute(
         )
         .into());
     }
-    execute_arguments(&args.arguments, process)
+    let argv0 = std::env::args_os().next().unwrap_or_default();
+    execute_arguments(&args.arguments, Invocation::Run(&argv0), process)
+}
+
+/// How php-cli's arguments reached `ripht`.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Invocation<'a> {
+    /// `ripht run ARGS`; `argv0` as invoked.
+    Run(&'a OsStr),
+    /// `ripht` under a php name (see [`named_php`]); `argv0` as invoked.
+    Php(&'a OsStr),
+}
+
+impl Invocation<'_> {
+    /// The command name usage shows. php names itself by the base name it
+    /// was run as when that was a path, and `php` otherwise.
+    fn program(self) -> String {
+        match self {
+            Self::Run(_) => "ripht run".to_string(),
+            Self::Php(argv0) if Path::new(argv0).components().count() > 1 => Path::new(argv0)
+                .file_name()
+                .unwrap_or(argv0)
+                .to_string_lossy()
+                .into_owned(),
+            Self::Php(_) => "php".to_string(),
+        }
+    }
+
+    /// The path `PHP_BINARY` names. Under a php name it is the path as
+    /// invoked, which runs this binary as php again; under `ripht run`, a
+    /// `php` beside the binary that resolves to it, else the binary itself.
+    fn php_binary(self) -> io::Result<PathBuf> {
+        let executable = std::env::current_exe()?;
+        Ok(match self {
+            Self::Php(argv0) => invoked_path(argv0).unwrap_or(executable),
+            Self::Run(argv0) => sibling_php(argv0, &executable).unwrap_or(executable),
+        })
+    }
+}
+
+/// Whether `argv0` names php: `php`, or `php` and a version such as `php8.5`
+/// or `php85`, in any case, since case-insensitive file systems run `PHP` as
+/// `php`. `phpunit` and `php-cgi` are not.
+pub(super) fn named_php(argv0: &OsStr) -> bool {
+    let Some(name) = Path::new(argv0).file_name().and_then(OsStr::to_str) else {
+        return false;
+    };
+    let name = name.to_ascii_lowercase();
+    let name = if cfg!(windows) {
+        name.strip_suffix(".exe").unwrap_or(&name)
+    } else {
+        &name
+    };
+    name.strip_prefix("php").is_some_and(|version| {
+        version
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || byte == b'.')
+    })
+}
+
+/// `argv0` as a path, found on `PATH` when it names no directory, as
+/// php's `php_binary_init` finds it, but with its symlinks kept.
+fn invoked_path(argv0: &OsStr) -> Option<PathBuf> {
+    let invoked = Path::new(argv0);
+    if invoked.components().count() > 1 {
+        return std::path::absolute(invoked).ok();
+    }
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .map(|directory| directory.join(invoked))
+        .find(|candidate| runs(candidate))
+        .and_then(|candidate| std::path::absolute(candidate).ok())
+}
+
+/// Whether `path` is a file this process can run, as php's `X_OK` check asks.
+fn runs(path: &Path) -> bool {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        metadata.is_file()
+    }
+}
+
+/// A `php` that resolves to the binary, beside it as invoked, as the OS
+/// reports it, or as resolved. Linux reports the resolved path, so the
+/// invoked directory is searched first.
+fn sibling_php(argv0: &OsStr, executable: &Path) -> Option<PathBuf> {
+    let resolved = std::fs::canonicalize(executable).ok()?;
+    let name = format!("php{}", std::env::consts::EXE_SUFFIX);
+    let invoked = invoked_path(argv0);
+    [
+        invoked.as_deref().and_then(Path::parent),
+        executable.parent(),
+        resolved.parent(),
+    ]
+    .into_iter()
+    .flatten()
+    .map(|directory| directory.join(&name))
+    .find(|candidate| std::fs::canonicalize(candidate).is_ok_and(|target| target == resolved))
 }
 
 /// `php -l a.php b.php`: php lints each script in a request of its own, says
@@ -99,31 +203,37 @@ fn could_not_open(name: &[u8]) -> ExitCode {
     ExitCode::from(1)
 }
 
-/// The command name `ripht run`'s usage text shows.
-const PROGRAM: &str = "ripht run";
-
 /// Runs php-cli's `arguments`, as `php` would: its usage for `-h`, its own
 /// messages for refused options, and the program's exit status otherwise.
 pub(super) fn execute_arguments(
     arguments: &[OsString],
+    invocation: Invocation<'_>,
     process: &EngineProcess,
 ) -> Result<ExitCode, Box<dyn Error>> {
-    if arguments.first().is_some_and(|first| {
-        first == "--config" || first.as_encoded_bytes().starts_with(b"--config=")
-    }) {
+    let program = invocation.program();
+    if matches!(invocation, Invocation::Run(_))
+        && arguments.first().is_some_and(|first| {
+            first == "--config" || first.as_encoded_bytes().starts_with(b"--config=")
+        })
+    {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "ripht run accepts PHP -c for php.ini; Ripht --config applies to application commands",
         )
         .into());
     }
-    let command = match Command::parse_with_trace(arguments) {
+    // Ripht's trace options belong to `ripht run`; php does not know them.
+    let parsed = match invocation {
+        Invocation::Run(_) => Command::parse_with_trace(arguments),
+        Invocation::Php(_) => Command::parse(arguments),
+    };
+    let command = match parsed {
         Ok(command) => command,
         Err(CommandParseError::Option(error)) => {
             let mut stderr = io::stderr().lock();
             let _ = stderr.write_all(&error.message());
             let _ = stderr.write_all(b"\n");
-            print!("{}", command::usage(PROGRAM));
+            print!("{}", command::usage(&program));
             return Ok(ExitCode::from(1));
         }
         Err(CommandParseError::Parameter(message)) => {
@@ -133,7 +243,7 @@ pub(super) fn execute_arguments(
         Err(error) => return Err(error.into()),
     };
     if command.action == CommandAction::Help {
-        print!("{}", command::usage(PROGRAM));
+        print!("{}", command::usage(&program));
         return Ok(ExitCode::SUCCESS);
     }
     let Command {
@@ -143,7 +253,7 @@ pub(super) fn execute_arguments(
     } = command;
     let trace = startup.trace.take();
     let trace_enabled = trace.is_some();
-    let startup = configure(startup, trace_enabled)?;
+    let startup = configure(startup, trace_enabled, invocation.php_binary()?)?;
     // php-cli takes the argument area for its process title once it has read
     // its arguments. Refused while another thread runs, and then
     // `cli_set_process_title()` warns, as on a platform without a title.
@@ -273,16 +383,17 @@ pub(super) fn directory_fork_boot(directory: &Path) -> Option<ForkBoot> {
     autoload.is_file().then(|| ForkBoot::autoload(autoload))
 }
 
-fn configure(startup: CommandStartup, trace_enabled: bool) -> Result<SapiConfig, Box<dyn Error>> {
-    let executable = std::env::current_exe()?
-        .into_os_string()
-        .into_string()
-        .map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "PHP executable path is not UTF-8",
-            )
-        })?;
+fn configure(
+    startup: CommandStartup,
+    trace_enabled: bool,
+    php_binary: PathBuf,
+) -> Result<SapiConfig, Box<dyn Error>> {
+    let executable = php_binary.into_os_string().into_string().map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "PHP executable path is not UTF-8",
+        )
+    })?;
     // Stock php-cli leaves both error switches below php.ini: `display_errors`
     // on and `log_errors` off, so each diagnostic prints once, on stdout. The
     // SAPI's entries turn both on above php.ini, which would print every
@@ -407,4 +518,54 @@ fn render_trace(writer: &mut impl Write, trace: &FunctionTrace) -> io::Result<()
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn php_names_are_php_and_a_version() {
+        for name in [
+            "php",
+            "php8",
+            "php8.5",
+            "php85",
+            "/usr/local/bin/php8.5",
+            "bin/php",
+            "PHP",
+            "Php8.5",
+        ] {
+            assert!(named_php(OsStr::new(name)), "{name}");
+        }
+        for name in [
+            "phpunit",
+            "php-cgi",
+            "php8.5-fpm",
+            "ripht",
+            "",
+            "/",
+            "xphp",
+            "phpize",
+        ] {
+            assert!(!named_php(OsStr::new(name)), "{name}");
+        }
+    }
+
+    #[test]
+    fn usage_names_the_command_as_invoked() {
+        assert_eq!(Invocation::Run(OsStr::new("ripht")).program(), "ripht run");
+        assert_eq!(
+            Invocation::Php(OsStr::new("/opt/bin/php8.5")).program(),
+            "php8.5"
+        );
+        assert_eq!(Invocation::Php(OsStr::new("php8.5")).program(), "php");
+    }
+
+    #[test]
+    fn an_invoked_path_with_a_directory_is_kept_unresolved() {
+        let invoked = invoked_path(OsStr::new("bin/php")).expect("a path");
+        assert_eq!(invoked, std::env::current_dir().unwrap().join("bin/php"));
+        assert!(invoked_path(OsStr::new("ripht-no-such-command-on-path")).is_none());
+    }
 }

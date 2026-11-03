@@ -349,12 +349,22 @@ fn serve_as_worker(process: &EngineProcess) -> Result<(), Box<dyn Error>> {
     Ok(ripht::run_application_worker_in(process)?)
 }
 
-/// `ripht run` takes php-cli's arguments and reads them as php does, which
-/// clap cannot: it would take `-h` and a leading `--` for itself.
+/// `ripht run`, and `ripht` under a php name, take php-cli's arguments and
+/// read them as php does, which clap cannot: it would take `-h` and a leading
+/// `--` for itself.
 fn dispatch(process: &EngineProcess) -> Result<ExitCode, Box<dyn Error>> {
     let arguments: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if let Some(argv0) = arguments.first()
+        && run::named_php(argv0)
+    {
+        return run::execute_arguments(&arguments[1..], run::Invocation::Php(argv0), process);
+    }
     if arguments.get(1).is_some_and(|command| command == "run") {
-        return run::execute_arguments(&arguments[2..], process);
+        return run::execute_arguments(
+            &arguments[2..],
+            run::Invocation::Run(&arguments[0]),
+            process,
+        );
     }
     run(Cli::parse_from(arguments), process)
 }

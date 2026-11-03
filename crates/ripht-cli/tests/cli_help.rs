@@ -33,6 +33,10 @@ fn help_surfaces_are_stable() {
         include_str!("snapshots/cli/runtime-list.txt"),
     );
     assert_help(
+        &["runtime", "link-php", "--help"],
+        include_str!("snapshots/cli/runtime-link-php.txt"),
+    );
+    assert_help(
         &["runtime", "install", "--help"],
         include_str!("snapshots/cli/runtime-install.txt"),
     );

@@ -1,0 +1,12 @@
+Link `DIR/php` to this binary, so `php` runs it as php-cli
+
+Usage: ripht runtime link-php [OPTIONS] <DIR>
+
+Arguments:
+  <DIR>  Directory that receives the `php` symlink
+
+Options:
+      --config <PATH>                  Configuration file; otherwise discover ripht.toml for this command
+      --runtime-store <RUNTIME_STORE>  Runtime store directory
+      --json                           Emit machine-readable output
+  -h, --help                           Print help

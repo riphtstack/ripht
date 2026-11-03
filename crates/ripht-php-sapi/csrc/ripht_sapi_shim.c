@@ -620,6 +620,46 @@ void ripht_sapi_ini_defaults(HashTable *configuration_hash) {
     ripht_sapi_apply_ini_defaults(configuration_hash);
 }
 
+/* The executable location as given, for `ripht_sapi_publish_php_binary`; a
+ * process-lifetime string set before module startup. */
+static const char *ripht_php_binary;
+
+void ripht_sapi_set_php_binary(const char *path) {
+    ripht_php_binary = path;
+}
+
+/* `PHP_BINARY` and `PG(php_binary)` take the executable location as given. PHP
+ * resolves its symlinks (`php_binary_init`); a php-named symlink to the host
+ * must keep its name, so that running PHP_BINARY reaches the host as php again.
+ *
+ * Called from the Ripht module's MINIT: after `register_main_symbols` and the
+ * php.ini search, which keeps looking beside the resolved file, and before
+ * opcache's preload, which compiles against the final value. The string is
+ * interned for the process, as PHP's own is. Applied only when PHP accepted the
+ * location: on Unix `php_binary_init` leaves `PG(php_binary)` NULL for a
+ * location that is not an executable file; on Windows it ignores the location,
+ * so the file must exist. */
+void ripht_sapi_publish_php_binary(void) {
+    const char *path = ripht_php_binary;
+    if (path == NULL || PG(php_binary) == NULL) {
+        return;
+    }
+#ifdef PHP_WIN32
+    if (VCWD_ACCESS(path, F_OK) != 0) {
+        return;
+    }
+#endif
+    zend_constant *constant = zend_hash_str_find_ptr(EG(zend_constants), ZEND_STRL("PHP_BINARY"));
+    if (constant == NULL || Z_TYPE(constant->value) != IS_STRING) {
+        return;
+    }
+    zend_string *previous = Z_STR(constant->value);
+    ZVAL_INTERNED_STR(&constant->value, zend_string_init_interned(path, strlen(path), true));
+    zend_string_release_ex(previous, true);
+    pefree(PG(php_binary), true);
+    PG(php_binary) = pestrdup(path, true);
+}
+
 void ripht_sapi_set_skip_shebang(uint8_t skip) {
     CG(skip_shebang) = skip != 0;
 }

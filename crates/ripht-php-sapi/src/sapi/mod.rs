@@ -774,6 +774,8 @@ impl RiphtSapi {
                 {
                     ffi::sapi_module.executable_location =
                         executable_location.as_ptr() as *mut _;
+                    // `executable_location` is leaked for the process.
+                    ffi::ripht_sapi_set_php_binary(executable_location.as_ptr());
                 }
 
                 ffi::sapi_module.additional_functions = resolved

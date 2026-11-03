@@ -1003,6 +1003,9 @@ unsafe extern "C" {
     pub fn ripht_builtin_function_entries() -> *const zend_function_entry;
     /// php-cli's `dl` and process-title functions, ending in `ZEND_FE_END`.
     pub fn ripht_cli_function_entries() -> *const zend_function_entry;
+    /// The path `PHP_BINARY` reads as given, published from MINIT; set before
+    /// module startup, with process lifetime.
+    pub fn ripht_sapi_set_php_binary(path: *const c_char);
     /// Whether each request defines `PHP_CLI_PROCESS_TITLE`.
     pub fn ripht_cli_request_constants(enabled: c_int);
     /// Hands php-src's ps_title.c the process's argv once; whether the process

@@ -51,6 +51,10 @@ pub(crate) fn execute(args: RuntimeArgs, config_file: Option<&Path>) -> Result<(
         json,
         command,
     } = args;
+    // A link needs no store.
+    if let Some(RuntimeCommand::LinkPhp(args)) = &command {
+        return link_php(json, label, &args.directory);
+    }
     let session = Session::open(label, json, runtime_store, config_file)?;
 
     match command {
@@ -61,7 +65,97 @@ pub(crate) fn execute(args: RuntimeArgs, config_file: Option<&Path>) -> Result<(
         Some(RuntimeCommand::Use(args)) => session.select(&args.selector),
         Some(RuntimeCommand::Show(args)) => session.show(args.selector.as_deref(), args.verify),
         Some(RuntimeCommand::Gc(args)) => session.gc(args.dry_run),
+        Some(RuntimeCommand::LinkPhp(_)) => unreachable!("linked before the store opens"),
     }
+}
+
+#[derive(Serialize)]
+struct PhpLink {
+    link: PathBuf,
+    target: PathBuf,
+    created: bool,
+}
+
+/// Makes `directory/php` a symlink to this binary. A link that already
+/// resolves to it is kept; any other file there is refused and left alone.
+fn link_php(json: bool, label: &'static str, directory: &Path) -> Result<(), Box<dyn Error>> {
+    let failed = |code, message: String| command_error(json, label, code, Some("link"), message);
+    let target = std::env::current_exe()
+        .and_then(std::fs::canonicalize)
+        .map_err(|error| {
+            failed(
+                "link_failed",
+                format!("cannot resolve this binary: {error}"),
+            )
+        })?;
+    let link = std::path::absolute(directory.join("php")).map_err(|error| {
+        failed(
+            "link_failed",
+            format!("cannot resolve {}: {error}", directory.display()),
+        )
+    })?;
+
+    let created = match std::fs::symlink_metadata(&link) {
+        Ok(_) if std::fs::canonicalize(&link).is_ok_and(|resolved| resolved == target) => false,
+        // A link left by an earlier binary that has since moved.
+        Ok(metadata) if metadata.file_type().is_symlink() && !link.exists() => {
+            std::fs::remove_file(&link)
+                .and_then(|()| std::os::unix::fs::symlink(&target, &link))
+                .map_err(|error| {
+                    failed(
+                        "link_failed",
+                        format!("cannot relink {}: {error}", link.display()),
+                    )
+                })?;
+            true
+        }
+        Ok(_) => {
+            return Err(failed(
+                "link_exists",
+                format!(
+                    "{} exists and does not run {}",
+                    link.display(),
+                    target.display()
+                ),
+            ));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            std::os::unix::fs::symlink(&target, &link).map_err(|error| {
+                failed(
+                    "link_failed",
+                    format!("cannot link {}: {error}", link.display()),
+                )
+            })?;
+            true
+        }
+        Err(error) => {
+            return Err(failed(
+                "link_failed",
+                format!("cannot read {}: {error}", link.display()),
+            ));
+        }
+    };
+
+    let text = if created {
+        format!("linked {} -> {}", link.display(), target.display())
+    } else {
+        format!("{} already runs {}", link.display(), target.display())
+    };
+    if json {
+        emit_json_response(
+            label,
+            true,
+            Some(&PhpLink {
+                link,
+                target,
+                created,
+            }),
+            None,
+        )?;
+    } else {
+        println!("{text}");
+    }
+    Ok(())
 }
 
 impl Session {

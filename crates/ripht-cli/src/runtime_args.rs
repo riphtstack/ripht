@@ -58,6 +58,8 @@ pub(crate) enum RuntimeCommand {
     Show(ShowArgs),
     /// Delete every generation that is neither current nor in use.
     Gc(GcArgs),
+    /// Link `DIR/php` to this binary, so `php` runs it as php-cli.
+    LinkPhp(LinkPhpArgs),
 }
 
 impl RuntimeCommand {
@@ -70,6 +72,7 @@ impl RuntimeCommand {
             Self::Use(_) => "runtime.use",
             Self::Show(_) => "runtime.show",
             Self::Gc(_) => "runtime.gc",
+            Self::LinkPhp(_) => "runtime.link_php",
         }
     }
 }
@@ -158,4 +161,11 @@ pub(crate) struct GcArgs {
     /// Report what would be deleted and change nothing.
     #[arg(long)]
     pub(crate) dry_run: bool,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct LinkPhpArgs {
+    /// Directory that receives the `php` symlink.
+    #[arg(value_name = "DIR")]
+    pub(crate) directory: PathBuf,
 }

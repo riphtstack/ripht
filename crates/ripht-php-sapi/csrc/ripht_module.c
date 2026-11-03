@@ -36,6 +36,7 @@
 #include "ripht_tracer.h"
 
 void ripht_cli_register_request_constants(void);
+void ripht_sapi_publish_php_binary(void);
 
 int ripht_sapi_register_stdio_cleanup_resource(int module_number);
 
@@ -215,6 +216,7 @@ static PHP_MINIT_FUNCTION(ripht) {
     if (ripht_sapi_register_stdio_cleanup_resource(module_number) == FAILURE) {
         return FAILURE;
     }
+    ripht_sapi_publish_php_binary();
     /* The only window in which `zend_observer_fcall_register` is legal. Whether
      * it actually registers depends on a capability the host set before
      * `php_module_startup`; declining is silent here and reported to Rust
