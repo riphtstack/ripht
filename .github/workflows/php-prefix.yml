@@ -30,7 +30,6 @@ jobs:
         platform: ${{ fromJSON(github.event.repository.private && '["linux-glibc-x86_64"]' || '["macos-arm64", "linux-glibc-x86_64"]') }}
     env:
       RECIPE: .github/php-prefix/recipe.${{ matrix.platform }}-${{ matrix.branch }}.json
-      SPC_LIBC: ${{ matrix.platform == 'linux-glibc-x86_64' && 'glibc' || '' }}
     steps:
       - name: Check out source
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -92,7 +91,14 @@ jobs:
 
       - name: Build PHP
         working-directory: spc
-        run: php bin/spc craft craft.yml --no-interaction
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            # env.ini defaults Linux to static musl. A glibc prefix names its target
+            # and keeps the native GCC toolchain, whose C++ runtime is libstdc++.
+            export SPC_TARGET=native-native-gnu
+            export SPC_TOOLCHAIN='StaticPHP\Toolchain\GccNativeToolchain'
+          fi
+          php bin/spc craft craft.yml --no-interaction
 
       - name: Save static-php-cli downloads
         if: always()
