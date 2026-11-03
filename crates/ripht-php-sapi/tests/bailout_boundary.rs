@@ -1,0 +1,492 @@
+//! A fatal error raised while Rust called into PHP leaves the engine usable.
+//!
+//! A fatal ends the script with `zend_bailout`, a `longjmp` to the nearest
+//! `zend_try`. Output handlers, the header callback, an exception
+//! constructor, and a user error handler all run PHP code from inside a Ripht
+//! callback or native. Each case raises a fatal there, then proves the engine
+//! still serves: another thread executes, this thread executes, and another
+//! thread changes a setting.
+//!
+//! Every case runs in its own child process; a case that wedges the engine
+//! would otherwise wedge every later case.
+
+use std::ffi::c_void;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use ripht_php_sapi::native::{
+    self, ArgInfo, Function, NativeType, OwnedFunction, PhpException, PhpValue,
+    ReturnValue, ZvalRef,
+};
+use ripht_php_sapi::{ExecutionResult, RiphtSapi, SapiConfig, WebRequest};
+
+const CASE_ENV: &str = "RIPHT_BAILOUT_BOUNDARY_CASE";
+const TEST_NAME: &str = "bailout_boundary_cases";
+const CHILD_TIMEOUT: Duration = Duration::from_secs(60);
+
+static RETURNS_NULL: [ArgInfo; 1] = [ArgInfo::return_type(NativeType::Null, 0)];
+static RETURNS_MIXED: [ArgInfo; 1] =
+    [ArgInfo::return_type(NativeType::Mixed, 0)];
+static TAKES_CLASS: [ArgInfo; 2] = [
+    ArgInfo::return_type(NativeType::Null, 1),
+    ArgInfo::required(c"class".as_ptr(), NativeType::String),
+];
+
+/// `ripht_throw(string $class)`: throws `$class` from a native.
+unsafe extern "C" fn zif_ripht_throw(
+    execute_data: *mut c_void,
+    return_value: *mut ReturnValue,
+) {
+    // SAFETY: PHP supplies both pointers for this active native invocation;
+    // `invoke_throwing` contains every panic.
+    let _ = unsafe {
+        native::invoke_throwing(execute_data, return_value, |call| {
+            let class = call.typed_arg(1, ZvalRef::string)?;
+            Err(PhpException::of_class(class, "thrown by a native"))
+        })
+    };
+}
+
+unsafe extern "C" fn zif_ripht_finish(
+    execute_data: *mut c_void,
+    return_value: *mut ReturnValue,
+) {
+    // SAFETY: PHP supplies both pointers for this active native invocation;
+    // `invoke` contains every panic.
+    let _ = unsafe {
+        native::invoke(execute_data, return_value, PhpValue::Null, |call| {
+            Ok(PhpValue::Bool(call.finish_current_request()))
+        })
+    };
+}
+
+/// Finishes the response, then reports a missing argument.
+unsafe extern "C" fn zif_ripht_finish_then_missing(
+    execute_data: *mut c_void,
+    return_value: *mut ReturnValue,
+) {
+    // SAFETY: as above, under `invoke_throwing`.
+    let _ = unsafe {
+        native::invoke_throwing(execute_data, return_value, |call| {
+            call.finish_current_request();
+            Err(PhpException::missing_argument(1))
+        })
+    };
+}
+
+fn owned_functions() -> Vec<OwnedFunction> {
+    // SAFETY: the table is a static whose only row comes from
+    // `ArgInfo::return_type`.
+    unsafe {
+        vec![
+            OwnedFunction::throwing(
+                c"owned_throw_boom",
+                &RETURNS_MIXED,
+                0,
+                |_| Err(PhpException::of_class("Boom", "thrown by a closure")),
+            )
+            .expect("owned_throw_boom builds"),
+            OwnedFunction::new(
+                c"owned_finish",
+                &RETURNS_MIXED,
+                0,
+                PhpValue::Null,
+                |call| Ok(PhpValue::Bool(call.finish_current_request())),
+            )
+            .expect("owned_finish builds"),
+        ]
+    }
+}
+
+fn functions() -> &'static [Function] {
+    static FUNCTIONS: [Function; 3] = [
+        // SAFETY: the name and arginfo are process-lifetime statics, and the
+        // handler uses the PHP native ABI with its own failure path.
+        unsafe {
+            Function::new_unchecked(
+                c"ripht_throw".as_ptr(),
+                zif_ripht_throw,
+                TAKES_CLASS.as_ptr().cast(),
+                1,
+            )
+        },
+        // SAFETY: as above.
+        unsafe {
+            Function::new_unchecked(
+                c"ripht_finish".as_ptr(),
+                zif_ripht_finish,
+                RETURNS_NULL.as_ptr().cast(),
+                0,
+            )
+        },
+        // SAFETY: as above.
+        unsafe {
+            Function::new_unchecked(
+                c"ripht_finish_then_missing".as_ptr(),
+                zif_ripht_finish_then_missing,
+                RETURNS_NULL.as_ptr().cast(),
+                0,
+            )
+        },
+    ];
+    &FUNCTIONS
+}
+
+/// One fatal error raised under a Ripht call. Triggers run in a shutdown
+/// function: there PHP runs with no hand-off, so an engine entry the bailout
+/// skipped stays claimed and the probes see it.
+struct Case {
+    name: &'static str,
+    config: fn() -> SapiConfig,
+    files: &'static [(&'static str, &'static str)],
+    headers: &'static [(&'static str, &'static str)],
+    fatal: &'static str,
+    /// Output that must follow the fatal error.
+    after: &'static str,
+}
+
+fn plain() -> SapiConfig {
+    SapiConfig::new()
+}
+
+fn small_memory() -> SapiConfig {
+    SapiConfig::new().ini_entry("memory_limit", "8M")
+}
+
+fn shallow_input() -> SapiConfig {
+    SapiConfig::new().ini_entry("max_input_nesting_level", "0")
+}
+
+const CASES: &[Case] = &[
+    Case {
+        name: "fatal in script code",
+        config: plain,
+        files: &[(
+            "index.php",
+            "<?php register_shutdown_function(function () { echo 'body'; eval('function strlen() {}'); });",
+        )],
+        headers: &[],
+        fatal: "Cannot redeclare",
+        after: "",
+    },
+    Case {
+        name: "output handler fatal under fastcgi_finish_request",
+        config: plain,
+        files: &[(
+            "index.php",
+            "<?php register_shutdown_function(function () { ob_start(function ($b) { ob_start(); return $b; }); echo 'body'; fastcgi_finish_request(); });",
+        )],
+        headers: &[],
+        fatal: "Cannot use output buffering",
+        after: "",
+    },
+    Case {
+        name: "output handler fatal under fastcgi_finish_request in the main script",
+        config: plain,
+        files: &[(
+            "index.php",
+            "<?php ob_start(function ($b) { ob_start(); return $b; }); echo 'body'; fastcgi_finish_request(); echo 'after';",
+        )],
+        headers: &[],
+        fatal: "Cannot use output buffering",
+        after: "",
+    },
+    Case {
+        name: "memory limit in an output handler",
+        config: small_memory,
+        files: &[(
+            "index.php",
+            "<?php register_shutdown_function(function () { ob_start(function ($b) { $hold = str_repeat('x', 32 * 1024 * 1024); return $b . strlen($hold); }); echo 'body'; fastcgi_finish_request(); });",
+        )],
+        headers: &[],
+        fatal: "Allowed memory size",
+        after: "",
+    },
+    Case {
+        name: "exception constructor fatal under a native",
+        config: plain,
+        files: &[
+            (
+                "boom.php",
+                "<?php class Boom extends Exception { public function __construct(string $m = '', int $c = 0) { eval('function strlen() {}'); } }",
+            ),
+            (
+                "index.php",
+                "<?php require __DIR__ . '/boom.php'; register_shutdown_function(function () { ripht_throw('Boom'); });",
+            ),
+        ],
+        headers: &[],
+        fatal: "Cannot redeclare",
+        after: "",
+    },
+    Case {
+        name: "exception constructor fatal under an owned native",
+        config: plain,
+        files: &[
+            (
+                "boom.php",
+                "<?php class Boom extends Exception { public function __construct(string $m = '', int $c = 0) { eval('function strlen() {}'); } }",
+            ),
+            (
+                "index.php",
+                "<?php require __DIR__ . '/boom.php'; register_shutdown_function(function () { owned_throw_boom(); });",
+            ),
+        ],
+        headers: &[],
+        fatal: "Cannot redeclare",
+        after: "",
+    },
+    Case {
+        name: "nested exception constructors leave fibers switchable",
+        config: plain,
+        files: &[(
+            "index.php",
+            "<?php class Nest extends Exception { public static int $depth = 0; public function __construct(string $m = '', int $c = 0) { if (++self::$depth === 1) { try { ripht_throw('Nest'); } catch (Nest) {} eval('function strlen() {}'); } } } register_shutdown_function(function () { $fiber = new Fiber(function () { Fiber::suspend(); }); $fiber->start(); echo 'fiber-ok'; }); ripht_throw('Nest');",
+        )],
+        headers: &[],
+        fatal: "Cannot redeclare",
+        after: "fiber-ok",
+    },
+    Case {
+        name: "output handler fatal under a native finishing its response",
+        config: plain,
+        files: &[(
+            "index.php",
+            "<?php register_shutdown_function(function () { ob_start(function ($b) { ob_start(); return $b; }); echo 'body'; ripht_finish(); });",
+        )],
+        headers: &[],
+        fatal: "Cannot use output buffering",
+        after: "",
+    },
+    Case {
+        name: "argument error after a fatal under a throwing native",
+        config: plain,
+        files: &[(
+            "index.php",
+            "<?php register_shutdown_function(function () { ob_start(function ($b) { ob_start(); return $b; }); echo 'body'; ripht_finish_then_missing(); });",
+        )],
+        headers: &[],
+        fatal: "Cannot use output buffering",
+        after: "",
+    },
+    Case {
+        name: "output handler fatal under an owned native finishing its response",
+        config: plain,
+        files: &[(
+            "index.php",
+            "<?php register_shutdown_function(function () { ob_start(function ($b) { ob_start(); return $b; }); echo 'body'; owned_finish(); });",
+        )],
+        headers: &[],
+        fatal: "Cannot use output buffering",
+        after: "",
+    },
+    Case {
+        name: "header callback fatal on flush",
+        config: plain,
+        files: &[(
+            "index.php",
+            "<?php register_shutdown_function(function () { header_register_callback(function () { eval('function strlen() {}'); }); flush(); });",
+        )],
+        headers: &[],
+        fatal: "Cannot redeclare",
+        after: "",
+    },
+    Case {
+        name: "header callback fatal on the first write",
+        config: plain,
+        files: &[(
+            "index.php",
+            "<?php register_shutdown_function(function () { header_register_callback(function () { eval('function strlen() {}'); }); echo 'body'; });",
+        )],
+        headers: &[],
+        fatal: "Cannot redeclare",
+        after: "",
+    },
+    Case {
+        name: "error handler fatal while registering server variables",
+        config: shallow_input,
+        files: &[
+            (
+                "index.php",
+                // PHP warns about nesting only while errors are not displayed.
+                "<?php register_shutdown_function(function () { ini_set('display_errors', '0'); set_error_handler(function () { eval('function strlen() {}'); return true; }); include __DIR__ . '/server.php'; });",
+            ),
+            ("server.php", "<?php echo count($_SERVER);"),
+        ],
+        headers: &[("Nested[a]", "value")],
+        fatal: "Cannot redeclare",
+        after: "",
+    },
+];
+
+fn hello() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/php_scripts/hello.php")
+}
+
+fn text(result: &ExecutionResult) -> String {
+    let mut text = result.body_string();
+    for message in result.all_messages() {
+        text.push('\n');
+        text.push_str(&message.message);
+    }
+    text
+}
+
+fn serves(label: &str, result: Result<ExecutionResult, impl std::fmt::Debug>) {
+    let result = result.unwrap_or_else(|error| panic!("{label}: {error:?}"));
+    assert!(
+        result
+            .body_string()
+            .contains("Hello"),
+        "{label}: {}",
+        text(&result)
+    );
+}
+
+fn run_case(case: &Case) {
+    native::configure_owned((case.config)(), functions(), owned_functions())
+        .expect("configure precedes start");
+    RiphtSapi::start().expect("the engine starts");
+
+    let directory = std::env::temp_dir()
+        .join(format!("ripht-bailout-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    for (name, source) in case.files {
+        std::fs::write(directory.join(name), source).unwrap();
+    }
+    let script = directory.join("index.php");
+    let request = case
+        .headers
+        .iter()
+        .fold(WebRequest::get(), |request, (name, value)| {
+            request.with_header(*name, *value)
+        })
+        .build(&script)
+        .unwrap();
+
+    let failed =
+        RiphtSapi::execute(request).expect("the fatal request returns");
+    let _ = std::fs::remove_dir_all(&directory);
+    let output = text(&failed);
+    let fatal_at = output
+        .find(case.fatal)
+        .unwrap_or_else(|| {
+            panic!("{}: the fatal did not happen:\n{output}", case.name)
+        });
+    assert!(
+        output[fatal_at..].contains(case.after),
+        "{}: {:?} did not follow the fatal:\n{output}",
+        case.name,
+        case.after,
+    );
+
+    probe(case.name, &hello());
+}
+
+/// The engine serves after the fatal: from another thread, from this thread,
+/// and for a setting from another thread.
+fn probe(name: &str, hello: &Path) {
+    let elsewhere = thread::spawn({
+        let hello = hello.to_path_buf();
+        move || {
+            RiphtSapi::execute(
+                WebRequest::get()
+                    .build(&hello)
+                    .unwrap(),
+            )
+        }
+    })
+    .join()
+    .unwrap();
+    serves(&format!("{name}: another thread"), elsewhere);
+
+    serves(
+        &format!("{name}: this thread"),
+        RiphtSapi::execute(
+            WebRequest::get()
+                .build(hello)
+                .unwrap(),
+        ),
+    );
+
+    let setting = thread::spawn(|| RiphtSapi::set_ini("precision", "5"))
+        .join()
+        .unwrap();
+    assert!(setting.is_ok(), "{name}: a setting: {setting:?}");
+}
+
+fn run_child(case: &Case) {
+    let mut child = Command::new(
+        std::env::current_exe()
+            .expect("test executable path should be available"),
+    )
+    .args(["--exact", TEST_NAME, "--nocapture", "--test-threads=1"])
+    .env(CASE_ENV, case.name)
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()
+    .expect("bailout child should start");
+    let started = Instant::now();
+
+    while child
+        .try_wait()
+        .expect("bailout child status should be readable")
+        .is_none()
+    {
+        if started.elapsed() >= CHILD_TIMEOUT {
+            child
+                .kill()
+                .expect("timed-out bailout child should stop");
+            let output = child
+                .wait_with_output()
+                .expect("timed-out bailout child should be reaped");
+            panic!(
+                "{} exceeded {CHILD_TIMEOUT:?}\nstdout:\n{}\nstderr:\n{}",
+                case.name,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    let output = child
+        .wait_with_output()
+        .expect("bailout child output should be readable");
+    assert!(
+        output.status.success(),
+        "{} failed with {}\nstdout:\n{}\nstderr:\n{}",
+        case.name,
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+}
+
+#[test]
+fn bailout_boundary_cases() {
+    if let Some(name) = std::env::var_os(CASE_ENV) {
+        let case = CASES
+            .iter()
+            .find(|case| name == case.name)
+            .unwrap_or_else(|| panic!("unknown bailout case {name:?}"));
+        run_case(case);
+        return;
+    }
+
+    let mut failures = Vec::new();
+    for case in CASES {
+        if let Err(panic) = std::panic::catch_unwind(|| run_child(case)) {
+            failures.push(
+                panic
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .unwrap_or_else(|| case.name.to_string()),
+            );
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+}

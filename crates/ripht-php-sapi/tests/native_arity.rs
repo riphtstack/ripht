@@ -155,7 +155,10 @@ fn php_reports_the_declared_required_argument_count() {
         serde_json::Value::Null,
         "{body}"
     );
-    assert_eq!(parsed["finish_extra_returns"], false, "{body}");
+    assert_eq!(
+        parsed["finish_extra_throws"], "ArgumentCountError",
+        "{body}"
+    );
     assert_eq!(NONE_CALLS.load(Ordering::Relaxed), 1);
     assert_eq!(TWO_CALLS.load(Ordering::Relaxed), 1);
 }

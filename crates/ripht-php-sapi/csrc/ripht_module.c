@@ -32,6 +32,7 @@
 #include <main/php.h>
 #include <Zend/zend_extensions.h>
 
+#include "ripht_bailout.h"
 #include "ripht_tracer.h"
 
 int ripht_sapi_register_stdio_cleanup_resource(int module_number);
@@ -118,9 +119,9 @@ int ripht_native_slot_index(void) {
 void ripht_owned_dispatch(const void *closure, zend_execute_data *execute_data, zval *return_value);
 
 /* The `zif_handler` of every owned native: a load of `EX(func)` and one of the
- * slot, then Rust. The index is -1 only when no owned native is configured or
- * startup refused them, so a registered owned native never takes either
- * guard's false branch. */
+ * slot, then Rust, then the bailout a throw latched while Rust ran. The index
+ * is -1 only when no owned native is configured or startup refused them, so a
+ * registered owned native never takes either guard's false branch. */
 ZEND_NAMED_FUNCTION(ripht_owned_trampoline) {
     const void *closure = NULL;
 
@@ -129,6 +130,7 @@ ZEND_NAMED_FUNCTION(ripht_owned_trampoline) {
     }
 
     ripht_owned_dispatch(closure, execute_data, return_value);
+    ripht_bailout_resume();
 }
 
 /* Returns the trampoline through the header's `zif_handler` type. On MSVC,

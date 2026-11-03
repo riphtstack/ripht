@@ -10,6 +10,7 @@
 //! PHP call -> ripht_owned_trampoline        EX(func)->reserved[slot]
 //!          -> ripht_owned_dispatch          the closure for this function
 //!          -> invoke / invoke_throwing      same containment as any native
+//!          -> ripht_bailout_resume          a latched fatal error, from C
 //! ```
 
 use std::ffi::CStr;
@@ -20,7 +21,7 @@ use std::sync::Arc;
 
 use super::{
     ArgInfo, Call, Function, NativeResult, PhpException, PhpResult, PhpValue,
-    ReturnValue, ffi, invoke_throwing, invoke_with_fallback,
+    ReturnValue, ffi, invoke_throwing_latching, invoke_with_fallback,
 };
 use crate::SapiError;
 use crate::sapi::forget_panic_or_else;
@@ -355,7 +356,7 @@ unsafe extern "C" fn ripht_owned_dispatch(
         Some(Closure::Throwing(respond)) => {
             // SAFETY: as above.
             let _ = unsafe {
-                invoke_throwing(execute_data, return_value, |call| {
+                invoke_throwing_latching(execute_data, return_value, |call| {
                     respond(call)
                 })
             };
@@ -363,7 +364,7 @@ unsafe extern "C" fn ripht_owned_dispatch(
         None => {
             // SAFETY: as above; the handler reads neither pointer.
             let _ = unsafe {
-                invoke_throwing(execute_data, return_value, |_| {
+                invoke_throwing_latching(execute_data, return_value, |_| {
                     Err(PhpException::error(
                         "native function has no bound handler",
                     ))

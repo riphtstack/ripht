@@ -944,12 +944,6 @@ unsafe extern "C" {
     pub fn php_module_shutdown();
     pub fn php_request_startup() -> c_int;
     pub fn php_request_shutdown(dummy: *mut c_void);
-    pub fn php_output_end_all();
-    pub fn php_default_treat_data(
-        arg: c_int,
-        str: *mut c_char,
-        dest_array: *mut zval,
-    );
     pub fn php_execute_script(primary_file: *mut zend_file_handle) -> bool;
     pub fn ripht_sapi_execute_inline(
         source: *const c_char,
@@ -966,6 +960,31 @@ unsafe extern "C" {
     ) -> c_int;
     pub fn ripht_php_sapi_exit_status() -> c_int;
     pub fn ripht_sapi_shutdown_failed_request();
+    /// Whether a fatal error raised under a guarded call is waiting to be
+    /// re-raised (`csrc/ripht_bailout.h`).
+    pub fn ripht_bailout_latched() -> bool;
+    pub fn ripht_bailout_clear();
+    /// Re-raises a latched fatal error with `zend_bailout`, a longjmp to the
+    /// nearest `zend_try`; returns when none is latched. Every Rust frame it
+    /// crosses must have nothing left to drop.
+    pub fn ripht_bailout_resume();
+    /// `php_register_variable_safe` with a fatal error latched, not raised.
+    pub fn ripht_sapi_register_variable(
+        name: *const c_char,
+        value: *const c_char,
+        value_len: usize,
+        track_vars_array: *mut zval,
+    );
+    /// `php_output_end_all` and `sapi_send_headers` with a fatal error
+    /// latched; `false` when one is.
+    pub fn ripht_sapi_finish_output() -> bool;
+    pub fn ripht_sapi_ub_write_entry(str: *const c_char, len: usize) -> usize;
+    pub fn ripht_sapi_flush_entry(server_context: *mut c_void);
+    pub fn ripht_sapi_register_server_variables_entry(
+        track_vars_array: *mut zval,
+    );
+    /// The functions Ripht registers itself, ending in `ZEND_FE_END`.
+    pub fn ripht_builtin_function_entries() -> *const zend_function_entry;
     pub fn ripht_sapi_signal_startup();
     pub fn ripht_sapi_session_upload_progress_enabled() -> c_int;
     pub fn ripht_php_sapi_reset_exit_status();
@@ -1059,27 +1078,10 @@ unsafe extern "C" {
         name_length: usize,
         orig: c_int,
     ) -> *mut c_char;
-    pub fn php_default_input_filter(
-        arg: c_int,
-        var: *const c_char,
-        val: *mut *mut c_char,
-        val_len: usize,
-        new_val_len: *mut usize,
-    ) -> c_uint;
     /// `emalloc`, called from C. The engine's `_emalloc` is ZEND_FASTCALL,
     /// which `extern "C"` cannot call under MSVC. Must run while the engine's
     /// allocator is initialized.
     pub fn ripht_sapi_emalloc(size: usize) -> *mut c_void;
-
-    pub fn php_register_variable_safe(
-        var_name: *const c_char,
-        val: *const c_char,
-        val_len: usize,
-        track_vars_array: *mut zval,
-    );
-
-    // idempotent
-    pub fn sapi_send_headers() -> c_int;
 
     /// Calls the engine's `zend_string_init_interned` function pointer from C,
     /// for the same ZEND_FASTCALL reason as [`ripht_sapi_emalloc`]. Must run

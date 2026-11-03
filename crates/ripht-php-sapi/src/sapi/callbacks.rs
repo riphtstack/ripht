@@ -13,6 +13,11 @@
 //!   default value; hosts observe the recordings through
 //!   `ExecutionResult::callback_panics` and `ExecutionReport::callback_panics`.
 //! - **Pointer validity**: PHP-provided pointers are valid for the callback duration.
+//! - **Bailouts**: no callback calls PHP code that can raise a fatal error.
+//!   Headers are sent and output buffers ended by the C entries in
+//!   `csrc/ripht_bailout.c`, and server variables are registered through a
+//!   C call that latches a fatal error; the C entry re-raises it after the
+//!   callback returns.
 
 #![allow(clippy::missing_safety_doc)]
 
@@ -87,26 +92,47 @@ unsafe fn contain_panic<T>(
     }
 }
 
+/// Finishes the active request's response from a native while the script
+/// keeps running: `fastcgi_finish_request()` from Rust.
 pub(super) fn finish_current_request() -> bool {
-    // SAFETY: This helper runs only from the registered native callback while
-    // that callback holds serialized engine access and the request context.
+    // SAFETY: the output and header calls run in C, which latches a fatal
+    // error for the native's tail to re-raise.
+    ripht_sapi_finish_request_begin() != 0
+        && unsafe { ffi::ripht_sapi_finish_output() }
+        && ripht_sapi_finish_request_end() != 0
+}
+
+/// Whether the active request may finish its response now; the first half of
+/// `fastcgi_finish_request()` (`csrc/ripht_bailout.c`).
+#[unsafe(no_mangle)]
+pub extern "C" fn ripht_sapi_finish_request_begin() -> c_int {
+    let Ok(_entry) = super::enter_native_callback() else {
+        return 0;
+    };
+    // SAFETY: the native's engine entry is held, so the request context is
+    // the active one.
     unsafe {
-        contain_panic("finish_current_request", false, || {
-            let Some(ctx_ptr) = get_context() else {
-                return false;
-            };
+        contain_panic("finish_current_request", 0, || {
+            get_context().map_or(0, |ctx_ptr| {
+                c_int::from((*ctx_ptr).can_finish_response())
+            })
+        })
+    }
+}
 
-            if !(*ctx_ptr).can_finish_response() {
-                return false;
-            }
-
-            ffi::php_output_end_all();
-
-            if ffi::sapi_globals.headers_sent == 0 {
-                ffi::sapi_send_headers();
-            }
-
-            (*ctx_ptr).finalize_response_early()
+/// Finishes the response once the output buffers ended and the headers went
+/// out; the second half of `fastcgi_finish_request()`.
+#[unsafe(no_mangle)]
+pub extern "C" fn ripht_sapi_finish_request_end() -> c_int {
+    let Ok(_entry) = super::enter_native_callback() else {
+        return 0;
+    };
+    // SAFETY: as in `ripht_sapi_finish_request_begin`.
+    unsafe {
+        contain_panic("finish_current_request", 0, || {
+            get_context().map_or(0, |ctx_ptr| {
+                c_int::from((*ctx_ptr).finalize_response_early())
+            })
         })
     }
 }
@@ -135,7 +161,8 @@ pub extern "C" fn ripht_sapi_deactivate() -> c_int {
     ffi::SUCCESS
 }
 
-/// Unbuffered write callback.
+/// Unbuffered write callback, called by `ripht_sapi_ub_write_entry` once the
+/// headers are sent.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ripht_sapi_ub_write(
     str: *const c_char,
@@ -150,10 +177,6 @@ pub unsafe extern "C" fn ripht_sapi_ub_write(
         }
 
         contain_panic("ripht_sapi_ub_write", 0, || {
-            if ffi::sapi_globals.headers_sent == 0 {
-                ffi::sapi_send_headers();
-            }
-
             let Some(ctx_ptr) = get_context() else {
                 return 0;
             };
@@ -169,7 +192,8 @@ pub unsafe extern "C" fn ripht_sapi_ub_write(
     }
 }
 
-/// Flush output callback.
+/// Flush output callback, called by `ripht_sapi_flush_entry` once the headers
+/// are sent.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ripht_sapi_flush(_server_context: *mut c_void) {
     // SAFETY: PHP invokes this callback during an active serialized request;
@@ -178,10 +202,6 @@ pub unsafe extern "C" fn ripht_sapi_flush(_server_context: *mut c_void) {
         contain_panic("ripht_sapi_flush", (), || {
             #[cfg(feature = "tracing")]
             trace!("Flush called");
-
-            if ffi::sapi_globals.headers_sent == 0 {
-                ffi::sapi_send_headers();
-            }
 
             let Some(ctx_ptr) = get_context() else {
                 return;
@@ -339,7 +359,9 @@ pub unsafe extern "C" fn ripht_sapi_read_cookies() -> *mut c_char {
     }
 }
 
-/// Register $_SERVER variables callback.
+/// Register $_SERVER variables callback, called by
+/// `ripht_sapi_register_server_variables_entry`. Registration stops at a
+/// latched fatal error, which the entry re-raises.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ripht_sapi_register_server_variables(
     track_vars_array: *mut ffi::zval,
@@ -364,12 +386,16 @@ pub unsafe extern "C" fn ripht_sapi_register_server_variables(
 
             let ctx = &*ctx_ptr;
             for (name, value) in ctx.server_vars() {
-                ffi::php_register_variable_safe(
+                ffi::ripht_sapi_register_variable(
                     name.as_ptr(),
                     value.as_ptr(),
                     value.as_bytes().len(),
                     track_vars_array,
                 );
+            }
+
+            if ffi::ripht_bailout_latched() {
+                return;
             }
 
             if let Some(argv) = ctx.cli_argv() {
@@ -434,55 +460,13 @@ unsafe fn register_var_static(array: *mut ffi::zval, name: &CStr, value: &str) {
     // live through the synchronous function, which copies their bytes.
     unsafe {
         if let Ok(value_cstr) = CString::new(value) {
-            ffi::php_register_variable_safe(
+            ffi::ripht_sapi_register_variable(
                 name.as_ptr(),
                 value_cstr.as_ptr(),
                 value_cstr.as_bytes().len(),
                 array,
             );
         }
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn ripht_sapi_default_post_reader() {}
-
-/// Parse GET/POST data callback. Delegates to PHP's default.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn ripht_sapi_treat_data(
-    arg: c_int,
-    str: *mut c_char,
-    dest_array: *mut ffi::zval,
-) {
-    // SAFETY: PHP owns `str` and `dest_array` for this callback and its
-    // default parser consumes them synchronously under the panic boundary.
-    unsafe {
-        contain_panic("ripht_sapi_treat_data", (), || {
-            ffi::php_default_treat_data(arg, str, dest_array);
-        });
-    }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn ripht_sapi_input_filter(
-    _arg: c_int,
-    _var: *const c_char,
-    _val: *mut *mut c_char,
-    _val_len: usize,
-    _new_val_len: *mut usize,
-) -> c_uint {
-    // SAFETY: PHP supplies every pointer and length for this callback. The
-    // default input filter uses them synchronously and retains none of them.
-    unsafe {
-        contain_panic("ripht_sapi_input_filter", 0, || {
-            ffi::php_default_input_filter(
-                _arg,
-                _var,
-                _val,
-                _val_len,
-                _new_val_len,
-            )
-        })
     }
 }
 

@@ -31,6 +31,8 @@
 #include <Zend/zend_interfaces.h>
 #include <Zend/zend_objects_API.h>
 
+#include "ripht_bailout.h"
+
 /* Nothing was thrown: `exit()` is unwinding the request. */
 #define RIPHT_THROW_NOT_RAISED 0
 /* The requested exception was thrown. */
@@ -43,14 +45,21 @@
 #define RIPHT_THROW_CONSTRUCTOR_THREW 4
 /* The named class's constructor is not public; `Error` was thrown. */
 #define RIPHT_THROW_CONSTRUCTOR_NOT_PUBLIC 5
+/* The named class's constructor raised a fatal error; the bailout is latched
+ * (`ripht_bailout.h`). Rust reads it as nothing raised. */
+#define RIPHT_THROW_BAILED 6
 
 /* Clamps a Rust length to the `int` precision `%.*s` takes. */
 static int ripht_throw_len(size_t len) {
     return len > INT_MAX ? INT_MAX : (int) len;
 }
 
-/* An exit is unwinding the request, so a new exception would be dropped. */
+/* An exit is unwinding the request, so a new exception would be dropped; or a
+ * fatal error has ended PHP code, leaving no frame to throw into. */
 static bool ripht_throw_blocked(void) {
+    if (ripht_bailout_latched()) {
+        return true;
+    }
     const zend_object *pending = EG(exception);
     return pending != NULL && (zend_is_unwind_exit(pending) || zend_is_graceful_exit(pending));
 }
@@ -163,6 +172,10 @@ int ripht_throw_argument_count_error(uint32_t expected, zend_long code) {
  * optional argument reads `…(): Argument #n ($name) not passed`, PHP's own
  * wording for a skipped argument. */
 int ripht_throw_missing_argument(uint32_t arg_num, zend_long code) {
+    if (ripht_throw_blocked()) {
+        return RIPHT_THROW_NOT_RAISED;
+    }
+
     const zend_function *function = EG(current_execute_data)->func;
     uint32_t given = ZEND_CALL_NUM_ARGS(EG(current_execute_data));
 
@@ -201,6 +214,23 @@ static bool ripht_parameter_accepts(const zend_function *function, uint32_t posi
     return !ZEND_TYPE_IS_SET(type) || (ZEND_TYPE_FULL_MASK(type) & may_be) != 0;
 }
 
+/* The fiber-switch blocks the named throw below holds; a constructor can throw
+ * a named exception of its own, so they nest. PHP resets the block count only
+ * when the next request starts (`zend_fiber_init`), so a fatal error inside a
+ * block releases it before the bailout continues: the request's shutdown
+ * functions still switch fibers. */
+static uint32_t ripht_throw_fiber_blocks = 0;
+
+static void ripht_throw_block_fibers(void) {
+    zend_fiber_switch_block();
+    ripht_throw_fiber_blocks++;
+}
+
+static void ripht_throw_unblock_fibers(void) {
+    ripht_throw_fiber_blocks--;
+    zend_fiber_switch_unblock();
+}
+
 /* An instance of the named class, constructed with `(message, code)`.
  *
  * The lookup never autoloads: running PHP code from inside a native's error
@@ -236,7 +266,7 @@ static bool ripht_parameter_accepts(const zend_function *function, uint32_t posi
  * leaves that exit pending in place of every other exception and reports
  * nothing raised: `zend_throw_exception_object` would turn the exit object
  * into a catchable `Error`. */
-int ripht_throw_named(
+static int ripht_throw_named_unguarded(
     const char *class_name,
     size_t class_len,
     const char *message,
@@ -299,7 +329,7 @@ int ripht_throw_named(
 
     zend_object *pending = EG(exception);
     EG(exception) = NULL;
-    zend_fiber_switch_block();
+    ripht_throw_block_fibers();
 
     zval exception;
     bool built = object_init_ex(&exception, ce) == SUCCESS;
@@ -317,7 +347,7 @@ int ripht_throw_named(
 
     if (built && thrown == NULL) {
         EG(exception) = pending;
-        zend_fiber_switch_unblock();
+        ripht_throw_unblock_fibers();
         zend_throw_exception_object(&exception);
         return RIPHT_THROW_RAISED;
     }
@@ -333,7 +363,7 @@ int ripht_throw_named(
     }
 
     EG(exception) = pending;
-    zend_fiber_switch_unblock();
+    ripht_throw_unblock_fibers();
 
     if (thrown == NULL) {
         /* `object_init_ex` failed without throwing; nothing reached PHP. */
@@ -352,4 +382,32 @@ int ripht_throw_named(
     ZVAL_OBJ(&thrown_zv, thrown);
     zend_throw_exception_object(&thrown_zv);
     return RIPHT_THROW_CONSTRUCTOR_THREW;
+}
+
+/* `ripht_throw_named_unguarded` with the constructor's fatal errors caught.
+ * The constructor, the property defaults, and the destructors of what a
+ * failed object held are user PHP; a fatal among them is latched and the
+ * native re-raises it once Rust has returned. */
+int ripht_throw_named(
+    const char *class_name,
+    size_t class_len,
+    const char *message,
+    size_t len,
+    zend_long code
+) {
+    if (ripht_bailout_latched()) {
+        return RIPHT_THROW_BAILED;
+    }
+
+    const uint32_t blocks = ripht_throw_fiber_blocks;
+    volatile int status = RIPHT_THROW_BAILED;
+    zend_try {
+        status = ripht_throw_named_unguarded(class_name, class_len, message, len, code);
+    } zend_catch {
+        while (ripht_throw_fiber_blocks > blocks) {
+            ripht_throw_unblock_fibers();
+        }
+        ripht_bailout_latch();
+    } zend_end_try();
+    return status;
 }

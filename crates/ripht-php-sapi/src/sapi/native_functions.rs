@@ -1,92 +1,44 @@
-use std::os::raw::{c_char, c_void};
+use super::ffi::{self, zend_function_entry};
 
-use super::ffi::{zend_function_entry, zval};
-use super::native::{self, PhpValue};
-
-unsafe extern "C" fn zif_fastcgi_finish_request(
-    execute_data: *mut c_void,
-    return_value: *mut zval,
-) {
-    // SAFETY: PHP supplies both pointers for this active native invocation;
-    // `invoke` validates them and contains all Rust panics.
-    let _ = unsafe {
-        native::invoke(
-            execute_data,
-            return_value,
-            PhpValue::Bool(false),
-            |call| {
-                call.expect_argc(0)?;
-
-                Ok(PhpValue::Bool(call.finish_current_request()))
-            },
-        )
-    };
-}
-
-#[repr(C)]
-struct ArgInfoHeader {
-    name: *const c_char,
-    type_info: [u8; 16],
-    default_value: *const c_char,
-}
-
-unsafe impl Sync for ArgInfoHeader {}
-
-static ARGINFO_0: [ArgInfoHeader; 1] = [ArgInfoHeader {
-    name: std::ptr::null(),
-    type_info: [0; 16],
-    default_value: std::ptr::null(),
-}];
-
-macro_rules! func_entry {
-    ($name:expr, $handler:expr, $arginfo:expr) => {
-        zend_function_entry {
-            fname: $name.as_ptr() as *const c_char,
-            handler: Some($handler),
-            arg_info: $arginfo.as_ptr() as *const c_void,
-            num_args: ($arginfo.len() - 1) as u32,
-            flags: 0,
-            frameless_function_infos: std::ptr::null(),
-            doc_comment: std::ptr::null(),
-        }
-    };
-}
-
+/// The functions Ripht registers itself, ending in the table's terminator.
+///
+/// The table and its handlers live in C (`csrc/ripht_bailout.c`): a handler
+/// that ends output buffers runs user PHP, and its fatal errors must not cross
+/// a Rust frame.
 pub fn entries() -> &'static [zend_function_entry] {
-    static ENTRIES: [zend_function_entry; 2] = [
-        func_entry!(
-            b"fastcgi_finish_request\0",
-            zif_fastcgi_finish_request,
-            ARGINFO_0
-        ),
-        zend_function_entry::end(),
-    ];
-
-    &ENTRIES
+    // SAFETY: the C table is a process-lifetime static array that ends with
+    // `ZEND_FE_END`, whose name is null.
+    unsafe {
+        let first = ffi::ripht_builtin_function_entries();
+        let mut len = 0;
+        while !(*first.add(len))
+            .fname
+            .is_null()
+        {
+            len += 1;
+        }
+        std::slice::from_raw_parts(first, len + 1)
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::CStr;
+
     use super::*;
 
     #[test]
-    fn native_function_entries_derive_num_args_from_arginfo() {
-        for entry in entries()
-            .iter()
-            .take_while(|entry| !entry.fname.is_null())
-        {
-            assert_eq!(entry.num_args, 0);
-            assert!(!entry.arg_info.is_null());
-        }
-    }
+    fn builtin_entries_name_fastcgi_finish_request_without_arguments() {
+        let entries = entries();
+        assert_eq!(entries.len(), 2);
+        assert!(entries[1].fname.is_null());
 
-    #[test]
-    fn fastcgi_finish_request_handler_tolerates_null_return_value() {
-        unsafe {
-            zif_fastcgi_finish_request(
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-            );
-        }
+        let entry = &entries[0];
+        // SAFETY: the name is a nul-terminated C literal.
+        let name = unsafe { CStr::from_ptr(entry.fname) };
+        assert_eq!(name, c"fastcgi_finish_request");
+        assert_eq!(entry.num_args, 0);
+        assert!(!entry.arg_info.is_null());
+        assert!(entry.handler.is_some());
     }
 }

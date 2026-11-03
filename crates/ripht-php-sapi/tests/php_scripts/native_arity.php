@@ -28,9 +28,13 @@ $results['two_returns'] = ripht_arity_two('a', 'b');
 $results['none_extra_returns'] = ripht_arity_none('extra');
 $results['two_extra_returns'] = ripht_arity_two('a', 'b', 'extra');
 
-// A rejected extra argument must not finalize the active response. The JSON
-// emitted below is the proof: if the handler reaches its side effect, this body
-// is not delivered.
-$results['finish_extra_returns'] = fastcgi_finish_request('extra');
+// An extra argument throws, as php-fpm's does, and must not finalize the
+// active response. The JSON emitted below is the proof: if the handler reaches
+// its side effect, this body is not delivered.
+try {
+    $results['finish_extra_throws'] = fastcgi_finish_request('extra');
+} catch (ArgumentCountError $error) {
+    $results['finish_extra_throws'] = $error::class;
+}
 
 echo json_encode($results), "\n";

@@ -225,7 +225,6 @@ impl Executor {
             // `exit(0)` bails out of Zend like a fatal error. Distinguish its
             // explicit zero from a failure that never assigned an exit code.
             ffi::ripht_sapi_set_exit_status(-1);
-            ffi::ripht_sapi_refresh_stack_limits();
             ffi::ripht_sapi_set_skip_shebang(1);
             ffi::ripht_sapi_disable_script_chdir();
 
@@ -661,10 +660,6 @@ impl Executor {
         // `script_cstr` and the stack-local file handle live through every
         // synchronous PHP call below.
         unsafe {
-            // The engine may have migrated to this thread between requests; the
-            // stack-limit detector's bounds must describe the executing thread.
-            ffi::ripht_sapi_refresh_stack_limits();
-
             let mut file_handle = ffi::zend_file_handle::default();
             ffi::zend_stream_init_filename(
                 &mut file_handle,
@@ -823,6 +818,11 @@ impl RequestGuard {
         // SAFETY: The caller satisfies the pointer contract above and holds
         // exclusive engine access while trace session state is initialized.
         unsafe {
+            // The engine may have moved to this thread since the last request,
+            // and request startup already runs PHP: the stack-limit detector's
+            // bounds must describe this thread before it.
+            ffi::ripht_sapi_refresh_stack_limits();
+            ffi::ripht_bailout_clear();
             let resolved = super::RESOLVED_CONFIG.get();
             let automatic_trace_sessions =
                 resolved.is_none_or(|config| config.automatic_trace_sessions);
@@ -930,6 +930,10 @@ impl RequestGuard {
                 RequestEnd::NotStarted => {}
             }
             ffi::ripht_tracer_forget_request_fibers();
+            debug_assert!(
+                !ffi::ripht_bailout_latched(),
+                "every latched bailout is re-raised before its native returns"
+            );
             let exit_status = ffi::ripht_php_sapi_exit_status();
             ffi::sapi_globals.server_context = std::ptr::null_mut();
 

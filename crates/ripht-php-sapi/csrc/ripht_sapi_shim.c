@@ -818,6 +818,12 @@ void ripht_sapi_register_cli_args(
 
         ZVAL_LONG(&server_argc, argc);
         php_register_variable_ex("argc", &server_argc, track_vars_array);
+
+        /* `$_SERVER` is built when a script first uses it, after the script
+         * may have reassigned `$argv`, and the global it replaced would run
+         * its destructor here. php-cli leaves the globals alone at that point
+         * too (main/php_variables.c, `php_auto_globals_create_server`). */
+        return;
     }
 
     array_init_size(&global_argv, argc);

@@ -274,9 +274,10 @@ pub(crate) fn enter_engine(kind: EntryKind) -> Result<EngineEntry, SapiError> {
 
 /// Claims request-local engine authority for one active PHP native callback.
 ///
-/// The returned guard must be owned by [`native::Call`], which ties this inner
+/// The returned guard is owned by [`native::Call`], which ties this inner
 /// entry to the higher-ranked callback frame and prevents safe code from
-/// acquiring request-local authority without a live PHP invocation.
+/// acquiring request-local authority without a live PHP invocation, or held
+/// for one body of a built-in native's C entry.
 fn enter_native_callback() -> Result<EngineEntry, SapiError> {
     RiphtSapi::currently_ready()?;
     enter_engine(EntryKind::Inner)
@@ -727,9 +728,8 @@ impl RiphtSapi {
                 ffi::sapi_module.deactivate =
                     Some(callbacks::ripht_sapi_deactivate);
 
-                ffi::sapi_module.ub_write =
-                    Some(callbacks::ripht_sapi_ub_write);
-                ffi::sapi_module.flush = Some(callbacks::ripht_sapi_flush);
+                ffi::sapi_module.ub_write = Some(ffi::ripht_sapi_ub_write_entry);
+                ffi::sapi_module.flush = Some(ffi::ripht_sapi_flush_entry);
                 ffi::sapi_module.sapi_error = Some(ffi::ripht_sapi_error_shim);
                 ffi::sapi_module.ini_defaults =
                     Some(ffi::ripht_sapi_ini_defaults);
@@ -748,7 +748,7 @@ impl RiphtSapi {
                     Some(callbacks::ripht_sapi_read_cookies);
 
                 ffi::sapi_module.register_server_variables =
-                    Some(callbacks::ripht_sapi_register_server_variables);
+                    Some(ffi::ripht_sapi_register_server_variables_entry);
 
                 ffi::sapi_module.log_message =
                     Some(callbacks::ripht_sapi_log_message);
@@ -773,13 +773,6 @@ impl RiphtSapi {
                     ffi::sapi_module.executable_location =
                         executable_location.as_ptr() as *mut _;
                 }
-
-                ffi::sapi_module.input_filter =
-                    Some(callbacks::ripht_sapi_input_filter);
-                ffi::sapi_module.default_post_reader =
-                    Some(callbacks::ripht_sapi_default_post_reader);
-                ffi::sapi_module.treat_data =
-                    Some(callbacks::ripht_sapi_treat_data);
 
                 ffi::sapi_module.additional_functions = resolved
                     .native_functions
