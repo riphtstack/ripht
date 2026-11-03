@@ -178,6 +178,8 @@ pub struct ServerContext {
     pub response_headers: Vec<ResponseHeader>,
     pub flush_callback: Option<FlushCallback>,
     pub log_to_stderr: bool,
+    pub router: Option<crate::ScriptRouter>,
+    pub router_declined: bool,
     callback_panics: Vec<&'static str>,
     /// Delivery stopped (a sink call refused, or the host reported its reader
     /// gone) and PHP has not been told.
@@ -241,6 +243,8 @@ impl ServerContext {
             response_headers: Vec::with_capacity(16),
             flush_callback: None,
             log_to_stderr: false,
+            router: None,
+            router_declined: false,
             callback_panics: Vec::new(),
             delivery_refused: false,
         }
@@ -685,6 +689,7 @@ impl ServerContext {
         );
         result.set_callback_panics(callback_panics);
         result.set_trace(trace);
+        result.set_router_declined(self.router_declined);
         result
     }
 
@@ -737,6 +742,7 @@ impl ServerContext {
     fn apply_context(&mut self, ctx: ExecutionContext) {
         self.post_data = ctx.input;
         self.log_to_stderr = ctx.log_to_stderr;
+        self.router = ctx.router;
 
         self.vars = Some(
             ctx.server_vars

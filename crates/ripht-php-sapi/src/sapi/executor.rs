@@ -386,7 +386,7 @@ impl Executor {
             Self::apply_ini_overrides(&*ctx_ptr)?;
             Self::register_cli_file_handles();
             ffi::ripht_php_sapi_reset_exit_status();
-            Self::run_script(&script_cstr);
+            Self::run_script(&script_cstr, ctx_ptr)?;
 
             let (mut server_ctx, exit_status) = guard.finish();
             server_ctx.finalize_response();
@@ -476,7 +476,7 @@ impl Executor {
             #[cfg(feature = "tracing")]
             trace!("Executing script");
 
-            Self::run_script(&script_cstr);
+            Self::run_script(&script_cstr, ctx_ptr)?;
             (*ctx_ptr).observe_control_state();
 
             #[cfg(feature = "tracing")]
@@ -569,7 +569,7 @@ impl Executor {
             #[cfg(feature = "tracing")]
             trace!("Executing script");
 
-            Self::run_script(&script_cstr);
+            Self::run_script(&script_cstr, ctx_ptr)?;
             let success = ffi::ripht_php_sapi_exit_status() == 0;
             hooks
                 .borrow_mut()
@@ -653,6 +653,7 @@ impl Executor {
             );
             result.set_callback_panics(callback_panics);
             result.set_trace(trace);
+            result.set_router_declined(server_ctx.router_declined);
 
             hooks
                 .borrow_mut()
@@ -723,7 +724,33 @@ impl Executor {
     /// execution — so a `zend_bailout` here cannot longjmp across the
     /// executor's Rust frames; the failure mode is process-fatal, matching
     /// embed-SAPI norms for out-of-memory during request setup.
-    unsafe fn run_script(script_cstr: &CString) {
+    unsafe fn run_script(
+        script_cstr: &CString,
+        ctx_ptr: *mut ServerContext,
+    ) -> Result<(), ExecutionError> {
+        // SAFETY: The caller owns the initialized engine and active request,
+        // and `ctx_ptr` is the request's installed context.
+        unsafe {
+            if let Some(router) = (*ctx_ptr).router.clone() {
+                let router_cstr = c_path(&router.script)?;
+                ffi::ripht_sapi_set_skip_shebang(1);
+                ffi::ripht_sapi_disable_script_chdir();
+                let handoff = super::EngineHandoff::begin();
+                let declined =
+                    ffi::ripht_sapi_execute_router(router_cstr.as_ptr());
+                drop(handoff);
+                (*ctx_ptr).router_declined = declined;
+                if !declined || !router.then_script {
+                    return Ok(());
+                }
+            }
+            Self::run_primary_script(script_cstr);
+        }
+        Ok(())
+    }
+
+    /// Runs `script_cstr` as the request's primary script.
+    unsafe fn run_primary_script(script_cstr: &CString) {
         // SAFETY: The caller owns the initialized engine and active request.
         // `script_cstr` and the stack-local file handle live through every
         // synchronous PHP call below.

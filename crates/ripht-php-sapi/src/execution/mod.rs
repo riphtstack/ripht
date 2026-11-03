@@ -20,7 +20,7 @@ mod result;
 mod sink;
 mod trace;
 
-pub use context::ExecutionContext;
+pub use context::{ExecutionContext, ScriptRouter};
 pub(crate) use control::RequestState;
 pub use control::{ExecutionControl, ExecutionOptions};
 pub use header::ResponseHeader;

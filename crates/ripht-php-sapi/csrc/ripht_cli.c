@@ -309,3 +309,23 @@ int ripht_sapi_interactive(void) {
     } zend_end_try();
     return result;
 }
+
+/* php -S's router (sapi/cli/php_cli_server.c `php_cli_server_dispatch_router`):
+ * runs `router` as the primary script; true when it returned false. Script
+ * fatals are caught inside `php_execute_script_ex`. */
+bool ripht_sapi_execute_router(const char *router) {
+    bool declined = false;
+    zend_file_handle file_handle;
+    zval retval;
+
+    ZVAL_UNDEF(&retval);
+    zend_stream_init_filename(&file_handle, router);
+    file_handle.primary_script = 1;
+    CG(skip_shebang) = true;
+    if (php_execute_script_ex(&file_handle, &retval) && Z_TYPE(retval) != IS_UNDEF) {
+        declined = Z_TYPE(retval) == IS_FALSE;
+        zval_ptr_dtor(&retval);
+    }
+    zend_destroy_file_handle(&file_handle);
+    return declined;
+}

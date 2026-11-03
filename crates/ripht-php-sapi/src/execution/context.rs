@@ -42,6 +42,26 @@ pub struct ExecutionContext {
     /// Mirror PHP diagnostics to the host's stderr (CLI requests default
     /// `true`, web requests `false`).
     pub log_to_stderr: bool,
+    /// A router script that runs first, as php's development server runs
+    /// its router (`php -S ADDR ROUTER`).
+    pub router: Option<ScriptRouter>,
+}
+
+/// php's development-server router for one request.
+///
+/// The router runs as the primary script. Returning `false` declines the
+/// request: [`ExecutionResult::router_declined`](crate::ExecutionResult::router_declined)
+/// reports it, and when [`then_script`](Self::then_script) is set the
+/// context's script runs next in the same request, seeing what the router
+/// left behind, as php runs a PHP target. Any other outcome, `exit()`
+/// included, handles the request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScriptRouter {
+    /// The router script.
+    pub script: PathBuf,
+    /// Run the context's script when the router declines; leave it to the
+    /// host (to serve a static file, say) otherwise.
+    pub then_script: bool,
 }
 
 impl ExecutionContext {
@@ -60,6 +80,7 @@ impl ExecutionContext {
             env_vars: Vec::new(),
             ini_overrides: Vec::new(),
             log_to_stderr: false,
+            router: None,
         }
     }
 

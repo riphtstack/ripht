@@ -571,6 +571,7 @@ impl WebRequest {
             env_vars: self.env_vars,
             ini_overrides: self.ini_overrides,
             log_to_stderr: false,
+            router: None,
         })
     }
 }

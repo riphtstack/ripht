@@ -966,6 +966,8 @@ unsafe extern "C" {
         end: *const c_char,
         end_len: usize,
     ) -> c_int;
+    /// php -S's router as the primary script; true when it returned false.
+    pub fn ripht_sapi_execute_router(router: *const c_char) -> bool;
     /// php -a in the current request; -5 without a shell.
     pub fn ripht_sapi_interactive() -> c_int;
     /// Whether readline installed php's interactive shell.

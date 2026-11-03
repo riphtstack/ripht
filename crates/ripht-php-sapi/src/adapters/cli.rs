@@ -406,6 +406,7 @@ impl CliRequest {
                 env_vars: self.env_vars,
                 ini_overrides: self.ini_overrides,
                 log_to_stderr: true,
+                router: None,
             },
             mode,
         }
@@ -435,6 +436,7 @@ impl CliRequest {
                 env_vars: self.env_vars,
                 ini_overrides: self.ini_overrides,
                 log_to_stderr: true,
+                router: None,
             },
             mode,
         }
@@ -502,6 +504,7 @@ impl CliRequest {
             env_vars: self.env_vars,
             ini_overrides: self.ini_overrides,
             log_to_stderr: true,
+            router: None,
         })
     }
 
@@ -542,6 +545,7 @@ impl CliRequest {
             env_vars: self.env_vars,
             ini_overrides: self.ini_overrides,
             log_to_stderr: true,
+            router: None,
         })
     }
 }

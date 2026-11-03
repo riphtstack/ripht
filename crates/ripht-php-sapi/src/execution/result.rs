@@ -36,6 +36,8 @@ pub struct ExecutionResult {
     /// positional arguments and is not `#[non_exhaustive]`, so a public field
     /// would break every caller. Same shape as `callback_panics`.
     trace: Option<super::FunctionTrace>,
+    /// The request's router returned `false`.
+    router_declined: bool,
 }
 
 impl ExecutionResult {
@@ -55,6 +57,7 @@ impl ExecutionResult {
             messages,
             callback_panics: Vec::new(),
             trace: None,
+            router_declined: false,
         }
     }
 
@@ -147,6 +150,17 @@ impl ExecutionResult {
         self.trace.take()
     }
 
+    /// Whether the request's [`ScriptRouter`](crate::ScriptRouter) returned
+    /// `false`. A host serves the file itself when the router's script did
+    /// not run after it.
+    pub fn router_declined(&self) -> bool {
+        self.router_declined
+    }
+
+    pub(crate) fn set_router_declined(&mut self, declined: bool) {
+        self.router_declined = declined;
+    }
+
     pub(crate) fn set_trace(&mut self, trace: Option<super::FunctionTrace>) {
         self.trace = trace;
     }
@@ -217,6 +231,7 @@ impl Default for ExecutionResult {
             messages: Vec::new(),
             callback_panics: Vec::new(),
             trace: None,
+            router_declined: false,
         }
     }
 }
