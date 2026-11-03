@@ -99,7 +99,7 @@ pub fn metadata(
     RuntimeProfileMetadata::new(
         "sha256:runtime",
         build_lock_sha256,
-        "8.5.0",
+        "8.5.12",
         RuntimeSapi::Embed,
         ThreadModel::Nts,
         RuntimeTargetTriple::new(compatible_runtime_target_triple()).unwrap(),
@@ -238,6 +238,11 @@ pub fn write_bundle_with_baseline(root: &Path, baseline: &[&str]) {
         fs::write(path, b"fixture").unwrap();
     }
     fs::write(
+        root.join("prefix/include/php/main/php_version.h"),
+        b"#define PHP_VERSION \"8.5.12\"\n#define PHP_VERSION_ID 80512\n",
+    )
+    .unwrap();
+    fs::write(
         root.join("prefix/include/php/main/php_config.h"),
         b"#define HAVE_JIT 1\n",
     )
@@ -252,7 +257,7 @@ pub fn write_bundle_with_baseline(root: &Path, baseline: &[&str]) {
     .resolve()
     .unwrap();
     let runtime_target = RuntimeTargetTriple::new(compatible_runtime_target_triple()).unwrap();
-    let recipe = RuntimeRecipe::builder("8.5.0", runtime_target.clone(), extensions)
+    let recipe = RuntimeRecipe::builder("8.5.12", runtime_target.clone(), extensions)
         .sapi(BuildSapi::Embed)
         .package_source_policy(PackageSourcePolicy::PreferBinary)
         .build()
@@ -268,7 +273,7 @@ pub fn write_bundle_with_baseline(root: &Path, baseline: &[&str]) {
         BuiltExtension::builtin(
             extension.name().clone(),
             extension.sources().iter().copied(),
-            Some("8.5.0".to_string()),
+            Some("8.5.12".to_string()),
         )
         .unwrap()
     }))
@@ -309,8 +314,8 @@ pub fn write_bundle_with_baseline(root: &Path, baseline: &[&str]) {
             "directives_sha256": directives_sha256(&directives),
             "platform_inputs": {"compiler_sha256": "", "sdk_sha256": ""},
             "source_inputs": {
-                "php_version": "8.5.0",
-                "php_tarball": "php-8.5.0.tar.xz",
+                "php_version": "8.5.12",
+                "php_tarball": "php-8.5.12.tar.xz",
                 "php_tarball_hash": "fixture-upstream-digest",
                 "patched_files_sha256": "3".repeat(64),
                 "build_lock_sha256": &build_lock_sha256,

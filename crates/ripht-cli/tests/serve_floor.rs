@@ -76,7 +76,7 @@ echo json_encode(['stream' => ripht_std_stream(1), 'again' => ripht_std_stream(1
 
 /// The stand-in for `composer check-platform-reqs --format=json`.
 const COMPOSER: &str =
-    "#!/bin/sh\nprintf '%s' '[{\"name\":\"php\",\"version\":\"8.5.0\",\"status\":\"success\"}]'\n";
+    "#!/bin/sh\nprintf '%s' '[{\"name\":\"php\",\"version\":\"8.5.12\",\"status\":\"success\"}]'\n";
 
 struct Fixture {
     temp: TempDirectory,

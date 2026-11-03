@@ -18,7 +18,7 @@ use ripht_build::{
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-pub const PHP_VERSION: &str = "8.5.0";
+pub const PHP_VERSION: &str = "8.5.12";
 
 /// Shuts `server` down gracefully and checks that it reached `Stopped`.
 ///
@@ -130,6 +130,10 @@ pub fn write_runtime_bundle(root: &Path, worker_source: &Path) -> Result<String,
         fs::write(path, b"fixture")?;
     }
     fs::write(
+        root.join("prefix/include/php/main/php_version.h"),
+        b"#define PHP_VERSION \"8.5.12\"\n#define PHP_VERSION_ID 80512\n",
+    )?;
+    fs::write(
         root.join("prefix/include/php/main/php_config.h"),
         b"#define HAVE_JIT 1\n",
     )?;
@@ -187,7 +191,7 @@ pub fn write_runtime_bundle(root: &Path, worker_source: &Path) -> Result<String,
             "platform_inputs": {"compiler_sha256": "", "sdk_sha256": ""},
             "source_inputs": {
                 "php_version": PHP_VERSION,
-                "php_tarball": "php-8.5.0.tar.xz",
+                "php_tarball": "php-8.5.12.tar.xz",
                 "php_tarball_hash": "fixture-upstream-digest",
                 "patched_files_sha256": "3".repeat(64),
                 "build_lock_sha256": build_lock_sha256,

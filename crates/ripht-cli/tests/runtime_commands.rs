@@ -11,7 +11,6 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
-use ripht::advanced::build::{reviewed_static_php_cli_provider, static_php_cli_execution_target};
 use serde_json::Value;
 
 mod support;
@@ -133,14 +132,14 @@ fn bare_runtime_is_show_of_the_current_generation() {
 
     assert_eq!(bare["data"]["generation"]["id"], current.as_str());
     assert_eq!(bare["data"]["generation"]["selected"], true);
-    assert_eq!(bare["data"]["profile"]["php_version"], "8.5.0");
+    assert_eq!(bare["data"]["profile"]["php_version"], "8.5.12");
     assert_eq!(bare["data"], show["data"]);
 
     let text = fixture.run(&[]);
 
     assert!(text.status.success());
     assert!(stdout(&text).contains(&format!("generation: {current}\n")));
-    assert!(stdout(&text).contains("PHP 8.5.0"));
+    assert!(stdout(&text).contains("PHP 8.5.12"));
 }
 
 #[test]
@@ -420,7 +419,7 @@ fn show_resolves_a_prefix_and_defaults_to_the_current_generation() {
         keys(&by_prefix["data"]),
         BTreeSet::from(["generation", "profile"])
     );
-    assert_eq!(by_prefix["data"]["profile"]["php_version"], "8.5.0");
+    assert_eq!(by_prefix["data"]["profile"]["php_version"], "8.5.12");
 
     let by_id = fixture.json("runtime.show", true, &["show", &first]);
     let default = fixture.json("runtime.show", true, &["show"]);
@@ -1089,7 +1088,7 @@ fn build_refuses_a_provider_whose_bytes_or_pin_do_not_match() {
 }
 
 #[test]
-fn build_without_a_pin_holds_the_provider_to_the_reviewed_one() {
+fn build_without_a_pin_refuses_the_reviewed_provider_while_its_php_is_unpatched() {
     let fixture = BuildFixture::new();
     let mut arguments = fixture.run.arguments();
     let pin = arguments
@@ -1108,14 +1107,12 @@ fn build_without_a_pin_holds_the_provider_to_the_reviewed_one() {
         .output()
         .unwrap();
     let report = json_report(&output, "runtime.build", false);
-    let target = static_php_cli_execution_target().unwrap();
-    let reviewed = reviewed_static_php_cli_provider(&target).unwrap();
     let message = report["error"]["message"].as_str().unwrap();
 
     assert_eq!(report["error"]["code"], "provider_invalid");
     assert!(
-        message.contains(&format!("expected {}", reviewed.pin().executable_sha256())),
-        "the refusal does not name the reviewed pin's digest: {message}"
+        message.contains("RIPHT_PHP_SECURITY_FLOOR"),
+        "the refusal does not name the security floor: {message}"
     );
     assert!(!fixture.fixture.store.exists());
     assert_eq!(fixture.run.scratch_entries(), Vec::<String>::new());

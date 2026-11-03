@@ -170,7 +170,7 @@ pub fn metadata(
     RuntimeProfileMetadata::new(
         "sha256:runtime",
         build_lock_sha256,
-        "8.5.0",
+        "8.5.12",
         RuntimeSapi::Embed,
         ThreadModel::Nts,
         RuntimeTargetTriple::new(compatible_runtime_target_triple()).unwrap(),
@@ -300,7 +300,7 @@ pub fn write_bundle_with_worker_markers(
 }
 
 /// Writes a bundle whose recipe requests `baseline` and whose build lock and
-/// profile record each requested extension as bundled with PHP 8.5.0.
+/// profile record each requested extension as bundled with PHP 8.5.12.
 pub fn write_bundle_with_baseline(root: &Path, baseline: &[&str]) {
     write_bundle_with_extensions(root, None, None, None, baseline);
 }
@@ -331,7 +331,7 @@ pub fn write_bundle_with_extensions(
         format!("RIPHT_TEST_TRACE_CONFIG_MARKER='{marker}' ")
     });
     let worker = format!(
-        "#!/bin/sh\n{marker_line}{trace_line}{trace_config}RIPHT_SMOKE_RUNTIME_FINGERPRINT=sha256:runtime RIPHT_SMOKE_RUNTIME_PHP_VERSION=8.5.0 exec '{smoke_binary}' --worker normal\n"
+        "#!/bin/sh\n{marker_line}{trace_line}{trace_config}RIPHT_SMOKE_RUNTIME_FINGERPRINT=sha256:runtime RIPHT_SMOKE_RUNTIME_PHP_VERSION=8.5.12 exec '{smoke_binary}' --worker normal\n"
     );
 
     write_bundle_files(root, baseline, worker.as_bytes());
@@ -355,6 +355,11 @@ fn write_bundle_files(root: &Path, baseline: &[&str], worker: &[u8]) {
         fs::write(path, b"fixture").unwrap();
     }
     fs::write(
+        root.join("prefix/include/php/main/php_version.h"),
+        b"#define PHP_VERSION \"8.5.12\"\n#define PHP_VERSION_ID 80512\n",
+    )
+    .unwrap();
+    fs::write(
         root.join("prefix/include/php/main/php_config.h"),
         b"#define HAVE_JIT 1\n",
     )
@@ -364,7 +369,7 @@ fn write_bundle_files(root: &Path, baseline: &[&str], worker: &[u8]) {
     let archive_digest = format!("{:x}", Sha256::digest(&archive));
     let runtime_target = RuntimeTargetTriple::new(compatible_runtime_target_triple()).unwrap();
     let recipe = RuntimeRecipe::builder(
-        "8.5.0",
+        "8.5.12",
         runtime_target.clone(),
         ExtensionInputs {
             baseline: baseline.iter().map(|name| name.to_string()).collect(),
@@ -389,7 +394,7 @@ fn write_bundle_files(root: &Path, baseline: &[&str], worker: &[u8]) {
         BuiltExtension::builtin(
             extension.name().clone(),
             extension.sources().iter().copied(),
-            Some("8.5.0".to_string()),
+            Some("8.5.12".to_string()),
         )
         .unwrap()
     }))
@@ -432,8 +437,8 @@ fn write_bundle_files(root: &Path, baseline: &[&str], worker: &[u8]) {
             "directives_sha256": directives_sha256(&directives),
             "platform_inputs": {"compiler_sha256": "", "sdk_sha256": ""},
             "source_inputs": {
-                "php_version": "8.5.0",
-                "php_tarball": "php-8.5.0.tar.xz",
+                "php_version": "8.5.12",
+                "php_tarball": "php-8.5.12.tar.xz",
                 "php_tarball_hash": "fixture-upstream-digest",
                 "patched_files_sha256": "3".repeat(64),
                 "build_lock_sha256": &build_lock_sha256,
@@ -792,7 +797,7 @@ fn write_run_buildroot(output: &Path, php: &str) {
     .unwrap();
     fs::write(
         buildroot.join("include/php/main/php_version.h"),
-        format!("#define PHP_VERSION \"{RUN_PHP_VERSION}\"\n"),
+        format!("#define PHP_VERSION \"{RUN_PHP_VERSION}\"\n#define PHP_VERSION_ID 80512\n"),
     )
     .unwrap();
 

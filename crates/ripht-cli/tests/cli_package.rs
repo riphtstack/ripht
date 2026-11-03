@@ -83,7 +83,7 @@ fn runtime_json_uses_the_versioned_response_envelope() {
 
     assert!(output.status.success());
     let report = json_report(&output, "runtime", true);
-    assert_eq!(report["data"]["profile"]["php_version"], "8.5.0");
+    assert_eq!(report["data"]["profile"]["php_version"], "8.5.12");
     assert!(report["error"].is_null());
 }
 
@@ -128,7 +128,7 @@ fn extension_list_renders_the_typed_records() {
     assert!(text.status.success());
     assert_eq!(
         String::from_utf8(text.stdout).unwrap(),
-        "curl (baseline) builtin 8.5.0\nmbstring (baseline) builtin 8.5.0\n"
+        "curl (baseline) builtin 8.5.12\nmbstring (baseline) builtin 8.5.12\n"
     );
 
     let json = Command::new(env!("CARGO_BIN_EXE_ripht"))
@@ -142,7 +142,7 @@ fn extension_list_renders_the_typed_records() {
             "name": "curl",
             "sources": ["baseline"],
             "origin": "builtin",
-            "version": "8.5.0",
+            "version": "8.5.12",
             "artifact": null
         })
     );
@@ -296,7 +296,7 @@ fn doctor_json_executes_the_application_probe() {
             app.to_str().unwrap(),
         ])
         .env("RIPHT_SMOKE_RUNTIME_FINGERPRINT", "sha256:runtime")
-        .env("RIPHT_SMOKE_RUNTIME_PHP_VERSION", "8.5.0")
+        .env("RIPHT_SMOKE_RUNTIME_PHP_VERSION", "8.5.12")
         .output()
         .unwrap();
 
@@ -335,7 +335,7 @@ fn doctor_uses_project_config_then_environment_then_one_run_flag() {
             .args(["doctor", "--json", "--probe-path", "/missing"])
             .arg(&app)
             .env("RIPHT_SMOKE_RUNTIME_FINGERPRINT", "sha256:runtime")
-            .env("RIPHT_SMOKE_RUNTIME_PHP_VERSION", "8.5.0")
+            .env("RIPHT_SMOKE_RUNTIME_PHP_VERSION", "8.5.12")
             .env_remove("RIPHT_APP_PUBLIC")
             .env_remove("RIPHT_APP_FRONT_CONTROLLER")
             .env_remove("RIPHT_RUNTIME_STORE")
@@ -447,7 +447,7 @@ fn doctor_uses_custom_document_root_entry_and_accepts_application_error_status()
             app.to_str().unwrap(),
         ])
         .env("RIPHT_SMOKE_RUNTIME_FINGERPRINT", "sha256:runtime")
-        .env("RIPHT_SMOKE_RUNTIME_PHP_VERSION", "8.5.0")
+        .env("RIPHT_SMOKE_RUNTIME_PHP_VERSION", "8.5.12")
         .output()
         .unwrap();
 
@@ -483,7 +483,7 @@ fn doctor_rejects_a_php_status_projection_mismatch() {
             app.to_str().unwrap(),
         ])
         .env("RIPHT_SMOKE_RUNTIME_FINGERPRINT", "sha256:runtime")
-        .env("RIPHT_SMOKE_RUNTIME_PHP_VERSION", "8.5.0")
+        .env("RIPHT_SMOKE_RUNTIME_PHP_VERSION", "8.5.12")
         .output()
         .unwrap();
 
@@ -511,7 +511,7 @@ fn ext_check_runs_composer_through_the_runtime_php_artifact() {
     let composer_output = temp.path().join("composer-output.json");
     fs::write(
         &composer_output,
-        r#"[{"name":"php","version":"8.5.0","status":"success"}]"#,
+        r#"[{"name":"php","version":"8.5.12","status":"success"}]"#,
     )
     .unwrap();
     let php_args = temp.path().join("php-args.log");

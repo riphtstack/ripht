@@ -51,7 +51,7 @@ fn loads_and_validates_a_generation() {
 
     let bundle = RuntimeBundle::load(temp.path()).unwrap();
 
-    assert_eq!(bundle.metadata().php_version(), "8.5.0");
+    assert_eq!(bundle.metadata().php_version(), "8.5.12");
     assert_eq!(bundle.metadata().provenance().provider(), "test-provider");
     assert!(bundle.php_command().is_ok());
 }
@@ -89,7 +89,7 @@ fn rejects_a_build_lock_from_another_recipe() {
     write_bundle(temp.path());
     let path = temp.path().join("ripht-recipe.json");
     let mut recipe: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    recipe["php_version"] = serde_json::json!("8.5.1");
+    recipe["php_version"] = serde_json::json!("8.5.13");
     fs::write(path, serde_json::to_vec_pretty(&recipe).unwrap()).unwrap();
 
     assert!(matches!(

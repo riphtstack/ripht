@@ -291,7 +291,7 @@ impl BuildFixture {
         .unwrap();
         fs::write(
             buildroot.join("include/php/main/php_version.h"),
-            format!("#define PHP_VERSION \"{PHP_VERSION}\"\n"),
+            format!("#define PHP_VERSION \"{PHP_VERSION}\"\n#define PHP_VERSION_ID 80512\n"),
         )
         .unwrap();
         for header in REQUIRED_PHP_HEADERS {
