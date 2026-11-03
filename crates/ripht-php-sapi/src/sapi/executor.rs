@@ -67,6 +67,13 @@ pub enum ExecutionError {
     )]
     ShutDown,
 
+    /// An execute was called from inside an engine call on the same thread.
+    #[error(
+        "engine call made from inside an engine call on this thread (a hook, native, or \
+         startup hook); the non-ZTS engine cannot nest requests"
+    )]
+    ReentrantCall,
+
     /// A request's startup failed earlier in this process; see
     /// [`RiphtSapi::is_retired`](super::RiphtSapi::is_retired).
     #[error(
@@ -99,6 +106,7 @@ impl From<SapiError> for ExecutionError {
         match error {
             SapiError::ShutDown => Self::ShutDown,
             SapiError::EngineRetired => Self::EngineRetired,
+            SapiError::ReentrantCall => Self::ReentrantCall,
             SapiError::WrongThread => Self::WrongThread,
             error => Self::Initialization(error),
         }

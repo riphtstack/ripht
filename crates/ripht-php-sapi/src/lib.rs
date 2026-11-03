@@ -44,7 +44,8 @@
 //! | Rule | What enforces it |
 //! |---|---|
 //! | One thread inside the engine at a time | [`SapiError::WrongThread`] / [`ExecutionError::WrongThread`] |
-//! | A second execution cannot start while one is in flight | outer entries require an idle engine |
+//! | A second execution cannot start while one is in flight | outer entries require an idle engine; from a request hook or native, [`SapiError::ReentrantCall`] / [`ExecutionError::ReentrantCall`], and while PHP runs (a flush hook, a streaming callback, a sink), [`SapiError::WrongThread`] |
+//! | Settings cannot change under a running script | INI and trace setters claim the engine like an execution |
 //! | PHP's own callbacks may arrive on any thread | the execution hand-off around script execution |
 //! | An idle engine accepts any thread | non-ZTS globals are process-wide, not thread-affine |
 //! | Shutdown is permanent for the process | [`RiphtSapi::shutdown`], then [`SapiError::ShutDown`] |

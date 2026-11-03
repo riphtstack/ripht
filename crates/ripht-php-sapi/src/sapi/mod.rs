@@ -220,6 +220,10 @@ pub(crate) enum EntryKind {
     Outer,
     /// Arrives from inside PHP: native callbacks and request finalization.
     Inner,
+    /// Reads or changes engine settings: INI values and trace selection. It
+    /// joins the calling thread's own span, and never another thread's or
+    /// running PHP's.
+    Setting,
 }
 
 /// Claims the engine for the calling thread.
@@ -227,7 +231,9 @@ pub(crate) enum EntryKind {
 /// # Errors
 ///
 /// [`SapiError::WrongThread`] when another thread is inside engine code, and
-/// for an [`EntryKind::Outer`] entry when an execution is already in flight.
+/// for an [`EntryKind::Outer`] or [`EntryKind::Setting`] entry while PHP runs;
+/// [`SapiError::ReentrantCall`] for an [`EntryKind::Outer`] entry made from
+/// inside this thread's own span, such as a hook or a native.
 /// Overlap is the one thing this can prove: a thread-affinity check would
 /// refuse legitimate hand-offs, while this refuses only genuine overlap.
 pub(crate) fn enter_engine(kind: EntryKind) -> Result<EngineEntry, SapiError> {
@@ -235,6 +241,11 @@ pub(crate) fn enter_engine(kind: EntryKind) -> Result<EngineEntry, SapiError> {
     let mut state = occupancy();
 
     match *state {
+        Occupancy::InRipht { carrier, .. }
+            if carrier == current && kind == EntryKind::Outer =>
+        {
+            Err(SapiError::ReentrantCall)
+        }
         Occupancy::InRipht { carrier, depth } if carrier == current => {
             *state = Occupancy::InRipht {
                 carrier,
@@ -529,6 +540,16 @@ pub enum SapiError {
     )]
     EngineRetired,
 
+    /// An execute was called from inside an engine call on the same thread
+    /// outside script execution, such as a request hook or a native, or a start
+    /// from a startup hook. The non-ZTS engine cannot nest requests. While PHP
+    /// runs, the same call is refused with [`SapiError::WrongThread`].
+    #[error(
+        "engine call made from inside an engine call on this thread (a hook, native, or \
+         startup hook); the non-ZTS engine cannot nest requests"
+    )]
+    ReentrantCall,
+
     /// Another thread is inside the engine — see the crate docs' thread model.
     ///
     /// The engine excludes concurrent callers, not foreign ones. A host may
@@ -619,10 +640,13 @@ impl RiphtSapi {
     ///
     /// # Errors
     ///
-    /// Returns [`SapiError::ShutDown`] after [`RiphtSapi::shutdown`] and
+    /// Returns [`SapiError::ShutDown`] after [`RiphtSapi::shutdown`],
+    /// [`SapiError::EngineRetired`] after a failed request startup, and
     /// [`SapiError::WrongThread`] when another execution currently occupies the
-    /// engine. Initialization failures (for example a native-function name
-    /// collision) surface here with their original detail.
+    /// engine. From inside this thread's own engine call it returns `Ok(())`
+    /// once the engine is up, and [`SapiError::ReentrantCall`] from a startup
+    /// hook, which runs before it is. Initialization failures (for example a
+    /// native-function name collision) surface here with their original detail.
     pub fn start() -> Result<(), SapiError> {
         Self::init(false)
     }
@@ -654,7 +678,16 @@ impl RiphtSapi {
             return Err(SapiError::EngineRetired);
         }
 
-        let _entry = enter_engine(EntryKind::Outer)?;
+        let _entry = match enter_engine(EntryKind::Outer) {
+            Err(SapiError::ReentrantCall)
+                if PHP_INIT_RESULT
+                    .get()
+                    .is_some_and(Result::is_ok) =>
+            {
+                return Ok(());
+            }
+            entry => entry?,
+        };
 
         let init_result = PHP_INIT_RESULT.get_or_init(|| {
             ENGINE_STARTUP_BEGUN.store(true, Ordering::Release);
@@ -916,7 +949,8 @@ impl RiphtSapi {
     /// Shuts down the PHP engine for the remainder of the process.
     ///
     /// Idempotent, and a no-op when the engine never initialized, failed to
-    /// initialize, or is currently occupied by another execution. After
+    /// initialize, is currently occupied by another execution, or is called
+    /// from inside this thread's own engine call (a hook or a native). After
     /// shutdown, [`RiphtSapi::is_initialized`] returns `false`, execution
     /// APIs fail with [`ExecutionError::ShutDown`], and
     /// [`RiphtSapi::start`] fails with [`SapiError::ShutDown`] — the
@@ -961,7 +995,8 @@ impl RiphtSapi {
     /// # Errors
     ///
     /// [`SapiError::NotInitialized`] before [`start`](Self::start);
-    /// [`SapiError::InvalidIniKey`]/[`SapiError::InvalidIniValue`] for
+    /// [`SapiError::WrongThread`] while a script runs or another thread is
+    /// inside the engine; [`SapiError::InvalidIniKey`]/[`SapiError::InvalidIniValue`] for
     /// embedded null bytes; [`SapiError::IniSetFailed`] when PHP refuses
     /// the change (unknown key, or the entry is not changeable at runtime).
     pub fn set_ini(
@@ -970,8 +1005,8 @@ impl RiphtSapi {
     ) -> Result<(), SapiError> {
         // As an associated function this can be reached before the engine is
         // up; the Zend INI calls below would dereference an uninitialized
-        // engine. Refuse a dead engine instead.
-        Self::currently_ready()?;
+        // engine. Refuse a dead engine instead, and a running script.
+        let _entry = Self::enter_settings()?;
 
         let k_str = key.into();
         let v_str = value.into();
@@ -1012,12 +1047,14 @@ impl RiphtSapi {
         }
     }
 
-    /// Reads a PHP INI value; `None` when the key is unknown or the engine is
-    /// not started.
+    /// Reads a PHP INI value; `None` when the key is unknown, the engine is not
+    /// started, or a script is running (a read then would race the script's
+    /// own changes).
     pub fn get_ini(key: &str) -> Option<String> {
         // As an associated function this is reachable before the engine is
-        // up; a `zend_ini_string` call then would read a dead engine.
-        Self::currently_ready().ok()?;
+        // up; a `zend_ini_string` call then would read a dead engine, and
+        // during a script it would race the script's own INI changes.
+        let _entry = Self::enter_settings().ok()?;
 
         #[cfg(feature = "tracing")]
         trace!(ini_key = key, "Getting INI value");
@@ -1222,7 +1259,7 @@ impl RiphtSapi {
     pub fn set_trace_patterns(
         patterns: &crate::TracePatterns,
     ) -> Result<(), crate::TraceError> {
-        Self::engine_ready()?;
+        let _entry = Self::enter_settings()?;
         if !Self::trace_capability() {
             return Err(crate::TraceError::NotRegistered);
         }
@@ -1273,7 +1310,7 @@ impl RiphtSapi {
     ///
     /// Requires a started engine ([`start`](Self::start)).
     pub fn clear_trace_patterns() -> Result<(), crate::TraceError> {
-        Self::engine_ready()?;
+        let _entry = Self::enter_settings()?;
         if !Self::trace_capability() {
             return Err(crate::TraceError::NotRegistered);
         }
@@ -1292,7 +1329,7 @@ impl RiphtSapi {
     ///
     /// Requires a started engine ([`start`](Self::start)).
     pub fn set_trace_enabled(enabled: bool) -> Result<(), crate::TraceError> {
-        Self::engine_ready()?;
+        let _entry = Self::enter_settings()?;
         if !Self::trace_capability() {
             return Err(crate::TraceError::NotRegistered);
         }
@@ -1301,9 +1338,14 @@ impl RiphtSapi {
         Ok(())
     }
 
-    /// Distinguishes why the engine cannot execute, for typed error paths.
-    pub(crate) fn engine_ready() -> Result<(), SapiError> {
-        Self::currently_ready()
+    /// Claims the engine for one settings read or change: refused while a
+    /// script runs or another thread is inside, joined from this thread's own
+    /// span outside script execution (a request hook or a native).
+    fn enter_settings() -> Result<EngineEntry, SapiError> {
+        Self::currently_ready()?;
+        let entry = enter_engine(EntryKind::Setting)?;
+        Self::currently_ready()?;
+        Ok(entry)
     }
 
     /// Checks the engine is live, then claims it for this thread.
@@ -1313,8 +1355,10 @@ impl RiphtSapi {
     ///
     /// # Errors
     ///
-    /// As [`engine_ready`](Self::engine_ready), plus
-    /// [`SapiError::WrongThread`] when another thread is already inside.
+    /// As [`currently_ready`](Self::currently_ready), plus
+    /// [`SapiError::WrongThread`] when another thread is already inside or PHP
+    /// is running, and [`SapiError::ReentrantCall`] from inside this thread's
+    /// own engine call.
     pub(crate) fn enter_engine_scope() -> Result<EngineEntry, SapiError> {
         Self::currently_ready()?;
         let entry = enter_engine(EntryKind::Outer)?;
@@ -1479,6 +1523,70 @@ mod tests {
         drop(handoff);
         assert!(matches!(*occupancy(), Occupancy::InRipht { depth: 1, .. }));
         drop(outer);
+        assert_eq!(*occupancy(), Occupancy::Idle);
+    }
+
+    #[test]
+    fn an_outer_entry_refuses_same_thread_reentry() {
+        let _test = ENGINE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let outer = enter_engine(EntryKind::Outer)
+            .expect("outer claims an idle engine");
+
+        assert!(matches!(
+            enter_engine(EntryKind::Outer),
+            Err(SapiError::ReentrantCall)
+        ));
+        let inner = enter_engine(EntryKind::Inner)
+            .expect("inner nests in this thread's span");
+        assert!(matches!(*occupancy(), Occupancy::InRipht { depth: 2, .. }));
+        let setting = enter_engine(EntryKind::Setting)
+            .expect("a setting nests in this thread's span");
+        assert!(matches!(*occupancy(), Occupancy::InRipht { depth: 3, .. }));
+
+        drop(setting);
+        drop(inner);
+        drop(outer);
+        assert_eq!(*occupancy(), Occupancy::Idle);
+    }
+
+    #[test]
+    fn a_setting_is_refused_while_php_runs_and_from_another_thread() {
+        let _test = ENGINE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let outer = enter_engine(EntryKind::Outer)
+            .expect("outer claims an idle engine");
+
+        std::thread::spawn(|| {
+            assert!(matches!(
+                enter_engine(EntryKind::Setting),
+                Err(SapiError::WrongThread)
+            ));
+        })
+        .join()
+        .expect("probe thread");
+
+        let handoff = EngineHandoff::begin();
+        std::thread::spawn(|| {
+            assert!(matches!(
+                enter_engine(EntryKind::Setting),
+                Err(SapiError::WrongThread)
+            ));
+        })
+        .join()
+        .expect("probe thread");
+        assert!(matches!(
+            enter_engine(EntryKind::Setting),
+            Err(SapiError::WrongThread)
+        ));
+
+        drop(handoff);
+        drop(outer);
+        let idle = enter_engine(EntryKind::Setting)
+            .expect("a setting claims an idle engine");
+        drop(idle);
         assert_eq!(*occupancy(), Occupancy::Idle);
     }
 }
