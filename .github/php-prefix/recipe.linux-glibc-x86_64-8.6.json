@@ -1,0 +1,262 @@
+{
+  "schema_version": 1,
+  "php_version": "8.6.0RC4",
+  "target": {
+    "triple": "x86_64-unknown-linux-gnu"
+  },
+  "thread_model": "nts",
+  "sapis": [
+    "cli",
+    "embed"
+  ],
+  "extensions": [
+    {
+      "name": "bcmath",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "bz2",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "ctype",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "curl",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "dom",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "exif",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "ffi",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "fileinfo",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "filter",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "gd",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "iconv",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "igbinary",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "intl",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "mbregex",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "mbstring",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "msgpack",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "mysqli",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "openssl",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "pcntl",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "pdo_mysql",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "pdo_pgsql",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "pdo_sqlite",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "phar",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "posix",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "readline",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "redis",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "simplexml",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "sockets",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "sodium",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "sqlite3",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "tokenizer",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "xml",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "xmlreader",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "xmlwriter",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "zip",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "zstd",
+      "sources": [
+        "baseline"
+      ]
+    }
+  ],
+  "packages": [
+    "brotli",
+    "freetype",
+    "libavif",
+    "libcares",
+    "libjpeg",
+    "libwebp",
+    "nghttp2"
+  ],
+  "package_source_policy": "prefer_binary",
+  "php_configuration": {
+    "file_path": "/etc/ripht/php",
+    "scan_directory": "/etc/ripht/php/conf.d"
+  },
+  "source_overrides": {
+    "ext-igbinary": {
+      "location": "https://github.com/igbinary/igbinary/archive/2b1f5d62e3037b07c2a46499ac32091cdb41fb40.tar.gz",
+      "sha256": "1664c973d836ae7f0dfa92dbbc04504d506f8caf7c14db27e245646aaaceeab8"
+    },
+    "ext-msgpack": {
+      "location": "https://github.com/msgpack/msgpack-php/archive/4a6890850a9065f9a211951df4fc39c5a4c498ab.tar.gz",
+      "sha256": "57eb27e850211377a1bd04098e1e900608ac38f05bf94cdda4ae44adbb4c691a"
+    },
+    "ext-redis": {
+      "location": "https://github.com/phpredis/phpredis/archive/234d1e7cda01f6bc79be36c9b7dabedc26358597.tar.gz",
+      "sha256": "a9338063f67ce13bc1d67692007b8a8c7e7da5165df40085e7efa24fd7d52240"
+    },
+    "php-src": {
+      "location": "https://github.com/php/php-src/archive/refs/tags/php-8.6.0RC4.tar.gz",
+      "sha256": "1b9fb7935c3b2b0f13c056c93227432710c21096757ae412f064048b999c50d7"
+    }
+  }
+}

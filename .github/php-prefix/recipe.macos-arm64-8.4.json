@@ -1,0 +1,251 @@
+{
+  "schema_version": 1,
+  "php_version": "8.4.27",
+  "target": {
+    "triple": "aarch64-apple-darwin"
+  },
+  "thread_model": "nts",
+  "sapis": [
+    "cli",
+    "embed"
+  ],
+  "extensions": [
+    {
+      "name": "bcmath",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "bz2",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "ctype",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "curl",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "dom",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "exif",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "ffi",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "fileinfo",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "filter",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "gd",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "iconv",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "igbinary",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "intl",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "mbregex",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "mbstring",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "msgpack",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "mysqli",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "opcache",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "openssl",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "pcntl",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "pdo_mysql",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "pdo_pgsql",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "pdo_sqlite",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "phar",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "posix",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "readline",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "redis",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "simplexml",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "sockets",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "sodium",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "sqlite3",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "tokenizer",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "xml",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "xmlreader",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "xmlwriter",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "zip",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "zstd",
+      "sources": [
+        "baseline"
+      ]
+    }
+  ],
+  "packages": [
+    "brotli",
+    "freetype",
+    "libavif",
+    "libcares",
+    "libjpeg",
+    "libwebp",
+    "nghttp2"
+  ],
+  "package_source_policy": "prefer_binary",
+  "php_configuration": {
+    "file_path": "/etc/ripht/php",
+    "scan_directory": "/etc/ripht/php/conf.d"
+  },
+  "source_overrides": {}
+}

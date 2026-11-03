@@ -1,0 +1,147 @@
+name: PHP prefix
+
+# Builds one static PHP prefix per platform and PHP branch from the tracked
+# recipes in .github/php-prefix and uploads it with its link plan, build lock,
+# and license notices. static-php-cli runs from source on a patched PHP; its own
+# setup-runtime PHP is never used.
+
+on:
+  push:
+    branches: [ci/release-prefixes]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # static-php-cli v3 has no release tag; the source is pinned by commit.
+  SPC_SHA: 47643b0d7cb79e875d82b77706671ea1cdfcc3c4
+
+jobs:
+  prefix:
+    name: ${{ matrix.platform }} PHP ${{ matrix.branch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        branch: ["8.4", "8.5", "8.6"]
+        # macOS minutes count tenfold on a private repository; its prefixes are built locally then.
+        platform: ${{ fromJSON(github.event.repository.private && '["linux-glibc-x86_64"]' || '["macos-arm64", "linux-glibc-x86_64"]') }}
+        include:
+          - platform: macos-arm64
+            runner: macos-14
+          - platform: linux-glibc-x86_64
+            runner: ubuntu-22.04
+            spc_libc: glibc
+    env:
+      RECIPE: .github/php-prefix/recipe.${{ matrix.platform }}-${{ matrix.branch }}.json
+      SPC_LIBC: ${{ matrix.spc_libc }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Check out static-php-cli
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: crazywhalecc/static-php-cli
+          ref: ${{ env.SPC_SHA }}
+          path: spc
+          persist-credentials: false
+
+      - name: Install Rust 1.96
+        run: rustup toolchain install 1.96.0 --profile minimal && rustup default 1.96.0
+
+      - name: Refuse stale PHP pins
+        run: cargo run --locked -p xtask -- php-security-floor --check
+
+      - name: Install PHP for static-php-cli
+        uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
+        with:
+          php-version: "8.5"
+          tools: composer
+          extensions: mbstring, tokenizer, phar, zlib, curl, openssl, pcntl, posix, sodium
+          coverage: none
+
+      - name: Refuse an unpatched PHP for static-php-cli
+        run: |
+          floor=$(jq -r .php_version .github/php-prefix/recipe.macos-arm64-8.5.json)
+          # shellcheck disable=SC2016 # $argv is PHP's, not the shell's
+          php -r 'exit(version_compare(PHP_VERSION, $argv[1], ">=") ? 0 : 1);' "$floor" || { php -v; echo "PHP $floor or newer is required to run static-php-cli"; exit 1; }
+          php -v
+
+      - name: Install static-php-cli dependencies
+        working-directory: spc
+        run: composer install --no-dev --no-interaction --no-progress
+
+      - name: Build ripht-prefix
+        run: cargo build --locked --release -p ripht-build --features cli --bin ripht-prefix
+
+      - name: Restore static-php-cli downloads
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: spc/downloads
+          key: spc-downloads-${{ matrix.platform }}-${{ matrix.branch }}-${{ env.SPC_SHA }}-${{ hashFiles(env.RECIPE) }}
+
+      - name: Fetch source overrides
+        run: |
+          mkdir -p "$RUNNER_TEMP/sources" "$RUNNER_TEMP/staging"
+          args=()
+          while read -r name location; do
+            curl -fsSL --retry 3 -o "$RUNNER_TEMP/sources/$name.archive" "$location"
+            args+=(--source "$name=$RUNNER_TEMP/sources/$name.archive")
+          done < <(jq -r '.source_overrides | to_entries[] | "\(.key) \(.value.location)"' "$RECIPE")
+          target/release/ripht-prefix craft --recipe "$RECIPE" --staging "$RUNNER_TEMP/staging" "${args[@]}" > spc/craft.yml
+          cat spc/craft.yml
+
+      - name: Build PHP
+        working-directory: spc
+        run: php bin/spc craft craft.yml --no-interaction
+
+      - name: Save static-php-cli downloads
+        if: always()
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: spc/downloads
+          key: spc-downloads-${{ matrix.platform }}-${{ matrix.branch }}-${{ env.SPC_SHA }}-${{ hashFiles(env.RECIPE) }}
+
+      - name: Stage the prefix
+        run: |
+          version=$(jq -r '."spc-version"' spc/buildroot/build-manifest.json)
+          source_sha256=$(git -C spc archive --format=tar HEAD | shasum -a 256 | cut -d' ' -f1)
+          if [ "$RUNNER_OS" = macOS ]; then
+            platform_args=(--compiler "$(xcrun -f clang)" --sdk "$(xcrun --show-sdk-path)")
+          else
+            platform_args=(--compiler "$(command -v cc)")
+          fi
+          mkdir -p out
+          target/release/ripht-prefix stage --recipe "$RECIPE" --workspace spc \
+            --provider-version "$version" --provider-source-commit "$(git -C spc rev-parse HEAD)" \
+            --provider-source-sha256 "$source_sha256" \
+            "${platform_args[@]}" --out "out/php" > out/stage.json
+          cat out/stage.json
+
+      - name: Export licenses
+        working-directory: spc
+        run: |
+          artifacts=$(jq -r '[.build_lock.artifacts[].name] | join(",")' ../out/stage.json)
+          php bin/spc dump-license "$artifacts" --no-interaction --dump-dir ../out/licenses
+
+      - name: Package
+        run: |
+          version=$(jq -r .php_version "$RECIPE")
+          name="php-prefix-${{ matrix.platform }}-$version"
+          tar -czf "$name.tar.gz" -C out php licenses stage.json
+          shasum -a 256 "$name.tar.gz" | tee "$name.tar.gz.sha256"
+          echo "NAME=$name" >> "$GITHUB_ENV"
+
+      - name: Upload the prefix
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ${{ env.NAME }}
+          path: |
+            ${{ env.NAME }}.tar.gz
+            ${{ env.NAME }}.tar.gz.sha256
+          if-no-files-found: error

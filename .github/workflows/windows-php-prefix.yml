@@ -19,7 +19,7 @@ permissions:
 
 env:
   # static-php-cli v3 has no release tag; the source is pinned by commit.
-  SPC_SHA: 932096fe288c801e9d978870de2b014414a3ccb8
+  SPC_SHA: 47643b0d7cb79e875d82b77706671ea1cdfcc3c4
   CRAFT_FILE: .github/windows-php/craft.windows.yml
 
 jobs:
@@ -57,15 +57,27 @@ jobs:
           key: spc-downloads-windows-${{ env.SPC_SHA }}-${{ hashFiles('.github/windows-php/craft.windows.yml') }}
           restore-keys: spc-downloads-windows-${{ env.SPC_SHA }}-
 
-      - name: Install the static-php-cli PHP runtime
+      # static-php-cli's setup-runtime fetches an unpatched PHP; it runs on a patched one instead.
+      - name: Install PHP for static-php-cli
+        uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
+        with:
+          php-version: "8.5"
+          tools: composer
+          extensions: mbstring, tokenizer, phar, zlib, curl, openssl, sodium
+          coverage: none
+
+      - name: Refuse an unpatched PHP for static-php-cli
         shell: pwsh
-        working-directory: spc
-        run: .\bin\setup-runtime.ps1
+        run: |
+          $floor = (Get-Content -Raw .github/windows-php/craft.windows.yml | Select-String -Pattern 'php-version: "([^"]+)"').Matches[0].Groups[1].Value
+          php -r 'exit(version_compare(PHP_VERSION, $argv[1], ">=") ? 0 : 1);' $floor
+          if ($LASTEXITCODE -ne 0) { php -v; throw "PHP $floor or newer is required to run static-php-cli" }
+          php -v
 
       - name: Install static-php-cli dependencies
         shell: pwsh
         working-directory: spc
-        run: .\runtime\php.exe .\runtime\composer.phar install --no-dev --no-interaction --no-progress
+        run: composer install --no-dev --no-interaction --no-progress
 
       - name: Install build tools
         shell: pwsh
