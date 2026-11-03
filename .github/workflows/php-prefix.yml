@@ -108,7 +108,8 @@ jobs:
           if [ "$RUNNER_OS" = macOS ]; then
             platform_args=(--compiler "$(xcrun -f clang)" --sdk "$(xcrun --show-sdk-path)")
           else
-            platform_args=(--compiler "$(command -v cc)")
+            # The platform identity refuses a symlinked compiler; static-php-cli builds with gcc.
+            platform_args=(--compiler "$(readlink -f "$(command -v gcc)")")
           fi
           mkdir -p out
           target/release/ripht-prefix stage --recipe "$RECIPE" --workspace spc \

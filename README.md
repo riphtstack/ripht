@@ -861,7 +861,7 @@ ripht-prefix stage --recipe recipe.json --workspace ./spc --provider-version "$(
 source override, passed as `--source NAME=PATH`, into `--staging`. `stage`
 validates the run's output against the recipe, including the C library a Linux
 run linked, and writes the prefix with its schema-5 link plan. On Linux, pass
-`--compiler "$(command -v cc)"` and no `--sdk`. The tracked recipes in
+`--compiler "$(readlink -f "$(command -v gcc)")"` (the resolved compiler, not a symlink) and no `--sdk`. The tracked recipes in
 `.github/php-prefix/` and the `PHP prefix` workflow build the published prefixes
 this way.
 
