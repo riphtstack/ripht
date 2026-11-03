@@ -15,13 +15,14 @@ use thiserror::Error;
 use tracing::{debug, error, trace};
 
 use super::SapiError;
-use super::response::StreamingResponseSink;
+use super::response::{FallibleStreamingSink, StreamingResponseSink};
 use super::server_context::ServerContext;
 use super::{callbacks, ffi};
 use crate::adapters::cli::{CliCommand, CliCommandMode};
 use crate::execution::{
     ExecutionContext, ExecutionHooks, ExecutionOptions, ExecutionReport,
     ExecutionResult, NoOpHooks, OutputAction, ResponseHeader, ResponseSink,
+    SinkResult,
 };
 
 /// Errors that can occur during PHP script execution.
@@ -168,6 +169,21 @@ impl Executor {
         )
     }
 
+    /// Streams CLI command output to `on_output`, which may refuse a chunk.
+    pub fn execute_cli_streaming_fallible<F>(
+        &self,
+        command: CliCommand,
+        on_output: F,
+    ) -> Result<ExecutionResult, ExecutionError>
+    where
+        F: FnMut(&[u8]) -> SinkResult + 'static,
+    {
+        self.run_cli(
+            command,
+            Some(Box::new(FallibleStreamingSink::new(on_output))),
+        )
+    }
+
     fn run_cli(
         &self,
         command: CliCommand,
@@ -289,6 +305,27 @@ impl Executor {
     where
         F: FnMut(&[u8]) + 'static,
     {
+        self.stream(ctx, Box::new(StreamingResponseSink::new(on_output)))
+    }
+
+    /// Streaming execution whose callback may refuse a chunk — see
+    /// [`RiphtSapi::execute_streaming_fallible`](super::RiphtSapi::execute_streaming_fallible).
+    pub fn execute_streaming_fallible<F>(
+        &self,
+        ctx: ExecutionContext,
+        on_output: F,
+    ) -> Result<ExecutionResult, ExecutionError>
+    where
+        F: FnMut(&[u8]) -> SinkResult + 'static,
+    {
+        self.stream(ctx, Box::new(FallibleStreamingSink::new(on_output)))
+    }
+
+    fn stream(
+        &self,
+        ctx: ExecutionContext,
+        sink: Box<dyn ResponseSink>,
+    ) -> Result<ExecutionResult, ExecutionError> {
         #[cfg(feature = "tracing")]
         debug!(
             script_path = %ctx.script_path.display(),
@@ -307,10 +344,7 @@ impl Executor {
 
         let script_cstr = ctx.path_as_cstring()?;
 
-        let server_ctx = ServerContext::from_context_with_sink(
-            ctx,
-            Box::new(StreamingResponseSink::new(on_output)),
-        );
+        let server_ctx = ServerContext::from_context_with_sink(ctx, sink);
 
         // SAFETY: Ownership transfer for request execution. ServerContext is boxed,
         // stored in sapi_globals.server_context, then reclaimed by the guard after

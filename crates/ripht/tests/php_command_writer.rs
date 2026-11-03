@@ -22,7 +22,7 @@ impl Write for RefusingWriter {
 }
 
 #[test]
-fn writer_failure_is_typed_and_the_engine_finishes_the_request() {
+fn a_writer_failure_stops_php_and_the_engine_serves_the_next_request() {
     Engine::configure(
         SapiConfig::new()
             .sapi_name("cli")
@@ -31,17 +31,25 @@ fn writer_failure_is_typed_and_the_engine_finishes_the_request() {
     .expect("configure PHP CLI engine");
     Engine::start().expect("start PHP CLI engine");
     let cwd = std::env::current_dir().expect("working directory");
+    let marker = std::env::temp_dir().join(format!("ripht-writer-{}", std::process::id()));
+    let _ = std::fs::remove_file(&marker);
     let action = CommandAction::Inline {
-        code: "echo 'first'; flush(); echo 'second';".into(),
+        code: format!(
+            "echo 'first'; flush(); echo 'second'; file_put_contents({marker:?}, 'ran on');"
+        )
+        .into(),
         arguments: Vec::new(),
     };
     let prepared = action.prepare(&cwd).expect("prepare inline command");
 
-    assert!(matches!(
-        prepared.execute_to_writer(RefusingWriter),
-        Err(CommandExecutionError::Output(error))
-            if error.kind() == io::ErrorKind::BrokenPipe
-    ));
+    let Err(CommandExecutionError::Delivery { error, result }) =
+        prepared.execute_to_writer(RefusingWriter)
+    else {
+        panic!("a refused write is a delivery error");
+    };
+    assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+    assert_eq!(result.exit_status(), 255);
+    assert!(!marker.exists(), "PHP ran past the failed write");
 
     let next = CommandAction::Inline {
         code: "echo 'next';".into(),

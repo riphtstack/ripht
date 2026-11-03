@@ -15,7 +15,9 @@ use ripht::advanced::execution::SapiConfig;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use ripht::advanced::extension::SignalStop;
 use ripht::advanced::extension::{EngineProcess, FingerprintSecret, ForkBoot};
-use ripht::command::{self, Command, CommandAction, CommandStartup, IniSelection};
+use ripht::command::{
+    self, Command, CommandAction, CommandExecutionError, CommandStartup, IniSelection,
+};
 use ripht::execution::FunctionTrace;
 
 const MAX_DISPLAY_NODES: usize = 200;
@@ -93,7 +95,12 @@ pub(super) fn execute(
         return Err(SignalExit(signal).into());
     }
 
-    let result = result?;
+    // php-cli ends silently when a write to stdout fails (`| head`), with the
+    // exit status the script reached.
+    let result = match result {
+        Err(CommandExecutionError::Delivery { result, .. }) => *result,
+        result => result?,
+    };
 
     if trace_enabled {
         let mut stderr = io::stderr().lock();

@@ -9,6 +9,7 @@
  * Exception constructors are guarded in `ripht_throw.c`. */
 
 #include <main/php.h>
+#include <main/php_main.h>
 #include <main/php_output.h>
 #include <main/php_variables.h>
 #include <main/SAPI.h>
@@ -41,7 +42,19 @@ size_t ripht_sapi_ub_write(const char *str, size_t str_length);
 void ripht_sapi_flush(void *server_context);
 void ripht_sapi_register_server_variables(zval *track_vars_array);
 int ripht_sapi_finish_request_begin(void);
+int ripht_sapi_take_cli_delivery_refusal(void);
 int ripht_sapi_finish_request_end(void);
+
+/* A CLI request whose output was refused ends as php-cli's does when a write
+ * to stdout fails (sapi/cli/php_cli.c `sapi_cli_ub_write`): exit status 255,
+ * then `php_handle_aborted_connection`, which disables output and bails out
+ * unless the script set `ignore_user_abort`. */
+static void ripht_sapi_abort_refused_cli_output(void) {
+    if (ripht_sapi_take_cli_delivery_refusal()) {
+        EG(exit_status) = 255;
+        php_handle_aborted_connection();
+    }
+}
 
 /* The registered `ub_write` and `flush`: the first write or flush sends the
  * headers here, before Rust runs. */
@@ -52,7 +65,9 @@ size_t ripht_sapi_ub_write_entry(const char *str, size_t str_length) {
     if (!SG(headers_sent)) {
         sapi_send_headers();
     }
-    return ripht_sapi_ub_write(str, str_length);
+    size_t written = ripht_sapi_ub_write(str, str_length);
+    ripht_sapi_abort_refused_cli_output();
+    return written;
 }
 
 void ripht_sapi_flush_entry(void *server_context) {
@@ -60,6 +75,7 @@ void ripht_sapi_flush_entry(void *server_context) {
         sapi_send_headers();
     }
     ripht_sapi_flush(server_context);
+    ripht_sapi_abort_refused_cli_output();
 }
 
 /* Registers one variable for Rust; nothing once a bailout is latched. */

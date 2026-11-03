@@ -5,11 +5,14 @@ use super::ResponseHeader;
 /// | Return | Effect on the request |
 /// |---|---|
 /// | `Continue` | Keep delivering |
-/// | `Closed` | Treat the client as gone: delivery stops, the script keeps running, the report records `client_closed` |
+/// | `Closed` | Treat the client as gone: delivery stops, the report records `client_closed` |
 /// | `Abort` | Delivery stops with [`AbortReason::SinkFailure`] recorded on the report |
 ///
-/// Neither `Closed` nor `Abort` interrupts the PHP script itself — they cut
-/// off delivery, and the outcome lands in the [`ExecutionReport`].
+/// A web script keeps running after either, and the outcome lands in the
+/// [`ExecutionReport`]. A CLI script stops, as php-cli does when a write to
+/// stdout fails: exit status 255 and `connection_status()` reporting the
+/// abort, unless the script called `ignore_user_abort(true)`, in which case
+/// it runs to its end with its later output discarded.
 ///
 /// [`ExecutionReport`]: crate::execution::ExecutionReport
 #[non_exhaustive]
@@ -17,7 +20,8 @@ use super::ResponseHeader;
 pub enum SinkResult {
     /// Keep delivering response data.
     Continue,
-    /// The receiving end is gone; stop delivery but let the script finish.
+    /// The receiving end is gone; stop delivery. A web script finishes, a CLI
+    /// script stops.
     Closed,
     /// The sink failed; stop delivery and record a sink failure.
     Abort,

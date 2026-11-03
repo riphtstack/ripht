@@ -190,70 +190,33 @@ impl BufferedResponseSink {
     }
 }
 
-/// A [`ResponseSink`] that forwards each body chunk to a closure.
-///
-/// The closure sees chunks in write order; headers, flushes, and
-/// completion are handled internally. This is what
-/// [`execute_streaming`](crate::RiphtSapi::execute_streaming) wraps around
-/// your callback.
-pub struct StreamingResponseSink<F>
-where
-    F: FnMut(&[u8]),
-{
-    output: F,
+/// Where a streaming sink is in its delivery, shared by
+/// [`StreamingResponseSink`] and [`FallibleStreamingSink`].
+#[derive(Default)]
+struct StreamState {
     finished: bool,
     aborted: bool,
 }
 
-impl<F> StreamingResponseSink<F>
-where
-    F: FnMut(&[u8]),
-{
-    /// Wraps `output`; it will be called once per body chunk.
-    pub fn new(output: F) -> Self {
-        Self {
-            output,
-            finished: false,
-            aborted: false,
-        }
-    }
-}
-
-impl<F> ResponseSink for StreamingResponseSink<F>
-where
-    F: FnMut(&[u8]),
-{
-    fn send_headers(
-        &mut self,
-        _status: u16,
-        _headers: &[ResponseHeader],
-    ) -> SinkResult {
+impl StreamState {
+    /// The result for a call that delivers nothing new.
+    fn status(&self) -> SinkResult {
         if self.aborted {
-            return SinkResult::Abort;
+            SinkResult::Abort
+        } else {
+            SinkResult::Continue
         }
-
-        SinkResult::Continue
     }
 
-    fn write(&mut self, bytes: &[u8]) -> SinkResult {
+    /// The result that refuses a body chunk, or `None` when it may go out.
+    fn refuse_write(&self) -> Option<SinkResult> {
         if self.finished {
-            return SinkResult::Closed;
+            Some(SinkResult::Closed)
+        } else if self.aborted {
+            Some(SinkResult::Abort)
+        } else {
+            None
         }
-
-        if self.aborted {
-            return SinkResult::Abort;
-        }
-
-        (self.output)(bytes);
-        SinkResult::Continue
-    }
-
-    fn flush(&mut self) -> SinkResult {
-        if self.aborted {
-            return SinkResult::Abort;
-        }
-
-        SinkResult::Continue
     }
 
     fn finish(&mut self) -> SinkResult {
@@ -269,16 +232,136 @@ where
         SinkResult::Continue
     }
 
-    fn abort(&mut self, _reason: AbortReason) {
-        if self.finished {
-            return;
+    fn abort(&mut self) {
+        if !self.finished {
+            self.aborted = true;
+        }
+    }
+}
+
+/// A [`ResponseSink`] that forwards each body chunk to a closure.
+///
+/// The closure sees chunks in write order; headers, flushes, and
+/// completion are handled internally. This is what
+/// [`execute_streaming`](crate::RiphtSapi::execute_streaming) wraps around
+/// your callback.
+pub struct StreamingResponseSink<F>
+where
+    F: FnMut(&[u8]),
+{
+    output: F,
+    state: StreamState,
+}
+
+impl<F> StreamingResponseSink<F>
+where
+    F: FnMut(&[u8]),
+{
+    /// Wraps `output`; it will be called once per body chunk.
+    pub fn new(output: F) -> Self {
+        Self {
+            output,
+            state: StreamState::default(),
+        }
+    }
+}
+
+impl<F> ResponseSink for StreamingResponseSink<F>
+where
+    F: FnMut(&[u8]),
+{
+    fn send_headers(
+        &mut self,
+        _status: u16,
+        _headers: &[ResponseHeader],
+    ) -> SinkResult {
+        self.state.status()
+    }
+
+    fn write(&mut self, bytes: &[u8]) -> SinkResult {
+        if let Some(refused) = self.state.refuse_write() {
+            return refused;
         }
 
-        self.aborted = true;
+        (self.output)(bytes);
+        SinkResult::Continue
+    }
+
+    fn flush(&mut self) -> SinkResult {
+        self.state.status()
+    }
+
+    fn finish(&mut self) -> SinkResult {
+        self.state.finish()
+    }
+
+    fn abort(&mut self, _reason: AbortReason) {
+        self.state.abort();
     }
 
     fn is_finished(&self) -> bool {
-        self.finished
+        self.state.finished
+    }
+}
+
+/// A [`ResponseSink`] whose closure decides, per body chunk, whether delivery
+/// goes on: what
+/// [`execute_streaming_fallible`](crate::RiphtSapi::execute_streaming_fallible)
+/// wraps around your callback.
+pub(crate) struct FallibleStreamingSink<F>
+where
+    F: FnMut(&[u8]) -> SinkResult,
+{
+    output: F,
+    state: StreamState,
+}
+
+impl<F> FallibleStreamingSink<F>
+where
+    F: FnMut(&[u8]) -> SinkResult,
+{
+    pub(crate) fn new(output: F) -> Self {
+        Self {
+            output,
+            state: StreamState::default(),
+        }
+    }
+}
+
+impl<F> ResponseSink for FallibleStreamingSink<F>
+where
+    F: FnMut(&[u8]) -> SinkResult,
+{
+    fn send_headers(
+        &mut self,
+        _status: u16,
+        _headers: &[ResponseHeader],
+    ) -> SinkResult {
+        self.state.status()
+    }
+
+    fn write(&mut self, bytes: &[u8]) -> SinkResult {
+        if let Some(refused) = self.state.refuse_write() {
+            return refused;
+        }
+
+        (self.output)(bytes)
+    }
+
+    fn flush(&mut self) -> SinkResult {
+        self.state.status()
+    }
+
+    fn finish(&mut self) -> SinkResult {
+        self.state.finish()
+    }
+
+    fn abort(&mut self, _reason: AbortReason) {
+        self.state.abort();
+    }
+
+    fn is_finished(&self) -> bool {
+        self.state.finished
     }
 }
 

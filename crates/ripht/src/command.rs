@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use crate::Engine;
-use crate::advanced::execution::TracePatterns;
+use crate::advanced::execution::{SinkResult, TracePatterns};
 use crate::execution::{
     CliCommand, CliRequest, CliRequestError, ExecutionContext, ExecutionError, ExecutionResult,
 };
@@ -252,8 +252,16 @@ pub enum CommandExecutionError {
     InvalidOperand,
     /// The action is parsed but has no generic execution implementation.
     UnsupportedAction,
-    /// The selected output writer refused PHP output.
+    /// The selected output writer could not be opened.
     Output(io::Error),
+    /// PHP ran, and a write of its output failed. PHP stopped as php-cli does
+    /// on a failed stdout write; `result` holds its exit status and trace.
+    Delivery {
+        /// The write failure.
+        error: io::Error,
+        /// The execution PHP completed.
+        result: Box<ExecutionResult>,
+    },
 }
 
 impl fmt::Display for CommandExecutionError {
@@ -263,7 +271,10 @@ impl fmt::Display for CommandExecutionError {
             Self::Execution(error) => write!(formatter, "{error}"),
             Self::InvalidOperand => write!(formatter, "PHP argument is not UTF-8"),
             Self::UnsupportedAction => write!(formatter, "PHP command action is not executable"),
-            Self::Output(error) => write!(formatter, "failed to write PHP output: {error}"),
+            Self::Output(error) => write!(formatter, "failed to open PHP output: {error}"),
+            Self::Delivery { error, .. } => {
+                write!(formatter, "failed to write PHP output: {error}")
+            }
         }
     }
 }
@@ -273,7 +284,7 @@ impl Error for CommandExecutionError {
         match self {
             Self::Request(error) => Some(error),
             Self::Execution(error) => Some(error),
-            Self::Output(error) => Some(error),
+            Self::Output(error) | Self::Delivery { error, .. } => Some(error),
             Self::InvalidOperand | Self::UnsupportedAction => None,
         }
     }
@@ -368,31 +379,39 @@ impl PreparedCommand {
     /// writer is never flushed: buffering, and when buffered bytes go out, are
     /// the writer's own.
     ///
-    /// If the writer fails, the PHP program continues until it returns;
-    /// further output is discarded and the first write error is returned.
+    /// If the writer fails, PHP stops as php-cli does when stdout fails:
+    /// exit status 255, unless the script called `ignore_user_abort(true)`,
+    /// in which case it runs to its end with its output discarded.
     ///
     /// # Errors
     ///
-    /// Returns a typed execution or output-write error.
+    /// Returns a typed execution error, or
+    /// [`CommandExecutionError::Delivery`] holding the write error and the
+    /// completed execution.
     pub fn execute_to_writer<W: Write + 'static>(
         self,
         mut writer: W,
     ) -> Result<ExecutionResult, CommandExecutionError> {
         let output_error = Rc::new(RefCell::new(None));
         let callback_error = Rc::clone(&output_error);
-        let result = self
-            .execute_streaming(move |chunk| {
-                if callback_error.borrow().is_some() {
-                    return;
-                }
-                if let Err(error) = writer.write_all(chunk) {
-                    *callback_error.borrow_mut() = Some(error);
-                }
-            })
-            .map_err(CommandExecutionError::Execution)?;
+        let on_output = move |chunk: &[u8]| match writer.write_all(chunk) {
+            Ok(()) => SinkResult::Continue,
+            Err(error) => {
+                *callback_error.borrow_mut() = Some(error);
+                SinkResult::Closed
+            }
+        };
+        let result = match self {
+            Self::Script(context) => Engine::execute_streaming_fallible(context, on_output),
+            Self::Native(command) => Engine::execute_cli_streaming_fallible(command, on_output),
+        }
+        .map_err(CommandExecutionError::Execution)?;
 
         if let Some(error) = output_error.borrow_mut().take() {
-            return Err(CommandExecutionError::Output(error));
+            return Err(CommandExecutionError::Delivery {
+                error,
+                result: Box::new(result),
+            });
         }
         Ok(result)
     }

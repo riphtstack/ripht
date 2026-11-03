@@ -179,6 +179,9 @@ pub struct ServerContext {
     pub flush_callback: Option<FlushCallback>,
     pub log_to_stderr: bool,
     callback_panics: Vec<&'static str>,
+    /// Delivery stopped (a sink call refused, or the host reported its reader
+    /// gone) and PHP has not been told.
+    delivery_refused: bool,
 }
 
 impl Default for ServerContext {
@@ -239,6 +242,7 @@ impl ServerContext {
             flush_callback: None,
             log_to_stderr: false,
             callback_panics: Vec::new(),
+            delivery_refused: false,
         }
     }
 
@@ -355,6 +359,18 @@ impl ServerContext {
         self.apply_sink_result(result);
 
         data.len()
+    }
+
+    /// Whether a CLI request's delivery stopped since the last call, by the
+    /// sink refusing a call or the host reporting its reader gone: php-cli then
+    /// stops the script as a failed stdout write does. Clears the refusal
+    /// either way.
+    pub fn take_cli_delivery_refusal(&mut self) -> bool {
+        std::mem::take(&mut self.delivery_refused)
+            && self
+                .vars
+                .as_ref()
+                .is_some_and(|vars| vars.cli)
     }
 
     pub fn add_header(&mut self, header: ResponseHeader) {
@@ -608,6 +624,7 @@ impl ServerContext {
             .control
             .is_client_closed()
         {
+            self.delivery_refused = true;
             self.mark_client_closed();
             return true;
         }
@@ -619,10 +636,12 @@ impl ServerContext {
         match result {
             SinkResult::Continue => true,
             SinkResult::Closed => {
+                self.delivery_refused = true;
                 self.mark_client_closed();
                 false
             }
             SinkResult::Abort => {
+                self.delivery_refused = true;
                 self.abort_response(AbortReason::SinkFailure);
                 false
             }

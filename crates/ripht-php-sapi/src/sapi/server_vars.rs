@@ -10,6 +10,7 @@ pub struct ServerVars {
     cookie: Option<String>,
     vars: Vec<(String, String)>,
     cli_argv: Option<Vec<Vec<u8>>>,
+    cli: bool,
     content_type: Option<String>,
     query_string: Option<String>,
     request_method: Option<String>,
@@ -241,6 +242,7 @@ impl ServerVars {
 
     pub fn cli_defaults() -> Self {
         let mut vars = Self::with_capacity(12);
+        vars.cli = true;
 
         vars.request_time()
             .set_empty_document_root();
@@ -296,6 +298,7 @@ impl ServerVars {
         ServerVarsCString {
             vars,
             cli_argv: self.cli_argv,
+            cli: self.cli,
             content_type,
             query_string,
             cookie,
@@ -307,6 +310,8 @@ impl ServerVars {
 pub struct ServerVarsCString {
     pub vars: Vec<(CString, CString)>,
     pub cli_argv: Option<Vec<Vec<u8>>>,
+    /// Built for a CLI request, with or without a script argv.
+    pub cli: bool,
     pub content_type: Option<CString>,
     pub query_string: Option<CString>,
     pub cookie: Option<CString>,

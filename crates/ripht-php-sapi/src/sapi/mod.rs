@@ -44,7 +44,7 @@ pub(crate) use server_vars::{ServerVars, ServerVarsCString};
 
 use crate::execution::{
     ExecutionContext, ExecutionHooks, ExecutionOptions, ExecutionReport,
-    ExecutionResult, ResponseSink,
+    ExecutionResult, ResponseSink, SinkResult,
 };
 use config::ResolvedConfig;
 
@@ -1135,6 +1135,31 @@ impl RiphtSapi {
             .execute_cli_streaming(command, on_output)
     }
 
+    /// [`execute_cli_streaming`](Self::execute_cli_streaming) whose callback
+    /// says whether delivery goes on.
+    ///
+    /// [`SinkResult::Closed`] means the reader is gone, as a CLI's closed
+    /// stdout is: PHP stops the script as php-cli does on a failed write,
+    /// with exit status 255, unless it called `ignore_user_abort(true)`, in
+    /// which case it runs on with `connection_status()` reporting the abort
+    /// and its later output discarded. [`SinkResult::Abort`] ends delivery the
+    /// same way. A chunk refused this way is the last one the callback sees.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`execute_cli`](Self::execute_cli).
+    pub fn execute_cli_streaming_fallible<F>(
+        command: crate::CliCommand,
+        on_output: F,
+    ) -> Result<ExecutionResult, ExecutionError>
+    where
+        F: FnMut(&[u8]) -> SinkResult + 'static,
+    {
+        Self::executor()
+            .map_err(ExecutionError::from)?
+            .execute_cli_streaming_fallible(command, on_output)
+    }
+
     /// Runs a script, calling `on_output` with each chunk as PHP writes it.
     ///
     /// The returned [`ExecutionResult`] carries status, headers, and
@@ -1154,6 +1179,29 @@ impl RiphtSapi {
         Self::executor()
             .map_err(ExecutionError::from)?
             .execute_streaming(ctx, on_output)
+    }
+
+    /// [`execute_streaming`](Self::execute_streaming) whose callback says
+    /// whether delivery goes on.
+    ///
+    /// For a CLI context (one [`CliRequest`](crate::CliRequest) built), a
+    /// refused chunk stops the script as [`execute_cli_streaming_fallible`](Self::execute_cli_streaming_fallible)
+    /// describes. For a web context, PHP keeps running and its later output is
+    /// discarded, as for any closed client.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`execute`](Self::execute).
+    pub fn execute_streaming_fallible<F>(
+        ctx: ExecutionContext,
+        on_output: F,
+    ) -> Result<ExecutionResult, ExecutionError>
+    where
+        F: FnMut(&[u8]) -> SinkResult + 'static,
+    {
+        Self::executor()
+            .map_err(ExecutionError::from)?
+            .execute_streaming_fallible(ctx, on_output)
     }
 
     /// Runs a script with [`ExecutionHooks`] observing the lifecycle:
@@ -1180,7 +1228,8 @@ impl RiphtSapi {
     ///
     /// The host-grade path: your sink sees status, headers, body chunks,
     /// flushes, and finish/abort in order; the report tells you what
-    /// happened (`php_success`, `timed_out`, `finalized_early`, ...).
+    /// happened (`php_success`, `timed_out`, `finalized_early`, ...). A sink
+    /// that refuses a call stops a CLI script, as [`SinkResult`] describes.
     ///
     /// # Errors
     ///
