@@ -119,7 +119,7 @@ keeps the fallback order.
 
 The prefix must hold a non-thread-safe PHP 8.4, 8.5 or 8.6 at or above its
 branch's security floor (`PHP_SECURITY_FLOOR` in `ripht-runtime-manifest`):
-8.4.27, 8.5.12 and 8.6.0RC4 today. The build refuses anything older with
+8.4.27, 8.5.12 and 8.6.0RC5 today. The build refuses anything older with
 `RIPHT_PHP_SECURITY_FLOOR`.
 
 ```bash

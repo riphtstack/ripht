@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "php_version": "8.6.0RC4",
+  "php_version": "8.6.0RC5",
   "target": {
     "triple": "aarch64-apple-darwin"
   },
@@ -255,8 +255,8 @@
       "sha256": "a9338063f67ce13bc1d67692007b8a8c7e7da5165df40085e7efa24fd7d52240"
     },
     "php-src": {
-      "location": "https://github.com/php/php-src/archive/refs/tags/php-8.6.0RC4.tar.gz",
-      "sha256": "1b9fb7935c3b2b0f13c056c93227432710c21096757ae412f064048b999c50d7"
+      "location": "https://github.com/php/php-src/archive/refs/tags/php-8.6.0RC5.tar.gz",
+      "sha256": "d4e919ca109a2e1c609cb9a4fda05785ff44b4660cfe78f11720f807ef3eaed4"
     }
   }
 }
