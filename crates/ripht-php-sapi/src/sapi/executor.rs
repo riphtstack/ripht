@@ -67,6 +67,14 @@ pub enum ExecutionError {
     )]
     ShutDown,
 
+    /// A request's startup failed earlier in this process; see
+    /// [`RiphtSapi::is_retired`](super::RiphtSapi::is_retired).
+    #[error(
+        "PHP engine is retired: a request's startup failed in this process, so no further \
+         request may run; start a new process"
+    )]
+    EngineRetired,
+
     /// Another caller occupies the engine. Serialized calls may run on
     /// different threads; the refusal is about overlap, not thread identity.
     #[error(
@@ -90,6 +98,7 @@ impl From<SapiError> for ExecutionError {
     fn from(error: SapiError) -> Self {
         match error {
             SapiError::ShutDown => Self::ShutDown,
+            SapiError::EngineRetired => Self::EngineRetired,
             SapiError::WrongThread => Self::WrongThread,
             error => Self::Initialization(error),
         }
@@ -194,12 +203,12 @@ impl Executor {
             let ctx_ptr = Box::into_raw(server_ctx);
             ffi::sapi_globals.server_context = ctx_ptr as *mut std::ffi::c_void;
             Self::setup_globals(&*ctx_ptr);
-            let guard = RequestGuard::new(ctx_ptr);
+            let mut guard = RequestGuard::new(ctx_ptr);
 
             if ffi::php_request_startup() == ffi::FAILURE {
-                drop(guard);
-                return Err(ExecutionError::StartupFailed);
+                return Err(guard.fail_startup());
             }
+            guard.started();
 
             Self::apply_ini_overrides(&*ctx_ptr)?;
             Self::register_cli_file_handles();
@@ -303,12 +312,12 @@ impl Executor {
             let ctx_ptr = Box::into_raw(server_ctx);
             ffi::sapi_globals.server_context = ctx_ptr as *mut std::ffi::c_void;
             Self::setup_globals(&*ctx_ptr);
-            let guard = RequestGuard::new(ctx_ptr);
+            let mut guard = RequestGuard::new(ctx_ptr);
 
             if ffi::php_request_startup() == ffi::FAILURE {
-                drop(guard);
-                return Err(ExecutionError::StartupFailed);
+                return Err(guard.fail_startup());
             }
+            guard.started();
 
             Self::apply_ini_overrides(&*ctx_ptr)?;
             Self::register_cli_file_handles();
@@ -383,7 +392,7 @@ impl Executor {
             let ctx_ptr = Box::into_raw(server_ctx);
             ffi::sapi_globals.server_context = ctx_ptr as *mut std::ffi::c_void;
             Self::setup_globals(&*ctx_ptr);
-            let guard = RequestGuard::new(ctx_ptr);
+            let mut guard = RequestGuard::new(ctx_ptr);
 
             #[cfg(feature = "tracing")]
             trace!("Starting PHP request");
@@ -393,9 +402,9 @@ impl Executor {
             if startup_result == ffi::FAILURE {
                 #[cfg(feature = "tracing")]
                 error!("Request startup failed");
-                drop(guard);
-                return Err(ExecutionError::StartupFailed);
+                return Err(guard.fail_startup());
             }
+            guard.started();
 
             Self::apply_ini_overrides(&*ctx_ptr)?;
             Self::register_cli_file_handles();
@@ -466,7 +475,7 @@ impl Executor {
             let ctx_ptr = Box::into_raw(server_ctx);
             ffi::sapi_globals.server_context = ctx_ptr as *mut std::ffi::c_void;
             Self::setup_globals(&*ctx_ptr);
-            let guard = RequestGuard::new(ctx_ptr);
+            let mut guard = RequestGuard::new(ctx_ptr);
 
             hooks
                 .borrow_mut()
@@ -480,9 +489,9 @@ impl Executor {
             if startup_result == ffi::FAILURE {
                 #[cfg(feature = "tracing")]
                 error!("Request startup failed");
-                drop(guard);
-                return Err(ExecutionError::StartupFailed);
+                return Err(guard.fail_startup());
             }
+            guard.started();
 
             Self::apply_ini_overrides(&*ctx_ptr)?;
             Self::register_cli_file_handles();
@@ -782,6 +791,19 @@ struct RequestGuard {
     ctx_ptr: *mut ServerContext,
     trace_session: Option<u64>,
     reset_trace_state: bool,
+    automatic_trace_node_limit: Option<std::num::NonZeroU32>,
+    started: bool,
+}
+
+/// How a request reached teardown.
+#[derive(Clone, Copy)]
+enum RequestEnd {
+    /// `php_request_startup` succeeded.
+    Ran,
+    /// `php_request_startup` failed.
+    StartupFailed,
+    /// Host code unwound before `php_request_startup` ran.
+    NotStarted,
 }
 
 impl RequestGuard {
@@ -806,22 +828,31 @@ impl RequestGuard {
                 // every surviving Fiber before freeing any session it inherited.
                 ffi::ripht_tracer_reset();
             }
-            let trace_session = if ffi::ripht_tracer_registered() != 0
-                && automatic_trace_sessions
-            {
-                Some(ffi::ripht_tracer_session_begin_limited(
-                    automatic_trace_node_limit.get(),
-                ))
-                .filter(|session| *session != 0)
-            } else {
-                None
-            };
-
             Self {
                 ctx_ptr,
-                trace_session,
+                trace_session: None,
                 reset_trace_state: automatic_trace_sessions,
+                automatic_trace_node_limit: (ffi::ripht_tracer_registered()
+                    != 0
+                    && automatic_trace_sessions)
+                    .then_some(automatic_trace_node_limit),
+                started: false,
             }
+        }
+    }
+
+    /// Records that `php_request_startup` succeeded and begins the automatic
+    /// trace session: before startup, the engine's Fiber pointers still name
+    /// the last request's freed memory.
+    fn started(&mut self) {
+        self.started = true;
+        if let Some(limit) = self.automatic_trace_node_limit {
+            // SAFETY: the guard's request has started and this thread holds
+            // the engine.
+            self.trace_session = Some(unsafe {
+                ffi::ripht_tracer_session_begin_limited(limit.get())
+            })
+            .filter(|session| *session != 0);
         }
     }
 
@@ -834,7 +865,38 @@ impl RequestGuard {
 
         // SAFETY: Pointer validity guaranteed by `new`'s contract; `forget`
         // above ensures teardown runs exactly once.
-        unsafe { Self::teardown(ctx_ptr, trace_session, reset_trace_state) }
+        unsafe {
+            Self::teardown(
+                ctx_ptr,
+                trace_session,
+                reset_trace_state,
+                RequestEnd::Ran,
+            )
+        }
+    }
+
+    /// Ends a request whose `php_request_startup` failed, then retires the
+    /// engine: the half-started request may have left state a later request
+    /// would read.
+    fn fail_startup(self) -> ExecutionError {
+        // First, so a panic in the teardown below cannot leave the engine
+        // running.
+        super::RiphtSapi::retire();
+        let ctx_ptr = self.ctx_ptr;
+        let trace_session = self.trace_session;
+        let reset_trace_state = self.reset_trace_state;
+        std::mem::forget(self);
+
+        // SAFETY: as `finish`.
+        unsafe {
+            let _ = Self::teardown(
+                ctx_ptr,
+                trace_session,
+                reset_trace_state,
+                RequestEnd::StartupFailed,
+            );
+        }
+        ExecutionError::StartupFailed
     }
 
     /// Ends the request, restores between-requests state, and reclaims the
@@ -844,12 +906,22 @@ impl RequestGuard {
         ctx_ptr: *mut ServerContext,
         trace_session: Option<u64>,
         reset_trace_state: bool,
+        end: RequestEnd,
     ) -> (Box<ServerContext>, std::ffi::c_int) {
         // SAFETY: `ctx_ptr` is the unique Box allocation installed for this
         // request. Serialized shutdown ends all PHP access before reclamation.
         unsafe {
             ffi::sapi_globals.post_read = 1;
-            ffi::php_request_shutdown(std::ptr::null_mut());
+            match end {
+                RequestEnd::Ran => {
+                    ffi::php_request_shutdown(std::ptr::null_mut())
+                }
+                RequestEnd::StartupFailed => {
+                    ffi::ripht_sapi_shutdown_failed_request()
+                }
+                RequestEnd::NotStarted => {}
+            }
+            ffi::ripht_tracer_forget_request_fibers();
             let exit_status = ffi::ripht_php_sapi_exit_status();
             ffi::sapi_globals.server_context = std::ptr::null_mut();
 
@@ -900,6 +972,11 @@ impl Drop for RequestGuard {
         let ctx_ptr = self.ctx_ptr;
         let trace_session = self.trace_session;
         let reset_trace_state = self.reset_trace_state;
+        let end = if self.started {
+            RequestEnd::Ran
+        } else {
+            RequestEnd::NotStarted
+        };
         let teardown_panicked = super::forget_panic_or_else(
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 // SAFETY: `ctx_ptr` came from `Box::into_raw` in `new` and is the
@@ -911,6 +988,7 @@ impl Drop for RequestGuard {
                         ctx_ptr,
                         trace_session,
                         reset_trace_state,
+                        end,
                     );
                 }
             }))

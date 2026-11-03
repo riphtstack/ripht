@@ -158,6 +158,7 @@ uint32_t ripht_tracer_active_fiber(void);
  * releases one completed session; this is the recovery path after a request
  * shutdown bailout skipped ordinary cleanup. */
 void ripht_tracer_reset(void);
+void ripht_tracer_forget_request_fibers(void);
 
 #ifdef RIPHT_TRACER_TEST_HOOKS
 /* Lowers the ceiling on interned names in test-hook builds. Values outside

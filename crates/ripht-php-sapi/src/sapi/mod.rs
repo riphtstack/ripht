@@ -59,6 +59,10 @@ pub(crate) static RESOLVED_CONFIG: OnceLock<ResolvedConfig> = OnceLock::new();
 /// Latched by [`RiphtSapi::shutdown`]; the engine never restarts in-process.
 /// It mirrors the engine, which shuts down once per process.
 static ENGINE_SHUT_DOWN: AtomicBool = AtomicBool::new(false);
+/// Latched when a request's startup fails: PHP may have published request state
+/// it never finished initializing, so no later request may run in this process.
+/// It mirrors the engine, which cannot be cleaned in place.
+static ENGINE_RETIRED: AtomicBool = AtomicBool::new(false);
 /// Set when the first initialization begins, before `php_module_startup`.
 /// `PHP_INIT_RESULT` is written only once startup returns, so this is what
 /// closes the startup-only seams to a call made while modules start, such as
@@ -517,6 +521,14 @@ pub enum SapiError {
     )]
     ShutDown,
 
+    /// A request's startup failed earlier in this process, so the engine runs no
+    /// further request. A host replaces the process.
+    #[error(
+        "PHP engine is retired: a request's startup failed in this process, so no further \
+         request may run; start a new process"
+    )]
+    EngineRetired,
+
     /// Another thread is inside the engine — see the crate docs' thread model.
     ///
     /// The engine excludes concurrent callers, not foreign ones. A host may
@@ -638,6 +650,9 @@ impl RiphtSapi {
         if ENGINE_SHUT_DOWN.load(Ordering::Acquire) {
             return Err(SapiError::ShutDown);
         }
+        if ENGINE_RETIRED.load(Ordering::Acquire) {
+            return Err(SapiError::EngineRetired);
+        }
 
         let _entry = enter_engine(EntryKind::Outer)?;
 
@@ -740,6 +755,7 @@ impl RiphtSapi {
                 #[cfg(feature = "tracing")]
                 trace!("Starting SAPI");
 
+                ffi::ripht_sapi_signal_startup();
                 ffi::sapi_startup(&mut ffi::sapi_module);
 
                 // sapi_startup() nulls `ini_entries` as its first statement,
@@ -790,6 +806,21 @@ impl RiphtSapi {
 
                     Err(SapiError::InitializationFailed(
                         "SAPI module initialization failed".to_string(),
+                    ))
+                } else if !resolved.session_upload_progress
+                    && ffi::ripht_sapi_session_upload_progress_enabled() != 0
+                {
+                    // An unbalanced quote or `${` in an earlier startup entry
+                    // makes PHP's INI scanner swallow the forced line, and PHP
+                    // ignores the parse error. Refuse rather than serve with
+                    // upload progress on.
+                    ffi::php_module_shutdown();
+                    ffi::sapi_shutdown();
+
+                    Err(SapiError::InitializationFailed(
+                        "session.upload_progress.enabled is on after startup (CVE-2026-115560); \
+                         an earlier INI entry left a quote or `${` open"
+                            .to_string(),
                     ))
                 } else if ffi::ripht_sapi_minit_calls() != 1 {
                     // A module can be rejected without `php_module_startup`
@@ -1286,7 +1317,11 @@ impl RiphtSapi {
     /// [`SapiError::WrongThread`] when another thread is already inside.
     pub(crate) fn enter_engine_scope() -> Result<EngineEntry, SapiError> {
         Self::currently_ready()?;
-        enter_engine(EntryKind::Outer)
+        let entry = enter_engine(EntryKind::Outer)?;
+        // Again under the claim: a request that held the engine while this
+        // thread waited may have retired it or shut it down.
+        Self::currently_ready()?;
+        Ok(entry)
     }
 
     /// Checks a live engine without invoking lazy initialization.
@@ -1308,7 +1343,23 @@ impl RiphtSapi {
             return Err(SapiError::ShutDown);
         }
 
+        if ENGINE_RETIRED.load(Ordering::Acquire) {
+            return Err(SapiError::EngineRetired);
+        }
+
         Ok(())
+    }
+
+    /// Whether a failed request startup retired the engine for this process.
+    ///
+    /// A retired engine refuses every request and setting with
+    /// [`SapiError::EngineRetired`]; a host replaces the process.
+    pub fn is_retired() -> bool {
+        ENGINE_RETIRED.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn retire() {
+        ENGINE_RETIRED.store(true, Ordering::Release);
     }
 
     /// True while the engine is initialized and not shut down.
@@ -1322,6 +1373,7 @@ impl RiphtSapi {
             .map(|result| result.is_ok())
             .unwrap_or(false)
             && !ENGINE_SHUT_DOWN.load(Ordering::Acquire)
+            && !ENGINE_RETIRED.load(Ordering::Acquire)
     }
 }
 

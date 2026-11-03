@@ -684,6 +684,10 @@ async fn read_descendants(descendants: &mut WorkerDescendants, root_pid: NonZero
     }
 }
 
+/// The status PHP's `_exit` reports when a request crosses its hard memory
+/// limit, which ends the whole worker process (`Zend/zend_alloc.c`).
+const PHP_HARD_MEMORY_LIMIT_EXIT: i32 = 137;
+
 /// Exact supervised child process and framed transport.
 pub(crate) struct ChildWorker {
     identity: WorkerIdentity,
@@ -1448,9 +1452,24 @@ impl ChildWorker {
     /// Waits for this exact child to exit without polling.
     pub(crate) async fn wait(&mut self) -> Result<ExitStatus, RuntimeError> {
         let status = self.process_faults.wait(&mut self.child).await?;
-        self.live = false;
+        self.exited(status);
 
         Ok(status)
+    }
+
+    /// Records the first observed exit of this child.
+    fn exited(&mut self, status: ExitStatus) {
+        if self.live && status.code() == Some(PHP_HARD_MEMORY_LIMIT_EXIT) {
+            tracing::warn!(
+                target: "ripht::worker",
+                event = "worker.hard_memory_limit",
+                slot_id = self.identity.slot_id(),
+                pid = self.identity.pid().get(),
+                "worker exited with status 137, which PHP's hard memory limit \
+                 (memory_hard_limit_percent) reports; it is replaced like any crashed worker",
+            );
+        }
+        self.live = false;
     }
 
     /// Stops and reaps this exact child, escalating after the grace period.
@@ -1498,7 +1517,7 @@ impl ChildWorker {
                 self.process_faults.kill(&mut self.child).await?;
             }
             let status = self.process_faults.wait(&mut self.child).await?;
-            self.live = false;
+            self.exited(status);
             self.close_input().await;
 
             return Ok(status);
@@ -1527,7 +1546,7 @@ impl ChildWorker {
         match waited {
             Some(status) => {
                 let status = status?;
-                self.live = false;
+                self.exited(status);
                 self.join_input_owner().await;
 
                 Ok(status)
@@ -1541,7 +1560,7 @@ impl ChildWorker {
             self.process_faults.kill(&mut self.child).await?;
         }
         let status = self.process_faults.wait(&mut self.child).await?;
-        self.live = false;
+        self.exited(status);
         self.close_input().await;
 
         Ok(status)
@@ -1551,17 +1570,17 @@ impl ChildWorker {
         if self.live {
             self.read_descendants_before_teardown();
 
-            if self.process_faults.try_wait(&mut self.child)?.is_some() {
-                self.live = false;
+            if let Some(status) = self.process_faults.try_wait(&mut self.child)? {
+                self.exited(status);
                 self.close_input().await;
 
                 return Ok(());
             }
 
             self.process_faults.kill(&mut self.child).await?;
-            self.process_faults.wait(&mut self.child).await?;
+            let status = self.process_faults.wait(&mut self.child).await?;
+            self.exited(status);
             self.close_input().await;
-            self.live = false;
         }
 
         Ok(())

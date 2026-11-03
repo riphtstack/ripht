@@ -69,6 +69,7 @@ use ripht_runtime_manifest::{
 /// is a second policy waiting to drift from this one.
 const MAX_TRACE_NODES: u32 = 65_536;
 const TRACER_TEST_HOOKS_FEATURE_ENV: &str = "CARGO_FEATURE_TRACER_TEST_HOOKS";
+const ENGINE_TEST_HOOKS_FEATURE_ENV: &str = "CARGO_FEATURE_ENGINE_TEST_HOOKS";
 const REQUIRE_BINDGEN_ENV: &str = "RIPHT_REQUIRE_BINDGEN";
 
 /// C sources compiled into the SAPI shim archive.
@@ -108,6 +109,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=DOCS_RS");
     println!("cargo:rerun-if-env-changed=CC");
     println!("cargo:rerun-if-env-changed={TRACER_TEST_HOOKS_FEATURE_ENV}");
+    println!("cargo:rerun-if-env-changed={ENGINE_TEST_HOOKS_FEATURE_ENV}");
     println!("cargo:rerun-if-env-changed={REQUIRE_BINDGEN_ENV}");
     println!("cargo:rustc-check-cfg=cfg(bindgen_available)");
     println!("cargo:rustc-check-cfg=cfg(php_linked)");
@@ -415,6 +417,9 @@ fn compile_sapi_shim(php_prefix: &Path) {
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     for define in sapi_shim_defines(&target_os) {
         build.define(define, None);
+    }
+    if env::var_os(ENGINE_TEST_HOOKS_FEATURE_ENV).is_some() {
+        build.define("RIPHT_ENGINE_TEST_HOOKS", None);
     }
     if env::var_os(TRACER_TEST_HOOKS_FEATURE_ENV).is_some() {
         build.define("RIPHT_TRACER_TEST_HOOKS", None);

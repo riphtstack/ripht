@@ -900,6 +900,25 @@ uint32_t ripht_tracer_active_fiber(void) {
         : 0;
 }
 
+/* Every Fiber of a request is dead once its shutdown returns, but a Fiber
+ * abandoned by a fatal error never reaches the destroy observer. Its entry
+ * would keep a key into freed request memory, which a later Fiber at the same
+ * address would inherit. */
+void ripht_tracer_forget_request_fibers(void) {
+    uint64_t now = rt_now_ns();
+
+    while (rt_fibers != NULL) {
+        rt_fiber_state *state = rt_fibers;
+
+        rt_fibers = state->next;
+        if (rt_active_fiber == state) {
+            rt_active_fiber = &rt_main_fiber;
+        }
+        rt_fiber_unbind(state, now);
+        free(state);
+    }
+}
+
 void ripht_tracer_reset(void) {
     rt_fiber_state *state;
 
@@ -938,6 +957,16 @@ uint64_t ripht_tracer_test_fiber_storage_releases(void) {
 
 uint64_t ripht_tracer_test_fiber_storage_bind_failures(void) {
     return rt_test_storage_bind_failures;
+}
+
+uint64_t ripht_tracer_test_fiber_entries(void) {
+    uint64_t count = 0;
+    rt_fiber_state *state;
+
+    for (state = rt_fibers; state != NULL; state = state->next) {
+        count++;
+    }
+    return count;
 }
 
 uint64_t ripht_tracer_test_fiber_storage_live_blocks(void) {

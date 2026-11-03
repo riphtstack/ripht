@@ -203,6 +203,14 @@ pub struct SapiConfig {
     /// While this is on, a native function of the same name is a collision
     /// and engine startup fails with [`SapiError::NativeFunctionCollision`].
     pub fastcgi_finish_request_compatibility: bool,
+    /// Leave `session.upload_progress.enabled` to php.ini. Default: `false`.
+    ///
+    /// Session upload progress has an unpatched remote-code-execution flaw
+    /// (CVE-2026-115560). Until PHP ships its fix the engine sets
+    /// `session.upload_progress.enabled=0` after every other startup entry, so
+    /// neither php.ini nor [`ini_entries`](Self::ini_entries) re-enables it;
+    /// startup fails if the setting is still on afterwards.
+    pub session_upload_progress: bool,
     native_functions: Vec<zend_function_entry>,
     owned_functions: Vec<OwnedFunction>,
 }
@@ -226,6 +234,7 @@ impl Default for SapiConfig {
             automatic_trace_sessions: true,
             automatic_trace_node_limit: DEFAULT_AUTOMATIC_TRACE_NODE_LIMIT,
             fastcgi_finish_request_compatibility: true,
+            session_upload_progress: false,
             native_functions: Vec::new(),
             owned_functions: Vec::new(),
         }
@@ -346,6 +355,14 @@ impl SapiConfig {
         enabled: bool,
     ) -> Self {
         self.fastcgi_finish_request_compatibility = enabled;
+        self
+    }
+
+    /// Leaves `session.upload_progress.enabled` to php.ini and the startup
+    /// entries; see [`session_upload_progress`](Self::session_upload_progress).
+    #[must_use]
+    pub fn allow_session_upload_progress(mut self) -> Self {
+        self.session_upload_progress = true;
         self
     }
 
@@ -491,6 +508,10 @@ impl SapiConfig {
             ini_blob.push_str(value);
             ini_blob.push('\n');
         }
+        // Last, so it wins over every entry above; PHP parses these after php.ini.
+        if !self.session_upload_progress {
+            ini_blob.push_str("session.upload_progress.enabled=0\n");
+        }
         let ini_entries = leak_null_terminated(ini_blob);
 
         let ini_path = ini_path
@@ -510,6 +531,7 @@ impl SapiConfig {
             pretty_name,
             server_software,
             ini_entries,
+            session_upload_progress: self.session_upload_progress,
             ignore_php_ini: self.ignore_php_ini,
             ignore_cwd_ini: self.ignore_cwd_ini,
             phpinfo_as_text: self.phpinfo_as_text,
@@ -568,6 +590,7 @@ pub(crate) struct ResolvedConfig {
     pub pretty_name: &'static [u8],
     pub server_software: &'static str,
     pub ini_entries: &'static [u8],
+    pub session_upload_progress: bool,
     pub ignore_php_ini: bool,
     pub ignore_cwd_ini: bool,
     pub phpinfo_as_text: bool,
@@ -836,7 +859,10 @@ mod tests {
             ])
             .resolve()
             .unwrap();
-        assert_eq!(resolved.ini_entries, b"key1=val1\nkey2=val2\n\0");
+        assert_eq!(
+            resolved.ini_entries,
+            b"key1=val1\nkey2=val2\nsession.upload_progress.enabled=0\n\0"
+        );
     }
 
     #[test]
@@ -845,7 +871,35 @@ mod tests {
             .ini_entries(vec![])
             .resolve()
             .unwrap();
-        assert_eq!(resolved.ini_entries, b"\0");
+        assert_eq!(
+            resolved.ini_entries,
+            b"session.upload_progress.enabled=0\n\0"
+        );
+    }
+
+    #[test]
+    fn session_upload_progress_is_off_unless_the_host_allows_it() {
+        let blob = |config: SapiConfig| {
+            config
+                .resolve()
+                .unwrap()
+                .ini_entries
+        };
+        let replaced = || {
+            SapiConfig::new().ini_entries(vec![(
+                "session.upload_progress.enabled".to_owned(),
+                "1".to_owned(),
+            )])
+        };
+
+        assert!(
+            blob(replaced())
+                .ends_with(b"session.upload_progress.enabled=0\n\0")
+        );
+        assert_eq!(
+            blob(replaced().allow_session_upload_progress()),
+            b"session.upload_progress.enabled=1\n\0"
+        );
     }
 
     #[test]

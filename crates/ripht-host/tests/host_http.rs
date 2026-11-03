@@ -55,7 +55,10 @@ where
     S: Subscriber + for<'lookup> LookupSpan<'lookup>,
 {
     fn on_event(&self, event: &tracing::Event<'_>, _context: Context<'_, S>) {
-        if !matches!(event.metadata().target(), "ripht::access" | "ripht::trace") {
+        if !matches!(
+            event.metadata().target(),
+            "ripht::access" | "ripht::trace" | "ripht::worker"
+        ) {
             return;
         }
         let mut fields = BTreeMap::new();
@@ -3016,6 +3019,60 @@ async fn production_router_distinguishes_worker_failure_and_timeout() {
     assert!(crash.starts_with("HTTP/1.1 502"));
     assert!(crash.ends_with("dynamic response unavailable\n"));
     assert_has_date(&crash);
+
+    shutdown.send(()).expect("server shutdown");
+    task.await.expect("server task").expect("server");
+    runtime
+        .shutdown(ShutdownRequest::forced(Some("test".to_string())))
+        .await
+        .expect("runtime shutdown");
+}
+
+/// PHP ends the whole worker with `_exit(137)` once a request crosses its hard
+/// memory limit. The host names that exit and replaces the worker.
+#[tokio::test]
+async fn a_worker_ended_by_the_php_hard_memory_limit_is_named_and_replaced() {
+    let events = access_events();
+    let temp = TempDir::new().expect("tempdir");
+    let marker = temp.path().join("pids");
+    let runtime = Arc::new(
+        start_runtime(
+            config(1, 1, Duration::from_secs(5)),
+            vec![command(&marker)],
+            TestInit {
+                application: "http",
+            },
+            resolver(&temp),
+        )
+        .await
+        .expect("runtime"),
+    );
+    let (address, shutdown, task) = server(Arc::clone(&runtime)).await;
+
+    let crashed = request(address, "/crash").await;
+    assert!(crashed.starts_with("HTTP/1.1 502"), "{crashed}");
+    wait_for_worker_idle(&runtime).await;
+    let named = |events: &AccessEvents| {
+        events.lock().expect("events").iter().any(|fields| {
+            fields.get("event").map(String::as_str) == Some("worker.hard_memory_limit")
+        })
+    };
+    assert!(
+        !named(&events),
+        "an ordinary crash is not named a hard memory limit"
+    );
+
+    let ended = request(address, "/hard-memory-limit").await;
+    assert!(ended.starts_with("HTTP/1.1 502"), "{ended}");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !named(&events) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the exit is named");
+    wait_for_worker_idle(&runtime).await;
+    assert!(request(address, "/").await.starts_with("HTTP/1.1 200"));
 
     shutdown.send(()).expect("server shutdown");
     task.await.expect("server task").expect("server");

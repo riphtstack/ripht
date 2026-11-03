@@ -193,6 +193,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             std::process::exit(42);
         }
 
+        // The status PHP's hard memory limit ends a worker with.
+        if path == "/hard-memory-limit" {
+            std::process::exit(137);
+        }
+
         if path == "/hang" {
             std::thread::sleep(std::time::Duration::from_secs(60));
         }

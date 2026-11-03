@@ -19,6 +19,7 @@
 #include <Zend/zend_execute.h>
 #include <Zend/zend_extensions.h>
 #include <Zend/zend_ini.h>
+#include <Zend/zend_signal.h>
 /* After the PHP headers: they include winsock2.h ahead of windows.h, and a
  * windows.h included first would pull in the conflicting winsock.h. */
 #ifdef PHP_WIN32
@@ -378,6 +379,58 @@ int ripht_sapi_print_modules(void) {
     } zend_end_try();
 
     return result;
+}
+
+/* Initializes Zend's signal state, as the embed and CLI SAPIs do before
+ * sapi_startup. Without it the deferred-signal queue is empty: a signal that
+ * arrives while PHP blocks interruptions is dropped, and unblocking then reads
+ * the empty queue. `reset` stays off so a request leaves the host's own
+ * SIGINT/SIGTERM handlers in place instead of restoring a startup snapshot. */
+void ripht_sapi_signal_startup(void) {
+#ifdef ZEND_SIGNALS
+    zend_signal_startup();
+    SIGG(reset) = 0;
+#endif
+}
+
+#ifdef RIPHT_ENGINE_TEST_HOOKS
+static volatile sig_atomic_t ripht_test_signal_hits = 0;
+
+static void ripht_test_count_signal(int signo) {
+    (void) signo;
+    ripht_test_signal_hits++;
+}
+
+/* Raises `signo` while PHP blocks interruptions, as OPcache does around its
+ * shared-memory critical sections, and reports how many times the deferred
+ * handler then ran. */
+int ripht_test_signal_in_critical_section(int signo) {
+    ripht_test_signal_hits = 0;
+    zend_signal(signo, ripht_test_count_signal);
+    HANDLE_BLOCK_INTERRUPTIONS();
+    raise(signo);
+    HANDLE_UNBLOCK_INTERRUPTIONS();
+    return ripht_test_signal_hits;
+}
+#endif
+
+/* Whether session upload progress ended up enabled; 0 when the session
+ * extension is absent. */
+int ripht_sapi_session_upload_progress_enabled(void) {
+    return zend_ini_long(
+        "session.upload_progress.enabled",
+        sizeof("session.upload_progress.enabled") - 1,
+        0
+    ) != 0;
+}
+
+/* Shuts down a request whose startup failed. The startup may have published
+ * request state it never finished initializing, so a bailout in this shutdown
+ * stays here; the engine is retired afterwards and runs no further request. */
+void ripht_sapi_shutdown_failed_request(void) {
+    zend_try {
+        php_request_shutdown(NULL);
+    } zend_end_try();
 }
 
 int ripht_php_sapi_exit_status(void) {

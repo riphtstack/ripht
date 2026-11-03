@@ -62,6 +62,23 @@
 //! runs PHP in parallel cannot use a non-ZTS build at all, with or without
 //! this crate.
 //!
+//! # When the engine ends the process, or refuses to continue
+//!
+//! - A request whose startup fails, such as a body parse that exhausts
+//!   `memory_limit`, is shut down once and then
+//!   [retires](RiphtSapi::is_retired) the engine: PHP may have published
+//!   request state it never finished initializing, so every later request and
+//!   setting returns [`SapiError::EngineRetired`]. Replace the process.
+//! - PHP ends the whole process with exit status 137 once a request crosses
+//!   its hard memory limit (`memory_hard_limit_percent`; by default twice
+//!   `memory_limit`, or `memory_limit` plus 1 GiB above 1 GiB). No Rust
+//!   destructor runs; a host that cannot lose its
+//!   process runs PHP in a worker process.
+//! - `ZEND_MM_MAX_ALLOCS` is a PHP test hook read on every request startup.
+//!   Leave it unset.
+//! - `session.upload_progress.enabled` is forced off (CVE-2026-115560) unless
+//!   [`SapiConfig::allow_session_upload_progress`] opts out.
+//!
 //! # Which execute method?
 //!
 //! | You want | Call | Returns |

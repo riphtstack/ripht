@@ -39,6 +39,11 @@ name = "function_trace_sessions"
 path = "tests/function_trace_sessions.rs"
 
 [[test]]
+name = "signal_startup"
+path = "tests/signal_startup.rs"
+required-features = ["engine-test-hooks"]
+
+[[test]]
 name = "function_trace_failures"
 path = "tests/function_trace_failures.rs"
 required-features = ["tracer-test-hooks"]
@@ -67,6 +72,7 @@ tracing = ["dep:tracing"]
 http = ["dep:http"]
 consumer-links-static-php = []
 tracer-test-hooks = []
+engine-test-hooks = []
 
 [package.metadata.docs.rs]
 features = ["serde", "tracing", "http"]

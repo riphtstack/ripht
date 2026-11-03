@@ -21,6 +21,7 @@ unsafe extern "C" {
     fn ripht_tracer_test_fiber_storage_releases() -> u64;
     fn ripht_tracer_test_fiber_storage_bind_failures() -> u64;
     fn ripht_tracer_test_fiber_storage_live_blocks() -> u64;
+    fn ripht_tracer_test_fiber_entries() -> u64;
 }
 
 static NO_ARGS_INT: [ArgInfo; 1] = [ArgInfo::return_type(NativeType::Int, 0)];
@@ -366,6 +367,15 @@ fn reset_releases_a_stranded_recording_session() {
     assert_storage_metrics(1, 1, 0, 0);
 }
 
+fn fibers_abandoned_by_a_memory_limit_fatal_leave_no_entry() {
+    let _guard = begin_case();
+
+    let output = run_fixture("trace_fiber_abandoned_by_fatal.php");
+    assert!(output.starts_with("suspended\n"), "{output}");
+    // SAFETY: the test lock excludes concurrent tracer access.
+    assert_eq!(unsafe { ripht_tracer_test_fiber_entries() }, 0);
+}
+
 fn assert_storage_metrics(
     allocations: u64,
     releases: u64,
@@ -418,6 +428,10 @@ static CARRIER_CASES: &[support::Case] = &[
         "reset_releases_a_stranded_recording_session",
         reset_releases_a_stranded_recording_session,
     ),
+    (
+        "fibers_abandoned_by_a_memory_limit_fatal_leave_no_entry",
+        fibers_abandoned_by_a_memory_limit_fatal_leave_no_entry,
+    ),
 ];
 
 #[test]
@@ -425,7 +439,7 @@ fn function_trace_failures_cases_run_on_one_carrier() {
     support::run_on_carrier(
         "function_trace_failures",
         CARRIER_CASES,
-        8,
+        9,
         configure_engine,
     );
 }

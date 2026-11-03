@@ -896,6 +896,7 @@ unsafe extern "C" {
     /// Releases every live trace session. Recovery-only: normal execution
     /// releases one completed session at its request boundary.
     pub fn ripht_tracer_reset();
+    pub fn ripht_tracer_forget_request_fibers();
 
     /// Lowers the ceiling on interned names in test-hook builds.
     #[cfg(feature = "tracer-test-hooks")]
@@ -964,6 +965,9 @@ unsafe extern "C" {
         length: usize,
     ) -> c_int;
     pub fn ripht_php_sapi_exit_status() -> c_int;
+    pub fn ripht_sapi_shutdown_failed_request();
+    pub fn ripht_sapi_signal_startup();
+    pub fn ripht_sapi_session_upload_progress_enabled() -> c_int;
     pub fn ripht_php_sapi_reset_exit_status();
     pub fn ripht_sapi_set_exit_status(status: c_int);
     pub fn ripht_sapi_error_shim(
