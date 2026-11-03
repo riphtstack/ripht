@@ -1004,3 +1004,67 @@ fn retirement_preserves_a_replacement_at_the_backup_path() {
     assert_eq!(fs::read(displaced.join("old")).unwrap(), b"old");
     assert!(destination.join("bin/php").is_file());
 }
+
+const RELATIVE_CHILD: &str = "RIPHT_BUILD_RELATIVE_PREFIX_CHILD";
+
+/// A prefix named relative to the working directory, one level down, as a
+/// workflow's `--out out/php` names it.
+#[test]
+fn materializes_and_activates_prefixes_named_relative_to_the_working_directory() {
+    if std::env::var_os(RELATIVE_CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "materializes_and_activates_prefixes_named_relative_to_the_working_directory",
+                "--test-threads=1",
+            ])
+            .env(RELATIVE_CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    let fixture = Fixture::new("-Lplaceholder -lphp -lz -lstdc++");
+    let root = fs::canonicalize(fixture.root.path()).unwrap();
+    // The working directory resolves symlinks, so php-config names the
+    // buildroot the way the materializer will see it.
+    let buildroot = fixture.workspace.join("buildroot");
+    let resolved = root.join("workspace/buildroot");
+    let config = fs::read_to_string(buildroot.join("bin/php-config")).unwrap();
+    fs::write(
+        buildroot.join("bin/php-config"),
+        config
+            .replace(
+                &buildroot.display().to_string(),
+                &resolved.display().to_string(),
+            )
+            .replace("-Lplaceholder", &format!("-L{}/lib", resolved.display())),
+    )
+    .unwrap();
+    fs::create_dir(root.join("out")).unwrap();
+    // This child runs this one test, so the working directory is its own.
+    std::env::set_current_dir(&root).unwrap();
+    let recipe = recipe("x86_64-unknown-linux-musl");
+
+    let prefix = materialize_static_php_cli_prefix(
+        &recipe,
+        &build_lock(&recipe),
+        Path::new("workspace"),
+        Path::new("out/stage"),
+        &StaticPhpCliPlatformInputs::Linux {
+            compiler_sha256: DIGEST.to_string(),
+        },
+    )
+    .unwrap();
+    assert_eq!(prefix.path(), root.join("out/stage"));
+
+    let activation = activate_static_php_cli_prefix(prefix, "selected").unwrap();
+    assert_eq!(activation.prefix().path(), root.join("selected"));
+    assert!(root.join("selected/bin/php").is_file());
+}

@@ -508,6 +508,8 @@ pub fn materialize_static_php_cli_prefix_with_execution(
     recipe.validate()?;
     build_lock.validate_recipe(recipe)?;
     validate_target(recipe, platform)?;
+    let workspace = &absolute_path(workspace)?;
+    let destination = &absolute_path(destination)?;
     let parent =
         destination
             .parent()
@@ -863,7 +865,10 @@ pub fn activate_static_php_cli_prefix(
     prefix: StaticPhpCliPrefix,
     destination: impl AsRef<Path>,
 ) -> Result<StaticPhpCliPrefixActivation, StaticPhpCliPrefixActivationError> {
-    activate_static_php_cli_prefix_with(prefix, destination.as_ref(), || Ok(()), || Ok(()))
+    let destination = destination.as_ref();
+    let destination = std::path::absolute(destination)
+        .map_err(|source| activation_io("resolve prefix destination", destination, source))?;
+    activate_static_php_cli_prefix_with(prefix, &destination, || Ok(()), || Ok(()))
 }
 
 fn activate_static_php_cli_prefix_with<F, G>(
@@ -1245,6 +1250,14 @@ fn restore_published_parts(
     }
 
     Ok(())
+}
+
+/// A relative path's parent can be empty, which no directory open accepts.
+fn absolute_path(path: &Path) -> Result<PathBuf, StaticPhpCliPrefixError> {
+    std::path::absolute(path).map_err(|source| StaticPhpCliPrefixError::Io {
+        path: path.to_path_buf(),
+        source,
+    })
 }
 
 fn open_prefix_parent(
