@@ -544,6 +544,7 @@ fn take_field(input: &[u8], bound: usize) -> Result<(&[u8], &[u8]), PreambleErro
 /// Why a child did not reach its PHP.
 #[derive(Debug)]
 enum ChildBootError {
+    Environment(crate::process_env::OtherThreads),
     Descriptor(String),
     Preamble(PreambleError),
     Engine(String),
@@ -555,6 +556,7 @@ enum ChildBootError {
 impl fmt::Display for ChildBootError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Environment(error) => error.fmt(formatter),
             Self::Descriptor(reason) => write!(formatter, "inherited descriptor: {reason}"),
             Self::Preamble(error) => error.fmt(formatter),
             Self::Engine(reason) => write!(formatter, "engine: {reason}"),
@@ -567,8 +569,9 @@ impl fmt::Display for ChildBootError {
 
 /// Boots this fork child and exits with its PHP's status. Never returns.
 ///
-/// Only `EngineProcess::enter` calls this, as the first call in `main`, so this
-/// process is still single-threaded. The child's own floor, taken from `registered`
+/// Only `EngineProcess::enter` calls this, as the first call in `main`. The child
+/// refuses to boot when another thread already runs, since it removes its
+/// markers from the process environment. The child's own floor, taken from `registered`
 /// like a root process's, is reset before every exit, which restores any standard
 /// descriptor flags the child's PHP changed.
 pub(crate) fn run_child(
@@ -578,16 +581,11 @@ pub(crate) fn run_child(
 ) -> ! {
     let named = env::var_os(FORK_CHILD_FD);
 
-    // SAFETY: `remove_var` is unsound only while another thread reads or writes the
-    // environment. This runs at the top of the child's `main`, inside
-    // `EngineProcess::enter`, whose contract is to be the first call there: the
-    // process was exec'd moments ago and has spawned no thread yet.
-    unsafe {
-        env::remove_var(FORK_CHILD_MARKER);
-        env::remove_var(FORK_CHILD_FD);
-    }
-
-    let status = match boot_child(named.as_deref(), &registered, floor.as_ref(), facts) {
+    let booted =
+        crate::process_env::remove_while_single_threaded(&[FORK_CHILD_MARKER, FORK_CHILD_FD])
+            .map_err(ChildBootError::Environment)
+            .and_then(|()| boot_child(named.as_deref(), &registered, floor.as_ref(), facts));
+    let status = match booted {
         Ok(status) => status,
         Err(error) => {
             let _ = writeln!(io::stderr(), "ripht fork child refused to boot: {error}");

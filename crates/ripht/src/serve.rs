@@ -213,7 +213,9 @@ impl ApplicationWorkerInit {
 ///
 /// # Errors
 ///
-/// Returns a typed SAPI configuration or worker lifecycle failure.
+/// Returns [`ApplicationWorkerErrorKind::Environment`], with the markers left
+/// in place, when another thread already runs; otherwise a typed SAPI
+/// configuration or worker lifecycle failure.
 pub fn run_application_worker() -> Result<(), ApplicationWorkerError> {
     run_application_worker_with(&RegisteredExtensions::default())
 }
@@ -239,7 +241,7 @@ pub fn run_application_worker() -> Result<(), ApplicationWorkerError> {
 pub fn run_application_worker_with(
     extensions: &RegisteredExtensions,
 ) -> Result<(), ApplicationWorkerError> {
-    let function_tracing = take_worker_markers();
+    let function_tracing = take_worker_markers()?;
     // Explicit: a Swoole build gates its runtime on this SAPI name, so a new default must not reach it.
     let config = ripht_php_sapi::SapiConfig::new()
         .sapi_name("embed")
@@ -302,7 +304,9 @@ pub fn run_application_worker_with(
 ///
 /// # Errors
 ///
-/// Returns [`ApplicationWorkerErrorKind::Worker`] for every failure: engine
+/// Returns [`ApplicationWorkerErrorKind::Environment`] when another thread
+/// already runs as the worker markers leave the environment, and
+/// [`ApplicationWorkerErrorKind::Worker`] for every other failure: engine
 /// startup runs inside the worker bootstrap, so a start failure such as
 /// [`SapiError::NativeFunctionCollision`](ripht_php_sapi::SapiError::NativeFunctionCollision)
 /// or an engine already started in this process is in the source chain, and the
@@ -315,7 +319,7 @@ pub fn run_application_worker_with(
 pub fn run_application_worker_in(
     process: &crate::extension::floor::EngineProcess,
 ) -> Result<(), ApplicationWorkerError> {
-    let function_tracing = take_worker_markers();
+    let function_tracing = take_worker_markers()?;
 
     let worker = ripht_php_worker::PhpWorker::new(move |init: ApplicationWorkerInit| {
         let bundle = RuntimeBundle::load(init.runtime_root())?;
@@ -365,19 +369,16 @@ pub fn run_application_worker_in(
 /// Reads whether the host armed function tracing, then removes the worker and
 /// tracing markers from the process environment, so a process a request spawns
 /// is not taken for a worker. Returns whether tracing was armed.
-fn take_worker_markers() -> bool {
+fn take_worker_markers() -> Result<bool, ApplicationWorkerError> {
     let function_tracing = ripht_php_worker::trace_observer_requested();
 
-    // SAFETY: `remove_var` is unsound only while another thread reads or writes the
-    // environment. Both worker entry points run this first, from `main`, before any
-    // thread is spawned: their contract is to be called before argument parsing,
-    // and the worker spawns its request reader only after bootstrap returns.
-    unsafe {
-        std::env::remove_var(ripht_php_worker::WORKER_ENV);
-        std::env::remove_var(ripht_php_worker::WORKER_TRACE_ENV);
-    }
+    crate::process_env::remove_while_single_threaded(&[
+        ripht_php_worker::WORKER_ENV,
+        ripht_php_worker::WORKER_TRACE_ENV,
+    ])
+    .map_err(ApplicationWorkerError::environment)?;
 
-    function_tracing
+    Ok(function_tracing)
 }
 
 #[cfg(feature = "native-functions")]
@@ -963,6 +964,13 @@ impl ApplicationWorkerError {
         }
     }
 
+    fn environment(error: crate::process_env::OtherThreads) -> Self {
+        Self {
+            kind: ApplicationWorkerErrorKind::Environment,
+            source: Box::new(error),
+        }
+    }
+
     /// Returns the stable worker failure category.
     #[must_use]
     pub fn kind(&self) -> ApplicationWorkerErrorKind {
@@ -978,6 +986,9 @@ pub enum ApplicationWorkerErrorKind {
     Configure,
     /// The worker handshake, bootstrap, request loop, or response failed.
     Worker,
+    /// The worker markers could not leave the process environment: another
+    /// thread was running, so the worker was not started before any thread.
+    Environment,
 }
 
 impl fmt::Display for ApplicationWorkerError {
@@ -988,6 +999,9 @@ impl fmt::Display for ApplicationWorkerError {
             }
             ApplicationWorkerErrorKind::Worker => {
                 write!(formatter, "running the PHP worker: {}", self.source)
+            }
+            ApplicationWorkerErrorKind::Environment => {
+                write!(formatter, "starting the PHP worker: {}", self.source)
             }
         }
     }

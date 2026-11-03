@@ -123,6 +123,12 @@ harness = false
 required-features = ["serve", "native-functions"]
 
 [[test]]
+name = "environment_threads"
+path = "tests/environment_threads.rs"
+harness = false
+required-features = ["serve", "native-functions"]
+
+[[test]]
 name = "engine_host_control"
 path = "tests/engine_host_control.rs"
 harness = false

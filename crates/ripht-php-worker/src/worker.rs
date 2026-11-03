@@ -843,8 +843,9 @@ mod tests {
     /// Absence of the variable is not a worker, and neither is a wrong value.
     #[test]
     fn only_the_exact_token_marks_a_worker_process() {
-        // SAFETY: single-threaded test, and the variable is read by nothing
-        // else in this process.
+        // SAFETY: sound while the suite runs one test at a time
+        // (`--test-threads=1`, as every gate runs it): libtest's main thread
+        // only waits, so nothing else reads the environment meanwhile.
         unsafe {
             std::env::remove_var(WORKER_ENV);
         }
@@ -878,8 +879,7 @@ mod tests {
         // it to PHP grants no authority, and avoiding process-environment
         // mutation keeps this safe if a consumer starts helper threads before
         // its engine bootstrap.
-        // SAFETY: single-threaded test, and no other test reads this private
-        // worker-only variable.
+        // SAFETY: as in `only_the_exact_token_marks_a_worker_process`.
         unsafe {
             std::env::remove_var(ripht_php_protocol::WORKER_TRACE_ENV);
         }

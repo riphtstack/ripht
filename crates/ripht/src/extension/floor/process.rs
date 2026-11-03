@@ -99,7 +99,8 @@ impl EngineProcess {
     /// floor.
     ///
     /// Call it first in `main`, before any thread exists: the fork child removes
-    /// its fork markers from the process environment here.
+    /// its fork markers from the process environment here, and with another
+    /// thread already running it refuses to boot and exits.
     ///
     /// # Errors
     ///

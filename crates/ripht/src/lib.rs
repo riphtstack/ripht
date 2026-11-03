@@ -107,6 +107,9 @@ mod execution_error;
 #[cfg(feature = "serve")]
 mod serve;
 
+#[cfg(any(feature = "serve", feature = "native-functions"))]
+mod process_env;
+
 #[cfg(feature = "serve")]
 pub use serve::{
     ApplicationWorkerError, ApplicationWorkerErrorKind, RunningServer, ServeBuilder, ServeError,
