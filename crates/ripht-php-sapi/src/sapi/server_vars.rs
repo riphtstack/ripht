@@ -109,8 +109,17 @@ impl ServerVars {
         self.set("DOCUMENT_ROOT", path.to_string_lossy())
     }
 
-    pub fn set_empty_document_root(&mut self) -> &mut Self {
-        self.set("DOCUMENT_ROOT", "")
+    /// The script variables php-cli registers, in its order
+    /// (`sapi_cli_register_variables`): `self_name` as `PHP_SELF` and
+    /// `SCRIPT_NAME`, `filename` as `SCRIPT_FILENAME` and `PATH_TRANSLATED`,
+    /// and an empty `DOCUMENT_ROOT`. PHP adds `REQUEST_TIME_FLOAT` and
+    /// `REQUEST_TIME` after them.
+    pub fn cli_script(&mut self, self_name: &str, filename: &str) -> &mut Self {
+        self.set("PHP_SELF", self_name)
+            .set("SCRIPT_NAME", self_name)
+            .set("SCRIPT_FILENAME", filename)
+            .set("PATH_TRANSLATED", filename)
+            .set("DOCUMENT_ROOT", "")
     }
 
     pub fn path_info(
@@ -122,10 +131,6 @@ impl ServerVars {
         let translated =
             format!("{}{}", document_root.to_string_lossy(), path_info);
         self.set("PATH_TRANSLATED", translated)
-    }
-
-    pub fn path_translated(&mut self, path: &Path) -> &mut Self {
-        self.set("PATH_TRANSLATED", path.to_string_lossy())
     }
 
     /// Sets `SERVER_NAME` meta-variable.
@@ -219,10 +224,6 @@ impl ServerVars {
         self
     }
 
-    pub fn pwd(&mut self, path: &Path) -> &mut Self {
-        self.set("PWD", path.to_string_lossy())
-    }
-
     /// Creates server variables with CGI/1.1 web defaults.
     ///
     /// Sets:
@@ -240,13 +241,11 @@ impl ServerVars {
         vars
     }
 
+    /// Variables for a php-cli request: the environment comes first, then the
+    /// script variables ([`cli_script`](Self::cli_script)).
     pub fn cli_defaults() -> Self {
         let mut vars = Self::with_capacity(12);
         vars.cli = true;
-
-        vars.request_time()
-            .set_empty_document_root();
-
         vars
     }
 
@@ -295,9 +294,30 @@ impl ServerVars {
             .request_method
             .and_then(|s| CString::new(s).ok());
 
+        // PHP reads argv as C strings, which end at a NUL.
+        let cli_argv_c: Vec<CString> = self
+            .cli_argv
+            .iter()
+            .flatten()
+            .map(|arg| {
+                let end = arg
+                    .iter()
+                    .position(|&byte| byte == 0)
+                    .unwrap_or(arg.len());
+                CString::new(&arg[..end]).expect("cut at the first NUL")
+            })
+            .collect();
+        let mut cli_argv_pointers: Vec<*mut std::ffi::c_char> = cli_argv_c
+            .iter()
+            .map(|arg| arg.as_ptr().cast_mut())
+            .collect();
+        cli_argv_pointers.push(std::ptr::null_mut());
+
         ServerVarsCString {
             vars,
             cli_argv: self.cli_argv,
+            cli_argv_c,
+            cli_argv_pointers,
             cli: self.cli,
             content_type,
             query_string,
@@ -310,6 +330,9 @@ impl ServerVars {
 pub struct ServerVarsCString {
     pub vars: Vec<(CString, CString)>,
     pub cli_argv: Option<Vec<Vec<u8>>>,
+    /// `cli_argv` as the C strings `SG(request_info).argv` points at.
+    cli_argv_c: Vec<CString>,
+    cli_argv_pointers: Vec<*mut std::ffi::c_char>,
     /// Built for a CLI request, with or without a script argv.
     pub cli: bool,
     pub content_type: Option<CString>,
@@ -319,6 +342,25 @@ pub struct ServerVarsCString {
 }
 
 impl ServerVarsCString {
+    /// `SG(request_info).argc` and `argv`: php-cli's argv, from which PHP
+    /// registers `$argv`, `$argc` and their `$_SERVER` copies. Valid while
+    /// `self` lives.
+    pub fn request_argv(
+        &self,
+    ) -> (std::ffi::c_int, *mut *mut std::ffi::c_char) {
+        let argc =
+            std::ffi::c_int::try_from(self.cli_argv_c.len()).unwrap_or(0);
+        if argc == 0 {
+            return (0, std::ptr::null_mut());
+        }
+        (
+            argc,
+            self.cli_argv_pointers
+                .as_ptr()
+                .cast_mut(),
+        )
+    }
+
     pub fn content_type_ptr(&self) -> *const std::ffi::c_char {
         self.content_type
             .as_ref()
@@ -415,9 +457,23 @@ mod tests {
         let vec = vars.into_vec();
         let map: std::collections::HashMap<_, _> = vec.into_iter().collect();
 
-        assert!(map.contains_key("REQUEST_TIME"));
-        assert_eq!(map.get("DOCUMENT_ROOT"), Some(&"".to_string()));
-        assert!(!map.contains_key("GATEWAY_INTERFACE"));
+        // php adds REQUEST_TIME itself; the script variables come later.
+        assert!(map.is_empty());
+        let mut vars = ServerVars::cli_defaults();
+        vars.cli_script("s.php", "s.php");
+        assert_eq!(
+            vars.into_vec()
+                .into_iter()
+                .map(|(key, _)| key)
+                .collect::<Vec<_>>(),
+            [
+                "PHP_SELF",
+                "SCRIPT_NAME",
+                "SCRIPT_FILENAME",
+                "PATH_TRANSLATED",
+                "DOCUMENT_ROOT"
+            ]
+        );
     }
 
     #[test]

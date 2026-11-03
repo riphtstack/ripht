@@ -4,7 +4,7 @@
 
 use std::any::TypeId;
 use std::cell::RefCell;
-use std::ffi::CString;
+use std::ffi::{CString, c_int};
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 use std::rc::Rc;
@@ -15,9 +15,9 @@ use thiserror::Error;
 use tracing::{debug, error, trace};
 
 use super::SapiError;
+use super::ffi;
 use super::response::{FallibleStreamingSink, StreamingResponseSink};
 use super::server_context::ServerContext;
-use super::{callbacks, ffi};
 use crate::adapters::cli::{CliCommand, CliCommandMode};
 use crate::execution::{
     ExecutionContext, ExecutionHooks, ExecutionOptions, ExecutionReport,
@@ -236,11 +236,9 @@ impl Executor {
 
             Self::apply_ini_overrides(&*ctx_ptr)?;
             Self::register_cli_file_handles();
-            Self::register_cli_arg_globals(&*ctx_ptr);
+            // As php-cli: the exit status starts at 0, and only `exit()`, a
+            // fatal error, or a failed lint sets it.
             ffi::ripht_php_sapi_reset_exit_status();
-            // `exit(0)` bails out of Zend like a fatal error. Distinguish its
-            // explicit zero from a failure that never assigned an exit code.
-            ffi::ripht_sapi_set_exit_status(-1);
             ffi::ripht_sapi_set_skip_shebang(1);
             ffi::ripht_sapi_disable_script_chdir();
 
@@ -282,13 +280,6 @@ impl Executor {
                     unreachable!("only file lint opens a source path")
                 };
                 return Err(ExecutionError::SourceOpenFailed(path));
-            }
-            if ffi::ripht_php_sapi_exit_status() == -1 {
-                ffi::ripht_sapi_set_exit_status(if result == ffi::FAILURE {
-                    255
-                } else {
-                    0
-                });
             }
 
             let (mut server_ctx, exit_status) = guard.finish();
@@ -365,7 +356,6 @@ impl Executor {
 
             Self::apply_ini_overrides(&*ctx_ptr)?;
             Self::register_cli_file_handles();
-            Self::register_cli_arg_globals(&*ctx_ptr);
             ffi::ripht_php_sapi_reset_exit_status();
             Self::run_script(&script_cstr);
 
@@ -452,7 +442,6 @@ impl Executor {
 
             Self::apply_ini_overrides(&*ctx_ptr)?;
             Self::register_cli_file_handles();
-            Self::register_cli_arg_globals(&*ctx_ptr);
             ffi::ripht_php_sapi_reset_exit_status();
 
             #[cfg(feature = "tracing")]
@@ -539,7 +528,6 @@ impl Executor {
 
             Self::apply_ini_overrides(&*ctx_ptr)?;
             Self::register_cli_file_handles();
-            Self::register_cli_arg_globals(&*ctx_ptr);
             ffi::ripht_php_sapi_reset_exit_status();
 
             hooks
@@ -666,9 +654,23 @@ impl Executor {
                 .request_info
                 .query_string = ctx.query_string_ptr();
 
+            // php-cli starts with no response code, so `http_response_code()`
+            // reads false.
             ffi::sapi_globals
                 .sapi_headers
-                .http_response_code = 200;
+                .http_response_code = if ctx.is_cli() { 0 } else { 200 };
+
+            // php-cli hands PHP its argv, and PHP registers `$argv`, `$argc`
+            // and, after `REQUEST_TIME`, their `$_SERVER` copies; it builds
+            // `$_SERVER` while the request starts rather than on first use.
+            let (argc, argv) = ctx.request_argv();
+            ffi::sapi_globals
+                .request_info
+                .argc = argc;
+            ffi::sapi_globals
+                .request_info
+                .argv = argv;
+            ffi::ripht_sapi_prepare_request_globals(c_int::from(ctx.is_cli()));
         }
     }
 
@@ -802,18 +804,6 @@ impl Executor {
         // setup; the C shim installs PHP-owned stream handles synchronously.
         unsafe {
             ffi::ripht_sapi_register_cli_file_handles();
-        }
-    }
-
-    unsafe fn register_cli_arg_globals(ctx: &ServerContext) {
-        // SAFETY: The caller holds the active request, and `ctx` owns argv for
-        // the full duration of synchronous PHP-global registration.
-        unsafe {
-            let Some(argv) = ctx.cli_argv() else {
-                return;
-            };
-
-            callbacks::register_cli_arg_globals(argv);
         }
     }
 }

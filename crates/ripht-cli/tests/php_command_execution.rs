@@ -850,3 +850,138 @@ fn display_errors_directive_and_php_ini_win_over_run_defaults() {
             .contains("PHP Warning:  w in Command line code on line 1")
     );
 }
+
+#[test]
+fn runtime_behavior_matches_stock_php() {
+    let directory = tempfile::tempdir().expect("directory with a php.ini");
+    // php-cli never loads a php.ini from the working directory.
+    fs::write(
+        directory.path().join("php.ini"),
+        "display_errors=0\nprecision=3\n",
+    )
+    .expect("write php.ini");
+    let configured = directory.path().join("configured.ini");
+    fs::write(
+        &configured,
+        "variables_order=GPCS\nrequest_order=G\nexpose_php=0\n",
+    )
+    .expect("write configured.ini");
+    for code in [
+        r#"exit("msg");"#,
+        r#"echo getenv("RIPHT_PARITY") === ($_SERVER["RIPHT_PARITY"] ?? null) ? "same" : "diff";"#,
+        r#"echo isset($_SERVER["SERVER_SOFTWARE"]) ? "set" : "unset";"#,
+        r#"echo ini_get("variables_order"), "|", ini_get("request_order"), "|", ini_get("expose_php");"#,
+        r#"echo ini_get("display_errors"), "|", ini_get("precision");"#,
+        // php-cli's hardcoded ini block.
+        r#"foreach (["register_argc_argv", "html_errors", "implicit_flush", "output_buffering", "max_execution_time", "max_input_time"] as $name) { echo ini_get($name), "|"; }"#,
+        "var_dump(http_response_code());",
+        r#"header("X-A: b"); var_dump(headers_list());"#,
+        // SAPI.c reports a late header through the SAPI's error callback.
+        r#"echo "a\n"; header("X-A: b");"#,
+        // `$_SERVER` holds the environment's own PWD, in php's key order.
+        r#"echo implode(",", array_keys($_SERVER)), "|", $_SERVER["PWD"] ?? "none";"#,
+    ] {
+        for ini in [None, Some(&configured)] {
+            let mut args = Vec::new();
+            if let Some(ini) = ini {
+                args.push(OsString::from("-c"));
+                args.push(ini.clone().into_os_string());
+            }
+            args.push("-r".into());
+            args.push(code.into());
+            let stock = {
+                let mut command = Command::new(stock_php());
+                command
+                    .env("RIPHT_PARITY", "probe")
+                    .env("PWD", "/elsewhere");
+                run_command(command, &args, directory.path())
+            };
+            let ripht = {
+                let mut command = Command::new(ripht());
+                command
+                    .env("RIPHT_PARITY", "probe")
+                    .env("PWD", "/elsewhere")
+                    .arg("run");
+                run_command(command, &args, directory.path())
+            };
+            assert_same_streams(&stock, &ripht);
+        }
+    }
+}
+
+#[test]
+fn cli_functions_match_stock_php() {
+    let directory = tempfile::tempdir().expect("working directory");
+    let preload = directory.path().join("preload.php");
+    fs::write(
+        &preload,
+        r#"<?php file_put_contents(__DIR__ . "/preload.out", var_export(defined("PHP_CLI_PROCESS_TITLE"), true));"#,
+    )
+    .expect("write preload.php");
+    let preload = format!("opcache.preload={}", preload.display());
+    for args in [
+        &[
+            "-r",
+            r#"var_dump(function_exists("fastcgi_finish_request"), function_exists("dl"), function_exists("cli_set_process_title"), function_exists("cli_get_process_title"), defined("PHP_CLI_PROCESS_TITLE") ? PHP_CLI_PROCESS_TITLE : "undefined");"#,
+        ][..],
+        &[
+            "-r",
+            r#"var_dump(cli_set_process_title("ripht title probe"), cli_get_process_title()); echo trim(shell_exec("ps -o command= -p " . getmypid())), "\n";"#,
+        ],
+        &[
+            "-r",
+            // php 8.4 truncates to the argument and environment area, whose
+            // size differs between the two commands; 8.5 refuses.
+            r#"var_dump(cli_set_process_title(str_repeat("x", 1 << 20)));"#,
+        ],
+        &[
+            "-d",
+            "extension_dir=/nonexistent",
+            "-r",
+            r#"var_dump(dl("ripht_missing.so"));"#,
+        ],
+        &[
+            "-d",
+            "enable_dl=0",
+            "-r",
+            r#"var_dump(dl("ripht_missing.so"));"#,
+        ],
+        // A title long enough to reach the environment area, which moved to a copy.
+        &[
+            "-r",
+            r#"var_dump(cli_set_process_title(str_repeat("y", 200)), getenv("RIPHT_PARITY"), $argv, trim(shell_exec('echo $RIPHT_PARITY')));"#,
+        ],
+        // opcache's preload request runs inside startup, before the constant.
+        &[
+            "-d",
+            "opcache.enable_cli=1",
+            "-d",
+            &preload,
+            "-r",
+            r#"echo file_get_contents("preload.out");"#,
+        ],
+    ] {
+        let args = args.iter().map(OsString::from).collect::<Vec<_>>();
+        let mut command = Command::new(stock_php());
+        command.env("RIPHT_PARITY", "probe");
+        let stock = run_command(command, &args, directory.path());
+        let mut command = Command::new(ripht());
+        command.env("RIPHT_PARITY", "probe").arg("run");
+        let ripht = run_command(command, &args, directory.path());
+        assert_same_streams(&stock, &ripht);
+    }
+}
+
+fn run_command(mut command: Command, args: &[OsString], cwd: &Path) -> Output {
+    let output = command
+        .args(args)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .output()
+        .expect("command runs");
+    Output {
+        status: output.status,
+        stdout: output.stdout,
+        stderr: output.stderr,
+    }
+}

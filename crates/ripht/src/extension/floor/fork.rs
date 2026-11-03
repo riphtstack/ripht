@@ -75,7 +75,7 @@ pub(crate) const FORK_CHILD_HANDLE: &str = "RIPHT_FORK_CHILD_HANDLE";
 const MAGIC: &[u8; 3] = b"RPF";
 
 /// The preamble layout this build writes and accepts.
-const VERSION: u8 = 2;
+const VERSION: u8 = 3;
 
 /// The longest autoload path a preamble carries, in bytes.
 pub(crate) const MAX_AUTOLOAD_LENGTH: usize = 4096;
@@ -96,7 +96,7 @@ pub(crate) const MAX_INI_LENGTH: usize = 2048;
 const FIXED_BODY_LENGTH: usize = MAGIC.len() + 1 + 4 + 4 + MIN_INI_LENGTH;
 
 /// The smallest INI section: flags, four empty strings, and a zero count.
-const MIN_INI_LENGTH: usize = 1 + 4 * 4 + 4;
+const MIN_INI_LENGTH: usize = 1 + 4 * 4 + 4 + 4;
 
 /// The longest preamble body a child accepts.
 const MAX_BODY_LENGTH: usize =
@@ -108,8 +108,15 @@ const FLAG_IGNORE_PHP_INI: u8 = 1;
 /// Flag bit: the host ignores a `php.ini` in the working directory.
 const FLAG_IGNORE_CWD_INI: u8 = 2;
 
+/// Flag bit: the host registers php-cli's own functions.
+const FLAG_CLI_FUNCTIONS: u8 = 4;
+
+/// Flag bit: the host leaves `fastcgi_finish_request()` out.
+const FLAG_NO_FASTCGI_FINISH_REQUEST: u8 = 8;
+
 /// Every flag bit this build defines.
-const KNOWN_FLAGS: u8 = FLAG_IGNORE_PHP_INI | FLAG_IGNORE_CWD_INI;
+const KNOWN_FLAGS: u8 =
+    FLAG_IGNORE_PHP_INI | FLAG_IGNORE_CWD_INI | FLAG_CLI_FUNCTIONS | FLAG_NO_FASTCGI_FINISH_REQUEST;
 
 /// How long a child waits for its whole preamble.
 const PREAMBLE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -229,25 +236,30 @@ pub(crate) fn spawn_child(
 /// The parts of the host's `SapiConfig` a fork child starts with.
 ///
 /// A child is a new process, so nothing of the parent's engine reaches it unless it
-/// is sent. Inherited: every entry of `SapiConfig::ini_entries` (the defaults and
-/// the host's, in order); the three settings that choose which `php.ini` files load
+/// is sent. Inherited: every entry of `SapiConfig::ini_entries` and
+/// `SapiConfig::ini_defaults` (the defaults and the host's, in order); the three settings that choose which `php.ini` files load
 /// (`ignore_php_ini`, `ignore_cwd_ini`, `ini_path`); and the three identity strings
 /// `executable_location` (`PHP_BINARY`), `pretty_name` (`phpinfo()`'s Server API) and
-/// `server_software` (`SERVER_SOFTWARE`). Not inherited: values a script changed at
-/// run time with `ini_set`, which belong to that request; the tracing and
-/// `fastcgi_finish_request` settings; and the SAPI name, since a child is always
+/// `server_software` (`SERVER_SOFTWARE`); and which compatibility functions it
+/// registers (`cli_functions`, `fastcgi_finish_request_compatibility`). Not
+/// inherited: values a script changed at run time with `ini_set`, which belong to
+/// that request; the tracing settings; and the SAPI name, since a child is always
 /// `cli`.
 ///
 /// Wire layout, inside the preamble body: `[u8 flags]`, then four
 /// `[u32-BE len][bytes]` strings (`ini_path`, `executable_location`, `pretty_name`,
-/// `server_software`; the first two are empty when unset), then `[u32-BE count]`
-/// and `count` pairs of `[u32-BE len][key][u32-BE len][value]`. The whole section
-/// is at most [`MAX_INI_LENGTH`] bytes.
+/// `server_software`; the first two are empty when unset), then the entries and
+/// then the defaults, each as `[u32-BE count]` and `count` pairs of
+/// `[u32-BE len][key][u32-BE len][value]`. The whole section is at most
+/// [`MAX_INI_LENGTH`] bytes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct InheritedIni {
     entries: Vec<(String, String)>,
+    defaults: Vec<(String, String)>,
     ignore_php_ini: bool,
     ignore_cwd_ini: bool,
+    cli_functions: bool,
+    fastcgi_finish_request: bool,
     ini_path: Option<String>,
     executable_location: Option<String>,
     pretty_name: String,
@@ -258,8 +270,11 @@ impl InheritedIni {
     pub(crate) fn of(config: &SapiConfig) -> Self {
         Self {
             entries: config.ini_entries.clone(),
+            defaults: config.ini_defaults.clone(),
             ignore_php_ini: config.ignore_php_ini,
             ignore_cwd_ini: config.ignore_cwd_ini,
+            cli_functions: config.cli_functions,
+            fastcgi_finish_request: config.fastcgi_finish_request_compatibility,
             ini_path: config.ini_path.clone(),
             executable_location: config.executable_location.clone(),
             pretty_name: config.pretty_name.clone(),
@@ -287,8 +302,11 @@ impl InheritedIni {
             .pretty_name(self.pretty_name)
             .server_software(self.server_software)
             .ini_entries(self.entries)
+            .ini_defaults(self.defaults)
             .ignore_php_ini(self.ignore_php_ini)
-            .ignore_cwd_ini(self.ignore_cwd_ini);
+            .ignore_cwd_ini(self.ignore_cwd_ini)
+            .cli_functions(self.cli_functions)
+            .fastcgi_finish_request_compatibility(self.fastcgi_finish_request);
 
         if let Some(path) = self.ini_path {
             config = config.ini_path(path);
@@ -314,6 +332,7 @@ impl InheritedIni {
             + self
                 .entries
                 .iter()
+                .chain(&self.defaults)
                 .map(|(key, value)| 8 + key.len() + value.len())
                 .sum::<usize>()
     }
@@ -333,6 +352,14 @@ impl InheritedIni {
             flags |= FLAG_IGNORE_CWD_INI;
         }
 
+        if self.cli_functions {
+            flags |= FLAG_CLI_FUNCTIONS;
+        }
+
+        if !self.fastcgi_finish_request {
+            flags |= FLAG_NO_FASTCGI_FINISH_REQUEST;
+        }
+
         frame.push(flags);
 
         for field in [
@@ -345,14 +372,8 @@ impl InheritedIni {
             frame.extend_from_slice(field.as_bytes());
         }
 
-        frame.extend_from_slice(&length_prefix(self.entries.len()));
-
-        for (key, value) in &self.entries {
-            frame.extend_from_slice(&length_prefix(key.len()));
-            frame.extend_from_slice(key.as_bytes());
-            frame.extend_from_slice(&length_prefix(value.len()));
-            frame.extend_from_slice(value.as_bytes());
-        }
+        encode_pairs(&self.entries, frame);
+        encode_pairs(&self.defaults, frame);
 
         Ok(())
     }
@@ -368,28 +389,16 @@ impl InheritedIni {
         let (location, rest) = take_field(rest, MAX_INI_LENGTH)?;
         let (pretty_name, rest) = take_field(rest, MAX_INI_LENGTH)?;
         let (server_software, rest) = take_field(rest, MAX_INI_LENGTH)?;
-        let (count, mut rest) = rest.split_first_chunk::<4>().ok_or(PreambleError::Layout)?;
-        let count = u32::from_be_bytes(*count) as usize;
-
-        // Every pair costs at least its two length prefixes.
-        if count > rest.len() / 8 {
-            return Err(PreambleError::Layout);
-        }
-
-        let mut entries = Vec::with_capacity(count);
-
-        for _ in 0..count {
-            let (key, after_key) = take_field(rest, MAX_INI_LENGTH)?;
-            let (value, after_value) = take_field(after_key, MAX_INI_LENGTH)?;
-
-            entries.push((text(key)?, text(value)?));
-            rest = after_value;
-        }
+        let (entries, rest) = take_pairs(rest)?;
+        let (defaults, rest) = take_pairs(rest)?;
 
         let ini = Self {
             entries,
+            defaults,
             ignore_php_ini: flags & FLAG_IGNORE_PHP_INI != 0,
             ignore_cwd_ini: flags & FLAG_IGNORE_CWD_INI != 0,
+            cli_functions: flags & FLAG_CLI_FUNCTIONS != 0,
+            fastcgi_finish_request: flags & FLAG_NO_FASTCGI_FINISH_REQUEST == 0,
             ini_path: (!path.is_empty()).then(|| text(path)).transpose()?,
             executable_location: (!location.is_empty()).then(|| text(location)).transpose()?,
             pretty_name: text(pretty_name)?,
@@ -398,6 +407,43 @@ impl InheritedIni {
 
         Ok((ini, rest))
     }
+}
+
+fn encode_pairs(pairs: &[(String, String)], frame: &mut Vec<u8>) {
+    frame.extend_from_slice(&length_prefix(pairs.len()));
+
+    for (key, value) in pairs {
+        frame.extend_from_slice(&length_prefix(key.len()));
+        frame.extend_from_slice(key.as_bytes());
+        frame.extend_from_slice(&length_prefix(value.len()));
+        frame.extend_from_slice(value.as_bytes());
+    }
+}
+
+type Pairs = Vec<(String, String)>;
+
+fn take_pairs(input: &[u8]) -> Result<(Pairs, &[u8]), PreambleError> {
+    let (count, mut rest) = input
+        .split_first_chunk::<4>()
+        .ok_or(PreambleError::Layout)?;
+    let count = u32::from_be_bytes(*count) as usize;
+
+    // Every pair costs at least its two length prefixes.
+    if count > rest.len() / 8 {
+        return Err(PreambleError::Layout);
+    }
+
+    let mut pairs = Vec::with_capacity(count);
+
+    for _ in 0..count {
+        let (key, after_key) = take_field(rest, MAX_INI_LENGTH)?;
+        let (value, after_value) = take_field(after_key, MAX_INI_LENGTH)?;
+
+        pairs.push((text(key)?, text(value)?));
+        rest = after_value;
+    }
+
+    Ok((pairs, rest))
 }
 
 fn text(bytes: &[u8]) -> Result<String, PreambleError> {
@@ -583,6 +629,12 @@ pub(crate) fn run_child(
 
     let booted =
         crate::process_env::remove_while_single_threaded(&[FORK_CHILD_MARKER, FORK_CHILD_FD])
+            .map(|()| {
+                // For `cli_set_process_title()` in a host that registers it.
+                // SAFETY: the process still runs one thread, and a child takes
+                // its arguments from the preamble, never from `std::env::args`.
+                unsafe { ripht_php_sapi::capture_process_title() };
+            })
             .map_err(ChildBootError::Environment)
             .and_then(|()| boot_child(named.as_deref(), &registered, floor.as_ref(), facts));
     let status = match booted {
@@ -872,11 +924,13 @@ mod tests {
     }
 
     #[test]
-    fn a_version_one_frame_is_refused() {
-        assert!(matches!(
-            read_preamble(&mut Cursor::new(body_with(1))),
-            Err(PreambleError::Version(1))
-        ));
+    fn an_older_frame_is_refused() {
+        for version in 1..VERSION {
+            assert!(matches!(
+                read_preamble(&mut Cursor::new(body_with(version))),
+                Err(PreambleError::Version(older)) if older == version
+            ));
+        }
     }
 
     #[test]
@@ -912,6 +966,7 @@ mod tests {
             &SapiConfig::new()
                 .ini_entry("auto_prepend_file", "app://vocabulary.php")
                 .ini_entry("memory_limit", "-1")
+                .ini_defaults(vec![("precision".into(), "5".into())])
                 .ignore_php_ini(true)
                 .ini_path("/etc/host"),
         )
@@ -949,6 +1004,32 @@ mod tests {
             config.ini_entries.last(),
             Some(&("max_execution_time".into(), "0".into()))
         );
+        // The host's defaults below php.ini, cleared or replaced, cross as well.
+        assert_eq!(config.ini_defaults, [("precision".into(), "5".into())]);
+    }
+
+    #[test]
+    fn a_child_registers_the_hosts_compatibility_functions() {
+        for (cli_functions, fastcgi_finish_request) in
+            [(false, true), (true, false), (true, true), (false, false)]
+        {
+            let ini = InheritedIni::of(
+                &SapiConfig::new()
+                    .cli_functions(cli_functions)
+                    .fastcgi_finish_request_compatibility(fastcgi_finish_request),
+            );
+            let frame = encode_preamble(AUTOLOAD, None, &ini).expect("bounded");
+            let config = read_preamble(&mut Cursor::new(frame))
+                .expect("valid")
+                .ini
+                .child_config();
+
+            assert_eq!(config.cli_functions, cli_functions);
+            assert_eq!(
+                config.fastcgi_finish_request_compatibility,
+                fastcgi_finish_request
+            );
+        }
     }
 
     #[test]

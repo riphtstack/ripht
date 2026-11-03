@@ -40,7 +40,7 @@ use serde_json::Value;
 const CASE_ENV: &str = "RIPHT_TEST_FLOOR_CASE";
 
 /// The preamble layout version this build speaks (`floor/fork.rs` `VERSION`).
-const PREAMBLE_VERSION: u8 = 2;
+const PREAMBLE_VERSION: u8 = 3;
 
 /// Names the file the duplex handler writes when its peer closes.
 const MARKER_ENV: &str = "RIPHT_TEST_FLOOR_MARKER";
@@ -1309,6 +1309,9 @@ fn child_refuses_ini_php_cannot_hold(_process: EngineProcess) -> CaseResult {
             body.extend_from_slice(&u32::try_from(field.len())?.to_be_bytes());
             body.extend_from_slice(field.as_bytes());
         }
+
+        // No defaults below php.ini.
+        body.extend_from_slice(&0_u32.to_be_bytes());
 
         let mut frame = u32::try_from(body.len())?.to_be_bytes().to_vec();
 

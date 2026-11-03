@@ -33,12 +33,14 @@ mod executor;
 pub(crate) mod ffi;
 pub mod native;
 pub(crate) mod native_functions;
+mod process_title;
 pub(crate) mod response;
 pub(crate) mod server_context;
 pub(crate) mod server_vars;
 
 pub use config::{IniDirectiveError, SapiConfig, validate_ini_directive};
 pub use executor::{ExecutionError, Executor};
+pub use process_title::capture_process_title;
 pub use response::{BufferedResponseSink, StreamingResponseSink};
 pub(crate) use server_vars::{ServerVars, ServerVarsCString};
 
@@ -924,6 +926,11 @@ impl RiphtSapi {
 
                     Err(error)
                 } else {
+                    // After startup, so opcache's preload request, which runs
+                    // inside it, sees no `PHP_CLI_PROCESS_TITLE`, as in php-cli.
+                    ffi::ripht_cli_request_constants(c_int::from(
+                        resolved.cli_functions,
+                    ));
                     #[cfg(feature = "tracing")]
                     info!("SAPI module initialized");
                     Ok(())

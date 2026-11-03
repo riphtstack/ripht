@@ -22,7 +22,7 @@
 #![allow(clippy::missing_safety_doc)]
 
 use std::ffi::{CStr, CString};
-use std::os::raw::{c_char, c_double, c_int, c_uint, c_void};
+use std::os::raw::{c_char, c_double, c_int, c_void};
 
 #[cfg(feature = "tracing")]
 use tracing::{debug, error, info, trace, warn};
@@ -241,7 +241,8 @@ pub unsafe extern "C" fn ripht_sapi_header_handler(
                 return ffi::SAPI_HEADER_ADD;
             };
 
-            if (*ctx_ptr).headers_finalized() {
+            // php-cli keeps no headers (`sapi_cli_header_handler`).
+            if (*ctx_ptr).headers_finalized() || (*ctx_ptr).is_cli() {
                 return 0;
             }
 
@@ -271,6 +272,13 @@ pub unsafe extern "C" fn ripht_sapi_send_headers(
                 };
 
                 let status = (*sapi_headers).http_response_code;
+                // A CLI request starts with no response code, as php-cli's
+                // does; its result still reads 200 unless the script set one.
+                let status = if status == 0 && (*ctx_ptr).is_cli() {
+                    200
+                } else {
+                    status
+                };
                 let status_code: u16 =
                     if !(HTTP_STATUS_MIN..=HTTP_STATUS_MAX).contains(&status) {
                         HTTP_STATUS_FALLBACK
@@ -389,17 +397,22 @@ pub unsafe extern "C" fn ripht_sapi_register_server_variables(
         }
 
         contain_panic("ripht_sapi_register_server_variables", (), || {
-            let sw = RESOLVED_CONFIG
-                .get()
-                .map(|c| c.server_software)
-                .unwrap_or("Ripht/unknown");
-            register_var_static(track_vars_array, c"SERVER_SOFTWARE", sw);
+            let ctx = get_context().map(|ctx_ptr| &*ctx_ptr);
+            if ctx.is_some_and(ServerContext::is_cli) {
+                // php-cli's `$_SERVER` starts from the process environment
+                // and names no server software (`sapi_cli_register_variables`).
+                ffi::ripht_sapi_import_environment(track_vars_array);
+            } else {
+                let sw = RESOLVED_CONFIG
+                    .get()
+                    .map(|c| c.server_software)
+                    .unwrap_or("Ripht/unknown");
+                register_var_static(track_vars_array, c"SERVER_SOFTWARE", sw);
+            }
 
-            let Some(ctx_ptr) = get_context() else {
+            let Some(ctx) = ctx else {
                 return;
             };
-
-            let ctx = &*ctx_ptr;
             for (name, value) in ctx.server_vars() {
                 ffi::ripht_sapi_register_variable(
                     name.as_ptr(),
@@ -408,64 +421,7 @@ pub unsafe extern "C" fn ripht_sapi_register_server_variables(
                     track_vars_array,
                 );
             }
-
-            if ffi::ripht_bailout_latched() {
-                return;
-            }
-
-            if let Some(argv) = ctx.cli_argv() {
-                register_cli_args(track_vars_array, argv);
-            }
         });
-    }
-}
-
-#[inline]
-unsafe fn register_cli_args(array: *mut ffi::zval, argv: &[Vec<u8>]) {
-    // SAFETY: The caller supplies a PHP array valid for synchronous
-    // registration and keeps every argv byte buffer alive through the call.
-    unsafe {
-        register_cli_args_for(array, argv);
-    }
-}
-
-pub(crate) unsafe fn register_cli_arg_globals(argv: &[Vec<u8>]) {
-    // SAFETY: The active request owns PHP's argument globals, and `argv`
-    // remains borrowed until the synchronous registration completes.
-    unsafe {
-        register_cli_args_for(std::ptr::null_mut(), argv);
-    }
-}
-
-unsafe fn register_cli_args_for(array: *mut ffi::zval, argv: &[Vec<u8>]) {
-    // SAFETY: PHP owns `array` when non-null. The pointer and length vectors
-    // borrow `argv`, remain live for the call, and the C shim copies them.
-    unsafe {
-        let argc = match c_uint::try_from(argv.len()) {
-            Ok(argc) => argc,
-            Err(_) => return,
-        };
-
-        let ptrs: Vec<*const c_char> = argv
-            .iter()
-            .map(|arg| arg.as_ptr() as *const c_char)
-            .collect();
-
-        let lens: Vec<usize> = argv
-            .iter()
-            .map(Vec::len)
-            .collect();
-
-        // SAFETY: `ptrs` and `lens` are derived from `argv` byte buffers that
-        // remain alive for the duration of this synchronous PHP registration call.
-        // The C shim copies each byte slice into PHP-owned zvals before returning,
-        // and this helper is only called inside the callback's panic boundary.
-        ffi::ripht_sapi_register_cli_args(
-            array,
-            argc,
-            ptrs.as_ptr(),
-            lens.as_ptr(),
-        );
     }
 }
 
@@ -482,6 +438,32 @@ unsafe fn register_var_static(array: *mut ffi::zval, name: &CStr, value: &str) {
                 array,
             );
         }
+    }
+}
+
+/// Writes the host's INI defaults into PHP's configuration before php.ini is
+/// parsed over them; called by `ripht_sapi_ini_defaults`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ripht_sapi_apply_ini_defaults(
+    configuration_hash: *mut c_void,
+) {
+    // SAFETY: PHP supplies its configuration table for this callback during
+    // module startup; every key and value is a process-lifetime C string.
+    unsafe {
+        contain_panic("ripht_sapi_apply_ini_defaults", (), || {
+            let Some(config) = RESOLVED_CONFIG.get() else {
+                return;
+            };
+            for (key, value) in config.ini_defaults {
+                ffi::ripht_sapi_ini_default(
+                    configuration_hash,
+                    key.as_ptr(),
+                    key.as_bytes().len(),
+                    value.as_ptr(),
+                    value.as_bytes().len(),
+                );
+            }
+        });
     }
 }
 

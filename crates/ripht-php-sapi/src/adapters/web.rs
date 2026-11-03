@@ -168,10 +168,8 @@ impl Default for WebRequest {
             ini_overrides: vec![
                 ("log_errors".to_string(), "1".to_string()),
                 ("html_errors".to_string(), "0".to_string()),
-                ("request_order".to_string(), "GP".to_string()),
                 ("display_errors".to_string(), "1".to_string()),
                 ("implicit_flush".to_string(), "0".to_string()),
-                ("variables_order".to_string(), "EGPCS".to_string()),
                 ("output_buffering".to_string(), "4096".to_string()),
             ],
         }

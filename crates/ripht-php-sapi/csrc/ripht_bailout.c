@@ -45,13 +45,16 @@ int ripht_sapi_finish_request_begin(void);
 int ripht_sapi_take_cli_delivery_refusal(void);
 int ripht_sapi_finish_request_end(void);
 
-/* A CLI request whose output was refused ends as php-cli's does when a write
- * to stdout fails (sapi/cli/php_cli.c `sapi_cli_ub_write`): exit status 255,
- * then `php_handle_aborted_connection`, which disables output and bails out
- * unless the script set `ignore_user_abort`. */
-static void ripht_sapi_abort_refused_cli_output(void) {
+/* A CLI request whose output was refused ends as php-cli's does when stdout
+ * fails (sapi/cli/php_cli.c): `php_handle_aborted_connection`, which disables
+ * output and bails out unless the script set `ignore_user_abort`. A failed
+ * write sets exit status 255 first (`sapi_cli_ub_write`); a failed flush
+ * leaves it (`sapi_cli_flush`). */
+static void ripht_sapi_abort_refused_cli_output(bool write_failed) {
     if (ripht_sapi_take_cli_delivery_refusal()) {
-        EG(exit_status) = 255;
+        if (write_failed) {
+            EG(exit_status) = 255;
+        }
         php_handle_aborted_connection();
     }
 }
@@ -66,7 +69,7 @@ size_t ripht_sapi_ub_write_entry(const char *str, size_t str_length) {
         sapi_send_headers();
     }
     size_t written = ripht_sapi_ub_write(str, str_length);
-    ripht_sapi_abort_refused_cli_output();
+    ripht_sapi_abort_refused_cli_output(true);
     return written;
 }
 
@@ -75,7 +78,7 @@ void ripht_sapi_flush_entry(void *server_context) {
         sapi_send_headers();
     }
     ripht_sapi_flush(server_context);
-    ripht_sapi_abort_refused_cli_output();
+    ripht_sapi_abort_refused_cli_output(false);
 }
 
 /* Registers one variable for Rust; nothing once a bailout is latched. */
@@ -85,6 +88,20 @@ void ripht_sapi_register_variable(const char *name, const char *value, size_t va
     }
     zend_try {
         php_register_variable_safe(name, value, value_len, track_vars_array);
+    } zend_catch {
+        ripht_bailed = true;
+    } zend_end_try();
+}
+
+/* php-cli's first step for `$_SERVER`: the process environment. A variable
+ * name can warn, and the user's error handler runs for it, so a fatal there
+ * is latched. */
+void ripht_sapi_import_environment(zval *track_vars_array) {
+    if (ripht_bailed) {
+        return;
+    }
+    zend_try {
+        php_import_environment_variables(track_vars_array);
     } zend_catch {
         ripht_bailed = true;
     } zend_end_try();

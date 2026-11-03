@@ -259,6 +259,43 @@ impl EngineProcess {
         self.observe_signals_within(Self::DEFAULT_STOP_BOUND)
     }
 
+    /// Hands PHP this process's argument and environment area for
+    /// `cli_set_process_title()`, as php-cli does when it starts; the function
+    /// itself comes with
+    /// [`SapiConfig::cli_functions`](ripht_php_sapi::SapiConfig::cli_functions).
+    /// Returns whether the title can be set. Only the first call captures; the
+    /// change is process-wide and one-way.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineProcessError::OtherThreads`] when another thread runs,
+    /// since the capture replaces `environ`.
+    ///
+    /// # Safety
+    ///
+    /// On Linux the argument area the standard library reads becomes the
+    /// title buffer: [`std::env::args`] returns the title and empty strings
+    /// afterwards, and must not run on any thread while PHP may call
+    /// `cli_set_process_title()`. Read the arguments first.
+    pub unsafe fn capture_process_title(&self) -> Result<bool, EngineProcessError> {
+        crate::process_env::while_single_threaded(|| {
+            // SAFETY: only this thread runs, or the platform serializes
+            // environment access (Windows); the caller keeps
+            // `std::env::args` from racing a title write.
+            unsafe { ripht_php_sapi::capture_process_title() }
+        })
+        .map_err(|error| EngineProcessError::OtherThreads(error.to_string()))
+    }
+
+    /// Whether a forced exit after a signal writes
+    /// `ripht: SIGTERM, exiting without PHP shutdown` on stderr; on by default.
+    /// `php` ends silently on the signal, so a php-compatible command turns it
+    /// off.
+    #[cfg(unix)]
+    pub fn announce_forced_exit(&self, announce: bool) {
+        signals::ANNOUNCE_FORCED_EXIT.store(announce, std::sync::atomic::Ordering::Release);
+    }
+
     /// Observes SIGINT and SIGTERM as [`observe_signals`](Self::observe_signals)
     /// does, giving PHP `stop_bound` to end its run after the first signal
     /// before the exit is forced. A second SIGTERM or SIGINT still forces it at
@@ -460,6 +497,8 @@ pub enum EngineProcessError {
     StopBound(Duration),
     /// The cleanup bound is zero or longer than [`EngineProcess::MAX_STOP_BOUND`].
     CleanupBound(Duration),
+    /// Another thread ran, so a change to the whole process was refused.
+    OtherThreads(String),
 }
 
 impl fmt::Display for EngineProcessError {
@@ -485,6 +524,7 @@ impl fmt::Display for EngineProcessError {
                 "cleanup bound {bound:?}: must be more than zero and at most {:?}",
                 EngineProcess::MAX_STOP_BOUND
             ),
+            Self::OtherThreads(reason) => formatter.write_str(reason),
         }
     }
 }

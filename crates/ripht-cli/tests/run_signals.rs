@@ -306,8 +306,8 @@ fn a_busy_loop_under_sigterm_exits_within_the_bound() {
         exited.after_signal
     );
     assert!(
-        text(&exited.stderr).starts_with(FORCED_EXIT_NOTICE),
-        "a forced exit announces itself on stderr: {:?}",
+        !text(&exited.stderr).contains(FORCED_EXIT_NOTICE),
+        "a forced exit is silent, as php's signal death is: {:?}",
         text(&exited.stderr)
     );
 }
@@ -584,7 +584,7 @@ fn a_subscriber_that_ignores_the_frame_is_forced_after_the_bound() {
         exited.after_signal
     );
     assert!(
-        text(&exited.stderr).starts_with(FORCED_EXIT_NOTICE),
+        !text(&exited.stderr).contains(FORCED_EXIT_NOTICE),
         "{:?}",
         text(&exited.stderr)
     );
@@ -983,7 +983,8 @@ fn a_runtime_busy_loop_is_forced_within_the_bound() {
         "exit took {:?}",
         exited.after_signal
     );
-    assert!(stderr.contains(FORCED_EXIT_LINE), "{stderr}");
+    // php ends silently on the signal, and so does a forced exit.
+    assert!(!stderr.contains(FORCED_EXIT_LINE), "{stderr}");
     assert_eq!(
         flags & libc::O_NONBLOCK,
         0,
@@ -1035,7 +1036,8 @@ fn a_second_signal_forces_at_once_through_the_runtime() {
         "the second signal waited on the reap hook: {:?}",
         exited.after_signal
     );
-    assert!(stderr.contains(FORCED_EXIT_LINE), "{stderr}");
+    // php ends silently on the signal, and so does a forced exit.
+    assert!(!stderr.contains(FORCED_EXIT_LINE), "{stderr}");
 }
 
 /// A root that holds with `Context::awaitCancel` under a child that holds too, both with
@@ -1183,7 +1185,8 @@ fn a_second_signal_forces_a_hold_at_once() {
         "the second signal waited on the stop hook: {:?}",
         exited.after_signal
     );
-    assert!(stderr.contains(FORCED_EXIT_LINE), "{stderr}");
+    // php ends silently on the signal, and so does a forced exit.
+    assert!(!stderr.contains(FORCED_EXIT_LINE), "{stderr}");
 }
 
 /// A signal from another process lands anywhere relative to the hold: before the
@@ -1265,4 +1268,35 @@ fn a_time_limit_ends_a_hold_by_exit_124() {
         !stderr.contains("REAPED:root"),
         "a stop hook ran after the fatal error: {stderr}"
     );
+}
+
+/// A SIGINT the process inherited as ignored stays ignored, as `php` leaves it:
+/// a shell starts a background job that way.
+#[test]
+fn an_inherited_ignored_sigint_stays_ignored() {
+    use std::os::unix::process::CommandExt;
+
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_ripht"));
+    command
+        .args(["run", "-n", "-r", "usleep(600000); echo 'survived';"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    // SAFETY: `signal` is async-signal-safe and touches only the child's own
+    // disposition, between fork and exec.
+    unsafe {
+        command.pre_exec(|| {
+            libc::signal(libc::SIGINT, libc::SIG_IGN);
+            Ok(())
+        });
+    }
+    let child = command.spawn().expect("ripht run starts");
+    std::thread::sleep(Duration::from_millis(200));
+    // SAFETY: signals the exact child spawned above.
+    unsafe {
+        libc::kill(child.id() as libc::pid_t, libc::SIGINT);
+    }
+    let output = child.wait_with_output().expect("ripht run ends");
+
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(output.stdout, b"survived");
 }

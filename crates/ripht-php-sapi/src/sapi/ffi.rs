@@ -953,6 +953,13 @@ unsafe extern "C" {
     pub fn ripht_sapi_lint_file(path: *const c_char) -> c_int;
     pub fn ripht_sapi_lint_stdin() -> c_int;
     pub fn ripht_sapi_print_info() -> c_int;
+    pub fn ripht_sapi_ini_default(
+        configuration_hash: *mut c_void,
+        key: *const c_char,
+        key_len: usize,
+        value: *const c_char,
+        value_len: usize,
+    );
     pub fn ripht_sapi_print_version() -> c_int;
     pub fn ripht_sapi_print_ini_config() -> c_int;
     pub fn ripht_sapi_print_ini_diff() -> c_int;
@@ -982,16 +989,28 @@ unsafe extern "C" {
     /// latched; `false` when one is.
     pub fn ripht_sapi_finish_output() -> bool;
     pub fn ripht_sapi_ub_write_entry(str: *const c_char, len: usize) -> usize;
+    /// Sets up how the next request registers `$argv` and `$_SERVER`: as
+    /// php-cli does when `cli` is nonzero, as a web SAPI does otherwise.
+    pub fn ripht_sapi_prepare_request_globals(cli: c_int);
+    /// `php_import_environment_variables` into `$_SERVER`, with a fatal error
+    /// latched, not raised.
+    pub fn ripht_sapi_import_environment(track_vars_array: *mut zval);
     pub fn ripht_sapi_flush_entry(server_context: *mut c_void);
     pub fn ripht_sapi_register_server_variables_entry(
         track_vars_array: *mut zval,
     );
     /// The functions Ripht registers itself, ending in `ZEND_FE_END`.
     pub fn ripht_builtin_function_entries() -> *const zend_function_entry;
+    /// php-cli's `dl` and process-title functions, ending in `ZEND_FE_END`.
+    pub fn ripht_cli_function_entries() -> *const zend_function_entry;
+    /// Whether each request defines `PHP_CLI_PROCESS_TITLE`.
+    pub fn ripht_cli_request_constants(enabled: c_int);
+    /// Hands php-src's ps_title.c the process's argv once; whether the process
+    /// title can be set.
+    pub fn ripht_sapi_capture_process_title() -> bool;
     pub fn ripht_sapi_signal_startup();
     pub fn ripht_sapi_session_upload_progress_enabled() -> c_int;
     pub fn ripht_php_sapi_reset_exit_status();
-    pub fn ripht_sapi_set_exit_status(status: c_int);
     pub fn ripht_sapi_error_shim(
         error_type: c_int,
         error_msg: *const c_char,
@@ -1004,12 +1023,6 @@ unsafe extern "C" {
     /// parsed into that hash, so both override what it stores. Pure C.
     pub fn ripht_sapi_ini_defaults(configuration_hash: *mut HashTable);
     pub fn ripht_sapi_register_cli_file_handles();
-    pub fn ripht_sapi_register_cli_args(
-        track_vars_array: *mut zval,
-        argc: c_uint,
-        argv: *const *const c_char,
-        argv_lens: *const usize,
-    );
     pub fn ripht_sapi_set_skip_shebang(skip: u8);
     pub fn ripht_sapi_disable_script_chdir();
     pub fn ripht_sapi_refresh_stack_limits();

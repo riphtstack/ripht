@@ -92,6 +92,10 @@ type Held = Option<(Arc<Reactor>, Arc<DuplexEndpoints>)>;
 /// It mirrors the process that installed the signal handler.
 static OWNER_PID: AtomicI32 = AtomicI32::new(0);
 
+/// Whether a forced exit writes its line on stderr. It mirrors the process's
+/// one forced exit.
+pub(crate) static ANNOUNCE_FORCED_EXIT: AtomicBool = AtomicBool::new(true);
+
 /// The first signal number the handler received, or 0.
 /// It mirrors the process's one signal disposition, which the handler reads.
 static FIRST: AtomicI32 = AtomicI32::new(0);
@@ -511,7 +515,21 @@ unsafe fn default_action(signo: c_int) {
     }
 }
 
+/// Installs `on_signal` for `signo` and returns the disposition it replaced. A
+/// signal the process inherited as ignored stays ignored, as `php` leaves it: a
+/// shell starts a background job with SIGINT ignored.
 fn install_handler(signo: c_int) -> io::Result<libc::sigaction> {
+    // SAFETY: an all-zero `sigaction` is a valid value for the kernel to fill.
+    let mut current: libc::sigaction = unsafe { std::mem::zeroed() };
+
+    // SAFETY: a null action only reads `signo`'s disposition into `current`.
+    if unsafe { libc::sigaction(signo, std::ptr::null(), &raw mut current) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if current.sa_sigaction == libc::SIG_IGN {
+        return Ok(current);
+    }
+
     // SAFETY: an all-zero `sigaction` is a valid value to fill in.
     let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
     let handler: extern "C" fn(c_int) = on_signal;
@@ -990,8 +1008,12 @@ fn forced_exit(signal: ObservedSignal, held: &Held) -> ! {
     exit_by_signal(signal)
 }
 
-/// Writes the forced exit's line once with stderr temporarily non-blocking.
+/// Writes the forced exit's line once with stderr temporarily non-blocking,
+/// unless the process asked for a silent exit.
 fn write_notice(signal: ObservedSignal) {
+    if !ANNOUNCE_FORCED_EXIT.load(Ordering::Acquire) {
+        return;
+    }
     let line: &[u8] = match signal {
         ObservedSignal::Interrupt => b"ripht: SIGINT, exiting without PHP shutdown\n",
         ObservedSignal::Terminate => b"ripht: SIGTERM, exiting without PHP shutdown\n",

@@ -177,7 +177,8 @@ fn a_refused_flush_stops_a_cli_script() {
     )
     .unwrap();
 
-    assert_eq!(report.exit_status, 255);
+    // php-cli's `sapi_cli_flush` leaves the exit status as the script had it.
+    assert_eq!(report.exit_status, 0);
     assert_eq!(scratch.reached(), None);
 }
 

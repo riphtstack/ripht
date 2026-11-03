@@ -28,6 +28,14 @@ pub(super) const DEFAULT_AUTOMATIC_TRACE_NODE_LIMIT: NonZeroU32 =
         .expect("the automatic trace-node default is non-zero");
 
 const DEFAULT_INI_ENTRIES: &[(&str, &str)] = &[
+    ("output_buffering", "0"),
+    ("implicit_flush", "0"),
+    ("html_errors", "0"),
+    ("display_errors", "1"),
+    ("log_errors", "1"),
+];
+
+const DEFAULT_INI_DEFAULTS: &[(&str, &str)] = &[
     // PHP would otherwise announce its exact patch version on every response
     // through `X-Powered-By`, which the engine passes through untouched. Off by
     // default rather than filtered later: not generating the header costs
@@ -36,11 +44,6 @@ const DEFAULT_INI_ENTRIES: &[(&str, &str)] = &[
     ("expose_php", "0"),
     ("variables_order", "EGPCS"),
     ("request_order", "GP"),
-    ("output_buffering", "0"),
-    ("implicit_flush", "0"),
-    ("html_errors", "0"),
-    ("display_errors", "1"),
-    ("log_errors", "1"),
 ];
 
 /// Invalid syntax in a module-level PHP INI directive.
@@ -95,8 +98,6 @@ pub fn validate_ini_directive(
 ///
 /// | Entry | Default | Meaning |
 /// |---|---|---|
-/// | `variables_order` | `EGPCS` | populate `$_ENV`, `$_GET`, `$_POST`, `$_COOKIE`, `$_SERVER` |
-/// | `request_order` | `GP` | `$_REQUEST` = GET then POST |
 /// | `output_buffering` | `0` | deliver output as PHP writes it (streaming-friendly; raise to buffer) |
 /// | `implicit_flush` | `0` | no flush after every write |
 /// | `html_errors` | `0` | plain-text error output |
@@ -106,13 +107,20 @@ pub fn validate_ini_directive(
 /// [`ini_entry`](Self::ini_entry) appends to these;
 /// [`ini_entries`](Self::ini_entries) replaces the whole set.
 ///
-/// These entries are parsed after php.ini and override it. One default sits
-/// in the layer below php.ini instead, so php.ini and these entries both
-/// override it, and replacing the set above does not remove it:
+/// These entries are parsed after php.ini and override it. Defaults sit in
+/// the layer below php.ini instead, so php.ini and these entries both
+/// override them:
 ///
 /// | Entry | Default | Meaning |
 /// |---|---|---|
+/// | `expose_php` | `0` | no `X-Powered-By` header naming the PHP version |
+/// | `variables_order` | `EGPCS` | populate `$_ENV`, `$_GET`, `$_POST`, `$_COOKIE`, `$_SERVER` |
+/// | `request_order` | `GP` | `$_REQUEST` = GET then POST |
 /// | `error_reporting` | `E_ALL`, as a number | report everything, inside fibers too; `ini_get` reads the number rather than `""` |
+///
+/// [`ini_default`](Self::ini_default) appends to the first three;
+/// [`ini_defaults`](Self::ini_defaults) replaces them. `error_reporting`
+/// stays, below them all.
 ///
 /// # Examples
 ///
@@ -160,6 +168,8 @@ pub struct SapiConfig {
     /// Module-level INI entries applied at startup (see the type docs for
     /// the defaults).
     pub ini_entries: Vec<(String, String)>,
+    /// INI defaults below php.ini (see the type docs).
+    pub ini_defaults: Vec<(String, String)>,
     /// Skip loading any system `php.ini`. Default: `false`.
     pub ignore_php_ini: bool,
     /// Skip `php.ini` lookup in the current working directory. Default:
@@ -211,6 +221,15 @@ pub struct SapiConfig {
     /// neither php.ini nor [`ini_entries`](Self::ini_entries) re-enables it;
     /// startup fails if the setting is still on afterwards.
     pub session_upload_progress: bool,
+    /// Register php-cli's own functions, `dl`, `cli_set_process_title` and
+    /// `cli_get_process_title`, and define `PHP_CLI_PROCESS_TITLE` in every
+    /// request. Default: `false`.
+    ///
+    /// The process title needs
+    /// [`capture_process_title`](crate::capture_process_title) first;
+    /// without it the two title functions warn and fail, as they do in a
+    /// php-cli whose platform has no process title.
+    pub cli_functions: bool,
     native_functions: Vec<zend_function_entry>,
     owned_functions: Vec<OwnedFunction>,
 }
@@ -225,6 +244,10 @@ impl Default for SapiConfig {
                 .iter()
                 .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
                 .collect(),
+            ini_defaults: DEFAULT_INI_DEFAULTS
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect(),
             ignore_php_ini: false,
             ignore_cwd_ini: true,
             phpinfo_as_text: false,
@@ -235,6 +258,7 @@ impl Default for SapiConfig {
             automatic_trace_node_limit: DEFAULT_AUTOMATIC_TRACE_NODE_LIMIT,
             fastcgi_finish_request_compatibility: true,
             session_upload_progress: false,
+            cli_functions: false,
             native_functions: Vec::new(),
             owned_functions: Vec::new(),
         }
@@ -285,6 +309,28 @@ impl SapiConfig {
     ) -> Self {
         self.ini_entries
             .push((key.into(), value.into()));
+        self
+    }
+
+    /// Adds an INI default below php.ini: php.ini and the INI entries win over
+    /// it. The value is stored as written, as PHP stores a SAPI's defaults:
+    /// constant names such as `E_ALL` are not expanded, so `error_reporting`
+    /// takes a number here.
+    #[must_use]
+    pub fn ini_default(
+        mut self,
+        key: impl Into<String>,
+        value: impl Into<String>,
+    ) -> Self {
+        self.ini_defaults
+            .push((key.into(), value.into()));
+        self
+    }
+
+    /// Replaces the INI defaults below php.ini.
+    #[must_use]
+    pub fn ini_defaults(mut self, defaults: Vec<(String, String)>) -> Self {
+        self.ini_defaults = defaults;
         self
     }
 
@@ -355,6 +401,14 @@ impl SapiConfig {
         enabled: bool,
     ) -> Self {
         self.fastcgi_finish_request_compatibility = enabled;
+        self
+    }
+
+    /// Registers php-cli's own functions; see
+    /// [`cli_functions`](Self::cli_functions).
+    #[must_use]
+    pub fn cli_functions(mut self, enabled: bool) -> Self {
+        self.cli_functions = enabled;
         self
     }
 
@@ -447,7 +501,11 @@ impl SapiConfig {
             return Err(SapiError::InvalidServerSoftware(self.server_software));
         }
 
-        for (key, value) in &self.ini_entries {
+        for (key, value) in self
+            .ini_entries
+            .iter()
+            .chain(&self.ini_defaults)
+        {
             if key.contains('\0') {
                 return Err(SapiError::InvalidIniKey);
             }
@@ -457,6 +515,20 @@ impl SapiConfig {
 
             validate_ini_directive(key, value)?;
         }
+        let ini_defaults: &'static [(CString, CString)] = Box::leak(
+            self.ini_defaults
+                .iter()
+                .map(|(key, value)| {
+                    (
+                        CString::new(key.as_str())
+                            .expect("checked for NUL above"),
+                        CString::new(value.as_str())
+                            .expect("checked for NUL above"),
+                    )
+                })
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+        );
 
         let ini_path = match self.ini_path {
             Some(path) => {
@@ -485,6 +557,14 @@ impl SapiConfig {
         } else {
             Vec::new()
         };
+        if self.cli_functions {
+            native_entries.extend(
+                native_functions::cli_entries()
+                    .iter()
+                    .copied()
+                    .take_while(|entry| !entry.fname.is_null()),
+            );
+        }
         native_entries.extend(self.native_functions);
         native_entries.extend(
             self.owned_functions
@@ -531,7 +611,9 @@ impl SapiConfig {
             pretty_name,
             server_software,
             ini_entries,
+            ini_defaults,
             session_upload_progress: self.session_upload_progress,
+            cli_functions: self.cli_functions,
             ignore_php_ini: self.ignore_php_ini,
             ignore_cwd_ini: self.ignore_cwd_ini,
             phpinfo_as_text: self.phpinfo_as_text,
@@ -561,11 +643,12 @@ fn reject_duplicate_native_names(
     let mut seen = HashSet::with_capacity(entries.len());
 
     for entry in entries {
-        // SAFETY: every entry comes from `native_functions::entries`, whose
-        // names are nul-terminated literals, from `NativeFunction::entry`,
-        // whose constructor requires a process-lifetime nul-terminated name,
-        // or from an `OwnedFunction`, built from a `&'static CStr`. The first
-        // two sources stop at the first null name, so `fname` is non-null.
+        // SAFETY: every entry comes from `native_functions::entries` or
+        // `native_functions::cli_entries`, whose names are nul-terminated
+        // literals, from `NativeFunction::entry`, whose constructor requires a
+        // process-lifetime nul-terminated name, or from an `OwnedFunction`,
+        // built from a `&'static CStr`. The C tables are copied up to their
+        // first null name, so `fname` is non-null.
         let name = unsafe { CStr::from_ptr(entry.fname) };
 
         if !seen.insert(
@@ -590,7 +673,9 @@ pub(crate) struct ResolvedConfig {
     pub pretty_name: &'static [u8],
     pub server_software: &'static str,
     pub ini_entries: &'static [u8],
+    pub ini_defaults: &'static [(CString, CString)],
     pub session_upload_progress: bool,
+    pub cli_functions: bool,
     pub ignore_php_ini: bool,
     pub ignore_cwd_ini: bool,
     pub phpinfo_as_text: bool,
@@ -723,7 +808,13 @@ mod tests {
             SapiConfig::default()
                 .ini_entries
                 .len(),
-            8
+            5
+        );
+        assert_eq!(
+            SapiConfig::default()
+                .ini_defaults
+                .len(),
+            3
         );
     }
 
@@ -735,7 +826,7 @@ mod tests {
     #[test]
     fn php_version_is_not_exposed_by_default() {
         let exposed = SapiConfig::default()
-            .ini_entries
+            .ini_defaults
             .into_iter()
             .find(|(key, _)| key == "expose_php");
 
@@ -743,13 +834,40 @@ mod tests {
     }
 
     #[test]
-    fn default_ini_contains_variables_order() {
+    fn default_ini_contains_variables_order_below_php_ini() {
         let config = SapiConfig::default();
         assert!(
             config
-                .ini_entries
+                .ini_defaults
                 .contains(&("variables_order".to_owned(), "EGPCS".to_owned()))
         );
+        assert!(
+            !config
+                .ini_entries
+                .iter()
+                .any(|(key, _)| key == "variables_order")
+        );
+    }
+
+    #[test]
+    fn ini_default_appends_and_ini_defaults_replace() {
+        let config = SapiConfig::new().ini_default("precision", "5");
+        assert_eq!(
+            config.ini_defaults.last(),
+            Some(&("precision".to_owned(), "5".to_owned()))
+        );
+        assert!(
+            SapiConfig::new()
+                .ini_defaults(Vec::new())
+                .ini_defaults
+                .is_empty()
+        );
+        assert!(matches!(
+            SapiConfig::new()
+                .ini_default("bad\0key", "1")
+                .resolve(),
+            Err(SapiError::InvalidIniKey)
+        ));
     }
 
     #[test]
@@ -815,7 +933,7 @@ mod tests {
     #[test]
     fn ini_entry_appends() {
         let config = SapiConfig::new().ini_entry("custom_key", "custom_value");
-        assert_eq!(config.ini_entries.len(), 9);
+        assert_eq!(config.ini_entries.len(), 6);
         assert_eq!(
             config
                 .ini_entries
@@ -1015,8 +1133,15 @@ mod tests {
             &resolved.ini_entries[..resolved.ini_entries.len() - 1],
         )
         .unwrap();
-        assert!(ini.contains("variables_order=EGPCS"));
+        assert!(!ini.contains("variables_order"));
         assert!(ini.contains("log_errors=1"));
+        assert!(
+            resolved
+                .ini_defaults
+                .iter()
+                .any(|(key, value)| key.as_bytes() == b"variables_order"
+                    && value.as_bytes() == b"EGPCS")
+        );
     }
 
     #[test]
@@ -1202,5 +1327,47 @@ mod tests {
                 .fname
                 .is_null()
         );
+    }
+    #[test]
+    fn resolve_registers_php_clis_functions_only_when_asked() {
+        let names = |config: SapiConfig, cli_functions: bool| {
+            let resolved = config.resolve().unwrap();
+            assert_eq!(resolved.cli_functions, cli_functions);
+            resolved
+                .native_functions
+                .iter()
+                .take_while(|entry| !entry.fname.is_null())
+                // SAFETY: each name is a nul-terminated C literal.
+                .map(|entry| unsafe { CStr::from_ptr(entry.fname) }.to_owned())
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(
+            names(SapiConfig::new(), false),
+            [c"fastcgi_finish_request"]
+        );
+        assert_eq!(
+            names(
+                SapiConfig::new()
+                    .fastcgi_finish_request_compatibility(false)
+                    .cli_functions(true),
+                true
+            ),
+            [c"dl", c"cli_set_process_title", c"cli_get_process_title"]
+        );
+    }
+
+    #[test]
+    fn resolve_rejects_a_host_dl_while_php_clis_functions_are_on() {
+        let table = table_named!(c"DL");
+
+        let name = collision_name(
+            SapiConfig::new()
+                .cli_functions(true)
+                .with_native_functions(table)
+                .resolve(),
+        );
+
+        assert_eq!(name, "DL");
     }
 }

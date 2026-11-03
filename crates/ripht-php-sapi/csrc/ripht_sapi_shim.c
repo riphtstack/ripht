@@ -548,13 +548,18 @@ void ripht_php_sapi_reset_exit_status(void) {
     EG(exit_status) = 0;
 }
 
-void ripht_sapi_set_exit_status(int status) {
-    EG(exit_status) = status;
-}
+/* The SAPI's error callback: SAPI.c reports through it, as the late-`header()`
+ * warning does. php-cli and php-fpm wire `php_error`; this formats the message
+ * the same way and raises it, so a warning reaches the script's handler and a
+ * fatal one ends the script. Every caller is in C. */
+void ripht_sapi_error_shim(int type, const char *format, ...) {
+    va_list args;
+    va_start(args, format);
+    zend_string *message = zend_vstrpprintf(0, format, args);
+    va_end(args);
 
-void ripht_sapi_error_shim(int type, const char *error_msg, ...) {
-    (void) type;
-    (void) error_msg;
+    zend_error_zstr(type, message);
+    zend_string_release(message);
 }
 
 /* The SAPI's INI defaults, which `php_init_config` stores before it parses
@@ -566,9 +571,24 @@ void ripht_sapi_error_shim(int type, const char *error_msg, ...) {
  * nobody set reads as the empty string rather than NULL, so the fiber's E_ALL
  * fallback never fires and it runs at level 0, silencing every warning and
  * fatal raised inside it. The value is written as a number because constant
- * names are expanded only in parsed INI text, never in these defaults.
- *
- * Pure C: no Rust frame sits under this callback, so no unwind can cross it. */
+ * names are expanded only in parsed INI text, never in these defaults; the
+ * host's defaults are stored the same way, as written. */
+/* Rust (`callbacks.rs`): the host's defaults below php.ini, each through
+ * `ripht_sapi_ini_default`. */
+void ripht_sapi_apply_ini_defaults(HashTable *configuration_hash);
+
+void ripht_sapi_ini_default(
+    HashTable *configuration_hash,
+    const char *key,
+    size_t key_len,
+    const char *value,
+    size_t value_len
+) {
+    zval entry;
+    ZVAL_NEW_STR(&entry, zend_string_init(value, value_len, true));
+    zend_hash_str_update(configuration_hash, key, key_len, &entry);
+}
+
 void ripht_sapi_ini_defaults(HashTable *configuration_hash) {
     char digits[24];
     int length = snprintf(digits, sizeof(digits), "%d", E_ALL);
@@ -596,6 +616,8 @@ void ripht_sapi_ini_defaults(HashTable *configuration_hash) {
         sizeof("register_argc_argv") - 1,
         &value
     );
+
+    ripht_sapi_apply_ini_defaults(configuration_hash);
 }
 
 void ripht_sapi_set_skip_shebang(uint8_t skip) {
@@ -904,43 +926,25 @@ void ripht_sapi_register_cli_file_handles(void) {
     );
 }
 
-void ripht_sapi_register_cli_args(
-    zval *track_vars_array,
-    uint32_t argc,
-    const char * const *argv,
-    const size_t *argv_lens
-) {
-    zval global_argv;
-    zval global_argc;
-
-    if (track_vars_array != NULL) {
-        zval server_argv;
-        zval server_argc;
-
-        array_init_size(&server_argv, argc);
-        for (uint32_t i = 0; i < argc; i++) {
-            add_next_index_stringl(&server_argv, argv[i], argv_lens[i]);
-        }
-        php_register_variable_ex("argv", &server_argv, track_vars_array);
-
-        ZVAL_LONG(&server_argc, argc);
-        php_register_variable_ex("argc", &server_argc, track_vars_array);
-
-        /* `$_SERVER` is built when a script first uses it, after the script
-         * may have reassigned `$argv`, and the global it replaced would run
-         * its destructor here. php-cli leaves the globals alone at that point
-         * too (main/php_variables.c, `php_auto_globals_create_server`). */
-        return;
+/* Sets up how the next request registers `$argv` and `$_SERVER`, before it
+ * starts. php-cli builds `$_SERVER` while the request starts; a web request
+ * builds it when a script first names it (the auto-global's `jit` flag, read
+ * when the request activates its globals). Before PHP 8.5, PHP registers argv
+ * only while `register_argc_argv` is on, and php-cli runs with it on; from 8.5
+ * a SAPI-supplied argv is registered either way. */
+void ripht_sapi_prepare_request_globals(int cli) {
+    zend_auto_global *server = zend_hash_str_find_ptr(CG(auto_globals), "_SERVER", sizeof("_SERVER") - 1);
+    if (server != NULL) {
+        server->jit = cli == 0;
     }
-
-    array_init_size(&global_argv, argc);
-    for (uint32_t i = 0; i < argc; i++) {
-        add_next_index_stringl(&global_argv, argv[i], argv_lens[i]);
+#if PHP_VERSION_ID < 80500
+    if (cli != 0) {
+        PG(register_argc_argv) = true;
+    } else {
+        zend_string *configured = zend_ini_str("register_argc_argv", sizeof("register_argc_argv") - 1, false);
+        PG(register_argc_argv) = configured != NULL && zend_ini_parse_bool(configured);
     }
-    zend_hash_str_update(&EG(symbol_table), "argv", sizeof("argv") - 1, &global_argv);
-
-    ZVAL_LONG(&global_argc, argc);
-    zend_hash_str_update(&EG(symbol_table), "argc", sizeof("argc") - 1, &global_argc);
+#endif
 }
 
 typedef int (*ripht_array_visit_func)(

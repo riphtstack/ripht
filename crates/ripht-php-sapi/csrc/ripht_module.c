@@ -35,6 +35,8 @@
 #include "ripht_bailout.h"
 #include "ripht_tracer.h"
 
+void ripht_cli_register_request_constants(void);
+
 int ripht_sapi_register_stdio_cleanup_resource(int module_number);
 
 /* Classes the host configured before startup (`native::configure_classes`).
@@ -262,6 +264,13 @@ static PHP_MSHUTDOWN_FUNCTION(ripht) {
     return SUCCESS;
 }
 
+static PHP_RINIT_FUNCTION(ripht) {
+    (void) type;
+    (void) module_number;
+    ripht_cli_register_request_constants();
+    return SUCCESS;
+}
+
 /* `functions` is deliberately NULL. Native functions arrive through
  * `sapi_module.additional_functions`; registering them here would change their
  * registration order and module attribution. */
@@ -271,7 +280,7 @@ static zend_module_entry ripht_module = {
     NULL,
     PHP_MINIT(ripht),
     PHP_MSHUTDOWN(ripht),
-    NULL,
+    PHP_RINIT(ripht),
     NULL,
     NULL,
     RIPHT_VERSION,

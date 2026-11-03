@@ -366,11 +366,24 @@ impl ServerContext {
     /// stops the script as a failed stdout write does. Clears the refusal
     /// either way.
     pub fn take_cli_delivery_refusal(&mut self) -> bool {
-        std::mem::take(&mut self.delivery_refused)
-            && self
-                .vars
-                .as_ref()
-                .is_some_and(|vars| vars.cli)
+        std::mem::take(&mut self.delivery_refused) && self.is_cli()
+    }
+
+    /// `SG(request_info).argc` and `argv` for this request; none for a web
+    /// request.
+    pub fn request_argv(
+        &self,
+    ) -> (std::ffi::c_int, *mut *mut std::ffi::c_char) {
+        self.vars
+            .as_ref()
+            .map_or((0, std::ptr::null_mut()), ServerVarsCString::request_argv)
+    }
+
+    /// Built by [`CliRequest`](crate::CliRequest): php-cli's behavior applies.
+    pub fn is_cli(&self) -> bool {
+        self.vars
+            .as_ref()
+            .is_some_and(|vars| vars.cli)
     }
 
     pub fn add_header(&mut self, header: ResponseHeader) {

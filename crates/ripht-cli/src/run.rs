@@ -144,11 +144,18 @@ pub(super) fn execute_arguments(
     let trace = startup.trace.take();
     let trace_enabled = trace.is_some();
     let startup = configure(startup, trace_enabled)?;
+    // php-cli takes the argument area for its process title once it has read
+    // its arguments. Refused while another thread runs, and then
+    // `cli_set_process_title()` warns, as on a platform without a title.
+    // SAFETY: `ripht` read its arguments in `dispatch` and reads none after.
+    let _ = unsafe { process.capture_process_title() };
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let signals = {
         process.fingerprint_secret(FingerprintSecret::ephemeral()?)?;
         process.start(startup)?;
+        // php ends silently on SIGINT or SIGTERM.
+        process.announce_forced_exit(false);
         process.observe_signals()?
     };
 
@@ -285,12 +292,16 @@ fn configure(startup: CommandStartup, trace_enabled: bool) -> Result<SapiConfig,
     defaults
         .ini_entries
         .retain(|(key, _)| !matches!(key.as_str(), "display_errors" | "log_errors"));
+    // php-cli keeps PHP's own defaults for these, below php.ini.
+    defaults.ini_defaults.clear();
     let mut config = defaults
         .sapi_name("cli")
         .pretty_name("Command Line Interface")
         .function_tracing(trace_enabled)
         .phpinfo_as_text(true)
-        .ignore_cwd_ini(false)
+        .ignore_cwd_ini(true)
+        .fastcgi_finish_request_compatibility(false)
+        .cli_functions(true)
         .executable_location(executable);
 
     match startup.ini {

@@ -65,6 +65,10 @@ pub(crate) enum CliCommandMode {
     ModuleInfo(Vec<u8>),
 }
 
+/// php-cli turns `register_argc_argv` on before PHP 8.5; from 8.5 it keeps
+/// PHP's default of off.
+const REGISTER_ARGC_ARGV: &str = if cfg!(php_8_5) { "0" } else { "1" };
+
 impl Default for CliRequest {
     fn default() -> Self {
         Self {
@@ -73,7 +77,10 @@ impl Default for CliRequest {
             working_dir: Default::default(),
             env_vars: Default::default(),
             ini_overrides: vec![
-                ("register_argc_argv".to_string(), "0".to_string()),
+                (
+                    "register_argc_argv".to_string(),
+                    REGISTER_ARGC_ARGV.to_string(),
+                ),
                 ("html_errors".to_string(), "0".to_string()),
                 ("implicit_flush".to_string(), "1".to_string()),
                 ("max_input_time".to_string(), "-1".to_string()),
@@ -273,19 +280,13 @@ impl CliRequest {
 
     fn command(self, mode: CliCommandMode, program_argv: bool) -> CliCommand {
         let mut vars = ServerVars::cli_defaults();
-        vars.set("SCRIPT_FILENAME", "")
-            .set("PATH_TRANSLATED", "")
-            .script_name("Standard input code");
+        vars.cli_script("Standard input code", "");
 
         if program_argv {
             vars.cli_argv(
                 std::iter::once(b"Standard input code".to_vec())
                     .chain(self.argv),
             );
-        }
-
-        if let Some(ref wd) = self.working_dir {
-            vars.pwd(wd);
         }
 
         let script_path = match &mode {
@@ -358,15 +359,8 @@ impl CliRequest {
             .collect::<Vec<_>>();
 
         let mut vars = ServerVars::cli_defaults();
-
-        vars.script_filename(&script_path)
-            .script_name(&script_invocation)
-            .path_translated(&script_path)
+        vars.cli_script(&script_invocation, &script_invocation)
             .cli_argv(argv);
-
-        if let Some(ref wd) = self.working_dir {
-            vars.pwd(wd);
-        }
 
         Ok(ExecutionContext {
             script_path,
@@ -406,14 +400,7 @@ impl CliRequest {
         }
 
         let mut vars = ServerVars::cli_defaults();
-        vars.set("PHP_SELF", "")
-            .set("SCRIPT_NAME", "")
-            .set("SCRIPT_FILENAME", "")
-            .set("PATH_TRANSLATED", "");
-
-        if let Some(ref wd) = self.working_dir {
-            vars.pwd(wd);
-        }
+        vars.cli_script("", "");
 
         Ok(ExecutionContext {
             script_path,

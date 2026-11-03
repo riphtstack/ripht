@@ -3,7 +3,7 @@
 //!
 //! `remove_var` races any other thread reading the environment, so with a
 //! second thread running the worker refuses to start and the fork child refuses
-//! to boot. Without the harness, `main` is the only thread until a case spawns
+//! to boot, and the process title is not captured. Without the harness, `main` is the only thread until a case spawns
 //! one; each case runs in its own process.
 
 use std::process::{Command, ExitCode};
@@ -114,12 +114,49 @@ fn main() -> ExitCode {
             );
             return ExitCode::SUCCESS;
         }
+        Ok("title-parked") => {
+            let process = EngineProcess::enter(RegisteredExtensions::default())
+                .expect("the engine process enters");
+            park_a_thread();
+            // SAFETY: nothing reads the arguments afterwards.
+            let captured = unsafe { process.capture_process_title() };
+            if cfg!(windows) {
+                assert!(captured.expect("Windows serializes the environment"));
+            } else {
+                let error = captured.expect_err("the capture is refused");
+                assert!(error.to_string().contains("threads run"), "{error}");
+            }
+            return ExitCode::SUCCESS;
+        }
+        Ok("title-alone") => {
+            let process = EngineProcess::enter(RegisteredExtensions::default())
+                .expect("the engine process enters");
+            let supported = cfg!(any(
+                windows,
+                target_os = "macos",
+                all(target_os = "linux", target_env = "gnu")
+            ));
+            for _ in 0..2 {
+                // SAFETY: nothing reads the arguments afterwards.
+                let captured = unsafe { process.capture_process_title() };
+                assert_eq!(captured.expect("one thread runs"), supported);
+            }
+            // The environment moved to a copy and still reads.
+            assert_eq!(std::env::var(CASE).as_deref(), Ok("title-alone"));
+            return ExitCode::SUCCESS;
+        }
         Ok("fork-parked") => fork_child(true),
         Ok("fork-alone") => fork_child(false),
         _ => {}
     }
 
-    for case in ["worker", "worker-alone", "worker-joined"] {
+    for case in [
+        "worker",
+        "worker-alone",
+        "worker-joined",
+        "title-parked",
+        "title-alone",
+    ] {
         let worker = run(case, &[]);
         assert!(worker.status.success(), "{case}: {worker:?}");
     }

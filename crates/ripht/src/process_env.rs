@@ -1,10 +1,11 @@
-//! Removing variables from the process environment.
+//! Changing the process environment.
 //!
-//! `std::env::remove_var` is sound only while no other thread reads or writes
-//! the environment, which no caller can promise once a library may have spawned
-//! one. So removal first counts the process's threads and refuses unless there
-//! is exactly one. Windows serializes environment access itself, and the
-//! standard library documents removal there as always safe.
+//! `std::env::remove_var`, or replacing `environ`, is sound only while no other
+//! thread reads or writes the environment, which no caller can promise once a
+//! library may have spawned one. So a change first counts the process's threads
+//! and refuses unless there is exactly one. Windows serializes environment
+//! access itself, and the standard library documents removal there as always
+//! safe.
 
 use std::error::Error;
 use std::fmt;
@@ -40,23 +41,28 @@ impl Error for OtherThreads {}
 /// Removes every name in `names` from the process environment, when this
 /// process runs only the calling thread.
 pub(crate) fn remove_while_single_threaded(names: &[&str]) -> Result<(), OtherThreads> {
-    removal_is_safe()?;
+    while_single_threaded(|| {
+        for name in names {
+            // SAFETY: the process runs this one thread, or the platform
+            // serializes environment access (Windows).
+            unsafe { std::env::remove_var(name) };
+        }
+    })
+}
 
-    for name in names {
-        // SAFETY: the process runs this one thread, or the platform serializes
-        // environment access (Windows).
-        unsafe { std::env::remove_var(name) };
-    }
-    Ok(())
+/// Runs `change` when this process runs only the calling thread.
+pub(crate) fn while_single_threaded<T>(change: impl FnOnce() -> T) -> Result<T, OtherThreads> {
+    single_threaded()?;
+    Ok(change())
 }
 
 #[cfg(windows)]
-fn removal_is_safe() -> Result<(), OtherThreads> {
+fn single_threaded() -> Result<(), OtherThreads> {
     Ok(())
 }
 
 #[cfg(target_os = "linux")]
-fn removal_is_safe() -> Result<(), OtherThreads> {
+fn single_threaded() -> Result<(), OtherThreads> {
     let stat = std::fs::read("/proc/self/stat").map_err(|_| OtherThreads::Unknown)?;
     single(stat_thread_count(&stat))
 }
@@ -64,7 +70,7 @@ fn removal_is_safe() -> Result<(), OtherThreads> {
 /// macOS counts a thread until the kernel reaps it, which can trail its join,
 /// so a count above one is read again for a short while before it refuses.
 #[cfg(target_os = "macos")]
-fn removal_is_safe() -> Result<(), OtherThreads> {
+fn single_threaded() -> Result<(), OtherThreads> {
     const SETTLE: Duration = Duration::from_millis(100);
 
     let started = Instant::now();
@@ -79,7 +85,7 @@ fn removal_is_safe() -> Result<(), OtherThreads> {
 }
 
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
-fn removal_is_safe() -> Result<(), OtherThreads> {
+fn single_threaded() -> Result<(), OtherThreads> {
     Err(OtherThreads::Unknown)
 }
 
