@@ -248,6 +248,9 @@ pub enum PhpResponseEvent {
         /// Shutdown state observed by the worker, when present.
         shutdown: Option<PhpShutdownState>,
     },
+    /// A router declined the request before any response began; the host
+    /// answers it itself.
+    RouterDeclined,
     /// Stops response delivery before normal response completion.
     ResponseAbort {
         /// Reason response delivery stopped.
@@ -302,6 +305,7 @@ impl PhpResponseEvent {
             WorkerResponseFrame::ResponseEnd { shutdown, .. } => Self::ResponseEnd {
                 shutdown: shutdown.as_ref().map(PhpShutdownState::from_wire),
             },
+            WorkerResponseFrame::RouterDeclined { .. } => Self::RouterDeclined,
             WorkerResponseFrame::ResponseAbort { reason, .. } => Self::ResponseAbort {
                 reason: PhpAbortReason::from_wire(*reason),
             },
@@ -816,6 +820,11 @@ where
     /// Resolves a request without executing PHP or reading a static body.
     pub fn resolve(&self, request: &ServeRequest) -> ServePlan {
         self.resolver.resolve(request)
+    }
+
+    /// Whether requests are served as php's development server serves them.
+    pub fn is_development_server(&self) -> bool {
+        self.resolver.is_development_server()
     }
 
     /// Projects, admits, dispatches, and completes one dynamic request.

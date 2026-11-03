@@ -10,7 +10,7 @@ use http::{HeaderMap, Method, Uri, Version};
 use serde::{Deserialize, Serialize};
 
 /// Current schema version for PHP request payloads.
-pub const PHP_REQUEST_FRAME_VERSION: u32 = 2;
+pub const PHP_REQUEST_FRAME_VERSION: u32 = 3;
 
 /// Network facts observed by the HTTP listener.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -75,6 +75,33 @@ pub struct PhpRequestParts<'a> {
     pub target_scheme: Option<String>,
     /// Listener connection facts, when available.
     pub connection: Option<ConnectionMetadata>,
+    /// Set when the request is served as php's development server serves it.
+    pub development_server: Option<PhpDevelopmentServer>,
+}
+
+/// A request served as php's development server (`php -S`) serves it:
+/// `PHP_SELF` carries the path info, and a router may run first.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+pub struct PhpDevelopmentServer {
+    /// The router, when the server was started with one.
+    pub router: Option<PhpRequestRouter>,
+    /// `SERVER_NAME`, the server's own host, when it names one.
+    #[serde(default)]
+    pub server_name: Option<String>,
+}
+
+/// php's development-server router (`php -S ADDR ROUTER`) for one request.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct PhpRequestRouter {
+    /// Absolute path of the router script, which may lie outside the
+    /// document root.
+    pub script: String,
+    /// Run the resolved PHP script when the router declines; otherwise the
+    /// host answers a declined request itself.
+    pub then_script: bool,
+    /// The resolver found the request's target. php reports the router as
+    /// `SCRIPT_FILENAME` when it did not.
+    pub target_found: bool,
 }
 
 /// Versioned worker payload containing HTTP and resolver facts for PHP mapping.
@@ -94,6 +121,8 @@ pub struct PhpRequestFrame {
     authority: Option<String>,
     target_scheme: Option<String>,
     connection: Option<ConnectionMetadata>,
+    #[serde(default)]
+    development_server: Option<PhpDevelopmentServer>,
 }
 
 impl PhpRequestFrame {
@@ -119,6 +148,7 @@ impl PhpRequestFrame {
             authority: parts.authority,
             target_scheme: parts.target_scheme,
             connection: parts.connection,
+            development_server: parts.development_server,
         };
         frame.validate()?;
         Ok(frame)
@@ -237,6 +267,10 @@ impl PhpRequestFrame {
     /// Returns scheme from an absolute-form target or HTTP/2+ control field.
     pub fn target_scheme(&self) -> Option<&str> {
         self.target_scheme.as_deref()
+    }
+    /// Returns how php's development server serves the request, when it does.
+    pub fn development_server(&self) -> Option<&PhpDevelopmentServer> {
+        self.development_server.as_ref()
     }
     /// Returns listener-observed connection metadata when available.
     pub fn connection(&self) -> Option<ConnectionMetadata> {
@@ -366,7 +400,31 @@ mod tests {
                 "127.0.0.1:8080".parse().expect("local address"),
                 false,
             )),
+            development_server: None,
         }
+    }
+
+    #[test]
+    fn a_development_server_request_round_trips_and_an_older_frame_reads_without_one() {
+        let mut frame = sample_frame();
+        frame.development_server = Some(PhpDevelopmentServer {
+            router: Some(PhpRequestRouter {
+                script: "/srv/router.php".to_string(),
+                then_script: true,
+                target_found: false,
+            }),
+            server_name: Some("localhost".to_string()),
+        });
+        let encoded = serde_json::to_vec(&frame).expect("encoded request frame");
+        let decoded: PhpRequestFrame =
+            serde_json::from_slice(&encoded).expect("decoded request frame");
+        assert_eq!(decoded.development_server(), frame.development_server());
+
+        let mut value: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
+        value.as_object_mut().unwrap().remove("development_server");
+        let decoded: PhpRequestFrame =
+            serde_json::from_value(value).expect("no development_server field");
+        assert_eq!(decoded.development_server(), None);
     }
 
     #[test]

@@ -108,6 +108,8 @@ pub mod managed_service;
 #[cfg(feature = "http")]
 mod mount;
 #[cfg(feature = "http")]
+mod php_mime;
+#[cfg(feature = "http")]
 mod pool;
 pub mod process;
 #[cfg(feature = "http")]
@@ -163,7 +165,7 @@ pub use host::{
 #[cfg(feature = "http")]
 pub use http::{
     DynamicRequest, HostRouterConfig, HostRouterConfigError, StaticFileError, StatusBody,
-    host_router, static_response,
+    host_router, php_log_time, static_response,
 };
 #[cfg(feature = "http")]
 pub use lifecycle::{DeadlineError, PhaseDeadline, TimeoutPhase};
@@ -178,7 +180,8 @@ pub use pool::{
 pub use request::{PhpRequestPayload, RequestProjectionError, project_request};
 #[cfg(feature = "http")]
 pub use resolver::{
-    PhpPlan, PublicRoot, ResolverBuildError, ServePlan, ServeRequest, ServeResolver, StaticPlan,
+    DevelopmentPlan, PhpPlan, PublicRoot, ResolverBuildError, RouterDecline, RouterPlan, ServePlan,
+    ServeRequest, ServeResolver, StaticPlan,
 };
 #[cfg(feature = "http")]
 pub use ripht_php_protocol::{

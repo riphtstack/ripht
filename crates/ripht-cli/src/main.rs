@@ -346,6 +346,9 @@ fn serve_as_worker(process: &EngineProcess) -> Result<(), Box<dyn Error>> {
 
     process.fingerprint_secret(FingerprintSecret::ephemeral()?)?;
 
+    if ripht::is_development_worker() {
+        return Ok(ripht::run_development_worker_in(process)?);
+    }
     Ok(ripht::run_application_worker_in(process)?)
 }
 

@@ -125,6 +125,11 @@ impl ResponseSequence {
             (ResponsePhase::Streaming, WorkerResponseFrame::ResponseEnd { .. }) => {
                 ResponsePhase::ResponseEnded
             }
+            // The host answers a declined request itself; the worker sends no
+            // head, and the request ends as a completed response would.
+            (ResponsePhase::AwaitingHead, WorkerResponseFrame::RouterDeclined { .. }) => {
+                ResponsePhase::ResponseEnded
+            }
             (
                 ResponsePhase::AwaitingHead | ResponsePhase::Streaming,
                 WorkerResponseFrame::ResponseAbort { .. },
@@ -165,7 +170,7 @@ impl ResponseSequence {
 
 fn expected_frame(phase: ResponsePhase) -> &'static str {
     match phase {
-        ResponsePhase::AwaitingHead => "trace_selection_refused_or_head",
+        ResponsePhase::AwaitingHead => "trace_selection_refused_head_or_router_declined",
         ResponsePhase::Streaming => "body_flush_response_end_or_abort",
         ResponsePhase::ResponseEnded | ResponsePhase::ResponseAborted => "trace_or_request_done",
         ResponsePhase::Complete => "no_more_frames",
@@ -474,6 +479,37 @@ mod tests {
         assert!(matches!(
             sequence.accept(&frame),
             Err(ProtocolError::WorkerIdentity { .. })
+        ));
+    }
+
+    fn declined(request_id: u64) -> WorkerResponseFrame {
+        WorkerResponseFrame::RouterDeclined {
+            request_id,
+            identity: identity(),
+        }
+    }
+
+    #[test]
+    fn a_router_decline_ends_the_response_in_place_of_a_head() {
+        let mut sequence = ResponseSequence::new(7, identity());
+        assert_eq!(
+            sequence.accept(&declined(7)).expect("decline"),
+            ResponsePhase::ResponseEnded
+        );
+        assert_eq!(
+            sequence.accept(&done_frame(7)).expect("done"),
+            ResponsePhase::Complete
+        );
+        assert!(sequence.is_reusable());
+
+        let mut sequence = ResponseSequence::new(7, identity());
+        sequence.accept(&head(7)).expect("head");
+        assert!(matches!(
+            sequence.accept(&declined(7)),
+            Err(ProtocolError::FrameOrder {
+                actual: "router_declined",
+                ..
+            })
         ));
     }
 

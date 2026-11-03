@@ -778,6 +778,45 @@ fn signal_marker(marker: &Path, suffix: &str) {
     std::fs::write(format!("{}.{}", marker.display(), suffix), b"ready").expect("worker signal");
 }
 
+/// Only the development server answers a miss with php's error page.
+#[tokio::test]
+async fn a_missing_script_is_a_plain_not_found() {
+    let temp = TempDir::new().expect("tempdir");
+    let marker = temp.path().join("pids");
+    resolver(&temp);
+    let runtime = Arc::new(
+        start_runtime(
+            config(1, 1, Duration::from_secs(5)),
+            vec![command(&marker)],
+            TestInit {
+                application: "http",
+            },
+            ServeResolver::new(
+                temp.path(),
+                &ResolverConfig {
+                    mode: ripht_host::ServeMode::ScriptFile,
+                    ..ResolverConfig::default()
+                },
+            )
+            .expect("resolver"),
+        )
+        .await
+        .expect("runtime"),
+    );
+    let (address, shutdown, task) = server(Arc::clone(&runtime)).await;
+
+    let response = request(address, "/missing.php").await;
+    assert!(response.starts_with("HTTP/1.1 404"), "{response}");
+    assert!(response.ends_with("\r\n\r\nnot found\n"), "{response}");
+
+    shutdown.send(()).expect("server shutdown");
+    task.await.expect("server task").expect("server");
+    runtime
+        .shutdown(ShutdownRequest::forced(Some("test".to_string())))
+        .await
+        .expect("runtime shutdown");
+}
+
 #[tokio::test]
 async fn dynamic_http_projects_buffered_headers_lengths_and_no_body_statuses() {
     let temp = TempDir::new().expect("tempdir");
@@ -2202,6 +2241,7 @@ impl RuntimeAdapter<&'static str> for EventLog {
             }
             PhpResponseEvent::Flush => "flush",
             PhpResponseEvent::ResponseEnd { .. } => "response_end",
+            PhpResponseEvent::RouterDeclined => "router_declined",
             PhpResponseEvent::ResponseAbort { .. } => "response_abort",
             PhpResponseEvent::Trace { .. } => "trace",
             PhpResponseEvent::RequestDone { .. } => "request_done",

@@ -255,6 +255,7 @@ async fn serve(
     let mode = match mode {
         ServeMode::FrontController => "front-controller",
         ServeMode::ScriptFile => "script-file",
+        ServeMode::DevelopmentServer => "development-server",
     };
     eprintln!(
         "php-host listening on http://{} serving {} in {mode} mode",

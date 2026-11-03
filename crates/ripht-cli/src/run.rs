@@ -17,7 +17,6 @@ use ripht::advanced::extension::SignalStop;
 use ripht::advanced::extension::{EngineProcess, FingerprintSecret, ForkBoot};
 use ripht::command::{
     self, Command, CommandAction, CommandExecutionError, CommandParseError, CommandStartup,
-    IniSelection,
 };
 use ripht::execution::{CliRequestError, ExecutionError, FunctionTrace};
 
@@ -251,6 +250,22 @@ pub(super) fn execute_arguments(
         mut startup,
         checked_script,
     } = command;
+    if let CommandAction::Serve {
+        address,
+        document_root,
+        router,
+        ..
+    } = action
+    {
+        return serve_development(
+            &address,
+            document_root.as_deref(),
+            router.as_deref(),
+            startup,
+            invocation.php_binary()?,
+            process,
+        );
+    }
     let trace = startup.trace.take();
     let trace_enabled = trace.is_some();
     let interactive = startup.interactive;
@@ -357,6 +372,198 @@ pub(super) fn execute_arguments(
     Ok(ExitCode::from(command::exit_code(&result)))
 }
 
+/// php -S (`do_cli_server`, php-src `sapi/cli/php_cli_server.c`): php's
+/// development server on the Ripht host, until SIGINT or SIGTERM. Its checks
+/// and messages come in php's order: the document root, the address, then
+/// the listener.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn serve_development(
+    address: &OsStr,
+    document_root: Option<&OsStr>,
+    router: Option<&OsStr>,
+    startup: CommandStartup,
+    php_binary: PathBuf,
+    process: &EngineProcess,
+) -> Result<ExitCode, Box<dyn Error>> {
+    use std::net::ToSocketAddrs;
+
+    let document_root = match document_root {
+        Some(root) => {
+            let named = root.to_string_lossy();
+            match std::fs::metadata(root) {
+                Err(_) => {
+                    eprintln!("Directory {named} does not exist.");
+                    return Ok(ExitCode::from(1));
+                }
+                Ok(metadata) if !metadata.is_dir() => {
+                    eprintln!("{named} is not a directory.");
+                    return Ok(ExitCode::from(1));
+                }
+                Ok(_) => std::fs::canonicalize(root)?,
+            }
+        }
+        None => std::env::current_dir()?,
+    };
+    let given = address.to_string_lossy();
+    let Some((host, port)) = server_address(&given) else {
+        eprintln!("Invalid address: {given}");
+        return Ok(ExitCode::from(1));
+    };
+    let shown = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    let Some(socket) = (host, port)
+        .to_socket_addrs()
+        .ok()
+        .and_then(|mut addresses| addresses.next())
+    else {
+        eprintln!(
+            "[{}] Failed to listen on {shown}:{port} (reason: no such host)",
+            ripht::DevelopmentServer::log_time()
+        );
+        return Ok(ExitCode::from(1));
+    };
+    // php reads `PHP_CLI_SERVER_WORKERS` with `atol` and forks only above one.
+    let workers = std::env::var("PHP_CLI_SERVER_WORKERS")
+        .ok()
+        .and_then(|value| {
+            let digits = value
+                .trim_start()
+                .bytes()
+                .take_while(u8::is_ascii_digit)
+                .count();
+            value.trim_start()[..digits].parse::<u32>().ok()
+        })
+        .and_then(std::num::NonZeroU32::new)
+        .unwrap_or(std::num::NonZeroU32::MIN);
+
+    let mut server = ripht::DevelopmentServer::new(socket, &document_root, startup, php_binary)
+        .server_name(host)
+        .workers(workers)
+        .extensions(process.registered());
+    if let Some(router) = router {
+        let path = std::path::absolute(router)?;
+        if !path.is_file() {
+            return Ok(could_not_open(router.as_encoded_bytes()));
+        }
+        server = server.router(path);
+    }
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(async move {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut interrupt = signal(SignalKind::interrupt())?;
+        let mut terminate = signal(SignalKind::terminate())?;
+        let running = match server.start().await {
+            Ok(running) => running,
+            Err(error) => {
+                eprintln!(
+                    "[{}] Failed to listen on {shown}:{port} (reason: {error})",
+                    ripht::DevelopmentServer::log_time()
+                );
+                return Ok(ExitCode::from(1));
+            }
+        };
+        eprintln!(
+            "[{}] PHP {} Development Server (http://{shown}:{}) started",
+            ripht::DevelopmentServer::log_time(),
+            ripht::execution::PHP_VERSION,
+            running.local_address().port()
+        );
+        let control = running.control();
+        let completion = running.wait();
+        tokio::pin!(completion);
+        // php ends the server on SIGINT and is ended by SIGTERM; both drain first.
+        tokio::select! {
+            result = &mut completion => {
+                result?;
+            }
+            _ = interrupt.recv() => stop(&control, completion).await?,
+            _ = terminate.recv() => {
+                stop(&control, completion).await?;
+                return Err(SignalExit(SignalStop {
+                    signal: ripht::process::ObservedSignal::Terminate,
+                    deadline: std::time::Instant::now(),
+                })
+                .into());
+            }
+        }
+        Ok::<_, Box<dyn Error>>(ExitCode::SUCCESS)
+    })
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn serve_development(
+    _address: &OsStr,
+    _document_root: Option<&OsStr>,
+    _router: Option<&OsStr>,
+    _startup: CommandStartup,
+    _php_binary: PathBuf,
+    _process: &EngineProcess,
+) -> Result<ExitCode, Box<dyn Error>> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "php's development server (-S) runs on macOS and Linux",
+    )
+    .into())
+}
+
+/// Ends the server gracefully and waits for it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+async fn stop(
+    control: &ripht::ServerControl,
+    completion: std::pin::Pin<
+        &mut impl std::future::Future<Output = Result<ripht::ShutdownOutcome, ripht::ServeError>>,
+    >,
+) -> Result<(), Box<dyn Error>> {
+    let request = ripht::ShutdownRequest::graceful(
+        Some("development server signal".to_string()),
+        Some(std::time::Duration::from_secs(5)),
+        Some(std::time::Duration::from_secs(10)),
+    )?;
+    control.request_shutdown(request).await?;
+    completion.await?;
+    Ok(())
+}
+
+/// php's `php_cli_server_parse_addr`: `host:port` or `[host]:port`, with a
+/// port from 0 to 65535.
+fn server_address(address: &str) -> Option<(&str, u16)> {
+    let (host, port) = match address.strip_prefix('[') {
+        Some(rest) => {
+            let (host, rest) = rest.split_once(']')?;
+            (host, rest.strip_prefix(':')?)
+        }
+        None => address.split_once(':')?,
+    };
+    Some((host, server_port(port)?))
+}
+
+/// A port as php reads it with `strtol`: leading whitespace and a sign are
+/// accepted, nothing may follow the digits, and an empty port is 0.
+fn server_port(port: &str) -> Option<u16> {
+    if port.is_empty() {
+        return Some(0);
+    }
+    let signed = port.trim_start_matches([' ', '\t', '\n', '\x0b', '\x0c', '\r']);
+    let (negative, digits) = match signed.strip_prefix('-') {
+        Some(digits) => (true, digits),
+        None => (false, signed.strip_prefix('+').unwrap_or(signed)),
+    };
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    match digits.trim_start_matches('0') {
+        "" => Some(0),
+        _ if negative => None,
+        value => value.parse().ok(),
+    }
+}
+
 /// A run that ended after SIGINT or SIGTERM. `main` exits by the signal once its
 /// engine process dropped.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -399,60 +606,10 @@ fn configure(
     trace_enabled: bool,
     php_binary: PathBuf,
 ) -> Result<SapiConfig, Box<dyn Error>> {
-    let executable = php_binary.into_os_string().into_string().map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "PHP executable path is not UTF-8",
-        )
-    })?;
-    // Stock php-cli leaves both error switches below php.ini: `display_errors`
-    // on and `log_errors` off, so each diagnostic prints once, on stdout. The
-    // SAPI's entries turn both on above php.ini, which would print every
-    // diagnostic again on stderr and ignore the user's php.ini. Without them
-    // PHP's own defaults apply, and php.ini, `-c`, `-n` and `-d` override them.
-    let mut defaults = SapiConfig::new();
-    defaults
-        .ini_entries
-        .retain(|(key, _)| !matches!(key.as_str(), "display_errors" | "log_errors"));
-    // php-cli keeps PHP's own defaults for these, below php.ini.
-    defaults.ini_defaults.clear();
-    let mut config = defaults
-        .sapi_name("cli")
-        .pretty_name("Command Line Interface")
-        .function_tracing(trace_enabled)
-        .phpinfo_as_text(true)
-        .ignore_cwd_ini(true)
-        .fastcgi_finish_request_compatibility(false)
-        .cli_functions(true)
-        .extended_info(startup.extended_info)
-        .executable_location(executable);
-
-    match startup.ini {
-        IniSelection::Default => {}
-        IniSelection::Ignore => config = config.ignore_php_ini(true),
-        IniSelection::Path(path) => {
-            let path = path.into_string().map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidInput, "PHP ini path is not UTF-8")
-            })?;
-            config = config.ini_path(path);
-        }
-    }
-
-    for directive in startup.directives {
-        let directive = directive.into_string().map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "PHP ini directive is not UTF-8",
-            )
-        })?;
-        let (key, value) = directive.split_once('=').unwrap_or((&directive, "1"));
-        if key.is_empty() {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "PHP ini key is empty").into());
-        }
-        config = config.ini_entry(key, value);
-    }
-
-    Ok(config)
+    let config = startup
+        .sapi_config(&php_binary)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
+    Ok(config.function_tracing(trace_enabled))
 }
 
 fn render_trace(writer: &mut impl Write, trace: &FunctionTrace) -> io::Result<()> {
@@ -535,6 +692,31 @@ fn render_trace(writer: &mut impl Write, trace: &FunctionTrace) -> io::Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_server_address_reads_its_port_as_php_strtol_does() {
+        for (address, parsed) in [
+            ("127.0.0.1:8080", Some(("127.0.0.1", 8080))),
+            ("localhost: +8080", Some(("localhost", 8080))),
+            ("localhost:\t\x0b-0", Some(("localhost", 0))),
+            ("localhost:", Some(("localhost", 0))),
+            ("localhost:0065535", Some(("localhost", 65535))),
+            ("[::1]:8080", Some(("::1", 8080))),
+            ("[::1]:", Some(("::1", 0))),
+            ("a:b:1", None),
+            ("localhost:65536", None),
+            ("localhost:99999999999999999999", None),
+            ("localhost:-1", None),
+            ("localhost:+", None),
+            ("localhost: ", None),
+            ("localhost:80x", None),
+            ("localhost", None),
+            ("[::1]8080", None),
+            ("[::1", None),
+        ] {
+            assert_eq!(server_address(address), parsed, "{address}");
+        }
+    }
 
     #[test]
     fn php_names_are_php_and_a_version() {

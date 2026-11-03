@@ -134,6 +134,13 @@ impl ResponseSink for ResponseTarget {
         }
     }
 
+    fn decline(&mut self) {
+        match self {
+            Self::Buffered(sink) => sink.decline(),
+            Self::Host(sink) => sink.decline(),
+        }
+    }
+
     fn abort(&mut self, reason: AbortReason) {
         match self {
             Self::Buffered(sink) => sink.abort(reason),
@@ -495,6 +502,11 @@ impl ServerContext {
 
     pub fn finalize_response_early(&mut self) -> bool {
         self.finish_response(true)
+    }
+
+    /// Tells the sink a router declined the request with no script after it.
+    pub(crate) fn decline_response(&mut self) {
+        self.sink.decline();
     }
 
     fn finish_response(&mut self, finalized_early: bool) -> bool {

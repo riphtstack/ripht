@@ -740,6 +740,9 @@ impl Executor {
                     ffi::ripht_sapi_execute_router(router_cstr.as_ptr());
                 drop(handoff);
                 (*ctx_ptr).router_declined = declined;
+                if declined && !router.then_script {
+                    (*ctx_ptr).decline_response();
+                }
                 if !declined || !router.then_script {
                     return Ok(());
                 }

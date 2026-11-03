@@ -125,4 +125,11 @@ pub trait ResponseSink {
 
     /// Whether this sink considers the response complete.
     fn is_finished(&self) -> bool;
+
+    /// A [`ScriptRouter`](crate::ScriptRouter) declined the request and no
+    /// script runs after it: the host answers the request itself, so what
+    /// the router produced is not the response. Called before
+    /// [`finish`](Self::finish), right after the router returns; the default
+    /// does nothing.
+    fn decline(&mut self) {}
 }

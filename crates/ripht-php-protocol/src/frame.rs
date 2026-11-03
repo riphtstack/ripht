@@ -100,7 +100,7 @@ use serde::{Deserialize, Serialize};
 use crate::host_request::{HostDecision, HostRequestKind};
 
 /// Current framed worker protocol version.
-pub const PROTOCOL_VERSION: u32 = 7;
+pub const PROTOCOL_VERSION: u32 = 8;
 /// Maximum encoded frame size accepted by the transport.
 pub const DEFAULT_FRAME_LIMIT: usize = 128 * 1024 * 1024;
 /// Maximum encoded host-to-worker trace configuration.
@@ -113,7 +113,7 @@ pub const DEFAULT_RESPONSE_BUFFER_LIMIT: usize = DEFAULT_FRAME_LIMIT;
 /// Environment variable naming a process as a Ripht worker.
 pub const WORKER_ENV: &str = "RIPHT_WORKER";
 /// Versioned value carried by [`WORKER_ENV`].
-pub const WORKER_TOKEN: &str = "worker-v7";
+pub const WORKER_TOKEN: &str = "worker-v8";
 /// Private environment switch requesting worker trace-observer registration.
 pub const WORKER_TRACE_ENV: &str = "RIPHT_WORKER_FUNCTION_TRACING";
 /// Exact value carried by [`WORKER_TRACE_ENV`] when tracing is armed.
@@ -943,6 +943,15 @@ pub enum WorkerResponseFrame {
         /// Optional shutdown state observed by the worker.
         shutdown: Option<ShutdownRelay>,
     },
+    /// A router declined the request before any response began: the host
+    /// answers it itself (php's development server serves the file). Ends
+    /// response delivery like [`ResponseEnd`](Self::ResponseEnd).
+    RouterDeclined {
+        /// Request owning the response.
+        request_id: u64,
+        /// Worker generation emitting the frame.
+        identity: WorkerIdentity,
+    },
     /// Stops response delivery before normal response completion.
     ResponseAbort {
         /// Request owning the response.
@@ -997,6 +1006,7 @@ impl WorkerResponseFrame {
             | Self::Body { request_id, .. }
             | Self::Flush { request_id, .. }
             | Self::ResponseEnd { request_id, .. }
+            | Self::RouterDeclined { request_id, .. }
             | Self::ResponseAbort { request_id, .. }
             | Self::Trace { request_id, .. }
             | Self::HostRequest { request_id, .. }
@@ -1012,6 +1022,7 @@ impl WorkerResponseFrame {
             | Self::Body { identity, .. }
             | Self::Flush { identity, .. }
             | Self::ResponseEnd { identity, .. }
+            | Self::RouterDeclined { identity, .. }
             | Self::ResponseAbort { identity, .. }
             | Self::Trace { identity, .. }
             | Self::HostRequest { identity, .. }
@@ -1027,6 +1038,7 @@ impl WorkerResponseFrame {
             Self::Body { .. } => "body",
             Self::Flush { .. } => "flush",
             Self::ResponseEnd { .. } => "response_end",
+            Self::RouterDeclined { .. } => "router_declined",
             Self::ResponseAbort { .. } => "response_abort",
             Self::Trace { .. } => "trace",
             Self::HostRequest { .. } => "host_request",
@@ -1516,8 +1528,8 @@ mod tests {
 
     #[test]
     fn the_version_and_the_worker_token_move_together() {
-        assert_eq!(PROTOCOL_VERSION, 7);
-        assert_eq!(WORKER_TOKEN, "worker-v7");
+        assert_eq!(PROTOCOL_VERSION, 8);
+        assert_eq!(WORKER_TOKEN, "worker-v8");
         assert_eq!(WORKER_TOKEN, format!("worker-v{PROTOCOL_VERSION}"));
     }
 
@@ -1526,7 +1538,7 @@ mod tests {
         assert!(matches!(
             validate_ready(&ready(6, "")),
             Err(ProtocolError::Version {
-                expected: 7,
+                expected: 8,
                 actual: 6,
             })
         ));
@@ -1554,7 +1566,7 @@ mod tests {
         assert!(matches!(
             validate_ready(&decoded),
             Err(ProtocolError::Version {
-                expected: 7,
+                expected: 8,
                 actual: 6,
             })
         ));
@@ -1638,7 +1650,7 @@ mod tests {
         assert_eq!(
             serde_json::to_value(ready(PROTOCOL_VERSION, "a@1")).expect("encode ready"),
             serde_json::json!({
-                "protocol": 7,
+                "protocol": 8,
                 "identity": {"slot_id": 1, "generation": 3, "pid": 42},
                 "runtime": {
                     "fingerprint": "sha256:test",

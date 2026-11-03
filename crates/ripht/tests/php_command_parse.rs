@@ -497,12 +497,50 @@ fn errors_name_what_php_names_at_the_position_php_names() {
             Err(option_error(1, 2, OptionErrorKind::NotFound(b'z')))
         );
     }
+}
+
+#[test]
+fn a_server_option_reads_the_rest_as_php_s_development_server_does() {
+    let command = parse(&[
+        "-v",
+        "-S",
+        "localhost:8000",
+        "-t",
+        "public",
+        "-d",
+        "precision=3",
+        "-q",
+        "-e",
+        "router.php",
+        "ignored",
+    ]);
     assert_eq!(
-        Command::parse(&["-S".into(), "localhost:8000".into()]),
-        Err(CommandParseError::UnsupportedOption {
-            option: "-S".into(),
-        })
+        command.action,
+        CommandAction::Serve {
+            address: "localhost:8000".into(),
+            document_root: Some("public".into()),
+            router: Some("router.php".into()),
+            quiet: true,
+        }
     );
+    assert_eq!(command.startup.directives, ["precision=3"]);
+    assert!(command.startup.extended_info);
+    let command = parse(&["-S", "x:1", "-c", "dev.ini", "-n"]);
+    assert_eq!(command.startup.ini, IniSelection::Path("dev.ini".into()));
+    assert_eq!(
+        parse(&["-n", "-S", "x:1"]).startup.ini,
+        IniSelection::Ignore
+    );
+    // php's main reads -h first; the server's own options never see it.
+    assert_eq!(parse(&["-S", "x:1", "-h"]).action, CommandAction::Help);
+    assert!(matches!(
+        parse(&["-S", "x:1"]).action,
+        CommandAction::Serve {
+            document_root: None,
+            router: None,
+            ..
+        }
+    ));
 }
 
 #[test]

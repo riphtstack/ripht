@@ -8,7 +8,7 @@
 //! generation-stamped `String` token, which it round-trips verbatim.
 //!
 //! Ripht's other boundaries follow the same reified-value discipline: the worker
-//! protocol v7 handshake and the host facts.
+//! protocol v8 handshake and the host facts.
 
 use std::time::Duration;
 #[cfg(unix)]

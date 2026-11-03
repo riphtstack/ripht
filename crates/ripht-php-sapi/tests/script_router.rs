@@ -6,7 +6,42 @@
 
 use std::path::{Path, PathBuf};
 
-use ripht_php_sapi::{ExecutionResult, RiphtSapi, ScriptRouter, WebRequest};
+use ripht_php_sapi::{
+    AbortReason, ExecutionResult, ResponseHeader, ResponseSink, RiphtSapi,
+    ScriptRouter, SinkResult, WebRequest,
+};
+
+struct DeclineRecorder {
+    declined: std::rc::Rc<std::cell::Cell<bool>>,
+    finished: bool,
+}
+
+impl ResponseSink for DeclineRecorder {
+    fn send_headers(
+        &mut self,
+        _status: u16,
+        _headers: &[ResponseHeader],
+    ) -> SinkResult {
+        SinkResult::Continue
+    }
+    fn write(&mut self, _bytes: &[u8]) -> SinkResult {
+        SinkResult::Continue
+    }
+    fn flush(&mut self) -> SinkResult {
+        SinkResult::Continue
+    }
+    fn finish(&mut self) -> SinkResult {
+        self.finished = true;
+        SinkResult::Continue
+    }
+    fn abort(&mut self, _reason: AbortReason) {}
+    fn is_finished(&self) -> bool {
+        self.finished
+    }
+    fn decline(&mut self) {
+        self.declined.set(true);
+    }
+}
 
 fn fixture() -> PathBuf {
     let directory = std::env::temp_dir()
@@ -82,6 +117,32 @@ fn a_router_handles_or_declines_each_request() {
     .unwrap();
     assert!(result.router_declined());
     assert_eq!(streamed.borrow().as_slice(), b"target:-:target.php");
+
+    // A host sink hears of a decline that leaves the request to it.
+    for (uri, then_script, declined) in [
+        ("/declines", false, true),
+        ("/declines", true, false),
+        ("/page", false, false),
+    ] {
+        let mut context = WebRequest::get()
+            .with_uri(uri)
+            .build(directory.join("target.php"))
+            .unwrap();
+        context.router = Some(ScriptRouter {
+            script: directory.join("router.php"),
+            then_script,
+        });
+        let heard = std::rc::Rc::new(std::cell::Cell::new(false));
+        RiphtSapi::execute_with_sink(
+            context,
+            DeclineRecorder {
+                declined: std::rc::Rc::clone(&heard),
+                finished: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(heard.get(), declined, "{uri} {then_script}");
+    }
 
     // Without a router the target runs and nothing declines.
     let plain = RiphtSapi::execute(

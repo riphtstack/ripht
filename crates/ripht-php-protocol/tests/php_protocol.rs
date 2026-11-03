@@ -66,11 +66,12 @@ fn request_schema_is_versioned_and_validated() {
             "127.0.0.1:8080".parse().expect("local address"),
             false,
         )),
+        development_server: None,
     })
     .expect("valid request frame");
 
     assert_eq!(frame.version(), PHP_REQUEST_FRAME_VERSION);
-    assert_eq!(PROTOCOL_VERSION, 7);
+    assert_eq!(PROTOCOL_VERSION, 8);
     assert!(frame.validate().is_ok());
 }
 

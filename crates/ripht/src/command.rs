@@ -52,6 +52,9 @@ impl Command {
     /// the scan; modes and their conflicts follow `do_cli`; options end at the
     /// first non-option, a lone `-`, or `--`.
     fn parse_options(args: &[OsString], trace_options: bool) -> Result<Self, CommandParseError> {
+        if names_server(args) {
+            return Self::parse_server(args);
+        }
         let mut startup = CommandStartup::default();
         let mut scan = getopt::Getopt::new(args);
         let mut mode = Mode::Standard;
@@ -328,6 +331,66 @@ impl Command {
     }
 }
 
+impl Command {
+    /// php's development server (`do_cli_server`): `-S` names the address,
+    /// `-t` the document root, `-q` quiets it, and the first operand is the
+    /// router; `-c`, `-n` and `-d` configure the engine, and php-cli's other
+    /// options are ignored. `-h` and an invalid option still win in order, as
+    /// php's `main` reads them first.
+    fn parse_server(args: &[OsString]) -> Result<Self, CommandParseError> {
+        let mut startup = CommandStartup::default();
+        let mut scan = getopt::Getopt::new(args);
+        let mut address = OsString::new();
+        let mut document_root = None;
+        let mut quiet = false;
+        loop {
+            let (code, operand) = match scan.next() {
+                getopt::Scanned::End => break,
+                getopt::Scanned::Invalid(error) => return Err(CommandParseError::Option(error)),
+                getopt::Scanned::Option { code, operand } => (code, operand),
+            };
+            match code {
+                b'S' => address = operand.unwrap_or_default(),
+                b't' => document_root = operand,
+                b'q' => quiet = true,
+                b'c' => startup.ini = IniSelection::Path(operand.unwrap_or_default()),
+                b'n' => {
+                    if !matches!(startup.ini, IniSelection::Path(_)) {
+                        startup.ini = IniSelection::Ignore;
+                    }
+                }
+                b'd' => startup.directives.push(operand.unwrap_or_default()),
+                b'e' => startup.extended_info = true,
+                b'h' | b'?' => return finish(CommandAction::Help, startup),
+                _ => {}
+            }
+        }
+        let router = args.get(scan.optind() - 1).cloned();
+        finish(
+            CommandAction::Serve {
+                address,
+                document_root,
+                router,
+                quiet,
+            },
+            startup,
+        )
+    }
+}
+
+/// Whether php's `main` would start the development server: an `-S` among
+/// the options.
+fn names_server(args: &[OsString]) -> bool {
+    let mut scan = getopt::Getopt::new(args);
+    loop {
+        match scan.next() {
+            getopt::Scanned::Option { code: b'S', .. } => return true,
+            getopt::Scanned::Option { .. } => {}
+            getopt::Scanned::End | getopt::Scanned::Invalid(_) => return false,
+        }
+    }
+}
+
 /// php's `param_mode_conflict` (`sapi/cli/php_cli.c`).
 const PARAM_MODE_CONFLICT: &str = "Either execute direct code, process stdin or use a file.";
 
@@ -421,6 +484,17 @@ pub enum CommandAction {
     Stdin {
         /// Arguments passed to the standard-input PHP program.
         arguments: Vec<OsString>,
+    },
+    /// Run php's development server (`-S`).
+    Serve {
+        /// The address to listen on, as given (`host:port` or `[host]:port`).
+        address: OsString,
+        /// The document root (`-t`); the working directory when absent.
+        document_root: Option<OsString>,
+        /// The router script, the first operand.
+        router: Option<OsString>,
+        /// `-q`: no request log.
+        quiet: bool,
     },
     /// Run PHP's interactive shell (`-a`).
     Interactive {
@@ -684,6 +758,8 @@ impl CommandAction {
             Self::Ini { diff: true } => Ok(PreparedCommand::Native(request.build_ini_diff())),
             // Help is text, printed by the caller with `usage`.
             Self::Help => Err(CommandExecutionError::UnsupportedAction),
+            // The server is a host, started by the caller with `DevelopmentServer`.
+            Self::Serve { .. } => Err(CommandExecutionError::UnsupportedAction),
         }
     }
 }
@@ -978,6 +1054,7 @@ pub enum ReflectionTarget {
 
 /// PHP configuration inputs collected without applying them to an engine.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[cfg_attr(feature = "serve", derive(serde::Serialize, serde::Deserialize))]
 pub struct CommandStartup {
     /// The requested INI file policy.
     pub ini: IniSelection,
@@ -992,8 +1069,112 @@ pub struct CommandStartup {
     pub interactive: bool,
 }
 
+impl CommandStartup {
+    /// The engine configuration php-cli starts with for these options, with
+    /// `php_binary` as `PHP_BINARY`: the `cli` SAPI, php-cli's own functions,
+    /// PHP's built-in defaults below php.ini, no php.ini from the working
+    /// directory, then the selected php.ini and each `-d` in order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CommandConfigError`] for a path or directive that is not
+    /// UTF-8, or a `-d` with an empty name.
+    pub fn sapi_config(
+        &self,
+        php_binary: &Path,
+    ) -> Result<ripht_php_sapi::SapiConfig, CommandConfigError> {
+        self.sapi_config_from(ripht_php_sapi::SapiConfig::new(), php_binary)
+    }
+
+    /// As [`sapi_config`](Self::sapi_config), starting from `base`'s startup
+    /// entries; `-d` and the php.ini selection still come last.
+    ///
+    /// # Errors
+    ///
+    /// As [`sapi_config`](Self::sapi_config).
+    pub fn sapi_config_from(
+        &self,
+        base: ripht_php_sapi::SapiConfig,
+        php_binary: &Path,
+    ) -> Result<ripht_php_sapi::SapiConfig, CommandConfigError> {
+        let executable = php_binary
+            .to_str()
+            .ok_or(CommandConfigError::NonUtf8Binary)?;
+        // Stock php-cli leaves both error switches below php.ini: `display_errors`
+        // on and `log_errors` off, so each diagnostic prints once, on stdout. The
+        // SAPI's entries turn both on above php.ini, which would print every
+        // diagnostic again on stderr and ignore the user's php.ini. Without them
+        // PHP's own defaults apply, and php.ini, `-c`, `-n` and `-d` override them.
+        let mut defaults = base;
+        defaults
+            .ini_entries
+            .retain(|(key, _)| !matches!(key.as_str(), "display_errors" | "log_errors"));
+        // php-cli keeps PHP's own defaults for these, below php.ini.
+        defaults.ini_defaults.clear();
+        let mut config = defaults
+            .sapi_name("cli")
+            .pretty_name("Command Line Interface")
+            .phpinfo_as_text(true)
+            .ignore_cwd_ini(true)
+            .fastcgi_finish_request_compatibility(false)
+            .cli_functions(true)
+            .extended_info(self.extended_info)
+            .executable_location(executable);
+
+        match &self.ini {
+            IniSelection::Default => {}
+            IniSelection::Ignore => config = config.ignore_php_ini(true),
+            IniSelection::Path(path) => {
+                let path = path.to_str().ok_or(CommandConfigError::NonUtf8IniPath)?;
+                config = config.ini_path(path);
+            }
+        }
+
+        for directive in &self.directives {
+            let directive = directive
+                .to_str()
+                .ok_or(CommandConfigError::NonUtf8Directive)?;
+            let (key, value) = directive.split_once('=').unwrap_or((directive, "1"));
+            if key.is_empty() {
+                return Err(CommandConfigError::EmptyIniKey);
+            }
+            config = config.ini_entry(key, value);
+        }
+
+        Ok(config)
+    }
+}
+
+/// A PHP command's options that no engine configuration can take.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum CommandConfigError {
+    /// The `PHP_BINARY` path is not UTF-8.
+    NonUtf8Binary,
+    /// The `-c` path is not UTF-8.
+    NonUtf8IniPath,
+    /// A `-d` directive is not UTF-8.
+    NonUtf8Directive,
+    /// A `-d` directive names no setting.
+    EmptyIniKey,
+}
+
+impl fmt::Display for CommandConfigError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::NonUtf8Binary => "PHP executable path is not UTF-8",
+            Self::NonUtf8IniPath => "PHP ini path is not UTF-8",
+            Self::NonUtf8Directive => "PHP ini directive is not UTF-8",
+            Self::EmptyIniKey => "PHP ini key is empty",
+        })
+    }
+}
+
+impl Error for CommandConfigError {}
+
 /// Launch-time function selection for one PHP command.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serve", derive(serde::Serialize, serde::Deserialize))]
 pub struct CommandTraceSelection {
     include: Vec<String>,
     exclude: Vec<String>,
@@ -1016,6 +1197,7 @@ impl CommandTraceSelection {
 
 /// PHP's INI file selection before startup.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[cfg_attr(feature = "serve", derive(serde::Serialize, serde::Deserialize))]
 pub enum IniSelection {
     /// Use PHP's ordinary configuration file search.
     #[default]

@@ -242,6 +242,10 @@ pub use execution::{
 /// A docs.rs build links no PHP, and there the value is 0.
 pub const PHP_VERSION_ID: u32 = php_version::LINKED;
 
+/// The linked PHP's `PHP_VERSION`, such as `8.5.12`; empty in a docs.rs build,
+/// which links no PHP.
+pub const PHP_VERSION: &str = php_version::LINKED_VERSION;
+
 /// The types most programs touch, importable in one line.
 ///
 /// ```

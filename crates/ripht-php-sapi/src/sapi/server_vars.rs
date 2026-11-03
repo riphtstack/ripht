@@ -62,6 +62,14 @@ impl ServerVars {
         }
     }
 
+    /// Drops every `$_SERVER` entry named `key`. What the request itself
+    /// reads, such as the query string PHP parses into `$_GET`, stays.
+    pub fn remove(&mut self, key: &str) -> &mut Self {
+        self.vars
+            .retain(|(name, _)| name != key);
+        self
+    }
+
     pub fn len(&self) -> usize {
         self.vars.len()
     }

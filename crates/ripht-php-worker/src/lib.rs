@@ -27,7 +27,7 @@ use http::header::{
     TRAILER, TRANSFER_ENCODING, UPGRADE,
 };
 use http::{HeaderName, HeaderValue, Method, Request, Uri};
-use ripht_php_sapi::{ExecutionContext, WebRequest, WebRequestError};
+use ripht_php_sapi::{ExecutionContext, ScriptRouter, WebRequest, WebRequestError};
 use thiserror::Error;
 
 pub use host_port::{
@@ -59,15 +59,41 @@ pub fn execution_context(frame: &PhpRequestFrame) -> Result<ExecutionContext, Re
         .connection()
         .ok_or(RequestMapError::MissingConnectionMetadata)?;
     let projection = project_headers(frame, frame.body().len(), connection.tls())?;
-    let (document_root, script) = canonical_paths(frame.script_filename(), frame.document_root())?;
+    let development = frame.development_server();
+    let router = development.and_then(|development| development.router.as_ref());
+    let (document_root, script) = match router {
+        // The router runs instead of the script, which php names as
+        // `SCRIPT_FILENAME` when the path found one, and the router otherwise.
+        Some(router) if !router.then_script => {
+            let document_root = canonical_document_root(frame.document_root())?;
+            let named = if router.target_found {
+                frame.script_filename()
+            } else {
+                router.script.as_str()
+            };
+            let named = Path::new(named)
+                .canonicalize()
+                .map_err(RequestMapError::Script)?;
+            (document_root, named)
+        }
+        _ => canonical_paths(
+            frame.script_filename(),
+            frame.document_root(),
+            development.is_some(),
+        )?,
+    };
     let request = Request::builder().method(method).uri(uri).body(())?;
     let (mut parts, ()) = request.into_parts();
     parts.headers = projection.headers;
 
-    let server_name = projection.authority.as_ref().map_or_else(
-        || connection.local_addr().ip().to_string(),
-        |value| value.host().to_string(),
-    );
+    let server_name = development
+        .and_then(|development| development.server_name.clone())
+        .unwrap_or_else(|| {
+            projection.authority.as_ref().map_or_else(
+                || connection.local_addr().ip().to_string(),
+                |value| value.host().to_string(),
+            )
+        });
     let mut request = WebRequest::from_http_parts(parts, frame.body().to_vec())
         .with_uri(frame.request_uri())
         .with_script_name(frame.script_name())
@@ -84,23 +110,59 @@ pub fn execution_context(frame: &PhpRequestFrame) -> Result<ExecutionContext, Re
         request = request.with_path_info(frame.path_info());
     }
 
-    request.build(script).map_err(RequestMapError::Sapi)
+    let mut context = request.build(script).map_err(RequestMapError::Sapi)?;
+    if development.is_some() {
+        // php's development server names the path info in `PHP_SELF`, and
+        // sets `QUERY_STRING` only for a request that has one.
+        context = context.var(
+            "PHP_SELF",
+            format!("{}{}", frame.script_name(), frame.path_info()),
+        );
+        if frame.query_string().is_empty() {
+            context = context.without_var("QUERY_STRING");
+        }
+        // php.ini and `-d` decide, as in php -S; no per-request overrides.
+        context.ini_overrides.clear();
+    }
+    if let Some(router) = router {
+        context.router = Some(ScriptRouter {
+            script: Path::new(&router.script)
+                .canonicalize()
+                .map_err(RequestMapError::Script)?,
+            then_script: router.then_script,
+        });
+    }
+    Ok(context)
 }
 
-fn canonical_paths(
-    script: &str,
-    document_root: &str,
-) -> Result<(PathBuf, PathBuf), RequestMapError> {
+fn canonical_document_root(document_root: &str) -> Result<PathBuf, RequestMapError> {
     let root = Path::new(document_root)
         .canonicalize()
         .map_err(RequestMapError::DocumentRoot)?;
     if !root.is_dir() {
         return Err(RequestMapError::DocumentRootNotDirectory(root));
     }
+    Ok(root)
+}
+
+/// The document root and the script inside it. php's development server runs
+/// a `.php` script in any letter case.
+fn canonical_paths(
+    script: &str,
+    document_root: &str,
+    any_case: bool,
+) -> Result<(PathBuf, PathBuf), RequestMapError> {
+    let root = canonical_document_root(document_root)?;
     let script = Path::new(script)
         .canonicalize()
         .map_err(RequestMapError::Script)?;
-    if !script.is_file() || script.extension().and_then(|value| value.to_str()) != Some("php") {
+    let php = script
+        .extension()
+        .and_then(|value| value.to_str())
+        .is_some_and(|extension| {
+            extension == "php" || (any_case && extension.eq_ignore_ascii_case("php"))
+        });
+    if !script.is_file() || !php {
         return Err(RequestMapError::InvalidScript(script));
     }
     if !script.starts_with(&root) {
@@ -789,7 +851,7 @@ mod tests {
 
     fn frame_value(root: &Path, script: &Path) -> Value {
         json!({
-            "version": 2,
+            "version": ripht_php_protocol::PHP_REQUEST_FRAME_VERSION,
             "method": "PROPFIND",
             "protocol": "HTTP/1.1",
             "request_uri": "/users?active=1",
@@ -846,6 +908,76 @@ mod tests {
         context
             .server_vars()
             .find_map(|(key, value)| (key == name).then_some(value))
+    }
+
+    #[test]
+    fn maps_a_development_server_request_and_its_router() {
+        let temp = tempdir().expect("temporary app");
+        let root = temp.path().join("public");
+        fs::create_dir(&root).expect("public directory");
+        let script = root.join("Index.PHP");
+        fs::write(&script, "<?php echo 'ok';").expect("PHP script");
+        let router = temp.path().join("router.php");
+        fs::write(&router, "<?php return false;").expect("router");
+        let root_path = root.canonicalize().unwrap();
+        let router_path = router.canonicalize().unwrap();
+
+        let mut value = frame_value(&root, &script);
+        value["development_server"] = json!({ "router": null });
+        let context = execution_context(&serde_json::from_value(value).unwrap()).expect("plain");
+        // PHP registers the variables in order, so the last `PHP_SELF` is the one
+        // the script sees.
+        let php_self = context
+            .server_vars()
+            .filter(|(key, _)| *key == "PHP_SELF")
+            .last()
+            .map(|(_, value)| value);
+        assert_eq!(php_self, Some("/index.php/users"));
+        assert_eq!(context.router, None);
+
+        let mut value = frame_value(&root, &script);
+        value["development_server"] = json!({ "router": {
+            "script": router, "then_script": true, "target_found": true
+        }});
+        let context = execution_context(&serde_json::from_value(value).unwrap()).expect("script");
+        assert_eq!(context.script_path, script.canonicalize().unwrap());
+        assert_eq!(
+            context.router,
+            Some(ScriptRouter {
+                script: router_path.clone(),
+                then_script: true,
+            })
+        );
+
+        // A router that hands on to a script still needs that script inside
+        // the document root.
+        let mut value = frame_value(&root, &router);
+        value["development_server"] = json!({ "router": {
+            "script": router, "then_script": true, "target_found": true
+        }});
+        assert!(matches!(
+            execution_context(&serde_json::from_value(value).unwrap()),
+            Err(RequestMapError::ScriptOutsideDocumentRoot { .. })
+        ));
+
+        // Nothing found: the router is the script php names.
+        let mut value = frame_value(&root, &root);
+        value["development_server"] = json!({ "router": {
+            "script": router, "then_script": false, "target_found": false
+        }});
+        let context = execution_context(&serde_json::from_value(value).unwrap()).expect("router");
+        assert_eq!(context.script_path, router_path);
+        assert_eq!(server_var(&context, "DOCUMENT_ROOT"), root_path.to_str());
+        assert_eq!(
+            context.router.as_ref().map(|router| router.then_script),
+            Some(false)
+        );
+
+        // Outside the development server, an upper-case extension is not PHP.
+        assert!(matches!(
+            execution_context(&frame(&root, &script)),
+            Err(RequestMapError::InvalidScript(_))
+        ));
     }
 
     #[test]

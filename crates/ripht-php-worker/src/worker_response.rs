@@ -584,6 +584,30 @@ where
             .map(|state| state.finished || state.aborted)
             .unwrap_or(true)
     }
+
+    /// Drops what the router buffered and tells the host it answers the
+    /// request. A streamed head is already sent, and the response stands.
+    fn decline(&mut self) {
+        let mut state = match lock(&self.shared.state) {
+            Ok(state) => state,
+            Err(error) => {
+                record_failure(&self.shared, error);
+                return;
+            }
+        };
+        if state.finished || state.aborted || state.failure.is_some() || state.head_sent {
+            return;
+        }
+        state.head = None;
+        state.body.clear();
+        state.finished = true;
+        drop(state);
+
+        let _ = self.emit(&WorkerResponseFrame::RouterDeclined {
+            request_id: self.shared.request_id,
+            identity: self.shared.identity,
+        });
+    }
 }
 
 fn head_frame<W>(
@@ -862,6 +886,56 @@ mod tests {
             cancel: false,
             force: false,
         }
+    }
+
+    #[test]
+    fn a_decline_drops_the_buffered_response_and_tells_the_host() {
+        let writer = SharedWriter::default();
+        let mut session = WorkerResponseSession::new(writer.clone(), 7, identity());
+        let mut sink = session.take_sink().expect("response sink");
+
+        assert_eq!(
+            sink.send_headers(200, &[ResponseHeader::new("x-router", "1")]),
+            SinkResult::Continue
+        );
+        assert_eq!(sink.write(b"router output"), SinkResult::Continue);
+        sink.decline();
+        assert!(sink.is_finished());
+        assert_eq!(sink.write(b"late"), SinkResult::Closed);
+        assert_eq!(sink.finish(), SinkResult::Closed);
+
+        let frames = writer.frames();
+        assert_eq!(frames.len(), 1, "{frames:?}");
+        assert!(matches!(
+            frames[0],
+            WorkerResponseFrame::RouterDeclined { request_id: 7, .. }
+        ));
+    }
+
+    #[test]
+    fn a_decline_after_a_streamed_head_leaves_the_response_alone() {
+        let writer = SharedWriter::default();
+        let mut session = WorkerResponseSession::new(writer.clone(), 7, identity());
+        let mut sink = session.take_sink().expect("response sink");
+
+        assert_eq!(
+            sink.send_headers(
+                200,
+                &[ResponseHeader::new("content-type", "text/event-stream")]
+            ),
+            SinkResult::Continue
+        );
+        sink.decline();
+        assert!(!sink.is_finished());
+        assert_eq!(sink.finish(), SinkResult::Continue);
+
+        let frames = writer.frames();
+        assert!(matches!(frames[0], WorkerResponseFrame::Head { .. }));
+        assert!(
+            !frames
+                .iter()
+                .any(|frame| matches!(frame, WorkerResponseFrame::RouterDeclined { .. }))
+        );
     }
 
     #[test]

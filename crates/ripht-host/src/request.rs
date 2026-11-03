@@ -5,6 +5,7 @@ use std::fmt;
 use crate::DynamicRequest;
 
 pub(crate) use ripht_php_protocol::{ConnectionMetadata, PhpRequestFrame, PhpRequestParts};
+use ripht_php_protocol::{PhpDevelopmentServer, PhpRequestRouter};
 
 /// Host-owned, wire-compatible PHP request payload.
 #[derive(Clone, Debug, serde::Serialize)]
@@ -101,6 +102,31 @@ impl RequestProjectionError {
     }
 }
 
+fn development_server(
+    plan: crate::DevelopmentPlan,
+) -> Result<PhpDevelopmentServer, RequestProjectionError> {
+    let router = plan
+        .router
+        .map(|router| {
+            let then_script = router.then_script();
+            let script = router
+                .script
+                .into_os_string()
+                .into_string()
+                .map_err(|_| RequestProjectionError::NonUtf8ScriptFilename)?;
+            Ok(PhpRequestRouter {
+                script,
+                then_script,
+                target_found: router.target_found,
+            })
+        })
+        .transpose()?;
+    Ok(PhpDevelopmentServer {
+        router,
+        server_name: plan.server_name,
+    })
+}
+
 /// Projects a resolved host request into the PHP worker payload.
 pub fn project_request(
     request: DynamicRequest,
@@ -123,6 +149,7 @@ pub fn project_request(
         document_root,
         request_uri,
         query_string,
+        development,
     } = plan;
     let script_filename = script_filename
         .unstrict()
@@ -159,6 +186,7 @@ pub fn project_request(
         authority: authority.map(|value| value.to_string()),
         target_scheme: target_scheme.map(|value| value.to_string()),
         connection,
+        development_server: development.map(development_server).transpose()?,
     })
     .map(PhpRequestPayload)
     .map_err(RequestProjectionError::from_wire)

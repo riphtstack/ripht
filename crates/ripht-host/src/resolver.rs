@@ -21,9 +21,7 @@ use crate::config::{HiddenFiles, PrecompressedEncoding, ResolverConfig, ServeMod
 pub struct ServeResolver {
     public_root: PathBoundary<PublicRoot>,
     public_dir: Arc<Dir>,
-    entry: StrictPath<PublicRoot>,
-    entry_script_name: String,
-    mode: ServeMode,
+    resolution: Resolution,
     index: Vec<String>,
     try_files: Vec<TryFileCandidate>,
     hidden_files: HiddenFiles,
@@ -157,6 +155,70 @@ pub struct PhpPlan {
     pub request_uri: String,
     /// Query component without the leading question mark.
     pub query_string: String,
+    /// Set when the plan serves as php's development server does.
+    pub development: Option<DevelopmentPlan>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+/// A plan served as php's development server (`php -S`) serves it.
+pub struct DevelopmentPlan {
+    /// The router, when the server has one.
+    pub router: Option<RouterPlan>,
+    /// `SERVER_NAME`, when the server names one.
+    pub server_name: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+/// php's development-server router for one request.
+pub struct RouterPlan {
+    /// The router script, validated at startup; it may lie outside the
+    /// public root.
+    pub script: PathBuf,
+    /// The request path resolved to a file; php names the router as
+    /// `SCRIPT_FILENAME` when it did not.
+    pub target_found: bool,
+    /// What answers the request when the router returns `false`.
+    pub declined: RouterDecline,
+}
+
+impl RouterPlan {
+    /// Whether the request's PHP script runs, in the same request, when the
+    /// router declines.
+    pub fn then_script(&self) -> bool {
+        matches!(self.declined, RouterDecline::Script)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+/// What answers a request whose router returned `false`, as php's
+/// `php_cli_server_dispatch` decides.
+pub enum RouterDecline {
+    /// The request's PHP script, which the worker runs next.
+    Script,
+    /// The static file, which the host serves.
+    File(StaticPlan),
+    /// php's 405 page, for a method that does not read a file.
+    MethodNotAllowed,
+    /// php's 404 page.
+    NotFound,
+}
+
+/// The front controller's validated script and its URI-style name.
+#[derive(Clone)]
+struct Entry {
+    script: StrictPath<PublicRoot>,
+    script_name: String,
+}
+
+/// How a resolver selects plans.
+#[derive(Clone)]
+enum Resolution {
+    FrontController(Entry),
+    ScriptFile,
+    DevelopmentServer {
+        router: Option<PathBuf>,
+        server_name: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -235,6 +297,11 @@ pub enum ResolverBuildError {
         /// Configured entry path.
         entry: PathBuf,
     },
+    /// The development-server router is not an existing file.
+    RouterNotAFile {
+        /// Configured router path.
+        router: PathBuf,
+    },
     /// A configured try-files candidate is not supported.
     UnsupportedTryFile {
         /// Rejected candidate value.
@@ -281,6 +348,11 @@ impl std::fmt::Display for ResolverBuildError {
                 "[serve] entry `{}` must resolve to a PHP file inside public-root",
                 entry.display()
             ),
+            Self::RouterNotAFile { router } => write!(
+                formatter,
+                "[serve] router `{}` must be an existing file",
+                router.display()
+            ),
             Self::EntryNotPhp { entry } => write!(
                 formatter,
                 "[serve] entry `{}` must be a PHP file",
@@ -305,6 +377,7 @@ impl std::error::Error for ResolverBuildError {
             Self::EntryOutsidePublicRoot { .. }
             | Self::EntryNotAFile { .. }
             | Self::EntryNotPhp { .. }
+            | Self::RouterNotAFile { .. }
             | Self::UnsupportedTryFile { .. } => None,
         }
     }
@@ -350,33 +423,28 @@ impl ServeResolver {
                 }
             })?;
 
-        let entry_relative =
-            entry_relative_to_public_root(project_root, &public_root_path, config)?;
-        let entry = strict_public_path(&public_root, &entry_relative).map_err(|source| {
-            ResolverBuildError::EntryEscapesPublicRoot {
-                entry: config.entry.clone(),
-                source,
+        let resolution = match config.mode {
+            ServeMode::DevelopmentServer => Resolution::DevelopmentServer {
+                router: config
+                    .router
+                    .as_ref()
+                    .map(|router| development_router(project_root, router))
+                    .transpose()?,
+                server_name: config.server_name.clone(),
+            },
+            mode => {
+                let entry = validated_entry(project_root, &public_root_path, &public_root, config)?;
+                match mode {
+                    ServeMode::FrontController => Resolution::FrontController(entry),
+                    _ => Resolution::ScriptFile,
+                }
             }
-        })?;
-
-        if !entry.is_file() {
-            return Err(ResolverBuildError::EntryNotAFile {
-                entry: config.entry.clone(),
-            });
-        }
-
-        if strict_path_buf(&entry).extension().and_then(OsStr::to_str) != Some("php") {
-            return Err(ResolverBuildError::EntryNotPhp {
-                entry: config.entry.clone(),
-            });
-        }
+        };
 
         Ok(Self {
             public_root,
             public_dir: Arc::new(public_dir),
-            entry,
-            entry_script_name: format_script_name(&entry_relative),
-            mode: config.mode,
+            resolution,
             index: config.index.clone(),
             try_files: parse_try_files(&config.try_files)?,
             hidden_files: config.hidden_files,
@@ -389,6 +457,15 @@ impl ServeResolver {
 
     /// Selects a serving plan without opening or executing the target.
     pub fn resolve(&self, request: &ServeRequest) -> ServePlan {
+        // php's server normalizes the path itself and lets the router see
+        // every request.
+        if let Resolution::DevelopmentServer { router, .. } = &self.resolution {
+            return self.resolve_development(
+                router.as_deref(),
+                &parse_development_uri(&request.uri),
+                request,
+            );
+        }
         let request_path = match parse_request_uri(&request.uri) {
             Ok(path) => path,
             Err(error) => return ServePlan::BadRequest(error),
@@ -398,14 +475,197 @@ impl ServeResolver {
             return ServePlan::Forbidden("hidden path segments are denied".to_string());
         }
 
-        match self.mode {
-            ServeMode::FrontController => self.resolve_front_controller(&request_path, request),
-            ServeMode::ScriptFile => self.resolve_script_file(&request_path, request),
+        match &self.resolution {
+            Resolution::FrontController(entry) => {
+                self.resolve_front_controller(entry, &request_path, request)
+            }
+            Resolution::ScriptFile => self.resolve_script_file(&request_path, request),
+            Resolution::DevelopmentServer { router, .. } => {
+                self.resolve_development(router.as_deref(), &request_path, request)
+            }
+        }
+    }
+
+    /// Whether plans are resolved as php's development server resolves them.
+    pub fn is_development_server(&self) -> bool {
+        matches!(self.resolution, Resolution::DevelopmentServer { .. })
+    }
+
+    /// php's `php_cli_server_request_translate_vpath`: the longest existing
+    /// prefix of the path, a directory's index file, the rest as path info.
+    fn resolve_development(
+        &self,
+        router: Option<&Path>,
+        request_path: &RequestPath,
+        request: &ServeRequest,
+    ) -> ServePlan {
+        let segments = &request_path.segments;
+        let mut target = None;
+        for length in (0..=segments.len()).rev() {
+            let mut relative = segments_to_relative(&segments[..length]);
+            if length == 0 {
+                relative.push(".");
+            }
+            // php stats each prefix; one it cannot reach reads as missing.
+            if let Ok(Some(path)) = self.strict_existing(&relative)
+                && (path.is_file() || path.is_dir())
+            {
+                target = Some((path, length));
+                break;
+            }
+        }
+
+        let found = target.and_then(|(path, length)| {
+            let mut script_segments = segments[..length].to_vec();
+            if path.is_dir() {
+                let (index, path) = ["index.php", "index.html"].into_iter().find_map(|index| {
+                    path.strict_join(index)
+                        .ok()
+                        .filter(|path| path.is_file())
+                        .map(|path| (index, path))
+                })?;
+                script_segments.push(index.to_string());
+                Some((path, script_segments, length))
+            } else {
+                Some((path, script_segments, length))
+            }
+        });
+
+        let Some((path, script_segments, length)) = found else {
+            let Some(router) = router else {
+                return ServePlan::NotFound;
+            };
+            return ServePlan::PhpScriptFile(self.development_php_plan(
+                self.public_root_path(),
+                format!("/{}", segments.join("/")),
+                String::new(),
+                request_path,
+                Some(RouterPlan {
+                    script: router.to_path_buf(),
+                    target_found: false,
+                    declined: RouterDecline::NotFound,
+                }),
+            ));
+        };
+        let directory_index = script_segments.len() > length;
+
+        let script_name = format!("/{}", script_segments.join("/"));
+        let mut path_info = if length < segments.len() {
+            format!("/{}", segments[length..].join("/"))
+        } else {
+            String::new()
+        };
+        // php stats `file/`, fails, and keeps the slash as path info.
+        if request_path.trailing_slash && !directory_index {
+            path_info.push('/');
+        }
+        let runs = script_segments.last().is_some_and(|name| {
+            Path::new(name)
+                .extension()
+                .and_then(OsStr::to_str)
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("php"))
+        });
+
+        if runs {
+            let router = router.map(|router| RouterPlan {
+                script: router.to_path_buf(),
+                target_found: true,
+                declined: RouterDecline::Script,
+            });
+            return ServePlan::PhpScriptFile(self.development_php_plan(
+                path,
+                script_name,
+                path_info,
+                request_path,
+                router,
+            ));
+        }
+
+        let declined = if matches!(request.method.as_str(), "DELETE" | "PUT" | "PATCH") {
+            RouterDecline::MethodNotAllowed
+        } else {
+            RouterDecline::File(self.development_static_plan(path.clone(), &script_segments))
+        };
+        match (router, declined) {
+            (Some(router), declined) => ServePlan::PhpScriptFile(self.development_php_plan(
+                path,
+                script_name,
+                path_info,
+                request_path,
+                Some(RouterPlan {
+                    script: router.to_path_buf(),
+                    target_found: true,
+                    declined,
+                }),
+            )),
+            (None, RouterDecline::File(plan)) => ServePlan::StaticFile(plan),
+            (None, _) => ServePlan::MethodNotAllowed {
+                allow: "GET, HEAD, POST",
+            },
+        }
+    }
+
+    fn public_root_path(&self) -> StrictPath<PublicRoot> {
+        strict_public_path(&self.public_root, Path::new("."))
+            .expect("the public root resolves inside itself")
+    }
+
+    fn development_php_plan(
+        &self,
+        script: StrictPath<PublicRoot>,
+        script_name: String,
+        path_info: String,
+        request_path: &RequestPath,
+        router: Option<RouterPlan>,
+    ) -> PhpPlan {
+        let server_name = match &self.resolution {
+            Resolution::DevelopmentServer { server_name, .. } => server_name.clone(),
+            _ => None,
+        };
+        PhpPlan {
+            development: Some(DevelopmentPlan {
+                router,
+                server_name,
+            }),
+            ..self.php_plan(script, script_name, path_info, request_path)
+        }
+    }
+
+    /// A file served as php's development server serves one: php's MIME
+    /// table, `charset=UTF-8` on text, and no ranges, validators or encodings.
+    fn development_static_plan(
+        &self,
+        path: StrictPath<PublicRoot>,
+        segments: &[String],
+    ) -> StaticPlan {
+        let extension = segments
+            .last()
+            .and_then(|name| Path::new(name).extension())
+            .and_then(OsStr::to_str)
+            .unwrap_or_default();
+        let mime = crate::php_mime::php_mime_type(extension).map_or_else(String::new, |mime| {
+            if mime.starts_with("text/") {
+                format!("{mime}; charset=UTF-8")
+            } else {
+                mime.to_string()
+            }
+        });
+        StaticPlan {
+            path,
+            public_dir: Arc::clone(&self.public_dir),
+            relative_path: segments_to_relative(segments),
+            symlinks: self.symlinks,
+            mime,
+            encoding: None,
+            range_enabled: false,
+            conditional_enabled: false,
+            vary_accept_encoding: false,
         }
     }
 
     fn resolve_front_controller(
         &self,
+        entry: &Entry,
         request_path: &RequestPath,
         request: &ServeRequest,
     ) -> ServePlan {
@@ -433,8 +693,8 @@ impl ServeResolver {
                 }
                 TryFileCandidate::Entry => {
                     return ServePlan::PhpFrontController(self.php_plan(
-                        self.entry.clone(),
-                        self.entry_script_name.clone(),
+                        entry.script.clone(),
+                        entry.script_name.clone(),
                         "",
                         request_path,
                     ));
@@ -468,8 +728,8 @@ impl ServeResolver {
         }
 
         ServePlan::PhpFrontController(self.php_plan(
-            self.entry.clone(),
-            self.entry_script_name.clone(),
+            entry.script.clone(),
+            entry.script_name.clone(),
             "",
             request_path,
         ))
@@ -725,6 +985,7 @@ impl ServeResolver {
             document_root: self.public_root.clone(),
             request_uri: request_path.request_uri.clone(),
             query_string: request_path.query_string.clone(),
+            development: None,
         }
     }
 
@@ -747,6 +1008,51 @@ impl ServeResolver {
 
         false
     }
+}
+
+/// The configured front controller: inside the public root, a regular file,
+/// and a PHP script.
+fn validated_entry(
+    project_root: &Path,
+    public_root_path: &Path,
+    public_root: &PathBoundary<PublicRoot>,
+    config: &ResolverConfig,
+) -> Result<Entry, ResolverBuildError> {
+    let entry_relative = entry_relative_to_public_root(project_root, public_root_path, config)?;
+    let script = strict_public_path(public_root, &entry_relative).map_err(|source| {
+        ResolverBuildError::EntryEscapesPublicRoot {
+            entry: config.entry.clone(),
+            source,
+        }
+    })?;
+
+    if !script.is_file() {
+        return Err(ResolverBuildError::EntryNotAFile {
+            entry: config.entry.clone(),
+        });
+    }
+
+    if strict_path_buf(&script).extension().and_then(OsStr::to_str) != Some("php") {
+        return Err(ResolverBuildError::EntryNotPhp {
+            entry: config.entry.clone(),
+        });
+    }
+
+    Ok(Entry {
+        script,
+        script_name: format_script_name(&entry_relative),
+    })
+}
+
+/// The development-server router as an absolute, existing file.
+fn development_router(project_root: &Path, router: &Path) -> Result<PathBuf, ResolverBuildError> {
+    resolve_project_path(project_root, router)
+        .canonicalize()
+        .ok()
+        .filter(|path| path.is_file())
+        .ok_or_else(|| ResolverBuildError::RouterNotAFile {
+            router: router.to_path_buf(),
+        })
 }
 
 impl ServeRequest {
@@ -838,6 +1144,37 @@ fn parse_try_files(raw: &[String]) -> Result<Vec<TryFileCandidate>, ResolverBuil
             }),
         })
         .collect()
+}
+
+/// php's `normalize_vpath`: the path percent-decoded (an invalid escape stays
+/// as written), repeated slashes collapsed, `.` dropped, and `..` removing the
+/// segment before it but never leaving the root; a trailing slash is kept.
+fn parse_development_uri(uri: &str) -> RequestPath {
+    let (raw_path, query_string) = uri.split_once('?').unwrap_or((uri, ""));
+    let decoded = percent_decode_str(raw_path)
+        .decode_utf8_lossy()
+        .into_owned();
+    #[cfg(windows)]
+    let decoded = decoded.replace('\\', "/");
+    let mut segments = Vec::new();
+    for segment in decoded.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                segments.pop();
+            }
+            segment => segments.push(segment.to_string()),
+        }
+    }
+    let trailing_slash = decoded.ends_with('/') && !segments.is_empty();
+
+    RequestPath {
+        request_uri: uri.to_string(),
+        decoded_path: decoded,
+        query_string: query_string.to_string(),
+        trailing_slash,
+        segments,
+    }
 }
 
 fn parse_request_uri(uri: &str) -> Result<RequestPath, String> {
@@ -1158,6 +1495,152 @@ mod tests {
                 resolver,
             }
         }
+    }
+
+    fn development(router: bool) -> (TempDir, ServeResolver) {
+        let temp = TempDir::new().expect("tempdir");
+        let public = temp.path().join("public");
+        for directory in ["assets", "docs", "foo", "empty"] {
+            fs::create_dir_all(public.join(directory)).expect("directory");
+        }
+        fs::write(public.join("index.php"), "<?php").expect("index");
+        fs::write(public.join("assets/app.css"), "body{}").expect("css");
+        fs::write(public.join("docs/index.html"), "<h1>docs</h1>").expect("docs index");
+        fs::write(public.join("foo/bar.php"), "<?php").expect("bar");
+        fs::write(public.join("Upper.PHP"), "<?php").expect("upper");
+        fs::write(public.join("noext"), "plain").expect("noext");
+        fs::write(temp.path().join("router.php"), "<?php return false;").expect("router");
+        let config = ResolverConfig {
+            mode: ServeMode::DevelopmentServer,
+            entry: PathBuf::from("public/no-front-controller.php"),
+            router: router.then(|| PathBuf::from("router.php")),
+            ..ResolverConfig::default()
+        };
+        let resolver = ServeResolver::new(temp.path(), &config).expect("resolver");
+        (temp, resolver)
+    }
+
+    fn php(plan: ServePlan) -> PhpPlan {
+        let ServePlan::PhpScriptFile(plan) = plan else {
+            panic!("expected a PHP plan, got {plan:?}");
+        };
+        plan
+    }
+
+    #[test]
+    fn the_development_server_resolves_as_php_s_translate_vpath() {
+        let (_temp, resolver) = development(false);
+        assert!(resolver.is_development_server());
+
+        for (uri, script_name, path_info) in [
+            ("/", "/index.php", ""),
+            ("/foo/bar.php/x/y", "/foo/bar.php", "/x/y"),
+            ("/missing/deep", "/index.php", "/missing/deep"),
+            ("/Upper.PHP", "/Upper.PHP", ""),
+        ] {
+            let plan = php(resolver.resolve(&ServeRequest::get(uri)));
+            assert_eq!(plan.script_name, script_name, "{uri}");
+            assert_eq!(plan.path_info, path_info, "{uri}");
+            assert_eq!(
+                plan.development,
+                Some(DevelopmentPlan {
+                    router: None,
+                    server_name: None,
+                }),
+                "{uri}"
+            );
+        }
+
+        for (uri, mime) in [
+            ("/assets/app.css", "text/css; charset=UTF-8"),
+            ("/docs/", "text/html; charset=UTF-8"),
+            ("/docs", "text/html; charset=UTF-8"),
+            ("/noext", ""),
+        ] {
+            let ServePlan::StaticFile(plan) = resolver.resolve(&ServeRequest::get(uri)) else {
+                panic!("expected a static file for {uri}");
+            };
+            assert_eq!(plan.mime, mime, "{uri}");
+            assert!(!plan.range_enabled && !plan.conditional_enabled, "{uri}");
+            assert_eq!(plan.encoding, None, "{uri}");
+        }
+
+        assert_eq!(
+            resolver.resolve(&ServeRequest::get("/empty/x")),
+            ServePlan::NotFound
+        );
+        assert_eq!(
+            resolver.resolve(&ServeRequest::new("DELETE", "/assets/app.css")),
+            ServePlan::MethodNotAllowed {
+                allow: "GET, HEAD, POST"
+            }
+        );
+    }
+
+    #[test]
+    fn a_development_router_runs_first_with_what_it_falls_back_to() {
+        let (temp, resolver) = development(true);
+        let router_path = temp.path().join("router.php").canonicalize().unwrap();
+
+        let router = |uri: &str| {
+            php(resolver.resolve(&ServeRequest::get(uri)))
+                .development
+                .and_then(|development| development.router)
+                .expect("a router plan")
+        };
+
+        let script = router("/foo/bar.php");
+        assert_eq!(script.script, router_path);
+        assert!(script.then_script() && script.target_found);
+
+        let file = router("/assets/app.css");
+        assert!(!file.then_script() && file.target_found);
+        let RouterDecline::File(plan) = file.declined else {
+            panic!("expected the file");
+        };
+        assert_eq!(plan.mime, "text/css; charset=UTF-8");
+
+        // The router sees every request: a method php refuses for a file and
+        // a path the strict parser would refuse.
+        let refused = php(resolver.resolve(&ServeRequest::new("DELETE", "/assets/app.css")));
+        assert_eq!(
+            refused.development.unwrap().router.unwrap().declined,
+            RouterDecline::MethodNotAllowed
+        );
+        let normalized = php(resolver.resolve(&ServeRequest::get("/x/../%2e%2e/foo/./bar.php")));
+        assert_eq!(normalized.script_name, "/foo/bar.php");
+
+        let missing = php(resolver.resolve(&ServeRequest::get("/empty/x")));
+        assert_eq!(missing.script_name, "/empty/x");
+        let router = missing.development.unwrap().router.unwrap();
+        assert!(!router.then_script() && !router.target_found);
+        assert_eq!(router.declined, RouterDecline::NotFound);
+    }
+
+    #[test]
+    fn a_missing_development_router_is_refused() {
+        let temp = TempDir::new().expect("tempdir");
+        fs::create_dir_all(temp.path().join("public")).expect("public");
+        let config = ResolverConfig {
+            mode: ServeMode::DevelopmentServer,
+            router: Some(PathBuf::from("absent.php")),
+            ..ResolverConfig::default()
+        };
+        let error = ServeResolver::new(temp.path(), &config)
+            .err()
+            .expect("no router");
+        assert!(matches!(error, ResolverBuildError::RouterNotAFile { .. }));
+        assert_eq!(
+            error.to_string(),
+            "[serve] router `absent.php` must be an existing file"
+        );
+        assert!(std::error::Error::source(&error).is_none());
+
+        // A missing public root keeps the I/O error as its source.
+        let error = ServeResolver::new(&temp.path().join("absent"), &config)
+            .err()
+            .expect("no public root");
+        assert!(std::error::Error::source(&error).is_some(), "{error}");
     }
 
     #[test]

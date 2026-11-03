@@ -95,6 +95,14 @@ impl ExecutionContext {
         self
     }
 
+    /// Leaves server variable `key` out of `$_SERVER`. The request still
+    /// reads its own facts: without `QUERY_STRING`, `$_GET` is parsed as
+    /// before.
+    pub fn without_var(mut self, key: &str) -> Self {
+        self.server_vars.remove(key);
+        self
+    }
+
     /// Sets many server variables at once.
     pub fn vars<I, K, V>(mut self, iter: I) -> Self
     where

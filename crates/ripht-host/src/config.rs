@@ -46,6 +46,14 @@ pub struct ResolverConfig {
     pub range: bool,
     /// Whether conditional requests are enabled.
     pub conditional: bool,
+    /// php's development-server router, run first for every request in
+    /// [`ServeMode::DevelopmentServer`]: relative to the project root or
+    /// absolute, and free to lie outside the public root.
+    pub router: Option<PathBuf>,
+    /// The host php's development server names as `SERVER_NAME` in
+    /// [`ServeMode::DevelopmentServer`]: the `-S` host as given, whatever the
+    /// request's `Host`.
+    pub server_name: Option<String>,
 }
 
 impl Default for ResolverConfig {
@@ -69,6 +77,8 @@ impl Default for ResolverConfig {
             ],
             range: true,
             conditional: true,
+            router: None,
+            server_name: None,
         }
     }
 }
@@ -80,6 +90,13 @@ pub enum ServeMode {
     FrontController,
     /// Execute the PHP script named by the request path.
     ScriptFile,
+    /// Resolve as php's development server (`php -S`) does: the longest
+    /// existing prefix of the path, a directory's `index.php` then
+    /// `index.html`, the rest as `PATH_INFO`; a `.php` file in any case runs,
+    /// anything else is static, and nothing needs a front controller. A
+    /// configured [`router`](ResolverConfig::router) runs first. The hidden-file,
+    /// precompressed, range and conditional settings do not apply.
+    DevelopmentServer,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

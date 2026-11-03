@@ -1,0 +1,410 @@
+//! `ripht run -S` against stock `php -S`: the same document root and router,
+//! the same requests, and the same status, content type, `Allow` and body.
+//! `PHP_SAPI` is the one difference, `cli` here and `cli-server` in php.
+
+#![cfg(any(target_os = "macos", target_os = "linux"))]
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::os::unix::process::ExitStatusExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::time::{Duration, Instant};
+
+fn ripht() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_ripht"))
+}
+
+fn stock_php() -> PathBuf {
+    std::env::var_os("RIPHT_STOCK_PHP")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("RIPHT_PHP_SAPI_PREFIX")
+                .map(|prefix| PathBuf::from(prefix).join("bin/php"))
+        })
+        .expect("RIPHT_STOCK_PHP or RIPHT_PHP_SAPI_PREFIX names a stock php")
+}
+
+fn free_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0")
+        .and_then(|listener| listener.local_addr())
+        .expect("a free port")
+        .port()
+}
+
+/// A server process, stopped by its exact PID when dropped.
+struct Server {
+    child: Child,
+    port: u16,
+    log: BufReader<std::process::ChildStderr>,
+    banner: String,
+}
+
+impl Server {
+    /// Runs `program` with `prefix` (such as `run`), then `-S` on a free
+    /// port, then `router`, and waits for its banner.
+    fn start(program: PathBuf, prefix: &[&str], router: Option<&str>, cwd: &Path) -> Self {
+        let port = free_port();
+        let mut command = Command::new(program);
+        command
+            .args(prefix)
+            .arg("-S")
+            .arg(format!("127.0.0.1:{port}"))
+            .args(router)
+            .current_dir(cwd)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        let mut child = command.spawn().expect("server starts");
+        let mut log = BufReader::new(child.stderr.take().expect("stderr is piped"));
+        let mut banner = String::new();
+        log.read_line(&mut banner).expect("banner");
+        assert!(banner.ends_with(") started\n"), "{banner}");
+        Self {
+            child,
+            port,
+            log,
+            banner,
+        }
+    }
+
+    fn request(&self, method: &str, target: &str) -> Response {
+        self.request_as(&format!("127.0.0.1:{}", self.port), method, target)
+    }
+
+    fn request_as(&self, host: &str, method: &str, target: &str) -> Response {
+        let mut stream = TcpStream::connect(("127.0.0.1", self.port)).expect("connect");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .expect("read timeout");
+        // One write: php's parser drops a request line split across reads.
+        let request =
+            format!("{method} {target} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+        stream.write_all(request.as_bytes()).expect("write request");
+        let mut reader = BufReader::new(stream);
+        let mut status = String::new();
+        reader.read_line(&mut status).expect("status line");
+        let mut headers = Vec::new();
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).expect("header line");
+            let line = line.trim_end();
+            if line.is_empty() {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':') {
+                headers.push((name.trim().to_ascii_lowercase(), value.trim().to_string()));
+            }
+        }
+        let mut body = Vec::new();
+        reader.read_to_end(&mut body).expect("body");
+        Response {
+            status: status.trim_end().to_string(),
+            content_type: header(&headers, "content-type"),
+            allow: header(&headers, "allow"),
+            validators: header(&headers, "etag").is_some()
+                || header(&headers, "last-modified").is_some(),
+            // php 8.4's error page has no viewport tag; Ripht writes 8.5's page.
+            body: String::from_utf8_lossy(&body)
+                .replace("cli-server", "cli")
+                .replace(
+                    r#"<meta name="viewport" content="width=device-width, initial-scale=1">"#,
+                    "",
+                ),
+        }
+    }
+
+    /// Stops the server with SIGTERM and returns what it wrote on stderr.
+    fn stop(self) -> String {
+        self.stop_by(libc::SIGTERM).0
+    }
+
+    fn stop_by(mut self, signal: libc::c_int) -> (String, ExitStatus) {
+        // SAFETY: `kill` takes the exact PID of the child this value owns.
+        unsafe { libc::kill(self.child.id() as libc::pid_t, signal) };
+        let status = self.child.wait().expect("server exits");
+        let mut log = std::mem::take(&mut self.banner);
+        let _ = self.log.read_to_string(&mut log);
+        (log, status)
+    }
+}
+
+impl Drop for Server {
+    /// SIGTERM first, so the server stops its workers; SIGKILL after a bound.
+    fn drop(&mut self) {
+        // SAFETY: `kill` takes the exact PID of the child this value owns.
+        unsafe { libc::kill(self.child.id() as libc::pid_t, libc::SIGTERM) };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while matches!(self.child.try_wait(), Ok(None)) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Response {
+    status: String,
+    content_type: Option<String>,
+    allow: Option<String>,
+    validators: bool,
+    body: String,
+}
+
+fn header(headers: &[(String, String)], name: &str) -> Option<String> {
+    headers
+        .iter()
+        .find(|(candidate, _)| candidate == name)
+        .map(|(_, value)| value.clone())
+}
+
+fn fixture() -> tempfile::TempDir {
+    let directory = tempfile::tempdir().expect("directory");
+    let root = directory.path().join("root");
+    for sub in ["sub", "empty", "docs"] {
+        std::fs::create_dir_all(root.join(sub)).expect("directory");
+    }
+    std::fs::write(
+        root.join("index.php"),
+        r#"<?php echo "index:", $_SERVER["SCRIPT_NAME"], "|", $_SERVER["PATH_INFO"] ?? "-", "|", $_SERVER["PHP_SELF"], "|", basename($_SERVER["SCRIPT_FILENAME"]), "|", $_SERVER["SERVER_SOFTWARE"], "|", $_SERVER["QUERY_STRING"] ?? "-", "|", PHP_SAPI;"#,
+    )
+    .expect("index.php");
+    std::fs::write(root.join("sub/app.css"), "body{}").expect("css");
+    std::fs::write(root.join("sub/data.json"), "{}").expect("json");
+    std::fs::write(root.join("sub/plain"), "plain").expect("plain");
+    std::fs::write(root.join("docs/index.html"), "<h1>docs</h1>").expect("docs");
+    std::fs::write(root.join("Upper.PHP"), "<?php echo 'upper';").expect("upper");
+    std::fs::write(
+        root.join("slow.php"),
+        r#"<?php usleep(400000); echo "slow";"#,
+    )
+    .expect("slow.php");
+    std::fs::write(
+        root.join("elog.php"),
+        r#"<?php error_log("hello-from-error-log"); echo "logged";"#,
+    )
+    .expect("elog.php");
+    std::fs::write(
+        root.join("name.php"),
+        r#"<?php echo $_SERVER["SERVER_NAME"], "|", $_SERVER["SERVER_PORT"] > 0 ? "port" : "none";"#,
+    )
+    .expect("name.php");
+    std::fs::write(
+        root.join("ini.php"),
+        r#"<?php foreach (["html_errors", "log_errors", "display_errors", "output_buffering", "implicit_flush"] as $name) { echo $name, "=", var_export(ini_get($name), true), ";"; }"#,
+    )
+    .expect("ini.php");
+    std::fs::write(
+        directory.path().join("router.php"),
+        r#"<?php
+if (str_starts_with($_SERVER["REQUEST_URI"], "/sub/") || $_SERVER["REQUEST_URI"] === "/index.php") { return false; }
+echo "router:", $_SERVER["REQUEST_URI"], "|", basename($_SERVER["SCRIPT_FILENAME"]);
+"#,
+    )
+    .expect("router");
+    directory
+}
+
+#[test]
+fn ripht_serves_as_php_s_development_server() {
+    let directory = fixture();
+    let root = directory.path().join("root");
+    let stock = Server::start(stock_php(), &[], None, &root);
+    let ripht = Server::start(ripht(), &["run"], None, &root);
+
+    for (method, target) in [
+        ("GET", "/sub/app.css"),
+        ("GET", "/sub/data.json"),
+        ("GET", "/sub/plain"),
+        ("HEAD", "/sub/app.css"),
+        ("GET", "/"),
+        ("GET", "/deep/path?x=1&y=2"),
+        ("GET", "/index.php/a/b"),
+        ("GET", "/docs/"),
+        ("GET", "/docs"),
+        ("GET", "/Upper.PHP"),
+        ("GET", "/empty/x"),
+        ("GET", "/index.php/"),
+        ("GET", "/index.php/a/"),
+        ("GET", "/x/../%2e%2e/sub/./app.css"),
+        ("GET", "/elog.php"),
+        // The 404 page escapes the target; hyper refuses a raw `<` before it
+        // reaches the server, where php accepts it.
+        ("GET", "/empty/a&b'c"),
+        ("DELETE", "/sub/app.css"),
+        ("PUT", "/sub/app.css"),
+        ("POST", "/sub/app.css"),
+    ] {
+        assert_eq!(
+            ripht.request(method, target),
+            stock.request(method, target),
+            "{method} {target}"
+        );
+    }
+
+    // `SERVER_NAME` is the `-S` host, whatever the request's `Host`.
+    assert_eq!(
+        ripht.request_as("example.test:9999", "GET", "/name.php"),
+        stock.request_as("example.test:9999", "GET", "/name.php"),
+    );
+
+    let log = ripht.stop();
+    assert!(
+        log.lines()
+            .any(|line| line.ends_with("] hello-from-error-log")),
+        "{log}"
+    );
+    let request_line = log
+        .lines()
+        .find(|line| line.contains("]: GET /deep/path?x=1&y=2"))
+        .unwrap_or_else(|| panic!("no request line in {log}"));
+    assert!(
+        request_line.contains(" [200]: GET /deep/path?x=1&y=2"),
+        "{request_line}"
+    );
+    assert!(
+        log.lines().next().is_some_and(|line| line
+            .contains(" Development Server (http://127.0.0.1:")
+            && line.ends_with(") started")),
+        "{log}"
+    );
+}
+
+#[test]
+fn a_router_runs_first_and_declines_to_the_file_or_script() {
+    let directory = fixture();
+    let root = directory.path().join("root");
+    let stock = Server::start(stock_php(), &[], Some("../router.php"), &root);
+    let ripht = Server::start(ripht(), &["run"], Some("../router.php"), &root);
+
+    for (method, target) in [
+        ("GET", "/sub/app.css"),
+        ("GET", "/sub/missing.css"),
+        ("GET", "/index.php"),
+        ("GET", "/page"),
+        ("GET", "/empty/x"),
+        ("DELETE", "/sub/app.css"),
+        // The router sees a method php refuses for a file, and a path the
+        // host's strict parser would refuse.
+        ("DELETE", "/Upper.PHP"),
+        ("PUT", "/docs/index.html"),
+        ("GET", "/a/../page"),
+    ] {
+        assert_eq!(
+            ripht.request(method, target),
+            stock.request(method, target),
+            "{method} {target}"
+        );
+    }
+}
+
+#[test]
+fn a_signal_ends_the_server_as_it_ends_php() {
+    let directory = fixture();
+    let cwd = directory.path();
+    for signal in [libc::SIGINT, libc::SIGTERM] {
+        let (_, stock) = Server::start(stock_php(), &["-t", "root"], None, cwd).stop_by(signal);
+        let (_, ripht) = Server::start(ripht(), &["run", "-t", "root"], None, cwd).stop_by(signal);
+        assert_eq!(
+            (ripht.code(), ripht.signal()),
+            (stock.code(), stock.signal()),
+            "signal {signal}"
+        );
+    }
+
+    // SIGINT lets the request in flight finish.
+    let in_flight = |program: PathBuf, prefix: &[&str]| {
+        let server = Server::start(program, prefix, None, cwd);
+        let port = server.port;
+        let request = std::thread::spawn(move || {
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+            stream
+                .write_all(b"GET /slow.php HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+                .expect("write request");
+            let mut response = String::new();
+            let _ = stream.read_to_string(&mut response);
+            response
+        });
+        std::thread::sleep(Duration::from_millis(150));
+        server.stop_by(libc::SIGINT);
+        let response = request.join().expect("request thread");
+        let status = response.lines().next().unwrap_or_default().to_string();
+        (status, response.ends_with("\r\n\r\nslow"))
+    };
+    assert_eq!(
+        in_flight(ripht(), &["run", "-t", "root"]),
+        in_flight(stock_php(), &["-t", "root"])
+    );
+}
+
+#[test]
+fn a_bad_document_root_or_address_is_refused_as_php_refuses_it() {
+    let directory = fixture();
+    let file = directory.path().join("router.php");
+    for args in [
+        vec![
+            "-S".to_string(),
+            "127.0.0.1:1".to_string(),
+            "-t".to_string(),
+            "absent".to_string(),
+        ],
+        vec![
+            "-S".to_string(),
+            "127.0.0.1:1".to_string(),
+            "-t".to_string(),
+            file.display().to_string(),
+        ],
+        vec!["-S".to_string(), "no-port".to_string()],
+        vec!["-S".to_string(), "127.0.0.1:99999".to_string()],
+        vec!["-S".to_string(), "127.0.0.1:80x".to_string()],
+        vec!["-S".to_string(), "127.0.0.1:-1".to_string()],
+        vec!["-S".to_string(), "[::1]8080".to_string()],
+    ] {
+        let stock = Command::new(stock_php())
+            .args(&args)
+            .current_dir(directory.path())
+            .output()
+            .expect("php runs");
+        let ripht = Command::new(ripht())
+            .arg("run")
+            .args(&args)
+            .current_dir(directory.path())
+            .output()
+            .expect("ripht runs");
+        assert_eq!(
+            String::from_utf8_lossy(&ripht.stderr),
+            String::from_utf8_lossy(&stock.stderr),
+            "{args:?}"
+        );
+        assert_eq!(ripht.status.code(), stock.status.code(), "{args:?}");
+    }
+}
+
+#[test]
+fn the_engine_takes_php_defaults_and_the_command_line_ini() {
+    let directory = fixture();
+    let root = directory.path().join("root");
+    for directives in [
+        &[][..],
+        &[
+            "-d",
+            "html_errors=0",
+            "-d",
+            "display_errors=0",
+            "-d",
+            "output_buffering=1",
+        ],
+    ] {
+        let stock = Server::start(stock_php(), directives, None, &root);
+        let prefix = std::iter::once("run")
+            .chain(directives.iter().copied())
+            .collect::<Vec<_>>();
+        let ripht = Server::start(ripht(), &prefix, None, &root);
+        assert_eq!(
+            ripht.request("GET", "/ini.php"),
+            stock.request("GET", "/ini.php"),
+            "{directives:?}"
+        );
+    }
+}

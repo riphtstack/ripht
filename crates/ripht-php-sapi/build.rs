@@ -101,7 +101,7 @@ fn main() {
     .expect("write trace limits");
     // Written before the docs.rs early return too: a docs build links no PHP, so
     // its value is 0, and a consumer's version assert fails visibly there.
-    write_php_version_id(0);
+    write_php_version(0, "");
 
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed={PHP_PREFIX_ENV}");
@@ -223,12 +223,11 @@ fn emit_php_version_cfg(prefix: &Path) {
         );
     };
 
-    if let Err(error) = check_prefix_release(
+    let release = check_prefix_release(
         prefix,
         &["main/php_config.h", "main/config.w32.h"],
-    ) {
-        panic!("{error}");
-    }
+    )
+    .unwrap_or_else(|error| panic!("{error}"));
 
     if version_id >= PHP_8_5_VERSION_ID {
         println!("cargo:rustc-cfg=php_8_5");
@@ -237,15 +236,18 @@ fn emit_php_version_cfg(prefix: &Path) {
         println!("cargo:rustc-cfg=php_8_6");
     }
 
-    write_php_version_id(version_id);
+    write_php_version(version_id, &release.to_string());
 }
 
-/// Writes the linked prefix's `PHP_VERSION_ID` as the crate's `PHP_VERSION_ID` constant.
-fn write_php_version_id(version_id: u32) {
+/// Writes the linked prefix's `PHP_VERSION_ID` and `PHP_VERSION` as the
+/// crate's constants.
+fn write_php_version(version_id: u32, version: &str) {
     std::fs::write(
         PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"))
             .join("php_version.rs"),
-        format!("pub(crate) const LINKED: u32 = {version_id};\n"),
+        format!(
+            "pub(crate) const LINKED: u32 = {version_id};\npub(crate) const LINKED_VERSION: &str = {version:?};\n"
+        ),
     )
     .expect("write the PHP version");
 }

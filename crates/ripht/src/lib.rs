@@ -90,8 +90,8 @@ pub mod execution {
     pub use ripht_php_sapi::{
         AbortReason, CliCommand, CliLineAction, CliRequest, CliRequestError, ExecutionContext,
         ExecutionError, ExecutionMessage, ExecutionReport, ExecutionResult, FunctionTrace,
-        InvalidMethod, Method, ResponseHeader, SyslogLevel, TraceContext, TraceNode, WebRequest,
-        WebRequestError, from_http_parts, from_http_request,
+        InvalidMethod, Method, PHP_VERSION, ResponseHeader, SyslogLevel, TraceContext, TraceNode,
+        WebRequest, WebRequestError, from_http_parts, from_http_request,
     };
 }
 
@@ -112,9 +112,9 @@ mod process_env;
 
 #[cfg(feature = "serve")]
 pub use serve::{
-    ApplicationWorkerError, ApplicationWorkerErrorKind, RunningServer, ServeBuilder, ServeError,
-    ServeErrorKind, ServerControl, is_worker_process, run_application_worker,
-    run_application_worker_with, serve,
+    ApplicationWorkerError, ApplicationWorkerErrorKind, DevelopmentServer, RunningServer,
+    ServeBuilder, ServeError, ServeErrorKind, ServerControl, is_development_worker,
+    is_worker_process, run_application_worker, run_application_worker_with, serve,
 };
 
 #[cfg(all(
@@ -122,7 +122,7 @@ pub use serve::{
     feature = "native-functions",
     any(target_os = "linux", target_os = "macos")
 ))]
-pub use serve::run_application_worker_in;
+pub use serve::{run_application_worker_in, run_development_worker_in};
 
 #[cfg(feature = "serve")]
 pub use ripht_host::{
@@ -519,8 +519,8 @@ pub mod advanced {
     #[cfg(feature = "serve")]
     pub mod serve {
         pub use crate::serve::{
-            ApplicationWorkerInit, ConfiguredServeBuilder, serve_directory, with_resolver,
-            with_router, with_worker,
+            ApplicationWorkerInit, ConfiguredServeBuilder, DevelopmentWorkerInit, serve_directory,
+            with_resolver, with_router, with_worker,
         };
         pub use ripht_host::{
             AdmissionError, CompletionAction, ConnectionMetadata, ControlError, ControlSnapshot,

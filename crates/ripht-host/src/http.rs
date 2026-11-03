@@ -43,8 +43,8 @@ use crate::access::{AccessObserver, ObservedBody};
 use crate::host::OwnedDispatch;
 use crate::runtime::NoDelayTcpListener;
 use crate::{
-    AdmissionError, HostSnapshot, PhpPlan, RequestRoute, RuntimeAdapter, RuntimeError, ServePlan,
-    ServeRequest, SharedHostRuntime, StaticPlan, SymlinkPolicy,
+    AdmissionError, HostSnapshot, PhpPlan, RequestRoute, RouterDecline, RuntimeAdapter,
+    RuntimeError, ServePlan, ServeRequest, SharedHostRuntime, StaticPlan, SymlinkPolicy,
 };
 use ripht_php_protocol::{DEFAULT_RESPONSE_BUFFER_LIMIT, WorkerControlAction, WorkerResponseFrame};
 
@@ -499,6 +499,14 @@ where
     }
 
     let plan = state.runtime.resolve(&serve_request);
+    let development = state.runtime.is_development_server();
+    let logged = development.then(|| {
+        (
+            connection.as_ref().map(|metadata| metadata.remote_addr()),
+            method.clone(),
+            uri.clone(),
+        )
+    });
     let route_kind = match &plan {
         ServePlan::StaticFile(_) => RequestRoute::Static,
         ServePlan::PhpFrontController(_) => RequestRoute::FrontController,
@@ -556,6 +564,18 @@ where
                     return finalize_response(is_head, body_timeout_response(), observer);
                 }
             };
+            // A router that declines leaves the request to the host.
+            let decline = plan
+                .development
+                .as_ref()
+                .and_then(|development| development.router.as_ref())
+                .filter(|router| !router.then_script())
+                .map(|router| DeclinedRequest {
+                    decline: router.declined.clone(),
+                    method: method.clone(),
+                    headers: parts.headers.clone(),
+                    request_uri: plan.request_uri.clone(),
+                });
             let dynamic = DynamicRequest {
                 plan,
                 method,
@@ -592,6 +612,7 @@ where
                         is_head,
                         state.response_buffer_limit.get(),
                         state.response_buffer_budget.clone(),
+                        decline,
                     )
                     .await
                 }
@@ -602,14 +623,21 @@ where
             observer.set_route(route_kind);
             redirect_response(status, &location)
         }
+        ServePlan::NotFound if development => {
+            observer.set_route(route_kind);
+            php_error_page(StatusCode::NOT_FOUND, &uri.to_string())
+        }
         ServePlan::NotFound => {
             observer.set_route(route_kind);
             text_response(StatusCode::NOT_FOUND, "not found\n")
         }
         ServePlan::MethodNotAllowed { allow } => {
             observer.set_route(route_kind);
-            let mut response =
-                text_response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed\n");
+            let mut response = if development {
+                php_error_page(StatusCode::METHOD_NOT_ALLOWED, &uri.to_string())
+            } else {
+                text_response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed\n")
+            };
 
             response.headers_mut().insert(ALLOW, header_value(allow));
 
@@ -632,8 +660,59 @@ where
     if !route_kind.needs_php() {
         observer.mark_dispatch_terminal(None);
     }
+    if let Some((remote, method, uri)) = logged {
+        log_development_request(remote, response.status(), &method, &uri);
+    }
 
     finalize_response(is_head, response, observer)
+}
+
+/// php's development-server request line on stderr
+/// (`php_cli_server_log_response`): `[date] address:port [status]: METHOD uri`.
+fn log_development_request(
+    remote: Option<SocketAddr>,
+    status: StatusCode,
+    method: &Method,
+    uri: &str,
+) {
+    use std::io::Write as _;
+
+    let client = remote.map_or_else(|| "unknown".to_string(), |address| address.to_string());
+    let _ = writeln!(
+        std::io::stderr().lock(),
+        "[{}] {client} [{}]: {method} {uri}",
+        php_log_time(),
+        status.as_u16()
+    );
+}
+
+/// The local time as php's development server writes it, C's `ctime` without
+/// its newline: `Tue Nov  3 08:23:01 2026`.
+pub fn php_log_time() -> String {
+    #[cfg(unix)]
+    {
+        // SAFETY: `time` and `localtime_r` write only the locals passed, and
+        // `strftime` writes at most `buffer.len()` bytes into `buffer`.
+        unsafe {
+            let now = libc::time(std::ptr::null_mut());
+            let mut local = std::mem::MaybeUninit::<libc::tm>::zeroed();
+            if libc::localtime_r(&now, local.as_mut_ptr()).is_null() {
+                return "unknown time, can't be fetched".to_string();
+            }
+            let mut buffer = [0u8; 64];
+            let written = libc::strftime(
+                buffer.as_mut_ptr().cast(),
+                buffer.len(),
+                c"%a %b %e %H:%M:%S %Y".as_ptr(),
+                local.as_ptr(),
+            );
+            String::from_utf8_lossy(&buffer[..written]).into_owned()
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        httpdate::fmt_http_date(std::time::SystemTime::now())
+    }
 }
 
 #[derive(Debug)]
@@ -673,6 +752,7 @@ async fn prepare_dynamic_response<A>(
     is_head: bool,
     response_buffer_limit: usize,
     response_buffer_budget: Arc<ResponseBufferBudget>,
+    decline: Option<DeclinedRequest>,
 ) -> Response
 where
     A: RuntimeAdapter<DynamicRequest> + Send + 'static,
@@ -690,6 +770,15 @@ where
     if matches!(frame, WorkerResponseFrame::ResponseAbort { .. }) {
         tokio::spawn(complete_background_dispatch(dispatch, None));
         return runtime_error_response(projection_error("worker aborted response delivery"));
+    }
+    if matches!(frame, WorkerResponseFrame::RouterDeclined { .. }) {
+        tokio::spawn(complete_background_dispatch(dispatch, None));
+        return match decline {
+            Some(decline) => decline.respond().await,
+            None => runtime_error_response(projection_error(
+                "worker declined a request that has no router",
+            )),
+        };
     }
     let WorkerResponseFrame::Head {
         status, headers, ..
@@ -837,6 +926,7 @@ where
             // keeps the match exhaustive and fails the response like any other
             // out-of-sequence frame.
             WorkerResponseFrame::Head { .. }
+            | WorkerResponseFrame::RouterDeclined { .. }
             | WorkerResponseFrame::HostRequest { .. }
             | WorkerResponseFrame::RequestDone { .. } => {
                 return Err(BufferedResponseError::Projection(projection_error(
@@ -973,6 +1063,7 @@ async fn pump_streaming_response<A>(
             // `HostRequest` before any frame reaches this match; it is listed
             // so a new frame kind cannot fall through.
             WorkerResponseFrame::Head { .. }
+            | WorkerResponseFrame::RouterDeclined { .. }
             | WorkerResponseFrame::HostRequest { .. }
             | WorkerResponseFrame::RequestDone { .. } => {
                 send_control(dispatch.control(), WorkerControlAction::HostAbort).await;
@@ -1486,6 +1577,86 @@ fn redirect_response(status: u16, location: &str) -> Response {
     response
 }
 
+/// A request a router declined, which the host answers as php's development
+/// server does: the file, or php's 404 page.
+struct DeclinedRequest {
+    decline: RouterDecline,
+    method: Method,
+    headers: HeaderMap,
+    request_uri: String,
+}
+
+impl DeclinedRequest {
+    async fn respond(self) -> Response {
+        match self.decline {
+            RouterDecline::File(plan) => static_response(plan, &self.method, &self.headers)
+                .await
+                .unwrap_or_else(static_error_response),
+            RouterDecline::MethodNotAllowed => {
+                let mut response =
+                    php_error_page(StatusCode::METHOD_NOT_ALLOWED, &self.request_uri);
+                response
+                    .headers_mut()
+                    .insert(ALLOW, HeaderValue::from_static("GET, HEAD, POST"));
+                response
+            }
+            // The worker ran the script; nothing reaches here declined.
+            RouterDecline::Script | RouterDecline::NotFound => {
+                php_error_page(StatusCode::NOT_FOUND, &self.request_uri)
+            }
+        }
+    }
+}
+
+/// php's development-server error page (`php_cli_server_send_error_page`,
+/// php-src `sapi/cli/php_cli_server.c`, PHP License 3.01).
+fn php_error_page(status: StatusCode, request_uri: &str) -> Response {
+    const CSS: &str = "<style>\n\
+        body { background-color: #fcfcfc; color: #333333; margin: 0; padding:0; }\n\
+        h1 { font-size: 1.5em; font-weight: normal; background-color: #9999cc; min-height:2em; line-height:2em; border-bottom: 1px inset black; margin: 0; }\n\
+        h1, p { padding-left: 10px; }\n\
+        code.url { background-color: #eeeeee; font-family:monospace; padding:0 2px;}\n\
+        </style>\n";
+    let reason = status.canonical_reason().unwrap_or_default();
+    let message = match status {
+        StatusCode::BAD_REQUEST => {
+            "<p>Your browser sent a request that this server could not understand.</p>".to_string()
+        }
+        StatusCode::NOT_FOUND => format!(
+            "<p>The requested resource <code class=\"url\">{}</code> was not found on this server.</p>",
+            escape_html(request_uri)
+        ),
+        StatusCode::METHOD_NOT_ALLOWED => "<p>Requested method not allowed.</p>".to_string(),
+        _ => "<p>The server is temporarily unavailable.</p>".to_string(),
+    };
+    let body = format!(
+        "<!doctype html><html><head><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>{} {reason}</title>{CSS}</head><body><h1>{reason}</h1>{message}</body></html>",
+        status.as_u16()
+    );
+    let mut response = text_response(status, body);
+    response.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=UTF-8"),
+    );
+    response
+}
+
+/// php's `htmlspecialchars` with `ENT_QUOTES`.
+fn escape_html(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for character in text.chars() {
+        match character {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '"' => escaped.push_str("&quot;"),
+            '\'' => escaped.push_str("&#039;"),
+            other => escaped.push(other),
+        }
+    }
+    escaped
+}
+
 fn text_response(status: StatusCode, body: impl Into<String>) -> Response {
     let body = body.into();
     let length = body.len();
@@ -1719,7 +1890,10 @@ impl<'a> Representation<'a> {
     }
 
     fn insert_representation_headers(&self, headers: &mut HeaderMap) {
-        headers.insert(CONTENT_TYPE, header_value(self.plan.mime()));
+        // php's development server names no type for an extension it does not know.
+        if !self.plan.mime().is_empty() {
+            headers.insert(CONTENT_TYPE, header_value(self.plan.mime()));
+        }
 
         if self.plan.range_enabled() {
             headers.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
@@ -1731,6 +1905,11 @@ impl<'a> Representation<'a> {
 
         if let Some(encoding) = self.plan.encoding() {
             headers.insert(CONTENT_ENCODING, HeaderValue::from_static(encoding));
+        }
+
+        // Validators the server would ignore only invite stale caching.
+        if !self.plan.conditional_enabled() {
+            return;
         }
 
         if let Some(etag) = &self.etag {

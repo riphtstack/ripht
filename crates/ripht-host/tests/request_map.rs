@@ -899,7 +899,7 @@ fn verify_modern_php_projection(
         ),
     ] {
         let frame: PhpRequestFrame = serde_json::from_value(json!({
-            "version": 2,
+            "version": ripht_php_worker::PHP_REQUEST_FRAME_VERSION,
             "method": "GET",
             "protocol": protocol,
             "request_uri": "/",

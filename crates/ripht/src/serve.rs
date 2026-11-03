@@ -366,6 +366,269 @@ pub fn run_application_worker_in(
     worker.serve().map_err(ApplicationWorkerError::worker)
 }
 
+/// Marks a worker of [`DevelopmentServer`]; [`run_development_worker_in`]
+/// removes it with the other worker markers.
+const DEVELOPMENT_WORKER_ENV: &str = "RIPHT_DEVELOPMENT_WORKER";
+
+/// What a [`DevelopmentServer`] worker starts its engine with.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DevelopmentWorkerInit {
+    startup: crate::command::CommandStartup,
+    php_binary: PathBuf,
+}
+
+/// php's development server (`php -S`) on the Ripht host: `ripht run -S`.
+///
+/// Requests resolve as php's server resolves them, with an optional router
+/// first; each worker starts its engine from the `ripht run` options that
+/// started the server and inherits the server's environment, and reports
+/// `SERVER_SOFTWARE` as `PHP/<version> (Development Server)`. Each request is
+/// logged on stderr in php's format.
+#[derive(Clone, Debug)]
+pub struct DevelopmentServer {
+    address: SocketAddr,
+    document_root: PathBuf,
+    router: Option<PathBuf>,
+    server_name: Option<String>,
+    workers: NonZeroU32,
+    linked_natives: LinkedNatives,
+    init: DevelopmentWorkerInit,
+}
+
+impl DevelopmentServer {
+    /// A server on `address` for `document_root`, one worker, no router.
+    /// `startup` and `php_binary` configure each worker's engine as
+    /// [`CommandStartup::sapi_config`](crate::command::CommandStartup::sapi_config)
+    /// configures it.
+    #[must_use]
+    pub fn new(
+        address: SocketAddr,
+        document_root: impl Into<PathBuf>,
+        startup: crate::command::CommandStartup,
+        php_binary: impl Into<PathBuf>,
+    ) -> Self {
+        Self {
+            address,
+            document_root: document_root.into(),
+            router: None,
+            server_name: None,
+            workers: NonZeroU32::MIN,
+            linked_natives: LinkedNatives::new(),
+            init: DevelopmentWorkerInit {
+                startup: crate::command::CommandStartup {
+                    trace: None,
+                    ..startup
+                },
+                php_binary: php_binary.into(),
+            },
+        }
+    }
+
+    /// Runs `router` first for every request; an absolute path, or one
+    /// relative to the document root.
+    #[must_use]
+    pub fn router(mut self, router: impl Into<PathBuf>) -> Self {
+        self.router = Some(router.into());
+        self
+    }
+
+    /// Expects workers that link `registered`'s native functions, as
+    /// [`ServeBuilder::extensions`] does; the workers register them from the
+    /// same set.
+    #[must_use]
+    pub fn extensions(mut self, registered: &RegisteredExtensions) -> Self {
+        self.linked_natives.extend(registered.linked_natives());
+        self
+    }
+
+    /// The local time as php's development server writes it in its log:
+    /// `Tue Nov  3 08:23:01 2026`.
+    #[must_use]
+    pub fn log_time() -> String {
+        ripht_host::php_log_time()
+    }
+
+    /// Names `host`, the `-S` host as given, as every request's
+    /// `SERVER_NAME`; otherwise it comes from the request.
+    #[must_use]
+    pub fn server_name(mut self, host: impl Into<String>) -> Self {
+        self.server_name = Some(host.into());
+        self
+    }
+
+    /// Serves with `workers` PHP workers (`PHP_CLI_SERVER_WORKERS`).
+    #[must_use]
+    pub fn workers(mut self, workers: NonZeroU32) -> Self {
+        self.workers = workers;
+        self
+    }
+
+    /// Binds the listener and starts the workers.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed resolver, worker-command, or host lifecycle failure; a
+    /// router that is not an existing file is a resolver failure.
+    pub async fn start(self) -> Result<RunningServer, ServeError> {
+        let resolver = ServeResolver::new(
+            &self.document_root,
+            &ResolverConfig {
+                public_root: PathBuf::from("."),
+                mode: ripht_host::ServeMode::DevelopmentServer,
+                router: self.router,
+                server_name: self.server_name,
+                ..ResolverConfig::default()
+            },
+        )
+        .map_err(ServeError::resolver)?;
+        let pool = PoolConfig::builder(WorkerCount::Fixed(self.workers))
+            .request_timeout(std::time::Duration::from_secs(24 * 60 * 60))
+            .build()
+            .map_err(|error| {
+                ServeError::with_source(ServeErrorKind::Host, error.to_string(), error)
+            })?;
+        let executable = std::env::current_exe().map_err(|error| {
+            ServeError::with_source(
+                ServeErrorKind::Host,
+                format!("resolving the worker executable: {error}"),
+                error,
+            )
+        })?;
+        let extension_fingerprint = fingerprint::render(&self.linked_natives);
+        let mut commands = Vec::new();
+        for _ in 0..self.workers.get() {
+            let mut command = ripht_host::WorkerCommand::new(executable.clone())
+                .map_err(ServeError::host_runtime)?;
+            for (name, value) in std::env::vars_os() {
+                command = command.env(name, value);
+            }
+            commands.push(
+                command
+                    .env(ripht_php_worker::WORKER_ENV, ripht_php_worker::WORKER_TOKEN)
+                    .env(DEVELOPMENT_WORKER_ENV, "1")
+                    .function_tracing(false)
+                    .extension_fingerprint(&extension_fingerprint),
+            );
+        }
+
+        ripht_host::ServerBuilder::new(
+            self.address,
+            pool,
+            commands,
+            self.init,
+            resolver,
+            DevelopmentPhpAdapter::default,
+            HostRouterConfig::new(
+                NonZeroUsize::new(DEFAULT_BODY_LIMIT).expect("default body limit is nonzero"),
+            ),
+        )
+        .start()
+        .await
+        .map(RunningServer::new)
+        .map_err(ServeError::host)
+    }
+}
+
+/// The standard adapter, plus php's development-server log of each request's
+/// messages (`error_log()` and logged errors) on stderr, as
+/// `sapi_cli_server_log_message` writes them.
+#[derive(Default)]
+struct DevelopmentPhpAdapter;
+
+impl RuntimeAdapter<DynamicRequest> for DevelopmentPhpAdapter {
+    type Payload = PhpRequestPayload;
+    type Response = ();
+
+    fn project(&mut self, request: DynamicRequest) -> Result<Self::Payload, RuntimeError> {
+        project_request(request).map_err(Into::into)
+    }
+
+    fn emit(&mut self, event: &PhpResponseEvent) -> Result<(), RuntimeError> {
+        if let PhpResponseEvent::RequestDone { report, .. } = event {
+            let time = ripht_host::php_log_time();
+            let mut stderr = std::io::stderr().lock();
+            for message in &report.messages {
+                let _ = std::io::Write::write_fmt(
+                    &mut stderr,
+                    format_args!("[{time}] {}\n", message.message),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Result<Self::Response, RuntimeError> {
+        Ok(())
+    }
+}
+
+/// Whether this process is a [`DevelopmentServer`] worker; check it after
+/// [`is_worker_process`] and before [`run_application_worker_in`].
+#[must_use]
+pub fn is_development_worker() -> bool {
+    crate::is_worker_process() && std::env::var_os(DEVELOPMENT_WORKER_ENV).is_some()
+}
+
+/// Runs a [`DevelopmentServer`] worker inside an entered
+/// [`EngineProcess`](crate::advanced::extension::EngineProcess), as
+/// [`run_application_worker_in`] runs an application worker: the same
+/// markers, registered extensions, capability scope and after-request reset,
+/// with the engine configured from the server's `ripht run` options.
+///
+/// # Errors
+///
+/// As [`run_application_worker_in`].
+#[cfg(all(
+    feature = "native-functions",
+    any(target_os = "linux", target_os = "macos")
+))]
+pub fn run_development_worker_in(
+    process: &crate::extension::floor::EngineProcess,
+) -> Result<(), ApplicationWorkerError> {
+    let function_tracing = take_worker_markers()?;
+    crate::process_env::remove_while_single_threaded(&[DEVELOPMENT_WORKER_ENV])
+        .map_err(ApplicationWorkerError::environment)?;
+
+    let worker = ripht_php_worker::PhpWorker::new(move |init: DevelopmentWorkerInit| {
+        // php -S keeps PHP's own defaults for these, below php.ini and `-d`.
+        let mut base = ripht_php_sapi::SapiConfig::new();
+        base.ini_entries.retain(|(key, _)| {
+            !matches!(
+                key.as_str(),
+                "html_errors" | "output_buffering" | "implicit_flush"
+            )
+        });
+        let config = init
+            .startup
+            .sapi_config_from(base, &init.php_binary)?
+            .pretty_name("Built-in HTTP server")
+            .phpinfo_as_text(false)
+            .cli_functions(false)
+            .server_software(format!(
+                "PHP/{} (Development Server)",
+                ripht_php_sapi::PHP_VERSION
+            ))
+            .function_tracing(function_tracing);
+        process.start(config)?;
+        let runtime = ripht_php_worker::WorkerRuntimeIdentity::try_new(
+            "development-server",
+            ripht_php_sapi::PHP_VERSION,
+            Vec::new(),
+        )?;
+
+        Ok::<_, ApplicationWorkerBootstrapError>(ripht_php_worker::WorkerEngine { runtime })
+    })
+    .extension_fingerprint(fingerprint::worker_fingerprint(process.registered()));
+    let capabilities = process.capability_runtime();
+    let worker = worker.request_scope(move || capabilities.enter());
+    let worker = match process.floor() {
+        Some(floor) => worker.after_request(floor.request_reset()),
+        None => worker,
+    };
+
+    worker.serve().map_err(ApplicationWorkerError::worker)
+}
+
 /// Reads whether the host armed function tracing, then removes the worker and
 /// tracing markers from the process environment, so a process a request spawns
 /// is not taken for a worker. Returns whether tracing was armed.
@@ -1019,6 +1282,7 @@ enum ApplicationWorkerBootstrapError {
     Io(std::io::Error),
     RuntimeIdentity(ripht_php_worker::WorkerRuntimeIdentityError),
     EngineStartup(ripht_php_sapi::SapiError),
+    EngineConfig(crate::command::CommandConfigError),
     #[cfg(all(
         feature = "native-functions",
         any(target_os = "linux", target_os = "macos")
@@ -1041,6 +1305,7 @@ impl fmt::Display for ApplicationWorkerBootstrapError {
                 write!(formatter, "validating runtime identity: {error}")
             }
             Self::EngineStartup(error) => write!(formatter, "starting the PHP engine: {error}"),
+            Self::EngineConfig(error) => write!(formatter, "configuring the PHP engine: {error}"),
             #[cfg(all(
                 feature = "native-functions",
                 any(target_os = "linux", target_os = "macos")
@@ -1063,6 +1328,7 @@ impl Error for ApplicationWorkerBootstrapError {
             Self::Io(error) => Some(error),
             Self::RuntimeIdentity(error) => Some(error),
             Self::EngineStartup(error) => Some(error),
+            Self::EngineConfig(error) => Some(error),
             #[cfg(all(
                 feature = "native-functions",
                 any(target_os = "linux", target_os = "macos")
@@ -1088,6 +1354,12 @@ impl From<std::io::Error> for ApplicationWorkerBootstrapError {
 impl From<ripht_php_worker::WorkerRuntimeIdentityError> for ApplicationWorkerBootstrapError {
     fn from(error: ripht_php_worker::WorkerRuntimeIdentityError) -> Self {
         Self::RuntimeIdentity(error)
+    }
+}
+
+impl From<crate::command::CommandConfigError> for ApplicationWorkerBootstrapError {
+    fn from(error: crate::command::CommandConfigError) -> Self {
+        Self::EngineConfig(error)
     }
 }
 
@@ -1124,6 +1396,40 @@ mod tests {
     use ripht_app::{App, EnvironmentBuilder, EnvironmentSource, RuntimeIdentity};
 
     use super::*;
+
+    #[test]
+    fn the_development_log_time_is_php_s_ctime_stamp() {
+        let time = DevelopmentServer::log_time();
+        let shape: String = time
+            .chars()
+            .map(|c| match c {
+                'A'..='Z' => 'A',
+                'a'..='z' => 'a',
+                '0'..='9' => '0',
+                other => other,
+            })
+            .collect();
+        // `%e` pads a one-digit day with a space.
+        assert!(
+            ["Aaa Aaa 00 00:00:00 0000", "Aaa Aaa  0 00:00:00 0000"].contains(&shape.as_str()),
+            "{time:?}"
+        );
+    }
+
+    #[test]
+    fn an_engine_configuration_failure_names_its_cause() {
+        let error = ApplicationWorkerBootstrapError::EngineConfig(
+            crate::command::CommandConfigError::EmptyIniKey,
+        );
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "configuring the PHP engine: {}",
+                crate::command::CommandConfigError::EmptyIniKey
+            )
+        );
+        assert!(Error::source(&error).is_some());
+    }
 
     fn application_plan() -> ApplicationPlan {
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/project");

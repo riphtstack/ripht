@@ -151,7 +151,8 @@ impl AccessObserver {
             }
             PhpResponseEvent::Body { .. }
             | PhpResponseEvent::Flush
-            | PhpResponseEvent::ResponseEnd { .. } => {}
+            | PhpResponseEvent::ResponseEnd { .. }
+            | PhpResponseEvent::RouterDeclined => {}
         }
     }
 
