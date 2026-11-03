@@ -528,7 +528,7 @@ pub struct ProviderRun {
     pub scratch: PathBuf,
 }
 
-const RUN_PHP_VERSION: &str = "8.5.10";
+const RUN_PHP_VERSION: &str = "8.5.12";
 const RUN_PROVIDER_VERSION: &str = "3.0.0-alpha1+ripht.1";
 const RUN_CORE_EXTENSIONS: [&str; 12] = [
     "Core",
@@ -747,7 +747,10 @@ fn write_run_output(output: &Path) {
         serde_json::to_vec_pretty(&serde_json::json!({
             "schema-version": 1,
             "spc-version": "3.0.0-alpha1",
-            "target": {"platform": provider_platform()},
+            "target": {
+                "platform": provider_platform(),
+                "libc": cfg!(target_os = "linux").then_some("musl"),
+            },
             "packages": [
                 {"name": "php", "type": "target", "artifact": "php-src"},
                 {"name": "ext-swoole", "type": "php-extension", "artifact": null}

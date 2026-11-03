@@ -23,7 +23,7 @@ mod support;
 
 use support::{TempDirectory, tempdir};
 
-const PHP_VERSION: &str = "8.5.10";
+const PHP_VERSION: &str = "8.5.12";
 const PROVIDER_VERSION: &str = "3.0.0-alpha1+ripht.1";
 
 struct BuildFixture {
@@ -233,7 +233,10 @@ impl BuildFixture {
             serde_json::to_vec_pretty(&json!({
                 "schema-version": 1,
                 "spc-version": "3.0.0-alpha1",
-                "target": {"platform": provider_platform()},
+                "target": {
+                "platform": provider_platform(),
+                "libc": cfg!(target_os = "linux").then_some("musl"),
+            },
                 "packages": [
                     {"name": "php", "type": "target", "artifact": "php-src"},
                     {"name": "ext-swoole", "type": "php-extension", "artifact": null}
@@ -261,7 +264,7 @@ impl BuildFixture {
         let php = concat!(
             "#!/bin/sh\n",
             "printf '%s' ",
-            "'{\"php_version\":\"8.5.10\",\"sapi\":\"cli\",\"zts\":false,",
+            "'{\"php_version\":\"8.5.12\",\"sapi\":\"cli\",\"zts\":false,",
             "\"extensions\":[\"swoole\",\"Core\",\"date\",\"hash\",\"json\",",
             "\"lexbor\",\"pcre\",\"random\",\"Reflection\",\"SPL\",\"standard\",",
             "\"uri\",\"Zend OPcache\"]}'\n",

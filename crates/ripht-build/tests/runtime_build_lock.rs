@@ -76,7 +76,7 @@ fn artifact(name: &str, kind: ResolvedArtifactKind, byte: char) -> ResolvedArtif
 
 fn recipe_with_override(policy: PackageSourcePolicy) -> RuntimeRecipe {
     RuntimeRecipe::builder(
-        "8.5.10",
+        "8.5.12",
         RuntimeTargetTriple::new("aarch64-apple-darwin").unwrap(),
         ExtensionInputs::new().resolve().unwrap(),
     )
@@ -130,7 +130,7 @@ fn profile_with_extensions(
 
 #[test]
 fn lock_records_exact_source_decisions_in_canonical_order() {
-    let recipe = recipe("8.5.10");
+    let recipe = recipe("8.5.12");
     let build_lock = lock(
         &recipe,
         provider(),
@@ -175,7 +175,7 @@ fn lock_records_exact_source_decisions_in_canonical_order() {
             "        \"composer\"\n",
             "      ],\n",
             "      \"origin\": \"builtin\",\n",
-            "      \"version\": \"8.5.10\",\n",
+            "      \"version\": \"8.5.12\",\n",
             "      \"artifact\": null\n",
             "    }},\n",
             "    {{\n",
@@ -184,7 +184,7 @@ fn lock_records_exact_source_decisions_in_canonical_order() {
             "        \"baseline\"\n",
             "      ],\n",
             "      \"origin\": \"builtin\",\n",
-            "      \"version\": \"8.5.10\",\n",
+            "      \"version\": \"8.5.12\",\n",
             "      \"artifact\": null\n",
             "    }}\n",
             "  ],\n",
@@ -215,7 +215,7 @@ fn lock_records_exact_source_decisions_in_canonical_order() {
 
 #[test]
 fn lock_records_directory_tree_and_replay_archive_identities() {
-    let recipe = recipe("8.5.10");
+    let recipe = recipe("8.5.12");
     let directory = ResolvedArtifact::new_directory(
         "ext-zstd",
         ResolvedArtifactKind::Source,
@@ -262,8 +262,8 @@ fn lock_records_directory_tree_and_replay_archive_identities() {
 
 #[test]
 fn lock_refuses_another_recipe() {
-    let first = recipe("8.5.10");
-    let second = recipe("8.5.11");
+    let first = recipe("8.5.12");
+    let second = recipe("8.5.13");
     let build_lock = lock(
         &first,
         provider(),
@@ -279,7 +279,7 @@ fn lock_refuses_another_recipe() {
 
 #[test]
 fn lock_rejects_empty_duplicate_or_noncanonical_artifacts() {
-    let recipe = recipe("8.5.10");
+    let recipe = recipe("8.5.12");
     assert!(matches!(
         lock(&recipe, provider(), vec![]).unwrap_err(),
         RuntimeBuildLockCreateError::Lock(RuntimeBuildLockError::EmptyArtifacts)
@@ -323,7 +323,7 @@ fn lock_rejects_empty_duplicate_or_noncanonical_artifacts() {
 
 #[test]
 fn lock_json_rejects_unknown_and_noncanonical_fields() {
-    let recipe = recipe("8.5.10");
+    let recipe = recipe("8.5.12");
     let build_lock = lock(
         &recipe,
         provider(),
@@ -413,7 +413,7 @@ fn lock_resolution_enforces_source_policy_and_overrides() {
 
 #[test]
 fn lock_binds_the_emitted_runtime_profile() {
-    let recipe = recipe("8.5.10");
+    let recipe = recipe("8.5.12");
     let build_lock = lock(
         &recipe,
         provider(),
@@ -487,7 +487,7 @@ fn lock_binds_the_emitted_runtime_profile() {
     ));
 
     let cli_recipe = RuntimeRecipe::builder(
-        "8.5.10",
+        "8.5.12",
         recipe.target().clone(),
         recipe.extensions().clone(),
     )
@@ -517,24 +517,24 @@ fn lock_binds_the_emitted_runtime_profile() {
 
 #[test]
 fn lock_records_and_validates_the_provider_extension_closure() {
-    let recipe = recipe("8.5.10");
+    let recipe = recipe("8.5.12");
     let resolved = BuiltExtensions::new([
         BuiltExtension::builtin(
             extension_name("curl"),
             [ExtensionSource::Composer],
-            Some("8.5.10".to_string()),
+            Some("8.5.12".to_string()),
         )
         .unwrap(),
         BuiltExtension::builtin(
             extension_name("implicit_dependency"),
             [ExtensionSource::Dependency],
-            Some("8.5.10".to_string()),
+            Some("8.5.12".to_string()),
         )
         .unwrap(),
         BuiltExtension::builtin(
             extension_name("swoole"),
             [ExtensionSource::Baseline],
-            Some("8.5.10".to_string()),
+            Some("8.5.12".to_string()),
         )
         .unwrap(),
     ])
@@ -624,7 +624,7 @@ fn lock_json_rejects_prior_schema_and_duplicate_keys() {
         ));
     }
 
-    let recipe = recipe("8.5.10");
+    let recipe = recipe("8.5.12");
     let build_lock = lock(
         &recipe,
         provider(),

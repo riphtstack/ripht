@@ -505,6 +505,7 @@ pub struct sapi_module_struct {
     pub ini_entries: *const c_char,
     pub additional_functions: *const zend_function_entry,
     pub input_filter_init: Option<unsafe extern "C" fn() -> c_uint>,
+    #[cfg(php_8_5)]
     pub pre_request_init: Option<unsafe extern "C" fn() -> c_int>,
 }
 
@@ -547,6 +548,7 @@ impl Default for sapi_module_struct {
             ini_entries: std::ptr::null(),
             additional_functions: std::ptr::null(),
             input_filter_init: None,
+            #[cfg(php_8_5)]
             pre_request_init: None,
         }
     }

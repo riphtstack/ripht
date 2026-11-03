@@ -113,8 +113,14 @@ parent process environment.
 Execution requires a compatible static PHP prefix. Ripht looks at
 `RIPHT_PHP_SAPI_PREFIX`, then `$HOME/.ripht/php`, `$HOME/.local/php`, and
 `/usr/local`.
-With `RIPHT_PHP_SAPI_PREFIX` unset, `RIPHT_PHP_VERSION=8.6` links
-`$HOME/.ripht/php86` alone and `8.5` keeps the fallback order.
+With `RIPHT_PHP_SAPI_PREFIX` unset, `RIPHT_PHP_VERSION=8.4` links
+`$HOME/.ripht/php84` alone, `8.6` links `$HOME/.ripht/php86` alone, and `8.5`
+keeps the fallback order.
+
+The prefix must hold a non-thread-safe PHP 8.4, 8.5 or 8.6 at or above its
+branch's security floor (`PHP_SECURITY_FLOOR` in `ripht-runtime-manifest`):
+8.4.27, 8.5.12 and 8.6.0RC4 today. The build refuses anything older with
+`RIPHT_PHP_SECURITY_FLOOR`.
 
 ```bash
 export RIPHT_PHP_SAPI_PREFIX="$HOME/.ripht/php"
@@ -827,6 +833,37 @@ equal the reviewed pin for this host, which shows that the operator holds the
 reviewed executable and nothing about what the provider run did; the provider
 output is validated on its own. The pin cannot be replaced: the `--provider-pin`
 flag exists only in builds of `ripht-cli` with the `test-support` feature.
+
+The reviewed executable currently runs on PHP 8.4.11, below the security floor,
+so `ripht runtime build` refuses with `provider_invalid` until a reviewed
+executable on a patched PHP ships. A static prefix builds without it through
+`ripht-prefix`.
+
+### Build a static PHP prefix
+
+`ripht-prefix` (`cargo install ripht-build --features cli --bin ripht-prefix`)
+builds the prefix `ripht-php-sapi` links, and links no PHP itself. Static PHP CLI
+runs from its source tree on a patched PHP, between two `ripht-prefix` steps:
+
+```bash
+ripht-prefix craft --recipe recipe.json --staging ./sources > ./spc/craft.yml
+```
+
+```bash
+cd spc && php bin/spc craft craft.yml --no-interaction
+```
+
+```bash
+ripht-prefix stage --recipe recipe.json --workspace ./spc --provider-version "$(jq -r '."spc-version"' spc/buildroot/build-manifest.json)" --provider-source-commit "$(git -C spc rev-parse HEAD)" --provider-source-sha256 "$(git -C spc archive --format=tar HEAD | shasum -a 256 | cut -d' ' -f1)" --compiler "$(xcrun -f clang)" --sdk "$(xcrun --show-sdk-path)" --out ./php
+```
+
+`craft` refuses a recipe below the security floor and copies each digest-pinned
+source override, passed as `--source NAME=PATH`, into `--staging`. `stage`
+validates the run's output against the recipe, including the C library a Linux
+run linked, and writes the prefix with its schema-5 link plan. On Linux, pass
+`--compiler "$(command -v cc)"` and no `--sdk`. The tracked recipes in
+`.github/php-prefix/` and the `PHP prefix` workflow build the published prefixes
+this way.
 
 Ripht does not produce a worker. A worker links the same `libphp.a` as the
 generation it ships in, and nothing in this workspace links a worker against a

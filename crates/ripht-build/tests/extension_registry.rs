@@ -25,7 +25,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tempfile::{TempDir, tempdir};
 
-const PHP_VERSION: &str = "8.5.10";
+const PHP_VERSION: &str = "8.5.12";
 const PROVIDER_VERSION: &str = "3.0.0-alpha1+ripht.1";
 const DIGEST: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 const SWOOLE_ARCHIVE: &[u8] = b"swoole source";
@@ -123,7 +123,12 @@ fn write_manifest(root: &Path, packages: &Value, static_extensions: &Value) {
         serde_json::to_vec_pretty(&json!({
             "schema-version": 1,
             "spc-version": "3.0.0-alpha1",
-            "target": {"platform": host().1},
+            "target": {
+                "platform": host().1,
+                "libc": host().0.contains("-linux-").then(|| {
+                    if host().0.ends_with("-musl") { "musl" } else { "glibc" }
+                }),
+            },
             "packages": packages,
             "targets": {"php": {
                 "version": PHP_VERSION,
@@ -513,7 +518,7 @@ fn reading_one_workspace_twice_produces_identical_lock_bytes() {
     assert_eq!(first.to_json().unwrap(), reordered.to_json().unwrap());
 }
 
-/// The extensions PHP 8.5.10 reports from `get_loaded_extensions()` beyond a
+/// The extensions PHP 8.5.12 reports from `get_loaded_extensions()` beyond a
 /// provider's static closure, spelled as PHP reports them.
 const CORE_EXTENSIONS: [&str; 12] = [
     "Core",
@@ -530,7 +535,7 @@ const CORE_EXTENSIONS: [&str; 12] = [
     "Zend OPcache",
 ];
 
-/// The 53 names a real SPC-built PHP 8.5.10 CLI reported from
+/// The 53 names a real SPC-built PHP 8.5.12 CLI reported from
 /// `bin/php -n -r 'echo json_encode(get_loaded_extensions());'`.
 const MEASURED_LOADED: [&str; 53] = [
     "Core",
@@ -736,7 +741,7 @@ fn probe_inputs() -> (RuntimeRecipe, RuntimeBuildLock) {
             ResolvedArtifact::new(
                 "php-src",
                 ResolvedArtifactKind::Source,
-                "https://www.php.net/distributions/php-8.5.10.tar.xz",
+                "https://www.php.net/distributions/php-8.5.12.tar.xz",
                 DIGEST,
             )
             .unwrap(),
@@ -874,7 +879,7 @@ fn probe_accepts_the_loaded_set_measured_on_a_real_static_prefix() {
             ResolvedArtifact::new(
                 "php-src",
                 ResolvedArtifactKind::Source,
-                "https://www.php.net/distributions/php-8.5.10.tar.xz",
+                "https://www.php.net/distributions/php-8.5.12.tar.xz",
                 DIGEST,
             )
             .unwrap(),

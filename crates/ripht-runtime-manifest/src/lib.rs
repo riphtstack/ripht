@@ -9,14 +9,15 @@
 mod build_contract;
 mod link_plan_gen;
 mod php_extension;
+mod php_release;
 mod runtime_license;
 mod runtime_profile;
 
 pub use build_contract::{
     CONSUMER_LINKS_STATIC_PHP_FEATURE_ENV, LINK_PLAN, LINUX_REQUIRED_LINK_DIRECTIVES,
     LinkPlanArchive, LinkPlanInput, LinkPlanOutput, LinkPlanPlatformInputs, LinkPlanSourceInputs,
-    LinkPlanTarget, MACOS_REQUIRED_LINK_DIRECTIVES, PHP_8_6_VERSION_ID, PHP_PREFIX_ENV,
-    PHP_VERSION_ENV, PHP_VERSION_HEADER, PHP_VERSION_SELECTORS, PhpPrefix,
+    LinkPlanTarget, MACOS_REQUIRED_LINK_DIRECTIVES, PHP_8_5_VERSION_ID, PHP_8_6_VERSION_ID,
+    PHP_PREFIX_ENV, PHP_VERSION_ENV, PHP_VERSION_HEADER, PHP_VERSION_SELECTORS, PhpPrefix,
     PhpVersionSelectionError, PrefixCandidates, PrefixSelectionError, PrefixValidationError,
     REQUIRED_PHP_HEADERS, StagedLinkPlan, StaticPhpLinkOwner, ValidatedLinkPlan,
     WINDOWS_EMBED_LIBRARY, WINDOWS_REQUIRED_LINK_DIRECTIVES, WINDOWS_REQUIRED_PHP_HEADERS,
@@ -34,6 +35,10 @@ pub use link_plan_gen::{
 pub use php_extension::{
     BuiltExtension, BuiltExtensions, ExtensionArtifact, ExtensionOrigin, PhpExtensionName,
     PhpExtensionNameError,
+};
+pub use php_release::{
+    PHP_MIN_VERSION_ID, PHP_SECURITY_FLOOR, PHP_VERSION_ID_CEILING, PhpRelease, PhpReleaseError,
+    PrefixReleaseError, check_php_release, check_prefix_release, php_version, security_floor,
 };
 pub use runtime_license::{
     LicenseBundleError, LicenseManifestCreateError, LicenseManifestError, LicenseManifestJsonError,

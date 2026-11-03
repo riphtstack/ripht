@@ -994,7 +994,7 @@ fn build_publishes_a_generation_that_list_and_show_report_without_selecting_it()
         shown["data"]["generation"]["verification"]["outcome"],
         "verified"
     );
-    assert_eq!(shown["data"]["profile"]["php_version"], "8.5.10");
+    assert_eq!(shown["data"]["profile"]["php_version"], "8.5.12");
     assert!(
         shown["data"]["profile"]["extensions"]
             .as_array()

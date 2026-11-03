@@ -440,7 +440,7 @@ fn an_ordered_set_of_extension_names_answers_lookups_by_str() {
     let versions = names
         .iter()
         .cloned()
-        .zip(["8.5.10", "8.5.10", "6.0.0"])
+        .zip(["8.5.12", "8.5.12", "6.0.0"])
         .collect::<BTreeMap<_, _>>();
 
     assert_eq!(versions.get("swoole"), Some(&"6.0.0"));

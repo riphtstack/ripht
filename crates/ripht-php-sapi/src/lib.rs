@@ -216,7 +216,7 @@ pub use execution::{
 ///
 /// ```
 /// const _: () = assert!(
-///     ripht_php_sapi::PHP_VERSION_ID == 0 || ripht_php_sapi::PHP_VERSION_ID >= 80500
+///     ripht_php_sapi::PHP_VERSION_ID == 0 || ripht_php_sapi::PHP_VERSION_ID >= 80400
 /// );
 /// ```
 ///

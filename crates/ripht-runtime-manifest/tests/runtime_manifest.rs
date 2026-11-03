@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 use ripht_runtime_manifest::{
     CONSUMER_LINKS_STATIC_PHP_FEATURE_ENV, GenerateError, LINK_PLAN,
     LINUX_REQUIRED_LINK_DIRECTIVES, LinkPlanInput, MACOS_REQUIRED_LINK_DIRECTIVES, PHP_PREFIX_ENV,
-    PHP_VERSION_ENV, PHP_VERSION_SELECTORS, PhpVersionSelectionError, PrefixCandidates,
+    PHP_VERSION_ENV, PHP_VERSION_SELECTORS, PhpRelease, PhpVersionSelectionError, PrefixCandidates,
     PrefixSelectionError, PrefixValidationError, REQUIRED_PHP_HEADERS, StaticPhpLinkOwner,
     archive_name, cargo_plan, cargo_plan_from_bytes, complete_generated_platform_directives,
     docs_rs_enabled, fallback_prefixes, generate_link_plan as generate, inspect_link_plan,
@@ -320,7 +320,7 @@ fn prefix_validation_requires_complete_static_php_prefix() {
 }
 
 #[test]
-fn static_runtime_contract_requires_compiled_jit_and_swoole_stdext() {
+fn static_runtime_contract_requires_compiled_jit() {
     let prefix = prefix("static-runtime");
 
     validate_static_runtime_contract(&prefix, true).expect("static runtime contract");
@@ -343,9 +343,8 @@ fn static_runtime_contract_requires_compiled_jit_and_swoole_stdext() {
     assert!(error.contains("zend_jit.o"), "{error}");
 
     write_static_archive(&prefix, &["zend_jit.o"]);
-    let error =
-        validate_static_runtime_contract(&prefix, true).expect_err("Swoole stdext must be present");
-    assert!(error.contains("swoole_stdext.o"), "{error}");
+    validate_static_runtime_contract(&prefix, true)
+        .expect("Swoole 6.3 and later ship no stdext object");
 
     let _ = fs::remove_dir_all(prefix);
 }
@@ -354,8 +353,8 @@ fn static_runtime_contract_requires_compiled_jit_and_swoole_stdext() {
 fn static_runtime_contract_is_opt_in_for_swoole_free_builds() {
     let prefix = prefix("static-runtime-swoole-free");
 
-    // A Swoole-free runtime: the stdext object is absent.
-    write_static_archive(&prefix, &["zend_jit.o"]);
+    // A runtime without the JIT object.
+    write_static_archive(&prefix, &["swoole_stdext.o"]);
 
     // Not required (generic build / prefix consumption): accepted despite the
     // missing member — the SAPI has no Swoole dependence.
@@ -365,7 +364,7 @@ fn static_runtime_contract_is_opt_in_for_swoole_free_builds() {
     // Required (a Swoole-bundling runtime): the missing member is still refused.
     let error = validate_static_runtime_contract(&prefix, true)
         .expect_err("the Swoole runtime contract still enforces when required");
-    assert!(error.contains("swoole_stdext.o"), "{error}");
+    assert!(error.contains("zend_jit.o"), "{error}");
 
     let _ = fs::remove_dir_all(prefix);
 }
@@ -373,12 +372,13 @@ fn static_runtime_contract_is_opt_in_for_swoole_free_builds() {
 #[test]
 fn php_version_id_reads_the_prefix_version_header() {
     let prefix = prefix("php-version-id");
+    fs::remove_file(prefix.join("include/php/main/php_version.h")).expect("remove header");
     assert_eq!(php_version_id(&prefix), None);
 
-    write_php_version_header(&prefix, 80_510);
-    assert_eq!(php_version_id(&prefix), Some(80_510));
+    write_php_version_header(&prefix, "8.5.12");
+    assert_eq!(php_version_id(&prefix), Some(80_512));
 
-    write_php_version_header(&prefix, 80_600);
+    write_php_version_header(&prefix, "8.6.0RC4");
     assert_eq!(php_version_id(&prefix), Some(80_600));
 
     fs::write(
@@ -392,9 +392,9 @@ fn php_version_id_reads_the_prefix_version_header() {
 }
 
 #[test]
-fn php_8_5_static_runtime_contract_requires_swoole_stdext() {
+fn php_8_5_static_runtime_contract_accepts_swoole_with_or_without_stdext() {
     let prefix = prefix("static-runtime-8-5");
-    write_php_version_header(&prefix, 80_510);
+    write_php_version_header(&prefix, "8.5.12");
     write_php_config_contents(&prefix, b"#define HAVE_JIT 1\n#define SW_STDEXT 1\n");
 
     validate_static_runtime_contract(&prefix, true)
@@ -403,9 +403,9 @@ fn php_8_5_static_runtime_contract_requires_swoole_stdext() {
         .expect("an 8.5 prefix defining SW_STDEXT stays selectable");
 
     write_static_archive(&prefix, &["zend_jit.o"]);
-    let error = validate_static_runtime_contract(&prefix, true)
-        .expect_err("an 8.5 Swoole runtime must archive stdext");
-    assert!(error.contains("swoole_stdext.o"), "{error}");
+    write_php_config_contents(&prefix, b"#define HAVE_JIT 1\n");
+    validate_static_runtime_contract(&prefix, true)
+        .expect("an 8.5 Swoole runtime without stdext, as Swoole 6.3 builds it");
 
     let _ = fs::remove_dir_all(prefix);
 }
@@ -413,7 +413,7 @@ fn php_8_5_static_runtime_contract_requires_swoole_stdext() {
 #[test]
 fn php_8_6_static_runtime_contract_refuses_swoole_stdext() {
     let prefix = prefix("static-runtime-8-6");
-    write_php_version_header(&prefix, 80_600);
+    write_php_version_header(&prefix, "8.6.0RC4");
     write_php_config_contents(&prefix, b"#define HAVE_JIT 1\n/* #undef SW_STDEXT */\n");
 
     // The object is archived whether or not stdext is configured, so it is
@@ -444,7 +444,7 @@ fn php_8_6_static_runtime_contract_refuses_swoole_stdext() {
 #[test]
 fn prefix_selection_refuses_php_8_6_with_swoole_stdext() {
     let prefix = prefix("selection-8-6-stdext");
-    write_php_version_header(&prefix, 80_600);
+    write_php_version_header(&prefix, "8.6.0RC4");
     write_php_config_contents(&prefix, b"#define HAVE_JIT 1\n/* #undef SW_STDEXT */\n");
     validate_runtime_prefix(&prefix, "macos", "aarch64", "")
         .expect("an 8.6 prefix without stdext is selectable");
@@ -455,6 +455,131 @@ fn prefix_selection_refuses_php_8_6_with_swoole_stdext() {
     assert!(error.contains("RIPHT_STATIC_PHP_STDEXT_ENABLED"), "{error}");
 
     let _ = fs::remove_dir_all(prefix);
+}
+
+#[test]
+fn prefix_validation_refuses_php_below_the_security_floor() {
+    let prefix = prefix("security-floor");
+    validate_runtime_prefix(&prefix, "macos", "aarch64", "").expect("8.5.12 is patched");
+
+    for (version, code) in [
+        ("8.5.10", "RIPHT_PHP_SECURITY_FLOOR"),
+        ("8.5.11", "RIPHT_PHP_SECURITY_FLOOR"),
+        ("8.4.26", "RIPHT_PHP_SECURITY_FLOOR"),
+        ("8.6.0beta3", "RIPHT_PHP_SECURITY_FLOOR"),
+        ("8.3.36", "RIPHT_PHP_VERSION_OUT_OF_RANGE"),
+        ("8.7.0alpha1", "RIPHT_PHP_VERSION_OUT_OF_RANGE"),
+    ] {
+        write_php_version_header(&prefix, version);
+        let error = validate_runtime_prefix(&prefix, "macos", "aarch64", "").expect_err(version);
+        assert!(error.starts_with(code), "{version}: {error}");
+    }
+
+    for version in ["8.4.27", "8.6.0RC4", "8.6.0"] {
+        write_php_version_header(&prefix, version);
+        validate_runtime_prefix(&prefix, "macos", "aarch64", "").expect(version);
+    }
+
+    let _ = fs::remove_dir_all(prefix);
+}
+
+#[test]
+fn prefix_validation_refuses_an_unreadable_php_version() {
+    let prefix = prefix("version-unreadable");
+    fs::write(
+        prefix.join("include/php/main/php_version.h"),
+        b"#define PHP_VERSION_ID 80512\n",
+    )
+    .expect("php_version.h");
+    let error = validate_runtime_prefix(&prefix, "macos", "aarch64", "")
+        .expect_err("a prefix must declare its release");
+    assert!(error.starts_with("RIPHT_PHP_VERSION_UNREADABLE"), "{error}");
+
+    let _ = fs::remove_dir_all(prefix);
+}
+
+#[test]
+fn prefix_validation_refuses_thread_safe_php() {
+    let prefix = prefix("zts");
+    write_php_config_contents(&prefix, b"#define HAVE_JIT 1\n#define ZTS 1\n");
+    let error = validate_runtime_prefix(&prefix, "macos", "aarch64", "")
+        .expect_err("a ZTS prefix is refused");
+    assert!(error.starts_with("RIPHT_PHP_ZTS_UNSUPPORTED"), "{error}");
+
+    write_php_config_contents(&prefix, b"#define HAVE_JIT 1\n/* #undef ZTS */\n");
+    validate_runtime_prefix(&prefix, "macos", "aarch64", "").expect("non-ZTS");
+
+    let _ = fs::remove_dir_all(prefix);
+}
+
+#[test]
+fn prefix_validation_refuses_a_release_that_disagrees_with_its_version_id() {
+    let prefix = prefix("version-id-mismatch");
+    fs::write(
+        prefix.join("include/php/main/php_version.h"),
+        b"#define PHP_VERSION \"8.5.12\"\n#define PHP_VERSION_ID 80427\n",
+    )
+    .expect("php_version.h");
+    let error = validate_runtime_prefix(&prefix, "macos", "aarch64", "")
+        .expect_err("the layout selector must match the release");
+    assert!(
+        error.starts_with("RIPHT_PHP_VERSION_ID_MISMATCH"),
+        "{error}"
+    );
+
+    let _ = fs::remove_dir_all(prefix);
+}
+
+#[test]
+fn prefix_validation_refuses_thread_safe_php_however_the_define_is_spaced() {
+    let prefix = prefix("zts-spaced");
+    for config in [
+        &b"#  define ZTS 1\n"[..],
+        b"# define ZTS 1\n",
+        b"#define\tZTS 1\n",
+    ] {
+        write_php_config_contents(&prefix, config);
+        let error = validate_runtime_prefix(&prefix, "macos", "aarch64", "")
+            .expect_err("a ZTS prefix is refused");
+        assert!(error.starts_with("RIPHT_PHP_ZTS_UNSUPPORTED"), "{error}");
+    }
+
+    let _ = fs::remove_dir_all(prefix);
+}
+
+#[test]
+fn a_version_selector_refuses_a_prefix_of_another_branch() {
+    let prefix = prefix("selected-branch");
+    let selected = |version| PrefixCandidates::Selected {
+        version,
+        prefix: prefix.clone(),
+    };
+    select_php_prefix("macos", "aarch64", "", &selected("8.5")).expect("8.5.12 is an 8.5 prefix");
+
+    let error = select_php_prefix("macos", "aarch64", "", &selected("8.4"))
+        .expect_err("an 8.5 prefix never stands in for 8.4");
+    let PrefixSelectionError::SelectedInvalid { version, cause, .. } = error else {
+        panic!("{error:?}");
+    };
+    assert_eq!(version, "8.4");
+    assert!(
+        cause
+            .to_string()
+            .starts_with("RIPHT_PHP_VERSION_BRANCH_MISMATCH"),
+        "{cause}"
+    );
+
+    let _ = fs::remove_dir_all(prefix);
+}
+
+#[test]
+fn the_missing_prefix_message_names_the_security_floor() {
+    for target in ["macos", "linux", "windows"] {
+        let message = missing_prefix_message(target);
+        for (_, floor) in ripht_runtime_manifest::PHP_SECURITY_FLOOR {
+            assert!(message.contains(floor), "{target}: {message}");
+        }
+    }
 }
 
 #[test]
@@ -1152,6 +1277,24 @@ fn the_8_6_version_selector_names_one_prefix_without_fallbacks() {
 }
 
 #[test]
+fn the_8_4_version_selector_names_one_prefix_without_fallbacks() {
+    let candidates = prefix_candidates(Some("/home/dev"), Some("8.4"), None).expect("8.4");
+
+    assert_eq!(
+        candidates,
+        PrefixCandidates::Selected {
+            version: "8.4",
+            prefix: PathBuf::from("/home/dev/.ripht/php84"),
+        }
+    );
+    assert_eq!(
+        prefix_candidates(None, Some("8.4"), None),
+        Err(PhpVersionSelectionError::HomeUnset { version: "8.4" })
+    );
+    assert_eq!(PHP_VERSION_SELECTORS, ["8.4", "8.5", "8.6"]);
+}
+
+#[test]
 fn unknown_version_selectors_fail_listing_the_accepted_values() {
     for value in ["9.9", "8", "8.6.0", ""] {
         let error =
@@ -1235,6 +1378,7 @@ fn prefix(name: &str) -> PathBuf {
         fs::write(path, b"header").expect("header");
     }
     write_php_config_header(&prefix);
+    write_php_version_header(&prefix, "8.5.12");
     write_plan(&prefix, "macos", "aarch64", None);
     prefix
 }
@@ -1247,10 +1391,11 @@ fn write_php_config_header(prefix: &Path) {
     .expect("php_config.h");
 }
 
-fn write_php_version_header(prefix: &Path, version_id: u32) {
+fn write_php_version_header(prefix: &Path, version: &str) {
+    let version_id = PhpRelease::parse(version).expect("release").version_id();
     fs::write(
         prefix.join("include/php/main/php_version.h"),
-        format!("#define PHP_VERSION_ID {version_id}\n"),
+        format!("#define PHP_VERSION \"{version}\"\n#define PHP_VERSION_ID {version_id}\n"),
     )
     .expect("php_version.h");
 }
@@ -1608,6 +1753,17 @@ fn windows_plan_refuses_unix_and_undeclared_linker_inputs() {
 }
 
 #[test]
+fn windows_prefix_refuses_php_below_the_security_floor() {
+    let prefix = windows_prefix("security-floor");
+    write_php_version_header(&prefix, "8.5.10");
+    let error = validate_runtime_prefix(&prefix, "windows", "x86_64", "msvc")
+        .expect_err("8.5.10 is unpatched");
+    assert!(error.starts_with("RIPHT_PHP_SECURITY_FLOOR"), "{error}");
+
+    let _ = fs::remove_dir_all(prefix);
+}
+
+#[test]
 fn windows_prefix_requires_compiled_jit() {
     let prefix = windows_prefix("no-jit");
     write_php_config_contents(&prefix, b"#define HAVE_OPCACHE 1\n");
@@ -1762,6 +1918,7 @@ fn windows_prefix(name: &str) -> PathBuf {
         fs::write(path, b"header").expect("header");
     }
     write_php_config_header(&prefix);
+    write_php_version_header(&prefix, "8.5.12");
     write_windows_plan(&prefix, "msvc", windows_directives());
     prefix
 }

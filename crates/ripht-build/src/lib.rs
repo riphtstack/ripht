@@ -55,7 +55,8 @@ pub use provider::{
     ProviderCommandCancellation, ProviderCommandExecution, ProviderCommandExecutionError,
     ProviderCommandOutcome, ProviderCommandOutput, ProviderCommandPlan, ProviderExecutableError,
     ProviderOutputError, ProviderPlanError, StaticPhpCliBuildPlan, StaticPhpCliOutput,
-    StaticPhpCliProvider, static_php_cli_execution_target,
+    StaticPhpCliProvider, render_static_php_cli_craft, source_build_lock,
+    static_php_cli_execution_target,
 };
 pub use provider_bootstrap::{
     ProviderExecutableDisposition, ProviderExecutablePublication, ReviewedProviderAcquisitionTools,

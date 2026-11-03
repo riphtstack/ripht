@@ -5,6 +5,10 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 use serde::Deserialize;
+
+use crate::php_release::{
+    PHP_SECURITY_FLOOR, PhpRelease, PrefixReleaseError, check_prefix_release, php_version,
+};
 use sha2::{Digest, Sha256};
 
 /// Environment variable selecting the static PHP installation prefix.
@@ -13,7 +17,7 @@ pub const PHP_PREFIX_ENV: &str = "RIPHT_PHP_SAPI_PREFIX";
 /// [`PHP_PREFIX_ENV`] is unset.
 pub const PHP_VERSION_ENV: &str = "RIPHT_PHP_VERSION";
 /// The values [`PHP_VERSION_ENV`] accepts.
-pub const PHP_VERSION_SELECTORS: [&str; 2] = ["8.5", "8.6"];
+pub const PHP_VERSION_SELECTORS: [&str; 3] = ["8.4", "8.5", "8.6"];
 /// Cargo feature environment variable that transfers final link ownership.
 pub const CONSUMER_LINKS_STATIC_PHP_FEATURE_ENV: &str = "CARGO_FEATURE_CONSUMER_LINKS_STATIC_PHP";
 
@@ -176,13 +180,14 @@ pub const REQUIRED_PHP_HEADERS: [&str; 6] = [
 const PHP_CONFIG_HEADER: &str = "main/php_config.h";
 /// The header declaring `PHP_VERSION_ID`, relative to the PHP include directory.
 pub const PHP_VERSION_HEADER: &str = "main/php_version.h";
+/// The first `PHP_VERSION_ID` carrying the PHP 8.5 layouts.
+pub const PHP_8_5_VERSION_ID: u32 = 80_500;
 /// The first `PHP_VERSION_ID` carrying the PHP 8.6 layouts and runtime contract.
 pub const PHP_8_6_VERSION_ID: u32 = 80_600;
 const PHP_ARCHIVE_MAGIC: &[u8; 8] = b"!<arch>\n";
 const ARCHIVE_HEADER_LEN: u64 = 60;
 const MAX_ARCHIVE_MEMBER_NAME_LEN: usize = 4_096;
 const JIT_ARCHIVE_MEMBER: &str = "zend_jit.o";
-const STDEXT_ARCHIVE_MEMBER: &str = "swoole_stdext.o";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -453,6 +458,7 @@ pub enum PrefixSelectionError {
 
 /// Failure while validating one static PHP prefix.
 #[derive(Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum PrefixValidationError {
     /// `lib/libphp.a` is absent or is not a regular file.
     MissingStaticLibrary,
@@ -465,6 +471,15 @@ pub enum PrefixValidationError {
     /// The compiled JIT or Swoole stdext contract for the prefix's PHP version
     /// is invalid.
     StaticRuntimeContract(String),
+    /// The prefix's PHP is unsupported, unpatched, or thread-safe.
+    PhpRelease(PrefixReleaseError),
+    /// A [`PHP_VERSION_ENV`] selector named a prefix holding another branch.
+    BranchMismatch {
+        /// The selected branch.
+        selected: &'static str,
+        /// The release the prefix holds.
+        found: PhpRelease,
+    },
     /// No target-supported link-plan source is available.
     LinkPlanSource(String),
     /// A plan derived from `php-config` failed schema validation.
@@ -492,6 +507,12 @@ impl std::fmt::Display for PrefixValidationError {
                 headers.join(", include/php/")
             ),
             Self::StaticRuntimeContract(detail) => formatter.write_str(detail),
+            Self::PhpRelease(error) => error.fmt(formatter),
+            Self::BranchMismatch { selected, found } => write!(
+                formatter,
+                "RIPHT_PHP_VERSION_BRANCH_MISMATCH: {PHP_VERSION_ENV}={selected} selected a \
+                 prefix holding PHP {found}"
+            ),
             Self::LinkPlanSource(detail) => formatter.write_str(detail),
             Self::InvalidDerivedLinkPlan(detail) => {
                 write!(formatter, "RIPHT_LINK_PLAN_INVALID: derived plan {detail}")
@@ -627,8 +648,8 @@ impl std::error::Error for PhpVersionSelectionError {}
 
 /// Resolves which prefixes a build may link.
 ///
-/// An explicit prefix wins over any selector. `8.6` names `~/.ripht/php86`
-/// alone. `8.5` and an unset selector search [`fallback_prefixes`], or
+/// An explicit prefix wins over any selector. `8.4` names `~/.ripht/php84`
+/// alone and `8.6` names `~/.ripht/php86` alone. `8.5` and an unset selector search [`fallback_prefixes`], or
 /// `/usr/local` alone when `home` is unknown.
 pub fn prefix_candidates(
     home: Option<&str>,
@@ -644,12 +665,16 @@ pub fn prefix_candidates(
             || vec![PathBuf::from("/usr/local")],
             |home| fallback_prefixes(home).to_vec(),
         ))),
-        Some("8.6") => {
-            let version = "8.6";
+        Some(selector @ ("8.4" | "8.6")) => {
+            let (version, directory) = if selector == "8.4" {
+                ("8.4", "php84")
+            } else {
+                ("8.6", "php86")
+            };
             let home = home.ok_or(PhpVersionSelectionError::HomeUnset { version })?;
             Ok(PrefixCandidates::Selected {
                 version,
-                prefix: PathBuf::from(home).join(".ripht").join("php86"),
+                prefix: PathBuf::from(home).join(".ripht").join(directory),
             })
         }
         Some(other) => Err(PhpVersionSelectionError::Unsupported(other.to_string())),
@@ -664,6 +689,8 @@ fn validate_php_prefix_result(
 ) -> Result<PhpPrefix, PrefixValidationError> {
     if target_os == "windows" {
         validate_windows_prefix(prefix)?;
+        check_prefix_release(prefix, &WINDOWS_CONFIG_HEADERS)
+            .map_err(PrefixValidationError::PhpRelease)?;
     } else {
         if !regular_file(&prefix.join(UNIX_STATIC_LIBRARY)) {
             return Err(PrefixValidationError::MissingStaticLibrary);
@@ -671,6 +698,8 @@ fn validate_php_prefix_result(
         if php_include_dir(prefix).is_none() {
             return Err(PrefixValidationError::MissingHeaders);
         }
+        check_prefix_release(prefix, &[PHP_CONFIG_HEADER])
+            .map_err(PrefixValidationError::PhpRelease)?;
         // Prefix consumption/selection carries no recipe, and the SAPI does not
         // depend on Swoole/stdext/JIT — a usable prefix needs only libphp.a, the
         // headers, and a link plan. The Swoole runtime requirements are enforced
@@ -880,13 +909,23 @@ pub fn select_php_prefix(
             )
         }
         PrefixCandidates::Selected { version, prefix } => {
-            validate_php_prefix_result(prefix, target_os, target_arch, target_env).map_err(
-                |cause| PrefixSelectionError::SelectedInvalid {
-                    version,
-                    prefix: prefix.clone(),
-                    cause,
-                },
-            )
+            let invalid = |cause| PrefixSelectionError::SelectedInvalid {
+                version,
+                prefix: prefix.clone(),
+                cause,
+            };
+            let selected = validate_php_prefix_result(prefix, target_os, target_arch, target_env)
+                .map_err(invalid)?;
+            match php_version(prefix).as_deref().and_then(PhpRelease::parse) {
+                Some(found) if found.branch() == *version => Ok(selected),
+                Some(found) => Err(invalid(PrefixValidationError::BranchMismatch {
+                    selected: version,
+                    found,
+                })),
+                None => Err(invalid(PrefixValidationError::PhpRelease(
+                    PrefixReleaseError::VersionUnreadable(prefix.clone()),
+                ))),
+            }
         }
         PrefixCandidates::Fallbacks(prefixes) => prefixes
             .iter()
@@ -908,6 +947,7 @@ must be x86_64-pc-windows-msvc with -C target-feature=+crt-static.";
 
 /// Builds the diagnostic shown when no fallback prefix is usable.
 pub fn missing_prefix_message(target_os: &str) -> String {
+    let floor = security_floor_requirement();
     if target_os == "windows" {
         return format!(
             "Could not locate a static PHP build to link against.\n\
@@ -918,6 +958,7 @@ pub fn missing_prefix_message(target_os: &str) -> String {
              \n\
              Set {PHP_PREFIX_ENV} to a prefix containing:\n\
              {WINDOWS_PREFIX_REQUIREMENTS}\n\
+             {floor}\n\
              \n\
              See README.md \"Getting a PHP prefix\"."
         );
@@ -944,12 +985,23 @@ pub fn missing_prefix_message(target_os: &str) -> String {
          - lib/*.a (the archives PHP was linked against)\n\
          - include/php/\n\
          {directive_source}\n\
+         {floor}\n\
          \n\
          macOS may derive linker directives from bin/php-config. Linux requires\n\
          the staged current-name schema-5 plan.\n\
          \n\
          See README.md \"Getting a PHP prefix\"."
     )
+}
+
+/// The release every prefix must hold, as one requirement line.
+fn security_floor_requirement() -> String {
+    let floors = PHP_SECURITY_FLOOR
+        .iter()
+        .map(|(_, floor)| *floor)
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("- a non-thread-safe PHP at or above its branch's security floor: {floors}")
 }
 
 /// Explains a prefix that was named explicitly but cannot be used.
@@ -1282,8 +1334,8 @@ pub fn validate_runtime_prefix(
 /// Returns the `PHP_VERSION_ID` declared by the prefix's `main/php_version.h`.
 ///
 /// `None` when the prefix has no complete include directory, no version header,
-/// or no parsable `#define PHP_VERSION_ID` line. Callers treat `None` as a
-/// pre-8.6 prefix, so a fixture prefix without the header keeps the 8.5 rules.
+/// or no parsable `#define PHP_VERSION_ID` line. Prefix selection refuses such a
+/// prefix; [`validate_static_runtime_contract`] alone treats `None` as pre-8.6.
 pub fn php_version_id(prefix: &Path) -> Option<u32> {
     let header = php_include_dir(prefix)?.join(PHP_VERSION_HEADER);
     let text = fs::read_to_string(header).ok()?;
@@ -1305,13 +1357,14 @@ pub fn php_version_id(prefix: &Path) -> Option<u32> {
 ///
 /// | PHP version | Required with `require_swoole_runtime` | Refused for every caller |
 /// |---|---|---|
-/// | below 8.6, or no version header | `HAVE_JIT 1`, `zend_jit.o`, `swoole_stdext.o` | nothing |
+/// | below 8.6, or no version header | `HAVE_JIT 1`, `zend_jit.o` | nothing |
 /// | 8.6 and later | `HAVE_JIT 1`, `zend_jit.o` | a `#define SW_STDEXT` line |
 ///
-/// With stdext compiled in, PHP 8.6 crashes entering a Swoole coroutine, so an
-/// 8.6 prefix defining `SW_STDEXT` is refused even when the Swoole runtime is
-/// not required. Stdext is detected by its configured macro, not its object:
-/// `swoole_stdext.o` is archived whether or not `SW_STDEXT` is defined.
+/// Swoole 6.3 removed stdext, so no runtime requires it. With stdext compiled
+/// in, PHP 8.6 crashes entering a Swoole coroutine, so an 8.6 prefix defining
+/// `SW_STDEXT` is refused even when the Swoole runtime is not required. Stdext
+/// is detected by its configured macro, not its object: `swoole_stdext.o` is
+/// archived whether or not `SW_STDEXT` is defined.
 ///
 /// The remaining requirements are opt-in via `require_swoole_runtime`.
 /// `ripht-php-sapi` has no runtime dependence on Swoole, stdext, or JIT — those
@@ -1380,20 +1433,11 @@ pub fn validate_static_runtime_contract(
     }
 
     let archive_path = prefix.join("lib/libphp.a");
-    let members = archive_members(&archive_path)?;
-    let required: &[&str] = if php_8_6.is_some() {
-        &[JIT_ARCHIVE_MEMBER]
-    } else {
-        &[JIT_ARCHIVE_MEMBER, STDEXT_ARCHIVE_MEMBER]
-    };
-
-    for required in required {
-        if !members.contains(*required) {
-            return Err(format!(
-                "RIPHT_STATIC_PHP_ARCHIVE_MEMBER_MISSING: {} must contain {required}",
-                archive_path.display()
-            ));
-        }
+    if !archive_members(&archive_path)?.contains(JIT_ARCHIVE_MEMBER) {
+        return Err(format!(
+            "RIPHT_STATIC_PHP_ARCHIVE_MEMBER_MISSING: {} must contain {JIT_ARCHIVE_MEMBER}",
+            archive_path.display()
+        ));
     }
 
     Ok(())

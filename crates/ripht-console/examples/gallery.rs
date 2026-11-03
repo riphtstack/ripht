@@ -52,7 +52,7 @@ fn gallery() -> Vec<Element> {
             Some("build"),
             [
                 ("version", "0.3.0-beta.1"),
-                ("php", "8.5.10"),
+                ("php", "8.5.12"),
                 ("target", "aarch64-apple-darwin"),
             ],
         ),
@@ -66,10 +66,10 @@ fn gallery() -> Vec<Element> {
                 vec![Text::new("swoole"), Text::new("6.0.2"), Text::new("2.1M")],
                 vec![
                     Text::new("pdo_mysql"),
-                    Text::new("8.5.10"),
+                    Text::new("8.5.12"),
                     Text::new("0.4M"),
                 ],
-                vec![Text::new("opcache"), Text::new("8.5.10"), Text::new("1.2M")],
+                vec![Text::new("opcache"), Text::new("8.5.12"), Text::new("1.2M")],
             ],
             hidden: 4,
         },

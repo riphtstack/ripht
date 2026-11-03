@@ -17,9 +17,13 @@
 //!
 //! Configure which PHP build to use via environment variables:
 //! - `RIPHT_PHP_SAPI_PREFIX` - Path to PHP build root; wins over any selector
-//! - `RIPHT_PHP_VERSION` - `8.6` links `~/.ripht/php86` and fails when it is
-//!   unusable; `8.5` or unset searches the fallbacks below; any other value
-//!   fails
+//! - `RIPHT_PHP_VERSION` - `8.4` links `~/.ripht/php84` and `8.6` links
+//!   `~/.ripht/php86`, failing when that prefix is unusable; `8.5` or unset
+//!   searches the fallbacks below; any other value fails
+//!
+//! Every prefix must declare a supported PHP release (8.4, 8.5 or 8.6) at or
+//! above its branch's security floor (`PHP_SECURITY_FLOOR` in
+//! `ripht-runtime-manifest`), built non-thread-safe.
 //!
 //! If neither names a prefix, the build script checks these fallback locations
 //! (`HOME` is `%USERPROFILE%` on a Windows host that leaves `HOME` unset):
@@ -49,13 +53,13 @@ use std::path::{Path, PathBuf};
 
 use ripht_runtime_manifest::{
     CONSUMER_LINKS_STATIC_PHP_FEATURE_ENV, LINK_PLAN, LinkPlanInput,
-    LinkPlanOutput, PHP_8_6_VERSION_ID, PHP_PREFIX_ENV, PHP_VERSION_ENV,
-    PHP_VERSION_HEADER, PhpPrefix, PrefixSelectionError, PrefixValidationError,
-    StaticPhpLinkOwner, cargo_plan_from_bytes, docs_rs_enabled,
-    generate_link_plan, invalid_prefix_message, missing_prefix_message,
-    php_include_dir, php_static_library, php_version_id, prefix_candidates,
-    sapi_shim_defines, select_php_prefix, selected_prefix_message,
-    windows_crt_static_required,
+    LinkPlanOutput, PHP_8_5_VERSION_ID, PHP_8_6_VERSION_ID, PHP_PREFIX_ENV,
+    PHP_VERSION_ENV, PHP_VERSION_HEADER, PhpPrefix, PrefixSelectionError,
+    PrefixValidationError, StaticPhpLinkOwner, cargo_plan_from_bytes,
+    check_prefix_release, docs_rs_enabled, generate_link_plan,
+    invalid_prefix_message, missing_prefix_message, php_include_dir,
+    php_static_library, php_version_id, prefix_candidates, sapi_shim_defines,
+    select_php_prefix, selected_prefix_message, windows_crt_static_required,
 };
 
 /// The most nodes one request's trace can hold.
@@ -107,6 +111,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed={REQUIRE_BINDGEN_ENV}");
     println!("cargo:rustc-check-cfg=cfg(bindgen_available)");
     println!("cargo:rustc-check-cfg=cfg(php_linked)");
+    println!("cargo:rustc-check-cfg=cfg(php_8_5)");
     println!("cargo:rustc-check-cfg=cfg(php_8_6)");
 
     let link_owner = StaticPhpLinkOwner::from_consumer_feature(
@@ -187,8 +192,9 @@ fn require_windows_msvc_static_crt(target_env: &str) {
     }
 }
 
-/// Emits `cfg(php_8_6)` when the prefix's headers declare PHP 8.6 or later, so
-/// the hand-declared layouts in `sapi/ffi.rs` follow the headers being linked.
+/// Emits `cfg(php_8_5)` and `cfg(php_8_6)` for the prefix's PHP branch, so the
+/// hand-declared layouts in `sapi/ffi.rs` follow the headers being linked, and
+/// refuses a PHP release below its branch's security floor or built thread-safe.
 ///
 /// Every PHP prefix ships `main/php_version.h`. A prefix whose header is missing
 /// or declares no `PHP_VERSION_ID` fails the build: choosing a layout without it
@@ -211,6 +217,16 @@ fn emit_php_version_cfg(prefix: &Path) {
         );
     };
 
+    if let Err(error) = check_prefix_release(
+        prefix,
+        &["main/php_config.h", "main/config.w32.h"],
+    ) {
+        panic!("{error}");
+    }
+
+    if version_id >= PHP_8_5_VERSION_ID {
+        println!("cargo:rustc-cfg=php_8_5");
+    }
     if version_id >= PHP_8_6_VERSION_ID {
         println!("cargo:rustc-cfg=php_8_6");
     }

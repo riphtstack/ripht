@@ -268,13 +268,13 @@ pub async fn collect_static_php_cli_platform_inputs(
     execution: &StaticPhpCliPlatformExecution,
 ) -> Result<StaticPhpCliPlatformInputs, StaticPhpCliPlatformError> {
     match (target.os(), target.environment(), &tools.kind) {
-        (Some("linux"), Some("musl"), PlatformToolKind::Linux { compiler }) => {
+        (Some("linux"), Some("gnu" | "musl"), PlatformToolKind::Linux { compiler }) => {
             collect_linux_inputs(compiler)
         }
         (Some("macos"), None, PlatformToolKind::MacOs { compiler, sdk }) => {
             collect_macos_inputs(compiler, sdk, execution).await
         }
-        (Some("linux"), Some("musl"), PlatformToolKind::MacOs { .. })
+        (Some("linux"), Some("gnu" | "musl"), PlatformToolKind::MacOs { .. })
         | (Some("macos"), None, PlatformToolKind::Linux { .. }) => {
             Err(StaticPhpCliPlatformError::ToolTargetMismatch {
                 target: target.triple().to_string(),
@@ -2336,7 +2336,20 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let compiler = root.path().join("compiler");
         write_executable(&compiler, b"compiler");
-        let unsupported = RuntimeTargetTriple::new("x86_64-unknown-linux-gnu").unwrap();
+        for linux in ["x86_64-unknown-linux-gnu", "x86_64-unknown-linux-musl"] {
+            let inputs = collect_static_php_cli_platform_inputs(
+                &RuntimeTargetTriple::new(linux).unwrap(),
+                &StaticPhpCliPlatformTools::linux(&compiler).unwrap(),
+                &execution(),
+            )
+            .await
+            .unwrap();
+            assert!(
+                matches!(inputs, StaticPhpCliPlatformInputs::Linux { .. }),
+                "{linux}"
+            );
+        }
+        let unsupported = RuntimeTargetTriple::new("x86_64-pc-windows-msvc").unwrap();
         let unsupported_error = collect_static_php_cli_platform_inputs(
             &unsupported,
             &StaticPhpCliPlatformTools::linux(&compiler).unwrap(),

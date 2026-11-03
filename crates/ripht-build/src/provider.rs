@@ -1019,49 +1019,7 @@ impl StaticPhpCliProvider {
     ) -> Result<RuntimeBuildLock, ProviderOutputError> {
         self.validate().map_err(ProviderPlanError::Executable)?;
         self.validate_recipe_target(recipe)?;
-        let recipe_sha256 = recipe
-            .sha256()
-            .map_err(ProviderOutputError::RecipeIdentity)?;
-        if output.recipe_sha256 != recipe_sha256 {
-            return Err(ProviderOutputError::RecipeMismatch);
-        }
-        if output.provider_version != self.pin.version()
-            && output.provider_version != reviewed_upstream_version(self.pin.version())
-        {
-            return Err(ProviderOutputError::ProviderVersionMismatch {
-                expected: self.pin.version().to_string(),
-                found: output.provider_version,
-            });
-        }
-        if output.php_version != recipe.php_version() {
-            return Err(ProviderOutputError::PhpVersionMismatch {
-                expected: recipe.php_version().to_string(),
-                found: output.php_version,
-            });
-        }
-        if output.target != *recipe.target() {
-            return Err(ProviderOutputError::TargetMismatch {
-                expected: recipe.target().triple().to_string(),
-                found: output.target.triple().to_string(),
-            });
-        }
-
-        let php_source = output
-            .artifacts
-            .iter()
-            .find(|artifact| artifact.name() == "php-src")
-            .ok_or(ProviderOutputError::MissingPhpSource)?;
-        if php_source.kind() != ResolvedArtifactKind::Source {
-            return Err(ProviderOutputError::PhpSourceNotSource);
-        }
-
-        RuntimeBuildLock::new_with_resolved_extensions(
-            recipe,
-            self.pin.clone(),
-            output.resolved_extensions,
-            output.artifacts,
-        )
-        .map_err(ProviderOutputError::BuildLock)
+        source_build_lock(recipe, output, self.pin.clone())
     }
 
     fn validate_recipe_target(&self, recipe: &RuntimeRecipe) -> Result<(), ProviderPlanError> {
@@ -1480,10 +1438,10 @@ fn validate_provider_name(value: &str) -> Result<(), ProviderPlanError> {
     Ok(())
 }
 
-fn stage_source_archives(
+fn check_source_archive_names(
     recipe: &RuntimeRecipe,
     archives: &BTreeMap<String, PathBuf>,
-) -> Result<(StagedSourceArchives, BTreeMap<String, String>), ProviderPlanError> {
+) -> Result<(), ProviderPlanError> {
     if let Some(name) = recipe
         .source_overrides()
         .keys()
@@ -1497,6 +1455,14 @@ fn stage_source_archives(
     {
         return Err(ProviderPlanError::UnexpectedSourceArchive { name: name.clone() });
     }
+    Ok(())
+}
+
+fn stage_source_archives(
+    recipe: &RuntimeRecipe,
+    archives: &BTreeMap<String, PathBuf>,
+) -> Result<(StagedSourceArchives, BTreeMap<String, String>), ProviderPlanError> {
+    check_source_archive_names(recipe, archives)?;
 
     let directory = tempfile::Builder::new()
         .prefix("ripht-provider-sources-")
@@ -1865,8 +1831,8 @@ fn file_url(path: &Path) -> Result<String, ProviderPlanError> {
 
 /// Returns the Static PHP CLI execution target for this compiled host.
 ///
-/// Linux provider execution follows the binary's compiled libc environment,
-/// even though the emitted PHP runtime always targets musl.
+/// Linux provider execution follows the binary's compiled libc environment;
+/// a reviewed provider's runtime targets musl.
 pub fn static_php_cli_execution_target() -> Result<RuntimeTargetTriple, ProviderExecutableError> {
     let triple = match (
         std::env::consts::ARCH,
@@ -2611,6 +2577,95 @@ pub enum ProviderOutputError {
     BuildLock(#[from] RuntimeBuildLockCreateError),
 }
 
+/// Renders the Static PHP CLI craft manifest for `recipe` without a provider
+/// executable, for a provider that runs from its source tree.
+///
+/// Each digest-pinned source override is copied from `archives` into
+/// `staging`, an existing directory the caller keeps until the run ends,
+/// verified against the recipe's digest, and named in the manifest by its
+/// staged path.
+pub fn render_static_php_cli_craft(
+    recipe: &RuntimeRecipe,
+    archives: &BTreeMap<String, PathBuf>,
+    staging: &Path,
+) -> Result<String, ProviderPlanError> {
+    check_source_archive_names(recipe, archives)?;
+    let staging = fs::canonicalize(staging).map_err(|source| ProviderPlanError::SourceIo {
+        operation: "resolve source staging directory",
+        path: staging.to_path_buf(),
+        source,
+    })?;
+    let mut locations = BTreeMap::new();
+    for (name, source) in recipe.source_overrides() {
+        let suffix = source_archive_suffix(source.location()).ok_or_else(|| {
+            ProviderPlanError::UnsupportedSourceArchiveFormat {
+                name: name.clone(),
+                location: source.location().to_string(),
+            }
+        })?;
+        let staged = staging.join(format!("{name}{suffix}"));
+        stage_source_archive(&archives[name], &staged, name, source.sha256())?;
+        locations.insert(name.clone(), file_url(&staged)?);
+    }
+    Ok(render_craft(recipe, &locations))
+}
+
+/// Binds the output of one Static PHP CLI run to `provider` without invoking a
+/// pinned executable, as when the provider runs from its source tree.
+///
+/// `provider` names the source the run used: its version must be the one the
+/// run recorded, and its digest identifies that source tree. Every other check
+/// [`StaticPhpCliProvider::build_lock`] applies to the output applies here.
+pub fn source_build_lock(
+    recipe: &RuntimeRecipe,
+    output: StaticPhpCliOutput,
+    provider: ProviderPin,
+) -> Result<RuntimeBuildLock, ProviderOutputError> {
+    let recipe_sha256 = recipe
+        .sha256()
+        .map_err(ProviderOutputError::RecipeIdentity)?;
+    if output.recipe_sha256 != recipe_sha256 {
+        return Err(ProviderOutputError::RecipeMismatch);
+    }
+    if output.provider_version != provider.version()
+        && output.provider_version != reviewed_upstream_version(provider.version())
+    {
+        return Err(ProviderOutputError::ProviderVersionMismatch {
+            expected: provider.version().to_string(),
+            found: output.provider_version,
+        });
+    }
+    if output.php_version != recipe.php_version() {
+        return Err(ProviderOutputError::PhpVersionMismatch {
+            expected: recipe.php_version().to_string(),
+            found: output.php_version,
+        });
+    }
+    if output.target != *recipe.target() {
+        return Err(ProviderOutputError::TargetMismatch {
+            expected: recipe.target().triple().to_string(),
+            found: output.target.triple().to_string(),
+        });
+    }
+
+    let php_source = output
+        .artifacts
+        .iter()
+        .find(|artifact| artifact.name() == "php-src")
+        .ok_or(ProviderOutputError::MissingPhpSource)?;
+    if php_source.kind() != ResolvedArtifactKind::Source {
+        return Err(ProviderOutputError::PhpSourceNotSource);
+    }
+
+    RuntimeBuildLock::new_with_resolved_extensions(
+        recipe,
+        provider,
+        output.resolved_extensions,
+        output.artifacts,
+    )
+    .map_err(ProviderOutputError::BuildLock)
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -2903,7 +2958,7 @@ mod tests {
         )
         .unwrap();
         let recipe = RuntimeRecipe::builder(
-            "8.5.10",
+            "8.5.12",
             runtime_target.clone(),
             ExtensionInputs::new().resolve().unwrap(),
         )
@@ -2922,7 +2977,7 @@ mod tests {
         let output = StaticPhpCliOutput::new_validated(
             recipe.sha256().unwrap(),
             "3.0.0-alpha1+ripht.1",
-            "8.5.10",
+            "8.5.12",
             runtime_target.clone(),
             BuiltExtensions::default(),
             vec![artifact.clone()],
@@ -2943,7 +2998,7 @@ mod tests {
         let replay_output = StaticPhpCliOutput::new_validated(
             recipe.sha256().unwrap(),
             "3.0.0-alpha1+ripht.1",
-            "8.5.10",
+            "8.5.12",
             runtime_target.clone(),
             BuiltExtensions::default(),
             vec![artifact.clone()],
@@ -2961,7 +3016,7 @@ mod tests {
         let replay_output = StaticPhpCliOutput::new_validated(
             recipe.sha256().unwrap(),
             "3.0.0-alpha1+ripht.1",
-            "8.5.10",
+            "8.5.12",
             runtime_target.clone(),
             changed_closure,
             vec![artifact.clone()],
@@ -2974,7 +3029,7 @@ mod tests {
         ));
 
         let another_recipe = RuntimeRecipe::builder(
-            "8.5.10",
+            "8.5.12",
             runtime_target.clone(),
             ExtensionInputs::new().resolve().unwrap(),
         )
@@ -2984,7 +3039,7 @@ mod tests {
         let output = StaticPhpCliOutput::new_validated(
             recipe.sha256().unwrap(),
             "3.0.0-alpha1+ripht.1",
-            "8.5.10",
+            "8.5.12",
             runtime_target,
             BuiltExtensions::default(),
             vec![artifact],
@@ -3024,7 +3079,7 @@ mod tests {
         )
         .unwrap();
         let recipe = RuntimeRecipe::builder(
-            "8.5.10",
+            "8.5.12",
             runtime_target.clone(),
             ExtensionInputs::new().resolve().unwrap(),
         )
@@ -3093,7 +3148,7 @@ mod tests {
         let replay_output = StaticPhpCliOutput::new_validated(
             recipe.sha256().unwrap(),
             "3.0.0-alpha1",
-            "8.5.10",
+            "8.5.12",
             runtime_target,
             BuiltExtensions::default(),
             vec![

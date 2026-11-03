@@ -5,7 +5,7 @@
 use ripht_host::{PhpExtensionName, WorkerRuntimeIdentity};
 
 fn wire_accepts(name: &str) -> bool {
-    WorkerRuntimeIdentity::try_new("fingerprint", "8.5.10", vec![name.to_string()]).is_ok()
+    WorkerRuntimeIdentity::try_new("fingerprint", "8.5.12", vec![name.to_string()]).is_ok()
 }
 
 fn corpus() -> Vec<String> {

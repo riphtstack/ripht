@@ -26,6 +26,13 @@
 #include <windows.h>
 #endif
 
+#ifdef ZTS
+#error "RIPHT_PHP_ZTS_UNSUPPORTED: the engine requires a non-thread-safe PHP build"
+#endif
+#if PHP_VERSION_ID < 80400 || PHP_VERSION_ID >= 80700
+#error "RIPHT_PHP_VERSION_OUT_OF_RANGE: PHP 8.4, 8.5 or 8.6 is required"
+#endif
+
 /* The MSVC CRT spells the POSIX descriptor calls with a leading underscore. */
 #ifdef PHP_WIN32
 #define ripht_dup _dup
@@ -568,9 +575,16 @@ static zend_resource *ripht_register_stream_constant(
     Z_CONSTANT_FLAGS(constant.value) = 0;
     constant.name = zend_string_init_interned(name, name_length, 0);
 
+#if PHP_VERSION_ID >= 80500
     if (zend_register_constant(&constant) == NULL) {
         return NULL;
     }
+#else
+    /* Before 8.5 the registration returns zend_result, not the constant. */
+    if (zend_register_constant(&constant) != SUCCESS) {
+        return NULL;
+    }
+#endif
 
     return resource;
 }

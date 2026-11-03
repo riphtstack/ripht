@@ -4,7 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use ripht_runtime_manifest::{
-    ResolvedExtensions, RuntimeTargetTriple, RuntimeTargetTripleError, ThreadModel,
+    PhpReleaseError, ResolvedExtensions, RuntimeTargetTriple, RuntimeTargetTripleError,
+    ThreadModel, check_php_release,
 };
 use serde::de::{self, Deserializer};
 use serde::{Deserialize, Serialize};
@@ -606,8 +607,9 @@ impl RuntimeRecipeBuilder {
     }
 }
 
-/// `major.minor.patch`, where the patch may carry PHP's own prerelease suffix (`8.6.0beta3`,
-/// `8.6.0RC1`): the form `PHP_VERSION` reports, with no separator before the suffix.
+/// `major.minor.patch`, where the patch may carry PHP's own prerelease suffix (`8.6.0RC4`):
+/// the form `PHP_VERSION` reports, with no separator before the suffix. The release must also
+/// meet its branch's security floor.
 fn validate_version(value: &str) -> Result<(), RuntimeRecipeError> {
     let components = value.split('.').collect::<Vec<_>>();
     let valid = components.len() == 3
@@ -620,6 +622,7 @@ fn validate_version(value: &str) -> Result<(), RuntimeRecipeError> {
             value: value.to_string(),
         });
     }
+    check_php_release(value).map_err(RuntimeRecipeError::UnpatchedPhp)?;
     Ok(())
 }
 
@@ -723,6 +726,7 @@ fn validate_sha256(field: &'static str, name: &str, value: &str) -> Result<(), R
 
 /// Invalid or noncanonical runtime-recipe data.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum RuntimeRecipeError {
     /// A required current-schema field is missing.
     #[error("missing required runtime recipe field {field}")]
@@ -739,6 +743,9 @@ pub enum RuntimeRecipeError {
         /// Rejected value.
         value: String,
     },
+    /// The PHP release is unsupported or predates its branch's security floor.
+    #[error(transparent)]
+    UnpatchedPhp(PhpReleaseError),
     /// No SAPI was requested.
     #[error("runtime recipe must request at least one SAPI")]
     MissingSapi,

@@ -1813,6 +1813,7 @@ version = "0.3.0-beta.1"
 dependencies = [
  "cap-fs-ext",
  "cap-std",
+ "clap",
  "flate2",
  "libc",
  "processkit",

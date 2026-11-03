@@ -63,15 +63,18 @@ location the build searches in order:
 3. `/usr/local`
 
 With `RIPHT_PHP_SAPI_PREFIX` unset, `RIPHT_PHP_VERSION` selects by PHP
-version: `8.6` links `~/.ripht/php86` and fails when that prefix is unusable,
-`8.5` searches the list above, and any other value fails. An explicit
+version: `8.4` links `~/.ripht/php84` and `8.6` links `~/.ripht/php86`, each
+failing when that prefix is unusable; `8.5` searches the list above, and any
+other value fails. An explicit
 `RIPHT_PHP_SAPI_PREFIX` wins over `RIPHT_PHP_VERSION`.
 
 Fallback locations are considered usable only when the archive, required PHP
 headers, and target-specific linker-input source produce a valid plan.
 Incomplete fallback locations are skipped so a later complete location can be
 selected. An explicit `RIPHT_PHP_SAPI_PREFIX` that is incomplete fails
-immediately. ZTS builds are unsupported.
+immediately. ZTS builds are refused (`RIPHT_PHP_ZTS_UNSUPPORTED`), and so is a
+PHP release below its branch's security floor (`RIPHT_PHP_SECURITY_FLOOR`):
+8.4.27, 8.5.12 and 8.6.0RC4 today, raised with every PHP security release.
 
 Archive-bearing linker directives in the plan use the platform's native
 force-load form: macOS `-Wl,-force_load,<archive>` or the ordered GNU sequence

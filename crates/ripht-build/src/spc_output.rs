@@ -58,6 +58,15 @@ pub fn read_static_php_cli_output(
             found: platform.to_string(),
         });
     }
+    if let Some(expected) = expected_libc(recipe) {
+        let found = manifest.pointer("/target/libc").and_then(Value::as_str);
+        if found != Some(expected) {
+            return Err(StaticPhpCliOutputReadError::LibcMismatch {
+                expected,
+                found: found.map(str::to_string),
+            });
+        }
+    }
     let php_version = pointer_string(&manifest, "/targets/php/version", &manifest_path)?;
     let selected_extensions = validate_php_target(recipe, &manifest, &manifest_path)?;
     let packages = manifest
@@ -462,6 +471,15 @@ fn select_record<'a>(
         artifact: artifact.to_string(),
         platform: platform.to_string(),
     })
+}
+
+/// The C library a Linux recipe's run must have linked, as Static PHP CLI names it.
+fn expected_libc(recipe: &RuntimeRecipe) -> Option<&'static str> {
+    match (recipe.target().os(), recipe.target().environment()) {
+        (Some("linux"), Some("gnu")) => Some("glibc"),
+        (Some("linux"), Some("musl")) => Some("musl"),
+        _ => None,
+    }
 }
 
 fn provider_platform(recipe: &RuntimeRecipe) -> Result<&'static str, StaticPhpCliOutputReadError> {
@@ -1180,6 +1198,7 @@ fn io_error(
 
 /// Failure while reading immutable identities from Static PHP CLI output.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum StaticPhpCliOutputReadError {
     /// The canonical recipe identity could not be computed.
     #[error("could not compute runtime recipe identity: {0}")]
@@ -1233,6 +1252,14 @@ pub enum StaticPhpCliOutputReadError {
         expected: String,
         /// Manifest platform.
         found: String,
+    },
+    /// A Linux run linked another C library than the recipe's target names.
+    #[error("Static PHP CLI output libc mismatch: expected {expected:?}, found {found:?}")]
+    LibcMismatch {
+        /// The libc the recipe's target requires.
+        expected: &'static str,
+        /// The libc the build manifest recorded, if any.
+        found: Option<String>,
     },
     /// The build manifest repeats one artifact identity.
     #[error("Static PHP CLI build manifest repeats artifact {artifact:?}")]

@@ -2,7 +2,9 @@
 
 use std::collections::BTreeMap;
 
-use ripht_runtime_manifest::{LicenseManifestError, ProviderPin, RuntimeTargetTriple};
+use ripht_runtime_manifest::{
+    LicenseManifestError, PhpReleaseError, ProviderPin, RuntimeTargetTriple, check_php_release,
+};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -124,6 +126,7 @@ pub fn reviewed_static_php_cli_provider(
         });
     }
     validate_source_commit(&catalog.source.commit)?;
+    check_php_release(&catalog.micro_version).map_err(ReviewedProviderError::UnpatchedMicro)?;
 
     validate_digest(
         "source.composer_lock_sha256",
@@ -267,6 +270,7 @@ struct TargetRecord {
 
 /// Failure to load a reviewed Static PHP CLI provider identity.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum ReviewedProviderError {
     /// The embedded catalog is not valid JSON.
     #[error("reviewed provider catalog is invalid: {0}")]
@@ -285,6 +289,10 @@ pub enum ReviewedProviderError {
         /// Observed provider identifier.
         found: String,
     },
+    /// The PHP micro runtime that executes the provider predates its branch's
+    /// security floor.
+    #[error("reviewed provider runs an unpatched PHP micro runtime: {0}")]
+    UnpatchedMicro(PhpReleaseError),
     /// The reviewed source commit is not one exact lowercase Git object ID.
     #[error("reviewed provider source commit is not a canonical 40-character object ID")]
     InvalidSourceCommit,

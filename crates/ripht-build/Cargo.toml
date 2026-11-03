@@ -11,8 +11,16 @@ documentation = "https://docs.rs/ripht-build"
 keywords = ["php", "runtime", "build", "ripht"]
 categories = ["development-tools::build-utils"]
 
+[[bin]]
+name = "ripht-prefix"
+required-features = ["cli"]
+
+[features]
+cli = ["dep:clap", "tokio/rt"]
+
 [dependencies]
 cap-fs-ext.workspace = true
+clap = { workspace = true, optional = true }
 cap-std.workspace = true
 flate2.workspace = true
 libc.workspace = true

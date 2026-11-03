@@ -580,6 +580,6 @@ mod tests {
 
         assert!(error.starts_with("php-runtime: --php-version"), "{error}");
         assert!(error.contains("RIPHT_PHP_VERSION_UNSUPPORTED"), "{error}");
-        assert!(error.contains("8.5, 8.6"), "{error}");
+        assert!(error.contains("8.4, 8.5, 8.6"), "{error}");
     }
 }

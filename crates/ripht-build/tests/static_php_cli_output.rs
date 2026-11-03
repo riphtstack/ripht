@@ -2,10 +2,11 @@ use std::fs;
 use std::path::Path;
 
 use ripht_build::{
-    BuildSapi, PackageSourcePolicy, ResolvedArtifactKind, ResolvedArtifactRepresentation,
-    RuntimeRecipe, StaticPhpCliOutputReadError, read_static_php_cli_output,
+    BuildSapi, PackageSourcePolicy, ProviderOutputError, ResolvedArtifactKind,
+    ResolvedArtifactRepresentation, RuntimeRecipe, StaticPhpCliOutputReadError,
+    read_static_php_cli_output, source_build_lock,
 };
-use ripht_runtime_manifest::{ExtensionInputs, RuntimeTargetTriple};
+use ripht_runtime_manifest::{ExtensionInputs, ProviderPin, RuntimeTargetTriple};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use tempfile::tempdir;
@@ -47,7 +48,7 @@ fn zlib_extensions() -> ripht_runtime_manifest::ResolvedExtensions {
 
 fn recipe(policy: PackageSourcePolicy) -> RuntimeRecipe {
     RuntimeRecipe::builder(
-        "8.5.10",
+        "8.5.12",
         RuntimeTargetTriple::new(host().0).unwrap(),
         zlib_extensions(),
     )
@@ -62,6 +63,11 @@ fn fixture(root: &Path, duplicate: bool) {
 }
 
 fn fixture_for_platform(root: &Path, duplicate: bool, platform: &str) {
+    let libc = platform.starts_with("linux-").then_some("musl");
+    fixture_for_target(root, duplicate, platform, libc);
+}
+
+fn fixture_for_target(root: &Path, duplicate: bool, platform: &str, libc: Option<&str>) {
     fs::create_dir_all(root.join("buildroot")).unwrap();
     fs::create_dir_all(root.join("downloads")).unwrap();
     let mut packages = vec![
@@ -77,10 +83,10 @@ fn fixture_for_platform(root: &Path, duplicate: bool, platform: &str) {
         serde_json::to_vec_pretty(&json!({
             "schema-version": 1,
             "spc-version": "3.0.0-alpha1",
-            "target": {"platform": platform},
+            "target": {"platform": platform, "libc": libc},
             "packages": packages,
             "targets": {"php": {
-                "version":"8.5.10",
+                "version":"8.5.12",
                 "thread-safety":"nts",
                 "sapis":["embed"],
                 "extensions": {
@@ -115,7 +121,7 @@ fn fixture_for_platform(root: &Path, duplicate: bool, platform: &str) {
                 "source": {
                     "cache_type":"archive",
                     "filename":"php.tar.xz",
-                    "version":"8.5.10",
+                    "version":"8.5.12",
                     "config":{"domain":"https://www.php.net"},
                     "downloader":"StaticPHP\\Artifact\\Downloader\\Type\\PhpRelease"
                 },
@@ -161,7 +167,7 @@ fn linux_gnu_provider_output_validates_a_musl_runtime_recipe() {
     let workspace = tempdir().unwrap();
     fixture_for_platform(workspace.path(), false, "linux-x86_64");
     let recipe = RuntimeRecipe::builder(
-        "8.5.10",
+        "8.5.12",
         RuntimeTargetTriple::new("x86_64-unknown-linux-musl").unwrap(),
         zlib_extensions(),
     )
@@ -176,6 +182,43 @@ fn linux_gnu_provider_output_validates_a_musl_runtime_recipe() {
 }
 
 #[test]
+fn a_linux_recipe_requires_the_libc_the_run_recorded() {
+    let recipe = |triple: &str| {
+        RuntimeRecipe::builder(
+            "8.5.12",
+            RuntimeTargetTriple::new(triple).unwrap(),
+            zlib_extensions(),
+        )
+        .sapi(BuildSapi::Embed)
+        .package_source_policy(PackageSourcePolicy::SourceOnly)
+        .build()
+        .unwrap()
+    };
+    for (triple, libc, accepted) in [
+        ("x86_64-unknown-linux-gnu", Some("glibc"), true),
+        ("x86_64-unknown-linux-gnu", Some("musl"), false),
+        ("x86_64-unknown-linux-gnu", None, false),
+        ("x86_64-unknown-linux-musl", Some("musl"), true),
+        ("x86_64-unknown-linux-musl", Some("glibc"), false),
+    ] {
+        let workspace = tempdir().unwrap();
+        fixture_for_target(workspace.path(), false, "linux-x86_64", libc);
+        let result = read_static_php_cli_output(&recipe(triple), workspace.path());
+        if accepted {
+            assert_eq!(result.unwrap().target().triple(), triple);
+        } else {
+            assert!(
+                matches!(
+                    result,
+                    Err(StaticPhpCliOutputReadError::LibcMismatch { .. })
+                ),
+                "{triple} {libc:?}: {result:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn output_uses_exact_manifest_artifacts_and_resolution_policy() {
     let workspace = tempdir().unwrap();
     fixture(workspace.path(), false);
@@ -185,7 +228,7 @@ fn output_uses_exact_manifest_artifacts_and_resolution_policy() {
             .unwrap();
 
     assert_eq!(output.provider_version(), "3.0.0-alpha1");
-    assert_eq!(output.php_version(), "8.5.10");
+    assert_eq!(output.php_version(), "8.5.12");
     assert_eq!(
         output
             .resolved_extensions()
@@ -206,6 +249,50 @@ fn output_uses_exact_manifest_artifacts_and_resolution_policy() {
         output.artifacts()[1].location(),
         "https://github.com/static-php/package-bin"
     );
+}
+
+#[test]
+fn a_source_run_binds_its_output_to_the_named_source() {
+    let workspace = tempdir().unwrap();
+    fixture(workspace.path(), false);
+    let recipe = recipe(PackageSourcePolicy::PreferBinary);
+    let read = || read_static_php_cli_output(&recipe, workspace.path()).unwrap();
+    let pin = |version: &str| {
+        ProviderPin::new(
+            "static-php-cli",
+            version,
+            recipe.target().clone(),
+            "e".repeat(64),
+        )
+        .unwrap()
+    };
+
+    let lock = source_build_lock(&recipe, read(), pin("3.0.0-alpha1")).unwrap();
+    assert_eq!(lock.provider(), &pin("3.0.0-alpha1"));
+    assert_eq!(lock.artifacts()[0].name(), "php-src");
+    lock.validate_recipe(&recipe).unwrap();
+
+    let commit = "47643b0d7cb79e875d82b77706671ea1cdfcc3c4";
+    let from_source = source_build_lock(
+        &recipe,
+        read(),
+        pin(&format!("3.0.0-alpha1+source.{commit}")),
+    )
+    .unwrap();
+    assert!(from_source.provider().version().ends_with(commit));
+
+    assert!(matches!(
+        source_build_lock(&recipe, read(), pin("3.0.0-alpha2")),
+        Err(ProviderOutputError::ProviderVersionMismatch { .. })
+    ));
+    let other = RuntimeRecipe::builder("8.5.13", recipe.target().clone(), zlib_extensions())
+        .sapi(BuildSapi::Embed)
+        .build()
+        .unwrap();
+    assert!(matches!(
+        source_build_lock(&other, read(), pin("3.0.0-alpha1")),
+        Err(ProviderOutputError::RecipeMismatch)
+    ));
 }
 
 #[test]
@@ -267,7 +354,7 @@ fn source_override_restores_declared_provenance_after_local_staging() {
     fixture(workspace.path(), false);
     let source = b"zlib source";
     let recipe = RuntimeRecipe::builder(
-        "8.5.10",
+        "8.5.12",
         RuntimeTargetTriple::new(host().0).unwrap(),
         zlib_extensions(),
     )
@@ -339,7 +426,7 @@ fn output_requires_every_recipe_selection() {
     let workspace = tempdir().unwrap();
     fixture(workspace.path(), false);
     let recipe = RuntimeRecipe::builder(
-        "8.5.10",
+        "8.5.12",
         RuntimeTargetTriple::new(host().0).unwrap(),
         zlib_extensions(),
     )
@@ -409,7 +496,7 @@ fn output_accepts_and_records_implicit_static_dependencies() {
     )
     .unwrap();
     let selected_recipe = RuntimeRecipe::builder(
-        "8.5.10",
+        "8.5.12",
         RuntimeTargetTriple::new(host().0).unwrap(),
         ExtensionInputs {
             baseline: vec!["zlib".into()],

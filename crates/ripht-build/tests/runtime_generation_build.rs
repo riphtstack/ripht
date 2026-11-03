@@ -27,7 +27,7 @@ use ripht_runtime_manifest::{
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
-const PHP_VERSION: &str = "8.5.10";
+const PHP_VERSION: &str = "8.5.12";
 const PROVIDER_VERSION: &str = "3.0.0-alpha1+ripht.1";
 const CORE_EXTENSIONS: [&str; 12] = [
     "Core",
@@ -338,7 +338,10 @@ fn write_provider_output(workspace: &Path) {
         serde_json::to_vec_pretty(&json!({
             "schema-version": 1,
             "spc-version": "3.0.0-alpha1",
-            "target": {"platform": provider_platform()},
+            "target": {
+                "platform": provider_platform(),
+                "libc": cfg!(target_os = "linux").then_some("musl"),
+            },
             "packages": [
                 {"name": "php", "type": "target", "artifact": "php-src"},
                 {"name": "ext-swoole", "type": "php-extension", "artifact": null}

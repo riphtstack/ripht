@@ -20,7 +20,7 @@ const DIGEST: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789
 
 /// The extensions PHP reports from `get_loaded_extensions()` beyond a
 /// provider's static closure on every version, spelled as PHP reports them.
-const CORE_EXTENSIONS: [&str; 10] = [
+const CORE_EXTENSIONS: [&str; 9] = [
     "Core",
     "date",
     "hash",
@@ -30,11 +30,10 @@ const CORE_EXTENSIONS: [&str; 10] = [
     "Reflection",
     "SPL",
     "standard",
-    "Zend OPcache",
 ];
 
-/// The two names PHP 8.5 reports in addition.
-const PHP_8_5_EXTENSIONS: [&str; 2] = ["lexbor", "uri"];
+/// The names PHP 8.5 reports in addition: OPcache is built into every 8.5 PHP.
+const PHP_8_5_EXTENSIONS: [&str; 3] = ["lexbor", "uri", "Zend OPcache"];
 
 /// A stand-in `bin/php` that prints one probe result for `version` listing
 /// exactly `loaded`.
@@ -50,7 +49,7 @@ fn probe_script_for(version: &str, loaded: &[&str]) -> String {
     )
 }
 
-/// A stand-in `bin/php` for PHP 8.5.10 that lists `extensions` plus the core set.
+/// A stand-in `bin/php` for PHP 8.5.12 that lists `extensions` plus the core set.
 fn probe_script(extensions: &[&str]) -> String {
     let loaded = extensions
         .iter()
@@ -59,11 +58,11 @@ fn probe_script(extensions: &[&str]) -> String {
         .copied()
         .collect::<Vec<_>>();
 
-    probe_script_for("8.5.10", &loaded)
+    probe_script_for("8.5.12", &loaded)
 }
 
 fn recipe(target: &str) -> RuntimeRecipe {
-    recipe_for("8.5.10", target)
+    recipe_for("8.5.12", target)
 }
 
 fn recipe_for(version: &str, target: &str) -> RuntimeRecipe {
@@ -156,7 +155,7 @@ impl Fixture {
         .unwrap();
         fs::write(
             buildroot.join("include/php/main/php_version.h"),
-            "#define PHP_VERSION \"8.5.10\"\n",
+            "#define PHP_VERSION \"8.5.12\"\n",
         )
         .unwrap();
         for header in REQUIRED_PHP_HEADERS {
@@ -439,7 +438,7 @@ fn proves_runtime_extensions_and_compiled_configuration() {
     fs::write(buildroot.join("bin/php"), probe_script(&["curl"])).unwrap();
     fs::set_permissions(buildroot.join("bin/php"), fs::Permissions::from_mode(0o755)).unwrap();
     let recipe = RuntimeRecipe::builder(
-        "8.5.10",
+        "8.5.12",
         RuntimeTargetTriple::new("aarch64-apple-darwin").unwrap(),
         ExtensionInputs {
             baseline: vec!["curl".to_string()],
@@ -511,8 +510,74 @@ fn materialize_with_probe(
     )
 }
 
+fn materialize_mbregex_with_probe(
+    probe: &str,
+) -> Result<StaticPhpCliPrefix, StaticPhpCliPrefixError> {
+    let fixture = Fixture::new("-Lplaceholder -lphp -lz -lstdc++ -lz -pthread");
+    let buildroot = fixture.workspace.join("buildroot");
+    let config = fs::read_to_string(buildroot.join("bin/php-config")).unwrap();
+    fs::write(
+        buildroot.join("bin/php-config"),
+        config.replace("-Lplaceholder", &format!("-L{}/lib", buildroot.display())),
+    )
+    .unwrap();
+    fs::write(
+        buildroot.join("bin/php"),
+        format!("#!/bin/sh\nprintf '%s' '{probe}'\n"),
+    )
+    .unwrap();
+    fs::set_permissions(buildroot.join("bin/php"), fs::Permissions::from_mode(0o755)).unwrap();
+    let recipe = RuntimeRecipe::builder(
+        "8.5.12",
+        RuntimeTargetTriple::new("x86_64-unknown-linux-musl").unwrap(),
+        ExtensionInputs {
+            baseline: vec!["mbregex".into(), "mbstring".into()],
+            composer_required: vec![],
+            explicit_additions: vec![],
+        }
+        .resolve()
+        .unwrap(),
+    )
+    .sapi(BuildSapi::Cli)
+    .sapi(BuildSapi::Embed)
+    .build()
+    .unwrap();
+
+    materialize_static_php_cli_prefix(
+        &recipe,
+        &build_lock(&recipe),
+        &fixture.workspace,
+        &fixture.destination("prefix"),
+        &StaticPhpCliPlatformInputs::Linux {
+            compiler_sha256: DIGEST.to_string(),
+        },
+    )
+}
+
 #[test]
-fn the_probe_expects_lexbor_and_uri_from_php_8_5_and_not_before() {
+fn a_build_option_extension_is_proven_by_its_function_not_a_module() {
+    let names = CORE_EXTENSIONS
+        .iter()
+        .chain(PHP_8_5_EXTENSIONS.iter())
+        .chain(["mbstring"].iter())
+        .map(|name| format!("\"{name}\""))
+        .collect::<Vec<_>>()
+        .join(",");
+    let probe = |mb_ereg: bool| {
+        format!(
+            r#"{{"php_version":"8.5.12","sapi":"cli","zts":false,"extensions":[{names}],"functions":{{"mb_ereg":{mb_ereg}}}}}"#
+        )
+    };
+
+    materialize_mbregex_with_probe(&probe(true)).unwrap();
+    assert!(matches!(
+        materialize_mbregex_with_probe(&probe(false)),
+        Err(StaticPhpCliPrefixError::MissingRuntimeExtension { extension }) if extension == "mbregex"
+    ));
+}
+
+#[test]
+fn the_probe_expects_lexbor_uri_and_opcache_from_php_8_5_and_not_before() {
     let core = CORE_EXTENSIONS.to_vec();
     let with_8_5 = core
         .iter()
@@ -520,16 +585,16 @@ fn the_probe_expects_lexbor_and_uri_from_php_8_5_and_not_before() {
         .copied()
         .collect::<Vec<_>>();
 
-    materialize_with_probe("8.4.10", &core).unwrap();
-    materialize_with_probe("8.5.10", &with_8_5).unwrap();
+    materialize_with_probe("8.4.27", &core).unwrap();
+    materialize_with_probe("8.5.12", &with_8_5).unwrap();
 
     assert!(matches!(
-        materialize_with_probe("8.4.10", &with_8_5),
+        materialize_with_probe("8.4.27", &with_8_5),
         Err(StaticPhpCliPrefixError::UnexpectedRuntimeExtension { extension })
             if extension == "lexbor"
     ));
     assert!(matches!(
-        materialize_with_probe("8.5.10", &core),
+        materialize_with_probe("8.5.12", &core),
         Err(StaticPhpCliPrefixError::MissingRuntimeExtension { extension })
             if extension == "lexbor"
     ));

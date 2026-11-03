@@ -24,7 +24,7 @@ impl Fixture {
     fn new() -> Self {
         let target = RuntimeTargetTriple::new(host_target()).unwrap();
         let recipe = RuntimeRecipe::builder(
-            "8.5.10",
+            "8.5.12",
             target.clone(),
             ExtensionInputs::new().resolve().unwrap(),
         )
@@ -48,7 +48,7 @@ impl Fixture {
         let profile = RuntimeProfileMetadata::new(
             "sha256:runtime",
             build_lock.sha256().unwrap(),
-            "8.5.10",
+            "8.5.12",
             RuntimeSapi::Embed,
             ThreadModel::Nts,
             target,
@@ -347,7 +347,7 @@ fn import_rejects_foreign_profile_and_existing_destination() {
     let foreign_profile = RuntimeProfileMetadata::new(
         "sha256:runtime",
         "f".repeat(64),
-        "8.5.10",
+        "8.5.12",
         RuntimeSapi::Embed,
         ThreadModel::Nts,
         RuntimeTargetTriple::new(host_target()).unwrap(),

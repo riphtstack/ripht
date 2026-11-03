@@ -1,6 +1,6 @@
 //! Static PHP CLI buildroot materialization.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, Read, Seek, Write};
@@ -48,25 +48,22 @@ const DEFAULT_RUNTIME_PROBE_OUTPUT_LIMIT_BYTES: usize = 1024 * 1024;
 /// prefix removed. These are the fixed core set of the PHP source tree, present
 /// whatever the provider selects. Observed on PHP 8.5.10 with
 /// `bin/php -n -r 'echo json_encode(get_loaded_extensions());'`: 53 loaded
-/// names, which are these 10 plus [`PHP_8_5_CORE_LOADED_EXTENSIONS`] plus a
+/// names, which are these 9, plus [`PHP_8_5_CORE_LOADED_EXTENSIONS`], plus a
 /// 41-name provider closure.
 ///
 /// - `core`: the Zend engine module, reported as `Core`.
 /// - `date`, `hash`, `json`, `pcre`, `random`, `spl`, `standard`: extensions
 ///   reported under these names by every observed build.
 /// - `reflection`: reported as `Reflection`.
-/// - `opcache`: the Zend extension reported as `Zend OPcache`; the static
-///   runtime contract compiles it in (`HAVE_JIT 1`, `zend_jit.o`).
 ///
 /// The embed SAPI's own `ripht` module (`ripht_module.c`) is not listed: the
 /// embed engine registers it, and this probe executes the CLI binary, which
 /// never reports it.
-const CORE_LOADED_EXTENSIONS: [&str; 10] = [
+const CORE_LOADED_EXTENSIONS: [&str; 9] = [
     "core",
     "date",
     "hash",
     "json",
-    "opcache",
     "pcre",
     "random",
     "reflection",
@@ -75,13 +72,14 @@ const CORE_LOADED_EXTENSIONS: [&str; 10] = [
 ];
 
 /// Extensions PHP 8.5 reports in addition to [`CORE_LOADED_EXTENSIONS`]: the
-/// Lexbor library extension and the URI extension. Neither exists before 8.5.
-const PHP_8_5_CORE_LOADED_EXTENSIONS: [&str; 2] = ["lexbor", "uri"];
+/// Lexbor library extension, the URI extension, and OPcache, which 8.5 builds
+/// into every PHP. Before 8.5 a recipe lists `opcache` like any extension.
+const PHP_8_5_CORE_LOADED_EXTENSIONS: [&str; 3] = ["lexbor", "opcache", "uri"];
 
 /// The extensions a `bin/php` of `php_version` reports beyond the static closure.
 ///
 /// Measured on PHP 8.5.10 and on 8.6.0beta3, which report the same set. Versions
-/// before 8.5 get the shared core set, which is that measurement minus the two
+/// before 8.5 get the shared core set, which is that measurement minus the three
 /// names 8.5 added; it was not measured on any 8.4 build. Later versions get the
 /// same set, unmeasured, so a build that reports another name fails with
 /// [`StaticPhpCliPrefixError::UnexpectedRuntimeExtension`] until the set is
@@ -1871,7 +1869,7 @@ fn validate_target(
             StaticPhpCliPlatformInputs::MacOs { .. }
         ) | (
             Some("linux"),
-            Some("musl"),
+            Some("gnu" | "musl"),
             StaticPhpCliPlatformInputs::Linux { .. }
         )
     );
@@ -2760,7 +2758,14 @@ struct RuntimeProbe {
     sapi: String,
     zts: bool,
     extensions: Vec<String>,
+    #[serde(default)]
+    functions: BTreeMap<String, bool>,
 }
+
+/// Extensions a provider builds into another module instead of a module of
+/// their own: each with the module that carries it and a function only it
+/// defines.
+const BUILD_OPTION_EXTENSIONS: [(&str, &str, &str); 1] = [("mbregex", "mbstring", "mb_ereg")];
 
 fn validate_runtime_executable(
     recipe: &RuntimeRecipe,
@@ -2775,7 +2780,7 @@ fn validate_runtime_executable(
         &[
             "-n",
             "-r",
-            "echo json_encode(['php_version' => PHP_VERSION, 'sapi' => PHP_SAPI, 'zts' => PHP_ZTS, 'extensions' => get_loaded_extensions()], JSON_THROW_ON_ERROR);",
+            "echo json_encode(['php_version' => PHP_VERSION, 'sapi' => PHP_SAPI, 'zts' => PHP_ZTS, 'extensions' => get_loaded_extensions(), 'functions' => ['mb_ereg' => function_exists('mb_ereg')]], JSON_THROW_ON_ERROR);",
         ],
         execution,
     )?;
@@ -2805,12 +2810,22 @@ fn validate_runtime_executable(
                 .to_ascii_lowercase()
         })
         .collect::<BTreeSet<_>>();
-    let expected = build_lock
+    let mut expected = build_lock
         .resolved_extensions()
         .iter()
         .map(|extension| extension.name().as_str())
         .chain(core_loaded_extensions(recipe.php_version()))
         .collect::<BTreeSet<_>>();
+    for (option, module, function) in BUILD_OPTION_EXTENSIONS {
+        if expected.remove(option) {
+            if probe.functions.get(function) != Some(&true) {
+                return Err(StaticPhpCliPrefixError::MissingRuntimeExtension {
+                    extension: option.to_string(),
+                });
+            }
+            expected.insert(module);
+        }
+    }
     if let Some(missing) = expected.iter().find(|name| !loaded.contains(**name)) {
         return Err(StaticPhpCliPrefixError::MissingRuntimeExtension {
             extension: (*missing).to_string(),
@@ -3199,7 +3214,7 @@ fn copy_verified_executable(
 
 /// Whether a build's own resolved extension set includes Swoole.
 ///
-/// The static-runtime contract (`zend_jit.o` / `swoole_stdext.o` / `HAVE_JIT`)
+/// The static-runtime contract (`zend_jit.o` / `HAVE_JIT`)
 /// is a product-runtime concern, so a build enforces it only when it is
 /// actually building Swoole in. A recipe that declares `swoole` keeps the
 /// contract; a lean recipe that omits it is validated Swoole-free.
@@ -4126,21 +4141,21 @@ mod core_extension_tests {
     }
 
     #[test]
-    fn php_before_8_5_has_neither_lexbor_nor_uri() {
+    fn php_before_8_5_has_neither_lexbor_nor_uri_nor_builtin_opcache() {
         for version in ["8.4.1", "8.4.99", "8.0.0", "7.4.33"] {
             let names = core_loaded_extensions(version);
 
-            assert_eq!(names.len(), 10, "{version}");
+            assert_eq!(names.len(), 9, "{version}");
             assert!(!names.contains(&"lexbor"), "{version}");
             assert!(!names.contains(&"uri"), "{version}");
-            assert!(names.contains(&"opcache"), "{version}");
+            assert!(!names.contains(&"opcache"), "{version}");
         }
     }
 
     #[test]
     fn a_version_that_is_not_numeric_gets_the_older_set() {
         for version in ["", "8", "eight.five.0", "8.x.0"] {
-            assert_eq!(core_loaded_extensions(version).len(), 10, "{version:?}");
+            assert_eq!(core_loaded_extensions(version).len(), 9, "{version:?}");
         }
     }
 }
