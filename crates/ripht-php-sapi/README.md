@@ -146,15 +146,14 @@ truncation through `FunctionTrace::dropped`.
 | `serde` | yes | Serde implementations on request/report types |
 | `http` | yes | `http`-crate interop (`WebRequest::from_http_parts`, `from_http_request`) |
 | `tracing` | no | Instrumentation via the `tracing` crate |
-| `consumer-links-static-php` | no | Hands final static-PHP link-plan emission to the consuming binary |
 
 `default = ["serde", "http"]`. Hosts that disable default features keep the
 full execution surface; they lose only the integrations above.
 
 Final binaries that must preserve their own platform-specific archive ordering
-enable `consumer-links-static-php`. The consumer must then emit the complete
-validated static-PHP link plan itself; Ripht still builds and links its SAPI
-shim.
+build with `RIPHT_PHP_SAPI_LINK_OWNER=consumer` (unset or `ripht` keeps the
+default). The consumer must then emit the complete validated static-PHP link
+plan itself; Ripht still builds and links its SAPI shim.
 
 ## Quick start
 

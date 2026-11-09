@@ -18,8 +18,9 @@ pub const PHP_PREFIX_ENV: &str = "RIPHT_PHP_SAPI_PREFIX";
 pub const PHP_VERSION_ENV: &str = "RIPHT_PHP_VERSION";
 /// The values [`PHP_VERSION_ENV`] accepts.
 pub const PHP_VERSION_SELECTORS: [&str; 3] = ["8.4", "8.5", "8.6"];
-/// Cargo feature environment variable that transfers final link ownership.
-pub const CONSUMER_LINKS_STATIC_PHP_FEATURE_ENV: &str = "CARGO_FEATURE_CONSUMER_LINKS_STATIC_PHP";
+/// Environment variable naming who emits the static-PHP link plan: `ripht`
+/// (the default when unset) or `consumer`.
+pub const LINK_OWNER_ENV: &str = "RIPHT_PHP_SAPI_LINK_OWNER";
 
 /// Returns preprocessor definitions required by the SAPI shim on a target OS.
 ///
@@ -422,9 +423,19 @@ pub enum StaticPhpLinkOwner {
 }
 
 impl StaticPhpLinkOwner {
-    /// Resolves link ownership from the consumer feature state.
-    pub const fn from_consumer_feature(enabled: bool) -> Self {
-        if enabled { Self::Consumer } else { Self::Ripht }
+    /// Resolves link ownership from the value of [`LINK_OWNER_ENV`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the reason when the value is neither `ripht` nor `consumer`.
+    pub fn from_env_value(value: Option<&str>) -> Result<Self, String> {
+        match value {
+            None | Some("ripht") => Ok(Self::Ripht),
+            Some("consumer") => Ok(Self::Consumer),
+            Some(other) => Err(format!(
+                "{LINK_OWNER_ENV} must be `ripht` or `consumer`, not {other:?}"
+            )),
+        }
     }
 
     /// Returns the stable Cargo metadata value for this owner.

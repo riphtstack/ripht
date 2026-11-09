@@ -477,12 +477,12 @@ pub mod advanced {
 
         #[cfg(any(feature = "build-contract", feature = "runtime-bundle"))]
         pub use ripht_runtime_manifest::{
-            CONSUMER_LINKS_STATIC_PHP_FEATURE_ENV, GenerateError, LINK_PLAN,
-            LINUX_REQUIRED_LINK_DIRECTIVES, LinkPlanArchive, LinkPlanInput, LinkPlanOutput,
-            LinkPlanPlatformInputs, LinkPlanSourceInputs, LinkPlanTarget,
-            MACOS_REQUIRED_LINK_DIRECTIVES, PHP_MIN_VERSION_ID, PHP_PREFIX_ENV, PHP_SECURITY_FLOOR,
-            PHP_VERSION_ENV, PHP_VERSION_ID_CEILING, PHP_VERSION_SELECTORS, PhpConfigQueryError,
-            PhpPrefix, PhpRelease, PhpReleaseError, PhpVersionSelectionError, PrefixCandidates,
+            GenerateError, LINK_OWNER_ENV, LINK_PLAN, LINUX_REQUIRED_LINK_DIRECTIVES,
+            LinkPlanArchive, LinkPlanInput, LinkPlanOutput, LinkPlanPlatformInputs,
+            LinkPlanSourceInputs, LinkPlanTarget, MACOS_REQUIRED_LINK_DIRECTIVES,
+            PHP_MIN_VERSION_ID, PHP_PREFIX_ENV, PHP_SECURITY_FLOOR, PHP_VERSION_ENV,
+            PHP_VERSION_ID_CEILING, PHP_VERSION_SELECTORS, PhpConfigQueryError, PhpPrefix,
+            PhpRelease, PhpReleaseError, PhpVersionSelectionError, PrefixCandidates,
             PrefixReleaseError, PrefixSelectionError, PrefixValidationError, REQUIRED_PHP_HEADERS,
             StagedLinkPlan, StaticPhpLinkOwner, ValidatedLinkPlan, cargo_plan,
             cargo_plan_from_bytes, check_php_release, check_prefix_release,

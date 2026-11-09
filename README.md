@@ -167,16 +167,14 @@ as `ExecutionError::Initialization` with the original `SapiError`.
 | `serve` | Execution, runtime metadata, host, pool, and worker APIs | Yes |
 | `native-functions` | Native PHP registration and owned PHP values under `ripht::advanced::execution::native` | Yes |
 | `private-process-events` | Low-level Process Events capability + event modules under `ripht::internals` (advanced) | No |
-| `consumer-links-static-php` | Transfer final static PHP link-plan emission to the binary consumer | Yes |
 | `full` | Stable and advanced capabilities plus native function authoring | Yes |
 
-`full` deliberately excludes `private-process-events` and static-PHP final-link
-ownership. A tool can select `process`, `watch`, or `build-contract` without pulling in
+`full` deliberately excludes `private-process-events`. A tool can select `process`, `watch`, or `build-contract` without pulling in
 the embedded engine.
 
-Leave `consumer-links-static-php` disabled for ordinary applications. A binary
-that enables it must emit the complete validated link plan from its build
-script through `ripht::advanced::build::cargo_plan`.
+Ordinary applications leave `RIPHT_PHP_SAPI_LINK_OWNER` unset. A binary built
+with `RIPHT_PHP_SAPI_LINK_OWNER=consumer` must emit the complete validated link
+plan from its build script through `ripht::advanced::build::cargo_plan`.
 
 ## Run the examples
 

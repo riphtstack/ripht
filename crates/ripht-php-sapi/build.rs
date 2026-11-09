@@ -52,14 +52,14 @@ use std::env;
 use std::path::{Path, PathBuf};
 
 use ripht_runtime_manifest::{
-    CONSUMER_LINKS_STATIC_PHP_FEATURE_ENV, LINK_PLAN, LinkPlanInput,
-    LinkPlanOutput, PHP_8_5_VERSION_ID, PHP_8_6_VERSION_ID, PHP_PREFIX_ENV,
-    PHP_VERSION_ENV, PHP_VERSION_HEADER, PhpPrefix, PrefixSelectionError,
-    PrefixValidationError, StaticPhpLinkOwner, cargo_plan_from_bytes,
-    check_prefix_release, docs_rs_enabled, generate_link_plan,
-    invalid_prefix_message, libphp_archives_cli_sapi, missing_prefix_message,
-    php_include_dir, php_static_library, php_version_id, prefix_candidates,
-    query_libs, sapi_shim_defines, select_php_prefix, selected_prefix_message,
+    LINK_OWNER_ENV, LINK_PLAN, LinkPlanInput, LinkPlanOutput,
+    PHP_8_5_VERSION_ID, PHP_8_6_VERSION_ID, PHP_PREFIX_ENV, PHP_VERSION_ENV,
+    PHP_VERSION_HEADER, PhpPrefix, PrefixSelectionError, PrefixValidationError,
+    StaticPhpLinkOwner, cargo_plan_from_bytes, check_prefix_release,
+    docs_rs_enabled, generate_link_plan, invalid_prefix_message,
+    libphp_archives_cli_sapi, missing_prefix_message, php_include_dir,
+    php_static_library, php_version_id, prefix_candidates, query_libs,
+    sapi_shim_defines, select_php_prefix, selected_prefix_message,
     windows_crt_static_required,
 };
 
@@ -106,9 +106,7 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed={PHP_PREFIX_ENV}");
     println!("cargo:rerun-if-env-changed={PHP_VERSION_ENV}");
-    println!(
-        "cargo:rerun-if-env-changed={CONSUMER_LINKS_STATIC_PHP_FEATURE_ENV}"
-    );
+    println!("cargo:rerun-if-env-changed={LINK_OWNER_ENV}");
     println!("cargo:rerun-if-env-changed=DOCS_RS");
     println!("cargo:rerun-if-env-changed=CC");
     println!("cargo:rerun-if-env-changed={TRACER_TEST_HOOKS_FEATURE_ENV}");
@@ -120,9 +118,16 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(php_8_6)");
     println!("cargo:rustc-check-cfg=cfg(libphp_cli_sapi)");
 
-    let link_owner = StaticPhpLinkOwner::from_consumer_feature(
-        env::var_os(CONSUMER_LINKS_STATIC_PHP_FEATURE_ENV).is_some(),
-    );
+    let link_owner = match env::var(LINK_OWNER_ENV) {
+        Ok(value) => StaticPhpLinkOwner::from_env_value(Some(&value)),
+        Err(env::VarError::NotPresent) => {
+            StaticPhpLinkOwner::from_env_value(None)
+        }
+        Err(env::VarError::NotUnicode(value)) => Err(format!(
+            "{LINK_OWNER_ENV} must be `ripht` or `consumer`, not {value:?}"
+        )),
+    }
+    .unwrap_or_else(|error| panic!("{error}"));
     println!("cargo::metadata=link_owner={}", link_owner.metadata_value());
 
     if docs_rs_enabled(

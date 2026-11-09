@@ -29,7 +29,6 @@ runtime-bundle = ["runtime", "dep:ripht-host", "ripht-host/runtime-bundle"]
 build-contract = ["runtime"]
 native-functions = ["run", "extension", "process", "ripht-php-sapi/serde", "dep:getrandom", "dep:hex", "dep:hmac", "dep:libc", "dep:nix", "dep:polling", "dep:sha2", "dep:socket2", "dep:tokio", "dep:windows-sys", "dep:dunce"]
 private-process-events = ["process"]
-consumer-links-static-php = ["run", "ripht-php-sapi/consumer-links-static-php"]
 full = ["app", "ast", "env", "extension", "serve", "runtime-bundle", "build", "build-contract", "native-functions", "terminal", "watch"]
 
 [dependencies]

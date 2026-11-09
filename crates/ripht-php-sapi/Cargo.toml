@@ -70,7 +70,6 @@ default = ["serde", "http"]
 serde = []
 tracing = ["dep:tracing"]
 http = ["dep:http"]
-consumer-links-static-php = []
 tracer-test-hooks = []
 engine-test-hooks = []
 

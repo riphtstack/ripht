@@ -5,16 +5,16 @@ use std::path::{Path, PathBuf};
 use sha2::{Digest, Sha256};
 
 use ripht_runtime_manifest::{
-    CONSUMER_LINKS_STATIC_PHP_FEATURE_ENV, GenerateError, LINK_PLAN,
-    LINUX_REQUIRED_LINK_DIRECTIVES, LinkPlanInput, MACOS_REQUIRED_LINK_DIRECTIVES, PHP_PREFIX_ENV,
-    PHP_VERSION_ENV, PHP_VERSION_SELECTORS, PhpConfigQueryError, PhpRelease,
-    PhpVersionSelectionError, PrefixCandidates, PrefixSelectionError, PrefixValidationError,
-    REQUIRED_PHP_HEADERS, StaticPhpLinkOwner, archive_name, cargo_plan, cargo_plan_from_bytes,
-    complete_generated_platform_directives, docs_rs_enabled, fallback_prefixes,
-    generate_link_plan as generate, inspect_link_plan, invalid_prefix_message,
-    libphp_archives_cli_sapi, link_plan_input, missing_prefix_message, php_version_id,
-    prefix_candidates, propagating_directive, query_libs, sapi_shim_defines, select_php_prefix,
-    selected_prefix_message, validate_runtime_prefix, validate_static_runtime_contract,
+    GenerateError, LINK_OWNER_ENV, LINK_PLAN, LINUX_REQUIRED_LINK_DIRECTIVES, LinkPlanInput,
+    MACOS_REQUIRED_LINK_DIRECTIVES, PHP_PREFIX_ENV, PHP_VERSION_ENV, PHP_VERSION_SELECTORS,
+    PhpConfigQueryError, PhpRelease, PhpVersionSelectionError, PrefixCandidates,
+    PrefixSelectionError, PrefixValidationError, REQUIRED_PHP_HEADERS, StaticPhpLinkOwner,
+    archive_name, cargo_plan, cargo_plan_from_bytes, complete_generated_platform_directives,
+    docs_rs_enabled, fallback_prefixes, generate_link_plan as generate, inspect_link_plan,
+    invalid_prefix_message, libphp_archives_cli_sapi, link_plan_input, missing_prefix_message,
+    php_version_id, prefix_candidates, propagating_directive, query_libs, sapi_shim_defines,
+    select_php_prefix, selected_prefix_message, validate_runtime_prefix,
+    validate_static_runtime_contract,
 };
 use ripht_runtime_manifest::{
     WINDOWS_EMBED_LIBRARY, WINDOWS_REQUIRED_LINK_DIRECTIVES, WINDOWS_REQUIRED_PHP_HEADERS,
@@ -59,20 +59,23 @@ fn schema_five_plan_resolves_only_the_declared_final_prefix() {
 
 #[test]
 fn static_php_link_owner_selects_exactly_one_emitter() {
-    assert_eq!(
-        CONSUMER_LINKS_STATIC_PHP_FEATURE_ENV,
-        "CARGO_FEATURE_CONSUMER_LINKS_STATIC_PHP"
-    );
+    assert_eq!(LINK_OWNER_ENV, "RIPHT_PHP_SAPI_LINK_OWNER");
 
     let prefix = prefix("link-owner");
     let plan_path = write_plan(&prefix, "macos", "aarch64", None);
     let plan = cargo_plan("macos", "aarch64", "", &prefix, &plan_path).expect("plan");
 
-    let ripht = StaticPhpLinkOwner::from_consumer_feature(false);
-    assert_eq!(ripht.metadata_value(), "ripht");
-    assert_eq!(ripht.directives(&plan), plan.directives);
+    for unset_or_ripht in [None, Some("ripht")] {
+        let ripht = StaticPhpLinkOwner::from_env_value(unset_or_ripht).expect("ripht");
+        assert_eq!(ripht.metadata_value(), "ripht");
+        assert_eq!(ripht.directives(&plan), plan.directives);
+    }
+    for refused in ["", "Consumer", "1"] {
+        let error = StaticPhpLinkOwner::from_env_value(Some(refused)).expect_err(refused);
+        assert!(error.contains(LINK_OWNER_ENV), "{error}");
+    }
 
-    let consumer = StaticPhpLinkOwner::from_consumer_feature(true);
+    let consumer = StaticPhpLinkOwner::from_env_value(Some("consumer")).expect("consumer");
     assert_eq!(consumer.metadata_value(), "consumer");
     assert!(consumer.directives(&plan).is_empty());
     assert_eq!(plan.archives, vec![PathBuf::from("lib/libphp.a")]);

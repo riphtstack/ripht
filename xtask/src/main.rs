@@ -735,12 +735,13 @@ fn assert_minimal_consumer_full_features(workspace: &Path, manifest: &Path) -> D
         }
     }
 
-    for excluded in ["consumer-links-static-php", "private-process-events"] {
-        if features.iter().any(|feature| feature == excluded) {
-            return Err(
-                io::Error::other(format!("ripht full unexpectedly enabled {excluded}")).into(),
-            );
-        }
+    if features
+        .iter()
+        .any(|feature| feature == "private-process-events")
+    {
+        return Err(
+            io::Error::other("ripht full unexpectedly enabled private-process-events").into(),
+        );
     }
 
     Ok(())
