@@ -606,25 +606,10 @@ fn configure(
     trace_enabled: bool,
     php_binary: PathBuf,
 ) -> Result<SapiConfig, Box<dyn Error>> {
-    let mut config = startup
+    let config = startup
         .sapi_config(&php_binary)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
-    if let Some(extension_dir) = default_extension_dir() {
-        config = config.ini_default("extension_dir", extension_dir);
-    }
     Ok(config.function_tracing(trace_enabled))
-}
-
-/// `lib/php/extensions` beside the binary's `bin` directory, where a release
-/// tarball keeps shared extensions; the compiled-in default names the build
-/// machine's prefix.
-fn default_extension_dir() -> Option<String> {
-    let executable = std::env::current_exe().ok()?;
-    let root = executable.parent()?.parent()?;
-    root.join("lib/php/extensions")
-        .into_os_string()
-        .into_string()
-        .ok()
 }
 
 fn render_trace(writer: &mut impl Write, trace: &FunctionTrace) -> io::Result<()> {

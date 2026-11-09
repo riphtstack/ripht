@@ -5,26 +5,41 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
 use std::env;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
-/// The static prefix the build links: `RIPHT_PHP_SAPI_PREFIX`, else the first
-/// candidate holding `lib/libphp.a`, in the build's order.
+/// The static prefix the build links, selected as the build selects it.
 fn build_prefix() -> PathBuf {
-    env::var_os(ripht_runtime_manifest::PHP_PREFIX_ENV)
-        .map(PathBuf::from)
-        .or_else(|| {
-            let home = env::var("HOME").ok();
-            let version = env::var_os(ripht_runtime_manifest::PHP_VERSION_ENV)
-                .map(|value| value.to_string_lossy().into_owned());
-            ripht_runtime_manifest::prefix_candidates(home.as_deref(), version.as_deref(), None)
-                .ok()?
-                .paths()
-                .iter()
-                .find(|prefix| prefix.join("lib/libphp.a").is_file())
-                .cloned()
-        })
-        .expect("set RIPHT_PHP_SAPI_PREFIX to the prefix the build links")
+    let home = env::var("HOME").ok();
+    let version = env::var_os(ripht_runtime_manifest::PHP_VERSION_ENV)
+        .map(|value| value.to_string_lossy().into_owned());
+    let explicit = env::var_os(ripht_runtime_manifest::PHP_PREFIX_ENV).map(PathBuf::from);
+    let candidates = ripht_runtime_manifest::prefix_candidates(
+        home.as_deref(),
+        version.as_deref(),
+        explicit.as_deref(),
+    )
+    .expect("prefix candidates");
+    let target_env = if cfg!(target_env = "musl") {
+        "musl"
+    } else if cfg!(target_os = "linux") {
+        "gnu"
+    } else {
+        ""
+    };
+    ripht_runtime_manifest::select_php_prefix(
+        env::consts::OS,
+        env::consts::ARCH,
+        target_env,
+        &candidates,
+        ripht_runtime_manifest::query_libs,
+    )
+    .expect("the prefix the build links")
+    .path()
+    .to_path_buf()
 }
 
 /// Compiles the probe extension against the prefix's headers into `directory`.
@@ -90,16 +105,84 @@ fn a_dl_extension_reaches_the_whole_engine_api() {
     assert_eq!(stdout(&output), "bool(true)\nbool(true)\n");
 }
 
-#[test]
-fn the_extension_dir_defaults_beside_the_binary() {
-    let binary = Path::new(env!("CARGO_BIN_EXE_ripht"));
-    let expected = binary
+/// `lib/php/extensions` beside the directory that holds the resolved binary.
+fn expected_extension_dir() -> PathBuf {
+    std::fs::canonicalize(env!("CARGO_BIN_EXE_ripht"))
+        .expect("the binary resolves")
         .parent()
         .and_then(Path::parent)
         .expect("the binary has a parent directory")
-        .join("lib/php/extensions");
+        .join("lib/php/extensions")
+}
+
+#[test]
+fn the_extension_dir_defaults_beside_the_binary() {
     let output = ripht_run(&["-n", "-r", r#"echo ini_get("extension_dir");"#]);
-    assert_eq!(stdout(&output), expected.display().to_string());
+    assert_eq!(
+        stdout(&output),
+        expected_extension_dir().display().to_string()
+    );
+}
+
+#[test]
+fn a_symlinked_binary_takes_the_extension_dir_of_its_target() {
+    let directory = tempfile::tempdir().expect("link directory");
+    let link = directory.path().join("bin/ripht");
+    std::fs::create_dir(directory.path().join("bin")).expect("bin directory");
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_ripht"), &link).expect("symlink");
+    let output = Command::new(&link)
+        .args(["run", "-n", "-r", r#"echo ini_get("extension_dir");"#])
+        .output()
+        .expect("the symlink runs");
+    assert_eq!(
+        stdout(&output),
+        expected_extension_dir().display().to_string()
+    );
+}
+
+#[test]
+fn the_development_server_takes_the_same_extension_dir() {
+    let root = tempfile::tempdir().expect("document root");
+    std::fs::write(
+        root.path().join("index.php"),
+        r#"<?php echo ini_get("extension_dir");"#,
+    )
+    .expect("write index.php");
+    let port = TcpListener::bind("127.0.0.1:0")
+        .and_then(|listener| listener.local_addr())
+        .expect("free port")
+        .port();
+    let address = format!("127.0.0.1:{port}");
+    let mut server = Command::new(env!("CARGO_BIN_EXE_ripht"))
+        .args(["run", "-n", "-S", &address, "-t"])
+        .arg(root.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("ripht run -S starts");
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut stream = loop {
+        match TcpStream::connect(&address) {
+            Ok(stream) => break stream,
+            Err(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
+            Err(error) => panic!("the server did not listen: {error}"),
+        }
+    };
+    stream
+        .write_all(b"GET / HTTP/1.0\r\nHost: localhost\r\n\r\n")
+        .expect("send request");
+    let mut response = String::new();
+    stream.read_to_string(&mut response).expect("read response");
+    server.kill().expect("stop the server");
+    server.wait().expect("reap the server");
+
+    let body = response
+        .split_once("\r\n\r\n")
+        .map(|(_, body)| body)
+        .expect("a response body");
+    assert_eq!(body, expected_extension_dir().display().to_string());
 }
 
 #[test]

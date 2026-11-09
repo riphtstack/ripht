@@ -1115,8 +1115,10 @@ pub struct CommandStartup {
 impl CommandStartup {
     /// The engine configuration php-cli starts with for these options, with
     /// `php_binary` as `PHP_BINARY`: the `cli` SAPI, php-cli's own functions,
-    /// PHP's built-in defaults below php.ini, no php.ini from the working
-    /// directory, then the selected php.ini and each `-d` in order.
+    /// PHP's built-in defaults below php.ini, and on Unix an `extension_dir`
+    /// default of `lib/php/extensions` beside the directory holding the
+    /// resolved executable; no php.ini from the working directory, then the
+    /// selected php.ini and each `-d` in order.
     ///
     /// # Errors
     ///
@@ -1154,6 +1156,12 @@ impl CommandStartup {
             .retain(|(key, _)| !matches!(key.as_str(), "display_errors" | "log_errors"));
         // php-cli keeps PHP's own defaults for these, below php.ini.
         defaults.ini_defaults.clear();
+        // The compiled-in `extension_dir` names the build machine's prefix.
+        if let Some(extension_dir) = default_extension_dir() {
+            defaults
+                .ini_defaults
+                .push(("extension_dir".to_string(), extension_dir));
+        }
         let mut config = defaults
             .sapi_name("cli")
             .pretty_name("Command Line Interface")
@@ -1186,6 +1194,23 @@ impl CommandStartup {
 
         Ok(config)
     }
+}
+
+/// `lib/php/extensions` beside the `bin` directory of the resolved executable,
+/// where a release tarball keeps shared extensions.
+#[cfg(unix)]
+fn default_extension_dir() -> Option<String> {
+    let executable = std::fs::canonicalize(std::env::current_exe().ok()?).ok()?;
+    let root = executable.parent()?.parent()?;
+    root.join("lib/php/extensions")
+        .into_os_string()
+        .into_string()
+        .ok()
+}
+
+#[cfg(not(unix))]
+fn default_extension_dir() -> Option<String> {
+    None
 }
 
 /// A PHP command's options that no engine configuration can take.

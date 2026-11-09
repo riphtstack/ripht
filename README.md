@@ -169,12 +169,18 @@ as `ExecutionError::Initialization` with the original `SapiError`.
 | `private-process-events` | Low-level Process Events capability + event modules under `ripht::internals` (advanced) | No |
 | `full` | Stable and advanced capabilities plus native function authoring | Yes |
 
-`full` deliberately excludes `private-process-events`. A tool can select `process`, `watch`, or `build-contract` without pulling in
-the embedded engine.
+`full` deliberately excludes `private-process-events`. A tool can select
+`process`, `watch`, or `build-contract` without pulling in the embedded engine.
 
 Ordinary applications leave `RIPHT_PHP_SAPI_LINK_OWNER` unset. A binary built
 with `RIPHT_PHP_SAPI_LINK_OWNER=consumer` must emit the complete validated link
 plan from its build script through `ripht::advanced::build::cargo_plan`.
+
+A binary that loads shared extensions through `dl()` or `zend_extension`
+exports the engine's symbols to them: its build script emits
+`cargo:rustc-link-arg-bins=-Wl,-export_dynamic` on macOS or
+`cargo:rustc-link-arg-bins=-Wl,--export-dynamic` on Linux, as `ripht-cli`'s
+does.
 
 ## Run the examples
 
