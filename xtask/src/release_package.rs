@@ -1,0 +1,548 @@
+//! Deterministic `ripht` release tarballs from a built binary and the PHP
+//! prefix artifact it links.
+
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use clap::Args;
+use flate2::{Compression, GzBuilder};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+use super::{DynResult, workspace_root};
+
+const REPOSITORY: &str = "https://github.com/riphtstack/ripht";
+
+#[derive(Debug, Args)]
+pub(crate) struct PackageRelease {
+    /// The `ripht` executable to package.
+    #[arg(long)]
+    binary: PathBuf,
+
+    /// An extracted PHP prefix artifact: `php/`, `licenses/` and `stage.json`.
+    #[arg(long)]
+    artifact: PathBuf,
+
+    /// The Rust crate notices `cargo about generate` wrote.
+    #[arg(long)]
+    rust_notices: PathBuf,
+
+    /// New or empty directory that receives the tarball and `SHA256SUMS`.
+    #[arg(long)]
+    output: PathBuf,
+}
+
+/// What a release names: the crate version, the source commit and its time,
+/// and the PHP prefix.
+struct Release {
+    version: String,
+    commit: String,
+    timestamp: u64,
+    php_version: String,
+    platform: &'static str,
+}
+
+impl Release {
+    fn name(&self) -> String {
+        format!(
+            "ripht-{}-php{}-{}",
+            self.version, self.php_version, self.platform
+        )
+    }
+
+    fn branch(&self) -> &str {
+        let mut parts = self.php_version.splitn(3, '.');
+        let major = parts.next().unwrap_or_default();
+        let minor = parts.next().unwrap_or_default();
+        &self.php_version[..major.len() + 1 + minor.len()]
+    }
+}
+
+/// One tarball entry, in archive order.
+enum Entry {
+    Directory(String),
+    File {
+        path: String,
+        bytes: Vec<u8>,
+        mode: u32,
+    },
+    Symlink {
+        path: String,
+        target: String,
+    },
+}
+
+pub(crate) fn run(args: PackageRelease) -> DynResult<()> {
+    let workspace = workspace_root()?;
+    require_clean_tree(&workspace)?;
+    let release = Release {
+        version: cli_version(&workspace)?,
+        commit: git_output(&workspace, &["rev-parse", "HEAD"])?,
+        timestamp: git_output(&workspace, &["log", "-1", "--format=%ct"])?.parse()?,
+        php_version: php_version(&args.artifact.join("php"))?,
+        platform: platform(&args.artifact.join("php"))?,
+    };
+    require_empty(&args.output)?;
+
+    let entries = entries(
+        &release,
+        &fs::read(&args.binary)?,
+        &git_blob(&workspace, &release.commit, "LICENSE")?,
+        &fs::read(&args.rust_notices)?,
+        &args.artifact,
+    )?;
+    let file_name = format!("{}.tar.gz", release.name());
+    let bytes = tarball(&entries, release.timestamp)?;
+    let sha256 = format!("{:x}", Sha256::digest(&bytes));
+    fs::write(args.output.join(&file_name), &bytes)?;
+    fs::write(
+        args.output.join("SHA256SUMS"),
+        format!("{sha256}  {file_name}\n"),
+    )?;
+
+    println!("{sha256}  {file_name}");
+    Ok(())
+}
+
+fn entries(
+    release: &Release,
+    binary: &[u8],
+    license: &[u8],
+    rust_notices: &[u8],
+    artifact: &Path,
+) -> DynResult<Vec<Entry>> {
+    let root = release.name();
+    let licenses = license_files(&artifact.join("licenses"))?;
+    let summary: Value =
+        serde_json::from_slice(&fs::read(artifact.join("licenses/SUMMARY.json"))?)?;
+    let stage: Value = serde_json::from_slice(&fs::read(artifact.join("stage.json"))?)?;
+    let notice = notice(release, &summary, &stage)?;
+
+    let mut entries = vec![
+        Entry::Directory(format!("{root}/")),
+        Entry::File {
+            path: format!("{root}/LICENSE"),
+            bytes: license.to_vec(),
+            mode: 0o644,
+        },
+        Entry::File {
+            path: format!("{root}/NOTICE"),
+            bytes: notice.into_bytes(),
+            mode: 0o644,
+        },
+        Entry::Directory(format!("{root}/THIRD-PARTY/")),
+        Entry::Directory(format!("{root}/THIRD-PARTY/php/")),
+        Entry::File {
+            path: format!("{root}/THIRD-PARTY/php/BUILD-LOCK.json"),
+            bytes: serde_json::to_vec_pretty(&stage["build_lock"])?,
+            mode: 0o644,
+        },
+    ];
+    for (name, bytes) in licenses {
+        entries.push(Entry::File {
+            path: format!("{root}/THIRD-PARTY/php/{name}"),
+            bytes,
+            mode: 0o644,
+        });
+    }
+    entries.extend([
+        Entry::File {
+            path: format!("{root}/THIRD-PARTY/rust.txt"),
+            bytes: rust_notices.to_vec(),
+            mode: 0o644,
+        },
+        Entry::Directory(format!("{root}/bin/")),
+        Entry::Symlink {
+            path: format!("{root}/bin/php"),
+            target: "ripht".to_string(),
+        },
+        Entry::File {
+            path: format!("{root}/bin/ripht"),
+            bytes: binary.to_vec(),
+            mode: 0o755,
+        },
+        Entry::Directory(format!("{root}/lib/")),
+        Entry::Directory(format!("{root}/lib/php/")),
+        Entry::Directory(format!("{root}/lib/php/extensions/")),
+    ]);
+    Ok(entries)
+}
+
+/// The regular files of static-php-cli's license export, by name.
+fn license_files(directory: &Path) -> DynResult<Vec<(String, Vec<u8>)>> {
+    let mut files = Vec::new();
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|name| io::Error::other(format!("license file name {name:?} is not UTF-8")))?;
+        if !entry.file_type()?.is_file() || name.contains('/') {
+            return Err(io::Error::other(format!(
+                "license export holds {name}, which is not a regular file"
+            ))
+            .into());
+        }
+        files.push((name, fs::read(entry.path())?));
+    }
+    files.sort_by(|left, right| left.0.cmp(&right.0));
+    if !files.iter().any(|(name, _)| name == "SUMMARY.json") {
+        return Err(io::Error::other("license export has no SUMMARY.json").into());
+    }
+    Ok(files)
+}
+
+/// The NOTICE text, with a source offer for every LGPL library linked.
+fn notice(release: &Release, summary: &Value, stage: &Value) -> DynResult<String> {
+    let mut text = format!(
+        "ripht {version} is MIT-licensed (LICENSE). Source: {REPOSITORY} at commit {commit}.\n\
+         \n\
+         bin/ripht statically links PHP {php} and the libraries static-php-cli built\n\
+         with it, under the licenses in THIRD-PARTY/php (listed in SUMMARY.json; the\n\
+         exact sources are in BUILD-LOCK.json). The Rust crates it links are listed\n\
+         with their licenses in THIRD-PARTY/rust.txt.\n",
+        version = release.version,
+        commit = release.commit,
+        php = release.php_version,
+    );
+    let artifacts = summary["artifacts"]
+        .as_object()
+        .ok_or_else(|| io::Error::other("SUMMARY.json has no artifacts object"))?;
+    let locked = stage["build_lock"]["artifacts"]
+        .as_array()
+        .ok_or_else(|| io::Error::other("stage.json has no build_lock artifacts"))?;
+    for (name, entry) in artifacts {
+        let license = entry["license"].as_str().unwrap_or_default();
+        if !license.contains("LGPL") {
+            continue;
+        }
+        let source = locked
+            .iter()
+            .find(|artifact| artifact["name"] == name.as_str())
+            .ok_or_else(|| io::Error::other(format!("{name} is not in the build lock")))?;
+        text.push_str(&format!(
+            "\n\
+             {name} is licensed under {license} (THIRD-PARTY/php/{name}_LICENSE.txt). Its\n\
+             source is {location} (sha256 {sha256}). To relink bin/ripht against a\n\
+             modified {name}: build the PHP prefix from\n\
+             .github/php-prefix/recipe.{platform}-{branch}.json at the commit above with\n\
+             that source, then run `cargo build --release -p ripht-cli` with\n\
+             RIPHT_PHP_SAPI_PREFIX naming the prefix.\n",
+            location = source["location"].as_str().unwrap_or_default(),
+            sha256 = source["sha256"].as_str().unwrap_or_default(),
+            platform = release.platform,
+            branch = release.branch(),
+        ));
+    }
+    Ok(text)
+}
+
+/// A gzip-compressed tar of `entries`, owned by root and dated `timestamp`,
+/// so the same inputs give the same bytes.
+fn tarball(entries: &[Entry], timestamp: u64) -> io::Result<Vec<u8>> {
+    let encoder = GzBuilder::new()
+        .mtime(0)
+        .write(Vec::new(), Compression::best());
+    let mut builder = tar::Builder::new(encoder);
+    builder.mode(tar::HeaderMode::Deterministic);
+    for entry in entries {
+        let mut header = tar::Header::new_gnu();
+        header.set_mtime(timestamp);
+        header.set_uid(0);
+        header.set_gid(0);
+        match entry {
+            Entry::Directory(path) => {
+                header.set_entry_type(tar::EntryType::Directory);
+                header.set_mode(0o755);
+                header.set_size(0);
+                builder.append_data(&mut header, path, io::empty())?;
+            }
+            Entry::File { path, bytes, mode } => {
+                header.set_entry_type(tar::EntryType::Regular);
+                header.set_mode(*mode);
+                header.set_size(bytes.len() as u64);
+                builder.append_data(&mut header, path, bytes.as_slice())?;
+            }
+            Entry::Symlink { path, target } => {
+                header.set_entry_type(tar::EntryType::Symlink);
+                header.set_mode(0o777);
+                header.set_size(0);
+                builder.append_link(&mut header, path, target)?;
+            }
+        }
+    }
+    builder.into_inner()?.finish()
+}
+
+fn php_version(prefix: &Path) -> DynResult<String> {
+    let header = fs::read_to_string(prefix.join("include/php/main/php_version.h"))?;
+    header
+        .lines()
+        .find_map(|line| line.strip_prefix("#define PHP_VERSION \""))
+        .and_then(|rest| rest.strip_suffix('"'))
+        .map(str::to_string)
+        .ok_or_else(|| io::Error::other("php_version.h defines no PHP_VERSION").into())
+}
+
+/// The release platform of a prefix, from its link plan's target.
+fn platform(prefix: &Path) -> DynResult<&'static str> {
+    let plan: Value = serde_json::from_slice(&fs::read(prefix.join("lib/ripht-link-plan.json"))?)?;
+    let target = &plan["target"];
+    match (
+        target["os"].as_str(),
+        target["arch"].as_str(),
+        target["env"].as_str(),
+    ) {
+        (Some("macos"), Some("aarch64"), _) => Ok("macos-arm64"),
+        (Some("linux"), Some("x86_64"), Some("gnu")) => Ok("linux-glibc-x86_64"),
+        _ => Err(io::Error::other(format!(
+            "no release platform for the link-plan target {target}"
+        ))
+        .into()),
+    }
+}
+
+fn cli_version(workspace: &Path) -> DynResult<String> {
+    let metadata = cargo_metadata::MetadataCommand::new()
+        .manifest_path(workspace.join("Cargo.toml"))
+        .no_deps()
+        .exec()?;
+    metadata
+        .packages
+        .iter()
+        .find(|package| package.name.as_str() == "ripht-cli")
+        .map(|package| package.version.to_string())
+        .ok_or_else(|| io::Error::other("the workspace has no ripht-cli package").into())
+}
+
+fn require_empty(output: &Path) -> io::Result<()> {
+    fs::create_dir_all(output)?;
+    if fs::read_dir(output)?.next().transpose()?.is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("package-release output is not empty: {}", output.display()),
+        ));
+    }
+    Ok(())
+}
+
+fn require_clean_tree(workspace: &Path) -> io::Result<()> {
+    if git_output(
+        workspace,
+        &["status", "--porcelain=v1", "--untracked-files=all"],
+    )?
+    .is_empty()
+    {
+        return Ok(());
+    }
+    Err(io::Error::other(
+        "package-release requires a clean tree so the tarball names one exact source commit",
+    ))
+}
+
+fn git_output(workspace: &Path, args: &[&str]) -> io::Result<String> {
+    let output = Command::new("git")
+        .current_dir(workspace)
+        .args(args)
+        .output()?;
+    if !output.status.success() {
+        return Err(io::Error::other(format!(
+            "git {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+fn git_blob(workspace: &Path, commit: &str, path: &str) -> io::Result<Vec<u8>> {
+    let output = Command::new("git")
+        .current_dir(workspace)
+        .args(["show", &format!("{commit}:{path}")])
+        .output()?;
+    if !output.status.success() {
+        return Err(io::Error::other(format!("git show {commit}:{path} failed")));
+    }
+    Ok(output.stdout)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn release() -> Release {
+        Release {
+            version: "0.3.0-beta.1".to_string(),
+            commit: "0123456789abcdef0123456789abcdef01234567".to_string(),
+            timestamp: 1_700_000_000,
+            php_version: "8.5.12".to_string(),
+            platform: "linux-glibc-x86_64",
+        }
+    }
+
+    fn artifact(lgpl: bool) -> tempfile::TempDir {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join("licenses")).unwrap();
+        let mut artifacts = serde_json::json!({"zlib": {"license": "Zlib"}});
+        fs::write(root.path().join("licenses/zlib_LICENSE.txt"), "zlib terms").unwrap();
+        if lgpl {
+            artifacts["libiconv"] = serde_json::json!({"license": "LGPL-2.1-only"});
+            fs::write(
+                root.path().join("licenses/libiconv_LICENSE.txt"),
+                "LGPL terms",
+            )
+            .unwrap();
+        }
+        fs::write(
+            root.path().join("licenses/SUMMARY.json"),
+            serde_json::to_vec(&serde_json::json!({ "artifacts": artifacts })).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            root.path().join("stage.json"),
+            serde_json::to_vec(&serde_json::json!({"build_lock": {"artifacts": [
+                {"name": "libiconv", "location": "https://ftp.gnu.org/gnu/libiconv/", "sha256": "9a06"},
+                {"name": "zlib", "location": "https://zlib.net/", "sha256": "38ef"},
+            ]}}))
+            .unwrap(),
+        )
+        .unwrap();
+        root
+    }
+
+    fn listing(bytes: &[u8]) -> Vec<(String, tar::EntryType, u32, Option<String>)> {
+        let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(bytes));
+        archive
+            .entries()
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                let header = entry.header();
+                (
+                    entry.path().unwrap().display().to_string(),
+                    header.entry_type(),
+                    header.mode().unwrap(),
+                    entry
+                        .link_name()
+                        .unwrap()
+                        .map(|target| target.display().to_string()),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_tarball_holds_the_binary_the_php_name_and_the_notices() {
+        let artifact = artifact(false);
+        let entries = entries(&release(), b"binary", b"MIT", b"crates", artifact.path()).unwrap();
+        let bytes = tarball(&entries, release().timestamp).unwrap();
+        let root = "ripht-0.3.0-beta.1-php8.5.12-linux-glibc-x86_64";
+        let paths = listing(&bytes)
+            .into_iter()
+            .map(|(path, kind, mode, target)| (path.replace(root, "R"), kind, mode, target))
+            .collect::<Vec<_>>();
+        let directory = |path: &str| (format!("{path}/"), tar::EntryType::Directory, 0o755, None);
+        let file = |path: &str, mode| (path.to_string(), tar::EntryType::Regular, mode, None);
+        assert_eq!(
+            paths,
+            [
+                directory("R"),
+                file("R/LICENSE", 0o644),
+                file("R/NOTICE", 0o644),
+                directory("R/THIRD-PARTY"),
+                directory("R/THIRD-PARTY/php"),
+                file("R/THIRD-PARTY/php/BUILD-LOCK.json", 0o644),
+                file("R/THIRD-PARTY/php/SUMMARY.json", 0o644),
+                file("R/THIRD-PARTY/php/zlib_LICENSE.txt", 0o644),
+                file("R/THIRD-PARTY/rust.txt", 0o644),
+                directory("R/bin"),
+                (
+                    "R/bin/php".to_string(),
+                    tar::EntryType::Symlink,
+                    0o777,
+                    Some("ripht".to_string())
+                ),
+                file("R/bin/ripht", 0o755),
+                directory("R/lib"),
+                directory("R/lib/php"),
+                directory("R/lib/php/extensions"),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_same_inputs_give_the_same_bytes() {
+        let artifact = artifact(true);
+        let first = tarball(
+            &entries(&release(), b"binary", b"MIT", b"crates", artifact.path()).unwrap(),
+            release().timestamp,
+        )
+        .unwrap();
+        let second = tarball(
+            &entries(&release(), b"binary", b"MIT", b"crates", artifact.path()).unwrap(),
+            release().timestamp,
+        )
+        .unwrap();
+        assert_eq!(first, second);
+    }
+
+    #[test]
+    fn an_lgpl_library_gets_a_source_and_relink_offer() {
+        let text = artifact_notice(true);
+        assert!(text.contains("libiconv is licensed under LGPL-2.1-only"));
+        assert!(text.contains("https://ftp.gnu.org/gnu/libiconv/ (sha256 9a06)"));
+        assert!(text.contains(".github/php-prefix/recipe.linux-glibc-x86_64-8.5.json"));
+        assert!(!text.contains("zlib is licensed"));
+
+        let without = artifact_notice(false);
+        assert!(!without.contains("is licensed under"));
+    }
+
+    fn artifact_notice(lgpl: bool) -> String {
+        let artifact = artifact(lgpl);
+        let summary: Value = serde_json::from_slice(
+            &fs::read(artifact.path().join("licenses/SUMMARY.json")).unwrap(),
+        )
+        .unwrap();
+        let stage: Value =
+            serde_json::from_slice(&fs::read(artifact.path().join("stage.json")).unwrap()).unwrap();
+        notice(&release(), &summary, &stage).unwrap()
+    }
+
+    #[test]
+    fn a_platform_comes_from_the_link_plan_target() {
+        let prefix = tempfile::tempdir().unwrap();
+        fs::create_dir(prefix.path().join("lib")).unwrap();
+        for (target, expected) in [
+            (
+                serde_json::json!({"os": "macos", "arch": "aarch64", "env": ""}),
+                Some("macos-arm64"),
+            ),
+            (
+                serde_json::json!({"os": "linux", "arch": "x86_64", "env": "gnu"}),
+                Some("linux-glibc-x86_64"),
+            ),
+            (
+                serde_json::json!({"os": "linux", "arch": "x86_64", "env": "musl"}),
+                None,
+            ),
+        ] {
+            fs::write(
+                prefix.path().join("lib/ripht-link-plan.json"),
+                serde_json::to_vec(&serde_json::json!({ "target": target })).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(platform(prefix.path()).ok(), expected);
+        }
+    }
+
+    #[test]
+    fn a_branch_is_the_major_and_minor_version() {
+        let mut release = release();
+        assert_eq!(release.branch(), "8.5");
+        release.php_version = "8.6.0RC5".to_string();
+        assert_eq!(release.branch(), "8.6");
+    }
+}

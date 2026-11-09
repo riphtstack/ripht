@@ -26,6 +26,7 @@ mod nginx_proxy;
 mod php_runtime;
 mod php_security_floor;
 mod provider_rebuild;
+mod release_package;
 
 use nginx_proxy::NginxProxy;
 
@@ -79,6 +80,8 @@ enum Task {
     PhpRuntime(php_runtime::PhpRuntime),
     /// Compare the PHP security floor and pins with PHP's newest releases.
     PhpSecurityFloor(php_security_floor::PhpSecurityFloor),
+    /// Package a built `ripht` and its PHP prefix as a release tarball.
+    PackageRelease(release_package::PackageRelease),
     /// Rebuild one reviewed Static PHP CLI provider executable.
     RebuildStaticPhpCliProvider(provider_rebuild::RebuildStaticPhpCliProvider),
     /// Exercise and benchmark the real HTTP response-sink path.
@@ -227,6 +230,7 @@ fn run(cli: Cli) -> DynResult<()> {
         Task::NginxProxy(args) => nginx_proxy::run(args),
         Task::PhpRuntime(args) => php_runtime::run(args),
         Task::PhpSecurityFloor(args) => php_security_floor::run(args),
+        Task::PackageRelease(args) => release_package::run(args),
         Task::RebuildStaticPhpCliProvider(args) => provider_rebuild::run(args),
         Task::SinkHttpLatency(args) => run_sink_http_latency(args),
     }
