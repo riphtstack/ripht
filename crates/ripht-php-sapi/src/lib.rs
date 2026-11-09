@@ -193,8 +193,9 @@
 
 pub use ripht_runtime_manifest::generate_link_plan;
 pub use ripht_runtime_manifest::{
-    GenerateError, LINK_PLAN, LinkPlanOutput, REQUIRED_PHP_HEADERS, cargo_plan,
-    cargo_plan_from_bytes, staged_link_plan, validate_runtime_prefix,
+    GenerateError, LINK_PLAN, LinkPlanOutput, PhpConfigQueryError,
+    REQUIRED_PHP_HEADERS, cargo_plan, cargo_plan_from_bytes, query_libs,
+    staged_link_plan, validate_runtime_prefix,
 };
 
 pub mod adapters;

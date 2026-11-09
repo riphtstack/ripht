@@ -19,7 +19,14 @@ use ripht_runtime_manifest::{
 };
 
 #[cfg(target_os = "macos")]
-use ripht_runtime_manifest::{LINK_PLAN, cargo_plan_from_bytes};
+use ripht_runtime_manifest::{LINK_PLAN, cargo_plan_from_bytes, query_libs};
+
+/// The prefix's `php-config --libs`, captured as the build does.
+#[cfg(target_os = "macos")]
+fn php_config_libs(prefix: &Path) -> String {
+    let bytes = query_libs(&prefix.join("bin/php-config")).expect("php-config --libs");
+    String::from_utf8(bytes).expect("php-config --libs is UTF-8")
+}
 
 /// The prefix the crate was built against.
 #[cfg(target_os = "macos")]
@@ -73,8 +80,14 @@ fn the_generated_plan_matches_the_shipped_one() {
         return;
     };
 
-    let generated = generate_link_plan(std::env::consts::OS, std::env::consts::ARCH, "", &prefix)
-        .expect("generation failed against the configured prefix");
+    let generated = generate_link_plan(
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        "",
+        &prefix,
+        &php_config_libs(&prefix),
+    )
+    .expect("generation failed against the configured prefix");
 
     let mine = directives_of(&prefix, &generated, "generated plan");
     let staged = std::fs::read(&plan).expect("read the staged plan");
@@ -105,8 +118,14 @@ fn the_generated_plan_passes_the_contract() {
         return;
     };
 
-    let generated = generate_link_plan(std::env::consts::OS, std::env::consts::ARCH, "", &prefix)
-        .expect("generation failed");
+    let generated = generate_link_plan(
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        "",
+        &prefix,
+        &php_config_libs(&prefix),
+    )
+    .expect("generation failed");
 
     let resolved = cargo_plan_from_bytes(
         std::env::consts::OS,
@@ -137,7 +156,7 @@ fn the_generated_plan_passes_the_contract() {
 /// needs no PHP build to answer.
 #[test]
 fn an_unverified_target_is_refused() {
-    let error = generate_link_plan("linux", "x86_64", "musl", Path::new("/nonexistent"))
+    let error = generate_link_plan("linux", "x86_64", "musl", Path::new("/nonexistent"), "")
         .expect_err("a non-macOS target must be refused");
     let message = error.to_string();
 

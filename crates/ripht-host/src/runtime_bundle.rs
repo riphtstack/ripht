@@ -25,7 +25,7 @@ use ripht_build::{
 use ripht_php_protocol::{WORKER_ENV, WORKER_TOKEN};
 use ripht_runtime_manifest::{
     LicenseBundleError, LicenseManifestJsonError, REQUIRED_PHP_HEADERS as REQUIRED_PREFIX_FILES,
-    RuntimeLicenseManifest, ValidatedLinkPlan, inspect_link_plan_from_bytes,
+    RuntimeLicenseManifest, ValidatedLinkPlan, inspect_link_plan_from_bytes, query_libs,
     validate_runtime_prefix,
 };
 use sha2::{Digest, Sha256};
@@ -303,10 +303,10 @@ impl RuntimeBundle {
             (None, None) => {}
         }
 
-        // Planless macOS admission executes php-config through the shared manifest
-        // validator. Constrain that executable to this immutable generation
-        // before handing it across the crate boundary. Absence still reaches
-        // the shared validator so its public diagnostic remains unchanged.
+        // Planless macOS admission runs php-config, bounded, through the shared
+        // manifest validator. Constrain that executable to this immutable
+        // generation first. Absence still reaches the shared validator so its
+        // public diagnostic remains unchanged.
         if staged_plan.is_none() && std::env::consts::OS == "macos" {
             confine_file_if_present(&self.root, &prefix.join(PHP_CONFIG), "php-config")?;
         }
@@ -317,6 +317,7 @@ impl RuntimeBundle {
             target.os().expect("the supported runtime target has an OS"),
             target.arch(),
             target.environment().unwrap_or_default(),
+            query_libs,
         )
         .map_err(|detail| RuntimeBundleError::InvalidLinkPlan {
             path: prefix.clone(),

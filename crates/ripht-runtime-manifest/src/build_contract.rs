@@ -2,10 +2,10 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
 
 use serde::Deserialize;
 
+use crate::php_config::PhpConfigQueryError;
 use crate::php_release::{
     PHP_SECURITY_FLOOR, PhpRelease, PrefixReleaseError, check_prefix_release, php_version,
 };
@@ -177,6 +177,7 @@ pub const REQUIRED_PHP_HEADERS: [&str; 6] = [
     "Zend/zend_observer.h",
 ];
 
+const PHP_CONFIG: &str = "bin/php-config";
 const PHP_CONFIG_HEADER: &str = "main/php_config.h";
 /// The header declaring `PHP_VERSION_ID`, relative to the PHP include directory.
 pub const PHP_VERSION_HEADER: &str = "main/php_version.h";
@@ -699,6 +700,7 @@ fn validate_php_prefix_result(
     target_os: &str,
     target_arch: &str,
     target_env: &str,
+    query_libs: &mut dyn FnMut(&Path) -> Result<Vec<u8>, PhpConfigQueryError>,
 ) -> Result<PhpPrefix, PrefixValidationError> {
     if target_os == "windows" {
         validate_windows_prefix(prefix)?;
@@ -726,11 +728,28 @@ fn validate_php_prefix_result(
         link_plan_input(prefix, target_os).map_err(PrefixValidationError::LinkPlanSource)?;
     let plan = match &input {
         LinkPlanInput::Derived => {
+            let php_config = prefix.join(PHP_CONFIG);
+            let libs = query_libs(&php_config).map_err(|error| {
+                PrefixValidationError::LinkPlanSource(format!("RIPHT_PHP_CONFIG_INVALID: {error}"))
+            })?;
+            let libs = String::from_utf8(libs).map_err(|error| {
+                PrefixValidationError::LinkPlanSource(format!(
+                    "RIPHT_PHP_CONFIG_INVALID: {} --libs returned non-UTF-8 output: {error}",
+                    php_config.display()
+                ))
+            })?;
+            if libs.split_whitespace().next().is_none() {
+                return Err(PrefixValidationError::LinkPlanSource(format!(
+                    "RIPHT_PHP_CONFIG_INVALID: {} --libs returned no linker inputs",
+                    php_config.display()
+                )));
+            }
             let bytes = crate::link_plan_gen::generate(
                 target_os,
                 target_arch,
                 target_env,
                 prefix,
+                &libs,
             )
             .map_err(|error| {
                 PrefixValidationError::LinkPlanSource(format!(
@@ -850,9 +869,7 @@ pub fn link_plan_input(prefix: &Path, target_os: &str) -> Result<LinkPlanInput, 
         ));
     }
 
-    let php_config = prefix.join("bin/php-config");
-    if php_config.is_file() {
-        validate_php_config(&php_config)?;
+    if prefix.join(PHP_CONFIG).is_file() {
         return Ok(LinkPlanInput::Derived);
     }
 
@@ -862,44 +879,18 @@ pub fn link_plan_input(prefix: &Path, target_os: &str) -> Result<LinkPlanInput, 
     ))
 }
 
-fn validate_php_config(path: &Path) -> Result<(), String> {
-    let output = Command::new(path).arg("--libs").output().map_err(|error| {
-        format!(
-            "RIPHT_PHP_CONFIG_INVALID: execute {} --libs: {error}",
-            path.display()
-        )
-    })?;
-    if !output.status.success() {
-        return Err(format!(
-            "RIPHT_PHP_CONFIG_INVALID: {} --libs exited with {}",
-            path.display(),
-            output.status
-        ));
-    }
-
-    let stdout = std::str::from_utf8(&output.stdout).map_err(|error| {
-        format!(
-            "RIPHT_PHP_CONFIG_INVALID: {} --libs returned non-UTF-8 output: {error}",
-            path.display()
-        )
-    })?;
-    if stdout.split_whitespace().next().is_none() {
-        return Err(format!(
-            "RIPHT_PHP_CONFIG_INVALID: {} --libs returned no linker inputs",
-            path.display()
-        ));
-    }
-
-    Ok(())
-}
-
 /// Validates the explicit or selected prefix, or picks the first usable
 /// fallback.
+///
+/// `query_libs` runs a candidate's `bin/php-config --libs` (normally
+/// [`query_libs`](crate::query_libs)); it is called only for a macOS candidate
+/// that stages no plan, and a fallback whose query fails is skipped.
 pub fn select_php_prefix(
     target_os: &str,
     target_arch: &str,
     target_env: &str,
     candidates: &PrefixCandidates,
+    mut query_libs: impl FnMut(&Path) -> Result<Vec<u8>, PhpConfigQueryError>,
 ) -> Result<PhpPrefix, PrefixSelectionError> {
     if target_os == "windows" && target_env != "msvc" {
         return Err(PrefixSelectionError::UnsupportedTarget(format!(
@@ -914,12 +905,11 @@ pub fn select_php_prefix(
 
     match candidates {
         PrefixCandidates::Explicit(prefix) => {
-            validate_php_prefix_result(prefix, target_os, target_arch, target_env).map_err(
-                |cause| PrefixSelectionError::ExplicitInvalid {
+            validate_php_prefix_result(prefix, target_os, target_arch, target_env, &mut query_libs)
+                .map_err(|cause| PrefixSelectionError::ExplicitInvalid {
                     prefix: prefix.clone(),
                     cause,
-                },
-            )
+                })
         }
         PrefixCandidates::Selected { version, prefix } => {
             let invalid = |cause| PrefixSelectionError::SelectedInvalid {
@@ -927,8 +917,14 @@ pub fn select_php_prefix(
                 prefix: prefix.clone(),
                 cause,
             };
-            let selected = validate_php_prefix_result(prefix, target_os, target_arch, target_env)
-                .map_err(invalid)?;
+            let selected = validate_php_prefix_result(
+                prefix,
+                target_os,
+                target_arch,
+                target_env,
+                &mut query_libs,
+            )
+            .map_err(invalid)?;
             match php_version(prefix).as_deref().and_then(PhpRelease::parse) {
                 Some(found) if found.branch() == *version => Ok(selected),
                 Some(found) => Err(invalid(PrefixValidationError::BranchMismatch {
@@ -943,7 +939,14 @@ pub fn select_php_prefix(
         PrefixCandidates::Fallbacks(prefixes) => prefixes
             .iter()
             .find_map(|prefix| {
-                validate_php_prefix_result(prefix, target_os, target_arch, target_env).ok()
+                validate_php_prefix_result(
+                    prefix,
+                    target_os,
+                    target_arch,
+                    target_env,
+                    &mut query_libs,
+                )
+                .ok()
             })
             .ok_or(PrefixSelectionError::NoUsableFallback),
     }
@@ -1330,16 +1333,17 @@ pub fn complete_generated_platform_directives(target_os: &str, directives: &mut 
 ///
 /// Consumers validate prefixes too — `ripht-host` checks a runtime generation
 /// before spawning workers against it — so this is the one place that answers
-/// "will this prefix work".
-///
+/// "will this prefix work". `query_libs` runs `bin/php-config --libs` for a
+/// macOS prefix that stages no plan, as in [`select_php_prefix`].
 #[allow(dead_code)]
 pub fn validate_runtime_prefix(
     prefix: &Path,
     target_os: &str,
     target_arch: &str,
     target_env: &str,
+    mut query_libs: impl FnMut(&Path) -> Result<Vec<u8>, PhpConfigQueryError>,
 ) -> Result<(), String> {
-    validate_php_prefix_result(prefix, target_os, target_arch, target_env)
+    validate_php_prefix_result(prefix, target_os, target_arch, target_env, &mut query_libs)
         .map(|_| ())
         .map_err(|error| error.to_string())
 }

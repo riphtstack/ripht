@@ -1992,6 +1992,7 @@ version = "0.3.0-beta.1"
 dependencies = [
  "cap-fs-ext",
  "cap-std",
+ "libc",
  "serde",
  "serde_json",
  "sha2",

@@ -72,7 +72,6 @@
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -84,16 +83,13 @@ const EMBED_LIBRARY: &str = "php8embed.lib";
 
 /// Why a plan could not be derived from a prefix.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum GenerateError {
     /// The target is not one whose linking rules have been verified.
     UnsupportedTarget {
         /// Cargo's `CARGO_CFG_TARGET_OS`.
         os: String,
     },
-    /// The prefix ships no `bin/php-config`.
-    NoPhpConfig,
-    /// `php-config` could not be run, or failed.
-    PhpConfigFailed(String),
     /// `php-config --libs` named nothing to link against.
     NoLibs(PathBuf),
     /// A token in `php-config --libs` has no mapping.
@@ -122,11 +118,6 @@ impl std::fmt::Display for GenerateError {
                 "link-plan generation is verified on macOS only; target OS is {os}. \
                  Supply a schema-5 plan in the prefix instead"
             ),
-            Self::NoPhpConfig => write!(
-                f,
-                "the prefix has no bin/php-config, so a plan cannot be derived from it"
-            ),
-            Self::PhpConfigFailed(why) => write!(f, "php-config failed: {why}"),
             Self::NoLibs(prefix) => write!(
                 f,
                 "php-config --libs named no libraries for the prefix at {}, and \
@@ -165,15 +156,19 @@ impl std::fmt::Display for GenerateError {
     }
 }
 
-/// Derives a plan for `prefix`, returning it as schema-5 JSON.
+/// Derives a plan for `prefix` from its `php-config --libs` output, returning
+/// it as schema-5 JSON.
 ///
-/// The bytes are validated by the same `cargo_plan_from_bytes` a file-supplied
-/// plan goes through; nothing here is trusted on its own.
+/// Pure over its inputs: it reads the prefix's `lib/` listing and archive bytes
+/// and runs nothing; [`query_libs`](crate::query_libs) captures the output. The
+/// bytes are validated by the same `cargo_plan_from_bytes` a file-supplied plan
+/// goes through; nothing here is trusted on its own.
 pub fn generate(
     target_os: &str,
     target_arch: &str,
     target_env: &str,
     prefix: &Path,
+    php_config_libs: &str,
 ) -> Result<Vec<u8>, GenerateError> {
     if target_os != "macos" {
         return Err(GenerateError::UnsupportedTarget {
@@ -181,13 +176,7 @@ pub fn generate(
         });
     }
 
-    let php_config = prefix.join("bin/php-config");
-    if !php_config.is_file() {
-        return Err(GenerateError::NoPhpConfig);
-    }
-
-    let libs = run(&php_config, "--libs")?;
-    let directives = directives(&libs, prefix)?;
+    let directives = directives(php_config_libs, prefix)?;
     let archives = archives(prefix)?;
 
     let plan = json!({
@@ -203,22 +192,6 @@ pub fn generate(
     });
 
     Ok(plan.to_string().into_bytes())
-}
-
-fn run(php_config: &Path, arg: &str) -> Result<String, GenerateError> {
-    let output = Command::new(php_config)
-        .arg(arg)
-        .output()
-        .map_err(|error| GenerateError::PhpConfigFailed(error.to_string()))?;
-
-    if !output.status.success() {
-        return Err(GenerateError::PhpConfigFailed(format!(
-            "{arg} exited {}",
-            output.status
-        )));
-    }
-    String::from_utf8(output.stdout)
-        .map_err(|error| GenerateError::PhpConfigFailed(error.to_string()))
 }
 
 /// Maps `php-config --libs` onto Cargo directives.

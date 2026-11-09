@@ -59,7 +59,7 @@ use ripht_runtime_manifest::{
     check_prefix_release, docs_rs_enabled, generate_link_plan,
     invalid_prefix_message, libphp_archives_cli_sapi, missing_prefix_message,
     php_include_dir, php_static_library, php_version_id, prefix_candidates,
-    sapi_shim_defines, select_php_prefix, selected_prefix_message,
+    query_libs, sapi_shim_defines, select_php_prefix, selected_prefix_message,
     windows_crt_static_required,
 };
 
@@ -277,7 +277,13 @@ fn find_php_prefix(
     )
     .unwrap_or_else(|error| panic!("{error}"));
 
-    match select_php_prefix(target_os, target_arch, target_env, &candidates) {
+    match select_php_prefix(
+        target_os,
+        target_arch,
+        target_env,
+        &candidates,
+        query_libs,
+    ) {
         Ok(prefix) => prefix,
         Err(PrefixSelectionError::ExplicitInvalid { prefix, cause }) => {
             if matches!(
@@ -328,12 +334,30 @@ fn emit_link_plan(
     if let LinkPlanInput::Staged(staged) = prefix.input()
         && target_os == "macos"
     {
-        match generate_link_plan(
-            target_os,
-            target_arch,
-            target_env,
-            prefix.path(),
-        ) {
+        let php_config = prefix
+            .path()
+            .join("bin/php-config");
+        let derived = query_libs(&php_config)
+            .map_err(|error| error.to_string())
+            .and_then(|libs| {
+                String::from_utf8(libs).map_err(|error| {
+                    format!(
+                        "{} --libs returned non-UTF-8 output: {error}",
+                        php_config.display()
+                    )
+                })
+            })
+            .and_then(|libs| {
+                generate_link_plan(
+                    target_os,
+                    target_arch,
+                    target_env,
+                    prefix.path(),
+                    &libs,
+                )
+                .map_err(|error| error.to_string())
+            });
+        match derived {
             Ok(bytes) => compare_derived(
                 target_os,
                 target_arch,

@@ -8,6 +8,7 @@
 
 mod build_contract;
 mod link_plan_gen;
+mod php_config;
 mod php_extension;
 mod php_release;
 mod runtime_license;
@@ -33,6 +34,7 @@ pub use link_plan_gen::{
     GenerateError, archive_name, generate as generate_link_plan,
     generate_windows as generate_windows_link_plan,
 };
+pub use php_config::{PhpConfigQueryError, query_libs};
 pub use php_extension::{
     BuiltExtension, BuiltExtensions, ExtensionArtifact, ExtensionOrigin, PhpExtensionName,
     PhpExtensionNameError,
