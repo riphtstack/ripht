@@ -185,7 +185,7 @@ typedef enum {
  * the file handle is initialized and closes it when the handle is destroyed. */
 static int ripht_sapi_run_source(FILE *input, const char *name, ripht_source_action action) {
     zend_file_handle *file_handle;
-    zend_result result = FAILURE;
+    volatile zend_result result = FAILURE;
     volatile bool initialized = false;
 
     file_handle = calloc(1, sizeof(*file_handle));

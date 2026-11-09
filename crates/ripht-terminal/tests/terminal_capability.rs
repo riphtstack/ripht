@@ -206,7 +206,7 @@ fn fixture_command(
                     return Err(io::Error::last_os_error());
                 }
 
-                if libc::ioctl(slave_fd, libc::TIOCSCTTY.into(), 0) == -1 {
+                if libc::ioctl(slave_fd, libc::TIOCSCTTY as _, 0) == -1 {
                     return Err(io::Error::last_os_error());
                 }
 
