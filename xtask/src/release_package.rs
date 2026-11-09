@@ -318,7 +318,9 @@ fn cli_version(workspace: &Path) -> DynResult<String> {
 }
 
 fn require_empty(output: &Path) -> io::Result<()> {
-    fs::create_dir_all(output)?;
+    if !output.is_dir() {
+        fs::create_dir_all(output)?;
+    }
     if fs::read_dir(output)?.next().transpose()?.is_some() {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
