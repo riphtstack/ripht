@@ -67,7 +67,7 @@ fn a_gnu_host_accepts_a_musl_runtime_generation() {
         &fs::read(temp.path().join("prefix/lib/ripht-link-plan.json")).unwrap(),
     )
     .unwrap();
-    let build_lock = RuntimeBuildLock::from_json(
+    let build_lock = ripht_build::RuntimeBuildLock::from_json(
         &fs::read_to_string(temp.path().join("ripht-build-lock.json")).unwrap(),
     )
     .unwrap();
