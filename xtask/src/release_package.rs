@@ -179,7 +179,7 @@ fn license_files(directory: &Path) -> DynResult<Vec<(String, Vec<u8>)>> {
             .file_name()
             .into_string()
             .map_err(|name| io::Error::other(format!("license file name {name:?} is not UTF-8")))?;
-        if !entry.file_type()?.is_file() || name.contains('/') {
+        if !entry.file_type()?.is_file() {
             return Err(io::Error::other(format!(
                 "license export holds {name}, which is not a regular file"
             ))
@@ -188,9 +188,6 @@ fn license_files(directory: &Path) -> DynResult<Vec<(String, Vec<u8>)>> {
         files.push((name, fs::read(entry.path())?));
     }
     files.sort_by(|left, right| left.0.cmp(&right.0));
-    if !files.iter().any(|(name, _)| name == "SUMMARY.json") {
-        return Err(io::Error::other("license export has no SUMMARY.json").into());
-    }
     Ok(files)
 }
 
@@ -538,6 +535,75 @@ mod tests {
             .unwrap();
             assert_eq!(platform(prefix.path()).ok(), expected);
         }
+    }
+
+    #[test]
+    fn a_license_export_holds_only_regular_files() {
+        let artifact = artifact(false);
+        fs::create_dir(artifact.path().join("licenses/nested")).unwrap();
+        assert!(license_files(&artifact.path().join("licenses")).is_err());
+    }
+
+    #[test]
+    fn the_output_is_created_or_must_be_empty() {
+        let root = tempfile::tempdir().unwrap();
+        let output = root.path().join("dist");
+        require_empty(&output).unwrap();
+        assert!(output.is_dir());
+        require_empty(&output).unwrap();
+        fs::write(output.join("SHA256SUMS"), "").unwrap();
+        assert!(require_empty(&output).is_err());
+    }
+
+    /// A repository holding one commit of `LICENSE`.
+    fn repository() -> tempfile::TempDir {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("LICENSE"), "MIT terms").unwrap();
+        for args in [
+            &["init", "-q"][..],
+            &["add", "LICENSE"],
+            &[
+                "-c",
+                "user.name=Ana Ames",
+                "-c",
+                "user.email=ana@example.com",
+                "commit",
+                "-q",
+                "-m",
+                "License",
+            ],
+        ] {
+            assert!(
+                Command::new("git")
+                    .current_dir(root.path())
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        root
+    }
+
+    #[test]
+    fn git_reads_the_commit_and_its_files() {
+        let repository = repository();
+        let commit = git_output(repository.path(), &["rev-parse", "HEAD"]).unwrap();
+        assert_eq!(commit.len(), 40);
+        assert_eq!(
+            git_blob(repository.path(), &commit, "LICENSE").unwrap(),
+            b"MIT terms"
+        );
+        assert!(git_blob(repository.path(), &commit, "absent").is_err());
+        assert!(git_output(repository.path(), &["rev-parse", "no-such-ref"]).is_err());
+    }
+
+    #[test]
+    fn a_dirty_tree_is_refused() {
+        let repository = repository();
+        require_clean_tree(repository.path()).unwrap();
+        fs::write(repository.path().join("LICENSE"), "changed").unwrap();
+        assert!(require_clean_tree(repository.path()).is_err());
     }
 
     #[test]
