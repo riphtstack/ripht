@@ -1,18 +1,19 @@
-//! Exports `php_cli_get_shell_callbacks` from the `ripht` binary. PHP's readline
-//! extension looks it up by name at startup (`dlsym(RTLD_DEFAULT, ...)`) to
-//! install php's interactive shell, `php -a`; an executable exports nothing the
-//! linker may drop unless told to keep it.
+//! Exports the linked PHP's global symbols from the `ripht` binary: a shared
+//! extension loaded by `dl()` or `zend_extension` resolves the engine API
+//! against the executable, and PHP's readline extension looks up
+//! `php_cli_get_shell_callbacks` by name (`dlsym(RTLD_DEFAULT, ...)`) to
+//! install php's interactive shell, `php -a`. Without the export, dead-code
+//! stripping drops every engine function the binary itself never calls.
 
 fn main() {
     match std::env::var("CARGO_CFG_TARGET_OS").as_deref() {
         Ok("macos") => {
             println!("cargo:rustc-link-arg-bins=-Wl,-u,_php_cli_get_shell_callbacks");
+            println!("cargo:rustc-link-arg-bins=-Wl,-export_dynamic");
         }
         Ok("linux") => {
             println!("cargo:rustc-link-arg-bins=-Wl,-u,php_cli_get_shell_callbacks");
-            println!(
-                "cargo:rustc-link-arg-bins=-Wl,--export-dynamic-symbol=php_cli_get_shell_callbacks"
-            );
+            println!("cargo:rustc-link-arg-bins=-Wl,--export-dynamic");
         }
         _ => {}
     }
