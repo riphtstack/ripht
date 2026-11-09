@@ -9,7 +9,7 @@
 
 use std::error::Error;
 use std::fmt;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::time::{Duration, Instant};
 
 /// The process environment was left unchanged.
@@ -61,21 +61,17 @@ fn single_threaded() -> Result<(), OtherThreads> {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
-fn single_threaded() -> Result<(), OtherThreads> {
-    let stat = std::fs::read("/proc/self/stat").map_err(|_| OtherThreads::Unknown)?;
-    single(stat_thread_count(&stat))
-}
-
-/// macOS counts a thread until the kernel reaps it, which can trail its join,
-/// so a count above one is read again for a short while before it refuses.
-#[cfg(target_os = "macos")]
+/// A joined thread is still counted until the kernel releases it, which can
+/// trail the join: macOS reaps it later, and Linux wakes the joiner before the
+/// exiting thread leaves `/proc/self/stat`. A count above one is read again
+/// for a short while before it refuses.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn single_threaded() -> Result<(), OtherThreads> {
     const SETTLE: Duration = Duration::from_millis(100);
 
     let started = Instant::now();
     loop {
-        match task_thread_count() {
+        match thread_count() {
             Some(threads) if threads > 1 && started.elapsed() < SETTLE => {
                 std::thread::sleep(Duration::from_millis(1));
             }
@@ -108,8 +104,15 @@ fn stat_thread_count(stat: &[u8]) -> Option<usize> {
     fields.split_ascii_whitespace().nth(17)?.parse().ok()
 }
 
+#[cfg(target_os = "linux")]
+fn thread_count() -> Option<usize> {
+    std::fs::read("/proc/self/stat")
+        .ok()
+        .and_then(|stat| stat_thread_count(&stat))
+}
+
 #[cfg(target_os = "macos")]
-fn task_thread_count() -> Option<usize> {
+fn thread_count() -> Option<usize> {
     let mut info = std::mem::MaybeUninit::<libc::proc_taskinfo>::zeroed();
     let size = std::mem::size_of::<libc::proc_taskinfo>() as libc::c_int;
     // SAFETY: `info` is a writable `proc_taskinfo`, the buffer `PROC_PIDTASKINFO`

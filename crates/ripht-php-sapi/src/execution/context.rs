@@ -172,10 +172,23 @@ impl ExecutionContext {
     /// [`ExecutionError::InvalidPath`](crate::ExecutionError::InvalidPath)
     /// when the path contains a null byte.
     pub fn path_as_cstring(&self) -> Result<CString, ExecutionError> {
-        let path_str = self
+        // Unix names a file by its bytes, which need not be UTF-8.
+        #[cfg(unix)]
+        let bytes = {
+            use std::os::unix::ffi::OsStrExt;
+
+            self.script_path
+                .as_os_str()
+                .as_bytes()
+                .to_vec()
+        };
+        #[cfg(not(unix))]
+        let bytes = self
             .script_path
-            .to_string_lossy();
-        CString::new(path_str.as_bytes()).map_err(|_| {
+            .to_string_lossy()
+            .into_owned()
+            .into_bytes();
+        CString::new(bytes).map_err(|_| {
             ExecutionError::InvalidPath("Path contains null byte".to_string())
         })
     }

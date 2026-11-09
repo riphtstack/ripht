@@ -1321,8 +1321,14 @@ int ripht_sapi_execution_time_remaining(uint64_t *microseconds) {
         }
 
         if (getitimer(which, &current) == 0) {
+            uint64_t limit = (uint64_t) EG(timeout_seconds) * 1000000u;
+
             *microseconds = (uint64_t) current.it_value.tv_sec * 1000000u
                 + (uint64_t) current.it_value.tv_usec;
+            /* Linux rounds a CPU-time timer up to its next tick when read. */
+            if (*microseconds > limit) {
+                *microseconds = limit;
+            }
         }
 
         return RIPHT_EXECUTION_TIME_LIMITED;
