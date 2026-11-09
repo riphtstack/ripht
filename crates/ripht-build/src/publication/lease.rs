@@ -32,6 +32,8 @@ use std::time::Duration;
 
 use cap_std::fs::Dir;
 
+use crate::directory_sync;
+
 use super::filesystem::{self, FilesystemKind};
 use super::reader::{self, classify_generation};
 use super::store::{GenerationLease, RuntimeGenerationState, RuntimeStoreError};
@@ -100,9 +102,7 @@ pub(super) fn acquire<E>(
             }
             Err(error) => return Err(error.into()),
         };
-        let lock = directory
-            .try_clone()
-            .map(Dir::into_std_file)
+        let lock = directory_sync::readable_directory(&directory)
             .map_err(|source| io_error("open generation directory", &path, source))?;
 
         observe(LeaseStep::Opened);
@@ -166,9 +166,7 @@ pub(super) fn lock_shared(
         Err(error) if is_not_found(&error) => return Ok(SharedLock::Vanished),
         Err(error) => return Err(error),
     };
-    let lock = directory
-        .try_clone()
-        .map(Dir::into_std_file)
+    let lock = directory_sync::readable_directory(&directory)
         .map_err(|source| io_error("open generation directory", path, source))?;
 
     match lock.try_lock_shared() {

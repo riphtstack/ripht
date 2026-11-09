@@ -697,28 +697,6 @@ fn validate_private_directory(directory: &File, path: &Path) -> io::Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-fn make_inheritable(file: &File) -> io::Result<()> {
-    use std::os::fd::AsRawFd;
-
-    let descriptor = file.as_raw_fd();
-    // SAFETY: `descriptor` belongs to the live borrowed `File`; F_GETFD does not modify memory.
-    let flags = unsafe { libc::fcntl(descriptor, libc::F_GETFD) };
-    if flags == -1 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: the descriptor stays owned by `file`; this only clears its close-on-exec flag.
-    if unsafe { libc::fcntl(descriptor, libc::F_SETFD, flags & !libc::FD_CLOEXEC) } == -1 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-#[cfg(not(target_os = "linux"))]
-fn make_inheritable(_file: &File) -> io::Result<()> {
-    Ok(())
-}
-
-#[cfg(target_os = "linux")]
 fn private_child_path(directory: &File, child: &Path) -> PathBuf {
     use std::os::fd::AsRawFd;
 
@@ -1312,7 +1290,7 @@ fn stage_craft_manifest(
             source,
         }
     })?;
-    make_inheritable(&execution_directory_file).map_err(|source| {
+    crate::exec_descriptor::inherit_across_exec(&execution_directory_file).map_err(|source| {
         ProviderPlanError::CraftManifestIo {
             operation: "make private craft directory inheritable",
             path: execution_directory.path().to_path_buf(),
@@ -1608,10 +1586,12 @@ fn bind_staged_sources(
             path: directory.path().to_path_buf(),
             source,
         })?;
-    make_inheritable(&directory_file).map_err(|source| ProviderPlanError::SourceIo {
-        operation: "make private source directory inheritable",
-        path: directory.path().to_path_buf(),
-        source,
+    crate::exec_descriptor::inherit_across_exec(&directory_file).map_err(|source| {
+        ProviderPlanError::SourceIo {
+            operation: "make private source directory inheritable",
+            path: directory.path().to_path_buf(),
+            source,
+        }
     })?;
     directory_file
         .sync_all()

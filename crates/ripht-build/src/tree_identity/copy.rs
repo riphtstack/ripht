@@ -48,10 +48,9 @@ pub(crate) fn copy_tree(
                     .map_err(|error| TreeIdentityError::io("create", &entry.path, error))?;
                 target
                     .open_dir(&entry.path)
+                    .and_then(|directory| crate::directory_sync::readable_directory(&directory))
                     .and_then(|directory| {
-                        directory
-                            .into_std_file()
-                            .set_permissions(fs::Permissions::from_mode(DIRECTORY_MODE))
+                        directory.set_permissions(fs::Permissions::from_mode(DIRECTORY_MODE))
                     })
                     .map_err(|error| TreeIdentityError::io("chmod", &entry.path, error))?;
             }

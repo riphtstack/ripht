@@ -613,3 +613,10 @@ fn reading_current_while_it_is_switched_never_fails() {
     stop.store(true, Ordering::Relaxed);
     switcher.join().unwrap();
 }
+
+#[test]
+fn an_opened_store_directory_can_be_synced() {
+    let root = tempfile::tempdir().unwrap();
+    let directory = Dir::open_ambient_dir(root.path(), cap_std::ambient_authority()).unwrap();
+    super::sync_cap_directory(&directory, root.path()).unwrap();
+}

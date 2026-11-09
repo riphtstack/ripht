@@ -2321,9 +2321,7 @@ fn freeze_directory(
         }
     }
 
-    let file = directory
-        .try_clone()
-        .map(Dir::into_std_file)
+    let file = directory_sync::readable_directory(directory)
         .map_err(|source| io_error("open runtime tree directory", path, source))?;
     let mode = file
         .metadata()
@@ -2442,9 +2440,7 @@ fn open_lock_file(
 }
 
 fn sync_cap_directory(directory: &Dir, path: &Path) -> Result<(), RuntimePublicationStoreError> {
-    directory
-        .try_clone()
-        .map(Dir::into_std_file)
+    directory_sync::readable_directory(directory)
         .and_then(|directory| directory.sync_all())
         .map_err(|source| io_error("sync directory", path, source))
 }

@@ -765,12 +765,13 @@ fn quarantine_cache_entry(
                 )
             })?;
     #[cfg(unix)]
-    quarantine_directory
-        .as_filelike_view::<File>()
-        .set_permissions({
-            use std::os::unix::fs::PermissionsExt;
+    crate::directory_sync::readable_directory(&quarantine_directory)
+        .and_then(|directory| {
+            directory.set_permissions({
+                use std::os::unix::fs::PermissionsExt;
 
-            fs::Permissions::from_mode(0o700)
+                fs::Permissions::from_mode(0o700)
+            })
         })
         .map_err(|source| {
             io_error(
@@ -2021,7 +2022,7 @@ fn validate_tool(
             path: staged_path.clone(),
         })?;
     #[cfg(target_os = "linux")]
-    make_tool_inheritable(&file).map_err(|source| {
+    crate::exec_descriptor::inherit_across_exec(&file).map_err(|source| {
         io_error(
             "make private staged tool inheritable",
             Some(&staged_path),
@@ -2070,23 +2071,6 @@ fn digest_open_tool(file: &mut File, path: &Path) -> Result<String, StaticPhpCli
         digest.update(&buffer[..count]);
     }
     Ok(format!("{:x}", digest.finalize()))
-}
-
-#[cfg(target_os = "linux")]
-fn make_tool_inheritable(file: &File) -> std::io::Result<()> {
-    use std::os::fd::AsRawFd;
-
-    let descriptor = file.as_raw_fd();
-    // SAFETY: `descriptor` belongs to the live borrowed `File`; F_GETFD does not modify memory.
-    let flags = unsafe { libc::fcntl(descriptor, libc::F_GETFD) };
-    if flags == -1 {
-        return Err(std::io::Error::last_os_error());
-    }
-    // SAFETY: the descriptor remains owned by `file`; only close-on-exec is cleared.
-    if unsafe { libc::fcntl(descriptor, libc::F_SETFD, flags & !libc::FD_CLOEXEC) } == -1 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(())
 }
 
 fn validate_open_tool(tool: &StagedToolExecutable) -> Result<(), StaticPhpCliBootstrapError> {

@@ -2995,6 +2995,12 @@ impl PrivateExecutable {
                 path: path.clone(),
                 source,
             })?;
+        crate::exec_descriptor::inherit_across_exec(&file).map_err(|source| {
+            StaticPhpCliPrefixError::Io {
+                path: path.clone(),
+                source,
+            }
+        })?;
         let snapshot =
             source_snapshot(
                 &file

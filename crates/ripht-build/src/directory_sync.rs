@@ -41,6 +41,14 @@ struct Snapshot {
     changed_nanoseconds: i64,
 }
 
+/// A read-only descriptor of `directory` itself. Linux opens a cap-std
+/// directory `O_PATH`, which `fsync`, `fchmod` and `flock` refuse.
+pub(crate) fn readable_directory(directory: &Dir) -> io::Result<File> {
+    directory
+        .open_with(".", OpenOptions::new().read(true))
+        .map(cap_std::fs::File::into_std)
+}
+
 pub(crate) fn open_syncable_directory(path: &Path) -> io::Result<File> {
     #[cfg(unix)]
     {

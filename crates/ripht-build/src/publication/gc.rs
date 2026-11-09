@@ -28,6 +28,8 @@ use std::path::Path;
 
 use cap_std::fs::Dir;
 
+use crate::directory_sync;
+
 use super::lease::{is_not_found, require_local};
 use super::publishing::{identity_validator, publication_error};
 use super::reader::{
@@ -145,9 +147,7 @@ where
     };
 
     require_local(
-        &generations
-            .try_clone()
-            .map(Dir::into_std_file)
+        &directory_sync::readable_directory(&generations)
             .map_err(|source| io_error("open generations directory", &generations_path, source))?,
         &generations_path,
     )?;
@@ -255,9 +255,7 @@ fn collect_generation(
         return Ok(Collection::InFlight);
     }
 
-    let lock = directory
-        .try_clone()
-        .map(Dir::into_std_file)
+    let lock = directory_sync::readable_directory(&directory)
         .map_err(|source| io_error("open generation directory", &path, source))?;
 
     match lock.try_lock() {
@@ -316,9 +314,7 @@ fn finish_leftover(
         Err(error) if is_not_found(&error) => return Ok(None),
         Err(error) => return Err(error),
     };
-    let lock = directory
-        .try_clone()
-        .map(Dir::into_std_file)
+    let lock = directory_sync::readable_directory(&directory)
         .map_err(|source| io_error("open retired generation", &path, source))?;
 
     match lock.try_lock() {
@@ -369,9 +365,7 @@ fn thaw_tree(
         return Err(unsafe_path(path, "retired generation is nested too deeply"));
     }
 
-    let file = directory
-        .try_clone()
-        .map(Dir::into_std_file)
+    let file = directory_sync::readable_directory(directory)
         .map_err(|source| io_error("open retired directory", path, source))?;
     let mode = file
         .metadata()

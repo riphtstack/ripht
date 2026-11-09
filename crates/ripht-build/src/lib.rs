@@ -14,6 +14,7 @@
 mod application_bundle;
 mod build_lock;
 mod directory_sync;
+mod exec_descriptor;
 mod platform;
 mod provider;
 mod provider_bootstrap;
