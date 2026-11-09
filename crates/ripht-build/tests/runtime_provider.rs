@@ -142,12 +142,10 @@ fn provider_execution() -> ProviderCommandExecution {
     ProviderCommandExecution::new(Duration::from_secs(5), Duration::from_secs(1), 4096).unwrap()
 }
 
+/// A provider that ignores its arguments and runs until it is killed.
 #[cfg(unix)]
 fn looping_provider_bytes() -> Vec<u8> {
-    [Path::new("/usr/bin/yes"), Path::new("/bin/yes")]
-        .into_iter()
-        .find_map(|path| fs::read(path).ok())
-        .expect("the Unix test host must provide yes")
+    b"#!/bin/sh\nexec sleep 30\n".to_vec()
 }
 
 #[cfg(unix)]

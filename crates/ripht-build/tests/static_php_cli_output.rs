@@ -63,7 +63,12 @@ fn fixture(root: &Path, duplicate: bool) {
 }
 
 fn fixture_for_platform(root: &Path, duplicate: bool, platform: &str) {
-    let libc = platform.starts_with("linux-").then_some("musl");
+    let host_libc = if target_environment() == "musl" {
+        "musl"
+    } else {
+        "glibc"
+    };
+    let libc = platform.starts_with("linux-").then_some(host_libc);
     fixture_for_target(root, duplicate, platform, libc);
 }
 
@@ -165,7 +170,7 @@ fn use_directory_backed_zlib_source(root: &Path) {
 #[test]
 fn linux_gnu_provider_output_validates_a_musl_runtime_recipe() {
     let workspace = tempdir().unwrap();
-    fixture_for_platform(workspace.path(), false, "linux-x86_64");
+    fixture_for_target(workspace.path(), false, "linux-x86_64", Some("musl"));
     let recipe = RuntimeRecipe::builder(
         "8.5.12",
         RuntimeTargetTriple::new("x86_64-unknown-linux-musl").unwrap(),

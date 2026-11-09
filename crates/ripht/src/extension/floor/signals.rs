@@ -1500,6 +1500,16 @@ mod tests {
         }
     }
 
+    /// An action's flags without glibc's `SA_RESTORER`, which glibc adds to
+    /// every action it installs, so a restored default reads back with it.
+    fn flags(action: &libc::sigaction) -> libc::c_int {
+        // The kernel's `SA_RESTORER` (asm-generic/signal-defs.h); `libc` has none for every target.
+        #[cfg(target_os = "linux")]
+        return action.sa_flags & !0x0400_0000;
+        #[cfg(not(target_os = "linux"))]
+        return action.sa_flags;
+    }
+
     #[test]
     fn every_signal_setup_failure_rolls_back_and_allows_a_retry() {
         let _globals = test_globals();
@@ -1535,9 +1545,9 @@ mod tests {
             let restored_terminate = disposition(libc::SIGTERM);
 
             assert_eq!(restored_interrupt.sa_sigaction, interrupt.sa_sigaction);
-            assert_eq!(restored_interrupt.sa_flags, interrupt.sa_flags);
+            assert_eq!(flags(&restored_interrupt), flags(&interrupt));
             assert_eq!(restored_terminate.sa_sigaction, terminate.sa_sigaction);
-            assert_eq!(restored_terminate.sa_flags, terminate.sa_flags);
+            assert_eq!(flags(&restored_terminate), flags(&terminate));
         }
     }
 
