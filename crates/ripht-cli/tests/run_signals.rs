@@ -1234,9 +1234,12 @@ fn a_sigterm_at_any_moment_releases_the_hold() {
     }
 }
 
-/// `ripht_fd_poll` is not clamped to `max_execution_time`, and PHP's timer keeps counting
-/// while the loop blocks, so a script that sets a limit has its hold ended by PHP's fatal
-/// error, exit 124, with no stop hook run. A host that runs a daemon hold leaves the limit 0.
+/// `ripht_fd_poll` is not clamped to `max_execution_time`. Where PHP arms the limit
+/// against wall-clock time (Apple Silicon) its timer keeps counting while the loop blocks,
+/// so a script that sets a limit has its hold ended by PHP's fatal error, exit 124, with no
+/// stop hook run; elsewhere PHP counts CPU time, which a held request does not use. A host
+/// that runs a daemon hold leaves the limit 0.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[test]
 fn a_time_limit_ends_a_hold_by_exit_124() {
     let application = runtime_application(

@@ -235,6 +235,7 @@ fn assert_raw(mode: &ModeSnapshot) {
     assert!(!mode.local.contains(LocalFlags::ECHO));
 }
 
+#[track_caller]
 fn assert_restored(actual: &ModeSnapshot, baseline: &ModeSnapshot) {
     let mut actual = actual.clone();
     let mut baseline = baseline.clone();

@@ -1,7 +1,9 @@
 //! php-cli modes outside `ripht run`: without the exported shell callbacks
 //! there is no interactive shell, and a source that exists but cannot be
 //! opened is refused with its path. A libphp that archives php-cli's own
-//! `php_cli.o` exports the callbacks from every binary that links it.
+//! `php_cli.o` carries the callbacks, and readline finds them by name: macOS
+//! exports them from every binary that links it, Linux only from a binary
+//! linked with `--export-dynamic`, which this test binary is not.
 //!
 //! Its own binary: the engine starts once per process.
 
@@ -14,8 +16,9 @@ use ripht_php_sapi::{CliRequest, ExecutionError, RiphtSapi};
 #[test]
 fn a_binary_that_exports_no_shell_callbacks_has_no_interactive_shell() {
     RiphtSapi::start().expect("the engine starts");
-    assert_eq!(RiphtSapi::has_interactive_shell(), cfg!(libphp_cli_sapi));
-    if !cfg!(libphp_cli_sapi) {
+    let exported = cfg!(libphp_cli_sapi) && cfg!(target_os = "macos");
+    assert_eq!(RiphtSapi::has_interactive_shell(), exported);
+    if !exported {
         assert!(matches!(
             RiphtSapi::execute_cli(CliRequest::new().build_interactive(None)),
             Err(ExecutionError::InteractiveShellUnavailable)

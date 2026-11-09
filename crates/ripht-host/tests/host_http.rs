@@ -706,7 +706,7 @@ async fn server_with_config(
 
 async fn read_until(stream: &mut tokio::net::TcpStream, needle: &[u8]) -> Vec<u8> {
     let mut response = Vec::new();
-    tokio::time::timeout(Duration::from_secs(2), async {
+    let found = tokio::time::timeout(Duration::from_secs(2), async {
         let mut chunk = [0_u8; 4096];
         while !response
             .windows(needle.len())
@@ -717,8 +717,14 @@ async fn read_until(stream: &mut tokio::net::TcpStream, needle: &[u8]) -> Vec<u8
             response.extend_from_slice(&chunk[..read]);
         }
     })
-    .await
-    .expect("expected response bytes");
+    .await;
+    assert!(
+        found.is_ok(),
+        "no {:?} within 2 s; received {} bytes: {:?}",
+        String::from_utf8_lossy(needle),
+        response.len(),
+        String::from_utf8_lossy(&response[..response.len().min(512)])
+    );
 
     response
 }

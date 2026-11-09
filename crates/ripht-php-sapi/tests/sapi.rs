@@ -3543,12 +3543,12 @@ fn module_entry_is_registered_with_the_engine() {
     );
 }
 
-/// One `fd inode` line per descriptor the shell holds. The directory handle
-/// the glob reads is closed before `stat` runs, so it never appears. Darwin's
-/// `/dev/fd` reports its own device for every entry, so the inode alone is
-/// the identity.
+/// One `fd identity` line per descriptor the shell holds. On Linux `ls`, a
+/// child, lists the shell's `/proc/$$/fd` and the identity is each target, so
+/// nothing the census itself opens appears. Darwin's `/dev/fd` reports its own
+/// device for every entry, so the inode alone is the identity.
 const DESCRIPTOR_CENSUS: &str = if cfg!(target_os = "linux") {
-    r#"for fd in /proc/$$/fd/*; do id=$(stat -L -c '%i' "$fd" 2>/dev/null) && echo "${fd##*/} $id"; done; true"#
+    r#"ls -l /proc/$$/fd | sed -n 's/.* \([0-9][0-9]*\) -> \(.*\)$/\1 \2/p'"#
 } else {
     r#"for fd in /dev/fd/*; do if [ "${fd##*/}" = 2 ]; then id=$(stat -L -f '%i' "$fd"); else id=$(stat -L -f '%i' "$fd" 2>/dev/null); fi && echo "${fd##*/} $id"; done; true"#
 };
@@ -3559,7 +3559,7 @@ fn parse_descriptor_census(census: &str) -> BTreeMap<i32, String> {
         .map(|line| {
             let (fd, identity) = line
                 .split_once(' ')
-                .expect("census line is `fd inode`");
+                .expect("census line is `fd identity`");
             let fd = fd
                 .parse()
                 .expect("census fd is a number");
@@ -3602,9 +3602,17 @@ fn spawned_child_inherits_no_request_stdio_duplicates() {
     assert_eq!(result.exit_status(), 0, "{}", result.body_string());
     let inherited = parse_descriptor_census(&result.body_string());
 
-    let script = std::fs::metadata(&script_path)
-        .expect("the fixture script is readable");
-    let script_identity = script.ino().to_string();
+    let script_identity = if cfg!(target_os = "linux") {
+        std::fs::canonicalize(&script_path)
+            .expect("the fixture script resolves")
+            .display()
+            .to_string()
+    } else {
+        std::fs::metadata(&script_path)
+            .expect("the fixture script is readable")
+            .ino()
+            .to_string()
+    };
     let leaked: Vec<(&i32, &String)> = inherited
         .iter()
         .filter(|(fd, identity)| {

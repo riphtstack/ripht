@@ -114,8 +114,13 @@ fn saturated_unauthenticated_packets_are_integrity_failures_not_silent_drops() {
 
     match sender.report(1) {
         Ok(FailureDelivery::AlreadyPending) => {}
+        // Linux stops the flooding socket at its own send buffer, so the
+        // receiver's queue can still take another sender's report.
+        #[cfg(target_os = "linux")]
+        Ok(FailureDelivery::Delivered) => {}
+        #[cfg(not(target_os = "linux"))]
+        Ok(FailureDelivery::Delivered) => panic!("full queue unexpectedly accepted another report"),
         Err(error) => assert_eq!(error.raw_os_error(), Some(libc::ENOBUFS)),
-        other => panic!("full queue unexpectedly accepted another report: {other:?}"),
     }
 
     runtime().block_on(async {
