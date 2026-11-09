@@ -3,6 +3,19 @@
 ## [Unreleased]
 
 ### Changed
+- **Breaking.** The `consumer-links-static-php` feature is gone, from this crate
+  and from `ripht`; the environment variable `RIPHT_PHP_SAPI_LINK_OWNER`
+  (`ripht`, the default when unset, or `consumer`) selects who emits the
+  static-PHP link plan, so `--all-features` builds link. Any other value fails
+  the build. `ripht-runtime-manifest` exports `LINK_OWNER_ENV` and
+  `StaticPhpLinkOwner::from_env_value` in place of
+  `CONSUMER_LINKS_STATIC_PHP_FEATURE_ENV` and `from_consumer_feature`.
+- **Breaking, for Linux prefixes.** A Linux link plan links one
+  `lib/libripht_php_deps.a` holding every dependency archive, and its
+  `-lstdc++` and `-pthread` become `rustc-link-lib` directives, so a binary
+  downstream of this crate links under GNU ld as well as lld. A plan that
+  groups archives with `--start-group`/`--end-group` is refused with
+  "stage the prefix again"; `ripht-prefix stage` writes the new layout.
 - **Breaking, only for a host that relied on fork children ignoring its INI.**
   `ripht::EngineProcess::start` (crate `ripht`, which keeps no changelog of its
   own) now records the `SapiConfig` it is given, and every process spawned by

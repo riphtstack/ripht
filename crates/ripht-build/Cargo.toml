@@ -37,5 +37,5 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["rt"] }
 
 [dev-dependencies]
-object.workspace = true
+object = { workspace = true, features = ["write"] }
 tokio = { workspace = true, features = ["macros", "time"] }

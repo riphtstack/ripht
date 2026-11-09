@@ -180,11 +180,19 @@ impl Fixture {
     }
 }
 
-/// Writes a GNU archive; a name past 15 bytes goes in the `//` name table.
 fn write_archive(path: &Path, members: &[&str]) {
+    let members = members
+        .iter()
+        .map(|member| (*member, b"x".to_vec()))
+        .collect::<Vec<_>>();
+    write_archive_members(path, &members);
+}
+
+/// Writes a GNU archive; a name past 15 bytes goes in the `//` name table.
+fn write_archive_members(path: &Path, members: &[(&str, Vec<u8>)]) {
     let mut names = Vec::new();
     let mut headers = Vec::new();
-    for member in members {
+    for (member, _) in members {
         if member.len() > 15 {
             headers.push(format!("/{}", names.len()));
             names.extend_from_slice(format!("{member}/\n").as_bytes());
@@ -197,9 +205,30 @@ fn write_archive(path: &Path, members: &[&str]) {
     if !names.is_empty() {
         write_member(&mut archive, "//", &names);
     }
-    for header in headers {
-        write_member(&mut archive, &header, b"x");
+    for (header, (_, body)) in headers.iter().zip(members) {
+        write_member(&mut archive, header, body);
     }
+}
+
+/// An x86-64 ELF relocatable object defining `symbol` as a global function.
+fn elf_object(symbol: &str) -> Vec<u8> {
+    use object::write::{Object, StandardSection, Symbol, SymbolSection};
+    use object::{Architecture, BinaryFormat, Endianness, SymbolFlags, SymbolKind, SymbolScope};
+
+    let mut object = Object::new(BinaryFormat::Elf, Architecture::X86_64, Endianness::Little);
+    let text = object.section_id(StandardSection::Text);
+    let offset = object.append_section_data(text, &[0xc3], 1);
+    object.add_symbol(Symbol {
+        name: symbol.as_bytes().to_vec(),
+        value: offset,
+        size: 1,
+        kind: SymbolKind::Text,
+        scope: SymbolScope::Linkage,
+        weak: false,
+        section: SymbolSection::Section(text),
+        flags: SymbolFlags::None,
+    });
+    object.write().unwrap()
 }
 
 fn write_member(archive: &mut fs::File, name: &str, body: &[u8]) {
@@ -323,9 +352,15 @@ fn materializes_linux_prefix_with_one_dependency_archive_and_deduplication() {
         config.replace("-Lplaceholder", &format!("-L{}/lib", buildroot.display())),
     )
     .unwrap();
-    write_archive(
+    write_archive_members(
         &buildroot.join("lib/libfoo.a"),
-        &["a_member_name_past_sixteen_bytes.o", "z.o"],
+        &[
+            (
+                "a_member_name_past_sixteen_bytes.o",
+                elf_object("ripht_probe"),
+            ),
+            ("z.o", b"x".to_vec()),
+        ],
     );
     let recipe = recipe("x86_64-unknown-linux-musl");
     let destination = fixture.destination("prefix");
@@ -362,9 +397,15 @@ fn materializes_linux_prefix_with_one_dependency_archive_and_deduplication() {
         .iter()
         .map(|archive| archive["path"].as_str().unwrap())
         .collect::<Vec<_>>();
-    assert_eq!(archives, ["lib/libphp.a", "lib/libripht_php_deps.a"]);
-    assert!(!destination.join("lib/libz.a").exists());
-    assert!(!destination.join("lib/libfoo.a").exists());
+    assert_eq!(
+        archives,
+        [
+            "lib/libfoo.a",
+            "lib/libphp.a",
+            "lib/libripht_php_deps.a",
+            "lib/libz.a"
+        ]
+    );
 
     let merged = fs::read(destination.join("lib/libripht_php_deps.a")).unwrap();
     let merged = object::read::archive::ArchiveFile::parse(&*merged).unwrap();
@@ -376,6 +417,45 @@ fn materializes_linux_prefix_with_one_dependency_archive_and_deduplication() {
         members,
         ["z.o", "a_member_name_past_sixteen_bytes.o", "z.o"]
     );
+    let symbols = merged
+        .symbols()
+        .unwrap()
+        .expect("a symbol index")
+        .map(|symbol| String::from_utf8(symbol.unwrap().name().to_vec()).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(symbols, ["ripht_probe"]);
+}
+
+#[test]
+fn rejects_a_thin_dependency_archive() {
+    let fixture = Fixture::new("-Lplaceholder -lphp -lthin");
+    let buildroot = fixture.workspace.join("buildroot");
+    let config = fs::read_to_string(buildroot.join("bin/php-config")).unwrap();
+    fs::write(
+        buildroot.join("bin/php-config"),
+        config.replace("-Lplaceholder", &format!("-L{}/lib", buildroot.display())),
+    )
+    .unwrap();
+    let mut thin = fs::File::create(buildroot.join("lib/libthin.a")).unwrap();
+    thin.write_all(b"!<thin>\n").unwrap();
+    write_member(&mut thin, "z.o/", b"");
+    drop(thin);
+    let recipe = recipe("x86_64-unknown-linux-musl");
+    let destination = fixture.destination("prefix");
+
+    assert!(matches!(
+        materialize_static_php_cli_prefix(
+            &recipe,
+            &build_lock(&recipe),
+            &fixture.workspace,
+            &destination,
+            &StaticPhpCliPlatformInputs::Linux {
+                compiler_sha256: DIGEST.to_string(),
+            },
+        ),
+        Err(StaticPhpCliPrefixError::InvalidArchive { .. })
+    ));
+    assert!(!destination.exists());
 }
 
 #[test]

@@ -3282,7 +3282,7 @@ fn patched_files_sha256(source_root: &Path) -> Result<String, StaticPhpCliPrefix
 }
 
 /// The plan's directives, and on Linux the dependency archives that
-/// [`LINUX_DEPENDENCY_ARCHIVE`] replaces, in link order.
+/// [`LINUX_DEPENDENCY_ARCHIVE`] links in their place, in link order.
 fn link_directives(
     recipe: &RuntimeRecipe,
     prefix: &Path,
@@ -3373,10 +3373,11 @@ fn link_directives(
 
 /// GNU ld searches one archive until nothing new resolves, but a sequence of
 /// archives once each, in order; Linux links every dependency from this one.
+/// The originals stay for `php-config` and pkg-config.
 const LINUX_DEPENDENCY_ARCHIVE: &str = "lib/libripht_php_deps.a";
 
-/// Replaces `archives` in `prefix` with [`LINUX_DEPENDENCY_ARCHIVE`], holding
-/// every member in order.
+/// Writes [`LINUX_DEPENDENCY_ARCHIVE`] in `prefix`, holding every member of
+/// `archives` in order.
 fn merge_archives(prefix: &Path, archives: &[String]) -> Result<(), StaticPhpCliPrefixError> {
     let contents = archives
         .iter()
@@ -3395,6 +3396,9 @@ fn merge_archives(prefix: &Path, archives: &[String]) -> Result<(), StaticPhpCli
         };
         let archive =
             ArchiveFile::parse(bytes.as_slice()).map_err(|error| invalid(error.to_string()))?;
+        if archive.is_thin() {
+            return Err(invalid("a thin archive holds no member data".to_string()));
+        }
         for member in archive.members() {
             let member = member.map_err(|error| invalid(error.to_string()))?;
             let name = std::str::from_utf8(member.name())
@@ -3411,11 +3415,7 @@ fn merge_archives(prefix: &Path, archives: &[String]) -> Result<(), StaticPhpCli
     let mut bytes = io::Cursor::new(Vec::new());
     write_archive_to_stream(&mut bytes, &members, ArchiveKind::Gnu, false, None)
         .map_err(|source| io_error(&merged, source))?;
-    write_new(&merged, bytes.get_ref(), 0o644)?;
-    for (path, _) in &contents {
-        fs::remove_file(path).map_err(|source| io_error(path, source))?;
-    }
-    Ok(())
+    write_new(&merged, bytes.get_ref(), 0o644)
 }
 
 fn unsupported(token: &str) -> StaticPhpCliPrefixError {
