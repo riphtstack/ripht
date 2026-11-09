@@ -1057,6 +1057,8 @@ fn cli_modes_match_stock_php() {
                 "-d",
                 "opcache.enable_cli=1",
                 "-d",
+                "opcache.file_update_protection=0",
+                "-d",
                 "opcache.opt_debug_level=0x10000",
                 "source.php",
             ],
@@ -1066,6 +1068,8 @@ fn cli_modes_match_stock_php() {
             &[
                 "-d",
                 "opcache.enable_cli=1",
+                "-d",
+                "opcache.file_update_protection=0",
                 "-d",
                 "opcache.opt_debug_level=0x10000",
                 "source.php",
