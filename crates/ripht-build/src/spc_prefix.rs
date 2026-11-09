@@ -11,12 +11,16 @@ use std::os::unix::io::AsRawFd;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
+use ar_archive_writer::{
+    ArchiveKind, DEFAULT_OBJECT_READER, NewArchiveMember, write_archive_to_stream,
+};
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::ambient_authority;
 use cap_std::fs::OpenOptionsExt as CapOpenOptionsExt;
 use cap_std::fs::{
     Dir, Metadata as CapMetadata, MetadataExt as CapMetadataExt, OpenOptions as CapOpenOptions,
 };
+use object::read::archive::ArchiveFile;
 use processkit::{Command, JobRunner, OutputBufferPolicy, ProcessRunner};
 use ripht_runtime_manifest::{
     LINK_PLAN, inspect_link_plan_from_bytes, validate_static_runtime_contract,
@@ -590,7 +594,10 @@ pub fn materialize_static_php_cli_prefix_with_execution(
         .iter()
         .find(|artifact| artifact.name() == "php-src")
         .ok_or(StaticPhpCliPrefixError::MissingPhpSource)?;
-    let directives = link_directives(recipe, prefix, &buildroot, &libs)?;
+    let (directives, dependencies) = link_directives(recipe, prefix, &buildroot, &libs)?;
+    if !dependencies.is_empty() {
+        merge_archives(prefix, &dependencies)?;
+    }
     let directives_sha256 = digest_lines(&directives);
     let archives = link_plan_archives(prefix)?;
     let build_lock_sha256 = build_lock.sha256()?;
@@ -3274,14 +3281,17 @@ fn patched_files_sha256(source_root: &Path) -> Result<String, StaticPhpCliPrefix
     Ok(format!("{:x}", Sha256::digest(digest_input)))
 }
 
+/// The plan's directives, and on Linux the dependency archives that
+/// [`LINUX_DEPENDENCY_ARCHIVE`] replaces, in link order.
 fn link_directives(
     recipe: &RuntimeRecipe,
     prefix: &Path,
     buildroot: &Path,
     libs: &str,
-) -> Result<Vec<String>, StaticPhpCliPrefixError> {
+) -> Result<(Vec<String>, Vec<String>), StaticPhpCliPrefixError> {
     let os = recipe.target().os().unwrap_or_default();
     let mut directives = vec!["rustc-link-search=native={prefix}/lib".to_string()];
+    let mut dependencies = Vec::new();
     if os == "macos" {
         directives.push("rustc-link-arg=-Wl,-force_load,{prefix}/lib/libphp.a".to_string());
     } else {
@@ -3289,9 +3299,9 @@ fn link_directives(
             "rustc-link-arg=-Wl,--whole-archive".to_string(),
             "rustc-link-arg={prefix}/lib/libphp.a".to_string(),
             "rustc-link-arg=-Wl,--no-whole-archive".to_string(),
-            "rustc-link-arg=-Wl,--start-group".to_string(),
         ]);
     }
+    let dependency_slot = directives.len();
 
     let tokens = libs.split_whitespace().collect::<Vec<_>>();
     let mut named = BTreeSet::new();
@@ -3325,7 +3335,7 @@ fn link_directives(
             if os == "linux" && library == "stdc++" {
                 directives.push("rustc-link-arg=-lstdc++".to_string());
             } else if os == "linux" && prefix.join(format!("lib/lib{library}.a")).is_file() {
-                directives.push(format!("rustc-link-arg={{prefix}}/lib/lib{library}.a"));
+                dependencies.push(format!("lib/lib{library}.a"));
             } else if os == "macos" && library == "c++" {
                 push_once(&mut directives, "rustc-link-lib=dylib=c++".to_string());
             } else if os == "macos" && library == "stdc++" {
@@ -3339,7 +3349,12 @@ fn link_directives(
     }
 
     if os == "linux" {
-        directives.push("rustc-link-arg=-Wl,--end-group".to_string());
+        if !dependencies.is_empty() {
+            directives.insert(
+                dependency_slot,
+                format!("rustc-link-arg={{prefix}}/{LINUX_DEPENDENCY_ARCHIVE}"),
+            );
+        }
         push_once(&mut directives, "rustc-link-lib=dylib=c".to_string());
         push_once(&mut directives, "rustc-link-lib=dylib=resolv".to_string());
     } else {
@@ -3353,7 +3368,54 @@ fn link_directives(
             push_once(&mut directives, directive.to_string());
         }
     }
-    Ok(directives)
+    Ok((directives, dependencies))
+}
+
+/// GNU ld searches one archive until nothing new resolves, but a sequence of
+/// archives once each, in order; Linux links every dependency from this one.
+const LINUX_DEPENDENCY_ARCHIVE: &str = "lib/libripht_php_deps.a";
+
+/// Replaces `archives` in `prefix` with [`LINUX_DEPENDENCY_ARCHIVE`], holding
+/// every member in order.
+fn merge_archives(prefix: &Path, archives: &[String]) -> Result<(), StaticPhpCliPrefixError> {
+    let contents = archives
+        .iter()
+        .map(|archive| {
+            let path = prefix.join(archive);
+            fs::read(&path)
+                .map(|bytes| (path.clone(), bytes))
+                .map_err(|source| io_error(&path, source))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut members = Vec::new();
+    for (path, bytes) in &contents {
+        let invalid = |detail: String| StaticPhpCliPrefixError::InvalidArchive {
+            path: path.clone(),
+            detail,
+        };
+        let archive =
+            ArchiveFile::parse(bytes.as_slice()).map_err(|error| invalid(error.to_string()))?;
+        for member in archive.members() {
+            let member = member.map_err(|error| invalid(error.to_string()))?;
+            let name = std::str::from_utf8(member.name())
+                .map_err(|error| invalid(error.to_string()))?
+                .to_string();
+            let data = member
+                .data(bytes.as_slice())
+                .map_err(|error| invalid(error.to_string()))?;
+            members.push(NewArchiveMember::new(data, &DEFAULT_OBJECT_READER, name));
+        }
+    }
+
+    let merged = prefix.join(LINUX_DEPENDENCY_ARCHIVE);
+    let mut bytes = io::Cursor::new(Vec::new());
+    write_archive_to_stream(&mut bytes, &members, ArchiveKind::Gnu, false, None)
+        .map_err(|source| io_error(&merged, source))?;
+    write_new(&merged, bytes.get_ref(), 0o644)?;
+    for (path, _) in &contents {
+        fs::remove_file(path).map_err(|source| io_error(path, source))?;
+    }
+    Ok(())
 }
 
 fn unsupported(token: &str) -> StaticPhpCliPrefixError {
@@ -3598,6 +3660,14 @@ pub enum StaticPhpCliPrefixError {
     /// `php-config` is not a safe supported script.
     #[error("invalid php-config: {detail}")]
     InvalidPhpConfig {
+        /// Validation detail.
+        detail: String,
+    },
+    /// A static archive cannot be read.
+    #[error("invalid static archive {}: {detail}", path.display())]
+    InvalidArchive {
+        /// The archive.
+        path: PathBuf,
         /// Validation detail.
         detail: String,
     },

@@ -180,23 +180,42 @@ impl Fixture {
     }
 }
 
+/// Writes a GNU archive; a name past 15 bytes goes in the `//` name table.
 fn write_archive(path: &Path, members: &[&str]) {
+    let mut names = Vec::new();
+    let mut headers = Vec::new();
+    for member in members {
+        if member.len() > 15 {
+            headers.push(format!("/{}", names.len()));
+            names.extend_from_slice(format!("{member}/\n").as_bytes());
+        } else {
+            headers.push(format!("{member}/"));
+        }
+    }
     let mut archive = fs::File::create(path).unwrap();
     archive.write_all(b"!<arch>\n").unwrap();
-    for member in members {
-        let body = b"x";
-        let header = format!(
-            "{:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n",
-            format!("{member}/"),
-            "0",
-            "0",
-            "0",
-            "100644",
-            body.len()
-        );
-        assert_eq!(header.len(), 60);
-        archive.write_all(header.as_bytes()).unwrap();
-        archive.write_all(body).unwrap();
+    if !names.is_empty() {
+        write_member(&mut archive, "//", &names);
+    }
+    for header in headers {
+        write_member(&mut archive, &header, b"x");
+    }
+}
+
+fn write_member(archive: &mut fs::File, name: &str, body: &[u8]) {
+    let header = format!(
+        "{:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n",
+        name,
+        "0",
+        "0",
+        "0",
+        "100644",
+        body.len()
+    );
+    assert_eq!(header.len(), 60);
+    archive.write_all(header.as_bytes()).unwrap();
+    archive.write_all(body).unwrap();
+    if body.len() % 2 == 1 {
         archive.write_all(b"\n").unwrap();
     }
 }
@@ -295,8 +314,8 @@ fn materializes_macos_prefix_with_relocatable_config_and_source_identity() {
 }
 
 #[test]
-fn materializes_linux_prefix_with_grouped_static_archives_and_deduplication() {
-    let fixture = Fixture::new("-Lplaceholder -lphp -lz -lstdc++ -lz -pthread");
+fn materializes_linux_prefix_with_one_dependency_archive_and_deduplication() {
+    let fixture = Fixture::new("-Lplaceholder -lphp -lz -lstdc++ -lz -lfoo -pthread");
     let buildroot = fixture.workspace.join("buildroot");
     let config = fs::read_to_string(buildroot.join("bin/php-config")).unwrap();
     fs::write(
@@ -304,6 +323,10 @@ fn materializes_linux_prefix_with_grouped_static_archives_and_deduplication() {
         config.replace("-Lplaceholder", &format!("-L{}/lib", buildroot.display())),
     )
     .unwrap();
+    write_archive(
+        &buildroot.join("lib/libfoo.a"),
+        &["a_member_name_past_sixteen_bytes.o", "z.o"],
+    );
     let recipe = recipe("x86_64-unknown-linux-musl");
     let destination = fixture.destination("prefix");
 
@@ -319,23 +342,39 @@ fn materializes_linux_prefix_with_grouped_static_archives_and_deduplication() {
     .unwrap();
 
     let plan = plan(&destination, "x86_64-unknown-linux-musl");
-    let directives = plan["directives"].as_array().unwrap();
     assert_eq!(
-        directives
-            .iter()
-            .filter(|value| value.as_str() == Some("rustc-link-arg={prefix}/lib/libz.a"))
-            .count(),
-        1
+        plan["directives"],
+        serde_json::json!([
+            "rustc-link-search=native={prefix}/lib",
+            "rustc-link-arg=-Wl,--whole-archive",
+            "rustc-link-arg={prefix}/lib/libphp.a",
+            "rustc-link-arg=-Wl,--no-whole-archive",
+            "rustc-link-arg={prefix}/lib/libripht_php_deps.a",
+            "rustc-link-arg=-lstdc++",
+            "rustc-link-arg=-pthread",
+            "rustc-link-lib=dylib=c",
+            "rustc-link-lib=dylib=resolv",
+        ])
     );
-    assert!(
-        directives
-            .iter()
-            .any(|value| value == "rustc-link-arg=-Wl,--start-group")
-    );
-    assert!(
-        directives
-            .iter()
-            .any(|value| value == "rustc-link-arg=-Wl,--end-group")
+    let archives = plan["archives"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|archive| archive["path"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(archives, ["lib/libphp.a", "lib/libripht_php_deps.a"]);
+    assert!(!destination.join("lib/libz.a").exists());
+    assert!(!destination.join("lib/libfoo.a").exists());
+
+    let merged = fs::read(destination.join("lib/libripht_php_deps.a")).unwrap();
+    let merged = object::read::archive::ArchiveFile::parse(&*merged).unwrap();
+    let members = merged
+        .members()
+        .map(|member| String::from_utf8(member.unwrap().name().to_vec()).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        members,
+        ["z.o", "a_member_name_past_sixteen_bytes.o", "z.o"]
     );
 }
 

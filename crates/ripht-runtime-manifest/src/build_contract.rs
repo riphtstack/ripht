@@ -1744,6 +1744,13 @@ pub fn propagating_directive(resolved: String) -> Result<String, String> {
 /// Unix archives are `lib<name>.a` and link as `<name>`. An MSVC library is
 /// `<name>.lib` with no `lib` prefix to strip — `php8embed.lib` links as
 /// `php8embed`, `libssl.lib` as `libssl` — and has no whole-archive form here.
+/// On Linux `-l<name>` and `-pthread` become dylib links, and an archive
+/// group marker is refused.
+///
+/// # Errors
+///
+/// Returns the reason when an archive-bearing argument has no propagating
+/// form.
 pub fn propagating_directive_for_target(
     target_os: &str,
     resolved: String,
@@ -1751,6 +1758,23 @@ pub fn propagating_directive_for_target(
     let Some(argument) = resolved.strip_prefix("rustc-link-arg=") else {
         return Ok(resolved);
     };
+    if target_os == "linux" {
+        if argument == "-pthread" {
+            return Ok("rustc-link-lib=dylib=pthread".to_string());
+        }
+        if let Some(name) = argument.strip_prefix("-l")
+            && !name.is_empty()
+            && !name.contains(['/', ',', '='])
+        {
+            return Ok(format!("rustc-link-lib=dylib={name}"));
+        }
+        if argument == "-Wl,--start-group" || argument == "-Wl,--end-group" {
+            return Err(format!(
+                "a dependent link never sees the archive group marker {argument}; \
+                 stage the prefix again"
+            ));
+        }
+    }
     if target_os == "windows" {
         if let Some(name) = msvc_library_name(argument) {
             return Ok(format!("rustc-link-lib=static:-bundle={name}"));

@@ -19,11 +19,13 @@ required-features = ["cli"]
 cli = ["dep:clap", "tokio/rt"]
 
 [dependencies]
+ar_archive_writer.workspace = true
 cap-fs-ext.workspace = true
 clap = { workspace = true, optional = true }
 cap-std.workspace = true
 flate2.workspace = true
 libc.workspace = true
+object.workspace = true
 processkit.workspace = true
 ripht-runtime-manifest.workspace = true
 serde.workspace = true
@@ -35,4 +37,5 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["rt"] }
 
 [dev-dependencies]
+object.workspace = true
 tokio = { workspace = true, features = ["macros", "time"] }

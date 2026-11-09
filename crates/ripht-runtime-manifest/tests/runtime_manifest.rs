@@ -150,10 +150,42 @@ fn platform_validation_requires_the_target_floor() {
         output
             .directives
             .iter()
+            .any(|directive| directive == "rustc-link-lib=dylib=stdc++")
+    );
+    assert!(
+        !output
+            .directives
+            .iter()
             .any(|directive| directive == "rustc-link-arg=-lstdc++")
     );
 
     let _ = fs::remove_dir_all(prefix);
+}
+
+#[test]
+fn linux_library_flags_become_propagating_link_libs() {
+    for (directive, expected) in [
+        ("rustc-link-arg=-lstdc++", "rustc-link-lib=dylib=stdc++"),
+        ("rustc-link-arg=-pthread", "rustc-link-lib=dylib=pthread"),
+    ] {
+        assert_eq!(
+            propagating_directive_for_target("linux", directive.to_string()).expect(directive),
+            expected
+        );
+    }
+}
+
+#[test]
+fn linux_archive_groups_are_refused() {
+    for directive in [
+        "rustc-link-arg=-Wl,--start-group",
+        "rustc-link-arg=-Wl,--end-group",
+    ] {
+        assert!(
+            propagating_directive_for_target("linux", directive.to_string()).is_err(),
+            "expected rejection: {directive}"
+        );
+    }
 }
 
 #[test]
