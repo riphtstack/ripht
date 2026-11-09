@@ -1,0 +1,30 @@
+name: PHP security floor
+
+# Fails when PHP ships a release newer than the floor or a recipe pin, so a new
+# security release is noticed the day it lands.
+
+on:
+  schedule:
+    - cron: "17 6 * * *"
+  push:
+    branches: [main, ci/release-prefixes]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  floor:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      - name: Check out source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Install Rust 1.96
+        run: rustup toolchain install 1.96.0 --profile minimal && rustup default 1.96.0
+
+      - name: Compare the floor and pins with PHP's releases
+        run: cargo run --locked -p xtask -- php-security-floor --check
