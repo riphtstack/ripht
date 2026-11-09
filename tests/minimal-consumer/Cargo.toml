@@ -28,6 +28,11 @@ private-process-events = ["process", "ripht/private-process-events"]
 consumer-contract = ["app", "extension", "native-functions", "process", "dep:ripht-console"]
 full = ["app", "ast", "env", "extension", "serve", "runtime-bundle", "build", "build-contract", "native-functions", "terminal", "watch", "ripht/full"]
 
+[[bin]]
+name = "ripht-minimal-consumer-run"
+path = "src/bin/run_php.rs"
+required-features = ["run"]
+
 [dependencies]
 ripht = { path = "../../crates/ripht", default-features = false }
 ripht-console = { path = "../../crates/ripht-console", optional = true }
