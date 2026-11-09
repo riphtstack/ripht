@@ -26,6 +26,9 @@ env:
   # The SAPI's FFI layouts are checked against the prefix's headers only when
   # bindgen runs; a skipped check fails the build.
   RIPHT_REQUIRE_BINDGEN: "1"
+  # Every test binary links the whole static PHP; without debug info the
+  # workspace's test targets fit the runner's disk.
+  CARGO_PROFILE_DEV_DEBUG: "0"
 
 jobs:
   linux:
@@ -54,6 +57,11 @@ jobs:
 
       - name: Install Rust 1.96
         run: rustup toolchain install 1.96.0 --profile minimal --component clippy,rustfmt && rustup default 1.96.0
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
 
       - name: Install libclang
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libclang-14-dev
