@@ -1,9 +1,10 @@
 name: Release
 
 # Builds a `ripht` tarball per platform and PHP branch from the PHP prefix
-# artifacts, checks each extracted tarball, and on a version tag attaches them to
-# a draft release. A push to ci/release-prefixes, or a dispatch with dry_run,
-# stops before the release.
+# artifacts, checks each extracted tarball, and on a version tag attaches them,
+# the exact sources of their LGPL parts and Ripht's own source to a draft
+# release. A push to ci/release-prefixes, or a dispatch with dry_run, stops
+# before the release.
 
 on:
   push:
@@ -21,8 +22,6 @@ permissions:
   actions: read
 
 env:
-  # The PHP prefix workflow run whose artifacts the tarballs link.
-  PREFIX_RUN_ID: "42566043288"
   CARGO_BUILD_JOBS: "4"
   CARGO_TERM_COLOR: never
   # The SAPI's FFI layouts are checked against the prefix's headers only when
@@ -31,6 +30,11 @@ env:
   CARGO_ABOUT_VERSION: "0.9.3"
 
 jobs:
+  ci:
+    # A tag is released only from a commit whose battery passes.
+    if: startsWith(github.ref, 'refs/tags/v')
+    uses: ./.github/workflows/ci.yml
+
   tarball:
     name: ${{ matrix.platform }} PHP ${{ matrix.php }}
     runs-on: ${{ matrix.platform == 'macos-arm64' && 'macos-14' || 'ubuntu-22.04' }}
@@ -46,9 +50,16 @@ jobs:
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
+          fetch-depth: 0
 
       - name: Install Rust 1.96
         run: rustup toolchain install 1.96.0 --profile minimal && rustup default 1.96.0
+
+      - name: Match the tag to the version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          version=$(cargo pkgid -p ripht-cli | sed -E 's/.*[#@]//')
+          [ "$GITHUB_REF_NAME" = "v$version" ] || { echo "tag $GITHUB_REF_NAME does not name ripht-cli $version"; exit 1; }
 
       - name: Install libclang
         if: runner.os == 'Linux'
@@ -58,36 +69,26 @@ jobs:
           sudo apt-get update && sudo apt-get install -y --no-install-recommends libclang-14-dev
           echo "LIBCLANG_PATH=/usr/lib/llvm-14/lib" >> "$GITHUB_ENV"
 
-      - name: Download the PHP prefix
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: php-prefix-${{ matrix.platform }}-${{ matrix.php }}
-          path: ${{ runner.temp }}/download
-          run-id: ${{ env.PREFIX_RUN_ID }}
-          github-token: ${{ github.token }}
-
-      - name: Extract the PHP prefix
+      - name: Fetch the PHP prefix
         env:
-          NAME: php-prefix-${{ matrix.platform }}-${{ matrix.php }}
-        run: |
-          (cd "$RUNNER_TEMP/download" && shasum -a 256 -c "$NAME.tar.gz.sha256")
-          mkdir "$RUNNER_TEMP/artifact"
-          tar -xzf "$RUNNER_TEMP/download/$NAME.tar.gz" -C "$RUNNER_TEMP/artifact"
-          echo "RIPHT_PHP_SAPI_PREFIX=$RUNNER_TEMP/artifact/php" >> "$GITHUB_ENV"
+          GH_TOKEN: ${{ github.token }}
+          PLATFORM: ${{ matrix.platform }}
+          PHP_PIN: ${{ matrix.php }}
+        run: .github/scripts/prefix-artifact.sh "$PLATFORM" "$PHP_PIN"
 
       - name: Refuse stale PHP pins
-        run: cargo run --locked -p xtask -- php-security-floor --check
+        run: cargo xtask php-security-floor --check
 
       - name: Build ripht
         run: cargo build --locked --release -p ripht-cli --bin ripht
 
       - name: List the Rust crates' licenses
         run: |
-          cargo install --locked cargo-about --version "$CARGO_ABOUT_VERSION"
+          cargo install --locked cargo-about --version "$CARGO_ABOUT_VERSION" --features cli
           cargo about generate --locked --manifest-path crates/ripht-cli/Cargo.toml about.hbs -o "$RUNNER_TEMP/rust.txt"
 
       - name: Package
-        run: cargo run --locked -p xtask -- package-release --binary target/release/ripht --artifact "$RUNNER_TEMP/artifact" --rust-notices "$RUNNER_TEMP/rust.txt" --output dist
+        run: cargo xtask package-release --binary target/release/ripht --artifact "$RUNNER_TEMP/artifact" --rust-notices "$RUNNER_TEMP/rust.txt" --output dist
 
       - name: Check the extracted tarball
         env:
@@ -95,7 +96,7 @@ jobs:
         run: |
           (cd dist && shasum -a 256 -c SHA256SUMS)
           mkdir "$RUNNER_TEMP/check"
-          tar -xzf dist/*.tar.gz -C "$RUNNER_TEMP/check"
+          tar -xzf dist/ripht-*-php*.tar.gz -C "$RUNNER_TEMP/check"
           root=$(cd "$RUNNER_TEMP/check"/ripht-* && pwd)
           php="$root/bin/php"
           "$php" -v
@@ -103,14 +104,11 @@ jobs:
           [ "$("$php" -r 'echo ini_get("session.upload_progress.enabled");')" = "0" ]
           [ "$("$php" -r 'echo ini_get("extension_dir");')" = "$root/lib/php/extensions" ]
           [ "$("$php" -r 'passthru(PHP_BINARY . " -r \"echo 7;\"");')" = "7" ]
-          # A closed reader stops the script, as php's does, with status 255.
-          start=$(date +%s)
-          set +o pipefail
-          "$php" -r 'while (true) { echo str_repeat("x", 80), PHP_EOL; }' | head -1 > /dev/null
-          set -o pipefail
-          [ $(( $(date +%s) - start )) -le 2 ]
           [ "$("$root/bin/ripht" run -r 'echo PHP_VERSION;')" = "$PHP_PIN" ]
           grep -q "PHP $PHP_PIN" "$root/NOTICE"
+          # A closed reader stops the script, as php's does, with status 255.
+          { timeout 10 "$php" -r 'while (true) { echo str_repeat("x", 80), PHP_EOL; }'; echo $? > "$RUNNER_TEMP/php-status"; } | head -1 > /dev/null
+          [ "$(cat "$RUNNER_TEMP/php-status")" = 255 ]
 
       - name: Upload the tarball
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -121,12 +119,17 @@ jobs:
 
   release:
     if: startsWith(github.ref, 'refs/tags/v') && !inputs.dry_run
-    needs: tarball
+    needs: [ci, tarball]
     runs-on: ubuntu-22.04
     timeout-minutes: 20
     permissions:
       contents: write
     steps:
+      - name: Check out source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
       - name: Download the tarballs
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -141,8 +144,15 @@ jobs:
         run: |
           mkdir out
           for directory in dist/*/; do
-            cp "$directory"*.tar.gz out/
-            cat "$directory/SHA256SUMS" >> out/SHA256SUMS
+            (cd "$directory" && sha256sum -c SHA256SUMS)
+            for file in "$directory"*; do
+              name=$(basename "$file")
+              [ "$name" = SHA256SUMS ] && continue
+              # Every platform releases the same sources; one copy each.
+              if [ -e "out/$name" ]; then cmp "$file" "out/$name"; else cp "$file" out/; fi
+            done
           done
-          (cd out && sha256sum -c SHA256SUMS)
+          version="${TAG#v}"
+          git archive --format=tar.gz --prefix="ripht-$version/" -o "out/ripht-$version-source.tar.gz" HEAD
+          (cd out && sha256sum -- * > SHA256SUMS)
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --verify-tag --title "ripht $TAG" --notes "Draft release for $TAG." out/*

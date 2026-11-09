@@ -10,3 +10,6 @@ MACOSX_DEPLOYMENT_TARGET = { value = "12.0", force = false }
 # ripht-php-sapi's build script refuses the target without this feature.
 [target.x86_64-pc-windows-msvc]
 rustflags = ["-C", "target-feature=+crt-static"]
+
+[alias]
+xtask = "run --package xtask --"
