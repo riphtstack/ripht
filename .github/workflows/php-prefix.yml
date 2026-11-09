@@ -8,6 +8,12 @@ name: PHP prefix
 on:
   push:
     branches: [ci/release-prefixes]
+    # A prefix changes only with its recipe, this workflow, or the staging code.
+    paths:
+      - ".github/php-prefix/**"
+      - ".github/workflows/php-prefix.yml"
+      - "crates/ripht-build/**"
+      - "crates/ripht-runtime-manifest/**"
   workflow_dispatch:
 
 permissions:
