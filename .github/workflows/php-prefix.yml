@@ -130,17 +130,32 @@ jobs:
             "${platform_args[@]}" --out "out/php" > out/stage.json
           cat out/stage.json
 
-      - name: Export licenses
+      - name: Export licenses and LGPL sources
         working-directory: spc
         run: |
           artifacts=$(jq -r '[.build_lock.artifacts[].name] | join(",")' ../out/stage.json)
           php bin/spc dump-license "$artifacts" --no-interaction --dump-dir ../out/licenses
+          # php-src bundles code under its own licenses; each file keeps its path, with + for /.
+          (cd source/php-src && find . -type f \( -iname 'LICEN[CS]E*' -o -iname 'COPYING*' -o -name NOTICE \) -not -path '*/tests/*' | sort) |
+            while read -r path; do
+              cp "source/php-src/$path" "../out/licenses/php-src+$(printf '%s' "${path#./}" | tr / +)"
+            done
+          # The exact source archives of php-src and of every LGPL library, found by their locked digest.
+          mkdir ../out/sources
+          jq -r '.artifacts | to_entries[] | select(.key == "php-src" or (.value.license | test("LGPL"))) | .key' ../out/licenses/SUMMARY.json |
+            while read -r name; do
+              sha=$(jq -r --arg name "$name" '.build_lock.artifacts[] | select(.name == $name) | .sha256' ../out/stage.json)
+              file=$(find downloads -type f -exec shasum -a 256 {} + | awk -v sha="$sha" '$1 == sha { print $2; exit }')
+              [ -n "$file" ] || { echo "no download of $name has sha256 $sha"; exit 1; }
+              cp "$file" ../out/sources/
+            done
+          ls -l ../out/sources
 
       - name: Package
         run: |
           version=$(jq -r .php_version "$RECIPE")
           name="php-prefix-${{ matrix.platform }}-$version"
-          tar -czf "$name.tar.gz" -C out php licenses stage.json
+          tar -czf "$name.tar.gz" -C out php licenses sources stage.json
           shasum -a 256 "$name.tar.gz" | tee "$name.tar.gz.sha256"
           echo "NAME=$name" >> "$GITHUB_ENV"
 
