@@ -208,8 +208,7 @@ async fn status_preserves_both_deadlines_through_stop_acceptance() {
 #[tokio::test]
 async fn startup_refusal_remains_the_terminal_outcome() {
     let service = ManagedService::launch(
-        configuration("trap 'exit 78' TERM; while sleep 30; do :; done")
-            .refusal_kill_after(Some(Duration::from_secs(1))),
+        configuration("exec sleep 30").refusal_kill_after(Some(Duration::from_secs(1))),
     )
     .await
     .expect("launch managed service");

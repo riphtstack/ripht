@@ -27,11 +27,13 @@ async fn fixture(endpoint: EndpointConfig) -> (ManagedService, Endpoint, Credent
         .await
         .expect("reserve endpoint");
     let credentials = reservation.credentials();
+    // `exec`, not a trap loop: a shell runs a trap only after its foreground
+    // child exits, so a group TERM that races the child's fork is lost.
     let launch = credentials.apply_to_launch(
         ProcessLaunchSpec::new("/bin/sh")
             .arguments([
                 "-c",
-                "test -n \"$RIPHT_MANAGED_SERVICE_ADDR\" && test -n \"$RIPHT_MANAGED_SERVICE_TOKEN\" && test \"$RIPHT_MANAGED_SERVICE_GENERATION\" = 41 || exit 70; trap 'exit 0' TERM; while sleep 30; do :; done",
+                "test -n \"$RIPHT_MANAGED_SERVICE_ADDR\" && test -n \"$RIPHT_MANAGED_SERVICE_TOKEN\" && test \"$RIPHT_MANAGED_SERVICE_GENERATION\" = 41 || exit 70; exec sleep 30",
             ]),
     );
     let service = ManagedService::launch(ManagedServiceConfig::new(launch, generation()))
