@@ -118,6 +118,13 @@ jobs:
         if: matrix.battery == 'branch'
         run: cargo test --locked -p ripht-php-sapi -p ripht -p ripht-cli -p ripht-runtime-manifest --no-fail-fast -- --test-threads=1
 
+      - name: Free the workspace build
+        # The consumer links build in their own target directories; the
+        # workspace's finished test builds would leave them no disk.
+        run: |
+          rm -rf target/debug
+          df -h /
+
       - name: Link a binary outside the workspace
         env:
           PHP_PIN: ${{ matrix.php }}
