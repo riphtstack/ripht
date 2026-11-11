@@ -6,6 +6,7 @@
 #![allow(dead_code)]
 
 use std::collections::BTreeSet;
+use std::ffi::OsStr;
 use std::fmt::Debug;
 use std::fs;
 use std::io;
@@ -58,19 +59,60 @@ pub fn tempdir() -> io::Result<TempDirectory> {
 /// When neither exists and `RIPHT_REQUIRE_TOOLS`, a comma-separated list of
 /// tool names, names `name`.
 pub fn external_tool(variable: &str, name: &str) -> Option<PathBuf> {
-    let found = std::env::var_os(variable).map(PathBuf::from).or_else(|| {
-        std::env::split_paths(&std::env::var_os("PATH")?)
-            .map(|directory| directory.join(name))
-            .find(|candidate| candidate.is_file())
-    });
-    let required = std::env::var("RIPHT_REQUIRE_TOOLS")
-        .is_ok_and(|tools| tools.split(',').any(|tool| tool.trim() == name));
+    let found = std::env::var_os(variable)
+        .map(PathBuf::from)
+        .or_else(|| on_path(&std::env::var_os("PATH")?, name));
+    found_or_required(
+        found,
+        &std::env::var("RIPHT_REQUIRE_TOOLS").unwrap_or_default(),
+        name,
+        &format!("set {variable} or put {name} on PATH"),
+    )
+}
+
+/// The file `variable` names: a tool never on `PATH`, such as a PHP extension.
+///
+/// # Panics
+///
+/// As [`external_tool`].
+pub fn external_file(variable: &str, name: &str) -> Option<PathBuf> {
+    found_or_required(
+        std::env::var_os(variable).map(PathBuf::from),
+        &std::env::var("RIPHT_REQUIRE_TOOLS").unwrap_or_default(),
+        name,
+        &format!("set {variable}"),
+    )
+}
+
+/// An executable `name` in one of the `PATH`-style list `path`'s directories.
+fn on_path(path: &OsStr, name: &str) -> Option<PathBuf> {
+    std::env::split_paths(path)
+        .map(|directory| directory.join(name))
+        .find(|candidate| {
+            fs::metadata(candidate).is_ok_and(|metadata| {
+                metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+            })
+        })
+}
+
+/// `found`, else `None` once a note says how to provide `name`.
+///
+/// # Panics
+///
+/// When nothing was found and `required`, a comma-separated list of tool
+/// names, names `name`.
+fn found_or_required(
+    found: Option<PathBuf>,
+    required: &str,
+    name: &str,
+    remedy: &str,
+) -> Option<PathBuf> {
     if found.is_none() {
         assert!(
-            !required,
-            "RIPHT_REQUIRE_TOOLS requires {name}: set {variable} or put {name} on PATH"
+            !required.split(',').any(|tool| tool.trim() == name),
+            "RIPHT_REQUIRE_TOOLS requires {name}: {remedy}"
         );
-        eprintln!("{name} not found: set {variable} to run the tests that need it");
+        eprintln!("{name} not found: {remedy} to run the tests that need it");
     }
     found
 }
@@ -901,5 +943,72 @@ fn write_run_archive(path: &Path, members: &[&str]) {
         if !body.len().is_multiple_of(2) {
             archive.write_all(b"\n").unwrap();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_absent_tool_is_skipped_unless_required() {
+        for required in ["", "phpunit", "composer-x,phpunit"] {
+            assert_eq!(
+                found_or_required(None, required, "composer", "set RIPHT_COMPOSER"),
+                None
+            );
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "RIPHT_REQUIRE_TOOLS requires composer: set RIPHT_COMPOSER")]
+    fn an_absent_required_tool_fails() {
+        found_or_required(None, "phpunit, composer", "composer", "set RIPHT_COMPOSER");
+    }
+
+    #[test]
+    fn a_found_tool_is_used_whether_required_or_not() {
+        let tool = PathBuf::from("/tools/composer.phar");
+        for required in ["", "composer", "phpunit,composer"] {
+            assert_eq!(
+                found_or_required(
+                    Some(tool.clone()),
+                    required,
+                    "composer",
+                    "set RIPHT_COMPOSER"
+                ),
+                Some(tool.clone())
+            );
+        }
+    }
+
+    #[test]
+    fn a_variable_names_the_tool_before_path() {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        assert!(home.is_some());
+        assert_eq!(external_tool("HOME", "sh"), home);
+        assert_eq!(external_file("HOME", "home"), home);
+    }
+
+    #[test]
+    fn path_holds_only_executable_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let [plain, executable, nested] = ["plain", "executable", "nested"].map(|name| {
+            let path = directory.path().join(name);
+            fs::create_dir(&path).unwrap();
+            path
+        });
+        fs::write(plain.join("tool"), "").unwrap();
+        fs::write(executable.join("tool"), "").unwrap();
+        fs::set_permissions(executable.join("tool"), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::create_dir(nested.join("tool")).unwrap();
+        let path = |directories: &[&Path]| std::env::join_paths(directories).unwrap();
+
+        assert_eq!(
+            on_path(&path(&[&plain, &nested, &executable]), "tool"),
+            Some(executable.join("tool"))
+        );
+        assert_eq!(on_path(&path(&[&plain, &nested]), "tool"), None);
+        assert_eq!(on_path(&path(&[&executable]), "other"), None);
     }
 }

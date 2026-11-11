@@ -228,7 +228,7 @@ fn php_ini_and_d_name_another_extension_dir() {
 /// `RIPHT_XDEBUG` names an `xdebug.so` built for the linked PHP version.
 #[test]
 fn xdebug_loads_as_a_zend_extension() {
-    let Some(xdebug) = support::external_tool("RIPHT_XDEBUG", "xdebug") else {
+    let Some(xdebug) = support::external_file("RIPHT_XDEBUG", "xdebug") else {
         return;
     };
     let zend_extension = format!("zend_extension={}", Path::new(&xdebug).display());
