@@ -47,6 +47,7 @@ impl fmt::Display for PathRefusal {
 
 /// Kind of entry that is neither a regular file nor a directory.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum UnsupportedKind {
     /// Symbolic link.
     Symlink,
@@ -120,6 +121,7 @@ impl fmt::Display for TreeLimit {
 
 /// Why a valid tree cannot be written as a ustar archive.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum UnarchivableReason {
     /// The path cannot be split into a 155-byte prefix and a 100-byte name.
     PathTooLong,

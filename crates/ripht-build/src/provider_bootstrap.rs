@@ -2659,6 +2659,7 @@ fn io_error(
 
 /// Stable reason a provider construction command did not complete successfully.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum StaticPhpCliCommandFailure {
     /// The command tree exceeded its monotonic deadline.
     TimedOut {

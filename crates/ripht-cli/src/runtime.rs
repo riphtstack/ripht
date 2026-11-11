@@ -10,14 +10,14 @@ use std::error::Error;
 use std::path::{Path, PathBuf};
 
 use ripht::advanced::build::{
-    RuntimeGcOptions, RuntimePublicationDisposition, RuntimePublicationOutcome,
-    RuntimePublicationStoreError, RuntimeStore, RuntimeStoreError, RuntimeVerification,
+    RuntimeGcOptions, RuntimePublicationDisposition, RuntimePublicationOutcome, RuntimeStore,
+    RuntimeStoreError, RuntimeVerification,
 };
 use ripht::advanced::runtime::{RuntimeBundle, RuntimeBundleError};
 use ripht::build::{
     RuntimeCurrentPointer, RuntimeGcKeepReason, RuntimeGcLeftoverOutcome, RuntimeGcReport,
-    RuntimeGenerationEntry, RuntimeGenerationSelector, RuntimeGenerationState,
-    RuntimeGenerationVerification, RuntimeSelectDisposition, RuntimeStoreListing,
+    RuntimeGenerationEntry, RuntimeGenerationSelector, RuntimeGenerationVerification,
+    RuntimeSelectDisposition, RuntimeStoreListing,
 };
 use ripht::config::ConfigOverrides;
 use ripht::runtime::RuntimeProfileMetadata;
@@ -319,13 +319,12 @@ impl Session {
             .store
             .show(&selector, verification(verify))
             .map_err(|error| self.fail(&error))?;
-        let bundle = match entry.state {
-            RuntimeGenerationState::Ready => Some(
-                RuntimeBundle::load(&entry.path)
-                    .map_err(|error| self.load_failure(&error.to_string()))?,
-            ),
-            RuntimeGenerationState::Publishing | RuntimeGenerationState::Damaged { .. } => None,
-        };
+        let bundle = entry
+            .state
+            .is_ready()
+            .then(|| RuntimeBundle::load(&entry.path))
+            .transpose()
+            .map_err(|error| self.load_failure(&error.to_string()))?;
         let profile = bundle.as_ref().map(RuntimeBundle::metadata);
         let failure = failed_verification(&entry)
             .then(|| format!("runtime generation {} failed verification", entry.id));
@@ -401,45 +400,9 @@ fn failed_verification(entry: &RuntimeGenerationEntry) -> bool {
         .is_some_and(|outcome| *outcome != RuntimeGenerationVerification::Verified)
 }
 
-/// Renders a store failure as the command's error, with a stable code.
+/// Renders a store failure as the command's error, with its stable code.
 fn store_failure(json: bool, label: &'static str, error: &StoreError) -> Box<dyn Error> {
-    let (code, message) = match error {
-        RuntimeStoreError::Storage(RuntimePublicationStoreError::PublisherBusy { .. }) => {
-            ("store_busy", error.to_string())
-        }
-        RuntimeStoreError::Storage(_) => ("store_failed", error.to_string()),
-        RuntimeStoreError::Validation { .. } => ("runtime_invalid", error.to_string()),
-        #[cfg(unix)]
-        RuntimeStoreError::Identity { .. } => ("runtime_tree_invalid", error.to_string()),
-        RuntimeStoreError::Digest(_) => ("runtime_tree_invalid", error.to_string()),
-        RuntimeStoreError::Selector(_) => ("selector_invalid", error.to_string()),
-        RuntimeStoreError::NotFound { .. } | RuntimeStoreError::GenerationMissing { .. } => {
-            ("runtime_not_found", error.to_string())
-        }
-        RuntimeStoreError::Ambiguous { candidates, .. } => (
-            "selector_ambiguous",
-            format!(
-                "{error}: {}",
-                candidates
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
-        ),
-        RuntimeStoreError::GenerationNotReady { .. } => ("runtime_not_ready", error.to_string()),
-        RuntimeStoreError::IdentityMismatch { .. } => {
-            ("runtime_identity_mismatch", error.to_string())
-        }
-        RuntimeStoreError::NoCurrentGeneration | RuntimeStoreError::CurrentUnusable { .. } => {
-            ("current_unusable", error.to_string())
-        }
-        RuntimeStoreError::LeaseContended => ("store_busy", error.to_string()),
-        RuntimeStoreError::NetworkFilesystem { .. } => ("store_unsupported", error.to_string()),
-        _ => ("store_failed", error.to_string()),
-    };
-
-    command_error(json, label, code, None, message)
+    command_error(json, label, error.code(), None, error.to_string())
 }
 
 #[derive(Serialize)]
@@ -502,17 +465,11 @@ struct GenerationView<'a> {
 
 impl<'a> GenerationView<'a> {
     fn new(entry: &'a RuntimeGenerationEntry) -> Self {
-        let (state, reason) = match &entry.state {
-            RuntimeGenerationState::Ready => ("ready", None),
-            RuntimeGenerationState::Publishing => ("publishing", None),
-            RuntimeGenerationState::Damaged { reason } => ("damaged", Some(reason.as_str())),
-        };
-
         Self {
             id: entry.id.as_str(),
             path: entry.path.to_string_lossy(),
-            state,
-            reason,
+            state: entry.state.code(),
+            reason: entry.state.reason(),
             selected: entry.selected,
             verification: entry.verification.as_ref().map(VerificationView::new),
         }

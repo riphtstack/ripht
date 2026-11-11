@@ -228,6 +228,7 @@ impl ProviderCommandCancellation {
 
 /// Stable outcome of one bounded provider command.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum ProviderCommandOutcome {
     /// The provider exited with this code.
     Exited(i32),

@@ -162,6 +162,7 @@ impl std::fmt::Display for OptionError {
 
 /// Why php refused an option.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum OptionErrorKind {
     /// No option has this character.
     NotFound(u8),

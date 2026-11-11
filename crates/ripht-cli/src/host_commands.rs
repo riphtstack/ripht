@@ -778,16 +778,23 @@ fn probe_application(
 /// Places a refused probe server start in the phase that failed: the runtime
 /// bundle could not produce a worker command, or a worker never became ready.
 fn probe_startup_failure(error: ServeError) -> ProbeFailure {
-    match error.kind() {
-        ServeErrorKind::RuntimeBundle | ServeErrorKind::RuntimePathNotUtf8 => ProbeFailure::new(
+    let (phase, failure) = match error.kind() {
+        ServeErrorKind::RuntimeBundle | ServeErrorKind::RuntimePathNotUtf8 => (
             ProbePhase::WorkerCommand,
-            format!("PHP worker command is unavailable: {error}"),
+            "PHP worker command is unavailable",
         ),
-        _ => ProbeFailure::new(
-            ProbePhase::WorkerStartup,
-            format!("PHP worker startup failed: {error}"),
-        ),
-    }
+        ServeErrorKind::MissingBindAddress
+        | ServeErrorKind::Application
+        | ServeErrorKind::RuntimeIdentityMismatch
+        | ServeErrorKind::Resolver
+        | ServeErrorKind::AvailableParallelism
+        | ServeErrorKind::Host
+        | ServeErrorKind::Extensions => (ProbePhase::WorkerStartup, "PHP worker startup failed"),
+        // `ServeErrorKind` is non-exhaustive; a kind added later is a startup failure.
+        _ => (ProbePhase::WorkerStartup, "PHP worker startup failed"),
+    };
+
+    ProbeFailure::new(phase, format!("{failure}: {error}"))
 }
 
 /// Sends the probe request over loopback and checks the host's completion fact

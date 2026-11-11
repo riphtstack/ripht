@@ -131,6 +131,7 @@ pub enum RuntimeVerification {
 
 /// The condition of one `generations/<id>` directory.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum RuntimeGenerationState {
     /// The tree is well-formed and frozen read-only.
     Ready,
@@ -147,6 +148,30 @@ pub enum RuntimeGenerationState {
         /// What violates the tree contract.
         reason: String,
     },
+}
+
+impl RuntimeGenerationState {
+    /// The stable snake_case name `ripht` emits as a generation's `state`.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Ready => "ready",
+            Self::Publishing => "publishing",
+            Self::Damaged { .. } => "damaged",
+        }
+    }
+
+    /// Whether the tree is well-formed and frozen.
+    pub fn is_ready(&self) -> bool {
+        matches!(self, Self::Ready)
+    }
+
+    /// What violates the tree contract, when the tree is damaged.
+    pub fn reason(&self) -> Option<&str> {
+        match self {
+            Self::Ready | Self::Publishing => None,
+            Self::Damaged { reason } => Some(reason),
+        }
+    }
 }
 
 impl fmt::Display for RuntimeGenerationState {
@@ -454,7 +479,11 @@ pub enum RuntimeStoreError<E> {
     },
 
     /// More than one generation matches the selector.
-    #[error("`{selector}` matches {} runtime generations", .candidates.len())]
+    #[error(
+        "`{selector}` matches {} runtime generations: {}",
+        .candidates.len(),
+        .candidates.iter().map(RuntimeGenerationId::as_str).collect::<Vec<_>>().join(", ")
+    )]
     Ambiguous {
         /// The ambiguous selector.
         selector: String,
@@ -515,6 +544,27 @@ pub enum RuntimeStoreError<E> {
         /// The filesystem type name.
         filesystem: String,
     },
+}
+
+impl<E> RuntimeStoreError<E> {
+    /// The stable snake_case code `ripht` emits as `error.code`.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Storage(error) => error.code(),
+            Self::Validation { .. } => "runtime_invalid",
+            #[cfg(unix)]
+            Self::Identity { .. } => "runtime_tree_invalid",
+            Self::Digest(_) => "runtime_tree_invalid",
+            Self::Selector(_) => "selector_invalid",
+            Self::NotFound { .. } | Self::GenerationMissing { .. } => "runtime_not_found",
+            Self::Ambiguous { .. } => "selector_ambiguous",
+            Self::GenerationNotReady { .. } => "runtime_not_ready",
+            Self::IdentityMismatch { .. } => "runtime_identity_mismatch",
+            Self::NoCurrentGeneration | Self::CurrentUnusable { .. } => "current_unusable",
+            Self::LeaseContended => "store_busy",
+            Self::NetworkFilesystem { .. } => "store_unsupported",
+        }
+    }
 }
 
 /// A content-addressed store of runtime generations.

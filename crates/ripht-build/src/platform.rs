@@ -138,6 +138,7 @@ impl StaticPhpCliPlatformExecution {
 
 /// Stable failure category for one platform-tool invocation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum StaticPhpCliPlatformCommandFailure {
     /// The command exceeded its deadline.
     TimedOut,

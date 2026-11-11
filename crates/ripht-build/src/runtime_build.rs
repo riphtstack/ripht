@@ -241,6 +241,39 @@ pub enum RuntimeBuildError<E> {
     Store(#[from] RuntimeStoreError<E>),
 }
 
+impl RuntimeAssemblyError {
+    /// The stable snake_case code `ripht` emits as `error.code`.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Recipe(_) | Self::RecipeJson(_) => "recipe_invalid",
+            Self::ProviderOutput(_) | Self::BuildLock(_) => "provider_output_invalid",
+            Self::Prefix(_) => "prefix_invalid",
+            Self::WorkerMissing { .. }
+            | Self::WorkerNotRegular { .. }
+            | Self::WorkerNotExecutable { .. }
+            | Self::WorkerEmpty { .. } => "worker_invalid",
+            Self::Licenses(_) | Self::LicenseJson(_) => "license_invalid",
+            Self::BuildLockJson(_)
+            | Self::ArtifactReference(_)
+            | Self::Profile(_)
+            | Self::ProfileJson(_)
+            | Self::BuildLockProfile(_)
+            | Self::Io { .. } => "runtime_build_failed",
+        }
+    }
+}
+
+impl<E> RuntimeBuildError<E> {
+    /// The stable snake_case code `ripht` emits as `error.code`: the code of the
+    /// wrapped assembly or store failure.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Assembly(error) => error.code(),
+            Self::Store(error) => error.code(),
+        }
+    }
+}
+
 impl RuntimeGenerationBuild<'_> {
     /// Assembles the generation tree in a private scratch directory.
     ///

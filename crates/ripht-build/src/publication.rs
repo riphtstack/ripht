@@ -302,6 +302,20 @@ pub enum RuntimePublicationStoreError {
     },
 }
 
+impl RuntimePublicationStoreError {
+    /// The stable snake_case code `ripht` emits as `error.code`.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::PublisherBusy { .. } => "store_busy",
+            Self::CurrentGenerationExists { .. }
+            | Self::UnsafePath { .. }
+            | Self::TransactionRetained { .. }
+            | Self::UnsupportedPlatform
+            | Self::Io { .. } => "store_failed",
+        }
+    }
+}
+
 /// A publication failure, preserving the caller's validation error type.
 #[derive(Debug, Error)]
 #[non_exhaustive]

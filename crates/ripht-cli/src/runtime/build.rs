@@ -12,7 +12,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use ripht::advanced::build::{
-    RuntimeAssemblyError, RuntimeBuildError, RuntimeGenerationBuild, StaticPhpCliPlatformExecution,
+    RuntimeBuildError, RuntimeGenerationBuild, StaticPhpCliPlatformExecution,
     StaticPhpCliPlatformInputs, StaticPhpCliPlatformTools, StaticPhpCliProbeExecution,
     StaticPhpCliProvider, collect_static_php_cli_platform_inputs, reviewed_static_php_cli_provider,
     static_php_cli_execution_target,
@@ -21,7 +21,7 @@ use ripht::advanced::runtime::RuntimeBundleError;
 use ripht::build::RuntimeRecipe;
 use ripht::runtime::ProviderPin;
 
-use super::{Session, store_failure};
+use super::Session;
 use crate::command_error;
 use crate::runtime_args::BuildArgs;
 
@@ -174,37 +174,6 @@ impl Session {
     }
 
     fn build_failure(&self, error: &BuildFailure) -> Box<dyn Error> {
-        match error {
-            RuntimeBuildError::Store(error) => store_failure(self.json, self.label, error),
-            RuntimeBuildError::Assembly(error) => {
-                self.input_failure(assembly_code(error), error.to_string())
-            }
-            error => self.input_failure("runtime_build_failed", error.to_string()),
-        }
-    }
-}
-
-/// The stable error code for a refusal to assemble a generation tree.
-fn assembly_code(error: &RuntimeAssemblyError) -> &'static str {
-    match error {
-        RuntimeAssemblyError::Recipe(_) | RuntimeAssemblyError::RecipeJson(_) => "recipe_invalid",
-        RuntimeAssemblyError::ProviderOutput(_) | RuntimeAssemblyError::BuildLock(_) => {
-            "provider_output_invalid"
-        }
-        RuntimeAssemblyError::Prefix(_) => "prefix_invalid",
-        RuntimeAssemblyError::WorkerMissing { .. }
-        | RuntimeAssemblyError::WorkerNotRegular { .. }
-        | RuntimeAssemblyError::WorkerNotExecutable { .. }
-        | RuntimeAssemblyError::WorkerEmpty { .. } => "worker_invalid",
-        RuntimeAssemblyError::Licenses(_) | RuntimeAssemblyError::LicenseJson(_) => {
-            "license_invalid"
-        }
-        RuntimeAssemblyError::BuildLockJson(_)
-        | RuntimeAssemblyError::ArtifactReference(_)
-        | RuntimeAssemblyError::Profile(_)
-        | RuntimeAssemblyError::ProfileJson(_)
-        | RuntimeAssemblyError::BuildLockProfile(_)
-        | RuntimeAssemblyError::Io { .. } => "runtime_build_failed",
-        _ => "runtime_build_failed",
+        self.input_failure(error.code(), error.to_string())
     }
 }

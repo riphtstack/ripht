@@ -272,6 +272,7 @@ pub enum EnvironmentIssueSeverity {
 
 /// Stable categories for environment diagnostics.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum EnvironmentIssueKind {
     /// A dotenv file starts with a UTF-8 byte-order mark.
     BomPrefix,

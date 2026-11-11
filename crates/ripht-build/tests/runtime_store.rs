@@ -563,7 +563,14 @@ fn prefixes_resolve_uniquely_and_report_ambiguity() {
         )
     };
 
-    match show("aaaaaaaaaaaa").unwrap_err() {
+    let ambiguous = show("aaaaaaaaaaaa").unwrap_err();
+
+    assert_eq!(
+        ambiguous.to_string(),
+        format!("`aaaaaaaaaaaa` matches 2 runtime generations: {first}, {second}")
+    );
+
+    match ambiguous {
         RuntimeStoreError::Ambiguous {
             selector,
             candidates,

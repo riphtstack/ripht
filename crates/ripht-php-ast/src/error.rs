@@ -3,6 +3,7 @@ use std::path::PathBuf;
 
 /// Why a project root could not become a stable indexing root.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum InvalidRootReason {
     /// The caller supplied an empty path.
     #[error("project root must not be empty")]
