@@ -40,11 +40,12 @@ const READINESS_ATTEMPTS: usize = 200;
 const READINESS_DELAY: Duration = Duration::from_millis(25);
 const MINIMAL_CONSUMER_MANIFEST: &str = "tests/minimal-consumer/Cargo.toml";
 const DOCS_CHECK_TARGET_DIR: &str = "target/xtask-docs-check";
-const PRODUCTION_PACKAGES: [(&str, &str); 11] = [
+const PRODUCTION_PACKAGES: [(&str, &str); 12] = [
     ("ripht", "crates/ripht/Cargo.toml"),
     ("ripht-app", "crates/ripht-app/Cargo.toml"),
     ("ripht-build", "crates/ripht-build/Cargo.toml"),
     ("ripht-cli", "crates/ripht-cli/Cargo.toml"),
+    ("ripht-console", "crates/ripht-console/Cargo.toml"),
     ("ripht-php-protocol", "crates/ripht-php-protocol/Cargo.toml"),
     ("ripht-php-ast", "crates/ripht-php-ast/Cargo.toml"),
     (

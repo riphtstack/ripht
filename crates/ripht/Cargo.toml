@@ -1,12 +1,12 @@
 [package]
 name = "ripht"
-version = "0.3.0-beta.1"
+version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 description = "Public facade for embedded PHP execution and serving"
-license = "MIT"
-repository = "https://github.com/riphtstack/ripht"
-homepage = "https://github.com/riphtstack/ripht"
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
 documentation = "https://docs.rs/ripht"
 readme = "../../README.md"
 keywords = ["php", "embed", "server", "runtime"]
@@ -188,3 +188,6 @@ required-features = ["serve"]
 [[example]]
 name = "native_php_function"
 required-features = ["native-functions"]
+
+[package.metadata.docs.rs]
+features = ["full"]

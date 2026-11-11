@@ -1,12 +1,12 @@
 [package]
 name = "ripht-runtime-manifest"
-version = "0.3.0-beta.1"
+version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 description = "Provider-neutral PHP runtime identity and static-link manifest validation"
-license = "MIT"
-repository = "https://github.com/jhavenz/ripht"
-homepage = "https://github.com/jhavenz/ripht"
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
 documentation = "https://docs.rs/ripht-runtime-manifest"
 keywords = ["php", "runtime", "manifest", "ripht"]
 categories = ["config"]

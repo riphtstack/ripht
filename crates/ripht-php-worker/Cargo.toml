@@ -1,12 +1,15 @@
 [package]
 name = "ripht-php-worker"
-version = "0.3.0-beta.1"
+version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "PHP request/response projection and worker loop for Ripht"
-license = "MIT"
+description = "PHP request/response projection and worker loop for Ripht. Internal to Ripht, with no stability promise."
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords = ["php", "worker", "sapi", "ripht"]
+categories = ["web-programming"]
 readme = "README.md"
-publish = false
 
 [dependencies]
 axum.workspace = true
