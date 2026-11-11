@@ -13,4 +13,5 @@
   and `disposition`.
 - `RuntimeGenerationState`, `StaticPhpCliCommandFailure`,
   `StaticPhpCliPlatformCommandFailure`, `ProviderCommandOutcome`,
-  `UnsupportedKind` and `UnarchivableReason` are `#[non_exhaustive]`.
+  `UnsupportedKind`, `UnarchivableReason`, `PathRefusal` and `TreeLimit` are
+  `#[non_exhaustive]`.

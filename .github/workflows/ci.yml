@@ -75,7 +75,7 @@ jobs:
           PHP_PIN: ${{ matrix.php }}
         run: .github/scripts/prefix-artifact.sh linux-glibc-x86_64 "$PHP_PIN"
 
-      - name: Refuse a prefix carrying GNU libiconv
+      - name: Check the PHP prefix
         run: cargo xtask check-prefix "$RUNNER_TEMP/artifact"
 
       - name: Install Composer and PHPUnit
@@ -166,7 +166,7 @@ jobs:
           PHP_PIN: ${{ matrix.php }}
         run: .github/scripts/prefix-artifact.sh macos-arm64 "$PHP_PIN"
 
-      - name: Refuse a prefix carrying GNU libiconv
+      - name: Check the PHP prefix
         run: cargo xtask check-prefix "$RUNNER_TEMP/artifact"
 
       - name: Install Composer and PHPUnit
