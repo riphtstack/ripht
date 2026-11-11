@@ -270,6 +270,11 @@ fn staged_composer(bytes: &[u8], package: Package, version: &str) -> DynResult<V
 
     object.insert("version".to_owned(), Value::String(version.to_owned()));
 
+    // Composer runs only the root package's scripts, and these name files the archive leaves out.
+    for key in ["scripts", "scripts-aliases", "scripts-descriptions"] {
+        object.remove(key);
+    }
+
     if package.core_requirement {
         let require = object
             .get_mut("require")
@@ -534,5 +539,34 @@ mod tests {
         assert_eq!(manifest["version"], "0.3.0-beta.1");
         assert_eq!(manifest["require"]["ripht/ripht-php"], "0.3.0-beta.1");
         assert!(manifest.get("repositories").is_none());
+    }
+
+    #[test]
+    fn staged_manifest_ships_no_scripts() {
+        let manifest = br#"{
+            "name": "ripht/ripht-php",
+            "autoload": {"psr-4": {"Ripht\\": "src/"}},
+            "scripts": {"test": "@php tests/run.php", "example": "bin/ripht run examples/plain_app.php"},
+            "scripts-aliases": {"test": ["check"]},
+            "scripts-descriptions": {"test": "Run every stage."}
+        }"#;
+        let package = Package {
+            composer_name: "ripht/ripht-php",
+            directory: "php/ripht-php",
+            archive_stem: "ripht-php",
+            core_requirement: false,
+        };
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&staged_composer(manifest, package, "0.3.0-beta.1").unwrap())
+                .unwrap();
+
+        assert_eq!(
+            manifest,
+            json!({
+                "autoload": {"psr-4": {"Ripht\\": "src/"}},
+                "name": "ripht/ripht-php",
+                "version": "0.3.0-beta.1"
+            })
+        );
     }
 }
