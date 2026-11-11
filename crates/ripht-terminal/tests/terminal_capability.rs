@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use nix::fcntl::{FcntlArg, OFlag, fcntl};
 use nix::libc;
 use nix::pty::openpty;
-use nix::sys::signal::{Signal, kill};
+use nix::sys::signal::{Signal, kill, raise};
 use nix::sys::termios::{InputFlags, LocalFlags, OutputFlags, SpecialCharacterIndices, tcgetattr};
 use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
 use nix::unistd::Pid;
@@ -29,7 +29,6 @@ use ripht_terminal::{
     TerminalKeyEventKind, TerminalKeyEventState, TerminalKeyModifiers, TerminalNamedKey,
     TerminalSize, event_feed, inspect_terminal, measure_color,
 };
-use rustix::process::{Signal as RustixSignal, getpid, kill_process};
 use signal_hook::consts::signal::{SIGHUP, SIGINT, SIGTERM, SIGTSTP};
 use signal_hook::iterator::Signals;
 
@@ -867,7 +866,9 @@ fn suspend() -> io::Result<()> {
                     assert_eq!(input.state(), TerminalInputState::Suspended);
                     println!("SUSPENDING");
                     io::stdout().flush()?;
-                    kill_process(getpid(), RustixSignal::STOP)?;
+                    // Directed at this thread: a process-directed stop can be
+                    // taken by another thread and let this one run on.
+                    raise(Signal::SIGSTOP).map_err(io::Error::other)?;
                     input.resume().map_err(io::Error::other)?;
                     assert_eq!(input.state(), TerminalInputState::Active);
                     println!("RESUMED");
