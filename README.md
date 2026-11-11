@@ -10,17 +10,18 @@ for native integration, or depend on a leaf crate to build a custom adapter.
 your Rust application
 ├─ ripht facade
 │  ├─ Engine (transitional)
-│  ├─ stable: app · ast · environment · execution · runtime · process · terminal
-│  ├─ advanced: app · ast · environment · execution · runtime · build · process · watch · serve
+│  ├─ stable: app · config · ast · environment · execution · command · alloc
+│  │          runtime · build · process · terminal · host · extension
+│  ├─ advanced: app · ast · environment · execution · extension · runtime
+│  │            build · process · watch · serve
 │  └─ internals: native PHP · private Process Events
 └─ specialist leaf crate
    └─ custom adapters and lower-level contracts
 ```
 
-Ripht `0.3.0-beta.1` is a beta: every crate carries that version and pins the
-others exactly. This release is not on crates.io; depend on it through a Git
-revision, as [Inspect and serve a runtime bundle](#inspect-and-serve-a-runtime-bundle)
-shows.
+Ripht `0.3.0-beta.1` is a beta on crates.io: every crate carries that version
+and pins the others exactly, so depend on it with `=0.3.0-beta.1`, as
+[Inspect and serve a runtime bundle](#inspect-and-serve-a-runtime-bundle) shows.
 
 ## See the facade work without PHP
 
@@ -216,7 +217,7 @@ The worker subprocess re-executes the same artifact through
 
 Set `RIPHT_PHP_SAPI_PREFIX` before running every example except `discover_app`,
 `application_plan`, `inspect_source`, `resolve_environment`, `engine_extension`,
-`runtime_profile`, and `runtime_recipe`. Each command starts its own process.
+`runtime_profile`, `runtime_recipe`, and `alloc_overhead`. Each command starts its own process.
 Within one process, do not overlap PHP requests.
 
 ## Move a response into your transport
@@ -295,6 +296,7 @@ Use a leaf crate when you need to assemble or replace the facade itself:
 | `ripht-php-sapi` | A replacement facade or adapter coupled to the complete SAPI namespace and release cycle |
 | `ripht-host` | Custom hosts using routing, pools, managed-service lifecycle, or exact-process operations |
 | `ripht-terminal` | Terminal-aware tools that need normalized facts, events, input modes, and restoration without PHP or the facade |
+| `ripht-console` | Terminal tools that render one value as styled text, plain text, or versioned JSON, and run themed prompts, without PHP or the facade |
 | `ripht-php-worker` | A custom worker executable using Ripht's framed request and response bridge |
 | `ripht-php-protocol` | Transport code that needs protocol values without the host or PHP engine; worker protocol v8 (`PROTOCOL_VERSION` 8, `WORKER_TOKEN` `worker-v8`) |
 | `ripht-runtime-manifest` | Provider tooling that needs runtime metadata without the facade |
@@ -391,15 +393,15 @@ Both the host and the worker binary call that function:
 | Worker | `ripht::run_application_worker_with(&registered())` | Registers native PHP functions |
 | Own worker or `ServerBuilder` | `ripht::advanced::extension::{native_functions, route_mounts, worker_fingerprint}` | Pass functions to `native::configure`, mounts to `ServerBuilder::mount`, and the fingerprint to `PhpWorker::extension_fingerprint` and `WorkerCommand::extension_fingerprint` |
 
-Each extension declares every capability it uses: `Host` (needs `serve`) and
-`PhpNative` (needs `native-functions`). `Commands` and `Build` are reserved and
-refused. Invalid graphs, duplicate names, undeclared capabilities, and
+Each extension declares every capability it uses: `Host` (needs `serve`), and
+`PhpNative`, `Duplex`, and `Offload` (each needs `native-functions`). `Commands`
+and `Build` are reserved and refused. Invalid graphs, duplicate names, undeclared capabilities, and
 capabilities that are not compiled in fail before startup with a stable
 `ExtensionError::code()`.
 
-The host also checks that its worker links the native functions it expects. Each
-side renders the extensions that declare `PhpNative` as `name@major.minor.patch`,
-sorted by name and joined with `;`. The worker announces its string in the
+The host also checks that its worker links the native code it expects. Each
+side renders the extensions that declare `PhpNative`, `Duplex`, or `Offload` as
+`name@major.minor.patch`, sorted by name and joined with `;`. The worker announces its string in the
 handshake, and the host compares the two byte for byte when it spawns a worker.
 A worker with an extension missing, added, or at another version is stopped and
 reaped, and the spawn fails with `RuntimeError::ExtensionMismatch { expected,
@@ -409,7 +411,8 @@ consumer that owns its worker or host builds the string with
 `ripht::advanced::extension::worker_fingerprint(&registered)` and passes it to
 `ripht::advanced::runtime::WorkerCommand::extension_fingerprint` on the host and
 `ripht::advanced::serve::worker::PhpWorker::extension_fingerprint` on the worker.
-An extension that declares only `Host` is not compared.
+An extension that declares only `Host` is not compared, because a worker does not
+run it.
 
 Route prefixes are `MountPrefix` values. A prefix starts with `/`, has at least
 one segment, no empty segment, no `.` or `..` segment, and no trailing `/`;
@@ -630,17 +633,23 @@ that closure plus the core extensions PHP registers itself.
 
 ## Inspect and serve a runtime bundle
 
-The `0.3.0-beta.1` source release uses one immutable Git revision for both public Rust crates.
-Read `rust_git_revision` from the release `manifest.json` and use the full 40-character value:
+Depend on the published crates with an exact requirement:
 
 ```toml
 [dependencies]
-ripht = { git = "https://github.com/riphtstack/ripht", rev = "<rust_git_revision>", version = "=0.3.0-beta.1" }
-ripht-console = { git = "https://github.com/riphtstack/ripht", rev = "<rust_git_revision>", version = "=0.3.0-beta.1" }
+ripht = "=0.3.0-beta.1"
+ripht-console = "=0.3.0-beta.1"
 ```
 
-Release preparation builds the two PHP archives, their checksums, and that manifest from a clean
-tree. Two new or empty output directories against the same revision must be byte-identical:
+A commit that is not released yet is a Git dependency on its full 40-character revision:
+
+```toml
+[dependencies]
+ripht = { git = "https://github.com/riphtstack/ripht", rev = "<40-character revision>" }
+```
+
+Release preparation builds the two PHP archives, their checksums, and a `manifest.json` that
+records the Rust revision (`rust_git_revision`) from a clean tree. Two new or empty output directories against the same revision must be byte-identical:
 
 ```bash
 cargo xtask package-beta --version 0.3.0-beta.1 --output target/ripht-beta-a
@@ -649,11 +658,13 @@ cmp target/ripht-beta-a/ripht-php-0.3.0-beta.1.zip target/ripht-beta-b/ripht-php
 cmp target/ripht-beta-a/ripht-php-console-0.3.0-beta.1.zip target/ripht-beta-b/ripht-php-console-0.3.0-beta.1.zip
 ```
 
-Install the local CLI package; the installed binary is named `ripht`:
+Install the CLI; the installed binary is named `ripht`:
 
 ```bash
-RIPHT_PHP_SAPI_PREFIX="$HOME/.ripht/php" cargo install --path crates/ripht-cli --locked
+RIPHT_PHP_SAPI_PREFIX="$HOME/.ripht/php" cargo install ripht-cli --version =0.3.0-beta.1 --locked
 ```
+
+From a checkout, `cargo install --path crates/ripht-cli --locked` installs the same binary.
 
 A release tarball's `bin/ripht` runs on Linux with glibc 2.35 or newer and on
 macOS 12.0 or newer.
@@ -711,6 +722,10 @@ ripht runtime show
 ripht runtime gc --dry-run
 ```
 
+```bash
+ripht runtime link-php ~/.local/bin
+```
+
 - `list` prints `current` and every generation with its state: `ready`,
   `publishing` (not frozen: a publication in progress, or a generation someone
   made writable), or `damaged`. It reads without taking the lock, so it works
@@ -730,6 +745,11 @@ ripht runtime gc --dry-run
   use; `--dry-run` reports what it would delete and changes nothing. A dry run
   takes no publisher lock, so it leaves out a generation that is not yet frozen,
   which a publisher may be finishing.
+- `link-php DIR` makes `DIR/php` a symlink to this `ripht`. Run under the name
+  `php`, `ripht` takes php-cli's arguments directly, so `php -v` and
+  `php script.php` behave as php-cli does. A link that already runs this binary
+  is kept and a dangling link is replaced; any other file at `DIR/php` is refused
+  with `link_exists` and left alone. It opens no runtime store.
 
 A selector is a generation id or a unique prefix of at least 12 lowercase hex
 characters. `list --verify` and `show --verify` also run the structural check
@@ -737,7 +757,7 @@ and re-hash each ready generation, and exit 1 when one fails either check.
 `--runtime-store` and `--json` are valid before or after the subcommand. `--json`
 prints the `ripht.cli` envelope with the command names `runtime`,
 `runtime.list`, `runtime.install`, `runtime.build`, `runtime.use`,
-`runtime.show`, and `runtime.gc`.
+`runtime.show`, `runtime.gc`, and `runtime.link_php`.
 
 A generation is in use while a process holds a lease on it. `serve`, `doctor`,
 and `ext` take a shared `flock` on the current generation's directory for as
@@ -866,7 +886,7 @@ executable on a patched PHP ships. A static prefix builds without it through
 
 ### Build a static PHP prefix
 
-`ripht-prefix` (`cargo install --locked --path crates/ripht-build --features cli --bin ripht-prefix`)
+`ripht-prefix` (`cargo install --locked ripht-build --version =0.3.0-beta.1 --features cli --bin ripht-prefix`)
 builds the prefix `ripht-php-sapi` links, and links no PHP itself. Static PHP CLI
 runs from its source tree on a patched PHP, between two `ripht-prefix` steps:
 
@@ -950,7 +970,8 @@ crates/
 ├── ripht-php-sapi/           PHP embed boundary
 ├── ripht-php-worker/         worker bootstrap
 ├── ripht-host/               serving, pools, processes, and lifecycle
-└── ripht-terminal/           terminal facts, events, input modes, and restoration
+├── ripht-terminal/           terminal facts, events, input modes, and restoration
+└── ripht-console/            themed rendering, content model, and prompts
 xtask/                        workspace verification
 tests/minimal-consumer/       independent external facade feature matrix
 ```

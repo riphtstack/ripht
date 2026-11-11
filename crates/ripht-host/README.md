@@ -6,16 +6,7 @@ The private `ripht-php-worker` bridge owns the framed worker protocol and reques
 
 The crate is pre-1.0. The worker bridge remains an implementation-facing companion crate while the PHP host surface stabilizes.
 
-The source checkout keeps the three Ripht packages as siblings:
-
-```text
-Ripht/
-├─ ripht-host/       # public PHP host library and CLI
-├─ ripht-php-sapi/   # public embedded-PHP/SAPI boundary
-└─ ripht-php-worker/ # private framed worker bridge
-```
-
-`RIPHT_SOURCE` points at this parent directory. A consumer stages all three packages together; the worker is not a third published product.
+Every Ripht crate is published at the same version and pins the others exactly. `ripht-host` itself links no PHP; its examples and tests do, through the `ripht-php-sapi` and `ripht-php-worker` dev-dependencies.
 
 ## API stability
 
@@ -152,7 +143,7 @@ Expected: `static serve ok`.
 
 ### Host a worker-backed application
 
-`HostRuntime` starts exact worker processes; `host_router` maps dynamic requests into your `RuntimeAdapter`. The runnable example uses this same process boundary with an echo worker, so it needs no PHP installation.
+`HostRuntime` starts exact worker processes; `host_router` maps dynamic requests into your `RuntimeAdapter`. The runnable example uses this same process boundary with an echo worker, so it executes no PHP. Building it still links PHP through the `ripht-php-worker` dev-dependency: set `RIPHT_PHP_SAPI_PREFIX` first, as for every example and test of this crate.
 
 ```bash
 cargo run --example echo_host
@@ -206,8 +197,8 @@ instance token. The token is checked before and after each memory read. A
 missing registration or unavailable identity evidence is retried or fails open;
 an identity mismatch is never rebound automatically. Repeated identical
 unavailable observations are diagnosed at debug level after their first
-warning. On Windows the metric is working-set memory; on Unix-like systems it
-is the platform's resident-memory value. RSS is not PHP's `memory_limit` and
+warning. The metric is the platform's resident-memory value. Worker pools run
+on Unix only: off Unix every worker spawn is refused. RSS is not PHP's `memory_limit` and
 does not impose a hard operating-system memory ceiling.
 
 Run the policy example:
@@ -232,12 +223,8 @@ Worker processes inherit the host's stderr: worker diagnostics interleave the ho
 
 `ripht-php-worker` owns the concrete `PhpRequestFrame` projection and response-sink bridge. `ripht-php-sapi` owns the embedded PHP execution boundary. The host only coordinates those PHP-specific pieces with HTTP routing and worker lifecycle policy. Host callers use host-owned request and protocol error types; they do not import the private worker crate.
 
-The Rust development source unit is the sibling tuple `ripht-php-sapi`,
-`ripht-host`, and private `ripht-php-worker`. From the host checkout, run
-`cargo xtask source-tuple` to create a temporary downstream consumer and prove
-that Cargo resolves and checks all three sources. The bundled `php_host` and
-`echo_host` binaries keep their worker bootstrap in private fixture modules;
-application code uses the host-owned API surface.
+The bundled `php_host` and `echo_host` examples keep their worker bootstrap in
+private fixture modules; application code uses the host-owned API surface.
 
 Callers must await `HostRuntime::shutdown` before dropping the runtime. Rust has no asynchronous `Drop`; dropping a shutdown future does not guarantee that child processes have been reaped.
 
@@ -266,11 +253,13 @@ if let ServePlan::StaticFile(plan) = resolver.resolve(&request) {
 
 ## Examples
 
+Every example builds the `ripht-php-sapi` and `ripht-php-worker` dev-dependencies, which link PHP: set `RIPHT_PHP_SAPI_PREFIX` before running any of them.
+
 | Example | Use it for | Run |
 |---|---|---|
 | [`static_serve.rs`](examples/static_serve.rs) | Static assets, precompressed variants, and front-controller fallthrough | `cargo run --locked --example static_serve` |
 | [`echo_host.rs`](examples/echo_host.rs) | A worker-backed host, status endpoint, and graceful Ctrl-C shutdown | `cargo run --locked --example echo_host` |
-| [`php_host.rs`](examples/php_host.rs) | A whole PHP application from disk: static files, CodeIgniter-style auto-routing over plain controller classes kept outside the public root, and a single-file endpoint. Serves `examples/fixtures` unless given `--root`; add `--mode script-file` for the other serving shape | `RIPHT_PHP_SAPI_PREFIX=... cargo run --locked --example php_host` |
+| [`php_host.rs`](examples/php_host.rs) | A whole PHP application from disk: static files, CodeIgniter-style auto-routing over plain controller classes kept outside the public root, and a single-file endpoint. Serves `examples/fixtures` unless given `--root`; add `--mode script-file` for the other serving shape | `cargo run --locked --example php_host` |
 | [`pool_tuning.rs`](examples/pool_tuning.rs) | Queue, timeout, recycling, RSS supervision, and validation policy | `cargo run --locked --example pool_tuning` |
 
 ## Development

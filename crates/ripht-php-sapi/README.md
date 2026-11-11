@@ -11,7 +11,7 @@ Safe, pragmatic Rust bindings for embedding PHP via the embed SAPI.
 
 2) I hadn't seen another Rust crate offering comparable features.
 
-3) I'm planning to build more tooling on this (stay tuned...).
+3) The `ripht` facade, its PHP worker, and the `ripht` command are built on it.
 
 ## Execution model
 
@@ -88,6 +88,9 @@ complete form to one propagating static-link directive. Other archive-bearing
 linker argument forms are rejected rather than passed through unvalidated.
 
 ### Windows
+
+Windows x86_64 (MSVC) is unproven in this release: proof on native Windows
+hardware is pending.
 
 The Windows prefix is the `windows-php-prefix` artifact of the manually
 dispatched `Windows PHP prefix` workflow
