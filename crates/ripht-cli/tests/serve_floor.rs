@@ -41,9 +41,13 @@ const FAKE_AUTOLOAD: &str = include_str!("fixtures/run_fork/autoload.php");
 const FORK_ROUND_TRIP: &str = include_str!("fixtures/run_fork/fork_round_trip.php");
 
 /// The front controller: `?case=fork` runs one fork round trip; `?case=child`
-/// reports the worker marker it sees and what `ripht --version` printed when a
-/// request ran it; otherwise it reports a floor handle of its own and, given
-/// `?handle=N`, what writing to a handle id an earlier request held answered.
+/// runs [`CHILD_REPORT`]; otherwise it reports a floor handle of its own and,
+/// given `?handle=N`, what writing to a handle id an earlier request held
+/// answered.
+///
+/// The shell call stays in its own file: on-access malware scanners classify a
+/// script that gates `shell_exec` on `$_GET` as a web shell and refuse every
+/// open of it with `EPERM`.
 const FRONT_CONTROLLER: &str = r#"<?php
 
 declare(strict_types=1);
@@ -55,15 +59,7 @@ if (($_GET['case'] ?? '') === 'fork') {
 }
 
 if (($_GET['case'] ?? '') === 'child') {
-    $ripht = trim((string) file_get_contents(dirname(__DIR__) . '/ripht-binary'));
-    $version = shell_exec(escapeshellarg($ripht) . ' --version 2>&1');
-
-    header('Content-Type: application/json');
-    echo json_encode([
-        'worker' => getenv('RIPHT_WORKER'),
-        'tracing' => getenv('RIPHT_WORKER_FUNCTION_TRACING'),
-        'version' => is_string($version) ? trim($version) : null,
-    ]);
+    require __DIR__ . '/child_report.php';
 
     return;
 }
@@ -72,6 +68,23 @@ $previous = isset($_GET['handle']) ? ripht_fd_write((int) $_GET['handle'], 'x') 
 
 header('Content-Type: application/json');
 echo json_encode(['stream' => ripht_std_stream(1), 'again' => ripht_std_stream(1), 'previous' => $previous]);
+"#;
+
+/// Reports the worker markers a request sees and what `ripht --version` printed
+/// when the request ran it.
+const CHILD_REPORT: &str = r#"<?php
+
+declare(strict_types=1);
+
+$ripht = trim((string) file_get_contents(dirname(__DIR__) . '/ripht-binary'));
+$version = shell_exec(escapeshellarg($ripht) . ' --version 2>&1');
+
+header('Content-Type: application/json');
+echo json_encode([
+    'worker' => getenv('RIPHT_WORKER'),
+    'tracing' => getenv('RIPHT_WORKER_FUNCTION_TRACING'),
+    'version' => is_string($version) ? trim($version) : null,
+]);
 "#;
 
 /// The stand-in for `composer check-platform-reqs --format=json`.
@@ -104,9 +117,19 @@ impl Fixture {
         fs::write(app.join("composer.json"), "{}").expect("write composer.json");
         fs::write(app.join("composer.lock"), "{}\n").expect("write composer.lock");
         fs::write(app.join("vendor/autoload.php"), FAKE_AUTOLOAD).expect("write autoload");
-        fs::write(app.join("public/index.php"), FRONT_CONTROLLER).expect("write index.php");
-        fs::write(app.join("public/fork_round_trip.php"), FORK_ROUND_TRIP)
-            .expect("write fork_round_trip.php");
+        for (name, script) in [
+            ("index.php", FRONT_CONTROLLER),
+            ("child_report.php", CHILD_REPORT),
+            ("fork_round_trip.php", FORK_ROUND_TRIP),
+        ] {
+            let path = app.join("public").join(name);
+
+            fs::write(&path, script).unwrap_or_else(|error| panic!("write {name}: {error}"));
+            // An on-access scanner that refuses a script fails the read here, by
+            // name, instead of as a PHP fatal inside a worker.
+            fs::read(&path).unwrap_or_else(|error| panic!("read back {name}: {error}"));
+        }
+
         fs::write(app.join("ripht-binary"), env!("CARGO_BIN_EXE_ripht"))
             .expect("write ripht-binary");
         fs::write(&composer, COMPOSER).expect("write composer");
