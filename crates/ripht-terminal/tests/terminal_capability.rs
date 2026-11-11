@@ -237,13 +237,58 @@ fn assert_raw(mode: &ModeSnapshot) {
 
 #[track_caller]
 fn assert_restored(actual: &ModeSnapshot, baseline: &ModeSnapshot) {
-    let mut actual = actual.clone();
-    let mut baseline = baseline.clone();
+    assert_eq!(
+        without_pending_input(actual),
+        without_pending_input(baseline)
+    );
+}
 
-    actual.local.remove(LocalFlags::PENDIN);
-    baseline.local.remove(LocalFlags::PENDIN);
+fn without_pending_input(mode: &ModeSnapshot) -> ModeSnapshot {
+    let mut mode = mode.clone();
 
-    assert_eq!(actual, baseline);
+    mode.local.remove(LocalFlags::PENDIN);
+
+    mode
+}
+
+/// The kernel's view of `pid` and of this test process: run state, parent,
+/// process group, session, controlling terminal, and signal masks.
+fn process_report(pid: Pid) -> String {
+    [pid.to_string(), "self".to_owned()]
+        .iter()
+        .map(|process| {
+            let stat = std::fs::read_to_string(format!("/proc/{process}/stat"));
+            let status = std::fs::read_to_string(format!("/proc/{process}/status"));
+
+            match (stat, status) {
+                (Ok(stat), Ok(status)) => {
+                    // state ppid pgrp session tty_nr tpgid, after the parenthesized command.
+                    let fields = stat
+                        .rsplit_once(')')
+                        .map_or("", |(_, fields)| fields)
+                        .split_whitespace()
+                        .take(6)
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let masks = status
+                        .lines()
+                        .filter(|line| {
+                            ["SigPnd", "ShdPnd", "SigBlk", "SigIgn", "SigCgt"]
+                                .iter()
+                                .any(|key| line.starts_with(key))
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" ");
+
+                    format!("{process}: state/ppid/pgrp/session/tty/tpgid={fields} {masks}")
+                }
+                (Err(error), _) | (_, Err(error)) => {
+                    format!("{process}: /proc unavailable: {error}")
+                }
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 fn set_size(fd: &File, rows: u16, columns: u16) -> io::Result<()> {
@@ -559,7 +604,16 @@ fn suspend_restores_and_continue_reenters_raw_mode() -> io::Result<()> {
         }
     }
 
-    assert_restored(&fixture.mode()?, &fixture.baseline);
+    let stopped = fixture.mode()?;
+    let report = process_report(fixture.pid());
+
+    fixture.read_available()?;
+    assert_eq!(
+        without_pending_input(&stopped),
+        without_pending_input(&fixture.baseline),
+        "the stopped fixture left the terminal raw; {report}; output={:?}",
+        String::from_utf8_lossy(&fixture.output)
+    );
 
     kill(fixture.pid(), Signal::SIGCONT).map_err(io::Error::other)?;
     fixture.wait_for("RESUMED")?;
