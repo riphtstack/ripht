@@ -383,6 +383,11 @@ impl TerminalInput {
     /// Failed stages remain retryable, and every stage is attempted even when
     /// an earlier stage fails.
     ///
+    /// A caller that then stops itself raises `SIGTSTP` or `SIGSTOP` on the
+    /// calling thread (`raise`), not `kill(getpid(), …)`: a process-directed
+    /// stop can land on another thread while this one runs on into
+    /// [`resume`](Self::resume).
+    ///
     /// # Errors
     ///
     /// Returns the first terminal-control error after attempting all cleanup.
