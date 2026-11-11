@@ -143,7 +143,7 @@ truncation through `FunctionTrace::dropped`.
 
 | Feature | Default | Effect |
 | --- | --- | --- |
-| `serde` | yes | Serde implementations on request/report types |
+| `serde` | yes | `TryFrom<serde_json::Value>` for `PhpValue` |
 | `http` | yes | `http`-crate interop (`WebRequest::from_http_parts`, `from_http_request`) |
 | `tracing` | no | Instrumentation via the `tracing` crate |
 

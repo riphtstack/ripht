@@ -3,6 +3,9 @@
 ## [Unreleased]
 
 ### Changed
+- The `serde` feature is what adds `TryFrom<serde_json::Value>` for
+  `PhpValue`, and `serde_json` is a dependency only with it; `serde` itself is
+  no longer a dependency.
 - **Breaking.** The `consumer-links-static-php` feature is gone, from this crate
   and from `ripht`; the environment variable `RIPHT_PHP_SAPI_LINK_OWNER`
   (`ripht`, the default when unset, or `consumer`) selects who emits the

@@ -1634,7 +1634,6 @@ dependencies = [
  "libc",
  "memchr",
  "ripht-runtime-manifest",
- "serde",
  "serde_json",
  "sha2",
  "thiserror",
