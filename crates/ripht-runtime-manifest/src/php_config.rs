@@ -269,10 +269,11 @@ fn exited_now(child: &mut Child) -> io::Result<bool> {
     child.try_wait().map(|status| status.is_some())
 }
 
-/// Kills the query's process group while the child, exited or not, still
-/// holds the group's id, then kills and reaps the child.
+/// Kills the query's process group on Linux and macOS, where [`exited`]
+/// leaves the child unreaped so it still holds the group's id, then kills and
+/// reaps the child.
 fn end(child: &mut Child) -> io::Result<ExitStatus> {
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     if let Ok(group) = libc::pid_t::try_from(child.id()) {
         // SAFETY: `killpg` takes the id of the group this query created, which
         // the unreaped child keeps from reuse; an empty group fails with ESRCH.

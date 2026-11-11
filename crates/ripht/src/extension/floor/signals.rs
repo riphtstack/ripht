@@ -1500,10 +1500,12 @@ mod tests {
         }
     }
 
-    /// An action's flags without glibc's `SA_RESTORER`, which glibc adds to
-    /// every action it installs, so a restored default reads back with it.
+    /// An action's flags without `SA_RESTORER`, which glibc adds to every
+    /// action it installs on architectures that have one, x86-64 among them, so
+    /// a restored default reads back with it.
     fn flags(action: &libc::sigaction) -> libc::c_int {
-        // The kernel's `SA_RESTORER` (asm-generic/signal-defs.h); `libc` has none for every target.
+        // `SA_RESTORER` is defined only by the kernel's `asm/signal.h`, not by
+        // glibc's `bits/sigaction.h` or the `libc` crate.
         #[cfg(target_os = "linux")]
         return action.sa_flags & !0x0400_0000;
         #[cfg(not(target_os = "linux"))]

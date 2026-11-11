@@ -3543,12 +3543,13 @@ fn module_entry_is_registered_with_the_engine() {
     );
 }
 
-/// One `fd identity` line per descriptor the shell holds. On Linux `ls`, a
-/// child, lists the shell's `/proc/$$/fd` and the identity is each target, so
-/// nothing the census itself opens appears. Darwin's `/dev/fd` reports its own
-/// device for every entry, so the inode alone is the identity.
+/// The descriptors the shell holds. On Linux `ls`, a child the shell forks
+/// with no pipe of its own open, lists the shell's `/proc/$$/fd` as
+/// `… fd -> target` lines, and the target is the identity, so nothing the
+/// census itself opens appears. On Darwin each line is `fd inode`: `/dev/fd`
+/// reports its own device for every entry, so the inode alone is the identity.
 const DESCRIPTOR_CENSUS: &str = if cfg!(target_os = "linux") {
-    r#"ls -l /proc/$$/fd | sed -n 's/.* \([0-9][0-9]*\) -> \(.*\)$/\1 \2/p'"#
+    r#"ls -l /proc/$$/fd; true"#
 } else {
     r#"for fd in /dev/fd/*; do if [ "${fd##*/}" = 2 ]; then id=$(stat -L -f '%i' "$fd"); else id=$(stat -L -f '%i' "$fd" 2>/dev/null); fi && echo "${fd##*/} $id"; done; true"#
 };
@@ -3556,15 +3557,20 @@ const DESCRIPTOR_CENSUS: &str = if cfg!(target_os = "linux") {
 fn parse_descriptor_census(census: &str) -> BTreeMap<i32, String> {
     census
         .lines()
-        .map(|line| {
-            let (fd, identity) = line
-                .split_once(' ')
-                .expect("census line is `fd identity`");
+        .filter_map(|line| {
+            let (fd, identity) = if cfg!(target_os = "linux") {
+                // `ls -l` also prints a `total` line, which names no descriptor.
+                let (entry, target) = line.split_once(" -> ")?;
+                (entry.rsplit(' ').next()?, target)
+            } else {
+                line.split_once(' ')
+                    .expect("census line is `fd inode`")
+            };
             let fd = fd
                 .parse()
                 .expect("census fd is a number");
 
-            (fd, identity.to_owned())
+            Some((fd, identity.to_owned()))
         })
         .collect()
 }

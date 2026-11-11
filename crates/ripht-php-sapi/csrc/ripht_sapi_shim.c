@@ -155,7 +155,8 @@ size_t ripht_sapi_layout(int which) {
 }
 
 int ripht_sapi_execute_inline(const char *source, size_t length) {
-    zend_result result = FAILURE;
+    /* Written inside `zend_try` and read after a possible bailout. */
+    volatile zend_result result = FAILURE;
 
     PG(during_request_startup) = 0;
     zend_try {
@@ -1325,7 +1326,8 @@ int ripht_sapi_execution_time_remaining(uint64_t *microseconds) {
 
             *microseconds = (uint64_t) current.it_value.tv_sec * 1000000u
                 + (uint64_t) current.it_value.tv_usec;
-            /* Linux rounds a CPU-time timer up to its next tick when read. */
+            /* Linux arms a CPU-time timer one tick past the value set
+             * (`set_cpu_itimer`), so a reading can exceed the limit. */
             if (*microseconds > limit) {
                 *microseconds = limit;
             }

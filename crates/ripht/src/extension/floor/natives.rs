@@ -928,7 +928,8 @@ fn std_stream(reactor: &Reactor, call: &Call<'_>) -> NativeResult<PhpValue> {
     Ok(handle_value(reactor.adopt_std(which)))
 }
 
-/// `ripht_offload_thread(int $work_units): array` → `{ok, handle}`
+/// `ripht_offload_thread(int $work_units): array` → `{ok, handle}` or a refusal
+/// (a socketpair reason, or `offload_thread: …` when the thread cannot start).
 ///
 /// Spawns a detached OS thread that runs `work_units` iterations of a pure-Rust
 /// busy loop and then writes one byte to an offload socketpair. The read handle
@@ -943,7 +944,12 @@ fn offload_thread(reactor: &Reactor, call: &Call<'_>) -> NativeResult<PhpValue> 
         Err(reason) => return Ok(protocol::refused_value(&reason)),
     };
 
-    spawn_offload(units, write_fd);
+    if let Err(error) = spawn_offload(units, write_fd) {
+        // Without its thread the handle never completes.
+        let _ = reactor.close(read_id);
+
+        return Ok(protocol::refused_value(&format!("offload_thread: {error}")));
+    }
 
     Ok(handle_value(Ok(read_id)))
 }
@@ -1054,23 +1060,27 @@ fn offload_call(pool: &OffloadPool, reactor: &Reactor, call: &Call<'_>) -> Nativ
 /// `unsafe { native::invoke(..) }` — so the thread body stays outside that
 /// `unsafe` scope. The worker never enters the PHP engine, so occupancy is
 /// untouched.
-fn spawn_offload(units: u64, write_fd: Owned) {
-    thread::spawn(move || {
-        // `black_box(i)` keeps the loop a loop: without it LLVM replaces the sum
-        // with its closed form on x86-64, and the burn returns at once.
-        let mut acc = 0_u64;
-        for i in 0..units {
-            acc = acc.wrapping_add(black_box(i).wrapping_mul(2_654_435_761));
-        }
-        black_box(acc);
+fn spawn_offload(units: u64, write_fd: Owned) -> std::io::Result<()> {
+    let spawned = thread::Builder::new()
+        .name("ripht-offload-thread".to_string())
+        .spawn(move || {
+            // `black_box(i)` keeps the loop a loop: without it LLVM replaces the sum
+            // with its closed form on x86-64, and the burn returns at once.
+            let mut acc = 0_u64;
+            for i in 0..units {
+                acc = acc.wrapping_add(black_box(i).wrapping_mul(2_654_435_761));
+            }
+            black_box(acc);
 
-        // Signal completion with one byte, as a socket send, so SIGPIPE stays
-        // suppressed if PHP already closed the read side (see `sys::send`).
-        let sent = sys::send(&write_fd, &[1_u8], false);
-        // An error is a closed peer (EPIPE) — harmless: dropping `write_fd`
-        // below still delivers EOF/readable to the reactor.
-        let _ = sent;
-    });
+            // Signal completion with one byte, as a socket send, so SIGPIPE stays
+            // suppressed if PHP already closed the read side (see `sys::send`).
+            let sent = sys::send(&write_fd, &[1_u8], false);
+            // An error is a closed peer (EPIPE) — harmless: dropping `write_fd`
+            // below still delivers EOF/readable to the reactor.
+            let _ = sent;
+        });
+
+    spawned.map(drop)
 }
 
 /// `ripht_process_kill(int $pid): array` → `{ok: true}` or a refusal.

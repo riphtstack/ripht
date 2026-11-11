@@ -271,7 +271,7 @@ pub struct FailureSender {
 }
 
 impl FailureSender {
-    /// Connects before Swoole forks; no descriptor or path crosses PHP.
+    /// Connects before the process forks; no descriptor or path crosses PHP.
     ///
     /// # Errors
     /// Reports missing peers and socket configuration failures.
