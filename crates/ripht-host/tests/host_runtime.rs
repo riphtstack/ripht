@@ -660,16 +660,17 @@ async fn request_deadline_covers_blocked_pipe_write() {
     let temp = TempDir::new().expect("tempdir");
     let marker = temp.path().join("pids");
     let runtime = HostRuntime::start(
-        config(1, 1, 10, Duration::from_millis(50), Duration::from_secs(1)),
+        config(1, 1, 10, Duration::from_secs(1), Duration::from_secs(1)),
         vec![command("no-read-request", &marker)],
         init("blocked request"),
         resolver(&temp),
     )
     .await
     .expect("runtime");
-    let result = runtime
-        .dispatch("x".repeat(2 * 1024 * 1024), TextAdapter::new())
-        .await;
+    // The deadline starts at admission, before the 2 MiB payload is encoded;
+    // seeing the lease proves it expired on the blocked write, not in the queue.
+    let dispatch = runtime.dispatch("x".repeat(2 * 1024 * 1024), TextAdapter::new());
+    let (result, ()) = tokio::join!(dispatch, wait_for_state(&runtime, WorkerState::Leased));
 
     assert!(matches!(result, Err(RuntimeError::RequestTimeout)));
     wait_for_generation_or_dead(&runtime, 2).await;

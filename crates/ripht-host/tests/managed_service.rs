@@ -273,11 +273,9 @@ async fn dropping_every_controller_forces_owned_cleanup() {
 
 #[tokio::test(start_paused = true)]
 async fn stable_idle_has_no_state_cadence() {
-    let service = ManagedService::launch(configuration(
-        "trap 'exit 0' TERM; while sleep 30; do :; done",
-    ))
-    .await
-    .expect("launch managed service");
+    let service = ManagedService::launch(configuration("exec sleep 30"))
+        .await
+        .expect("launch managed service");
     let controller = service.controller;
 
     let ready = controller.report_ready().await.expect("report ready");
