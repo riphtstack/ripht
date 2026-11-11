@@ -123,6 +123,7 @@ pub struct Config {
 
 /// Why a session ended other than by PHP closing it. The token is what PHP matches on.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum RefusalCode {
     /// The config frame was missing, malformed, or not understood.
     ConfigInvalid,

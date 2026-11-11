@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use super::backend::Backend;
 use super::env::{fpm_bin, next_port, scripts_dir};
 use super::protocol::Method;
@@ -12,7 +10,6 @@ use std::time::Duration;
 pub struct FpmBackend {
     process: Child,
     socket_path: PathBuf,
-    #[allow(dead_code)]
     config_path: PathBuf,
 }
 

@@ -1,9 +1,10 @@
 //! The fixtures shared by the `ripht-cli` command tests: runtime generations
 //! and the external tools some tests run.
-//!
-//! Each test binary that includes this module uses a subset of it.
 
-#![allow(dead_code)]
+#![allow(
+    dead_code,
+    reason = "each test binary that includes this module uses a subset of it"
+)]
 
 use std::collections::BTreeSet;
 use std::ffi::OsStr;

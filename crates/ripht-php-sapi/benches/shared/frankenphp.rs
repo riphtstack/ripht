@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use super::backend::Backend;
 use super::env::{frankenphp_bin, next_port, scripts_dir};
 use super::protocol::Method;

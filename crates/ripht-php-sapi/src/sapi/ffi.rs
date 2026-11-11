@@ -648,14 +648,13 @@ pub unsafe fn zend_string_init_rust(s: &[u8]) -> *mut zend_string {
     }
 }
 
-/// Pattern registration outcomes, mirroring `csrc/ripht_tracer.h`.
+/// Pattern registration outcomes, mirroring `csrc/ripht_tracer.h`. Any other
+/// value, `RIPHT_TRACE_PATTERN_MALFORMED` (0) among them, is a malformed
+/// pattern.
 ///
 /// Malformed and full are distinct because they are different problems with
 /// different fixes: one names a pattern the author must correct, the other
-/// names a ceiling the author must work within.
-#[allow(dead_code)]
-pub const RIPHT_TRACE_PATTERN_MALFORMED: c_int = 0;
-/// The pattern was accepted.
+/// names a ceiling the author must work within. The pattern was accepted.
 pub const RIPHT_TRACE_PATTERN_ADDED: c_int = 1;
 /// The list already holds [`crate::MAX_TRACE_PATTERNS`].
 pub const RIPHT_TRACE_PATTERN_FULL: c_int = 2;
@@ -682,29 +681,29 @@ pub const RIPHT_THROW_CONSTRUCTOR_NOT_PUBLIC: c_int = 5;
 
 /// `ripht_sapi_layout` selectors, mirroring the `RIPHT_LAYOUT_*` defines in
 /// `csrc/ripht_sapi_shim.c`.
-#[allow(dead_code)]
+#[cfg(test)]
 pub const RIPHT_LAYOUT_SAPI_GLOBALS_SIZE: c_int = 0;
-#[allow(dead_code)]
+#[cfg(test)]
 pub const RIPHT_LAYOUT_GLOBAL_STAT_OFFSET: c_int = 1;
-#[allow(dead_code)]
+#[cfg(test)]
 pub const RIPHT_LAYOUT_DEFAULT_MIMETYPE_OFFSET: c_int = 2;
-#[allow(dead_code)]
+#[cfg(test)]
 pub const RIPHT_LAYOUT_STAT_SIZE: c_int = 3;
-#[allow(dead_code)]
+#[cfg(test)]
 pub const RIPHT_LAYOUT_STAT_ALIGN: c_int = 4;
-#[allow(dead_code)]
+#[cfg(test)]
 pub const RIPHT_LAYOUT_FUNCTION_ENTRY_SIZE: c_int = 5;
-#[allow(dead_code)]
+#[cfg(test)]
 pub const RIPHT_LAYOUT_FUNCTION_ENTRY_HANDLER_OFFSET: c_int = 6;
-#[allow(dead_code)]
+#[cfg(test)]
 pub const RIPHT_LAYOUT_FUNCTION_ENTRY_ARG_INFO_OFFSET: c_int = 7;
-#[allow(dead_code)]
+#[cfg(test)]
 pub const RIPHT_LAYOUT_FUNCTION_ENTRY_NUM_ARGS_OFFSET: c_int = 8;
-#[allow(dead_code)]
+#[cfg(test)]
 pub const RIPHT_LAYOUT_FUNCTION_ENTRY_FLAGS_OFFSET: c_int = 9;
-#[allow(dead_code)]
+#[cfg(test)]
 pub const RIPHT_LAYOUT_FUNCTION_ENTRY_FRAMELESS_OFFSET: c_int = 10;
-#[allow(dead_code)]
+#[cfg(test)]
 pub const RIPHT_LAYOUT_FUNCTION_ENTRY_DOC_COMMENT_OFFSET: c_int = 11;
 
 // SAFETY: These declarations match the linked PHP and Ripht C shim headers;
@@ -855,7 +854,7 @@ unsafe extern "C" {
     /// Reached only from unit tests: the engine calls the C-side matcher
     /// directly from its init handler, which is the whole point of splitting it
     /// out. Exposed here so the contract can be asserted without an engine.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn ripht_tracer_selects(
         scope: *const c_char,
         scope_len: usize,
@@ -904,20 +903,20 @@ unsafe extern "C" {
 
     /// The pattern ceiling the matcher enforces, for the Rust mirror to
     /// assert against.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn ripht_tracer_max_patterns() -> u32;
 
     /// The bytes available to one parsed pattern segment, including its
     /// terminator, for the Rust mirror to assert against.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn ripht_tracer_pattern_segment_capacity() -> u32;
 
     /// Layout self-checks, so the Rust mirrors can be asserted without PHP.
     /// Test-only by design; nothing in the hot path consults them.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn ripht_tracer_node_size() -> usize;
     /// See [`ripht_tracer_node_size`].
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn ripht_tracer_name_size() -> usize;
 
     /// The C compiler's `sizeof`/`offsetof`/`_Alignof` for one
@@ -925,7 +924,7 @@ unsafe extern "C" {
     /// tracer checks above: it proves the `sapi_globals_struct`,
     /// `zend_stat_t`, and `zend_function_entry` mirrors on a host where
     /// bindgen cannot run or cannot lay a structure out.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn ripht_sapi_layout(which: c_int) -> usize;
 
     /// Non-zero once the tracer's observer is registered.

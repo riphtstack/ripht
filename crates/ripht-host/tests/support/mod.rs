@@ -1,8 +1,9 @@
 //! The runtime generation fixture shared by the `ripht-host` runtime-bundle tests.
-//!
-//! Each test binary that includes this module uses a subset of it.
 
-#![allow(dead_code)]
+#![allow(
+    dead_code,
+    reason = "each test binary that includes this module uses a subset of it"
+)]
 
 use std::fmt::{Debug, Display};
 use std::fs;

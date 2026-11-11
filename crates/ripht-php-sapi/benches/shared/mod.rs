@@ -1,4 +1,8 @@
-#![allow(unused_imports)]
+#![allow(
+    dead_code,
+    unused_imports,
+    reason = "every bench target compiles `shared` and uses a different part of it"
+)]
 
 pub mod backend;
 pub mod env;

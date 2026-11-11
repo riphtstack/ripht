@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use super::backend::Backend;
 use super::env::workers_from_env;
 use super::protocol::{Method, Request, Response, read_message, write_message};
@@ -8,7 +6,6 @@ use std::io::{BufReader, BufWriter};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
 struct Worker {
-    #[allow(dead_code)]
     child: Child,
     writer: BufWriter<ChildStdin>,
     reader: BufReader<ChildStdout>,
