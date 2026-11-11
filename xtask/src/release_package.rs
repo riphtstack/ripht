@@ -346,9 +346,10 @@ fn notice(
     let licensing = &release.licensing;
     let mut text = format!(
         "Ripht's crates are licensed {crates}.\n\
-         {texts} hold those licenses' terms. Ripht {version}'s source is\n\
-         {archive}, released with this tarball, and {REPOSITORY} at\n\
-         commit {commit}.\n",
+         {texts} hold those licenses' terms.\n\
+         \n\
+         Ripht {version}'s source is {archive}, released with this\n\
+         tarball, and {REPOSITORY} at commit {commit}.\n",
         crates = crate_licenses(&licensing.crates),
         texts = licensing
             .texts
@@ -953,6 +954,9 @@ mod tests {
         ), "{text}");
         assert!(text.contains(
             "\nThe PostgreSQL portions, under LICENSE-PostgreSQL, are in:\n\n  crates/ripht-php-sapi/csrc/vendor/php-8.5/ps_title.c\n"
+        ), "{text}");
+        assert!(text.contains(
+            "\nLICENSE, LICENSE-PHP, LICENSE-PostgreSQL hold those licenses' terms.\n\nRipht 0.3.0-beta.1's source is ripht-0.3.0-beta.1-source.tar.gz, released with this\ntarball, and https://github.com/riphtstack/ripht at commit 0123456789abcdef0123456789abcdef01234567.\n"
         ), "{text}");
         assert!(
             text.contains("bin/ripht statically links PHP 8.5.12 "),
