@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.3.0-beta.1] - Unreleased
 
 ### Added
 - First release: the public facade for embedded PHP execution and serving.

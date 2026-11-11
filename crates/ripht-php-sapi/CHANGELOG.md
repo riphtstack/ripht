@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.3.0-beta.1] - Unreleased
 
 ### Changed
 - **Breaking.** `$_SERVER` values are bytes, as PHP's are.
