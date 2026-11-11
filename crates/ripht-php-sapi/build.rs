@@ -322,6 +322,7 @@ fn find_php_prefix(
                  supported on macos, linux and windows (msvc only), not {target}"
             );
         }
+        Err(error) => panic!("{error:?}"),
     }
 }
 

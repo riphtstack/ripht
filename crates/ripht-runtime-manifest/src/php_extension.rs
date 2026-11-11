@@ -110,6 +110,7 @@ impl PartialEq<&str> for PhpExtensionName {
 
 /// Error returned when a string is not a canonical PHP extension name.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum PhpExtensionNameError {
     /// The name is empty.
     Empty,

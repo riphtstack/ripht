@@ -390,6 +390,7 @@ impl fmt::Display for ProcessEventOperation {
 
 /// Why a process-event operation failed.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum ProcessEventError {
     /// Exact process identity was unavailable.
     Identity(ProcessIdentityError),

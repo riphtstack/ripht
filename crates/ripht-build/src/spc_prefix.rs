@@ -3533,6 +3533,7 @@ fn io_error(path: &Path, source: io::Error) -> StaticPhpCliPrefixError {
 
 /// Failure to atomically select or retire a static PHP prefix.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum StaticPhpCliPrefixActivationError {
     /// A prefix path or tree violates the activation contract.
     #[error("unsafe static PHP prefix path {}: {reason}", path.display())]
@@ -3584,6 +3585,7 @@ pub enum StaticPhpCliPrefixActivationError {
 
 /// Failure to materialize and validate an SPC buildroot.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum StaticPhpCliPrefixError {
     /// The runtime recipe is invalid.
     #[error(transparent)]

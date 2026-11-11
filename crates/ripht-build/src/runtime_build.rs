@@ -131,6 +131,7 @@ impl RuntimeGenerationTree {
 
 /// Why a generation tree could not be assembled. Nothing was published.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum RuntimeAssemblyError {
     /// The recipe is invalid.
     #[error(transparent)]
@@ -229,6 +230,7 @@ pub enum RuntimeAssemblyError {
 
 /// Why [`RuntimeStore::build`](crate::RuntimeStore::build) failed.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum RuntimeBuildError<E> {
     /// The generation tree could not be assembled. The store was not touched.
     #[error(transparent)]

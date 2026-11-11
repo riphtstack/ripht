@@ -458,6 +458,7 @@ impl StaticPhpLinkOwner {
 /// Failure while selecting an explicit, version-selected, or fallback static
 /// PHP prefix.
 #[derive(Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum PrefixSelectionError {
     /// The explicitly selected prefix failed validation.
     ExplicitInvalid {
@@ -641,6 +642,7 @@ impl PrefixCandidates {
 
 /// Failure while reading a [`PHP_VERSION_ENV`] selector.
 #[derive(Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum PhpVersionSelectionError {
     /// The selector value is not one of [`PHP_VERSION_SELECTORS`].
     Unsupported(String),

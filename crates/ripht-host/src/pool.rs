@@ -126,6 +126,7 @@ pub struct Lease<T> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 /// Refusal returned by bounded admission.
+#[non_exhaustive]
 pub enum AdmissionError {
     /// Shutdown has stopped new admission.
     Draining,
@@ -148,6 +149,7 @@ impl std::error::Error for AdmissionError {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 /// Invalid worker-pool state transition.
+#[non_exhaustive]
 pub enum PoolError {
     /// The supplied slot identifier does not exist.
     UnknownSlot,
@@ -163,6 +165,7 @@ pub enum PoolError {
 
 /// Pool construction failure caused by a mismatched worker-count policy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum PoolBuildError {
     /// Fixed construction requires a fixed count in the validated config.
     FixedCountRequired,

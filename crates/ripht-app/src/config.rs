@@ -166,6 +166,7 @@ impl fmt::Debug for ConfigOverrides {
 
 /// A rejected configuration document, value, or path.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum ConfigError {
     /// The selected application root or invocation directory is unavailable.
     #[error("configuration directory cannot be resolved: {kind:?} ({reason})")]

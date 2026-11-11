@@ -155,6 +155,7 @@ impl fmt::Display for ProcessIdentity {
 
 /// Why exact process identity or sampling was unavailable.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum ProcessIdentityError {
     /// Zero is not a process identifier.
     InvalidPid(u32),

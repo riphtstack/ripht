@@ -2685,6 +2685,7 @@ pub enum StaticPhpCliCommandFailure {
 
 /// Failure to reconstruct, publish, or reuse a reviewed provider executable.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum StaticPhpCliBootstrapError {
     /// The provider cache root is a symbolic link or not a directory.
     #[error("reviewed provider cache is not a stable directory: {}", path.display())]

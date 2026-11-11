@@ -702,6 +702,7 @@ fn validate_sha256(field: &'static str, value: &str) -> Result<(), LicenseManife
 
 /// Invalid provider or license-manifest data.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum LicenseManifestError {
     /// A required current-schema field is missing.
     MissingField {
@@ -825,6 +826,7 @@ impl From<ArtifactReferenceError> for LicenseManifestError {
 
 /// Construction failure for a profile-bound runtime-license manifest.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum LicenseManifestCreateError {
     /// The canonical runtime-profile JSON could not be produced.
     RuntimeProfile(RuntimeProfileJsonError),
@@ -852,6 +854,7 @@ impl Error for LicenseManifestCreateError {
 
 /// Mismatch between a runtime-license manifest and runtime profile.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum LicenseManifestProfileError {
     /// The canonical runtime-profile JSON could not be produced.
     RuntimeProfile(RuntimeProfileJsonError),
@@ -887,6 +890,7 @@ impl Error for LicenseManifestProfileError {
 
 /// Serialization or validation failure for a runtime-license manifest.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum LicenseManifestJsonError {
     /// JSON could not be encoded or decoded.
     Json(serde_json::Error),
@@ -920,6 +924,7 @@ impl From<LicenseManifestError> for LicenseManifestJsonError {
 
 /// Filesystem mismatch between a license manifest and its notice directory.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum LicenseBundleError {
     /// The manifest itself is invalid.
     Manifest(LicenseManifestError),

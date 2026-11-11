@@ -255,6 +255,7 @@ impl Drop for Endpoint {
 
 /// Why endpoint construction failed.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum EndpointError {
     /// The loopback listener could not bind.
     Bind(std::io::Error),

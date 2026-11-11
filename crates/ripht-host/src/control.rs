@@ -162,6 +162,7 @@ impl ShutdownDeadline {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 /// Refusal returned while constructing a shutdown request.
+#[non_exhaustive]
 pub enum ShutdownRequestError {
     /// The soft deadline occurs after the hard deadline.
     DeadlinesOutOfOrder,
@@ -177,6 +178,7 @@ impl std::error::Error for ShutdownRequestError {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 /// Failure to apply a host control transition.
+#[non_exhaustive]
 pub enum ControlError {
     /// The shutdown generation cannot advance without wrapping.
     GenerationExhausted,

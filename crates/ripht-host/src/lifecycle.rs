@@ -62,6 +62,7 @@ impl PhaseDeadline {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 /// Refusal returned while creating a phase deadline.
+#[non_exhaustive]
 pub enum DeadlineError {
     /// Adding the timeout exceeded the monotonic clock range.
     Overflow,

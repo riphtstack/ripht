@@ -797,6 +797,7 @@ pub enum RuntimeRecipeError {
 
 /// Serialization or validation failure for runtime-recipe JSON.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum RuntimeRecipeJsonError {
     /// JSON could not be encoded or decoded.
     #[error("invalid runtime-recipe JSON: {0}")]

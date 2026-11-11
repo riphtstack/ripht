@@ -790,6 +790,7 @@ struct SummaryArtifact {
 
 /// Failure to bind and import one Static PHP CLI license export.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum StaticPhpCliLicenseError {
     /// The resolved build lock is invalid.
     #[error("invalid runtime build lock: {0}")]

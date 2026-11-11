@@ -59,6 +59,7 @@ impl std::error::Error for ProcessSignalError {
 
 /// Why an owned process topology could not be captured or refreshed.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum ProcessTopologyError {
     /// The root process no longer exists.
     RootMissing(u32),

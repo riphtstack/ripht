@@ -363,6 +363,7 @@ fn normalize_extension_name(
 
 /// Error returned when one input extension name is invalid.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum ExtensionNameError {
     /// The input was empty or contained only whitespace/prefix text.
     Empty {
@@ -403,6 +404,7 @@ impl Error for ExtensionNameError {}
 
 /// Error returned while resolving extension inputs.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum ExtensionResolutionError {
     /// One input name failed canonical validation.
     InvalidName(ExtensionNameError),
@@ -608,6 +610,7 @@ fn is_windows_drive_path(reference: &str) -> bool {
 
 /// Error returned for an unsafe runtime-bundle artifact reference.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum ArtifactReferenceError {
     /// The reference is empty.
     Empty,
@@ -1193,6 +1196,7 @@ fn validate_sha256(field: &'static str, value: &str) -> Result<(), RuntimeProfil
 
 /// Error returned when runtime profile metadata is invalid.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum RuntimeProfileError {
     /// A required current-schema field is missing.
     MissingField {
@@ -1374,6 +1378,7 @@ impl From<ArtifactReferenceError> for RuntimeProfileError {
 
 /// Error returned while serializing or deserializing runtime profile JSON.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum RuntimeProfileJsonError {
     /// Serde JSON encoding or decoding failed.
     Json(serde_json::Error),

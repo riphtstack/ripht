@@ -27,6 +27,7 @@ pub enum InvalidRootReason {
 
 /// Why source bytes supplied through the JSON compatibility adapter were invalid.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+#[non_exhaustive]
 pub enum SourceInputError {
     /// Neither UTF-8 source nor hexadecimal source bytes were supplied.
     #[error("parse_source queries require source or source_hex")]
@@ -43,6 +44,7 @@ pub enum SourceInputError {
 
 /// A source-intelligence operation failed before it could produce a typed result.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum SourceError {
     /// Project indexing is unavailable on the current target.
     #[error("project source indexing supports macOS and Linux")]

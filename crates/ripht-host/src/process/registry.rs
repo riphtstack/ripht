@@ -326,6 +326,7 @@ impl Future for RetainedCleanup {
 
 /// Why an owned-process operation failed.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum ProcessRegistryError {
     /// Exact process identity could not be read.
     Identity(ProcessIdentityError),

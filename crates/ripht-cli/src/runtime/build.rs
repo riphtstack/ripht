@@ -179,6 +179,7 @@ impl Session {
             RuntimeBuildError::Assembly(error) => {
                 self.input_failure(assembly_code(error), error.to_string())
             }
+            error => self.input_failure("runtime_build_failed", error.to_string()),
         }
     }
 }
@@ -204,5 +205,6 @@ fn assembly_code(error: &RuntimeAssemblyError) -> &'static str {
         | RuntimeAssemblyError::ProfileJson(_)
         | RuntimeAssemblyError::BuildLockProfile(_)
         | RuntimeAssemblyError::Io { .. } => "runtime_build_failed",
+        _ => "runtime_build_failed",
     }
 }

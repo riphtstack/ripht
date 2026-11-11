@@ -347,6 +347,7 @@ impl PoolConfigBuilder {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 /// Refusal returned while constructing a pool policy.
+#[non_exhaustive]
 pub enum PoolConfigError {
     /// The requested idle timeout is zero.
     InvalidIdleTimeout,
@@ -400,6 +401,7 @@ impl WorkerMemoryPolicy {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 /// Refusal returned while constructing a worker-memory policy.
+#[non_exhaustive]
 pub enum WorkerMemoryPolicyError {
     /// The sampling interval is zero.
     SampleIntervalRequired,

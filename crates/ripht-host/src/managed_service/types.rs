@@ -263,6 +263,7 @@ impl Future for ManagedServiceCleanupCompletion {
 
 /// Why managed-service construction failed.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum ManagedServiceLaunchError {
     /// The process-event source could not be opened.
     ChildEvents(std::io::Error),
@@ -296,6 +297,7 @@ impl From<ProcessRegistryError> for ManagedServiceLaunchError {
 
 /// Why a typed controller command did not complete.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum ManagedServiceControlError {
     /// The actor mailbox is closed.
     Closed,
@@ -326,6 +328,7 @@ impl std::error::Error for ManagedServiceControlError {}
 
 /// Why the completion future ended without a terminal actor result.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum ManagedServiceWaitError {
     /// The actor task ended without publishing completion.
     ActorDropped,

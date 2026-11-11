@@ -403,6 +403,7 @@ fn validate_runtime_identity_field(
 
 /// Error returned when runtime identity facts are not canonical.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum WorkerRuntimeIdentityError {
     /// A required identity field is empty or whitespace-only.
     EmptyField {
@@ -1049,6 +1050,7 @@ impl WorkerResponseFrame {
 
 #[derive(Debug)]
 /// Framing, serialization, identity, or response-sequence failure.
+#[non_exhaustive]
 pub enum ProtocolError {
     /// The underlying byte stream failed.
     Io(io::Error),

@@ -612,6 +612,7 @@ fn validate_sha256(field: &'static str, value: &str) -> Result<(), RuntimeBuildL
 
 /// Construction failure for a recipe-bound build lock.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum RuntimeBuildLockCreateError {
     /// The canonical recipe identity could not be produced.
     #[error("could not compute runtime recipe identity: {0}")]
@@ -623,6 +624,7 @@ pub enum RuntimeBuildLockCreateError {
 
 /// Invalid or noncanonical resolved build-lock data.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum RuntimeBuildLockError {
     /// A required current-schema field is missing.
     #[error("missing required runtime build-lock field {field}")]
@@ -742,6 +744,7 @@ pub enum RuntimeBuildLockError {
 
 /// Serialization or validation failure for build-lock JSON.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum RuntimeBuildLockJsonError {
     /// JSON could not be encoded or decoded.
     #[error("invalid runtime-build-lock JSON: {0}")]
@@ -753,6 +756,7 @@ pub enum RuntimeBuildLockJsonError {
 
 /// Failure to bind a resolved lock to the recipe supplied for execution.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum RuntimeBuildLockRecipeError {
     /// The canonical recipe identity could not be produced.
     Recipe(RuntimeRecipeJsonError),
@@ -795,6 +799,7 @@ impl Error for RuntimeBuildLockRecipeError {
 
 /// Failure to bind emitted runtime metadata to its recipe and resolved lock.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum RuntimeBuildLockProfileError {
     /// The lock does not belong to the supplied recipe.
     #[error("runtime build lock does not match its recipe: {0}")]

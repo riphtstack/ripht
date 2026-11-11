@@ -617,6 +617,7 @@ impl LintScripts {
 
 /// Preparation, execution, or output failure for a PHP command.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum CommandExecutionError {
     /// A named script could not become a CLI request.
     Request(CliRequestError),
@@ -1278,6 +1279,7 @@ pub enum IniSelection {
 
 /// A malformed or unsupported PHP CLI command line.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum CommandParseError {
     /// php refuses the option: unknown, missing its operand, or `-:`. php
     /// prints this and its usage, and exits 1.

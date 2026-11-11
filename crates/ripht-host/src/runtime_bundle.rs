@@ -754,6 +754,7 @@ fn reject_symlink_components(
 
 /// Failure while loading or validating a runtime generation.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum RuntimeBundleError {
     /// Filesystem access failed.
     Io {

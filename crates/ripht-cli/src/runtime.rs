@@ -436,6 +436,7 @@ fn store_failure(json: bool, label: &'static str, error: &StoreError) -> Box<dyn
         }
         RuntimeStoreError::LeaseContended => ("store_busy", error.to_string()),
         RuntimeStoreError::NetworkFilesystem { .. } => ("store_unsupported", error.to_string()),
+        _ => ("store_failed", error.to_string()),
     };
 
     command_error(json, label, code, None, message)

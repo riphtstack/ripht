@@ -182,6 +182,7 @@ impl HostRouterConfig {
 
 /// Invalid production router policy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum HostRouterConfigError {
     /// Status path is not one absolute origin path.
     InvalidStatusPath,
@@ -1371,6 +1372,7 @@ fn suppress_head_body(is_head: bool, mut response: Response) -> Response {
 
 /// An operating-system failure encountered before a static response can start.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum StaticFileError {
     /// The selected representation could not be opened.
     Open(io::Error),

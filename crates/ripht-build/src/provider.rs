@@ -2188,6 +2188,7 @@ fn yaml_string(value: &str) -> String {
 
 /// Failure while validating a pinned provider executable.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum ProviderExecutableError {
     /// This build of `ripht-build` cannot derive a supported native target.
     #[error(
@@ -2268,6 +2269,7 @@ pub enum ProviderExecutableError {
 
 /// Failure while executing one descriptor-bound provider command.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum ProviderCommandExecutionError {
     /// The execution policy has no useful deadline or output bound.
     #[error(
@@ -2345,6 +2347,7 @@ pub enum ProviderCommandExecutionError {
 
 /// Failure while deriving a Static PHP CLI build plan.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum ProviderPlanError {
     /// The pinned executable no longer matches its validated identity.
     #[error(transparent)]
@@ -2509,6 +2512,7 @@ pub enum ProviderPlanError {
 
 /// Failure while validating provider output identities.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum ProviderOutputError {
     /// The recipe cannot be built by this native provider.
     #[error(transparent)]

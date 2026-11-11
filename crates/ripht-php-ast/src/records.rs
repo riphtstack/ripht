@@ -151,6 +151,7 @@ impl DiagnosticLocation {
 
 /// Why a diagnostic source location could not be constructed.
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
+#[non_exhaustive]
 pub enum DiagnosticLocationError {
     /// A file location contained an empty path.
     #[error("diagnostic file path cannot be empty")]
@@ -362,6 +363,7 @@ impl DiagnosticRecord {
 
 /// Why generic diagnostic facts could not be constructed.
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
+#[non_exhaustive]
 pub enum DiagnosticRecordError {
     /// A required diagnostic string was empty.
     #[error("diagnostic {field} cannot be empty")]

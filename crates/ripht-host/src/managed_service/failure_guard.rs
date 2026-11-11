@@ -12,6 +12,7 @@ use super::state::ServiceEvent;
 
 /// Why producer-tree cleanup could not be verified.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub enum ManagedServiceCleanupError {
     /// The registration disappeared without acknowledging a cleanup result.
     Abandoned,

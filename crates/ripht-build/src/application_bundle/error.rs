@@ -11,6 +11,7 @@ use crate::tree_identity::TreeIdentityError;
 
 /// Failure while building, reading, or extracting an application bundle.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum ApplicationBundleError {
     /// Application bundles need a Unix platform.
     #[error("application bundles require a Unix platform")]

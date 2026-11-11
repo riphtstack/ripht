@@ -138,6 +138,7 @@ impl fmt::Display for UnarchivableReason {
 
 /// Failure while scanning, archiving, or extracting a tree.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum TreeIdentityError {
     /// A filesystem operation failed.
     #[error("failed to {operation} {path}: {source}")]

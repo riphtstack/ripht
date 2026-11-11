@@ -101,6 +101,7 @@ impl fmt::Display for RuntimeGenerationSelector {
 
 /// An invalid generation selector.
 #[derive(Debug, Error, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum RuntimeGenerationSelectorError {
     /// The selector has fewer than 12 or more than 64 characters.
     #[error("generation selector must have 12 to 64 characters, got {length}")]
@@ -406,6 +407,7 @@ impl GenerationLease {
 
 /// A runtime store failure, preserving the caller's validation error type.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum RuntimeStoreError<E> {
     /// Storage, transaction recovery, or the publisher lock failed.
     ///

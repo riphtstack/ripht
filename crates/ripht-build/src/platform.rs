@@ -153,6 +153,7 @@ pub enum StaticPhpCliPlatformCommandFailure {
 
 /// Failure while deriving content-backed static PHP platform inputs.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum StaticPhpCliPlatformError {
     /// The target has no static PHP construction contract.
     #[error("static PHP platform collection does not support target {target:?}")]

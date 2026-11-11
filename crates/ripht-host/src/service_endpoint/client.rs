@@ -378,6 +378,7 @@ fn response_state(response: Response) -> Result<Snapshot, ClientError> {
 
 /// Why a child endpoint operation failed.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum ClientError {
     /// The inherited launch facts were absent, partial, or malformed.
     InvalidEnvironment(&'static str),

@@ -992,6 +992,7 @@ impl fmt::Debug for EnvironmentView<'_> {
 
 /// Invalid caller input or a required dotenv read failure.
 #[derive(thiserror::Error)]
+#[non_exhaustive]
 pub enum EnvironmentInputError {
     /// An environment name was empty.
     #[error("environment name is empty")]

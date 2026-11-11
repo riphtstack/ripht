@@ -215,6 +215,7 @@ impl ApplicationPlan {
 
 /// A failed application-plan identity or mode requirement.
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
+#[non_exhaustive]
 pub enum PlanError {
     /// The PHP version does not contain two or three decimal components.
     #[error("PHP version must contain two or three decimal components")]

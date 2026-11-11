@@ -156,6 +156,7 @@ pub enum RuntimePublicationDisposition {
 
 /// A mismatch between the resolved build lock and its runtime license manifest.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum RuntimePublicationInputsError {
     /// The resolved build lock is invalid.
     #[error("invalid runtime build lock: {0}")]
@@ -243,6 +244,7 @@ pub fn validate_runtime_publication_inputs(
 
 /// Storage failures that do not originate in generation validation.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum RuntimePublicationStoreError {
     /// Another process holds the publication lock for this store.
     #[error("another runtime publisher holds the lock for {root}")]
@@ -302,6 +304,7 @@ pub enum RuntimePublicationStoreError {
 
 /// A publication failure, preserving the caller's validation error type.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum RuntimePublicationError<E> {
     /// Publication storage or recovery failed.
     #[error(transparent)]

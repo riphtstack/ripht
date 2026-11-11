@@ -3,6 +3,7 @@ use std::path::PathBuf;
 
 /// A failure while locating or reading a PHP application.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum DiscoveryError {
     /// The process current directory could not be resolved.
     #[error("failed to resolve current directory {path}: {source}")]
