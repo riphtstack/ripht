@@ -16,7 +16,8 @@ use super::{DynResult, workspace_root};
 const REPOSITORY: &str = "https://github.com/riphtstack/ripht";
 
 /// Licenses accepted for the PHP prefix's libraries, as static-php-cli names
-/// them. An `LGPL-` license is accepted only with its sources released.
+/// them. No LGPL library is among them: the LGPL code a release carries is
+/// php-src's own, released with its source.
 const ACCEPTED_LICENSES: &[&str] = &[
     "0BSD",
     "Apache-2.0",
@@ -47,6 +48,33 @@ const CUSTOM_LICENSED: &[&str] = &[
     "onig",
 ];
 
+/// What a shipped library's license requires the distribution's documentation
+/// to state, by the license static-php-cli names: the IJG License's clause 2
+/// and the FreeType License's clause 2.
+pub(crate) const REQUIRED_STATEMENTS: &[(&str, &str)] = &[
+    (
+        "FTL",
+        "This software is based in part on the work of the FreeType Team.",
+    ),
+    (
+        "IJG",
+        "This software is based in part on the work of the Independent JPEG Group.",
+    ),
+];
+
+/// The licenses Ripht's own code carries beside MIT: the SPDX id, the phrase
+/// a derived file's header names it by, and the tarball file holding its terms.
+const PORTION_LICENSES: [(&str, &str, &str); 2] = [
+    ("PHP-3.01", "PHP License", "LICENSE-PHP"),
+    ("PostgreSQL", "PostgreSQL License", "LICENSE-PostgreSQL"),
+];
+
+/// The PHP License 3.01 text, identical in every crate that carries it.
+const PHP_LICENSE_TEXT: &str = "crates/ripht-php-sapi/LICENSE-PHP";
+
+/// The file whose header holds the PostgreSQL License notice Ripht carries.
+const POSTGRESQL_NOTICE: &str = "crates/ripht-php-sapi/csrc/vendor/php-8.5/ps_title.c";
+
 #[derive(Debug, Args)]
 pub(crate) struct PackageRelease {
     /// The `ripht` executable to package.
@@ -69,13 +97,30 @@ pub(crate) struct PackageRelease {
 }
 
 /// What a release names: the crate version, the source commit and its time,
-/// and the PHP prefix.
+/// the PHP prefix, and Ripht's own licensing.
 struct Release {
     version: String,
     commit: String,
     timestamp: u64,
     php_version: String,
     platform: &'static str,
+    licensing: Licensing,
+}
+
+/// Ripht's own licenses at the release commit.
+struct Licensing {
+    /// Each workspace crate's name and license expression.
+    crates: Vec<(String, String)>,
+    /// The license texts at the tarball root, by file name.
+    texts: Vec<(String, Vec<u8>)>,
+    portions: Vec<Portion>,
+}
+
+/// A license beside MIT and the files of Ripht's own crates under it.
+struct Portion {
+    license: &'static str,
+    text: &'static str,
+    files: Vec<String>,
 }
 
 impl Release {
@@ -91,11 +136,16 @@ impl Release {
     }
 
     fn branch(&self) -> &str {
-        let mut parts = self.php_version.splitn(3, '.');
-        let major = parts.next().unwrap_or_default();
-        let minor = parts.next().unwrap_or_default();
-        &self.php_version[..major.len() + 1 + minor.len()]
+        php_branch(&self.php_version)
     }
+}
+
+/// The `major.minor` branch of a PHP version.
+pub(crate) fn php_branch(version: &str) -> &str {
+    let mut parts = version.splitn(3, '.');
+    let major = parts.next().unwrap_or_default();
+    let minor = parts.next().unwrap_or_default();
+    &version[..major.len() + 1 + minor.len()]
 }
 
 /// One tarball entry, in archive order.
@@ -115,12 +165,18 @@ enum Entry {
 pub(crate) fn run(args: PackageRelease) -> DynResult<()> {
     let workspace = workspace_root()?;
     require_clean_tree(&workspace)?;
+    let metadata = cargo_metadata::MetadataCommand::new()
+        .manifest_path(workspace.join("Cargo.toml"))
+        .no_deps()
+        .exec()?;
+    let commit = git_output(&workspace, &["rev-parse", "HEAD"])?;
     let release = Release {
-        version: cli_version(&workspace)?,
-        commit: git_output(&workspace, &["rev-parse", "HEAD"])?,
+        version: cli_version(&metadata)?,
         timestamp: git_output(&workspace, &["log", "-1", "--format=%ct"])?.parse()?,
         php_version: php_version(&args.artifact.join("php"))?,
         platform: platform(&args.artifact.join("php"))?,
+        licensing: licensing(&workspace, &commit, &metadata)?,
+        commit,
     };
     require_empty(&args.output)?;
 
@@ -128,7 +184,6 @@ pub(crate) fn run(args: PackageRelease) -> DynResult<()> {
     let entries = entries(
         &release,
         &fs::read(&args.binary)?,
-        &git_blob(&workspace, &release.commit, "LICENSE")?,
         &fs::read(&args.rust_notices)?,
         &args.artifact,
         &sources,
@@ -152,7 +207,6 @@ pub(crate) fn run(args: PackageRelease) -> DynResult<()> {
 fn entries(
     release: &Release,
     binary: &[u8],
-    license: &[u8],
     rust_notices: &[u8],
     artifact: &Path,
     sources: &[(String, Vec<u8>)],
@@ -162,19 +216,17 @@ fn entries(
     let summary: Value =
         serde_json::from_slice(&fs::read(artifact.join("licenses/SUMMARY.json"))?)?;
     let stage: Value = serde_json::from_slice(&fs::read(artifact.join("stage.json"))?)?;
-    let source_names = sources
-        .iter()
-        .map(|(name, _)| name.as_str())
-        .collect::<Vec<_>>();
-    let notice = notice(release, &summary, &licenses, &source_names)?;
+    let notice = notice(release, &summary, &stage["build_lock"], &licenses, sources)?;
 
-    let mut entries = vec![
-        Entry::Directory(format!("{root}/")),
-        Entry::File {
-            path: format!("{root}/LICENSE"),
-            bytes: license.to_vec(),
+    let mut entries = vec![Entry::Directory(format!("{root}/"))];
+    for (name, bytes) in &release.licensing.texts {
+        entries.push(Entry::File {
+            path: format!("{root}/{name}"),
+            bytes: bytes.clone(),
             mode: 0o644,
-        },
+        });
+    }
+    entries.extend([
         Entry::File {
             path: format!("{root}/NOTICE"),
             bytes: notice.into_bytes(),
@@ -187,7 +239,7 @@ fn entries(
             bytes: serde_json::to_vec_pretty(&stage["build_lock"])?,
             mode: 0o644,
         },
-    ];
+    ]);
     for (name, bytes) in licenses {
         entries.push(Entry::File {
             path: format!("{root}/THIRD-PARTY/php/{name}"),
@@ -240,66 +292,99 @@ fn regular_files(directory: &Path) -> DynResult<Vec<(String, Vec<u8>)>> {
     Ok(files)
 }
 
-/// The NOTICE text: the acknowledgments the shipped licenses ask for, and a
-/// source and relink offer for every LGPL part.
+/// The NOTICE text: Ripht's own licenses and the files under each, the
+/// statements and acknowledgments the shipped licenses ask for, and a source
+/// and relink offer for every LGPL part.
 ///
 /// # Errors
 ///
 /// Refuses a library license outside [`ACCEPTED_LICENSES`] and
-/// [`CUSTOM_LICENSED`], and LGPL parts without released sources.
+/// [`CUSTOM_LICENSED`], and an LGPL part whose owner's locked source is not
+/// released.
 fn notice(
     release: &Release,
     summary: &Value,
+    lock: &Value,
     licenses: &[(String, Vec<u8>)],
-    sources: &[&str],
+    sources: &[(String, Vec<u8>)],
 ) -> DynResult<String> {
     let artifacts = summary["artifacts"]
         .as_object()
         .ok_or_else(|| io::Error::other("SUMMARY.json has no artifacts object"))?;
-    let mut lgpl = Vec::new();
     for (name, entry) in artifacts {
         let license = entry["license"].as_str().unwrap_or_default();
-        if license.starts_with("LGPL-") {
-            lgpl.push(format!(
-                "{name}, {license} (THIRD-PARTY/php/{name}_LICENSE.txt)"
-            ));
-        } else if !accepted(name, license) {
+        if !accepted(name, license) {
             return Err(
                 io::Error::other(format!("{name} has the unaccepted license {license}")).into(),
             );
         }
     }
+    let freetype_licensed = artifacts.values().any(|entry| entry["license"] == "FTL");
+    if freetype_licensed && !licenses.iter().any(|(file, _)| file.ends_with("+FTL.TXT")) {
+        return Err(io::Error::other(
+            "a library is under the FreeType License, but no FTL.TXT is exported with it",
+        )
+        .into());
+    }
+    let mut lgpl = Vec::new();
     for (file, bytes) in licenses {
         let text = String::from_utf8_lossy(bytes).to_ascii_uppercase();
-        if let Some(path) = file.strip_prefix("php-src+")
+        if let Some((owner, path)) = file.split_once('+')
             && (text.contains("GNU LESSER GENERAL PUBLIC LICENSE")
                 || text.contains("GNU LIBRARY GENERAL PUBLIC LICENSE"))
         {
             lgpl.push(format!(
-                "php-src {}, LGPL (THIRD-PARTY/php/{file})",
+                "{owner} {} (THIRD-PARTY/php/{file}): {}",
                 path.rsplit_once('+')
                     .map_or(path, |(directory, _)| directory)
-                    .replace('+', "/")
+                    .replace('+', "/"),
+                released_source(lock, owner, sources)?,
             ));
         }
     }
 
+    let licensing = &release.licensing;
     let mut text = format!(
-        "ripht {version} is MIT-licensed (LICENSE). Its source is {archive},\n\
-         released with this tarball, and {REPOSITORY} at commit\n\
-         {commit}.\n\
-         \n\
-         bin/ripht statically links PHP {php} and the libraries static-php-cli built\n\
-         with it, under the licenses in THIRD-PARTY/php: SUMMARY.json lists each\n\
-         library, a php-src+<path> file is the license of code php-src bundles at\n\
-         <path>, and BUILD-LOCK.json names every exact source. The Rust crates and\n\
-         standard library it links are listed with their licenses in\n\
-         THIRD-PARTY/rust.txt.\n",
+        "Ripht's crates are licensed {crates}.\n\
+         {texts} hold those licenses' terms. Ripht {version}'s source is\n\
+         {archive}, released with this tarball, and {REPOSITORY} at\n\
+         commit {commit}.\n",
+        crates = crate_licenses(&licensing.crates),
+        texts = licensing
+            .texts
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect::<Vec<_>>()
+            .join(", "),
         version = release.version,
         archive = release.source_archive(),
         commit = release.commit,
-        php = release.php_version,
     );
+    for portion in &licensing.portions {
+        text.push_str(&format!(
+            "\nThe {} portions, under {}, are in:\n\n",
+            portion.license, portion.text
+        ));
+        for file in &portion.files {
+            text.push_str(&format!("  {file}\n"));
+        }
+    }
+    text.push_str(&format!(
+        "\nbin/ripht statically links PHP {php} and the libraries static-php-cli built\n\
+         with it, under the licenses in THIRD-PARTY/php: SUMMARY.json lists each\n\
+         library, a <library>+<path> file is the license of code that library\n\
+         bundles at <path>, and BUILD-LOCK.json names every exact source. The Rust\n\
+         crates and standard library it links are listed with their licenses in\n\
+         THIRD-PARTY/rust.txt.\n",
+        php = release.php_version,
+    ));
+    let statements = required_statements(summary);
+    if !statements.is_empty() {
+        text.push_str("\nThose licenses require these statements:\n");
+        for statement in statements {
+            text.push_str(&format!("\n  \"{statement}\"\n"));
+        }
+    }
     let acknowledgments = acknowledgments(licenses);
     if !acknowledgments.is_empty() {
         text.push_str("\nThose licenses ask for these acknowledgments:\n");
@@ -308,20 +393,12 @@ fn notice(
         }
     }
     if !lgpl.is_empty() {
-        if sources.is_empty() {
-            return Err(
-                io::Error::other("LGPL parts are linked but no sources are released").into(),
-            );
-        }
         text.push_str(
-            "\nThese parts of bin/ripht are under the GNU Lesser General Public License:\n\n",
+            "\nThese parts of bin/ripht are under the GNU Lesser General Public License;\n\
+             each one's exact source is released with this tarball:\n\n",
         );
         for part in &lgpl {
             text.push_str(&format!("  {part}\n"));
-        }
-        text.push_str("\nTheir exact sources are released with this tarball:\n\n");
-        for source in sources {
-            text.push_str(&format!("  {source}\n"));
         }
         text.push_str(&format!(
             "\nTo relink bin/ripht against a modified copy, build the PHP prefix from\n\
@@ -334,6 +411,62 @@ fn notice(
         ));
     }
     Ok(text)
+}
+
+/// The released source whose SHA-256 the build lock records for `name`.
+fn released_source<'a>(
+    lock: &Value,
+    name: &str,
+    sources: &'a [(String, Vec<u8>)],
+) -> DynResult<&'a str> {
+    let digest = lock["artifacts"]
+        .as_array()
+        .and_then(|locked| locked.iter().find(|entry| entry["name"] == name))
+        .and_then(|entry| entry["sha256"].as_str())
+        .ok_or_else(|| io::Error::other(format!("the build lock records no sha256 for {name}")))?;
+    sources
+        .iter()
+        .find(|(_, bytes)| format!("{:x}", Sha256::digest(bytes)) == digest)
+        .map(|(source, _)| source.as_str())
+        .ok_or_else(|| {
+            io::Error::other(format!(
+                "{name} has LGPL parts, but no released source has its locked sha256 {digest}"
+            ))
+            .into()
+        })
+}
+
+/// `MIT` for the crates under it alone, then each other license expression
+/// with the crates under it.
+fn crate_licenses(crates: &[(String, String)]) -> String {
+    let mut by_license = std::collections::BTreeMap::<&str, Vec<&str>>::new();
+    for (name, license) in crates {
+        by_license.entry(license).or_default().push(name);
+    }
+    let mut groups = Vec::new();
+    if by_license.remove("MIT").is_some() {
+        groups.push("MIT".to_string());
+    }
+    groups.extend(
+        by_license
+            .into_iter()
+            .map(|(license, names)| format!("{}: {license}", names.join(", "))),
+    );
+    groups.join("; ")
+}
+
+/// The statements [`REQUIRED_STATEMENTS`] holds for the licenses `summary`'s
+/// libraries carry, each once.
+pub(crate) fn required_statements(summary: &Value) -> Vec<&'static str> {
+    REQUIRED_STATEMENTS
+        .iter()
+        .filter(|(license, _)| {
+            summary["artifacts"].as_object().is_some_and(|artifacts| {
+                artifacts.values().any(|entry| entry["license"] == *license)
+            })
+        })
+        .map(|(_, statement)| *statement)
+        .collect()
 }
 
 /// Whether `library`'s `license` is one a release may link.
@@ -432,17 +565,129 @@ fn platform(prefix: &Path) -> DynResult<&'static str> {
     }
 }
 
-fn cli_version(workspace: &Path) -> DynResult<String> {
-    let metadata = cargo_metadata::MetadataCommand::new()
-        .manifest_path(workspace.join("Cargo.toml"))
-        .no_deps()
-        .exec()?;
+fn cli_version(metadata: &cargo_metadata::Metadata) -> DynResult<String> {
     metadata
         .packages
         .iter()
         .find(|package| package.name.as_str() == "ripht-cli")
         .map(|package| package.version.to_string())
         .ok_or_else(|| io::Error::other("the workspace has no ripht-cli package").into())
+}
+
+/// Ripht's licenses at `commit`: each crate's expression, the license texts,
+/// and for each license beside MIT the files whose header names it.
+fn licensing(
+    workspace: &Path,
+    commit: &str,
+    metadata: &cargo_metadata::Metadata,
+) -> DynResult<Licensing> {
+    let mut crates = Vec::new();
+    let mut directories = Vec::new();
+    for package in metadata.workspace_packages() {
+        let Some(license) = &package.license else {
+            continue;
+        };
+        let directory = package
+            .manifest_path
+            .parent()
+            .and_then(|directory| directory.strip_prefix(workspace).ok())
+            .ok_or_else(|| {
+                io::Error::other(format!("{} is outside the workspace", package.name))
+            })?;
+        crates.push((package.name.to_string(), license.clone()));
+        directories.push((license.clone(), directory.to_string()));
+    }
+    crates.sort();
+
+    let mut portions = Vec::new();
+    for (license, phrase, text) in PORTION_LICENSES {
+        let under = directories
+            .iter()
+            .filter(|(expression, _)| expression.split(" AND ").any(|id| id == license))
+            .map(|(_, directory)| directory.clone())
+            .collect::<Vec<_>>();
+        portions.push(Portion {
+            license,
+            text,
+            files: portion_files(workspace, commit, &under, phrase)?,
+        });
+    }
+    Ok(Licensing {
+        crates,
+        texts: vec![
+            (
+                "LICENSE".to_string(),
+                git_blob(workspace, commit, "LICENSE")?,
+            ),
+            (
+                "LICENSE-PHP".to_string(),
+                git_blob(workspace, commit, PHP_LICENSE_TEXT)?,
+            ),
+            (
+                "LICENSE-PostgreSQL".to_string(),
+                header_comment(&git_blob(workspace, commit, POSTGRESQL_NOTICE)?)?.into_bytes(),
+            ),
+        ],
+        portions,
+    })
+}
+
+/// The files under `src/` or `csrc/` in `directories` at `commit` whose text
+/// names `phrase`, ignoring case, other than license texts.
+fn portion_files(
+    workspace: &Path,
+    commit: &str,
+    directories: &[String],
+    phrase: &str,
+) -> io::Result<Vec<String>> {
+    if directories.is_empty() {
+        return Ok(Vec::new());
+    }
+    let output = Command::new("git")
+        .current_dir(workspace)
+        .args(["grep", "-l", "-i", "-F", "-e", phrase, commit, "--"])
+        .args(directories)
+        .output()?;
+    // git grep exits 1 when nothing matches.
+    if !output.status.success() && output.status.code() != Some(1) {
+        return Err(io::Error::other(format!(
+            "git grep {phrase} failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| line.strip_prefix(commit)?.strip_prefix(':'))
+        .filter(|path| {
+            let compiled = path.contains("/src/") || path.contains("/csrc/");
+            compiled
+                && !path
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(path)
+                    .starts_with("LICENSE")
+        })
+        .map(str::to_string)
+        .collect())
+}
+
+/// The leading `/* ... */` comment of a C source, without its markers.
+fn header_comment(source: &[u8]) -> DynResult<String> {
+    let source = String::from_utf8_lossy(source);
+    let body = source
+        .trim_start()
+        .strip_prefix("/*")
+        .and_then(|rest| rest.split_once("*/"))
+        .map(|(body, _)| body)
+        .ok_or_else(|| io::Error::other("the source opens with no comment"))?;
+    let mut text = String::new();
+    for line in body.lines().skip_while(|line| line.trim().is_empty()) {
+        let line = line.trim_start();
+        let line = line.strip_prefix('*').unwrap_or(line);
+        text.push_str(line.strip_prefix(' ').unwrap_or(line).trim_end());
+        text.push('\n');
+    }
+    Ok(text.trim_end().to_string() + "\n")
 }
 
 fn require_empty(output: &Path) -> io::Result<()> {
@@ -502,6 +747,41 @@ fn git_blob(workspace: &Path, commit: &str, path: &str) -> io::Result<Vec<u8>> {
 mod tests {
     use super::*;
 
+    fn licensing() -> Licensing {
+        Licensing {
+            crates: [
+                ("ripht", "MIT AND PHP-3.01"),
+                ("ripht-cli", "MIT"),
+                ("ripht-host", "MIT AND PHP-3.01"),
+                ("ripht-php-sapi", "MIT AND PostgreSQL AND PHP-3.01"),
+            ]
+            .map(|(name, license)| (name.to_string(), license.to_string()))
+            .to_vec(),
+            texts: [
+                ("LICENSE", "MIT terms"),
+                ("LICENSE-PHP", "PHP terms"),
+                ("LICENSE-PostgreSQL", "PostgreSQL terms"),
+            ]
+            .map(|(name, text)| (name.to_string(), text.as_bytes().to_vec()))
+            .to_vec(),
+            portions: vec![
+                Portion {
+                    license: "PHP-3.01",
+                    text: "LICENSE-PHP",
+                    files: vec![
+                        "crates/ripht/src/command.rs".to_string(),
+                        "crates/ripht-host/src/http.rs".to_string(),
+                    ],
+                },
+                Portion {
+                    license: "PostgreSQL",
+                    text: "LICENSE-PostgreSQL",
+                    files: vec!["crates/ripht-php-sapi/csrc/vendor/php-8.5/ps_title.c".to_string()],
+                },
+            ],
+        }
+    }
+
     fn release() -> Release {
         Release {
             version: "0.3.0-beta.1".to_string(),
@@ -509,14 +789,17 @@ mod tests {
             timestamp: 1_700_000_000,
             php_version: "8.5.12".to_string(),
             platform: "linux-glibc-x86_64",
+            licensing: licensing(),
         }
     }
+
+    const PHP_SOURCE: &str = "php source";
 
     fn artifact(lgpl: bool) -> tempfile::TempDir {
         let root = tempfile::tempdir().unwrap();
         fs::create_dir(root.path().join("licenses")).unwrap();
         fs::create_dir(root.path().join("sources")).unwrap();
-        let mut artifacts = serde_json::json!({
+        let artifacts = serde_json::json!({
             "zlib": {"license": "Zlib-Custom"},
             "php-src": {"license": "PHP-3.01"},
         });
@@ -526,14 +809,8 @@ mod tests {
             "4. ... the following\n     acknowledgment:\n     \"This product includes PHP software, freely available from\n     <http://www.php.net/software/>\".\n",
         )
         .unwrap();
-        fs::write(root.path().join("sources/php-8.5.12.tar.xz"), "php source").unwrap();
+        fs::write(root.path().join("sources/php-8.5.12.tar.xz"), PHP_SOURCE).unwrap();
         if lgpl {
-            artifacts["libiconv"] = serde_json::json!({"license": "LGPL-2.1-only"});
-            fs::write(
-                root.path().join("licenses/libiconv_LICENSE.txt"),
-                "LGPL terms",
-            )
-            .unwrap();
             fs::write(
                 root.path()
                     .join("licenses/php-src+ext+mbstring+libmbfl+LICENSE"),
@@ -541,26 +818,31 @@ mod tests {
             )
             .unwrap();
             fs::write(
-                root.path().join("sources/libiconv-1.18.tar.gz"),
-                "iconv source",
+                root.path()
+                    .join("licenses/php-src+ext+bcmath+libbcmath+LICENSE"),
+                "GNU LIBRARY GENERAL PUBLIC LICENSE Version 2",
             )
             .unwrap();
         }
-        fs::write(
-            root.path().join("licenses/SUMMARY.json"),
-            serde_json::to_vec(&serde_json::json!({ "artifacts": artifacts })).unwrap(),
-        )
-        .unwrap();
+        write_summary(root.path(), artifacts);
         fs::write(
             root.path().join("stage.json"),
             serde_json::to_vec(&serde_json::json!({"build_lock": {"artifacts": [
-                {"name": "libiconv", "location": "https://ftp.gnu.org/gnu/libiconv/", "sha256": "9a06"},
+                {"name": "php-src", "location": "https://www.php.net/distributions/", "sha256": format!("{:x}", Sha256::digest(PHP_SOURCE))},
                 {"name": "zlib", "location": "https://zlib.net/", "sha256": "38ef"},
             ]}}))
             .unwrap(),
         )
         .unwrap();
         root
+    }
+
+    fn write_summary(artifact: &Path, artifacts: Value) {
+        fs::write(
+            artifact.join("licenses/SUMMARY.json"),
+            serde_json::to_vec(&serde_json::json!({ "artifacts": artifacts })).unwrap(),
+        )
+        .unwrap();
     }
 
     fn listing(bytes: &[u8]) -> Vec<(String, tar::EntryType, u32, Option<String>)> {
@@ -584,19 +866,21 @@ mod tests {
             .collect()
     }
 
+    fn artifact_entries(artifact: &Path) -> Vec<Entry> {
+        entries(
+            &release(),
+            b"binary",
+            b"crates",
+            artifact,
+            &regular_files(&artifact.join("sources")).unwrap(),
+        )
+        .unwrap()
+    }
+
     #[test]
     fn the_tarball_holds_the_binary_the_php_name_and_the_notices() {
         let artifact = artifact(false);
-        let entries = entries(
-            &release(),
-            b"binary",
-            b"MIT",
-            b"crates",
-            artifact.path(),
-            &regular_files(&artifact.path().join("sources")).unwrap(),
-        )
-        .unwrap();
-        let bytes = tarball(&entries, release().timestamp).unwrap();
+        let bytes = tarball(&artifact_entries(artifact.path()), release().timestamp).unwrap();
         let root = "ripht-0.3.0-beta.1-php8.5.12-linux-glibc-x86_64";
         let paths = listing(&bytes)
             .into_iter()
@@ -609,6 +893,8 @@ mod tests {
             [
                 directory("R"),
                 file("R/LICENSE", 0o644),
+                file("R/LICENSE-PHP", 0o644),
+                file("R/LICENSE-PostgreSQL", 0o644),
                 file("R/NOTICE", 0o644),
                 directory("R/THIRD-PARTY"),
                 directory("R/THIRD-PARTY/php"),
@@ -635,68 +921,126 @@ mod tests {
     #[test]
     fn the_same_inputs_give_the_same_bytes() {
         let artifact = artifact(true);
-        let first = tarball(
-            &entries(
-                &release(),
-                b"binary",
-                b"MIT",
-                b"crates",
-                artifact.path(),
-                &regular_files(&artifact.path().join("sources")).unwrap(),
-            )
-            .unwrap(),
-            release().timestamp,
-        )
-        .unwrap();
-        let second = tarball(
-            &entries(
-                &release(),
-                b"binary",
-                b"MIT",
-                b"crates",
-                artifact.path(),
-                &regular_files(&artifact.path().join("sources")).unwrap(),
-            )
-            .unwrap(),
-            release().timestamp,
-        )
-        .unwrap();
+        let first = tarball(&artifact_entries(artifact.path()), release().timestamp).unwrap();
+        let second = tarball(&artifact_entries(artifact.path()), release().timestamp).unwrap();
         assert_eq!(first, second);
     }
 
-    fn artifact_notice(artifact: &Path, sources: &[&str]) -> DynResult<String> {
+    fn artifact_notice(artifact: &Path) -> DynResult<String> {
         let summary: Value =
             serde_json::from_slice(&fs::read(artifact.join("licenses/SUMMARY.json")).unwrap())
                 .unwrap();
+        let stage: Value =
+            serde_json::from_slice(&fs::read(artifact.join("stage.json")).unwrap()).unwrap();
         notice(
             &release(),
             &summary,
+            &stage["build_lock"],
             &regular_files(&artifact.join("licenses")).unwrap(),
-            sources,
+            &regular_files(&artifact.join("sources")).unwrap(),
         )
     }
 
     #[test]
-    fn every_lgpl_part_gets_its_released_source_and_a_relink_offer() {
+    fn the_notice_names_ripht_s_licenses_and_the_files_under_each() {
+        let artifact = artifact(false);
+        let text = artifact_notice(artifact.path()).unwrap();
+        assert!(text.contains(
+            "Ripht's crates are licensed MIT; ripht, ripht-host: MIT AND PHP-3.01; ripht-php-sapi: MIT AND PostgreSQL AND PHP-3.01.\n"
+        ), "{text}");
+        assert!(text.contains(
+            "\nThe PHP-3.01 portions, under LICENSE-PHP, are in:\n\n  crates/ripht/src/command.rs\n  crates/ripht-host/src/http.rs\n"
+        ), "{text}");
+        assert!(text.contains(
+            "\nThe PostgreSQL portions, under LICENSE-PostgreSQL, are in:\n\n  crates/ripht-php-sapi/csrc/vendor/php-8.5/ps_title.c\n"
+        ), "{text}");
+        assert!(
+            text.contains("bin/ripht statically links PHP 8.5.12 "),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn crate_licenses_name_mit_once_and_every_other_license_by_crate() {
+        assert_eq!(
+            crate_licenses(&licensing().crates),
+            "MIT; ripht, ripht-host: MIT AND PHP-3.01; ripht-php-sapi: MIT AND PostgreSQL AND PHP-3.01"
+        );
+        assert_eq!(
+            crate_licenses(&[("ripht-cli".to_string(), "MIT".to_string())]),
+            "MIT"
+        );
+    }
+
+    #[test]
+    fn every_lgpl_part_names_its_source_found_by_the_locked_digest() {
         let artifact = artifact(true);
-        let text = artifact_notice(
-            artifact.path(),
-            &["libiconv-1.18.tar.gz", "php-8.5.12.tar.xz"],
+        let text = artifact_notice(artifact.path()).unwrap();
+        assert!(text.contains(
+            "  php-src ext/bcmath/libbcmath (THIRD-PARTY/php/php-src+ext+bcmath+libbcmath+LICENSE): php-8.5.12.tar.xz\n  php-src ext/mbstring/libmbfl (THIRD-PARTY/php/php-src+ext+mbstring+libmbfl+LICENSE): php-8.5.12.tar.xz\n"
+        ), "{text}");
+        assert!(text.contains(".github/php-prefix/recipe.linux-glibc-x86_64-8.5.json in ripht-0.3.0-beta.1-source.tar.gz"));
+
+        fs::write(
+            artifact.path().join("sources/php-8.5.12.tar.xz"),
+            "other source",
         )
         .unwrap();
-        assert!(
-            text.contains("  libiconv, LGPL-2.1-only (THIRD-PARTY/php/libiconv_LICENSE.txt)\n")
-        );
-        assert!(text.contains(
-            "  php-src ext/mbstring/libmbfl, LGPL (THIRD-PARTY/php/php-src+ext+mbstring+libmbfl+LICENSE)\n"
-        ));
-        assert!(text.contains("  libiconv-1.18.tar.gz\n  php-8.5.12.tar.xz\n"));
-        assert!(text.contains(".github/php-prefix/recipe.linux-glibc-x86_64-8.5.json in ripht-0.3.0-beta.1-source.tar.gz"));
-        assert!(artifact_notice(artifact.path(), &[]).is_err());
+        let error = artifact_notice(artifact.path()).unwrap_err().to_string();
+        assert!(error.contains("php-src"), "{error}");
+        fs::remove_file(artifact.path().join("sources/php-8.5.12.tar.xz")).unwrap();
+        assert!(artifact_notice(artifact.path()).is_err());
 
         let permissive = self::artifact(false);
-        let text = artifact_notice(permissive.path(), &["php-8.5.12.tar.xz"]).unwrap();
+        let text = artifact_notice(permissive.path()).unwrap();
         assert!(!text.contains("Lesser General Public License"));
+    }
+
+    #[test]
+    fn an_lgpl_library_is_refused() {
+        let artifact = artifact(true);
+        write_summary(
+            artifact.path(),
+            serde_json::json!({"libiconv": {"license": "LGPL-2.0-or-later"}}),
+        );
+        let error = artifact_notice(artifact.path()).unwrap_err().to_string();
+        assert!(error.contains("libiconv"), "{error}");
+        assert!(error.contains("LGPL-2.0-or-later"), "{error}");
+    }
+
+    #[test]
+    fn a_license_s_required_statement_is_stated_once() {
+        let artifact = artifact(false);
+        write_summary(
+            artifact.path(),
+            serde_json::json!({
+                "freetype": {"license": "FTL"},
+                "libjpeg": {"license": "IJG"},
+                "other-jpeg": {"license": "IJG"},
+            }),
+        );
+        let error = artifact_notice(artifact.path()).unwrap_err().to_string();
+        assert!(error.contains("FTL.TXT"), "{error}");
+        fs::write(
+            artifact.path().join("licenses/freetype+docs+FTL.TXT"),
+            "The FreeType Project LICENSE",
+        )
+        .unwrap();
+        let text = artifact_notice(artifact.path()).unwrap();
+        for (_, statement) in REQUIRED_STATEMENTS {
+            assert_eq!(
+                text.matches(&format!("\n  \"{statement}\"\n")).count(),
+                1,
+                "{text}"
+            );
+        }
+
+        let summary = serde_json::json!({"artifacts": {"libjpeg": {"license": "IJG"}}});
+        assert_eq!(
+            required_statements(&summary),
+            ["This software is based in part on the work of the Independent JPEG Group."]
+        );
+        assert!(required_statements(&serde_json::json!({"artifacts": {}})).is_empty());
     }
 
     #[test]
@@ -707,7 +1051,7 @@ mod tests {
             "\"This product includes PHP software, freely available from <http://www.php.net/software/>\"",
         )
         .unwrap();
-        let text = artifact_notice(artifact.path(), &[]).unwrap();
+        let text = artifact_notice(artifact.path()).unwrap();
         assert_eq!(
             text.matches("\n  \"This product includes PHP software, freely available from <http://www.php.net/software/>\"\n")
                 .count(),
@@ -719,24 +1063,18 @@ mod tests {
     fn an_unaccepted_library_license_is_refused() {
         let artifact = artifact(false);
         for (name, license) in [("readline", "GPL-3.0-or-later"), ("mystery", "Custom")] {
-            fs::write(
-                artifact.path().join("licenses/SUMMARY.json"),
-                serde_json::to_vec(&serde_json::json!({"artifacts": {name: {"license": license}}}))
-                    .unwrap(),
-            )
-            .unwrap();
-            let error = artifact_notice(artifact.path(), &[])
-                .unwrap_err()
-                .to_string();
+            write_summary(
+                artifact.path(),
+                serde_json::json!({name: {"license": license}}),
+            );
+            let error = artifact_notice(artifact.path()).unwrap_err().to_string();
             assert!(error.contains(name), "{error}");
         }
-        fs::write(
-            artifact.path().join("licenses/SUMMARY.json"),
-            serde_json::to_vec(&serde_json::json!({"artifacts": {"onig": {"license": "Custom"}}}))
-                .unwrap(),
-        )
-        .unwrap();
-        assert!(artifact_notice(artifact.path(), &[]).is_ok());
+        write_summary(
+            artifact.path(),
+            serde_json::json!({"onig": {"license": "Custom"}}),
+        );
+        assert!(artifact_notice(artifact.path()).is_ok());
     }
 
     #[test]
@@ -784,13 +1122,38 @@ mod tests {
         assert!(require_empty(&output).is_err());
     }
 
-    /// A repository holding one commit of `LICENSE`.
+    /// A repository holding one commit of `LICENSE` and two sources, one
+    /// naming the PHP License in its header.
     fn repository() -> tempfile::TempDir {
         let root = tempfile::tempdir().unwrap();
         fs::write(root.path().join("LICENSE"), "MIT terms").unwrap();
+        fs::create_dir_all(root.path().join("crate/src")).unwrap();
+        fs::write(
+            root.path().join("crate/src/derived.rs"),
+            "//! php-src `main/getopt.c`, PHP License 3.01.\n",
+        )
+        .unwrap();
+        fs::write(root.path().join("crate/src/own.rs"), "//! Ripht's own.\n").unwrap();
+        fs::write(root.path().join("crate/LICENSE-PHP"), "The PHP License").unwrap();
+        fs::write(
+            root.path().join("crate/README.md"),
+            "Parts are under the PHP License.",
+        )
+        .unwrap();
+        fs::create_dir_all(root.path().join("crate/csrc/vendor")).unwrap();
+        fs::write(
+            root.path().join("crate/csrc/vendor/LICENSE.PHP-3.01"),
+            "The PHP License",
+        )
+        .unwrap();
+        fs::write(
+            root.path().join("crate/csrc/vendor/title.h"),
+            "/* subject to version 3.01 of the PHP license */\n",
+        )
+        .unwrap();
         for args in [
             &["init", "-q"][..],
-            &["add", "LICENSE"],
+            &["add", "."],
             &[
                 "-c",
                 "user.name=Ana Ames",
@@ -825,6 +1188,78 @@ mod tests {
         );
         assert!(git_blob(repository.path(), &commit, "absent").is_err());
         assert!(git_output(repository.path(), &["rev-parse", "no-such-ref"]).is_err());
+    }
+
+    #[test]
+    fn a_portion_s_files_are_the_sources_whose_text_names_its_license() {
+        let repository = repository();
+        let commit = git_output(repository.path(), &["rev-parse", "HEAD"]).unwrap();
+        assert_eq!(
+            portion_files(
+                repository.path(),
+                &commit,
+                &["crate".to_string()],
+                "php license"
+            )
+            .unwrap(),
+            ["crate/csrc/vendor/title.h", "crate/src/derived.rs"]
+        );
+        assert!(
+            portion_files(
+                repository.path(),
+                &commit,
+                &["crate".to_string()],
+                "PostgreSQL"
+            )
+            .unwrap()
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_header_comment_loses_its_comment_markers() {
+        let source = b"/*\n * PostgreSQL License.\n *\n * Portions Copyright (c) 1994.\n */\n\n#include <php.h>\n";
+        assert_eq!(
+            header_comment(source).unwrap(),
+            "PostgreSQL License.\n\nPortions Copyright (c) 1994.\n"
+        );
+        assert!(header_comment(b"#include <php.h>\n").is_err());
+    }
+
+    #[test]
+    fn the_workspace_s_licensing_matches_its_manifests_and_headers() {
+        let workspace = workspace_root().unwrap();
+        let metadata = cargo_metadata::MetadataCommand::new()
+            .manifest_path(workspace.join("Cargo.toml"))
+            .no_deps()
+            .exec()
+            .unwrap();
+        let licensing = super::licensing(&workspace, "HEAD", &metadata).unwrap();
+        assert_eq!(
+            crate_licenses(&licensing.crates),
+            "MIT; ripht, ripht-host: MIT AND PHP-3.01; ripht-php-sapi: MIT AND PostgreSQL AND PHP-3.01"
+        );
+        let files = |license| {
+            licensing
+                .portions
+                .iter()
+                .find(|portion| portion.license == license)
+                .unwrap()
+                .files
+                .clone()
+        };
+        assert!(files("PHP-3.01").contains(&"crates/ripht/src/command/getopt.rs".to_string()));
+        assert!(files("PHP-3.01").contains(&"crates/ripht-php-sapi/csrc/ripht_cli.c".to_string()));
+        assert!(
+            files("PostgreSQL")
+                .contains(&"crates/ripht-php-sapi/csrc/vendor/php-8.5/ps_title.c".to_string())
+        );
+        let postgresql = &licensing.texts[2];
+        assert_eq!(postgresql.0, "LICENSE-PostgreSQL");
+        assert!(
+            String::from_utf8_lossy(&postgresql.1)
+                .starts_with("PostgreSQL is released under the PostgreSQL License")
+        );
     }
 
     #[test]
