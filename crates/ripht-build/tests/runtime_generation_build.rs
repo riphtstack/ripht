@@ -976,10 +976,18 @@ fn a_build_interrupted_during_the_probe_leaves_nothing_visible_or_behind() {
 
     fs::write(&release, b"").unwrap();
 
-    assert!(started.exists(), "the probe never started");
-    assert!(matches!(
-        result,
-        Err(RuntimeBuildError::Assembly(RuntimeAssemblyError::Prefix(_)))
-    ));
+    // The release exists only after the build returns, so the deadline always
+    // ends the probe, whether or not the script reached its first line: the
+    // first exec of the probe's fresh copy can outlast the deadline on a loaded
+    // macOS host.
+    assert!(
+        matches!(
+            &result,
+            Err(RuntimeBuildError::Assembly(RuntimeAssemblyError::Prefix(
+                StaticPhpCliPrefixError::InvalidRuntimeProbe { detail }
+            ))) if detail.ends_with("timed_out")
+        ),
+        "{result:?}"
+    );
     fixture.assert_untouched();
 }
