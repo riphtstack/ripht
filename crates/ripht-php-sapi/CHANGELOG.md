@@ -2,6 +2,8 @@
 
 ## [0.3.0-beta.1] - Unreleased
 
+Changes since `0.1.0-rc.9`.
+
 ### Changed
 - **Breaking.** `$_SERVER` values are bytes, as PHP's are.
   `ExecutionContext::server_vars()` yields `(&str, &[u8])` instead of
@@ -24,6 +26,87 @@
   `ExecutionError::InvalidEnvironmentVariable { name }` or
   `ExecutionError::InvalidIniOverride { key }`, where the entry was dropped and
   the script ran without it.
+- **Breaking.** A failed per-request INI override fails the request with
+  `ExecutionError::IniOverrideFailed` instead of running the script without
+  the override; override keys intern per request.
+- **Breaking.** `SapiConfig`'s default `sapi_name` is `"embed"` instead of
+  `"ripht"`, so `php_sapi_name()` returns `embed`. Keep the value one of
+  `embed`, `cli`, `phpdbg`, or `micro`: Swoole gates every runtime capability
+  on exactly that comparison and silently disables `Swoole\Server`, `Process`,
+  `Event` and the curl hook for anything else, turning
+  `Swoole\Runtime::enableCoroutine()` into a fatal. Branding belongs in
+  `pretty_name` and `server_software`.
+- **Breaking. `RiphtSapi` is a namespace, not a handle.** Execution, INI, and trace
+  operations are associated functions (`RiphtSapi::execute(ctx)`,
+  `RiphtSapi::set_ini(…)`, …) rather than methods on a minted value. The
+  execution methods and `RiphtSapi::executor()` start the engine on demand; the
+  INI and trace methods require a prior `RiphtSapi::start()` and report
+  `NotInitialized` (or `None` for `get_ini`) otherwise. `Executor` no longer
+  carries a lifetime parameter.
+- **Breaking.** Lazy execution startup failures return
+  `ExecutionError::Initialization(SapiError)` with their exact cause instead
+  of `ExecutionError::NotInitialized`, which is removed.
+  `SapiError::NotInitialized` remains for lifecycle operations that require a
+  live engine.
+- **Breaking.** Native PHP handlers enter through the fallible,
+  panic-contained `native::invoke` wrapper. Its callback-scoped `Call<'_>`
+  owns engine authority through argument reads, manual trace/request-finish
+  operations, and the final PHP return write.
+- **Breaking.** `Method` is `#[non_exhaustive]`; its
+  `TryFrom<&str>`/`TryFrom<String>` conversions return the typed
+  `InvalidMethod` error instead of `String`.
+- Host-side hook panics tear the request down cleanly (engine stays usable)
+  and propagate to the caller; PHP-driven callback panics are contained and
+  recorded on the result instead of being silently swallowed.
+- Engine calls are mutually exclusive, not pinned to a thread. A second
+  thread inside the engine is refused with `SapiError::WrongThread` /
+  `ExecutionError::WrongThread`, a call from a request hook or native with
+  `ReentrantCall`, and an idle engine accepts any thread.
+  `RiphtSapi::shutdown()` is idempotent and permanent: later calls fail with
+  `SapiError::ShutDown` / `ExecutionError::ShutDown`.
+- **`X-Powered-By` is no longer generated.** `expose_php` is `0` among the
+  default ini entries, so PHP does not emit the header rather than something
+  removing it afterwards. A host that wants it back passes its own
+  `ini_entry("expose_php", "1")`; note that the replacing form,
+  `ini_entries`, drops the whole default set including this one.
+- `fastcgi_finish_request()` finalizes through the shared response
+  lifecycle, preserves pre-finish output, discards late output/headers, and
+  allows PHP shutdown/post-finish code to continue.
+- Streaming and hook execution align with the same sink lifecycle used by
+  buffered and host-sink execution.
+- `CliRequest` registers CLI-compatible `$argv`/`$argc` globals and
+  `$_SERVER` values without relying on PHP embed's query-string argv
+  derivation.
+- The `serde` feature is what adds `TryFrom<serde_json::Value>` for
+  `PhpValue`, and `serde_json` is a dependency only with it; `serde` itself is
+  no longer a dependency.
+- **Breaking.** The prefix must hold a non-thread-safe PHP 8.4, 8.5, or 8.6
+  at or above its branch's security floor (`PHP_SECURITY_FLOOR` in
+  `ripht-runtime-manifest`). The build refuses a ZTS build
+  (`RIPHT_PHP_ZTS_UNSUPPORTED`) and an older release
+  (`RIPHT_PHP_SECURITY_FLOOR`), and requires the PHP headers the contract
+  lists, `Zend/zend_observer.h` among them. An invalid explicit
+  `RIPHT_PHP_SAPI_PREFIX` fails the build; docs.rs builds need no prefix.
+- **Breaking.** The build links PHP through a validated static-link plan.
+  Linux requires a staged schema-5 `lib/ripht-link-plan.json`. macOS uses a
+  staged plan when one exists and otherwise derives one from `bin/php-config`
+  and `lib/`; with a staged plan it also attempts a diagnostic derivation and
+  warns `RIPHT_LINK_PLAN_DIVERGENCE` when the two differ,
+  `RIPHT_LINK_PLAN_DERIVED_INVALID` when `php-config`'s output derives no valid
+  plan, and `RIPHT_LINK_PLAN_CROSS_CHECK_UNAVAILABLE` when `php-config` cannot
+  be queried. A manual `./configure --enable-embed=static` prefix satisfies the
+  macOS contract after it is supplemented with exactly one
+  `lib/libclang_rt*.a` archive. Plan archives are emitted as propagating link
+  directives so downstream crates link `libphp.a`; unrecognized
+  archive-bearing linker arguments are rejected. `cargo_plan_from_bytes`
+  validates an in-memory plan through the same contract a staged one goes
+  through.
+- A Linux link plan links one `lib/libripht_php_deps.a` holding every
+  dependency archive, and its `-lstdc++` and `-pthread` become
+  `rustc-link-lib` directives, so a binary downstream of this crate links
+  under GNU ld as well as lld. A plan that groups archives with
+  `--start-group`/`--end-group` is refused with "stage the prefix again";
+  `ripht-prefix stage` writes the supported layout.
 - **A fallback prefix whose `bin/php-config` cannot run to completion stops the
   build.** With neither `RIPHT_PHP_SAPI_PREFIX` nor `RIPHT_PHP_VERSION`
   selecting a prefix, a macOS fallback that derives its plan from `php-config`
@@ -33,35 +116,20 @@
   fallback holding another PHP is never linked in its place. A fallback the
   contract refuses is skipped, and when none is usable the build fails listing
   each with its reason.
-- The `serde` feature is what adds `TryFrom<serde_json::Value>` for
-  `PhpValue`, and `serde_json` is a dependency only with it; `serde` itself is
-  no longer a dependency.
-- **Breaking.** The `consumer-links-static-php` feature is gone, from this crate
-  and from `ripht`; the environment variable `RIPHT_PHP_SAPI_LINK_OWNER`
-  (`ripht`, the default when unset, or `consumer`) selects who emits the
-  static-PHP link plan, so `--all-features` builds link. Any other value fails
-  the build. `ripht-runtime-manifest` exports `LINK_OWNER_ENV` and
-  `StaticPhpLinkOwner::from_env_value` in place of
-  `CONSUMER_LINKS_STATIC_PHP_FEATURE_ENV` and `from_consumer_feature`.
-- **Breaking, for Linux prefixes.** A Linux link plan links one
-  `lib/libripht_php_deps.a` holding every dependency archive, and its
-  `-lstdc++` and `-pthread` become `rustc-link-lib` directives, so a binary
-  downstream of this crate links under GNU ld as well as lld. A plan that
-  groups archives with `--start-group`/`--end-group` is refused with
-  "stage the prefix again"; `ripht-prefix stage` writes the new layout.
-- **Breaking, only for a host that relied on fork children ignoring its INI.**
-  `ripht::EngineProcess::start` (crate `ripht`, which keeps no changelog of its
-  own) now records the `SapiConfig` it is given, and every process spawned by
-  `ripht_process_run` starts with that config's INI entries, `ignore_php_ini`,
-  `ignore_cwd_ini`, `ini_path`, `executable_location`, `pretty_name` and
-  `server_software` instead of Ripht's defaults. The child also requires the
-  value of `ini_get('auto_prepend_file')` before its boot code. A host that needs
-  a child to differ sets those values per child in its boot file. When those settings
-  encode to more than 2 KiB, `EngineProcess::start` fails with `ForkIniBound` if
-  a fork boot is already set, and `EngineProcess::fork_boot` fails with it if the
-  engine config is already recorded. Details: `php/ripht-php/SURFACE.md` v1.27.
+- The environment variable `RIPHT_PHP_SAPI_LINK_OWNER` selects who emits the
+  static-PHP link plan: `ripht`, the default when unset, or `consumer`. Any
+  other value fails the build. A consumer that emits the plan itself still
+  links Ripht's SAPI shim.
+- Minimum supported Rust version: 1.96.
 
 ### Added
+- Typed native zval bridge in `native`: `PhpValue`, `PhpKey`, `Call` with
+  1-based argument accessors, `ZvalRef` typed readers (byte-preserving
+  strings included), list/map array read/write with integer-key
+  preservation, and crate-owned `ArgInfo`/`NativeType` arginfo helpers, so
+  hosts pass PHP values directly instead of JSON-string payloads.
+  `NativeError` is `#[non_exhaustive]`; `Call::expect_argc` reports
+  `ArgumentCountMismatch { expected, actual }`.
 - `native::OwnedFunction` is a native function whose handler is an owned
   closure (`Fn(&Call) -> NativeResult<PhpValue> + Send + Sync + 'static`, or
   `PhpResult<PhpValue>` through `OwnedFunction::throwing`), so a handler holds
@@ -135,8 +203,7 @@
   unwinds, nothing is thrown and `PhpException::raised` is `false`.
   `NativeError` converts with `?`, keeping its PHP meaning, and
   `Call::typed_arg(n, ZvalRef::int)` reports a wrong type with the argument's
-  position so it throws the standard argument `TypeError`. `native::invoke` is
-  unchanged.
+  position so it throws the standard argument `TypeError`.
 - `ExecutionOptions::with_request_state` attaches an `Arc<T>` (`T: Send +
   Sync`) to one request, keyed by type, and `Call::request_state::<T>()` lets a
   native borrow it as `Option<&T>`. The borrow is tied to the `Call`, so it
@@ -157,13 +224,7 @@
 - `ExecutionControl::deadline_remaining(now)` reads the time left to the
   request deadline (`None` when unset, zero once passed or latched) without
   latching it, so a native's wait can end at the request deadline as well.
-- On macOS, Ripht derives a static-link plan from `bin/php-config` and `lib/`
-  when no plan is staged. A staged plan remains authoritative; the build also
-  attempts a diagnostic derivation, warns when the two disagree, and warns
-  when the cross-check is unavailable. Linux requires a staged schema-5 plan.
-  `cargo_plan_from_bytes` validates an in-memory plan through the same contract
-  a staged one goes through.
-- Ripht now registers a PHP module of its own. `extension_loaded('ripht')` is
+- Ripht registers a PHP module of its own. `extension_loaded('ripht')` is
   true, and `ripht` appears in `phpinfo()` and `get_loaded_extensions()` with
   the crate version. The module exists to open a MINIT window —
   `zend_observer_fcall_register` is legal nowhere else — and is registered on
@@ -184,9 +245,8 @@
   tracer at engine startup. **Default `false`.** It is a boot-time decision:
   MINIT runs inside `php_module_startup`, so a process that starts without the
   capability cannot gain it later, and declining to register is the only true
-  zero cost. Startup now fails with `InitializationFailed` when the capability
-  is requested but nothing registered — previously the only symptom of that
-  would have been an engine that traced nothing, silently, forever.
+  zero cost. Startup fails with `InitializationFailed` when the capability is
+  requested but nothing registered.
 - `native::Function::name` returns a registered function's name as a
   `&'static CStr`, or `None` for an entry without one, so a registry can compare
   names without dereferencing the raw pointer.
@@ -197,137 +257,9 @@
   native function shares a name with another PHP function: a duplicate inside
   the configured table is raised before PHP starts, and a name PHP or an
   extension already registered is raised after module startup.
-
-### Changed
-- **Breaking.** Lazy execution startup failures now return
-  `ExecutionError::Initialization(SapiError)` with their exact cause instead
-  of the misleading `ExecutionError::NotInitialized`. The obsolete execution
-  variant is removed; `SapiError::NotInitialized` remains for lifecycle
-  operations that require a live engine. Simple execution examples therefore
-  call `execute*` directly, while process-readiness and live-engine boundaries
-  still call `start()` explicitly.
-- Native PHP handlers now enter through the fallible, panic-contained
-  `native::invoke` wrapper. Its callback-scoped `Call<'_>` owns engine
-  authority through argument reads, manual trace/request-finish operations,
-  and the final PHP return write; the former free helpers and unchecked
-  constructor are removed.
-- **`X-Powered-By` is no longer generated.** `expose_php` is `0` among the
-  default ini entries, so PHP does not emit the header rather than something
-  removing it afterwards. A host that wants it back passes its own
-  `ini_entry("expose_php", "1")`; note that the replacing form,
-  `ini_entries`, drops the whole default set including this one.
-- **`sapi_name` is a compatibility contract, not a branding surface.** The
-  value extensions branch on must stay one of `embed`, `cli`, `phpdbg`, or
-  `micro` — Swoole gates every runtime capability on exactly that comparison
-  and silently disables `Swoole\Server`, `Process`, `Event` and the curl hook
-  for anything else, turning `Swoole\Runtime::enableCoroutine()` into a fatal.
-  Branding belongs in `pretty_name` and `server_software`. The default is
-  unchanged pending the engine-thread work that a rename depends on; the
-  constraint is recorded so a future change does not reintroduce the hazard.
-
-- **Static-link plan admission is target-specific.** macOS derives linker
-  directives from `bin/php-config` when no plan is staged; a staged plan is
-  used, with a best-effort diagnostic cross-check that warns
-  `RIPHT_LINK_PLAN_DIVERGENCE` when the derived plan differs,
-  `RIPHT_LINK_PLAN_DERIVED_INVALID` when `php-config`'s output derives no valid
-  plan, and `RIPHT_LINK_PLAN_CROSS_CHECK_UNAVAILABLE` when `php-config` cannot
-  be queried. Linux requires a staged
-  schema-5 `lib/ripht-link-plan.json`. The older `lib/consumer-link-plan.json`
-  remains warning-bearing compatibility input. A manual
-  `./configure --enable-embed=static` prefix satisfies the macOS contract after
-  it is supplemented with exactly one `lib/libclang_rt*.a` archive.
-- **Breaking.** `TraceNode::name` is `Arc<str>` rather than `String`. A request
-  can produce tens of thousands of nodes across a few hundred distinct
-  functions; one allocation per node reintroduced at the boundary exactly the
-  cost the engine-side interning exists to avoid.
-- **Breaking.** `ArgInfo::return_type` and `ArgInfo::return_type_nullable` now
-  take a `required_num_args` count. PHP overlays arginfo row 0 with
-  `zend_internal_function_info`, whose first field shares bytes with the row's
-  `name` pointer and is read as an integer. That slot previously held
-  `ptr::dangling()` — the address `1` for an align-1 type — so every native
-  built through these constructors reported exactly one required argument
-  regardless of what it declared, including zero-parameter functions, which
-  reported requiring more arguments than they accept. The count is now stated
-  explicitly. Callers add one argument per call site; see
-  `examples/native_bridge.rs`.
-- The C shim moved out of a `build.rs` string literal into tracked sources
-  under `csrc/`. No behavior change — the extraction was verified
-  byte-identical with an unchanged exported-symbol set. A raw string delimited
-  by `r#"` ends at the byte sequence `"#`, which C code containing it would
-  have closed silently.
-- **`RiphtSapi` is now a namespace, not a handle.** Execution, INI, and trace
-  operations are associated functions (`RiphtSapi::execute(ctx)`,
-  `RiphtSapi::set_ini(…)`, …) rather than methods on a minted value. The
-  execution methods and `RiphtSapi::executor()` start the engine on demand; the
-  INI and trace methods require a prior `RiphtSapi::start()` and report
-  `NotInitialized` (or `None` for `get_ini`) otherwise. `Executor` no longer
-  carries a lifetime parameter.
-
-### Removed
-- **`RiphtSapi::instance()`, `RiphtSapi::try_instance()`, and
-  `RiphtSapi::try_instance_with_isolated_ini()`** — replaced by
-  `RiphtSapi::start()` and `RiphtSapi::start_with_isolated_ini()`, which return
-  `Result<(), SapiError>` instead of a handle. Configure before the first
-  explicit start or execution; call `RiphtSapi::start()?` explicitly only when
-  startup itself is the boundary being established.
-
-### Fixed
-- **A native function whose name is already a PHP function (built-in or
-  extension) no longer silently drops the whole additional-function table.**
-  PHP registers the table all or none: one taken name unregisters every
-  function added from it, Ripht's own `fastcgi_finish_request` included, and
-  `php_module_startup` discards the failure, leaving an `E_CORE_WARNING` as the
-  only signal. Engine startup now looks every configured name up in PHP's
-  function table and fails with `SapiError::NativeFunctionCollision`, after
-  running the same module shutdown as the other startup failures. A name that is
-  absent is skipped, so `disable_functions` can still remove a native on
-  purpose. Two names in one table that differ at most in ASCII case, or a host
-  `fastcgi_finish_request` while `fastcgi_finish_request_compatibility` is on,
-  are refused before PHP starts. Swoole function names collide the same way by
-  source reading; that is not measured.
-- The tracer accounts for every frame it enters rather than matching function
-  names when a call ends. The name comparison was a weaker approximation and it
-  was wrong under recursion: a recursive frame whose start was not recorded has
-  the same name as the frame above it, so the end closed the outer frame early.
-  It also meant every observed return paid a hash lookup it did not need. The
-  new `FunctionTrace::unbalanced` reports ends with no matching beginning, and
-  is zero in a correct engine.
-- A traced call nested beneath one the tracer could not record now joins the
-  tree instead of becoming a root partway down it. The parent was read from the
-  frame stack, which holds no node for an unrecorded frame, and the depth
-  counted frames rather than recorded calls — so a tree could contain a fragment
-  with no path to any root. An unrecorded frame now carries its own ancestor
-  forward, and depth is derived from the parent.
-- A traced call left open when a request ends — a fatal, or an engine path that
-  skips the return hook — no longer reports its raw start timestamp as a
-  duration.
-- Engine startup paths that fail *after* `php_module_startup` succeeds now run
-  `php_module_shutdown` before `sapi_shutdown`. They previously tore down as if
-  module startup had failed, stranding live module state and skipping
-  MSHUTDOWN.
-- The build contract requires `Zend/zend_observer.h`. A prefix missing it
-  passed prefix validation and then failed as a raw C compile error naming
-  nothing actionable. The test fixture now sources its header list from the
-  contract instead of restating it, which is how the two drifted apart.
-
-## [0.2.0-beta.1] - 2026-08-01
-
-### Added
-- Typed native zval bridge in `native`: `PhpValue`, `PhpKey`, `Call` with
-  1-based argument accessors, `ZvalRef` typed readers (byte-preserving
-  strings included), list/map array read/write with integer-key
-  preservation, crate-owned `ArgInfo`/`NativeType` arginfo helpers, and
-  panic-safe `respond_with_value`/`respond_with_string` response helpers —
-  hosts pass PHP values directly instead of JSON-string payloads.
 - Byte-faithful CLI argv: `CliRequest::with_arg`/`with_args` accept
   `impl Into<Vec<u8>>`, so arguments that are not valid UTF-8 reach PHP
   unchanged, `argv[0]` included.
-- `RiphtSapi::try_instance()` — fallible engine initialization alongside the
-  panicking `instance()`.
-- Engine state machine: `RiphtSapi::shutdown()` is idempotent and latches;
-  post-shutdown execution fails with typed `ExecutionError::ShutDown`
-  instead of being undefined behavior, and cross-thread use of the non-ZTS
-  engine fails with `ExecutionError::WrongThread`/`SapiError::WrongThread`.
 - `SapiConfig` controls: `phpinfo_as_text`, `executable_location`,
   `ignore_cwd_ini`, plus CLI-parity shims (shebang skip, CLI file handles
   `STDIN`/`STDOUT`/`STDERR`, script-directory chdir disabled to match PHP
@@ -344,56 +276,42 @@
   documented as cooperative: observed at output edges, not preemptive.
 - `ExecutionReport` fields for PHP success, exit status, timeout,
   client-closed state, and post-finish continuation duration.
-- A gauntlet verification crate covering Ripht execution modes, lifecycle,
-  resiliency, reporting, PHP CLI argv/argc parity, PHP-FPM parity,
-  FrankenPHP parity, and the composed battery gate.
+
+### Removed
+- **`RiphtSapi::instance()`** and the handle it returned, replaced by
+  `RiphtSapi::start()` and the `unsafe` `RiphtSapi::start_with_isolated_ini()`,
+  which return `Result<(), SapiError>`. Configure before the first explicit
+  start or execution; call `RiphtSapi::start()?` explicitly only when startup
+  itself is the boundary being established.
+- `SapiConfig::native_functions`; register a `&'static [native::Function]`
+  table with `native::configure(config, functions)`.
+- `Call::from_execute_data`, `Call::arg`, `native::set_null`, and
+  `native::set_string`. A handler reads its arguments through the `Call`
+  `native::invoke` gives it and returns a `PhpValue`.
 
 ### Fixed
-- `SapiConfig` startup INI entries (`ini_entry`/`ini_entries`) were never
-  parsed by PHP: the blob was assigned before `sapi_startup()`, whose first
-  statement nulls the field. The assignment now follows `sapi_startup()`
-  (php_embed.c ordering), making startup INI live — entries are parsed at
-  the end of module startup and override any discovered `php.ini`. The
-  default `output_buffering` entry is `0` (previously an inert `4096`), so
-  effective delivery behavior is unchanged: output reaches sinks and
-  streaming callbacks as PHP writes it, and cooperative controls keep their
-  per-write observation points.
-
-### Changed (breaking against 0.1.0-rc.9)
-- `NativeError` is `#[non_exhaustive]` and gains
-  `ArgumentCountMismatch { expected, actual }`; `Call::expect_argc` returns
-  it instead of a mislabeled type-mismatch error.
-- `Method` is `#[non_exhaustive]`; its `TryFrom<&str>`/`TryFrom<String>`
-  conversions return the typed `InvalidMethod` error instead of `String`.
-- A failed per-request INI override now fails the request with
-  `ExecutionError::IniOverrideFailed` instead of silently running the
-  script without the override; override keys intern per-request instead of
-  leaking process-lifetime allocations.
-- Host-side hook panics tear the request down cleanly (engine stays usable)
-  and propagate to the caller; PHP-driven callback panics are contained and
-  recorded on the result instead of being silently swallowed.
-- The engine's thread contract is liveness-pinned: cross-thread calls are
-  refused while the pinned thread lives, and the engine migrates between
-  requests once it has exited. Stack-limit bounds are recomputed per request
-  for the executing thread, so migration cannot leave the engine checking a
-  dead thread's stack range.
-- Minimum supported Rust version: 1.87.
-
-### Changed
-- `fastcgi_finish_request()` now finalizes through the shared response
-  lifecycle, preserves pre-finish output, discards late output/headers, and
-  allows PHP shutdown/post-finish code to continue.
-- Streaming and hook execution now align with the same sink lifecycle used by
-  buffered and host-sink execution.
-- `CliRequest` now registers CLI-compatible `$argv`/`$argc` globals and
-  `$_SERVER` values without relying on PHP embed's query-string argv
-  derivation.
-- Build discovery now requires schema-4 `lib/consumer-link-plan.json`, fails
-  invalid explicit `RIPHT_PHP_SAPI_PREFIX` values, and keeps docs.rs builds
-  from requiring a local PHP prefix. Plan archives are emitted as
-  propagating link directives so downstream crates link `libphp.a`
-  correctly; unrecognized archive-bearing linker args are rejected; missing
-  PHP headers are a hard error instead of a silent shim skip.
+- **A native function whose name is already a PHP function (built-in or
+  extension) no longer silently drops the whole additional-function table.**
+  PHP registers the table all or none: one taken name unregisters every
+  function added from it, Ripht's own `fastcgi_finish_request` included, and
+  `php_module_startup` discards the failure, leaving an `E_CORE_WARNING` as the
+  only signal. Engine startup now looks every configured name up in PHP's
+  function table and fails with `SapiError::NativeFunctionCollision`, after
+  running the same module shutdown as the other startup failures. A name that is
+  absent is skipped, so `disable_functions` can still remove a native on
+  purpose. Two names in one table that differ at most in ASCII case, or a host
+  `fastcgi_finish_request` while `fastcgi_finish_request_compatibility` is on,
+  are refused before PHP starts. Swoole function names collide the same way by
+  source reading; that is not measured.
+- Engine startup paths that fail *after* `php_module_startup` succeeds now run
+  `php_module_shutdown` before `sapi_shutdown`. They previously tore down as if
+  module startup had failed, stranding live module state and skipping
+  MSHUTDOWN.
+- `SapiConfig` startup INI entries (`ini_entry`/`ini_entries`) take effect:
+  PHP parses them at the end of module startup, and they override any
+  discovered `php.ini`. The default `output_buffering` entry is `0`, so output
+  reaches sinks and streaming callbacks as PHP writes it, and cooperative
+  controls keep their per-write observation points.
 
 ## [0.1.0-rc.9] - 2026-06-12
 
@@ -416,7 +334,7 @@
   and `InvalidIniPath` variants for per-field config validation
 
 ### Changed
-- Default sapi_name is `"ripht"` (was `"cli"` in unreleased rc.7 local build).
+- Default sapi_name is `"ripht"`.
   Call `RiphtSapi::configure(SapiConfig::new().sapi_name("cli"))` for
   Swoole compatibility.
 

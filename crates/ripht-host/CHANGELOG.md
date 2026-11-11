@@ -9,8 +9,9 @@ runtime.
   conditional requests, and precompressed (`br`/`gzip`/`zstd`) selection.
 - `ServeResolver` request-to-plan policy: front-controller and script-file
   modes, try-files, directory indexes, hidden-file and symlink policies.
-- Framed worker protocol types and validation (`WorkerInputFrame`,
-  `WorkerResponseFrame`, handshake, versioned `PhpRequestFrame`).
+- Framed worker transport: the host validates each worker's handshake and the
+  order of its response frames. The frame types belong to the internal
+  `ripht-php-protocol` crate and are not part of this crate's API.
 - Worker-pool supervision primitives: bounded admission, exact process
   generations, restart and recycle policies, deadline-driven shutdown.
 - Function-call traces from PHP workers. A traced request emits a
@@ -27,7 +28,6 @@ runtime.
   Configured through `WorkerMemoryPolicy`. Observation is scoped to the host's
   own direct children and fails open — missing or ambiguous process evidence
   leaves a worker bound rather than rebinding it to the wrong PID.
-
 - Trusted-proxy projection: `TrustedProxies` rewrites a request to reflect what
   a trusted peer reports, gated on both the peer's address and an explicit
   allowlist of which forwarded headers that deployment's proxy actually owns.
@@ -35,16 +35,14 @@ runtime.
   trusted, because the common proxy configurations append rather than replace
   and the leftmost entry is therefore whatever the client chose to send. A
   forwarded authority carrying userinfo is refused, as are repeated field lines
-  and lists in the three single-value headers. Without this a host behind nginx
-  attributed every request to the proxy.
+  and lists in the three single-value headers.
 - `HostRouterConfig::with_status_body`: a host whose status shape is part of
   its own product contract renders the document while the engine keeps the
   route — the request id, the access observation, and answering without an
   admission permit so status still reports while the pool is saturated.
-- The host no longer recognizes any particular runtime producer. `serve` and
-  `doctor` accept any structurally valid generation; a generation is validated
-  by its contents rather than by who wrote it. Workers are spawned with a single
-  `RIPHT_WORKER` token rather than a producer-specific one.
+- A runtime generation is validated by its contents, not by the tool that
+  produced it, so any structurally valid generation is accepted. Workers are
+  spawned with the `RIPHT_WORKER` environment token.
 - `expose_php` is off by default, so `X-Powered-By` is not generated rather
   than stripped afterwards. A host that wants it back sets its own ini entry.
 - `HostRouterConfig::status_path` returns the configured status route, so code
@@ -64,11 +62,10 @@ runtime.
 - `ServerBuilder::start` validates every mount before it binds the listener or
   spawns a worker: whole-segment overlap between mounts, overlap with the status
   path, and a dry-run nest whose axum panic becomes `RouteMountError::Nesting`
-  with axum's message. Failures return the new `ServeError::RouteMount`. Under
+  with axum's message. Failures return `ServeError::RouteMount`. Under
   `panic = "abort"` the dry-run cannot convert the panic and the process aborts.
-
 - Worker protocol v8: the host speaks `worker-v8` and refuses a worker whose
-  handshake reports another protocol version. `WorkerReady` carries a new opaque
+  handshake reports another protocol version. `WorkerReady` carries an opaque
   `extensions` fingerprint that the host compares against
   `WorkerCommand::extension_fingerprint`.
 - Host request port: a worker's `HostRequest` frame is consumed by the worker
@@ -115,39 +112,29 @@ runtime.
   and prints at most 128 characters of each fingerprint. A worker that reports
   more than `MAX_EXTENSION_FINGERPRINT_LEN` (4096) bytes is refused by
   `WorkerReady::validate` with `ProtocolError::FieldTooLong`.
-
 - `RuntimeBundle::load_current` leases the generation `current` names before it
   validates it: a shared `flock` on the generation directory that keeps
   `RuntimeStore::gc` from retiring the generation while any clone of the bundle
   is alive. It refuses a generation directory whose name is not 64 lowercase hex
   characters and a tree that is not frozen read-only. The lock is on a
   close-on-exec descriptor, so a worker that outlives its host runs without a
-  lease. `RuntimeBundleError::Lease` replaces `InvalidCurrentTarget`,
-  `CurrentEscapesStore`, and `InvalidCurrentLayout`.
-
+  lease. A lease failure is `RuntimeBundleError::Lease`.
 - Typed extension records. The runtime profile records the extensions the
   provider compiled into the static runtime as `BuiltExtension` values: a
   `PhpExtensionName`, an `ExtensionOrigin` (`Builtin` when the extension is
   compiled from the PHP source tree, `ThirdParty` when it has its own
   digest-pinned `ExtensionArtifact`), why it is present (`ExtensionSource`,
-  which gains a `Dependency` variant for an extension only another one needs),
-  and a version. New exports: `PhpExtensionName`, `PhpExtensionNameError`,
+  with a `Dependency` variant for an extension only another one needs), and a
+  version. Exported: `PhpExtensionName`, `PhpExtensionNameError`,
   `BuiltExtension`, `BuiltExtensions`, `ExtensionOrigin`, and
   `ExtensionArtifact`. `PhpExtensionName` is the one validated spelling of an
-  extension name and replaces the extension-name validators the profile and the
-  provider reader each carried. It implements `Borrow<str>`, so a
+  extension name. It implements `Borrow<str>`, so a
   `BTreeSet<PhpExtensionName>` answers `contains("swoole")`.
-- Breaking: `RuntimeProfileMetadata::extensions()` returns
-  `&BuiltExtensions` where it returned `&ResolvedExtensions`, and
-  `ResolvedExtension::name()` returns `&PhpExtensionName` where it returned
-  `&str`. `CanonicalExtensionNameError` is no longer exported, and
-  `normalize_extension_name` is private to `ripht-runtime-manifest`; construct a
-  `PhpExtensionName` and handle `PhpExtensionNameError` instead.
-- `RUNTIME_PROFILE_METADATA_SCHEMA_VERSION` is 5 (was 4) and the build lock
-  schema, `RESOLVED_BUILD_LOCK_SCHEMA_VERSION` in `ripht-build`, is 4 (was 3).
-  A profile or lock of another schema version is refused with
-  `UnsupportedSchemaVersion`, and every profile and lock digest changes, so a
-  runtime built before the bump is rebuilt rather than migrated.
+- `RuntimeProfileMetadata::extensions()` returns `&BuiltExtensions`, and
+  `ResolvedExtension::name()` returns `&PhpExtensionName`.
+- `RUNTIME_PROFILE_METADATA_SCHEMA_VERSION` is 5 and the build lock schema,
+  `RESOLVED_BUILD_LOCK_SCHEMA_VERSION` in `ripht-build`, is 4. A profile or lock
+  of another schema version is refused with `UnsupportedSchemaVersion`.
 
 The published crate does not execute PHP by itself; the PHP bridge lives in
 the `ripht-php-worker` companion crate. The public API is beta and may change

@@ -12,9 +12,8 @@ into a SAPI request, response sinks, and the worker loop itself.
   worker refuses a mismatched init frame before announcing itself ready, so a
   host and a worker from different builds fail at the handshake rather than
   somewhere later in a request.
-- `PhpWorker`: the worker loop, previously hand-rolled by each consumer. It
-  owns the ordering rules the protocol depends on and that a consumer would
-  otherwise have to rediscover — the engine is initialized *before* the ready
+- `PhpWorker`: the worker loop. It owns the ordering rules the protocol
+  depends on — the engine is initialized *before* the ready
   frame rather than after, the frame reader is spawned before the worker
   announces itself, a response sink is taken exactly once, and a completion
   report follows its terminal frame. Consumers supply only what the engine
@@ -27,8 +26,7 @@ into a SAPI request, response sinks, and the worker loop itself.
   exposing response framing.
 - A request that cannot be mapped is answered, not fatal. A malformed request
   frame becomes a 400 or 500 with a plain-text body and a completion report,
-  and the worker stays available. Previously the loop propagated the error and
-  the process died, taking every queued request in that worker with it.
+  and the worker stays available.
 - Host-selected function tracing is applied per request. An empty selection
   clears the patterns rather than arming an empty include set, and a refused
   selection leaves the previous one in force and the worker serving — the
@@ -44,7 +42,7 @@ into a SAPI request, response sinks, and the worker loop itself.
   enums `HostDeferral` and `HostRefusal`. Each frame has its own size limit
   (`HOST_REQUEST_FRAME_LIMIT`, `HOST_REPLY_FRAME_LIMIT`), and `call_id` stays
   within 48 bits (`MAX_HOST_CALL_ID`) so it survives a PHP JSON round trip.
-- `WorkerReady` gains `extensions`, an opaque fingerprint of the engine
+- `WorkerReady` carries `extensions`, an opaque fingerprint of the engine
   extensions linked into the worker. `PhpWorker::extension_fingerprint` sets it;
   the default, an empty string, means none. A handshake without the field
   decodes as empty, so a worker on another protocol version is refused by
@@ -95,23 +93,6 @@ into a SAPI request, response sinks, and the worker loop itself.
   reduces `timeout` by `Call::execution_time_remaining` first.
 - A `HostReply` that nobody is waiting for is dropped without failing the
   reader; it skips the worker-identity check that every other frame must pass.
-
-### Frame enums are deliberately exhaustive
-
-`WorkerResponseFrame` and `WorkerInputFrame` are **not** `#[non_exhaustive]`,
-and that is a decision rather than an omission.
-
-`#[non_exhaustive]` exists so a library can add a variant without breaking
-downstream matches. The frames belong to `ripht-php-protocol`, which is internal
-to Ripht and carries no stability promise, so the attribute buys nothing — and
-it costs the one thing the protocol most needs.
-
-Applying it forces a wildcard arm into `ripht-host`'s frame matches, including
-two that carry the comment *"present for exhaustiveness"* and exist precisely
-to fail compilation when a variant is added. That failure mode is not
-hypothetical: a frame variant added without a matching arm in the host's
-sequence validator caused every traced request to kill its worker, and it
-reached runtime because that particular match needed a structural catch-all
-already. Where the compiler can still catch a missing arm, it should.
-
-A new frame variant must break the host's build. That is the point.
+- `WorkerResponseFrame` and `WorkerInputFrame` are exhaustive, not
+  `#[non_exhaustive]`: a new frame variant fails the host's build until the
+  host handles it.
