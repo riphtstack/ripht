@@ -46,6 +46,17 @@ struct AccessCapture(Arc<Mutex<Vec<BTreeMap<String, String>>>>);
 type AccessEvents = Arc<Mutex<Vec<BTreeMap<String, String>>>>;
 type FactEvents = Arc<Mutex<Vec<HostFact>>>;
 
+/// The body the fixture worker answers `/ordinary-disconnect` with.
+const HELD_BODY: usize = 2 * 1024 * 1024;
+
+/// The kernel buffer each end of a held-response connection is pinned to.
+///
+/// A client that stops reading holds an ordinary response in the host only
+/// while the body outgrows what hyper and the kernel queue for it. An explicit
+/// size turns off buffer autotuning, which on Linux grows a loopback send
+/// buffer toward `tcp_wmem`'s maximum, 4 MiB by default.
+const HELD_SOCKET_BUFFER: u32 = 64 * 1024;
+
 static ACCESS_CAPTURE: OnceLock<AccessEvents> = OnceLock::new();
 static ACCESS_CAPTURE_INIT: OnceLock<()> = OnceLock::new();
 static FACT_EVENTS: OnceLock<FactEvents> = OnceLock::new();
@@ -682,6 +693,57 @@ async fn server_with_config(
     oneshot::Sender<()>,
     tokio::task::JoinHandle<Result<(), RuntimeError>>,
 ) {
+    let listener = tokio::net::TcpListener::bind("0.0.0.0:0")
+        .await
+        .expect("listener");
+
+    serve_on(listener, runtime, config)
+}
+
+/// A server whose connections send through a [`HELD_SOCKET_BUFFER`] kernel
+/// buffer; accepted sockets inherit the listener's.
+fn held_response_server(
+    runtime: Arc<HostRuntime<TestInit, TestPayload>>,
+    config: HostRouterConfig,
+) -> (
+    std::net::SocketAddr,
+    oneshot::Sender<()>,
+    tokio::task::JoinHandle<Result<(), RuntimeError>>,
+) {
+    let socket = tokio::net::TcpSocket::new_v4().expect("listener socket");
+
+    socket
+        .set_send_buffer_size(HELD_SOCKET_BUFFER)
+        .expect("pin the send buffer");
+    socket
+        .bind(std::net::SocketAddr::from(([0, 0, 0, 0], 0)))
+        .expect("bind the listener");
+
+    serve_on(socket.listen(1024).expect("listen"), runtime, config)
+}
+
+/// A connection with a [`HELD_SOCKET_BUFFER`] receive buffer.
+async fn held_connection(address: std::net::SocketAddr) -> tokio::net::TcpStream {
+    let socket = tokio::net::TcpSocket::new_v4().expect("client socket");
+
+    socket
+        .set_recv_buffer_size(HELD_SOCKET_BUFFER)
+        .expect("pin the receive buffer");
+    socket
+        .connect(address)
+        .await
+        .expect("held response connection")
+}
+
+fn serve_on(
+    listener: tokio::net::TcpListener,
+    runtime: Arc<HostRuntime<TestInit, TestPayload>>,
+    config: HostRouterConfig,
+) -> (
+    std::net::SocketAddr,
+    oneshot::Sender<()>,
+    tokio::task::JoinHandle<Result<(), RuntimeError>>,
+) {
     let router = host_router(
         runtime,
         || TextAdapter {
@@ -691,9 +753,6 @@ async fn server_with_config(
         },
         config,
     );
-    let listener = tokio::net::TcpListener::bind("0.0.0.0:0")
-        .await
-        .expect("listener");
     let bound = listener.local_addr().expect("address");
     let address = std::net::SocketAddr::from(([127, 0, 0, 1], bound.port()));
     let (shutdown, signal) = oneshot::channel();
@@ -1014,13 +1073,11 @@ async fn aggregate_response_buffer_rejects_held_body_and_recovers_after_close() 
     let router_config =
         HostRouterConfig::new(NonZeroUsize::new(1024 * 1024).expect("request body limit"))
             .with_response_buffer_budget(
-                NonZeroUsize::new(8 * 1024 * 1024).expect("aggregate response budget"),
+                NonZeroUsize::new(HELD_BODY).expect("aggregate response budget"),
             );
-    let (address, shutdown, task) = server_with_config(Arc::clone(&runtime), router_config).await;
+    let (address, shutdown, task) = held_response_server(Arc::clone(&runtime), router_config);
 
-    let mut held = tokio::net::TcpStream::connect(address)
-        .await
-        .expect("held response connection");
+    let mut held = held_connection(address).await;
     held.write_all(
         b"GET /ordinary-disconnect HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
     )
@@ -1965,10 +2022,11 @@ async fn large_ordinary_disconnect_controls_pending_request_done_cleanup() {
         .expect("runtime"),
     );
     let original = runtime.snapshot().expect("host snapshot").workers()[0].clone();
-    let (address, shutdown, task) = server(Arc::clone(&runtime)).await;
-    let mut stream = tokio::net::TcpStream::connect(address)
-        .await
-        .expect("connect");
+    let (address, shutdown, task) = held_response_server(
+        Arc::clone(&runtime),
+        HostRouterConfig::new(NonZeroUsize::new(1024 * 1024).expect("body limit")),
+    );
+    let mut stream = held_connection(address).await;
     stream
         .write_all(b"GET /ordinary-disconnect HTTP/1.1\r\nHost: localhost\r\n\r\n")
         .await

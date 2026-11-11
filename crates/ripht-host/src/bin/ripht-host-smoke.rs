@@ -777,7 +777,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     shutdown: None,
                 },
             )?;
-            for _ in 0..16 {
+            for _ in 0..4 {
                 write_frame(
                     &mut output,
                     &WorkerResponseFrame::Body {
