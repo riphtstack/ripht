@@ -270,8 +270,13 @@ fn staged_composer(bytes: &[u8], package: Package, version: &str) -> DynResult<V
 
     object.insert("version".to_owned(), Value::String(version.to_owned()));
 
-    // Composer runs only the root package's scripts, and these name files the archive leaves out.
-    for key in ["scripts", "scripts-aliases", "scripts-descriptions"] {
+    // Composer reads these only for the root package, and they name files the archive leaves out.
+    for key in [
+        "autoload-dev",
+        "scripts",
+        "scripts-aliases",
+        "scripts-descriptions",
+    ] {
         object.remove(key);
     }
 
@@ -542,10 +547,11 @@ mod tests {
     }
 
     #[test]
-    fn staged_manifest_ships_no_scripts() {
+    fn staged_manifest_ships_no_root_only_entries() {
         let manifest = br#"{
             "name": "ripht/ripht-php",
             "autoload": {"psr-4": {"Ripht\\": "src/"}},
+            "autoload-dev": {"psr-4": {"Ripht\\Tests\\": "tests/"}},
             "scripts": {"test": "@php tests/run.php", "example": "bin/ripht run examples/plain_app.php"},
             "scripts-aliases": {"test": ["check"]},
             "scripts-descriptions": {"test": "Run every stage."}
