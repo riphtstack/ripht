@@ -969,10 +969,21 @@ Ripht `0.3.0-beta.1` is a beta. The facade, CLI, runtime construction, runtime
 metadata, source intelligence, application planning, execution, serving,
 worker, and source-pinned PHP package surfaces described here are its API.
 
-Ripht's Rust crates are MIT-licensed; `ripht-php-sapi` also carries PHP-derived
-code under the PHP License 3.01 and the PostgreSQL License. A release tarball
-statically links PHP and its libraries and ships their notices: `NOTICE` names
-every acknowledgment those licenses ask for and every LGPL part with its exact
-source, `THIRD-PARTY/php` holds the PHP side's licenses, and
-`THIRD-PARTY/rust.txt` the Rust side's. Preserve those notices when
-distributing a runtime or application bundle.
+Each crate's license is the `license` field of its `Cargo.toml`, and each
+package ships the texts that field names:
+
+| Crate | `license` | Texts |
+| --- | --- | --- |
+| `ripht`, `ripht-host` | `MIT AND PHP-3.01` | `LICENSE`, `LICENSE-PHP` |
+| `ripht-php-sapi` | `MIT AND PostgreSQL AND PHP-3.01` | `LICENSE`, `LICENSE-PHP`, the header of `csrc/vendor/php-*/ps_title.c` |
+| Every other crate | `MIT` | `LICENSE` |
+
+MIT covers Ripht's own code, the PHP License 3.01 the code derived from
+php-src, and the PostgreSQL License the `ps_title.c` that php-src adopted from
+PostgreSQL.
+
+A release tarball statically links PHP and its libraries and ships their
+notices: `NOTICE` names every acknowledgment those licenses ask for and every
+LGPL part with its exact source, `THIRD-PARTY/php` holds the PHP side's
+licenses, and `THIRD-PARTY/rust.txt` the Rust side's. Preserve those notices
+when distributing a runtime or application bundle.

@@ -2,7 +2,7 @@
 
 [![Crates.io](https://img.shields.io/crates/v/ripht-php-sapi)](https://crates.io/crates/ripht-php-sapi)
 [![docs.rs](https://docs.rs/ripht-php-sapi/badge.svg)](https://docs.rs/ripht-php-sapi)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![License: MIT AND PostgreSQL AND PHP-3.01](https://img.shields.io/badge/License-MIT%20AND%20PostgreSQL%20AND%20PHP--3.01-blue.svg)](#license)
 
 Safe, pragmatic Rust bindings for embedding PHP via the embed SAPI.
 
@@ -394,4 +394,10 @@ If you'd like to help, small and focused changes are appreciated. See
 
 ## License
 
-MIT
+`MIT AND PostgreSQL AND PHP-3.01`:
+
+| Part | License | Text |
+| --- | --- | --- |
+| Ripht's own code | MIT | `LICENSE` |
+| Code derived from php-src | PHP License 3.01 | `LICENSE-PHP` |
+| `csrc/vendor/php-*/ps_title.c`, which php-src adopted from PostgreSQL | PostgreSQL License | the file's own header |

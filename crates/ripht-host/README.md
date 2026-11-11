@@ -57,7 +57,7 @@ only during `pre_exec`, and closed on every successful or failed spawn path.
 
 The CLI inspects and serves a runtime bundle; it does not produce one. Building
 a bundle is the job of whatever tool composes the PHP prefix, and `ripht`
-accepts any bundle that satisfies the contract below rather than recognising a
+accepts any bundle that satisfies the contract below rather than recognizing a
 particular producer.
 
 ```bash
@@ -292,3 +292,8 @@ RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps
 ```bash
 cargo check --locked --examples
 ```
+
+## License
+
+`MIT AND PHP-3.01`: MIT (`LICENSE`) covers Ripht's own code, and the PHP
+License 3.01 (`LICENSE-PHP`) the code derived from php-src.

@@ -1,7 +1,7 @@
 /* php-cli's own functions (sapi/cli/php_cli.c `additional_functions`): `dl`,
  * and the process title over php-src's ps_title.c. The function bodies follow
  * sapi/cli/php_cli_process_title.c, under the PHP License 3.01
- * (vendor/LICENSE.PHP-3.01). vendor/php-8.4 and vendor/php-8.5 hold
+ * (../LICENSE-PHP). vendor/php-8.4 and vendor/php-8.5 hold
  * sapi/cli/ps_title.{c,h} from php-src's php-8.4.27 and php-8.5.12 tags,
  * unchanged. */
 
