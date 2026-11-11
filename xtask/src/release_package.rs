@@ -604,7 +604,7 @@ fn licensing(
     for (license, phrase, text) in PORTION_LICENSES {
         let under = directories
             .iter()
-            .filter(|(expression, _)| expression.split(" AND ").any(|id| id == license))
+            .filter(|(expression, _)| carries(expression, license))
             .map(|(_, directory)| directory.clone())
             .collect::<Vec<_>>();
         portions.push(Portion {
@@ -631,6 +631,11 @@ fn licensing(
         ],
         portions,
     })
+}
+
+/// Whether an SPDX `expression` of licenses joined by `AND` carries `license`.
+fn carries(expression: &str, license: &str) -> bool {
+    expression.split(" AND ").any(|id| id == license)
 }
 
 /// The files under `src/` or `csrc/` in `directories` at `commit` whose text
@@ -1218,6 +1223,14 @@ mod tests {
             .unwrap()
             .is_empty()
         );
+    }
+
+    #[test]
+    fn an_expression_carries_each_license_it_joins() {
+        assert!(carries("MIT AND PostgreSQL AND PHP-3.01", "PostgreSQL"));
+        assert!(carries("MIT", "MIT"));
+        assert!(!carries("MIT", "PHP-3.01"));
+        assert!(!carries("MIT AND PHP-3.01", "PHP"));
     }
 
     #[test]
