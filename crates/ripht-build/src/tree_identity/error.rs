@@ -8,6 +8,7 @@ use thiserror::Error;
 
 /// Why a path or path component is refused.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum PathRefusal {
     /// The path has no bytes.
     Empty,
@@ -90,6 +91,7 @@ impl fmt::Display for UnsupportedKind {
 
 /// Which bound in `TreeLimits` an input exceeded.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum TreeLimit {
     /// `max_entries`.
     Entries,
