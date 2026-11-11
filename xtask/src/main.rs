@@ -360,6 +360,17 @@ fn run_cargo(directory: &Path, args: &[&str]) -> DynResult<()> {
 }
 
 fn run_minimal_consumer_matrix(workspace: &Path) -> DynResult<()> {
+    // The consumer resolves from its own lock; the offline checks below need
+    // its packages downloaded, not only the workspace's.
+    run_cargo(
+        workspace,
+        &[
+            "fetch",
+            "--locked",
+            "--manifest-path",
+            MINIMAL_CONSUMER_MANIFEST,
+        ],
+    )?;
     let manifest = workspace.join(MINIMAL_CONSUMER_MANIFEST);
     let target = workspace.join(DOCS_CHECK_TARGET_DIR);
     let matrix: &[(&str, &[&str], &[&str])] = &[
