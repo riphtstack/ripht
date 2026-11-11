@@ -1,0 +1,90 @@
+ext-iconv:
+  type: php-extension
+  depends@unix: []
+  depends@windows:
+    - libiconv-win
+  php-extension:
+    arg-type@unix: with
+    arg-type@windows: with
+libxml2:
+  type: library
+  artifact:
+    source:
+      type: ghtagtar
+      repo: GNOME/libxml2
+      match: v2\.\d+\.\d+$
+    metadata:
+      license-files: [Copyright]
+      license: MIT
+  depends@unix:
+    - zlib
+    - xz
+  depends@windows:
+    - zlib
+    - libiconv-win
+  headers:
+    - libxml2
+  pkg-configs:
+    - libxml-2.0
+  static-libs@windows:
+    - libxml2s.lib
+    - libxml2_a.lib
+xz:
+  type: library
+  artifact:
+    source:
+      type: ghrel
+      repo: tukaani-project/xz
+      match: xz.+\.tar\.xz
+      prefer-stable: true
+    metadata:
+      license-files: [COPYING]
+      license: 0BSD
+  depends@unix: []
+  headers@unix:
+    - lzma
+  headers@windows:
+    - lzma
+    - lzma.h
+  pkg-configs:
+    - liblzma
+  static-libs@unix:
+    - liblzma.a
+  static-libs@windows:
+    - lzma.lib
+    - liblzma_a.lib
+postgresql:
+  type: library
+  artifact:
+    source:
+      type: ghtagtar
+      repo: postgres/postgres
+      match: REL_18_\d+
+    metadata:
+      license-files: ['@/postgresql.txt']
+      license: PostgreSQL
+  depends@unix:
+    - libxml2
+    - openssl
+    - zlib
+    - libedit
+  depends@windows:
+    - openssl
+    - zlib
+  suggests@unix:
+    - icu
+    - libxslt
+    - ldap
+    - zstd
+  pkg-configs:
+    - libpq
+  static-libs@windows:
+    - libpq.lib
+    - libpgport.lib
+    - libpgcommon.lib
+  tools@windows:
+    - python-win
+    - meson
+    - ninja
+    - winflexbison
+    - strawberry-perl

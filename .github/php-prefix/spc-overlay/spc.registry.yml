@@ -1,0 +1,6 @@
+name: ripht-system-iconv
+package:
+  config:
+    - pkg/system-iconv.yml
+  classes:
+    Ripht\SpcOverlay\libxml2: src/libxml2.php

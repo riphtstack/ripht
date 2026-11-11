@@ -10,8 +10,17 @@ platform=$1
 pin=$2
 run_id=$(cat .github/prefix-run-id)
 head_sha=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id" --jq .head_sha)
-# The paths the PHP prefix workflow rebuilds on.
-if ! git diff --quiet "$head_sha" HEAD -- .github/php-prefix .github/workflows/php-prefix.yml crates/ripht-build crates/ripht-runtime-manifest; then
+# The paths the PHP prefix workflow rebuilds on (its on.push.paths).
+staging_inputs=(
+  ".github/php-prefix/**"
+  ".github/workflows/php-prefix.yml"
+  ".github/scripts/build-php-prefix.sh"
+  "crates/ripht-build/src/**"
+  "crates/ripht-build/Cargo.toml"
+  "crates/ripht-runtime-manifest/src/**"
+  "crates/ripht-runtime-manifest/Cargo.toml"
+)
+if ! git diff --quiet "$head_sha" HEAD -- "${staging_inputs[@]}"; then
   echo "PHP prefix run $run_id built $head_sha; its staging inputs have changed since. Name a newer run in .github/prefix-run-id."
   exit 1
 fi

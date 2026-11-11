@@ -25,6 +25,7 @@ mod beta_package;
 mod nginx_proxy;
 mod php_runtime;
 mod php_security_floor;
+mod prefix_check;
 mod provider_rebuild;
 mod release_package;
 
@@ -71,6 +72,8 @@ struct Cli {
 enum Task {
     /// Build deterministic source-pinned PHP beta archives.
     PackageBeta(beta_package::PackageBeta),
+    /// Refuse a PHP prefix artifact that carries GNU libiconv.
+    CheckPrefix(prefix_check::CheckPrefix),
     /// Validate every production crate from the cohesive workspace root.
     CheckWorkspace,
     /// Prove early HTTP completion while PHP retains its worker lease.
@@ -226,6 +229,7 @@ fn main() {
 fn run(cli: Cli) -> DynResult<()> {
     match cli.command {
         Task::PackageBeta(args) => beta_package::run(args),
+        Task::CheckPrefix(args) => prefix_check::run(args),
         Task::CheckWorkspace => run_check_workspace(),
         Task::FinishHttp(args) => run_finish_http(args),
         Task::NginxProxy(args) => nginx_proxy::run(args),

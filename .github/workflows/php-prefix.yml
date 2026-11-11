@@ -1,27 +1,28 @@
 name: PHP prefix
 
 # Builds one static PHP prefix per platform and PHP branch from the tracked
-# recipes in .github/php-prefix and uploads it with its link plan, build lock,
-# and license notices. static-php-cli runs from source on a patched PHP; its own
-# setup-runtime PHP is never used.
+# recipes in .github/php-prefix through .github/scripts/build-php-prefix.sh and
+# uploads it with its link plan, build lock, license notices, and the
+# static-php-cli overlay that links the system iconv. static-php-cli runs from
+# source on a patched PHP; its own setup-runtime PHP is never used.
 
 on:
   push:
     branches: [ci/release-prefixes]
     # A prefix changes only with its recipe, this workflow, or the staging code.
+    # .github/scripts/prefix-artifact.sh checks a prefix run against the same list.
     paths:
       - ".github/php-prefix/**"
       - ".github/workflows/php-prefix.yml"
-      - "crates/ripht-build/**"
-      - "crates/ripht-runtime-manifest/**"
+      - ".github/scripts/build-php-prefix.sh"
+      - "crates/ripht-build/src/**"
+      - "crates/ripht-build/Cargo.toml"
+      - "crates/ripht-runtime-manifest/src/**"
+      - "crates/ripht-runtime-manifest/Cargo.toml"
   workflow_dispatch:
 
 permissions:
   contents: read
-
-env:
-  # static-php-cli v3 has no release tag; the source is pinned by commit.
-  SPC_SHA: 47643b0d7cb79e875d82b77706671ea1cdfcc3c4
 
 jobs:
   prefix:
@@ -41,6 +42,10 @@ jobs:
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
+
+      # static-php-cli v3 has no release tag; the source is pinned by commit.
+      - name: Read the static-php-cli pin
+        run: echo "SPC_SHA=$(cat .github/php-prefix/spc-sha)" >> "$GITHUB_ENV"
 
       - name: Check out static-php-cli
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -71,40 +76,14 @@ jobs:
           php -r 'exit(version_compare(PHP_VERSION, $argv[1], ">=") ? 0 : 1);' "$floor" || { php -v; echo "PHP $floor or newer is required to run static-php-cli"; exit 1; }
           php -v
 
-      - name: Install static-php-cli dependencies
-        working-directory: spc
-        run: composer install --no-dev --no-interaction --no-progress
-
-      - name: Build ripht-prefix
-        run: cargo build --locked --release -p ripht-build --features cli --bin ripht-prefix
-
       - name: Restore static-php-cli downloads
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: spc/downloads
           key: spc-downloads-${{ matrix.platform }}-${{ matrix.branch }}-${{ env.SPC_SHA }}-${{ hashFiles(env.RECIPE) }}
 
-      - name: Fetch source overrides
-        run: |
-          mkdir -p "$RUNNER_TEMP/sources" "$RUNNER_TEMP/staging"
-          args=()
-          while read -r name location; do
-            curl -fsSL --retry 3 -o "$RUNNER_TEMP/sources/$name.archive" "$location"
-            args+=(--source "$name=$RUNNER_TEMP/sources/$name.archive")
-          done < <(jq -r '.source_overrides | to_entries[] | "\(.key) \(.value.location)"' "$RECIPE")
-          target/release/ripht-prefix craft --recipe "$RECIPE" --staging "$RUNNER_TEMP/staging" "${args[@]}" > spc/craft.yml
-          cat spc/craft.yml
-
-      - name: Build PHP
-        working-directory: spc
-        run: |
-          if [ "$RUNNER_OS" = Linux ]; then
-            # env.ini defaults Linux to static musl. A glibc prefix names its target
-            # and keeps the native GCC toolchain, whose C++ runtime is libstdc++.
-            export SPC_TARGET=native-native-gnu
-            export SPC_TOOLCHAIN='StaticPHP\Toolchain\GccNativeToolchain'
-          fi
-          php bin/spc craft craft.yml --no-interaction
+      - name: Build the prefix
+        run: .github/scripts/build-php-prefix.sh --recipe "$RECIPE" --spc spc --work "$RUNNER_TEMP/work" --out "$RUNNER_TEMP/out"
 
       - name: Save static-php-cli downloads
         if: always()
@@ -113,57 +92,11 @@ jobs:
           path: spc/downloads
           key: spc-downloads-${{ matrix.platform }}-${{ matrix.branch }}-${{ env.SPC_SHA }}-${{ hashFiles(env.RECIPE) }}
 
-      - name: Stage the prefix
-        run: |
-          version=$(jq -r '."spc-version"' spc/buildroot/build-manifest.json)
-          source_sha256=$(git -C spc archive --format=tar HEAD | shasum -a 256 | cut -d' ' -f1)
-          if [ "$RUNNER_OS" = macOS ]; then
-            platform_args=(--compiler "$(xcrun -f clang)" --sdk "$(xcrun --show-sdk-path)")
-          else
-            # The platform identity refuses a symlinked compiler; static-php-cli builds with gcc.
-            platform_args=(--compiler "$(readlink -f "$(command -v gcc)")")
-          fi
-          mkdir -p out
-          target/release/ripht-prefix stage --recipe "$RECIPE" --workspace spc \
-            --provider-version "$version" --provider-source-commit "$(git -C spc rev-parse HEAD)" \
-            --provider-source-sha256 "$source_sha256" \
-            "${platform_args[@]}" --out "out/php" > out/stage.json
-          cat out/stage.json
-
-      - name: Export licenses and LGPL sources
-        working-directory: spc
-        run: |
-          artifacts=$(jq -r '[.build_lock.artifacts[].name] | join(",")' ../out/stage.json)
-          php bin/spc dump-license "$artifacts" --no-interaction --dump-dir ../out/licenses
-          # php-src bundles code under its own licenses; each file keeps its path, with + for /.
-          (cd source/php-src && find . -type f \( -iname 'LICEN[CS]E*' -o -iname 'COPYING*' -o -name NOTICE \) -not -path '*/tests/*' | sort) |
-            while read -r path; do
-              cp "source/php-src/$path" "../out/licenses/php-src+$(printf '%s' "${path#./}" | tr / +)"
-            done
-          # The exact source archives of php-src and of every LGPL library, found by their locked digest.
-          mkdir ../out/sources
-          jq -r '.artifacts | to_entries[] | select(.key == "php-src" or (.value.license | test("LGPL"))) | .key' ../out/licenses/SUMMARY.json |
-            while read -r name; do
-              sha=$(jq -r --arg name "$name" '.build_lock.artifacts[] | select(.name == $name) | .sha256' ../out/stage.json)
-              file=$(find downloads -type f -exec shasum -a 256 {} + | awk -v sha="$sha" '$1 == sha { print $2; exit }')
-              [ -n "$file" ] || { echo "no download of $name has sha256 $sha"; exit 1; }
-              cp "$file" ../out/sources/
-            done
-          ls -l ../out/sources
-
-      - name: Package
-        run: |
-          version=$(jq -r .php_version "$RECIPE")
-          name="php-prefix-${{ matrix.platform }}-$version"
-          tar -czf "$name.tar.gz" -C out php licenses sources stage.json
-          shasum -a 256 "$name.tar.gz" | tee "$name.tar.gz.sha256"
-          echo "NAME=$name" >> "$GITHUB_ENV"
-
       - name: Upload the prefix
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: ${{ env.NAME }}
           path: |
-            ${{ env.NAME }}.tar.gz
-            ${{ env.NAME }}.tar.gz.sha256
+            ${{ runner.temp }}/work/${{ env.NAME }}.tar.gz
+            ${{ runner.temp }}/work/${{ env.NAME }}.tar.gz.sha256
           if-no-files-found: error
