@@ -3831,6 +3831,16 @@ mod activation_tests {
         }
     }
 
+    /// Runs a captured executable once, outside any deadline: macOS scans each
+    /// newly written executable on its first exec, one at a time across the
+    /// machine, which takes seconds under load.
+    fn first_exec(executable: &PrivateExecutable, argument: &str) {
+        std::process::Command::new(executable.path())
+            .arg(argument)
+            .output()
+            .unwrap();
+    }
+
     #[test]
     fn private_probe_executes_captured_bytes_after_source_replacement() {
         let root = tempfile::tempdir().unwrap();
@@ -3904,9 +3914,10 @@ mod activation_tests {
     fn private_probe_enforces_deadline_and_output_limit() {
         let root = tempfile::tempdir().unwrap();
         let sleeper = root.path().join("sleeper");
-        fs::write(&sleeper, b"#!/bin/sh\nsleep 10").unwrap();
+        fs::write(&sleeper, b"#!/bin/sh\nsleep \"${1:-10}\"").unwrap();
         fs::set_permissions(&sleeper, fs::Permissions::from_mode(0o500)).unwrap();
         let sleeper = PrivateExecutable::capture(&sleeper, None).unwrap();
+        first_exec(&sleeper, "0");
         let bounded = StaticPhpCliProbeExecution::new(
             Duration::from_millis(50),
             Duration::from_millis(50),
@@ -3929,6 +3940,7 @@ mod activation_tests {
         .unwrap();
         fs::set_permissions(&noisy, fs::Permissions::from_mode(0o500)).unwrap();
         let noisy = PrivateExecutable::capture(&noisy, None).unwrap();
+        first_exec(&noisy, "");
         let output_bounded =
             StaticPhpCliProbeExecution::new(Duration::from_secs(2), Duration::from_millis(50), 64)
                 .unwrap();

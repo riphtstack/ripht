@@ -1861,6 +1861,20 @@ mod tests {
         (root, compiler, sdk)
     }
 
+    /// Captures the fixture tools and runs the private compiler once, outside
+    /// any deadline: macOS scans each newly written executable on its first
+    /// exec, one at a time across the machine, which takes seconds under load.
+    fn macos_tools(compiler: &Path, sdk: &Path) -> StaticPhpCliPlatformTools {
+        let tools = StaticPhpCliPlatformTools::macos(compiler, sdk).unwrap();
+        let PlatformToolKind::MacOs { compiler, .. } = &tools.kind else {
+            panic!("expected macOS tools");
+        };
+        std::process::Command::new(compiler.path())
+            .output()
+            .unwrap();
+        tools
+    }
+
     fn sdk_fixture(path: &Path) {
         fs::create_dir_all(path.join("System/Library/CoreServices")).unwrap();
         fs::write(path.join("SDKSettings.json"), b"json").unwrap();
@@ -2148,8 +2162,13 @@ mod tests {
             StaticPhpCliPlatformError::ToolPathNotAbsolute { .. }
         ));
 
+        // Inside a private directory: capture refuses a parent that changes
+        // while it is opened, and the shared temporary directory changes
+        // whenever another process creates an entry in it.
         let root = tempfile::tempdir().unwrap();
-        let directory_error = StaticPhpCliPlatformTools::linux(root.path()).unwrap_err();
+        let directory = root.path().join("compiler");
+        fs::create_dir(&directory).unwrap();
+        let directory_error = StaticPhpCliPlatformTools::linux(directory).unwrap_err();
         assert!(matches!(
             directory_error,
             StaticPhpCliPlatformError::UnsafeInput { .. }
@@ -2159,7 +2178,7 @@ mod tests {
     #[tokio::test]
     async fn macos_identity_changes_with_sdk_content() {
         let (root, compiler, sdk) = macos_fixture();
-        let tools = StaticPhpCliPlatformTools::macos(&compiler, &sdk).unwrap();
+        let tools = macos_tools(&compiler, &sdk);
         let first = collect_static_php_cli_platform_inputs(&macos_target(), &tools, &execution())
             .await
             .unwrap();
@@ -2200,7 +2219,7 @@ mod tests {
         let (_root, compiler, sdk) = macos_fixture();
         fs::write(sdk.join("usr/lib/libReplacement.tbd"), b"replacement").unwrap();
         symlink("libSystem.tbd", sdk.join("usr/lib/libAlias.tbd")).unwrap();
-        let tools = StaticPhpCliPlatformTools::macos(&compiler, &sdk).unwrap();
+        let tools = macos_tools(&compiler, &sdk);
         let first = collect_static_php_cli_platform_inputs(&macos_target(), &tools, &execution())
             .await
             .unwrap();
@@ -2228,7 +2247,7 @@ mod tests {
     async fn macos_identity_rejects_a_symlink_outside_the_sdk() {
         let (_root, compiler, sdk) = macos_fixture();
         symlink("../../../outside", sdk.join("usr/lib/libEscape.tbd")).unwrap();
-        let tools = StaticPhpCliPlatformTools::macos(&compiler, &sdk).unwrap();
+        let tools = macos_tools(&compiler, &sdk);
 
         let error = collect_static_php_cli_platform_inputs(&macos_target(), &tools, &execution())
             .await
@@ -2251,7 +2270,7 @@ mod tests {
 
         let error = collect_static_php_cli_platform_inputs(
             &macos_target(),
-            &StaticPhpCliPlatformTools::macos(compiler, sdk).unwrap(),
+            &macos_tools(&compiler, &sdk),
             &execution(),
         )
         .await
@@ -2275,7 +2294,7 @@ mod tests {
 
         let error = collect_static_php_cli_platform_inputs(
             &macos_target(),
-            &StaticPhpCliPlatformTools::macos(compiler, sdk).unwrap(),
+            &macos_tools(&compiler, &sdk),
             &execution(),
         )
         .await
@@ -2289,7 +2308,7 @@ mod tests {
     #[tokio::test]
     async fn source_replacement_after_construction_cannot_change_execution() {
         let (root, compiler, sdk) = macos_fixture();
-        let tools = StaticPhpCliPlatformTools::macos(&compiler, &sdk).unwrap();
+        let tools = macos_tools(&compiler, &sdk);
         write_executable(&compiler, b"#!/bin/sh\nprintf /foreign/compiler-rt\n");
 
         let inputs = collect_static_php_cli_platform_inputs(&macos_target(), &tools, &execution())
