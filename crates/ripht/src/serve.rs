@@ -1193,6 +1193,24 @@ pub enum ServeErrorKind {
     Extensions,
 }
 
+impl ServeErrorKind {
+    /// Returns whether the runtime bundle could not produce a worker command;
+    /// every other kind fails validating the application or starting the host.
+    #[must_use]
+    pub fn is_worker_command_failure(self) -> bool {
+        match self {
+            Self::RuntimeBundle | Self::RuntimePathNotUtf8 => true,
+            Self::MissingBindAddress
+            | Self::Application
+            | Self::RuntimeIdentityMismatch
+            | Self::Resolver
+            | Self::AvailableParallelism
+            | Self::Host
+            | Self::Extensions => false,
+        }
+    }
+}
+
 impl fmt::Display for ServeError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(&self.message)
@@ -1461,6 +1479,25 @@ mod tests {
         ));
         let address = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
         assert_eq!(required_address(Some(address)).unwrap(), address);
+    }
+
+    #[test]
+    fn only_runtime_bundle_kinds_are_worker_command_failures() {
+        let kinds = [
+            (ServeErrorKind::MissingBindAddress, false),
+            (ServeErrorKind::Application, false),
+            (ServeErrorKind::RuntimeIdentityMismatch, false),
+            (ServeErrorKind::RuntimePathNotUtf8, true),
+            (ServeErrorKind::Resolver, false),
+            (ServeErrorKind::RuntimeBundle, true),
+            (ServeErrorKind::AvailableParallelism, false),
+            (ServeErrorKind::Host, false),
+            (ServeErrorKind::Extensions, false),
+        ];
+
+        for (kind, expected) in kinds {
+            assert_eq!(kind.is_worker_command_failure(), expected, "{kind:?}");
+        }
     }
 
     /// The refusal comes from a real `ServerBuilder::start`: `RouteMountError`

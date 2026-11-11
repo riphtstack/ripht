@@ -20,7 +20,7 @@ use ripht::config::{ConfigBuilder, ConfigOverrides, RiphtConfig};
 use ripht::extension::RegisteredExtensions;
 use ripht::host::{FactReceiveError, FactSubscriber, HostFact, RequestCompletion};
 use ripht::runtime::{BuiltExtensions, RuntimeProfileMetadata};
-use ripht::{ServeBuilder, ServeError, ServeErrorKind, ServerControl};
+use ripht::{ServeBuilder, ServeError, ServerControl};
 use serde::Serialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tracing_subscriber::EnvFilter;
@@ -778,20 +778,13 @@ fn probe_application(
 /// Places a refused probe server start in the phase that failed: the runtime
 /// bundle could not produce a worker command, or a worker never became ready.
 fn probe_startup_failure(error: ServeError) -> ProbeFailure {
-    let (phase, failure) = match error.kind() {
-        ServeErrorKind::RuntimeBundle | ServeErrorKind::RuntimePathNotUtf8 => (
+    let (phase, failure) = if error.kind().is_worker_command_failure() {
+        (
             ProbePhase::WorkerCommand,
             "PHP worker command is unavailable",
-        ),
-        ServeErrorKind::MissingBindAddress
-        | ServeErrorKind::Application
-        | ServeErrorKind::RuntimeIdentityMismatch
-        | ServeErrorKind::Resolver
-        | ServeErrorKind::AvailableParallelism
-        | ServeErrorKind::Host
-        | ServeErrorKind::Extensions => (ProbePhase::WorkerStartup, "PHP worker startup failed"),
-        // `ServeErrorKind` is non-exhaustive; a kind added later is a startup failure.
-        _ => (ProbePhase::WorkerStartup, "PHP worker startup failed"),
+        )
+    } else {
+        (ProbePhase::WorkerStartup, "PHP worker startup failed")
     };
 
     ProbeFailure::new(phase, format!("{failure}: {error}"))
