@@ -151,9 +151,11 @@ truncation through `FunctionTrace::dropped`.
 | `serde` | yes | `TryFrom<serde_json::Value>` for `PhpValue` |
 | `http` | yes | `http`-crate interop (`WebRequest::from_http_parts`, `from_http_request`) |
 | `tracing` | no | Instrumentation via the `tracing` crate |
+| `tracer-test-hooks` | no | Test-only, for this crate's own tests: a hidden guard that lowers the tracer's interned-name ceiling. No stability promise |
+| `engine-test-hooks` | no | Test-only, for this crate's own tests: compiles engine test hooks into the C shim. No stability promise |
 
 `default = ["serde", "http"]`. Hosts that disable default features keep the
-full execution surface; they lose only the integrations above.
+full execution surface; they lose only the `serde` and `http` integrations.
 
 Final binaries that must preserve their own platform-specific archive ordering
 build with `RIPHT_PHP_SAPI_LINK_OWNER=consumer` (unset or `ripht` keeps the

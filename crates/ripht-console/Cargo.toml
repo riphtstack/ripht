@@ -10,6 +10,9 @@ homepage.workspace = true
 documentation = "https://docs.rs/ripht-console"
 keywords = ["terminal", "cli", "theme", "console", "ripht"]
 categories = ["command-line-interface"]
+# The standalone renderer is a test artifact: the repository builds and tests it, the package
+# ships the library only.
+exclude = ["src/bin/ripht-console-render.rs", "tests/standalone_renderer.rs"]
 
 [dependencies]
 # Pinned exactly: `facts::color_from` copies anstream's color precedence and cites these sources.

@@ -14,13 +14,20 @@ Run under the name `php` (`ripht runtime link-php DIR` makes `DIR/php`), it take
 
 `ripht run -S ADDR [-t ROOT] [ROUTER]` is php's development server on the Ripht host: it resolves requests as `php -S` does, runs `ROUTER` first when given, honors `PHP_CLI_SERVER_WORKERS`, and logs in php's format. `PHP_SAPI` is `cli`, not `cli-server`, and `-S` runs on macOS and Linux only.
 
-`ripht run` works on every platform. `serve`, `ext`, `doctor`, and `runtime` run a static-php-cli runtime generation, which exists on macOS and Linux only; elsewhere they refuse with the `unsupported_platform` error.
+`ripht run` is proven on macOS arm64 and Linux glibc x86_64; Windows is unproven on native hardware in this release. `serve`, `ext`, `doctor`, and `runtime` run a static-php-cli runtime generation, which exists on macOS and Linux only; elsewhere they refuse with the `unsupported_platform` error.
 
 ## Install
 
 Release tarballs for macOS arm64 and Linux glibc x86_64 hold `bin/ripht`, `bin/php -> ripht`, and the notices of everything linked into it.
 
 `cargo install ripht-cli --version =0.3.0-beta.1` builds against a static PHP prefix you provide: set `RIPHT_PHP_SAPI_PREFIX` to it, as the [`ripht-php-sapi`](https://docs.rs/ripht-php-sapi) README describes.
+
+## Features
+
+| Feature | Default | Effect |
+| --- | --- | --- |
+| `console` | yes | Registers the `"console"` duplex endpoint, so PHP under `ripht run` opens a [`ripht-console`](https://docs.rs/ripht-console) terminal session |
+| `test-support` | no | Test-only, for this crate's own tests: builds the `ripht-cli-test-worker` binary and adds a hidden `ripht runtime build --provider-pin` that replaces the reviewed provider pin. Never enable it in an installed `ripht` |
 
 ## Requirements
 
