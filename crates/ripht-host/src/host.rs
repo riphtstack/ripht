@@ -1201,9 +1201,11 @@ fn stop_listener(listener_stop: &Mutex<Option<ListenerStop>>, reason: ListenerSt
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .take();
+    // The reason goes first: the server task reads a listener that has ended
+    // with no reason waiting as a listener that stopped on its own.
     if let Some(stop) = stop {
-        let _ = stop.listener.send(());
         let _ = stop.supervisor.send(reason);
+        let _ = stop.listener.send(());
     }
 }
 

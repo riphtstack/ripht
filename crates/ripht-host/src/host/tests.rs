@@ -1,9 +1,11 @@
+use std::future::Future;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use tempfile::TempDir;
+use tokio::sync::oneshot::error::TryRecvError;
 use tokio::sync::{mpsc, watch};
 
 use super::{
@@ -68,6 +70,59 @@ fn request_deadline_overflow_releases_admission_permit() {
         Err(RuntimeError::DeadlineOverflow(crate::TimeoutPhase::Request))
     ));
     assert!(capacity.try_acquire().is_ok());
+}
+
+/// Records, at the moment the listener's stop wakes it, the stop reason the
+/// server task would read.
+struct ListenerWake {
+    supervisor: std::sync::Mutex<tokio::sync::oneshot::Receiver<super::ListenerStopReason>>,
+    seen: std::sync::Mutex<Option<Result<super::ListenerStopReason, TryRecvError>>>,
+}
+
+impl std::task::Wake for ListenerWake {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        let reason = self
+            .supervisor
+            .lock()
+            .expect("supervisor receiver")
+            .try_recv();
+
+        *self.seen.lock().expect("seen reason") = Some(reason);
+    }
+}
+
+/// The server task reads a listener that ends before a stop reason arrived as
+/// a failed listener, so the reason is delivered before the listener stops.
+#[test]
+fn a_stopped_listener_finds_its_stop_reason_delivered() {
+    let (listener, mut listener_stopped) = tokio::sync::oneshot::channel();
+    let (supervisor, supervisor_stopped) = tokio::sync::oneshot::channel();
+    let stop = std::sync::Mutex::new(Some(super::ListenerStop {
+        listener,
+        supervisor,
+    }));
+    let wake = Arc::new(ListenerWake {
+        supervisor: std::sync::Mutex::new(supervisor_stopped),
+        seen: std::sync::Mutex::new(None),
+    });
+    let waker = std::task::Waker::from(Arc::clone(&wake));
+
+    assert!(
+        std::pin::Pin::new(&mut listener_stopped)
+            .poll(&mut std::task::Context::from_waker(&waker))
+            .is_pending()
+    );
+
+    super::stop_listener(&stop, super::ListenerStopReason::Control);
+
+    assert_eq!(
+        *wake.seen.lock().expect("seen reason"),
+        Some(Ok(super::ListenerStopReason::Control))
+    );
 }
 
 #[test]
