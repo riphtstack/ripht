@@ -3,7 +3,7 @@
 //!
 //! Test policy only: its handler sleeps for the delay, then runs the floor's own
 //! `"signals"` handler. A subscription is acknowledged only after that sleep, so a
-//! test can hold the acknowledgement back past the moment PHP opens the endpoint,
+//! test can hold the acknowledgment back past the moment PHP opens the endpoint,
 //! whatever the thread timing, and prove what PHP does before it arrives.
 
 use std::thread;

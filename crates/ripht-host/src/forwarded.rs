@@ -220,11 +220,11 @@ fn mask_v6(prefix: u8) -> u128 {
 #[derive(Clone, Debug, Default)]
 pub struct TrustedProxies {
     networks: Vec<ProxyNetwork>,
-    honoured: BTreeSet<ForwardedHeader>,
+    honored: BTreeSet<ForwardedHeader>,
 }
 
 impl TrustedProxies {
-    /// Trusts `networks` to set exactly `honoured`.
+    /// Trusts `networks` to set exactly `honored`.
     ///
     /// Both halves are the caller's to state. Which headers a proxy product
     /// sets is deployment knowledge, and a header not named here is ignored
@@ -233,26 +233,26 @@ impl TrustedProxies {
     #[must_use]
     pub fn new(
         networks: impl IntoIterator<Item = ProxyNetwork>,
-        honoured: impl IntoIterator<Item = ForwardedHeader>,
+        honored: impl IntoIterator<Item = ForwardedHeader>,
     ) -> Self {
         Self {
             networks: networks.into_iter().collect(),
-            honoured: honoured.into_iter().collect(),
+            honored: honored.into_iter().collect(),
         }
     }
 
     /// Whether any peer is trusted at all.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.networks.is_empty() || self.honoured.is_empty()
+        self.networks.is_empty() || self.honored.is_empty()
     }
 
     fn trusts(&self, peer: IpAddr) -> bool {
         self.networks.iter().any(|network| network.contains(peer))
     }
 
-    fn honours(&self, header: ForwardedHeader) -> bool {
-        self.honoured.contains(&header)
+    fn honors(&self, header: ForwardedHeader) -> bool {
+        self.honored.contains(&header)
     }
 
     /// Rewrites a request to reflect what a trusted proxy reports.
@@ -388,7 +388,7 @@ impl TrustedProxies {
         headers: &'a HeaderMap,
         header: ForwardedHeader,
     ) -> Result<Option<&'a str>, RuntimeError> {
-        if !self.honours(header) {
+        if !self.honors(header) {
             return Ok(None);
         }
 

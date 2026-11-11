@@ -15,23 +15,23 @@ documentation = "https://docs.rs/ripht-php-sapi"
 links = "php"
 
 [dependencies]
-libc = "0.2"
+libc.workspace = true
 dunce = "1.0.5"
 serde_json = { workspace = true, optional = true }
-sha2 = "0.10"
-tracing = { version = "0.1", optional = true }
-thiserror = "2.0"
-http = { version = "1.4", optional = true }
+sha2.workspace = true
+tracing = { workspace = true, optional = true }
+thiserror.workspace = true
+http = { workspace = true, optional = true }
 memchr = "2.7"
 ripht-runtime-manifest.workspace = true
 
 [dev-dependencies]
-serde = { workspace = true }
-serde_json = { workspace = true }
+serde.workspace = true
+serde_json.workspace = true
 serde_bytes = "0.11"
 rmp-serde = "1"
 criterion = { version = "0.5", features = ["html_reports"] }
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-subscriber.workspace = true
 
 [[test]]
 name = "function_trace_sessions"

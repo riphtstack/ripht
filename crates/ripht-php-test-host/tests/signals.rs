@@ -1,7 +1,7 @@
 //! `test-host --signals` observes SIGINT and SIGTERM the way `ripht run` does.
 //! A signal sent as `$main` starts unwinds the run cooperatively, since
-//! `Runtime::run` holds the subscription's acknowledgement before `$main` runs;
-//! `--signals-subscribe-delay` holds that acknowledgement back past the moment
+//! `Runtime::run` holds the subscription's acknowledgment before `$main` runs;
+//! `--signals-subscribe-delay` holds that acknowledgment back past the moment
 //! PHP opens the endpoint, so a `$main` that ran without it would meet no
 //! subscriber and force the exit.
 //! Its `echo` endpoint can hold its end open after EOF, which keeps a cancelled
@@ -37,7 +37,7 @@ const SETTLE: Duration = Duration::from_millis(300);
 const SELF_SIGNAL_RUNS: usize = 50;
 
 /// The subscribe delay the self-signalling runs are repeated with, below the
-/// 250 ms `Runtime::run` waits for the acknowledgement.
+/// 250 ms `Runtime::run` waits for the acknowledgment.
 const SUBSCRIBE_DELAY: &str = "--signals-subscribe-delay=200";
 
 /// The line the self-signalling fixture's `onReap` prints.

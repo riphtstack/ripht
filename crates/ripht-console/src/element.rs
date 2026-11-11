@@ -49,7 +49,7 @@ pub enum Tone {
     Warn,
     /// Something that stopped the run.
     Error,
-    /// Incidental, de-emphasized text — rendered in the universal grey.
+    /// Incidental, de-emphasized text — rendered in the universal gray.
     Muted,
     /// An interactive prompt marker — the one tone that reads as the brand accent.
     Prompt,
@@ -126,7 +126,6 @@ impl Column {
     }
 
     /// An end-aligned column, for counts and sizes.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn aligned_end(label: impl Into<String>) -> Self {
         Self {
             label: flattened(label.into()),
@@ -966,8 +965,7 @@ impl Element {
     /// How this element reads, for the variants that carry an opinion about that.
     ///
     /// A heading or a table is neither good news nor bad, so this returns a value only for the
-    /// variants that carry a tone. Used by tests that check what output sounds like.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// variants that carry a tone.
     pub fn tone(&self) -> Option<Tone> {
         match self {
             Self::Status { tone, .. } | Self::Message { tone, .. } => Some(*tone),

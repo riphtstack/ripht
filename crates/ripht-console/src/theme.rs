@@ -20,13 +20,13 @@ use anstyle::{AnsiColor, Color, RgbColor, Style};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-/// The neutral grey that carries offered-not-asserted detail on a dark ground.
+/// The neutral gray that carries offered-not-asserted detail on a dark ground.
 const MUTED: RgbColor = RgbColor(0x88, 0x88, 0x88);
 /// The same weight, one step darker, for a light ground.
 const MUTED_DARK: RgbColor = RgbColor(0x6E, 0x6E, 0x6E);
-/// The xterm-256 grey nearest [`MUTED`] on a dark ground.
+/// The xterm-256 gray nearest [`MUTED`] on a dark ground.
 const MUTED_INDEXED_DARK: u8 = 244;
-/// The xterm-256 grey nearest [`MUTED_DARK`] on a light ground.
+/// The xterm-256 gray nearest [`MUTED_DARK`] on a light ground.
 const MUTED_INDEXED_LIGHT: u8 = 242;
 /// The largest accepted Unicode brand glyph, in UTF-8 bytes.
 ///
@@ -65,7 +65,7 @@ impl Ink {
 ///
 /// A tool supplies one of these; this crate holds no product identity of its
 /// own. The ladder is three rungs — [`Ink::Rule`], [`Ink::Mark`],
-/// [`Ink::Accent`] — given per ground and per color depth. The grey used for
+/// [`Ink::Accent`] — given per ground and per color depth. The gray used for
 /// muted detail, the dim/bold fallback at low depth, and the conventional
 /// semantic colors are universal and are not part of a brand.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

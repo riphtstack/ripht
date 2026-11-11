@@ -2327,11 +2327,11 @@ mod tests {
     /// Reads the `subscribed` frame from `peer`. The read is bounded so that a subscriber
     /// which never acknowledges fails the test instead of hanging the test binary; nothing
     /// in production waits here.
-    fn read_acknowledgement(peer: &mut UnixStream) {
+    fn read_acknowledgment(peer: &mut UnixStream) {
         use std::io::Read;
 
         peer.set_read_timeout(Some(Duration::from_secs(5)))
-            .expect("bound the acknowledgement read");
+            .expect("bound the acknowledgment read");
         let mut acknowledged = [0_u8; 64];
         let read = peer
             .read(&mut acknowledged)
@@ -2366,7 +2366,7 @@ mod tests {
         let serving = Arc::clone(&subscribers);
         let server = thread::spawn(move || serve_registered(&serving, &local, writer));
 
-        read_acknowledgement(&mut peer);
+        read_acknowledgment(&mut peer);
         let id = registered_id(&subscribers, fd).expect("a live subscriber is registered");
         drop(peer);
         server.join().expect("server");
@@ -2378,21 +2378,21 @@ mod tests {
     }
 
     /// A `subscribed` frame that cannot be written ends the subscription before it registers.
-    /// The acknowledgement goes to a socket whose send buffer is full, so the write fails
+    /// The acknowledgment goes to a socket whose send buffer is full, so the write fails
     /// while the socket's peer stays open: a subscriber registered despite that keeps its
     /// write side open, and the peer never reads end of stream. The read socket's peer stays
     /// open too, so such a subscriber would still be serving. The socket is handed over in
     /// blocking mode, as `DuplexSocket::into_std` hands it to production: on macOS a write
     /// with `MSG_DONTWAIT` blocks on such a socket unless the subscriber switched its mode.
     #[test]
-    fn a_subscriber_whose_acknowledgement_fails_is_never_registered() {
+    fn a_subscriber_whose_acknowledgment_fails_is_never_registered() {
         use std::io::Read;
 
         let (local, peer) = pair();
         let subscribers = SignalSubscribers::default();
-        let (writer, mut acknowledgements) = pair();
+        let (writer, mut acknowledgments) = pair();
         fill_send_buffer(&writer);
-        acknowledgements
+        acknowledgments
             .set_read_timeout(Some(Duration::from_secs(1)))
             .expect("bound the drain");
         let (returned, server) = finishes_within(Duration::from_secs(5), move || {
@@ -2400,30 +2400,30 @@ mod tests {
         });
         let mut drained = [0_u8; 4_096];
         let end = loop {
-            match acknowledgements.read(&mut drained) {
+            match acknowledgments.read(&mut drained) {
                 Ok(0) => break Ok(()),
                 Ok(_) => {}
                 Err(error) => break Err(error),
             }
         };
         drop(peer);
-        drop(acknowledgements);
+        drop(acknowledgments);
         server.join().expect("server");
 
         assert!(
             returned,
-            "a subscriber whose acknowledgement failed went on serving"
+            "a subscriber whose acknowledgment failed went on serving"
         );
         assert!(
             end.is_ok(),
-            "a subscriber whose acknowledgement failed stayed registered: {end:?}"
+            "a subscriber whose acknowledgment failed stayed registered: {end:?}"
         );
     }
 
     /// The `subscribed` frame is written under the list's lock, as `deliver` takes it, so a
-    /// signal frame never lands between the acknowledgement and the registration.
+    /// signal frame never lands between the acknowledgment and the registration.
     #[test]
-    fn the_acknowledgement_is_written_under_the_list_lock() {
+    fn the_acknowledgment_is_written_under_the_list_lock() {
         let subscribers = Arc::new(SignalSubscribers::default());
         use std::io::Read;
 
@@ -2442,7 +2442,7 @@ mod tests {
             "the subscription was acknowledged while the list was locked: {early:?}"
         );
         drop(held);
-        read_acknowledgement(&mut peer);
+        read_acknowledgment(&mut peer);
         let id = registered_id(&subscribers, fd).expect("a live subscriber is registered");
         drop(peer);
         server.join().expect("server");
@@ -2467,8 +2467,8 @@ mod tests {
         let server_a = thread::spawn(move || serve_registered(&serving_a, &local_a, writer_a));
         let server_b = thread::spawn(move || serve_registered(&serving_b, &local_b, writer_b));
 
-        read_acknowledgement(&mut peer_a);
-        read_acknowledgement(&mut peer_b);
+        read_acknowledgment(&mut peer_a);
+        read_acknowledgment(&mut peer_b);
         let a = registered_id(&subscribers, fd_a).expect("the first subscriber is registered");
         let b = registered_id(&subscribers, fd_b).expect("the second subscriber is registered");
         assert_ne!(a, b, "two subscribers share one id");

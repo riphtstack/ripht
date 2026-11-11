@@ -319,7 +319,7 @@ impl CliRequest {
     }
 
     /// Builds a `php -s <path>` command: the source as highlighted HTML,
-    /// coloured by the `highlight.*` settings.
+    /// colored by the `highlight.*` settings.
     ///
     /// # Errors
     ///
