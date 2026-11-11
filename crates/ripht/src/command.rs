@@ -1212,9 +1212,15 @@ fn executable_root() -> Option<PathBuf> {
 
 /// The `extension_dir` default for a release tarball or runtime bundle rooted
 /// at `root`: its `lib/php/extensions`. The compiled-in one names the build
-/// machine's prefix.
+/// machine's prefix. A canonical Windows root loses its `\\?\` prefix, which
+/// PHP cannot open.
 pub(crate) fn extension_dir(root: &Path) -> Result<String, CommandConfigError> {
-    root.join("lib/php/extensions")
+    #[cfg(windows)]
+    let root = dunce::simplified(root);
+
+    root.join("lib")
+        .join("php")
+        .join("extensions")
         .into_os_string()
         .into_string()
         .map_err(|_| CommandConfigError::NonUtf8ExtensionDir)
@@ -1394,12 +1400,25 @@ fn parse_trace_option(
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     #[test]
     fn the_extension_dir_is_lib_php_extensions_under_the_root() {
         assert_eq!(
             extension_dir(Path::new("/opt/ripht")),
             Ok("/opt/ripht/lib/php/extensions".to_string())
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_extension_dir_is_lib_php_extensions_under_a_plain_windows_root() {
+        for root in [r"C:\ripht", r"\\?\C:\ripht"] {
+            assert_eq!(
+                extension_dir(Path::new(root)),
+                Ok(r"C:\ripht\lib\php\extensions".to_string()),
+                "{root}"
+            );
+        }
     }
 
     #[cfg(unix)]

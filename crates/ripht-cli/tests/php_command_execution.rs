@@ -1163,3 +1163,34 @@ fn closing_stdin_ends_the_line_loop() {
         );
     }
 }
+
+/// Installed where the `extension_dir` default, the install root's
+/// `lib/php/extensions`, is not UTF-8, the command refuses to start rather than
+/// run without it. Linux allows such a directory name; macOS does not.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_install_root_that_is_not_utf8_refuses_to_start() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let directory = tempfile::tempdir().expect("fixture directory");
+    let root = directory.path().join(OsStr::from_bytes(b"root\xff"));
+    fs::create_dir_all(root.join("bin")).expect("install root");
+    fs::copy(ripht(), root.join("bin/php")).expect("installed binary");
+    std::os::unix::fs::symlink(&root, directory.path().join("root")).expect("link");
+
+    let output = run_bounded(
+        &directory.path().join("root/bin/php"),
+        &os(&["-r", "echo 'ran';"]),
+        None,
+        None,
+    );
+
+    assert_eq!(output.stdout, b"");
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("PHP extension directory path is not UTF-8"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_ne!(output.status.code(), Some(0));
+}

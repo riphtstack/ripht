@@ -4,18 +4,19 @@
 //! extracted by an `ApplicationCache`, and served from the extracted root
 //! after the source directory is deleted, so the response can only come from
 //! the bundle. The worker's `extension_dir` is the runtime bundle's
-//! `lib/php/extensions`.
+//! `lib/php/extensions` unless a `php.ini` sets one.
 
 use std::error::Error;
 use std::fs;
 use std::io::{self, Cursor};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use ripht::advanced::environment::EnvironmentBuilder;
 use ripht::app::RuntimeIdentity;
-use ripht::{App, RuntimeBundle};
+use ripht::environment::EnvironmentSource;
+use ripht::{App, ApplicationPlan, RuntimeBundle};
 use ripht_build::{
     ApplicationBundleBuilder, ApplicationBundleLimits, ApplicationCache, ExtractionDisposition,
 };
@@ -75,23 +76,44 @@ async fn run() -> Result<(), Box<dyn Error>> {
     cache.verify(extracted.id(), bundle.manifest())?;
 
     let fingerprint = write_runtime_bundle(&runtime_root, &std::env::current_exe()?)?;
-    let runtime_bundle = RuntimeBundle::load(&runtime_root)?;
     let runtime = RuntimeIdentity::new(PHP_VERSION, fingerprint)?;
-    let application =
-        App::discover(extracted.root())?.into_plan(EnvironmentBuilder::new().build(), runtime);
-    let server = ripht::serve(application, runtime_bundle)
+    let application = App::discover(extracted.root())?
+        .into_plan(EnvironmentBuilder::new().build(), runtime.clone());
+
+    serve_expecting(
+        application,
+        &runtime_root,
+        fs::canonicalize(&runtime_root)?.join("lib/php/extensions"),
+    )
+    .await?;
+
+    let ini_extensions = temp.path().join("ini-extensions");
+    let ini = temp.path().join("php.ini");
+    fs::write(
+        &ini,
+        format!("extension_dir=\"{}\"\n", ini_extensions.display()),
+    )?;
+    let mut environment = EnvironmentBuilder::new();
+    environment.add_values(EnvironmentSource::named("test"), [("PHPRC", &ini)])?;
+    let application = App::discover(extracted.root())?.into_plan(environment.build(), runtime);
+
+    serve_expecting(application, &runtime_root, ini_extensions).await
+}
+
+/// Serves `application` from the runtime bundle at `runtime_root` and expects
+/// the entrypoint to report `extension_dir` as `extension_dir`.
+async fn serve_expecting(
+    application: ApplicationPlan,
+    runtime_root: &Path,
+    extension_dir: PathBuf,
+) -> Result<(), Box<dyn Error>> {
+    let server = ripht::serve(application, RuntimeBundle::load(runtime_root)?)
         .bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))
         .start()
         .await?;
     let address = server.local_address();
     let control = server.control();
-
-    let expected = format!(
-        "bundle-serve-ok|{}",
-        fs::canonicalize(&runtime_root)?
-            .join("lib/php/extensions")
-            .display()
-    );
+    let expected = format!("bundle-serve-ok|{}", extension_dir.display());
 
     let operation = tokio::time::timeout(Duration::from_secs(5), async {
         let response = request(address, "/").await?;

@@ -18,7 +18,7 @@ default = ["app", "ast", "env", "run", "runtime"]
 app = ["env"]
 ast = ["dep:ripht-php-ast"]
 env = ["dep:ripht-app"]
-run = ["dep:ripht-php-sapi", "dep:libc"]
+run = ["dep:ripht-php-sapi", "dep:libc", "dep:dunce"]
 runtime = ["dep:ripht-runtime-manifest"]
 build = ["runtime", "dep:ripht-build"]
 process = ["dep:ripht-host"]
@@ -58,7 +58,7 @@ libc = { workspace = true, optional = true }
 nix = { workspace = true, optional = true, features = ["net", "socket"] }
 
 # The PHP-runtime floor's socket, standard-stream, process, and process-memory calls on
-# Windows. `dunce` turns a verbatim fork-boot path into one PHP can open.
+# Windows. `dunce` turns a verbatim fork-boot path or runtime root into one PHP can open.
 [target.'cfg(windows)'.dependencies]
 dunce = { version = "1.0.5", optional = true }
 socket2 = { workspace = true, optional = true }

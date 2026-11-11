@@ -237,10 +237,14 @@ pub fn run_application_worker() -> Result<(), ApplicationWorkerError> {
 ///
 /// Returns a typed SAPI configuration or worker lifecycle failure. Engine
 /// configuration and startup run inside the worker bootstrap, once the runtime
-/// bundle is known; a startup failure such as
+/// bundle is known. A configuration failure, a bundle root whose
+/// `lib/php/extensions` path is not UTF-8 among them, is returned as
+/// [`ApplicationWorkerErrorKind::Configure`] with its cause as the source; a
+/// startup failure such as
 /// [`SapiError::NativeFunctionCollision`](ripht_php_sapi::SapiError::NativeFunctionCollision)
 /// is returned as [`ApplicationWorkerErrorKind::Worker`], with the SAPI error
-/// in the source chain, and the host sees the worker exit before it is ready.
+/// in the source chain. Either way the host sees the worker exit before it is
+/// ready.
 pub fn run_application_worker_with(
     extensions: &RegisteredExtensions,
 ) -> Result<(), ApplicationWorkerError> {
@@ -311,7 +315,9 @@ pub fn run_application_worker_with(
 /// # Errors
 ///
 /// Returns [`ApplicationWorkerErrorKind::Environment`] when another thread
-/// already runs as the worker markers leave the environment, and
+/// already runs as the worker markers leave the environment,
+/// [`ApplicationWorkerErrorKind::Configure`] for a bundle root whose
+/// `lib/php/extensions` path is not UTF-8, and
 /// [`ApplicationWorkerErrorKind::Worker`] for every other failure: engine
 /// startup runs inside the worker bootstrap, so a start failure such as
 /// [`SapiError::NativeFunctionCollision`](ripht_php_sapi::SapiError::NativeFunctionCollision)
@@ -1234,22 +1240,36 @@ pub struct ApplicationWorkerError {
 }
 
 impl ApplicationWorkerError {
+    /// A configuration failure in the bootstrap is reported as
+    /// [`ApplicationWorkerErrorKind::Configure`], its cause the direct source.
     fn worker(error: ripht_php_worker::WorkerError) -> Self {
-        let configure = matches!(
-            &error,
-            ripht_php_worker::WorkerError::Bootstrap(source)
-                if matches!(
-                    source.downcast_ref(),
-                    Some(ApplicationWorkerBootstrapError::Configure(_))
-                )
-        );
+        let error = match error {
+            ripht_php_worker::WorkerError::Bootstrap(source) => {
+                match source.downcast::<ApplicationWorkerBootstrapError>() {
+                    Ok(bootstrap) => match *bootstrap {
+                        ApplicationWorkerBootstrapError::Configure(error) => {
+                            return Self::configure(error);
+                        }
+                        ApplicationWorkerBootstrapError::EngineConfig(error) => {
+                            return Self::configure(error);
+                        }
+                        bootstrap => ripht_php_worker::WorkerError::Bootstrap(Box::new(bootstrap)),
+                    },
+                    Err(source) => ripht_php_worker::WorkerError::Bootstrap(source),
+                }
+            }
+            error => error,
+        };
 
         Self {
-            kind: if configure {
-                ApplicationWorkerErrorKind::Configure
-            } else {
-                ApplicationWorkerErrorKind::Worker
-            },
+            kind: ApplicationWorkerErrorKind::Worker,
+            source: Box::new(error),
+        }
+    }
+
+    fn configure(error: impl Error + Send + Sync + 'static) -> Self {
+        Self {
+            kind: ApplicationWorkerErrorKind::Configure,
             source: Box::new(error),
         }
     }
@@ -1463,25 +1483,43 @@ mod tests {
 
     #[test]
     fn a_bootstrap_failure_keeps_its_configure_or_startup_kind() {
-        let kind = |error| {
+        let worker = |error| {
             ApplicationWorkerError::worker(ripht_php_worker::WorkerError::Bootstrap(Box::new(
                 error,
             )))
-            .kind()
         };
+        let sapi = worker(ApplicationWorkerBootstrapError::Configure(
+            ripht_php_sapi::SapiError::AlreadyConfigured,
+        ));
+        let command = worker(ApplicationWorkerBootstrapError::EngineConfig(
+            crate::command::CommandConfigError::NonUtf8ExtensionDir,
+        ));
+        let startup = worker(ApplicationWorkerBootstrapError::EngineStartup(
+            ripht_php_sapi::SapiError::AlreadyConfigured,
+        ));
 
+        assert_eq!(sapi.kind(), ApplicationWorkerErrorKind::Configure);
         assert_eq!(
-            kind(ApplicationWorkerBootstrapError::Configure(
+            sapi.to_string(),
+            format!(
+                "configuring the PHP worker: {}",
                 ripht_php_sapi::SapiError::AlreadyConfigured
-            )),
-            ApplicationWorkerErrorKind::Configure
+            )
         );
+        assert!(
+            Error::source(&sapi).is_some_and(|source| source.is::<ripht_php_sapi::SapiError>())
+        );
+        assert_eq!(command.kind(), ApplicationWorkerErrorKind::Configure);
         assert_eq!(
-            kind(ApplicationWorkerBootstrapError::EngineStartup(
-                ripht_php_sapi::SapiError::AlreadyConfigured
-            )),
-            ApplicationWorkerErrorKind::Worker
+            command.to_string(),
+            "configuring the PHP worker: PHP extension directory path is not UTF-8"
         );
+        assert!(
+            Error::source(&command)
+                .is_some_and(|source| source.is::<crate::command::CommandConfigError>())
+        );
+        assert_eq!(startup.kind(), ApplicationWorkerErrorKind::Worker);
+        assert!(startup.to_string().contains("starting the PHP engine"));
     }
 
     fn application_plan() -> ApplicationPlan {
