@@ -120,3 +120,10 @@ unicode-segmentation = "1"
 unicode-width = "0.2"
 windows-sys = "0.61.2"
 zip = { version = "8.6", default-features = false, features = ["deflate"] }
+
+# A runtime bundle load digests the whole worker executable, the `ripht` binary
+# itself in tests. Unoptimized and without CPU SHA instructions, SHA-256 takes
+# seconds per 100 MB, and a debug `ripht` is near 200 MB: most of a worker's
+# startup timeout.
+[profile.dev.package.sha2]
+opt-level = 3
