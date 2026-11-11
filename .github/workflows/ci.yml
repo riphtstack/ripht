@@ -82,7 +82,7 @@ jobs:
         run: .github/scripts/php-test-tools.sh
 
       - name: Refuse stale PHP pins
-        run: cargo run --locked -p xtask -- php-security-floor --check
+        run: cargo xtask php-security-floor --check
 
       - name: Format
         if: matrix.battery == 'full'

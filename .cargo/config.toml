@@ -12,4 +12,4 @@ MACOSX_DEPLOYMENT_TARGET = { value = "12.0", force = false }
 rustflags = ["-C", "target-feature=+crt-static"]
 
 [alias]
-xtask = "run --package xtask --"
+xtask = "run --locked --package xtask --"

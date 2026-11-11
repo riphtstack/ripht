@@ -27,4 +27,4 @@ jobs:
         run: rustup toolchain install 1.96.0 --profile minimal && rustup default 1.96.0
 
       - name: Compare the floor and pins with PHP's releases
-        run: cargo run --locked -p xtask -- php-security-floor --check
+        run: cargo xtask php-security-floor --check

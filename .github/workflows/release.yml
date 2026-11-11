@@ -28,6 +28,8 @@ env:
   # bindgen runs; a skipped check fails the build.
   RIPHT_REQUIRE_BINDGEN: "1"
   CARGO_ABOUT_VERSION: "0.9.3"
+  # The release check fails instead of skipping without Composer and PHPUnit.
+  RIPHT_REQUIRE_TOOLS: composer,phpunit
 
 jobs:
   ci:
