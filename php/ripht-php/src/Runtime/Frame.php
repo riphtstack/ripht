@@ -8,7 +8,7 @@ use Ripht\Native\ReactorFault;
 
 /**
  * The wire envelope for Rust-owned forking: the byte-identical `ripht-php-worker`
- * protocol v7 frame — `[u32 big-endian length][body]`. The body is the versioned
+ * protocol frame — `[u32 big-endian length][body]`. The body is the versioned
  * JSON of the init frame (parent → child) or the reply frame (child → parent); this
  * class owns only the framing, never the body's meaning (see {@see ProcessCodec}).
  *

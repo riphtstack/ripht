@@ -21,7 +21,7 @@ use Ripht\Native\Std as NativeStd;
  * BINDING NOTE — the dup always targets the PROCESS fd 0/1/2, and each host makes
  * those the right descriptors. A serve worker puts framed responses on a private
  * duplicate of its inherited stdout and `dup2`s the host's private application-stdout
- * fd onto fd 1, so `out()` binds application stdout and never the v7 framed transport
+ * fd onto fd 1, so `out()` binds application stdout and never the framed worker transport
  * (sharing that fd would interleave app bytes into response frames). See CONTRACT.md
  * § std streaming.
  */
