@@ -152,9 +152,7 @@ where
         &generations_path,
     )?;
 
-    let mut names = read_directory_names(&generations, &generations_path)?;
-
-    names.sort();
+    let names = read_directory_names(&generations, &generations_path)?;
 
     for name in &names {
         if name

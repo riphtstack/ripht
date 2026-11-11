@@ -63,9 +63,7 @@ pub(super) fn generation_ids(
     else {
         return Ok(Vec::new());
     };
-    let mut names = read_directory_names(&generations, &generations_path)?;
-
-    names.sort();
+    let names = read_directory_names(&generations, &generations_path)?;
 
     Ok(names
         .iter()
@@ -221,9 +219,7 @@ where
     let mut current_state = None;
 
     if let Some(generations) = &generations {
-        let mut names = read_directory_names(generations, &generations_path)?;
-
-        names.sort();
+        let names = read_directory_names(generations, &generations_path)?;
 
         for name in names {
             let Some(text) = name.to_str() else {

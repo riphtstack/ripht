@@ -21,7 +21,7 @@ use super::reader;
 use super::{
     GENERATIONS_DIRECTORY, RuntimeActivationMode, RuntimeGcOptions, RuntimeGenerationId,
     RuntimeGenerationSelector, RuntimeGenerationVerification, RuntimeStore, RuntimeStoreError,
-    RuntimeVerification, open_child_directory,
+    RuntimeVerification, open_child_directory, read_directory_names,
 };
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -245,6 +245,24 @@ fn a_crash_at_each_retirement_step_leaves_a_state_the_next_collection_finishes()
             "{step:?}"
         );
     }
+}
+
+/// Collection deletes and crashes in this order on every filesystem: APFS
+/// lists in hash order and tmpfs newest first.
+#[test]
+fn directory_names_are_listed_in_byte_order() {
+    let scratch = Scratch::new("order");
+    let created = ["worker", "prefix", "b", "a", "Z", ".retired", "10", "9"];
+    for name in created {
+        fs::write(scratch.path.join(name), b"").unwrap();
+    }
+    let directory = Dir::open_ambient_dir(&scratch.path, cap_std::ambient_authority()).unwrap();
+
+    let listed = read_directory_names(&directory, &scratch.path).unwrap();
+
+    let mut expected = created.map(std::ffi::OsString::from).to_vec();
+    expected.sort();
+    assert_eq!(listed, expected);
 }
 
 #[test]

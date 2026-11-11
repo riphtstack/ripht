@@ -813,8 +813,7 @@ where
             TRANSACTIONS_DIRECTORY.as_ref(),
             &transactions,
         )?;
-        let mut names = read_directory_names(&transactions_directory, &transactions)?;
-        names.sort();
+        let names = read_directory_names(&transactions_directory, &transactions)?;
 
         for name in names {
             let path = transactions.join(&name);
@@ -2270,8 +2269,7 @@ fn freeze_directory(
     depth: usize,
     entry_count: &mut usize,
 ) -> Result<(), RuntimePublicationStoreError> {
-    let mut names = read_directory_names(directory, path)?;
-    names.sort();
+    let names = read_directory_names(directory, path)?;
 
     for name in names {
         let entry_path = path.join(&name);
@@ -2472,6 +2470,7 @@ fn sync_cap_directory(directory: &Dir, path: &Path) -> Result<(), RuntimePublica
         .map_err(|source| io_error("sync directory", path, source))
 }
 
+/// The names in `directory`, in byte order on every filesystem.
 fn read_directory_names(
     directory: &Dir,
     path: &Path,
@@ -2495,6 +2494,7 @@ fn read_directory_names(
                 .file_name(),
         );
     }
+    names.sort();
 
     Ok(names)
 }
