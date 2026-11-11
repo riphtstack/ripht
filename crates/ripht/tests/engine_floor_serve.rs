@@ -290,6 +290,10 @@ async fn drive() -> Result<bool, Box<dyn Error>> {
             "stdin_in_a_serve_worker_reads_eof_immediately",
             stdin_in_a_serve_worker_reads_eof_immediately(address).await,
         ),
+        (
+            "extension_dir_is_the_runtime_bundles",
+            extension_dir_is_the_runtime_bundles(address, &fixture.runtime_root).await,
+        ),
     ] {
         match outcome {
             Ok(()) => println!("test {name} ... ok"),
@@ -429,6 +433,27 @@ async fn interrupt_and_terminate_stay_default_in_the_worker(address: SocketAddr)
     ensure(
         reported["sigint"] == "default" && reported["sigterm"] == "default",
         || format!("the worker's SIGINT/SIGTERM are not default: {reported}"),
+    )
+}
+
+/// Shared extensions load from the runtime bundle's `lib/php/extensions`, not
+/// the directory the PHP build compiled in.
+async fn extension_dir_is_the_runtime_bundles(
+    address: SocketAddr,
+    runtime_root: &Path,
+) -> CaseResult {
+    let (status, body) = get(address, "/?case=extension_dir").await?;
+    let expected = fs::canonicalize(runtime_root)?.join("lib/php/extensions");
+
+    ensure(
+        status == 200 && body == expected.as_os_str().as_encoded_bytes(),
+        || {
+            format!(
+                "extension_dir is {:?}, not {}",
+                String::from_utf8_lossy(&body),
+                expected.display()
+            )
+        },
     )
 }
 
@@ -631,6 +656,9 @@ switch ($_GET['case'] ?? '') {
         break;
     case 'ping':
         echo 'pong';
+        break;
+    case 'extension_dir':
+        echo ini_get('extension_dir');
         break;
     case 'open_then_fatal':
         $pair = ripht_fd_socketpair();

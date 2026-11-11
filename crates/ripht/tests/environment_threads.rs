@@ -3,8 +3,9 @@
 //!
 //! `remove_var` races any other thread reading the environment, so with a
 //! second thread running the worker refuses to start and the fork child refuses
-//! to boot, and the process title is not captured. Without the harness, `main` is the only thread until a case spawns
-//! one; each case runs in its own process.
+//! to boot, and the process title is not captured. Without the harness, `main`
+//! is the only thread until a case spawns one; each case runs in its own
+//! process.
 
 use std::process::{Command, ExitCode};
 use std::thread;
@@ -83,9 +84,9 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         Ok("worker-joined") => {
-            // macOS counts a joined thread until the kernel reaps it. The
-            // environment check runs first on every call, so a call after the
-            // first, which the engine refuses as configured, still exercises it.
+            // Linux and macOS count a joined thread until the kernel releases
+            // it. The environment check runs first on every call, ahead of
+            // the handshake that fails without a host.
             for _ in 0..500 {
                 set_worker_markers();
                 thread::spawn(|| {}).join().expect("the thread ends");

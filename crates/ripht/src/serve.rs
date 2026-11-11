@@ -15,6 +15,7 @@ use ripht_host::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::command::extension_dir;
 use crate::extension::RegisteredExtensions;
 use crate::extension::fingerprint::{self, LinkedNatives};
 
@@ -223,7 +224,8 @@ pub fn run_application_worker() -> Result<(), ApplicationWorkerError> {
 /// Runs the standard worker half of [`serve`] with registered extensions.
 ///
 /// Native PHP functions from `extensions` are registered before the engine
-/// starts, and the worker announces a fingerprint of the extensions that declare
+/// starts, `extension_dir` defaults to the runtime bundle's
+/// `lib/php/extensions`, and the worker announces a fingerprint of the extensions that declare
 /// [`Capability::PhpNative`](crate::extension::Capability::PhpNative) in its
 /// handshake. Build `extensions` with the same function the host binary uses, so
 /// both processes agree on what is linked: a host that expects a different set
@@ -234,7 +236,8 @@ pub fn run_application_worker() -> Result<(), ApplicationWorkerError> {
 /// # Errors
 ///
 /// Returns a typed SAPI configuration or worker lifecycle failure. Engine
-/// startup runs inside the worker bootstrap, so a startup failure such as
+/// configuration and startup run inside the worker bootstrap, once the runtime
+/// bundle is known; a startup failure such as
 /// [`SapiError::NativeFunctionCollision`](ripht_php_sapi::SapiError::NativeFunctionCollision)
 /// is returned as [`ApplicationWorkerErrorKind::Worker`], with the SAPI error
 /// in the source chain, and the host sees the worker exit before it is ready.
@@ -242,12 +245,7 @@ pub fn run_application_worker_with(
     extensions: &RegisteredExtensions,
 ) -> Result<(), ApplicationWorkerError> {
     let function_tracing = take_worker_markers()?;
-    // Explicit: a Swoole build gates its runtime on this SAPI name, so a new default must not reach it.
-    let config = ripht_php_sapi::SapiConfig::new()
-        .sapi_name("embed")
-        .function_tracing(function_tracing);
 
-    configure_worker_engine(config, extensions).map_err(ApplicationWorkerError::configure)?;
     ripht_php_worker::PhpWorker::new(|init: ApplicationWorkerInit| {
         let bundle = RuntimeBundle::load(init.runtime_root())?;
         let current = std::env::current_exe()?.canonicalize()?;
@@ -272,7 +270,14 @@ pub fn run_application_worker_with(
             metadata.php_version(),
             php_extensions,
         )?;
+        // Explicit: a Swoole build gates its runtime on this SAPI name, so a new default must not reach it.
+        let config = ripht_php_sapi::SapiConfig::new()
+            .sapi_name("embed")
+            .function_tracing(function_tracing)
+            .ini_default("extension_dir", extension_dir(bundle.root())?);
 
+        configure_worker_engine(config, extensions)
+            .map_err(ApplicationWorkerBootstrapError::Configure)?;
         ripht_php_sapi::RiphtSapi::start()?;
 
         Ok(ripht_php_worker::WorkerEngine { runtime })
@@ -293,7 +298,8 @@ pub fn run_application_worker_with(
 ///
 /// The worker bootstrap starts the engine through
 /// [`EngineProcess::start`](crate::advanced::extension::EngineProcess::start)
-/// with the `embed` SAPI name, which registers the entered set's native
+/// with the `embed` SAPI name and `extension_dir` defaulting to the runtime
+/// bundle's `lib/php/extensions`, which registers the entered set's native
 /// functions and ignores `SIGPIPE`. The handshake announces a fingerprint of the
 /// entered set, so the host's [`ServeBuilder::extensions`] must name the same
 /// set. After every request, before the host is told it is done, the runtime
@@ -350,7 +356,8 @@ pub fn run_application_worker_in(
         process.start(
             ripht_php_sapi::SapiConfig::new()
                 .sapi_name("embed")
-                .function_tracing(function_tracing),
+                .function_tracing(function_tracing)
+                .ini_default("extension_dir", extension_dir(bundle.root())?),
         )?;
 
         Ok(ripht_php_worker::WorkerEngine { runtime })
@@ -1231,16 +1238,22 @@ pub struct ApplicationWorkerError {
 }
 
 impl ApplicationWorkerError {
-    fn configure(error: ripht_php_sapi::SapiError) -> Self {
-        Self {
-            kind: ApplicationWorkerErrorKind::Configure,
-            source: Box::new(error),
-        }
-    }
-
     fn worker(error: ripht_php_worker::WorkerError) -> Self {
+        let configure = matches!(
+            &error,
+            ripht_php_worker::WorkerError::Bootstrap(source)
+                if matches!(
+                    source.downcast_ref(),
+                    Some(ApplicationWorkerBootstrapError::Configure(_))
+                )
+        );
+
         Self {
-            kind: ApplicationWorkerErrorKind::Worker,
+            kind: if configure {
+                ApplicationWorkerErrorKind::Configure
+            } else {
+                ApplicationWorkerErrorKind::Worker
+            },
             source: Box::new(error),
         }
     }
@@ -1299,6 +1312,7 @@ enum ApplicationWorkerBootstrapError {
     RuntimeBundle(RuntimeBundleError),
     Io(std::io::Error),
     RuntimeIdentity(ripht_php_worker::WorkerRuntimeIdentityError),
+    Configure(ripht_php_sapi::SapiError),
     EngineStartup(ripht_php_sapi::SapiError),
     EngineConfig(crate::command::CommandConfigError),
     #[cfg(all(
@@ -1322,6 +1336,7 @@ impl fmt::Display for ApplicationWorkerBootstrapError {
             Self::RuntimeIdentity(error) => {
                 write!(formatter, "validating runtime identity: {error}")
             }
+            Self::Configure(error) => write!(formatter, "configuring the PHP engine: {error}"),
             Self::EngineStartup(error) => write!(formatter, "starting the PHP engine: {error}"),
             Self::EngineConfig(error) => write!(formatter, "configuring the PHP engine: {error}"),
             #[cfg(all(
@@ -1345,6 +1360,7 @@ impl Error for ApplicationWorkerBootstrapError {
             Self::RuntimeBundle(error) => Some(error),
             Self::Io(error) => Some(error),
             Self::RuntimeIdentity(error) => Some(error),
+            Self::Configure(error) => Some(error),
             Self::EngineStartup(error) => Some(error),
             Self::EngineConfig(error) => Some(error),
             #[cfg(all(
@@ -1447,6 +1463,29 @@ mod tests {
             )
         );
         assert!(Error::source(&error).is_some());
+    }
+
+    #[test]
+    fn a_bootstrap_failure_keeps_its_configure_or_startup_kind() {
+        let kind = |error| {
+            ApplicationWorkerError::worker(ripht_php_worker::WorkerError::Bootstrap(Box::new(
+                error,
+            )))
+            .kind()
+        };
+
+        assert_eq!(
+            kind(ApplicationWorkerBootstrapError::Configure(
+                ripht_php_sapi::SapiError::AlreadyConfigured
+            )),
+            ApplicationWorkerErrorKind::Configure
+        );
+        assert_eq!(
+            kind(ApplicationWorkerBootstrapError::EngineStartup(
+                ripht_php_sapi::SapiError::AlreadyConfigured
+            )),
+            ApplicationWorkerErrorKind::Worker
+        );
     }
 
     fn application_plan() -> ApplicationPlan {

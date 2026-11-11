@@ -3,7 +3,8 @@
 //! The application is written to a directory, packed with `ripht-build`,
 //! extracted by an `ApplicationCache`, and served from the extracted root
 //! after the source directory is deleted, so the response can only come from
-//! the bundle.
+//! the bundle. The worker's `extension_dir` is the runtime bundle's
+//! `lib/php/extensions`.
 
 use std::error::Error;
 use std::fs;
@@ -85,10 +86,17 @@ async fn run() -> Result<(), Box<dyn Error>> {
     let address = server.local_address();
     let control = server.control();
 
+    let expected = format!(
+        "bundle-serve-ok|{}",
+        fs::canonicalize(&runtime_root)?
+            .join("lib/php/extensions")
+            .display()
+    );
+
     let operation = tokio::time::timeout(Duration::from_secs(5), async {
         let response = request(address, "/").await?;
 
-        if !response.ends_with(b"bundle-serve-ok") {
+        if !response.ends_with(expected.as_bytes()) {
             return Err(format!(
                 "unexpected HTTP response: {}",
                 String::from_utf8_lossy(&response)
@@ -119,6 +127,6 @@ fn write_application(root: &Path) -> io::Result<()> {
     )?;
     fs::write(
         root.join(ENTRYPOINT),
-        "<?php echo strtolower(strtoupper('BUNDLE-SERVE-OK'));",
+        "<?php echo strtolower(strtoupper('BUNDLE-SERVE-OK')), '|', ini_get('extension_dir');",
     )
 }

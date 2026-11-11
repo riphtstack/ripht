@@ -1124,7 +1124,8 @@ impl CommandStartup {
     /// # Errors
     ///
     /// Returns [`CommandConfigError`] for a path or directive that is not
-    /// UTF-8, or a `-d` with an empty name.
+    /// UTF-8, the `extension_dir` default included, or a `-d` with an empty
+    /// name.
     pub fn sapi_config(
         &self,
         php_binary: &Path,
@@ -1157,11 +1158,10 @@ impl CommandStartup {
             .retain(|(key, _)| !matches!(key.as_str(), "display_errors" | "log_errors"));
         // php-cli keeps PHP's own defaults for these, below php.ini.
         defaults.ini_defaults.clear();
-        // The compiled-in `extension_dir` names the build machine's prefix.
-        if let Some(extension_dir) = default_extension_dir() {
+        if let Some(root) = executable_root() {
             defaults
                 .ini_defaults
-                .push(("extension_dir".to_string(), extension_dir));
+                .push(("extension_dir".to_string(), extension_dir(&root)?));
         }
         let mut config = defaults
             .sapi_name("cli")
@@ -1197,21 +1197,27 @@ impl CommandStartup {
     }
 }
 
-/// `lib/php/extensions` beside the `bin` directory of the resolved executable,
-/// where a release tarball keeps shared extensions.
+/// The directory above the `bin` directory of the resolved executable: a
+/// release tarball's root.
 #[cfg(unix)]
-fn default_extension_dir() -> Option<String> {
+fn executable_root() -> Option<PathBuf> {
     let executable = std::fs::canonicalize(std::env::current_exe().ok()?).ok()?;
-    let root = executable.parent()?.parent()?;
-    root.join("lib/php/extensions")
-        .into_os_string()
-        .into_string()
-        .ok()
+    Some(executable.parent()?.parent()?.to_path_buf())
 }
 
 #[cfg(not(unix))]
-fn default_extension_dir() -> Option<String> {
+fn executable_root() -> Option<PathBuf> {
     None
+}
+
+/// The `extension_dir` default for a release tarball or runtime bundle rooted
+/// at `root`: its `lib/php/extensions`. The compiled-in one names the build
+/// machine's prefix.
+pub(crate) fn extension_dir(root: &Path) -> Result<String, CommandConfigError> {
+    root.join("lib/php/extensions")
+        .into_os_string()
+        .into_string()
+        .map_err(|_| CommandConfigError::NonUtf8ExtensionDir)
 }
 
 /// A PHP command's options that no engine configuration can take.
@@ -1226,6 +1232,8 @@ pub enum CommandConfigError {
     NonUtf8Directive,
     /// A `-d` directive names no setting.
     EmptyIniKey,
+    /// The default `extension_dir` path is not UTF-8.
+    NonUtf8ExtensionDir,
 }
 
 impl fmt::Display for CommandConfigError {
@@ -1235,6 +1243,7 @@ impl fmt::Display for CommandConfigError {
             Self::NonUtf8IniPath => "PHP ini path is not UTF-8",
             Self::NonUtf8Directive => "PHP ini directive is not UTF-8",
             Self::EmptyIniKey => "PHP ini key is empty",
+            Self::NonUtf8ExtensionDir => "PHP extension directory path is not UTF-8",
         })
     }
 }
@@ -1379,4 +1388,28 @@ fn parse_trace_option(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_extension_dir_is_lib_php_extensions_under_the_root() {
+        assert_eq!(
+            extension_dir(Path::new("/opt/ripht")),
+            Ok("/opt/ripht/lib/php/extensions".to_string())
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_root_that_is_not_utf8_is_refused() {
+        use std::os::unix::ffi::OsStrExt;
+
+        assert_eq!(
+            extension_dir(Path::new(OsStr::from_bytes(b"/opt/\xff"))),
+            Err(CommandConfigError::NonUtf8ExtensionDir)
+        );
+    }
 }
