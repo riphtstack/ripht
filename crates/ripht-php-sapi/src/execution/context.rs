@@ -258,6 +258,20 @@ mod tests {
     }
 
     #[test]
+    fn server_vars_reads_back_each_value_as_bytes() {
+        let context = ExecutionContext::script("index.php")
+            .var("NAME", b"run\xff.php".to_vec())
+            .var("MODE", "cli");
+
+        assert_eq!(
+            context
+                .server_vars()
+                .collect::<Vec<_>>(),
+            [("NAME", b"run\xff.php".as_slice()), ("MODE", b"cli")]
+        );
+    }
+
+    #[test]
     fn display_shows_bytes_that_are_not_utf8_as_replacements() {
         let shown = ExecutionContext::script("index.php")
             .var("NAME", b"run\xff.php".to_vec())

@@ -1407,9 +1407,27 @@ mod tests {
     fn a_root_that_is_not_utf8_is_refused() {
         use std::os::unix::ffi::OsStrExt;
 
+        let refused = extension_dir(Path::new(OsStr::from_bytes(b"/opt/\xff")));
+
+        assert_eq!(refused, Err(CommandConfigError::NonUtf8ExtensionDir));
         assert_eq!(
-            extension_dir(Path::new(OsStr::from_bytes(b"/opt/\xff"))),
-            Err(CommandConfigError::NonUtf8ExtensionDir)
+            CommandConfigError::NonUtf8ExtensionDir.to_string(),
+            "PHP extension directory path is not UTF-8"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn php_cli_takes_the_extension_dir_beside_the_executables_bin() {
+        let executable = std::fs::canonicalize(std::env::current_exe().unwrap()).unwrap();
+        let root = executable.parent().unwrap().parent().unwrap();
+        let config = CommandStartup::default()
+            .sapi_config(Path::new("/usr/bin/php"))
+            .expect("configuration");
+
+        assert_eq!(
+            config.ini_defaults,
+            [("extension_dir".to_string(), extension_dir(root).unwrap())]
         );
     }
 }

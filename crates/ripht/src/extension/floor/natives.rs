@@ -1194,6 +1194,8 @@ unsafe extern "C" fn zif_process_memory(execute_data: *mut c_void, return_value:
 mod tests {
     use std::ffi::CStr;
     #[cfg(unix)]
+    use std::fs::File;
+    #[cfg(unix)]
     use std::io::{Read, Write};
     #[cfg(unix)]
     use std::thread;
@@ -1460,5 +1462,19 @@ mod tests {
                 .iter()
                 .all(|name| plain.contains(name) || owned.contains(name))
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_offload_thread_writes_one_byte_then_closes() {
+        let (read, write) = super::sys::pair("offload_socketpair", false).expect("socketpair");
+        super::spawn_offload(3, write).expect("the offload thread starts");
+        let mut received = Vec::new();
+
+        File::from(read)
+            .read_to_end(&mut received)
+            .expect("read the completion");
+
+        assert_eq!(received, [1]);
     }
 }
