@@ -4,7 +4,9 @@
 //!
 //! Its own binary: the engine starts once per process.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
+
+use tempfile::TempDir;
 
 use ripht_php_sapi::{
     AbortReason, ExecutionResult, ResponseHeader, ResponseSink, RiphtSapi,
@@ -43,12 +45,15 @@ impl ResponseSink for DeclineRecorder {
     }
 }
 
-fn fixture() -> PathBuf {
-    let directory = std::env::temp_dir()
-        .join(format!("ripht-script-router-{}", std::process::id()));
-    std::fs::create_dir_all(&directory).unwrap();
+fn fixture() -> TempDir {
+    let directory = tempfile::Builder::new()
+        .prefix("ripht-script-router-")
+        .tempdir()
+        .unwrap();
     std::fs::write(
-        directory.join("router.php"),
+        directory
+            .path()
+            .join("router.php"),
         r#"<?php
 $uri = $_SERVER['REQUEST_URI'];
 if ($uri === '/declines') { return false; }
@@ -61,7 +66,7 @@ echo 'router:', $uri;
     )
     .unwrap();
     std::fs::write(
-        directory.join("target.php"),
+        directory.path().join("target.php"),
         "<?php echo 'target:', $GLOBALS['from_router'] ?? '-', ':', basename($_SERVER['SCRIPT_FILENAME']);",
     )
     .unwrap();
@@ -83,7 +88,8 @@ fn routed(directory: &Path, uri: &str, then_script: bool) -> ExecutionResult {
 #[test]
 fn a_router_handles_or_declines_each_request() {
     RiphtSapi::start().expect("the engine starts");
-    let directory = fixture();
+    let fixture = fixture();
+    let directory = fixture.path();
 
     for (uri, then_script, body, declined) in [
         ("/page", true, "router:/page", false),
@@ -94,7 +100,7 @@ fn a_router_handles_or_declines_each_request() {
         ("/null", true, "", false),
         ("/exits", true, "left", false),
     ] {
-        let result = routed(&directory, uri, then_script);
+        let result = routed(directory, uri, then_script);
         assert_eq!(result.body_string(), body, "{uri} {then_script}");
         assert_eq!(result.router_declined(), declined, "{uri} {then_script}");
     }
@@ -154,5 +160,4 @@ fn a_router_handles_or_declines_each_request() {
     .unwrap();
     assert_eq!(plain.body_string(), "target:-:target.php");
     assert!(!plain.router_declined());
-    let _ = std::fs::remove_dir_all(&directory);
 }

@@ -48,11 +48,16 @@ fn a_native_finishes_the_response_once_while_the_script_runs_on() {
         .expect("configure precedes start");
     RiphtSapi::start().expect("the engine starts");
 
-    let directory = std::env::temp_dir()
-        .join(format!("ripht-native-finish-{}", std::process::id()));
-    std::fs::create_dir_all(&directory).unwrap();
-    let returns = directory.join("returns.json");
-    let script = directory.join("index.php");
+    let directory = tempfile::Builder::new()
+        .prefix("ripht-native-finish-")
+        .tempdir()
+        .unwrap();
+    let returns = directory
+        .path()
+        .join("returns.json");
+    let script = directory
+        .path()
+        .join("index.php");
     std::fs::write(
         &script,
         format!(
@@ -70,7 +75,6 @@ fn a_native_finishes_the_response_once_while_the_script_runs_on() {
     )
     .expect("the request runs");
     let recorded = std::fs::read_to_string(&returns);
-    let _ = std::fs::remove_dir_all(&directory);
 
     assert_eq!(result.body_string(), "buffered");
     assert_eq!(result.header_val("X-Finished"), Some("yes"));

@@ -9,6 +9,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use tempfile::TempDir;
+
 use ripht_php_sapi::{
     AbortReason, CliRequest, ExecutionContext, ExecutionControl,
     ExecutionError, ExecutionHooks, ExecutionOptions, OutputAction,
@@ -21,12 +23,17 @@ fn php_script_path(name: &str) -> PathBuf {
         .join(name)
 }
 
-fn sidecar_path(name: &str) -> PathBuf {
-    std::env::temp_dir().join(format!(
-        "ripht-{}-{}.json",
-        std::process::id(),
-        name
-    ))
+/// The path of a JSON file PHP writes, in a directory removed when the returned
+/// directory drops.
+fn sidecar(name: &str) -> (TempDir, PathBuf) {
+    let directory = tempfile::Builder::new()
+        .prefix(&format!("ripht-{name}-"))
+        .tempdir()
+        .unwrap();
+    let path = directory
+        .path()
+        .join(format!("{name}.json"));
+    (directory, path)
 }
 
 fn shutdown_exit_request(marker_path: &Path, code: i32) -> ExecutionContext {
@@ -544,12 +551,8 @@ fn execute_hello_php() {
 fn fastcgi_finish_request_finalizes_response_once() {
     RiphtSapi::start().expect("engine failed to start");
     let script_path = php_script_path("fastcgi_finish.php");
-    let result_path = std::env::temp_dir().join(format!(
-        "ripht-fastcgi-finish-{}-{}.json",
-        std::process::id(),
-        "finalizes-response-once"
-    ));
-    let _ = std::fs::remove_file(&result_path);
+    let (_directory, result_path) =
+        sidecar("fastcgi-finish-finalizes-response-once");
 
     let exec = WebRequest::get()
         .with_env(
@@ -589,19 +592,13 @@ fn fastcgi_finish_request_finalizes_response_once() {
 
     assert_eq!(returns["first"], true);
     assert_eq!(returns["second"], false);
-
-    let _ = std::fs::remove_file(result_path);
 }
 
 fn fastcgi_finish_request_continues_after_finish() {
     RiphtSapi::start().expect("engine failed to start");
     let script_path = php_script_path("fastcgi_finish_marker.php");
-    let marker_path = std::env::temp_dir().join(format!(
-        "ripht-fastcgi-finish-{}-{}.json",
-        std::process::id(),
-        "continues-after-finish"
-    ));
-    let _ = std::fs::remove_file(&marker_path);
+    let (_directory, marker_path) =
+        sidecar("fastcgi-finish-continues-after-finish");
 
     let exec = WebRequest::get()
         .with_env(
@@ -628,19 +625,12 @@ fn fastcgi_finish_request_continues_after_finish() {
 
     assert_eq!(marker["finished"], true);
     assert_eq!(marker["marker"], "after-finish");
-
-    let _ = std::fs::remove_file(marker_path);
 }
 
 fn fastcgi_finish_request_discards_late_output_and_headers() {
     RiphtSapi::start().expect("engine failed to start");
     let script_path = php_script_path("fastcgi_finish_late_output.php");
-    let marker_path = std::env::temp_dir().join(format!(
-        "ripht-fastcgi-finish-{}-{}.json",
-        std::process::id(),
-        "late-output"
-    ));
-    let _ = std::fs::remove_file(&marker_path);
+    let (_directory, marker_path) = sidecar("fastcgi-finish-late-output");
 
     let exec = WebRequest::get()
         .with_env(
@@ -674,20 +664,14 @@ fn fastcgi_finish_request_discards_late_output_and_headers() {
 
     assert_eq!(marker["finished"], true);
     assert_eq!(marker["marker"], "late-output-complete");
-
-    let _ = std::fs::remove_file(marker_path);
 }
 
 fn fastcgi_finish_request_finalizes_output_handlers() {
     RiphtSapi::start().expect("engine failed to start");
     let script_path =
         php_script_path("fastcgi_finish_final_output_handler.php");
-    let marker_path = std::env::temp_dir().join(format!(
-        "ripht-fastcgi-finish-{}-{}.json",
-        std::process::id(),
-        "final-output-handler"
-    ));
-    let _ = std::fs::remove_file(&marker_path);
+    let (_directory, marker_path) =
+        sidecar("fastcgi-finish-final-output-handler");
 
     let exec = WebRequest::get()
         .with_env(
@@ -713,15 +697,12 @@ fn fastcgi_finish_request_finalizes_output_handlers() {
 
     assert_eq!(marker["finished"], true);
     assert_eq!(marker["marker"], "final-handler-complete");
-
-    let _ = std::fs::remove_file(marker_path);
 }
 
 fn duplicate_fastcgi_finish_does_not_drain_new_buffers() {
     RiphtSapi::start().expect("engine failed to start");
     let script_path = php_script_path("fastcgi_finish_duplicate_buffers.php");
-    let marker_path = sidecar_path("fastcgi-finish-duplicate-buffers");
-    let _ = std::fs::remove_file(&marker_path);
+    let (_directory, marker_path) = sidecar("fastcgi-finish-duplicate-buffers");
 
     let exec = WebRequest::get()
         .with_env(
@@ -747,8 +728,6 @@ fn duplicate_fastcgi_finish_does_not_drain_new_buffers() {
     assert_eq!(marker["first"], true);
     assert_eq!(marker["second"], false);
     assert_eq!(marker["post_finish_buffer"], "after");
-
-    let _ = std::fs::remove_file(marker_path);
 }
 
 fn host_sink_observes_headers_body_flush_finish_in_order() {
@@ -799,12 +778,8 @@ fn host_sink_observes_headers_body_flush_finish_in_order() {
 fn host_sink_observes_finish_before_post_finish_marker() {
     RiphtSapi::start().expect("engine failed to start");
     let script_path = php_script_path("fastcgi_finish_marker.php");
-    let marker_path = std::env::temp_dir().join(format!(
-        "ripht-fastcgi-finish-{}-{}.json",
-        std::process::id(),
-        "sink-finish-before-marker"
-    ));
-    let _ = std::fs::remove_file(&marker_path);
+    let (_directory, marker_path) =
+        sidecar("fastcgi-finish-sink-finish-before-marker");
 
     let events = Arc::new(std::sync::Mutex::new(Vec::<SinkEvent>::new()));
 
@@ -846,20 +821,14 @@ fn host_sink_observes_finish_before_post_finish_marker() {
     .expect("marker sidecar should be valid JSON");
 
     assert_eq!(marker["marker"], "after-finish");
-
-    let _ = std::fs::remove_file(marker_path);
 }
 
 fn execute_with_sink_reports_early_finish_and_final_output() {
     RiphtSapi::start().expect("engine failed to start");
     let script_path =
         php_script_path("fastcgi_finish_final_output_handler.php");
-    let marker_path = std::env::temp_dir().join(format!(
-        "ripht-fastcgi-finish-{}-{}.json",
-        std::process::id(),
-        "sink-final-output-handler"
-    ));
-    let _ = std::fs::remove_file(&marker_path);
+    let (_directory, marker_path) =
+        sidecar("fastcgi-finish-sink-final-output-handler");
 
     let events = Arc::new(std::sync::Mutex::new(Vec::<SinkEvent>::new()));
 
@@ -900,19 +869,12 @@ fn execute_with_sink_reports_early_finish_and_final_output() {
 
     assert_eq!(body, "before|final");
     assert!(matches!(events.last(), Some(SinkEvent::Finish { .. })));
-
-    let _ = std::fs::remove_file(marker_path);
 }
 
 fn host_sink_discards_late_output_and_headers_after_finish() {
     RiphtSapi::start().expect("engine failed to start");
     let script_path = php_script_path("fastcgi_finish_late_output.php");
-    let marker_path = std::env::temp_dir().join(format!(
-        "ripht-fastcgi-finish-{}-{}.json",
-        std::process::id(),
-        "sink-late-output"
-    ));
-    let _ = std::fs::remove_file(&marker_path);
+    let (_directory, marker_path) = sidecar("fastcgi-finish-sink-late-output");
 
     let events = Arc::new(std::sync::Mutex::new(Vec::<SinkEvent>::new()));
 
@@ -962,8 +924,6 @@ fn host_sink_discards_late_output_and_headers_after_finish() {
 
     assert!(header_names.contains(&"X-Ripht-Before-Finish"));
     assert!(!header_names.contains(&"X-Ripht-After-Finish"));
-
-    let _ = std::fs::remove_file(marker_path);
 }
 
 fn execute_with_sink_preserves_php_messages() {
@@ -1154,8 +1114,8 @@ fn script_not_found_does_not_consume_execution_control() {
 fn delivery_callback_can_cancel_request() {
     RiphtSapi::start().expect("engine failed to start");
     let script_path = php_script_path("control_probe.php");
-    let marker_path = sidecar_path("delivery-callback-can-cancel-request");
-    let _ = std::fs::remove_file(&marker_path);
+    let (_directory, marker_path) =
+        sidecar("delivery-callback-can-cancel-request");
     let events = Arc::new(std::sync::Mutex::new(Vec::<SinkEvent>::new()));
     let control = Arc::new(ExecutionControl::default());
 
@@ -1204,8 +1164,6 @@ fn delivery_callback_can_cancel_request() {
     assert!(!events.iter().any(
         |event| matches!(event, SinkEvent::Write(body) if body == "omega")
     ));
-
-    let _ = std::fs::remove_file(marker_path);
 }
 
 fn deadline_exceeded_sets_deadline_abort_reason() {
@@ -1253,8 +1211,7 @@ fn deadline_exceeded_sets_deadline_abort_reason() {
 fn cancel_or_deadline_does_not_skip_request_shutdown() {
     RiphtSapi::start().expect("engine failed to start");
     let script_path = php_script_path("control_probe.php");
-    let marker_path = sidecar_path("deadline-does-not-skip-shutdown");
-    let _ = std::fs::remove_file(&marker_path);
+    let (_directory, marker_path) = sidecar("deadline-does-not-skip-shutdown");
     let events = Arc::new(std::sync::Mutex::new(Vec::<SinkEvent>::new()));
 
     let exec = WebRequest::get()
@@ -1287,15 +1244,12 @@ fn cancel_or_deadline_does_not_skip_request_shutdown() {
             .expect("control_probe.php should write shutdown sidecar"),
         "shutdown"
     );
-
-    let _ = std::fs::remove_file(marker_path);
 }
 
 fn post_finish_host_cancel_reports_abort_reason() {
     RiphtSapi::start().expect("engine failed to start");
     let script_path = php_script_path("fastcgi_finish_marker.php");
-    let marker_path = sidecar_path("post-finish-host-cancel");
-    let _ = std::fs::remove_file(&marker_path);
+    let (_directory, marker_path) = sidecar("post-finish-host-cancel");
     let events = Arc::new(std::sync::Mutex::new(Vec::<SinkEvent>::new()));
     let control = Arc::new(ExecutionControl::default());
 
@@ -1349,15 +1303,12 @@ fn post_finish_host_cancel_reports_abort_reason() {
             .iter()
             .any(|event| matches!(event, SinkEvent::Abort(_)))
     );
-
-    let _ = std::fs::remove_file(marker_path);
 }
 
 fn post_finish_deadline_reports_deadline_reason() {
     RiphtSapi::start().expect("engine failed to start");
     let script_path = php_script_path("fastcgi_finish_marker.php");
-    let marker_path = sidecar_path("post-finish-deadline");
-    let _ = std::fs::remove_file(&marker_path);
+    let (_directory, marker_path) = sidecar("post-finish-deadline");
     let events = Arc::new(std::sync::Mutex::new(Vec::<SinkEvent>::new()));
     let control = Arc::new(ExecutionControl::default());
 
@@ -1411,8 +1362,6 @@ fn post_finish_deadline_reports_deadline_reason() {
             .iter()
             .any(|event| matches!(event, SinkEvent::Abort(_)))
     );
-
-    let _ = std::fs::remove_file(marker_path);
 }
 
 fn client_closed_then_host_cancel_preserves_both_states() {
@@ -1489,8 +1438,7 @@ fn host_sink_abort_finish_reports_sink_failure_and_aborts_sink() {
 fn execute_streaming_fastcgi_finish_delivers_pre_finish_output() {
     RiphtSapi::start().expect("engine failed to start");
     let script_path = php_script_path("fastcgi_finish.php");
-    let marker_path = sidecar_path("streaming-fastcgi-finish");
-    let _ = std::fs::remove_file(&marker_path);
+    let (_directory, marker_path) = sidecar("streaming-fastcgi-finish");
 
     let exec = WebRequest::get()
         .with_env(
@@ -1520,15 +1468,12 @@ fn execute_streaming_fastcgi_finish_delivers_pre_finish_output() {
 
     assert_eq!(marker["first"], true);
     assert_eq!(marker["second"], false);
-
-    let _ = std::fs::remove_file(marker_path);
 }
 
 fn execute_streaming_fastcgi_finish_discards_late_output_and_headers() {
     RiphtSapi::start().expect("engine failed to start");
     let script_path = php_script_path("fastcgi_finish_late_output.php");
-    let marker_path = sidecar_path("streaming-late-output");
-    let _ = std::fs::remove_file(&marker_path);
+    let (_directory, marker_path) = sidecar("streaming-late-output");
 
     let exec = WebRequest::get()
         .with_env(
@@ -1565,16 +1510,13 @@ fn execute_streaming_fastcgi_finish_discards_late_output_and_headers() {
 
     assert_eq!(marker["finished"], true);
     assert_eq!(marker["marker"], "late-output-complete");
-
-    let _ = std::fs::remove_file(marker_path);
 }
 
 fn execute_streaming_fastcgi_finish_finalizes_output_handlers() {
     RiphtSapi::start().expect("engine failed to start");
     let script_path =
         php_script_path("fastcgi_finish_final_output_handler.php");
-    let marker_path = sidecar_path("streaming-final-output-handler");
-    let _ = std::fs::remove_file(&marker_path);
+    let (_directory, marker_path) = sidecar("streaming-final-output-handler");
 
     let exec = WebRequest::get()
         .with_env(
@@ -1599,8 +1541,6 @@ fn execute_streaming_fastcgi_finish_finalizes_output_handlers() {
 
     assert_eq!(marker["finished"], true);
     assert_eq!(marker["marker"], "final-handler-complete");
-
-    let _ = std::fs::remove_file(marker_path);
 }
 
 fn execute_streaming_sink_events_flush_does_not_finish() {
@@ -1783,13 +1723,13 @@ fn cli_request_preserves_the_callers_working_directory() {
 
 fn cli_request_executes_extensionless_shebang_script_like_php_cli() {
     RiphtSapi::start().expect("engine failed to start");
-    let script_path = std::env::temp_dir().join(format!(
-        "ripht-shebang-{}-{}",
-        std::process::id(),
-        std::thread::current()
-            .name()
-            .unwrap_or("test")
-    ));
+    let directory = tempfile::Builder::new()
+        .prefix("ripht-shebang-")
+        .tempdir()
+        .unwrap();
+    let script_path = directory
+        .path()
+        .join("script");
     std::fs::write(
         &script_path,
         r#"#!/usr/bin/env php
@@ -1823,8 +1763,6 @@ echo json_encode([
         .parent()
         .expect("script parent")
         .to_path_buf();
-
-    let _ = std::fs::remove_file(&script_path);
 
     assert_eq!(result.exit_status(), 0);
 
@@ -2723,8 +2661,7 @@ fn exit_status_reports_php_exit_code() {
 
 fn exit_status_reports_shutdown_exit_code() {
     RiphtSapi::start().expect("engine failed to start");
-    let marker_path = sidecar_path("buffered-shutdown-exit");
-    let _ = std::fs::remove_file(&marker_path);
+    let (_directory, marker_path) = sidecar("buffered-shutdown-exit");
 
     let result = RiphtSapi::execute(shutdown_exit_request(&marker_path, 77))
         .expect("shutdown-exit request execution failed");
@@ -2737,14 +2674,11 @@ fn exit_status_reports_shutdown_exit_code() {
             .expect("shutdown-exit fixture should write marker"),
         "shutdown"
     );
-
-    let _ = std::fs::remove_file(marker_path);
 }
 
 fn streaming_exit_status_reports_shutdown_exit_code() {
     RiphtSapi::start().expect("engine failed to start");
-    let marker_path = sidecar_path("streaming-shutdown-exit");
-    let _ = std::fs::remove_file(&marker_path);
+    let (_directory, marker_path) = sidecar("streaming-shutdown-exit");
 
     let (result, body) =
         execute_streaming_collect(shutdown_exit_request(&marker_path, 78));
@@ -2757,14 +2691,11 @@ fn streaming_exit_status_reports_shutdown_exit_code() {
             .expect("shutdown-exit fixture should write marker"),
         "shutdown"
     );
-
-    let _ = std::fs::remove_file(marker_path);
 }
 
 fn execute_with_sink_reports_shutdown_exit_as_php_failure() {
     RiphtSapi::start().expect("engine failed to start");
-    let marker_path = sidecar_path("sink-shutdown-exit");
-    let _ = std::fs::remove_file(&marker_path);
+    let (_directory, marker_path) = sidecar("sink-shutdown-exit");
     let events = Arc::new(std::sync::Mutex::new(Vec::<SinkEvent>::new()));
 
     let report = RiphtSapi::execute_with_sink(
@@ -2797,14 +2728,11 @@ fn execute_with_sink_reports_shutdown_exit_as_php_failure() {
         .collect::<String>();
 
     assert_eq!(body, "before-shutdown");
-
-    let _ = std::fs::remove_file(marker_path);
 }
 
 fn execute_with_hooks_reports_shutdown_exit_in_final_result() {
     RiphtSapi::start().expect("engine failed to start");
-    let marker_path = sidecar_path("hooks-shutdown-exit");
-    let _ = std::fs::remove_file(&marker_path);
+    let (_directory, marker_path) = sidecar("hooks-shutdown-exit");
     let statuses = Arc::new(std::sync::Mutex::new(Vec::<bool>::new()));
 
     let result = RiphtSapi::execute_with_hooks(
@@ -2824,8 +2752,6 @@ fn execute_with_hooks_reports_shutdown_exit_in_final_result() {
             .expect("shutdown-exit fixture should write marker"),
         "shutdown"
     );
-
-    let _ = std::fs::remove_file(marker_path);
 }
 
 fn execute_with_hooks_reports_fatal_script_failure() {
@@ -3248,8 +3174,7 @@ fn execute_with_hooks_observes_php_flush_once() {
 fn execute_with_hooks_fastcgi_finish_discards_late_output_and_headers() {
     RiphtSapi::start().expect("engine failed to start");
     let script_path = php_script_path("fastcgi_finish_late_output.php");
-    let marker_path = sidecar_path("hooks-late-output");
-    let _ = std::fs::remove_file(&marker_path);
+    let (_directory, marker_path) = sidecar("hooks-late-output");
     let outputs = Arc::new(std::sync::Mutex::new(Vec::<Vec<u8>>::new()));
 
     let exec = WebRequest::get()
@@ -3298,16 +3223,13 @@ fn execute_with_hooks_fastcgi_finish_discards_late_output_and_headers() {
 
     assert_eq!(marker["finished"], true);
     assert_eq!(marker["marker"], "late-output-complete");
-
-    let _ = std::fs::remove_file(marker_path);
 }
 
 fn execute_with_hooks_fastcgi_finish_finalizes_output_handlers() {
     RiphtSapi::start().expect("engine failed to start");
     let script_path =
         php_script_path("fastcgi_finish_final_output_handler.php");
-    let marker_path = sidecar_path("hooks-final-output-handler");
-    let _ = std::fs::remove_file(&marker_path);
+    let (_directory, marker_path) = sidecar("hooks-final-output-handler");
     let outputs = Arc::new(std::sync::Mutex::new(Vec::<Vec<u8>>::new()));
 
     let exec = WebRequest::get()
@@ -3342,8 +3264,6 @@ fn execute_with_hooks_fastcgi_finish_finalizes_output_handlers() {
 
     assert_eq!(marker["finished"], true);
     assert_eq!(marker["marker"], "final-handler-complete");
-
-    let _ = std::fs::remove_file(marker_path);
 }
 
 fn test_execute_with_hooks_can_filter_headers_and_handle_output() {

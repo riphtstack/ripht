@@ -23,6 +23,7 @@ use ripht_php_sapi::native::{
 use ripht_php_sapi::{ExecutionResult, RiphtSapi, SapiConfig, WebRequest};
 
 const CASE_ENV: &str = "RIPHT_BAILOUT_BOUNDARY_CASE";
+const DIRECTORY_ENV: &str = "RIPHT_BAILOUT_BOUNDARY_DIRECTORY";
 const TEST_NAME: &str = "bailout_boundary_cases";
 const CHILD_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -346,14 +347,13 @@ fn serves(label: &str, result: Result<ExecutionResult, impl std::fmt::Debug>) {
     );
 }
 
-fn run_case(case: &Case) {
+/// Runs `case` from files written to `directory`, which the parent owns so it
+/// outlives this process however the case ends.
+fn run_case(case: &Case, directory: &Path) {
     native::configure_owned((case.config)(), functions(), owned_functions())
         .expect("configure precedes start");
     RiphtSapi::start().expect("the engine starts");
 
-    let directory = std::env::temp_dir()
-        .join(format!("ripht-bailout-{}", std::process::id()));
-    std::fs::create_dir_all(&directory).unwrap();
     for (name, source) in case.files {
         std::fs::write(directory.join(name), source).unwrap();
     }
@@ -369,7 +369,6 @@ fn run_case(case: &Case) {
 
     let failed =
         RiphtSapi::execute(request).expect("the fatal request returns");
-    let _ = std::fs::remove_dir_all(&directory);
     let output = text(&failed);
     let fatal_at = output
         .find(case.fatal)
@@ -419,12 +418,17 @@ fn probe(name: &str, hello: &Path) {
 }
 
 fn run_child(case: &Case) {
+    let directory = tempfile::Builder::new()
+        .prefix("ripht-bailout-")
+        .tempdir()
+        .unwrap();
     let mut child = Command::new(
         std::env::current_exe()
             .expect("test executable path should be available"),
     )
     .args(["--exact", TEST_NAME, "--nocapture", "--test-threads=1"])
     .env(CASE_ENV, case.name)
+    .env(DIRECTORY_ENV, directory.path())
     .stdout(Stdio::piped())
     .stderr(Stdio::piped())
     .spawn()
@@ -473,7 +477,9 @@ fn bailout_boundary_cases() {
             .iter()
             .find(|case| name == case.name)
             .unwrap_or_else(|| panic!("unknown bailout case {name:?}"));
-        run_case(case);
+        let directory = std::env::var_os(DIRECTORY_ENV)
+            .expect("the parent names the case directory");
+        run_case(case, Path::new(&directory));
         return;
     }
 

@@ -31,8 +31,11 @@ fn a_writer_failure_stops_php_and_the_engine_serves_the_next_request() {
     .expect("configure PHP CLI engine");
     Engine::start().expect("start PHP CLI engine");
     let cwd = std::env::current_dir().expect("working directory");
-    let marker = std::env::temp_dir().join(format!("ripht-writer-{}", std::process::id()));
-    let _ = std::fs::remove_file(&marker);
+    let directory = tempfile::Builder::new()
+        .prefix("ripht-writer-")
+        .tempdir()
+        .expect("marker directory");
+    let marker = directory.path().join("marker");
     let action = CommandAction::Inline {
         code: format!(
             "echo 'first'; flush(); echo 'second'; file_put_contents({marker:?}, 'ran on');"

@@ -21,10 +21,13 @@ fn every_request_defines_the_process_title_constant_once() {
         assert_eq!(result.body_string(), expected);
     }
 
-    let directory = std::env::temp_dir()
-        .join(format!("ripht-cli-functions-{}", std::process::id()));
-    std::fs::create_dir_all(&directory).unwrap();
-    let script = directory.join("index.php");
+    let directory = tempfile::Builder::new()
+        .prefix("ripht-cli-functions-")
+        .tempdir()
+        .unwrap();
+    let script = directory
+        .path()
+        .join("index.php");
     std::fs::write(&script, "<?php var_dump(PHP_CLI_PROCESS_TITLE);").unwrap();
     let result = RiphtSapi::execute(
         WebRequest::get()
@@ -32,7 +35,6 @@ fn every_request_defines_the_process_title_constant_once() {
             .unwrap(),
     )
     .expect("the web request runs");
-    let _ = std::fs::remove_dir_all(&directory);
 
     assert_eq!(result.body_string(), "bool(false)\n");
 }

@@ -48,9 +48,13 @@ static CLASSIC: [Function; 1] = [
 
 #[test]
 fn preload_runs_before_natives_answer_and_both_kinds_answer_after() {
-    let out = std::env::temp_dir()
-        .join(format!("ripht-owned-preload-{}.json", std::process::id()));
-    let _ = std::fs::remove_file(&out);
+    let directory = tempfile::Builder::new()
+        .prefix("ripht-owned-preload-")
+        .tempdir()
+        .unwrap();
+    let out = directory
+        .path()
+        .join("preload.json");
     let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/php_scripts/owned_preload.php");
 
@@ -99,7 +103,6 @@ fn preload_runs_before_natives_answer_and_both_kinds_answer_after() {
     let preloaded = std::fs::read_to_string(&out).unwrap_or_else(|error| {
         panic!("the preload script wrote nothing: {error}")
     });
-    let _ = std::fs::remove_file(&out);
     let preloaded: serde_json::Value =
         serde_json::from_str(&preloaded).expect("the preload wrote JSON");
 

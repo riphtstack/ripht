@@ -12,12 +12,19 @@ use ripht_php_sapi::{
 #[test]
 fn settings_are_refused_while_a_script_runs() {
     RiphtSapi::start().expect("the engine starts");
-    let directory = std::env::temp_dir()
-        .join(format!("ripht-settings-{}", std::process::id()));
-    std::fs::create_dir_all(&directory).unwrap();
-    let running = directory.join("running");
-    let release = directory.join("release");
-    let script = directory.join("spin.php");
+    let directory = tempfile::Builder::new()
+        .prefix("ripht-settings-")
+        .tempdir()
+        .unwrap();
+    let running = directory
+        .path()
+        .join("running");
+    let release = directory
+        .path()
+        .join("release");
+    let script = directory
+        .path()
+        .join("spin.php");
     std::fs::write(
         &script,
         format!(
@@ -54,7 +61,6 @@ fn settings_are_refused_while_a_script_runs() {
         .join()
         .unwrap()
         .expect("the script completes");
-    let _ = std::fs::remove_dir_all(&directory);
 
     assert!(matches!(set, Err(SapiError::WrongThread)), "{set:?}");
     assert_eq!(get, None);

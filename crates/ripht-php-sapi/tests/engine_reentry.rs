@@ -128,8 +128,13 @@ fn engine_calls_from_inside_an_engine_call_are_refused() {
         ]
     );
 
-    let script = std::env::temp_dir()
-        .join(format!("ripht-reenter-{}.php", std::process::id()));
+    let directory = tempfile::Builder::new()
+        .prefix("ripht-reenter-")
+        .tempdir()
+        .unwrap();
+    let script = directory
+        .path()
+        .join("reenter.php");
     std::fs::write(&script, "<?php echo ripht_reenter();").unwrap();
     let from_native = RiphtSapi::execute(
         WebRequest::get()
@@ -137,7 +142,6 @@ fn engine_calls_from_inside_an_engine_call_are_refused() {
             .unwrap(),
     )
     .expect("the outer request completes");
-    let _ = std::fs::remove_file(&script);
     assert_eq!(
         from_native.body_string(),
         format!("{:?}", ExecutionError::ReentrantCall)

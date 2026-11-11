@@ -2,7 +2,6 @@ use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use ripht_build::{
@@ -12,41 +11,9 @@ use ripht_build::{
 use ripht_runtime_manifest::{ExtensionInputs, ProviderPin, RuntimeTargetTriple};
 use sha2::{Digest, Sha256};
 
-static TEST_DIRECTORY_ID: AtomicU64 = AtomicU64::new(0);
+mod support;
 
-struct TestDirectory(PathBuf);
-
-impl TestDirectory {
-    fn new(name: &str) -> Self {
-        let id = TEST_DIRECTORY_ID.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "ripht-runtime-provider-{name}-{}-{id}",
-            std::process::id()
-        ));
-        fs::create_dir(&path).unwrap();
-        Self(path)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-
-    fn new_relative(name: &str) -> Self {
-        let id = TEST_DIRECTORY_ID.fetch_add(1, Ordering::Relaxed);
-        let path = PathBuf::from("target").join(format!(
-            "ripht-runtime-provider-{name}-{}-{id}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&path).unwrap();
-        Self(path)
-    }
-}
-
-impl Drop for TestDirectory {
-    fn drop(&mut self) {
-        fs::remove_dir_all(&self.0).unwrap();
-    }
-}
+use support::TestDirectory;
 
 fn target(triple: &str) -> RuntimeTargetTriple {
     RuntimeTargetTriple::new(triple).unwrap()
@@ -107,8 +74,8 @@ const fn target_environment() -> &'static str {
     }
 }
 
-fn write_executable(directory: &TestDirectory, bytes: &[u8]) -> PathBuf {
-    let path = directory.path().join("spc");
+fn write_executable(directory: &Path, bytes: &[u8]) -> PathBuf {
+    let path = directory.join("spc");
     fs::write(&path, bytes).unwrap();
     #[cfg(unix)]
     {
@@ -182,7 +149,7 @@ fn recipe(target: RuntimeTargetTriple) -> RuntimeRecipe {
 fn executable_requires_exact_provider_target_and_digest() {
     let directory = TestDirectory::new("executable");
     let bytes = b"reviewed static php cli";
-    let executable = write_executable(&directory, bytes);
+    let executable = write_executable(directory.path(), bytes);
     let host = host_target();
     let provider = StaticPhpCliProvider::open(&executable, pin(bytes, host.clone())).unwrap();
 
@@ -219,7 +186,7 @@ fn executable_rejects_symlinks_and_missing_execute_permission() {
 
     let directory = TestDirectory::new("file-shape");
     let bytes = b"reviewed static php cli";
-    let executable = write_executable(&directory, bytes);
+    let executable = write_executable(directory.path(), bytes);
     let non_file = directory.path().join("spc-directory");
     fs::create_dir(&non_file).unwrap();
     let link = directory.path().join("spc-link");
@@ -246,7 +213,7 @@ fn executable_rejects_symlinks_and_missing_execute_permission() {
 fn plan_is_deterministic_and_never_builds_a_shell_command() {
     let directory = TestDirectory::new("plan");
     let bytes = b"reviewed static php cli";
-    let executable = write_executable(&directory, bytes);
+    let executable = write_executable(directory.path(), bytes);
     let host = host_target();
     let provider = StaticPhpCliProvider::open(executable, pin(bytes, host.clone())).unwrap();
     let recipe = recipe(runtime_target());
@@ -323,7 +290,7 @@ fn plan_is_deterministic_and_never_builds_a_shell_command() {
 async fn command_refuses_a_replaced_staged_craft_manifest() {
     let directory = TestDirectory::new("craft-replacement");
     let bytes = native_provider_bytes();
-    let executable = write_executable(&directory, &bytes);
+    let executable = write_executable(directory.path(), &bytes);
     let provider = StaticPhpCliProvider::open(executable, pin(&bytes, host_target())).unwrap();
     let plan = provider
         .plan(&recipe(runtime_target()), directory.path(), "craft.yml")
@@ -349,7 +316,7 @@ async fn command_refuses_a_replaced_staged_craft_manifest() {
 async fn command_child_consumes_the_exact_private_craft_bytes() {
     let directory = TestDirectory::new("craft-child-consumption");
     let bytes = b"#!/bin/sh\nlast=\nfor argument do last=$argument; done\ncat \"$last\"\n";
-    let executable = write_executable(&directory, bytes);
+    let executable = write_executable(directory.path(), bytes);
     let provider = StaticPhpCliProvider::open(executable, pin(bytes, host_target())).unwrap();
     let plan = provider
         .plan(&recipe(runtime_target()), directory.path(), "craft.yml")
@@ -366,7 +333,7 @@ async fn command_child_consumes_the_exact_private_craft_bytes() {
 async fn command_refuses_a_replaced_working_directory() {
     let directory = TestDirectory::new("working-directory-replacement");
     let bytes = native_provider_bytes();
-    let executable = write_executable(&directory, &bytes);
+    let executable = write_executable(directory.path(), &bytes);
     let provider = StaticPhpCliProvider::open(executable, pin(&bytes, host_target())).unwrap();
     let plan = provider
         .plan(&recipe(runtime_target()), directory.path(), "craft.yml")
@@ -394,7 +361,7 @@ async fn command_refuses_a_replaced_working_directory() {
 async fn command_revalidates_craft_manifest_after_execution() {
     let directory = TestDirectory::new("craft-post-execution-replacement");
     let bytes = looping_provider_bytes();
-    let executable = write_executable(&directory, &bytes);
+    let executable = write_executable(directory.path(), &bytes);
     let provider = StaticPhpCliProvider::open(executable, pin(&bytes, host_target())).unwrap();
     let plan = provider
         .plan(&recipe(runtime_target()), directory.path(), "craft.yml")
@@ -425,7 +392,7 @@ async fn command_revalidates_craft_manifest_after_execution() {
 async fn command_revalidates_working_directory_after_execution() {
     let directory = TestDirectory::new("working-directory-post-execution-replacement");
     let bytes = looping_provider_bytes();
-    let executable = write_executable(&directory, &bytes);
+    let executable = write_executable(directory.path(), &bytes);
     let provider = StaticPhpCliProvider::open(executable, pin(&bytes, host_target())).unwrap();
     let plan = provider
         .plan(&recipe(runtime_target()), directory.path(), "craft.yml")
@@ -460,7 +427,7 @@ async fn command_revalidates_working_directory_after_execution() {
 fn plan_refuses_unstaged_source_overrides_and_foreign_targets() {
     let directory = TestDirectory::new("plan-refusal");
     let bytes = b"reviewed static php cli";
-    let executable = write_executable(&directory, bytes);
+    let executable = write_executable(directory.path(), bytes);
     let host = host_target();
     let provider = StaticPhpCliProvider::open(executable, pin(bytes, host.clone())).unwrap();
     let recipe_with_override = RuntimeRecipe::builder(
@@ -499,7 +466,7 @@ async fn plan_stages_exact_source_override_bytes() {
 
     let directory = TestDirectory::new("source-override");
     let provider_bytes = b"reviewed static php cli";
-    let executable = write_executable(&directory, provider_bytes);
+    let executable = write_executable(directory.path(), provider_bytes);
     let host = host_target();
     let provider =
         StaticPhpCliProvider::open(executable, pin(provider_bytes, host.clone())).unwrap();
@@ -563,7 +530,7 @@ async fn plan_stages_exact_source_override_bytes() {
 fn source_override_requires_a_provider_archive_suffix() {
     let directory = TestDirectory::new("source-override-format");
     let provider_bytes = b"reviewed static php cli";
-    let executable = write_executable(&directory, provider_bytes);
+    let executable = write_executable(directory.path(), provider_bytes);
     let provider =
         StaticPhpCliProvider::open(executable, pin(provider_bytes, host_target())).unwrap();
     let source_bytes = b"reviewed source";
@@ -603,7 +570,7 @@ fn source_override_requires_a_provider_archive_suffix() {
 fn source_override_staging_rejects_incomplete_or_wrong_inputs() {
     let directory = TestDirectory::new("source-override-refusal");
     let provider_bytes = b"reviewed static php cli";
-    let executable = write_executable(&directory, provider_bytes);
+    let executable = write_executable(directory.path(), provider_bytes);
     let host = host_target();
     let provider =
         StaticPhpCliProvider::open(executable, pin(provider_bytes, host.clone())).unwrap();
@@ -647,7 +614,7 @@ fn source_override_staging_rejects_incomplete_or_wrong_inputs() {
 fn plan_uses_the_private_reviewed_copy_after_the_source_is_replaced() {
     let directory = TestDirectory::new("plan-revalidation");
     let bytes = b"reviewed static php cli";
-    let executable = write_executable(&directory, bytes);
+    let executable = write_executable(directory.path(), bytes);
     let host = host_target();
     let provider = StaticPhpCliProvider::open(&executable, pin(bytes, host.clone())).unwrap();
 
@@ -662,14 +629,22 @@ fn plan_uses_the_private_reviewed_copy_after_the_source_is_replaced() {
 
 #[test]
 fn relative_working_directory_is_resolved_once() {
-    let directory = TestDirectory::new_relative("relative-plan");
+    fs::create_dir_all("target").unwrap();
+    let directory = tempfile::Builder::new()
+        .prefix("ripht-build-relative-plan-")
+        .tempdir_in("target")
+        .unwrap();
+    let relative = directory
+        .path()
+        .strip_prefix(std::env::current_dir().unwrap())
+        .unwrap();
     let bytes = b"reviewed static php cli";
-    let executable = write_executable(&directory, bytes);
+    let executable = write_executable(relative, bytes);
     let host = host_target();
     let provider = StaticPhpCliProvider::open(executable, pin(bytes, host.clone())).unwrap();
 
     let plan = provider
-        .plan(&recipe(runtime_target()), directory.path(), "craft.yml")
+        .plan(&recipe(runtime_target()), relative, "craft.yml")
         .unwrap();
 
     assert!(plan.command().current_directory().is_absolute());

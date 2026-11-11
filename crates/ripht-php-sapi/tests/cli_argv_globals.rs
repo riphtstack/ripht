@@ -12,10 +12,13 @@ use ripht_php_sapi::{CliRequest, RiphtSapi};
 #[test]
 fn building_server_variables_keeps_a_reassigned_argv() {
     RiphtSapi::start().expect("the engine starts");
-    let directory = std::env::temp_dir()
-        .join(format!("ripht-argv-globals-{}", std::process::id()));
-    std::fs::create_dir_all(&directory).unwrap();
-    let script = directory.join("index.php");
+    let directory = tempfile::Builder::new()
+        .prefix("ripht-argv-globals-")
+        .tempdir()
+        .unwrap();
+    let script = directory
+        .path()
+        .join("index.php");
     // `$_SERVER` is built while the file naming it compiles, so it is first
     // named in a file included after the reassignment.
     std::fs::write(
@@ -25,7 +28,9 @@ fn building_server_variables_keeps_a_reassigned_argv() {
     )
     .unwrap();
     std::fs::write(
-        directory.join("server.php"),
+        directory
+            .path()
+            .join("server.php"),
         "<?php echo count($_SERVER['argv']), ';', $_SERVER['argc'], ';', \
          is_object($argv) ? 'kept' : 'replaced', ';', $argc, ';';",
     )
@@ -37,7 +42,6 @@ fn building_server_variables_keeps_a_reassigned_argv() {
             .unwrap(),
     )
     .expect("the script runs");
-    let _ = std::fs::remove_dir_all(&directory);
 
     assert_eq!(result.body_string(), "1;1;kept;set;destructed;");
 }

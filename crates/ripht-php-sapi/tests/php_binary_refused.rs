@@ -9,10 +9,11 @@ use ripht_php_sapi::{CliRequest, RiphtSapi, SapiConfig};
 
 #[test]
 fn php_binary_stays_empty_for_a_location_that_does_not_run() {
-    let directory = std::env::temp_dir()
-        .join(format!("ripht-php-binary-refused-{}", std::process::id()));
-    std::fs::create_dir_all(&directory).unwrap();
-    let location = directory.join("php");
+    let directory = tempfile::Builder::new()
+        .prefix("ripht-php-binary-refused-")
+        .tempdir()
+        .unwrap();
+    let location = directory.path().join("php");
     std::fs::write(&location, "not a program").unwrap();
 
     RiphtSapi::configure(
@@ -24,7 +25,6 @@ fn php_binary_stays_empty_for_a_location_that_does_not_run() {
         CliRequest::new().build_inline(r#"var_dump(PHP_BINARY);"#),
     )
     .expect("the request runs");
-    let _ = std::fs::remove_dir_all(&directory);
 
     assert_eq!(result.body_string(), "string(0) \"\"\n");
 }

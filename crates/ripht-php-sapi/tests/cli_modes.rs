@@ -25,10 +25,13 @@ fn a_binary_that_exports_no_shell_callbacks_has_no_interactive_shell() {
         ));
     }
 
-    let directory = std::env::temp_dir()
-        .join(format!("ripht-cli-modes-{}", std::process::id()));
-    std::fs::create_dir_all(&directory).unwrap();
-    let source = directory.join("locked.php");
+    let directory = tempfile::Builder::new()
+        .prefix("ripht-cli-modes-")
+        .tempdir()
+        .unwrap();
+    let source = directory
+        .path()
+        .join("locked.php");
     std::fs::write(&source, "<?php echo 1;").unwrap();
     std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o000))
         .unwrap();
@@ -42,5 +45,4 @@ fn a_binary_that_exports_no_shell_callbacks_has_no_interactive_shell() {
             "{refused:?}"
         );
     }
-    let _ = std::fs::remove_dir_all(&directory);
 }

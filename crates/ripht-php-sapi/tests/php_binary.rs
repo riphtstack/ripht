@@ -10,11 +10,11 @@ use ripht_php_sapi::{CliRequest, RiphtSapi, SapiConfig};
 
 #[test]
 fn php_binary_keeps_a_symlinked_location_as_given() {
-    let directory = std::env::temp_dir()
-        .join(format!("ripht-php-binary-{}", std::process::id()));
-    std::fs::create_dir_all(&directory).unwrap();
-    let link = directory.join("php");
-    let _ = std::fs::remove_file(&link);
+    let directory = tempfile::Builder::new()
+        .prefix("ripht-php-binary-")
+        .tempdir()
+        .unwrap();
+    let link = directory.path().join("php");
     std::os::unix::fs::symlink(std::env::current_exe().unwrap(), &link)
         .unwrap();
 
@@ -29,7 +29,6 @@ fn php_binary_keeps_a_symlinked_location_as_given() {
         ),
     )
     .expect("the request runs");
-    let _ = std::fs::remove_dir_all(&directory);
 
     let link = link.to_str().unwrap();
     // Interned, as PHP registers it: requests share it without counting.

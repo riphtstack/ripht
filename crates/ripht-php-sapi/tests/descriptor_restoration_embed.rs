@@ -23,6 +23,8 @@ use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use tempfile::TempDir;
+
 use ripht_php_sapi::prelude::*;
 
 const REQUESTS: usize = 200;
@@ -63,9 +65,16 @@ fn script(name: &str) -> PathBuf {
         .join(name)
 }
 
-fn file_cast_script() -> PathBuf {
-    let path = std::env::temp_dir()
-        .join(format!("ripht-stdio-file-cast-{}.php", std::process::id()));
+/// A FILE* cast script, in a directory removed when the returned directory
+/// drops. A directory holds no descriptor, so the census stays unchanged.
+fn file_cast_script() -> (TempDir, PathBuf) {
+    let directory = tempfile::Builder::new()
+        .prefix("ripht-stdio-file-cast-")
+        .tempdir()
+        .unwrap();
+    let path = directory
+        .path()
+        .join("file_cast.php");
     std::fs::write(
         &path,
         r#"<?php
@@ -87,7 +96,7 @@ echo 'file-cast-ok';
     )
     .expect("failed to write FILE* cast fixture");
 
-    path
+    (directory, path)
 }
 
 fn execute_cli(path: impl AsRef<Path>) -> ExecutionResult {
@@ -410,9 +419,10 @@ fn serving_sapi_releases_only_invocation_owned_descriptors_case() {
     // use its FOPENCOOKIE cast path; Darwin exercises the direct stdio cast.
     // Both paths depend on the original php_stream_ops pointer and on Zend's
     // ordinary cast cleanup running after the no-close flag is cleared.
-    let cast_script = file_cast_script();
+    let (cast_directory, cast_script) = file_cast_script();
     let file_cast = execute_cli(&cast_script);
-    std::fs::remove_file(cast_script)
+    cast_directory
+        .close()
         .expect("failed to remove FILE* cast fixture");
     assert_eq!(file_cast.exit_status(), 0);
     assert_eq!(

@@ -86,13 +86,17 @@ fn first_startup_ignores_ambient_ini_and_restores_selectors() {
         return;
     }
 
-    let root = std::env::temp_dir()
-        .join(format!("ripht-ini-startup-{}", std::process::id()));
-    let ini_dir = root.join("ini");
-    let scan_dir = root.join("scan");
-    let explicit_dir = root.join("explicit");
+    let root = tempfile::Builder::new()
+        .prefix("ripht-ini-startup-")
+        .tempdir()
+        .unwrap();
+    let ini_dir = root.path().join("ini");
+    let scan_dir = root.path().join("scan");
+    let explicit_dir = root.path().join("explicit");
     let explicit_ini = explicit_dir.join("php.ini");
-    let script = root.join("inspect.php");
+    let script = root
+        .path()
+        .join("inspect.php");
 
     std::fs::create_dir_all(&ini_dir).expect("PHP ini directory");
     std::fs::create_dir_all(&scan_dir).expect("PHP scan directory");
@@ -122,7 +126,8 @@ fn first_startup_ignores_ambient_ini_and_restores_selectors() {
             .output()
             .expect("child test should run");
 
-    std::fs::remove_dir_all(&root).expect("remove test-owned files");
+    root.close()
+        .expect("remove test-owned files");
 
     assert!(
         output.status.success(),

@@ -171,18 +171,20 @@ const WINDOWS_SPC_LIBS: &str = r#"/LIBPATH:"D:\a\x\buildroot\lib" php8embed.lib 
 const WINDOWS_PREFIX_LIBRARIES: [&str; 4] =
     ["php8embed.lib", "libssl.lib", "libcrypto.lib", "zlib_a.lib"];
 
-fn windows_prefix(name: &str, libraries: &[&str]) -> std::path::PathBuf {
-    let prefix = std::env::temp_dir().join(format!(
-        "ripht-link-plan-gen-{}-windows-{name}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&prefix);
+/// A Windows prefix holding `libraries`, removed when the returned directory
+/// drops.
+fn windows_prefix(name: &str, libraries: &[&str]) -> (tempfile::TempDir, std::path::PathBuf) {
+    let root = tempfile::Builder::new()
+        .prefix(&format!("ripht-link-plan-gen-windows-{name}-"))
+        .tempdir()
+        .expect("prefix directory");
+    let prefix = root.path().to_path_buf();
     std::fs::create_dir_all(prefix.join("lib")).expect("lib");
     for library in libraries {
         std::fs::write(prefix.join("lib").join(library), library.as_bytes()).expect("library");
     }
     std::fs::write(prefix.join("lib/README.txt"), b"not an archive").expect("unrelated file");
-    prefix
+    (root, prefix)
 }
 
 fn plan_json(bytes: &[u8]) -> serde_json::Value {
@@ -191,7 +193,7 @@ fn plan_json(bytes: &[u8]) -> serde_json::Value {
 
 #[test]
 fn windows_generation_maps_spc_config_libs_onto_a_valid_plan() {
-    let prefix = windows_prefix("maps", &WINDOWS_PREFIX_LIBRARIES);
+    let (_prefix_dir, prefix) = windows_prefix("maps", &WINDOWS_PREFIX_LIBRARIES);
 
     let bytes = generate_windows_link_plan("x86_64", "msvc", &prefix, WINDOWS_SPC_LIBS)
         .expect("generation succeeds over the fixture");
@@ -260,12 +262,12 @@ fn windows_generation_maps_spc_config_libs_onto_a_valid_plan() {
                 .any(|directive| directive == required)
         );
     }
-    let _ = std::fs::remove_dir_all(prefix);
 }
 
 #[test]
 fn windows_generation_stages_the_static_library_over_an_import_stub() {
-    let prefix = windows_prefix("import-stub", &["php8embed.lib", "zstd.lib", "zstd_a.lib"]);
+    let (_prefix_dir, prefix) =
+        windows_prefix("import-stub", &["php8embed.lib", "zstd.lib", "zstd_a.lib"]);
 
     let bytes = generate_windows_link_plan("x86_64", "msvc", &prefix, "php8embed.lib zstd.lib")
         .expect("generation");
@@ -285,12 +287,11 @@ fn windows_generation_stages_the_static_library_over_an_import_stub() {
         )
         .is_ok()
     );
-    let _ = std::fs::remove_dir_all(prefix);
 }
 
 #[test]
 fn windows_generation_skips_quoted_library_paths() {
-    let prefix = windows_prefix("quoted", &["php8embed.lib"]);
+    let (_prefix_dir, prefix) = windows_prefix("quoted", &["php8embed.lib"]);
 
     let bytes = generate_windows_link_plan(
         "x86_64",
@@ -310,12 +311,11 @@ fn windows_generation_skips_quoted_library_paths() {
         )
         .is_ok()
     );
-    let _ = std::fs::remove_dir_all(prefix);
 }
 
 #[test]
 fn windows_generation_refuses_what_it_cannot_map() {
-    let prefix = windows_prefix("refusals", &WINDOWS_PREFIX_LIBRARIES);
+    let (_prefix_dir, prefix) = windows_prefix("refusals", &WINDOWS_PREFIX_LIBRARIES);
 
     for token in [
         "-lssl",
@@ -347,5 +347,4 @@ fn windows_generation_refuses_what_it_cannot_map() {
         .expect_err("windows-gnu is refused");
     assert!(error.to_string().contains("msvc"), "{error}");
     assert!(!prefix.join("lib").join(CURRENT_LINK_PLAN).exists());
-    let _ = std::fs::remove_dir_all(prefix);
 }

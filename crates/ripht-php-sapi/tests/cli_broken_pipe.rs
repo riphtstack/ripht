@@ -9,24 +9,31 @@ use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+use tempfile::TempDir;
+
 use ripht_php_sapi::{
     AbortReason, CliRequest, ExecutionContext, ResponseHeader, ResponseSink,
     RiphtSapi, SinkResult, WebRequest,
 };
 
-struct Scratch(PathBuf);
+struct Scratch(TempDir);
 
 impl Scratch {
     fn new(name: &str) -> Self {
-        let directory = std::env::temp_dir()
-            .join(format!("ripht-broken-pipe-{name}-{}", std::process::id()));
-        std::fs::create_dir_all(&directory).unwrap();
-        Self(directory)
+        Self(
+            tempfile::Builder::new()
+                .prefix(&format!("ripht-broken-pipe-{name}-"))
+                .tempdir()
+                .unwrap(),
+        )
     }
 
     fn script(&self, source: &str) -> PathBuf {
         let marker = self.marker();
-        let script = self.0.join("index.php");
+        let script = self
+            .0
+            .path()
+            .join("index.php");
         std::fs::write(
             &script,
             source.replace("MARKER", &format!("{marker:?}")),
@@ -36,17 +43,11 @@ impl Scratch {
     }
 
     fn marker(&self) -> PathBuf {
-        self.0.join("marker")
+        self.0.path().join("marker")
     }
 
     fn reached(&self) -> Option<String> {
         std::fs::read_to_string(self.marker()).ok()
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 

@@ -7,12 +7,17 @@ use ripht_php_sapi::{RiphtSapi, SapiConfig, WebRequest};
 
 #[test]
 fn php_ini_wins_over_the_sapi_defaults() {
-    let directory = std::env::temp_dir()
-        .join(format!("ripht-ini-defaults-{}", std::process::id()));
-    std::fs::create_dir_all(&directory).unwrap();
-    let ini = directory.join("php.ini");
+    let directory = tempfile::Builder::new()
+        .prefix("ripht-ini-defaults-")
+        .tempdir()
+        .unwrap();
+    let ini = directory
+        .path()
+        .join("php.ini");
     std::fs::write(&ini, "variables_order=GPCS\nexpose_php=1\n").unwrap();
-    let script = directory.join("index.php");
+    let script = directory
+        .path()
+        .join("index.php");
     std::fs::write(
         &script,
         "<?php echo ini_get('variables_order'), '|', ini_get('expose_php'), '|', \
@@ -33,7 +38,6 @@ fn php_ini_wins_over_the_sapi_defaults() {
             .unwrap(),
     )
     .expect("the request runs");
-    let _ = std::fs::remove_dir_all(&directory);
 
     assert_eq!(result.body_string(), "GPCS|1|GP|5");
 }
