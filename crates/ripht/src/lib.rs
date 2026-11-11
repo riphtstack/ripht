@@ -538,7 +538,7 @@ pub mod advanced {
             ServerBuilder, ServerControl, SharedHostRuntime, ShutdownOutcome, ShutdownPhase,
             ShutdownRequest, ShutdownRequestError, StaticFileError, StaticPlan, StatusBody,
             SymlinkPolicy, TimeoutPhase, TraceSelection, TrustedProxies, WorkerControlAction,
-            WorkerCount, WorkerExit, WorkerIdentityFacts, WorkerMemoryPolicy,
+            WorkerCount, WorkerExit, WorkerIdentity as WorkerIdentityFacts, WorkerMemoryPolicy,
             WorkerMemoryPolicyError, WorkerPool, WorkerProtocolError, WorkerRequestControl,
             WorkerState, WorkerStatus, fact_channel, host_router, project_request, serve_router,
             static_response,

@@ -183,10 +183,12 @@ pub use resolver::{
     DevelopmentPlan, PhpPlan, PublicRoot, ResolverBuildError, RouterDecline, RouterPlan, ServePlan,
     ServeRequest, ServeResolver, StaticPlan,
 };
+// Named by public signatures here; the types belong to the internal `ripht-php-protocol` crate.
 #[cfg(feature = "http")]
+#[doc(hidden)]
 pub use ripht_php_protocol::{
     ConnectionMetadata, ProtocolError as WorkerProtocolError, WorkerControlAction, WorkerIdentity,
-    WorkerIdentity as WorkerIdentityFacts, WorkerRuntimeIdentity, WorkerRuntimeIdentityError,
+    WorkerRuntimeIdentity, WorkerRuntimeIdentityError,
 };
 #[cfg(feature = "http")]
 pub use ripht_runtime_manifest::{
