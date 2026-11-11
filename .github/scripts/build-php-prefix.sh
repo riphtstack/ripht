@@ -74,7 +74,7 @@ while read -r name location; do
   [ -f "$work/sources/$name.archive" ] || curl -fsSL --retry 3 -o "$work/sources/$name.archive" "$location"
   source_args+=(--source "$name=$work/sources/$name.archive")
 done < <(jq -r '.source_overrides | to_entries[] | "\(.key) \(.value.location)"' "$recipe")
-"$ripht_prefix" craft --recipe "$recipe" --staging "$work/staging" "${source_args[@]}" > "$spc/craft.yml"
+"$ripht_prefix" craft --recipe "$recipe" --staging "$work/staging" ${source_args[@]+"${source_args[@]}"} > "$spc/craft.yml"
 cat "$spc/craft.yml"
 
 # static-php-cli reads the registry list at startup; craft.yml's extra-env is applied too late.
