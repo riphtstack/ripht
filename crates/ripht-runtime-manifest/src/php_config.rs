@@ -186,13 +186,17 @@ fn query(
         path: path.to_path_buf(),
         deadline,
     };
+    let mut reaped = false;
     let captured = match receiver.recv_timeout(deadline) {
         Ok(Ok(bytes)) if bytes.len() > capture_limit => Err(PhpConfigQueryError::OutputTooLarge {
             path: path.to_path_buf(),
             limit: capture_limit,
         }),
         Ok(Ok(bytes)) => match exited(&mut child, started + deadline) {
-            Ok(true) => Ok(bytes),
+            Ok(true) => {
+                reaped = EXIT_CHECK_REAPS;
+                Ok(bytes)
+            }
             Ok(false) => Err(timed_out()),
             Err(source) => Err(PhpConfigQueryError::Wait {
                 path: path.to_path_buf(),
@@ -209,7 +213,7 @@ fn query(
             source: io::Error::other("the stdout reader stopped"),
         }),
     };
-    let status = end(&mut child);
+    let status = end(&mut child, reaped);
     let bytes = captured?;
     match status {
         Ok(status) if status.success() => {
@@ -229,8 +233,12 @@ fn query(
     }
 }
 
-/// Whether the child exited before `deadline`. On Linux and macOS it is left
-/// unreaped, so its pid, and with it the group id, stays reserved for [`end`].
+/// Whether [`exited_now`] reaps a child it sees exit. On Linux and macOS it
+/// does not, so the child's pid, and with it the group id, stays reserved for
+/// [`end`].
+const EXIT_CHECK_REAPS: bool = cfg!(not(any(target_os = "linux", target_os = "macos")));
+
+/// Whether the child exited before `deadline`.
 fn exited(child: &mut Child, deadline: Instant) -> io::Result<bool> {
     loop {
         if exited_now(child)? {
@@ -269,12 +277,12 @@ fn exited_now(child: &mut Child) -> io::Result<bool> {
     child.try_wait().map(|status| status.is_some())
 }
 
-/// Kills the query's process group on Linux and macOS, where [`exited`]
-/// leaves the child unreaped so it still holds the group's id, then kills and
-/// reaps the child.
-fn end(child: &mut Child) -> io::Result<ExitStatus> {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    if let Ok(group) = libc::pid_t::try_from(child.id()) {
+/// Kills the query's process group while the unreaped child still holds its
+/// id, then kills and reaps the child. Once `reaped`, the id may name another
+/// group, so the group is left alone.
+fn end(child: &mut Child, reaped: bool) -> io::Result<ExitStatus> {
+    #[cfg(unix)]
+    if !reaped && let Ok(group) = libc::pid_t::try_from(child.id()) {
         // SAFETY: `killpg` takes the id of the group this query created, which
         // the unreaped child keeps from reuse; an empty group fails with ESRCH.
         unsafe { libc::killpg(group, libc::SIGKILL) };
@@ -393,6 +401,35 @@ mod tests {
     }
 
     #[test]
+    fn ending_kills_the_group_only_while_the_child_is_unreaped() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        for reaped in [false, true] {
+            let pid_file = temp.path().join(format!("pid-{reaped}"));
+            let mut command = Command::new("/bin/sh");
+            command.arg("-c").arg(format!(
+                "sleep 30 >/dev/null 2>&1 & echo $! > '{}'",
+                pid_file.display()
+            ));
+            std::os::unix::process::CommandExt::process_group(&mut command, 0);
+            let mut child = command.spawn().expect("spawn");
+            assert!(alive(&pid_file));
+
+            end(&mut child, reaped).expect("end");
+
+            assert_eq!(alive(&pid_file), reaped, "reaped: {reaped}");
+            if reaped {
+                let pid: libc::pid_t = fs::read_to_string(&pid_file)
+                    .expect("pid")
+                    .trim()
+                    .parse()
+                    .expect("pid");
+                // SAFETY: SIGKILL to the test's own descendant, which is alive.
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+            }
+        }
+    }
+
+    #[test]
     fn output_past_the_capture_limit_is_refused() {
         let temp = tempfile::tempdir().expect("tempdir");
         let path = script(temp.path(), "printf '123456789'");
@@ -446,6 +483,9 @@ mod tests {
         assert!(!alive(&pid_file), "the descendant outlived the query");
     }
 
+    /// Only where the exit check leaves the child unreaped: elsewhere its
+    /// group id is free once it is reaped, and the descendant is left running.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn a_descendant_left_behind_after_success_is_ended() {
         let temp = tempfile::tempdir().expect("tempdir");
