@@ -1295,6 +1295,14 @@ fn a_build_killed_during_the_probe_leaves_the_store_untouched_and_only_scratch_b
     child.wait().unwrap();
     fs::write(&release, b"").unwrap();
 
+    while release.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the probe never took its release"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+
     assert!(!fixture.fixture.store.exists());
 
     let residue = fixture.run.scratch_entries();

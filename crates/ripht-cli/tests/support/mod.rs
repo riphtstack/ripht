@@ -774,13 +774,17 @@ pub fn run_php_script(extensions: &[&str]) -> String {
     format!("#!/bin/sh\nprintf '%s' '{}'\n", run_probe_json(extensions))
 }
 
-/// A `bin/php` that creates `started`, waits for `release`, then reports.
+/// A `bin/php` that creates `started`, waits for `release`, removes it, then
+/// reports.
+///
+/// A probe still waiting when its directory is deleted never sees `release` and
+/// outlives the test, so the test waits for `release` to disappear first.
 pub fn gated_php_script(started: &Path, release: &Path) -> String {
     format!(
-        "#!/bin/sh\n: > '{}'\nwhile [ ! -e '{}' ]; do /bin/sleep 0.05; done\nprintf '%s' '{}'\n",
+        "#!/bin/sh\n: > '{}'\nwhile [ ! -e '{release}' ]; do /bin/sleep 0.05; done\nrm -f '{release}'\nprintf '%s' '{}'\n",
         started.display(),
-        release.display(),
         run_probe_json(&["swoole"]),
+        release = release.display(),
     )
 }
 
