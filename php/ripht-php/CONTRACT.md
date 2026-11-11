@@ -299,9 +299,9 @@ spawn is Rust-owned, in `ripht` (`floor/fork.rs`, with the platform halves in `f
   The parent's `Registry` is NOT inherited (no heap); the child builds it by evaluating that boot file,
   before any wire rehydrates (allowlist-before-instantiate).
 
-  **Framing — REUSES the `ripht-php-worker` protocol v7 envelope (byte-identical, zero new framing):**
+  **Framing — REUSES the `ripht-php-worker` protocol v8 envelope (byte-identical, zero new framing):**
   the body carries its own `protocol`, the fork body schema version (`ProcessCodec::PROTOCOL`, 8),
-  independent of the worker's v7; a reader on another body version fails closed (child: refusal
+  independent of the worker's v8; a reader on another body version fails closed (child: refusal
   `init_protocol_mismatch`; parent: `HostFault('reply_protocol_mismatch')`).
   - **Envelope = `[u32 big-endian length][body]`** (v7's exact frame; `worker_response.rs` frames as
     `(body.len() as u32).to_be_bytes()`, the stream is length-prefixed). The `{ok,kind,…}` /

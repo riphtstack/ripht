@@ -17,8 +17,10 @@ your Rust application
    └─ custom adapters and lower-level contracts
 ```
 
-Ripht `0.3.0-beta.1` is a beta: every crate is published at that version and
-pins the others exactly.
+Ripht `0.3.0-beta.1` is a beta: every crate carries that version and pins the
+others exactly. This release is not on crates.io; depend on it through a Git
+revision, as [Inspect and serve a runtime bundle](#inspect-and-serve-a-runtime-bundle)
+shows.
 
 ## See the facade work without PHP
 
@@ -188,20 +190,20 @@ All public examples live under `crates/ripht/examples` and import only the
 
 | Example | What it demonstrates | Command |
 |---|---|---|
-| [`discover_app`](crates/ripht/examples/discover_app.rs) | Composer metadata and structural entrypoint discovery without PHP | `cargo run -p ripht --example discover_app --no-default-features --features app --locked --offline` |
-| [`application_plan`](crates/ripht/examples/application_plan.rs) | Immutable project, environment, and runtime identity without PHP | `cargo run -p ripht --example application_plan --no-default-features --features app --locked --offline` |
-| [`inspect_source`](crates/ripht/examples/inspect_source.rs) | Typed source indexing and advanced caller-owned analysis policy without PHP | `cargo run -p ripht --example inspect_source --no-default-features --features app,ast --locked --offline` |
-| [`resolve_environment`](crates/ripht/examples/resolve_environment.rs) | Immutable environment layering and provenance without PHP | `cargo run -p ripht --example resolve_environment --no-default-features --features env --locked --offline` |
-| [`runtime_profile`](crates/ripht/examples/runtime_profile.rs) | Canonical extension resolution without PHP | `cargo run -p ripht --example runtime_profile --no-default-features --features runtime --locked --offline` |
-| [`runtime_recipe`](crates/ripht/examples/runtime_recipe.rs) | Provider-neutral runtime recipe and immutable build lock without PHP | `cargo run -p ripht --example runtime_recipe --no-default-features --features build --locked --offline` |
-| [`alloc_overhead`](crates/ripht/examples/alloc_overhead.rs) | Per-allocation cost of `ripht::alloc::CountingAllocator` against `System`, on one thread and four | `cargo run -p ripht --example alloc_overhead --no-default-features --release --locked --offline` |
-| [`engine_extension`](crates/ripht/examples/engine_extension.rs) | Extension registration order and one refused graph without PHP | `cargo run -p ripht --example engine_extension --no-default-features --features extension --locked --offline` |
-| [`execute_php`](crates/ripht/examples/execute_php.rs) | Web request projection and buffered response | `cargo run -p ripht --example execute_php --locked --offline` |
-| [`cli_request`](crates/ripht/examples/cli_request.rs) | `$argv`, environment, request input, and PHP exit status | `cargo run -p ripht --example cli_request --locked --offline` |
-| [`response_sink`](crates/ripht/examples/response_sink.rs) | Headers, chunks, flushes, finish, deadline, and report | `cargo run -p ripht --example response_sink --locked --offline` |
-| [`pool_policy`](crates/ripht/examples/pool_policy.rs) | Validated worker count, queue, restart, recycling, timeout, and RSS policy | `cargo run -p ripht --example pool_policy --no-default-features --features serve --locked --offline` |
-| [`serve_application`](crates/ripht/examples/serve_application.rs) | Stable application serving, the standard worker entry point, status/control handles, and exact shutdown | `cargo check -p ripht --example serve_application --features serve --locked --offline` |
-| [`native_php_function`](crates/ripht/examples/native_php_function.rs) | Static registration and a Rust callback called from PHP through `ripht::advanced::execution::native` | `cargo run -p ripht --example native_php_function --no-default-features --features native-functions --locked --offline` |
+| [`discover_app`](https://github.com/riphtstack/ripht/blob/main/crates/ripht/examples/discover_app.rs) | Composer metadata and structural entrypoint discovery without PHP | `cargo run -p ripht --example discover_app --no-default-features --features app --locked --offline` |
+| [`application_plan`](https://github.com/riphtstack/ripht/blob/main/crates/ripht/examples/application_plan.rs) | Immutable project, environment, and runtime identity without PHP | `cargo run -p ripht --example application_plan --no-default-features --features app --locked --offline` |
+| [`inspect_source`](https://github.com/riphtstack/ripht/blob/main/crates/ripht/examples/inspect_source.rs) | Typed source indexing and advanced caller-owned analysis policy without PHP | `cargo run -p ripht --example inspect_source --no-default-features --features app,ast --locked --offline` |
+| [`resolve_environment`](https://github.com/riphtstack/ripht/blob/main/crates/ripht/examples/resolve_environment.rs) | Immutable environment layering and provenance without PHP | `cargo run -p ripht --example resolve_environment --no-default-features --features env --locked --offline` |
+| [`runtime_profile`](https://github.com/riphtstack/ripht/blob/main/crates/ripht/examples/runtime_profile.rs) | Canonical extension resolution without PHP | `cargo run -p ripht --example runtime_profile --no-default-features --features runtime --locked --offline` |
+| [`runtime_recipe`](https://github.com/riphtstack/ripht/blob/main/crates/ripht/examples/runtime_recipe.rs) | Provider-neutral runtime recipe and immutable build lock without PHP | `cargo run -p ripht --example runtime_recipe --no-default-features --features build --locked --offline` |
+| [`alloc_overhead`](https://github.com/riphtstack/ripht/blob/main/crates/ripht/examples/alloc_overhead.rs) | Per-allocation cost of `ripht::alloc::CountingAllocator` against `System`, on one thread and four | `cargo run -p ripht --example alloc_overhead --no-default-features --release --locked --offline` |
+| [`engine_extension`](https://github.com/riphtstack/ripht/blob/main/crates/ripht/examples/engine_extension.rs) | Extension registration order and one refused graph without PHP | `cargo run -p ripht --example engine_extension --no-default-features --features extension --locked --offline` |
+| [`execute_php`](https://github.com/riphtstack/ripht/blob/main/crates/ripht/examples/execute_php.rs) | Web request projection and buffered response | `cargo run -p ripht --example execute_php --locked --offline` |
+| [`cli_request`](https://github.com/riphtstack/ripht/blob/main/crates/ripht/examples/cli_request.rs) | `$argv`, environment, request input, and PHP exit status | `cargo run -p ripht --example cli_request --locked --offline` |
+| [`response_sink`](https://github.com/riphtstack/ripht/blob/main/crates/ripht/examples/response_sink.rs) | Headers, chunks, flushes, finish, deadline, and report | `cargo run -p ripht --example response_sink --locked --offline` |
+| [`pool_policy`](https://github.com/riphtstack/ripht/blob/main/crates/ripht/examples/pool_policy.rs) | Validated worker count, queue, restart, recycling, timeout, and RSS policy | `cargo run -p ripht --example pool_policy --no-default-features --features serve --locked --offline` |
+| [`serve_application`](https://github.com/riphtstack/ripht/blob/main/crates/ripht/examples/serve_application.rs) | Stable application serving, the standard worker entry point, status/control handles, and exact shutdown | `cargo check -p ripht --example serve_application --features serve --locked --offline` |
+| [`native_php_function`](https://github.com/riphtstack/ripht/blob/main/crates/ripht/examples/native_php_function.rs) | Static registration and a Rust callback called from PHP through `ripht::advanced::execution::native` | `cargo run -p ripht --example native_php_function --no-default-features --features native-functions --locked --offline` |
 
 `application_plan` uses an empty-byte fixture digest. Production callers must
 derive the runtime fingerprint from their selected runtime artifacts.
@@ -294,7 +296,7 @@ Use a leaf crate when you need to assemble or replace the facade itself:
 | `ripht-host` | Custom hosts using routing, pools, managed-service lifecycle, or exact-process operations |
 | `ripht-terminal` | Terminal-aware tools that need normalized facts, events, input modes, and restoration without PHP or the facade |
 | `ripht-php-worker` | A custom worker executable using Ripht's framed request and response bridge |
-| `ripht-php-protocol` | Transport code that needs protocol values without the host or PHP engine; worker protocol v7 (`PROTOCOL_VERSION` 7, `WORKER_TOKEN` `worker-v7`) |
+| `ripht-php-protocol` | Transport code that needs protocol values without the host or PHP engine; worker protocol v8 (`PROTOCOL_VERSION` 8, `WORKER_TOKEN` `worker-v8`) |
 | `ripht-runtime-manifest` | Provider tooling that needs runtime metadata without the facade |
 
 ### Register native PHP functions
@@ -321,9 +323,9 @@ developers building a replacement facade or adapter:
 
 | Example | What it demonstrates | Command |
 |---|---|---|
-| [`ripht/native_php_function`](crates/ripht/examples/native_php_function.rs) | Native registration through the facade's advanced execution tier | `cargo run -p ripht --example native_php_function --no-default-features --features native-functions --locked --offline` |
-| [`native_function`](crates/ripht-php-sapi/examples/native_function.rs) | Static registration and a Rust callback called from PHP | `cargo run -p ripht-php-sapi --example native_function --locked --offline` |
-| [`native_bridge`](crates/ripht-php-sapi/examples/native_bridge.rs) | Typed scalars, byte strings, lists, maps, fallbacks, and panic containment | `cargo run -p ripht-php-sapi --example native_bridge --locked --offline` |
+| [`ripht/native_php_function`](https://github.com/riphtstack/ripht/blob/main/crates/ripht/examples/native_php_function.rs) | Native registration through the facade's advanced execution tier | `cargo run -p ripht --example native_php_function --no-default-features --features native-functions --locked --offline` |
+| [`native_function`](https://github.com/riphtstack/ripht/blob/main/crates/ripht-php-sapi/examples/native_function.rs) | Static registration and a Rust callback called from PHP | `cargo run -p ripht-php-sapi --example native_function --locked --offline` |
+| [`native_bridge`](https://github.com/riphtstack/ripht/blob/main/crates/ripht-php-sapi/examples/native_bridge.rs) | Typed scalars, byte strings, lists, maps, fallbacks, and panic containment | `cargo run -p ripht-php-sapi --example native_bridge --locked --offline` |
 
 Process Events — kernel-backed waiting on process exits, work notifications,
 signals, and deadlines — is published on the stable facade as `ripht::process`
@@ -498,7 +500,7 @@ is trusted.
 - A call blocks the worker for at most 5 seconds and never past the request's
   `max_execution_time` minus 50 ms. With 50 ms or less left it returns
   `unavailable` with `execution_time` and sends nothing.
-- The request and its answer are worker protocol v7 `HostRequest` and `HostReply`
+- The request and its answer are worker protocol v8 `HostRequest` and `HostReply`
   frames. Worker spawn is Unix-only, so this is Unix-only.
 
 Run the real-PHP scenarios (they need the static PHP prefix from
@@ -652,6 +654,9 @@ Install the local CLI package; the installed binary is named `ripht`:
 ```bash
 RIPHT_PHP_SAPI_PREFIX="$HOME/.ripht/php" cargo install --path crates/ripht-cli --locked
 ```
+
+A release tarball's `bin/ripht` runs on Linux with glibc 2.35 or newer and on
+macOS 12.0 or newer.
 
 The CLI consumes a provider-built runtime store. Commands use
 `.ripht/runtime/default` unless `--runtime-store` selects another store:
@@ -861,7 +866,7 @@ executable on a patched PHP ships. A static prefix builds without it through
 
 ### Build a static PHP prefix
 
-`ripht-prefix` (`cargo install ripht-build --features cli --bin ripht-prefix`)
+`ripht-prefix` (`cargo install --locked --path crates/ripht-build --features cli --bin ripht-prefix`)
 builds the prefix `ripht-php-sapi` links, and links no PHP itself. Static PHP CLI
 runs from its source tree on a patched PHP, between two `ripht-prefix` steps:
 
@@ -884,6 +889,23 @@ run linked, and writes the prefix with its schema-5 link plan. On Linux, pass
 `--compiler "$(readlink -f "$(command -v gcc)")"` (the resolved compiler, not a symlink) and no `--sdk`. The tracked recipes in
 `.github/php-prefix/` and the `PHP prefix` workflow build the published prefixes
 this way.
+
+`.github/scripts/build-php-prefix.sh` runs that whole sequence for one tracked
+recipe. It needs `jq`, Composer, and a PHP at or above its branch's security
+floor to run Static PHP CLI, and a Static PHP CLI checkout at the commit
+`.github/php-prefix/spc-sha` pins:
+
+```bash
+git clone https://github.com/crazywhalecc/static-php-cli spc && git -C spc checkout "$(cat .github/php-prefix/spc-sha)"
+```
+
+```bash
+.github/scripts/build-php-prefix.sh --recipe .github/php-prefix/recipe.<platform>-<branch>.json --spc spc --work work --out out
+```
+
+It links PHP against the system iconv through the overlay in
+`.github/php-prefix/spc-overlay`, runs `cargo xtask check-prefix` on the result,
+and prints `BUILD-OK <out>`; the prefix is `out/php`.
 
 Ripht does not produce a worker. A worker links the same `libphp.a` as the
 generation it ships in, and nothing in this workspace links a worker against a
@@ -948,7 +970,7 @@ cargo check -p ripht --all-targets --all-features --locked --offline
 Run the workspace architecture gate:
 
 ```bash
-cargo run -p xtask --locked --offline -- check-workspace
+cargo xtask check-workspace
 ```
 
 Run strict lint:
@@ -981,6 +1003,8 @@ package ships the texts that field names:
 MIT covers Ripht's own code, the PHP License 3.01 the code derived from
 php-src, and the PostgreSQL License the `ps_title.c` that php-src adopted from
 PostgreSQL.
+
+The repository root carries the same `LICENSE` and `LICENSE-PHP` texts.
 
 A release tarball statically links PHP and its libraries and ships their
 notices: `NOTICE` names every acknowledgment those licenses ask for and every

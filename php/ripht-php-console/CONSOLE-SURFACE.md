@@ -738,7 +738,7 @@ handler, `142a0b8`) signed.
 
 **v1.6 — 2026-09-28.** The config frame's `env` allowlist, facts resolved once at open with no environment read on the
 handler thread, the foreground rule, resilient fd-1 output, and the signals limitation stated. Core (E1-C5)
-and the boundary review signed the plan (`.roadmap/plan-console-e1.md`); the boundary source gate is pending.
+and the boundary review signed the plan; the boundary source gate is pending.
 
 **v1.7 — 2026-09-28.** §5.2: `DuplexConsole` and the `session()` bracket, the never-write-carried rule, the 1 MiB
 output hold, the single-owner rule for fd-level writers, and the serve-worker reason. The owner approved the

@@ -46,7 +46,7 @@ if ($missing !== []) {
     fwrite(STDERR, <<<TEXT
         REFUSED: the stage runner needs the hosts and fixture that `cargo xtask php-runtime` builds.
         {$lines}
-        Run from the Ripht workspace root: cargo xtask php-runtime (or: cargo run -p xtask -- php-runtime)
+        Run from the Ripht workspace root: cargo xtask php-runtime
 
         TEXT);
     exit(2);

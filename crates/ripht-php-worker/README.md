@@ -38,7 +38,7 @@ DOCS_RS=1 cargo doc --locked --no-deps
 
 The worker preserves its inherited stdout as a private response-frame stream,
 then restores PHP application stdout from fd 3. Application stderr stays on fd
-2. The host must install fd 3 before spawning a protocol v7 worker.
+2. The host must install fd 3 before spawning a protocol v8 worker.
 
 ## License
 
