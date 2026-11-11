@@ -2,7 +2,7 @@
 //!
 //! PHP opens a duplex to this endpoint and speaks `[u32-BE len][body]` frames, each body one JSON
 //! value. The first frame PHP sends is the session config — `{"v":3,"mode":"inline"|"alt","brand":…}`,
-//! or `"capture"` with a size for a session that draws on no terminal (see [`capture`]) —
+//! or `"capture"` with a size for a session that draws on no terminal (see `capture`) —
 //! and every frame after it is a `{v, elements}` render wire ([`wire::decode`]). This end answers with
 //! one ready frame once the terminal is set up, then one event frame per terminal input event, and a
 //! refusal frame if the session ends for a reason other than PHP closing it:
@@ -22,7 +22,7 @@
 //! Three threads, one terminal owner. Crossterm state is thread-bound, so the thread that calls
 //! [`session`] is the only one that touches the terminal: it enters raw mode (and the alternate screen),
 //! draws, reads input, and restores. It never writes the socket either — frames for PHP go onto a
-//! bounded [`Outbox`] that a writer thread drains — so a PHP that stops reading can never freeze the
+//! bounded `Outbox` that a writer thread drains — so a PHP that stops reading can never freeze the
 //! terminal. A reader thread only moves socket frames into a bounded channel. The terminal side is a
 //! [`SessionTerminal`] parameter so the whole protocol runs headless in tests.
 //!
@@ -100,7 +100,7 @@ pub enum Mode {
     Inline,
     /// Draw on the alternate screen, restoring the original screen on close.
     Alt,
-    /// Draw on no terminal: each flushed frame goes to PHP as text, at this size (see [`capture`]).
+    /// Draw on no terminal: each flushed frame goes to PHP as text, at this size (see `capture`).
     Capture {
         /// The width every frame is drawn at.
         columns: u16,

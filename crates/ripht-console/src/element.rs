@@ -340,9 +340,9 @@ impl From<String> for Text {
 
 /// Everything the engine can render.
 ///
-/// Every string here reaches a terminal, so every string passes through [`flattened`] first (see
+/// Every string here reaches a terminal, so every string passes through `flattened` first (see
 /// [`Text`]). The constructors call it, but Rust cannot make an enum's public fields do the same — so
-/// the guarantee is applied where the element leaves for output, via [`Element::flattened`], not where
+/// the guarantee is applied where the element leaves for output, via `Element::flattened`, not where
 /// it is built. A struct literal written later is covered without its author knowing any of this.
 #[derive(Clone, Debug)]
 pub enum Element {

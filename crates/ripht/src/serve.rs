@@ -115,7 +115,7 @@ impl ServeBuilder {
 
     /// Whether workers install the function-trace observer, on by default. With it
     /// off, workers run without per-call observer cost, and a trace selection —
-    /// here or later through [`RunningServer::set_trace_selection`] — records
+    /// here or later through [`ServerControl::set_trace_selection`] — records
     /// nothing.
     #[must_use]
     pub fn function_tracing(mut self, enabled: bool) -> Self {

@@ -27,7 +27,7 @@ pub const DRAIN_BOUND: Duration = Duration::from_secs(1);
 
 /// Standard output, written unbuffered and resiliently.
 ///
-/// On Unix bytes go straight to fd 1 through [`write_fully`]; nothing is held in `std`'s line buffer,
+/// On Unix bytes go straight to fd 1 through `write_fully`; nothing is held in `std`'s line buffer,
 /// where a `WouldBlock` would lose track of how much had been written.
 pub struct TerminalOutput {
     stdout: Stdout,
