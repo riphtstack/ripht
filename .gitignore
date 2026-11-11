@@ -19,8 +19,10 @@ target/
 
 # Superseded local exploration spikes: proof-of-concept kept on disk, out of VCS
 # (the shipping library is ripht-php/). Their build outputs are already ignored above.
-/spikes/reactor-wait-bridge/
-/spikes/ripht-php-mvp/
+/spikes/
 
 # The interim PHP-layer roadmap the Ripht sessions keep beside the code; planning notes, not source.
 /.roadmap/
+
+# Editor settings stay local.
+/.vscode/
