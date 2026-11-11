@@ -5,9 +5,9 @@ use std::time::Duration;
 
 use ripht_host::{
     AdmissionError, HostFact, HostRuntime, HostSnapshotChange, PhpResponseEvent, PoolConfig,
-    ResolverConfig, RestartPolicy, RuntimeAdapter, RuntimeError, ServeMode, ServeResolver,
-    ShutdownPhase, ShutdownRequest, WorkerCommand, WorkerControlAction, WorkerCount,
-    WorkerMemoryPolicy, WorkerRequestControl, WorkerRuntimeIdentity, WorkerState,
+    ResolverConfig, RestartPolicy, RuntimeAdapter, RuntimeError, ServeResolver, ShutdownPhase,
+    ShutdownRequest, WorkerCommand, WorkerControlAction, WorkerCount, WorkerMemoryPolicy,
+    WorkerRequestControl, WorkerRuntimeIdentity, WorkerState,
 };
 use serde::Serialize;
 use sysinfo::{Pid as SystemPid, ProcessesToUpdate, System};
@@ -157,12 +157,8 @@ fn resolver(temp: &TempDir) -> ServeResolver {
 
     std::fs::create_dir_all(&public).expect("public root");
     std::fs::write(public.join("index.php"), "<?php").expect("entry");
-    let resolver = ResolverConfig {
-        mode: ServeMode::FrontController,
-        ..ResolverConfig::default()
-    };
 
-    ServeResolver::new(temp.path(), &resolver).expect("resolver")
+    ServeResolver::new(temp.path(), &ResolverConfig::default()).expect("resolver")
 }
 
 fn init(application: impl Into<String>) -> TestInit {

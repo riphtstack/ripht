@@ -433,21 +433,22 @@ mod tests {
             .as_ref(),
         );
 
+        let mut workers = HostWorkerCounts::default();
+        workers.starting = 1;
+        workers.idle = 1;
+        workers.leased = 2;
+        workers.draining = 1;
+        workers.stopping = 1;
+        workers.unavailable = 1;
+        workers.dead = 1;
+
         assert_eq!(
             facts,
             HostStatusFacts {
                 phase: HostPhase::Draining,
                 admits_work: false,
                 queued: 4,
-                workers: HostWorkerCounts {
-                    starting: 1,
-                    idle: 1,
-                    leased: 2,
-                    draining: 1,
-                    stopping: 1,
-                    unavailable: 1,
-                    dead: 1,
-                },
+                workers,
                 background_failures: 2,
             }
         );

@@ -10,8 +10,8 @@ use axum::routing::get;
 use ripht_host::{
     DynamicRequest, HostFact, HostRouterConfig, MountPrefix, PhpResponseEvent, PoolConfig,
     ResolverConfig, RestartPolicy, RouteMount, RouteMountError, RuntimeAdapter, RuntimeError,
-    ServeError, ServeMode, ServeResolver, ServerBuilder, ShutdownPhase, ShutdownRequest,
-    TraceSelection, WorkerCommand, WorkerCount, WorkerState,
+    ServeError, ServeResolver, ServerBuilder, ShutdownPhase, ShutdownRequest, TraceSelection,
+    WorkerCommand, WorkerCount, WorkerState,
 };
 use ripht_php_worker::HostDecision;
 use serde::Serialize;
@@ -126,12 +126,8 @@ fn resolver(temp: &TempDir) -> ServeResolver {
     let public = temp.path().join("public");
     std::fs::create_dir_all(&public).expect("public root");
     std::fs::write(public.join("index.php"), "<?php").expect("entry");
-    let config = ResolverConfig {
-        mode: ServeMode::FrontController,
-        ..ResolverConfig::default()
-    };
 
-    ServeResolver::new(temp.path(), &config).expect("resolver")
+    ServeResolver::new(temp.path(), &ResolverConfig::default()).expect("resolver")
 }
 
 fn init() -> TestInit {

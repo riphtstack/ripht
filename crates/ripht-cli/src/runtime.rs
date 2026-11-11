@@ -170,15 +170,10 @@ impl Session {
         let app_root = std::env::current_dir().map_err(|error| {
             invalid_config(format!("cannot read the working directory: {error}"))
         })?;
-        let config = resolve_config(
-            &app_root,
-            config_file,
-            ConfigOverrides {
-                runtime_store,
-                ..ConfigOverrides::default()
-            },
-        )
-        .map_err(|error| invalid_config(error.to_string()))?;
+        let mut overrides = ConfigOverrides::default();
+        overrides.runtime_store = runtime_store;
+        let config = resolve_config(&app_root, config_file, overrides)
+            .map_err(|error| invalid_config(error.to_string()))?;
         let validator: Validator = load_bundle;
         let store = RuntimeStore::open(config.runtime_store_path(), validator)
             .map_err(|error| store_failure(json, label, &error))?;

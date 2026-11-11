@@ -280,7 +280,7 @@ pub fn run_application_worker_with(
             .map_err(ApplicationWorkerBootstrapError::Configure)?;
         ripht_php_sapi::RiphtSapi::start()?;
 
-        Ok(ripht_php_worker::WorkerEngine { runtime })
+        Ok(ripht_php_worker::WorkerEngine::new(runtime))
     })
     .extension_fingerprint(fingerprint::worker_fingerprint(extensions))
     .serve()
@@ -360,7 +360,7 @@ pub fn run_application_worker_in(
                 .ini_default("extension_dir", extension_dir(bundle.root())?),
         )?;
 
-        Ok(ripht_php_worker::WorkerEngine { runtime })
+        Ok(ripht_php_worker::WorkerEngine::new(runtime))
     })
     .extension_fingerprint(fingerprint::worker_fingerprint(process.registered()));
     let capabilities = process.capability_runtime();
@@ -477,17 +477,13 @@ impl DevelopmentServer {
     /// Returns a typed resolver, worker-command, or host lifecycle failure; a
     /// router that is not an existing file is a resolver failure.
     pub async fn start(self) -> Result<RunningServer, ServeError> {
-        let resolver = ServeResolver::new(
-            &self.document_root,
-            &ResolverConfig {
-                public_root: PathBuf::from("."),
-                mode: ripht_host::ServeMode::DevelopmentServer,
-                router: self.router,
-                server_name: self.server_name,
-                ..ResolverConfig::default()
-            },
-        )
-        .map_err(ServeError::resolver)?;
+        let mut resolver_config = ResolverConfig::default();
+        resolver_config.public_root = PathBuf::from(".");
+        resolver_config.mode = ripht_host::ServeMode::DevelopmentServer;
+        resolver_config.router = self.router;
+        resolver_config.server_name = self.server_name;
+        let resolver = ServeResolver::new(&self.document_root, &resolver_config)
+            .map_err(ServeError::resolver)?;
         let pool = PoolConfig::builder(WorkerCount::Fixed(self.workers))
             .request_timeout(std::time::Duration::from_secs(24 * 60 * 60))
             .build()
@@ -623,7 +619,7 @@ pub fn run_development_worker_in(
             Vec::new(),
         )?;
 
-        Ok::<_, ApplicationWorkerBootstrapError>(ripht_php_worker::WorkerEngine { runtime })
+        Ok::<_, ApplicationWorkerBootstrapError>(ripht_php_worker::WorkerEngine::new(runtime))
     })
     .extension_fingerprint(fingerprint::worker_fingerprint(process.registered()));
     let capabilities = process.capability_runtime();
@@ -963,12 +959,12 @@ fn resolver_config(application: &ApplicationPlan) -> Result<ResolverConfig, Serv
         .to_string_lossy()
         .replace('\\', "/");
 
-    Ok(ResolverConfig {
-        public_root,
-        entry,
-        index: vec![entry_name, "index.html".to_string()],
-        ..ResolverConfig::default()
-    })
+    let mut config = ResolverConfig::default();
+    config.public_root = public_root;
+    config.entry = entry;
+    config.index = vec![entry_name, "index.html".to_string()];
+
+    Ok(config)
 }
 
 fn validate_runtime_identity(

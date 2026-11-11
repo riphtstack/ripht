@@ -119,9 +119,11 @@ fn worker() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     PhpWorker::new(|_init: TestInit| {
         RiphtSapi::start().expect("engine failed to start");
-        Ok::<_, WorkerRuntimeIdentityError>(WorkerEngine {
-            runtime: WorkerRuntimeIdentity::try_new("fixture:php-trace", "fixture", Vec::new())?,
-        })
+        Ok::<_, WorkerRuntimeIdentityError>(WorkerEngine::new(WorkerRuntimeIdentity::try_new(
+            "fixture:php-trace",
+            "fixture",
+            Vec::new(),
+        )?))
     })
     .serve()?;
 

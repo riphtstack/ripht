@@ -108,9 +108,11 @@ mod private_php_worker {
         // engine never announces itself ready.
         PhpWorker::new(|_init: DemoInit| {
             RiphtSapi::start()?;
-            Ok::<_, BootstrapError>(WorkerEngine {
-                runtime: WorkerRuntimeIdentity::try_new("fixture:php-host", "fixture", Vec::new())?,
-            })
+            Ok::<_, BootstrapError>(WorkerEngine::new(WorkerRuntimeIdentity::try_new(
+                "fixture:php-host",
+                "fixture",
+                Vec::new(),
+            )?))
         })
         .serve()?;
 
@@ -216,13 +218,9 @@ async fn serve(
     mode: ServeMode,
     report_file: Option<ReportFile>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let resolver = ServeResolver::new(
-        &root,
-        &ResolverConfig {
-            mode,
-            ..ResolverConfig::default()
-        },
-    )?;
+    let mut resolver_config = ResolverConfig::default();
+    resolver_config.mode = mode;
+    let resolver = ServeResolver::new(&root, &resolver_config)?;
     let command = WorkerCommand::new(std::env::current_exe()?)?
         .env(ripht_php_worker::WORKER_ENV, ripht_php_worker::WORKER_TOKEN);
     let config = PoolConfig::builder(WorkerCount::Fixed(NonZeroU32::MIN))

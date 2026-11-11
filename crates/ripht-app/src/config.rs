@@ -128,6 +128,7 @@ impl<T> Setting<T> {
 }
 
 /// Explicit settings supplied by a command or a Rust builder.
+#[non_exhaustive]
 #[derive(Clone, Default)]
 pub struct ConfigOverrides {
     /// Application-root-relative public directory.

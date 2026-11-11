@@ -50,6 +50,8 @@ impl fmt::Display for ExtensionSource {
 }
 
 /// Raw extension selections supplied by the three independent sources.
+///
+/// A closed set: the three sources are the serialized profile schema, so a new one is a schema change.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ExtensionInputs {
     /// Extensions included by the selected provider baseline.

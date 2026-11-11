@@ -222,23 +222,18 @@ fn resolve_log_format(format: LogFormat, stderr_is_terminal: bool) -> LogFormat 
 pub(crate) fn run_ext(args: ExtArgs, config_file: Option<&Path>) -> Result<(), Box<dyn Error>> {
     match args.command {
         ExtCommand::List(args) => {
-            let config = resolve_config(
-                &std::env::current_dir()?,
-                config_file,
-                ConfigOverrides {
-                    runtime_store: args.runtime_store,
-                    ..ConfigOverrides::default()
-                },
-            )
-            .map_err(|error| {
-                command_error(
-                    args.json,
-                    "ext.list",
-                    "config_invalid",
-                    Some("config"),
-                    error.to_string(),
-                )
-            })?;
+            let mut overrides = ConfigOverrides::default();
+            overrides.runtime_store = args.runtime_store;
+            let config = resolve_config(&std::env::current_dir()?, config_file, overrides)
+                .map_err(|error| {
+                    command_error(
+                        args.json,
+                        "ext.list",
+                        "config_invalid",
+                        Some("config"),
+                        error.to_string(),
+                    )
+                })?;
             let bundle =
                 RuntimeBundle::load_current(config.runtime_store_path()).map_err(|error| {
                     command_error(
@@ -288,15 +283,9 @@ pub(crate) fn run_ext(args: ExtArgs, config_file: Option<&Path>) -> Result<(), B
                     error.to_string(),
                 )
             })?;
-            let config = resolve_config(
-                &app,
-                config_file,
-                ConfigOverrides {
-                    runtime_store: args.runtime_store,
-                    ..ConfigOverrides::default()
-                },
-            )
-            .map_err(|error| {
+            let mut overrides = ConfigOverrides::default();
+            overrides.runtime_store = args.runtime_store;
+            let config = resolve_config(&app, config_file, overrides).map_err(|error| {
                 command_error(
                     args.json,
                     "ext.check",
@@ -328,17 +317,12 @@ fn application_resolver_config(
     validate_relative_cli_path(document_root, "--document-root")?;
     validate_relative_cli_path(entry_script, "--entry-script")?;
 
-    Ok(ResolverConfig {
-        public_root: document_root.to_path_buf(),
-        entry: document_root.join(entry_script),
-        index: vec![slash_path(entry_script), "index.html".to_string()],
-        try_files: vec![
-            "{path}".to_string(),
-            "{path}/".to_string(),
-            "{entry}".to_string(),
-        ],
-        ..ResolverConfig::default()
-    })
+    let mut config = ResolverConfig::default();
+    config.public_root = document_root.to_path_buf();
+    config.entry = document_root.join(entry_script);
+    config.index = vec![slash_path(entry_script), "index.html".to_string()];
+
+    Ok(config)
 }
 
 fn validate_relative_cli_path(path: &Path, flag: &str) -> Result<(), Box<dyn Error>> {
@@ -378,17 +362,12 @@ pub(crate) fn run_doctor(
         .app
         .canonicalize()
         .map_err(|error| doctor_preflight_error(args.json, "application", error))?;
-    let config = resolve_config(
-        &app,
-        config_file,
-        ConfigOverrides {
-            public: args.document_root,
-            entry_script: args.entry_script,
-            runtime_store: args.runtime_store,
-            ..ConfigOverrides::default()
-        },
-    )
-    .map_err(|error| doctor_preflight_error(args.json, "config", error))?;
+    let mut overrides = ConfigOverrides::default();
+    overrides.public = args.document_root;
+    overrides.entry_script = args.entry_script;
+    overrides.runtime_store = args.runtime_store;
+    let config = resolve_config(&app, config_file, overrides)
+        .map_err(|error| doctor_preflight_error(args.json, "config", error))?;
     let bundle = RuntimeBundle::load_current(config.runtime_store_path())
         .map_err(|error| doctor_preflight_error(args.json, "runtime", error))?;
     let composer = composer::check(&app, &bundle, args.composer_bin.as_deref(), args.dev);
@@ -555,22 +534,15 @@ fn run_serve(
     extensions: &RegisteredExtensions,
 ) -> Result<(), Box<dyn Error>> {
     let app = args.app.canonicalize()?;
-    let trace_include = (!args.trace.is_empty()).then_some(args.trace);
-    let trace_exclude = (!args.trace_exclude.is_empty()).then_some(args.trace_exclude);
-    let config = resolve_config(
-        &app,
-        config_file,
-        ConfigOverrides {
-            public: args.document_root,
-            entry_script: args.entry_script,
-            runtime_store: args.runtime_store,
-            address: args.addr,
-            workers: args.workers,
-            trace_include,
-            trace_exclude,
-            ..ConfigOverrides::default()
-        },
-    )?;
+    let mut overrides = ConfigOverrides::default();
+    overrides.public = args.document_root;
+    overrides.entry_script = args.entry_script;
+    overrides.runtime_store = args.runtime_store;
+    overrides.address = args.addr;
+    overrides.workers = args.workers;
+    overrides.trace_include = (!args.trace.is_empty()).then_some(args.trace);
+    overrides.trace_exclude = (!args.trace_exclude.is_empty()).then_some(args.trace_exclude);
+    let config = resolve_config(&app, config_file, overrides)?;
     // The bundle holds the generation's lease, so it must stay in scope until
     // the server has stopped.
     let bundle = RuntimeBundle::load_current(config.runtime_store_path())?;

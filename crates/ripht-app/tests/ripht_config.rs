@@ -7,6 +7,12 @@ use ripht_app::{
     PlanError, RuntimeIdentity, SourceLocation,
 };
 
+fn overrides(set: impl FnOnce(&mut ConfigOverrides)) -> ConfigOverrides {
+    let mut overrides = ConfigOverrides::default();
+    set(&mut overrides);
+    overrides
+}
+
 fn pair(name: &str, value: &str) -> (OsString, OsString) {
     (OsString::from(name), OsString::from(value))
 }
@@ -80,19 +86,17 @@ fn trace_patterns_preserve_order_and_all_five_sources() {
             ),
             pair("RIPHT_SERVE_TRACE_EXCLUDE", r#"["Environment\\Hidden"]"#),
         ])
-        .cli(ConfigOverrides {
-            trace_include: Some(vec!["Cli\\First".to_string(), "Cli\\Second".to_string()]),
-            trace_exclude: Some(vec!["Cli\\Hidden".to_string()]),
-            ..ConfigOverrides::default()
-        })
-        .builder(ConfigOverrides {
-            trace_include: Some(vec![
+        .cli(overrides(|set| {
+            set.trace_include = Some(vec!["Cli\\First".to_string(), "Cli\\Second".to_string()]);
+            set.trace_exclude = Some(vec!["Cli\\Hidden".to_string()]);
+        }))
+        .builder(overrides(|set| {
+            set.trace_include = Some(vec![
                 "Builder\\First".to_string(),
                 "Builder\\Second".to_string(),
-            ]),
-            trace_exclude: Some(vec!["Builder\\Hidden".to_string()]),
-            ..ConfigOverrides::default()
-        })
+            ]);
+            set.trace_exclude = Some(vec!["Builder\\Hidden".to_string()]);
+        }))
         .build()
         .expect("trace precedence");
 
@@ -130,11 +134,10 @@ fn explicit_empty_trace_lists_clear_lower_precedence_patterns() {
     .expect("config");
 
     let config = ConfigBuilder::new(root.path(), root.path())
-        .builder(ConfigOverrides {
-            trace_include: Some(Vec::new()),
-            trace_exclude: Some(Vec::new()),
-            ..ConfigOverrides::default()
-        })
+        .builder(overrides(|set| {
+            set.trace_include = Some(Vec::new());
+            set.trace_exclude = Some(Vec::new());
+        }))
         .build()
         .expect("clear trace selection");
 
@@ -193,14 +196,8 @@ fn all_five_layers_keep_winning_and_overridden_sources() {
 
     let config = ConfigBuilder::new(root.path(), invocation.path())
         .environment([pair("RIPHT_SERVE_WORKERS", "3")])
-        .cli(ConfigOverrides {
-            workers: Some(4),
-            ..ConfigOverrides::default()
-        })
-        .builder(ConfigOverrides {
-            workers: Some(5),
-            ..ConfigOverrides::default()
-        })
+        .cli(overrides(|set| set.workers = Some(4)))
+        .builder(overrides(|set| set.workers = Some(5)))
         .build()
         .expect("precedence");
 
@@ -232,10 +229,7 @@ fn malformed_file_rejects_before_later_overrides() {
     fs::write(&path, "[serve]\nworkers = 0\n").expect("config");
 
     let error = ConfigBuilder::new(root.path(), root.path())
-        .cli(ConfigOverrides {
-            workers: Some(2),
-            ..ConfigOverrides::default()
-        })
+        .cli(overrides(|set| set.workers = Some(2)))
         .build()
         .expect_err("file must fail");
     assert!(matches!(
@@ -348,22 +342,20 @@ fn paths_scripts_and_address_are_checked_before_consumption() {
     .expect("config");
     assert!(matches!(
         ConfigBuilder::new(root.path(), root.path())
-            .builder(ConfigOverrides {
-                front_controller: Some(PathBuf::from("web/index.php")),
-                ..ConfigOverrides::default()
-            })
+            .builder(overrides(
+                |set| set.front_controller = Some(PathBuf::from("web/index.php"))
+            ))
             .build(),
         Err(ConfigError::FrontControllerOutsidePublic { .. })
     ));
 
     fs::remove_file(root.path().join("ripht.toml")).expect("remove");
     let config = ConfigBuilder::new(root.path(), root.path())
-        .cli(ConfigOverrides {
-            public: Some(PathBuf::from("web")),
-            entry_script: Some(PathBuf::from("start.php")),
-            address: Some(String::from("localhost:0")),
-            ..ConfigOverrides::default()
-        })
+        .cli(overrides(|set| {
+            set.public = Some(PathBuf::from("web"));
+            set.entry_script = Some(PathBuf::from("start.php"));
+            set.address = Some(String::from("localhost:0"));
+        }))
         .build()
         .expect("CLI values");
     assert_eq!(config.front_controller(), Path::new("web/start.php"));
@@ -371,10 +363,7 @@ fn paths_scripts_and_address_are_checked_before_consumption() {
     assert_eq!(config.address(), "localhost:0");
 
     let root_public = ConfigBuilder::new(root.path(), root.path())
-        .cli(ConfigOverrides {
-            public: Some(PathBuf::from(".")),
-            ..ConfigOverrides::default()
-        })
+        .cli(overrides(|set| set.public = Some(PathBuf::from("."))))
         .build()
         .expect("application root may be public");
     assert_eq!(root_public.public(), Path::new("."));
@@ -383,10 +372,7 @@ fn paths_scripts_and_address_are_checked_before_consumption() {
     for public in ["../outside", "/absolute", ""] {
         assert!(matches!(
             ConfigBuilder::new(root.path(), root.path())
-                .builder(ConfigOverrides {
-                    public: Some(PathBuf::from(public)),
-                    ..ConfigOverrides::default()
-                })
+                .builder(overrides(|set| set.public = Some(PathBuf::from(public))))
                 .build(),
             Err(ConfigError::InvalidValue {
                 key: ConfigKey::Public,
@@ -397,10 +383,7 @@ fn paths_scripts_and_address_are_checked_before_consumption() {
     for address in [":8080", "localhost:65536", "localhost:invalid"] {
         assert!(matches!(
             ConfigBuilder::new(root.path(), root.path())
-                .builder(ConfigOverrides {
-                    address: Some(String::from(address)),
-                    ..ConfigOverrides::default()
-                })
+                .builder(overrides(|set| set.address = Some(String::from(address))))
                 .build(),
             Err(ConfigError::InvalidValue {
                 key: ConfigKey::Address,
@@ -435,10 +418,9 @@ fn explicit_file_and_runtime_override_use_the_correct_directories() {
 
     let cli = ConfigBuilder::new(root.path(), invocation.path())
         .config_file(Some(PathBuf::from("chosen.toml")))
-        .cli(ConfigOverrides {
-            runtime_store: Some(PathBuf::from("from-cli")),
-            ..ConfigOverrides::default()
-        })
+        .cli(overrides(|set| {
+            set.runtime_store = Some(PathBuf::from("from-cli"))
+        }))
         .build()
         .expect("CLI store");
     assert_eq!(
@@ -471,11 +453,10 @@ fn serialization_omits_local_roots_and_provenance() {
     let invocation = tempfile::tempdir().expect("invocation");
     let config = ConfigBuilder::new(root.path(), invocation.path())
         .environment([pair("RIPHT_SERVE_ADDRESS", "localhost:9090")])
-        .builder(ConfigOverrides {
-            trace_include: Some(vec!["App\\*".to_string(), "Domain\\Service::*".to_string()]),
-            trace_exclude: Some(vec!["App\\Hidden::*".to_string()]),
-            ..ConfigOverrides::default()
-        })
+        .builder(overrides(|set| {
+            set.trace_include = Some(vec!["App\\*".to_string(), "Domain\\Service::*".to_string()]);
+            set.trace_exclude = Some(vec!["App\\Hidden::*".to_string()]);
+        }))
         .build()
         .expect("config");
     let serialized = config.to_toml_string().expect("portable TOML");
@@ -496,10 +477,9 @@ fn serialization_omits_local_roots_and_provenance() {
     assert_eq!(reloaded.trace_excludes(), ["App\\Hidden::*"]);
 
     let absolute = ConfigBuilder::new(root.path(), invocation.path())
-        .builder(ConfigOverrides {
-            runtime_store: Some(root.path().join("private-runtime")),
-            ..ConfigOverrides::default()
-        })
+        .builder(overrides(|set| {
+            set.runtime_store = Some(root.path().join("private-runtime"))
+        }))
         .build()
         .expect("absolute store is usable");
     assert!(matches!(
@@ -512,10 +492,9 @@ fn serialization_omits_local_roots_and_provenance() {
     #[cfg(unix)]
     for path in ["C:/private/runtime", r"..\private-runtime"] {
         let config = ConfigBuilder::new(root.path(), invocation.path())
-            .builder(ConfigOverrides {
-                runtime_store: Some(PathBuf::from(path)),
-                ..ConfigOverrides::default()
-            })
+            .builder(overrides(|set| {
+                set.runtime_store = Some(PathBuf::from(path))
+            }))
             .build()
             .expect("Unix-relative runtime path");
         assert!(matches!(

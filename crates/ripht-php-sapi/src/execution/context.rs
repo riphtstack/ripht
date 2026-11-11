@@ -55,6 +55,8 @@ pub struct ExecutionContext {
 /// context's script runs next in the same request, seeing what the router
 /// left behind, as php runs a PHP target. Any other outcome, `exit()`
 /// included, handles the request.
+///
+/// A closed set: the script and the decline fallback are php's whole router contract.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScriptRouter {
     /// The router script.

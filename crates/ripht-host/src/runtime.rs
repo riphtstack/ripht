@@ -2898,19 +2898,19 @@ mod tests {
 
     #[test]
     fn the_largest_host_reply_fits_its_frame_limit() {
+        let mut workers = ripht_php_protocol::HostWorkerCounts::default();
+        workers.starting = u32::MAX;
+        workers.idle = u32::MAX;
+        workers.leased = u32::MAX;
+        workers.draining = u32::MAX;
+        workers.stopping = u32::MAX;
+        workers.unavailable = u32::MAX;
+        workers.dead = u32::MAX;
         let maximum = HostDecision::Status(ripht_php_protocol::HostStatusFacts {
             phase: ripht_php_protocol::HostPhase::Cancelling,
             admits_work: false,
             queued: u32::MAX,
-            workers: ripht_php_protocol::HostWorkerCounts {
-                starting: u32::MAX,
-                idle: u32::MAX,
-                leased: u32::MAX,
-                draining: u32::MAX,
-                stopping: u32::MAX,
-                unavailable: u32::MAX,
-                dead: u32::MAX,
-            },
+            workers,
             background_failures: u32::MAX,
         });
         let bytes = encode_host_reply(

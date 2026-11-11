@@ -102,9 +102,18 @@ pub fn is_worker_process() -> bool {
 /// Returned by the bootstrap once it has started the process-global engine
 /// through [`RiphtSapi::start`]. Engine execution goes through the `RiphtSapi`
 /// namespace directly, so this carries only the runtime identity to announce.
+#[non_exhaustive]
 pub struct WorkerEngine {
     /// What this worker reports about the runtime it is running.
     pub runtime: WorkerRuntimeIdentity,
+}
+
+impl WorkerEngine {
+    /// An engine that announces `runtime`.
+    #[must_use]
+    pub fn new(runtime: WorkerRuntimeIdentity) -> Self {
+        Self { runtime }
+    }
 }
 
 /// Why a worker stopped.

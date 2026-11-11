@@ -790,6 +790,8 @@ async fn a_missing_script_is_a_plain_not_found() {
     let temp = TempDir::new().expect("tempdir");
     let marker = temp.path().join("pids");
     resolver(&temp);
+    let mut resolver_config = ResolverConfig::default();
+    resolver_config.mode = ripht_host::ServeMode::ScriptFile;
     let runtime = Arc::new(
         start_runtime(
             config(1, 1, Duration::from_secs(5)),
@@ -797,14 +799,7 @@ async fn a_missing_script_is_a_plain_not_found() {
             TestInit {
                 application: "http",
             },
-            ServeResolver::new(
-                temp.path(),
-                &ResolverConfig {
-                    mode: ripht_host::ServeMode::ScriptFile,
-                    ..ResolverConfig::default()
-                },
-            )
-            .expect("resolver"),
+            ServeResolver::new(temp.path(), &resolver_config).expect("resolver"),
         )
         .await
         .expect("runtime"),
@@ -2327,16 +2322,17 @@ async fn a_host_status_request_is_answered_and_never_reaches_the_adapter() {
         ["head", "body", "response_end", "request_done"],
         "the adapter saw only the response lifecycle"
     );
+
+    let mut workers = HostWorkerCounts::default();
+    workers.leased = 1;
+
     assert_eq!(
         decisions,
         [HostDecision::Status(HostStatusFacts {
             phase: HostPhase::Running,
             admits_work: true,
             queued: 0,
-            workers: HostWorkerCounts {
-                leased: 1,
-                ..HostWorkerCounts::default()
-            },
+            workers,
             background_failures: 0,
         })],
         "the asking request holds the only worker's lease"

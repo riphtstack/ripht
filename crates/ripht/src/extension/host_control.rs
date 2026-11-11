@@ -329,19 +329,20 @@ mod tests {
     ];
 
     fn facts() -> HostStatusFacts {
+        let mut workers = HostWorkerCounts::default();
+        workers.starting = 1;
+        workers.idle = 2;
+        workers.leased = 3;
+        workers.draining = 4;
+        workers.stopping = 5;
+        workers.unavailable = 6;
+        workers.dead = 7;
+
         HostStatusFacts {
             phase: HostPhase::Draining,
             admits_work: false,
             queued: 3,
-            workers: HostWorkerCounts {
-                starting: 1,
-                idle: 2,
-                leased: 3,
-                draining: 4,
-                stopping: 5,
-                unavailable: 6,
-                dead: 7,
-            },
+            workers,
             background_failures: 8,
         }
     }
@@ -483,19 +484,19 @@ mod tests {
 
     #[test]
     fn every_integer_handed_to_php_fits_in_48_bits() {
+        let mut workers = HostWorkerCounts::default();
+        workers.starting = u32::MAX;
+        workers.idle = u32::MAX;
+        workers.leased = u32::MAX;
+        workers.draining = u32::MAX;
+        workers.stopping = u32::MAX;
+        workers.unavailable = u32::MAX;
+        workers.dead = u32::MAX;
         let saturated = HostStatusFacts {
             phase: HostPhase::Running,
             admits_work: true,
             queued: u32::MAX,
-            workers: HostWorkerCounts {
-                starting: u32::MAX,
-                idle: u32::MAX,
-                leased: u32::MAX,
-                draining: u32::MAX,
-                stopping: u32::MAX,
-                unavailable: u32::MAX,
-                dead: u32::MAX,
-            },
+            workers,
             background_failures: u32::MAX,
         };
         let value = decision_value(HostRequestKind::Status, HostDecision::Status(saturated));

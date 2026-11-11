@@ -8,7 +8,6 @@ use std::num::{NonZeroU32, NonZeroU64};
 use std::path::PathBuf;
 use std::time::Duration;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
 /// Policy used to resolve an HTTP request to a static file or PHP script.
 ///
 /// [`Default`] produces the conventional front-controller layout:
@@ -25,6 +24,8 @@ use std::time::Duration;
 /// | `precompressed` | [`Br`](PrecompressedEncoding::Br), [`Gz`](PrecompressedEncoding::Gz), [`Zst`](PrecompressedEncoding::Zst) |
 /// | `range` | `true` |
 /// | `conditional` | `true` |
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResolverConfig {
     /// Public directory relative to the project root.
     pub public_root: PathBuf,

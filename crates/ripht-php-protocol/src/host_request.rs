@@ -98,6 +98,7 @@ impl HostPhase {
 ///
 /// One field per host worker state, in the host's own order, so the counts sum
 /// to the number of worker slots.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 pub struct HostWorkerCounts {
     /// Generations that are spawning or handshaking.
