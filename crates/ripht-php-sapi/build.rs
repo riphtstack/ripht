@@ -31,10 +31,11 @@
 //! - `~/.local/php` (common user install location)
 //! - `/usr/local` (system location)
 //!
-//! A fallback the contract refuses is skipped, and the build fails listing each
-//! one with its reason. A fallback whose `bin/php-config` does not run to
-//! completion fails the build there, so a later fallback holding another PHP is
-//! never linked in its place.
+//! The first fallback the contract accepts is linked. A refused fallback is
+//! skipped, and when none is accepted the build fails listing each one with its
+//! reason. A fallback whose `bin/php-config` does not run to completion fails
+//! the build there, so a later fallback holding another PHP is never linked in
+//! its place.
 //!
 //! # Link ownership
 //!
@@ -361,9 +362,11 @@ fn find_php_prefix(
 /// Resolves the link plan and emits it to Cargo.
 ///
 /// macOS derives when no plan is staged and cross-checks a staged plan. The
-/// cross-check only warns, naming the refusal's code; the staged plan stays in
-/// use. Linux only validates its staged plan; the macOS generator is
-/// unreachable there.
+/// cross-check only warns, and the staged plan stays in use:
+/// `RIPHT_LINK_PLAN_CROSS_CHECK_UNAVAILABLE` when `php-config` cannot be
+/// queried, `RIPHT_LINK_PLAN_DERIVED_INVALID` when its output derives no valid
+/// plan, `RIPHT_LINK_PLAN_DIVERGENCE` when the derived plan differs. Linux only
+/// validates its staged plan; the macOS generator is unreachable there.
 fn emit_link_plan(
     prefix: &PhpPrefix,
     link_owner: StaticPhpLinkOwner,
@@ -390,10 +393,17 @@ fn emit_link_plan(
                 derived.directives.len(),
                 prefix.plan().directives.len()
             ),
+            Err(error @ PrefixValidationError::PhpConfigUnavailable(_)) => {
+                println!(
+                    "cargo:warning=RIPHT_LINK_PLAN_CROSS_CHECK_UNAVAILABLE: the \
+                     link plan staged at {staged} is in use; deriving one from \
+                     the prefix failed: {error}"
+                )
+            }
             Err(error) => println!(
-                "cargo:warning=RIPHT_LINK_PLAN_CROSS_CHECK_UNAVAILABLE: the \
-                 link plan staged at {staged} is in use; deriving one from the \
-                 prefix failed: {error}"
+                "cargo:warning=RIPHT_LINK_PLAN_DERIVED_INVALID: the link plan \
+                 derived from the prefix does not satisfy the contract: \
+                 {error}; the plan staged at {staged} is in use"
             ),
         }
     }
