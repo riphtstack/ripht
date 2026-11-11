@@ -642,7 +642,8 @@ pub enum PrefixCandidates {
         /// Prefix the selector names.
         prefix: PathBuf,
     },
-    /// Prefixes tried in order. Unusable ones are skipped.
+    /// Prefixes tried in order. One the contract refuses is skipped; one that
+    /// cannot be verified ends the search.
     Fallbacks(Vec<PathBuf>),
 }
 

@@ -250,7 +250,12 @@ fn prefix_messages_name_the_fallbacks_and_the_prefix_contract() {
     assert!(message.contains("/usr/local"));
     assert!(message.contains("Getting a PHP prefix"));
     // The message names what a prefix must carry, not who built it.
-    assert!(message.contains("bin/php-config"));
+    assert!(
+        message.contains(&format!(
+            "- bin/php-config, or a staged schema-5 lib/{LINK_PLAN}"
+        )),
+        "{message}"
+    );
     assert!(message.contains("lib/libphp.a"));
 
     let invalid = invalid_prefix_message(Path::new("/tmp/bad"), "macos");
@@ -1615,6 +1620,12 @@ fn a_selected_prefix_that_fails_validation_fails_naming_that_prefix() {
         "{message}"
     );
     assert!(message.contains(PHP_PREFIX_ENV), "{message}");
+    assert!(
+        message.contains(&format!(
+            "bin/php-config or a valid schema-5 lib/{LINK_PLAN}"
+        )),
+        "{message}"
+    );
     let _ = fs::remove_dir_all(selected);
 }
 

@@ -2,11 +2,11 @@
 //! what it started.
 //!
 //! The output is accepted only once stdout reached end of file and the process
-//! exited successfully, both within the deadline, and only as UTF-8. On Unix the query runs in its
-//! own process group, killed on every path while the exited child still holds
-//! its pid, so a descendant that stays in the group does not survive the query.
-//! A descendant that leaves the group (`setsid`) is out of reach, and so is the
-//! group when a signal ends the caller mid-query.
+//! exited successfully, both within the deadline, and only as UTF-8. On Unix
+//! the query runs in its own process group, killed on every path while the
+//! exited child still holds its pid, so a descendant that stays in the group
+//! does not survive the query. A descendant that leaves the group (`setsid`) is
+//! out of reach, and so is the group when a signal ends the caller mid-query.
 
 use std::fmt;
 use std::io::{self, Read};
