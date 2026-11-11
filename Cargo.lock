@@ -3207,6 +3207,7 @@ dependencies = [
  "tar",
  "tempfile",
  "tokio",
+ "toml_edit",
  "zip",
 ]
 

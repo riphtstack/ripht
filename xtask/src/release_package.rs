@@ -271,7 +271,7 @@ fn entries(
 }
 
 /// The regular files of `directory`, by name.
-fn regular_files(directory: &Path) -> DynResult<Vec<(String, Vec<u8>)>> {
+pub(crate) fn regular_files(directory: &Path) -> DynResult<Vec<(String, Vec<u8>)>> {
     let mut files = Vec::new();
     for entry in fs::read_dir(directory)? {
         let entry = entry?;
@@ -326,14 +326,12 @@ fn notice(
         )
         .into());
     }
-    let mut lgpl = Vec::new();
+    let mut lgpl_parts = Vec::new();
     for (file, bytes) in licenses {
-        let text = String::from_utf8_lossy(bytes).to_ascii_uppercase();
         if let Some((owner, path)) = file.split_once('+')
-            && (text.contains("GNU LESSER GENERAL PUBLIC LICENSE")
-                || text.contains("GNU LIBRARY GENERAL PUBLIC LICENSE"))
+            && lgpl(bytes)
         {
-            lgpl.push(format!(
+            lgpl_parts.push(format!(
                 "{owner} {} (THIRD-PARTY/php/{file}): {}",
                 path.rsplit_once('+')
                     .map_or(path, |(directory, _)| directory)
@@ -393,12 +391,12 @@ fn notice(
             text.push_str(&format!("\n  \"{acknowledgment}\"\n"));
         }
     }
-    if !lgpl.is_empty() {
+    if !lgpl_parts.is_empty() {
         text.push_str(
             "\nThese parts of bin/ripht are under the GNU Lesser General Public License;\n\
              each one's exact source is released with this tarball:\n\n",
         );
-        for part in &lgpl {
+        for part in &lgpl_parts {
             text.push_str(&format!("  {part}\n"));
         }
         text.push_str(&format!(
@@ -470,6 +468,14 @@ pub(crate) fn required_statements(summary: &Value) -> Vec<&'static str> {
         .collect()
 }
 
+/// Whether a license text is the GNU Lesser, or Library, General Public
+/// License.
+pub(crate) fn lgpl(text: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(text).to_ascii_uppercase();
+    text.contains("GNU LESSER GENERAL PUBLIC LICENSE")
+        || text.contains("GNU LIBRARY GENERAL PUBLIC LICENSE")
+}
+
 /// Whether `library`'s `license` is one a release may link.
 fn accepted(library: &str, license: &str) -> bool {
     ACCEPTED_LICENSES.contains(&license)
@@ -478,7 +484,7 @@ fn accepted(library: &str, license: &str) -> bool {
 
 /// Every quoted "This product includes ..." clause in `licenses`, in file
 /// order, each once and with its whitespace collapsed.
-fn acknowledgments(licenses: &[(String, Vec<u8>)]) -> Vec<String> {
+pub(crate) fn acknowledgments(licenses: &[(String, Vec<u8>)]) -> Vec<String> {
     let mut found = Vec::<String>::new();
     for (_, bytes) in licenses {
         let text = String::from_utf8_lossy(bytes);
@@ -677,7 +683,9 @@ fn portion_files(
         .collect())
 }
 
-/// The leading `/* ... */` comment of a C source, without its markers.
+/// The license in a C source's leading `/* ... */` comment, without its
+/// markers: its paragraphs through the last one in capitals, the warranty
+/// disclaimer that closes a license.
 fn header_comment(source: &[u8]) -> DynResult<String> {
     let source = String::from_utf8_lossy(source);
     let body = source
@@ -693,7 +701,15 @@ fn header_comment(source: &[u8]) -> DynResult<String> {
         text.push_str(line.strip_prefix(' ').unwrap_or(line).trim_end());
         text.push('\n');
     }
-    Ok(text.trim_end().to_string() + "\n")
+    let paragraphs = text.trim_end().split("\n\n").collect::<Vec<_>>();
+    let disclaimer = paragraphs
+        .iter()
+        .rposition(|paragraph| {
+            paragraph.contains(|character: char| character.is_ascii_uppercase())
+                && !paragraph.contains(|character: char| character.is_ascii_lowercase())
+        })
+        .ok_or_else(|| io::Error::other("the comment holds no disclaimer in capitals"))?;
+    Ok(paragraphs[..=disclaimer].join("\n\n") + "\n")
 }
 
 fn require_empty(output: &Path) -> io::Result<()> {
@@ -1234,13 +1250,24 @@ mod tests {
     }
 
     #[test]
-    fn a_header_comment_loses_its_comment_markers() {
-        let source = b"/*\n * PostgreSQL License.\n *\n * Portions Copyright (c) 1994.\n */\n\n#include <php.h>\n";
+    fn a_header_comment_loses_its_markers_and_what_follows_its_disclaimer() {
+        let source = b"/*\n * PostgreSQL License.\n *\n * Portions Copyright (c) 1994.\n *\n * THE SOFTWARE IS PROVIDED \"AS IS\".\n *\n * The following code is adopted from ps_status.\n */\n\n#include <php.h>\n";
         assert_eq!(
             header_comment(source).unwrap(),
-            "PostgreSQL License.\n\nPortions Copyright (c) 1994.\n"
+            "PostgreSQL License.\n\nPortions Copyright (c) 1994.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\".\n"
         );
+        let unclosed = b"/*\n * PostgreSQL License.\n *\n * Portions Copyright (c) 1994.\n */\n";
+        let error = header_comment(unclosed).unwrap_err().to_string();
+        assert!(error.contains("no disclaimer"), "{error}");
+        assert!(header_comment(b"/*\n * 1994.\n */\n").is_err());
         assert!(header_comment(b"#include <php.h>\n").is_err());
+    }
+
+    #[test]
+    fn an_lgpl_text_is_named_by_either_title() {
+        assert!(lgpl(b"GNU Lesser General Public License"));
+        assert!(lgpl(b"GNU LIBRARY GENERAL PUBLIC LICENSE"));
+        assert!(!lgpl(b"GNU General Public License"));
     }
 
     #[test]
@@ -1273,9 +1300,13 @@ mod tests {
         );
         let postgresql = &licensing.texts[2];
         assert_eq!(postgresql.0, "LICENSE-PostgreSQL");
+        let postgresql = String::from_utf8_lossy(&postgresql.1);
+        assert!(postgresql.starts_with("PostgreSQL is released under the PostgreSQL License"));
         assert!(
-            String::from_utf8_lossy(&postgresql.1)
-                .starts_with("PostgreSQL is released under the PostgreSQL License")
+            postgresql.ends_with(
+                "PROVIDE MAINTENANCE, SUPPORT, UPDATES, ENHANCEMENTS, OR MODIFICATIONS.\n"
+            ),
+            "{postgresql}"
         );
     }
 

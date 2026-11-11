@@ -2,10 +2,12 @@
 //! `bin/php` and `bin/ripht`, its NOTICE, its iconv, and the tools that run
 //! PHP again through `PHP_BINARY`.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::{self, BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -13,8 +15,10 @@ use clap::Args;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use super::DynResult;
-use super::release_package::{php_branch, required_statements};
+use super::release_package::{
+    acknowledgments, lgpl, php_branch, regular_files, required_statements,
+};
+use super::{DynResult, workspace_root};
 
 const ICONV_ROUND_TRIP: &str =
     include_str!("../../crates/ripht-cli/tests/fixtures/iconv_round_trip.php");
@@ -22,6 +26,19 @@ const SEPARATE_PROCESS_TEST: &str =
     include_str!("../../crates/ripht-cli/tests/fixtures/phpunit/SeparateTest.php");
 const CLOSED_READER_DEADLINE: Duration = Duration::from_secs(10);
 const MACOS_SYSTEM_ICONV: &str = "/usr/lib/libiconv.2.dylib";
+
+/// The newest glibc a Linux release may require: Ubuntu 22.04's, the image
+/// release tarballs are built on. A release supports this glibc and newer.
+const GLIBC_FLOOR: [u32; 2] = [2, 35];
+
+/// The PHP License 3.01's clause 6 acknowledgment, which every release ships.
+const PHP_ACKNOWLEDGMENT: &str = "This product includes PHP software";
+
+/// The NOTICE's offer to relink `bin/ripht` against modified LGPL parts.
+const RELINK_OFFER: &str = "To relink bin/ripht against a modified copy";
+
+/// The prefixes of the tarball paths a NOTICE cites.
+const CITED_PATHS: &[&str] = &["LICENSE", "THIRD-PARTY/", "bin/"];
 
 #[derive(Debug, Args)]
 pub(crate) struct CheckRelease {
@@ -57,6 +74,26 @@ impl Report {
                 self.failures += 1;
                 println!("FAIL  {name}: {error}");
             }
+        }
+    }
+
+    /// Records `check` run on `tool`. Without one it is skipped, or fails when
+    /// `required`, a comma-separated list of tool names, names `name`.
+    fn record_tool(
+        &mut self,
+        check: &str,
+        name: &str,
+        tool: Option<&Path>,
+        required: &str,
+        run: impl FnOnce(&Path) -> DynResult<String>,
+    ) {
+        match tool {
+            Some(tool) => self.record(check, run(tool)),
+            None if required.split(',').any(|listed| listed.trim() == name) => self.record(
+                check,
+                Err(format!("RIPHT_REQUIRE_TOOLS requires {name}: pass --{name}").into()),
+            ),
+            None => println!("skip  {check}: no --{name}"),
         }
     }
 
@@ -109,17 +146,13 @@ pub(crate) fn run(args: CheckRelease) -> DynResult<()> {
                     .and_then(|printed| expect(printed, &expected.display().to_string()))
             }),
     );
-    report.record(
-        "PHP_BINARY runs php",
-        php_r(r#"passthru(escapeshellarg(PHP_BINARY) . " -r " . escapeshellarg("echo 7;"));"#)
-            .and_then(|printed| expect(printed, "7")),
-    );
+    report.record("PHP_BINARY runs php", php_binary_runs_php(&php, pin));
     report.record(
         "ripht run",
         stdout(Command::new(&ripht).args(["run", "-r", echo_version]))
             .and_then(|printed| expect(printed, pin)),
     );
-    report.record("NOTICE", check_notice(&root, pin));
+    report.record("NOTICE", check_notice(&root, &args.dist, pin));
     report.record(
         "closed reader",
         closed_reader(
@@ -127,6 +160,7 @@ pub(crate) fn run(args: CheckRelease) -> DynResult<()> {
                 "-r",
                 r#"while (true) { echo str_repeat("x", 80), PHP_EOL; }"#,
             ]),
+            &"x".repeat(80),
             CLOSED_READER_DEADLINE,
         ),
     );
@@ -159,20 +193,21 @@ pub(crate) fn run(args: CheckRelease) -> DynResult<()> {
             .and_then(|()| stdout(Command::new(&versioned).args(["-r", echo_version])))
             .and_then(|printed| expect(printed, pin)),
     );
-    match &args.composer {
-        Some(composer) => report.record(
-            "Composer @php",
-            composer_runs_php(&php, composer, scratch.path()),
-        ),
-        None => println!("skip  Composer @php: no --composer"),
-    }
-    match &args.phpunit {
-        Some(phpunit) => report.record(
-            "PHPUnit separate processes",
-            phpunit_runs_separate_processes(&php, phpunit, scratch.path()),
-        ),
-        None => println!("skip  PHPUnit separate processes: no --phpunit"),
-    }
+    let required = std::env::var("RIPHT_REQUIRE_TOOLS").unwrap_or_default();
+    report.record_tool(
+        "Composer @php",
+        "composer",
+        args.composer.as_deref(),
+        &required,
+        |composer| composer_runs_php(&php, composer, scratch.path()),
+    );
+    report.record_tool(
+        "PHPUnit separate processes",
+        "phpunit",
+        args.phpunit.as_deref(),
+        &required,
+        |phpunit| phpunit_runs_separate_processes(&php, phpunit, scratch.path()),
+    );
 
     let fixture = scratch.path().join("iconv_round_trip.php");
     report.record(
@@ -267,53 +302,124 @@ fn expect(printed: String, expected: &str) -> DynResult<String> {
     Err(io::Error::other(format!("printed {printed:?}, not {expected:?}")).into())
 }
 
-/// The NOTICE names the PHP version and states what each shipped license
-/// requires.
-fn check_notice(root: &Path, pin: &str) -> DynResult<String> {
+/// The NOTICE names the PHP version, cites only files the tarball holds, and
+/// states what the shipped license texts ask for: each acknowledgment they
+/// quote, the statement each license `SUMMARY.json` names requires, and for
+/// each LGPL part its released source and the relink offer.
+fn check_notice(root: &Path, dist: &Path, pin: &str) -> DynResult<String> {
     let notice = fs::read_to_string(root.join("NOTICE"))?;
+    let licenses = regular_files(&root.join("THIRD-PARTY/php"))?;
     let summary: Value =
         serde_json::from_slice(&fs::read(root.join("THIRD-PARTY/php/SUMMARY.json"))?)?;
-    let php = format!("PHP {pin}");
-    let mut required = vec![php.as_str()];
-    required.extend(required_statements(&summary));
+    let acknowledgments = acknowledgments(&licenses);
+    if !acknowledgments
+        .iter()
+        .any(|acknowledgment| acknowledgment.starts_with(PHP_ACKNOWLEDGMENT))
+    {
+        return Err(
+            io::Error::other("THIRD-PARTY/php quotes no PHP License acknowledgment").into(),
+        );
+    }
+    let freetype_licensed = summary["artifacts"]
+        .as_object()
+        .is_some_and(|artifacts| artifacts.values().any(|entry| entry["license"] == "FTL"));
+    if freetype_licensed && !licenses.iter().any(|(file, _)| file.ends_with("+FTL.TXT")) {
+        return Err(io::Error::other(
+            "a library is under the FreeType License, but THIRD-PARTY/php holds no FTL.TXT",
+        )
+        .into());
+    }
+    let lgpl_parts = licenses
+        .iter()
+        .filter(|(file, bytes)| file.contains('+') && lgpl(bytes))
+        .map(|(file, _)| file.as_str())
+        .collect::<Vec<_>>();
+
+    let mut required = vec![format!("PHP {pin} ")];
+    required.extend(acknowledgments);
+    required.extend(
+        required_statements(&summary)
+            .into_iter()
+            .map(str::to_string),
+    );
+    if !lgpl_parts.is_empty() {
+        required.push(RELINK_OFFER.to_string());
+    }
     let missing = required
         .iter()
-        .filter(|text| !notice.contains(*text))
+        .filter(|text| !notice.contains(text.as_str()))
         .collect::<Vec<_>>();
-    if missing.is_empty() {
-        return Ok(format!("{} required texts", required.len()));
+    if !missing.is_empty() {
+        return Err(io::Error::other(format!("NOTICE lacks {missing:?}")).into());
     }
-    Err(io::Error::other(format!("NOTICE lacks {missing:?}")).into())
+    for part in &lgpl_parts {
+        let cited = format!("(THIRD-PARTY/php/{part}): ");
+        let source = notice
+            .lines()
+            .find_map(|line| line.split_once(&cited).map(|(_, source)| source.trim()))
+            .ok_or_else(|| io::Error::other(format!("NOTICE names no source for {part}")))?;
+        if !dist.join(source).is_file() {
+            return Err(io::Error::other(format!(
+                "NOTICE names {source} as {part}'s source, which is not released"
+            ))
+            .into());
+        }
+    }
+    let cited = cited_paths(&notice);
+    if let Some(absent) = cited.iter().find(|path| !root.join(path).exists()) {
+        return Err(
+            io::Error::other(format!("NOTICE cites {absent}, which the tarball lacks")).into(),
+        );
+    }
+    Ok(format!(
+        "{} required texts, {} LGPL sources, {} cited paths",
+        required.len(),
+        lgpl_parts.len(),
+        cited.len()
+    ))
+}
+
+/// The tarball paths `notice` cites: its words that start with one of
+/// [`CITED_PATHS`], without surrounding punctuation.
+fn cited_paths(notice: &str) -> BTreeSet<&str> {
+    notice
+        .split_whitespace()
+        .map(|word| word.trim_matches(|character: char| "\"(),.:;".contains(character)))
+        .filter(|word| CITED_PATHS.iter().any(|prefix| word.starts_with(prefix)))
+        .collect()
 }
 
 /// Runs `command` with stdout piped, reads one line and closes the pipe: the
-/// writer must then exit with status 255, as php-cli does, within `deadline`.
-fn closed_reader(command: &mut Command, deadline: Duration) -> DynResult<String> {
+/// writer must have written `line`, then exit with status 255, as php-cli
+/// does, within `deadline` of its start.
+fn closed_reader(command: &mut Command, line: &str, deadline: Duration) -> DynResult<String> {
+    let started = Instant::now();
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()?;
-    let mut line = String::new();
-    let read = BufReader::new(child.stdout.take().expect("stdout is piped")).read_line(&mut line);
-    let started = Instant::now();
-    let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break status;
-        }
-        if started.elapsed() > deadline {
-            child.kill()?;
-            child.wait()?;
-            return Err(io::Error::other(format!(
-                "still running {deadline:?} after its reader closed"
-            ))
-            .into());
-        }
-        thread::sleep(Duration::from_millis(20));
+    let pipe = child.stdout.take().expect("stdout is piped");
+    let (sender, receiver) = mpsc::channel();
+    // The pipe closes when the reader drops it, after one line.
+    thread::spawn(move || {
+        let mut first = String::new();
+        let read = BufReader::new(pipe).read_line(&mut first).map(|_| first);
+        let _ = sender.send(read);
+    });
+    let read = receiver.recv_timeout(deadline);
+    let Some(status) = exit_before(&mut child, started + deadline)? else {
+        return Err(
+            io::Error::other(format!("still running {deadline:?} after it started")).into(),
+        );
     };
-    read?;
-    if line.is_empty() {
+    let first = read.unwrap_or_else(|_| Ok(String::new()))?;
+    let first = first.strip_suffix('\n').unwrap_or(&first);
+    if first.is_empty() {
         return Err(io::Error::other(format!("wrote no line before it {}", exited(status))).into());
+    }
+    if first != line {
+        return Err(io::Error::other(format!("wrote {first:?}, not {line:?}")).into());
     }
     if status.code() == Some(255) {
         return Ok(exited(status));
@@ -321,17 +427,43 @@ fn closed_reader(command: &mut Command, deadline: Duration) -> DynResult<String>
     Err(io::Error::other(format!("{}, not with status 255", exited(status))).into())
 }
 
+/// `child`'s exit status once it exits before `deadline`; past it, `child` is
+/// killed and reaped, and there is none.
+fn exit_before(child: &mut Child, deadline: Instant) -> io::Result<Option<ExitStatus>> {
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        if Instant::now() >= deadline {
+            child.kill()?;
+            child.wait()?;
+            return Ok(None);
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
 fn exited(status: ExitStatus) -> String {
     format!("exited with {status}")
 }
 
-/// Composer runs an `@php` script through `PHP_BINARY`, so on `php`.
+/// `PHP_BINARY` runs `php` again: the child prints the pinned version and
+/// names `php`, the path it was run as.
+fn php_binary_runs_php(php: &Path, pin: &str) -> DynResult<String> {
+    let printed = stdout(Command::new(php).args([
+        "-r",
+        r#"passthru(escapeshellarg(PHP_BINARY) . " -r " . escapeshellarg('echo PHP_VERSION, "|", PHP_BINARY;'), $status); exit($status);"#,
+    ]))?;
+    expect(printed, &format!("{pin}|{}", php.display()))
+}
+
+/// Composer runs an `@php` script through `PHP_BINARY`, so on `php` as php-cli.
 fn composer_runs_php(php: &Path, composer: &Path, scratch: &Path) -> DynResult<String> {
     let project = scratch.join("composer-project");
     fs::create_dir(&project)?;
     fs::write(
         project.join("composer.json"),
-        r#"{"scripts": {"probe": "@php -r \"echo 42;\""}}"#,
+        r#"{"scripts": {"probe": "@php -r \"echo PHP_BINARY, '|', PHP_SAPI;\""}}"#,
     )?;
     let printed = stdout(
         Command::new(php)
@@ -341,7 +473,7 @@ fn composer_runs_php(php: &Path, composer: &Path, scratch: &Path) -> DynResult<S
             .env("COMPOSER_NO_AUDIT", "1")
             .current_dir(&project),
     )?;
-    expect(printed, "42")
+    expect(printed, &format!("{}|cli", php.display()))
 }
 
 /// PHPUnit runs `#[RunInSeparateProcess]` tests through `PHP_BINARY`.
@@ -417,19 +549,46 @@ fn imports(symbols: &str, symbol: &str) -> bool {
     })
 }
 
-/// The oldest OS release `ripht` runs on: the newest glibc symbol version it
-/// imports, or its macOS deployment target.
+/// The oldest OS release `ripht` runs on is the declared one: its macOS
+/// `minos` is the workspace's `MACOSX_DEPLOYMENT_TARGET`, or the newest glibc
+/// symbol version it imports is at most [`GLIBC_FLOOR`].
 fn platform_floor(ripht: &Path) -> DynResult<String> {
     if cfg!(target_os = "macos") {
+        let config = fs::read_to_string(workspace_root()?.join(".cargo/config.toml"))?;
         let commands = stdout(Command::new("otool").arg("-l").arg(ripht))?;
-        return minimum_macos(&commands)
-            .map(|version| format!("macOS {version}"))
-            .ok_or_else(|| io::Error::other("otool -l shows no LC_BUILD_VERSION minos").into());
+        return macos_floor(&commands, &deployment_target(&config)?);
     }
     let symbols = stdout(Command::new("objdump").arg("-T").arg(ripht))?;
-    glibc_floor(&symbols)
-        .map(|version| format!("glibc {version}"))
-        .ok_or_else(|| io::Error::other("objdump -T shows no GLIBC_ symbol version").into())
+    glibc_floor(&symbols, GLIBC_FLOOR)
+}
+
+/// The `MACOSX_DEPLOYMENT_TARGET` a `.cargo/config.toml` sets in `[env]`,
+/// as a plain string or a table's `value`.
+fn deployment_target(config: &str) -> DynResult<String> {
+    let document = config.parse::<toml_edit::DocumentMut>()?;
+    let entry = document
+        .get("env")
+        .and_then(|env| env.get("MACOSX_DEPLOYMENT_TARGET"))
+        .ok_or_else(|| io::Error::other("[env] sets no MACOSX_DEPLOYMENT_TARGET"))?;
+    entry
+        .get("value")
+        .unwrap_or(entry)
+        .as_str()
+        .map(str::to_string)
+        .ok_or_else(|| io::Error::other("MACOSX_DEPLOYMENT_TARGET is not a string").into())
+}
+
+/// The `minos` in `otool -l` output equals the deployment `target`.
+fn macos_floor(commands: &str, target: &str) -> DynResult<String> {
+    let minos = minimum_macos(commands)
+        .ok_or_else(|| io::Error::other("otool -l shows no LC_BUILD_VERSION minos"))?;
+    if minos == target {
+        return Ok(format!("macOS {minos}"));
+    }
+    Err(io::Error::other(format!(
+        "requires macOS {minos}, not the deployment target {target}"
+    ))
+    .into())
 }
 
 /// The `minos` of the `LC_BUILD_VERSION` load command in `otool -l` output.
@@ -442,8 +601,24 @@ fn minimum_macos(commands: &str) -> Option<&str> {
         .map(str::trim)
 }
 
-/// The newest `GLIBC_x.y[.z]` version in `objdump -T` output.
-fn glibc_floor(symbols: &str) -> Option<String> {
+/// The newest `GLIBC_x.y[.z]` version in `objdump -T` output is at most
+/// `floor`.
+fn glibc_floor(symbols: &str, floor: [u32; 2]) -> DynResult<String> {
+    let (parts, version) = newest_glibc(symbols)
+        .ok_or_else(|| io::Error::other("objdump -T shows no GLIBC_ symbol version"))?;
+    if parts.as_slice() <= floor.as_slice() {
+        return Ok(format!("glibc {version}"));
+    }
+    Err(io::Error::other(format!(
+        "requires glibc {version}, newer than the supported glibc {}.{}",
+        floor[0], floor[1]
+    ))
+    .into())
+}
+
+/// The newest `GLIBC_x.y[.z]` version in `objdump -T` output, parsed and as
+/// written.
+fn newest_glibc(symbols: &str) -> Option<(Vec<u32>, String)> {
     symbols
         .split("GLIBC_")
         .skip(1)
@@ -460,7 +635,6 @@ fn glibc_floor(symbols: &str) -> Option<String> {
             Some((parts, version.to_string()))
         })
         .max()
-        .map(|(_, version)| version)
 }
 
 #[cfg(test)]
@@ -474,35 +648,64 @@ mod tests {
     }
 
     #[test]
-    fn a_closed_reader_requires_status_255() {
+    fn a_closed_reader_requires_the_line_then_status_255() {
+        let line = "x".repeat(80);
         let deadline = Duration::from_secs(10);
         assert_eq!(
-            closed_reader(&mut shell("echo line; exit 255"), deadline).unwrap(),
+            closed_reader(
+                &mut shell(&format!("echo {line}; exit 255")),
+                &line,
+                deadline
+            )
+            .unwrap(),
             "exited with exit status: 255"
         );
         for (script, expected) in [
-            ("yes", "not with status 255"),
-            ("echo line; exit 0", "not with status 255"),
-            ("exit 255", "wrote no line"),
+            (format!("yes {line}"), "not with status 255".to_string()),
+            (
+                format!("echo {line}; exit 0"),
+                "not with status 255".to_string(),
+            ),
+            ("exit 255".to_string(), "wrote no line".to_string()),
+            (
+                "echo short; exit 255".to_string(),
+                format!("wrote \"short\", not \"{line}\""),
+            ),
         ] {
-            let error = closed_reader(&mut shell(script), deadline)
+            let error = closed_reader(&mut shell(&script), &line, deadline)
                 .unwrap_err()
                 .to_string();
-            assert!(error.contains(expected), "{script}: {error}");
+            assert!(error.contains(&expected), "{script}: {error}");
         }
     }
 
     #[test]
     fn a_writer_that_outlives_its_deadline_is_killed() {
+        for script in ["echo line; exec sleep 30", "exec sleep 30"] {
+            let started = Instant::now();
+            let error = closed_reader(&mut shell(script), "line", Duration::from_millis(200))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("still running"), "{script}: {error}");
+            assert!(started.elapsed() < Duration::from_secs(5), "{script}");
+        }
+    }
+
+    #[test]
+    fn a_child_is_reaped_or_killed_at_its_deadline() {
+        let mut quick = shell("exit 3").spawn().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        assert_eq!(
+            exit_before(&mut quick, deadline).unwrap().unwrap().code(),
+            Some(3)
+        );
+
+        let mut slow = shell("exec sleep 30").spawn().unwrap();
         let started = Instant::now();
-        let error = closed_reader(
-            &mut shell("echo line; exec sleep 30"),
-            Duration::from_millis(200),
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(error.contains("still running"), "{error}");
-        assert!(started.elapsed() < Duration::from_secs(10));
+        let deadline = started + Duration::from_millis(100);
+        assert!(exit_before(&mut slow, deadline).unwrap().is_none());
+        assert!(slow.try_wait().unwrap().is_some());
+        assert!(started.elapsed() >= Duration::from_millis(100));
     }
 
     #[test]
@@ -615,31 +818,168 @@ mod tests {
         assert!(extract(dist.path(), &scratch.path().join("again")).is_err());
     }
 
-    #[test]
-    fn the_notice_must_name_the_pin_and_each_required_statement() {
+    const IJG: &str = "This software is based in part on the work of the Independent JPEG Group.";
+    const PHP_SOFTWARE: &str =
+        "This product includes PHP software, freely available from <http://www.php.net/software/>";
+    const LGPL_PART: &str = "php-src+ext+bcmath+libbcmath+LICENSE";
+
+    /// An extracted tarball whose NOTICE states everything its texts ask
+    /// for, and the dist directory holding its released source.
+    fn released() -> (tempfile::TempDir, tempfile::TempDir) {
         let root = tempfile::tempdir().unwrap();
-        fs::create_dir_all(root.path().join("THIRD-PARTY/php")).unwrap();
+        let php = root.path().join("THIRD-PARTY/php");
+        fs::create_dir_all(&php).unwrap();
         fs::write(
-            root.path().join("THIRD-PARTY/php/SUMMARY.json"),
+            php.join("SUMMARY.json"),
             r#"{"artifacts": {"libjpeg": {"license": "IJG"}}}"#,
         )
         .unwrap();
-        let ijg = "This software is based in part on the work of the Independent JPEG Group.";
         fs::write(
-            root.path().join("NOTICE"),
-            format!("links PHP 8.5.12\n{ijg}\n"),
+            php.join("php-src+LICENSE"),
+            "\"This product includes PHP software, freely available from\n     <http://www.php.net/software/>\".\n",
         )
         .unwrap();
-        assert_eq!(
-            check_notice(root.path(), "8.5.12").unwrap(),
-            "2 required texts"
-        );
-        let error = check_notice(root.path(), "8.4.27").unwrap_err().to_string();
-        assert!(error.contains("PHP 8.4.27"), "{error}");
+        fs::write(php.join(LGPL_PART), "GNU LESSER GENERAL PUBLIC LICENSE").unwrap();
+        fs::write(root.path().join("LICENSE-PHP"), "terms").unwrap();
+        fs::write(
+            root.path().join("NOTICE"),
+            format!(
+                "LICENSE-PHP holds the terms.\nbin/ripht links PHP 8.5.12 and more, in THIRD-PARTY/php.\n\n  \"{IJG}\"\n\n  \"{PHP_SOFTWARE}\"\n\n  php-src ext/bcmath/libbcmath (THIRD-PARTY/php/{LGPL_PART}): php-8.5.12.tar.xz\n\n{RELINK_OFFER}, build it.\n"
+            ),
+        )
+        .unwrap();
+        fs::create_dir(root.path().join("bin")).unwrap();
+        fs::write(root.path().join("bin/ripht"), "binary").unwrap();
+        let dist = tempfile::tempdir().unwrap();
+        fs::write(dist.path().join("php-8.5.12.tar.xz"), "source").unwrap();
+        (root, dist)
+    }
 
-        fs::write(root.path().join("NOTICE"), "links PHP 8.5.12\n").unwrap();
-        let error = check_notice(root.path(), "8.5.12").unwrap_err().to_string();
-        assert!(error.contains("Independent JPEG Group"), "{error}");
+    fn notice_error(root: &Path, dist: &Path, pin: &str) -> String {
+        check_notice(root, dist, pin).unwrap_err().to_string()
+    }
+
+    fn edit_notice(root: &Path, from: &str, to: &str) {
+        let notice = fs::read_to_string(root.join("NOTICE")).unwrap();
+        assert!(notice.contains(from), "{from}");
+        fs::write(root.join("NOTICE"), notice.replace(from, to)).unwrap();
+    }
+
+    #[test]
+    fn a_complete_notice_passes() {
+        let (root, dist) = released();
+        assert_eq!(
+            check_notice(root.path(), dist.path(), "8.5.12").unwrap(),
+            "4 required texts, 1 LGPL sources, 4 cited paths"
+        );
+    }
+
+    #[test]
+    fn the_notice_must_name_the_whole_pin() {
+        let (root, dist) = released();
+        for pin in ["8.4.27", "8.5.1"] {
+            let error = notice_error(root.path(), dist.path(), pin);
+            assert!(error.contains(&format!("PHP {pin} ")), "{error}");
+        }
+    }
+
+    #[test]
+    fn the_notice_must_quote_each_shipped_acknowledgment_and_statement() {
+        for (dropped, named) in [
+            (PHP_SOFTWARE, "This product includes PHP software"),
+            (IJG, "Independent JPEG Group"),
+            (RELINK_OFFER, RELINK_OFFER),
+        ] {
+            let (root, dist) = released();
+            edit_notice(root.path(), dropped, "");
+            let error = notice_error(root.path(), dist.path(), "8.5.12");
+            assert!(error.contains(named), "{error}");
+        }
+
+        let (root, dist) = released();
+        let php = root.path().join("THIRD-PARTY/php");
+        fs::write(
+            php.join("php-src+Zend+LICENSE"),
+            "\"This product includes the Zend Engine, freely available at\n     http://www.zend.com\"",
+        )
+        .unwrap();
+        let error = notice_error(root.path(), dist.path(), "8.5.12");
+        assert!(
+            error.contains(
+                "This product includes the Zend Engine, freely available at http://www.zend.com"
+            ),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn the_shipped_texts_must_carry_the_php_acknowledgment() {
+        let (root, dist) = released();
+        fs::remove_file(root.path().join("THIRD-PARTY/php/php-src+LICENSE")).unwrap();
+        let error = notice_error(root.path(), dist.path(), "8.5.12");
+        assert!(error.contains("no PHP License acknowledgment"), "{error}");
+    }
+
+    #[test]
+    fn a_freetype_library_needs_its_ftl_text() {
+        let (root, dist) = released();
+        let php = root.path().join("THIRD-PARTY/php");
+        fs::write(
+            php.join("SUMMARY.json"),
+            r#"{"artifacts": {"freetype": {"license": "FTL"}}}"#,
+        )
+        .unwrap();
+        let error = notice_error(root.path(), dist.path(), "8.5.12");
+        assert!(error.contains("FTL.TXT"), "{error}");
+
+        fs::write(php.join("freetype+docs+FTL.TXT"), "terms").unwrap();
+        let error = notice_error(root.path(), dist.path(), "8.5.12");
+        assert!(error.contains("FreeType Team"), "{error}");
+    }
+
+    #[test]
+    fn each_lgpl_part_names_a_released_source() {
+        let (root, dist) = released();
+        edit_notice(root.path(), LGPL_PART, "php-src+other");
+        let error = notice_error(root.path(), dist.path(), "8.5.12");
+        assert!(error.contains("names no source for"), "{error}");
+
+        let (root, dist) = released();
+        fs::remove_file(dist.path().join("php-8.5.12.tar.xz")).unwrap();
+        let error = notice_error(root.path(), dist.path(), "8.5.12");
+        assert!(error.contains("php-8.5.12.tar.xz as"), "{error}");
+
+        let (root, dist) = released();
+        let php = root.path().join("THIRD-PARTY/php");
+        fs::write(php.join("LICENSE-GPL"), "GNU LESSER GENERAL PUBLIC LICENSE").unwrap();
+        assert!(check_notice(root.path(), dist.path(), "8.5.12").is_ok());
+    }
+
+    #[test]
+    fn every_path_the_notice_cites_exists() {
+        let (root, dist) = released();
+        edit_notice(
+            root.path(),
+            "LICENSE-PHP holds",
+            "LICENSE-PHP, LICENSE-PostgreSQL hold",
+        );
+        let error = notice_error(root.path(), dist.path(), "8.5.12");
+        assert!(error.contains("cites LICENSE-PostgreSQL,"), "{error}");
+    }
+
+    #[test]
+    fn cited_paths_lose_their_punctuation() {
+        let notice = "(THIRD-PARTY/php/a+LICENSE): x\nLICENSE, LICENSE-PHP hold \"bin/ripht\" in THIRD-PARTY/rust.txt.\nsrc/LICENSE crates";
+        assert_eq!(
+            cited_paths(notice).into_iter().collect::<Vec<_>>(),
+            [
+                "LICENSE",
+                "LICENSE-PHP",
+                "THIRD-PARTY/php/a+LICENSE",
+                "THIRD-PARTY/rust.txt",
+                "bin/ripht"
+            ]
+        );
     }
 
     #[test]
@@ -671,15 +1011,42 @@ mod tests {
     }
 
     #[test]
-    fn the_glibc_floor_is_the_newest_symbol_version() {
+    fn the_glibc_floor_is_the_newest_symbol_version_within_the_supported_one() {
         let symbols = "\
 0000 DF *UND* 0000 (GLIBC_2.2.5) memcpy
 0000 DF *UND* 0000 (GLIBC_2.17) clock_gettime
 0000 DF *UND* 0000 (GLIBC_2.9) pipe2
 0000 DF *UND* 0000 (GLIBC_PRIVATE) __libc_x
 ";
-        assert_eq!(glibc_floor(symbols).unwrap(), "2.17");
-        assert_eq!(glibc_floor("no versions"), None);
+        assert_eq!(glibc_floor(symbols, [2, 17]).unwrap(), "glibc 2.17");
+        assert_eq!(glibc_floor(symbols, GLIBC_FLOOR).unwrap(), "glibc 2.17");
+        let error = glibc_floor(symbols, [2, 16]).unwrap_err().to_string();
+        assert!(
+            error.contains("requires glibc 2.17, newer than the supported glibc 2.16"),
+            "{error}"
+        );
+        let newer = "0000 DF *UND* 0000 (GLIBC_2.38) strlcpy\n";
+        assert!(glibc_floor(newer, GLIBC_FLOOR).is_err());
+        assert!(glibc_floor("no versions", GLIBC_FLOOR).is_err());
+    }
+
+    #[test]
+    fn the_deployment_target_is_read_from_the_cargo_config() {
+        let config =
+            fs::read_to_string(workspace_root().unwrap().join(".cargo/config.toml")).unwrap();
+        let target = deployment_target(&config).unwrap();
+        assert!(
+            config.contains(&format!(
+                "MACOSX_DEPLOYMENT_TARGET = {{ value = \"{target}\""
+            )),
+            "{target}"
+        );
+        assert_eq!(
+            deployment_target("[env]\nMACOSX_DEPLOYMENT_TARGET = \"11.0\"\n").unwrap(),
+            "11.0"
+        );
+        assert!(deployment_target("[env]\nOTHER = \"1\"\n").is_err());
+        assert!(deployment_target("[env]\nMACOSX_DEPLOYMENT_TARGET = 11\n").is_err());
     }
 
     #[test]
@@ -699,5 +1066,89 @@ Load command 10
 ";
         assert_eq!(minimum_macos(commands), Some("11.0"));
         assert_eq!(minimum_macos("Load command 1\n      cmd LC_UUID\n"), None);
+        assert_eq!(macos_floor(commands, "11.0").unwrap(), "macOS 11.0");
+        let error = macos_floor(commands, "12.0").unwrap_err().to_string();
+        assert!(
+            error.contains("requires macOS 11.0, not the deployment target 12.0"),
+            "{error}"
+        );
+        assert!(macos_floor("Load command 1\n      cmd LC_UUID\n", "11.0").is_err());
+    }
+
+    /// An executable `php` in `directory` that runs `script`.
+    fn fake_php(directory: &Path, script: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+
+        let php = directory.join("php");
+        fs::write(&php, format!("#!/bin/sh\n{script}\n")).unwrap();
+        fs::set_permissions(&php, fs::Permissions::from_mode(0o755)).unwrap();
+        php
+    }
+
+    #[test]
+    fn composer_must_run_the_tarball_s_php_as_php_cli() {
+        let scratch = tempfile::tempdir().unwrap();
+        let php = fake_php(scratch.path(), r#"printf '%s|cli' "$0""#);
+        let printed = composer_runs_php(&php, Path::new("composer.phar"), scratch.path()).unwrap();
+        assert_eq!(printed, format!("{}|cli", php.display()));
+        for printed in ["/usr/bin/php|cli", "42", r#"$0|cgi-fcgi"#] {
+            let scratch = tempfile::tempdir().unwrap();
+            let php = fake_php(scratch.path(), &format!(r#"printf '%s' "{printed}""#));
+            assert!(
+                composer_runs_php(&php, Path::new("composer.phar"), scratch.path()).is_err(),
+                "{printed}"
+            );
+        }
+    }
+
+    #[test]
+    fn php_binary_must_run_the_pinned_php_by_its_path() {
+        let scratch = tempfile::tempdir().unwrap();
+        let php = fake_php(scratch.path(), r#"printf '8.5.12|%s' "$0""#);
+        assert_eq!(
+            php_binary_runs_php(&php, "8.5.12").unwrap(),
+            format!("8.5.12|{}", php.display())
+        );
+        assert!(php_binary_runs_php(&php, "8.4.27").is_err());
+        let php = fake_php(scratch.path(), "printf '8.5.12|/usr/bin/php'");
+        assert!(php_binary_runs_php(&php, "8.5.12").is_err());
+    }
+
+    #[test]
+    fn a_missing_tool_fails_only_when_required() {
+        let mut report = Report::default();
+        report.record_tool("Composer @php", "composer", None, "", |_| unreachable!());
+        report.record_tool(
+            "Composer @php",
+            "composer",
+            None,
+            "phpunit,composerx",
+            |_| unreachable!(),
+        );
+        assert_eq!(report.failures, 0);
+        report.record_tool(
+            "Composer @php",
+            "composer",
+            None,
+            "phpunit, composer",
+            |_| unreachable!(),
+        );
+        assert_eq!(report.failures, 1);
+        report.record_tool(
+            "PHPUnit",
+            "phpunit",
+            Some(Path::new("phpunit.phar")),
+            "phpunit",
+            |tool| Err(format!("ran {}", tool.display()).into()),
+        );
+        assert_eq!(report.failures, 2);
+        report.record_tool(
+            "PHPUnit",
+            "phpunit",
+            Some(Path::new("phpunit.phar")),
+            "",
+            |_| Ok("ran".to_string()),
+        );
+        assert_eq!(report.failures, 2);
     }
 }
