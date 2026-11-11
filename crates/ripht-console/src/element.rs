@@ -104,7 +104,6 @@ pub enum Align {
     #[default]
     Start,
     /// Right-aligned — for counts and sizes.
-    #[cfg_attr(not(test), allow(dead_code))]
     End,
 }
 
