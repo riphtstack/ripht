@@ -256,6 +256,19 @@ mod tests {
         "rustc-link-arg={prefix}/lib/libripht_php_deps.a",
     ];
 
+    #[test]
+    fn a_tool_s_output_is_returned_only_when_it_succeeds() {
+        assert_eq!(
+            stdout(Command::new("sh").args(["-c", "printf ok"])).unwrap(),
+            "ok"
+        );
+
+        let refused = stdout(Command::new("sh").args(["-c", "printf out; echo why >&2; exit 3"]))
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains("failed: why"), "{refused}");
+    }
+
     struct Fixture {
         root: TempDir,
         tools: ToolOutput,
