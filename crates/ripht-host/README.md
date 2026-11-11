@@ -1,6 +1,6 @@
 # ripht-host
 
-`ripht-host` is the PHP-first host library and `ripht` developer CLI. Use the CLI to inspect an immutable runtime bundle, validate an application's locked Composer platform through the selected runtime, and serve the application; use the library when embedding the host into another Rust binary.
+`ripht-host` is the PHP-first host library: use it when embedding the host into another Rust binary. The `ripht` command, which inspects an immutable runtime bundle, validates an application's locked Composer platform through the selected runtime, and serves the application, is in [`ripht-cli`](https://docs.rs/ripht-cli); the commands below run it from the workspace root.
 
 The private `ripht-php-worker` bridge owns the framed worker protocol and request/response projection. Applications depend on the host surface; they do not need to implement the worker wire protocol.
 
@@ -61,17 +61,17 @@ accepts any bundle that satisfies the contract below rather than recognising a
 particular producer.
 
 ```bash
-cargo run --bin ripht -- runtime --json --runtime-store .ripht/runtime/default
+cargo run --locked -p ripht-cli --bin ripht -- runtime --json --runtime-store .ripht/runtime/default
 ```
 
 `--json` and `--runtime-store` apply to runtime inspection.
 
 ```bash
-cargo run --locked --bin ripht -- doctor --runtime-store .ripht/runtime/default
+cargo run --locked -p ripht-cli --bin ripht -- doctor --runtime-store .ripht/runtime/default
 ```
 
 ```bash
-cargo run --locked --bin ripht -- serve . --runtime-store .ripht/runtime/default
+cargo run --locked -p ripht-cli --bin ripht -- serve . --runtime-store .ripht/runtime/default
 ```
 
 The runtime store must contain an immutable `current` generation with `ripht-runtime.json`, a worker, a PHP executable, and a validated embedded-PHP prefix containing `include/php/` (or the compatible `php/` layout) and `lib/libphp.a`. macOS additionally requires `bin/php-config` or a staged schema-5 `lib/ripht-link-plan.json`; Linux requires that canonical staged plan. When a plan is staged, `ripht-runtime.json` must record its digest and the digest must match.
@@ -81,7 +81,7 @@ The runtime store must contain an immutable `current` generation with `ripht-run
 The CLI uses `public` as the document root and `index.php` as the front controller. `--document-root` is relative to the application root; `--entry-script` is relative to that document root:
 
 ```bash
-cargo run --locked --bin ripht -- serve . --document-root web --entry-script app.php --runtime-store .ripht/runtime/default
+cargo run --locked -p ripht-cli --bin ripht -- serve . --document-root web --entry-script app.php --runtime-store .ripht/runtime/default
 ```
 
 The same `--document-root` and `--entry-script` flags apply to `doctor`; `--probe-path` changes only the diagnostic request. A completed PHP execution with a 4xx or 5xx status still passes the structural probe; the status is reported for application-level interpretation.
@@ -91,7 +91,7 @@ The same `--document-root` and `--entry-script` flags apply to `doctor`; `--prob
 `serve` writes diagnostics to stderr. `--log-format auto` uses compact, human-readable lines on a terminal and JSON lines when stderr is piped; choose `--log-format compact` or `--log-format json` explicitly. `--log-level` overrides `RUST_LOG`; otherwise `RUST_LOG` is used, with `info` as the default.
 
 ```bash
-cargo run --locked --bin ripht -- serve . --runtime-store .ripht/runtime/default --log-format compact --log-level ripht=debug
+cargo run --locked -p ripht-cli --bin ripht -- serve . --runtime-store .ripht/runtime/default --log-format compact --log-level ripht=debug
 ```
 
 Each completed request emits one `ripht.access` event named `request.complete`. It includes a host request ID, method, path without query or fragment, route kind, status, duration, response bytes, and outcome. PHP execution fields are added when the worker reports them; request and PHP message text is never logged.
@@ -103,7 +103,7 @@ Each completed request emits one `ripht.access` event named `request.complete`. 
 When `composer.json` exists, Ripht requires `composer.lock` and runs Composer's lock-authoritative platform check. The default excludes development requirements; add `--dev` for a development check. `--composer-bin` overrides the Composer PHAR or script, otherwise Ripht resolves `composer` from `PATH`. The check never falls back to system PHP.
 
 ```bash
-cargo run --locked --bin ripht -- ext check --runtime-store .ripht/runtime/default --app .
+cargo run --locked -p ripht-cli --bin ripht -- ext check --runtime-store .ripht/runtime/default --app .
 ```
 
 When `serve` fails its Composer preflight, compact and JSON diagnostics include a stable `reason_code` such as `composer_lock_missing`, `composer_not_found`, `composer_path_invalid`, `composer_spawn_failed`, `composer_exit_nonzero`, `composer_timeout`, or `composer_invalid_json`. Raw Composer stderr is not emitted by `serve`; use `ext check` or `doctor` for detailed diagnostics.
@@ -111,11 +111,11 @@ When `serve` fails its Composer preflight, compact and JSON diagnostics include 
 Add `--json` after `list` or `check` for the versioned `ripht.cli` response envelope. The envelope contains `schema`, `schema_version`, `command`, `ok`, `data`, and `error`; failed checks return a nonzero exit status while keeping the diagnostic in JSON.
 
 ```bash
-cargo run --locked --bin ripht -- ext check --runtime-store .ripht/runtime/default --app . --json
+cargo run --locked -p ripht-cli --bin ripht -- ext check --runtime-store .ripht/runtime/default --app . --json
 ```
 
 ```bash
-cargo run --locked --bin ripht -- doctor --runtime-store .ripht/runtime/default --composer-bin /path/to/composer.phar
+cargo run --locked -p ripht-cli --bin ripht -- doctor --runtime-store .ripht/runtime/default --composer-bin /path/to/composer.phar
 ```
 
 An application without `composer.json` reports Composer as `not_applicable` and can still pass the runtime, worker, and application-probe checks.
@@ -275,7 +275,7 @@ if let ServePlan::StaticFile(plan) = resolver.resolve(&request) {
 
 ## Development
 
-`ripht-host-smoke` is a protocol test fixture used by the integration tests and is excluded from the package. The `ripht` binary is included.
+`ripht-host-smoke` is a protocol test fixture used by the integration tests and is excluded from the package.
 
 ```bash
 cargo test --locked

@@ -4,7 +4,8 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 description = "PHP-first HTTP host and worker-pool runtime for embedded PHP applications"
-license.workspace = true
+# PHP-derived code is under the PHP License 3.01, whose text is LICENSE-PHP.
+license = "MIT AND PHP-3.01"
 repository.workspace = true
 homepage.workspace = true
 readme = "README.md"

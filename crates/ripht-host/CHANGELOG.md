@@ -1,6 +1,6 @@
 # Changelog
 
-## [0.1.0-alpha.1] - unreleased
+## [Unreleased]
 
 Initial alpha release of `ripht-host`, the PHP-first HTTP host and worker-pool
 runtime. (Released under the name `ripht-server`; the crate was renamed to

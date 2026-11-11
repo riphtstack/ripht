@@ -17,9 +17,8 @@ your Rust application
    └─ custom adapters and lower-level contracts
 ```
 
-The cohesive workspace is pre-release and is not published on crates.io yet.
-Use the workspace checkout or a local path dependency. Package publication and
-the final runtime notice bundle remain separate release gates.
+Ripht `0.3.0-beta.1` is a beta: every crate is published at that version and
+pins the others exactly.
 
 ## See the facade work without PHP
 
@@ -119,7 +118,7 @@ keeps the fallback order.
 
 The prefix must hold a non-thread-safe PHP 8.4, 8.5 or 8.6 at or above its
 branch's security floor (`PHP_SECURITY_FLOOR` in `ripht-runtime-manifest`):
-8.4.27, 8.5.12 and 8.6.0RC5 today. The build refuses anything older with
+8.4.27, 8.5.12 and 8.6.0RC6 today. The build refuses anything older with
 `RIPHT_PHP_SECURITY_FLOOR`.
 
 ```bash
@@ -531,7 +530,24 @@ cargo test -p ripht --no-default-features --features full,private-process-events
 
 ## Provide static PHP
 
-The execution and serving features currently support macOS and Linux.
+Each platform and PHP branch is listed with what proves it:
+
+| Platform | PHP 8.4 | PHP 8.5 | PHP 8.6 |
+| --- | --- | --- | --- |
+| macOS arm64 | proven | proven, with Swoole | proven on the newest RC; prebuilt from 8.6.0 |
+| Linux glibc x86_64 | proven | proven, with Swoole | proven on the newest RC; prebuilt from 8.6.0 |
+| Windows x86_64 (MSVC) | — | library only, proof pending | — |
+| Linux musl, macOS x86_64 | unproven | unproven | unproven |
+
+"Proven" means the test suites pass and a binary outside the workspace links
+the prefix (on Linux with both GNU ld and lld).
+
+Every prefix holds a PHP at or above its branch's security floor, the newest
+patch release of that branch (`PHP_SECURITY_FLOOR` in `ripht-runtime-manifest`).
+The build refuses an older PHP, and a daily check fails as soon as PHP ships a
+newer patch than the floor. Until PHP fixes CVE-2026-115560 the engine forces
+`session.upload_progress.enabled` off above php.ini;
+`SapiConfig::allow_session_upload_progress()` leaves it to php.ini.
 
 The terminal feature has native macOS and Linux proof. Its Windows
 implementation is gated by the manual Windows Server 2022 workflow, covering
@@ -949,12 +965,14 @@ cargo doc -p ripht --all-features --locked --offline --no-deps
 
 ## Status and licensing
 
-The workspace is in active migration. The facade, CLI, runtime construction,
-runtime metadata, source intelligence, application planning, execution,
-serving, worker, and source-pinned beta package surfaces described here exist
-in the current source.
+Ripht `0.3.0-beta.1` is a beta. The facade, CLI, runtime construction, runtime
+metadata, source intelligence, application planning, execution, serving,
+worker, and source-pinned PHP package surfaces described here are its API.
 
-Ripht's Rust crates declare the MIT license. This repository does not currently
-distribute a PHP runtime. PHP and extension artifacts supplied by a runtime
-provider retain their own licenses and notices; preserve those notices when
+Ripht's Rust crates are MIT-licensed; `ripht-php-sapi` also carries PHP-derived
+code under the PHP License 3.01 and the PostgreSQL License. A release tarball
+statically links PHP and its libraries and ships their notices: `NOTICE` names
+every acknowledgment those licenses ask for and every LGPL part with its exact
+source, `THIRD-PARTY/php` holds the PHP side's licenses, and
+`THIRD-PARTY/rust.txt` the Rust side's. Preserve those notices when
 distributing a runtime or application bundle.

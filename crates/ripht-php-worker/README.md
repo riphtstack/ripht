@@ -1,6 +1,8 @@
 # ripht-php-worker
 
-Private worker-side bridge for Ripht's PHP host.
+Private worker-side bridge for Ripht's PHP host. This crate is internal to
+Ripht: its API carries no stability promise, and it is published only because
+`ripht-host` depends on it.
 
 The crate owns the framed protocol, versioned PHP request payload, response
 sink, control messages, execution reports, and `HostPort`, the request-scoped

@@ -74,7 +74,7 @@ Incomplete fallback locations are skipped so a later complete location can be
 selected. An explicit `RIPHT_PHP_SAPI_PREFIX` that is incomplete fails
 immediately. ZTS builds are refused (`RIPHT_PHP_ZTS_UNSUPPORTED`), and so is a
 PHP release below its branch's security floor (`RIPHT_PHP_SECURITY_FLOOR`):
-8.4.27, 8.5.12 and 8.6.0RC5 today, raised with every PHP security release.
+8.4.27, 8.5.12 and 8.6.0RC6 today, raised with every PHP security release.
 
 Archive-bearing linker directives in the plan use the platform's native
 force-load form: macOS `-Wl,-force_load,<archive>` or the ordered GNU sequence
@@ -157,9 +157,12 @@ plan itself; Ripht still builds and links its SAPI shim.
 
 ## Quick start
 
-This README documents the unreleased workspace `0.3.0-beta.1` API. The latest
-crates.io release is `0.1.0-rc.9`, which predates this API. A public dependency
-line belongs here once this version has a published source.
+```toml
+[dependencies]
+ripht-php-sapi = "=0.3.0-beta.1"
+```
+
+This is the `0.3.0-beta.1` API; the earlier `0.1.0-rc.9` release predates it.
 
 For convenience, the crate provides a `prelude` module — import it with `use ripht_php_sapi::prelude::*;` to get commonly used types.
 
@@ -315,7 +318,7 @@ applies, since the transformed script is what gets cached), and overriding
 - Tests run serially (`cargo test -- --test-threads=1`) because the target
   PHP build is non-ZTS.
 - Example debug/run helpers and bench configuration are in `.cargo/config.toml.example`.
-- Declared minimum supported Rust version: 1.87 (the feature floor; developed and gated against current stable).
+- Minimum supported Rust version: 1.96.
 
 ## Examples
 
