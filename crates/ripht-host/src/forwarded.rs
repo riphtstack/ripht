@@ -974,6 +974,15 @@ mod tests {
         }
     }
 
+    /// Trust needs both a network and a header it may set.
+    #[test]
+    fn trust_needs_a_network_and_a_header() {
+        assert!(!standard().is_empty());
+        assert!(TrustedProxies::default().is_empty());
+        assert!(TrustedProxies::new([loopback()], []).is_empty());
+        assert!(TrustedProxies::new([], [ForwardedHeader::For]).is_empty());
+    }
+
     /// A prefix wider than its address family is refused rather than masked.
     #[test]
     fn a_prefix_wider_than_its_address_is_refused() {
