@@ -9,7 +9,8 @@ use std::fmt::{Debug, Display};
 use std::fs;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::thread;
 
 use ripht_build::{
     BuildSapi, PackageSourcePolicy, ResolvedArtifact, ResolvedArtifactKind, RuntimeActivationMode,
@@ -21,28 +22,43 @@ use ripht_runtime_manifest::{
     RuntimeProvenance, RuntimeSapi, RuntimeTargetTriple, ThreadModel,
 };
 use sha2::{Digest, Sha256};
-use tempfile::TempDir;
 
-/// A temporary directory that can be removed after it held a frozen generation.
+/// A temporary directory removed on drop, even after it held a frozen generation.
 ///
-/// A published generation is read-only, so `TempDir` alone cannot delete it. Drop
-/// restores write access to every directory first.
-pub struct TempDirectory(TempDir);
+/// A published generation is read-only, so `TempDir` cannot delete it and hides
+/// that failure. Drop restores owner access to every directory, removes the tree,
+/// and panics with the path when that fails, or reports it on stderr when the
+/// thread is already panicking.
+pub struct TempDirectory(PathBuf);
 
 impl TempDirectory {
     pub fn path(&self) -> &Path {
-        self.0.path()
+        &self.0
     }
 }
 
 impl Drop for TempDirectory {
     fn drop(&mut self) {
-        let _ = make_directories_writable(self.0.path());
+        let Err(error) =
+            make_directories_writable(&self.0).and_then(|()| fs::remove_dir_all(&self.0))
+        else {
+            return;
+        };
+        let leak = format!(
+            "temporary directory {} was not removed: {error}",
+            self.0.display()
+        );
+
+        if thread::panicking() {
+            eprintln!("{leak}");
+        } else {
+            panic!("{leak}");
+        }
     }
 }
 
 pub fn tempdir() -> io::Result<TempDirectory> {
-    tempfile::tempdir().map(TempDirectory)
+    tempfile::tempdir().map(|directory| TempDirectory(directory.keep()))
 }
 
 fn make_directories_writable(path: &Path) -> io::Result<()> {

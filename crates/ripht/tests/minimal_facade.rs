@@ -404,22 +404,24 @@ fn runtime_store_types_are_available_from_the_facade() {
     let _ = accepts_store;
 }
 
-/// A scratch directory that can be removed after it held a frozen generation.
+/// A temporary directory removed on drop, even after it held a frozen generation.
 ///
-/// A published generation is read-only, so `TempDir` alone leaves it behind.
-/// Drop restores write access to every directory first.
+/// A published generation is read-only, so `TempDir` cannot delete it and hides
+/// that failure. Drop restores owner access to every directory, removes the tree,
+/// and panics with the path when that fails, or reports it on stderr when the
+/// thread is already panicking.
 #[cfg(all(feature = "build", unix))]
-struct ScratchWithFrozenTree(tempfile::TempDir);
+struct TempDirectory(std::path::PathBuf);
 
 #[cfg(all(feature = "build", unix))]
-impl ScratchWithFrozenTree {
+impl TempDirectory {
     fn path(&self) -> &std::path::Path {
-        self.0.path()
+        &self.0
     }
 }
 
 #[cfg(all(feature = "build", unix))]
-impl Drop for ScratchWithFrozenTree {
+impl Drop for TempDirectory {
     fn drop(&mut self) {
         fn thaw(path: &std::path::Path) -> std::io::Result<()> {
             use std::os::unix::fs::PermissionsExt;
@@ -442,7 +444,19 @@ impl Drop for ScratchWithFrozenTree {
             Ok(())
         }
 
-        let _ = thaw(self.0.path());
+        let Err(error) = thaw(&self.0).and_then(|()| std::fs::remove_dir_all(&self.0)) else {
+            return;
+        };
+        let leak = format!(
+            "temporary directory {} was not removed: {error}",
+            self.0.display()
+        );
+
+        if std::thread::panicking() {
+            eprintln!("{leak}");
+        } else {
+            panic!("{leak}");
+        }
     }
 }
 
@@ -452,7 +466,7 @@ fn a_runtime_store_installs_selects_and_lists_through_facade_paths() {
     use ripht::advanced::build::{RuntimeStore, RuntimeVerification};
     use ripht::build::{RuntimeCurrentPointer, RuntimeGenerationSelector};
 
-    let scratch = ScratchWithFrozenTree(tempfile::tempdir().expect("scratch"));
+    let scratch = TempDirectory(tempfile::tempdir().expect("scratch").keep());
     let source = scratch.path().join("runtime");
 
     std::fs::create_dir_all(source.join("prefix")).expect("source tree");

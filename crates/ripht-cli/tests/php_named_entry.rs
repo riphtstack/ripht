@@ -235,7 +235,7 @@ fn ripht_config_is_refused_by_ripht_run_and_left_to_php_under_a_php_name() {
 fn link_php_reports_json_and_refuses_an_unreadable_directory() {
     use std::os::unix::fs::PermissionsExt;
 
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = support::tempdir().expect("directory");
     let target = directory.path().to_str().expect("UTF-8 path");
     let json = stdout(&run(
         &ripht(),
@@ -258,7 +258,6 @@ fn link_php_reports_json_and_refuses_an_unreadable_directory() {
         &["runtime", "link-php", locked.to_str().unwrap()],
         directory.path(),
     );
-    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).expect("chmod");
     assert!(!output.status.success());
     assert!(
         String::from_utf8_lossy(&output.stderr).contains("cannot read"),

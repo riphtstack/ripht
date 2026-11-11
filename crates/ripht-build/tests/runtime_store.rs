@@ -4,7 +4,6 @@ use std::fs::{self, File};
 use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::Duration;
 
@@ -18,61 +17,13 @@ use ripht_build::{
 };
 use sha2::{Digest, Sha256};
 
-static TEST_DIRECTORY_COUNTER: AtomicU64 = AtomicU64::new(0);
+mod support;
+
+use support::{TestDirectory, make_tree_writable};
 
 type Validator = fn(&Path) -> io::Result<()>;
 type Store = RuntimeStore<Validator>;
 type StoreError = RuntimeStoreError<io::Error>;
-
-struct TestDirectory {
-    path: PathBuf,
-}
-
-impl TestDirectory {
-    fn new(label: &str) -> Self {
-        let sequence = TEST_DIRECTORY_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "ripht-runtime-store-{label}-{}-{sequence}",
-            std::process::id(),
-        ));
-
-        fs::create_dir(&path).unwrap();
-
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TestDirectory {
-    fn drop(&mut self) {
-        let _ = make_tree_writable(&self.path);
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
-
-fn make_tree_writable(path: &Path) -> io::Result<()> {
-    let metadata = fs::symlink_metadata(path)?;
-
-    if metadata.file_type().is_symlink() {
-        return Ok(());
-    }
-
-    let mut permissions = metadata.permissions();
-
-    permissions.set_mode(permissions.mode() | 0o700);
-    fs::set_permissions(path, permissions)?;
-
-    if metadata.is_dir() {
-        for entry in fs::read_dir(path)? {
-            make_tree_writable(&entry?.path())?;
-        }
-    }
-
-    Ok(())
-}
 
 fn make_tree_read_only(path: &Path) -> io::Result<()> {
     let metadata = fs::symlink_metadata(path)?;

@@ -19,60 +19,14 @@ use ripht_runtime_manifest::{
     RuntimeSapi, RuntimeTargetTriple, ThreadModel,
 };
 
+mod support;
+
+use support::TestDirectory;
+
 const ALPHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const BETA: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
-static TEST_DIRECTORY_COUNTER: AtomicU64 = AtomicU64::new(0);
-
 type TestPublisher = RuntimeGenerationPublisher<fn(&Path) -> io::Result<RuntimeGenerationId>>;
-
-struct TestDirectory {
-    path: PathBuf,
-}
-
-impl TestDirectory {
-    fn new(label: &str) -> Self {
-        let sequence = TEST_DIRECTORY_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "ripht-runtime-publication-{label}-{}-{sequence}",
-            std::process::id(),
-        ));
-
-        fs::create_dir(&path).unwrap();
-
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TestDirectory {
-    fn drop(&mut self) {
-        let _ = make_tree_writable(&self.path);
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
-
-fn make_tree_writable(path: &Path) -> io::Result<()> {
-    let metadata = fs::symlink_metadata(path)?;
-    if metadata.file_type().is_symlink() {
-        return Ok(());
-    }
-
-    let mut permissions = metadata.permissions();
-    permissions.set_mode(permissions.mode() | 0o700);
-    fs::set_permissions(path, permissions)?;
-
-    if metadata.is_dir() {
-        for entry in fs::read_dir(path)? {
-            make_tree_writable(&entry?.path())?;
-        }
-    }
-
-    Ok(())
-}
 
 fn make_tree_read_only(path: &Path) -> io::Result<()> {
     let metadata = fs::symlink_metadata(path)?;

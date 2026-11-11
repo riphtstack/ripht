@@ -9,9 +9,8 @@
 use std::fs::{self, File};
 use std::io::{self, Cursor, Read, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
@@ -23,6 +22,10 @@ use ripht_build::{
     UnarchivableReason, UnsupportedKind,
 };
 use ripht_runtime_manifest::PhpExtensionName;
+
+mod support;
+
+use support::TestDirectory;
 
 const GOLDEN_TREE_SHA256: &str = "dfa43ceec90fcb3e56cb1090041328c425a89948d16823aef46775c4f6bcf3f0";
 const GOLDEN_TAR_SHA256: &str = "95b11676558a9a917895e0aa822b4dfb745b08806991fc9c3a1b5c85238c14ec";
@@ -39,58 +42,6 @@ const LIMITS: ApplicationBundleLimits = ApplicationBundleLimits {
     max_file_bytes: 1 << 20,
     max_total_bytes: 8 << 20,
 };
-
-static TEST_DIRECTORY_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-struct TestDirectory {
-    path: PathBuf,
-}
-
-impl TestDirectory {
-    fn new(label: &str) -> Self {
-        let sequence = TEST_DIRECTORY_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "ripht-application-bundle-{label}-{}-{sequence}",
-            std::process::id(),
-        ));
-
-        fs::create_dir(&path).unwrap();
-
-        Self { path }
-    }
-
-    fn join(&self, relative: &str) -> PathBuf {
-        self.path.join(relative)
-    }
-}
-
-impl Drop for TestDirectory {
-    fn drop(&mut self) {
-        let _ = make_tree_writable(&self.path);
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
-
-fn make_tree_writable(path: &Path) -> io::Result<()> {
-    let metadata = fs::symlink_metadata(path)?;
-
-    if metadata.file_type().is_symlink() {
-        return Ok(());
-    }
-
-    let mut permissions = metadata.permissions();
-
-    permissions.set_mode(permissions.mode() | 0o700);
-    fs::set_permissions(path, permissions)?;
-
-    if metadata.is_dir() {
-        for entry in fs::read_dir(path)? {
-            make_tree_writable(&entry?.path())?;
-        }
-    }
-
-    Ok(())
-}
 
 fn write_file(root: &Path, relative: &str, content: &[u8], mode: u32) {
     let path = root.join(relative);
@@ -1145,7 +1096,7 @@ fn a_group_writable_cache_root_is_refused() {
 #[test]
 fn a_cache_root_owned_by_another_user_is_refused() {
     let scratch = TestDirectory::new("foreign-root");
-    let effective = fs::metadata(&scratch.path).unwrap().uid();
+    let effective = fs::metadata(scratch.path()).unwrap().uid();
     let root_directory = Path::new("/");
 
     if fs::metadata(root_directory).unwrap().uid() == effective {

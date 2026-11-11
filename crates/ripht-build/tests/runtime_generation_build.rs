@@ -27,6 +27,10 @@ use ripht_runtime_manifest::{
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
+mod support;
+
+use support::TestDirectory;
+
 const PHP_VERSION: &str = "8.5.12";
 const PROVIDER_VERSION: &str = "3.0.0-alpha1+ripht.1";
 const CORE_EXTENSIONS: [&str; 12] = [
@@ -48,53 +52,9 @@ type Validator = fn(&Path) -> io::Result<()>;
 type Store = RuntimeStore<Validator>;
 type BuildError = RuntimeBuildError<io::Error>;
 
-/// A temporary directory that survives frozen generations inside it.
-struct TestRoot {
-    directory: tempfile::TempDir,
-}
-
-impl TestRoot {
-    fn new() -> Self {
-        Self {
-            directory: tempfile::tempdir().unwrap(),
-        }
-    }
-
-    fn path(&self) -> &Path {
-        self.directory.path()
-    }
-}
-
-impl Drop for TestRoot {
-    fn drop(&mut self) {
-        let _ = make_tree_writable(self.directory.path());
-    }
-}
-
-fn make_tree_writable(path: &Path) -> io::Result<()> {
-    let metadata = fs::symlink_metadata(path)?;
-
-    if metadata.file_type().is_symlink() {
-        return Ok(());
-    }
-
-    let mut permissions = metadata.permissions();
-
-    permissions.set_mode(permissions.mode() | 0o700);
-    fs::set_permissions(path, permissions)?;
-
-    if metadata.is_dir() {
-        for entry in fs::read_dir(path)? {
-            make_tree_writable(&entry?.path())?;
-        }
-    }
-
-    Ok(())
-}
-
 /// A pinned fake provider, its finished output, and everything else a build needs.
 struct Fixture {
-    root: TestRoot,
+    root: TestDirectory,
     recipe: RuntimeRecipe,
     provider: StaticPhpCliProvider,
     platform: StaticPhpCliPlatformInputs,
@@ -110,7 +70,7 @@ impl Fixture {
     /// reports `reported` beside the core set.
     fn with_extensions(baseline: &[&str], reported: &[&str]) -> Self {
         let php = php_script(reported);
-        let root = TestRoot::new();
+        let root = TestDirectory::new("runtime-build");
         let workspace = root.path().join("workspace");
 
         for directory in [
