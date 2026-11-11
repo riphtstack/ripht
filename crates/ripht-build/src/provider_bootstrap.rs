@@ -2306,7 +2306,7 @@ fn command_error(step: &'static str, source: processkit::Error) -> StaticPhpCliB
     } else if let Some(code) = source.code() {
         StaticPhpCliCommandFailure::Exited { code }
     } else if source.is_signalled() {
-        StaticPhpCliCommandFailure::Signalled {
+        StaticPhpCliCommandFailure::Signaled {
             signal: source.signal(),
         }
     } else if source.is_not_found() {
@@ -2662,7 +2662,7 @@ pub enum StaticPhpCliCommandFailure {
         code: i32,
     },
     /// The command terminated because of a signal.
-    Signalled {
+    Signaled {
         /// Signal number when the operating system reported one.
         signal: Option<i32>,
     },

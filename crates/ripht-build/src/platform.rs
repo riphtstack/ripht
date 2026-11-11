@@ -145,7 +145,7 @@ pub enum StaticPhpCliPlatformCommandFailure {
     /// The command exited with this nonzero code.
     Exited(i32),
     /// The command was terminated by a signal.
-    Signalled(Option<i32>),
+    Signaled(Option<i32>),
     /// The executable disappeared before launch.
     NotFound,
     /// The command failed for another reason.
@@ -1305,7 +1305,7 @@ fn command_error(tool: &'static str, error: processkit::Error) -> StaticPhpCliPl
     } else if let Some(code) = error.code() {
         StaticPhpCliPlatformCommandFailure::Exited(code)
     } else if error.is_signalled() {
-        StaticPhpCliPlatformCommandFailure::Signalled(error.signal())
+        StaticPhpCliPlatformCommandFailure::Signaled(error.signal())
     } else if error.is_not_found() {
         StaticPhpCliPlatformCommandFailure::NotFound
     } else {

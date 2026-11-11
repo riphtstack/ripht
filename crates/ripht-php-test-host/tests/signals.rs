@@ -164,9 +164,9 @@ fn a_second_signal_preempts_an_in_flight_duplex_drain() {
     thread::sleep(SETTLE);
     send(&child, libc::SIGTERM);
 
-    let signalled = Instant::now();
+    let signaled = Instant::now();
     let status = wait_bounded(&mut child);
-    let after_second = signalled.elapsed();
+    let after_second = signaled.elapsed();
     let stderr = drain.join().expect("stderr reader");
 
     assert_eq!(
@@ -264,9 +264,9 @@ new Runtime()->run(static function (Context $c): void {
     }
 
     send(&child, libc::SIGTERM);
-    let signalled = Instant::now();
+    let signaled = Instant::now();
     let status = wait_bounded(&mut child);
-    let elapsed = signalled.elapsed();
+    let elapsed = signaled.elapsed();
     let stderr = drain.join().expect("stderr reader");
 
     assert_eq!(status.signal(), Some(libc::SIGTERM), "{status:?}; {stderr}");
@@ -362,9 +362,9 @@ new Runtime()->run(static function (Context $c): void {
     }
 
     send(&child, libc::SIGTERM);
-    let signalled = Instant::now();
+    let signaled = Instant::now();
     let status = wait_bounded(&mut child);
-    let elapsed = signalled.elapsed();
+    let elapsed = signaled.elapsed();
     let stderr = drain.join().expect("stderr reader");
 
     assert_eq!(status.signal(), Some(libc::SIGTERM), "{status:?}; {stderr}");
@@ -498,7 +498,7 @@ fn stop_shielded(flags: &[&str], shield_ms: u64, second: Option<Duration>) -> St
     }
 
     send(&child, libc::SIGTERM);
-    let signalled = Instant::now();
+    let signaled = Instant::now();
 
     if let Some(second) = second {
         thread::sleep(second);
@@ -506,7 +506,7 @@ fn stop_shielded(flags: &[&str], shield_ms: u64, second: Option<Duration>) -> St
     }
 
     let status = wait_bounded(&mut child);
-    let elapsed = signalled.elapsed();
+    let elapsed = signaled.elapsed();
     let stderr = drain.join().expect("stderr reader");
 
     eprintln!("[stop bound] {flags:?}, shield {shield_ms} ms, second {second:?}: {elapsed:?}");

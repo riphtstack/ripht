@@ -233,7 +233,7 @@ pub enum ProviderCommandOutcome {
     /// The provider exited with this code.
     Exited(i32),
     /// The provider was terminated by a signal.
-    Signalled(Option<i32>),
+    Signaled(Option<i32>),
     /// The provider exceeded its command deadline.
     TimedOut,
     /// The provider exceeded an output-inactivity deadline.
@@ -246,7 +246,7 @@ impl ProviderCommandOutcome {
     fn from_processkit(outcome: Outcome) -> Self {
         match outcome {
             Outcome::Exited(code) => Self::Exited(code),
-            Outcome::Signalled(signal) => Self::Signalled(signal),
+            Outcome::Signalled(signal) => Self::Signaled(signal),
             Outcome::TimedOut => Self::TimedOut,
             Outcome::InactivityTimedOut => Self::InactivityTimedOut,
             _ => Self::Unknown,
@@ -2806,6 +2806,30 @@ mod tests {
                 ProviderExecutableError::DigestMismatch { .. }
             )
         ));
+    }
+
+    #[test]
+    fn processkit_outcomes_keep_their_detail() {
+        for (outcome, expected) in [
+            (
+                processkit::Outcome::Exited(3),
+                ProviderCommandOutcome::Exited(3),
+            ),
+            (
+                processkit::Outcome::Signalled(Some(9)),
+                ProviderCommandOutcome::Signaled(Some(9)),
+            ),
+            (
+                processkit::Outcome::TimedOut,
+                ProviderCommandOutcome::TimedOut,
+            ),
+            (
+                processkit::Outcome::InactivityTimedOut,
+                ProviderCommandOutcome::InactivityTimedOut,
+            ),
+        ] {
+            assert_eq!(ProviderCommandOutcome::from_processkit(outcome), expected);
+        }
     }
 
     #[cfg(unix)]

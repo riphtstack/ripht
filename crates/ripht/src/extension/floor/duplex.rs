@@ -180,7 +180,7 @@ impl DuplexEndpoints {
         self.spawn_tracked(body).expect("spawn a tracked handler");
     }
 
-    /// Joins every tracked thread whose end was signalled. Its body has ended, so
+    /// Joins every tracked thread whose end was signaled. Its body has ended, so
     /// the join waits only for the thread's own exit. Returns how many still run.
     fn join_ended(&self, handlers: &mut Handlers) -> usize {
         let ended = std::mem::take(&mut *lock(&self.exits.ended));

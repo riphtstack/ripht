@@ -144,9 +144,9 @@ fn await_ready(child: &mut Child, stderr: ChildStderr) -> Stderr {
 fn signal_and_wait(child: &mut Child, signal: libc::c_int, stderr: Stderr) -> Exited {
     send(child, signal);
 
-    let signalled = Instant::now();
+    let signaled = Instant::now();
     let status = wait_bounded(child);
-    let after_signal = signalled.elapsed();
+    let after_signal = signaled.elapsed();
 
     Exited {
         status,
@@ -342,9 +342,9 @@ fn a_full_unread_stderr_cannot_extend_the_forced_exit_deadline() {
     assert_eq!(ready, "READY\n");
 
     send(&child, libc::SIGTERM);
-    let signalled = Instant::now();
+    let signaled = Instant::now();
     let status = wait_bounded(&mut child);
-    let after_signal = signalled.elapsed();
+    let after_signal = signaled.elapsed();
 
     drop(stderr_reader);
 
@@ -472,7 +472,7 @@ fn a_pcntl_fork_child_signal_does_not_force_the_parent() {
             }
             pcntl_waitpid($pid, $status);
             usleep(200000);
-            echo pcntl_wifsignaled($status) ? 'child-signalled:' . pcntl_wtermsig($status) : 'child-exited';
+            echo pcntl_wifsignaled($status) ? 'child-signaled:' . pcntl_wtermsig($status) : 'child-exited';
             echo "\nparent-done";
         "#,
     );
@@ -490,7 +490,7 @@ fn a_pcntl_fork_child_signal_does_not_force_the_parent() {
     );
     assert_eq!(
         text(&output.stdout),
-        format!("child-signalled:{}\nparent-done", libc::SIGINT)
+        format!("child-signaled:{}\nparent-done", libc::SIGINT)
     );
 }
 

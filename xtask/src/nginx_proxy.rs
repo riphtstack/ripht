@@ -2005,7 +2005,7 @@ mod tests {
             Err(mpsc::RecvTimeoutError::Disconnected)
         };
         let timeout_observed_at = Instant::now();
-        let signalled_at = Instant::now();
+        let signaled_at = Instant::now();
         cancelled.store(true, Ordering::SeqCst);
         let reader_result = reader.join();
         let release_sent = peer_release_send.try_send(());
@@ -2024,8 +2024,8 @@ mod tests {
         ));
         assert!(timeout_observed_at >= read_started_at);
         assert!(timeout_observed_at.saturating_duration_since(read_started_at) <= RAW_IO_POLL * 4);
-        assert!(signalled_at >= read_started_at);
-        assert!(completed_at.saturating_duration_since(signalled_at) <= RAW_IO_POLL * 4);
+        assert!(signaled_at >= read_started_at);
+        assert!(completed_at.saturating_duration_since(signaled_at) <= RAW_IO_POLL * 4);
         assert_eq!(error.kind(), io::ErrorKind::Interrupted);
         assert_eq!(error.to_string(), "blocked read cancelled");
         assert!(release_sent.is_ok());

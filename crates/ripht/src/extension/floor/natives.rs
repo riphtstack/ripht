@@ -544,7 +544,7 @@ pub(super) fn register(php: &mut PhpRegistry<'_>, floor: &Floor) -> Result<(), E
             with(&reactor, fd_shutdown_write),
         )
     }?;
-    // --- offload: CPU work on a Rust thread, signalled back through an offload
+    // --- offload: CPU work on a Rust thread, signaled back through an offload
     //     socketpair the reactor already knows how to poll ---
     // SAFETY: `OFFLOAD_ARGINFO` is a static of this module built only from
     // `ArgInfo::return_type`, `ArgInfo::required` and `ArgInfo::nullable` rows.

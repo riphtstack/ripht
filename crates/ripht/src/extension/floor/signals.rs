@@ -155,7 +155,7 @@ enum State {
     /// No signal has reached the watcher.
     Idle = 0,
     /// The first signal was framed to PHP; the cooperative bound is running.
-    Signalled = 1,
+    Signaled = 1,
     /// The run ended and main took the exit.
     Settled = 2,
     /// Admitted work ended and the separate cleanup deadline is running.
@@ -234,7 +234,7 @@ impl State {
     fn from_u8(value: u8) -> Self {
         match value {
             0 => Self::Idle,
-            1 => Self::Signalled,
+            1 => Self::Signaled,
             2 => Self::Settled,
             3 => Self::Cleaning,
             _ => Self::Forcing,
@@ -276,16 +276,16 @@ enum Action {
 /// not wait on a teardown that hangs.
 fn on_event(state: State, event: Event) -> (State, Action) {
     match (state, event) {
-        (State::Idle, Event::FirstSignal { subscribed: true }) => (State::Signalled, Action::Frame),
+        (State::Idle, Event::FirstSignal { subscribed: true }) => (State::Signaled, Action::Frame),
         (State::Idle, Event::FirstSignal { subscribed: false })
-        | (State::Signalled | State::Settled, Event::FirstSignal { .. })
+        | (State::Signaled | State::Settled, Event::FirstSignal { .. })
         | (
-            State::Idle | State::Signalled | State::Settled | State::Cleaning,
+            State::Idle | State::Signaled | State::Settled | State::Cleaning,
             Event::RepeatedSignal,
         )
-        | (State::Signalled | State::Cleaning, Event::ForceExpired)
-        | (State::Signalled, Event::Undelivered) => (State::Forcing, Action::Force),
-        (State::Signalled, Event::DrainExpired) => (State::Cleaning, Action::BeginCleanup),
+        | (State::Signaled | State::Cleaning, Event::ForceExpired)
+        | (State::Signaled, Event::Undelivered) => (State::Forcing, Action::Force),
+        (State::Signaled, Event::DrainExpired) => (State::Cleaning, Action::BeginCleanup),
         (_, _) => (state, Action::Nothing),
     }
 }
@@ -295,7 +295,7 @@ fn on_event(state: State, event: Event) -> (State, Action) {
 fn on_settle(state: State) -> State {
     match state {
         State::Forcing => State::Forcing,
-        State::Idle | State::Signalled | State::Settled | State::Cleaning => State::Settled,
+        State::Idle | State::Signaled | State::Settled | State::Cleaning => State::Settled,
     }
 }
 
@@ -303,7 +303,7 @@ fn on_settle(state: State) -> State {
 fn on_cleanup(state: State) -> State {
     match state {
         State::Forcing => State::Forcing,
-        State::Idle | State::Signalled | State::Settled | State::Cleaning => State::Cleaning,
+        State::Idle | State::Signaled | State::Settled | State::Cleaning => State::Cleaning,
     }
 }
 
@@ -770,7 +770,7 @@ fn watch(
                 }
 
                 let force = timing.force_deadline();
-                let event = if state == State::Signalled
+                let event = if state == State::Signaled
                     && deadline
                         .zip(force)
                         .is_some_and(|(drain, force)| drain < force)
@@ -1096,7 +1096,7 @@ impl SignalWatch {
         let signal = first_signal()?;
         let now = Instant::now();
         let deadline = match prior {
-            State::Signalled => self.timing.drain.get().copied().unwrap_or(now),
+            State::Signaled => self.timing.drain.get().copied().unwrap_or(now),
             State::Idle | State::Settled | State::Cleaning | State::Forcing => now,
         };
 
@@ -1557,7 +1557,7 @@ mod tests {
     fn first_signal_with_a_subscriber_frames_it() {
         assert_eq!(
             on_event(State::Idle, FIRST_SIGNAL),
-            (State::Signalled, Action::Frame)
+            (State::Signaled, Action::Frame)
         );
     }
 
@@ -1570,9 +1570,9 @@ mod tests {
     }
 
     #[test]
-    fn second_signal_forces_from_signalled() {
+    fn second_signal_forces_from_signaled() {
         assert_eq!(
-            on_event(State::Signalled, REPEATED_SIGNAL),
+            on_event(State::Signaled, REPEATED_SIGNAL),
             (State::Forcing, Action::Force)
         );
     }
@@ -1586,9 +1586,9 @@ mod tests {
     }
 
     #[test]
-    fn one_budget_expiry_forces_from_signalled() {
+    fn one_budget_expiry_forces_from_signaled() {
         assert_eq!(
-            on_event(State::Signalled, Event::ForceExpired),
+            on_event(State::Signaled, Event::ForceExpired),
             (State::Forcing, Action::Force)
         );
     }
@@ -1596,7 +1596,7 @@ mod tests {
     #[test]
     fn drain_expiry_begins_cleanup_without_forcing() {
         assert_eq!(
-            on_event(State::Signalled, Event::DrainExpired),
+            on_event(State::Signaled, Event::DrainExpired),
             (State::Cleaning, Action::BeginCleanup)
         );
     }
@@ -1604,7 +1604,7 @@ mod tests {
     #[test]
     fn an_undelivered_frame_forces() {
         assert_eq!(
-            on_event(State::Signalled, Event::Undelivered),
+            on_event(State::Signaled, Event::Undelivered),
             (State::Forcing, Action::Force)
         );
     }
@@ -1729,7 +1729,7 @@ mod tests {
     fn settle_ends_the_cooperative_window() {
         for state in [
             State::Idle,
-            State::Signalled,
+            State::Signaled,
             State::Settled,
             State::Cleaning,
         ] {
@@ -1741,7 +1741,7 @@ mod tests {
     fn cleanup_starts_from_every_cooperative_state() {
         for state in [
             State::Idle,
-            State::Signalled,
+            State::Signaled,
             State::Settled,
             State::Cleaning,
         ] {
@@ -1835,7 +1835,7 @@ mod tests {
         let framed = Instant::now() + Duration::from_secs(2);
 
         FIRST.store(libc::SIGTERM, Ordering::Release);
-        STATE.store(State::Signalled as u8, Ordering::Release);
+        STATE.store(State::Signaled as u8, Ordering::Release);
 
         let stop = watch_with_deadline(Some(framed))
             .settle()
@@ -1889,7 +1889,7 @@ mod tests {
         let watch = watch_with_deadline(Some(drain));
 
         FIRST.store(libc::SIGTERM, Ordering::Release);
-        STATE.store(State::Signalled as u8, Ordering::Release);
+        STATE.store(State::Signaled as u8, Ordering::Release);
 
         let before = Instant::now();
         let shutdown = SignalShutdownWatch::new(watch, Duration::from_millis(40))
@@ -1958,7 +1958,7 @@ mod tests {
         assert!(watch.observed_stop().is_none());
 
         FIRST.store(libc::SIGTERM, Ordering::Release);
-        STATE.store(State::Signalled as u8, Ordering::Release);
+        STATE.store(State::Signaled as u8, Ordering::Release);
         assert!(
             watch.observed_stop().is_none(),
             "a reserved deadline is not observable before frame delivery"
@@ -1975,7 +1975,7 @@ mod tests {
         assert_eq!(second, first);
         assert_eq!(
             State::from_u8(STATE.load(Ordering::Acquire)),
-            State::Signalled
+            State::Signaled
         );
 
         let shutdown = watch.settle().expect("settlement keeps the same stop");
@@ -2011,7 +2011,7 @@ mod tests {
         let watch = watch_with_deadline(Some(drain));
 
         FIRST.store(libc::SIGINT, Ordering::Release);
-        STATE.store(State::Signalled as u8, Ordering::Release);
+        STATE.store(State::Signaled as u8, Ordering::Release);
 
         let shutdown = SignalShutdownWatch::new(watch, Duration::from_millis(40))
             .settle()
