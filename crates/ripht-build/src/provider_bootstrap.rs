@@ -746,7 +746,12 @@ fn quarantine_cache_entry(
         path: cache.path.clone(),
         attempts: MAX_QUARANTINE_NAME_ATTEMPTS,
     })?;
-    cache.directory.create_dir(&quarantine).map_err(|source| {
+    #[cfg(unix)]
+    let created =
+        crate::directory_sync::create_directory(&cache.directory, Path::new(&quarantine), 0o700);
+    #[cfg(not(unix))]
+    let created = cache.directory.create_dir(&quarantine);
+    created.map_err(|source| {
         io_error(
             "create reviewed provider quarantine directory",
             Some(&cache.path.join(&quarantine)),
@@ -764,22 +769,6 @@ fn quarantine_cache_entry(
                     source,
                 )
             })?;
-    #[cfg(unix)]
-    crate::directory_sync::readable_directory(&quarantine_directory)
-        .and_then(|directory| {
-            directory.set_permissions({
-                use std::os::unix::fs::PermissionsExt;
-
-                fs::Permissions::from_mode(0o700)
-            })
-        })
-        .map_err(|source| {
-            io_error(
-                "protect reviewed provider quarantine directory",
-                Some(&cache.path.join(&quarantine)),
-                source,
-            )
-        })?;
     if let Err(source) = cache.directory.rename(name, &quarantine_directory, "entry") {
         let _ = quarantine_directory.remove_open_dir_all();
         return Err(io_error(

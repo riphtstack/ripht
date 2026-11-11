@@ -2,13 +2,15 @@ use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions as StdOpenOptions};
 use std::io;
 #[cfg(unix)]
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::ambient_authority;
 use cap_std::fs::OpenOptionsExt as _;
 use cap_std::fs::{Dir, Metadata, MetadataExt as _, OpenOptions};
+#[cfg(unix)]
+use cap_std::fs::{DirBuilder, DirBuilderExt};
 use thiserror::Error;
 
 const MAX_TREE_DEPTH: usize = 256;
@@ -47,6 +49,34 @@ pub(crate) fn readable_directory(directory: &Dir) -> io::Result<File> {
     directory
         .open_with(".", OpenOptions::new().read(true))
         .map(cap_std::fs::File::into_std)
+}
+
+/// Creates `path` beneath `parent` as a directory whose mode is exactly `mode`.
+///
+/// The mode is set through a descriptor opened from `parent` for reading,
+/// without following a symlink at `path`. Opening needs owner read on the new
+/// directory, not search, so a umask that removes owner read refuses the
+/// directory. Linux's `O_PATH` needs no permission, but `fchmod` refuses it and
+/// `fchmodat` cannot refuse a symlink.
+#[cfg(unix)]
+pub(crate) fn create_directory(parent: &Dir, path: &Path, mode: u32) -> io::Result<()> {
+    parent.create_dir_with(path, DirBuilder::new().mode(mode))?;
+    // `mkdir` narrows the mode by the umask.
+    set_directory_mode(parent, path, mode)
+}
+
+#[cfg(unix)]
+fn set_directory_mode(parent: &Dir, path: &Path, mode: u32) -> io::Result<()> {
+    parent
+        .open_with(
+            path,
+            OpenOptions::new()
+                .read(true)
+                .follow(FollowSymlinks::No)
+                .custom_flags(libc::O_DIRECTORY),
+        )?
+        .into_std()
+        .set_permissions(fs::Permissions::from_mode(mode))
 }
 
 pub(crate) fn open_syncable_directory(path: &Path) -> io::Result<File> {
@@ -408,6 +438,59 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
+
+    const UMASK_CHILD: &str = "RIPHT_BUILD_UMASK_CHILD";
+
+    #[test]
+    fn a_created_directory_ends_at_its_mode_under_a_umask_without_owner_search() {
+        if std::env::var_os(UMASK_CHILD).is_none() {
+            // The umask is process-wide, so the body runs alone in a child process.
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "directory_sync::tests::a_created_directory_ends_at_its_mode_under_a_umask_without_owner_search",
+                    "--test-threads=1",
+                ])
+                .env(UMASK_CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&child.stdout);
+
+            assert!(
+                child.status.success() && stdout.contains("1 passed"),
+                "{stdout}{}",
+                String::from_utf8_lossy(&child.stderr)
+            );
+
+            return;
+        }
+
+        let root = tempdir().unwrap();
+        let parent = Dir::open_ambient_dir(root.path(), ambient_authority()).unwrap();
+        // SAFETY: `umask` only replaces the process file-creation mask.
+        unsafe { libc::umask(0o177) };
+
+        create_directory(&parent, Path::new("made"), 0o755).unwrap();
+
+        let mode = fs::symlink_metadata(root.path().join("made"))
+            .unwrap()
+            .mode();
+
+        assert_eq!(mode & 0o7777, 0o755);
+    }
+
+    #[test]
+    fn setting_a_directory_mode_refuses_a_symlink_in_its_place() {
+        let root = tempdir().unwrap();
+        let real = root.path().join("real");
+        fs::create_dir(&real).unwrap();
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o700)).unwrap();
+        symlink("real", root.path().join("link")).unwrap();
+        let parent = Dir::open_ambient_dir(root.path(), ambient_authority()).unwrap();
+
+        assert!(set_directory_mode(&parent, Path::new("link"), 0o755).is_err());
+        assert_eq!(fs::metadata(&real).unwrap().mode() & 0o7777, 0o700);
+    }
 
     #[test]
     fn synchronization_rejects_a_symlink() {

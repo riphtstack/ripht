@@ -10,8 +10,8 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
-use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
-use cap_std::fs::{Dir, DirBuilder, DirBuilderExt, OpenOptions, OpenOptionsExt, Permissions};
+use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
+use cap_std::fs::{Dir, OpenOptions, OpenOptionsExt, Permissions};
 use tar::{Archive, Entry, EntryType};
 
 use super::archive::{BLOCK_BYTES, DIRECTORY_MODE, EXECUTABLE_MODE, FILE_MODE};
@@ -551,20 +551,8 @@ impl Unpacker<'_> {
     }
 
     fn create_directory(&self, path: &str) -> Result<(), TreeIdentityError> {
-        let mut builder = DirBuilder::new();
-
-        builder.mode(DIRECTORY_MODE);
-
-        self.root
-            .create_dir_with(path, &builder)
-            .map_err(|source| self.io("create directory", path, source))?;
-        self.root
-            .open_dir_nofollow(path)
-            .and_then(|directory| crate::directory_sync::readable_directory(&directory))
-            .and_then(|directory| {
-                directory.set_permissions(fs::Permissions::from_mode(DIRECTORY_MODE))
-            })
-            .map_err(|source| self.io("set permissions of", path, source))
+        crate::directory_sync::create_directory(self.root, Path::new(path), DIRECTORY_MODE)
+            .map_err(|source| self.io("create directory", path, source))
     }
 
     fn create_file<R: Read>(
