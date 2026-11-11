@@ -66,6 +66,8 @@ target_dir=${CARGO_TARGET_DIR:-target}
 (cd "$repo" && cargo build --locked --release -p ripht-build --features cli --bin ripht-prefix)
 ripht_prefix=$target_dir/release/ripht-prefix
 
+# ripht-prefix craft writes each verified override afresh and refuses to overwrite one.
+rm -rf "$work/staging"
 mkdir -p "$work/sources" "$work/staging"
 source_args=()
 while read -r name location; do
@@ -92,11 +94,9 @@ for package in ext-iconv libxml2 xz postgresql; do
 done
 jq -e '.package["php-extension"]["arg-type@unix"] == "with"' <(cd "$spc" && php bin/spc dev:info ext-iconv --json --no-interaction) > /dev/null ||
   fail "static-php-cli does not configure ext-iconv --with-iconv"
-if [ "$os" = Linux ]; then
-  (cd "$spc" && php bin/spc dev:dump-stages libxml2 "$work/stages.json" --no-interaction > /dev/null)
-  jq -e '.libxml2.stages.build.class == "Ripht\\SpcOverlay\\libxml2"' "$work/stages.json" > /dev/null ||
-    fail "static-php-cli does not build libxml2 with the overlay class"
-fi
+(cd "$spc" && php bin/spc dev:dump-stages libxml2 "$work/stages.json" --no-interaction > /dev/null)
+jq -e '.libxml2.stages.build.class == "Ripht\\SpcOverlay\\libxml2"' "$work/stages.json" > /dev/null ||
+  fail "static-php-cli does not build libxml2 with the overlay class"
 
 (cd "$spc" && php bin/spc craft craft.yml --no-interaction)
 
@@ -129,7 +129,7 @@ artifacts=$(jq -r '[.build_lock.artifacts[].name] | join(",")' "$out/stage.json"
 # freetype's LICENSE.TXT defers to the FreeType License in docs/FTL.TXT.
 freetype_sha=$(jq -r '.build_lock.artifacts[] | select(.name == "freetype") | .sha256' "$out/stage.json")
 if [ -n "$freetype_sha" ]; then
-  archive=$(find "$spc/downloads" -type f -exec shasum -a 256 {} + | awk -v sha="$freetype_sha" '$1 == sha { print $2; exit }')
+  archive=$(find "$spc/downloads" -type f -exec shasum -a 256 {} + | awk -v sha="$freetype_sha" '$1 == sha && !found { print $2; found = 1 }')
   [ -n "$archive" ] || fail "no download of freetype has sha256 $freetype_sha"
   member=$(tar -tzf "$archive" | grep '/docs/FTL.TXT$') || fail "$archive holds no docs/FTL.TXT"
   [ "$(printf '%s\n' "$member" | wc -l)" -eq 1 ] || fail "$archive holds more than one docs/FTL.TXT"
@@ -141,7 +141,7 @@ mkdir "$out/sources"
 jq -r '.artifacts | to_entries[] | select(.key == "php-src" or (.value.license | test("LGPL"))) | .key' "$out/licenses/SUMMARY.json" |
   while read -r name; do
     sha=$(jq -r --arg name "$name" '.build_lock.artifacts[] | select(.name == $name) | .sha256' "$out/stage.json")
-    file=$(find "$spc/downloads" -type f -exec shasum -a 256 {} + | awk -v sha="$sha" '$1 == sha { print $2; exit }')
+    file=$(find "$spc/downloads" -type f -exec shasum -a 256 {} + | awk -v sha="$sha" '$1 == sha && !found { print $2; found = 1 }')
     [ -n "$file" ] || fail "no download of $name has sha256 $sha"
     cp "$file" "$out/sources/"
   done
