@@ -939,19 +939,30 @@ fn std_stream(reactor: &Reactor, call: &Call<'_>) -> NativeResult<PhpValue> {
 /// model is untouched — this is the non-ZTS escape hatch for CPU-bound work.
 fn offload_thread(reactor: &Reactor, call: &Call<'_>) -> NativeResult<PhpValue> {
     let units = call.arg_value(1)?.int()?.max(0) as u64;
+
+    Ok(offload_on(reactor, units, spawn_offload))
+}
+
+/// The read handle of an offload pair whose write end `spawn` hands to a thread
+/// running `units` of work.
+fn offload_on(
+    reactor: &Reactor,
+    units: u64,
+    spawn: impl FnOnce(u64, Owned) -> std::io::Result<()>,
+) -> PhpValue {
     let (read_id, write_fd) = match reactor.offload_pair() {
         Ok(pair) => pair,
-        Err(reason) => return Ok(protocol::refused_value(&reason)),
+        Err(reason) => return protocol::refused_value(&reason),
     };
 
-    if let Err(error) = spawn_offload(units, write_fd) {
+    if let Err(error) = spawn(units, write_fd) {
         // Without its thread the handle never completes.
         let _ = reactor.close(read_id);
 
-        return Ok(protocol::refused_value(&format!("offload_thread: {error}")));
+        return protocol::refused_value(&format!("offload_thread: {error}"));
     }
 
-    Ok(handle_value(Ok(read_id)))
+    handle_value(Ok(read_id))
 }
 
 /// `ripht_net_connect(string $host, int $port, bool $tls): array` → `{ok, handle}`
@@ -1461,6 +1472,29 @@ mod tests {
             CONTRACT_ORDER
                 .iter()
                 .all(|name| plain.contains(name) || owned.contains(name))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_offload_thread_that_cannot_start_is_refused_and_its_handle_closed() {
+        let reactor = super::Reactor::new();
+        reactor.open().expect("open reactor");
+        let mut write_end = None;
+
+        let refused = super::offload_on(&reactor, 1, |_, write_fd| {
+            write_end = Some(write_fd);
+            Err(std::io::Error::other("no thread"))
+        });
+
+        assert_eq!(
+            refused,
+            super::protocol::refused_value("offload_thread: no thread")
+        );
+        let write_end = write_end.expect("the write end reached the spawn");
+        assert!(
+            super::sys::send(&write_end, &[1_u8], false).is_err(),
+            "the read end is still open"
         );
     }
 
