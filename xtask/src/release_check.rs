@@ -59,6 +59,13 @@ impl Report {
             }
         }
     }
+
+    fn finish(self) -> DynResult<()> {
+        if self.failures == 0 {
+            return Ok(());
+        }
+        Err(io::Error::other(format!("{} release checks failed", self.failures)).into())
+    }
 }
 
 pub(crate) fn run(args: CheckRelease) -> DynResult<()> {
@@ -178,10 +185,7 @@ pub(crate) fn run(args: CheckRelease) -> DynResult<()> {
     report.record("system iconv", system_iconv(&php, &ripht));
     report.record("platform floor", platform_floor(&ripht));
 
-    if report.failures > 0 {
-        return Err(io::Error::other(format!("{} release checks failed", report.failures)).into());
-    }
-    Ok(())
+    report.finish()
 }
 
 /// Every file `SHA256SUMS` lists has its digest, and it lists every file.
@@ -391,10 +395,15 @@ fn system_iconv(php: &Path, ripht: &Path) -> DynResult<String> {
             .args(["-D", "--undefined-only"])
             .arg(ripht),
     )?;
-    if !imports(&symbols, "iconv_open") {
+    let implementation = stdout(Command::new(php).args(["-r", "echo ICONV_IMPL;"]))?;
+    glibc_iconv(&symbols, implementation)
+}
+
+/// `nm -D --undefined-only` lists `iconv_open` and PHP names glibc's iconv.
+fn glibc_iconv(symbols: &str, implementation: String) -> DynResult<String> {
+    if !imports(symbols, "iconv_open") {
         return Err(io::Error::other("nm -D lists no undefined iconv_open").into());
     }
-    let implementation = stdout(Command::new(php).args(["-r", "echo ICONV_IMPL;"]))?;
     expect(implementation, "glibc").map(|_| "imports glibc's iconv_open".to_string())
 }
 
@@ -520,26 +529,78 @@ mod tests {
         assert!(verify_sums(dist.path()).is_err());
     }
 
-    #[test]
-    fn the_one_ripht_tarball_is_extracted_to_its_root() {
-        let dist = tempfile::tempdir().unwrap();
+    /// A gzip-compressed tar holding `terms` at each of `paths`.
+    fn tarball(paths: &[&str]) -> Vec<u8> {
         let mut builder = tar::Builder::new(flate2::write::GzEncoder::new(
             Vec::new(),
             flate2::Compression::fast(),
         ));
-        let mut header = tar::Header::new_gnu();
-        header.set_size(5);
-        header.set_mode(0o644);
-        builder
-            .append_data(&mut header, "ripht-1/NOTICE", "terms".as_bytes())
-            .unwrap();
-        let bytes = builder.into_inner().unwrap().finish().unwrap();
+        for path in paths {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(5);
+            header.set_mode(0o644);
+            builder
+                .append_data(&mut header, path, "terms".as_bytes())
+                .unwrap();
+        }
+        builder.into_inner().unwrap().finish().unwrap()
+    }
+
+    #[test]
+    fn a_tarball_must_hold_one_directory() {
+        for paths in [&["ripht-1/NOTICE", "ripht-2/NOTICE"][..], &["NOTICE"]] {
+            let dist = tempfile::tempdir().unwrap();
+            fs::write(dist.path().join("ripht-1.tar.gz"), tarball(paths)).unwrap();
+            let scratch = tempfile::tempdir().unwrap();
+            let error = extract(dist.path(), &scratch.path().join("release"))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("holds no single directory"),
+                "{paths:?}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_report_fails_once_any_check_fails() {
+        let mut report = Report::default();
+        report.record("passing", Ok("fine".to_string()));
+        assert_eq!(report.failures, 0);
+        report.record("failing", Err("broken".into()));
+        report.record("failing again", Err("broken".into()));
+        assert_eq!(report.failures, 2);
+        let error = report.finish().unwrap_err().to_string();
+        assert_eq!(error, "2 release checks failed");
+        assert!(Report::default().finish().is_ok());
+    }
+
+    #[test]
+    fn glibc_s_iconv_is_imported_and_named() {
+        let symbols = "                 U iconv_open@GLIBC_2.2.5\n";
+        assert_eq!(
+            glibc_iconv(symbols, "glibc".to_string()).unwrap(),
+            "imports glibc's iconv_open"
+        );
+        assert!(glibc_iconv(symbols, "libiconv".to_string()).is_err());
+        let error = glibc_iconv("                 U libiconv_open\n", "glibc".to_string())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("iconv_open"), "{error}");
+    }
+
+    #[test]
+    fn the_one_ripht_tarball_is_extracted_to_its_root() {
+        let dist = tempfile::tempdir().unwrap();
+        let bytes = tarball(&["ripht-1/NOTICE"]);
         fs::write(
             dist.path().join("ripht-1-php8.5.12-macos-arm64.tar.gz"),
             &bytes,
         )
         .unwrap();
         fs::write(dist.path().join("php-8.5.12.tar.xz"), "source").unwrap();
+        fs::write(dist.path().join("other.tar.gz"), "other").unwrap();
+        fs::write(dist.path().join("ripht-1-source.tar.xz"), "source").unwrap();
 
         let scratch = tempfile::tempdir().unwrap();
         let root = extract(dist.path(), &scratch.path().join("release")).unwrap();
