@@ -90,25 +90,14 @@ jobs:
       - name: Package
         run: cargo xtask package-release --binary target/release/ripht --artifact "$RUNNER_TEMP/artifact" --rust-notices "$RUNNER_TEMP/rust.txt" --output dist
 
+      - name: Install Composer and PHPUnit
+        run: .github/scripts/php-test-tools.sh
+
       - name: Check the extracted tarball
+        timeout-minutes: 10
         env:
           PHP_PIN: ${{ matrix.php }}
-        run: |
-          (cd dist && shasum -a 256 -c SHA256SUMS)
-          mkdir "$RUNNER_TEMP/check"
-          tar -xzf dist/ripht-*-php*.tar.gz -C "$RUNNER_TEMP/check"
-          root=$(cd "$RUNNER_TEMP/check"/ripht-* && pwd)
-          php="$root/bin/php"
-          "$php" -v
-          [ "$("$php" -r 'echo PHP_VERSION;')" = "$PHP_PIN" ]
-          [ "$("$php" -r 'echo ini_get("session.upload_progress.enabled");')" = "0" ]
-          [ "$("$php" -r 'echo ini_get("extension_dir");')" = "$root/lib/php/extensions" ]
-          [ "$("$php" -r 'passthru(PHP_BINARY . " -r \"echo 7;\"");')" = "7" ]
-          [ "$("$root/bin/ripht" run -r 'echo PHP_VERSION;')" = "$PHP_PIN" ]
-          grep -q "PHP $PHP_PIN" "$root/NOTICE"
-          # A closed reader stops the script, as php's does, with status 255.
-          { timeout 10 "$php" -r 'while (true) { echo str_repeat("x", 80), PHP_EOL; }'; echo $? > "$RUNNER_TEMP/php-status"; } | head -1 > /dev/null
-          [ "$(cat "$RUNNER_TEMP/php-status")" = 255 ]
+        run: cargo xtask check-release --dist dist --php-pin "$PHP_PIN" --composer "$RIPHT_COMPOSER" --phpunit "$RIPHT_PHPUNIT"
 
       - name: Upload the tarball
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
