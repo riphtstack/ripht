@@ -15,9 +15,8 @@ use ripht::advanced::build::{
 };
 use ripht::advanced::runtime::{RuntimeBundle, RuntimeBundleError};
 use ripht::build::{
-    RuntimeCurrentPointer, RuntimeGcKeepReason, RuntimeGcLeftoverOutcome, RuntimeGcReport,
-    RuntimeGenerationEntry, RuntimeGenerationSelector, RuntimeGenerationVerification,
-    RuntimeSelectDisposition, RuntimeStoreListing,
+    RuntimeCurrentPointer, RuntimeGcReport, RuntimeGenerationEntry, RuntimeGenerationSelector,
+    RuntimeGenerationVerification, RuntimeSelectDisposition, RuntimeStoreListing,
 };
 use ripht::config::ConfigOverrides;
 use ripht::runtime::RuntimeProfileMetadata;
@@ -261,20 +260,19 @@ impl Session {
         outcome: &RuntimePublicationOutcome,
         past_tense: &str,
     ) -> Result<(), Box<dyn Error>> {
-        let (disposition, text) = match outcome.disposition {
+        let text = match outcome.disposition {
             RuntimePublicationDisposition::Published => {
-                ("published", format!("{past_tense} {}", outcome.generation))
+                format!("{past_tense} {}", outcome.generation)
             }
-            RuntimePublicationDisposition::Reused => (
-                "reused",
-                format!("already {past_tense} {}", outcome.generation),
-            ),
+            RuntimePublicationDisposition::Reused => {
+                format!("already {past_tense} {}", outcome.generation)
+            }
         };
 
         self.render(
             &PublicationData {
                 generation: outcome.generation.as_str(),
-                disposition,
+                disposition: outcome.disposition.code(),
             },
             &text,
             None,
@@ -554,14 +552,10 @@ impl<'a> GcData<'a> {
             kept: report
                 .kept
                 .iter()
-                .map(|kept| {
-                    let (reason, detail) = keep_reason(&kept.reason);
-
-                    KeptView {
-                        generation: kept.generation.as_str(),
-                        reason,
-                        detail,
-                    }
+                .map(|kept| KeptView {
+                    generation: kept.generation.as_str(),
+                    reason: kept.reason.code(),
+                    detail: kept.reason.reason(),
                 })
                 .collect(),
             leftovers: report
@@ -569,27 +563,11 @@ impl<'a> GcData<'a> {
                 .iter()
                 .map(|leftover| LeftoverView {
                     name: &leftover.name,
-                    outcome: leftover_outcome(leftover.outcome),
+                    outcome: leftover.outcome.code(),
                 })
                 .collect(),
             pending_transactions: report.pending_transactions,
         }
-    }
-}
-
-fn keep_reason(reason: &RuntimeGcKeepReason) -> (&'static str, Option<&str>) {
-    match reason {
-        RuntimeGcKeepReason::Current => ("current", None),
-        RuntimeGcKeepReason::Leased => ("leased", None),
-        RuntimeGcKeepReason::Unsafe { reason } => ("unsafe", Some(reason.as_str())),
-    }
-}
-
-fn leftover_outcome(outcome: RuntimeGcLeftoverOutcome) -> &'static str {
-    match outcome {
-        RuntimeGcLeftoverOutcome::Removed => "removed",
-        RuntimeGcLeftoverOutcome::WouldRemove => "would_remove",
-        RuntimeGcLeftoverOutcome::Leased => "leased",
     }
 }
 
@@ -682,9 +660,9 @@ fn gc_text(report: &RuntimeGcReport) -> String {
     }
 
     for kept in &report.kept {
-        let reason = match keep_reason(&kept.reason) {
-            (reason, Some(detail)) => format!("{reason}: {detail}"),
-            (reason, None) => reason.to_owned(),
+        let reason = match kept.reason.reason() {
+            Some(detail) => format!("{}: {detail}", kept.reason.code()),
+            None => kept.reason.code().to_owned(),
         };
 
         lines.push(format!("kept {} ({reason})", kept.generation));
@@ -694,7 +672,7 @@ fn gc_text(report: &RuntimeGcReport) -> String {
         lines.push(format!(
             "leftover {}: {}",
             leftover.name,
-            leftover_outcome(leftover.outcome).replace('_', " ")
+            leftover.outcome.code().replace('_', " ")
         ));
     }
 

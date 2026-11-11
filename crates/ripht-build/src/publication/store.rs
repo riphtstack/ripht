@@ -319,6 +319,25 @@ pub enum RuntimeGcKeepReason {
     },
 }
 
+impl RuntimeGcKeepReason {
+    /// The stable snake_case name `ripht` emits as a kept generation's `reason`.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Current => "current",
+            Self::Leased => "leased",
+            Self::Unsafe { .. } => "unsafe",
+        }
+    }
+
+    /// What is wrong with the entry, when it is unsafe.
+    pub fn reason(&self) -> Option<&str> {
+        match self {
+            Self::Current | Self::Leased => None,
+            Self::Unsafe { reason } => Some(reason),
+        }
+    }
+}
+
 /// A generation that [`RuntimeStore::gc`] kept.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RuntimeGcKept {
@@ -340,6 +359,17 @@ pub enum RuntimeGcLeftoverOutcome {
 
     /// A lease still holds it, so it stays.
     Leased,
+}
+
+impl RuntimeGcLeftoverOutcome {
+    /// The stable snake_case name `ripht` emits as a leftover's `outcome`.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Removed => "removed",
+            Self::WouldRemove => "would_remove",
+            Self::Leased => "leased",
+        }
+    }
 }
 
 /// A `.retired-*` entry left by an interrupted collection.

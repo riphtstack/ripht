@@ -154,6 +154,16 @@ pub enum RuntimePublicationDisposition {
     Reused,
 }
 
+impl RuntimePublicationDisposition {
+    /// The stable snake_case name `ripht` emits as a publication's `disposition`.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Published => "published",
+            Self::Reused => "reused",
+        }
+    }
+}
+
 /// A mismatch between the resolved build lock and its runtime license manifest.
 #[derive(Debug, Error)]
 #[non_exhaustive]
