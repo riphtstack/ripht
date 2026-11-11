@@ -1,9 +1,2 @@
-.*
-*.md
-target/
 log/
-
-!.gitignore
-!.cargo/
-!.github/
-.cargo/*
+.cargo/config.toml

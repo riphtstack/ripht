@@ -2,7 +2,7 @@ target/
 
 # static-php-cli build output: the spc work dirs (.spc-work, .spc-noswoole, …)
 # and their `buildroot/` prefixes are generated artifacts (tens of thousands of
-# files), never source. The machine's global ignore does not cover them.
+# files), never source.
 **/.spc-*/
 **/buildroot/
 
@@ -11,17 +11,15 @@ target/
 **/.target-*/
 
 # static-php-cli writes a bytecode cache and a `log/` next to its working
-# directory; running `spc` or `rphp runtime` from the repo root leaves these
-# behind. `log/` is not dot-prefixed, so the global ignore does not catch it.
+# directory; running `spc` from the repo root leaves these behind.
 /log/
 .spc.cache.php
 .ripht/
 
-# Superseded local exploration spikes: proof-of-concept kept on disk, out of VCS
-# (the shipping library is ripht-php/). Their build outputs are already ignored above.
+# Local exploration spikes stay out of VCS.
 /spikes/
 
-# Local planning notes.
+# Local notes.
 /.roadmap/
 
 # Editor settings stay local.
