@@ -296,6 +296,28 @@ mod tests {
     }
 
     #[test]
+    fn display_lists_fifteen_variables_and_counts_the_rest() {
+        let shown = |count: usize| {
+            ExecutionContext::script("index.php")
+                .vars((0..count).map(|index| (format!("V{index}"), "v")))
+                .to_string()
+        };
+
+        assert!(!shown(15).contains("more)"), "{}", shown(15));
+        assert!(shown(16).contains("... (1 more)"), "{}", shown(16));
+        assert!(!shown(16).contains("V15"), "{}", shown(16));
+    }
+
+    #[test]
+    fn display_keeps_tab_and_newline_and_escapes_other_control_bytes() {
+        let shown = ExecutionContext::script("index.php")
+            .var("V", "a\tb\nc\rd")
+            .to_string();
+
+        assert!(shown.contains("V = \"a\tb\nc\\x0dd\""), "{shown}");
+    }
+
+    #[test]
     fn a_server_variable_value_is_any_string_or_byte_slice() {
         let owned = String::from("v");
         let bytes = b"v".to_vec();
