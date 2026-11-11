@@ -289,17 +289,11 @@ impl ServerContext {
             .unwrap_or(c"GET".as_ptr())
     }
 
-    pub fn server_vars(&self) -> &[(CString, CString)] {
+    pub fn server_vars(&self) -> &[(CString, Vec<u8>)] {
         self.vars
             .as_ref()
             .map(|v| v.vars.as_slice())
             .unwrap_or(&[])
-    }
-
-    pub fn cli_argv(&self) -> Option<&[Vec<u8>]> {
-        self.vars
-            .as_ref()
-            .and_then(|v| v.cli_argv.as_deref())
     }
 
     pub fn read_post(&self, buffer: &mut [u8]) -> usize {
@@ -726,17 +720,29 @@ impl ServerContext {
         })
     }
 
+    /// A buffered request for `ctx`, whose server variables are `vars`.
+    pub(crate) fn from_context(
+        ctx: ExecutionContext,
+        vars: ServerVarsCString,
+    ) -> Box<ServerContext> {
+        let mut server_ctx = Box::new(ServerContext::new());
+        server_ctx.apply_context(ctx, vars);
+        server_ctx
+    }
+
     pub(crate) fn from_context_with_sink(
         ctx: ExecutionContext,
+        vars: ServerVarsCString,
         sink: Box<dyn ResponseSink>,
     ) -> Box<ServerContext> {
         let mut server_ctx = Box::new(ServerContext::with_response_sink(sink));
-        server_ctx.apply_context(ctx);
+        server_ctx.apply_context(ctx, vars);
         server_ctx
     }
 
     pub(crate) fn from_context_with_sink_and_options(
         ctx: ExecutionContext,
+        vars: ServerVarsCString,
         sink: Box<dyn ResponseSink>,
         control: Arc<ExecutionControl>,
         request_state: RequestState,
@@ -747,19 +753,19 @@ impl ServerContext {
                 control,
                 request_state,
             ));
-        server_ctx.apply_context(ctx);
+        server_ctx.apply_context(ctx, vars);
         server_ctx
     }
 
-    fn apply_context(&mut self, ctx: ExecutionContext) {
+    fn apply_context(
+        &mut self,
+        ctx: ExecutionContext,
+        vars: ServerVarsCString,
+    ) {
         self.post_data = ctx.input;
         self.log_to_stderr = ctx.log_to_stderr;
         self.router = ctx.router;
-
-        self.vars = Some(
-            ctx.server_vars
-                .into_cstring_pairs(),
-        );
+        self.vars = Some(vars);
 
         self.env_vars = ctx
             .env_vars
@@ -776,13 +782,5 @@ impl ServerContext {
                 Some((CString::new(k).ok()?, CString::new(v).ok()?))
             })
             .collect();
-    }
-}
-
-impl From<ExecutionContext> for Box<ServerContext> {
-    fn from(ctx: ExecutionContext) -> Self {
-        let mut server_ctx = Box::new(ServerContext::new());
-        server_ctx.apply_context(ctx);
-        server_ctx
     }
 }

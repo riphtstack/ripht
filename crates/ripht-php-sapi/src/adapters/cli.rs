@@ -582,11 +582,11 @@ pub(crate) mod tests {
 
         let cstring_vars = ctx
             .server_vars
-            .into_cstring_pairs();
-        assert!(
-            cstring_vars
-                .cli_argv
-                .is_none(),
+            .into_cstring_pairs()
+            .expect("no NUL");
+        assert_eq!(
+            cstring_vars.request_argv(),
+            (0, std::ptr::null_mut()),
             "interpreter probe must not synthesize PHP argv"
         );
     }

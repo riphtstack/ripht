@@ -3,6 +3,21 @@
 ## [Unreleased]
 
 ### Changed
+- **Breaking.** `$_SERVER` values are bytes, as PHP's are.
+  `ExecutionContext::server_vars()` yields `(&str, &[u8])` instead of
+  `(&str, &str)`, and `ExecutionContext::var` and `vars` bound a value by
+  `AsRef<[u8]>`: `&str`, `String`, `&String`, `Vec<u8>`, byte slices and byte
+  arrays satisfy it, and a `Cow<str>` or `Box<str>` passes as `&*value`. On
+  Unix, a web request's `SCRIPT_FILENAME`, `DOCUMENT_ROOT` and
+  `PATH_TRANSLATED` carry the path's own bytes instead of its UTF-8 spelling
+  with replacement characters, and a CLI request's `PHP_SELF`, `SCRIPT_NAME`,
+  `SCRIPT_FILENAME` and `PATH_TRANSLATED` are the script argument byte for
+  byte, as php-cli registers them. A value holding a NUL byte reaches PHP whole
+  instead of being dropped. A NUL in a name, or in the value of
+  `REQUEST_METHOD`, `QUERY_STRING`, `CONTENT_TYPE` or `HTTP_COOKIE`, which PHP
+  reads as C strings, refuses the request before it starts with the new
+  `ExecutionError::InvalidServerVariable { name }`, where the variable was
+  dropped and `REQUEST_METHOD` read as `GET`.
 - **A fallback prefix whose `bin/php-config` cannot run to completion stops the
   build.** With neither `RIPHT_PHP_SAPI_PREFIX` nor `RIPHT_PHP_VERSION`
   selecting a prefix, a macOS fallback that derives its plan from `php-config`

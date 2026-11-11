@@ -3,7 +3,7 @@ use std::fmt;
 use std::path::PathBuf;
 
 use crate::ExecutionError;
-use crate::sapi::{ServerVars, path_bytes};
+use crate::sapi::{ServerVars, ServerVarsCString, path_bytes};
 
 /// Parameters for PHP script execution.
 ///
@@ -87,14 +87,18 @@ impl ExecutionContext {
     }
 
     /// Sets one server variable (a `$_SERVER` key). The value is bytes, as
-    /// PHP's are; `&str` and `String` satisfy the bound.
+    /// PHP's are, so a string or a byte slice satisfies the bound, and a NUL
+    /// byte reaches PHP as part of it. A NUL in the name, or in the value of
+    /// `REQUEST_METHOD`, `QUERY_STRING`, `CONTENT_TYPE` or `HTTP_COOKIE`,
+    /// which PHP also reads as C strings, refuses the request with
+    /// [`ExecutionError::InvalidServerVariable`].
     pub fn var(
         mut self,
         key: impl Into<String>,
-        value: impl Into<Vec<u8>>,
+        value: impl AsRef<[u8]>,
     ) -> Self {
         self.server_vars
-            .set(key, value);
+            .set(key, value.as_ref());
         self
     }
 
@@ -106,12 +110,12 @@ impl ExecutionContext {
         self
     }
 
-    /// Sets many server variables at once.
+    /// Sets many server variables at once, each as [`var`](Self::var) does.
     pub fn vars<I, K, V>(mut self, iter: I) -> Self
     where
         I: IntoIterator<Item = (K, V)>,
         K: Into<String>,
-        V: Into<Vec<u8>>,
+        V: AsRef<[u8]>,
     {
         self.server_vars.extend(iter);
         self
@@ -167,6 +171,18 @@ impl ExecutionContext {
         self.ini_overrides
             .push((key.into(), value.into()));
         self
+    }
+
+    /// The server variables as PHP takes them, leaving none here.
+    ///
+    /// # Errors
+    ///
+    /// [`ExecutionError::InvalidServerVariable`] for a NUL byte PHP would read
+    /// as the end of a name or of a request field.
+    pub(crate) fn take_server_vars(
+        &mut self,
+    ) -> Result<ServerVarsCString, ExecutionError> {
+        std::mem::take(&mut self.server_vars).into_cstring_pairs()
     }
 
     /// The script path as a C string.
@@ -260,9 +276,50 @@ mod tests {
     }
 
     #[test]
+    fn display_shows_sixty_characters_whole_and_cuts_sixty_one() {
+        let shown = |length: usize| {
+            ExecutionContext::script("index.php")
+                .var("V", "a".repeat(length))
+                .to_string()
+        };
+
+        assert!(
+            shown(60).contains(&format!("V = \"{}\"", "a".repeat(60))),
+            "{}",
+            shown(60)
+        );
+        assert!(
+            shown(61).contains(&format!("V = \"{}...\"", "a".repeat(57))),
+            "{}",
+            shown(61)
+        );
+    }
+
+    #[test]
+    fn a_server_variable_value_is_any_string_or_byte_slice() {
+        let owned = String::from("v");
+        let bytes = b"v".to_vec();
+        let context = ExecutionContext::script("index.php")
+            .var("STR", "v")
+            .var("STRING", owned.clone())
+            .var("STRING_REF", &owned)
+            .var("BYTES", b"v")
+            .var("VEC", bytes)
+            .var("SLICE", &b"v"[..])
+            .vars([("PAIR", &owned)]);
+
+        assert_eq!(context.server_vars().count(), 7);
+        assert!(
+            context
+                .server_vars()
+                .all(|(_, value)| value == b"v")
+        );
+    }
+
+    #[test]
     fn server_vars_reads_back_each_value_as_bytes() {
         let context = ExecutionContext::script("index.php")
-            .var("NAME", b"run\xff.php".to_vec())
+            .var("NAME", b"run\xff.php")
             .var("MODE", "cli");
 
         assert_eq!(
@@ -276,7 +333,7 @@ mod tests {
     #[test]
     fn display_shows_bytes_that_are_not_utf8_as_replacements() {
         let shown = ExecutionContext::script("index.php")
-            .var("NAME", b"run\xff.php".to_vec())
+            .var("NAME", b"run\xff.php")
             .to_string();
 
         assert!(shown.contains("NAME = \"run\u{fffd}.php\""), "{shown}");

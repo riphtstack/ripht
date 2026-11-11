@@ -389,8 +389,10 @@ pub unsafe extern "C" fn ripht_sapi_read_cookies() -> *mut c_char {
 pub unsafe extern "C" fn ripht_sapi_register_server_variables(
     track_vars_array: *mut ffi::zval,
 ) {
-    // SAFETY: The null check validates PHP's destination zval. Registration
-    // copies Rust-owned names and values before this callback returns.
+    // SAFETY: The null check validates PHP's destination zval. Each name is a
+    // C string and each value a byte slice, both owned by the request's
+    // context, which outlives this callback; PHP copies `len` bytes of the
+    // value, reading no terminator, before registration returns.
     unsafe {
         if track_vars_array.is_null() {
             return;
@@ -416,8 +418,8 @@ pub unsafe extern "C" fn ripht_sapi_register_server_variables(
             for (name, value) in ctx.server_vars() {
                 ffi::ripht_sapi_register_variable(
                     name.as_ptr(),
-                    value.as_ptr(),
-                    value.as_bytes().len(),
+                    value.as_ptr().cast(),
+                    value.len(),
                     track_vars_array,
                 );
             }

@@ -2,6 +2,8 @@ use std::ffi::CString;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::ExecutionError;
+
 /// `path` as the bytes PHP takes for a file name: the operating system's own
 /// bytes on Unix, which need not be UTF-8; elsewhere its UTF-8 spelling, with
 /// anything unrepresentable replaced.
@@ -66,10 +68,10 @@ impl ServerVars {
     where
         I: IntoIterator<Item = (K, V)>,
         K: Into<String>,
-        V: Into<Vec<u8>>,
+        V: AsRef<[u8]>,
     {
         for (k, v) in iter {
-            self.set(k, v);
+            self.set(k, v.as_ref());
         }
         self
     }
@@ -306,30 +308,33 @@ impl ServerVars {
         self.request_method.as_deref()
     }
 
-    pub fn into_cstring_pairs(self) -> ServerVarsCString {
-        let vars: Vec<(CString, CString)> = self
+    /// The variables as PHP takes them: each name a C string and each value
+    /// its bytes, a NUL included. The request fields PHP reads as C strings,
+    /// `REQUEST_METHOD`, `QUERY_STRING`, `CONTENT_TYPE` and `HTTP_COOKIE`, are
+    /// C strings as well.
+    ///
+    /// # Errors
+    ///
+    /// [`ExecutionError::InvalidServerVariable`] for a name, or one of those
+    /// fields' values, holding a NUL byte, which PHP would read as its end.
+    pub fn into_cstring_pairs(
+        self,
+    ) -> Result<ServerVarsCString, ExecutionError> {
+        let vars = self
             .vars
             .into_iter()
-            .filter_map(|(k, v)| {
-                Some((CString::new(k).ok()?, CString::new(v).ok()?))
+            .map(|(name, value)| {
+                let name = CString::new(name).map_err(|error| {
+                    refused(&String::from_utf8_lossy(&error.into_vec()))
+                })?;
+                Ok((name, value))
             })
-            .collect();
-
-        let content_type = self
-            .content_type
-            .and_then(|s| CString::new(s).ok());
-
-        let query_string = self
-            .query_string
-            .and_then(|s| CString::new(s).ok());
-
-        let cookie = self
-            .cookie
-            .and_then(|s| CString::new(s).ok());
-
-        let request_method = self
-            .request_method
-            .and_then(|s| CString::new(s).ok());
+            .collect::<Result<_, ExecutionError>>()?;
+        let content_type = request_field("CONTENT_TYPE", self.content_type)?;
+        let query_string = request_field("QUERY_STRING", self.query_string)?;
+        let cookie = request_field("HTTP_COOKIE", self.cookie)?;
+        let request_method =
+            request_field("REQUEST_METHOD", self.request_method)?;
 
         // PHP reads argv as C strings, which end at a NUL.
         let cli_argv_c: Vec<CString> = self
@@ -350,9 +355,8 @@ impl ServerVars {
             .collect();
         cli_argv_pointers.push(std::ptr::null_mut());
 
-        ServerVarsCString {
+        Ok(ServerVarsCString {
             vars,
-            cli_argv: self.cli_argv,
             cli_argv_c,
             cli_argv_pointers,
             cli: self.cli,
@@ -360,14 +364,31 @@ impl ServerVars {
             query_string,
             cookie,
             request_method,
-        }
+        })
+    }
+}
+
+/// A request field PHP reads as a C string, refused when it holds a NUL.
+fn request_field(
+    name: &str,
+    value: Option<Vec<u8>>,
+) -> Result<Option<CString>, ExecutionError> {
+    value
+        .map(|value| CString::new(value).map_err(|_| refused(name)))
+        .transpose()
+}
+
+fn refused(name: &str) -> ExecutionError {
+    ExecutionError::InvalidServerVariable {
+        name: name.to_owned(),
     }
 }
 
 pub struct ServerVarsCString {
-    pub vars: Vec<(CString, CString)>,
-    pub cli_argv: Option<Vec<Vec<u8>>>,
-    /// `cli_argv` as the C strings `SG(request_info).argv` points at.
+    /// Each `$_SERVER` name and its value's bytes, which PHP copies by length.
+    pub vars: Vec<(CString, Vec<u8>)>,
+    /// The CLI argument vector as the C strings `SG(request_info).argv`
+    /// points at.
     cli_argv_c: Vec<CString>,
     cli_argv_pointers: Vec<*mut std::ffi::c_char>,
     /// Built for a CLI request, with or without a script argv.
@@ -525,7 +546,9 @@ mod tests {
             .query_string("test=1")
             .cookies("sid=xyz");
 
-        let cstring_vars = vars.into_cstring_pairs();
+        let cstring_vars = vars
+            .into_cstring_pairs()
+            .expect("no NUL");
 
         assert!(
             cstring_vars
@@ -593,13 +616,15 @@ mod tests {
     fn cli_script_keeps_bytes_that_are_not_utf8() {
         let mut vars = ServerVars::cli_defaults();
         vars.cli_script(b"run\xff.php".to_vec(), b"/srv/run\xff.php".to_vec());
-        let pairs = vars.into_cstring_pairs();
+        let pairs = vars
+            .into_cstring_pairs()
+            .expect("no NUL");
         let value = |name: &str| {
             pairs
                 .vars
                 .iter()
                 .find(|(key, _)| key.as_bytes() == name.as_bytes())
-                .map(|(_, value)| value.as_bytes())
+                .map(|(_, value)| value.as_slice())
         };
 
         assert_eq!(value("PHP_SELF"), Some(b"run\xff.php".as_slice()));
@@ -635,6 +660,40 @@ mod tests {
         );
         assert_eq!(map.get("DOCUMENT_ROOT"), Some(&b"/srv/\xff".to_vec()));
         assert_eq!(map.get("PATH_TRANSLATED"), Some(&b"/srv/\xff/p".to_vec()));
+    }
+
+    #[test]
+    fn a_value_with_a_nul_byte_is_registered_whole() {
+        let mut vars = ServerVars::new();
+        vars.set("X", b"a\0b".to_vec());
+
+        let pairs = vars
+            .into_cstring_pairs()
+            .expect("a NUL in a value is kept");
+
+        assert_eq!(pairs.vars, [(c"X".to_owned(), b"a\0b".to_vec())]);
+    }
+
+    #[test]
+    fn a_nul_where_php_reads_a_c_string_is_refused() {
+        let refused = |name: &str, value: &[u8]| {
+            let mut vars = ServerVars::new();
+            vars.set(name, value);
+            match vars.into_cstring_pairs() {
+                Err(ExecutionError::InvalidServerVariable { name }) => name,
+                other => panic!("{name}: {:?}", other.map(|pairs| pairs.vars)),
+            }
+        };
+
+        for name in [
+            "REQUEST_METHOD",
+            "QUERY_STRING",
+            "CONTENT_TYPE",
+            "HTTP_COOKIE",
+        ] {
+            assert_eq!(refused(name, b"a\0b"), name);
+        }
+        assert_eq!(refused("X\0Y", b"v"), "X\0Y");
     }
 
     #[test]

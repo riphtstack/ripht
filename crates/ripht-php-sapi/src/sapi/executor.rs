@@ -95,6 +95,18 @@ pub enum ExecutionError {
     )]
     WrongThread,
 
+    /// A `$_SERVER` variable PHP would read cut short: its name holds a NUL
+    /// byte, or it is one of the request fields PHP reads as a C string
+    /// (`REQUEST_METHOD`, `QUERY_STRING`, `CONTENT_TYPE`, `HTTP_COOKIE`) and
+    /// its value does. Any other value may hold a NUL.
+    #[error(
+        "server variable {name:?} holds a NUL byte where PHP reads a C string"
+    )]
+    InvalidServerVariable {
+        /// The variable's name.
+        name: String,
+    },
+
     /// A per-request INI override failed to apply; the request is refused
     /// rather than run without it.
     #[error(
@@ -193,7 +205,8 @@ impl Executor {
         command: CliCommand,
         sink: Option<Box<dyn ResponseSink>>,
     ) -> Result<ExecutionResult, ExecutionError> {
-        let CliCommand { context, mode } = command;
+        let CliCommand { mut context, mode } = command;
+        let vars = context.take_server_vars()?;
         let path = match &mode {
             CliCommandMode::LintFile(path)
             | CliCommandMode::Strip(Some(path))
@@ -218,8 +231,10 @@ impl Executor {
         let _entry = super::RiphtSapi::enter_engine_scope()
             .map_err(ExecutionError::from)?;
         let server_ctx = match sink {
-            Some(sink) => ServerContext::from_context_with_sink(context, sink),
-            None => Box::<ServerContext>::from(context),
+            Some(sink) => {
+                ServerContext::from_context_with_sink(context, vars, sink)
+            }
+            None => ServerContext::from_context(context, vars),
         };
 
         // SAFETY: The boxed context remains installed until RequestGuard
@@ -344,7 +359,7 @@ impl Executor {
 
     fn stream(
         &self,
-        ctx: ExecutionContext,
+        mut ctx: ExecutionContext,
         sink: Box<dyn ResponseSink>,
     ) -> Result<ExecutionResult, ExecutionError> {
         #[cfg(feature = "tracing")]
@@ -364,8 +379,9 @@ impl Executor {
         }
 
         let script_cstr = ctx.path_as_cstring()?;
+        let vars = ctx.take_server_vars()?;
 
-        let server_ctx = ServerContext::from_context_with_sink(ctx, sink);
+        let server_ctx = ServerContext::from_context_with_sink(ctx, vars, sink);
 
         // SAFETY: Ownership transfer for request execution. ServerContext is boxed,
         // stored in sapi_globals.server_context, then reclaimed by the guard after
@@ -412,7 +428,7 @@ impl Executor {
     /// Sink execution with options — see [`RiphtSapi::execute_with_sink_and_options`](super::RiphtSapi::execute_with_sink_and_options).
     pub fn execute_with_sink_and_options<S>(
         &self,
-        ctx: ExecutionContext,
+        mut ctx: ExecutionContext,
         sink: S,
         options: ExecutionOptions,
     ) -> Result<ExecutionReport, ExecutionError>
@@ -436,6 +452,7 @@ impl Executor {
         }
 
         let script_cstr = ctx.path_as_cstring()?;
+        let vars = ctx.take_server_vars()?;
 
         let Some((control, request_state)) = options.into_parts() else {
             return Err(ExecutionError::ControlAlreadyUsed);
@@ -443,6 +460,7 @@ impl Executor {
 
         let server_ctx = ServerContext::from_context_with_sink_and_options(
             ctx,
+            vars,
             Box::new(sink),
             control,
             request_state,
@@ -492,7 +510,7 @@ impl Executor {
     /// Hook execution — see [`RiphtSapi::execute_with_hooks`](super::RiphtSapi::execute_with_hooks).
     pub fn execute_with_hooks<H: ExecutionHooks + 'static>(
         &self,
-        ctx: ExecutionContext,
+        mut ctx: ExecutionContext,
         hooks: H,
     ) -> Result<ExecutionResult, ExecutionError> {
         #[cfg(feature = "tracing")]
@@ -512,6 +530,7 @@ impl Executor {
         }
 
         let script_cstr = ctx.path_as_cstring()?;
+        let vars = ctx.take_server_vars()?;
         let script_path = ctx.script_path.clone();
 
         let hooks = Rc::new(RefCell::new(hooks));
@@ -519,7 +538,7 @@ impl Executor {
             .borrow_mut()
             .on_context_created();
 
-        let mut server_ctx = Box::<ServerContext>::from(ctx);
+        let mut server_ctx = ServerContext::from_context(ctx, vars);
         let flush_hooks = Rc::clone(&hooks);
         server_ctx.set_flush_callback(move || {
             flush_hooks

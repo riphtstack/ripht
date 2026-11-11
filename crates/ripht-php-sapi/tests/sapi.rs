@@ -2229,6 +2229,43 @@ fn test_set_ini_invalid_value() {
     );
 }
 
+fn a_server_variable_value_reaches_php_byte_for_byte() {
+    RiphtSapi::start().expect("engine failed to start");
+    let ctx = ExecutionContext::script(php_script_path("server_var_bytes.php"))
+        .var("X", b"a\0b");
+
+    let result = RiphtSapi::execute(ctx).expect("request executes");
+
+    assert_eq!(result.body_string(), "610062|true");
+}
+
+fn a_nul_where_php_reads_a_c_string_refuses_the_request() {
+    RiphtSapi::start().expect("engine failed to start");
+    let script = php_script_path("server_var_bytes.php");
+
+    for name in [
+        "REQUEST_METHOD",
+        "QUERY_STRING",
+        "CONTENT_TYPE",
+        "HTTP_COOKIE",
+    ] {
+        let ctx = ExecutionContext::script(&script).var(name, b"a\0b");
+
+        let refused = RiphtSapi::execute(ctx);
+
+        assert!(
+            matches!(&refused, Err(error) if error.to_string().contains(name)),
+            "{name}: {refused:?}"
+        );
+    }
+    let named = ExecutionContext::script(&script).var("X\0Y", "v");
+    let refused = RiphtSapi::execute(named);
+    assert!(
+        matches!(&refused, Err(error) if error.to_string().contains("X\\0Y")),
+        "{refused:?}"
+    );
+}
+
 fn test_execution_error_script_not_found() {
     RiphtSapi::start().expect("engine failed to start");
 
@@ -3849,6 +3886,14 @@ static CARRIER_CASES: &[support::Case] = &[
         "test_execution_error_script_not_found",
         test_execution_error_script_not_found,
     ),
+    (
+        "a_nul_where_php_reads_a_c_string_refuses_the_request",
+        a_nul_where_php_reads_a_c_string_refuses_the_request,
+    ),
+    (
+        "a_server_variable_value_reaches_php_byte_for_byte",
+        a_server_variable_value_reaches_php_byte_for_byte,
+    ),
     ("test_multipart_upload_basic", test_multipart_upload_basic),
     (
         "test_multipart_upload_with_file",
@@ -3984,5 +4029,5 @@ fn configure_engine() {
 
 #[test]
 fn sapi_cases_run_on_one_carrier() {
-    support::run_on_carrier("sapi", CARRIER_CASES, 87, configure_engine);
+    support::run_on_carrier("sapi", CARRIER_CASES, 89, configure_engine);
 }
