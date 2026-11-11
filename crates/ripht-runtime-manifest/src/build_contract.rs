@@ -5,7 +5,7 @@ use std::path::{Component, Path, PathBuf};
 
 use serde::Deserialize;
 
-use crate::php_config::PhpConfigQueryError;
+use crate::php_config::{PHP_CONFIG, PhpConfigQueryError};
 use crate::php_release::{
     PHP_SECURITY_FLOOR, PhpRelease, PrefixReleaseError, check_prefix_release, php_version,
 };
@@ -178,7 +178,6 @@ pub const REQUIRED_PHP_HEADERS: [&str; 6] = [
     "Zend/zend_observer.h",
 ];
 
-const PHP_CONFIG: &str = "bin/php-config";
 const PHP_CONFIG_HEADER: &str = "main/php_config.h";
 /// The header declaring `PHP_VERSION_ID`, relative to the PHP include directory.
 pub const PHP_VERSION_HEADER: &str = "main/php_version.h";
@@ -476,8 +475,19 @@ pub enum PrefixSelectionError {
         /// Validation failure for that prefix.
         cause: PrefixValidationError,
     },
+    /// A fallback prefix could not be verified, so no later fallback stands in
+    /// for it.
+    FallbackUnverified {
+        /// The fallback that could not be verified.
+        prefix: PathBuf,
+        /// Why it could not be verified.
+        cause: PrefixValidationError,
+    },
     /// No fallback prefix satisfied the contract.
-    NoUsableFallback,
+    NoUsableFallback {
+        /// Each fallback in lookup order, with why it was refused.
+        rejected: Vec<(PathBuf, PrefixValidationError)>,
+    },
     /// Static PHP linking is unsupported for the target OS.
     UnsupportedTarget(String),
 }
@@ -508,6 +518,9 @@ pub enum PrefixValidationError {
     },
     /// No target-supported link-plan source is available.
     LinkPlanSource(String),
+    /// `php-config` did not start, its output could not be read, or it did not
+    /// finish within the deadline.
+    PhpConfigUnavailable(String),
     /// A plan derived from `php-config` failed schema validation.
     InvalidDerivedLinkPlan(String),
     /// A staged plan failed schema validation.
@@ -540,6 +553,9 @@ impl std::fmt::Display for PrefixValidationError {
                  prefix holding PHP {found}"
             ),
             Self::LinkPlanSource(detail) => formatter.write_str(detail),
+            Self::PhpConfigUnavailable(detail) => {
+                write!(formatter, "RIPHT_PHP_CONFIG_UNAVAILABLE: {detail}")
+            }
             Self::InvalidDerivedLinkPlan(detail) => {
                 write!(formatter, "RIPHT_LINK_PLAN_INVALID: derived plan {detail}")
             }
@@ -713,7 +729,7 @@ fn validate_php_prefix_result(
     target_os: &str,
     target_arch: &str,
     target_env: &str,
-    query_libs: &mut dyn FnMut(&Path) -> Result<Vec<u8>, PhpConfigQueryError>,
+    query_libs: &mut dyn FnMut(&Path) -> Result<String, PhpConfigQueryError>,
 ) -> Result<PhpPrefix, PrefixValidationError> {
     if target_os == "windows" {
         validate_windows_prefix(prefix)?;
@@ -741,44 +757,7 @@ fn validate_php_prefix_result(
         link_plan_input(prefix, target_os).map_err(PrefixValidationError::LinkPlanSource)?;
     let plan = match &input {
         LinkPlanInput::Derived => {
-            let php_config = prefix.join(PHP_CONFIG);
-            let libs = query_libs(&php_config).map_err(|error| {
-                PrefixValidationError::LinkPlanSource(format!("RIPHT_PHP_CONFIG_INVALID: {error}"))
-            })?;
-            let libs = String::from_utf8(libs).map_err(|error| {
-                PrefixValidationError::LinkPlanSource(format!(
-                    "RIPHT_PHP_CONFIG_INVALID: {} --libs returned non-UTF-8 output: {error}",
-                    php_config.display()
-                ))
-            })?;
-            if libs.split_whitespace().next().is_none() {
-                return Err(PrefixValidationError::LinkPlanSource(format!(
-                    "RIPHT_PHP_CONFIG_INVALID: {} --libs returned no linker inputs",
-                    php_config.display()
-                )));
-            }
-            let bytes = crate::link_plan_gen::generate(
-                target_os,
-                target_arch,
-                target_env,
-                prefix,
-                &libs,
-            )
-            .map_err(|error| {
-                PrefixValidationError::LinkPlanSource(format!(
-                    "RIPHT_LINK_PLAN_REQUIRED: the prefix stages no link plan, and one could not be derived from it: {error}"
-                ))
-            })?;
-
-            cargo_plan_from_bytes(
-                target_os,
-                target_arch,
-                target_env,
-                prefix,
-                &bytes,
-                "derived plan",
-            )
-            .map_err(PrefixValidationError::InvalidDerivedLinkPlan)?
+            derive_link_plan(prefix, target_os, target_arch, target_env, &mut *query_libs)?
         }
         LinkPlanInput::Staged(plan) => {
             cargo_plan(target_os, target_arch, target_env, prefix, plan.path()).map_err(
@@ -795,6 +774,62 @@ fn validate_php_prefix_result(
         input,
         plan,
     })
+}
+
+/// Derives the link plan for a macOS `prefix` from its `php-config --libs`,
+/// which `query_libs` runs (normally [`query_libs`](crate::query_libs)), and
+/// validates it.
+///
+/// # Errors
+///
+/// [`PrefixValidationError::PhpConfigUnavailable`] when the query does not run
+/// to completion, [`PrefixValidationError::LinkPlanSource`] when its output is
+/// refused or derives no plan, and
+/// [`PrefixValidationError::InvalidDerivedLinkPlan`] when the derived plan
+/// fails the contract.
+pub fn derive_link_plan(
+    prefix: &Path,
+    target_os: &str,
+    target_arch: &str,
+    target_env: &str,
+    mut query_libs: impl FnMut(&Path) -> Result<String, PhpConfigQueryError>,
+) -> Result<LinkPlanOutput, PrefixValidationError> {
+    let php_config = prefix.join(PHP_CONFIG);
+    let libs = query_libs(&php_config).map_err(|error| match error {
+        PhpConfigQueryError::Spawn { .. }
+        | PhpConfigQueryError::Read { .. }
+        | PhpConfigQueryError::Wait { .. }
+        | PhpConfigQueryError::TimedOut { .. } => {
+            PrefixValidationError::PhpConfigUnavailable(error.to_string())
+        }
+        PhpConfigQueryError::OutputTooLarge { .. }
+        | PhpConfigQueryError::Failed { .. }
+        | PhpConfigQueryError::NotUtf8 { .. } => {
+            PrefixValidationError::LinkPlanSource(format!("RIPHT_PHP_CONFIG_INVALID: {error}"))
+        }
+    })?;
+    if libs.split_whitespace().next().is_none() {
+        return Err(PrefixValidationError::LinkPlanSource(format!(
+            "RIPHT_PHP_CONFIG_INVALID: {} --libs returned no linker inputs",
+            php_config.display()
+        )));
+    }
+    let bytes = crate::link_plan_gen::generate(target_os, target_arch, target_env, prefix, &libs)
+        .map_err(|error| {
+        PrefixValidationError::LinkPlanSource(format!(
+            "RIPHT_LINK_PLAN_REQUIRED: no link plan could be derived from the prefix: {error}"
+        ))
+    })?;
+
+    cargo_plan_from_bytes(
+        target_os,
+        target_arch,
+        target_env,
+        prefix,
+        &bytes,
+        "derived plan",
+    )
+    .map_err(PrefixValidationError::InvalidDerivedLinkPlan)
 }
 
 /// The Windows prefix contract: `php8embed.lib`, the complete header tree, and
@@ -873,7 +908,7 @@ pub fn link_plan_input(prefix: &Path, target_os: &str) -> Result<LinkPlanInput, 
     if target_os == "linux" {
         return Err(format!(
             "RIPHT_LINK_PLAN_REQUIRED: Linux requires a staged schema-5 \
-             lib/{LINK_PLAN}; bin/php-config derivation is unavailable"
+             lib/{LINK_PLAN}; {PHP_CONFIG} derivation is unavailable"
         ));
     }
     if target_os == "windows" {
@@ -887,7 +922,7 @@ pub fn link_plan_input(prefix: &Path, target_os: &str) -> Result<LinkPlanInput, 
     }
 
     Err(format!(
-        "RIPHT_LINK_PLAN_REQUIRED: macOS requires bin/php-config when no \
+        "RIPHT_LINK_PLAN_REQUIRED: macOS requires {PHP_CONFIG} when no \
          schema-5 lib/{LINK_PLAN} is staged"
     ))
 }
@@ -897,13 +932,15 @@ pub fn link_plan_input(prefix: &Path, target_os: &str) -> Result<LinkPlanInput, 
 ///
 /// `query_libs` runs a candidate's `bin/php-config --libs` (normally
 /// [`query_libs`](crate::query_libs)); it is called only for a macOS candidate
-/// that stages no plan, and a fallback whose query fails is skipped.
+/// that stages no plan. A fallback the contract refuses is skipped; one whose
+/// query does not run to completion ends the search, because a later fallback
+/// may hold a different PHP.
 pub fn select_php_prefix(
     target_os: &str,
     target_arch: &str,
     target_env: &str,
     candidates: &PrefixCandidates,
-    mut query_libs: impl FnMut(&Path) -> Result<Vec<u8>, PhpConfigQueryError>,
+    mut query_libs: impl FnMut(&Path) -> Result<String, PhpConfigQueryError>,
 ) -> Result<PhpPrefix, PrefixSelectionError> {
     if target_os == "windows" && target_env != "msvc" {
         return Err(PrefixSelectionError::UnsupportedTarget(format!(
@@ -949,19 +986,28 @@ pub fn select_php_prefix(
                 ))),
             }
         }
-        PrefixCandidates::Fallbacks(prefixes) => prefixes
-            .iter()
-            .find_map(|prefix| {
-                validate_php_prefix_result(
+        PrefixCandidates::Fallbacks(prefixes) => {
+            let mut rejected = Vec::new();
+            for prefix in prefixes {
+                match validate_php_prefix_result(
                     prefix,
                     target_os,
                     target_arch,
                     target_env,
                     &mut query_libs,
-                )
-                .ok()
-            })
-            .ok_or(PrefixSelectionError::NoUsableFallback),
+                ) {
+                    Ok(selected) => return Ok(selected),
+                    Err(cause @ PrefixValidationError::PhpConfigUnavailable(_)) => {
+                        return Err(PrefixSelectionError::FallbackUnverified {
+                            prefix: prefix.clone(),
+                            cause,
+                        });
+                    }
+                    Err(cause) => rejected.push((prefix.clone(), cause)),
+                }
+            }
+            Err(PrefixSelectionError::NoUsableFallback { rejected })
+        }
     }
 }
 
@@ -995,7 +1041,7 @@ pub fn missing_prefix_message(target_os: &str) -> String {
 
     let directive_source = match target_os {
         "macos" => {
-            format!("- bin/php-config, or a staged schema-5 lib/{LINK_PLAN}")
+            format!("- {PHP_CONFIG}, or a staged schema-5 lib/{LINK_PLAN}")
         }
         "linux" => format!("- staged schema-5 lib/{LINK_PLAN}"),
         _ => "- a supported macos or linux Cargo target".to_string(),
@@ -1016,7 +1062,7 @@ pub fn missing_prefix_message(target_os: &str) -> String {
          {directive_source}\n\
          {floor}\n\
          \n\
-         macOS may derive linker directives from bin/php-config. Linux requires\n\
+         macOS may derive linker directives from {PHP_CONFIG}. Linux requires\n\
          the staged current-name schema-5 plan.\n\
          \n\
          See README.md \"Getting a PHP prefix\"."
@@ -1047,7 +1093,7 @@ pub fn invalid_prefix_message(prefix: &Path, target_os: &str) -> String {
 
     let directive_source = match target_os {
         "macos" => {
-            format!("bin/php-config or a valid schema-5 lib/{LINK_PLAN}")
+            format!("{PHP_CONFIG} or a valid schema-5 lib/{LINK_PLAN}")
         }
         "linux" => format!("a valid schema-5 lib/{LINK_PLAN}"),
         _ => "a supported macos or linux Cargo target".to_string(),
@@ -1078,7 +1124,7 @@ pub fn selected_prefix_message(version: &str, prefix: &Path, target_os: &str) ->
 
     let directive_source = match target_os {
         "macos" => {
-            format!("bin/php-config or a valid schema-5 lib/{LINK_PLAN}")
+            format!("{PHP_CONFIG} or a valid schema-5 lib/{LINK_PLAN}")
         }
         "linux" => format!("a valid schema-5 lib/{LINK_PLAN}"),
         _ => "a supported macos or linux Cargo target".to_string(),
@@ -1348,13 +1394,12 @@ pub fn complete_generated_platform_directives(target_os: &str, directives: &mut 
 /// before spawning workers against it — so this is the one place that answers
 /// "will this prefix work". `query_libs` runs `bin/php-config --libs` for a
 /// macOS prefix that stages no plan, as in [`select_php_prefix`].
-#[allow(dead_code)]
 pub fn validate_runtime_prefix(
     prefix: &Path,
     target_os: &str,
     target_arch: &str,
     target_env: &str,
-    mut query_libs: impl FnMut(&Path) -> Result<Vec<u8>, PhpConfigQueryError>,
+    mut query_libs: impl FnMut(&Path) -> Result<String, PhpConfigQueryError>,
 ) -> Result<(), String> {
     validate_php_prefix_result(prefix, target_os, target_arch, target_env, &mut query_libs)
         .map(|_| ())
@@ -1877,7 +1922,6 @@ pub fn php_include_dir(php_prefix: &Path) -> Option<PathBuf> {
 }
 
 /// Returns the canonical staged plan for a prefix, if one exists.
-#[allow(dead_code)]
 pub fn staged_link_plan(prefix: &Path) -> Option<PathBuf> {
     staged_link_plan_entry(prefix).map(|plan| plan.path)
 }

@@ -1,8 +1,8 @@
 //! `php-config --libs`, run with a deadline, a capture limit and cleanup of
 //! what it started.
 //!
-//! The bytes are accepted only once stdout reached end of file and the process
-//! exited successfully, both within the deadline. On Unix the query runs in its
+//! The output is accepted only once stdout reached end of file and the process
+//! exited successfully, both within the deadline, and only as UTF-8. On Unix the query runs in its
 //! own process group, killed on every path while the exited child still holds
 //! its pid, so a descendant that stays in the group does not survive the query.
 //! A descendant that leaves the group (`setsid`) is out of reach, and so is the
@@ -12,9 +12,13 @@ use std::fmt;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::string::FromUtf8Error;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
+
+/// Where a PHP prefix keeps `php-config`, relative to the prefix.
+pub const PHP_CONFIG: &str = "bin/php-config";
 
 const DEADLINE: Duration = Duration::from_secs(10);
 const CAPTURE_LIMIT: usize = 1024 * 1024;
@@ -66,6 +70,13 @@ pub enum PhpConfigQueryError {
         /// Its exit status.
         status: ExitStatus,
     },
+    /// Stdout is not UTF-8.
+    NotUtf8 {
+        /// The `php-config` that was run.
+        path: PathBuf,
+        /// The decoding error.
+        source: FromUtf8Error,
+    },
 }
 
 impl fmt::Display for PhpConfigQueryError {
@@ -105,6 +116,11 @@ impl fmt::Display for PhpConfigQueryError {
             Self::Failed { path, status } => {
                 write!(formatter, "{} --libs exited with {status}", path.display())
             }
+            Self::NotUtf8 { path, source } => write!(
+                formatter,
+                "{} --libs returned non-UTF-8 output: {source}",
+                path.display()
+            ),
         }
     }
 }
@@ -115,6 +131,7 @@ impl std::error::Error for PhpConfigQueryError {
             Self::Spawn { source, .. } | Self::Read { source, .. } | Self::Wait { source, .. } => {
                 Some(source)
             }
+            Self::NotUtf8 { source, .. } => Some(source),
             Self::TimedOut { .. } | Self::OutputTooLarge { .. } | Self::Failed { .. } => None,
         }
     }
@@ -125,9 +142,9 @@ impl std::error::Error for PhpConfigQueryError {
 /// # Errors
 ///
 /// Returns [`PhpConfigQueryError`] when the process cannot start, its stdout
-/// passes 1 MiB, it does not close stdout and exit within 10 seconds, or it
-/// exits unsuccessfully.
-pub fn query_libs(php_config: &Path) -> Result<Vec<u8>, PhpConfigQueryError> {
+/// passes 1 MiB, it does not close stdout and exit within 10 seconds, it exits
+/// unsuccessfully, or its stdout is not UTF-8.
+pub fn query_libs(php_config: &Path) -> Result<String, PhpConfigQueryError> {
     query(php_config, DEADLINE, CAPTURE_LIMIT)
 }
 
@@ -135,7 +152,7 @@ fn query(
     path: &Path,
     deadline: Duration,
     capture_limit: usize,
-) -> Result<Vec<u8>, PhpConfigQueryError> {
+) -> Result<String, PhpConfigQueryError> {
     let mut command = Command::new(path);
     command
         .arg("--libs")
@@ -195,7 +212,12 @@ fn query(
     let status = end(&mut child);
     let bytes = captured?;
     match status {
-        Ok(status) if status.success() => Ok(bytes),
+        Ok(status) if status.success() => {
+            String::from_utf8(bytes).map_err(|source| PhpConfigQueryError::NotUtf8 {
+                path: path.to_path_buf(),
+                source,
+            })
+        }
         Ok(status) => Err(PhpConfigQueryError::Failed {
             path: path.to_path_buf(),
             status,
@@ -312,7 +334,7 @@ mod tests {
     fn the_output_is_stdout_exactly() {
         let temp = tempfile::tempdir().expect("tempdir");
         let path = script(temp.path(), "printf ' -lz -lm\\n'; echo noise >&2");
-        assert_eq!(query_libs(&path).expect("query"), b" -lz -lm\n");
+        assert_eq!(query_libs(&path).expect("query"), " -lz -lm\n");
     }
 
     #[test]
@@ -321,7 +343,7 @@ mod tests {
         let path = script(temp.path(), "head -c 200000 /dev/zero | tr '\\0' x");
         let output = query_libs(&path).expect("query");
         assert_eq!(output.len(), 200_000);
-        assert!(output.iter().all(|&byte| byte == b'x'));
+        assert!(output.bytes().all(|byte| byte == b'x'));
     }
 
     #[test]
@@ -332,6 +354,16 @@ mod tests {
             query_libs(&path),
             Err(PhpConfigQueryError::Failed { status, .. }) if status.code() == Some(3)
         ));
+    }
+
+    #[test]
+    fn non_utf8_output_is_refused() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = script(temp.path(), "printf '\\377'");
+        let error = query_libs(&path).expect_err("non-UTF-8");
+        assert!(matches!(error, PhpConfigQueryError::NotUtf8 { .. }));
+        assert!(error.to_string().contains("non-UTF-8 output"), "{error}");
+        assert!(std::error::Error::source(&error).is_some());
     }
 
     #[test]
@@ -369,7 +401,7 @@ mod tests {
         ));
         assert_eq!(
             query(&path, DEADLINE, 9).expect("at the limit"),
-            b"123456789"
+            "123456789"
         );
     }
 
@@ -426,7 +458,7 @@ mod tests {
         );
         assert_eq!(
             query(&path, DEADLINE, CAPTURE_LIMIT).expect("query"),
-            b" -lz"
+            " -lz"
         );
         assert!(!alive(&pid_file), "the descendant outlived the query");
     }

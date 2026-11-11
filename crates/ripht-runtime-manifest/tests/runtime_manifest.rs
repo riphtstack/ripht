@@ -6,15 +6,15 @@ use sha2::{Digest, Sha256};
 
 use ripht_runtime_manifest::{
     GenerateError, LINK_OWNER_ENV, LINK_PLAN, LINUX_REQUIRED_LINK_DIRECTIVES, LinkPlanInput,
-    MACOS_REQUIRED_LINK_DIRECTIVES, PHP_PREFIX_ENV, PHP_VERSION_ENV, PHP_VERSION_SELECTORS,
-    PhpConfigQueryError, PhpRelease, PhpVersionSelectionError, PrefixCandidates,
-    PrefixSelectionError, PrefixValidationError, REQUIRED_PHP_HEADERS, StaticPhpLinkOwner,
-    archive_name, cargo_plan, cargo_plan_from_bytes, complete_generated_platform_directives,
-    docs_rs_enabled, fallback_prefixes, generate_link_plan as generate, inspect_link_plan,
-    invalid_prefix_message, libphp_archives_cli_sapi, link_plan_input, missing_prefix_message,
-    php_version_id, prefix_candidates, propagating_directive, query_libs, sapi_shim_defines,
-    select_php_prefix, selected_prefix_message, validate_runtime_prefix,
-    validate_static_runtime_contract,
+    MACOS_REQUIRED_LINK_DIRECTIVES, PHP_CONFIG, PHP_PREFIX_ENV, PHP_VERSION_ENV,
+    PHP_VERSION_SELECTORS, PhpConfigQueryError, PhpRelease, PhpVersionSelectionError,
+    PrefixCandidates, PrefixSelectionError, PrefixValidationError, REQUIRED_PHP_HEADERS,
+    StaticPhpLinkOwner, archive_name, cargo_plan, cargo_plan_from_bytes,
+    complete_generated_platform_directives, docs_rs_enabled, fallback_prefixes,
+    generate_link_plan as generate, inspect_link_plan, invalid_prefix_message,
+    libphp_archives_cli_sapi, link_plan_input, missing_prefix_message, php_version_id,
+    prefix_candidates, propagating_directive, query_libs, sapi_shim_defines, select_php_prefix,
+    selected_prefix_message, validate_runtime_prefix, validate_static_runtime_contract,
 };
 use ripht_runtime_manifest::{
     WINDOWS_EMBED_LIBRARY, WINDOWS_REQUIRED_LINK_DIRECTIVES, WINDOWS_REQUIRED_PHP_HEADERS,
@@ -22,7 +22,7 @@ use ripht_runtime_manifest::{
 };
 
 /// A query for targets that never derive a plan; calling it fails the test.
-fn never_queried(path: &Path) -> Result<Vec<u8>, PhpConfigQueryError> {
+fn never_queried(path: &Path) -> Result<String, PhpConfigQueryError> {
     panic!(
         "{} was queried for a target that stages its plan",
         path.display()
@@ -31,8 +31,7 @@ fn never_queried(path: &Path) -> Result<Vec<u8>, PhpConfigQueryError> {
 
 /// The fixture's `php-config --libs`, captured as the build does.
 fn php_config_libs(prefix: &Path) -> String {
-    let bytes = query_libs(&prefix.join("bin/php-config")).expect("php-config --libs");
-    String::from_utf8(bytes).expect("php-config --libs is UTF-8")
+    query_libs(&prefix.join(PHP_CONFIG)).expect("php-config --libs")
 }
 
 #[test]
@@ -807,7 +806,7 @@ fn unsupported_targets_fail_before_prefix_or_plan_validation() {
             "x86_64",
             "",
             &PrefixCandidates::Explicit(prefix.clone()),
-            query_libs,
+            never_queried,
         ),
         Err(PrefixSelectionError::UnsupportedTarget(
             "freebsd".to_string()
@@ -1029,26 +1028,137 @@ fn only_a_planless_macos_prefix_queries_php_config_once() {
             query_libs(path)
         },
     );
-    assert_eq!(queried, [derived.join("bin/php-config")]);
-
-    // A fallback whose query fails is skipped for the next usable one.
-    let selected = select_php_prefix(
-        "macos",
-        "aarch64",
-        "",
-        &PrefixCandidates::Fallbacks(vec![derived.clone(), staged.clone()]),
-        |path: &Path| {
-            Err(PhpConfigQueryError::TimedOut {
-                path: path.to_path_buf(),
-                deadline: std::time::Duration::from_secs(10),
-            })
-        },
-    )
-    .expect("the staged fallback");
-    assert_eq!(selected.path(), staged);
+    assert_eq!(queried, [derived.join(PHP_CONFIG)]);
 
     let _ = fs::remove_dir_all(staged);
     let _ = fs::remove_dir_all(derived);
+}
+
+/// A fallback whose `php-config` cannot be run is unverified, not unusable:
+/// selection stops there rather than link a different PHP.
+#[cfg(unix)]
+#[test]
+fn an_unrunnable_fallback_query_stops_selection() {
+    let derived = prefix("fallback-query-unrunnable");
+    fs::remove_file(derived.join("lib").join(LINK_PLAN)).expect("remove plan");
+    write_php_config(&derived, "-lz");
+    let staged = prefix("fallback-query-unrunnable-staged");
+    let unrunnable: [fn(PathBuf) -> PhpConfigQueryError; 4] = [
+        |path| PhpConfigQueryError::TimedOut {
+            path,
+            deadline: std::time::Duration::from_secs(10),
+        },
+        |path| PhpConfigQueryError::Spawn {
+            path,
+            source: std::io::Error::other("injected"),
+        },
+        |path| PhpConfigQueryError::Read {
+            path,
+            source: std::io::Error::other("injected"),
+        },
+        |path| PhpConfigQueryError::Wait {
+            path,
+            source: std::io::Error::other("injected"),
+        },
+    ];
+
+    for error in unrunnable {
+        let selection = select_php_prefix(
+            "macos",
+            "aarch64",
+            "",
+            &PrefixCandidates::Fallbacks(vec![derived.clone(), staged.clone()]),
+            |path: &Path| Err(error(path.to_path_buf())),
+        );
+        assert!(
+            matches!(
+                &selection,
+                Err(PrefixSelectionError::FallbackUnverified {
+                    prefix,
+                    cause: PrefixValidationError::PhpConfigUnavailable(detail),
+                }) if *prefix == derived
+                    && *detail == error(derived.join(PHP_CONFIG)).to_string()
+            ),
+            "{selection:?}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(derived);
+    let _ = fs::remove_dir_all(staged);
+}
+
+/// Output the contract refuses rejects the candidate, and selection moves on.
+#[cfg(unix)]
+#[test]
+fn refused_fallback_query_output_skips_the_candidate() {
+    use std::os::unix::process::ExitStatusExt;
+
+    let derived = prefix("fallback-query-refused");
+    fs::remove_file(derived.join("lib").join(LINK_PLAN)).expect("remove plan");
+    write_php_config(&derived, "-lz");
+    let staged = prefix("fallback-query-refused-staged");
+    let refused: [fn(PathBuf) -> PhpConfigQueryError; 3] = [
+        |path| PhpConfigQueryError::Failed {
+            path,
+            status: std::process::ExitStatus::from_raw(3 << 8),
+        },
+        |path| PhpConfigQueryError::OutputTooLarge { path, limit: 1 },
+        |path| PhpConfigQueryError::NotUtf8 {
+            path,
+            source: String::from_utf8(vec![0xff]).expect_err("0xff"),
+        },
+    ];
+
+    for error in refused {
+        let selected = select_php_prefix(
+            "macos",
+            "aarch64",
+            "",
+            &PrefixCandidates::Fallbacks(vec![derived.clone(), staged.clone()]),
+            |path: &Path| Err(error(path.to_path_buf())),
+        )
+        .expect("the staged fallback");
+        assert_eq!(selected.path(), staged);
+
+        let cause = validate_runtime_prefix(&derived, "macos", "aarch64", "", |path: &Path| {
+            Err(error(path.to_path_buf()))
+        })
+        .expect_err("refused output");
+        assert!(cause.starts_with("RIPHT_PHP_CONFIG_INVALID: "), "{cause}");
+    }
+
+    let _ = fs::remove_dir_all(derived);
+    let _ = fs::remove_dir_all(staged);
+}
+
+#[test]
+fn no_usable_fallback_lists_every_rejected_candidate() {
+    let no_library = prefix("fallback-rejected-library");
+    fs::remove_file(no_library.join("lib/libphp.a")).expect("remove libphp.a");
+    let no_headers = prefix("fallback-rejected-headers");
+    fs::remove_dir_all(no_headers.join("include")).expect("remove headers");
+
+    assert_eq!(
+        select_php_prefix(
+            "linux",
+            "x86_64",
+            "musl",
+            &PrefixCandidates::Fallbacks(vec![no_library.clone(), no_headers.clone()]),
+            never_queried,
+        ),
+        Err(PrefixSelectionError::NoUsableFallback {
+            rejected: vec![
+                (
+                    no_library.clone(),
+                    PrefixValidationError::MissingStaticLibrary
+                ),
+                (no_headers.clone(), PrefixValidationError::MissingHeaders),
+            ],
+        })
+    );
+
+    let _ = fs::remove_dir_all(no_library);
+    let _ = fs::remove_dir_all(no_headers);
 }
 
 #[cfg(unix)]
@@ -1056,14 +1166,14 @@ fn only_a_planless_macos_prefix_queries_php_config_once() {
 fn macos_derivation_requires_an_executable_php_config() {
     let prefix = prefix("php-config-not-executable");
     fs::remove_file(prefix.join("lib").join(LINK_PLAN)).expect("remove plan");
-    let php_config = prefix.join("bin/php-config");
+    let php_config = prefix.join(PHP_CONFIG);
     fs::create_dir_all(php_config.parent().expect("bin parent")).expect("bin");
     fs::write(&php_config, "#!/bin/sh\necho '-lz'\n").expect("php-config");
 
     let error = validate_runtime_prefix(&prefix, "macos", "aarch64", "", query_libs)
         .expect_err("a non-executable php-config must be refused");
     assert!(
-        error.contains("RIPHT_PHP_CONFIG_INVALID") && error.contains("could not start"),
+        error.contains("RIPHT_PHP_CONFIG_UNAVAILABLE") && error.contains("could not start"),
         "the refusal must preserve the execution cause: {error}"
     );
     let _ = fs::remove_dir_all(prefix);
@@ -1092,7 +1202,7 @@ fn macos_derivation_requires_utf8_php_config_output() {
 
     let prefix = prefix("php-config-non-utf8");
     fs::remove_file(prefix.join("lib").join(LINK_PLAN)).expect("remove plan");
-    let php_config = prefix.join("bin/php-config");
+    let php_config = prefix.join(PHP_CONFIG);
     fs::create_dir_all(php_config.parent().expect("bin parent")).expect("bin");
     fs::write(&php_config, "#!/bin/sh\nprintf '\\377'\n").expect("php-config");
     fs::set_permissions(&php_config, fs::Permissions::from_mode(0o755)).expect("php-config mode");
@@ -1113,7 +1223,7 @@ fn macos_derivation_requires_a_successful_php_config() {
 
     let prefix = prefix("php-config-failure");
     fs::remove_file(prefix.join("lib").join(LINK_PLAN)).expect("remove plan");
-    let php_config = prefix.join("bin/php-config");
+    let php_config = prefix.join(PHP_CONFIG);
     fs::create_dir_all(php_config.parent().expect("bin parent")).expect("bin");
     fs::write(&php_config, "#!/bin/sh\nexit 23\n").expect("php-config");
     fs::set_permissions(&php_config, fs::Permissions::from_mode(0o755)).expect("php-config mode");

@@ -196,7 +196,7 @@ pub fn generate(
 
 /// Maps `php-config --libs` onto Cargo directives.
 ///
-/// An unrecognised token is refused rather than skipped. Dropping one would
+/// An unrecognized token is refused rather than skipped. Dropping one would
 /// remove a linker input and surface later as an undefined symbol with nothing
 /// pointing back here. Empty output is refused for the same reason: the two
 /// directives above it are structural, so a plan derived from no libraries at

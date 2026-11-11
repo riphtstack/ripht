@@ -23,7 +23,7 @@ use cap_std::fs::{
 use object::read::archive::ArchiveFile;
 use processkit::{Command, JobRunner, OutputBufferPolicy, ProcessRunner};
 use ripht_runtime_manifest::{
-    LINK_PLAN, inspect_link_plan_from_bytes, validate_static_runtime_contract,
+    LINK_PLAN, PHP_CONFIG, inspect_link_plan_from_bytes, validate_static_runtime_contract,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -566,16 +566,10 @@ pub fn materialize_static_php_cli_prefix_with_execution(
         )?;
     }
 
-    let php_config_source = buildroot.join("bin/php-config");
-    let php_config = read_verified(&php_config_source)?;
-    let php_config = String::from_utf8(php_config).map_err(|source| {
-        StaticPhpCliPrefixError::InvalidPhpConfig {
-            detail: source.to_string(),
-        }
-    })?;
+    let php_config = php_config_script(&buildroot)?;
     let libs = php_config_libs(&php_config)?;
     let rewritten = relocatable_php_config(&php_config, &buildroot)?;
-    write_new(&prefix.join("bin/php-config"), rewritten.as_bytes(), 0o755)?;
+    write_new(&prefix.join(PHP_CONFIG), rewritten.as_bytes(), 0o755)?;
 
     let patched_files_sha256 = patched_files_sha256(&source_root)?;
     let php_version = installed_php_version(prefix)?;
@@ -2699,6 +2693,15 @@ fn read_sorted(root: &Path) -> Result<Vec<PathBuf>, StaticPhpCliPrefixError> {
     Ok(paths)
 }
 
+/// The `php-config` script under `prefix`, as text.
+fn php_config_script(prefix: &Path) -> Result<String, StaticPhpCliPrefixError> {
+    String::from_utf8(read_verified(&prefix.join(PHP_CONFIG))?).map_err(|source| {
+        StaticPhpCliPrefixError::InvalidPhpConfig {
+            detail: source.to_string(),
+        }
+    })
+}
+
 fn php_config_libs(script: &str) -> Result<String, StaticPhpCliPrefixError> {
     let values = script
         .lines()
@@ -2909,12 +2912,7 @@ fn validate_configuration_layout(
     recipe: &RuntimeRecipe,
     prefix: &Path,
 ) -> Result<(), StaticPhpCliPrefixError> {
-    let path = prefix.join("bin/php-config");
-    let script = String::from_utf8(read_verified(&path)?).map_err(|source| {
-        StaticPhpCliPrefixError::InvalidPhpConfig {
-            detail: source.to_string(),
-        }
-    })?;
+    let script = php_config_script(prefix)?;
     let options = php_config_literal(&script, "configure_options")?;
     for (flag, expected) in [
         (

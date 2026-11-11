@@ -24,9 +24,9 @@ use ripht_build::{
 };
 use ripht_php_protocol::{WORKER_ENV, WORKER_TOKEN};
 use ripht_runtime_manifest::{
-    LicenseBundleError, LicenseManifestJsonError, REQUIRED_PHP_HEADERS as REQUIRED_PREFIX_FILES,
-    RuntimeLicenseManifest, ValidatedLinkPlan, inspect_link_plan_from_bytes, query_libs,
-    validate_runtime_prefix,
+    LicenseBundleError, LicenseManifestJsonError, PHP_CONFIG,
+    REQUIRED_PHP_HEADERS as REQUIRED_PREFIX_FILES, RuntimeLicenseManifest, ValidatedLinkPlan,
+    inspect_link_plan_from_bytes, query_libs, validate_runtime_prefix,
 };
 use sha2::{Digest, Sha256};
 
@@ -36,7 +36,6 @@ const RUNTIME_BUILD_LOCK_FILE: &str = "ripht-build-lock.json";
 const RUNTIME_LICENSES_FILE: &str = "ripht-licenses.json";
 const RUNTIME_NOTICES_DIRECTORY: &str = "notices";
 const STATIC_PHP_LIBRARY: &str = "lib/libphp.a";
-const PHP_CONFIG: &str = "bin/php-config";
 const PHP_INCLUDE_DIRS: &[&str] = &["include/php", "php"];
 
 fn compatible_runtime_target_triple() -> Result<&'static str, RuntimeBundleError> {

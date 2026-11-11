@@ -19,13 +19,12 @@ use ripht_runtime_manifest::{
 };
 
 #[cfg(target_os = "macos")]
-use ripht_runtime_manifest::{LINK_PLAN, cargo_plan_from_bytes, query_libs};
+use ripht_runtime_manifest::{LINK_PLAN, PHP_CONFIG, cargo_plan_from_bytes, query_libs};
 
 /// The prefix's `php-config --libs`, captured as the build does.
 #[cfg(target_os = "macos")]
 fn php_config_libs(prefix: &Path) -> String {
-    let bytes = query_libs(&prefix.join("bin/php-config")).expect("php-config --libs");
-    String::from_utf8(bytes).expect("php-config --libs is UTF-8")
+    query_libs(&prefix.join(PHP_CONFIG)).expect("php-config --libs")
 }
 
 /// The prefix the crate was built against.

@@ -31,6 +31,21 @@
 //! - `~/.local/php` (common user install location)
 //! - `/usr/local` (system location)
 //!
+//! A fallback the contract refuses is skipped, and the build fails listing each
+//! one with its reason. A fallback whose `bin/php-config` does not run to
+//! completion fails the build there, so a later fallback holding another PHP is
+//! never linked in its place.
+//!
+//! # Link ownership
+//!
+//! `RIPHT_PHP_SAPI_LINK_OWNER` names who emits the validated link plan:
+//! - `ripht` or unset - this build script emits it
+//! - `consumer` - the final binary's build script emits it; this crate still
+//!   builds and links its SAPI shim
+//!
+//! Any other value fails the build. The choice is published to dependents as
+//! `DEP_PHP_LINK_OWNER`.
+//!
 //! # Where a prefix comes from
 //!
 //! Anything that produces an ordinary PHP install layout: `static-php-cli`, a
@@ -52,15 +67,14 @@ use std::env;
 use std::path::{Path, PathBuf};
 
 use ripht_runtime_manifest::{
-    LINK_OWNER_ENV, LINK_PLAN, LinkPlanInput, LinkPlanOutput,
-    PHP_8_5_VERSION_ID, PHP_8_6_VERSION_ID, PHP_PREFIX_ENV, PHP_VERSION_ENV,
+    LINK_OWNER_ENV, LINK_PLAN, LinkPlanInput, PHP_8_5_VERSION_ID,
+    PHP_8_6_VERSION_ID, PHP_CONFIG, PHP_PREFIX_ENV, PHP_VERSION_ENV,
     PHP_VERSION_HEADER, PhpPrefix, PrefixSelectionError, PrefixValidationError,
-    StaticPhpLinkOwner, cargo_plan_from_bytes, check_prefix_release,
-    docs_rs_enabled, generate_link_plan, invalid_prefix_message,
-    libphp_archives_cli_sapi, missing_prefix_message, php_include_dir,
-    php_static_library, php_version_id, prefix_candidates, query_libs,
-    sapi_shim_defines, select_php_prefix, selected_prefix_message,
-    windows_crt_static_required,
+    StaticPhpLinkOwner, check_prefix_release, derive_link_plan,
+    docs_rs_enabled, invalid_prefix_message, libphp_archives_cli_sapi,
+    missing_prefix_message, php_include_dir, php_static_library,
+    php_version_id, prefix_candidates, query_libs, sapi_shim_defines,
+    select_php_prefix, selected_prefix_message, windows_crt_static_required,
 };
 
 /// The most nodes one request's trace can hold.
@@ -118,15 +132,16 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(php_8_6)");
     println!("cargo:rustc-check-cfg=cfg(libphp_cli_sapi)");
 
-    let link_owner = match env::var(LINK_OWNER_ENV) {
-        Ok(value) => StaticPhpLinkOwner::from_env_value(Some(&value)),
-        Err(env::VarError::NotPresent) => {
-            StaticPhpLinkOwner::from_env_value(None)
-        }
-        Err(env::VarError::NotUnicode(value)) => Err(format!(
-            "{LINK_OWNER_ENV} must be `ripht` or `consumer`, not {value:?}"
-        )),
-    }
+    // A non-UTF-8 value decodes lossily, so it can match neither name.
+    let link_owner = StaticPhpLinkOwner::from_env_value(
+        env::var_os(LINK_OWNER_ENV)
+            .map(|value| {
+                value
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .as_deref(),
+    )
     .unwrap_or_else(|error| panic!("{error}"));
     println!("cargo::metadata=link_owner={}", link_owner.metadata_value());
 
@@ -166,7 +181,7 @@ fn main() {
         "cargo:rerun-if-changed={}",
         prefix
             .path()
-            .join("bin/php-config")
+            .join(PHP_CONFIG)
             .display()
     );
     let library = php_static_library(&target_os);
@@ -313,8 +328,25 @@ fn find_php_prefix(
                 selected_prefix_message(version, &prefix, target_os)
             );
         }
-        Err(PrefixSelectionError::NoUsableFallback) => {
-            panic!("{}", missing_prefix_message(target_os));
+        Err(PrefixSelectionError::FallbackUnverified { prefix, cause }) => {
+            panic!(
+                "Fallback PHP prefix {} could not be verified, so no later \
+                 fallback is tried in its place. Set {PHP_PREFIX_ENV} to choose \
+                 a prefix.\nCause: {cause}",
+                prefix.display()
+            );
+        }
+        Err(PrefixSelectionError::NoUsableFallback { rejected }) => {
+            let rejected = rejected
+                .iter()
+                .map(|(prefix, cause)| {
+                    format!("\n- {}: {cause}", prefix.display())
+                })
+                .collect::<String>();
+            panic!(
+                "{}\n\nRejected:{rejected}",
+                missing_prefix_message(target_os)
+            );
         }
         Err(PrefixSelectionError::UnsupportedTarget(target)) => {
             panic!(
@@ -328,8 +360,10 @@ fn find_php_prefix(
 
 /// Resolves the link plan and emits it to Cargo.
 ///
-/// macOS derives when no plan is staged and cross-checks a staged plan. Linux
-/// only validates its staged plan; the macOS generator is unreachable there.
+/// macOS derives when no plan is staged and cross-checks a staged plan. The
+/// cross-check only warns, naming the refusal's code; the staged plan stays in
+/// use. Linux only validates its staged plan; the macOS generator is
+/// unreachable there.
 fn emit_link_plan(
     prefix: &PhpPrefix,
     link_owner: StaticPhpLinkOwner,
@@ -340,43 +374,26 @@ fn emit_link_plan(
     if let LinkPlanInput::Staged(staged) = prefix.input()
         && target_os == "macos"
     {
-        let php_config = prefix
-            .path()
-            .join("bin/php-config");
-        let derived = query_libs(&php_config)
-            .map_err(|error| error.to_string())
-            .and_then(|libs| {
-                String::from_utf8(libs).map_err(|error| {
-                    format!(
-                        "{} --libs returned non-UTF-8 output: {error}",
-                        php_config.display()
-                    )
-                })
-            })
-            .and_then(|libs| {
-                generate_link_plan(
-                    target_os,
-                    target_arch,
-                    target_env,
-                    prefix.path(),
-                    &libs,
-                )
-                .map_err(|error| error.to_string())
-            });
-        match derived {
-            Ok(bytes) => compare_derived(
-                target_os,
-                target_arch,
-                target_env,
-                prefix.path(),
-                &bytes,
-                prefix.plan(),
+        let staged = staged.path().display();
+        match derive_link_plan(
+            prefix.path(),
+            target_os,
+            target_arch,
+            target_env,
+            query_libs,
+        ) {
+            Ok(derived) if derived.directives == prefix.plan().directives => {}
+            Ok(derived) => println!(
+                "cargo:warning=RIPHT_LINK_PLAN_DIVERGENCE: the link plan \
+                 derived from the prefix differs from the one staged at \
+                 {staged} ({} directives against {}); the staged plan is in use",
+                derived.directives.len(),
+                prefix.plan().directives.len()
             ),
             Err(error) => println!(
-                "cargo:warning=RIPHT_LINK_PLAN_CROSS_CHECK_UNAVAILABLE: \
-                     link plan staged at {} is in use; deriving one from the \
-                     prefix failed: {error}",
-                staged.path().display()
+                "cargo:warning=RIPHT_LINK_PLAN_CROSS_CHECK_UNAVAILABLE: the \
+                 link plan staged at {staged} is in use; deriving one from the \
+                 prefix failed: {error}"
             ),
         }
     }
@@ -392,40 +409,6 @@ fn emit_link_plan(
     }
     for directive in link_owner.directives(prefix.plan()) {
         println!("cargo:{directive}");
-    }
-}
-
-/// Warns when the derived plan would not have matched the staged one.
-///
-/// Compared after both have been through the contract, so this reports a real
-/// difference in linker inputs rather than a formatting one.
-fn compare_derived(
-    target_os: &str,
-    target_arch: &str,
-    target_env: &str,
-    prefix: &Path,
-    derived: &[u8],
-    staged: &LinkPlanOutput,
-) {
-    match cargo_plan_from_bytes(
-        target_os,
-        target_arch,
-        target_env,
-        prefix,
-        derived,
-        "derived plan",
-    ) {
-        Ok(mine) if mine.directives == staged.directives => {}
-        Ok(mine) => println!(
-            "cargo:warning=RIPHT_LINK_PLAN_DIVERGENCE: the derived link plan differs from the staged one \
-             ({} directives against {}); the staged plan is in use",
-            mine.directives.len(),
-            staged.directives.len()
-        ),
-        Err(error) => println!(
-            "cargo:warning=RIPHT_LINK_PLAN_DERIVED_INVALID: the derived link plan does not satisfy the contract: {error}; \
-             the staged plan is in use"
-        ),
     }
 }
 
