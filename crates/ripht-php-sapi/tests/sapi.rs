@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 mod support;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use ripht_php_sapi::{
@@ -2266,6 +2267,98 @@ fn a_nul_where_php_reads_a_c_string_refuses_the_request() {
     );
 }
 
+/// Counts the hooks that fire.
+struct HookCount(Arc<AtomicUsize>);
+
+impl ExecutionHooks for HookCount {
+    fn on_context_created(&mut self) {
+        self.0
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn on_script_executing(&mut self, _script_path: &Path) {
+        self.0
+            .fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn an_ini_override_holding_a_nul_refuses_the_request() {
+    RiphtSapi::start().expect("engine failed to start");
+    let script = php_script_path("env_and_ini.php");
+
+    for (key, value) in [("open_basedir", "/tmp\0"), ("open\0basedir", "/tmp")]
+    {
+        let fired = Arc::new(AtomicUsize::new(0));
+        let ctx = ExecutionContext::script(&script).ini(key, value);
+
+        let refused =
+            RiphtSapi::execute_with_hooks(ctx, HookCount(Arc::clone(&fired)));
+
+        assert!(
+            matches!(
+                &refused,
+                Err(ExecutionError::InvalidIniOverride { key: named }) if named == key
+            ),
+            "{key:?}: {refused:?}"
+        );
+        assert_eq!(fired.load(Ordering::Relaxed), 0, "{key:?}: a hook fired");
+    }
+}
+
+fn an_environment_variable_holding_a_nul_refuses_the_request() {
+    RiphtSapi::start().expect("engine failed to start");
+    let script = php_script_path("env_and_ini.php");
+    let control = Arc::new(ExecutionControl::default());
+
+    for (name, value) in [("FOO", "bar\0"), ("F\0OO", "bar")] {
+        let events = Arc::new(std::sync::Mutex::new(Vec::<SinkEvent>::new()));
+        let ctx = ExecutionContext::script(&script).env(name, value);
+
+        let refused = RiphtSapi::execute_with_sink_and_options(
+            ctx,
+            RecordingSink::new(Arc::clone(&events)),
+            ExecutionOptions::with_control(Arc::clone(&control)),
+        );
+
+        assert!(
+            matches!(
+                &refused,
+                Err(ExecutionError::InvalidEnvironmentVariable { name: named })
+                    if named == name
+            ),
+            "{name:?}: {refused:?}"
+        );
+        assert!(
+            events
+                .lock()
+                .unwrap()
+                .is_empty(),
+            "{name:?}"
+        );
+    }
+
+    let report = RiphtSapi::execute_with_sink_and_options(
+        ExecutionContext::script(&script),
+        RecordingSink::new(Arc::default()),
+        ExecutionOptions::with_control(control),
+    )
+    .expect("the refused requests left the control unused");
+    assert!(report.php_success);
+}
+
+fn nul_free_environment_and_ini_reach_php() {
+    RiphtSapi::start().expect("engine failed to start");
+    let ctx = ExecutionContext::script(php_script_path("env_and_ini.php"))
+        .env("FOO", "bar")
+        .ini("memory_limit", "77M");
+
+    let result = RiphtSapi::execute(ctx).expect("request executes");
+
+    let body = result.body_string();
+    assert!(body.contains("FOO env: bar\n"), "{body}");
+    assert!(body.contains("memory_limit: 77M\n"), "{body}");
+}
+
 fn test_execution_error_script_not_found() {
     RiphtSapi::start().expect("engine failed to start");
 
@@ -3894,6 +3987,18 @@ static CARRIER_CASES: &[support::Case] = &[
         "a_server_variable_value_reaches_php_byte_for_byte",
         a_server_variable_value_reaches_php_byte_for_byte,
     ),
+    (
+        "an_ini_override_holding_a_nul_refuses_the_request",
+        an_ini_override_holding_a_nul_refuses_the_request,
+    ),
+    (
+        "an_environment_variable_holding_a_nul_refuses_the_request",
+        an_environment_variable_holding_a_nul_refuses_the_request,
+    ),
+    (
+        "nul_free_environment_and_ini_reach_php",
+        nul_free_environment_and_ini_reach_php,
+    ),
     ("test_multipart_upload_basic", test_multipart_upload_basic),
     (
         "test_multipart_upload_with_file",
@@ -4029,5 +4134,5 @@ fn configure_engine() {
 
 #[test]
 fn sapi_cases_run_on_one_carrier() {
-    support::run_on_carrier("sapi", CARRIER_CASES, 89, configure_engine);
+    support::run_on_carrier("sapi", CARRIER_CASES, 92, configure_engine);
 }

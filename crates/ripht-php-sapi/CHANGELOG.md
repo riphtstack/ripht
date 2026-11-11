@@ -18,6 +18,12 @@
   reads as C strings, refuses the request before it starts with the new
   `ExecutionError::InvalidServerVariable { name }`, where the variable was
   dropped and `REQUEST_METHOD` read as `GET`.
+- **Breaking.** An environment variable or per-request INI override whose name
+  or value holds a NUL byte refuses the request before it starts, before any
+  hook fires or `ExecutionControl` is consumed, with the new
+  `ExecutionError::InvalidEnvironmentVariable { name }` or
+  `ExecutionError::InvalidIniOverride { key }`, where the entry was dropped and
+  the script ran without it.
 - **A fallback prefix whose `bin/php-config` cannot run to completion stops the
   build.** With neither `RIPHT_PHP_SAPI_PREFIX` nor `RIPHT_PHP_VERSION`
   selecting a prefix, a macOS fallback that derives its plan from `php-config`

@@ -107,6 +107,28 @@ pub enum ExecutionError {
         name: String,
     },
 
+    /// An environment variable whose name or value holds a NUL byte, which
+    /// PHP reads as its end: `getenv()` copies the value as a C string.
+    #[error(
+        "environment variable {name:?} holds a NUL byte where PHP reads a C string"
+    )]
+    InvalidEnvironmentVariable {
+        /// The variable's name.
+        name: String,
+    },
+
+    /// A per-request INI override whose key or value holds a NUL byte, which
+    /// PHP's INI handlers read as its end; the request is refused rather than
+    /// run with the setting cut short or missing.
+    #[error(
+        "INI override {key:?} holds a NUL byte where PHP reads a C string; refusing to run \
+         the script without it"
+    )]
+    InvalidIniOverride {
+        /// The INI key.
+        key: String,
+    },
+
     /// A per-request INI override failed to apply; the request is refused
     /// rather than run without it.
     #[error(
@@ -206,7 +228,7 @@ impl Executor {
         sink: Option<Box<dyn ResponseSink>>,
     ) -> Result<ExecutionResult, ExecutionError> {
         let CliCommand { mut context, mode } = command;
-        let vars = context.take_server_vars()?;
+        let strings = context.take_request_strings()?;
         let path = match &mode {
             CliCommandMode::LintFile(path)
             | CliCommandMode::Strip(Some(path))
@@ -232,9 +254,9 @@ impl Executor {
             .map_err(ExecutionError::from)?;
         let server_ctx = match sink {
             Some(sink) => {
-                ServerContext::from_context_with_sink(context, vars, sink)
+                ServerContext::from_context_with_sink(context, strings, sink)
             }
-            None => ServerContext::from_context(context, vars),
+            None => ServerContext::from_context(context, strings),
         };
 
         // SAFETY: The boxed context remains installed until RequestGuard
@@ -379,9 +401,10 @@ impl Executor {
         }
 
         let script_cstr = ctx.path_as_cstring()?;
-        let vars = ctx.take_server_vars()?;
+        let strings = ctx.take_request_strings()?;
 
-        let server_ctx = ServerContext::from_context_with_sink(ctx, vars, sink);
+        let server_ctx =
+            ServerContext::from_context_with_sink(ctx, strings, sink);
 
         // SAFETY: Ownership transfer for request execution. ServerContext is boxed,
         // stored in sapi_globals.server_context, then reclaimed by the guard after
@@ -452,7 +475,7 @@ impl Executor {
         }
 
         let script_cstr = ctx.path_as_cstring()?;
-        let vars = ctx.take_server_vars()?;
+        let strings = ctx.take_request_strings()?;
 
         let Some((control, request_state)) = options.into_parts() else {
             return Err(ExecutionError::ControlAlreadyUsed);
@@ -460,7 +483,7 @@ impl Executor {
 
         let server_ctx = ServerContext::from_context_with_sink_and_options(
             ctx,
-            vars,
+            strings,
             Box::new(sink),
             control,
             request_state,
@@ -530,7 +553,7 @@ impl Executor {
         }
 
         let script_cstr = ctx.path_as_cstring()?;
-        let vars = ctx.take_server_vars()?;
+        let strings = ctx.take_request_strings()?;
         let script_path = ctx.script_path.clone();
 
         let hooks = Rc::new(RefCell::new(hooks));
@@ -538,7 +561,7 @@ impl Executor {
             .borrow_mut()
             .on_context_created();
 
-        let mut server_ctx = ServerContext::from_context(ctx, vars);
+        let mut server_ctx = ServerContext::from_context(ctx, strings);
         let flush_hooks = Rc::clone(&hooks);
         server_ctx.set_flush_callback(move || {
             flush_hooks

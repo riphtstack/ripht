@@ -3,7 +3,7 @@ use std::fmt;
 use std::path::PathBuf;
 
 use crate::ExecutionError;
-use crate::sapi::{ServerVars, ServerVarsCString, path_bytes};
+use crate::sapi::{RequestCStrings, ServerVars, path_bytes};
 
 /// Parameters for PHP script execution.
 ///
@@ -30,9 +30,13 @@ pub struct ExecutionContext {
     /// representation; use the builders or request adapters to set them).
     pub(crate) server_vars: ServerVars,
     /// Environment variables visible to the script via `getenv()`/`$_ENV`.
+    /// A NUL byte in a name or value refuses the request with
+    /// [`ExecutionError::InvalidEnvironmentVariable`].
     pub env_vars: Vec<(String, String)>,
     /// Per-request INI overrides, applied after request startup and
-    /// restored afterwards. A failed override fails the request.
+    /// restored afterwards. A failed override fails the request, and a NUL
+    /// byte in a key or value refuses it with
+    /// [`ExecutionError::InvalidIniOverride`].
     ///
     /// Startup-consumed settings (`output_buffering`, `variables_order`,
     /// `request_order`, `session.auto_start`, ...) cannot take effect
@@ -135,7 +139,8 @@ impl ExecutionContext {
         self
     }
 
-    /// Sets one environment variable for the script.
+    /// Sets one environment variable for the script — see
+    /// [`env_vars`](Self::env_vars) for the bytes it may hold.
     pub fn env(
         mut self,
         key: impl Into<String>,
@@ -173,16 +178,29 @@ impl ExecutionContext {
         self
     }
 
-    /// The server variables as PHP takes them, leaving none here.
+    /// The server variables, environment variables and INI overrides as PHP
+    /// takes them, leaving none here.
     ///
     /// # Errors
     ///
-    /// [`ExecutionError::InvalidServerVariable`] for a NUL byte PHP would read
-    /// as the end of a name or of a request field.
-    pub(crate) fn take_server_vars(
+    /// [`ExecutionError::InvalidServerVariable`],
+    /// [`ExecutionError::InvalidEnvironmentVariable`] or
+    /// [`ExecutionError::InvalidIniOverride`] for a NUL byte PHP would read as
+    /// the end of a C string.
+    pub(crate) fn take_request_strings(
         &mut self,
-    ) -> Result<ServerVarsCString, ExecutionError> {
-        std::mem::take(&mut self.server_vars).into_cstring_pairs()
+    ) -> Result<RequestCStrings, ExecutionError> {
+        Ok(RequestCStrings {
+            vars: std::mem::take(&mut self.server_vars).into_cstring_pairs()?,
+            env_vars: c_string_pairs(
+                std::mem::take(&mut self.env_vars),
+                |name| ExecutionError::InvalidEnvironmentVariable { name },
+            )?,
+            ini_overrides: c_string_pairs(
+                std::mem::take(&mut self.ini_overrides),
+                |key| ExecutionError::InvalidIniOverride { key },
+            )?,
+        })
     }
 
     /// The script path as a C string.
@@ -196,6 +214,29 @@ impl ExecutionContext {
             ExecutionError::InvalidPath("Path contains null byte".to_string())
         })
     }
+}
+
+/// Each name and value as a C string; `refused` names the first pair holding
+/// a NUL byte.
+fn c_string_pairs(
+    pairs: Vec<(String, String)>,
+    refused: fn(String) -> ExecutionError,
+) -> Result<Vec<(CString, CString)>, ExecutionError> {
+    pairs
+        .into_iter()
+        .map(|(name, value)| {
+            let name = CString::new(name).map_err(|error| {
+                refused(String::from_utf8_lossy(&error.into_vec()).into_owned())
+            })?;
+            let value = CString::new(value).map_err(|_| {
+                refused(
+                    name.to_string_lossy()
+                        .into_owned(),
+                )
+            })?;
+            Ok((name, value))
+        })
+        .collect()
 }
 
 impl fmt::Display for ExecutionContext {

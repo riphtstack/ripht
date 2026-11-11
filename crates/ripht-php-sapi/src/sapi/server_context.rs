@@ -15,6 +15,14 @@ use crate::sapi::response::{BufferedResponseSink, ResponseLifecycle};
 const MIN_BUFFER_SIZE: usize = 4096;
 const DEFAULT_BUFFER_SIZE: usize = 65536;
 
+/// What a request hands PHP as C strings, converted before the request
+/// starts.
+pub(crate) struct RequestCStrings {
+    pub vars: ServerVarsCString,
+    pub env_vars: Vec<(CString, CString)>,
+    pub ini_overrides: Vec<(CString, CString)>,
+}
+
 /// Output buffer configuration. Set via `SAPI_INIT_BUF` and `SAPI_BUF_GROWTH` env vars.
 #[derive(Clone, Copy)]
 struct BufferPolicy {
@@ -720,29 +728,29 @@ impl ServerContext {
         })
     }
 
-    /// A buffered request for `ctx`, whose server variables are `vars`.
+    /// A buffered request for `ctx`, whose C strings are `strings`.
     pub(crate) fn from_context(
         ctx: ExecutionContext,
-        vars: ServerVarsCString,
+        strings: RequestCStrings,
     ) -> Box<ServerContext> {
         let mut server_ctx = Box::new(ServerContext::new());
-        server_ctx.apply_context(ctx, vars);
+        server_ctx.apply_context(ctx, strings);
         server_ctx
     }
 
     pub(crate) fn from_context_with_sink(
         ctx: ExecutionContext,
-        vars: ServerVarsCString,
+        strings: RequestCStrings,
         sink: Box<dyn ResponseSink>,
     ) -> Box<ServerContext> {
         let mut server_ctx = Box::new(ServerContext::with_response_sink(sink));
-        server_ctx.apply_context(ctx, vars);
+        server_ctx.apply_context(ctx, strings);
         server_ctx
     }
 
     pub(crate) fn from_context_with_sink_and_options(
         ctx: ExecutionContext,
-        vars: ServerVarsCString,
+        strings: RequestCStrings,
         sink: Box<dyn ResponseSink>,
         control: Arc<ExecutionControl>,
         request_state: RequestState,
@@ -753,34 +761,20 @@ impl ServerContext {
                 control,
                 request_state,
             ));
-        server_ctx.apply_context(ctx, vars);
+        server_ctx.apply_context(ctx, strings);
         server_ctx
     }
 
     fn apply_context(
         &mut self,
         ctx: ExecutionContext,
-        vars: ServerVarsCString,
+        strings: RequestCStrings,
     ) {
         self.post_data = ctx.input;
         self.log_to_stderr = ctx.log_to_stderr;
         self.router = ctx.router;
-        self.vars = Some(vars);
-
-        self.env_vars = ctx
-            .env_vars
-            .into_iter()
-            .filter_map(|(k, v)| {
-                Some((CString::new(k).ok()?, CString::new(v).ok()?))
-            })
-            .collect();
-
-        self.ini_overrides = ctx
-            .ini_overrides
-            .into_iter()
-            .filter_map(|(k, v)| {
-                Some((CString::new(k).ok()?, CString::new(v).ok()?))
-            })
-            .collect();
+        self.vars = Some(strings.vars);
+        self.env_vars = strings.env_vars;
+        self.ini_overrides = strings.ini_overrides;
     }
 }
