@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.3.0-beta.1] - Unreleased
 
 ### Added
 - First release: reproducible static PHP runtime construction and the `ripht-prefix` tool.

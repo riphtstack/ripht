@@ -1,10 +1,9 @@
 # Changelog
 
-## [Unreleased]
+## [0.3.0-beta.1] - Unreleased
 
-Initial alpha release of `ripht-host`, the PHP-first HTTP host and worker-pool
-runtime. (Released under the name `ripht-server`; the crate was renamed to
-`ripht-host` when the host became PHP-only.)
+First release of `ripht-host`, the PHP-first HTTP host and worker-pool
+runtime.
 
 - Static file serving under a capability-held public root: byte ranges,
   conditional requests, and precompressed (`br`/`gzip`/`zstd`) selection.
@@ -43,9 +42,8 @@ runtime. (Released under the name `ripht-server`; the crate was renamed to
   route — the request id, the access observation, and answering without an
   admission permit so status still reports while the pool is saturated.
 - The host no longer recognizes any particular runtime producer. `serve` and
-  `doctor` accept any structurally valid generation, and the `runtime build`
-  subcommand and its provider probe are gone; a generation is validated by its
-  contents rather than by who wrote it. Workers are spawned with a single
+  `doctor` accept any structurally valid generation; a generation is validated
+  by its contents rather than by who wrote it. Workers are spawned with a single
   `RIPHT_WORKER` token rather than a producer-specific one.
 - `expose_php` is off by default, so `X-Powered-By` is not generated rather
   than stripped afterwards. A host that wants it back sets its own ini entry.
@@ -69,7 +67,7 @@ runtime. (Released under the name `ripht-server`; the crate was renamed to
   with axum's message. Failures return the new `ServeError::RouteMount`. Under
   `panic = "abort"` the dry-run cannot convert the panic and the process aborts.
 
-- Worker protocol v7: the host speaks `worker-v7` and refuses a worker whose
+- Worker protocol v8: the host speaks `worker-v8` and refuses a worker whose
   handshake reports another protocol version. `WorkerReady` carries a new opaque
   `extensions` fingerprint that the host compares against
   `WorkerCommand::extension_fingerprint`.
@@ -139,7 +137,7 @@ runtime. (Released under the name `ripht-server`; the crate was renamed to
   extension name and replaces the extension-name validators the profile and the
   provider reader each carried. It implements `Borrow<str>`, so a
   `BTreeSet<PhpExtensionName>` answers `contains("swoole")`.
-- Breaking, alpha: `RuntimeProfileMetadata::extensions()` returns
+- Breaking: `RuntimeProfileMetadata::extensions()` returns
   `&BuiltExtensions` where it returned `&ResolvedExtensions`, and
   `ResolvedExtension::name()` returns `&PhpExtensionName` where it returned
   `&str`. `CanonicalExtensionNameError` is no longer exported, and
@@ -152,5 +150,5 @@ runtime. (Released under the name `ripht-server`; the crate was renamed to
   runtime built before the bump is rebuilt rather than migrated.
 
 The published crate does not execute PHP by itself; the PHP bridge lives in
-the unpublished `ripht-php-worker` companion crate. The public API is alpha
-and may change before a stable release.
+the `ripht-php-worker` companion crate. The public API is beta and may change
+before a stable release.

@@ -1,11 +1,11 @@
 # Changelog
 
-## [Unreleased]
+## [0.3.0-beta.1] - Unreleased
 
 Initial release of `ripht-php-worker`, the private bridge between a host and
-the PHP worker processes it spawns. The crate owns the framed wire protocol,
-request-frame validation, projection into a SAPI request, response sinks, and
-the worker loop itself.
+the PHP worker processes it spawns. The crate re-exports the framed wire
+protocol from `ripht-php-protocol` and owns request-frame validation, projection
+into a SAPI request, response sinks, and the worker loop itself.
 
 - Protocol: `WorkerInputFrame` and `WorkerResponseFrame`, the versioned
   handshake, and `PhpRequestFrame`. The version is checked on both sides — a
@@ -36,10 +36,10 @@ the worker loop itself.
 - Response sinks are single-threaded by construction: `ResponseSink` carries no
   `Send` bound and a sink never leaves the call it was moved into, so per-frame
   writes are serialized by the session rather than by a shared lock.
-- Protocol v7: `PROTOCOL_VERSION` is 7 and `WORKER_TOKEN` is `worker-v7`, so a
-  v6 host and a v7 worker refuse each other at the environment. Two frames are
-  new — `WorkerResponseFrame::HostRequest` (worker to host) and
-  `WorkerInputFrame::HostReply` (host to worker) — with the typed vocabulary
+- Protocol v8: `PROTOCOL_VERSION` is 8 and `WORKER_TOKEN` is `worker-v8`, so a
+  host and a worker on different protocol versions refuse each other at the
+  environment. `WorkerResponseFrame::HostRequest` (worker to host) and
+  `WorkerInputFrame::HostReply` (host to worker) carry the typed vocabulary
   `HostRequestKind`, `HostDecision`, `HostStatusFacts`, and the closed reason
   enums `HostDeferral` and `HostRefusal`. Each frame has its own size limit
   (`HOST_REQUEST_FRAME_LIMIT`, `HOST_REPLY_FRAME_LIMIT`), and `call_id` stays
@@ -102,10 +102,9 @@ the worker loop itself.
 and that is a decision rather than an omission.
 
 `#[non_exhaustive]` exists so a library can add a variant without breaking
-downstream matches. This crate is `publish = false` and a private path
-dependency; the only consumer is the host in the same workspace. There is no
-downstream to protect, so the attribute buys nothing — and it costs the one
-thing the protocol most needs.
+downstream matches. The frames belong to `ripht-php-protocol`, which is internal
+to Ripht and carries no stability promise, so the attribute buys nothing — and
+it costs the one thing the protocol most needs.
 
 Applying it forces a wildcard arm into `ripht-host`'s frame matches, including
 two that carry the comment *"present for exhaustiveness"* and exist precisely

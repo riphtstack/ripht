@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.3.0-beta.1] - Unreleased
 
 ### Added
 - First release: PHP runtime identity, the static-link plan contract, and the PHP security floor.
