@@ -1,11 +1,11 @@
-//! Executables a child starts through `/proc/self/fd/<n>`.
+//! Descriptors a child reaches through `/proc/self/fd/<n>`.
 
 use std::fs::File;
 use std::io;
 
-/// Keeps `file` open across `exec`. The kernel hands a `#!` script's
-/// interpreter the `/proc/self/fd/<n>` path to reopen, after close-on-exec
-/// would already have closed it.
+/// Clears close-on-exec on `file`, so `/proc/self/fd/<n>` still names it after
+/// `exec`: a `#!` interpreter reopens its script by that path, and a child
+/// opens a staged directory's files through `/proc/self/fd/<n>/<name>`.
 #[cfg(target_os = "linux")]
 pub(crate) fn inherit_across_exec(file: &File) -> io::Result<()> {
     use std::os::fd::AsRawFd;
@@ -23,6 +23,7 @@ pub(crate) fn inherit_across_exec(file: &File) -> io::Result<()> {
     Ok(())
 }
 
+/// Does nothing: other platforms hand the child real paths.
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn inherit_across_exec(_file: &File) -> io::Result<()> {
     Ok(())

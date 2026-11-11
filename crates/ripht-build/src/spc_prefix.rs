@@ -2987,7 +2987,7 @@ impl PrivateExecutable {
         })?;
         let file = OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(&path)
             .map_err(|source| StaticPhpCliPrefixError::Io {
                 path: path.clone(),
@@ -3381,7 +3381,8 @@ fn link_directives(
 const LINUX_DEPENDENCY_ARCHIVE: &str = "lib/libripht_php_deps.a";
 
 /// Writes [`LINUX_DEPENDENCY_ARCHIVE`] in `prefix`, holding every member of
-/// `archives` in order.
+/// `archives` in order. The inputs stay in memory because the symbol table that
+/// leads the archive indexes every member; the output streams to disk.
 fn merge_archives(prefix: &Path, archives: &[String]) -> Result<(), StaticPhpCliPrefixError> {
     let contents = archives
         .iter()
@@ -3416,10 +3417,20 @@ fn merge_archives(prefix: &Path, archives: &[String]) -> Result<(), StaticPhpCli
     }
 
     let merged = prefix.join(LINUX_DEPENDENCY_ARCHIVE);
-    let mut bytes = io::Cursor::new(Vec::new());
-    write_archive_to_stream(&mut bytes, &members, ArchiveKind::Gnu, false, None)
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o644)
+        .open(&merged)
         .map_err(|source| io_error(&merged, source))?;
-    write_new(&merged, bytes.get_ref(), 0o644)
+    let mut output = io::BufWriter::new(file);
+    write_archive_to_stream(&mut output, &members, ArchiveKind::Gnu, false, None)
+        .map_err(|source| io_error(&merged, source))?;
+    output
+        .into_inner()
+        .map_err(|error| io_error(&merged, error.into_error()))?
+        .sync_all()
+        .map_err(|source| io_error(&merged, source))
 }
 
 fn unsupported(token: &str) -> StaticPhpCliPrefixError {

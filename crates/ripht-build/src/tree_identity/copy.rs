@@ -5,8 +5,8 @@ use std::io::{self, Read};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
-use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
-use cap_std::fs::{Dir, MetadataExt, OpenOptions, OpenOptionsExt};
+use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
+use cap_std::fs::{Dir, DirBuilder, DirBuilderExt, MetadataExt, OpenOptions, OpenOptionsExt};
 
 use super::TreeLimits;
 use super::archive::{DIRECTORY_MODE, EXECUTABLE_MODE, FILE_MODE};
@@ -44,10 +44,11 @@ pub(crate) fn copy_tree(
         match entry.kind {
             EntryKind::Directory => {
                 target
-                    .create_dir(&entry.path)
+                    .create_dir_with(&entry.path, DirBuilder::new().mode(DIRECTORY_MODE))
                     .map_err(|error| TreeIdentityError::io("create", &entry.path, error))?;
+                // The creation mode is narrowed by the umask; the copy needs it exact.
                 target
-                    .open_dir(&entry.path)
+                    .open_dir_nofollow(&entry.path)
                     .and_then(|directory| crate::directory_sync::readable_directory(&directory))
                     .and_then(|directory| {
                         directory.set_permissions(fs::Permissions::from_mode(DIRECTORY_MODE))

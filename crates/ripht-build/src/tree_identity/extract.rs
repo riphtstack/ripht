@@ -10,7 +10,7 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
-use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
+use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::fs::{Dir, DirBuilder, DirBuilderExt, OpenOptions, OpenOptionsExt, Permissions};
 use tar::{Archive, Entry, EntryType};
 
@@ -559,7 +559,11 @@ impl Unpacker<'_> {
             .create_dir_with(path, &builder)
             .map_err(|source| self.io("create directory", path, source))?;
         self.root
-            .set_permissions(path, permissions(DIRECTORY_MODE))
+            .open_dir_nofollow(path)
+            .and_then(|directory| crate::directory_sync::readable_directory(&directory))
+            .and_then(|directory| {
+                directory.set_permissions(fs::Permissions::from_mode(DIRECTORY_MODE))
+            })
             .map_err(|source| self.io("set permissions of", path, source))
     }
 

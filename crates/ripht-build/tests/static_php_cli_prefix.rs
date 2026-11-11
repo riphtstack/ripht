@@ -408,6 +408,10 @@ fn materializes_linux_prefix_with_one_dependency_archive_and_deduplication() {
     );
 
     let merged = fs::read(destination.join("lib/libripht_php_deps.a")).unwrap();
+    assert_eq!(
+        format!("{:x}", Sha256::digest(&merged)),
+        "54ca2da3b72ce598c483e033155c5af2937e56ea8f604898d68756b7f40771bd"
+    );
     let merged = object::read::archive::ArchiveFile::parse(&*merged).unwrap();
     let members = merged
         .members()

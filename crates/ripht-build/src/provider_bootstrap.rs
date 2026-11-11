@@ -2021,7 +2021,6 @@ fn validate_tool(
             tool,
             path: staged_path.clone(),
         })?;
-    #[cfg(target_os = "linux")]
     crate::exec_descriptor::inherit_across_exec(&file).map_err(|source| {
         io_error(
             "make private staged tool inheritable",
