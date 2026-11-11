@@ -71,8 +71,13 @@ other value fails. An explicit
 Fallback locations are considered usable only when the archive, required PHP
 headers, and target-specific linker-input source produce a valid plan.
 Incomplete fallback locations are skipped so a later complete location can be
-selected. An explicit `RIPHT_PHP_SAPI_PREFIX` that is incomplete fails
-immediately. ZTS builds are refused (`RIPHT_PHP_ZTS_UNSUPPORTED`), and so is a
+selected; when none is usable, the build fails listing each with its reason. A
+fallback whose plan is derived from `bin/php-config` (macOS, no staged plan)
+and whose `php-config` cannot run to completion (it cannot be started, read or
+waited on, it is not executable, or it misses its deadline) stops the build with
+`RIPHT_PHP_CONFIG_UNAVAILABLE` naming that prefix, so a later fallback holding
+another PHP is never linked in its place. An explicit `RIPHT_PHP_SAPI_PREFIX`
+that is incomplete fails immediately. ZTS builds are refused (`RIPHT_PHP_ZTS_UNSUPPORTED`), and so is a
 PHP release below its branch's security floor (`RIPHT_PHP_SECURITY_FLOOR`):
 8.4.27, 8.5.12 and 8.6.0RC6 today, raised with every PHP security release.
 

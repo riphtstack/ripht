@@ -3,6 +3,15 @@
 ## [Unreleased]
 
 ### Changed
+- **A fallback prefix whose `bin/php-config` cannot run to completion stops the
+  build.** With neither `RIPHT_PHP_SAPI_PREFIX` nor `RIPHT_PHP_VERSION`
+  selecting a prefix, a macOS fallback that derives its plan from `php-config`
+  fails the build, naming that prefix, when `php-config --libs` cannot be
+  started, read or waited on (a non-executable `php-config` among them) or does
+  not finish within its deadline (`RIPHT_PHP_CONFIG_UNAVAILABLE`). A later
+  fallback holding another PHP is never linked in its place. A fallback the
+  contract refuses is skipped, and when none is usable the build fails listing
+  each with its reason.
 - The `serde` feature is what adds `TryFrom<serde_json::Value>` for
   `PhpValue`, and `serde_json` is a dependency only with it; `serde` itself is
   no longer a dependency.
@@ -197,8 +206,11 @@
 
 - **Static-link plan admission is target-specific.** macOS derives linker
   directives from `bin/php-config` when no plan is staged; a staged plan is
-  used, with a best-effort diagnostic cross-check when derivation succeeds and
-  a warning when the cross-check is unavailable. Linux requires a staged
+  used, with a best-effort diagnostic cross-check that warns
+  `RIPHT_LINK_PLAN_DIVERGENCE` when the derived plan differs,
+  `RIPHT_LINK_PLAN_DERIVED_INVALID` when `php-config`'s output derives no valid
+  plan, and `RIPHT_LINK_PLAN_CROSS_CHECK_UNAVAILABLE` when `php-config` cannot
+  be queried. Linux requires a staged
   schema-5 `lib/ripht-link-plan.json`. The older `lib/consumer-link-plan.json`
   remains warning-bearing compatibility input. A manual
   `./configure --enable-embed=static` prefix satisfies the macOS contract after
