@@ -5,9 +5,12 @@
 
 #![cfg(any(target_os = "macos", target_os = "linux"))]
 
-use std::ffi::OsStr;
+mod support;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+
+use support::external_tool;
 
 fn ripht() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_ripht"))
@@ -139,8 +142,7 @@ fn link_php_makes_the_symlink_once_and_keeps_other_files() {
 /// on `PATH` or named by `RIPHT_COMPOSER`.
 #[test]
 fn composer_runs_php_scripts_on_ripht() {
-    let Some(composer) = tool("RIPHT_COMPOSER", "composer") else {
-        eprintln!("composer_runs_php_scripts_on_ripht: no composer found, not run");
+    let Some(composer) = external_tool("RIPHT_COMPOSER", "composer") else {
         return;
     };
     let directory = tempfile::tempdir().expect("directory");
@@ -167,37 +169,17 @@ fn composer_runs_php_scripts_on_ripht() {
 }
 
 /// PHPUnit runs `#[RunInSeparateProcess]` tests with `PHP_BINARY`. Runs where
-/// `RIPHT_PHPUNIT` names a `phpunit.phar`.
+/// `RIPHT_PHPUNIT` names a `phpunit.phar` or a `phpunit` is on `PATH`.
 #[test]
 fn phpunit_runs_separate_process_tests_on_ripht() {
-    let Some(phpunit) = std::env::var_os("RIPHT_PHPUNIT").map(PathBuf::from) else {
-        eprintln!("phpunit_runs_separate_process_tests_on_ripht: RIPHT_PHPUNIT unset, not run");
+    let Some(phpunit) = external_tool("RIPHT_PHPUNIT", "phpunit") else {
         return;
     };
     let directory = tempfile::tempdir().expect("directory");
     let php = link(directory.path(), "php");
-    std::fs::write(
+    std::fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/phpunit/SeparateTest.php"),
         directory.path().join("SeparateTest.php"),
-        r#"<?php
-use PHPUnit\Framework\Attributes\RunInSeparateProcess;
-use PHPUnit\Framework\TestCase;
-
-final class SeparateTest extends TestCase
-{
-    #[RunInSeparateProcess]
-    public function testRunsInAChild(): void
-    {
-        $this->assertSame(PHP_BINARY, getenv('RIPHT_EXPECTED_BINARY'));
-    }
-
-    #[RunInSeparateProcess]
-    public function testChildrenDoNotShareState(): void
-    {
-        $this->assertFalse(defined('RIPHT_SEPARATE_PROBE'));
-        define('RIPHT_SEPARATE_PROBE', true);
-    }
-}
-"#,
     )
     .expect("test file");
 
@@ -216,15 +198,6 @@ final class SeparateTest extends TestCase
 
     let report = stdout(&output);
     assert!(report.contains("OK (2 tests, 2 assertions)"), "{report}");
-}
-
-fn tool(variable: &str, name: &str) -> Option<PathBuf> {
-    if let Some(path) = std::env::var_os(variable) {
-        return Some(PathBuf::from(path));
-    }
-    std::env::split_paths(&std::env::var_os("PATH")?)
-        .map(|directory| directory.join(OsStr::new(name)))
-        .find(|candidate| candidate.is_file())
 }
 
 /// Ripht's `--config` belongs to application commands: `ripht run` explains

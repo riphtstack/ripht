@@ -4,11 +4,13 @@
 
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
+mod support;
+
 use std::env;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 /// The static prefix the build links, selected as the build selects it.
@@ -140,6 +142,16 @@ fn a_symlinked_binary_takes_the_extension_dir_of_its_target() {
     );
 }
 
+/// Kills the server by its exact PID when the test ends, passing or not.
+struct KillOnDrop(Child);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 #[test]
 fn the_development_server_takes_the_same_extension_dir() {
     let root = tempfile::tempdir().expect("document root");
@@ -153,14 +165,16 @@ fn the_development_server_takes_the_same_extension_dir() {
         .expect("free port")
         .port();
     let address = format!("127.0.0.1:{port}");
-    let mut server = Command::new(env!("CARGO_BIN_EXE_ripht"))
-        .args(["run", "-n", "-S", &address, "-t"])
-        .arg(root.path())
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("ripht run -S starts");
+    let _server = KillOnDrop(
+        Command::new(env!("CARGO_BIN_EXE_ripht"))
+            .args(["run", "-n", "-S", &address, "-t"])
+            .arg(root.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("ripht run -S starts"),
+    );
 
     let deadline = Instant::now() + Duration::from_secs(20);
     let mut stream = loop {
@@ -171,12 +185,13 @@ fn the_development_server_takes_the_same_extension_dir() {
         }
     };
     stream
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .expect("read timeout");
+    stream
         .write_all(b"GET / HTTP/1.0\r\nHost: localhost\r\n\r\n")
         .expect("send request");
     let mut response = String::new();
     stream.read_to_string(&mut response).expect("read response");
-    server.kill().expect("stop the server");
-    server.wait().expect("reap the server");
 
     let body = response
         .split_once("\r\n\r\n")
@@ -213,8 +228,7 @@ fn php_ini_and_d_name_another_extension_dir() {
 /// `RIPHT_XDEBUG` names an `xdebug.so` built for the linked PHP version.
 #[test]
 fn xdebug_loads_as_a_zend_extension() {
-    let Some(xdebug) = env::var_os("RIPHT_XDEBUG") else {
-        eprintln!("xdebug_loads_as_a_zend_extension: RIPHT_XDEBUG unset, not run");
+    let Some(xdebug) = support::external_tool("RIPHT_XDEBUG", "xdebug") else {
         return;
     };
     let zend_extension = format!("zend_extension={}", Path::new(&xdebug).display());

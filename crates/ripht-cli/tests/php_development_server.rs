@@ -5,11 +5,16 @@
 #![cfg(any(target_os = "macos", target_os = "linux"))]
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::sync::mpsc::{self, Receiver};
+use std::thread;
 use std::time::{Duration, Instant};
+
+/// The bound on every wait: a server's banner, a response, an exit.
+const DEADLINE: Duration = Duration::from_secs(30);
 
 fn ripht() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_ripht"))
@@ -32,11 +37,14 @@ fn free_port() -> u16 {
         .port()
 }
 
-/// A server process, stopped by its exact PID when dropped.
+/// A server process, stopped by its exact PID when dropped, even when a test
+/// panics before stopping it.
 struct Server {
     child: Child,
     port: u16,
-    log: BufReader<std::process::ChildStderr>,
+    /// The lines the server writes on stderr, read on their own thread so
+    /// every wait for one has a deadline.
+    log: Receiver<String>,
     banner: String,
 }
 
@@ -45,8 +53,7 @@ impl Server {
     /// port, then `router`, and waits for its banner.
     fn start(program: PathBuf, prefix: &[&str], router: Option<&str>, cwd: &Path) -> Self {
         let port = free_port();
-        let mut command = Command::new(program);
-        command
+        let mut child = Command::new(program)
             .args(prefix)
             .arg("-S")
             .arg(format!("127.0.0.1:{port}"))
@@ -54,18 +61,30 @@ impl Server {
             .current_dir(cwd)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped());
-        let mut child = command.spawn().expect("server starts");
-        let mut log = BufReader::new(child.stderr.take().expect("stderr is piped"));
-        let mut banner = String::new();
-        log.read_line(&mut banner).expect("banner");
-        assert!(banner.ends_with(") started\n"), "{banner}");
-        Self {
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("server starts");
+        let stderr = child.stderr.take().expect("stderr is piped");
+        let (lines, log) = mpsc::channel();
+        thread::spawn(move || {
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                if lines.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut server = Self {
             child,
             port,
             log,
-            banner,
-        }
+            banner: String::new(),
+        };
+        server.banner = server
+            .log
+            .recv_timeout(DEADLINE)
+            .expect("the server writes its banner");
+        assert!(server.banner.ends_with(") started"), "{}", server.banner);
+        server
     }
 
     fn request(&self, method: &str, target: &str) -> Response {
@@ -73,10 +92,7 @@ impl Server {
     }
 
     fn request_as(&self, host: &str, method: &str, target: &str) -> Response {
-        let mut stream = TcpStream::connect(("127.0.0.1", self.port)).expect("connect");
-        stream
-            .set_read_timeout(Some(Duration::from_secs(30)))
-            .expect("read timeout");
+        let mut stream = connect(self.port);
         // One write: php's parser drops a request line split across reads.
         let request =
             format!("{method} {target} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
@@ -120,26 +136,90 @@ impl Server {
     }
 
     fn stop_by(mut self, signal: libc::c_int) -> (String, ExitStatus) {
-        // SAFETY: `kill` takes the exact PID of the child this value owns.
+        // SAFETY: `kill` takes the exact PID of the child this value owns,
+        // which is not reaped until `exit_within` sees it exit.
         unsafe { libc::kill(self.child.id() as libc::pid_t, signal) };
-        let status = self.child.wait().expect("server exits");
-        let mut log = std::mem::take(&mut self.banner);
-        let _ = self.log.read_to_string(&mut log);
+        let status = self
+            .exit_within(DEADLINE)
+            .expect("the server exits after the signal");
+        let mut log = format!("{}\n", self.banner);
+        let deadline = Instant::now() + DEADLINE;
+        while let Ok(line) = self
+            .log
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        {
+            log.push_str(&line);
+            log.push('\n');
+        }
         (log, status)
+    }
+
+    /// The server's exit status once it exits, or `None` past `bound`.
+    fn exit_within(&mut self, bound: Duration) -> Option<ExitStatus> {
+        let deadline = Instant::now() + bound;
+        loop {
+            if let Ok(Some(status)) = self.child.try_wait() {
+                return Some(status);
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
     }
 }
 
 impl Drop for Server {
     /// SIGTERM first, so the server stops its workers; SIGKILL after a bound.
+    /// A server already reaped is never signaled: its PID may be reused.
     fn drop(&mut self) {
-        // SAFETY: `kill` takes the exact PID of the child this value owns.
-        unsafe { libc::kill(self.child.id() as libc::pid_t, libc::SIGTERM) };
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while matches!(self.child.try_wait(), Ok(None)) && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(20));
+        if !matches!(self.child.try_wait(), Ok(None)) {
+            return;
         }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        // SAFETY: `kill` takes the exact PID of the child this value owns,
+        // which `try_wait` just found running and so is not reaped.
+        unsafe { libc::kill(self.child.id() as libc::pid_t, libc::SIGTERM) };
+        if self.exit_within(Duration::from_secs(10)).is_none() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+/// A connection to the server on `port` whose reads and writes time out.
+fn connect(port: u16) -> TcpStream {
+    let stream = TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], port)), DEADLINE)
+        .expect("connect");
+    stream
+        .set_read_timeout(Some(DEADLINE))
+        .expect("read timeout");
+    stream
+        .set_write_timeout(Some(DEADLINE))
+        .expect("write timeout");
+    stream
+}
+
+/// `command`'s output once it exits; past [`DEADLINE`] it is killed and the
+/// test fails.
+fn output_within_deadline(command: &mut Command) -> Output {
+    let child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the command starts");
+    let id = child.id();
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = sender.send(child.wait_with_output());
+    });
+    match receiver.recv_timeout(DEADLINE) {
+        Ok(output) => output.expect("the command's output"),
+        Err(_) => {
+            // SAFETY: the child is not reaped while `wait_with_output` waits.
+            unsafe { libc::kill(id as libc::pid_t, libc::SIGKILL) };
+            panic!("{command:?} ran past {DEADLINE:?}");
+        }
     }
 }
 
@@ -317,8 +397,8 @@ fn a_signal_ends_the_server_as_it_ends_php() {
     let in_flight = |program: PathBuf, prefix: &[&str]| {
         let server = Server::start(program, prefix, None, cwd);
         let port = server.port;
-        let request = std::thread::spawn(move || {
-            let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        let request = thread::spawn(move || {
+            let mut stream = connect(port);
             stream
                 .write_all(b"GET /slow.php HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
                 .expect("write request");
@@ -326,7 +406,7 @@ fn a_signal_ends_the_server_as_it_ends_php() {
             let _ = stream.read_to_string(&mut response);
             response
         });
-        std::thread::sleep(Duration::from_millis(150));
+        thread::sleep(Duration::from_millis(150));
         server.stop_by(libc::SIGINT);
         let response = request.join().expect("request thread");
         let status = response.lines().next().unwrap_or_default().to_string();
@@ -361,17 +441,17 @@ fn a_bad_document_root_or_address_is_refused_as_php_refuses_it() {
         vec!["-S".to_string(), "127.0.0.1:-1".to_string()],
         vec!["-S".to_string(), "[::1]8080".to_string()],
     ] {
-        let stock = Command::new(stock_php())
-            .args(&args)
-            .current_dir(directory.path())
-            .output()
-            .expect("php runs");
-        let ripht = Command::new(ripht())
-            .arg("run")
-            .args(&args)
-            .current_dir(directory.path())
-            .output()
-            .expect("ripht runs");
+        let stock = output_within_deadline(
+            Command::new(stock_php())
+                .args(&args)
+                .current_dir(directory.path()),
+        );
+        let ripht = output_within_deadline(
+            Command::new(ripht())
+                .arg("run")
+                .args(&args)
+                .current_dir(directory.path()),
+        );
         assert_eq!(
             String::from_utf8_lossy(&ripht.stderr),
             String::from_utf8_lossy(&stock.stderr),

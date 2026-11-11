@@ -1,4 +1,5 @@
-//! The runtime generation fixture shared by the `ripht-cli` command tests.
+//! The fixtures shared by the `ripht-cli` command tests: runtime generations
+//! and the external tools some tests run.
 //!
 //! Each test binary that includes this module uses a subset of it.
 
@@ -48,6 +49,30 @@ impl Drop for TempDirectory {
 
 pub fn tempdir() -> io::Result<TempDirectory> {
     tempfile::tempdir().map(TempDirectory)
+}
+
+/// The external tool `variable` names, else an executable `name` on `PATH`.
+///
+/// # Panics
+///
+/// When neither exists and `RIPHT_REQUIRE_TOOLS`, a comma-separated list of
+/// tool names, names `name`.
+pub fn external_tool(variable: &str, name: &str) -> Option<PathBuf> {
+    let found = std::env::var_os(variable).map(PathBuf::from).or_else(|| {
+        std::env::split_paths(&std::env::var_os("PATH")?)
+            .map(|directory| directory.join(name))
+            .find(|candidate| candidate.is_file())
+    });
+    let required = std::env::var("RIPHT_REQUIRE_TOOLS")
+        .is_ok_and(|tools| tools.split(',').any(|tool| tool.trim() == name));
+    if found.is_none() {
+        assert!(
+            !required,
+            "RIPHT_REQUIRE_TOOLS requires {name}: set {variable} or put {name} on PATH"
+        );
+        eprintln!("{name} not found: set {variable} to run the tests that need it");
+    }
+    found
 }
 
 fn make_directories_writable(path: &Path) -> io::Result<()> {
