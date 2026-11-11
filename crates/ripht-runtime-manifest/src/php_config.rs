@@ -145,91 +145,106 @@ impl std::error::Error for PhpConfigQueryError {
 /// passes 1 MiB, it does not close stdout and exit within 10 seconds, it exits
 /// unsuccessfully, or its stdout is not UTF-8.
 pub fn query_libs(php_config: &Path) -> Result<String, PhpConfigQueryError> {
-    query(php_config, DEADLINE, CAPTURE_LIMIT)
+    Query::start(libs_command(php_config), CAPTURE_LIMIT)?.finish(DEADLINE)
 }
 
-fn query(
-    path: &Path,
-    deadline: Duration,
-    capture_limit: usize,
-) -> Result<String, PhpConfigQueryError> {
-    let mut command = Command::new(path);
+/// `php_config --libs` with stdin and stderr discarded.
+fn libs_command(php_config: &Path) -> Command {
+    let mut command = Command::new(php_config);
     command
         .arg("--libs")
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    #[cfg(unix)]
-    std::os::unix::process::CommandExt::process_group(&mut command, 0);
-    let started = Instant::now();
-    let mut child = command
-        .spawn()
-        .map_err(|source| PhpConfigQueryError::Spawn {
-            path: path.to_path_buf(),
-            source,
-        })?;
-    let stdout = child.stdout.take().expect("stdout is piped");
+    command
+}
 
-    // A reader thread, so the deadline holds while a read blocks. One byte
-    // past the limit proves the output too large without reading the rest.
-    let (sender, receiver) = mpsc::channel();
-    let limit = u64::try_from(capture_limit)
-        .unwrap_or(u64::MAX)
-        .saturating_add(1);
-    thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let read = stdout.take(limit).read_to_end(&mut bytes).map(|_| bytes);
-        let _ = sender.send(read);
-    });
+/// A started query: the child, in its own process group, and a thread reading
+/// its stdout.
+struct Query {
+    path: PathBuf,
+    child: Child,
+    capture_limit: usize,
+    output: mpsc::Receiver<io::Result<Vec<u8>>>,
+}
 
-    let timed_out = || PhpConfigQueryError::TimedOut {
-        path: path.to_path_buf(),
-        deadline,
-    };
-    let mut reaped = false;
-    let captured = match receiver.recv_timeout(deadline) {
-        Ok(Ok(bytes)) if bytes.len() > capture_limit => Err(PhpConfigQueryError::OutputTooLarge {
-            path: path.to_path_buf(),
-            limit: capture_limit,
-        }),
-        Ok(Ok(bytes)) => match exited(&mut child, started + deadline) {
-            Ok(true) => {
-                reaped = EXIT_CHECK_REAPS;
-                Ok(bytes)
+impl Query {
+    fn start(mut command: Command, capture_limit: usize) -> Result<Self, PhpConfigQueryError> {
+        let path = PathBuf::from(command.get_program());
+        command.stdout(Stdio::piped());
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut command, 0);
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(source) => return Err(PhpConfigQueryError::Spawn { path, source }),
+        };
+        let stdout = child.stdout.take().expect("stdout is piped");
+
+        // A reader thread, so the deadline holds while a read blocks. One byte
+        // past the limit proves the output too large without reading the rest.
+        let (sender, output) = mpsc::channel();
+        let limit = u64::try_from(capture_limit)
+            .unwrap_or(u64::MAX)
+            .saturating_add(1);
+        thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let read = stdout.take(limit).read_to_end(&mut bytes).map(|_| bytes);
+            let _ = sender.send(read);
+        });
+
+        Ok(Self {
+            path,
+            child,
+            capture_limit,
+            output,
+        })
+    }
+
+    /// Accepts the output once stdout reached end of file and the child
+    /// exited, both within `deadline` from now, then ends the group.
+    fn finish(mut self, deadline: Duration) -> Result<String, PhpConfigQueryError> {
+        let started = Instant::now();
+        let path = self.path;
+        let timed_out = || PhpConfigQueryError::TimedOut {
+            path: path.clone(),
+            deadline,
+        };
+        let mut reaped = false;
+        let captured = match self.output.recv_timeout(deadline) {
+            Ok(Ok(bytes)) if bytes.len() > self.capture_limit => {
+                Err(PhpConfigQueryError::OutputTooLarge {
+                    path: path.clone(),
+                    limit: self.capture_limit,
+                })
             }
-            Ok(false) => Err(timed_out()),
-            Err(source) => Err(PhpConfigQueryError::Wait {
-                path: path.to_path_buf(),
+            Ok(Ok(bytes)) => match exited(&mut self.child, started + deadline) {
+                Ok(true) => {
+                    reaped = EXIT_CHECK_REAPS;
+                    Ok(bytes)
+                }
+                Ok(false) => Err(timed_out()),
+                Err(source) => Err(PhpConfigQueryError::Wait {
+                    path: path.clone(),
+                    source,
+                }),
+            },
+            Ok(Err(source)) => Err(PhpConfigQueryError::Read {
+                path: path.clone(),
                 source,
             }),
-        },
-        Ok(Err(source)) => Err(PhpConfigQueryError::Read {
-            path: path.to_path_buf(),
-            source,
-        }),
-        Err(RecvTimeoutError::Timeout) => Err(timed_out()),
-        Err(RecvTimeoutError::Disconnected) => Err(PhpConfigQueryError::Read {
-            path: path.to_path_buf(),
-            source: io::Error::other("the stdout reader stopped"),
-        }),
-    };
-    let status = end(&mut child, reaped);
-    let bytes = captured?;
-    match status {
-        Ok(status) if status.success() => {
-            String::from_utf8(bytes).map_err(|source| PhpConfigQueryError::NotUtf8 {
-                path: path.to_path_buf(),
-                source,
-            })
+            Err(RecvTimeoutError::Timeout) => Err(timed_out()),
+            Err(RecvTimeoutError::Disconnected) => Err(PhpConfigQueryError::Read {
+                path: path.clone(),
+                source: io::Error::other("the stdout reader stopped"),
+            }),
+        };
+        let status = end(&mut self.child, reaped);
+        let bytes = captured?;
+        match status {
+            Ok(status) if status.success() => String::from_utf8(bytes)
+                .map_err(|source| PhpConfigQueryError::NotUtf8 { path, source }),
+            Ok(status) => Err(PhpConfigQueryError::Failed { path, status }),
+            Err(source) => Err(PhpConfigQueryError::Wait { path, source }),
         }
-        Ok(status) => Err(PhpConfigQueryError::Failed {
-            path: path.to_path_buf(),
-            status,
-        }),
-        Err(source) => Err(PhpConfigQueryError::Wait {
-            path: path.to_path_buf(),
-            source,
-        }),
     }
 }
 
@@ -294,6 +309,7 @@ fn end(child: &mut Child, reaped: bool) -> io::Result<ExitStatus> {
 #[cfg(all(test, unix))]
 mod tests {
     use std::fs;
+    use std::io::{BufRead, BufReader};
     use std::os::unix::fs::PermissionsExt;
 
     use super::*;
@@ -308,35 +324,40 @@ mod tests {
         path
     }
 
-    /// Whether the process whose pid `pid_file` holds is still alive.
-    fn alive(pid_file: &Path) -> bool {
+    /// Starts `script` and waits for the pid it prints to stderr, so a deadline
+    /// armed afterwards measures the query rather than process startup, which
+    /// on macOS includes a scan of every newly written executable.
+    fn started(script: &Path) -> (Query, libc::pid_t) {
+        let mut command = libs_command(script);
+        command.stderr(Stdio::piped());
+        let mut query = Query::start(command, CAPTURE_LIMIT).expect("start");
+        let mut line = String::new();
+        BufReader::new(query.child.stderr.take().expect("stderr is piped"))
+            .read_line(&mut line)
+            .expect("read the pid");
+        let pid = line.trim().parse().expect("the script prints a pid");
+        (query, pid)
+    }
+
+    /// Whether `pid` runs; a zombie has ended.
+    fn running(pid: libc::pid_t) -> bool {
+        let output = Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .output()
+            .expect("ps");
+        output.stdout.first().is_some_and(|state| *state != b'Z')
+    }
+
+    /// Whether `pid` ends within two seconds.
+    fn ends(pid: libc::pid_t) -> bool {
         let deadline = Instant::now() + Duration::from_secs(2);
-        let pid: libc::pid_t = loop {
-            if let Some(pid) = fs::read_to_string(pid_file)
-                .ok()
-                .and_then(|text| text.trim().parse().ok())
-            {
-                break pid;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "no pid in {}",
-                pid_file.display()
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        };
-        // A killed child stays a zombie until init reaps it; give it a moment.
-        let deadline = Instant::now() + Duration::from_secs(2);
-        loop {
-            // SAFETY: signal 0 only checks that the pid exists.
-            if unsafe { libc::kill(pid, 0) } != 0 {
-                return false;
-            }
+        while running(pid) {
             if Instant::now() >= deadline {
-                return true;
+                return false;
             }
             std::thread::sleep(Duration::from_millis(20));
         }
+        true
     }
 
     #[test]
@@ -402,27 +423,23 @@ mod tests {
 
     #[test]
     fn ending_kills_the_group_only_while_the_child_is_unreaped() {
-        let temp = tempfile::tempdir().expect("tempdir");
         for reaped in [false, true] {
-            let pid_file = temp.path().join(format!("pid-{reaped}"));
             let mut command = Command::new("/bin/sh");
-            command.arg("-c").arg(format!(
-                "sleep 30 >/dev/null 2>&1 & echo $! > '{}'",
-                pid_file.display()
-            ));
+            command
+                .args(["-c", "sleep 30 >/dev/null 2>&1 & echo $!"])
+                .stdout(Stdio::piped());
             std::os::unix::process::CommandExt::process_group(&mut command, 0);
             let mut child = command.spawn().expect("spawn");
-            assert!(alive(&pid_file));
+            let mut line = String::new();
+            BufReader::new(child.stdout.take().expect("stdout is piped"))
+                .read_line(&mut line)
+                .expect("read the pid");
+            let pid: libc::pid_t = line.trim().parse().expect("pid");
 
             end(&mut child, reaped).expect("end");
 
-            assert_eq!(alive(&pid_file), reaped, "reaped: {reaped}");
+            assert_eq!(ends(pid), !reaped, "reaped: {reaped}");
             if reaped {
-                let pid: libc::pid_t = fs::read_to_string(&pid_file)
-                    .expect("pid")
-                    .trim()
-                    .parse()
-                    .expect("pid");
                 // SAFETY: SIGKILL to the test's own descendant, which is alive.
                 unsafe { libc::kill(pid, libc::SIGKILL) };
             }
@@ -433,54 +450,53 @@ mod tests {
     fn output_past_the_capture_limit_is_refused() {
         let temp = tempfile::tempdir().expect("tempdir");
         let path = script(temp.path(), "printf '123456789'");
+        let query = |limit| Query::start(libs_command(&path), limit)?.finish(DEADLINE);
         assert!(matches!(
-            query(&path, DEADLINE, 8),
+            query(8),
             Err(PhpConfigQueryError::OutputTooLarge { limit: 8, .. })
         ));
-        assert_eq!(
-            query(&path, DEADLINE, 9).expect("at the limit"),
-            "123456789"
-        );
+        assert_eq!(query(9).expect("at the limit"), "123456789");
+    }
+
+    #[test]
+    fn an_exit_shortly_after_closing_stdout_is_accepted() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = script(temp.path(), "printf ' -lz'; exec 1>&-; sleep 0.2");
+        assert_eq!(query_libs(&path).expect("query"), " -lz");
     }
 
     #[test]
     fn closing_stdout_early_and_staying_is_refused_and_ended() {
         let temp = tempfile::tempdir().expect("tempdir");
-        let pid_file = temp.path().join("pid");
         let path = script(
             temp.path(),
-            &format!(
-                "sleep 30 >/dev/null & echo $! > '{}'; printf ' -lz'; exec 1>&-; wait",
-                pid_file.display()
-            ),
+            "sleep 30 >/dev/null 2>&1 & echo $! >&2; printf ' -lz'; exec 1>&-; wait",
         );
-        let started = Instant::now();
+        let (query, pid) = started(&path);
+        let finishing = Instant::now();
         assert!(matches!(
-            query(&path, SHORT, CAPTURE_LIMIT),
+            query.finish(SHORT),
             Err(PhpConfigQueryError::TimedOut { .. })
         ));
-        assert!(started.elapsed() < Duration::from_secs(5));
-        assert!(!alive(&pid_file), "the group outlived its query");
+        assert!(finishing.elapsed() < Duration::from_secs(5));
+        assert!(ends(pid), "the group outlived its query");
     }
 
     #[test]
     fn a_descendant_holding_stdout_is_refused_and_ended() {
         let temp = tempfile::tempdir().expect("tempdir");
-        let pid_file = temp.path().join("pid");
         let path = script(
             temp.path(),
-            &format!(
-                "sleep 30 & echo $! > '{}'; printf ' -lz'; exit 0",
-                pid_file.display()
-            ),
+            "sleep 30 2>/dev/null & echo $! >&2; printf ' -lz'; exit 0",
         );
-        let started = Instant::now();
+        let (query, pid) = started(&path);
+        let finishing = Instant::now();
         assert!(matches!(
-            query(&path, SHORT, CAPTURE_LIMIT),
+            query.finish(SHORT),
             Err(PhpConfigQueryError::TimedOut { .. })
         ));
-        assert!(started.elapsed() < Duration::from_secs(5));
-        assert!(!alive(&pid_file), "the descendant outlived the query");
+        assert!(finishing.elapsed() < Duration::from_secs(5));
+        assert!(ends(pid), "the descendant outlived the query");
     }
 
     /// Only where the exit check leaves the child unreaped: elsewhere its
@@ -489,18 +505,12 @@ mod tests {
     #[test]
     fn a_descendant_left_behind_after_success_is_ended() {
         let temp = tempfile::tempdir().expect("tempdir");
-        let pid_file = temp.path().join("pid");
         let path = script(
             temp.path(),
-            &format!(
-                "sleep 30 >/dev/null 2>&1 & echo $! > '{}'; printf ' -lz'",
-                pid_file.display()
-            ),
+            "sleep 30 >/dev/null 2>&1 & echo $! >&2; printf ' -lz'",
         );
-        assert_eq!(
-            query(&path, DEADLINE, CAPTURE_LIMIT).expect("query"),
-            " -lz"
-        );
-        assert!(!alive(&pid_file), "the descendant outlived the query");
+        let (query, pid) = started(&path);
+        assert_eq!(query.finish(DEADLINE).expect("query"), " -lz");
+        assert!(ends(pid), "the descendant outlived the query");
     }
 }
