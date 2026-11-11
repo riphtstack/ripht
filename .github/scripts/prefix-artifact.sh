@@ -2,14 +2,25 @@
 # Usage: prefix-artifact.sh <platform> <php-version>
 #
 # Downloads the PHP prefix artifact from the PHP prefix run that
-# .github/prefix-run-id names, once that run is shown to have built today's
-# staging inputs, and extracts it into $RUNNER_TEMP/artifact.
+# .github/prefix-run-id names, once that run is shown to have built this
+# checkout's staging inputs with the dependencies this checkout resolves, and
+# extracts it into $RUNNER_TEMP/artifact.
 set -euo pipefail
 
 platform=$1
 pin=$2
 run_id=$(cat .github/prefix-run-id)
-head_sha=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id" --jq .head_sha)
+run=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id" --jq '.head_sha + " " + .path')
+head_sha=${run%% *}
+workflow=${run#* }
+if [ "$workflow" != .github/workflows/php-prefix.yml ]; then
+  echo "run $run_id is a run of $workflow, not of .github/workflows/php-prefix.yml. Name a PHP prefix run in .github/prefix-run-id."
+  exit 1
+fi
+if ! git cat-file -e "$head_sha^{commit}" 2> /dev/null; then
+  echo "PHP prefix run $run_id built $head_sha, a commit this checkout does not hold. Name a run of a commit on this branch in .github/prefix-run-id."
+  exit 1
+fi
 # The paths the PHP prefix workflow rebuilds on (its on.push.paths).
 staging_inputs=(
   ".github/php-prefix/**"
@@ -30,6 +41,19 @@ gh run download "$run_id" --repo "$GITHUB_REPOSITORY" --name "$name" --dir "$RUN
 (cd "$RUNNER_TEMP/download" && shasum -a 256 -c "$name.tar.gz.sha256")
 mkdir "$RUNNER_TEMP/artifact"
 tar -xzf "$RUNNER_TEMP/download/$name.tar.gz" -C "$RUNNER_TEMP/artifact"
+
+recorded="$RUNNER_TEMP/artifact/ripht-prefix.deps"
+if [ ! -f "$recorded" ]; then
+  echo "PHP prefix run $run_id records no ripht-prefix.deps. Name a newer run in .github/prefix-run-id."
+  exit 1
+fi
+resolved=$(.github/scripts/build-php-prefix.sh --staging-deps)
+if ! changed=$(diff "$recorded" - <<< "$resolved"); then
+  echo "PHP prefix run $run_id staged with other ripht-prefix dependencies than this checkout resolves (< the run, > this checkout):"
+  echo "$changed"
+  echo "Run the PHP prefix workflow on this commit and name that run in .github/prefix-run-id."
+  exit 1
+fi
 
 prefix="$RUNNER_TEMP/artifact/php"
 version=$(sed -n 's/^#define PHP_VERSION "\(.*\)"$/\1/p' "$prefix/include/php/main/php_version.h")

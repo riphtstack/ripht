@@ -73,7 +73,7 @@ struct Cli {
 enum Task {
     /// Build deterministic source-pinned PHP beta archives.
     PackageBeta(beta_package::PackageBeta),
-    /// Refuse a PHP prefix artifact that carries GNU libiconv.
+    /// Refuse a PHP prefix holding GNU libiconv or code for a newer macOS than its target.
     CheckPrefix(prefix_check::CheckPrefix),
     /// Check a packaged release tarball the way its users run it.
     CheckRelease(release_check::CheckRelease),

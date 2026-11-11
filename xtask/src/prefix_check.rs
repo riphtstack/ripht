@@ -1,5 +1,8 @@
-//! Refuses a PHP prefix artifact that carries GNU libiconv instead of linking the system iconv.
+//! Refuses a PHP prefix artifact that carries GNU libiconv instead of linking the system iconv,
+//! or whose macOS `libphp.a` requires a newer macOS than `MACOSX_DEPLOYMENT_TARGET`.
 
+use std::collections::BTreeMap;
+use std::env;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -18,7 +21,7 @@ const SCANNED_ARCHIVES: [&str; 2] = ["libphp.a", "libxml2.a"];
 const SYSTEM_ICONV_DIRECTIVE: &str = "rustc-link-lib=dylib=iconv";
 const LINK_PLAN: &str = "php/lib/ripht-link-plan.json";
 
-/// Refuse a PHP prefix artifact that carries GNU libiconv.
+/// Refuse a PHP prefix holding GNU libiconv or code for a newer macOS than its target.
 #[derive(Debug, Args)]
 pub(crate) struct CheckPrefix {
     /// Artifact directory holding php/, licenses/ and stage.json.
@@ -34,23 +37,37 @@ pub(crate) fn run(args: CheckPrefix) -> DynResult<()> {
                 .args(SCANNED_ARCHIVES.map(|archive| lib.join(archive))),
         )?,
         libs: stdout(Command::new(args.artifact.join("php/bin/php-config")).arg("--libs"))?,
+        load_commands: if cfg!(target_os = "macos") {
+            Some(stdout(
+                Command::new("otool").arg("-l").arg(lib.join("libphp.a")),
+            )?)
+        } else {
+            None
+        },
+        deployment_target: env::var("MACOSX_DEPLOYMENT_TARGET").ok(),
     };
     let problems = problems(&args.artifact, &tools)?;
 
     if problems.is_empty() {
-        println!("{} links the system iconv", args.artifact.display());
+        println!(
+            "{} links the system iconv and meets the macOS deployment target",
+            args.artifact.display()
+        );
         return Ok(());
     }
     for problem in &problems {
         eprintln!("{problem}");
     }
-    Err(io::Error::other("RIPHT_PREFIX_GNU_ICONV").into())
+    Err(io::Error::other("RIPHT_PREFIX_REFUSED").into())
 }
 
-/// What `nm -A` and `php-config --libs` report for the artifact's prefix.
+/// What `nm -A`, `php-config --libs` and, on macOS, `otool -l` report for the
+/// artifact's prefix, and the deployment target it must meet.
 struct ToolOutput {
     symbols: String,
     libs: String,
+    load_commands: Option<String>,
+    deployment_target: Option<String>,
 }
 
 fn problems(artifact: &Path, tools: &ToolOutput) -> DynResult<Vec<String>> {
@@ -116,6 +133,15 @@ fn problems(artifact: &Path, tools: &ToolOutput) -> DynResult<Vec<String>> {
                     "{LINK_PLAN}: the link plan does not link the system iconv ({SYSTEM_ICONV_DIRECTIVE})"
                 ));
             }
+            if let Some(load_commands) = &tools.load_commands {
+                match &tools.deployment_target {
+                    Some(target) => problems.extend(newer_members(load_commands, target)),
+                    None => problems.push(
+                        "MACOSX_DEPLOYMENT_TARGET is unset; cargo sets it from .cargo/config.toml"
+                            .to_string(),
+                    ),
+                }
+            }
         }
         other => {
             return Err(io::Error::other(format!(
@@ -126,6 +152,67 @@ fn problems(artifact: &Path, tools: &ToolOutput) -> DynResult<Vec<String>> {
     }
 
     Ok(problems)
+}
+
+/// One problem per minimum macOS version above `target` that a `libphp.a`
+/// member requires, from `otool -l`: `LC_BUILD_VERSION` `minos`, or
+/// `LC_VERSION_MIN_MACOSX` `version`.
+fn newer_members(load_commands: &str, target: &str) -> Vec<String> {
+    let Some(target_version) = macos_version(target) else {
+        return vec![format!(
+            "MACOSX_DEPLOYMENT_TARGET {target} is not a macOS version"
+        )];
+    };
+    // Each newer version: how many members require it, and the first one.
+    let mut newer = BTreeMap::<(Option<Vec<u32>>, &str), (usize, &str)>::new();
+    let (mut member, mut command) = ("", "");
+    for line in load_commands.lines() {
+        if let Some((_, name)) = line
+            .strip_suffix("):")
+            .and_then(|line| line.rsplit_once('('))
+        {
+            member = name;
+            continue;
+        }
+        let required = match line.split_whitespace().collect::<Vec<_>>()[..] {
+            ["cmd", name] => {
+                command = name;
+                continue;
+            }
+            ["minos", version] => version,
+            ["version", version] if command == "LC_VERSION_MIN_MACOSX" => version,
+            _ => continue,
+        };
+        let version = macos_version(required);
+        if version
+            .as_ref()
+            .is_none_or(|version| *version > target_version)
+        {
+            newer.entry((version, required)).or_insert((0, member)).0 += 1;
+        }
+    }
+    newer
+        .into_iter()
+        .map(|((_, required), (count, first))| {
+            let members = if count == 1 { "member requires" } else { "members require" };
+            format!(
+                "libphp.a: {count} {members} macOS {required} ({first}); MACOSX_DEPLOYMENT_TARGET is {target}"
+            )
+        })
+        .collect()
+}
+
+/// `major.minor.patch` with missing components as zero, so `12` equals `12.0`.
+fn macos_version(text: &str) -> Option<Vec<u32>> {
+    let mut components = text
+        .split('.')
+        .map(|component| component.parse().ok())
+        .collect::<Option<Vec<u32>>>()?;
+    if components.len() > 3 {
+        return None;
+    }
+    components.resize(3, 0);
+    Some(components)
 }
 
 fn read_json(artifact: &Path, relative: &str) -> DynResult<Value> {
@@ -193,6 +280,9 @@ mod tests {
                     symbols: "php/lib/libphp.a:iconv.o: 0000000000000000 U _iconv_open\n"
                         .to_string(),
                     libs: libs.to_string(),
+                    load_commands: (os == "macos")
+                        .then(|| member("main.o", "LC_BUILD_VERSION", "minos", "12.0")),
+                    deployment_target: (os == "macos").then(|| "12.0".to_string()),
                 },
             };
             fixture.write(
@@ -225,6 +315,15 @@ mod tests {
             problems.iter().any(|problem| problem.contains(expected)),
             "expected a problem naming {expected:?}, found {problems:?}"
         );
+    }
+
+    /// One `libphp.a` member as `otool -l` prints it.
+    fn member(name: &str, command: &str, field: &str, version: &str) -> String {
+        format!(
+            "/prefix/lib/libphp.a({name}):\nLoad command 0\n      cmd LC_SEGMENT_64\n  cmdsize 1672\n\
+             Load command 1\n      cmd {command}\n  cmdsize 24\n platform 1\n    {field} {version}\n\
+                   sdk 26.5\n   ntools 0\n"
+        )
     }
 
     /// The lines after `opener` that start with `item`, unquoted.
@@ -359,5 +458,85 @@ mod tests {
         );
 
         assert!(problems(fixture.root.path(), &fixture.tools).is_err());
+    }
+
+    #[test]
+    fn refuses_libphp_members_built_for_a_newer_macos() {
+        let mut fixture = Fixture::macos();
+        fixture.tools.load_commands = Some(
+            [
+                member("main.o", "LC_BUILD_VERSION", "minos", "12.0"),
+                member("zend.o", "LC_BUILD_VERSION", "minos", "14.0"),
+                member("zend_jit.o", "LC_BUILD_VERSION", "minos", "14.0"),
+                member("old.o", "LC_VERSION_MIN_MACOSX", "version", "12.1"),
+            ]
+            .concat(),
+        );
+
+        let problems = fixture.problems();
+
+        assert_eq!(
+            problems,
+            [
+                "libphp.a: 1 member requires macOS 12.1 (old.o); MACOSX_DEPLOYMENT_TARGET is 12.0",
+                "libphp.a: 2 members require macOS 14.0 (zend.o); MACOSX_DEPLOYMENT_TARGET is 12.0",
+            ]
+        );
+    }
+
+    #[test]
+    fn compares_macos_versions_by_component() {
+        for (minos, target, newer) in [
+            ("12", "12.0", false),
+            ("12.0.0", "12", false),
+            ("12.0.1", "12.0", true),
+            ("9.0", "12.0", false),
+            ("12.10", "12.9", true),
+            ("13.0", "12.10", true),
+        ] {
+            let mut fixture = Fixture::macos();
+            fixture.tools.load_commands =
+                Some(member("main.o", "LC_BUILD_VERSION", "minos", minos));
+            fixture.tools.deployment_target = Some(target.to_string());
+
+            assert_eq!(
+                !fixture.problems().is_empty(),
+                newer,
+                "{minos} against {target}"
+            );
+        }
+    }
+
+    #[test]
+    fn ignores_version_fields_of_other_load_commands() {
+        let mut fixture = Fixture::macos();
+        fixture.tools.load_commands =
+            Some(member("main.o", "LC_SOURCE_VERSION", "version", "99.0"));
+
+        assert_eq!(fixture.problems(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn refuses_an_unreadable_macos_version() {
+        let mut fixture = Fixture::macos();
+        fixture.tools.load_commands = Some(member("main.o", "LC_BUILD_VERSION", "minos", "n/a"));
+
+        assert_refused(&fixture, "macOS n/a");
+
+        fixture.tools.load_commands = Some(member("main.o", "LC_BUILD_VERSION", "minos", "12.0"));
+        fixture.tools.deployment_target = Some("twelve".to_string());
+
+        assert_refused(
+            &fixture,
+            "MACOSX_DEPLOYMENT_TARGET twelve is not a macOS version",
+        );
+    }
+
+    #[test]
+    fn refuses_a_macos_artifact_without_a_deployment_target() {
+        let mut fixture = Fixture::macos();
+        fixture.tools.deployment_target = None;
+
+        assert_refused(&fixture, "MACOSX_DEPLOYMENT_TARGET is unset");
     }
 }

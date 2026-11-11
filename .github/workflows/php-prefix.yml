@@ -70,8 +70,10 @@ jobs:
           coverage: none
 
       - name: Refuse an unpatched PHP for static-php-cli
+        env:
+          PLATFORM: ${{ matrix.platform }}
         run: |
-          floor=$(jq -r .php_version .github/php-prefix/recipe.macos-arm64-8.5.json)
+          floor=$(jq -r .php_version ".github/php-prefix/recipe.$PLATFORM-8.5.json")
           # shellcheck disable=SC2016 # $argv is PHP's, not the shell's
           php -r 'exit(version_compare(PHP_VERSION, $argv[1], ">=") ? 0 : 1);' "$floor" || { php -v; echo "PHP $floor or newer is required to run static-php-cli"; exit 1; }
           php -v
@@ -85,8 +87,9 @@ jobs:
       - name: Build the prefix
         run: .github/scripts/build-php-prefix.sh --recipe "$RECIPE" --spc spc --work "$RUNNER_TEMP/work" --out "$RUNNER_TEMP/out"
 
+      # A cancelled or failed build may have left a download partial.
       - name: Save static-php-cli downloads
-        if: always()
+        if: success()
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: spc/downloads
