@@ -37,10 +37,6 @@ jobs:
     name: linux-glibc-x86_64 PHP ${{ matrix.php }}
     runs-on: ubuntu-22.04
     timeout-minutes: 120
-    env:
-      # The runner carries several LLVMs; bindgen's libclang must match the
-      # clang 14 headers it parses with.
-      LIBCLANG_PATH: /usr/lib/llvm-14/lib
     strategy:
       fail-fast: false
       matrix:
@@ -67,7 +63,7 @@ jobs:
           df -h /
 
       - name: Install libclang
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libclang-14-dev
+        run: .github/scripts/install-libclang.sh
 
       - name: Fetch the PHP prefix
         env:
