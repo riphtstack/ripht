@@ -253,7 +253,10 @@ fn exported(path: &Path, directory: &str) -> bool {
         Component::Normal(name) => {
             let name = name.to_string_lossy();
             name.starts_with('.')
-                || matches!(name.as_ref(), "bin" | "composer.lock" | "tests" | "vendor")
+                || matches!(
+                    name.as_ref(),
+                    "bin" | "composer.lock" | "tests" | "vendor" | "STATUS.md" | "VERDICT.txt"
+                )
         }
         _ => false,
     })
@@ -481,6 +484,26 @@ mod tests {
             Path::new("php/ripht-php/composer.lock"),
             "php/ripht-php"
         ));
+    }
+
+    #[test]
+    fn export_rules_ship_the_contracts_and_not_the_status_logs() {
+        for contract in ["CONTRACT.md", "SURFACE.md"] {
+            assert!(exported(
+                &Path::new("php/ripht-php").join(contract),
+                "php/ripht-php"
+            ));
+        }
+        assert!(exported(
+            Path::new("php/ripht-php-console/CONSOLE-SURFACE.md"),
+            "php/ripht-php-console"
+        ));
+        for log in ["STATUS.md", "VERDICT.txt"] {
+            assert!(!exported(
+                &Path::new("php/ripht-php").join(log),
+                "php/ripht-php"
+            ));
+        }
     }
 
     #[test]

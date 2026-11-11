@@ -53,7 +53,7 @@ the consumer's.
 
 ```
 php/ripht-php/
-  CONTRACT.md · SURFACE.md · STATUS.md · VERDICT.txt   the contracts + proof record
+  CONTRACT.md · SURFACE.md                             the contracts
   composer.json                                        PSR-4 Ripht\  -> src
   src/{Runtime,Native,Interop}/… · Io · Cpu · …        the library (mechanism only)
   examples/plain_app.php                               a plain-PHP generality demo
@@ -109,6 +109,5 @@ opt-in Revolt bridge) · `config_resolution` (consumer-side config resolver + re
 The proof harness is the stage runner: `composer test` runs every stage (`tests/*.php`) and every
 example, each in its own host process — `bin/ripht run` (the real host) for most, `tests/bin/test-host`
 for the stages that need its `echo` endpoint or a start without a fingerprint secret (routing in
-`tests/run.php`). [`STATUS.md`](STATUS.md) and [`VERDICT.txt`](VERDICT.txt) are archived proof records;
-`composer test` is the live gate. Transport is proven against a local fixture only, and Revolt interop
-is opt-in.
+`tests/run.php`). `composer test` is the gate. Transport is proven against a local fixture only, and
+Revolt interop is opt-in.
