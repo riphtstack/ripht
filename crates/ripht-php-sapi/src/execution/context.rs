@@ -3,7 +3,7 @@ use std::fmt;
 use std::path::PathBuf;
 
 use crate::ExecutionError;
-use crate::sapi::ServerVars;
+use crate::sapi::{ServerVars, path_bytes};
 
 /// Parameters for PHP script execution.
 ///
@@ -84,11 +84,12 @@ impl ExecutionContext {
         }
     }
 
-    /// Sets one server variable (a `$_SERVER` key).
+    /// Sets one server variable (a `$_SERVER` key). The value is bytes, as
+    /// PHP's are; `&str` and `String` satisfy the bound.
     pub fn var(
         mut self,
         key: impl Into<String>,
-        value: impl Into<String>,
+        value: impl Into<Vec<u8>>,
     ) -> Self {
         self.server_vars
             .set(key, value);
@@ -108,17 +109,18 @@ impl ExecutionContext {
     where
         I: IntoIterator<Item = (K, V)>,
         K: Into<String>,
-        V: Into<String>,
+        V: Into<Vec<u8>>,
     {
         self.server_vars.extend(iter);
         self
     }
 
     /// Returns the configured `$_SERVER` keys and values in insertion order.
-    pub fn server_vars(&self) -> impl Iterator<Item = (&str, &str)> {
+    /// Values are bytes: a file name need not be UTF-8.
+    pub fn server_vars(&self) -> impl Iterator<Item = (&str, &[u8])> {
         self.server_vars
             .iter()
-            .map(|(key, value)| (key.as_str(), value.as_str()))
+            .map(|(key, value)| (key.as_str(), value.as_slice()))
     }
 
     /// Sets the raw request body.
@@ -172,23 +174,7 @@ impl ExecutionContext {
     /// [`ExecutionError::InvalidPath`](crate::ExecutionError::InvalidPath)
     /// when the path contains a null byte.
     pub fn path_as_cstring(&self) -> Result<CString, ExecutionError> {
-        // Unix names a file by its bytes, which need not be UTF-8.
-        #[cfg(unix)]
-        let bytes = {
-            use std::os::unix::ffi::OsStrExt;
-
-            self.script_path
-                .as_os_str()
-                .as_bytes()
-                .to_vec()
-        };
-        #[cfg(not(unix))]
-        let bytes = self
-            .script_path
-            .to_string_lossy()
-            .into_owned()
-            .into_bytes();
-        CString::new(bytes).map_err(|_| {
+        CString::new(path_bytes(&self.script_path)).map_err(|_| {
             ExecutionError::InvalidPath("Path contains null byte".to_string())
         })
     }
@@ -211,9 +197,20 @@ impl fmt::Display for ExecutionContext {
                 .iter()
                 .take(display_count)
             {
-                let escaped_value = escape_control_chars(value);
-                let truncated = if escaped_value.len() > 60 {
-                    format!("{}...", &escaped_value[..57])
+                let escaped_value =
+                    escape_control_chars(&String::from_utf8_lossy(value));
+                let truncated = if escaped_value
+                    .chars()
+                    .nth(60)
+                    .is_some()
+                {
+                    format!(
+                        "{}...",
+                        escaped_value
+                            .chars()
+                            .take(57)
+                            .collect::<String>()
+                    )
                 } else {
                     escaped_value
                 };
@@ -241,4 +238,31 @@ fn escape_control_chars(s: &str) -> String {
         }
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn display_truncates_a_long_value_on_a_character_boundary() {
+        let value = format!("{}{}", "a".repeat(56), "é".repeat(8));
+        let shown = ExecutionContext::script("index.php")
+            .var("LONG", value)
+            .to_string();
+
+        assert!(
+            shown.contains(&format!("LONG = \"{}é...\"", "a".repeat(56))),
+            "{shown}"
+        );
+    }
+
+    #[test]
+    fn display_shows_bytes_that_are_not_utf8_as_replacements() {
+        let shown = ExecutionContext::script("index.php")
+            .var("NAME", b"run\xff.php".to_vec())
+            .to_string();
+
+        assert!(shown.contains("NAME = \"run\u{fffd}.php\""), "{shown}");
+    }
 }

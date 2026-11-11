@@ -544,7 +544,7 @@ fn script_arguments_stdin_and_wrapped_exit_match_stock_php() {
     let script = directory.path().join(filename);
     fs::write(
         &script,
-        b"<?php echo bin2hex($argv[0]), '|', bin2hex($argv[1]), '|', bin2hex(stream_get_contents(STDIN)); fwrite(STDERR, 'from stderr'); exit(300);",
+        b"<?php foreach ([$argv[0], $argv[1], $_SERVER['PHP_SELF'], $_SERVER['SCRIPT_NAME'], $_SERVER['SCRIPT_FILENAME'], $_SERVER['PATH_TRANSLATED']] as $value) { echo bin2hex($value), '|'; } echo bin2hex(stream_get_contents(STDIN)); fwrite(STDERR, 'from stderr'); exit(300);",
     )
     .expect("script");
 

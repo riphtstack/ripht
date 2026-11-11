@@ -5,8 +5,6 @@
 use std::any::TypeId;
 use std::cell::RefCell;
 use std::ffi::{CString, c_int};
-#[cfg(unix)]
-use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::rc::Rc;
 
@@ -1115,14 +1113,7 @@ impl Drop for RequestGuard {
 
 /// `path` as the C string PHP opens.
 fn c_path(path: &Path) -> Result<CString, ExecutionError> {
-    #[cfg(unix)]
-    let encoded = CString::new(path.as_os_str().as_bytes());
-    #[cfg(not(unix))]
-    let encoded = CString::new(
-        path.to_string_lossy()
-            .as_bytes(),
-    );
-    encoded.map_err(|_| {
+    CString::new(super::path_bytes(path)).map_err(|_| {
         ExecutionError::InvalidPath("Path contains null byte".to_string())
     })
 }

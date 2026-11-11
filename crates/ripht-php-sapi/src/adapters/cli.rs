@@ -6,7 +6,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::execution::ExecutionContext;
-use crate::sapi::ServerVars;
+use crate::sapi::{ServerVars, path_bytes};
 
 #[cfg(feature = "tracing")]
 use tracing::debug;
@@ -381,22 +381,10 @@ impl CliRequest {
     /// `PHP_SELF`, `SCRIPT_FILENAME` and `$argv[0]`, as [`build`](Self::build)
     /// names a script.
     fn script_command(self, mode: CliCommandMode, path: &Path) -> CliCommand {
-        let name = path
-            .to_string_lossy()
-            .into_owned();
-        #[cfg(unix)]
-        let argv0 = {
-            use std::os::unix::ffi::OsStrExt;
-
-            path.as_os_str()
-                .as_bytes()
-                .to_vec()
-        };
-        #[cfg(not(unix))]
-        let argv0 = name.clone().into_bytes();
+        let name = path_bytes(path);
         let mut vars = ServerVars::cli_defaults();
-        vars.cli_script(&name, &name)
-            .cli_argv(std::iter::once(argv0).chain(self.argv));
+        vars.cli_script(name.clone(), name.clone())
+            .cli_argv(std::iter::once(name).chain(self.argv));
 
         CliCommand {
             context: ExecutionContext {
@@ -473,29 +461,10 @@ impl CliRequest {
         // PHP CLI preserves the script token supplied by its caller. The resolved
         // file identity comes from the executor, but argv[0] and the CLI script
         // globals must retain relative or absolute invocation spelling.
-        let script_invocation = script_path
-            .to_string_lossy()
-            .into_owned();
-        #[cfg(unix)]
-        let script_argv = {
-            use std::os::unix::ffi::OsStrExt;
-
-            script_path
-                .as_os_str()
-                .as_bytes()
-                .to_vec()
-        };
-        #[cfg(not(unix))]
-        let script_argv = script_invocation
-            .clone()
-            .into_bytes();
-        let argv = std::iter::once(script_argv)
-            .chain(self.argv.iter().cloned())
-            .collect::<Vec<_>>();
-
+        let script_invocation = path_bytes(&script_path);
         let mut vars = ServerVars::cli_defaults();
-        vars.cli_script(&script_invocation, &script_invocation)
-            .cli_argv(argv);
+        vars.cli_script(script_invocation.clone(), script_invocation.clone())
+            .cli_argv(std::iter::once(script_invocation).chain(self.argv));
 
         Ok(ExecutionContext {
             script_path,
@@ -595,7 +564,7 @@ pub(crate) mod tests {
         let vars = ctx
             .server_vars
             .iter()
-            .map(|(key, value)| (key.as_str(), value.as_str()))
+            .map(|(key, value)| (key.as_str(), value.as_slice()))
             .collect::<std::collections::HashMap<_, _>>();
 
         for key in [

@@ -680,7 +680,8 @@ pub(crate) mod tests {
         context
             .server_vars
             .iter()
-            .find_map(|(key, value)| (key == name).then_some(value.as_str()))
+            .find_map(|(key, value)| (key == name).then_some(value))
+            .and_then(|value| std::str::from_utf8(value).ok())
     }
 
     #[cfg(feature = "http")]

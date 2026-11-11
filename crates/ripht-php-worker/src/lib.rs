@@ -908,6 +908,7 @@ mod tests {
         context
             .server_vars()
             .find_map(|(key, value)| (key == name).then_some(value))
+            .and_then(|value| std::str::from_utf8(value).ok())
     }
 
     #[test]
@@ -932,7 +933,7 @@ mod tests {
             .filter(|(key, _)| *key == "PHP_SELF")
             .last()
             .map(|(_, value)| value);
-        assert_eq!(php_self, Some("/index.php/users"));
+        assert_eq!(php_self, Some(b"/index.php/users".as_slice()));
         assert_eq!(context.router, None);
 
         let mut value = frame_value(&root, &script);
@@ -1019,7 +1020,7 @@ mod tests {
                 .server_vars()
                 .filter_map(|(name, value)| { (name == "HTTP_X_FEATURE").then_some(value) })
                 .collect::<Vec<_>>(),
-            ["first, second"]
+            [b"first, second"]
         );
         assert_eq!(
             server_var(&context, "SCRIPT_FILENAME"),

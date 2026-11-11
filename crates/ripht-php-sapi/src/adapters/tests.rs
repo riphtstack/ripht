@@ -475,5 +475,5 @@ fn test_large_configuration_validation() {
         .map(|(_, v)| v)
         .expect("TEST_REQUIRED should be set");
 
-    assert_eq!(required_value, &long_value);
+    assert_eq!(required_value.as_slice(), long_value.as_bytes());
 }

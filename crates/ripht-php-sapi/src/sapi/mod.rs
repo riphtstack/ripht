@@ -42,7 +42,7 @@ pub use config::{IniDirectiveError, SapiConfig, validate_ini_directive};
 pub use executor::{ExecutionError, Executor};
 pub use process_title::capture_process_title;
 pub use response::{BufferedResponseSink, StreamingResponseSink};
-pub(crate) use server_vars::{ServerVars, ServerVarsCString};
+pub(crate) use server_vars::{ServerVars, ServerVarsCString, path_bytes};
 
 use crate::execution::{
     ExecutionContext, ExecutionHooks, ExecutionOptions, ExecutionReport,
