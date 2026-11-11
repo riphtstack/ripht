@@ -187,7 +187,7 @@ fn malformed_or_noncanonical_recipe_is_refused() {
         assert!(matches!(error, RuntimeRecipeError::InvalidValue { .. }));
     }
 
-    for version in ["8.6.0RC5", "8.6.0RC10", "8.6.0", "8.5.12"] {
+    for version in ["8.6.0RC6", "8.6.0RC10", "8.6.0", "8.5.12"] {
         assert!(
             RuntimeRecipe::builder(
                 version,
@@ -247,7 +247,7 @@ fn unpatched_or_unsupported_php_releases_are_refused() {
         "8.5.11",
         "8.4.26",
         "8.6.0beta3",
-        "8.6.0RC4",
+        "8.6.0RC5",
         "8.3.36",
         "8.7.0alpha1",
     ] {
@@ -264,7 +264,7 @@ fn unpatched_or_unsupported_php_releases_are_refused() {
             "{version}: {error}"
         );
     }
-    for version in ["8.4.27", "8.5.12", "8.6.0RC5"] {
+    for version in ["8.4.27", "8.5.12", "8.6.0RC6"] {
         RuntimeRecipe::builder(
             version,
             RuntimeTargetTriple::new("x86_64-unknown-linux-musl").unwrap(),
