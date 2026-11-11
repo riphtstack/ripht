@@ -301,8 +301,9 @@ impl Server {
             .unwrap_or_else(|error| panic!("GET {path} is not JSON ({error}): {text}"))
     }
 
-    /// Stops the server with SIGTERM and returns its exit status.
-    fn terminate(mut self) -> ExitStatus {
+    /// Stops the server with SIGTERM and requires a clean exit; an unclean one
+    /// fails with the stderr lines that followed the listener report.
+    fn stop(mut self) {
         let pid = libc::pid_t::try_from(self.child.id()).expect("pid fits pid_t");
 
         // SAFETY: `pid` names this test's own live child, which has not been reaped.
@@ -310,9 +311,24 @@ impl Server {
 
         let status = wait_bounded(&mut self.child);
 
-        while self.stderr.try_recv().is_ok() {}
+        if status.success() {
+            return;
+        }
 
-        status
+        let deadline = Instant::now() + REQUEST_BOUND;
+        let mut lines = Vec::new();
+
+        while let Ok(line) = self
+            .stderr
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        {
+            lines.push(line);
+        }
+
+        panic!(
+            "ripht serve exited with {status} after SIGTERM; stderr:\n{}",
+            lines.join("\n")
+        );
     }
 }
 
@@ -417,9 +433,7 @@ fn serve_runs_floor_natives_in_a_ripht_worker() {
         "the child could not verify the parent's fingerprint: {round_trip}"
     );
 
-    let status = server.terminate();
-
-    assert!(status.success(), "ripht serve exited with {status}");
+    server.stop();
 }
 
 /// A process a request spawns inherits no worker marker, the tracing marker
@@ -454,9 +468,7 @@ fn serve_request_children_are_not_workers() {
         "a request's ripht child did not print its version: {child}"
     );
 
-    let status = server.terminate();
-
-    assert!(status.success(), "ripht serve exited with {status}");
+    server.stop();
 }
 
 /// `ripht doctor` starts the same `ripht` worker and its application probe passes.
