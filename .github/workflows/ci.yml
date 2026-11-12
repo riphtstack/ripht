@@ -45,7 +45,7 @@ jobs:
             battery: full
           - php: "8.4.27"
             battery: branch
-          - php: "8.6.0RC6"
+          - php: "8.6.0RC7"
             battery: branch
     steps:
       - name: Check out source
@@ -151,7 +151,7 @@ jobs:
             battery: full
           - php: "8.4.27"
             battery: branch
-          - php: "8.6.0RC6"
+          - php: "8.6.0RC7"
             battery: branch
     steps:
       - name: Check out source

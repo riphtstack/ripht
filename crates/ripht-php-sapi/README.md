@@ -79,7 +79,7 @@ waited on, it is not executable, or it misses its deadline) stops the build with
 another PHP is never linked in its place. An explicit `RIPHT_PHP_SAPI_PREFIX`
 that is incomplete fails immediately. ZTS builds are refused (`RIPHT_PHP_ZTS_UNSUPPORTED`), and so is a
 PHP release below its branch's security floor (`RIPHT_PHP_SECURITY_FLOOR`):
-8.4.27, 8.5.12 and 8.6.0RC6 today, raised with every PHP security release.
+8.4.27, 8.5.12 and 8.6.0RC7 today, raised with every PHP security release.
 
 Archive-bearing linker directives in the plan use the platform's native
 force-load form: macOS `-Wl,-force_load,<archive>` or the ordered GNU sequence

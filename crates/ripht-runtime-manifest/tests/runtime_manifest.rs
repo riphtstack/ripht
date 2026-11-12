@@ -458,7 +458,7 @@ fn php_8_5_static_runtime_contract_accepts_swoole_with_or_without_stdext() {
 #[test]
 fn php_8_6_static_runtime_contract_refuses_swoole_stdext() {
     let (_prefix_dir, prefix) = prefix("static-runtime-8-6");
-    write_php_version_header(&prefix, "8.6.0RC6");
+    write_php_version_header(&prefix, "8.6.0RC7");
     write_php_config_contents(&prefix, b"#define HAVE_JIT 1\n/* #undef SW_STDEXT */\n");
 
     // The object is archived whether or not stdext is configured, so it is
@@ -487,7 +487,7 @@ fn php_8_6_static_runtime_contract_refuses_swoole_stdext() {
 #[test]
 fn prefix_selection_refuses_php_8_6_with_swoole_stdext() {
     let (_prefix_dir, prefix) = prefix("selection-8-6-stdext");
-    write_php_version_header(&prefix, "8.6.0RC6");
+    write_php_version_header(&prefix, "8.6.0RC7");
     write_php_config_contents(&prefix, b"#define HAVE_JIT 1\n/* #undef SW_STDEXT */\n");
     validate_runtime_prefix(&prefix, "macos", "aarch64", "", query_libs)
         .expect("an 8.6 prefix without stdext is selectable");
@@ -520,7 +520,7 @@ fn prefix_validation_refuses_php_below_the_security_floor() {
         assert!(error.starts_with(code), "{version}: {error}");
     }
 
-    for version in ["8.4.27", "8.6.0RC6", "8.6.0"] {
+    for version in ["8.4.27", "8.6.0RC7", "8.6.0"] {
         write_php_version_header(&prefix, version);
         validate_runtime_prefix(&prefix, "macos", "aarch64", "", query_libs).expect(version);
     }

@@ -11,7 +11,7 @@ use crate::build_contract::{PHP_VERSION_HEADER, php_include_dir, php_version_id}
 /// A prefix, recipe, or artifact below its branch's entry is refused. Raise an
 /// entry the day its branch ships a newer release.
 pub const PHP_SECURITY_FLOOR: [(&str, &str); 3] =
-    [("8.4", "8.4.27"), ("8.5", "8.5.12"), ("8.6", "8.6.0RC6")];
+    [("8.4", "8.4.27"), ("8.5", "8.5.12"), ("8.6", "8.6.0RC7")];
 /// The lowest `PHP_VERSION_ID` whose layouts this workspace mirrors.
 pub const PHP_MIN_VERSION_ID: u32 = 80_400;
 /// The first `PHP_VERSION_ID` past the supported branches.
@@ -365,7 +365,7 @@ mod tests {
     #[test]
     fn the_floor_admits_only_patched_releases() {
         for accepted in [
-            "8.4.27", "8.4.30", "8.5.12", "8.5.13", "8.6.0RC6", "8.6.0RC7", "8.6.0", "8.6.2",
+            "8.4.27", "8.4.30", "8.5.12", "8.5.13", "8.6.0RC7", "8.6.0RC8", "8.6.0", "8.6.2",
         ] {
             assert_eq!(
                 check_php_release(accepted).map(|r| r.to_string()),
@@ -376,8 +376,8 @@ mod tests {
             ("8.4.26", "8.4.27"),
             ("8.5.10", "8.5.12"),
             ("8.5.11", "8.5.12"),
-            ("8.6.0beta3", "8.6.0RC6"),
-            ("8.6.0RC5", "8.6.0RC6"),
+            ("8.6.0beta3", "8.6.0RC7"),
+            ("8.6.0RC6", "8.6.0RC7"),
         ] {
             assert_eq!(
                 check_php_release(refused),
