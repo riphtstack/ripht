@@ -472,7 +472,7 @@ finally
   on a real pty.
 - **Where a session can open:** only a process whose fd 0 and fd 1 are the user's terminal, in its
   foreground (§5.1). A `ripht serve` worker never can, because ~~its fd 0 is the request pipe~~ — superseded 2026-09-28: its fd 0 is
-  `/dev/null` (core K4, `b78f1b4`: request frames moved to a CLOEXEC duplicate, since PHP's `STDIN` had been
+  `/dev/null` (core K4, `f843c6e`: request frames moved to a CLOEXEC duplicate, since PHP's `STDIN` had been
   a dup of the request pipe). So the tty
   check refuses `terminal_unavailable`. That's what protects a developer's terminal when a worker's fd 1
   is app stdout.
@@ -734,7 +734,7 @@ are ratified by both sides, same loop that took `ripht-php`'s SURFACE to v1.6.
 **v1.5 — 2026-09-28.** The console duplex endpoint and its session protocol (§5.1), control fixed at open, and the
 removal of the four `Console` terminal-control methods. The owner ratified the removal; the consumer side
 has no callers of them. The core worker (endpoint wiring) and the boundary review (source gate on the
-handler, `142a0b8`) signed.
+handler, `0ed4524`) signed.
 
 **v1.6 — 2026-09-28.** The config frame's `env` allowlist, facts resolved once at open with no environment read on the
 handler thread, the foreground rule, resilient fd-1 output, and the signals limitation stated. Core (E1-C5)

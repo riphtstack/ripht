@@ -19,19 +19,19 @@ honest measure of this library's state (see `VERDICT.txt`).
 
 | Phase | What | State | Proof |
 |---|---|---|---|
-| #5 | Context authority-only: opaque `carried()`/`withCarried()` carrier, `Registry` on `Runtime` (immutable-inherited), `onScopeDerived` | ✅ done | `c11`–`c12`; commit `256e012` |
-| #3 | `Ripht\Unwind` → `Completed` (early return, children awaited) | ✅ done | `c11_unwind`; `256e012` |
-| #1 | Rust-owned forking: `ripht_process_run` re-exec sibling; v7 init/reply + reap; `Comproot`/`ReproducingFacts` | ✅ done | `c55_runprocess` (real spawn); `256e012` |
-| #7 | Operation fingerprint: per-message HMAC-SHA256 MAC over the injective canonical wire body, verify-before-construct | ✅ done | `c13_fingerprint` (tamper/forge/replay); `256e012` |
-| T | Testing foundation: `Capability` iface, `ForkCore`, in-process fork test mode, closed-by-default guard, `Testing\Outcome` | ✅ done | `c14_testing`; commit `2a4f938` |
-| C1 | Config root-boot: `Runtime` builds the base `Env` via `FactsBuilder`; `env`→`envVars` | ✅ done | `c15_config_root_boot` (root≡fork facts); `0cfdc97` |
-| C2 | `secretKeys` redaction manifest + `Config\Redact` + runnable resolver example | ✅ done | `c16_config_secrets`; `23ef32c` |
-| B1 (#9) | `ripht_std_stream` — stdin/out/err as non-blocking reactor handles; `Ripht\Std` | ✅ done | `c17_std_streaming` (real-pipe backpressure); `92112e6`/`9e803be` |
-| B2 (#2) | `ripht_duplex_open` — persistent bidirectional PHP↔Rust channel; `Ripht\Duplex` single-owner loop; `Channel::offer` | ✅ done | `c18_duplex` (no-HOL, no-busy-wake, coalesce, observable close); `8fd9322` |
-| B3 (#4) | `Threw` captured `file:line` `frames` (args-dropped, capped, cross the wire) | ✅ done | `c19_threw_trace`; `2c15514` |
-| B4 (#10) | Scope progress: `withProgress`/`report`/`observed`, `Ripht\Progress`, report never blocks | ✅ done | `c20_progress` (fan-in demux, no-HOL liveness); `e4018bd` |
-| B5 (#6) | Capabilities typed `list<Capability>`; wire stays `list<string>` tokens; string-level gate, no enum-from-wire | ✅ done | `c21_caps_enums` (forged-token-under-valid-MAC → ungranted); `03dbdaa` |
-| D | Teardown-fault sink: `Runtime(?\Closure $onTeardownFault)` records a throwing `onReap` fault as `FaultSnapshot` | ✅ done | `c22_teardown_fault`; `a7fa9e5` |
+| #5 | Context authority-only: opaque `carried()`/`withCarried()` carrier, `Registry` on `Runtime` (immutable-inherited), `onScopeDerived` | ✅ done | `c11`–`c12`; commit `c1c7bd5` |
+| #3 | `Ripht\Unwind` → `Completed` (early return, children awaited) | ✅ done | `c11_unwind`; `c1c7bd5` |
+| #1 | Rust-owned forking: `ripht_process_run` re-exec sibling; v7 init/reply + reap; `Comproot`/`ReproducingFacts` | ✅ done | `c55_runprocess` (real spawn); `c1c7bd5` |
+| #7 | Operation fingerprint: per-message HMAC-SHA256 MAC over the injective canonical wire body, verify-before-construct | ✅ done | `c13_fingerprint` (tamper/forge/replay); `c1c7bd5` |
+| T | Testing foundation: `Capability` iface, `ForkCore`, in-process fork test mode, closed-by-default guard, `Testing\Outcome` | ✅ done | `c14_testing`; commit `5b2c3c5` |
+| C1 | Config root-boot: `Runtime` builds the base `Env` via `FactsBuilder`; `env`→`envVars` | ✅ done | `c15_config_root_boot` (root≡fork facts); `624c663` |
+| C2 | `secretKeys` redaction manifest + `Config\Redact` + runnable resolver example | ✅ done | `c16_config_secrets`; `05e8e3f` |
+| B1 (#9) | `ripht_std_stream` — stdin/out/err as non-blocking reactor handles; `Ripht\Std` | ✅ done | `c17_std_streaming` (real-pipe backpressure); `f28329e`/`f52bc52` |
+| B2 (#2) | `ripht_duplex_open` — persistent bidirectional PHP↔Rust channel; `Ripht\Duplex` single-owner loop; `Channel::offer` | ✅ done | `c18_duplex` (no-HOL, no-busy-wake, coalesce, observable close); `d1ee1a1` |
+| B3 (#4) | `Threw` captured `file:line` `frames` (args-dropped, capped, cross the wire) | ✅ done | `c19_threw_trace`; `3300a89` |
+| B4 (#10) | Scope progress: `withProgress`/`report`/`observed`, `Ripht\Progress`, report never blocks | ✅ done | `c20_progress` (fan-in demux, no-HOL liveness); `baad366` |
+| B5 (#6) | Capabilities typed `list<Capability>`; wire stays `list<string>` tokens; string-level gate, no enum-from-wire | ✅ done | `c21_caps_enums` (forged-token-under-valid-MAC → ungranted); `9682da5` |
+| D | Teardown-fault sink: `Runtime(?\Closure $onTeardownFault)` records a throwing `onReap` fault as `FaultSnapshot` | ✅ done | `c22_teardown_fault`; `04301ed` |
 
 Native floor 17→22 (added `process_run`, `fingerprint_mint`/`verify`, `std_stream`, `duplex_open`). Two
 live-reference leaks closed in the teardown-fault phase (a live `\Throwable` → `FaultSnapshot`, a live
