@@ -20,7 +20,7 @@ use ripht::config::{ConfigBuilder, ConfigOverrides, RiphtConfig};
 use ripht::extension::RegisteredExtensions;
 use ripht::host::{FactReceiveError, FactSubscriber, HostFact, RequestCompletion};
 use ripht::runtime::{BuiltExtensions, RuntimeProfileMetadata};
-use ripht::{ServeBuilder, ServeError, ServerControl};
+use ripht::{ServeBuilder, ServeError, ServeErrorKind, ServerControl};
 use serde::Serialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tracing_subscriber::EnvFilter;
@@ -113,6 +113,7 @@ impl Error for ServeFailure {}
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum ProbePhase {
+    PhpVersion,
     Resolver,
     WorkerCommand,
     WorkerStartup,
@@ -594,7 +595,7 @@ fn run_serve(
             "ripht starting {} worker(s)",
             workers.get()
         );
-        let server = server.start().await?;
+        let server = server.start().await.map_err(serve_start_failure)?;
         let local_address = server.local_address();
         let control = server.control();
         tracing::info!(
@@ -746,9 +747,27 @@ fn probe_application(
     })
 }
 
+/// Gives a refused server start the stable reason code `ripht serve` logs when
+/// one exists.
+fn serve_start_failure(error: ServeError) -> Box<dyn Error> {
+    if error.kind() == ServeErrorKind::PhpVersionMismatch {
+        return Box::new(ServeFailure {
+            reason_code: "php_version_mismatch",
+            message: error.to_string(),
+        });
+    }
+
+    Box::new(error)
+}
+
 /// Places a refused probe server start in the phase that failed: the runtime
-/// bundle could not produce a worker command, or a worker never became ready.
+/// bundle records another PHP release, the bundle could not produce a worker
+/// command, or a worker never became ready.
 fn probe_startup_failure(error: ServeError) -> ProbeFailure {
+    if error.kind() == ServeErrorKind::PhpVersionMismatch {
+        return ProbeFailure::new(ProbePhase::PhpVersion, error.to_string());
+    }
+
     let (phase, failure) = if error.kind().is_worker_command_failure() {
         (
             ProbePhase::WorkerCommand,

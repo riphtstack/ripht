@@ -6,8 +6,9 @@
 //! child. The application is Composer-shaped without Composer: a `composer.json`,
 //! a `composer.lock`, a hand-written `vendor/autoload.php` whose fake
 //! `Ripht\Runtime\ForkChild` answers one init frame, and an executable that
-//! stands in for Composer's platform check. The floor exists on Linux and macOS
-//! only.
+//! stands in for Composer's platform check. The bundle records the PHP release
+//! `ripht` links, except where a test records another to see it refused. The
+//! floor exists on Linux and macOS only.
 
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
@@ -16,13 +17,20 @@ mod support;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
+use std::num::NonZeroU64;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use ripht::advanced::build::PHP_SECURITY_FLOOR;
+use ripht::execution::PHP_VERSION;
+use ripht_php_protocol::{
+    WORKER_APPLICATION_STDOUT_FD, WORKER_ENV, WORKER_TOKEN, WorkerInit, write_frame,
+};
 use serde_json::Value;
 
 use support::{TempDirectory, install_current_generation, json_report, tempdir};
@@ -35,6 +43,9 @@ const REQUEST_BOUND: Duration = Duration::from_secs(20);
 
 /// How long `ripht serve` may take to exit after SIGTERM, or `ripht doctor` to finish.
 const EXIT_BOUND: Duration = Duration::from_secs(60);
+
+/// The host's worker startup timeout. A refusal inside it waited out no worker start.
+const WORKER_STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 
 const FAKE_AUTOLOAD: &str = include_str!("fixtures/run_fork/autoload.php");
 
@@ -100,6 +111,11 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::recording(PHP_VERSION)
+    }
+
+    /// A fixture whose runtime bundle records `php_version`.
+    fn recording(php_version: &str) -> Self {
         let temp = tempdir().expect("temporary directory");
         let store = temp.path().join("runtime/default");
         let app = temp.path().join("app");
@@ -109,6 +125,7 @@ impl Fixture {
             support::write_bundle_with_worker_binary(
                 generation,
                 Path::new(env!("CARGO_BIN_EXE_ripht")),
+                php_version,
             );
         });
 
@@ -341,6 +358,38 @@ impl Drop for Server {
     }
 }
 
+/// Waits for `child` within [`EXIT_BOUND`], reading its piped stdout and stderr.
+fn finish_bounded(mut child: Child) -> Output {
+    let mut stdout = child.stdout.take().expect("stdout pipe");
+    let mut stderr = child.stderr.take().expect("stderr pipe");
+    let stdout = thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = stdout.read_to_end(&mut bytes);
+        bytes
+    });
+    let stderr = thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = stderr.read_to_end(&mut bytes);
+        bytes
+    });
+    let status = wait_bounded(&mut child);
+
+    Output {
+        status,
+        stdout: stdout.join().expect("stdout reader"),
+        stderr: stderr.join().expect("stderr reader"),
+    }
+}
+
+/// A supported PHP release other than the one `ripht` links.
+fn another_php() -> &'static str {
+    PHP_SECURITY_FLOOR
+        .iter()
+        .map(|(_, release)| *release)
+        .find(|release| *release != PHP_VERSION)
+        .expect("the security floor names more than one release")
+}
+
 fn wait_bounded(child: &mut Child) -> ExitStatus {
     let deadline = Instant::now() + EXIT_BOUND;
 
@@ -475,30 +524,14 @@ fn serve_request_children_are_not_workers() {
 #[test]
 fn doctor_probes_a_ripht_worker() {
     let fixture = Fixture::new();
-    let mut child = fixture
-        .ripht("doctor", &["--json"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("ripht doctor starts");
-    let mut stdout = child.stdout.take().expect("stdout pipe");
-    let mut stderr = child.stderr.take().expect("stderr pipe");
-    let stdout = thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let _ = stdout.read_to_end(&mut bytes);
-        bytes
-    });
-    let stderr = thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let _ = stderr.read_to_end(&mut bytes);
-        bytes
-    });
-    let status = wait_bounded(&mut child);
-    let output = std::process::Output {
-        status,
-        stdout: stdout.join().expect("stdout reader"),
-        stderr: stderr.join().expect("stderr reader"),
-    };
+    let output = finish_bounded(
+        fixture
+            .ripht("doctor", &["--json"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("ripht doctor starts"),
+    );
 
     assert!(
         output.status.success(),
@@ -512,4 +545,133 @@ fn doctor_probes_a_ripht_worker() {
     assert_eq!(report["data"]["worker_startup"], "ok");
     assert_eq!(report["data"]["application_probe"]["outcome"], "ok");
     assert_eq!(report["data"]["application_probe"]["status"], 200);
+}
+
+/// `ripht serve` refuses a runtime bundle that records another PHP release
+/// before any worker starts, naming both releases under a stable reason code.
+#[test]
+fn serve_refuses_a_bundle_recording_another_php() {
+    let recorded = another_php();
+    let fixture = Fixture::recording(recorded);
+    let started = Instant::now();
+    let output = finish_bounded(
+        fixture
+            .ripht("serve", &["--log-format", "json", "--addr", "127.0.0.1:0"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("ripht serve starts"),
+    );
+    let elapsed = started.elapsed();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let failure = stderr
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|event| event["event"] == "server.error")
+        .unwrap_or_else(|| panic!("no server.error event; stderr:\n{stderr}"));
+
+    assert!(
+        !output.status.success(),
+        "ripht serve served; stderr:\n{stderr}"
+    );
+    assert!(
+        elapsed < WORKER_STARTUP_TIMEOUT,
+        "refused after {elapsed:?}; stderr:\n{stderr}"
+    );
+    assert_eq!(failure["reason_code"], "php_version_mismatch", "{failure}");
+
+    let message = failure["error"].as_str().unwrap_or_default();
+
+    assert!(
+        message.contains(recorded) && message.contains(PHP_VERSION),
+        "{failure}"
+    );
+}
+
+/// `ripht doctor` reports a runtime bundle that records another PHP release as
+/// a failed `php_version` check, and starts no worker.
+#[test]
+fn doctor_refuses_a_bundle_recording_another_php() {
+    let recorded = another_php();
+    let fixture = Fixture::recording(recorded);
+    let output = finish_bounded(
+        fixture
+            .ripht("doctor", &["--json"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("ripht doctor starts"),
+    );
+    let report = json_report(&output, "doctor", false);
+    let probe = &report["data"]["application_probe"];
+    let message = probe["error"].as_str().unwrap_or_default();
+
+    assert_eq!(probe["phase"], "php_version", "{report}");
+    assert_eq!(report["data"]["worker_startup"], "not_run", "{report}");
+    assert!(
+        message.contains(recorded) && message.contains(PHP_VERSION),
+        "{report}"
+    );
+}
+
+/// A `ripht` worker started from a runtime bundle that records another PHP
+/// release refuses it before announcing readiness, naming both releases.
+#[test]
+fn a_worker_refuses_a_bundle_recording_another_php() {
+    let recorded = another_php();
+    let fixture = Fixture::recording(recorded);
+    let generation = fixture
+        .store
+        .join("current")
+        .canonicalize()
+        .expect("resolve the generation");
+    let mut command = Command::new(generation.join("worker"));
+
+    command
+        .current_dir(&fixture.app)
+        .env_clear()
+        .env(WORKER_ENV, WORKER_TOKEN)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    // SAFETY: the hook runs in the child between fork and exec and calls only
+    // `dup2`, which is async-signal-safe; it installs the application stdout
+    // descriptor a host hands every worker.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::dup2(1, WORKER_APPLICATION_STDOUT_FD) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+
+            Ok(())
+        });
+    }
+
+    let mut worker = command.spawn().expect("the worker starts");
+    let mut stdin = worker.stdin.take().expect("stdin pipe");
+
+    write_frame(
+        &mut stdin,
+        &WorkerInit::new(
+            0,
+            NonZeroU64::MIN,
+            serde_json::json!({ "runtime_root": generation }),
+        ),
+    )
+    .expect("send the init frame");
+    drop(stdin);
+
+    let output = finish_bounded(worker);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert!(
+        !output.status.success(),
+        "the worker served; stderr:\n{stderr}"
+    );
+    assert!(output.stdout.is_empty(), "the worker announced readiness");
+    assert!(
+        stderr.contains(recorded) && stderr.contains(PHP_VERSION),
+        "stderr:\n{stderr}"
+    );
 }

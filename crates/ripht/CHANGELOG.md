@@ -11,3 +11,8 @@
   start: a PHP command with `CommandConfigError::NonUtf8ExtensionDir`, and a
   serve worker with an `ApplicationWorkerErrorKind::Configure` error whose
   source is that error.
+- A runtime bundle that records a PHP release other than the one the binary
+  links, compared as the whole `PHP_VERSION` (`8.6.0RC6` is not `8.6.0`), is
+  refused by name: serve startup fails with `ServeErrorKind::PhpVersionMismatch`
+  before any worker starts, and the standard worker refuses it before announcing
+  readiness.

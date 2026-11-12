@@ -252,6 +252,7 @@ pub fn run_application_worker_with(
 
     ripht_php_worker::PhpWorker::new(|init: ApplicationWorkerInit| {
         let bundle = RuntimeBundle::load(init.runtime_root())?;
+        PhpVersionMismatch::check(bundle.metadata().php_version())?;
         let current = std::env::current_exe()?.canonicalize()?;
         let expected = bundle
             .root()
@@ -335,6 +336,7 @@ pub fn run_application_worker_in(
 
     let worker = ripht_php_worker::PhpWorker::new(move |init: ApplicationWorkerInit| {
         let bundle = RuntimeBundle::load(init.runtime_root())?;
+        PhpVersionMismatch::check(bundle.metadata().php_version())?;
         let current = std::env::current_exe()?.canonicalize()?;
         let expected = bundle
             .root()
@@ -724,6 +726,8 @@ where
             linked_natives,
         } = self.builder;
 
+        PhpVersionMismatch::check(runtime.metadata().php_version())
+            .map_err(ServeError::php_version_mismatch)?;
         if let ServeApplication::Plan(plan) = &application {
             validate_runtime_identity(plan, &runtime)?;
         }
@@ -973,6 +977,39 @@ fn resolver_config(application: &ApplicationPlan) -> Result<ResolverConfig, Serv
     Ok(config)
 }
 
+/// A runtime bundle recording a PHP release other than the one this binary
+/// links. Releases compare as whole `PHP_VERSION` strings, so `8.6.0RC6` is
+/// not `8.6.0`.
+#[derive(Debug)]
+struct PhpVersionMismatch {
+    bundle: String,
+}
+
+impl PhpVersionMismatch {
+    fn check(bundle: &str) -> Result<(), Self> {
+        if bundle == ripht_php_sapi::PHP_VERSION {
+            return Ok(());
+        }
+
+        Err(Self {
+            bundle: bundle.to_string(),
+        })
+    }
+}
+
+impl fmt::Display for PhpVersionMismatch {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "runtime bundle records PHP {}, but this binary links PHP {}",
+            self.bundle,
+            ripht_php_sapi::PHP_VERSION
+        )
+    }
+}
+
+impl Error for PhpVersionMismatch {}
+
 fn validate_runtime_identity(
     application: &ApplicationPlan,
     runtime: &RuntimeBundle,
@@ -1122,6 +1159,10 @@ impl ServeError {
         )
     }
 
+    fn php_version_mismatch(error: PhpVersionMismatch) -> Self {
+        Self::with_source(ServeErrorKind::PhpVersionMismatch, error.to_string(), error)
+    }
+
     fn runtime_path_not_utf8() -> Self {
         Self::without_source(
             ServeErrorKind::RuntimePathNotUtf8,
@@ -1187,6 +1228,11 @@ pub enum ServeErrorKind {
     Application,
     /// The selected runtime bundle does not match the application plan.
     RuntimeIdentityMismatch,
+    /// The runtime bundle records a PHP release other than the one this binary
+    /// links, compared as the whole `PHP_VERSION` string. `start` refuses the
+    /// bundle before any worker starts, and the standard worker refuses it
+    /// before announcing readiness; the message names both releases.
+    PhpVersionMismatch,
     /// The runtime generation path cannot cross the worker protocol.
     RuntimePathNotUtf8,
     /// The application resolver could not be built.
@@ -1212,6 +1258,7 @@ impl ServeErrorKind {
             Self::MissingBindAddress
             | Self::Application
             | Self::RuntimeIdentityMismatch
+            | Self::PhpVersionMismatch
             | Self::Resolver
             | Self::AvailableParallelism
             | Self::Host
@@ -1326,6 +1373,7 @@ impl Error for ApplicationWorkerError {
 #[derive(Debug)]
 enum ApplicationWorkerBootstrapError {
     RuntimeBundle(RuntimeBundleError),
+    PhpVersion(PhpVersionMismatch),
     Io(std::io::Error),
     RuntimeIdentity(ripht_php_worker::WorkerRuntimeIdentityError),
     Configure(ripht_php_sapi::SapiError),
@@ -1348,6 +1396,7 @@ impl fmt::Display for ApplicationWorkerBootstrapError {
             Self::RuntimeBundle(error) => {
                 write!(formatter, "validating the runtime bundle: {error}")
             }
+            Self::PhpVersion(error) => error.fmt(formatter),
             Self::Io(error) => write!(formatter, "resolving the worker executable: {error}"),
             Self::RuntimeIdentity(error) => {
                 write!(formatter, "validating runtime identity: {error}")
@@ -1374,6 +1423,7 @@ impl Error for ApplicationWorkerBootstrapError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::RuntimeBundle(error) => Some(error),
+            Self::PhpVersion(error) => Some(error),
             Self::Io(error) => Some(error),
             Self::RuntimeIdentity(error) => Some(error),
             Self::Configure(error) => Some(error),
@@ -1392,6 +1442,12 @@ impl Error for ApplicationWorkerBootstrapError {
 impl From<RuntimeBundleError> for ApplicationWorkerBootstrapError {
     fn from(error: RuntimeBundleError) -> Self {
         Self::RuntimeBundle(error)
+    }
+}
+
+impl From<PhpVersionMismatch> for ApplicationWorkerBootstrapError {
+    fn from(error: PhpVersionMismatch) -> Self {
+        Self::PhpVersion(error)
     }
 }
 
@@ -1560,6 +1616,7 @@ mod tests {
             (ServeErrorKind::MissingBindAddress, false),
             (ServeErrorKind::Application, false),
             (ServeErrorKind::RuntimeIdentityMismatch, false),
+            (ServeErrorKind::PhpVersionMismatch, false),
             (ServeErrorKind::RuntimePathNotUtf8, true),
             (ServeErrorKind::Resolver, false),
             (ServeErrorKind::RuntimeBundle, true),
@@ -1653,6 +1710,30 @@ mod tests {
                 .unwrap_err();
         assert_eq!(mismatch.kind(), ServeErrorKind::RuntimeIdentityMismatch);
         assert!(mismatch.to_string().contains("runtime fingerprint"));
+    }
+
+    #[test]
+    fn a_bundle_passes_only_with_the_linked_php_release() {
+        let linked = ripht_php_sapi::PHP_VERSION;
+
+        PhpVersionMismatch::check(linked).expect("the linked release passes");
+
+        for recorded in [
+            format!("{linked}RC1"),
+            linked[..linked.len() - 1].to_string(),
+        ] {
+            let error =
+                ServeError::php_version_mismatch(PhpVersionMismatch::check(&recorded).unwrap_err());
+
+            assert_eq!(error.kind(), ServeErrorKind::PhpVersionMismatch);
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "runtime bundle records PHP {recorded}, but this binary links PHP {linked}"
+                )
+            );
+            assert!(Error::source(&error).is_some_and(|source| source.is::<PhpVersionMismatch>()));
+        }
     }
 
     #[test]

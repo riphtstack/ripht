@@ -17,13 +17,14 @@ use std::process::Output;
 use std::thread;
 
 use ripht::advanced::build::{
-    REQUIRED_PHP_HEADERS, RuntimeActivationMode, RuntimeStore, RuntimeStoreError,
+    PhpRelease, REQUIRED_PHP_HEADERS, RuntimeActivationMode, RuntimeStore, RuntimeStoreError,
 };
 use ripht::advanced::runtime::{RuntimeBundle, RuntimeBundleError};
 use ripht::build::{
     BuildSapi, PackageSourcePolicy, ResolvedArtifact, ResolvedArtifactKind, RuntimeBuildLock,
     RuntimeGenerationId, RuntimeRecipe,
 };
+use ripht::execution::PHP_VERSION;
 use ripht::runtime::{
     BuiltExtension, BuiltExtensions, ExtensionInputs, ProviderPin, RuntimeArtifactDigests,
     RuntimeArtifacts, RuntimeLicenseEntry, RuntimeLicenseManifest, RuntimeProfileMetadata,
@@ -244,6 +245,7 @@ pub fn json_report(output: &Output, command: &str, ok: bool) -> serde_json::Valu
 }
 
 pub fn metadata(
+    php_version: &str,
     build_lock_sha256: &str,
     link_plan_digest: &str,
     worker_digest: &str,
@@ -254,7 +256,7 @@ pub fn metadata(
     RuntimeProfileMetadata::new(
         "sha256:runtime",
         build_lock_sha256,
-        "8.5.12",
+        php_version,
         RuntimeSapi::Embed,
         ThreadModel::Nts,
         RuntimeTargetTriple::new(compatible_runtime_target_triple()).unwrap(),
@@ -384,7 +386,7 @@ pub fn write_bundle_with_worker_markers(
 }
 
 /// Writes a bundle whose recipe requests `baseline` and whose build lock and
-/// profile record each requested extension as bundled with PHP 8.5.12.
+/// profile record each requested extension as bundled with the linked PHP.
 pub fn write_bundle_with_baseline(root: &Path, baseline: &[&str]) {
     write_bundle_with_extensions(root, None, None, None, baseline);
 }
@@ -415,19 +417,19 @@ pub fn write_bundle_with_extensions(
         format!("RIPHT_TEST_TRACE_CONFIG_MARKER='{marker}' ")
     });
     let worker = format!(
-        "#!/bin/sh\n{marker_line}{trace_line}{trace_config}RIPHT_SMOKE_RUNTIME_FINGERPRINT=sha256:runtime RIPHT_SMOKE_RUNTIME_PHP_VERSION=8.5.12 exec '{smoke_binary}' --worker normal\n"
+        "#!/bin/sh\n{marker_line}{trace_line}{trace_config}RIPHT_SMOKE_RUNTIME_FINGERPRINT=sha256:runtime RIPHT_SMOKE_RUNTIME_PHP_VERSION={PHP_VERSION} exec '{smoke_binary}' --worker normal\n"
     );
 
-    write_bundle_files(root, baseline, worker.as_bytes());
+    write_bundle_files(root, baseline, worker.as_bytes(), PHP_VERSION);
 }
 
 /// Writes a bundle whose worker artifact is a copy of `worker`, the shape a
-/// runtime takes when `ripht` itself is its worker.
-pub fn write_bundle_with_worker_binary(root: &Path, worker: &Path) {
-    write_bundle_files(root, &[], &fs::read(worker).unwrap());
+/// runtime takes when `ripht` itself is its worker, recording `php_version`.
+pub fn write_bundle_with_worker_binary(root: &Path, worker: &Path, php_version: &str) {
+    write_bundle_files(root, &[], &fs::read(worker).unwrap(), php_version);
 }
 
-fn write_bundle_files(root: &Path, baseline: &[&str], worker: &[u8]) {
+fn write_bundle_files(root: &Path, baseline: &[&str], worker: &[u8], php_version: &str) {
     fs::create_dir_all(root.join("prefix/include/php/main")).unwrap();
     fs::create_dir_all(root.join("prefix/include/php/Zend")).unwrap();
     fs::create_dir_all(root.join("prefix/lib")).unwrap();
@@ -440,7 +442,10 @@ fn write_bundle_files(root: &Path, baseline: &[&str], worker: &[u8]) {
     }
     fs::write(
         root.join("prefix/include/php/main/php_version.h"),
-        b"#define PHP_VERSION \"8.5.12\"\n#define PHP_VERSION_ID 80512\n",
+        format!(
+            "#define PHP_VERSION \"{php_version}\"\n#define PHP_VERSION_ID {}\n",
+            PhpRelease::parse(php_version).unwrap().version_id()
+        ),
     )
     .unwrap();
     fs::write(
@@ -453,7 +458,7 @@ fn write_bundle_files(root: &Path, baseline: &[&str], worker: &[u8]) {
     let archive_digest = format!("{:x}", Sha256::digest(&archive));
     let runtime_target = RuntimeTargetTriple::new(compatible_runtime_target_triple()).unwrap();
     let recipe = RuntimeRecipe::builder(
-        "8.5.12",
+        php_version,
         runtime_target.clone(),
         ExtensionInputs {
             baseline: baseline.iter().map(|name| name.to_string()).collect(),
@@ -478,7 +483,7 @@ fn write_bundle_files(root: &Path, baseline: &[&str], worker: &[u8]) {
         BuiltExtension::builtin(
             extension.name().clone(),
             extension.sources().iter().copied(),
-            Some("8.5.12".to_string()),
+            Some(php_version.to_string()),
         )
         .unwrap()
     }))
@@ -521,8 +526,8 @@ fn write_bundle_files(root: &Path, baseline: &[&str], worker: &[u8]) {
             "directives_sha256": directives_sha256(&directives),
             "platform_inputs": {"compiler_sha256": "", "sdk_sha256": ""},
             "source_inputs": {
-                "php_version": "8.5.12",
-                "php_tarball": "php-8.5.12.tar.xz",
+                "php_version": php_version,
+                "php_tarball": format!("php-{php_version}.tar.xz"),
                 "php_tarball_hash": "fixture-upstream-digest",
                 "patched_files_sha256": "3".repeat(64),
                 "build_lock_sha256": &build_lock_sha256,
@@ -559,6 +564,7 @@ exit "${RIPHT_TEST_PHP_EXIT:-0}"
     );
     let php_digest = format!("{:x}", Sha256::digest(fs::read(root.join("php")).unwrap()));
     let runtime = metadata(
+        php_version,
         &build_lock_sha256,
         &link_plan_digest,
         &worker_digest,

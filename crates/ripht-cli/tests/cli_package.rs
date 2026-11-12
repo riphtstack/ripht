@@ -4,6 +4,8 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
 
+use ripht::execution::PHP_VERSION;
+
 mod support;
 
 use support::{
@@ -296,7 +298,7 @@ fn doctor_json_executes_the_application_probe() {
             app.to_str().unwrap(),
         ])
         .env("RIPHT_SMOKE_RUNTIME_FINGERPRINT", "sha256:runtime")
-        .env("RIPHT_SMOKE_RUNTIME_PHP_VERSION", "8.5.12")
+        .env("RIPHT_SMOKE_RUNTIME_PHP_VERSION", PHP_VERSION)
         .output()
         .unwrap();
 
@@ -335,7 +337,7 @@ fn doctor_uses_project_config_then_environment_then_one_run_flag() {
             .args(["doctor", "--json", "--probe-path", "/missing"])
             .arg(&app)
             .env("RIPHT_SMOKE_RUNTIME_FINGERPRINT", "sha256:runtime")
-            .env("RIPHT_SMOKE_RUNTIME_PHP_VERSION", "8.5.12")
+            .env("RIPHT_SMOKE_RUNTIME_PHP_VERSION", PHP_VERSION)
             .env_remove("RIPHT_APP_PUBLIC")
             .env_remove("RIPHT_APP_FRONT_CONTROLLER")
             .env_remove("RIPHT_RUNTIME_STORE")
@@ -447,7 +449,7 @@ fn doctor_uses_custom_document_root_entry_and_accepts_application_error_status()
             app.to_str().unwrap(),
         ])
         .env("RIPHT_SMOKE_RUNTIME_FINGERPRINT", "sha256:runtime")
-        .env("RIPHT_SMOKE_RUNTIME_PHP_VERSION", "8.5.12")
+        .env("RIPHT_SMOKE_RUNTIME_PHP_VERSION", PHP_VERSION)
         .output()
         .unwrap();
 
@@ -483,7 +485,7 @@ fn doctor_rejects_a_php_status_projection_mismatch() {
             app.to_str().unwrap(),
         ])
         .env("RIPHT_SMOKE_RUNTIME_FINGERPRINT", "sha256:runtime")
-        .env("RIPHT_SMOKE_RUNTIME_PHP_VERSION", "8.5.12")
+        .env("RIPHT_SMOKE_RUNTIME_PHP_VERSION", PHP_VERSION)
         .output()
         .unwrap();
 
