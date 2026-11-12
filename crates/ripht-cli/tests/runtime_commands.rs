@@ -11,6 +11,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
+use ripht::execution::PHP_VERSION;
 use serde_json::Value;
 
 mod support;
@@ -132,14 +133,14 @@ fn bare_runtime_is_show_of_the_current_generation() {
 
     assert_eq!(bare["data"]["generation"]["id"], current.as_str());
     assert_eq!(bare["data"]["generation"]["selected"], true);
-    assert_eq!(bare["data"]["profile"]["php_version"], "8.5.12");
+    assert_eq!(bare["data"]["profile"]["php_version"], PHP_VERSION);
     assert_eq!(bare["data"], show["data"]);
 
     let text = fixture.run(&[]);
 
     assert!(text.status.success());
     assert!(stdout(&text).contains(&format!("generation: {current}\n")));
-    assert!(stdout(&text).contains("PHP 8.5.12"));
+    assert!(stdout(&text).contains(&format!("PHP {PHP_VERSION}")));
 }
 
 #[test]
@@ -419,7 +420,7 @@ fn show_resolves_a_prefix_and_defaults_to_the_current_generation() {
         keys(&by_prefix["data"]),
         BTreeSet::from(["generation", "profile"])
     );
-    assert_eq!(by_prefix["data"]["profile"]["php_version"], "8.5.12");
+    assert_eq!(by_prefix["data"]["profile"]["php_version"], PHP_VERSION);
 
     let by_id = fixture.json("runtime.show", true, &["show", &first]);
     let default = fixture.json("runtime.show", true, &["show"]);

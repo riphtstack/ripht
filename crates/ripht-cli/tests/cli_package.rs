@@ -85,7 +85,7 @@ fn runtime_json_uses_the_versioned_response_envelope() {
 
     assert!(output.status.success());
     let report = json_report(&output, "runtime", true);
-    assert_eq!(report["data"]["profile"]["php_version"], "8.5.12");
+    assert_eq!(report["data"]["profile"]["php_version"], PHP_VERSION);
     assert!(report["error"].is_null());
 }
 
@@ -130,7 +130,9 @@ fn extension_list_renders_the_typed_records() {
     assert!(text.status.success());
     assert_eq!(
         String::from_utf8(text.stdout).unwrap(),
-        "curl (baseline) builtin 8.5.12\nmbstring (baseline) builtin 8.5.12\n"
+        format!(
+            "curl (baseline) builtin {PHP_VERSION}\nmbstring (baseline) builtin {PHP_VERSION}\n"
+        )
     );
 
     let json = Command::new(env!("CARGO_BIN_EXE_ripht"))
@@ -144,7 +146,7 @@ fn extension_list_renders_the_typed_records() {
             "name": "curl",
             "sources": ["baseline"],
             "origin": "builtin",
-            "version": "8.5.12",
+            "version": PHP_VERSION,
             "artifact": null
         })
     );
