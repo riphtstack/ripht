@@ -18,6 +18,8 @@ use serde::Serialize;
 
 mod app;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+mod bundled;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod composer;
 #[cfg(feature = "console")]
 mod console;

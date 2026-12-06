@@ -1078,7 +1078,24 @@ where
     ) -> Result<RuntimeBuildSelection, RuntimeStoreError<E>> {
         #[cfg(unix)]
         {
-            named::select(&self.root, name, expected)
+            named::select(&self.root, name, expected, false).map(|(selection, _)| selection)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (name, expected);
+            Err(unsupported())
+        }
+    }
+
+    /// Sets the default only when no default is recorded, returning whether it changed.
+    pub fn select_named_if_unset(
+        &self,
+        name: &RuntimeBuildName,
+        expected: &RuntimeGenerationId,
+    ) -> Result<bool, RuntimeStoreError<E>> {
+        #[cfg(unix)]
+        {
+            named::select(&self.root, name, expected, true).map(|(_, changed)| changed)
         }
         #[cfg(not(unix))]
         {

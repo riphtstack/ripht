@@ -27,6 +27,7 @@ const ICONV_ROUND_TRIP: &str =
 const SEPARATE_PROCESS_TEST: &str =
     include_str!("../../crates/ripht-cli/tests/fixtures/phpunit/SeparateTest.php");
 const CLOSED_READER_DEADLINE: Duration = Duration::from_secs(10);
+const FIRST_SERVE_DEADLINE: Duration = Duration::from_secs(60);
 const SERVER_DEADLINE: Duration = Duration::from_secs(20);
 const REQUEST_DEADLINE: Duration = Duration::from_secs(5);
 const MACOS_SYSTEM_ICONV: &str = "/usr/lib/libiconv.2.dylib";
@@ -222,7 +223,27 @@ pub(crate) fn run(args: CheckRelease) -> DynResult<()> {
         onboarding(&root, scratch.path(), pin),
     );
 
-    report.finish()
+    let result = report.finish();
+    let cleanup = make_scratch_writable(scratch.path()).and_then(|()| scratch.close());
+    result?;
+    cleanup?;
+    Ok(())
+}
+
+fn make_scratch_writable(directory: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let permissions = directory.metadata()?.permissions().mode();
+    if permissions & 0o200 == 0 {
+        fs::set_permissions(directory, fs::Permissions::from_mode(permissions | 0o200))?;
+    }
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            make_scratch_writable(&entry.path())?;
+        }
+    }
+    Ok(())
 }
 
 fn onboarding(root: &Path, scratch: &Path, pin: &str) -> DynResult<String> {
@@ -266,16 +287,7 @@ echo 'ripht-ready|', PHP_VERSION, '|', (int) extension_loaded('swoole'), '|', (i
         &expected,
     )?;
 
-    let installed = stdout(
-        clean_cli(ripht, home)
-            .current_dir(&app)
-            .args(["add", "--json"])
-            .arg(runtime),
-    )?;
-    let reply: Value = serde_json::from_str(&installed)?;
-    if reply["data"]["name"] != pin {
-        return Err(io::Error::other(format!("ripht add returned {reply}")).into());
-    }
+    readonly_php(ripht, home, pin)?;
     let available = stdout(clean_cli(ripht, home).args(["use", "--json"]))?;
     let reply: Value = serde_json::from_str(&available)?;
     if reply["data"]["source"] != "builtin" || !reply["data"]["default"].is_null() {
@@ -283,9 +295,19 @@ echo 'ripht-ready|', PHP_VERSION, '|', (int) extension_loaded('swoole'), '|', (i
             io::Error::other(format!("ripht use reported an unexpected default: {reply}")).into(),
         );
     }
-    stdout(clean_cli(ripht, home).args(["use", pin, "--global"]))?;
-    check_runtime_profile(ripht, runtime, home, &app, pin)?;
+
     check_http(ripht, home, &app, &expected)?;
+    let active = stdout(clean_cli(ripht, home).args(["use", "--json"]))?;
+    let reply: Value = serde_json::from_str(&active)?;
+    if reply["data"]["source"] != "global"
+        || reply["data"]["default"] != pin
+        || reply["data"]["version"] != pin
+    {
+        return Err(
+            io::Error::other(format!("first use did not select PHP {pin}: {reply}")).into(),
+        );
+    }
+    check_runtime_profile(ripht, runtime, home, &app, pin)?;
 
     let archive = home.join("app.tar");
     stdout(
@@ -301,6 +323,21 @@ echo 'ripht-ready|', PHP_VERSION, '|', (int) extension_loaded('swoole'), '|', (i
     Ok(format!(
         "PHP {pin}, HTTP 200, graceful shutdown and application archive"
     ))
+}
+
+fn readonly_php(ripht: &Path, home: &Path, pin: &str) -> DynResult<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let readonly = home.join("readonly");
+    fs::create_dir(&readonly)?;
+    fs::set_permissions(&readonly, fs::Permissions::from_mode(0o500))?;
+    let result = stdout(clean_cli(ripht, &readonly).args(["run", "-n", "-r", "echo PHP_VERSION;"]));
+    fs::set_permissions(&readonly, fs::Permissions::from_mode(0o700))?;
+    expect(result?, pin)?;
+    if readonly.join(".ripht").exists() {
+        return Err(io::Error::other("ripht run created files in a read-only HOME").into());
+    }
+    Ok(())
 }
 
 fn check_runtime_profile(
@@ -358,7 +395,7 @@ fn check_http(ripht: &Path, home: &Path, app: &Path, expected: &str) -> DynResul
 }
 
 fn read_http(server: &mut ChildGuard, log: &Path, expected: &str) -> DynResult<()> {
-    let deadline = Instant::now() + SERVER_DEADLINE;
+    let deadline = Instant::now() + FIRST_SERVE_DEADLINE;
     let address = loop {
         let contents = fs::read_to_string(log)?;
         if let Some(address) = contents.lines().find_map(ready_address) {
@@ -372,7 +409,7 @@ fn read_http(server: &mut ChildGuard, log: &Path, expected: &str) -> DynResult<(
         }
         if Instant::now() >= deadline {
             return Err(io::Error::other(format!(
-                "ripht serve was not ready after {SERVER_DEADLINE:?}:\n{contents}"
+                "ripht serve was not ready after {FIRST_SERVE_DEADLINE:?}:\n{contents}"
             ))
             .into());
         }

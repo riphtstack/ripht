@@ -1,6 +1,6 @@
 use std::convert::Infallible;
 use std::ffi::{CString, OsString};
-use std::io;
+use std::io::{self, IsTerminal};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -68,7 +68,13 @@ pub(crate) fn enter(arguments: &[OsString]) -> Result<Option<Worker>, Box<Proble
         return Ok(None);
     }
 
-    let Some((app, config_file, overrides)) = application(arguments) else {
+    let Some(Startup {
+        app,
+        config_file,
+        overrides,
+        announce,
+    }) = application(arguments)
+    else {
         return Ok(None);
     };
     let config_file = config_file.as_deref();
@@ -83,6 +89,12 @@ pub(crate) fn enter(arguments: &[OsString]) -> Result<Option<Worker>, Box<Proble
     };
     let selection = select_php(&config)?;
     let lease = match selection {
+        PhpSelection::Builtin { explicit: false } if app.is_some() => {
+            let Some(lease) = crate::bundled::install(&executable, &config, announce)? else {
+                return Ok(None);
+            };
+            lease
+        }
         PhpSelection::Builtin { .. } => return Ok(None),
         PhpSelection::Environment(lease)
         | PhpSelection::Project { build: lease, .. }
@@ -177,27 +189,47 @@ fn exec_worker(
     }
 }
 
-fn application(
-    arguments: &[OsString],
-) -> Option<(Option<PathBuf>, Option<PathBuf>, ConfigOverrides)> {
+struct Startup {
+    app: Option<PathBuf>,
+    config_file: Option<PathBuf>,
+    overrides: ConfigOverrides,
+    announce: bool,
+}
+
+fn application(arguments: &[OsString]) -> Option<Startup> {
     let argv0 = arguments.first()?;
     if run::named_php(argv0) || arguments.get(1).is_some_and(|arg| arg == "run") {
-        return Some((None, None, ConfigOverrides::default()));
+        return Some(Startup {
+            app: None,
+            config_file: None,
+            overrides: ConfigOverrides::default(),
+            announce: false,
+        });
     }
     let cli = Cli::try_parse_from(arguments).ok()?;
-    let (app, overrides) = match cli.command {
+    let (app, overrides, announce) = match cli.command {
         CommandKind::Serve(args) => {
             let overrides = args.config_overrides();
-            (args.app, overrides)
+            let announce = match args.log_format {
+                crate::LogFormat::Compact => true,
+                crate::LogFormat::Auto => io::stderr().is_terminal(),
+                crate::LogFormat::Json => false,
+            };
+            (Some(args.app), overrides, announce)
         }
         CommandKind::Doctor(args) => {
             let overrides = args.config_overrides();
-            (args.app, overrides)
+            (Some(args.app), overrides, !args.json)
         }
-        CommandKind::Run(_) => return Some((None, cli.config, ConfigOverrides::default())),
+        CommandKind::Run(_) => (None, ConfigOverrides::default(), false),
         _ => return None,
     };
-    Some((Some(app), cli.config, overrides))
+    Some(Startup {
+        app,
+        config_file: cli.config,
+        overrides,
+        announce,
+    })
 }
 
 fn invalid_php_config(error: &(dyn std::error::Error + 'static)) -> Box<Problem> {

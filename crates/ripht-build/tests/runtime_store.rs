@@ -188,7 +188,12 @@ fn a_php_branch_resolves_by_release_and_refuses_a_stale_probe() {
 
     let probe = store.acquire_named(&branch).unwrap();
     assert_eq!(probe.generation(), &latest);
-    store.select_named(&branch, probe.generation()).unwrap();
+    assert!(
+        store
+            .select_named_if_unset(&branch, probe.generation())
+            .unwrap()
+    );
+    assert!(!store.select_named_if_unset(&older_name, &older).unwrap());
     assert_eq!(
         store.default_build().unwrap(),
         Some(RuntimeBuildSelection {

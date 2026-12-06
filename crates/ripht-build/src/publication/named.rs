@@ -161,10 +161,19 @@ pub(super) fn select<E>(
     root: &Path,
     name: &RuntimeBuildName,
     expected: &RuntimeGenerationId,
-) -> Result<RuntimeBuildSelection, RuntimeStoreError<E>> {
+    if_unset: bool,
+) -> Result<(RuntimeBuildSelection, bool), RuntimeStoreError<E>> {
     let Some(writer) = RecordWriter::open(root)? else {
         return Err(build_not_found(name));
     };
+    let current = match read_selection(root, &writer.directory) {
+        Ok(current) => current,
+        Err(error) if if_unset => return Err(error.into()),
+        Err(_) => None,
+    };
+    if if_unset && let Some(selection) = current {
+        return Ok((selection, false));
+    }
     let names = read_names(root, &writer.directory)?;
     let (concrete, id) = resolve(&names, name).ok_or_else(|| build_not_found(name))?;
     if id != expected {
@@ -176,15 +185,14 @@ pub(super) fn select<E>(
         name: concrete.clone(),
         generation: id.clone(),
     };
-    if matches!(read_selection(root, &writer.directory), Ok(Some(current)) if current == selection)
-    {
-        return Ok(selection);
+    if current.as_ref() == Some(&selection) {
+        return Ok((selection, false));
     }
     let mut doc = DocumentMut::new();
     doc["name"] = value(selection.name.as_str());
     doc["generation"] = value(selection.generation.as_str());
     writer.replace(SELECTION_FILE, &doc.to_string(), || Ok(()))?;
-    Ok(selection)
+    Ok((selection, true))
 }
 
 pub(super) fn acquire<E>(

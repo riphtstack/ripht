@@ -299,7 +299,7 @@ pub(crate) fn run_ext(args: ExtArgs, config_file: Option<&Path>) -> Result<(), B
                         error.to_string(),
                     )
                 })?;
-            let bundle = load_config_runtime(&config).map_err(|error| {
+            let bundle = load_config_runtime(&config, !args.json).map_err(|error| {
                 command_error(args.json, "ext.list", "runtime_load_failed", None, error)
             })?;
             if args.json {
@@ -352,7 +352,7 @@ pub(crate) fn run_ext(args: ExtArgs, config_file: Option<&Path>) -> Result<(), B
                     error.to_string(),
                 )
             })?;
-            let bundle = load_config_runtime(&config).map_err(|error| {
+            let bundle = load_config_runtime(&config, !args.json).map_err(|error| {
                 command_error(args.json, "ext.check", "runtime_load_failed", None, error)
             })?;
             let report = composer::check(&app, &bundle, args.composer_bin.as_deref(), args.dev);
@@ -361,19 +361,28 @@ pub(crate) fn run_ext(args: ExtArgs, config_file: Option<&Path>) -> Result<(), B
     }
 }
 
-fn load_config_runtime(config: &RiphtConfig) -> Result<RuntimeBundle, String> {
+fn load_config_runtime(config: &RiphtConfig, announce: bool) -> Result<RuntimeBundle, String> {
     use ripht::config::PhpSelection;
 
     let selection = crate::handoff::select_php(config).map_err(|error| error.to_string())?;
     let store = runtime_store_path(config).map_err(|error| error.to_string())?;
-    match selection {
-        PhpSelection::Builtin { .. } => load_current_runtime(&store),
+    let lease = match selection {
+        PhpSelection::Builtin { explicit: false } => {
+            let executable = std::env::current_exe()
+                .and_then(|path| path.canonicalize())
+                .map_err(|error| error.to_string())?;
+            crate::bundled::install(&executable, config, announce)
+                .map_err(|error| error.to_string())?
+        }
+        PhpSelection::Builtin { explicit: true } => None,
         PhpSelection::Environment(lease)
         | PhpSelection::Project { build: lease, .. }
-        | PhpSelection::GlobalDefault(lease) => {
-            RuntimeBundle::load_generation(&store, lease.generation())
-                .map_err(|error| error.to_string())
-        }
+        | PhpSelection::GlobalDefault(lease) => Some(lease),
+    };
+    match lease {
+        Some(lease) => RuntimeBundle::load_generation(&store, lease.generation())
+            .map_err(|error| error.to_string()),
+        None => load_current_runtime(&store),
     }
 }
 
