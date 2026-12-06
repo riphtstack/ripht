@@ -21,6 +21,3 @@ target/
 !CHANGELOG.md
 !/SECURITY.md
 !/crates/ripht-php-sapi/CONTRIBUTING.md
-!/php/ripht-php/CONTRACT.md
-!/php/ripht-php/SURFACE.md
-!/php/ripht-php-console/CONSOLE-SURFACE.md

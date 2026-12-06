@@ -118,7 +118,6 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 unicode-segmentation = "1"
 unicode-width = "0.2"
 windows-sys = "0.61.2"
-zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
 
 # A runtime bundle load digests the whole worker executable, the `ripht` binary
 # itself in tests. Unoptimized and without CPU SHA instructions, SHA-256 takes

@@ -1,8 +1,8 @@
 name: Release
 
-# Checks a `ripht` tarball per platform and PHP branch and both Composer
-# packages. A public version tag creates a draft prerelease with the packages
-# and source archives. A branch push or a dry-run dispatch only checks them.
+# Checks a `ripht` tarball per platform and PHP branch. A public version tag
+# creates a draft prerelease with the tarballs and source archives. A branch
+# push or a dry-run dispatch checks the tarballs.
 
 on:
   push:
@@ -115,50 +115,9 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
-  composer:
-    runs-on: ubuntu-22.04
-    timeout-minutes: 20
-    steps:
-      - name: Check out source
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-        with:
-          persist-credentials: false
-
-      - name: Install Rust 1.96
-        run: rustup toolchain install 1.96.0 --profile minimal && rustup default 1.96.0
-
-      - name: Install PHP and Composer
-        uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
-        with:
-          php-version: "8.5"
-          extensions: mbstring, zip
-          tools: composer:2.11.2
-          coverage: none
-
-      - name: Package and verify the Composer archives
-        run: |
-          version=$(cargo pkgid -p ripht-cli | sed -E 's/.*[#@]//')
-          source=$(git rev-parse HEAD)
-          cargo xtask package-beta --version "$version" --output "$RUNNER_TEMP/composer"
-          (
-            cd "$RUNNER_TEMP/composer"
-            sha256sum -c SHA256SUMS
-            test -f "ripht-php-$version.zip"
-            test -f "ripht-php-console-$version.zip"
-            jq -e --arg sha "$source" '.source_commit == $sha and .rust_git_revision == $sha' manifest.json
-          )
-          cargo xtask check-beta --dist "$RUNNER_TEMP/composer" --composer "$(command -v composer)"
-
-      - name: Upload the Composer archives
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: ripht-composer
-          path: ${{ runner.temp }}/composer/*
-          if-no-files-found: error
-
   release:
     if: startsWith(github.ref, 'refs/tags/v') && !inputs.dry_run && !github.event.repository.private
-    needs: [ci, tarball, composer]
+    needs: [ci, tarball]
     runs-on: ubuntu-22.04
     timeout-minutes: 20
     permissions:

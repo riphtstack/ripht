@@ -648,16 +648,6 @@ A commit that is not released yet is a Git dependency on its full 40-character r
 ripht = { git = "https://github.com/riphtstack/ripht", rev = "<40-character revision>" }
 ```
 
-Release preparation builds the two PHP archives, their checksums, and a `manifest.json` that
-records the Rust revision (`rust_git_revision`) from a clean tree. Two new or empty output directories against the same revision must be byte-identical:
-
-```bash
-cargo xtask package-beta --version 0.3.0-beta.1 --output target/ripht-beta-a
-cargo xtask package-beta --version 0.3.0-beta.1 --output target/ripht-beta-b
-cmp target/ripht-beta-a/ripht-php-0.3.0-beta.1.zip target/ripht-beta-b/ripht-php-0.3.0-beta.1.zip
-cmp target/ripht-beta-a/ripht-php-console-0.3.0-beta.1.zip target/ripht-beta-b/ripht-php-console-0.3.0-beta.1.zip
-```
-
 Install the CLI; the installed binary is named `ripht`:
 
 ```bash

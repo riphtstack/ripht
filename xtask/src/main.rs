@@ -21,9 +21,7 @@ use clap::{Args, Parser, Subcommand};
 use ripht_php_protocol::WorkerResponseFrame;
 use serde::Deserialize;
 
-mod beta_package;
 mod nginx_proxy;
-mod php_runtime;
 mod php_security_floor;
 mod prefix_check;
 mod provider_rebuild;
@@ -71,10 +69,6 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Task {
-    /// Build deterministic source-pinned PHP beta archives.
-    PackageBeta(beta_package::PackageBeta),
-    /// Install the staged PHP beta archives in clean Composer projects.
-    CheckBeta(beta_package::CheckBeta),
     /// Refuse a PHP prefix holding GNU libiconv or code for a newer macOS than its target.
     CheckPrefix(prefix_check::CheckPrefix),
     /// Check a packaged release tarball the way its users run it.
@@ -85,8 +79,6 @@ enum Task {
     FinishHttp(FinishHttp),
     /// Prove Ripht lifecycle behavior through an isolated nginx reverse proxy.
     NginxProxy(NginxProxy),
-    /// Build the PHP packages' runtime binaries and fixture copies.
-    PhpRuntime(php_runtime::PhpRuntime),
     /// Compare the PHP security floor and pins with PHP's newest releases.
     PhpSecurityFloor(php_security_floor::PhpSecurityFloor),
     /// Package a built `ripht` and its PHP prefix as a release tarball.
@@ -233,14 +225,11 @@ fn main() {
 
 fn run(cli: Cli) -> DynResult<()> {
     match cli.command {
-        Task::PackageBeta(args) => beta_package::run(args),
-        Task::CheckBeta(args) => beta_package::check(args),
         Task::CheckPrefix(args) => prefix_check::run(args),
         Task::CheckRelease(args) => release_check::run(args),
         Task::CheckWorkspace => run_check_workspace(),
         Task::FinishHttp(args) => run_finish_http(args),
         Task::NginxProxy(args) => nginx_proxy::run(args),
-        Task::PhpRuntime(args) => php_runtime::run(args),
         Task::PhpSecurityFloor(args) => php_security_floor::run(args),
         Task::PackageRelease(args) => release_package::run(args),
         Task::RebuildStaticPhpCliProvider(args) => provider_rebuild::run(args),

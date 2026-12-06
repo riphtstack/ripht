@@ -1,10 +1,9 @@
 //! `ripht run` under SIGINT and SIGTERM: a script that does not take the signal
 //! exits by it at once, with the standard descriptors blocking again; a script
 //! that takes it with `pcntl_signal` keeps it; processes the script starts keep
-//! the default dispositions. A `Ripht\Runtime\Runtime` subscribes to the
-//! `"signals"` endpoint: the first signal unwinds it through its `onReap` hooks
-//! and the process still exits by the signal; a second signal, or a run that
-//! does not end within the bound, forces the exit.
+//! the default dispositions. A subscriber to the `"signals"` endpoint can
+//! clean up after reading the first signal. The process still exits by the
+//! signal. A second signal or an expired cleanup deadline forces the exit.
 //!
 //! Each case waits for the script to print `READY` on stderr before signalling,
 //! so the signal lands while PHP runs. A process that exits by a signal shows
@@ -16,7 +15,7 @@ use std::fs;
 use std::io::{self, BufRead, BufReader, Read, pipe};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::process::ExitStatusExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, ChildStderr, Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::thread;
@@ -494,18 +493,24 @@ fn a_pcntl_fork_child_signal_does_not_force_the_parent() {
     );
 }
 
-/// Opens the `"signals"` endpoint, reads its `subscribed` frame, and prints
-/// `READY`; `$signals` is its handle.
-const SUBSCRIBE: &str = r#"<?php
+// Consume the subscription acknowledgement before the test sends a signal.
+const OPEN_SIGNAL_ENDPOINT: &str = r#"<?php
+    declare(strict_types=1);
+
     $signals = ripht_duplex_open('signals')['handle'];
-    ripht_fd_arm($signals, true, false);
+    ripht_fd_arm($signals, readable: true, writable: false);
     ripht_fd_poll(10_000_000_000);
     ripht_fd_read($signals, 4096);
-    fwrite(STDERR, "READY\n");
 "#;
 
 fn subscribed(rest: &str) -> TempDir {
-    application(&format!("{SUBSCRIBE}{rest}"))
+    signal_fixture("", rest)
+}
+
+fn signal_fixture(setup: &str, body: &str) -> TempDir {
+    application(&format!(
+        "{OPEN_SIGNAL_ENDPOINT}\n{setup}\nfwrite(STDERR, \"READY\\n\");\n{body}"
+    ))
 }
 
 fn spawn_quiet_stdout(application: &Path) -> (Child, thread::JoinHandle<Vec<u8>>) {
@@ -795,77 +800,198 @@ fn a_process_run_child_gets_no_live_signal_subscription() {
     assert_no_live_subscription(&json_line(&output.stdout, "CHILD:"));
 }
 
-/// The repository's `Ripht\` library sources.
-fn ripht_php_sources() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../php/ripht-php/src")
-        .canonicalize()
-        .expect("the ripht-php sources exist")
-}
+const WAIT_FOR_SIGNAL: &str = r#"
+    function waitForSignal(int $signals, ?int $timeout): int
+    {
+        $waits = 0;
+        do {
+            $ready = ripht_fd_poll($timeout);
+            ++$waits;
+            if ($ready['ok'] !== true) {
+                throw new RuntimeException('Signal poll failed');
+            }
+        } while ($ready['events'] === []);
 
-/// `text` as a single-quoted PHP string literal.
-fn php_string(text: &str) -> String {
-    format!("'{}'", text.replace('\\', "\\\\").replace('\'', "\\'"))
-}
+        $read = ripht_fd_read($signals, 4096);
+        $frameHeaderLength = 4;
+        $frame = json_decode(substr($read['data'], $frameHeaderLength), associative: true);
+        if (($frame['kind'] ?? null) !== 'signal') {
+            throw new RuntimeException('Expected a signal frame');
+        }
 
-/// An application whose `main.php` runs `body` with the `Ripht\` library loaded:
-/// a hand-written `vendor/autoload.php` maps the namespace onto the repository's
-/// sources, so no Composer install is involved.
-fn runtime_application(body: &str) -> TempDir {
-    let root = application(&format!(
-        "<?php\nrequire __DIR__ . '/vendor/autoload.php';\n{body}"
-    ));
-    let sources = ripht_php_sources();
-    let sources = sources
-        .to_str()
-        .expect("the ripht-php sources path is UTF-8");
-
-    fs::create_dir(root.path().join("vendor")).expect("create vendor");
-    fs::write(
-        root.path().join("vendor/autoload.php"),
-        format!(
-            r#"<?php
-                spl_autoload_register(static function (string $class): void {{
-                    if (str_starts_with($class, 'Ripht\\')) {{
-                        require {} . '/' . str_replace('\\', '/', substr($class, 6)) . '.php';
-                    }}
-                }});
-            "#,
-            php_string(sources)
-        ),
-    )
-    .expect("write vendor/autoload.php");
-
-    root
-}
-
-/// The line a forced exit writes, whichever signal forced it.
-const FORCED_EXIT_LINE: &str = "exiting without PHP shutdown";
-
-/// A child parked on a 30 s timer whose `onReap` prints `REAPED`, under a main
-/// parked on its own 30 s timer.
-const PARKED_CHILD_WITH_REAP: &str = r#"
-    new Ripht\Runtime\Runtime()->run(static function (Ripht\Contract\Context $c): void {
-        $c->spawn(static function (Ripht\Contract\Context $child): void {
-            $child->onReap(static function (): void {
-                fwrite(STDERR, "REAPED\n");
-            });
-            Ripht\Time::sleep(30.0);
-        });
-        Ripht\Time::sleep(0.01);
-        fwrite(STDERR, "READY\n");
-        Ripht\Time::sleep(30.0);
-    });
+        return $waits;
+    }
 "#;
 
-/// Signals a Runtime whose child registered `onReap`, and checks the run
-/// unwound cooperatively and exited by the signal.
-fn assert_cooperative_unwind(signal: libc::c_int) {
-    let application = runtime_application(PARKED_CHILD_WITH_REAP);
+fn cancellation_fixture(timeout: &str, setup: &str, cleanup: &str) -> TempDir {
+    signal_fixture(
+        &format!("{WAIT_FOR_SIGNAL}{setup}"),
+        &format!(
+            r#"
+            $child = new Fiber(static function (): void {{
+                try {{
+                    Fiber::suspend();
+                }} finally {{
+                    {cleanup}
+                }}
+            }});
+            $child->start();
+            $waits = waitForSignal($signals, {timeout});
+            $child->resume();
+            fwrite(STDERR, "CLEANUP:root\n");
+            fwrite(STDERR, "WAITS:{{$waits}}\n");
+            "#
+        ),
+    )
+}
+
+const CHILD_CLEANUP: &str = r#"fwrite(STDERR, "CLEANUP:child\n");"#;
+const TIMED_WAIT: &str = "30_000_000_000";
+
+fn signal_fixture_and_wait(application: &Path, signal: libc::c_int, idle: Duration) -> Exited {
+    let (mut child, _stdout) = spawn_quiet_stdout(application);
+    let stderr = child.stderr.take().expect("stderr pipe");
+    let stderr = await_ready(&mut child, stderr);
+
+    thread::sleep(idle);
+
+    signal_and_wait(&mut child, signal, stderr)
+}
+
+fn assert_cooperative_exit(exited: &Exited, signal: libc::c_int) {
+    let stderr = text(&exited.stderr);
+
+    assert_eq!(
+        exited.status.signal(),
+        Some(signal),
+        "{:?}; stderr {stderr}",
+        exited.status
+    );
+    assert!(
+        exited.after_signal < Duration::from_secs(2),
+        "exit took {:?}",
+        exited.after_signal
+    );
+    assert!(
+        !stderr.contains(FORCED_EXIT_NOTICE),
+        "a cooperative exit was forced: {stderr}"
+    );
+}
+
+fn assert_cleanup_order(exited: &Exited, signal: libc::c_int) {
+    assert_cooperative_exit(exited, signal);
+    let stderr = text(&exited.stderr);
+
+    assert_eq!(
+        stderr
+            .lines()
+            .filter(|line| line.starts_with("CLEANUP:"))
+            .collect::<Vec<_>>(),
+        ["CLEANUP:child", "CLEANUP:root"],
+        "{stderr}"
+    );
+}
+
+#[test]
+fn sigterm_reaches_a_subscriber_waiting_with_a_timeout() {
+    let application = cancellation_fixture(TIMED_WAIT, "", CHILD_CLEANUP);
+    let exited = signal_fixture_and_wait(application.path(), libc::SIGTERM, Duration::ZERO);
+
+    assert_cleanup_order(&exited, libc::SIGTERM);
+}
+
+#[test]
+fn sigint_reaches_a_subscriber_waiting_with_a_timeout() {
+    let application = cancellation_fixture(TIMED_WAIT, "", CHILD_CLEANUP);
+    let exited = signal_fixture_and_wait(application.path(), libc::SIGINT, Duration::ZERO);
+
+    assert_cleanup_order(&exited, libc::SIGINT);
+}
+
+#[test]
+fn stdout_is_blocking_after_a_cooperative_signal_exit() {
+    let application = cancellation_fixture(TIMED_WAIT, "ripht_std_stream(1);", CHILD_CLEANUP);
+    let (_reader, writer) = pipe().expect("stdout pipe");
+    let held = writer.try_clone().expect("hold the pipe's write end");
+    let mut child = ripht_run(application.path())
+        .stdin(Stdio::null())
+        .stdout(writer)
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("ripht run starts");
+    let stderr = child.stderr.take().expect("stderr pipe");
+    let stderr = await_ready(&mut child, stderr);
+    assert_ne!(
+        open_file_flags(&held).expect("stdout flags") & libc::O_NONBLOCK,
+        0
+    );
+
+    let exited = signal_and_wait(&mut child, libc::SIGTERM, stderr);
+
+    assert_cleanup_order(&exited, libc::SIGTERM);
+    assert_eq!(
+        open_file_flags(&held).expect("stdout flags") & libc::O_NONBLOCK,
+        0
+    );
+}
+
+#[test]
+fn a_busy_subscriber_restores_stdout_flags_on_forced_exit() {
+    let application = signal_fixture("ripht_std_stream(1);", "while (true) {}");
+    let (_reader, writer) = pipe().expect("stdout pipe");
+    let held = writer.try_clone().expect("hold the pipe's write end");
+    let mut child = ripht_run(application.path())
+        .stdin(Stdio::null())
+        .stdout(writer)
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("ripht run starts");
+    let stderr = child.stderr.take().expect("stderr pipe");
+    let stderr = await_ready(&mut child, stderr);
+    assert_ne!(
+        open_file_flags(&held).expect("stdout flags") & libc::O_NONBLOCK,
+        0
+    );
+
+    let exited = signal_and_wait(&mut child, libc::SIGTERM, stderr);
+    let stderr = text(&exited.stderr);
+
+    assert_eq!(
+        exited.status.signal(),
+        Some(libc::SIGTERM),
+        "{:?}; stderr {stderr}",
+        exited.status
+    );
+    assert!(
+        (Duration::from_millis(1900)..Duration::from_millis(1900) + FORCED_EXIT_BOUND)
+            .contains(&exited.after_signal),
+        "forced exit took {:?}",
+        exited.after_signal
+    );
+    assert!(!stderr.contains(FORCED_EXIT_NOTICE), "{stderr}");
+    assert_eq!(
+        open_file_flags(&held).expect("stdout flags") & libc::O_NONBLOCK,
+        0
+    );
+}
+
+fn assert_second_signal_forces_cleanup(timeout: &str, signal: libc::c_int) {
+    let application = cancellation_fixture(
+        timeout,
+        "",
+        r#"
+        fwrite(STDERR, "CLEANUP:busy\n");
+        while (true) {
+            usleep(1_000);
+        }
+    "#,
+    );
     let (mut child, _stdout) = spawn_quiet_stdout(application.path());
     let stderr = child.stderr.take().expect("stderr pipe");
     let stderr = await_ready(&mut child, stderr);
 
+    send(&child, signal);
+    stderr.await_line("CLEANUP:busy", Duration::from_secs(1));
     let exited = signal_and_wait(&mut child, signal, stderr);
     let stderr = text(&exited.stderr);
 
@@ -876,401 +1002,119 @@ fn assert_cooperative_unwind(signal: libc::c_int) {
         exited.status
     );
     assert!(
-        exited.after_signal < Duration::from_secs(2),
-        "exit took {:?}",
-        exited.after_signal
-    );
-    assert!(
-        stderr.lines().any(|line| line == "REAPED"),
-        "the child's onReap did not run: {stderr}"
-    );
-    assert!(
-        !stderr.contains(FORCED_EXIT_LINE),
-        "a cooperative exit was forced: {stderr}"
-    );
-}
-
-#[test]
-fn sigterm_cancels_the_runtime_and_exits_by_the_signal_after_on_reap() {
-    assert_cooperative_unwind(libc::SIGTERM);
-}
-
-#[test]
-fn sigint_exits_by_sigint_after_the_same_unwind() {
-    assert_cooperative_unwind(libc::SIGINT);
-}
-
-/// Stdout is a pipe the test also holds; the script adopts it before the
-/// Runtime parks, and the cooperative exit leaves it blocking again.
-#[test]
-fn std_flags_are_blocking_after_a_cooperative_signal_exit() {
-    let application =
-        runtime_application(&format!("ripht_std_stream(1);\n{PARKED_CHILD_WITH_REAP}"));
-    let (_reader, writer) = pipe().expect("stdout pipe");
-    let held = writer.try_clone().expect("hold the pipe's write end");
-    let mut child = ripht_run(application.path())
-        .stdin(Stdio::null())
-        .stdout(writer)
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("ripht run starts");
-    let stderr = child.stderr.take().expect("stderr pipe");
-    let stderr = await_ready(&mut child, stderr);
-
-    let exited = signal_and_wait(&mut child, libc::SIGTERM, stderr);
-    let flags = open_file_flags(&held).expect("F_GETFL on the held write end");
-    let stderr = text(&exited.stderr);
-
-    assert_eq!(
-        exited.status.signal(),
-        Some(libc::SIGTERM),
-        "{:?}; stderr {stderr}",
-        exited.status
-    );
-    assert!(
-        !stderr.contains(FORCED_EXIT_LINE),
-        "the exit was forced: {stderr}"
-    );
-    assert_eq!(
-        flags & libc::O_NONBLOCK,
-        0,
-        "stdout's open-file description is still non-blocking after a cooperative exit"
-    );
-}
-
-/// The Runtime is subscribed, but its main never yields to the loop, so the
-/// frame is never read and the bound forces the exit.
-#[test]
-fn a_runtime_busy_loop_is_forced_within_the_bound() {
-    let application = runtime_application(
-        r#"
-        ripht_std_stream(1);
-        new Ripht\Runtime\Runtime()->run(static function (): void {
-            fwrite(STDERR, "READY\n");
-            while (true) {
-            }
-        });
-        "#,
-    );
-    let (_reader, writer) = pipe().expect("stdout pipe");
-    let held = writer.try_clone().expect("hold the pipe's write end");
-    let mut child = ripht_run(application.path())
-        .stdin(Stdio::null())
-        .stdout(writer)
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("ripht run starts");
-    let stderr = child.stderr.take().expect("stderr pipe");
-    let stderr = await_ready(&mut child, stderr);
-
-    let exited = signal_and_wait(&mut child, libc::SIGTERM, stderr);
-    let flags = open_file_flags(&held).expect("F_GETFL on the held write end");
-    let stderr = text(&exited.stderr);
-
-    assert_eq!(
-        exited.status.signal(),
-        Some(libc::SIGTERM),
-        "{:?}; stderr {stderr}",
-        exited.status
-    );
-    assert!(
-        exited.after_signal >= Duration::from_millis(1900),
-        "forced before the bound, so the Runtime never subscribed: {:?}",
-        exited.after_signal
-    );
-    assert!(
-        exited.after_signal < Duration::from_millis(1900) + FORCED_EXIT_BOUND,
-        "exit took {:?}",
-        exited.after_signal
-    );
-    // php ends silently on the signal, and so does a forced exit.
-    assert!(!stderr.contains(FORCED_EXIT_LINE), "{stderr}");
-    assert_eq!(
-        flags & libc::O_NONBLOCK,
-        0,
-        "stdout's open-file description is still non-blocking after a forced exit"
-    );
-}
-
-/// The first SIGINT cancels the Runtime into a child's `onReap` that keeps
-/// PHP busy for ten seconds; the second forces the exit at once.
-#[test]
-fn a_second_signal_forces_at_once_through_the_runtime() {
-    let application = runtime_application(
-        r#"
-        new Ripht\Runtime\Runtime()->run(static function (Ripht\Contract\Context $c): void {
-            $c->spawn(static function (Ripht\Contract\Context $child): void {
-                $child->onReap(static function (): void {
-                    fwrite(STDERR, "REAPING\n");
-                    $until = hrtime(true) + 10_000_000_000;
-                    while (hrtime(true) < $until) {
-                        usleep(1_000);
-                    }
-                });
-                Ripht\Time::sleep(30.0);
-            });
-            Ripht\Time::sleep(0.01);
-            fwrite(STDERR, "READY\n");
-            Ripht\Time::sleep(30.0);
-        });
-        "#,
-    );
-    let (mut child, _stdout) = spawn_quiet_stdout(application.path());
-    let stderr = child.stderr.take().expect("stderr pipe");
-    let stderr = await_ready(&mut child, stderr);
-
-    send(&child, libc::SIGINT);
-    stderr.await_line("REAPING", Duration::from_secs(1));
-
-    let exited = signal_and_wait(&mut child, libc::SIGINT, stderr);
-    let stderr = text(&exited.stderr);
-
-    assert_eq!(
-        exited.status.signal(),
-        Some(libc::SIGINT),
-        "{:?}; stderr {stderr}",
-        exited.status
-    );
-    assert!(
         exited.after_signal < Duration::from_secs(1),
-        "the second signal waited on the reap hook: {:?}",
+        "the second signal took {:?}",
         exited.after_signal
     );
-    // php ends silently on the signal, and so does a forced exit.
-    assert!(!stderr.contains(FORCED_EXIT_LINE), "{stderr}");
+    assert!(!stderr.contains("CLEANUP:root"), "{stderr}");
+    assert!(!stderr.contains(FORCED_EXIT_NOTICE), "{stderr}");
 }
 
-/// A root that holds with `Context::awaitCancel` under a child that holds too, both with
-/// `onReap` hooks that print their own name, so a test reads the order they ran in.
-const HOLDING_ROOT_AND_CHILD: &str = r#"
-    new Ripht\Runtime\Runtime()->run(static function (Ripht\Contract\Context $c): void {
-        $scheduler = Ripht\Runtime\Scheduler::current();
-        $c->onReap(static function () use ($scheduler): void {
-            fwrite(STDERR, "REAPED:root\n");
-            fwrite(STDERR, "WAITS:" . $scheduler->diagnostics()->waits . "\n");
-        });
-        $c->spawn(static function (Ripht\Contract\Context $child): void {
-            $child->onReap(static function (): void {
-                fwrite(STDERR, "REAPED:child\n");
-            });
-            $child->awaitCancel();
-        });
-        Ripht\Time::sleep(0.01);
-        fwrite(STDERR, "READY\n");
-        $c->awaitCancel();
-    });
-"#;
-
-/// Runs [`HOLDING_ROOT_AND_CHILD`], lets the hold sit for `idle`, signals it, and
-/// returns what it exited with.
-fn signal_a_hold(signal: libc::c_int, idle: Duration) -> Exited {
-    let application = runtime_application(HOLDING_ROOT_AND_CHILD);
-    let (mut child, _stdout) = spawn_quiet_stdout(application.path());
-    let stderr = child.stderr.take().expect("stderr pipe");
-    let stderr = await_ready(&mut child, stderr);
-
-    thread::sleep(idle);
-
-    signal_and_wait(&mut child, signal, stderr)
+#[test]
+fn a_second_signal_interrupts_cleanup_after_a_timed_wait() {
+    assert_second_signal_forces_cleanup(TIMED_WAIT, libc::SIGINT);
 }
 
-fn assert_hold_unwound(exited: &Exited, signal: libc::c_int) {
+#[test]
+fn sigterm_releases_an_indefinite_wait() {
+    let application = cancellation_fixture("null", "", CHILD_CLEANUP);
+    let exited = signal_fixture_and_wait(
+        application.path(),
+        libc::SIGTERM,
+        Duration::from_millis(100),
+    );
+
+    assert_cleanup_order(&exited, libc::SIGTERM);
+}
+
+#[test]
+fn sigint_releases_an_indefinite_wait() {
+    let application = cancellation_fixture("null", "", CHILD_CLEANUP);
+    let exited =
+        signal_fixture_and_wait(application.path(), libc::SIGINT, Duration::from_millis(100));
+
+    assert_cleanup_order(&exited, libc::SIGINT);
+}
+
+#[test]
+fn an_idle_indefinite_wait_does_not_poll_repeatedly() {
+    let application = cancellation_fixture("null", "", CHILD_CLEANUP);
+    let exited = signal_fixture_and_wait(application.path(), libc::SIGTERM, Duration::from_secs(2));
+
+    assert_cleanup_order(&exited, libc::SIGTERM);
     let stderr = text(&exited.stderr);
-
-    assert_eq!(
-        exited.status.signal(),
-        Some(signal),
-        "{:?}; stderr {stderr}",
-        exited.status
-    );
-    assert!(
-        exited.after_signal < Duration::from_secs(2),
-        "exit took {:?}",
-        exited.after_signal
-    );
-    assert_eq!(
-        stderr
-            .lines()
-            .filter(|line| line.starts_with("REAPED:"))
-            .collect::<Vec<_>>(),
-        ["REAPED:child", "REAPED:root"],
-        "every stop hook runs once, the child's before the root's: {stderr}"
-    );
-    assert!(
-        !stderr.contains(FORCED_EXIT_LINE),
-        "a cooperative exit was forced: {stderr}"
-    );
-}
-
-/// The loop turns that waited between entering the hold and the root's `onReap`.
-fn waits(exited: &Exited) -> u32 {
-    text(&exited.stderr)
+    let waits: u32 = stderr
         .lines()
         .find_map(|line| line.strip_prefix("WAITS:"))
-        .and_then(|count| count.trim().parse().ok())
-        .expect("the root's onReap printed its WAITS line")
-}
+        .and_then(|count| count.parse().ok())
+        .expect("the fixture prints its wait count");
 
-#[test]
-fn sigterm_ends_a_hold_by_the_signal_after_every_stop_hook() {
-    assert_hold_unwound(
-        &signal_a_hold(libc::SIGTERM, Duration::from_millis(100)),
-        libc::SIGTERM,
-    );
-}
-
-#[test]
-fn sigint_ends_a_hold_by_the_signal_after_every_stop_hook() {
-    assert_hold_unwound(
-        &signal_a_hold(libc::SIGINT, Duration::from_millis(100)),
-        libc::SIGINT,
-    );
-}
-
-/// Two seconds of hold: a timer used as a keep-alive would turn the loop every time
-/// it fired; the hold blocks once and the signal is the only other turn.
-#[test]
-fn an_idle_hold_does_not_turn_the_loop() {
-    let exited = signal_a_hold(libc::SIGTERM, Duration::from_secs(2));
-
-    assert_hold_unwound(&exited, libc::SIGTERM);
     assert!(
-        waits(&exited) <= 4,
-        "the loop waited {} times across a two second hold",
-        waits(&exited)
+        (1..=4).contains(&waits),
+        "{waits} calls across a two second hold"
     );
 }
 
-/// The first SIGTERM unwinds into a stop hook that keeps PHP busy; the second signal
-/// forces the exit at once, as it does for a run that is not holding.
 #[test]
-fn a_second_signal_forces_a_hold_at_once() {
-    let application = runtime_application(
-        r#"
-        new Ripht\Runtime\Runtime()->run(static function (Ripht\Contract\Context $c): void {
-            $c->spawn(static function (Ripht\Contract\Context $child): void {
-                $child->onReap(static function (): void {
-                    fwrite(STDERR, "REAPING\n");
-                    $until = hrtime(true) + 10_000_000_000;
-                    while (hrtime(true) < $until) {
-                        usleep(1_000);
-                    }
-                });
-                $child->awaitCancel();
-            });
-            Ripht\Time::sleep(0.01);
-            fwrite(STDERR, "READY\n");
-            $c->awaitCancel();
-        });
-        "#,
-    );
-    let (mut child, _stdout) = spawn_quiet_stdout(application.path());
-    let stderr = child.stderr.take().expect("stderr pipe");
-    let stderr = await_ready(&mut child, stderr);
-
-    send(&child, libc::SIGTERM);
-    stderr.await_line("REAPING", Duration::from_secs(1));
-
-    let exited = signal_and_wait(&mut child, libc::SIGTERM, stderr);
-    let stderr = text(&exited.stderr);
-
-    assert_eq!(
-        exited.status.signal(),
-        Some(libc::SIGTERM),
-        "{:?}; stderr {stderr}",
-        exited.status
-    );
-    assert!(
-        exited.after_signal < Duration::from_secs(1),
-        "the second signal waited on the stop hook: {:?}",
-        exited.after_signal
-    );
-    // php ends silently on the signal, and so does a forced exit.
-    assert!(!stderr.contains(FORCED_EXIT_LINE), "{stderr}");
+fn a_second_signal_interrupts_cleanup_after_an_indefinite_wait() {
+    assert_second_signal_forces_cleanup("null", libc::SIGTERM);
 }
 
-/// A signal from another process lands anywhere relative to the hold: before the
-/// fiber parks, between registering the park and blocking, or while blocked. Every
-/// one must release it.
 #[test]
-fn a_sigterm_at_any_moment_releases_the_hold() {
-    let application = runtime_application(
+fn a_sigterm_before_or_during_a_wait_reaches_the_subscriber() {
+    let application = signal_fixture(
+        WAIT_FOR_SIGNAL,
         r#"
-        new Ripht\Runtime\Runtime()->run(static function (Ripht\Contract\Context $c): void {
-            fwrite(STDERR, "READY\n");
-            $c->awaitCancel();
-        });
-        "#,
+        usleep(20_000);
+        waitForSignal($signals, null);
+        fwrite(STDERR, "RECEIVED\n");
+    "#,
     );
     let mut state = 0x2545_f491_u32;
 
     for round in 0..40 {
         state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
         let delay = Duration::from_micros(u64::from(state >> 16) % 40_000);
-        let (mut child, _stdout) = spawn_quiet_stdout(application.path());
-        let stderr = child.stderr.take().expect("stderr pipe");
-        let stderr = await_ready(&mut child, stderr);
+        let exited = signal_fixture_and_wait(application.path(), libc::SIGTERM, delay);
 
-        thread::sleep(delay);
-
-        let exited = signal_and_wait(&mut child, libc::SIGTERM, stderr);
-        let stderr = text(&exited.stderr);
-
-        assert_eq!(
-            exited.status.signal(),
-            Some(libc::SIGTERM),
-            "round {round}, delay {delay:?}: {:?}; stderr {stderr}",
-            exited.status
-        );
+        assert_cooperative_exit(&exited, libc::SIGTERM);
         assert!(
-            exited.after_signal < Duration::from_secs(2),
-            "round {round}, delay {delay:?}: exit took {:?}",
-            exited.after_signal
-        );
-        assert!(
-            !stderr.contains(FORCED_EXIT_LINE),
-            "round {round}, delay {delay:?}: forced: {stderr}"
+            text(&exited.stderr).lines().any(|line| line == "RECEIVED"),
+            "round {round}, delay {delay:?}: {}",
+            text(&exited.stderr)
         );
     }
 }
 
-/// `ripht_fd_poll` is not clamped to `max_execution_time`. Where PHP arms the limit
-/// against wall-clock time (Apple Silicon) its timer keeps counting while the loop blocks,
-/// so a script that sets a limit has its hold ended by PHP's fatal error, exit 124, with no
-/// stop hook run; elsewhere PHP counts CPU time, which a held request does not use. A host
-/// that runs a daemon hold leaves the limit 0.
+// Apple Silicon PHP counts wall time even while the native poll blocks.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[test]
-fn a_time_limit_ends_a_hold_by_exit_124() {
-    let application = runtime_application(
+fn a_php_time_limit_ends_an_indefinite_wait_by_exit_124() {
+    let application = signal_fixture(
+        "set_time_limit(2);",
         r#"
-        set_time_limit(2);
-        new Ripht\Runtime\Runtime()->run(static function (Ripht\Contract\Context $c): void {
-            $c->onReap(static function (): void {
-                fwrite(STDERR, "REAPED:root\n");
-            });
-            fwrite(STDERR, "READY\n");
-            $c->awaitCancel();
-        });
-        "#,
+        try {
+            ripht_fd_poll(timeout_ns: null);
+        } finally {
+            fwrite(STDERR, "CLEANUP:root\n");
+        }
+    "#,
     );
+    let started = Instant::now();
     let (mut child, _stdout) = spawn_quiet_stdout(application.path());
     let stderr = child.stderr.take().expect("stderr pipe");
     let stderr = await_ready(&mut child, stderr);
-    let started = Instant::now();
+
     let status = wait_bounded(&mut child);
     let elapsed = started.elapsed();
     let stderr = text(&stderr.drain.join().expect("stderr reader"));
 
     assert_eq!(status.code(), Some(124), "{status:?}; stderr {stderr}");
     assert!(
-        elapsed >= Duration::from_secs(2) && elapsed < Duration::from_secs(12),
-        "the hold ended after {elapsed:?}"
+        (Duration::from_secs(2)..Duration::from_secs(12)).contains(&elapsed),
+        "{elapsed:?}"
     );
-    assert!(
-        !stderr.contains("REAPED:root"),
-        "a stop hook ran after the fatal error: {stderr}"
-    );
+    assert!(!stderr.contains("CLEANUP:root"), "{stderr}");
 }
 
 /// A SIGINT the process inherited as ignored stays ignored, as `php` leaves it:
