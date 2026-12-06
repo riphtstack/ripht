@@ -94,6 +94,98 @@ fn runtime_store_flag_is_in_long_help_only() {
 }
 
 #[test]
+fn bare_command_groups_show_the_commands_they_accept() {
+    for (args, expected) in [
+        (&[][..], "serve"),
+        (&["app"][..], "unpack"),
+        (&["ext"][..], "check"),
+        (&["runtime"][..], "show"),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_ripht"))
+            .args(args)
+            .output()
+            .unwrap();
+
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains("Commands:"), "{stderr}");
+        assert!(stderr.contains(expected), "{stderr}");
+    }
+}
+
+#[test]
+fn usage_explains_typos_and_bad_values_without_debug() {
+    for (args, fragments) in [
+        (&["serv"][..], &["Did you mean 'serve'?"][..]),
+        (
+            &["serve", "--workerz", "2"][..],
+            &["Did you mean '--workers'?", "next: ripht serve --help"][..],
+        ),
+        (
+            &["--config", "doctor", "serve", "--workers", "abc"][..],
+            &["'abc'", "invalid digit", "next: ripht serve --help"][..],
+        ),
+        (
+            &["serve", "--log-format", "xml"][..],
+            &["'xml'", "expected one of: auto, compact, json"][..],
+        ),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_ripht"))
+            .args(args)
+            .env_remove("RIPHT_DEBUG")
+            .output()
+            .unwrap();
+
+        assert_eq!(output.status.code(), Some(2));
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        for fragment in fragments {
+            assert!(stderr.contains(fragment), "{args:?}: {stderr}");
+        }
+    }
+}
+
+#[test]
+fn a_usage_error_in_json_mode_uses_the_problem_contract() {
+    let output = Command::new(env!("CARGO_BIN_EXE_ripht"))
+        .args(["runtime", "--json", "build"])
+        .env_remove("RIPHT_DEBUG")
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stderr.is_empty(), "{:?}", output.stderr);
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["schema"], "ripht.cli");
+    assert_eq!(report["schema_version"], 2);
+    assert_eq!(report["command"], "cli");
+    assert_eq!(report["ok"], false);
+    assert_eq!(report["error"]["code"], "usage_invalid");
+    assert_eq!(report["error"]["source"], "ripht");
+    assert_eq!(
+        report["error"]["next"],
+        serde_json::json!(["ripht", "runtime", "build", "--help"])
+    );
+    assert!(report["error"]["detail"].is_null());
+}
+
+#[test]
+fn a_usage_error_explains_the_problem_and_shows_the_next_command() {
+    let output = Command::new(env!("CARGO_BIN_EXE_ripht"))
+        .arg("no-such-command")
+        .env_remove("RIPHT_DEBUG")
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("no-such-command"), "{stderr}");
+    assert!(stderr.contains("next: ripht --help"), "{stderr}");
+    assert!(!stderr.contains("Usage:"), "{stderr}");
+}
+
+#[test]
 fn version_surface_is_stable() {
     let output = Command::new(env!("CARGO_BIN_EXE_ripht"))
         .arg("--version")

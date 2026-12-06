@@ -377,6 +377,10 @@ pub(super) fn execute_arguments(
 /// and messages come in php's order: the document root, the address, then
 /// the listener.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+#[allow(
+    clippy::disallowed_macros,
+    reason = "The development server writes PHP-compatible diagnostics"
+)]
 fn serve_development(
     address: &OsStr,
     document_root: Option<&OsStr>,

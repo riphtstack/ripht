@@ -240,6 +240,38 @@ pub enum ConfigError {
     },
 }
 
+impl ConfigError {
+    /// Every stable error code returned by this type.
+    pub const ALL_CODES: &[&'static str] = &[
+        "config_directory_unavailable",
+        "config_file_unreadable",
+        "config_toml_invalid",
+        "config_key_unknown",
+        "config_section_invalid",
+        "config_value_invalid",
+        "config_environment_duplicate",
+        "config_front_controller_outside_public",
+        "config_scripts_conflict",
+        "config_path_not_portable",
+    ];
+
+    /// Returns the stable code used by Ripht diagnostics.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Directory { .. } => "config_directory_unavailable",
+            Self::ReadFile { .. } => "config_file_unreadable",
+            Self::MalformedFile { .. } => "config_toml_invalid",
+            Self::UnknownKey { .. } => "config_key_unknown",
+            Self::InvalidSection { .. } => "config_section_invalid",
+            Self::InvalidValue { .. } => "config_value_invalid",
+            Self::DuplicateEnvironment { .. } => "config_environment_duplicate",
+            Self::FrontControllerOutsidePublic { .. } => "config_front_controller_outside_public",
+            Self::ConflictingScripts => "config_scripts_conflict",
+            Self::NotPortable { .. } => "config_path_not_portable",
+        }
+    }
+}
+
 /// A directory required to resolve configuration.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ConfigDirectory {

@@ -123,7 +123,7 @@ fn flip_content_without_unfreezing(file: &Path) {
 }
 
 #[test]
-fn bare_runtime_is_show_of_the_current_generation() {
+fn runtime_with_shared_flags_shows_the_current_generation() {
     let fixture = Fixture::new();
     let current = fixture.current("a");
     fixture.unselected("b");

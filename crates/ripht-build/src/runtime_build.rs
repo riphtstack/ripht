@@ -335,6 +335,16 @@ pub enum RuntimeBuildError<E> {
 }
 
 impl RuntimeAssemblyError {
+    /// Every stable error code returned by this type.
+    pub const ALL_CODES: &[&'static str] = &[
+        "license_invalid",
+        "prefix_invalid",
+        "provider_output_invalid",
+        "recipe_invalid",
+        "runtime_build_failed",
+        "worker_invalid",
+    ];
+
     /// The stable snake_case code `ripht` emits as `error.code`.
     pub fn code(&self) -> &'static str {
         match self {

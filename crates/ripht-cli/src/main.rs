@@ -5,10 +5,14 @@
 //! Linux only; elsewhere they parse as usual and refuse with the
 //! `unsupported_platform` error.
 
+#![deny(clippy::disallowed_macros)]
+
 use std::error::Error;
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use clap::error::ErrorKind;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use ripht::advanced::extension::EngineProcess;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -23,10 +27,13 @@ mod console;
 mod engine;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod host_commands;
+mod problem;
 mod run;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod runtime;
 mod runtime_args;
+
+use problem::Problem;
 
 const DEFAULT_PROBE_PATH: &str = "/";
 
@@ -37,7 +44,12 @@ static ALLOCATOR: ripht::alloc::CountingAllocator<std::alloc::System> =
     ripht::alloc::CountingAllocator::new(std::alloc::System);
 
 #[derive(Debug, Parser)]
-#[command(name = "ripht", version, about = "PHP-first application host")]
+#[command(
+    name = "ripht",
+    version,
+    about = "PHP-first application host",
+    arg_required_else_help = true
+)]
 struct Cli {
     /// Configuration file; otherwise discover ripht.toml for this command.
     #[arg(long, global = true, value_name = "PATH")]
@@ -63,7 +75,7 @@ enum CommandKind {
     )]
     Runtime(Box<runtime_args::RuntimeArgs>),
     /// Build or unpack a PHP application bundle.
-    #[command(subcommand)]
+    #[command(subcommand, arg_required_else_help = true)]
     #[cfg_attr(
         not(any(target_os = "macos", target_os = "linux")),
         allow(dead_code, reason = "application bundles require macOS or Linux"),
@@ -148,6 +160,7 @@ enum LogFormat {
 }
 
 #[derive(Debug, Args)]
+#[command(arg_required_else_help = true)]
 struct ExtArgs {
     #[command(subcommand)]
     command: ExtCommand,
@@ -243,13 +256,13 @@ const CLI_SCHEMA: &str = "ripht.cli";
 const CLI_SCHEMA_VERSION: u32 = 1;
 
 #[derive(Debug, Serialize)]
-struct CliResponse<T> {
+struct CliResponse<T, E = CliResponseError> {
     schema: &'static str,
     schema_version: u32,
     command: &'static str,
     ok: bool,
     data: Option<T>,
-    error: Option<CliResponseError>,
+    error: Option<E>,
 }
 
 #[derive(Debug, Serialize)]
@@ -286,14 +299,18 @@ fn main() -> ExitCode {
     {
         Ok(process) => process,
         Err(error) => {
-            eprintln!("error: {error}");
+            Problem::startup(error.as_ref()).print_stderr();
 
-            return ExitCode::from(1);
+            return ExitCode::FAILURE;
         }
     };
 
     if ripht::is_worker_process() {
-        let code = exit_code(serve_as_worker(&process).map(|()| ExitCode::SUCCESS));
+        let code = exit_code(
+            serve_as_worker(&process)
+                .map(|()| ExitCode::SUCCESS)
+                .map_err(php_diagnostic),
+        );
 
         drop(process);
 
@@ -329,9 +346,9 @@ fn main() -> ExitCode {
     {
         Ok(process) => process,
         Err(error) => {
-            eprintln!("error: {error}");
+            Problem::startup(error.as_ref()).print_stderr();
 
-            return ExitCode::from(1);
+            return ExitCode::FAILURE;
         }
     };
 
@@ -371,16 +388,71 @@ fn dispatch(process: &EngineProcess) -> Result<ExitCode, Box<dyn Error>> {
     if let Some(argv0) = arguments.first()
         && run::named_php(argv0)
     {
-        return run::execute_arguments(&arguments[1..], run::Invocation::Php(argv0), process);
+        return run::execute_arguments(&arguments[1..], run::Invocation::Php(argv0), process)
+            .map_err(php_diagnostic);
     }
     if arguments.get(1).is_some_and(|command| command == "run") {
         return run::execute_arguments(
             &arguments[2..],
             run::Invocation::Run(&arguments[0]),
             process,
-        );
+        )
+        .map_err(php_diagnostic);
     }
-    run(Cli::parse_from(arguments), process)
+
+    match Cli::try_parse_from(&arguments) {
+        Ok(cli) => run(cli, process),
+        Err(error)
+            if matches!(
+                error.kind(),
+                ErrorKind::DisplayHelp
+                    | ErrorKind::DisplayVersion
+                    | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+            ) =>
+        {
+            error.print()?;
+            Ok(ExitCode::from(error.exit_code() as u8))
+        }
+        Err(error) => {
+            let problem = Problem::usage(&error, &arguments);
+            if problem::json_requested(&arguments) {
+                let response = CliResponse {
+                    schema: CLI_SCHEMA,
+                    schema_version: 2,
+                    command: "cli",
+                    ok: false,
+                    data: None::<()>,
+                    error: Some(problem.json()),
+                };
+                let mut stdout = io::stdout().lock();
+                serde_json::to_writer_pretty(&mut stdout, &response)?;
+                writeln!(stdout)?;
+            } else {
+                problem.print_stderr();
+            }
+
+            Ok(ExitCode::from(2))
+        }
+    }
+}
+
+#[derive(Debug)]
+struct PhpDiagnostic(Box<dyn Error>);
+
+impl std::fmt::Display for PhpDiagnostic {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, formatter)
+    }
+}
+
+impl Error for PhpDiagnostic {}
+
+fn php_diagnostic(error: Box<dyn Error>) -> Box<dyn Error> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if error.is::<run::SignalExit>() {
+        return error;
+    }
+    Box::new(PhpDiagnostic(error))
 }
 
 fn exit_code(outcome: Result<ExitCode, Box<dyn Error>>) -> ExitCode {
@@ -394,10 +466,21 @@ fn exit_code(outcome: Result<ExitCode, Box<dyn Error>>) -> ExitCode {
             #[cfg(not(any(target_os = "macos", target_os = "linux")))]
             let serve_rendered = false;
 
-            if !serve_rendered && error.downcast_ref::<JsonAlreadyRendered>().is_none() {
-                eprintln!("error: {error}");
+            if serve_rendered || error.is::<JsonAlreadyRendered>() {
+                return ExitCode::FAILURE;
             }
-            ExitCode::from(1)
+            if let Some(diagnostic) = error.downcast_ref::<PhpDiagnostic>() {
+                let _ = writeln!(io::stderr().lock(), "error: {diagnostic}");
+            } else if let Some(problem) = error.downcast_ref::<Problem>() {
+                problem.print_stderr();
+            } else if let Some(problem) = Problem::from_library(error.as_ref()) {
+                problem.print_stderr();
+            } else {
+                Problem::unexplained(error.as_ref(), problem::enabled("RIPHT_STRICT_ERRORS"))
+                    .print_stderr();
+            }
+
+            ExitCode::FAILURE
         }
     }
 }
@@ -408,12 +491,19 @@ fn run(cli: Cli, process: &EngineProcess) -> Result<ExitCode, Box<dyn Error>> {
     let extensions = process.registered();
 
     match cli.command {
-        CommandKind::Run(args) => run::execute(args, config_file, process),
+        CommandKind::Run(args) => run::execute(args, config_file, process).map_err(php_diagnostic),
         CommandKind::Serve(args) => host_commands::serve(args, config_file, extensions),
         CommandKind::Runtime(args) => {
             runtime::execute(*args, config_file).map(|()| ExitCode::SUCCESS)
         }
-        CommandKind::App(command) => command.execute().map(|()| ExitCode::SUCCESS),
+        CommandKind::App(command) => {
+            command
+                .execute()
+                .map(|()| ExitCode::SUCCESS)
+                .map_err(|error| {
+                    Box::<dyn Error>::from(Problem::reported("app_failed", error.to_string()))
+                })
+        }
         CommandKind::Ext(args) => {
             host_commands::run_ext(args, config_file).map(|()| ExitCode::SUCCESS)
         }
@@ -426,10 +516,15 @@ fn run(cli: Cli, process: &EngineProcess) -> Result<ExitCode, Box<dyn Error>> {
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn run(cli: Cli, process: &EngineProcess) -> Result<ExitCode, Box<dyn Error>> {
     match cli.command {
-        CommandKind::Run(args) => run::execute(args, cli.config.as_deref(), process),
+        CommandKind::Run(args) => {
+            run::execute(args, cli.config.as_deref(), process).map_err(php_diagnostic)
+        }
         CommandKind::Serve(_) => Err(unsupported_command(false, "serve")),
         CommandKind::Runtime(args) => Err(unsupported_command(args.json, args.label())),
-        CommandKind::App(_) => Err("`ripht app` requires macOS or Linux".into()),
+        CommandKind::App(_) => Err(Box::new(Problem::reported(
+            "unsupported_platform",
+            "`ripht app` requires macOS or Linux",
+        ))),
         CommandKind::Ext(args) => Err(match args.command {
             ExtCommand::List(args) => unsupported_command(args.json, "ext.list"),
             ExtCommand::Check(args) => unsupported_command(args.json, "ext.check"),
@@ -486,7 +581,7 @@ fn command_error(
     message: String,
 ) -> Box<dyn Error> {
     if !json {
-        return message.into();
+        return Box::new(Problem::reported(code, message));
     }
 
     match emit_json_response(

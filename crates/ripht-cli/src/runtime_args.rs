@@ -18,12 +18,12 @@ use clap::{Args, Subcommand};
 ///
 /// `--runtime-store` and `--json` are `global = true`, so they are valid before
 /// and after the subcommand: `ripht runtime --json show` and
-/// `ripht runtime show --json` are the same command. A bare `ripht runtime`
-/// takes both flags and is `ripht runtime show` for the current generation, so
-/// they cannot live only on the leaves without refusing `ripht runtime --json`.
+/// `ripht runtime show --json` are the same command. `ripht runtime --json`
+/// shows the current generation.
 /// `ripht ext` declares its flags on each leaf and refuses them before the
 /// subcommand (`ripht ext --json check` is an error).
 #[derive(Debug, Args)]
+#[command(arg_required_else_help = true)]
 pub(crate) struct RuntimeArgs {
     /// Runtime store directory.
     #[arg(long, global = true, hide_short_help = true)]

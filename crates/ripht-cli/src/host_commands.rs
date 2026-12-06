@@ -26,6 +26,7 @@ use serde::Serialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tracing_subscriber::EnvFilter;
 
+use crate::problem::Problem;
 use crate::{
     CliResponseError, DoctorArgs, ExtArgs, ExtCommand, JsonAlreadyRendered, LogFormat, ServeArgs,
     command_error, composer, emit_json_response,
@@ -493,7 +494,10 @@ pub(crate) fn run_doctor(
         }
         details.push(profile_message(bundle.metadata()));
         details.push("runtime doctor found unsatisfied requirements".to_string());
-        return Err(details.join("\n").into());
+        return Err(Box::new(Problem::reported(
+            "doctor_check_failed",
+            details.join("\n"),
+        )));
     }
     Ok(())
 }
@@ -518,7 +522,10 @@ fn doctor_preflight_error(
             Err(render_error) => render_error,
         };
     }
-    format!("runtime doctor {phase} preflight failed: {error}").into()
+    Box::new(Problem::reported(
+        "preflight_failed",
+        format!("runtime doctor {phase} preflight failed: {error}"),
+    ))
 }
 
 /// Runs `ripht serve`, reporting a failure through the logger it installs.
@@ -527,7 +534,8 @@ pub(crate) fn serve(
     config_file: Option<&Path>,
     extensions: &RegisteredExtensions,
 ) -> Result<ExitCode, Box<dyn Error>> {
-    init_observability(args.log_format, args.log_level.as_deref())?;
+    init_observability(args.log_format, args.log_level.as_deref())
+        .map_err(|error| Problem::reported("logging_invalid", error.to_string()))?;
 
     match run_serve(args, config_file, extensions) {
         Ok(()) => Ok(ExitCode::SUCCESS),
@@ -1106,7 +1114,10 @@ fn render_composer_check(
     } else if report.is_satisfied() {
         println!("ok: Composer platform check {}", report.summary());
     } else {
-        return Err(composer_failure_message(report).into());
+        return Err(Box::new(Problem::reported(
+            "composer_check_failed",
+            composer_failure_message(report),
+        )));
     }
 
     Ok(())

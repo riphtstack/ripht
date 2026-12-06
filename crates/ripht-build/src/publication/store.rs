@@ -674,6 +674,26 @@ pub enum RuntimeStoreError<E> {
 }
 
 impl<E> RuntimeStoreError<E> {
+    /// Every stable error code returned by this type.
+    pub const ALL_CODES: &[&'static str] = &[
+        "build_changed",
+        "build_is_default",
+        "build_name_reserved",
+        "build_name_taken",
+        "build_not_found",
+        "current_unusable",
+        "runtime_identity_mismatch",
+        "runtime_invalid",
+        "runtime_not_found",
+        "runtime_not_ready",
+        "runtime_tree_invalid",
+        "selector_ambiguous",
+        "selector_invalid",
+        "store_busy",
+        "store_failed",
+        "store_unsupported",
+    ];
+
     /// The stable snake_case code `ripht` emits as `error.code`.
     pub fn code(&self) -> &'static str {
         match self {

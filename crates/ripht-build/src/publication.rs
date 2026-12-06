@@ -316,6 +316,9 @@ pub enum RuntimePublicationStoreError {
 }
 
 impl RuntimePublicationStoreError {
+    /// Every stable error code returned by this type.
+    pub const ALL_CODES: &[&'static str] = &["store_busy", "store_failed"];
+
     /// The stable snake_case code `ripht` emits as `error.code`.
     pub fn code(&self) -> &'static str {
         match self {

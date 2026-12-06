@@ -223,8 +223,20 @@ fn runtime_inspection_flags_are_rejected_before_provider_execution() {
             .unwrap();
 
         assert_eq!(output.status.code(), Some(2), "{args:?}");
-        assert!(output.stdout.is_empty());
-        assert!(String::from_utf8_lossy(&output.stderr).contains("required arguments"));
+        if args.contains(&"--json") {
+            assert!(output.stderr.is_empty());
+            let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(report["error"]["code"], "usage_invalid");
+            assert!(
+                report["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("required arguments")
+            );
+        } else {
+            assert!(output.stdout.is_empty());
+            assert!(String::from_utf8_lossy(&output.stderr).contains("required arguments"));
+        }
     }
 }
 

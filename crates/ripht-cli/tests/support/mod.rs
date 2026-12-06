@@ -47,6 +47,10 @@ impl TempDirectory {
 }
 
 impl Drop for TempDirectory {
+    #[allow(
+        clippy::disallowed_macros,
+        reason = "Test fixture reports cleanup failures"
+    )]
     fn drop(&mut self) {
         let Err(error) =
             make_directories_writable(&self.0).and_then(|()| fs::remove_dir_all(&self.0))
@@ -119,6 +123,10 @@ fn on_path(path: &OsStr, name: &str) -> Option<PathBuf> {
 ///
 /// When nothing was found and `required`, a comma-separated list of tool
 /// names, names `name`.
+#[allow(
+    clippy::disallowed_macros,
+    reason = "Test fixture reports unavailable test tools"
+)]
 fn found_or_required(
     found: Option<PathBuf>,
     required: &str,

@@ -23,6 +23,7 @@ use ripht::runtime::RuntimeProfileMetadata;
 use serde::Serialize;
 
 use crate::host_commands::{profile_message, resolve_config, runtime_store_path};
+use crate::problem::Problem;
 use crate::runtime_args::{RuntimeArgs, RuntimeCommand};
 use crate::{CliResponseError, JsonAlreadyRendered, command_error, emit_json_response};
 
@@ -217,7 +218,7 @@ impl Session {
         println!("{text}");
 
         match failure {
-            Some(message) => Err(message.into()),
+            Some(message) => Err(Box::new(Problem::reported("verification_failed", message))),
             None => Ok(()),
         }
     }

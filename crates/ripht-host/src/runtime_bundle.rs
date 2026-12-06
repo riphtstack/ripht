@@ -929,6 +929,57 @@ pub enum RuntimeBundleError {
     Runtime(RuntimeError),
 }
 
+impl RuntimeBundleError {
+    /// Every stable error code returned by this type.
+    pub const ALL_CODES: &[&'static str] = &[
+        "runtime_file_unavailable",
+        "runtime_manifest_invalid",
+        "runtime_identity_mismatch",
+        "runtime_licenses_invalid",
+        "runtime_link_plan_invalid",
+        "runtime_artifact_invalid",
+        "runtime_lease_failed",
+        "runtime_changed",
+        "runtime_target_mismatch",
+        "runtime_host_unsupported",
+        "runtime_php_unsupported",
+        "runtime_worker_failed",
+    ];
+
+    /// Returns the stable code used by Ripht diagnostics.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Io { .. } | Self::NotDirectory(_) => "runtime_file_unavailable",
+            Self::InvalidUtf8 { .. }
+            | Self::Metadata(_)
+            | Self::Recipe(_)
+            | Self::BuildLock(_)
+            | Self::Licenses(_) => "runtime_manifest_invalid",
+            Self::BuildIdentity(_) | Self::PublicationIdentity(_) | Self::DigestMismatch { .. } => {
+                "runtime_identity_mismatch"
+            }
+            Self::LicenseBundle(_) => "runtime_licenses_invalid",
+            Self::LinkPlanSourceMismatch { .. }
+            | Self::UnexpectedLinkPlanSource { .. }
+            | Self::MissingLinkPlanDigest
+            | Self::UnexpectedLinkPlanDigest
+            | Self::IncompletePrefix(_)
+            | Self::InvalidLinkPlan { .. } => "runtime_link_plan_invalid",
+            Self::NotFile { .. }
+            | Self::SymlinkArtifact { .. }
+            | Self::UnsafeFileIdentity { .. }
+            | Self::NotExecutable(_)
+            | Self::ArtifactEscapes { .. } => "runtime_artifact_invalid",
+            Self::Lease(_) => "runtime_lease_failed",
+            Self::GenerationChanged(_) => "runtime_changed",
+            Self::TargetMismatch { .. } => "runtime_target_mismatch",
+            Self::UnsupportedHost { .. } => "runtime_host_unsupported",
+            Self::UnsupportedSapi | Self::UnsupportedThreadModel => "runtime_php_unsupported",
+            Self::Runtime(_) => "runtime_worker_failed",
+        }
+    }
+}
+
 impl fmt::Display for RuntimeBundleError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
