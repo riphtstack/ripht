@@ -192,7 +192,7 @@ pub(crate) fn run(args: PackageRelease) -> DynResult<()> {
     };
     require_empty(&args.output)?;
 
-    let sources = regular_files(&args.artifact.join("sources"))?;
+    let sources = source_assets(&args.artifact.join("sources"), &release.php_version)?;
     let binary = fs::read(&args.binary)?;
     let mut entries = entries(
         &release,
@@ -387,6 +387,16 @@ pub(crate) fn regular_files(directory: &Path) -> DynResult<Vec<(String, Vec<u8>)
     }
     files.sort_by(|left, right| left.0.cmp(&right.0));
     Ok(files)
+}
+
+fn source_assets(directory: &Path, php_version: &str) -> DynResult<Vec<(String, Vec<u8>)>> {
+    let mut sources = regular_files(directory)?;
+    for (name, _) in &mut sources {
+        if let Some(extension) = name.strip_prefix("php-src.") {
+            *name = format!("php-{php_version}.{extension}");
+        }
+    }
+    Ok(sources)
 }
 
 /// The NOTICE text: Ripht's own licenses and the files under each, the
@@ -1004,6 +1014,20 @@ mod tests {
             &regular_files(&artifact.join("sources")).unwrap(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn php_sources_have_distinct_asset_names_across_versions() {
+        let sources = tempfile::tempdir().unwrap();
+        fs::write(sources.path().join("php-src.tar.gz"), b"php source").unwrap();
+
+        for version in ["8.4.28", "8.5.13", "8.6.0"] {
+            let assets = source_assets(sources.path(), version).unwrap();
+            assert_eq!(
+                assets,
+                vec![(format!("php-{version}.tar.gz"), b"php source".to_vec())]
+            );
+        }
     }
 
     #[test]
