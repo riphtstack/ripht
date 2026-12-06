@@ -339,11 +339,12 @@ fn doctor_uses_project_config_then_environment_then_one_run_flag() {
     let store = temp.path().join("runtime/default");
     install_current_generation(&store, write_bundle);
 
-    let app = temp.path().join("app");
+    let project = temp.path().join("project");
+    let app = project.join("app");
     fs::create_dir_all(app.join("web")).unwrap();
     fs::write(app.join("web/app.php"), "<?php echo 'ok';").unwrap();
     fs::write(
-        app.join("ripht.toml"),
+        project.join("ripht.toml"),
         "[app]\npublic = \"web\"\nfront_controller = \"web/app.php\"\n[runtime]\nstore = \"../runtime/default\"\n[serve]\naddress = \"127.0.0.1:0\"\nworkers = 1\n",
     )
     .unwrap();
@@ -351,12 +352,15 @@ fn doctor_uses_project_config_then_environment_then_one_run_flag() {
     let probe = |environment_entry: Option<&str>, flag_entry: Option<&str>, success: bool| {
         let mut command = Command::new(env!("CARGO_BIN_EXE_ripht"));
         command
+            .env("HOME", temp.path())
+            .current_dir(temp.path())
             .args(["doctor", "--json", "--probe-path", "/missing"])
             .arg(&app)
             .env("RIPHT_SMOKE_RUNTIME_FINGERPRINT", "sha256:runtime")
             .env("RIPHT_SMOKE_RUNTIME_PHP_VERSION", PHP_VERSION)
             .env_remove("RIPHT_APP_PUBLIC")
             .env_remove("RIPHT_APP_FRONT_CONTROLLER")
+            .env_remove("RIPHT_PHP_BUILD")
             .env_remove("RIPHT_RUNTIME_STORE")
             .env_remove("RIPHT_SERVE_ADDRESS")
             .env_remove("RIPHT_SERVE_WORKERS");

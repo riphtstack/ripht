@@ -11,6 +11,10 @@ use std::path::{Component, Path, PathBuf};
 use thiserror::Error;
 use toml_edit::{Document, Item, Table, Value};
 
+mod selection;
+
+pub use selection::PhpSelection;
+
 /// One setting accepted by `ripht.toml`.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum ConfigKey {
@@ -20,6 +24,8 @@ pub enum ConfigKey {
     FrontController,
     /// The runtime bundle directory.
     RuntimeStore,
+    /// The PHP build pinned by the project.
+    PhpBuild,
     /// The listening address.
     Address,
     /// The number of PHP workers.
@@ -288,6 +294,7 @@ pub struct RiphtConfig {
     public: Setting<PathBuf>,
     front_controller: Setting<PathBuf>,
     runtime_store: Setting<PathBuf>,
+    php_build: Setting<Option<String>>,
     runtime_store_path: PathBuf,
     address: Setting<String>,
     workers: Setting<NonZeroU32>,
@@ -302,6 +309,7 @@ impl fmt::Debug for RiphtConfig {
             .field("public", &self.public.origin)
             .field("front_controller", &self.front_controller.origin)
             .field("runtime_store", &self.runtime_store.origin)
+            .field("php_build", &self.php_build.origin)
             .field("address", &self.address.origin)
             .field("workers", &self.workers.origin)
             .field("trace_include", &self.trace_include.origin)
@@ -368,6 +376,7 @@ impl RiphtConfig {
             ConfigKey::Public => &self.public.origin,
             ConfigKey::FrontController => &self.front_controller.origin,
             ConfigKey::RuntimeStore => &self.runtime_store.origin,
+            ConfigKey::PhpBuild => &self.php_build.origin,
             ConfigKey::Address => &self.address.origin,
             ConfigKey::Workers => &self.workers.origin,
             ConfigKey::TraceInclude => &self.trace_include.origin,
@@ -384,7 +393,7 @@ impl RiphtConfig {
         let trace_include = toml_string_array(&self.trace_include.value);
         let trace_exclude = toml_string_array(&self.trace_exclude.value);
 
-        Ok(format!(
+        let mut config = format!(
             "[app]\npublic = {}\nfront_controller = {}\n\n[runtime]\nstore = {}\n\n[serve]\naddress = {}\nworkers = {}\n\n[serve.trace]\ninclude = {}\nexclude = {}\n",
             Value::from(public),
             Value::from(front_controller),
@@ -393,7 +402,14 @@ impl RiphtConfig {
             self.workers.value,
             trace_include,
             trace_exclude,
-        ))
+        );
+        if let Some(build) = &self.php_build.value {
+            config.push_str(&format!(
+                "\n[php]\nbuild = {}\n",
+                Value::from(build.as_str())
+            ));
+        }
+        Ok(config)
     }
 }
 
@@ -402,6 +418,7 @@ pub struct ConfigBuilder {
     app_root: PathBuf,
     invocation_dir: PathBuf,
     config_file: Option<PathBuf>,
+    config_search_home: Option<PathBuf>,
     environment: Vec<(OsString, OsString)>,
     cli: ConfigOverrides,
     builder: ConfigOverrides,
@@ -414,6 +431,7 @@ impl ConfigBuilder {
             app_root: app_root.into(),
             invocation_dir: invocation_dir.into(),
             config_file: None,
+            config_search_home: None,
             environment: Vec::new(),
             cli: ConfigOverrides::default(),
             builder: ConfigOverrides::default(),
@@ -423,6 +441,12 @@ impl ConfigBuilder {
     /// Selects a required file relative to the invocation directory; `None` discovers an optional file.
     pub fn config_file(mut self, path: Option<PathBuf>) -> Self {
         self.config_file = path;
+        self
+    }
+
+    /// Includes parent directories through `home` when the application is inside it.
+    pub fn discover_ancestor_config(mut self, home: Option<PathBuf>) -> Self {
+        self.config_search_home = home;
         self
     }
 
@@ -451,26 +475,13 @@ impl ConfigBuilder {
             &resolve_from(&invocation_dir, &self.app_root),
             ConfigDirectory::Application,
         )?;
-        let path = self
-            .config_file
-            .as_ref()
-            .map(|path| resolve_from(&invocation_dir, path))
-            .unwrap_or_else(|| app_root.join("ripht.toml"));
+        let path = match &self.config_file {
+            Some(path) => Some(resolve_from(&invocation_dir, path)),
+            None => discover_config_file(&app_root, self.config_search_home.as_deref())?,
+        };
 
         let mut settings = Settings::default();
-        let has_file = match fs::symlink_metadata(&path) {
-            Ok(_) => true,
-            Err(error) if error.kind() == io::ErrorKind::NotFound && self.config_file.is_none() => {
-                false
-            }
-            Err(error) => {
-                return Err(ConfigError::ReadFile {
-                    file: path,
-                    reason: error.kind(),
-                });
-            }
-        };
-        if has_file {
+        if let Some(path) = path {
             let contents = fs::read_to_string(&path).map_err(|error| ConfigError::ReadFile {
                 file: path.clone(),
                 reason: error.kind(),
@@ -504,6 +515,7 @@ impl ConfigBuilder {
             public: settings.public,
             front_controller: settings.front_controller,
             runtime_store: settings.runtime_store,
+            php_build: settings.php_build,
             runtime_store_path,
             address: settings.address,
             workers: settings.workers,
@@ -517,6 +529,7 @@ struct Settings {
     public: Setting<PathBuf>,
     front_controller: Setting<PathBuf>,
     runtime_store: Setting<PathBuf>,
+    php_build: Setting<Option<String>>,
     address: Setting<String>,
     workers: Setting<NonZeroU32>,
     trace_include: Setting<Vec<String>>,
@@ -529,6 +542,7 @@ impl Default for Settings {
             public: Setting::new(PathBuf::from("public")),
             front_controller: Setting::new(PathBuf::from("public/index.php")),
             runtime_store: Setting::new(PathBuf::from(".ripht/runtime/default")),
+            php_build: Setting::new(None),
             address: Setting::new(String::from("127.0.0.1:8080")),
             workers: Setting::new(NonZeroU32::MIN),
             trace_include: Setting::new(Vec::new()),
@@ -545,6 +559,7 @@ impl Settings {
                 FileValue::Public(value) => self.set_public(value, site)?,
                 FileValue::FrontController(value) => self.set_front_controller(value, site)?,
                 FileValue::RuntimeStore(value) => self.set_runtime_store(value, site)?,
+                FileValue::PhpBuild(value) => self.php_build.replace(Some(value), site),
                 FileValue::Address(value) => self.set_address(value, site)?,
                 FileValue::Workers(value) => self.set_workers(value, site)?,
                 FileValue::TraceInclude(value) => self.set_trace_include(value, site)?,
@@ -575,6 +590,7 @@ impl Settings {
                     self.set_front_controller(PathBuf::from(value), site)?
                 }
                 ConfigKey::RuntimeStore => self.set_runtime_store(PathBuf::from(value), site)?,
+                ConfigKey::PhpBuild => unreachable!("PHP selection resolves its own override"),
                 ConfigKey::Address => {
                     self.set_address(os_string(value, ConfigKey::Address, &site)?, site)?
                 }
@@ -744,6 +760,7 @@ enum FileValue {
     Public(PathBuf),
     FrontController(PathBuf),
     RuntimeStore(PathBuf),
+    PhpBuild(String),
     Address(String),
     Workers(u32),
     TraceInclude(Vec<String>),
@@ -758,7 +775,7 @@ fn parse_file(contents: &str, path: &Path) -> Result<Vec<FileSetting>, ConfigErr
         })?;
     let mut settings = Vec::new();
     for (section, item) in document.iter() {
-        if !matches!(section, "app" | "runtime" | "serve") {
+        if !matches!(section, "app" | "php" | "runtime" | "serve") {
             return Err(ConfigError::UnknownKey {
                 file: path.to_path_buf(),
                 location: key_location(document.as_table(), section, contents),
@@ -799,6 +816,7 @@ fn parse_section(
             ("app", "public") => ConfigKey::Public,
             ("app", "front_controller") => ConfigKey::FrontController,
             ("runtime", "store") => ConfigKey::RuntimeStore,
+            ("php", "build") => ConfigKey::PhpBuild,
             ("serve", "address") => ConfigKey::Address,
             ("serve", "workers") => ConfigKey::Workers,
             _ => {
@@ -816,6 +834,13 @@ fn parse_section(
             }
             ConfigKey::RuntimeStore => {
                 FileValue::RuntimeStore(PathBuf::from(string_item(item, key, &source)?))
+            }
+            ConfigKey::PhpBuild => {
+                let build = string_item(item, key, &source)?;
+                if build.trim().is_empty() || build == "builtin" {
+                    return Err(invalid(key, &source));
+                }
+                FileValue::PhpBuild(build.to_owned())
             }
             ConfigKey::Address => FileValue::Address(string_item(item, key, &source)?.to_owned()),
             ConfigKey::Workers => {
@@ -1030,6 +1055,36 @@ fn resolve_directory(path: &Path, kind: ConfigDirectory) -> Result<PathBuf, Conf
     }
 
     Ok(path)
+}
+
+fn discover_config_file(
+    app_root: &Path,
+    home: Option<&Path>,
+) -> Result<Option<PathBuf>, ConfigError> {
+    let home = home
+        .filter(|path| path.is_absolute())
+        .and_then(|path| path.canonicalize().ok());
+    let boundary = home
+        .as_deref()
+        .filter(|path| app_root.starts_with(path))
+        .unwrap_or(app_root);
+    for directory in app_root.ancestors() {
+        let file = directory.join("ripht.toml");
+        match fs::symlink_metadata(&file) {
+            Ok(_) => return Ok(Some(file)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Err(error) => {
+                return Err(ConfigError::ReadFile {
+                    file,
+                    reason: error.kind(),
+                });
+            }
+        }
+        if directory == boundary {
+            break;
+        }
+    }
+    Ok(None)
 }
 
 fn resolve_from(base: &Path, path: &Path) -> PathBuf {

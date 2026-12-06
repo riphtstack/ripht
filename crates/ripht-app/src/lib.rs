@@ -22,7 +22,7 @@ pub use composer::{
 };
 pub use config::{
     ConfigBuilder, ConfigDirectory, ConfigError, ConfigKey, ConfigOrigin, ConfigOverrides,
-    ConfigSource, ConfigSourceSite, RiphtConfig, SourceLocation,
+    ConfigSource, ConfigSourceSite, PhpSelection, RiphtConfig, SourceLocation,
 };
 pub use descriptor::ProjectDescriptor;
 pub use entrypoint::{

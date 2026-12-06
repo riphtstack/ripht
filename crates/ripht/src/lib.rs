@@ -51,7 +51,7 @@ pub mod app {
 pub mod config {
     pub use ripht_app::{
         ConfigBuilder, ConfigDirectory, ConfigError, ConfigKey, ConfigOrigin, ConfigOverrides,
-        ConfigSource, ConfigSourceSite, RiphtConfig, SourceLocation,
+        ConfigSource, ConfigSourceSite, PhpSelection, RiphtConfig, SourceLocation,
     };
 }
 

@@ -164,6 +164,7 @@ pub(crate) fn resolve_config(
 ) -> Result<RiphtConfig, Box<dyn Error>> {
     let invocation_dir = std::env::current_dir()?;
     Ok(ConfigBuilder::new(app_root, invocation_dir)
+        .discover_ancestor_config(std::env::home_dir())
         .config_file(config_file.map(Path::to_path_buf))
         .environment(std::env::vars_os())
         .cli(overrides)
