@@ -1,8 +1,0 @@
-/vendor/
-# composer.lock is ignored (not committed): this is a library, and its one dependency is a
-# local path repo to the actively-developed ripht-php sibling — a committed lock would pin a
-# moving dev-main SHA and go stale on every ripht-php commit.
-/composer.lock
-# Built by `cargo xtask php-runtime` from the repository root, never committed.
-/bin/
-/tests/fixtures/session-config.json
