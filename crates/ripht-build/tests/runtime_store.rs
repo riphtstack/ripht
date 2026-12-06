@@ -2,18 +2,18 @@
 
 use std::fs::{self, File};
 use std::io;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
 
 use ripht_build::{
-    RuntimeActivationMode, RuntimeCurrentPointer, RuntimeGcKeepReason, RuntimeGcLeftoverOutcome,
-    RuntimeGcOptions, RuntimeGenerationEntry, RuntimeGenerationId, RuntimeGenerationSelector,
-    RuntimeGenerationSelectorError, RuntimeGenerationState, RuntimeGenerationStore,
-    RuntimeGenerationVerification, RuntimePublicationDisposition, RuntimePublicationStoreError,
-    RuntimeSelectDisposition, RuntimeStore, RuntimeStoreError, RuntimeVerification,
-    TreeIdentityError, UnsupportedKind,
+    RuntimeActivationMode, RuntimeBuildName, RuntimeBuildSelection, RuntimeCurrentPointer,
+    RuntimeGcKeepReason, RuntimeGcLeftoverOutcome, RuntimeGcOptions, RuntimeGenerationEntry,
+    RuntimeGenerationId, RuntimeGenerationSelector, RuntimeGenerationSelectorError,
+    RuntimeGenerationState, RuntimeGenerationStore, RuntimeGenerationVerification,
+    RuntimePublicationDisposition, RuntimePublicationStoreError, RuntimeSelectDisposition,
+    RuntimeStore, RuntimeStoreError, RuntimeVerification, TreeIdentityError, UnsupportedKind,
 };
 use sha2::{Digest, Sha256};
 
@@ -100,6 +100,184 @@ fn install_current(store: &Store, source: &Path) -> RuntimeGenerationId {
 
 fn install_unselected(store: &Store, source: &Path) -> RuntimeGenerationId {
     store.install(source, None).unwrap().generation
+}
+
+#[test]
+fn collection_preserves_the_generations_recorded_in_names_and_selection() {
+    let fixture = TestDirectory::new("named-build-gc");
+    let store = store(&fixture.path().join("builds"));
+    let named = install_unselected(&store, &source(&fixture, "named"));
+    let selected = install_unselected(&store, &source(&fixture, "selected"));
+    let unused = install_unselected(&store, &source(&fixture, "unused"));
+    fs::write(
+        store.root().join("names.toml"),
+        format!("development = \"{named}\"\n"),
+    )
+    .unwrap();
+    fs::write(
+        store.root().join("selection.toml"),
+        format!("name = \"stable\"\ngeneration = \"{selected}\"\n"),
+    )
+    .unwrap();
+
+    let report = store.gc(RuntimeGcOptions::default()).unwrap();
+
+    assert_eq!(report.retired, [unused]);
+    assert!(
+        store
+            .root()
+            .join("generations")
+            .join(named.as_str())
+            .is_dir()
+    );
+    assert!(
+        store
+            .root()
+            .join("generations")
+            .join(selected.as_str())
+            .is_dir()
+    );
+}
+
+#[test]
+fn a_php_branch_resolves_by_release_and_refuses_a_stale_probe() {
+    let fixture = TestDirectory::new("branch-builds");
+    let store = store(&fixture.path().join("builds"));
+    let older = install_unselected(&store, &source(&fixture, "older"));
+    let newer = install_unselected(&store, &source(&fixture, "newer"));
+    let latest = install_unselected(&store, &source(&fixture, "latest"));
+    let older_name = RuntimeBuildName::parse("8.5.9").unwrap();
+    let newer_name = RuntimeBuildName::parse("8.5.13").unwrap();
+    let latest_name = RuntimeBuildName::parse("8.5.14").unwrap();
+    let branch = RuntimeBuildName::parse("8.5").unwrap();
+    store.name_generation(&older_name, &older).unwrap();
+    store.name_generation(&newer_name, &newer).unwrap();
+    assert!(matches!(
+        store.name_generation(&branch, &older),
+        Err(StoreError::BuildNameReserved { name }) if name == branch
+    ));
+
+    let probe = store.acquire_named(&branch).unwrap();
+    assert_eq!(probe.generation(), &newer);
+    store.name_generation(&latest_name, &latest).unwrap();
+
+    assert!(matches!(
+        store.select_named(&branch, probe.generation()),
+        Err(StoreError::BuildChanged { name }) if name == branch
+    ));
+    assert_eq!(store.default_build().unwrap(), None);
+
+    let probe = store.acquire_named(&branch).unwrap();
+    assert_eq!(probe.generation(), &latest);
+    store.select_named(&branch, probe.generation()).unwrap();
+    assert_eq!(
+        store.default_build().unwrap(),
+        Some(RuntimeBuildSelection {
+            name: latest_name,
+            generation: latest,
+        })
+    );
+}
+
+#[test]
+fn removing_a_name_and_collecting_respect_live_leases_and_the_default() {
+    let fixture = TestDirectory::new("named-build-leases");
+    let store = store(&fixture.path().join("builds"));
+    let stable = install_unselected(&store, &source(&fixture, "stable"));
+    let development = install_unselected(&store, &source(&fixture, "development"));
+    let stable_name = RuntimeBuildName::parse("stable").unwrap();
+    let development_name = RuntimeBuildName::parse("development").unwrap();
+    store.name_generation(&stable_name, &stable).unwrap();
+    store
+        .name_generation(&development_name, &development)
+        .unwrap();
+    store.select_named(&stable_name, &stable).unwrap();
+
+    let lease = store.acquire_named(&development_name).unwrap();
+    assert_eq!(lease.generation(), &development);
+
+    assert!(matches!(
+        store.remove_name(&development_name),
+        Err(StoreError::LeaseContended)
+    ));
+    assert!(matches!(
+        store.remove_name(&stable_name),
+        Err(StoreError::BuildIsDefault { name }) if name == stable_name
+    ));
+    assert!(
+        store
+            .gc(RuntimeGcOptions::default())
+            .unwrap()
+            .retired
+            .is_empty()
+    );
+
+    drop(lease);
+    assert_eq!(store.remove_name(&development_name).unwrap(), development);
+    assert_eq!(store.named_builds().unwrap().len(), 1);
+
+    let lease = store.acquire_generation(&development).unwrap();
+    assert!(
+        store
+            .gc(RuntimeGcOptions::default())
+            .unwrap()
+            .retired
+            .is_empty()
+    );
+    drop(lease);
+
+    assert_eq!(
+        store.gc(RuntimeGcOptions::default()).unwrap().retired,
+        [development]
+    );
+}
+
+#[test]
+fn naming_selection_and_collection_use_the_publication_lock() {
+    let fixture = TestDirectory::new("named-build-publication-lock");
+    let store = store(&fixture.path().join("builds"));
+    let id = install_unselected(&store, &source(&fixture, "stable"));
+    let name = RuntimeBuildName::parse("stable").unwrap();
+    let lock = File::open(store.root().join(".publication.lock")).unwrap();
+    lock.try_lock().unwrap();
+
+    let busy = |error| {
+        matches!(
+            error,
+            StoreError::Storage(RuntimePublicationStoreError::PublisherBusy { .. })
+        )
+    };
+    assert!(busy(store.name_generation(&name, &id).unwrap_err()));
+    assert!(busy(store.select_named(&name, &id).unwrap_err()));
+    assert!(busy(store.remove_name(&name).unwrap_err()));
+    assert!(busy(store.gc(RuntimeGcOptions::default()).unwrap_err()));
+
+    drop(lock);
+    store.name_generation(&name, &id).unwrap();
+    store.select_named(&name, &id).unwrap();
+    let selection_file = store.root().join("selection.toml");
+    let inode = fs::metadata(&selection_file).unwrap().ino();
+    store.select_named(&name, &id).unwrap();
+    assert_eq!(fs::metadata(selection_file).unwrap().ino(), inode);
+}
+
+#[test]
+fn a_damaged_name_registry_prevents_collection() {
+    let fixture = TestDirectory::new("damaged-name-registry");
+    let store = store(&fixture.path().join("builds"));
+    let named = install_unselected(&store, &source(&fixture, "named"));
+    fs::write(store.root().join("names.toml"), "development = false").unwrap();
+
+    let result = store.gc(RuntimeGcOptions::default());
+
+    assert!(result.is_err());
+    assert!(
+        store
+            .root()
+            .join("generations")
+            .join(named.as_str())
+            .is_dir()
+    );
 }
 
 /// The canonical tree digest, computed from its specification independently of the

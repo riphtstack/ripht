@@ -35,6 +35,7 @@ tempfile.workspace = true
 tar.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt"] }
+toml_edit.workspace = true
 
 [dev-dependencies]
 object = { workspace = true, features = ["write"] }

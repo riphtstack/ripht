@@ -71,8 +71,9 @@ pub use provider_catalog::{
     ReviewedProviderError, ReviewedStaticPhpCliProvider, reviewed_static_php_cli_provider,
 };
 pub use publication::{
-    GenerationLease, RuntimeActivationMode, RuntimeCurrentPointer, RuntimeGcKeepReason,
-    RuntimeGcKept, RuntimeGcLeftover, RuntimeGcLeftoverOutcome, RuntimeGcOptions, RuntimeGcReport,
+    GenerationLease, RuntimeActivationMode, RuntimeBuildName, RuntimeBuildNameError,
+    RuntimeBuildSelection, RuntimeCurrentPointer, RuntimeGcKeepReason, RuntimeGcKept,
+    RuntimeGcLeftover, RuntimeGcLeftoverOutcome, RuntimeGcOptions, RuntimeGcReport,
     RuntimeGenerationEntry, RuntimeGenerationId, RuntimeGenerationIdError,
     RuntimeGenerationPublisher, RuntimeGenerationSelector, RuntimeGenerationSelectorError,
     RuntimeGenerationStage, RuntimeGenerationState, RuntimeGenerationStore,

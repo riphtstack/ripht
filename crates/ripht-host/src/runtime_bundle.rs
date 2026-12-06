@@ -19,8 +19,8 @@ use crate::{
 };
 use ripht_build::{
     GenerationLease, RuntimeBuildLock, RuntimeBuildLockJsonError, RuntimeBuildLockProfileError,
-    RuntimePublicationInputsError, RuntimeRecipe, RuntimeRecipeJsonError, RuntimeStore,
-    RuntimeStoreError, validate_runtime_publication_inputs,
+    RuntimeBuildName, RuntimeGenerationId, RuntimePublicationInputsError, RuntimeRecipe,
+    RuntimeRecipeJsonError, RuntimeStore, RuntimeStoreError, validate_runtime_publication_inputs,
 };
 use ripht_php_protocol::{WORKER_ENV, WORKER_TOKEN};
 use ripht_runtime_manifest::{
@@ -96,6 +96,8 @@ fn no_validation(_generation: &Path) -> Result<(), Infallible> {
     Ok(())
 }
 
+type BundleStore = RuntimeStore<fn(&Path) -> Result<(), Infallible>>;
+
 impl RuntimeBundle {
     /// Loads and validates a generation directory.
     pub fn load(path: impl AsRef<Path>) -> Result<Self, RuntimeBundleError> {
@@ -135,15 +137,41 @@ impl RuntimeBundle {
     /// frozen, read-only tree; any other shape is refused. The returned bundle
     /// and its clones keep the lease.
     pub fn load_current(store: impl AsRef<Path>) -> Result<Self, RuntimeBundleError> {
-        let requested_store = store.as_ref().to_path_buf();
-        let store =
-            fs::canonicalize(&requested_store).map_err(|source| RuntimeBundleError::Io {
-                path: requested_store,
-                source,
-            })?;
-        let lease = RuntimeStore::open(&store, no_validation)
-            .and_then(|store| store.acquire_lease())
-            .map_err(RuntimeBundleError::Lease)?;
+        let store = Self::open_store(store.as_ref())?;
+        Self::load_leased(store.acquire_lease())
+    }
+
+    /// Loads a registered build by exact name or PHP branch and holds its generation lease.
+    pub fn load_named(
+        store: impl AsRef<Path>,
+        name: &RuntimeBuildName,
+    ) -> Result<Self, RuntimeBundleError> {
+        let store = Self::open_store(store.as_ref())?;
+        Self::load_leased(store.acquire_named(name))
+    }
+
+    /// Loads one exact content id and holds its generation lease.
+    pub fn load_generation(
+        store: impl AsRef<Path>,
+        generation: &RuntimeGenerationId,
+    ) -> Result<Self, RuntimeBundleError> {
+        let store = Self::open_store(store.as_ref())?;
+        Self::load_leased(store.acquire_generation(generation))
+    }
+
+    fn open_store(path: &Path) -> Result<BundleStore, RuntimeBundleError> {
+        let store = fs::canonicalize(path).map_err(|source| RuntimeBundleError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        RuntimeStore::open(store, no_validation as fn(&Path) -> Result<(), Infallible>)
+            .map_err(RuntimeBundleError::Lease)
+    }
+
+    fn load_leased(
+        lease: Result<GenerationLease, RuntimeStoreError<Infallible>>,
+    ) -> Result<Self, RuntimeBundleError> {
+        let lease = lease.map_err(RuntimeBundleError::Lease)?;
         let mut bundle = Self::load(lease.path())?;
 
         bundle.lease = Some(Arc::new(lease));
@@ -866,11 +894,7 @@ pub enum RuntimeBundleError {
     },
     /// The worker file is not executable on a Unix host.
     NotExecutable(PathBuf),
-    /// The store's current generation could not be leased.
-    ///
-    /// `current` is absent, is not a relative link to `generations/<sha256>`,
-    /// names a generation that is missing or not frozen, or the store is on a
-    /// network filesystem.
+    /// The requested store generation could not be leased.
     Lease(RuntimeStoreError<Infallible>),
     /// The generation's runtime profile changed after this bundle was loaded.
     GenerationChanged(PathBuf),

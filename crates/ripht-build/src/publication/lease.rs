@@ -68,33 +68,46 @@ pub(super) fn acquire<E>(
     let Some(root_dir) = reader::open_root(root)? else {
         return Err(RuntimeStoreError::NoCurrentGeneration);
     };
+    acquire_from(root, &root_dir, read_current_generation, observe)
+}
+
+pub(super) fn acquire_generation<E>(
+    root: &Path,
+    generation: &RuntimeGenerationId,
+) -> Result<GenerationLease, RuntimeStoreError<E>> {
+    let Some(root_dir) = reader::open_root(root)? else {
+        return Err(RuntimeStoreError::GenerationMissing {
+            generation: generation.clone(),
+        });
+    };
+    acquire_from(root, &root_dir, |_, _| Ok(generation.clone()), &mut |_| {})
+}
+
+pub(super) fn acquire_from<E>(
+    root: &Path,
+    root_dir: &Dir,
+    read_generation: impl Fn(&Dir, &Path) -> Result<RuntimeGenerationId, RuntimeStoreError<E>>,
+    observe: &mut dyn FnMut(LeaseStep),
+) -> Result<GenerationLease, RuntimeStoreError<E>> {
     let generations_path = root.join(GENERATIONS_DIRECTORY);
 
     for _ in 0..LEASE_ATTEMPTS {
-        let generation = match read_current_pointer(&root_dir, root)? {
-            CurrentPointer::Absent => return Err(RuntimeStoreError::NoCurrentGeneration),
-            CurrentPointer::Unusable(reason) => {
-                return Err(RuntimeStoreError::CurrentUnusable { reason });
-            }
-            CurrentPointer::Names(generation) => generation,
-        };
+        let generation = read_generation(root_dir, root)?;
         let name = generation.as_str();
         let path = generations_path.join(name);
-        let generations = match open_child_directory(
-            &root_dir,
-            GENERATIONS_DIRECTORY.as_ref(),
-            &generations_path,
-        ) {
-            Ok(generations) => generations,
-            Err(error) if is_not_found(&error) => {
-                return Err(RuntimeStoreError::GenerationMissing { generation });
-            }
-            Err(error) => return Err(error.into()),
-        };
+        let generations =
+            match open_child_directory(root_dir, GENERATIONS_DIRECTORY.as_ref(), &generations_path)
+            {
+                Ok(generations) => generations,
+                Err(error) if is_not_found(&error) => {
+                    return Err(RuntimeStoreError::GenerationMissing { generation });
+                }
+                Err(error) => return Err(error.into()),
+            };
         let directory = match open_child_directory(&generations, name.as_ref(), &path) {
             Ok(directory) => directory,
             Err(error) if is_not_found(&error) => {
-                if names_generation(&root_dir, root, &generation)? {
+                if read_generation(root_dir, root)? == generation {
                     return Err(RuntimeStoreError::GenerationMissing { generation });
                 }
 
@@ -122,7 +135,7 @@ pub(super) fn acquire<E>(
 
         observe(LeaseStep::Locked);
 
-        if !names_generation(&root_dir, root, &generation)? {
+        if read_generation(root_dir, root)? != generation {
             continue;
         }
 
@@ -200,12 +213,15 @@ pub(super) fn is_not_found(error: &RuntimePublicationStoreError) -> bool {
     )
 }
 
-fn names_generation(
+fn read_current_generation<E>(
     root_dir: &Dir,
     root: &Path,
-    generation: &RuntimeGenerationId,
-) -> Result<bool, RuntimePublicationStoreError> {
-    Ok(read_current_pointer(root_dir, root)?.names(generation))
+) -> Result<RuntimeGenerationId, RuntimeStoreError<E>> {
+    match read_current_pointer(root_dir, root)? {
+        CurrentPointer::Absent => Err(RuntimeStoreError::NoCurrentGeneration),
+        CurrentPointer::Unusable(reason) => Err(RuntimeStoreError::CurrentUnusable { reason }),
+        CurrentPointer::Names(generation) => Ok(generation),
+    }
 }
 
 /// Whether `generations/<name>` is still the directory that `lock` holds.

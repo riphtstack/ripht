@@ -17,6 +17,7 @@
 //! | after the thaw | writable `generations/.retired-<id>-<n>` |
 //! | during the delete | partly emptied `generations/.retired-<id>-<n>` |
 
+use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
@@ -28,6 +29,7 @@ use cap_std::fs::Dir;
 use crate::directory_sync;
 
 use super::lease::{is_not_found, require_local};
+use super::named::{read_names, read_selection};
 use super::publishing::{identity_validator, publication_error};
 use super::reader::{
     RETIRED_PREFIX, classify_generation, count_transactions, open_optional_child, open_root,
@@ -129,6 +131,9 @@ where
         CurrentPointer::Names(generation) => Some(generation.clone()),
         CurrentPointer::Absent => None,
     };
+    let default = read_selection(root, &root_dir)?.map(|selection| selection.generation);
+    let registered = read_names(root, &root_dir)?;
+    let named_ids: BTreeSet<_> = registered.values().collect();
     let mut report = RuntimeGcReport {
         dry_run: options.dry_run,
         current,
@@ -181,12 +186,18 @@ where
             continue;
         };
 
-        if protected.as_ref() == Some(&id) {
+        let reason = if protected.as_ref() == Some(&id) || default.as_ref() == Some(&id) {
+            Some(RuntimeGcKeepReason::Current)
+        } else if named_ids.contains(&id) {
+            Some(RuntimeGcKeepReason::Named)
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
             report.kept.push(RuntimeGcKept {
                 generation: id,
-                reason: RuntimeGcKeepReason::Current,
+                reason,
             });
-
             continue;
         }
 

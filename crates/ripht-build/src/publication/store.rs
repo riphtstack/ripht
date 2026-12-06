@@ -11,6 +11,7 @@
 //!   staging/  transactions/  .publication.lock
 //! ```
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{self, File};
 use std::io;
@@ -24,7 +25,9 @@ use crate::tree_identity::{TreeIdentityError, TreeLimits};
 use crate::{RuntimeBuildError, RuntimeGenerationBuild};
 
 #[cfg(unix)]
-use super::{RUNTIME_TREE_DEPTH_LIMIT, RUNTIME_TREE_ENTRY_LIMIT, gc, lease, publishing, reader};
+use super::{
+    RUNTIME_TREE_DEPTH_LIMIT, RUNTIME_TREE_ENTRY_LIMIT, gc, lease, named, publishing, reader,
+};
 use super::{
     RuntimeActivationMode, RuntimeGenerationId, RuntimeGenerationIdError,
     RuntimePublicationOutcome, RuntimePublicationStoreError, io_error, unsafe_path,
@@ -42,6 +45,61 @@ pub(super) const IDENTITY_LIMITS: TreeLimits = TreeLimits {
     max_file_bytes: 4 * 1024 * 1024 * 1024,
     max_total_bytes: 16 * 1024 * 1024 * 1024,
 };
+
+/// A registered name for a PHP build.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct RuntimeBuildName(String);
+
+impl RuntimeBuildName {
+    /// Parses up to 64 ASCII letters, digits, dots, dashes or underscores.
+    ///
+    /// The first character must be a letter or digit. `builtin` is reserved.
+    pub fn parse(value: impl AsRef<str>) -> Result<Self, RuntimeBuildNameError> {
+        let value = value.as_ref();
+        if value == "builtin"
+            || value.len() > 64
+            || !value
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphanumeric)
+            || !value
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+        {
+            return Err(RuntimeBuildNameError);
+        }
+
+        Ok(Self(value.to_owned()))
+    }
+
+    /// Returns the registered name.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for RuntimeBuildName {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+/// A build name that cannot be registered.
+#[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
+#[error(
+    "a PHP build name must start with a letter or digit and have at most 64 ASCII letters, digits, dots, dashes or underscores. builtin is reserved"
+)]
+pub struct RuntimeBuildNameError;
+
+/// The default PHP build recorded in `selection.toml`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RuntimeBuildSelection {
+    /// Exact registered name, after resolving a PHP branch such as `8.5`.
+    pub name: RuntimeBuildName,
+
+    /// The selected generation's content id.
+    pub generation: RuntimeGenerationId,
+}
 
 /// The shortest selector, in hex characters.
 const SELECTOR_MINIMUM_LENGTH: usize = 12;
@@ -306,8 +364,11 @@ pub struct RuntimeGcOptions {
 /// Why [`RuntimeStore::gc`] kept a generation.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum RuntimeGcKeepReason {
-    /// `current` names it.
+    /// The default selection or `current` names it.
     Current,
+
+    /// A registered build name points to it.
+    Named,
 
     /// A lease is held on it.
     Leased,
@@ -324,6 +385,7 @@ impl RuntimeGcKeepReason {
     pub fn code(&self) -> &'static str {
         match self {
             Self::Current => "current",
+            Self::Named => "named",
             Self::Leased => "leased",
             Self::Unsafe { .. } => "unsafe",
         }
@@ -332,7 +394,7 @@ impl RuntimeGcKeepReason {
     /// What is wrong with the entry, when it is unsafe.
     pub fn reason(&self) -> Option<&str> {
         match self {
-            Self::Current | Self::Leased => None,
+            Self::Current | Self::Named | Self::Leased => None,
             Self::Unsafe { reason } => Some(reason),
         }
     }
@@ -522,6 +584,41 @@ pub enum RuntimeStoreError<E> {
         candidates: Vec<RuntimeGenerationId>,
     },
 
+    /// No registered build matches the name or PHP branch.
+    #[error("PHP build `{name}` is not installed")]
+    BuildNotFound {
+        /// The requested name or branch.
+        name: RuntimeBuildName,
+    },
+
+    /// PHP branch shorthand is reserved for selecting the newest installed patch.
+    #[error("PHP branch `{name}` is reserved. Register a full PHP version or a custom name.")]
+    BuildNameReserved {
+        /// The reserved branch name.
+        name: RuntimeBuildName,
+    },
+
+    /// Another generation already has the requested name.
+    #[error("PHP build name `{name}` is already in use")]
+    BuildNameTaken {
+        /// The name that is in use.
+        name: RuntimeBuildName,
+    },
+
+    /// A build selector changed after the caller validated its generation.
+    #[error("PHP build `{name}` changed while it was being selected")]
+    BuildChanged {
+        /// The selector whose result changed.
+        name: RuntimeBuildName,
+    },
+
+    /// The selected default cannot be removed.
+    #[error("PHP build `{name}` is the default")]
+    BuildIsDefault {
+        /// The selected name.
+        name: RuntimeBuildName,
+    },
+
     /// The generation directory does not exist.
     #[error("runtime generation {generation} does not exist")]
     GenerationMissing {
@@ -562,7 +659,7 @@ pub enum RuntimeStoreError<E> {
 
     /// A lease could not be taken because the generation stayed locked or kept
     /// changing.
-    #[error("could not lease a current runtime generation")]
+    #[error("the PHP build is busy")]
     LeaseContended,
 
     /// Leases and collection need a local filesystem.
@@ -587,6 +684,11 @@ impl<E> RuntimeStoreError<E> {
             Self::Digest(_) => "runtime_tree_invalid",
             Self::Selector(_) => "selector_invalid",
             Self::NotFound { .. } | Self::GenerationMissing { .. } => "runtime_not_found",
+            Self::BuildNotFound { .. } => "build_not_found",
+            Self::BuildNameReserved { .. } => "build_name_reserved",
+            Self::BuildNameTaken { .. } => "build_name_taken",
+            Self::BuildChanged { .. } => "build_changed",
+            Self::BuildIsDefault { .. } => "build_is_default",
             Self::Ambiguous { .. } => "selector_ambiguous",
             Self::GenerationNotReady { .. } => "runtime_not_ready",
             Self::IdentityMismatch { .. } => "runtime_identity_mismatch",
@@ -608,6 +710,8 @@ impl<E> RuntimeStoreError<E> {
 /// ```text
 /// <root>/
 ///   current                          symbolic link to generations/<id>
+///   names.toml                      registered PHP build names and generation ids
+///   selection.toml                  default build name and generation id
 ///   generations/<id>/                frozen, read-only runtime tree
 ///   generations/.retired-<id>-<n>/   generation being collected
 ///   staging/  transactions/  .publication.lock
@@ -852,7 +956,115 @@ where
         }
     }
 
-    /// Retires every generation that is neither current nor leased.
+    /// Lists the build names and their generation ids without changing the store.
+    pub fn named_builds(
+        &self,
+    ) -> Result<BTreeMap<RuntimeBuildName, RuntimeGenerationId>, RuntimeStoreError<E>> {
+        #[cfg(unix)]
+        {
+            named::list(&self.root)
+        }
+        #[cfg(not(unix))]
+        {
+            Err(unsupported())
+        }
+    }
+
+    /// Registers `name` for a ready generation. Repeating the same registration is safe.
+    pub fn name_generation(
+        &self,
+        name: &RuntimeBuildName,
+        generation: &RuntimeGenerationId,
+    ) -> Result<(), RuntimeStoreError<E>> {
+        #[cfg(unix)]
+        {
+            named::register(&self.root, name, generation)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (name, generation);
+            Err(unsupported())
+        }
+    }
+
+    /// Removes a build name. Collection removes the generation when nothing uses it.
+    pub fn remove_name(
+        &self,
+        name: &RuntimeBuildName,
+    ) -> Result<RuntimeGenerationId, RuntimeStoreError<E>> {
+        #[cfg(unix)]
+        {
+            named::remove(&self.root, name)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = name;
+            Err(unsupported())
+        }
+    }
+
+    /// Reads the default PHP build without changing the store.
+    pub fn default_build(&self) -> Result<Option<RuntimeBuildSelection>, RuntimeStoreError<E>> {
+        #[cfg(unix)]
+        {
+            named::default_build(&self.root)
+        }
+        #[cfg(not(unix))]
+        {
+            Err(unsupported())
+        }
+    }
+
+    /// Selects the probed generation if `name` still resolves to it.
+    pub fn select_named(
+        &self,
+        name: &RuntimeBuildName,
+        expected: &RuntimeGenerationId,
+    ) -> Result<RuntimeBuildSelection, RuntimeStoreError<E>> {
+        #[cfg(unix)]
+        {
+            named::select(&self.root, name, expected)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (name, expected);
+            Err(unsupported())
+        }
+    }
+
+    /// Leases a build by exact name or by PHP branch, such as `8.5`.
+    pub fn acquire_named(
+        &self,
+        name: &RuntimeBuildName,
+    ) -> Result<GenerationLease, RuntimeStoreError<E>> {
+        #[cfg(unix)]
+        {
+            named::acquire(&self.root, name)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = name;
+            Err(unsupported())
+        }
+    }
+
+    /// Leases one immutable generation by its full content id.
+    pub fn acquire_generation(
+        &self,
+        id: &RuntimeGenerationId,
+    ) -> Result<GenerationLease, RuntimeStoreError<E>> {
+        #[cfg(unix)]
+        {
+            lease::acquire_generation(&self.root, id)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = id;
+            Err(unsupported())
+        }
+    }
+
+    /// Retires generations that have no name, default selection, current pointer or lease.
     ///
     /// A real collection takes the publisher lock, finishes pending transactions,
     /// then retires each candidate by renaming it to

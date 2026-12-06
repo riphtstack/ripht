@@ -3,8 +3,8 @@ use std::fs;
 use std::path::Path;
 
 use ripht_build::{
-    RuntimeActivationMode, RuntimeGcKeepReason, RuntimeGcOptions, RuntimeGenerationId,
-    RuntimeGenerationState, RuntimeStore, RuntimeStoreError,
+    RuntimeActivationMode, RuntimeBuildName, RuntimeGcKeepReason, RuntimeGcOptions,
+    RuntimeGenerationId, RuntimeGenerationState, RuntimeStore, RuntimeStoreError,
 };
 use ripht_host::{RuntimeBundle, RuntimeBundleError, RuntimeProfileMetadata};
 use ripht_runtime_manifest::RuntimeLicenseManifest;
@@ -400,6 +400,42 @@ fn a_current_bundle_keeps_its_generation_from_collection_until_the_last_clone_dr
             .kept
             .iter()
             .any(|kept| kept.generation == current && kept.reason == RuntimeGcKeepReason::Current)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_named_bundle_and_a_bundle_loaded_by_id_both_hold_leases() {
+    let temp = tempdir().unwrap();
+    let store = store_at(temp.path());
+    let named = install_variant(temp.path(), "named", None);
+    let exact = install_variant(temp.path(), "exact", None);
+    let name = RuntimeBuildName::parse("stable").unwrap();
+    store.name_generation(&name, &named).unwrap();
+
+    let named_bundle = RuntimeBundle::load_named(temp.path(), &name).unwrap();
+    let exact_bundle = RuntimeBundle::load_generation(temp.path(), &exact).unwrap();
+
+    assert!(named_bundle.root().ends_with(named.as_str()));
+    assert!(exact_bundle.root().ends_with(exact.as_str()));
+    assert!(matches!(
+        store.remove_name(&name),
+        Err(RuntimeStoreError::LeaseContended)
+    ));
+    assert!(
+        store
+            .gc(RuntimeGcOptions::default())
+            .unwrap()
+            .retired
+            .is_empty()
+    );
+
+    drop(named_bundle);
+    drop(exact_bundle);
+    store.remove_name(&name).unwrap();
+    assert_eq!(
+        store.gc(RuntimeGcOptions::default()).unwrap().retired.len(),
+        2
     );
 }
 

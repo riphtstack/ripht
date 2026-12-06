@@ -1,0 +1,514 @@
+//! Build names and the per-user default, written under the publication lock.
+
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
+use std::path::Path;
+
+use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
+use cap_std::fs::{Dir, OpenOptions};
+use ripht_runtime_manifest::PhpRelease;
+use toml_edit::{DocumentMut, value};
+
+use super::lease::{self, is_not_found};
+use super::reader::{classify_generation, open_optional_child, open_root};
+use super::store::{
+    GenerationLease, RuntimeBuildName, RuntimeBuildSelection, RuntimeGenerationState,
+    RuntimeStoreError,
+};
+use super::{
+    FileSnapshot, GENERATIONS_DIRECTORY, LOCK_FILE, LockWait, PublicationAccess,
+    RuntimeGenerationId, RuntimePublicationStoreError, io_error, lock_publication,
+    open_child_directory, open_verified_file, sync_cap_directory, verify_new_file,
+    verify_opened_file,
+};
+use crate::directory_sync;
+
+const NAMES_FILE: &str = "names.toml";
+const SELECTION_FILE: &str = "selection.toml";
+const RECORD_BYTE_LIMIT: u64 = 256 * 1024;
+
+type Names = BTreeMap<RuntimeBuildName, RuntimeGenerationId>;
+
+pub(super) fn list<E>(root: &Path) -> Result<Names, RuntimeStoreError<E>> {
+    let Some(directory) = open_root(root)? else {
+        return Ok(Names::new());
+    };
+    let Some(_lock) = read_lock(root, &directory)? else {
+        return Ok(Names::new());
+    };
+    Ok(read_names(root, &directory)?)
+}
+
+pub(super) fn default_build<E>(
+    root: &Path,
+) -> Result<Option<RuntimeBuildSelection>, RuntimeStoreError<E>> {
+    let Some(directory) = open_root(root)? else {
+        return Ok(None);
+    };
+    let Some(_lock) = read_lock(root, &directory)? else {
+        return Ok(None);
+    };
+    Ok(read_selection(root, &directory)?)
+}
+
+pub(super) fn read_names(
+    root: &Path,
+    directory: &Dir,
+) -> Result<Names, RuntimePublicationStoreError> {
+    let Some(doc) = read_record(root, directory, NAMES_FILE)? else {
+        return Ok(Names::new());
+    };
+    let path = root.join(NAMES_FILE);
+
+    doc.iter()
+        .map(|(name, id)| {
+            let name =
+                RuntimeBuildName::parse(name).map_err(|error| invalid_record(&path, error))?;
+            let id = id
+                .as_str()
+                .ok_or_else(|| invalid_record(&path, "expected a generation id"))?;
+            let id =
+                RuntimeGenerationId::parse(id).map_err(|error| invalid_record(&path, error))?;
+            Ok((name, id))
+        })
+        .collect()
+}
+
+pub(super) fn read_selection(
+    root: &Path,
+    directory: &Dir,
+) -> Result<Option<RuntimeBuildSelection>, RuntimePublicationStoreError> {
+    let Some(doc) = read_record(root, directory, SELECTION_FILE)? else {
+        return Ok(None);
+    };
+    let path = root.join(SELECTION_FILE);
+    let name = doc
+        .get("name")
+        .and_then(toml_edit::Item::as_str)
+        .ok_or_else(|| invalid_record(&path, "expected a build name"))?;
+    let name = RuntimeBuildName::parse(name).map_err(|error| invalid_record(&path, error))?;
+    let id = doc
+        .get("generation")
+        .and_then(toml_edit::Item::as_str)
+        .ok_or_else(|| invalid_record(&path, "expected a generation id"))?;
+    let generation =
+        RuntimeGenerationId::parse(id).map_err(|error| invalid_record(&path, error))?;
+
+    Ok(Some(RuntimeBuildSelection { name, generation }))
+}
+
+pub(super) fn register<E>(
+    root: &Path,
+    name: &RuntimeBuildName,
+    id: &RuntimeGenerationId,
+) -> Result<(), RuntimeStoreError<E>> {
+    if PhpRelease::parse(&format!("{name}.0")).is_some() {
+        return Err(RuntimeStoreError::BuildNameReserved { name: name.clone() });
+    }
+    let Some(writer) = RecordWriter::open(root)? else {
+        return Err(RuntimeStoreError::GenerationMissing {
+            generation: id.clone(),
+        });
+    };
+    let mut names = read_names(root, &writer.directory)?;
+    if let Some(existing) = names.get(name) {
+        if existing != id {
+            return Err(RuntimeStoreError::BuildNameTaken { name: name.clone() });
+        }
+        return require_ready(root, &writer.directory, id);
+    }
+
+    require_ready(root, &writer.directory, id)?;
+    names.insert(name.clone(), id.clone());
+    writer.write_names(&names)?;
+    Ok(())
+}
+
+pub(super) fn remove<E>(
+    root: &Path,
+    name: &RuntimeBuildName,
+) -> Result<RuntimeGenerationId, RuntimeStoreError<E>> {
+    let Some(writer) = RecordWriter::open(root)? else {
+        return Err(build_not_found(name));
+    };
+    let mut names = read_names(root, &writer.directory)?;
+    let id = names.remove(name).ok_or_else(|| build_not_found(name))?;
+    if read_selection(root, &writer.directory)?.is_some_and(|selection| &selection.name == name) {
+        return Err(RuntimeStoreError::BuildIsDefault { name: name.clone() });
+    }
+
+    let _generation_lock = lock_for_removal(root, &writer.directory, &id)?;
+    writer.write_names(&names)?;
+    Ok(id)
+}
+
+pub(super) fn select<E>(
+    root: &Path,
+    name: &RuntimeBuildName,
+    expected: &RuntimeGenerationId,
+) -> Result<RuntimeBuildSelection, RuntimeStoreError<E>> {
+    let Some(writer) = RecordWriter::open(root)? else {
+        return Err(build_not_found(name));
+    };
+    let names = read_names(root, &writer.directory)?;
+    let (concrete, id) = resolve(&names, name).ok_or_else(|| build_not_found(name))?;
+    if id != expected {
+        return Err(RuntimeStoreError::BuildChanged { name: name.clone() });
+    }
+    require_ready(root, &writer.directory, id)?;
+
+    let selection = RuntimeBuildSelection {
+        name: concrete.clone(),
+        generation: id.clone(),
+    };
+    if matches!(read_selection(root, &writer.directory), Ok(Some(current)) if current == selection)
+    {
+        return Ok(selection);
+    }
+    let mut doc = DocumentMut::new();
+    doc["name"] = value(selection.name.as_str());
+    doc["generation"] = value(selection.generation.as_str());
+    writer.replace(SELECTION_FILE, &doc.to_string(), || Ok(()))?;
+    Ok(selection)
+}
+
+pub(super) fn acquire<E>(
+    root: &Path,
+    name: &RuntimeBuildName,
+) -> Result<GenerationLease, RuntimeStoreError<E>> {
+    let Some(directory) = open_root(root)? else {
+        return Err(build_not_found(name));
+    };
+    let Some(_lock) = read_lock(root, &directory)? else {
+        return Err(build_not_found(name));
+    };
+
+    lease::acquire_from(
+        root,
+        &directory,
+        |directory, root| {
+            let names = read_names(root, directory)?;
+            let (_, id) = resolve(&names, name).ok_or_else(|| build_not_found(name))?;
+            Ok(id.clone())
+        },
+        &mut |_| {},
+    )
+}
+
+fn resolve<'a>(
+    names: &'a Names,
+    name: &RuntimeBuildName,
+) -> Option<(&'a RuntimeBuildName, &'a RuntimeGenerationId)> {
+    if let Some(exact) = names.get_key_value(name) {
+        return Some(exact);
+    }
+
+    names
+        .iter()
+        .filter_map(|(candidate, id)| {
+            let release = PhpRelease::parse(candidate.as_str())?;
+            (release.branch() == name.as_str()).then_some((release, candidate, id))
+        })
+        .max_by_key(|(release, _, _)| *release)
+        .map(|(_, candidate, id)| (candidate, id))
+}
+
+fn build_not_found<E>(name: &RuntimeBuildName) -> RuntimeStoreError<E> {
+    RuntimeStoreError::BuildNotFound { name: name.clone() }
+}
+
+fn require_ready<E>(
+    root: &Path,
+    directory: &Dir,
+    id: &RuntimeGenerationId,
+) -> Result<(), RuntimeStoreError<E>> {
+    let generations_path = root.join(GENERATIONS_DIRECTORY);
+    let Some(generations) =
+        open_optional_child(directory, GENERATIONS_DIRECTORY, &generations_path)?
+    else {
+        return Err(RuntimeStoreError::GenerationMissing {
+            generation: id.clone(),
+        });
+    };
+    match classify_generation(
+        &generations,
+        id.as_str().as_ref(),
+        &generations_path.join(id.as_str()),
+    )? {
+        Some(RuntimeGenerationState::Ready) => Ok(()),
+        Some(state) => Err(RuntimeStoreError::GenerationNotReady {
+            generation: id.clone(),
+            state,
+        }),
+        None => Err(RuntimeStoreError::GenerationMissing {
+            generation: id.clone(),
+        }),
+    }
+}
+
+fn lock_for_removal<E>(
+    root: &Path,
+    directory: &Dir,
+    id: &RuntimeGenerationId,
+) -> Result<Option<File>, RuntimeStoreError<E>> {
+    let generations_path = root.join(GENERATIONS_DIRECTORY);
+    let Some(generations) =
+        open_optional_child(directory, GENERATIONS_DIRECTORY, &generations_path)?
+    else {
+        return Ok(None);
+    };
+    let path = generations_path.join(id.as_str());
+    let generation = match open_child_directory(&generations, id.as_str().as_ref(), &path) {
+        Ok(generation) => generation,
+        Err(error) if is_not_found(&error) => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let lock = directory_sync::readable_directory(&generation)
+        .map_err(|source| io_error("open generation directory", &path, source))?;
+    lease::require_local(&lock, &path)?;
+    match lock.try_lock() {
+        Ok(()) => Ok(Some(lock)),
+        Err(fs::TryLockError::WouldBlock) => Err(RuntimeStoreError::LeaseContended),
+        Err(fs::TryLockError::Error(source)) => {
+            Err(io_error("lock generation directory", &path, source).into())
+        }
+    }
+}
+
+fn read_lock(root: &Path, directory: &Dir) -> Result<Option<File>, RuntimePublicationStoreError> {
+    match lock_publication(root, directory, LockWait::Bounded, PublicationAccess::Read) {
+        Ok((lock, _)) => Ok(Some(lock)),
+        Err(error) if is_not_found(&error) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn read_record(
+    root: &Path,
+    directory: &Dir,
+    name: &str,
+) -> Result<Option<DocumentMut>, RuntimePublicationStoreError> {
+    let path = root.join(name);
+    let file = match open_verified_file(directory, name.as_ref(), &path, "build record") {
+        Ok((file, _)) => file,
+        Err(error) if is_not_found(&error) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let mut contents = String::new();
+
+    file.take(RECORD_BYTE_LIMIT + 1)
+        .read_to_string(&mut contents)
+        .map_err(|source| io_error("read build record", &path, source))?;
+    if contents.len() as u64 > RECORD_BYTE_LIMIT {
+        return Err(invalid_record(&path, "build record exceeds the size limit"));
+    }
+
+    let doc = contents
+        .parse()
+        .map_err(|error| invalid_record(&path, error))?;
+    Ok(Some(doc))
+}
+
+fn invalid_record(path: &Path, reason: impl ToString) -> RuntimePublicationStoreError {
+    io_error(
+        "parse build record",
+        path,
+        io::Error::new(io::ErrorKind::InvalidData, reason.to_string()),
+    )
+}
+
+struct RecordWriter<'a> {
+    root: &'a Path,
+    directory: Dir,
+    lock: File,
+    identity: FileSnapshot,
+}
+
+impl<'a> RecordWriter<'a> {
+    fn open(root: &'a Path) -> Result<Option<Self>, RuntimePublicationStoreError> {
+        let Some(directory) = open_root(root)? else {
+            return Ok(None);
+        };
+        let (lock, identity) = lock_publication(
+            root,
+            &directory,
+            LockWait::Bounded,
+            PublicationAccess::Write,
+        )?;
+
+        Ok(Some(Self {
+            root,
+            directory,
+            lock,
+            identity,
+        }))
+    }
+
+    fn write_names(&self, names: &Names) -> Result<(), RuntimePublicationStoreError> {
+        let mut doc = DocumentMut::new();
+        for (name, id) in names {
+            doc[name.as_str()] = value(id.as_str());
+        }
+
+        self.replace(NAMES_FILE, &doc.to_string(), || Ok(()))
+    }
+
+    fn replace(
+        &self,
+        name: &str,
+        contents: &str,
+        before_rename: impl FnOnce() -> io::Result<()>,
+    ) -> Result<(), RuntimePublicationStoreError> {
+        let path = self.root.join(name);
+        if contents.len() as u64 > RECORD_BYTE_LIMIT {
+            return Err(invalid_record(&path, "build record exceeds the size limit"));
+        }
+
+        // A killed writer can leave this file without publishing the record.
+        let stage = format!(".{name}.tmp");
+        let staging_path = self.root.join(&stage);
+        match self.directory.remove_file(&stage) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(source) => {
+                return Err(io_error(
+                    "discard staged build record",
+                    &staging_path,
+                    source,
+                ));
+            }
+        }
+
+        let mut options = OpenOptions::new();
+        options
+            .write(true)
+            .create_new(true)
+            .follow(FollowSymlinks::No);
+        let mut file = self
+            .directory
+            .open_with(&stage, &options)
+            .map(cap_std::fs::File::into_std)
+            .map_err(|source| io_error("stage build record", &staging_path, source))?;
+        file.write_all(contents.as_bytes())
+            .map_err(|source| io_error("write build record", &staging_path, source))?;
+        file.sync_all()
+            .map_err(|source| io_error("sync build record", &staging_path, source))?;
+        before_rename()
+            .map_err(|source| io_error("finish staged build record", &staging_path, source))?;
+
+        verify_new_file(
+            &self.directory,
+            stage.as_ref(),
+            &staging_path,
+            &file,
+            "staged build record",
+        )?;
+        verify_opened_file(
+            &self.directory,
+            LOCK_FILE.as_ref(),
+            &self.root.join(LOCK_FILE),
+            &self.lock,
+            &self.identity,
+            "publication lock",
+        )?;
+        self.directory
+            .rename(&stage, &self.directory, name)
+            .map_err(|source| io_error("replace build record", &path, source))?;
+        sync_cap_directory(&self.directory, self.root)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::process::ExitStatusExt;
+    use std::path::PathBuf;
+    use std::process::{Command, Stdio};
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
+
+    use super::*;
+
+    const WRITER_ROOT: &str = "RIPHT_TEST_SELECTION_WRITER_ROOT";
+    const WRITER_READY: &str = "selection fsynced";
+
+    fn record(name: &str, id: char) -> String {
+        let generation = id.to_string().repeat(64);
+        format!("name = \"{name}\"\ngeneration = \"{generation}\"\n")
+    }
+
+    #[test]
+    fn a_writer_killed_before_rename_leaves_the_previous_default_readable() {
+        if let Some(root) = std::env::var_os(WRITER_ROOT) {
+            let root = PathBuf::from(root);
+            let writer = RecordWriter::open(&root).unwrap().unwrap();
+            let result = writer.replace(SELECTION_FILE, &record("next", 'b'), || {
+                writeln!(io::stdout(), "{WRITER_READY}")?;
+                io::stdout().flush()?;
+                io::stdin().read_line(&mut String::new())?;
+                Err(io::Error::other(
+                    "selection writer's test parent closed stdin",
+                ))
+            });
+            assert!(result.is_err());
+            return;
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let previous = record("stable", 'a');
+        let writer = RecordWriter::open(root).unwrap().unwrap();
+        writer
+            .replace(SELECTION_FILE, &previous, || Ok(()))
+            .unwrap();
+        drop(writer);
+
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "publication::named::tests::a_writer_killed_before_rename_leaves_the_previous_default_readable",
+                "--nocapture",
+            ])
+            .env(WRITER_ROOT, root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let reader = thread::spawn(move || {
+            let ready = BufReader::new(stdout)
+                .lines()
+                .map_while(Result::ok)
+                .any(|line| line == WRITER_READY);
+            let _ = ready_tx.send(ready);
+        });
+
+        let ready = ready_rx.recv_timeout(Duration::from_secs(10));
+        let killed = child.kill();
+        let status = child.wait().unwrap();
+        reader.join().unwrap();
+        assert_eq!(ready, Ok(true));
+        killed.unwrap();
+        assert_eq!(status.signal(), Some(libc::SIGKILL));
+
+        let stage = root.join(".selection.toml.tmp");
+        assert_eq!(fs::read_to_string(stage).unwrap(), record("next", 'b'));
+        assert_eq!(
+            fs::read_to_string(root.join(SELECTION_FILE)).unwrap(),
+            previous
+        );
+        let selection = default_build::<io::Error>(root).unwrap().unwrap();
+        assert_eq!(selection.name.as_str(), "stable");
+
+        let writer = RecordWriter::open(root).unwrap().unwrap();
+        writer
+            .replace(SELECTION_FILE, &record("next", 'b'), || Ok(()))
+            .unwrap();
+        drop(writer);
+        let selection = default_build::<io::Error>(root).unwrap().unwrap();
+        assert_eq!(selection.name.as_str(), "next");
+    }
+}

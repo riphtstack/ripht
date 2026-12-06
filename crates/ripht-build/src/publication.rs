@@ -30,6 +30,8 @@ mod gc;
 #[cfg(unix)]
 mod lease;
 #[cfg(unix)]
+mod named;
+#[cfg(unix)]
 mod publishing;
 #[cfg(unix)]
 mod reader;
@@ -38,7 +40,8 @@ mod store;
 mod tests;
 
 pub use store::{
-    GenerationLease, RuntimeCurrentPointer, RuntimeGcKeepReason, RuntimeGcKept, RuntimeGcLeftover,
+    GenerationLease, RuntimeBuildName, RuntimeBuildNameError, RuntimeBuildSelection,
+    RuntimeCurrentPointer, RuntimeGcKeepReason, RuntimeGcKept, RuntimeGcLeftover,
     RuntimeGcLeftoverOutcome, RuntimeGcOptions, RuntimeGcReport, RuntimeGenerationEntry,
     RuntimeGenerationSelector, RuntimeGenerationSelectorError, RuntimeGenerationState,
     RuntimeGenerationVerification, RuntimeSelectDisposition, RuntimeSelectOutcome, RuntimeStore,
@@ -443,22 +446,12 @@ impl RuntimeGenerationStore {
         ensure_managed_directory(&self.root, &self.directory, STAGING_DIRECTORY)?;
         ensure_managed_directory(&self.root, &self.directory, TRANSACTIONS_DIRECTORY)?;
 
-        let (lock, lock_identity) = open_lock_file(&self.root, &self.directory)?;
-
-        match acquire_publication_lock(&lock, lock_wait) {
-            Ok(true) => {}
-            Ok(false) => {
-                return Err(RuntimePublicationStoreError::PublisherBusy {
-                    root: self.root.clone(),
-                }
-                .into());
-            }
-            Err(source) => {
-                return Err(
-                    io_error("lock publication store", &self.root.join(LOCK_FILE), source).into(),
-                );
-            }
-        }
+        let (lock, lock_identity) = lock_publication(
+            &self.root,
+            &self.directory,
+            lock_wait,
+            PublicationAccess::Write,
+        )?;
 
         let mut publisher = RuntimeGenerationPublisher {
             directory: self
@@ -532,19 +525,69 @@ enum LockWait {
     Bounded,
 }
 
+#[derive(Clone, Copy)]
+enum PublicationAccess {
+    #[cfg(unix)]
+    Read,
+    Write,
+}
+
+fn lock_publication(
+    root: &Path,
+    directory: &Dir,
+    wait: LockWait,
+    access: PublicationAccess,
+) -> Result<(File, FileSnapshot), RuntimePublicationStoreError> {
+    let path = root.join(LOCK_FILE);
+    let (lock, identity) = match access {
+        #[cfg(unix)]
+        PublicationAccess::Read => {
+            open_verified_file(directory, LOCK_FILE.as_ref(), &path, "publication lock")?
+        }
+        PublicationAccess::Write => open_lock_file(root, directory)?,
+    };
+
+    if !acquire_publication_lock(&lock, wait, access)
+        .map_err(|source| io_error("lock publication store", &path, source))?
+    {
+        return Err(RuntimePublicationStoreError::PublisherBusy {
+            root: root.to_path_buf(),
+        });
+    }
+
+    verify_opened_file(
+        directory,
+        LOCK_FILE.as_ref(),
+        &path,
+        &lock,
+        &identity,
+        "publication lock",
+    )?;
+    Ok((lock, identity))
+}
+
 /// Attempts the publication lock under `wait`, sleeping [`PUBLISHER_LOCK_BACKOFF`]
 /// between attempts.
 ///
 /// Returns `Ok(true)` once the lock is held and `Ok(false)` when every attempt
 /// found it held by another publisher.
-fn acquire_publication_lock(lock: &File, wait: LockWait) -> io::Result<bool> {
+fn acquire_publication_lock(
+    lock: &File,
+    wait: LockWait,
+    access: PublicationAccess,
+) -> io::Result<bool> {
     let attempts = match wait {
         LockWait::Immediate => 1,
         LockWait::Bounded => PUBLISHER_LOCK_ATTEMPTS,
     };
 
     for attempt in 0..attempts {
-        match lock.try_lock() {
+        let result = match access {
+            #[cfg(unix)]
+            PublicationAccess::Read => lock.try_lock_shared(),
+            PublicationAccess::Write => lock.try_lock(),
+        };
+        match result {
             Ok(()) => return Ok(true),
             Err(fs::TryLockError::WouldBlock) if attempt + 1 < attempts => {
                 thread::sleep(PUBLISHER_LOCK_BACKOFF);
