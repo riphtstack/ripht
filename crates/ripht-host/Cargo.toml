@@ -185,4 +185,6 @@ path = "src/bin/ripht-host-smoke.rs"
 required-features = ["http"]
 
 [package.metadata.docs.rs]
+default-target = "x86_64-unknown-linux-gnu"
+targets = ["aarch64-apple-darwin"]
 features = ["http", "runtime-bundle", "watch"]
