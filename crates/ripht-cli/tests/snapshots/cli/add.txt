@@ -1,9 +1,9 @@
-Link `DIR/php` to this binary, so `php` runs it as php-cli
+Install a PHP build from a tarball or directory
 
-Usage: ripht runtime link-php [OPTIONS] <DIR>
+Usage: ripht add [OPTIONS] <PATH>
 
 Arguments:
-  <DIR>  Directory that receives the `php` symlink
+  <PATH>  Tarball or directory containing the PHP build
 
 Options:
       --config <PATH>  Configuration file; otherwise discover ripht.toml for this command

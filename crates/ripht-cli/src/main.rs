@@ -1,9 +1,6 @@
 //! The installed Ripht command-line application.
 //!
-//! `ripht run` works on every platform. `serve`, `ext`, `doctor`, and
-//! `runtime` run a static-php-cli runtime generation, which exists on macOS and
-//! Linux only; elsewhere they parse as usual and refuse with the
-//! `unsupported_platform` error.
+//! `ripht run` works on every platform. PHP build management requires macOS or Linux.
 
 #![deny(clippy::disallowed_macros)]
 
@@ -35,7 +32,7 @@ mod run;
 mod runtime;
 mod runtime_args;
 
-use problem::Problem;
+use problem::{JsonProblem, Problem};
 
 const DEFAULT_PROBE_PATH: &str = "/";
 
@@ -70,35 +67,69 @@ enum CommandKind {
         command(about = "Serve a PHP application (not available on this platform)")
     )]
     Serve(ServeArgs),
-    /// Manage the installed PHP runtimes.
+    /// Show or select the PHP build for this project.
     #[cfg_attr(
         not(any(target_os = "macos", target_os = "linux")),
-        command(about = "Manage the installed PHP runtimes (not available on this platform)")
+        command(
+            about = "Show or select the PHP build for this project (not available on this platform)"
+        )
     )]
-    Runtime(Box<runtime_args::RuntimeArgs>),
-    /// Build or unpack a PHP application bundle.
+    Use(runtime_args::UseArgs),
+    /// List installed PHP builds.
+    #[cfg_attr(
+        not(any(target_os = "macos", target_os = "linux")),
+        command(about = "List installed PHP builds (not available on this platform)")
+    )]
+    Builds(runtime_args::BuildsArgs),
+    /// Install a PHP build from a tarball or directory.
+    #[cfg_attr(
+        not(any(target_os = "macos", target_os = "linux")),
+        command(
+            about = "Install a PHP build from a tarball or directory (not available on this platform)"
+        )
+    )]
+    Add(runtime_args::AddArgs),
+    /// Remove an installed PHP build by name.
+    #[cfg_attr(
+        not(any(target_os = "macos", target_os = "linux")),
+        command(about = "Remove an installed PHP build by name (not available on this platform)")
+    )]
+    Remove(runtime_args::RemoveArgs),
+    /// Remove unused PHP builds.
+    #[cfg_attr(
+        not(any(target_os = "macos", target_os = "linux")),
+        command(about = "Remove unused PHP builds (not available on this platform)")
+    )]
+    Clean(runtime_args::CleanArgs),
+    /// Set up the php command.
+    #[cfg_attr(
+        not(any(target_os = "macos", target_os = "linux")),
+        command(about = "Set up the php command (not available on this platform)")
+    )]
+    Setup(runtime_args::SetupArgs),
+    /// Pack or unpack a PHP application bundle.
     #[command(subcommand, arg_required_else_help = true)]
     #[cfg_attr(
         not(any(target_os = "macos", target_os = "linux")),
         allow(dead_code, reason = "application bundles require macOS or Linux"),
         command(
-            about = "Build or unpack a PHP application bundle (not available on this platform)"
+            about = "Pack or unpack a PHP application bundle (not available on this platform)"
         )
     )]
     App(app::AppCommand),
-    /// Inspect the extensions selected by a runtime bundle.
+    /// List or check the PHP extensions in the selected build.
     #[cfg_attr(
         not(any(target_os = "macos", target_os = "linux")),
         command(
-            about = "Inspect the extensions selected by a runtime bundle (not available on this platform)"
+            about = "List or check the PHP extensions in the selected build (not available on this platform)"
         )
     )]
     Ext(ExtArgs),
-    /// Validate the runtime bundle and application Composer platform.
+    /// Check that this app's PHP build meets its Composer requirements.
     #[cfg_attr(
         not(any(target_os = "macos", target_os = "linux")),
         command(
-            about = "Validate the runtime bundle and application Composer platform (not available on this platform)"
+            about = "Check that this app's PHP build meets its Composer requirements (not available on this platform)"
         )
     )]
     Doctor(DoctorArgs),
@@ -255,23 +286,16 @@ struct DoctorArgs {
 }
 
 const CLI_SCHEMA: &str = "ripht.cli";
-const CLI_SCHEMA_VERSION: u32 = 1;
+const CLI_SCHEMA_VERSION: u32 = 2;
 
-#[derive(Debug, Serialize)]
-struct CliResponse<T, E = CliResponseError> {
+#[derive(Serialize)]
+struct CliResponse<'a, T> {
     schema: &'static str,
     schema_version: u32,
     command: &'static str,
     ok: bool,
     data: Option<T>,
-    error: Option<E>,
-}
-
-#[derive(Debug, Serialize)]
-struct CliResponseError {
-    code: &'static str,
-    message: String,
-    phase: Option<&'static str>,
+    error: Option<JsonProblem<'a>>,
 }
 
 #[derive(Debug)]
@@ -466,17 +490,7 @@ fn dispatch(
         Err(error) => {
             let problem = Problem::usage(&error, arguments);
             if problem::json_requested(arguments) {
-                let response = CliResponse {
-                    schema: CLI_SCHEMA,
-                    schema_version: 2,
-                    command: "cli",
-                    ok: false,
-                    data: None::<()>,
-                    error: Some(problem.json()),
-                };
-                let mut stdout = io::stdout().lock();
-                serde_json::to_writer_pretty(&mut stdout, &response)?;
-                writeln!(stdout)?;
+                emit_json_response("cli", false, None::<()>, Some(problem.json()))?;
             } else {
                 problem.print_stderr();
             }
@@ -547,9 +561,28 @@ fn run(cli: Cli, context: CommandContext<'_>) -> Result<ExitCode, Box<dyn Error>
         CommandKind::Serve(args) => {
             host_commands::serve(args, config_file, extensions, context.worker)
         }
-        CommandKind::Runtime(args) => {
-            runtime::execute(*args, config_file).map(|()| ExitCode::SUCCESS)
+        CommandKind::Use(args) => runtime::execute("use", args.options, config_file, |session| {
+            session.use_build(args.name.as_deref(), args.global)
+        }),
+        CommandKind::Builds(args) => {
+            runtime::execute("builds", args.options, config_file, |session| {
+                session.list(args.verify)
+            })
         }
+        CommandKind::Add(args) => runtime::execute("add", args.options, config_file, |session| {
+            session.add(&args.path, args.worker.as_deref())
+        }),
+        CommandKind::Remove(args) => {
+            runtime::execute("remove", args.options, config_file, |session| {
+                session.remove(&args.name)
+            })
+        }
+        CommandKind::Clean(args) => {
+            runtime::execute("clean", args.options, config_file, |session| {
+                session.gc(args.dry_run)
+            })
+        }
+        CommandKind::Setup(args) => runtime::setup(args).map(|()| ExitCode::SUCCESS),
         CommandKind::App(command) => {
             command
                 .execute()
@@ -575,7 +608,12 @@ fn run(cli: Cli, context: CommandContext<'_>) -> Result<ExitCode, Box<dyn Error>
             run::execute(args, cli.config.as_deref(), context.process, None).map_err(php_diagnostic)
         }
         CommandKind::Serve(_) => Err(unsupported_command(false, "serve")),
-        CommandKind::Runtime(args) => Err(unsupported_command(args.json, args.label())),
+        CommandKind::Use(args) => Err(unsupported_command(args.options.json, "use")),
+        CommandKind::Builds(args) => Err(unsupported_command(args.options.json, "builds")),
+        CommandKind::Add(args) => Err(unsupported_command(args.options.json, "add")),
+        CommandKind::Remove(args) => Err(unsupported_command(args.options.json, "remove")),
+        CommandKind::Clean(args) => Err(unsupported_command(args.options.json, "clean")),
+        CommandKind::Setup(args) => Err(unsupported_command(args.json, "setup")),
         CommandKind::App(_) => Err(Box::new(Problem::reported(
             "unsupported_platform",
             "`ripht app` requires macOS or Linux",
@@ -591,15 +629,15 @@ fn run(cli: Cli, context: CommandContext<'_>) -> Result<ExitCode, Box<dyn Error>
 /// The refusal of a command that needs a runtime generation, on a platform
 /// that has none; `label` is the command's `ripht.cli` JSON name.
 #[cfg(any(test, not(any(target_os = "macos", target_os = "linux"))))]
-fn unsupported_platform(label: &'static str) -> CliResponseError {
-    CliResponseError {
-        code: "unsupported_platform",
-        message: format!(
+fn unsupported_platform(label: &'static str) -> JsonProblem<'static> {
+    JsonProblem::reported(
+        "unsupported_platform",
+        format!(
             "`ripht {}` requires macOS or Linux; on Windows, use static-php-cli's prebuilt Windows binaries",
             label.replace('.', " ")
         ),
-        phase: None,
-    }
+        None,
+    )
 }
 
 /// Renders [`unsupported_platform`] as the command's error, as JSON when `json`.
@@ -607,14 +645,20 @@ fn unsupported_platform(label: &'static str) -> CliResponseError {
 fn unsupported_command(json: bool, label: &'static str) -> Box<dyn Error> {
     let refusal = unsupported_platform(label);
 
-    command_error(json, label, refusal.code, refusal.phase, refusal.message)
+    command_error(
+        json,
+        label,
+        refusal.code,
+        None,
+        refusal.message.into_owned(),
+    )
 }
 
 fn emit_json_response<T: Serialize>(
     command: &'static str,
     ok: bool,
     data: Option<T>,
-    error: Option<CliResponseError>,
+    error: Option<JsonProblem<'_>>,
 ) -> Result<(), Box<dyn Error>> {
     let response = CliResponse {
         schema: CLI_SCHEMA,
@@ -624,7 +668,9 @@ fn emit_json_response<T: Serialize>(
         data,
         error,
     };
-    println!("{}", serde_json::to_string_pretty(&response)?);
+    let mut stdout = io::stdout().lock();
+    serde_json::to_writer_pretty(&mut stdout, &response)?;
+    writeln!(stdout)?;
     Ok(())
 }
 
@@ -643,11 +689,7 @@ fn command_error(
         command,
         false,
         None::<()>,
-        Some(CliResponseError {
-            code,
-            message,
-            phase,
-        }),
+        Some(JsonProblem::reported(code, message, phase)),
     ) {
         Ok(()) => Box::new(JsonAlreadyRendered),
         Err(error) => error,
@@ -686,10 +728,10 @@ mod tests {
         );
 
         for args in [
-            vec!["ripht", "runtime", "--json", "build"],
-            vec!["ripht", "runtime", "--runtime-store", "store", "build"],
-            vec!["ripht", "runtime", "build", "--json"],
-            vec!["ripht", "runtime", "build", "--runtime-store", "store"],
+            vec!["ripht", "runtime", "list"],
+            vec!["ripht", "add", "--json"],
+            vec!["ripht", "add", "--runtime-store", "store"],
+            vec!["ripht", "use", "--global"],
         ] {
             assert!(Cli::try_parse_from(args).is_err());
         }
@@ -722,7 +764,7 @@ mod tests {
         let expected = if cfg!(any(target_os = "macos", target_os = "linux")) {
             0
         } else {
-            5
+            10
         };
 
         assert_eq!(marked, expected, "{help}");
@@ -737,8 +779,8 @@ mod tests {
 
         for (argv, label) in [
             (vec!["ripht", "serve"], "serve"),
-            (vec!["ripht", "runtime", "show"], "runtime.show"),
-            (vec!["ripht", "runtime", "list"], "runtime.list"),
+            (vec!["ripht", "use"], "use"),
+            (vec!["ripht", "builds"], "builds"),
             (vec!["ripht", "ext", "check"], "ext.check"),
             (vec!["ripht", "doctor"], "doctor"),
         ] {

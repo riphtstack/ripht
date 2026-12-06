@@ -34,6 +34,10 @@ tracing-subscriber.workspace = true
 # on macOS and Linux.
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
 libc.workspace = true
+flate2.workspace = true
+processkit.workspace = true
+tar.workspace = true
+toml_edit.workspace = true
 ripht = { workspace = true, features = ["app", "build", "native-functions", "runtime-bundle", "serve"] }
 tempfile.workspace = true
 

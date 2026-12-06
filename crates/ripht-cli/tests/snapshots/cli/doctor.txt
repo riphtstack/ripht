@@ -1,4 +1,4 @@
-Validate the runtime bundle and application Composer platform
+Check that this app's PHP build meets its Composer requirements
 
 Usage: ripht doctor [OPTIONS] [APP]
 

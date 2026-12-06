@@ -291,6 +291,7 @@ pub enum ConfigDirectory {
 #[derive(Clone)]
 pub struct RiphtConfig {
     app_root: PathBuf,
+    config_file: Option<PathBuf>,
     public: Setting<PathBuf>,
     front_controller: Setting<PathBuf>,
     runtime_store: Setting<PathBuf>,
@@ -322,6 +323,11 @@ impl RiphtConfig {
     /// Returns the canonical selected application root.
     pub fn app_root(&self) -> &Path {
         &self.app_root
+    }
+
+    /// Returns the configuration file loaded for this application.
+    pub fn config_file(&self) -> Option<&Path> {
+        self.config_file.as_deref()
     }
 
     /// Returns the public directory relative to the application root.
@@ -502,13 +508,13 @@ impl ConfigBuilder {
         };
 
         let mut settings = Settings::default();
-        if let Some(path) = path {
-            let contents = fs::read_to_string(&path).map_err(|error| ConfigError::ReadFile {
+        if let Some(path) = &path {
+            let contents = fs::read_to_string(path).map_err(|error| ConfigError::ReadFile {
                 file: path.clone(),
                 reason: error.kind(),
             })?;
-            let file = parse_file(&contents, &path, php_selection_only)?;
-            settings.apply_file(file, &path)?;
+            let file = parse_file(&contents, path, php_selection_only)?;
+            settings.apply_file(file, path)?;
             settings.validate_paths()?;
         }
 
@@ -533,6 +539,7 @@ impl ConfigBuilder {
 
         Ok(RiphtConfig {
             app_root,
+            config_file: path,
             public: settings.public,
             front_controller: settings.front_controller,
             runtime_store: settings.runtime_store,

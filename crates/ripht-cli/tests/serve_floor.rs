@@ -449,7 +449,7 @@ fn serve_runs_an_unpacked_bundle_after_the_source_is_removed() {
     .expect("write bundle entrypoint");
 
     let built = Command::new(env!("CARGO_BIN_EXE_ripht"))
-        .args(["app", "build"])
+        .args(["app", "pack"])
         .arg(&fixture.app)
         .args(["--entrypoint", "web/start.php", "--output"])
         .arg(&archive)

@@ -68,29 +68,6 @@ impl Drop for ExactChild {
 
 #[cfg(unix)]
 #[test]
-fn runtime_json_uses_the_versioned_response_envelope() {
-    let temp = tempdir().unwrap();
-    let store = temp.path().join("runtime/default");
-    install_current_generation(&store, write_bundle);
-
-    let output = Command::new(env!("CARGO_BIN_EXE_ripht"))
-        .args([
-            "runtime",
-            "--json",
-            "--runtime-store",
-            store.to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
-
-    assert!(output.status.success());
-    let report = json_report(&output, "runtime", true);
-    assert_eq!(report["data"]["profile"]["php_version"], PHP_VERSION);
-    assert!(report["error"].is_null());
-}
-
-#[cfg(unix)]
-#[test]
 fn extension_list_json_uses_a_leaf_local_flag() {
     let temp = tempdir().unwrap();
     let store = temp.path().join("runtime/default");
@@ -158,21 +135,6 @@ fn json_command_load_failures_use_the_versioned_error_envelope() {
     let temp = tempdir().unwrap();
     let missing_store = temp.path().join("runtime/missing");
 
-    let runtime_output = Command::new(env!("CARGO_BIN_EXE_ripht"))
-        .args([
-            "runtime",
-            "--json",
-            "--runtime-store",
-            missing_store.to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
-
-    assert!(!runtime_output.status.success());
-    let runtime_report = json_report(&runtime_output, "runtime", false);
-    assert!(runtime_report["data"].is_null());
-    assert_eq!(runtime_report["error"]["code"], "runtime_load_failed");
-
     let extension_output = Command::new(env!("CARGO_BIN_EXE_ripht"))
         .args([
             "ext",
@@ -189,55 +151,8 @@ fn json_command_load_failures_use_the_versioned_error_envelope() {
     assert!(extension_report["data"].is_null());
     assert_eq!(extension_report["error"]["code"], "runtime_load_failed");
     let message = extension_report["error"]["message"].as_str().unwrap();
-    assert!(message.contains("ripht runtime install"));
-    assert!(message.contains("ripht runtime use"));
-}
-
-#[test]
-fn runtime_inspection_flags_are_rejected_before_provider_execution() {
-    for args in [
-        vec!["runtime", "--verify", "build"],
-        vec!["runtime", "build", "--verify"],
-        vec!["runtime", "--dry-run", "build"],
-        vec!["runtime", "build", "--dry-run"],
-    ] {
-        let output = Command::new(env!("CARGO_BIN_EXE_ripht"))
-            .args(&args)
-            .output()
-            .unwrap();
-
-        assert_eq!(output.status.code(), Some(2), "{args:?}");
-        assert!(output.stdout.is_empty());
-        assert!(String::from_utf8_lossy(&output.stderr).contains("unexpected argument"));
-    }
-
-    for args in [
-        vec!["runtime", "--json", "build"],
-        vec!["runtime", "--runtime-store", "store", "build"],
-        vec!["runtime", "build", "--json"],
-        vec!["runtime", "build", "--runtime-store", "store"],
-    ] {
-        let output = Command::new(env!("CARGO_BIN_EXE_ripht"))
-            .args(&args)
-            .output()
-            .unwrap();
-
-        assert_eq!(output.status.code(), Some(2), "{args:?}");
-        if args.contains(&"--json") {
-            assert!(output.stderr.is_empty());
-            let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-            assert_eq!(report["error"]["code"], "usage_invalid");
-            assert!(
-                report["error"]["message"]
-                    .as_str()
-                    .unwrap()
-                    .contains("required arguments")
-            );
-        } else {
-            assert!(output.stdout.is_empty());
-            assert!(String::from_utf8_lossy(&output.stderr).contains("required arguments"));
-        }
-    }
+    assert!(message.contains("ripht add"));
+    assert!(message.contains("ripht use"));
 }
 
 #[cfg(unix)]
@@ -406,13 +321,13 @@ fn unknown_config_key_fails_before_runtime_loading_without_echoing_its_value() {
     .unwrap();
 
     let output = Command::new(env!("CARGO_BIN_EXE_ripht"))
-        .args(["runtime", "--json", "--config"])
+        .args(["builds", "--json", "--config"])
         .arg(&config)
         .output()
         .unwrap();
 
     assert!(!output.status.success());
-    let report = json_report(&output, "runtime", false);
+    let report = json_report(&output, "builds", false);
     assert_eq!(report["error"]["code"], "config_invalid");
     assert_eq!(report["error"]["phase"], "config");
     assert!(!String::from_utf8_lossy(&output.stdout).contains("private-config-value-48291"));

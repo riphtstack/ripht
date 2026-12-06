@@ -1,13 +1,10 @@
-//! The `ripht runtime` command group.
-//!
-//! Every rule about generations, selectors, leases, and collection lives in
-//! `RuntimeStore`. This module takes the store root from configuration, runs
-//! the parsed command, and renders the typed results as text or as `ripht.cli`
-//! JSON.
+//! PHP build management commands.
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 
 use ripht::advanced::build::{
     RuntimeGcOptions, RuntimePublicationDisposition, RuntimePublicationOutcome, RuntimeStore,
@@ -15,19 +12,20 @@ use ripht::advanced::build::{
 };
 use ripht::advanced::runtime::{RuntimeBundle, RuntimeBundleError};
 use ripht::build::{
-    RuntimeCurrentPointer, RuntimeGcReport, RuntimeGenerationEntry, RuntimeGenerationSelector,
-    RuntimeGenerationVerification, RuntimeSelectDisposition, RuntimeStoreListing,
+    RuntimeBuildName, RuntimeBuildSelection, RuntimeCurrentPointer, RuntimeGcReport,
+    RuntimeGenerationEntry, RuntimeGenerationId, RuntimeGenerationVerification,
+    RuntimeStoreListing,
 };
-use ripht::config::ConfigOverrides;
-use ripht::runtime::RuntimeProfileMetadata;
+use ripht::config::{ConfigOverrides, RiphtConfig};
 use serde::Serialize;
 
-use crate::host_commands::{profile_message, resolve_config, runtime_store_path};
-use crate::problem::Problem;
-use crate::runtime_args::{RuntimeArgs, RuntimeCommand};
-use crate::{CliResponseError, JsonAlreadyRendered, command_error, emit_json_response};
+use crate::host_commands::{resolve_php_config, ripht_home, runtime_store_path};
+use crate::problem::{JsonProblem, Problem};
+use crate::runtime_args::{BuildOptions, SetupArgs};
+use crate::{JsonAlreadyRendered, command_error, emit_json_response};
 
-mod build;
+mod add;
+mod selection;
 
 type StoreError = RuntimeStoreError<RuntimeBundleError>;
 type Validator = fn(&Path) -> Result<(), RuntimeBundleError>;
@@ -38,35 +36,58 @@ fn load_bundle(path: &Path) -> Result<(), RuntimeBundleError> {
 }
 
 /// One invocation: its JSON command name, its output mode, and its store.
-struct Session {
+pub(crate) struct Session {
     label: &'static str,
     json: bool,
+    config: RiphtConfig,
     store: RuntimeStore<Validator>,
 }
 
-pub(crate) fn execute(args: RuntimeArgs, config_file: Option<&Path>) -> Result<(), Box<dyn Error>> {
-    let label = args.label();
-    let RuntimeArgs {
-        runtime_store,
-        json,
-        command,
-    } = args;
-    // A link needs no store.
-    if let Some(RuntimeCommand::LinkPhp(args)) = &command {
-        return link_php(json, label, &args.directory);
-    }
-    let session = Session::open(label, json, runtime_store, config_file)?;
+pub(crate) fn execute(
+    label: &'static str,
+    options: BuildOptions,
+    config_file: Option<&Path>,
+    run: impl FnOnce(Session) -> Result<(), Box<dyn Error>>,
+) -> Result<ExitCode, Box<dyn Error>> {
+    run(Session::open(
+        label,
+        options.json,
+        options.runtime_store,
+        config_file,
+    )?)?;
+    Ok(ExitCode::SUCCESS)
+}
 
-    match command {
-        None => session.show(None, false),
-        Some(RuntimeCommand::List(args)) => session.list(args.verify),
-        Some(RuntimeCommand::Install(args)) => session.install(&args.path),
-        Some(RuntimeCommand::Build(args)) => session.build(&args),
-        Some(RuntimeCommand::Use(args)) => session.select(&args.selector),
-        Some(RuntimeCommand::Show(args)) => session.show(args.selector.as_deref(), args.verify),
-        Some(RuntimeCommand::Gc(args)) => session.gc(args.dry_run),
-        Some(RuntimeCommand::LinkPhp(_)) => unreachable!("linked before the store opens"),
-    }
+pub(crate) fn setup(args: SetupArgs) -> Result<(), Box<dyn Error>> {
+    let directory = match args.bin {
+        Some(path) => path,
+        None => ripht_home()
+            .and_then(|home| {
+                home.ok_or_else(|| {
+                    std::io::Error::other("Cannot find your home directory. Set RIPHT_HOME.")
+                })
+            })
+            .map_err(|error| {
+                command_error(
+                    args.json,
+                    "setup",
+                    "config_invalid",
+                    Some("config"),
+                    error.to_string(),
+                )
+            })?
+            .join("bin"),
+    };
+    std::fs::create_dir_all(&directory).map_err(|error| {
+        command_error(
+            args.json,
+            "setup",
+            "link_failed",
+            Some("link"),
+            format!("Cannot create {}: {error}", directory.display()),
+        )
+    })?;
+    link_php(args.json, "setup", &directory)
 }
 
 #[derive(Serialize)]
@@ -97,18 +118,6 @@ fn link_php(json: bool, label: &'static str, directory: &Path) -> Result<(), Box
 
     let created = match std::fs::symlink_metadata(&link) {
         Ok(_) if std::fs::canonicalize(&link).is_ok_and(|resolved| resolved == target) => false,
-        // A link left by an earlier binary that has since moved.
-        Ok(metadata) if metadata.file_type().is_symlink() && !link.exists() => {
-            std::fs::remove_file(&link)
-                .and_then(|()| std::os::unix::fs::symlink(&target, &link))
-                .map_err(|error| {
-                    failed(
-                        "link_failed",
-                        format!("cannot relink {}: {error}", link.display()),
-                    )
-                })?;
-            true
-        }
         Ok(_) => {
             return Err(failed(
                 "link_exists",
@@ -168,12 +177,9 @@ impl Session {
     ) -> Result<Self, Box<dyn Error>> {
         let invalid_config =
             |message: String| command_error(json, label, "config_invalid", Some("config"), message);
-        let app_root = std::env::current_dir().map_err(|error| {
-            invalid_config(format!("cannot read the working directory: {error}"))
-        })?;
         let mut overrides = ConfigOverrides::default();
         overrides.runtime_store = runtime_store;
-        let config = resolve_config(&app_root, config_file, overrides)
+        let config = resolve_php_config(config_file, overrides)
             .map_err(|error| invalid_config(error.to_string()))?;
         let store_path =
             runtime_store_path(&config).map_err(|error| invalid_config(error.to_string()))?;
@@ -181,7 +187,26 @@ impl Session {
         let store = RuntimeStore::open(&store_path, validator)
             .map_err(|error| store_failure(json, label, &error))?;
 
-        Ok(Self { label, json, store })
+        Ok(Self {
+            label,
+            json,
+            config,
+            store,
+        })
+    }
+
+    fn error(
+        &self,
+        code: &'static str,
+        phase: Option<&'static str>,
+        message: String,
+    ) -> Box<dyn Error> {
+        command_error(self.json, self.label, code, phase, message)
+    }
+
+    fn parse_name(&self, name: &str) -> Result<RuntimeBuildName, Box<dyn Error>> {
+        RuntimeBuildName::parse(name)
+            .map_err(|error| self.error("selector_invalid", None, error.to_string()))
     }
 
     fn fail(&self, error: &StoreError) -> Box<dyn Error> {
@@ -200,11 +225,8 @@ impl Session {
     ) -> Result<(), Box<dyn Error>> {
         if self.json {
             let healthy = failure.is_none();
-            let error = failure.map(|message| CliResponseError {
-                code: "verification_failed",
-                message,
-                phase: None,
-            });
+            let error =
+                failure.map(|message| JsonProblem::reported("verification_failed", message, None));
 
             emit_json_response(self.label, healthy, Some(data), error)?;
 
@@ -223,7 +245,7 @@ impl Session {
         }
     }
 
-    fn list(&self, verify: bool) -> Result<(), Box<dyn Error>> {
+    pub(crate) fn list(&self, verify: bool) -> Result<(), Box<dyn Error>> {
         let listing = self
             .store
             .list(verification(verify))
@@ -235,40 +257,65 @@ impl Session {
             .count();
         let failure = (failed > 0).then(|| {
             format!(
-                "{failed} of {} runtime generations failed verification",
+                "{failed} of {} PHP builds failed verification",
                 listing.generations.len()
             )
         });
 
-        self.render(&ListData::new(&listing), &list_text(&listing), failure)
-    }
-
-    fn install(&self, source: &Path) -> Result<(), Box<dyn Error>> {
-        let outcome = self
+        let names = self
             .store
-            .install(source, None)
+            .named_builds()
             .map_err(|error| self.fail(&error))?;
-
-        self.render_publication(&outcome, "installed")
+        let default = self
+            .store
+            .default_build()
+            .map_err(|error| self.fail(&error))?;
+        let mut text = if names.is_empty() {
+            "No PHP builds installed.".to_owned()
+        } else {
+            names
+                .keys()
+                .map(|name| {
+                    if default
+                        .as_ref()
+                        .is_some_and(|default| &default.name == name)
+                    {
+                        format!("{name} (default)")
+                    } else {
+                        name.to_string()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        if verify {
+            text.push_str(&format!("\n{}", list_text(&listing)));
+        }
+        self.render(
+            &ListData::new(&listing, &names, default.as_ref()),
+            &text,
+            failure,
+        )
     }
 
     /// Reports a generation that was published, or found already published.
     fn render_publication(
         &self,
         outcome: &RuntimePublicationOutcome,
-        past_tense: &str,
+        name: &RuntimeBuildName,
     ) -> Result<(), Box<dyn Error>> {
         let text = match outcome.disposition {
             RuntimePublicationDisposition::Published => {
-                format!("{past_tense} {}", outcome.generation)
+                format!("Installed PHP build {name}.")
             }
             RuntimePublicationDisposition::Reused => {
-                format!("already {past_tense} {}", outcome.generation)
+                format!("PHP build {name} is already installed.")
             }
         };
 
         self.render(
             &PublicationData {
+                name: name.as_str(),
                 generation: outcome.generation.as_str(),
                 disposition: outcome.disposition.code(),
             },
@@ -277,96 +324,13 @@ impl Session {
         )
     }
 
-    fn select(&self, selector: &str) -> Result<(), Box<dyn Error>> {
-        let selector = self.parse_selector(selector)?;
-        let outcome = self
-            .store
-            .select(&selector)
-            .map_err(|error| self.fail(&error))?;
-        let switched = outcome.disposition == RuntimeSelectDisposition::Switched;
-        let mut text = if switched {
-            format!("current: {}", outcome.generation)
-        } else {
-            format!("already current: {}", outcome.generation)
-        };
-
-        if switched && outcome.previous != RuntimeCurrentPointer::Absent {
-            text.push_str(&format!("\nprevious: {}", pointer_text(&outcome.previous)));
-        }
-
-        self.render(
-            &UseData {
-                generation: outcome.generation.as_str(),
-                previous: PointerView::new(&outcome.previous),
-                switched,
-            },
-            &text,
-            None,
-        )
-    }
-
-    /// Shows one generation and, when it is ready, its runtime profile.
-    fn show(&self, selector: Option<&str>, verify: bool) -> Result<(), Box<dyn Error>> {
-        let selector = match selector {
-            Some(text) => self.parse_selector(text)?,
-            None => self.current_selector()?,
-        };
-        let entry = self
-            .store
-            .show(&selector, verification(verify))
-            .map_err(|error| self.fail(&error))?;
-        let bundle = entry
-            .state
-            .is_ready()
-            .then(|| RuntimeBundle::load(&entry.path))
-            .transpose()
-            .map_err(|error| self.load_failure(&error.to_string()))?;
-        let profile = bundle.as_ref().map(RuntimeBundle::metadata);
-        let failure = failed_verification(&entry)
-            .then(|| format!("runtime generation {} failed verification", entry.id));
-
-        self.render(
-            &ShowData {
-                generation: GenerationView::new(&entry),
-                profile,
-            },
-            &show_text(&entry, profile),
-            failure,
-        )
-    }
-
-    fn gc(&self, dry_run: bool) -> Result<(), Box<dyn Error>> {
+    pub(crate) fn gc(&self, dry_run: bool) -> Result<(), Box<dyn Error>> {
         let report = self
             .store
             .gc(RuntimeGcOptions { dry_run })
             .map_err(|error| self.fail(&error))?;
 
         self.render(&GcData::new(&report), &gc_text(&report), None)
-    }
-
-    fn parse_selector(&self, text: &str) -> Result<RuntimeGenerationSelector, Box<dyn Error>> {
-        RuntimeGenerationSelector::parse(text)
-            .map_err(|error| self.fail(&StoreError::Selector(error)))
-    }
-
-    /// The selector for the generation `current` names.
-    fn current_selector(&self) -> Result<RuntimeGenerationSelector, Box<dyn Error>> {
-        let listing = self
-            .store
-            .list(RuntimeVerification::Structural)
-            .map_err(|error| self.fail(&error))?;
-
-        match &listing.current {
-            RuntimeCurrentPointer::Selected(generation) => {
-                Ok(RuntimeGenerationSelector::from(generation))
-            }
-            RuntimeCurrentPointer::Absent => {
-                Err(self.load_failure("the runtime store has no current generation"))
-            }
-            RuntimeCurrentPointer::Damaged { reason, .. } => {
-                Err(self.load_failure(&format!("the current pointer is unusable: {reason}")))
-            }
-        }
     }
 
     fn load_failure(&self, message: &str) -> Box<dyn Error> {
@@ -475,15 +439,29 @@ impl<'a> GenerationView<'a> {
 #[derive(Serialize)]
 struct ListData<'a> {
     current: PointerView<'a>,
+    builds: Vec<InstalledBuild<'a>>,
+    default: Option<&'a str>,
     generations: Vec<GenerationView<'a>>,
     unrecognized: &'a [String],
     pending_transactions: usize,
 }
 
 impl<'a> ListData<'a> {
-    fn new(listing: &'a RuntimeStoreListing) -> Self {
+    fn new(
+        listing: &'a RuntimeStoreListing,
+        names: &'a BTreeMap<RuntimeBuildName, RuntimeGenerationId>,
+        default: Option<&'a RuntimeBuildSelection>,
+    ) -> Self {
         Self {
             current: PointerView::new(&listing.current),
+            builds: names
+                .iter()
+                .map(|(name, id)| InstalledBuild {
+                    name: name.as_str(),
+                    generation: id.as_str(),
+                })
+                .collect(),
+            default: default.map(|selection| selection.name.as_str()),
             generations: listing
                 .generations
                 .iter()
@@ -496,22 +474,16 @@ impl<'a> ListData<'a> {
 }
 
 #[derive(Serialize)]
-struct ShowData<'a> {
-    generation: GenerationView<'a>,
-    profile: Option<&'a RuntimeProfileMetadata>,
+struct InstalledBuild<'a> {
+    name: &'a str,
+    generation: &'a str,
 }
 
 #[derive(Serialize)]
 struct PublicationData<'a> {
+    name: &'a str,
     generation: &'a str,
     disposition: &'static str,
-}
-
-#[derive(Serialize)]
-struct UseData<'a> {
-    generation: &'a str,
-    previous: PointerView<'a>,
-    switched: bool,
 }
 
 #[derive(Serialize)]
@@ -621,25 +593,6 @@ fn list_text(listing: &RuntimeStoreListing) -> String {
             "pending transactions: {}",
             listing.pending_transactions
         ));
-    }
-
-    lines.join("\n")
-}
-
-fn show_text(entry: &RuntimeGenerationEntry, profile: Option<&RuntimeProfileMetadata>) -> String {
-    let mut lines = vec![
-        format!("generation: {}", entry.id),
-        format!("path: {}", entry.path.display()),
-        format!("state: {}", entry.state),
-        format!("current: {}", if entry.selected { "yes" } else { "no" }),
-    ];
-
-    if let Some(verification) = &entry.verification {
-        lines.push(format!("verification: {}", verification_text(verification)));
-    }
-
-    if let Some(profile) = profile {
-        lines.push(profile_message(profile));
     }
 
     lines.join("\n")

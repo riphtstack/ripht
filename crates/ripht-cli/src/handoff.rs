@@ -78,13 +78,40 @@ pub(crate) fn enter(arguments: &[OsString]) -> Result<Option<Worker>, Box<Proble
             Err(_) => return Ok(None),
         }
     } else {
-        resolve_php_config(config_file).map_err(|error| invalid_php_config(error.as_ref()))?
+        resolve_php_config(config_file, overrides)
+            .map_err(|error| invalid_php_config(error.as_ref()))?
     };
+    let selection = select_php(&config)?;
+    let lease = match selection {
+        PhpSelection::Builtin { .. } => return Ok(None),
+        PhpSelection::Environment(lease)
+        | PhpSelection::Project { build: lease, .. }
+        | PhpSelection::GlobalDefault(lease) => lease,
+    };
+
+    let descriptor = lease.descriptor_for_exec().map_err(|error| {
+        Problem::from_os(
+            "php_lease_failed",
+            "Ripht couldn't keep the PHP build open.",
+            &error,
+        )
+    })?;
+    let error = exec_worker(&lease.worker(), arguments, &descriptor).unwrap_err();
+    Err(Problem::from_os(
+        "php_exec_failed",
+        "Ripht couldn't start the selected PHP build.",
+        &error,
+    ))
+}
+
+pub(crate) fn select_php(
+    config: &ripht::config::RiphtConfig,
+) -> Result<PhpSelection<GenerationLease>, Box<Problem>> {
     let choice = std::env::var_os("RIPHT_PHP_BUILD");
     if choice.as_deref().is_some_and(|value| value == "builtin") {
-        return Ok(None);
+        return Ok(PhpSelection::Builtin { explicit: true });
     }
-    let store = runtime_store_path_if_available(&config)
+    let store = runtime_store_path_if_available(config)
         .map_err(|error| {
             Problem::from_os(
                 "php_home_unavailable",
@@ -94,8 +121,8 @@ pub(crate) fn enter(arguments: &[OsString]) -> Result<Option<Worker>, Box<Proble
         })?
         .map(open_store)
         .transpose()?;
-    let selection = PhpSelection::resolve(
-        &config,
+    PhpSelection::resolve(
+        config,
         choice.as_deref(),
         |name| {
             let store = store.as_ref().ok_or_else(|| {
@@ -120,27 +147,7 @@ pub(crate) fn enter(arguments: &[OsString]) -> Result<Option<Worker>, Box<Proble
             Some(store) => store.lease_default_worker().map_err(unavailable_build),
             None => Ok(None),
         },
-    )?;
-    let lease = match selection {
-        PhpSelection::Builtin { .. } => return Ok(None),
-        PhpSelection::Environment(lease)
-        | PhpSelection::Project { build: lease, .. }
-        | PhpSelection::GlobalDefault(lease) => lease,
-    };
-
-    let descriptor = lease.descriptor_for_exec().map_err(|error| {
-        Problem::from_os(
-            "php_lease_failed",
-            "Ripht couldn't keep the PHP build open.",
-            &error,
-        )
-    })?;
-    let error = exec_worker(&lease.worker(), arguments, &descriptor).unwrap_err();
-    Err(Problem::from_os(
-        "php_exec_failed",
-        "Ripht couldn't start the selected PHP build.",
-        &error,
-    ))
+    )
 }
 
 fn exec_worker(

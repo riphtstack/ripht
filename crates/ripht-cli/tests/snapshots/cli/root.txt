@@ -3,13 +3,18 @@ PHP-first application host
 Usage: ripht [OPTIONS] <COMMAND>
 
 Commands:
-  run      Run PHP code or a PHP script
-  serve    Serve a PHP application
-  runtime  Manage the installed PHP runtimes
-  app      Build or unpack a PHP application bundle
-  ext      Inspect the extensions selected by a runtime bundle
-  doctor   Validate the runtime bundle and application Composer platform
-  help     Print this message or the help of the given subcommand(s)
+  run     Run PHP code or a PHP script
+  serve   Serve a PHP application
+  use     Show or select the PHP build for this project
+  builds  List installed PHP builds
+  add     Install a PHP build from a tarball or directory
+  remove  Remove an installed PHP build by name
+  clean   Remove unused PHP builds
+  setup   Set up the php command
+  app     Pack or unpack a PHP application bundle
+  ext     List or check the PHP extensions in the selected build
+  doctor  Check that this app's PHP build meets its Composer requirements
+  help    Print this message or the help of the given subcommand(s)
 
 Options:
       --config <PATH>  Configuration file; otherwise discover ripht.toml for this command

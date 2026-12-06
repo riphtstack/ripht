@@ -1,4 +1,4 @@
-Inspect the extensions selected by a runtime bundle
+List or check the PHP extensions in the selected build
 
 Usage: ripht ext [OPTIONS] <COMMAND>
 

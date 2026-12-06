@@ -1,9 +1,9 @@
-Point `current` at a runtime generation
+Remove an installed PHP build by name
 
-Usage: ripht runtime use [OPTIONS] <SELECTOR>
+Usage: ripht remove [OPTIONS] <NAME>
 
 Arguments:
-  <SELECTOR>  Generation id, or a unique prefix of at least 12 hex characters
+  <NAME>  Exact name of the PHP build to remove
 
 Options:
       --config <PATH>  Configuration file; otherwise discover ripht.toml for this command

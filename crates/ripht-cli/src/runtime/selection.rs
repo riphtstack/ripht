@@ -1,0 +1,345 @@
+use std::error::Error;
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use processkit::{Command, JobRunner, Outcome, OutputBufferPolicy, ProcessRunner};
+use ripht::advanced::build::{GenerationLease, PhpRelease};
+use ripht::advanced::runtime::RuntimeBundle;
+use ripht::build::{RuntimeBuildName, RuntimeBuildSelection};
+use ripht::config::PhpSelection;
+use ripht::runtime::RuntimeProfileMetadata;
+use serde::Serialize;
+use tempfile::NamedTempFile;
+use toml_edit::{DocumentMut, Item, Table, value};
+
+use super::{InstalledBuild, Session, StoreError};
+
+#[derive(Serialize)]
+struct SelectedPhp<'a> {
+    version: &'a str,
+    source: &'static str,
+    generation: Option<&'a str>,
+    file: Option<&'a Path>,
+    default: Option<&'a str>,
+}
+
+impl Session {
+    pub(crate) fn use_build(
+        &self,
+        requested: Option<&str>,
+        global: bool,
+    ) -> Result<(), Box<dyn Error>> {
+        let Some(requested) = requested else {
+            return self.show_build();
+        };
+        let name = self.parse_name(requested)?;
+        let lease = self
+            .store
+            .acquire_named(&name)
+            .map_err(|error| self.fail(&error))?;
+        let bundle = RuntimeBundle::load(lease.path())
+            .map_err(|error| self.load_failure(&error.to_string()))?;
+        let version = bundle.metadata().php_version();
+        probe_worker(&lease, version)
+            .map_err(|error| self.error("php_probe_failed", Some("probe"), error.to_string()))?;
+        let project = if global {
+            None
+        } else {
+            project_file(&self.config)
+        };
+        let default = if let Some(file) = project.as_deref() {
+            let default = self.read_default()?;
+            let pin = if PhpRelease::parse(&format!("{name}.0")).is_some() {
+                version
+            } else {
+                name.as_str()
+            };
+            set_project_build(file, pin).map_err(|error| {
+                self.error(
+                    "config_write_failed",
+                    Some("config"),
+                    format!("Cannot write {}: {error}", file.display()),
+                )
+            })?;
+            default
+        } else {
+            Some(
+                self.store
+                    .select_named(&name, lease.generation())
+                    .map_err(|error| self.fail(&error))?,
+            )
+        };
+
+        self.render_selection(
+            version,
+            Some(&lease),
+            project.as_deref(),
+            if project.is_some() {
+                "project"
+            } else {
+                "global"
+            },
+            default.as_ref(),
+        )
+    }
+
+    pub(crate) fn remove(&self, requested: &str) -> Result<(), Box<dyn Error>> {
+        let name = self.parse_name(requested)?;
+        let project = project_file(&self.config).map(|file| {
+            let target = project_target(&file).map_err(|error| self.project_error(&file, error))?;
+            let directory = lock_project(&target, false).map_err(|error| self.project_error(&file, error))?;
+            let (document, _) = project_document(&target).map_err(|error| self.project_error(&file, error))?;
+            if let Some(pin) = document.get("php").and_then(Item::as_table_like)
+                .and_then(|php| php.get("build")).and_then(Item::as_str)
+                && self.project_pins(pin, &name)? {
+                return Err(self.error("build_in_use", None, format!("PHP build {name} is pinned in {}. Select another build here with `ripht use <name>`.", file.display())));
+            }
+            Ok(directory)
+        }).transpose()?;
+        let id = self.store.remove_name(&name).map_err(|error| match error {
+            StoreError::BuildIsDefault { .. } => self.error(error.code(), None, format!("PHP build {name} is your default. Select another one with `ripht use <name> --global`.")),
+            _ => self.fail(&error),
+        })?;
+        drop(project);
+        self.render(
+            &InstalledBuild {
+                name: name.as_str(),
+                generation: id.as_str(),
+            },
+            &format!("Removed {name}."),
+            None,
+        )
+    }
+
+    fn project_error(&self, file: &Path, error: io::Error) -> Box<dyn Error> {
+        self.error(
+            "config_invalid",
+            Some("config"),
+            format!("Cannot read {}: {error}", file.display()),
+        )
+    }
+
+    fn project_pins(&self, pin: &str, name: &RuntimeBuildName) -> Result<bool, Box<dyn Error>> {
+        if pin == name.as_str() {
+            return Ok(true);
+        }
+        let names = self
+            .store
+            .named_builds()
+            .map_err(|error| self.fail(&error))?;
+        let Some(id) = names.get(name) else {
+            return Ok(false);
+        };
+        if pin == id.as_str() {
+            return Ok(true);
+        }
+        let Some(release) = PhpRelease::parse(name.as_str()) else {
+            return Ok(false);
+        };
+        if release.branch() != pin {
+            return Ok(false);
+        }
+        let branch = self.parse_name(pin)?;
+        let selected = self
+            .store
+            .lease_named_worker(&branch)
+            .map_err(|error| self.fail(&error))?;
+        Ok(selected.generation() == id)
+    }
+
+    fn show_build(&self) -> Result<(), Box<dyn Error>> {
+        let default = self.read_default()?;
+        let selected = crate::handoff::select_php(&self.config)
+            .map_err(|error| self.error("php_build_unavailable", None, error.to_string()))?;
+        let (lease, file, source) = match &selected {
+            PhpSelection::Builtin { explicit } => (
+                None,
+                None,
+                if *explicit { "environment" } else { "builtin" },
+            ),
+            PhpSelection::Environment(lease) => (Some(lease), None, "environment"),
+            PhpSelection::Project { file, build } => (Some(build), Some(file.as_path()), "project"),
+            PhpSelection::GlobalDefault(lease) => (Some(lease), None, "global"),
+        };
+        let profile = lease.map(|lease| self.read_profile(lease)).transpose()?;
+        let version = profile.as_ref().map_or(
+            ripht::execution::PHP_VERSION,
+            RuntimeProfileMetadata::php_version,
+        );
+        self.render_selection(version, lease, file, source, default.as_ref())
+    }
+
+    fn read_default(&self) -> Result<Option<RuntimeBuildSelection>, Box<dyn Error>> {
+        self.store
+            .default_build()
+            .map_err(|error| self.fail(&error))
+    }
+
+    fn read_profile(
+        &self,
+        lease: &GenerationLease,
+    ) -> Result<RuntimeProfileMetadata, Box<dyn Error>> {
+        const LIMIT: u64 = 1024 * 1024;
+        let mut contents = String::new();
+        File::open(lease.path().join("ripht-runtime.json"))
+            .and_then(|file| file.take(LIMIT + 1).read_to_string(&mut contents))
+            .map_err(|error| self.load_failure(&error.to_string()))?;
+        if contents.len() as u64 > LIMIT {
+            return Err(self.load_failure("The PHP build report is too large."));
+        }
+        RuntimeProfileMetadata::from_json(&contents)
+            .map_err(|error| self.load_failure(&error.to_string()))
+    }
+
+    fn render_selection(
+        &self,
+        version: &str,
+        lease: Option<&GenerationLease>,
+        file: Option<&Path>,
+        source: &'static str,
+        default: Option<&RuntimeBuildSelection>,
+    ) -> Result<(), Box<dyn Error>> {
+        let default = default.map(|selection| selection.name.as_str());
+        let from = match source {
+            "environment" => "RIPHT_PHP_BUILD".to_owned(),
+            "project" => file
+                .expect("a project pin has a file")
+                .display()
+                .to_string(),
+            "global" => "your default".to_owned(),
+            _ => "this Ripht executable".to_owned(),
+        };
+        let text = format!(
+            "PHP {version} (from {from})\nDefault: {}",
+            default.unwrap_or("not set")
+        );
+        self.render(
+            &SelectedPhp {
+                version,
+                source,
+                generation: lease.map(|lease| lease.generation().as_str()),
+                file,
+                default,
+            },
+            &text,
+            None,
+        )
+    }
+}
+
+fn project_file(config: &ripht::config::RiphtConfig) -> Option<PathBuf> {
+    if let Some(path) = config.config_file() {
+        return Some(path.to_path_buf());
+    }
+    let root = config.app_root();
+    let home = std::env::home_dir().and_then(|home| home.canonicalize().ok());
+    let boundary = home
+        .as_deref()
+        .filter(|home| root.starts_with(home))
+        .unwrap_or(root);
+    for directory in root.ancestors() {
+        if directory.join("composer.json").is_file() || directory.join("Cargo.toml").is_file() {
+            return Some(directory.join("ripht.toml"));
+        }
+        if directory == boundary {
+            break;
+        }
+    }
+    None
+}
+
+fn project_target(file: &Path) -> io::Result<PathBuf> {
+    match file.canonicalize() {
+        Ok(path) => Ok(path),
+        Err(error) if error.kind() == io::ErrorKind::NotFound && !file.is_symlink() => {
+            Ok(file.to_path_buf())
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn lock_project(path: &Path, write: bool) -> io::Result<File> {
+    let directory = File::open(
+        path.parent()
+            .ok_or_else(|| io::Error::other("the file has no parent directory"))?,
+    )?;
+    if write {
+        directory.lock()?;
+    } else {
+        directory.lock_shared()?;
+    }
+    Ok(directory)
+}
+
+fn project_document(path: &Path) -> io::Result<(DocumentMut, Option<fs::Permissions>)> {
+    match File::open(path) {
+        Ok(mut file) => {
+            let permissions = file.metadata()?.permissions();
+            let mut contents = String::new();
+            file.read_to_string(&mut contents)?;
+            let config = contents.parse::<DocumentMut>().map_err(io::Error::other)?;
+            Ok((config, Some(permissions)))
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok((DocumentMut::new(), None)),
+        Err(error) => Err(error),
+    }
+}
+
+fn set_project_build(file: &Path, name: &str) -> io::Result<()> {
+    let target = project_target(file)?;
+    let directory = lock_project(&target, true)?;
+    let parent = target
+        .parent()
+        .expect("a locked configuration has a parent directory");
+    let (mut config, permissions) = project_document(&target)?;
+    let php = config
+        .entry("php")
+        .or_insert_with(|| Item::Table(Table::new()));
+    let php = php
+        .as_table_like_mut()
+        .ok_or_else(|| io::Error::other("[php] must be a table"))?;
+    if php.get("build").and_then(Item::as_str) == Some(name) {
+        return Ok(());
+    }
+    php.insert("build", value(name));
+    let mut stage = NamedTempFile::new_in(parent)?;
+    if let Some(permissions) = permissions {
+        stage.as_file().set_permissions(permissions)?;
+    }
+    write!(stage, "{config}")?;
+    stage.as_file().sync_all()?;
+    stage.persist(&target)?;
+    directory.sync_all()?;
+    Ok(())
+}
+
+fn probe_worker(lease: &GenerationLease, version: &str) -> Result<(), Box<dyn Error>> {
+    let command = Command::new(lease.worker())
+        .args(["run", "-n", "-r", "echo PHP_VERSION;"])
+        .env("RIPHT_PHP_BUILD", "builtin")
+        .timeout(Duration::from_secs(5))
+        .timeout_grace(Duration::from_secs(1))
+        .output_buffer(OutputBufferPolicy::unbounded().with_max_bytes(4096));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let output = runtime.block_on(JobRunner::new().output_bytes(&command))?;
+    if output.outcome() == Outcome::Exited(0)
+        && !output.truncated()
+        && output.stdout() == version.as_bytes()
+    {
+        return Ok(());
+    }
+    let stderr = output.stderr();
+    Err(if stderr.is_empty() {
+        format!(
+            "PHP {version} did not start as expected ({:?}).",
+            output.outcome()
+        )
+    } else {
+        format!("PHP {version} did not start as expected. [php] {stderr}")
+    }
+    .into())
+}

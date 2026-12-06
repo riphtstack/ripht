@@ -89,7 +89,7 @@ jobs:
       - name: Assemble the matching runtime generation
         run: |
           store="$RUNNER_TEMP/release-runtime"
-          if ! result=$(target/release/ripht runtime --runtime-store "$store" --json build --prefix-artifact "$RUNNER_TEMP/artifact" --worker target/release/ripht); then
+          if ! result=$(target/release/ripht add "$RUNNER_TEMP/artifact" --ripht target/release/ripht --runtime-store "$store" --json); then
             printf '%s\n' "$result" >&2
             exit 1
           fi

@@ -27,10 +27,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tracing_subscriber::EnvFilter;
 
 use crate::handoff::Worker;
-use crate::problem::Problem;
+use crate::problem::{JsonProblem, Problem};
 use crate::{
-    CliResponseError, DoctorArgs, ExtArgs, ExtCommand, JsonAlreadyRendered, LogFormat, ServeArgs,
-    command_error, composer, emit_json_response,
+    DoctorArgs, ExtArgs, ExtCommand, JsonAlreadyRendered, LogFormat, ServeArgs, command_error,
+    composer, emit_json_response,
 };
 
 /// Largest request body this binary accepts.
@@ -195,8 +195,11 @@ pub(crate) fn resolve_config(
 
 pub(crate) fn resolve_php_config(
     config_file: Option<&Path>,
+    overrides: ConfigOverrides,
 ) -> Result<RiphtConfig, Box<dyn Error>> {
-    Ok(config_builder(Path::new("."), config_file)?.build_php_selection()?)
+    Ok(config_builder(Path::new("."), config_file)?
+        .cli(overrides)
+        .build_php_selection()?)
 }
 
 fn config_builder(app_root: &Path, config_file: Option<&Path>) -> io::Result<ConfigBuilder> {
@@ -217,11 +220,15 @@ pub(crate) fn runtime_store_path_if_available(config: &RiphtConfig) -> io::Resul
         return Ok(Some(config.runtime_store_path().to_path_buf()));
     }
 
-    let home = std::env::var_os("RIPHT_HOME")
+    Ok(ripht_home()?.map(|home| home.join("builds")))
+}
+
+pub(crate) fn ripht_home() -> io::Result<Option<PathBuf>> {
+    std::env::var_os("RIPHT_HOME")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
-        .or_else(|| std::env::home_dir().map(|home| home.join(".ripht")));
-    home.map(|home| path::absolute(home.join("builds")))
+        .or_else(|| std::env::home_dir().map(|home| home.join(".ripht")))
+        .map(path::absolute)
         .transpose()
 }
 
@@ -282,8 +289,7 @@ pub(crate) fn run_ext(args: ExtArgs, config_file: Option<&Path>) -> Result<(), B
         ExtCommand::List(args) => {
             let mut overrides = ConfigOverrides::default();
             overrides.runtime_store = args.runtime_store;
-            let store = resolve_config(&std::env::current_dir()?, config_file, overrides)
-                .and_then(|config| Ok(runtime_store_path(&config)?))
+            let config = resolve_config(&std::env::current_dir()?, config_file, overrides)
                 .map_err(|error| {
                     command_error(
                         args.json,
@@ -293,7 +299,7 @@ pub(crate) fn run_ext(args: ExtArgs, config_file: Option<&Path>) -> Result<(), B
                         error.to_string(),
                     )
                 })?;
-            let bundle = load_current_runtime(&store).map_err(|error| {
+            let bundle = load_config_runtime(&config).map_err(|error| {
                 command_error(args.json, "ext.list", "runtime_load_failed", None, error)
             })?;
             if args.json {
@@ -337,22 +343,36 @@ pub(crate) fn run_ext(args: ExtArgs, config_file: Option<&Path>) -> Result<(), B
             })?;
             let mut overrides = ConfigOverrides::default();
             overrides.runtime_store = args.runtime_store;
-            let store = resolve_config(&app, config_file, overrides)
-                .and_then(|config| Ok(runtime_store_path(&config)?))
-                .map_err(|error| {
-                    command_error(
-                        args.json,
-                        "ext.check",
-                        "config_invalid",
-                        Some("config"),
-                        error.to_string(),
-                    )
-                })?;
-            let bundle = load_current_runtime(&store).map_err(|error| {
+            let config = resolve_config(&app, config_file, overrides).map_err(|error| {
+                command_error(
+                    args.json,
+                    "ext.check",
+                    "config_invalid",
+                    Some("config"),
+                    error.to_string(),
+                )
+            })?;
+            let bundle = load_config_runtime(&config).map_err(|error| {
                 command_error(args.json, "ext.check", "runtime_load_failed", None, error)
             })?;
             let report = composer::check(&app, &bundle, args.composer_bin.as_deref(), args.dev);
             render_composer_check(&report, args.json)
+        }
+    }
+}
+
+fn load_config_runtime(config: &RiphtConfig) -> Result<RuntimeBundle, String> {
+    use ripht::config::PhpSelection;
+
+    let selection = crate::handoff::select_php(config).map_err(|error| error.to_string())?;
+    let store = runtime_store_path(config).map_err(|error| error.to_string())?;
+    match selection {
+        PhpSelection::Builtin { .. } => load_current_runtime(&store),
+        PhpSelection::Environment(lease)
+        | PhpSelection::Project { build: lease, .. }
+        | PhpSelection::GlobalDefault(lease) => {
+            RuntimeBundle::load_generation(&store, lease.generation())
+                .map_err(|error| error.to_string())
         }
     }
 }
@@ -368,7 +388,7 @@ fn load_current_runtime(store: &Path) -> Result<RuntimeBundle, String> {
             if path == store && source.kind() == std::io::ErrorKind::NotFound =>
         {
             format!(
-                "{error}. Run ripht runtime install <directory>, then ripht runtime use <generation>. Use the same --runtime-store value for both commands."
+                "{error}. Run ripht add <path>, then ripht use <name>. Use the same --runtime-store value for both commands."
             )
         }
         RuntimeBundleError::Lease(
@@ -376,7 +396,7 @@ fn load_current_runtime(store: &Path) -> Result<RuntimeBundle, String> {
             | RuntimeStoreError::CurrentUnusable { .. }
             | RuntimeStoreError::GenerationMissing { .. },
         ) => format!(
-            "{error} at {}. Run ripht runtime list with the same --runtime-store value. If the list is empty, run ripht runtime install <directory>. Then run ripht runtime use <generation>.",
+            "{error} at {}. Run ripht builds with the same --runtime-store value. If the list is empty, run ripht add <path>. Then run ripht use <name>.",
             store.display()
         ),
         _ => error.to_string(),
@@ -508,10 +528,12 @@ pub(crate) fn run_doctor(
         application_probe,
     };
     if args.json {
-        let error = (!healthy).then(|| CliResponseError {
-            code: "doctor_failed",
-            message: "runtime doctor found unsatisfied requirements".to_string(),
-            phase: None,
+        let error = (!healthy).then(|| {
+            JsonProblem::reported(
+                "doctor_failed",
+                "runtime doctor found unsatisfied requirements",
+                None,
+            )
         });
         emit_json_response("doctor", healthy, Some(data), error)?;
         if !healthy {
@@ -560,11 +582,11 @@ fn doctor_preflight_error(
             "doctor",
             false,
             None::<()>,
-            Some(CliResponseError {
-                code: "preflight_failed",
-                message: error.to_string(),
-                phase: Some(phase),
-            }),
+            Some(JsonProblem::reported(
+                "preflight_failed",
+                error.to_string(),
+                Some(phase),
+            )),
         ) {
             Ok(()) => Box::new(JsonAlreadyRendered),
             Err(render_error) => render_error,
@@ -1142,10 +1164,12 @@ fn render_composer_check(
     json: bool,
 ) -> Result<(), Box<dyn Error>> {
     if json {
-        let error = (!report.is_satisfied()).then(|| CliResponseError {
-            code: "composer_unsatisfied",
-            message: "Composer platform check is not satisfied".to_string(),
-            phase: None,
+        let error = (!report.is_satisfied()).then(|| {
+            JsonProblem::reported(
+                "composer_unsatisfied",
+                "Composer platform check is not satisfied",
+                None,
+            )
         });
         emit_json_response(
             "ext.check",

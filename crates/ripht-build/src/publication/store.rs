@@ -622,6 +622,15 @@ pub enum RuntimeStoreError<E> {
         name: RuntimeBuildName,
     },
 
+    /// A version-shaped build name differs from the PHP version it would select.
+    #[error("PHP build name `{name}` does not match the installed PHP version")]
+    BuildNameVersionMismatch {
+        /// The requested build name.
+        name: RuntimeBuildName,
+        /// The version recorded by the installed PHP prefix, if readable.
+        version: Option<String>,
+    },
+
     /// Another generation already has the requested name.
     #[error("PHP build name `{name}` is already in use")]
     BuildNameTaken {
@@ -704,6 +713,7 @@ impl<E> RuntimeStoreError<E> {
         "build_is_default",
         "build_name_reserved",
         "build_name_taken",
+        "build_name_version_mismatch",
         "build_not_found",
         "current_unusable",
         "runtime_identity_mismatch",
@@ -731,6 +741,7 @@ impl<E> RuntimeStoreError<E> {
             Self::BuildNotFound { .. } => "build_not_found",
             Self::BuildNameReserved { .. } => "build_name_reserved",
             Self::BuildNameTaken { .. } => "build_name_taken",
+            Self::BuildNameVersionMismatch { .. } => "build_name_version_mismatch",
             Self::BuildChanged { .. } => "build_changed",
             Self::BuildIsDefault { .. } => "build_is_default",
             Self::Ambiguous { .. } => "selector_ambiguous",

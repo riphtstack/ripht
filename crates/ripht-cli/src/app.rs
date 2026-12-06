@@ -24,7 +24,7 @@ use tempfile::NamedTempFile;
 )]
 pub(crate) enum AppCommand {
     /// Package a PHP application directory.
-    Build(BuildArgs),
+    Pack(PackArgs),
     /// Extract a bundle into an application cache.
     Unpack(UnpackArgs),
 }
@@ -34,7 +34,7 @@ pub(crate) enum AppCommand {
     not(any(target_os = "macos", target_os = "linux")),
     allow(dead_code, reason = "application bundles require macOS or Linux")
 )]
-pub(crate) struct BuildArgs {
+pub(crate) struct PackArgs {
     /// Application directory to package.
     #[arg(value_name = "APP")]
     app: PathBuf,
@@ -72,14 +72,14 @@ const BUNDLE_LIMITS: ApplicationBundleLimits = ApplicationBundleLimits {
 impl AppCommand {
     pub(crate) fn execute(self) -> Result<(), Box<dyn Error>> {
         match self {
-            Self::Build(args) => build(args),
+            Self::Pack(args) => pack(args),
             Self::Unpack(args) => unpack(args),
         }
     }
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn build(args: BuildArgs) -> Result<(), Box<dyn Error>> {
+fn pack(args: PackArgs) -> Result<(), Box<dyn Error>> {
     let app = fs::canonicalize(&args.app)
         .map_err(|error| format!("cannot open application {}: {error}", args.app.display()))?;
     match fs::symlink_metadata(&args.output) {
@@ -142,7 +142,7 @@ fn build(args: BuildArgs) -> Result<(), Box<dyn Error>> {
             error.error
         )
     })?;
-    println!("built: {} ({})", args.output.display(), bundle.id());
+    println!("packed: {} ({})", args.output.display(), bundle.id());
     Ok(())
 }
 

@@ -7,7 +7,7 @@ use std::path::Path;
 
 use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::fs::{Dir, OpenOptions};
-use ripht_runtime_manifest::PhpRelease;
+use ripht_runtime_manifest::{PhpRelease, php_version};
 use toml_edit::{DocumentMut, value};
 
 use super::lease::{self, is_not_found};
@@ -112,14 +112,28 @@ pub(super) fn register<E>(
         });
     };
     let mut names = read_names(root, &writer.directory)?;
-    if let Some(existing) = names.get(name) {
-        if existing != id {
-            return Err(RuntimeStoreError::BuildNameTaken { name: name.clone() });
-        }
-        return require_ready(root, &writer.directory, id);
+    if let Some(existing) = names.get(name)
+        && existing != id
+    {
+        return Err(RuntimeStoreError::BuildNameTaken { name: name.clone() });
     }
-
     require_ready(root, &writer.directory, id)?;
+    if PhpRelease::parse(name.as_str()).is_some() {
+        let prefix = root
+            .join(GENERATIONS_DIRECTORY)
+            .join(id.as_str())
+            .join("prefix");
+        let version = php_version(&prefix);
+        if version.as_deref() != Some(name.as_str()) {
+            return Err(RuntimeStoreError::BuildNameVersionMismatch {
+                name: name.clone(),
+                version,
+            });
+        }
+    }
+    if names.get(name) == Some(id) {
+        return Ok(());
+    }
     names.insert(name.clone(), id.clone());
     writer.write_names(&names)?;
     Ok(())

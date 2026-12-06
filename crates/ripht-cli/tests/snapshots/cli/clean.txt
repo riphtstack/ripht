@@ -1,9 +1,9 @@
-List the runtime generations in the store
+Remove unused PHP builds
 
-Usage: ripht runtime list [OPTIONS]
+Usage: ripht clean [OPTIONS]
 
 Options:
       --config <PATH>  Configuration file; otherwise discover ripht.toml for this command
-      --verify         Also run the structural validator on each ready generation and re-hash its tree
+      --dry-run        Show which builds would be removed
       --json           Emit machine-readable output
   -h, --help           Print help (see more with '--help')

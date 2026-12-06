@@ -147,11 +147,29 @@ pub(crate) struct Problem {
 
 #[derive(Serialize)]
 pub(crate) struct JsonProblem<'a> {
-    code: &'static str,
+    pub(crate) code: &'static str,
     source: Source,
-    message: Cow<'a, str>,
+    pub(crate) message: Cow<'a, str>,
+    phase: Option<&'static str>,
     next: Option<&'a NextCommand>,
     detail: Option<&'a str>,
+}
+
+impl JsonProblem<'static> {
+    pub(crate) fn reported(
+        code: &'static str,
+        message: impl Into<Cow<'static, str>>,
+        phase: Option<&'static str>,
+    ) -> Self {
+        Self {
+            code,
+            source: Source::Ripht,
+            message: message.into(),
+            phase,
+            next: None,
+            detail: None,
+        }
+    }
 }
 
 impl Problem {
@@ -284,6 +302,7 @@ impl Problem {
             code: self.code,
             source: self.source,
             message: self.message(),
+            phase: None,
             next: self.next.as_ref(),
             detail: self.detail(enabled("RIPHT_DEBUG")),
         }

@@ -13,7 +13,6 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use clap::Args;
-use ripht_build::RuntimeGenerationId;
 use ripht_runtime_manifest::RuntimeProfileMetadata;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -177,16 +176,10 @@ pub(crate) fn run(args: CheckRelease) -> DynResult<()> {
     );
     let linked = scratch.path().join("linked");
     report.record(
-        "ripht runtime link-php",
+        "ripht setup --bin",
         fs::create_dir(&linked)
             .map_err(Into::into)
-            .and_then(|()| {
-                stdout(
-                    Command::new(&ripht)
-                        .args(["runtime", "link-php"])
-                        .arg(&linked),
-                )
-            })
+            .and_then(|()| stdout(Command::new(&ripht).args(["setup", "--bin"]).arg(&linked)))
             .and_then(|_| stdout(Command::new(linked.join("php")).args(["-r", echo_version])))
             .and_then(|printed| expect(printed, pin)),
     );
@@ -238,19 +231,13 @@ fn onboarding(root: &Path, scratch: &Path, pin: &str) -> DynResult<String> {
 
     let ripht = root.join("bin/ripht");
     let runtime = root.join("runtime");
-    let result = run_onboarding(&ripht, &runtime, &home, pin);
-
-    let cleanup = remove_runtime(&ripht, &home);
-    let detail = result?;
-    cleanup?;
-
-    Ok(detail)
+    run_onboarding(&ripht, &runtime, &home, pin)
 }
 
 fn run_onboarding(ripht: &Path, runtime: &Path, home: &Path, pin: &str) -> DynResult<String> {
     let help = stdout(clean_cli(ripht, home).arg("--help"))?;
-    if !help.contains("serve") || !help.contains("runtime") {
-        return Err(io::Error::other("ripht --help does not list serve and runtime").into());
+    if !help.contains("serve") || !help.contains("builds") {
+        return Err(io::Error::other("ripht --help does not list serve and builds").into());
     }
 
     let app = home.join("app");
@@ -282,33 +269,21 @@ echo 'ripht-ready|', PHP_VERSION, '|', (int) extension_loaded('swoole'), '|', (i
     let installed = stdout(
         clean_cli(ripht, home)
             .current_dir(&app)
-            .args(["runtime", "--json", "install"])
+            .args(["add", "--json"])
             .arg(runtime),
     )?;
     let reply: Value = serde_json::from_str(&installed)?;
-    let generation = RuntimeGenerationId::parse(
-        reply["data"]["generation"]
-            .as_str()
-            .ok_or_else(|| io::Error::other(format!("runtime install returned {reply}")))?,
-    )?;
-
-    let unselected = clean_cli(ripht, home)
-        .args(["runtime", "--json", "show"])
-        .output()?;
-    let reply: Value = serde_json::from_slice(&unselected.stdout)?;
-    if unselected.status.success()
-        || reply["error"]["code"] != "runtime_load_failed"
-        || !reply["error"]["message"]
-            .as_str()
-            .is_some_and(|message| message.contains("the runtime store has no current generation"))
-    {
-        return Err(io::Error::other(format!(
-            "runtime show did not report the unselected store: {reply}"
-        ))
-        .into());
+    if reply["data"]["name"] != pin {
+        return Err(io::Error::other(format!("ripht add returned {reply}")).into());
     }
-
-    stdout(clean_cli(ripht, home).args(["runtime", "use", generation.as_str()]))?;
+    let available = stdout(clean_cli(ripht, home).args(["use", "--json"]))?;
+    let reply: Value = serde_json::from_str(&available)?;
+    if reply["data"]["source"] != "builtin" || !reply["data"]["default"].is_null() {
+        return Err(
+            io::Error::other(format!("ripht use reported an unexpected default: {reply}")).into(),
+        );
+    }
+    stdout(clean_cli(ripht, home).args(["use", pin, "--global"]))?;
     check_runtime_profile(ripht, runtime, home, &app, pin)?;
     check_http(ripht, home, &app, &expected)?;
 
@@ -316,11 +291,11 @@ echo 'ripht-ready|', PHP_VERSION, '|', (int) extension_loaded('swoole'), '|', (i
     stdout(
         clean_cli(ripht, home)
             .current_dir(app)
-            .args(["app", "build", ".", "--output"])
+            .args(["app", "pack", ".", "--output"])
             .arg(&archive),
     )?;
     if !archive.is_file() {
-        return Err(io::Error::other("ripht app build did not create an archive").into());
+        return Err(io::Error::other("ripht app pack did not create an archive").into());
     }
 
     Ok(format!(
@@ -466,25 +441,6 @@ fn clean_cli(ripht: &Path, home: &Path) -> Command {
     command
 }
 
-fn remove_runtime(ripht: &Path, home: &Path) -> DynResult<()> {
-    let store = home.join(".ripht/builds");
-    if !store.is_dir() {
-        return Ok(());
-    }
-
-    let current = store.join("current");
-    match fs::remove_file(current) {
-        Ok(()) => (),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => (),
-        Err(error) => return Err(error.into()),
-    }
-
-    stdout(clean_cli(ripht, home).args(["runtime", "gc"]))?;
-
-    Ok(())
-}
-
-/// Every file `SHA256SUMS` lists has its digest, and it lists every file.
 fn verify_sums(dist: &Path) -> DynResult<String> {
     let sums = fs::read_to_string(dist.join("SHA256SUMS"))?;
     let mut listed = Vec::new();

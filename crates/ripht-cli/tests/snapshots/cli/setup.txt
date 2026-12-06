@@ -1,0 +1,9 @@
+Set up the php command
+
+Usage: ripht setup [OPTIONS]
+
+Options:
+      --bin <DIR>      Directory that should receive the php command (defaults to ~/.ripht/bin)
+      --config <PATH>  Configuration file; otherwise discover ripht.toml for this command
+      --json           Emit machine-readable output
+  -h, --help           Print help

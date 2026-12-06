@@ -23,7 +23,7 @@ fn success(output: Output) -> String {
 }
 
 #[test]
-fn build_and_unpack_a_deterministic_bundle() {
+fn pack_and_unpack_a_deterministic_bundle() {
     let temp = tempfile::tempdir().expect("temporary directory");
     let root = temp.path();
     let app_parent = root.join("release");
@@ -35,11 +35,11 @@ fn build_and_unpack_a_deterministic_bundle() {
 
     success(ripht(
         root,
-        &["app", "build", "release/app", "--output", "first.tar"],
+        &["app", "pack", "release/app", "--output", "first.tar"],
     ));
     let parent_mode = fs::metadata(&app_parent).unwrap().permissions();
     fs::set_permissions(&app_parent, fs::Permissions::from_mode(0o500)).unwrap();
-    let inside = ripht(&app, &["app", "build", ".", "--output", "second.tar"]);
+    let inside = ripht(&app, &["app", "pack", ".", "--output", "second.tar"]);
     fs::set_permissions(&app_parent, parent_mode).unwrap();
     success(inside);
     assert_eq!(
@@ -66,7 +66,7 @@ fn build_and_unpack_a_deterministic_bundle() {
 }
 
 #[test]
-fn a_refused_build_keeps_existing_output_and_leaves_no_partial_archive() {
+fn pack_keeps_existing_output_and_leaves_no_partial_archive_on_failure() {
     let temp = tempfile::tempdir().expect("temporary directory");
     let root = temp.path();
 
@@ -78,7 +78,7 @@ fn a_refused_build_keeps_existing_output_and_leaves_no_partial_archive() {
         root,
         &[
             "app",
-            "build",
+            "pack",
             "app",
             "--entrypoint",
             "start.php",
@@ -93,7 +93,7 @@ fn a_refused_build_keeps_existing_output_and_leaves_no_partial_archive() {
         b"keep this file"
     );
 
-    let missing = ripht(root, &["app", "build", "app", "--output", "missing.tar"]);
+    let missing = ripht(root, &["app", "pack", "app", "--output", "missing.tar"]);
     assert!(!missing.status.success());
     assert!(String::from_utf8_lossy(&missing.stderr).contains("public/index.php"));
     assert!(!root.join("missing.tar").exists());

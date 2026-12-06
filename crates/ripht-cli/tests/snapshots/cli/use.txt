@@ -1,11 +1,12 @@
-Publish a prebuilt runtime generation without selecting it
+Show or select the PHP build for this project
 
-Usage: ripht runtime install [OPTIONS] <PATH>
+Usage: ripht use [OPTIONS] [PHP]
 
 Arguments:
-  <PATH>  Directory holding a complete runtime generation
+  [PHP]  PHP branch, exact version, or installed build name
 
 Options:
       --config <PATH>  Configuration file; otherwise discover ripht.toml for this command
+      --global         Change the default across projects
       --json           Emit machine-readable output
   -h, --help           Print help (see more with '--help')

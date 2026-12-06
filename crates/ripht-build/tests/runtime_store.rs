@@ -143,13 +143,32 @@ fn collection_preserves_the_generations_recorded_in_names_and_selection() {
 fn a_php_branch_resolves_by_release_and_refuses_a_stale_probe() {
     let fixture = TestDirectory::new("branch-builds");
     let store = store(&fixture.path().join("builds"));
-    let older = install_unselected(&store, &source(&fixture, "older"));
-    let newer = install_unselected(&store, &source(&fixture, "newer"));
-    let latest = install_unselected(&store, &source(&fixture, "latest"));
+    let install_php = |version: &str| {
+        let tree = source(&fixture, version);
+        let headers = tree.join("prefix/include/php");
+        for header in ripht_runtime_manifest::REQUIRED_PHP_HEADERS {
+            let path = headers.join(header);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, b"fixture").unwrap();
+        }
+        fs::write(
+            headers.join("main/php_version.h"),
+            format!("#define PHP_VERSION \"{version}\"\n"),
+        )
+        .unwrap();
+        install_unselected(&store, &tree)
+    };
+    let older = install_php("8.5.9");
+    let newer = install_php("8.5.13");
+    let latest = install_php("8.5.14");
     let older_name = RuntimeBuildName::parse("8.5.9").unwrap();
     let newer_name = RuntimeBuildName::parse("8.5.13").unwrap();
     let latest_name = RuntimeBuildName::parse("8.5.14").unwrap();
     let branch = RuntimeBuildName::parse("8.5").unwrap();
+    assert!(matches!(
+        store.name_generation(&newer_name, &older),
+        Err(StoreError::BuildNameVersionMismatch { name, .. }) if name == newer_name
+    ));
     store.name_generation(&older_name, &older).unwrap();
     store.name_generation(&newer_name, &newer).unwrap();
     assert!(matches!(

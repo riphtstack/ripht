@@ -1857,8 +1857,10 @@ version = "0.3.0-beta.1"
 dependencies = [
  "clap",
  "command-group",
+ "flate2",
  "libc",
  "nix 0.31.3",
+ "processkit",
  "ripht",
  "ripht-console",
  "ripht-php-protocol",
@@ -1866,8 +1868,10 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tar",
  "tempfile",
  "tokio",
+ "toml_edit",
  "tracing",
  "tracing-subscriber",
 ]
