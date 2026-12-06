@@ -176,6 +176,7 @@ pub(super) fn select<E>(
 pub(super) fn acquire<E>(
     root: &Path,
     name: &RuntimeBuildName,
+    check: lease::LeaseCheck,
 ) -> Result<GenerationLease, RuntimeStoreError<E>> {
     let Some(directory) = open_root(root)? else {
         return Err(build_not_found(name));
@@ -192,8 +193,32 @@ pub(super) fn acquire<E>(
             let (_, id) = resolve(&names, name).ok_or_else(|| build_not_found(name))?;
             Ok(id.clone())
         },
+        check,
         &mut |_| {},
     )
+}
+
+pub(super) fn acquire_default_worker<E>(
+    root: &Path,
+) -> Result<Option<GenerationLease>, RuntimeStoreError<E>> {
+    let Some(directory) = open_root(root)? else {
+        return Ok(None);
+    };
+    let Some(_lock) = read_lock(root, &directory)? else {
+        return Ok(None);
+    };
+    let Some(selection) = read_selection(root, &directory)? else {
+        return Ok(None);
+    };
+    lease::acquire_from(
+        root,
+        &directory,
+        // The shared publication lock keeps this selection stable until the inode is leased.
+        |_, _| Ok(selection.generation.clone()),
+        lease::LeaseCheck::Worker,
+        &mut |_| {},
+    )
+    .map(Some)
 }
 
 fn resolve<'a>(

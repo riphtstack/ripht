@@ -33,6 +33,7 @@ tracing-subscriber.workspace = true
 # Application bundles and static-php-cli runtime generations are supported
 # on macOS and Linux.
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
+libc.workspace = true
 ripht = { workspace = true, features = ["app", "build", "native-functions", "runtime-bundle", "serve"] }
 tempfile.workspace = true
 

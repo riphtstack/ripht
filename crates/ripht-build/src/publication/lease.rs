@@ -25,25 +25,33 @@
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io;
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
 
 use cap_std::fs::Dir;
 
 use crate::directory_sync;
+use crate::runtime_build::WORKER_FILE;
 
 use super::filesystem::{self, FilesystemKind};
 use super::reader::{self, classify_generation};
 use super::store::{GenerationLease, RuntimeGenerationState, RuntimeStoreError};
 use super::{
     CurrentPointer, GENERATIONS_DIRECTORY, RuntimeGenerationId, RuntimePublicationStoreError,
-    io_error, open_child_directory, read_current_pointer,
+    io_error, open_child_directory, read_current_pointer, unsafe_path,
 };
 
 const LEASE_ATTEMPTS: usize = 64;
 const LEASE_BACKOFF: Duration = Duration::from_millis(5);
+
+#[derive(Clone, Copy)]
+pub(super) enum LeaseCheck {
+    Tree,
+    Worker,
+}
 
 /// A point in [`acquire`] where a test can act between two steps.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -68,25 +76,39 @@ pub(super) fn acquire<E>(
     let Some(root_dir) = reader::open_root(root)? else {
         return Err(RuntimeStoreError::NoCurrentGeneration);
     };
-    acquire_from(root, &root_dir, read_current_generation, observe)
+    acquire_from(
+        root,
+        &root_dir,
+        read_current_generation,
+        LeaseCheck::Tree,
+        observe,
+    )
 }
 
 pub(super) fn acquire_generation<E>(
     root: &Path,
     generation: &RuntimeGenerationId,
+    check: LeaseCheck,
 ) -> Result<GenerationLease, RuntimeStoreError<E>> {
     let Some(root_dir) = reader::open_root(root)? else {
         return Err(RuntimeStoreError::GenerationMissing {
             generation: generation.clone(),
         });
     };
-    acquire_from(root, &root_dir, |_, _| Ok(generation.clone()), &mut |_| {})
+    acquire_from(
+        root,
+        &root_dir,
+        |_, _| Ok(generation.clone()),
+        check,
+        &mut |_| {},
+    )
 }
 
 pub(super) fn acquire_from<E>(
     root: &Path,
     root_dir: &Dir,
     read_generation: impl Fn(&Dir, &Path) -> Result<RuntimeGenerationId, RuntimeStoreError<E>>,
+    check: LeaseCheck,
     observe: &mut dyn FnMut(LeaseStep),
 ) -> Result<GenerationLease, RuntimeStoreError<E>> {
     let generations_path = root.join(GENERATIONS_DIRECTORY);
@@ -143,16 +165,145 @@ pub(super) fn acquire_from<E>(
             continue;
         }
 
-        match classify_generation(&generations, name.as_ref(), &path)? {
-            Some(RuntimeGenerationState::Ready) => {}
-            Some(state) => return Err(RuntimeStoreError::GenerationNotReady { generation, state }),
-            None => continue,
+        match check {
+            LeaseCheck::Tree => match classify_generation(&generations, name.as_ref(), &path)? {
+                Some(RuntimeGenerationState::Ready) => {}
+                Some(state) => {
+                    return Err(RuntimeStoreError::GenerationNotReady { generation, state });
+                }
+                None => continue,
+            },
+            LeaseCheck::Worker => validate_worker(&directory, &path, &lock)?,
         }
 
         return Ok(GenerationLease::new(lock, generation, path));
     }
 
     Err(RuntimeStoreError::LeaseContended)
+}
+
+pub(super) fn adopt_worker<E>(
+    root: &Path,
+    id: &RuntimeGenerationId,
+    descriptor: OwnedFd,
+) -> Result<Option<GenerationLease>, RuntimeStoreError<E>> {
+    let lock = File::from(descriptor);
+    let Some(root_dir) = reader::open_root(root)? else {
+        return Ok(None);
+    };
+    let generations_path = root.join(GENERATIONS_DIRECTORY);
+    let Some(generations) =
+        reader::open_optional_child(&root_dir, GENERATIONS_DIRECTORY, &generations_path)?
+    else {
+        return Ok(None);
+    };
+    let name = OsStr::new(id.as_str());
+    let path = generations_path.join(name);
+    if !locks_entry(&generations, name, &lock, &path)? {
+        return Ok(None);
+    }
+    require_local(&lock, &path)?;
+    match lock.try_lock_shared() {
+        Ok(()) => {}
+        Err(fs::TryLockError::WouldBlock) => return Ok(None),
+        Err(fs::TryLockError::Error(source)) => {
+            return Err(io_error("lock generation directory", &path, source).into());
+        }
+    }
+    if !locks_entry(&generations, name, &lock, &path)? {
+        return Ok(None);
+    }
+    let directory = Dir::from_std_file(
+        lock.try_clone()
+            .map_err(|source| io_error("open generation directory", &path, source))?,
+    );
+    validate_worker(&directory, &path, &lock)?;
+    Ok(Some(GenerationLease::new(lock, id.clone(), path)))
+}
+
+pub(super) fn php_entry(lease: &GenerationLease) -> Result<PathBuf, RuntimePublicationStoreError> {
+    let root = lease
+        .path()
+        .parent()
+        .and_then(Path::parent)
+        .expect("a lease belongs to a store generation");
+    let directory = reader::open_root(root)?
+        .ok_or_else(|| io_error("open", root, io::ErrorKind::NotFound.into()))?;
+    let php_path = root.join("php");
+    let php = link_directory(&directory, OsStr::new("php"), &php_path)?;
+    let name = OsStr::new(lease.generation().as_str());
+    let generation_path = php_path.join(name);
+    let generation = link_directory(&php, name, &generation_path)?;
+    let entry = generation_path.join("php");
+    let target = Path::new("../..")
+        .join(GENERATIONS_DIRECTORY)
+        .join(name)
+        .join(WORKER_FILE);
+
+    let link = match generation.read_link_contents("php") {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            match generation.symlink_contents(&target, "php") {
+                Ok(()) => return Ok(entry),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
+                Err(source) => return Err(io_error("create PHP link", &entry, source)),
+            }
+            generation.read_link_contents("php")
+        }
+        link => link,
+    }
+    .map_err(|source| io_error("read PHP link", &entry, source))?;
+    if link != target {
+        return Err(unsafe_path(&entry, "PHP link points to another executable"));
+    }
+    Ok(entry)
+}
+
+fn link_directory(
+    parent: &Dir,
+    name: &OsStr,
+    path: &Path,
+) -> Result<Dir, RuntimePublicationStoreError> {
+    match open_child_directory(parent, name, path) {
+        Ok(directory) => return Ok(directory),
+        Err(error) if is_not_found(&error) => (),
+        Err(error) => return Err(error),
+    }
+    match parent.create_dir(name) {
+        Ok(()) => (),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
+        Err(source) => return Err(io_error("create directory", path, source)),
+    }
+    open_child_directory(parent, name, path)
+}
+
+fn validate_worker(
+    directory: &Dir,
+    path: &Path,
+    lock: &File,
+) -> Result<(), RuntimePublicationStoreError> {
+    use cap_std::fs::MetadataExt as _;
+
+    let root = lock
+        .metadata()
+        .map_err(|error| io_error("inspect", path, error))?;
+    if root.mode() & 0o222 != 0 {
+        return Err(unsafe_path(path, "generation directory is writable"));
+    }
+    let worker_path = path.join(WORKER_FILE);
+    let worker = directory
+        .symlink_metadata(WORKER_FILE)
+        .map_err(|error| io_error("inspect", &worker_path, error))?;
+    if !worker.is_file()
+        || worker.nlink() != 1
+        || worker.mode() & 0o222 != 0
+        || worker.mode() & 0o111 == 0
+    {
+        return Err(unsafe_path(
+            &worker_path,
+            "worker must be a read-only executable file",
+        ));
+    }
+    Ok(())
 }
 
 /// What [`lock_shared`] found.

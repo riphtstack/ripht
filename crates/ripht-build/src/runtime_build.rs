@@ -66,7 +66,7 @@ const RUNTIME_FILE: &str = "ripht-runtime.json";
 const LICENSES_FILE: &str = "ripht-licenses.json";
 const NOTICES_DIRECTORY: &str = "notices";
 const PREFIX_DIRECTORY: &str = "prefix";
-const WORKER_FILE: &str = "worker";
+pub(crate) const WORKER_FILE: &str = "worker";
 const PHP_FILE: &str = "php";
 
 const STAGE_FILE: &str = "stage.json";

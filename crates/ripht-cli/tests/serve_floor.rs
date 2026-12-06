@@ -188,10 +188,9 @@ impl Fixture {
 
     /// `ripht <command>` against this fixture's store, Composer, and application.
     fn ripht(&self, command: &str, flags: &[&str]) -> Command {
-        let mut ripht = Command::new(env!("CARGO_BIN_EXE_ripht"));
+        let mut ripht = support::ripht_command(self.temp.path());
 
         ripht
-            .current_dir(self.temp.path())
             .arg(command)
             .args(flags)
             .arg("--runtime-store")

@@ -38,9 +38,11 @@ pub(super) struct RunArgs {
 
 pub(super) fn execute(
     args: RunArgs,
-    config_file: Option<&Path>,
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))] config_file: Option<&Path>,
     process: &EngineProcess,
+    php_binary: Option<&Path>,
 ) -> Result<ExitCode, Box<dyn Error>> {
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     if config_file.is_some() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -49,7 +51,12 @@ pub(super) fn execute(
         .into());
     }
     let argv0 = std::env::args_os().next().unwrap_or_default();
-    execute_arguments(&args.arguments, Invocation::Run(&argv0), process)
+    execute_arguments(
+        &args.arguments,
+        Invocation::Run(&argv0),
+        process,
+        php_binary,
+    )
 }
 
 /// How php-cli's arguments reached `ripht`.
@@ -79,7 +86,10 @@ impl Invocation<'_> {
     /// The path `PHP_BINARY` names. Under a php name it is the path as
     /// invoked, which runs this binary as php again; under `ripht run`, a
     /// `php` beside the binary that resolves to it, else the binary itself.
-    fn php_binary(self) -> io::Result<PathBuf> {
+    fn php_binary(self, managed: Option<&Path>) -> io::Result<PathBuf> {
+        if let Some(path) = managed {
+            return Ok(path.to_path_buf());
+        }
         let executable = std::env::current_exe()?;
         Ok(match self {
             Self::Php(argv0) => invoked_path(argv0).unwrap_or(executable),
@@ -208,6 +218,7 @@ pub(super) fn execute_arguments(
     arguments: &[OsString],
     invocation: Invocation<'_>,
     process: &EngineProcess,
+    php_binary: Option<&Path>,
 ) -> Result<ExitCode, Box<dyn Error>> {
     let program = invocation.program();
     if matches!(invocation, Invocation::Run(_))
@@ -262,14 +273,14 @@ pub(super) fn execute_arguments(
             document_root.as_deref(),
             router.as_deref(),
             startup,
-            invocation.php_binary()?,
+            invocation.php_binary(php_binary)?,
             process,
         );
     }
     let trace = startup.trace.take();
     let trace_enabled = trace.is_some();
     let interactive = startup.interactive;
-    let startup = configure(startup, trace_enabled, invocation.php_binary()?)?;
+    let startup = configure(startup, trace_enabled, invocation.php_binary(php_binary)?)?;
     // php-cli takes the argument area for its process title once it has read
     // its arguments. Refused while another thread runs, and then
     // `cli_set_process_title()` warns, as on a platform without a title.

@@ -13,7 +13,7 @@ use std::fs;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Output;
+use std::process::{Command, Output};
 use std::thread;
 
 use ripht::advanced::build::{
@@ -72,6 +72,17 @@ impl Drop for TempDirectory {
 
 pub fn tempdir() -> io::Result<TempDirectory> {
     tempfile::tempdir().map(|directory| TempDirectory(directory.keep()))
+}
+
+pub fn ripht_command(directory: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ripht"));
+    command
+        .current_dir(directory)
+        .env("RIPHT_HOME", directory.join(".ripht-test-home"))
+        .env_remove("RIPHT_PHP_BUILD")
+        .env_remove("RIPHT_RUNTIME_STORE")
+        .env_remove("RIPHT_LEASE_FD");
+    command
 }
 
 /// The external tool `variable` names, else an executable `name` on `PATH`.

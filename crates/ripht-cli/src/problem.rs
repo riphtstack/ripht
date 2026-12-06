@@ -226,6 +226,29 @@ impl Problem {
         problem
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn from_os(
+        code: &'static str,
+        message: &'static str,
+        error: &io::Error,
+    ) -> Box<Self> {
+        let mut problem = Self::reported(code, message);
+        problem.source = Source::Os;
+        problem.detail = Some(error.to_string());
+        Box::new(problem)
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn with_debug(
+        code: &'static str,
+        message: &'static str,
+        error: &dyn Error,
+    ) -> Box<Self> {
+        let mut problem = Self::reported(code, message);
+        problem.debug_detail = Some(error.to_string());
+        Box::new(problem)
+    }
+
     pub(crate) fn startup(error: &(dyn Error + 'static)) -> Self {
         let mut problem = Self::reported("php_startup_failed", "Ripht couldn't start PHP.");
         if let Some(error) = error.downcast_ref::<io::Error>() {
@@ -305,6 +328,17 @@ impl fmt::Display for Problem {
 }
 
 impl Error for Problem {}
+
+impl From<ConfigError> for Box<Problem> {
+    fn from(error: ConfigError) -> Self {
+        let mut problem = Problem::reported(
+            error.code(),
+            "Ripht couldn't use the application configuration.",
+        );
+        problem.debug_detail = Some(error.to_string());
+        Box::new(problem)
+    }
+}
 
 pub(crate) fn enabled(variable: &str) -> bool {
     std::env::var_os(variable).as_deref() == Some(OsStr::new("1"))

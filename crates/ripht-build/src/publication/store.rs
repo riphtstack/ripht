@@ -473,10 +473,8 @@ pub struct RuntimeGcReport {
 /// an `flock` on the directory's inode, released when the lease drops or the
 /// process exits.
 ///
-/// The descriptor is close-on-exec, so a child process does not inherit the
-/// lease. A worker that outlives the process that leased its generation, for
-/// example after `SIGKILL` of that process, runs without a lease, and a later
-/// [`RuntimeStore::gc`] can retire the generation it was started from.
+/// The descriptor is close-on-exec. The launcher can transfer a lease to
+/// the selected worker during its exec.
 #[derive(Debug)]
 pub struct GenerationLease {
     _lock: File,
@@ -492,6 +490,32 @@ impl GenerationLease {
             generation,
             path,
         }
+    }
+
+    /// Duplicates the lease descriptor for an immediate exec before starting any threads.
+    #[cfg(unix)]
+    pub fn descriptor_for_exec(&self) -> io::Result<std::os::fd::OwnedFd> {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+        // SAFETY: the file owns a valid descriptor. F_DUPFD returns a fresh descriptor.
+        let descriptor = unsafe { libc::fcntl(self._lock.as_raw_fd(), libc::F_DUPFD, 3) };
+        if descriptor < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: the duplicate is open and has no other owner.
+        Ok(unsafe { OwnedFd::from_raw_fd(descriptor) })
+    }
+
+    /// The executable Ripht worker in this generation.
+    #[cfg(unix)]
+    pub fn worker(&self) -> PathBuf {
+        self.path.join(crate::runtime_build::WORKER_FILE)
+    }
+
+    /// Creates or reuses the generation's php-named entry point.
+    #[cfg(unix)]
+    pub fn php_entry(&self) -> Result<PathBuf, RuntimePublicationStoreError> {
+        lease::php_entry(self)
     }
 
     /// The leased generation.
@@ -1059,7 +1083,7 @@ where
     ) -> Result<GenerationLease, RuntimeStoreError<E>> {
         #[cfg(unix)]
         {
-            named::acquire(&self.root, name)
+            named::acquire(&self.root, name, lease::LeaseCheck::Tree)
         }
         #[cfg(not(unix))]
         {
@@ -1075,13 +1099,47 @@ where
     ) -> Result<GenerationLease, RuntimeStoreError<E>> {
         #[cfg(unix)]
         {
-            lease::acquire_generation(&self.root, id)
+            lease::acquire_generation(&self.root, id, lease::LeaseCheck::Tree)
         }
         #[cfg(not(unix))]
         {
             let _ = id;
             Err(unsupported())
         }
+    }
+
+    /// Leases the default worker, checking the frozen root and executable.
+    #[cfg(unix)]
+    pub fn lease_default_worker(&self) -> Result<Option<GenerationLease>, RuntimeStoreError<E>> {
+        named::acquire_default_worker(&self.root)
+    }
+
+    /// Leases a named worker, checking the frozen root and executable.
+    #[cfg(unix)]
+    pub fn lease_named_worker(
+        &self,
+        name: &RuntimeBuildName,
+    ) -> Result<GenerationLease, RuntimeStoreError<E>> {
+        named::acquire(&self.root, name, lease::LeaseCheck::Worker)
+    }
+
+    /// Leases one generation's worker, checking the frozen root and executable.
+    #[cfg(unix)]
+    pub fn lease_worker(
+        &self,
+        id: &RuntimeGenerationId,
+    ) -> Result<GenerationLease, RuntimeStoreError<E>> {
+        lease::acquire_generation(&self.root, id, lease::LeaseCheck::Worker)
+    }
+
+    /// Adopts a close-on-exec descriptor if it locks this generation's directory.
+    #[cfg(unix)]
+    pub fn adopt_worker_lease(
+        &self,
+        id: &RuntimeGenerationId,
+        descriptor: std::os::fd::OwnedFd,
+    ) -> Result<Option<GenerationLease>, RuntimeStoreError<E>> {
+        lease::adopt_worker(&self.root, id, descriptor)
     }
 
     /// Retires generations that have no name, default selection, current pointer or lease.

@@ -332,6 +332,22 @@ pub fn run_application_worker_with(
 pub fn run_application_worker_in(
     process: &crate::extension::floor::EngineProcess,
 ) -> Result<(), ApplicationWorkerError> {
+    run_application_worker_in_with_php_binary(process, None)
+}
+
+/// Runs the application worker with an optional absolute path for PHP_BINARY.
+///
+/// # Errors
+///
+/// Returns the worker bootstrap failures from [`run_application_worker_in`].
+#[cfg(all(
+    feature = "native-functions",
+    any(target_os = "linux", target_os = "macos")
+))]
+pub fn run_application_worker_in_with_php_binary(
+    process: &crate::extension::floor::EngineProcess,
+    php_binary: Option<&Path>,
+) -> Result<(), ApplicationWorkerError> {
     let function_tracing = take_worker_markers()?;
 
     let worker = ripht_php_worker::PhpWorker::new(move |init: ApplicationWorkerInit| {
@@ -361,12 +377,20 @@ pub fn run_application_worker_in(
         )?;
 
         // Explicit: a Swoole build gates its runtime on this SAPI name, so a new default must not reach it.
-        process.start(
-            ripht_php_sapi::SapiConfig::new()
-                .sapi_name("embed")
-                .function_tracing(function_tracing)
-                .ini_default("extension_dir", extension_dir(bundle.root())?),
-        )?;
+        let mut config = ripht_php_sapi::SapiConfig::new()
+            .sapi_name("embed")
+            .function_tracing(function_tracing)
+            .ini_default("extension_dir", extension_dir(bundle.root())?);
+        if let Some(php_binary) = php_binary {
+            let path = php_binary.to_str().ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "PHP executable path must be UTF-8",
+                )
+            })?;
+            config = config.executable_location(path);
+        }
+        process.start(config)?;
 
         Ok(ripht_php_worker::WorkerEngine::new(runtime))
     })

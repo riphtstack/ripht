@@ -26,6 +26,7 @@ use serde::Serialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tracing_subscriber::EnvFilter;
 
+use crate::handoff::Worker;
 use crate::problem::Problem;
 use crate::{
     CliResponseError, DoctorArgs, ExtArgs, ExtCommand, JsonAlreadyRendered, LogFormat, ServeArgs,
@@ -157,32 +158,71 @@ impl ProbeFailure {
     }
 }
 
+impl ServeArgs {
+    pub(crate) fn config_overrides(&self) -> ConfigOverrides {
+        let mut overrides = ConfigOverrides::default();
+        overrides.public = self.document_root.clone();
+        overrides.entry_script = self.entry_script.clone();
+        overrides.runtime_store = self.runtime_store.clone();
+        overrides.address = self.addr.clone();
+        overrides.workers = self.workers;
+        overrides.trace_include = (!self.trace.is_empty()).then(|| self.trace.clone());
+        overrides.trace_exclude =
+            (!self.trace_exclude.is_empty()).then(|| self.trace_exclude.clone());
+        overrides
+    }
+}
+
+impl DoctorArgs {
+    pub(crate) fn config_overrides(&self) -> ConfigOverrides {
+        let mut overrides = ConfigOverrides::default();
+        overrides.public = self.document_root.clone();
+        overrides.entry_script = self.entry_script.clone();
+        overrides.runtime_store = self.runtime_store.clone();
+        overrides
+    }
+}
+
 pub(crate) fn resolve_config(
     app_root: &Path,
     config_file: Option<&Path>,
     overrides: ConfigOverrides,
 ) -> Result<RiphtConfig, Box<dyn Error>> {
-    let invocation_dir = std::env::current_dir()?;
-    Ok(ConfigBuilder::new(app_root, invocation_dir)
-        .discover_ancestor_config(std::env::home_dir())
-        .config_file(config_file.map(Path::to_path_buf))
-        .environment(std::env::vars_os())
+    Ok(config_builder(app_root, config_file)?
         .cli(overrides)
         .build()?)
 }
 
+pub(crate) fn resolve_php_config(
+    config_file: Option<&Path>,
+) -> Result<RiphtConfig, Box<dyn Error>> {
+    Ok(config_builder(Path::new("."), config_file)?.build_php_selection()?)
+}
+
+fn config_builder(app_root: &Path, config_file: Option<&Path>) -> io::Result<ConfigBuilder> {
+    let invocation_dir = std::env::current_dir()?;
+    Ok(ConfigBuilder::new(app_root, invocation_dir)
+        .discover_ancestor_config(std::env::home_dir())
+        .config_file(config_file.map(Path::to_path_buf))
+        .environment(std::env::vars_os()))
+}
+
 pub(crate) fn runtime_store_path(config: &RiphtConfig) -> io::Result<PathBuf> {
+    runtime_store_path_if_available(config)?
+        .ok_or_else(|| io::Error::other("Cannot find your home directory. Set RIPHT_HOME."))
+}
+
+pub(crate) fn runtime_store_path_if_available(config: &RiphtConfig) -> io::Result<Option<PathBuf>> {
     if config.origin(ConfigKey::RuntimeStore).winner.source != ConfigSource::Default {
-        return Ok(config.runtime_store_path().to_path_buf());
+        return Ok(Some(config.runtime_store_path().to_path_buf()));
     }
 
-    let home = match std::env::var_os("RIPHT_HOME").filter(|value| !value.is_empty()) {
-        Some(home) => PathBuf::from(home),
-        None => std::env::home_dir()
-            .ok_or_else(|| io::Error::other("Cannot find your home directory. Set RIPHT_HOME."))?
-            .join(".ripht"),
-    };
-    path::absolute(home.join("builds"))
+    let home = std::env::var_os("RIPHT_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::home_dir().map(|home| home.join(".ripht")));
+    home.map(|home| path::absolute(home.join("builds")))
+        .transpose()
 }
 
 fn init_observability(
@@ -317,6 +357,11 @@ pub(crate) fn run_ext(args: ExtArgs, config_file: Option<&Path>) -> Result<(), B
     }
 }
 
+fn load_worker_runtime(worker: &Worker) -> Result<RuntimeBundle, String> {
+    RuntimeBundle::load_generation(worker.store(), worker.generation())
+        .map_err(|error| error.to_string())
+}
+
 fn load_current_runtime(store: &Path) -> Result<RuntimeBundle, String> {
     RuntimeBundle::load_current(store).map_err(|error| match &error {
         RuntimeBundleError::Io { path, source }
@@ -385,21 +430,23 @@ pub(crate) fn run_doctor(
     args: DoctorArgs,
     config_file: Option<&Path>,
     extensions: &RegisteredExtensions,
+    worker: Option<&Worker>,
 ) -> Result<(), Box<dyn Error>> {
     let app = args
         .app
         .canonicalize()
         .map_err(|error| doctor_preflight_error(args.json, "application", error))?;
-    let mut overrides = ConfigOverrides::default();
-    overrides.public = args.document_root;
-    overrides.entry_script = args.entry_script;
-    overrides.runtime_store = args.runtime_store;
-    let config = resolve_config(&app, config_file, overrides)
+    let config = resolve_config(&app, config_file, args.config_overrides())
         .map_err(|error| doctor_preflight_error(args.json, "config", error))?;
-    let store = runtime_store_path(&config)
-        .map_err(|error| doctor_preflight_error(args.json, "config", error))?;
-    let bundle = load_current_runtime(&store)
-        .map_err(|error| doctor_preflight_error(args.json, "runtime", error))?;
+    let bundle = match worker {
+        Some(worker) => load_worker_runtime(worker),
+        None => {
+            let store = runtime_store_path(&config)
+                .map_err(|error| doctor_preflight_error(args.json, "config", error))?;
+            load_current_runtime(&store)
+        }
+    }
+    .map_err(|error| doctor_preflight_error(args.json, "runtime", error))?;
     let composer = composer::check(&app, &bundle, args.composer_bin.as_deref(), args.dev);
     validate_probe_path(&args.probe_path)
         .map_err(|error| doctor_preflight_error(args.json, "probe_path", error))?;
@@ -534,11 +581,12 @@ pub(crate) fn serve(
     args: ServeArgs,
     config_file: Option<&Path>,
     extensions: &RegisteredExtensions,
+    worker: Option<&Worker>,
 ) -> Result<ExitCode, Box<dyn Error>> {
     init_observability(args.log_format, args.log_level.as_deref())
         .map_err(|error| Problem::reported("logging_invalid", error.to_string()))?;
 
-    match run_serve(args, config_file, extensions) {
+    match run_serve(args, config_file, extensions, worker) {
         Ok(()) => Ok(ExitCode::SUCCESS),
         Err(error) => {
             let error_text = error.to_string().replace(['\r', '\n'], " | ");
@@ -569,20 +617,16 @@ fn run_serve(
     args: ServeArgs,
     config_file: Option<&Path>,
     extensions: &RegisteredExtensions,
+    worker: Option<&Worker>,
 ) -> Result<(), Box<dyn Error>> {
     let app = args.app.canonicalize()?;
-    let mut overrides = ConfigOverrides::default();
-    overrides.public = args.document_root;
-    overrides.entry_script = args.entry_script;
-    overrides.runtime_store = args.runtime_store;
-    overrides.address = args.addr;
-    overrides.workers = args.workers;
-    overrides.trace_include = (!args.trace.is_empty()).then_some(args.trace);
-    overrides.trace_exclude = (!args.trace_exclude.is_empty()).then_some(args.trace_exclude);
-    let config = resolve_config(&app, config_file, overrides)?;
+    let config = resolve_config(&app, config_file, args.config_overrides())?;
     // The bundle holds the generation's lease, so it must stay in scope until
     // the server has stopped.
-    let bundle = load_current_runtime(&runtime_store_path(&config)?)?;
+    let bundle = match worker {
+        Some(worker) => load_worker_runtime(worker),
+        None => load_current_runtime(&runtime_store_path(&config)?),
+    }?;
     let composer = composer::check(&app, &bundle, args.composer_bin.as_deref(), args.dev);
     if !composer.is_satisfied() {
         return Err(Box::new(ServeFailure {

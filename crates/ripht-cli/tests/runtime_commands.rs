@@ -76,13 +76,7 @@ impl Fixture {
 }
 
 fn ripht(directory: &Path) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_ripht"));
-
-    command
-        .current_dir(directory)
-        .env_remove("RIPHT_RUNTIME_STORE");
-
-    command
+    support::ripht_command(directory)
 }
 
 fn stdout(output: &Output) -> String {

@@ -470,11 +470,32 @@ impl ConfigBuilder {
 
     /// Validates every layer and produces an immutable configuration.
     pub fn build(self) -> Result<RiphtConfig, ConfigError> {
+        self.build_config(false)
+    }
+
+    /// Reads the project PHP pin and runtime store settings for PHP CLI execution.
+    pub fn build_php_selection(mut self) -> Result<RiphtConfig, ConfigError> {
+        self.environment
+            .retain(|(key, _)| environment_key(key) == Some(ConfigKey::RuntimeStore));
+        self.cli = ConfigOverrides {
+            runtime_store: self.cli.runtime_store,
+            ..ConfigOverrides::default()
+        };
+        self.builder = ConfigOverrides {
+            runtime_store: self.builder.runtime_store,
+            ..ConfigOverrides::default()
+        };
+        self.build_config(true)
+    }
+
+    fn build_config(self, php_selection_only: bool) -> Result<RiphtConfig, ConfigError> {
         let invocation_dir = resolve_directory(&self.invocation_dir, ConfigDirectory::Invocation)?;
-        let app_root = resolve_directory(
-            &resolve_from(&invocation_dir, &self.app_root),
-            ConfigDirectory::Application,
-        )?;
+        let app_path = resolve_from(&invocation_dir, &self.app_root);
+        let app_root = if app_path == invocation_dir {
+            invocation_dir.clone()
+        } else {
+            resolve_directory(&app_path, ConfigDirectory::Application)?
+        };
         let path = match &self.config_file {
             Some(path) => Some(resolve_from(&invocation_dir, path)),
             None => discover_config_file(&app_root, self.config_search_home.as_deref())?,
@@ -486,7 +507,7 @@ impl ConfigBuilder {
                 file: path.clone(),
                 reason: error.kind(),
             })?;
-            let file = parse_file(&contents, &path)?;
+            let file = parse_file(&contents, &path, php_selection_only)?;
             settings.apply_file(file, &path)?;
             settings.validate_paths()?;
         }
@@ -767,7 +788,11 @@ enum FileValue {
     TraceExclude(Vec<String>),
 }
 
-fn parse_file(contents: &str, path: &Path) -> Result<Vec<FileSetting>, ConfigError> {
+fn parse_file(
+    contents: &str,
+    path: &Path,
+    php_selection_only: bool,
+) -> Result<Vec<FileSetting>, ConfigError> {
     let document =
         Document::parse(contents.to_owned()).map_err(|error| ConfigError::MalformedFile {
             file: path.to_path_buf(),
@@ -775,6 +800,9 @@ fn parse_file(contents: &str, path: &Path) -> Result<Vec<FileSetting>, ConfigErr
         })?;
     let mut settings = Vec::new();
     for (section, item) in document.iter() {
+        if php_selection_only && !matches!(section, "php" | "runtime") {
+            continue;
+        }
         if !matches!(section, "app" | "php" | "runtime" | "serve") {
             return Err(ConfigError::UnknownKey {
                 file: path.to_path_buf(),

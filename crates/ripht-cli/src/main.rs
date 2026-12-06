@@ -26,6 +26,8 @@ mod composer;
 mod console;
 mod engine;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+mod handoff;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod host_commands;
 mod problem;
 mod run;
@@ -293,6 +295,14 @@ impl Error for JsonAlreadyRendered {}
 /// exits by that signal after the drop.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn main() -> ExitCode {
+    let arguments: Vec<_> = std::env::args_os().collect();
+    let worker = match handoff::enter(&arguments) {
+        Ok(worker) => worker,
+        Err(problem) => {
+            problem.print_stderr();
+            return ExitCode::FAILURE;
+        }
+    };
     let process = match engine::engine_extensions()
         .map_err(Box::<dyn Error>::from)
         .and_then(|registered| EngineProcess::enter(registered).map_err(Box::from))
@@ -307,7 +317,7 @@ fn main() -> ExitCode {
 
     if ripht::is_worker_process() {
         let code = exit_code(
-            serve_as_worker(&process)
+            serve_as_worker(&process, worker.as_ref())
                 .map(|()| ExitCode::SUCCESS)
                 .map_err(php_diagnostic),
         );
@@ -317,7 +327,13 @@ fn main() -> ExitCode {
         return code;
     }
 
-    let outcome = dispatch(&process);
+    let outcome = dispatch(
+        &arguments,
+        CommandContext {
+            process: &process,
+            worker: worker.as_ref(),
+        },
+    );
 
     if let Err(error) = &outcome
         && let Some(run::SignalExit(stop)) = error.downcast_ref::<run::SignalExit>()
@@ -352,7 +368,8 @@ fn main() -> ExitCode {
         }
     };
 
-    let code = exit_code(dispatch(&process));
+    let arguments: Vec<_> = std::env::args_os().collect();
+    let code = exit_code(dispatch(&arguments, CommandContext { process: &process }));
 
     drop(process);
 
@@ -367,7 +384,10 @@ fn main() -> ExitCode {
 /// autoload file when one exists. The fingerprint secret is minted here, once
 /// per worker, and every child it forks inherits it out of band.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn serve_as_worker(process: &EngineProcess) -> Result<(), Box<dyn Error>> {
+fn serve_as_worker(
+    process: &EngineProcess,
+    worker: Option<&handoff::Worker>,
+) -> Result<(), Box<dyn Error>> {
     if let Some(boot) = run::directory_fork_boot(&std::env::current_dir()?) {
         process.fork_boot(boot)?;
     }
@@ -377,31 +397,61 @@ fn serve_as_worker(process: &EngineProcess) -> Result<(), Box<dyn Error>> {
     if ripht::is_development_worker() {
         return Ok(ripht::run_development_worker_in(process)?);
     }
-    Ok(ripht::run_application_worker_in(process)?)
+    Ok(ripht::run_application_worker_in_with_php_binary(
+        process,
+        worker.map(handoff::Worker::php),
+    )?)
+}
+
+struct CommandContext<'a> {
+    process: &'a EngineProcess,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    worker: Option<&'a handoff::Worker>,
+}
+
+impl CommandContext<'_> {
+    fn php_binary(&self) -> Option<&std::path::Path> {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            self.worker.map(handoff::Worker::php)
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            None
+        }
+    }
 }
 
 /// `ripht run`, and `ripht` under a php name, take php-cli's arguments and
 /// read them as php does, which clap cannot: it would take `-h` and a leading
 /// `--` for itself.
-fn dispatch(process: &EngineProcess) -> Result<ExitCode, Box<dyn Error>> {
-    let arguments: Vec<std::ffi::OsString> = std::env::args_os().collect();
+fn dispatch(
+    arguments: &[std::ffi::OsString],
+    context: CommandContext<'_>,
+) -> Result<ExitCode, Box<dyn Error>> {
     if let Some(argv0) = arguments.first()
         && run::named_php(argv0)
     {
-        return run::execute_arguments(&arguments[1..], run::Invocation::Php(argv0), process)
-            .map_err(php_diagnostic);
+        return run::execute_arguments(
+            &arguments[1..],
+            run::Invocation::Php(argv0),
+            context.process,
+            context.php_binary(),
+        )
+        .map_err(php_diagnostic);
     }
     if arguments.get(1).is_some_and(|command| command == "run") {
         return run::execute_arguments(
             &arguments[2..],
             run::Invocation::Run(&arguments[0]),
-            process,
+            context.process,
+            context.php_binary(),
         )
         .map_err(php_diagnostic);
     }
 
-    match Cli::try_parse_from(&arguments) {
-        Ok(cli) => run(cli, process),
+    match Cli::try_parse_from(arguments) {
+        Ok(cli) => run(cli, context),
         Err(error)
             if matches!(
                 error.kind(),
@@ -414,8 +464,8 @@ fn dispatch(process: &EngineProcess) -> Result<ExitCode, Box<dyn Error>> {
             Ok(ExitCode::from(error.exit_code() as u8))
         }
         Err(error) => {
-            let problem = Problem::usage(&error, &arguments);
-            if problem::json_requested(&arguments) {
+            let problem = Problem::usage(&error, arguments);
+            if problem::json_requested(arguments) {
                 let response = CliResponse {
                     schema: CLI_SCHEMA,
                     schema_version: 2,
@@ -486,13 +536,17 @@ fn exit_code(outcome: Result<ExitCode, Box<dyn Error>>) -> ExitCode {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn run(cli: Cli, process: &EngineProcess) -> Result<ExitCode, Box<dyn Error>> {
+fn run(cli: Cli, context: CommandContext<'_>) -> Result<ExitCode, Box<dyn Error>> {
     let config_file = cli.config.as_deref();
-    let extensions = process.registered();
+    let extensions = context.process.registered();
 
     match cli.command {
-        CommandKind::Run(args) => run::execute(args, config_file, process).map_err(php_diagnostic),
-        CommandKind::Serve(args) => host_commands::serve(args, config_file, extensions),
+        CommandKind::Run(args) => {
+            run::execute(args, context.process, context.php_binary()).map_err(php_diagnostic)
+        }
+        CommandKind::Serve(args) => {
+            host_commands::serve(args, config_file, extensions, context.worker)
+        }
         CommandKind::Runtime(args) => {
             runtime::execute(*args, config_file).map(|()| ExitCode::SUCCESS)
         }
@@ -508,16 +562,17 @@ fn run(cli: Cli, process: &EngineProcess) -> Result<ExitCode, Box<dyn Error>> {
             host_commands::run_ext(args, config_file).map(|()| ExitCode::SUCCESS)
         }
         CommandKind::Doctor(args) => {
-            host_commands::run_doctor(args, config_file, extensions).map(|()| ExitCode::SUCCESS)
+            host_commands::run_doctor(args, config_file, extensions, context.worker)
+                .map(|()| ExitCode::SUCCESS)
         }
     }
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn run(cli: Cli, process: &EngineProcess) -> Result<ExitCode, Box<dyn Error>> {
+fn run(cli: Cli, context: CommandContext<'_>) -> Result<ExitCode, Box<dyn Error>> {
     match cli.command {
         CommandKind::Run(args) => {
-            run::execute(args, cli.config.as_deref(), process).map_err(php_diagnostic)
+            run::execute(args, cli.config.as_deref(), context.process, None).map_err(php_diagnostic)
         }
         CommandKind::Serve(_) => Err(unsupported_command(false, "serve")),
         CommandKind::Runtime(args) => Err(unsupported_command(args.json, args.label())),
@@ -682,12 +737,16 @@ mod tests {
 
         for (argv, label) in [
             (vec!["ripht", "serve"], "serve"),
-            (vec!["ripht", "runtime"], "runtime"),
+            (vec!["ripht", "runtime", "show"], "runtime.show"),
             (vec!["ripht", "runtime", "list"], "runtime.list"),
             (vec!["ripht", "ext", "check"], "ext.check"),
             (vec!["ripht", "doctor"], "doctor"),
         ] {
-            let error = run(Cli::try_parse_from(argv).unwrap(), &process).unwrap_err();
+            let error = run(
+                Cli::try_parse_from(argv).unwrap(),
+                CommandContext { process: &process },
+            )
+            .unwrap_err();
 
             assert_eq!(error.to_string(), unsupported_platform(label).message);
         }

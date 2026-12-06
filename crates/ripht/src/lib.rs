@@ -122,7 +122,9 @@ pub use serve::{
     feature = "native-functions",
     any(target_os = "linux", target_os = "macos")
 ))]
-pub use serve::{run_application_worker_in, run_development_worker_in};
+pub use serve::{
+    run_application_worker_in, run_application_worker_in_with_php_binary, run_development_worker_in,
+};
 
 #[cfg(feature = "serve")]
 pub use ripht_host::{
