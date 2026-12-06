@@ -1,35 +1,26 @@
 target/
 
-# static-php-cli build output: the spc work dirs (.spc-work, .spc-noswoole, …)
-# and their `buildroot/` prefixes are generated artifacts (tens of thousands of
-# files), never source.
-**/.spc-*/
+# static-php-cli build prefixes are generated artifacts, never source.
 **/buildroot/
 
-# Non-default cargo target dirs (e.g. a `.target-linux` cross-build root) are
-# build output like `target/`, just under another name.
-**/.target-*/
-
-# static-php-cli writes a bytecode cache and a `log/` next to its working
-# directory; running `spc` from the repo root leaves these behind.
+# static-php-cli writes a `log/` next to its working directory.
 /log/
-.spc.cache.php
-.ripht/
 
 # Local exploration spikes stay out of VCS.
 /spikes/
 
-# Local notes.
-/.roadmap/
-
-# Editor settings stay local.
-/.vscode/
-
-# Local assistant, editor-agent, and environment files.
-.aimind/
-.claude/
-CLAUDE.md
-AGENTS.md
-GEMINI.md
-.daemon8/
-.env
+# Hidden files and Markdown stay local unless listed here.
+.*
+*.md
+!.gitignore
+!.gitattributes
+!/.github/
+!/.cargo/
+!/crates/ripht-php-sapi/.cargo/
+!README.md
+!CHANGELOG.md
+!/SECURITY.md
+!/crates/ripht-php-sapi/CONTRIBUTING.md
+!/php/ripht-php/CONTRACT.md
+!/php/ripht-php/SURFACE.md
+!/php/ripht-php-console/CONSOLE-SURFACE.md
