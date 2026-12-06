@@ -3,13 +3,12 @@ Build a runtime generation from a staged prefix or finished provider run
 Usage: ripht runtime build [OPTIONS] --worker <PATH>
 
 Options:
-      --config <PATH>                  Configuration file; otherwise discover ripht.toml for this command
-      --prefix-artifact <DIR>          Artifact directory holding the recipe, staged PHP prefix, build metadata, and provider license export
-      --runtime-store <RUNTIME_STORE>  Runtime store directory
-      --json                           Emit machine-readable output
-      --worker <PATH>                  Worker executable linked against the runtime prefix
-      --recipe <FILE>                  Runtime recipe JSON file
-  -h, --help                           Print help
+      --config <PATH>          Configuration file; otherwise discover ripht.toml for this command
+      --prefix-artifact <DIR>  Artifact directory holding the recipe, staged PHP prefix, build metadata, and provider license export
+      --json                   Emit machine-readable output
+      --worker <PATH>          Worker executable linked against the runtime prefix
+      --recipe <FILE>          Runtime recipe JSON file
+  -h, --help                   Print help (see more with '--help')
 
 Provider run:
       --provider-output <DIR>  Directory the provider run wrote: buildroot/, downloads/, source/php-src/

@@ -6,18 +6,17 @@ Arguments:
   [APP]  Application root containing the configured document root and entry script [default: .]
 
 Options:
-      --config <PATH>                  Configuration file; otherwise discover ripht.toml for this command
-      --document-root <DIR>            Document root relative to the application root
-      --entry-script <FILE>            Front-controller script relative to the document root
-      --runtime-store <RUNTIME_STORE>  Runtime store containing `current`
-      --addr <ADDR>                    Listener address
-      --workers <WORKERS>              Number of PHP worker processes
-      --trace <PATTERN>                Function pattern to include in request traces; repeat for more patterns
-      --trace-exclude <PATTERN>        Function pattern to exclude from request traces; repeat for more patterns
-      --dev                            Include Composer require-dev platform requirements
-      --composer-bin <PATH>            Composer executable or PHAR used for the application platform check
-      --log-format <LOG_FORMAT>        Log output format; auto uses compact output on a TTY and JSON otherwise [default: auto] [possible values: auto, compact, json]
-      --log-level <DIRECTIVE>          Tracing filter directive, overriding `RUST_LOG` when provided
-  -h, --help                           Print help
+      --config <PATH>            Configuration file; otherwise discover ripht.toml for this command
+      --document-root <DIR>      Document root relative to the application root
+      --entry-script <FILE>      Front-controller script relative to the document root
+      --addr <ADDR>              Listener address
+      --workers <WORKERS>        Number of PHP worker processes
+      --trace <PATTERN>          Function pattern to include in request traces; repeat for more patterns
+      --trace-exclude <PATTERN>  Function pattern to exclude from request traces; repeat for more patterns
+      --dev                      Include Composer require-dev platform requirements
+      --composer-bin <PATH>      Composer executable or PHAR used for the application platform check
+      --log-format <LOG_FORMAT>  Log output format; auto uses compact output on a TTY and JSON otherwise [default: auto] [possible values: auto, compact, json]
+      --log-level <DIRECTIVE>    Tracing filter directive, overriding `RUST_LOG` when provided
+  -h, --help                     Print help (see more with '--help')
 
 Trace precedence: any --trace flags replace the resolved lower-precedence include list, and any --trace-exclude flags replace the resolved lower-precedence exclude list. Omitting either flag preserves that list. Use include = [] or exclude = [] in ripht.toml, [] in RIPHT_SERVE_TRACE_INCLUDE or RIPHT_SERVE_TRACE_EXCLUDE, or an empty builder list to clear one list.

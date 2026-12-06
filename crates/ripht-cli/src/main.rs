@@ -112,7 +112,7 @@ struct ServeArgs {
     #[arg(long, value_name = "FILE")]
     entry_script: Option<PathBuf>,
     /// Runtime store containing `current`.
-    #[arg(long)]
+    #[arg(long, hide_short_help = true)]
     runtime_store: Option<PathBuf>,
     /// Listener address.
     #[arg(long)]
@@ -163,7 +163,7 @@ struct ExtArgs {
 )]
 struct ExtListArgs {
     /// Runtime store containing `current`.
-    #[arg(long)]
+    #[arg(long, hide_short_help = true)]
     runtime_store: Option<PathBuf>,
     /// Emit machine-readable output.
     #[arg(long)]
@@ -180,7 +180,7 @@ struct ExtListArgs {
 )]
 struct ExtCheckArgs {
     /// Runtime store containing `current`.
-    #[arg(long)]
+    #[arg(long, hide_short_help = true)]
     runtime_store: Option<PathBuf>,
     /// Application root containing `composer.json`.
     #[arg(long, default_value = ".")]
@@ -226,7 +226,7 @@ struct DoctorArgs {
     #[arg(long, default_value = DEFAULT_PROBE_PATH, value_name = "PATH")]
     probe_path: String,
     /// Runtime store containing `current`.
-    #[arg(long)]
+    #[arg(long, hide_short_help = true)]
     runtime_store: Option<PathBuf>,
     /// Include Composer require-dev platform requirements.
     #[arg(long)]

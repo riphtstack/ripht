@@ -170,6 +170,42 @@ fn the_shared_flags_work_before_and_after_the_subcommand() {
 }
 
 #[test]
+fn the_default_store_follows_ripht_home_across_projects() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let home = root.join("home");
+    let custom_home = root.join("custom-home");
+    let first_project = root.join("first-project");
+    let second_project = root.join("second-project");
+    fs::create_dir(&home).unwrap();
+    fs::create_dir(&first_project).unwrap();
+    fs::create_dir(&second_project).unwrap();
+
+    let default = install_current_generation(&home.join(".ripht/builds"), |generation| {
+        write_variant_bundle(generation, "default")
+    });
+    let custom = install_current_generation(&custom_home.join("builds"), |generation| {
+        write_variant_bundle(generation, "custom")
+    });
+
+    for project in [&first_project, &second_project] {
+        let mut command = ripht(project);
+        command
+            .args(["runtime", "list", "--json"])
+            .env("HOME", &home);
+
+        let fallback = command.env_remove("RIPHT_HOME").output().unwrap();
+        let fallback = json_report(&fallback, "runtime.list", true);
+        assert_eq!(generation_ids(&fallback), [default.as_str()]);
+
+        let selected = command.env("RIPHT_HOME", &custom_home).output().unwrap();
+        let selected = json_report(&selected, "runtime.list", true);
+        assert_eq!(generation_ids(&selected), [custom.as_str()]);
+        assert!(!project.join(".ripht").exists());
+    }
+}
+
+#[test]
 fn the_store_root_comes_from_configuration_and_a_flag_overrides_it() {
     let fixture = Fixture::new();
     let current = fixture.current("a");
@@ -196,17 +232,15 @@ fn the_store_root_comes_from_configuration_and_a_flag_overrides_it() {
     assert!(generation_ids(&report).is_empty());
     assert!(!elsewhere.exists());
 
-    let config = fixture.temp.path().join("ripht.toml");
-
-    fs::write(
-        &config,
-        format!("[runtime]\nstore = '{}'\n", fixture.store.display()),
-    )
-    .unwrap();
+    let config_dir = fixture.temp.path().join("config");
+    fs::create_dir(&config_dir).unwrap();
+    let config = config_dir.join("ripht.toml");
+    fs::write(&config, "[runtime]\nstore = '../runtime/default'\n").unwrap();
 
     let from_file = ripht(fixture.temp.path())
         .args(["runtime", "list", "--json", "--config"])
         .arg(&config)
+        .env("RIPHT_HOME", fixture.temp.path().join("home"))
         .output()
         .unwrap();
     let report = json_report(&from_file, "runtime.list", true);

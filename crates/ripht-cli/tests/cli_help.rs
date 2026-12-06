@@ -20,55 +20,77 @@ fn assert_help(args: &[&str], expected: &str) {
 fn help_surfaces_are_stable() {
     assert_help(&["--help"], include_str!("snapshots/cli/root.txt"));
     assert_help(&["help", "run"], include_str!("snapshots/cli/run.txt"));
+    assert_help(&["serve", "-h"], include_str!("snapshots/cli/serve.txt"));
     assert_help(
-        &["serve", "--help"],
-        include_str!("snapshots/cli/serve.txt"),
-    );
-    assert_help(
-        &["runtime", "--help"],
+        &["runtime", "-h"],
         include_str!("snapshots/cli/runtime.txt"),
     );
     assert_help(
-        &["runtime", "list", "--help"],
+        &["runtime", "list", "-h"],
         include_str!("snapshots/cli/runtime-list.txt"),
     );
     assert_help(
-        &["runtime", "link-php", "--help"],
+        &["runtime", "link-php", "-h"],
         include_str!("snapshots/cli/runtime-link-php.txt"),
     );
     assert_help(
-        &["runtime", "install", "--help"],
+        &["runtime", "install", "-h"],
         include_str!("snapshots/cli/runtime-install.txt"),
     );
     assert_help(
-        &["runtime", "build", "--help"],
+        &["runtime", "build", "-h"],
         include_str!("snapshots/cli/runtime-build.txt"),
     );
     assert_help(
-        &["runtime", "use", "--help"],
+        &["runtime", "use", "-h"],
         include_str!("snapshots/cli/runtime-use.txt"),
     );
     assert_help(
-        &["runtime", "show", "--help"],
+        &["runtime", "show", "-h"],
         include_str!("snapshots/cli/runtime-show.txt"),
     );
     assert_help(
-        &["runtime", "gc", "--help"],
+        &["runtime", "gc", "-h"],
         include_str!("snapshots/cli/runtime-gc.txt"),
     );
     assert_help(&["ext", "--help"], include_str!("snapshots/cli/ext.txt"));
     assert_help(
-        &["ext", "list", "--help"],
+        &["ext", "list", "-h"],
         include_str!("snapshots/cli/ext-list.txt"),
     );
     assert_help(
-        &["ext", "check", "--help"],
+        &["ext", "check", "-h"],
         include_str!("snapshots/cli/ext-check.txt"),
     );
-    assert_help(
-        &["doctor", "--help"],
-        include_str!("snapshots/cli/doctor.txt"),
-    );
+    assert_help(&["doctor", "-h"], include_str!("snapshots/cli/doctor.txt"));
+}
+
+#[test]
+fn runtime_store_flag_is_in_long_help_only() {
+    for command in [
+        &["serve"][..],
+        &["doctor"][..],
+        &["ext", "list"][..],
+        &["ext", "check"][..],
+        &["runtime", "list"][..],
+    ] {
+        for (flag, visible) in [("-h", false), ("--help", true)] {
+            let output = Command::new(env!("CARGO_BIN_EXE_ripht"))
+                .args(command)
+                .arg(flag)
+                .output()
+                .unwrap();
+
+            assert!(output.status.success(), "{command:?} {flag}");
+            assert_eq!(
+                String::from_utf8(output.stdout)
+                    .unwrap()
+                    .contains("--runtime-store"),
+                visible,
+                "{command:?} {flag}"
+            );
+        }
+    }
 }
 
 #[test]

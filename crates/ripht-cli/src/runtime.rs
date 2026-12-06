@@ -22,7 +22,7 @@ use ripht::config::ConfigOverrides;
 use ripht::runtime::RuntimeProfileMetadata;
 use serde::Serialize;
 
-use crate::host_commands::{profile_message, resolve_config};
+use crate::host_commands::{profile_message, resolve_config, runtime_store_path};
 use crate::runtime_args::{RuntimeArgs, RuntimeCommand};
 use crate::{CliResponseError, JsonAlreadyRendered, command_error, emit_json_response};
 
@@ -174,8 +174,10 @@ impl Session {
         overrides.runtime_store = runtime_store;
         let config = resolve_config(&app_root, config_file, overrides)
             .map_err(|error| invalid_config(error.to_string()))?;
+        let store_path =
+            runtime_store_path(&config).map_err(|error| invalid_config(error.to_string()))?;
         let validator: Validator = load_bundle;
-        let store = RuntimeStore::open(config.runtime_store_path(), validator)
+        let store = RuntimeStore::open(&store_path, validator)
             .map_err(|error| store_failure(json, label, &error))?;
 
         Ok(Self { label, json, store })

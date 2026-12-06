@@ -3,8 +3,7 @@ List the runtime generations in the store
 Usage: ripht runtime list [OPTIONS]
 
 Options:
-      --config <PATH>                  Configuration file; otherwise discover ripht.toml for this command
-      --runtime-store <RUNTIME_STORE>  Runtime store directory
-      --verify                         Also run the structural validator on each ready generation and re-hash its tree
-      --json                           Emit machine-readable output
-  -h, --help                           Print help
+      --config <PATH>  Configuration file; otherwise discover ripht.toml for this command
+      --verify         Also run the structural validator on each ready generation and re-hash its tree
+      --json           Emit machine-readable output
+  -h, --help           Print help (see more with '--help')

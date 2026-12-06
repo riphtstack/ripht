@@ -26,7 +26,7 @@ use clap::{Args, Subcommand};
 #[derive(Debug, Args)]
 pub(crate) struct RuntimeArgs {
     /// Runtime store directory.
-    #[arg(long, global = true)]
+    #[arg(long, global = true, hide_short_help = true)]
     pub(crate) runtime_store: Option<PathBuf>,
     /// Emit machine-readable output.
     #[arg(long, global = true)]

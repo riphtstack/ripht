@@ -6,7 +6,6 @@ Arguments:
   <PATH>  Directory holding a complete runtime generation
 
 Options:
-      --config <PATH>                  Configuration file; otherwise discover ripht.toml for this command
-      --runtime-store <RUNTIME_STORE>  Runtime store directory
-      --json                           Emit machine-readable output
-  -h, --help                           Print help
+      --config <PATH>  Configuration file; otherwise discover ripht.toml for this command
+      --json           Emit machine-readable output
+  -h, --help           Print help (see more with '--help')

@@ -3,10 +3,9 @@ Check the selected runtime against the application's Composer lock file
 Usage: ripht ext check [OPTIONS]
 
 Options:
-      --config <PATH>                  Configuration file; otherwise discover ripht.toml for this command
-      --runtime-store <RUNTIME_STORE>  Runtime store containing `current`
-      --app <APP>                      Application root containing `composer.json` [default: .]
-      --dev                            Include Composer require-dev platform requirements
-      --composer-bin <PATH>            Composer executable or PHAR used for the application platform check
-      --json                           Emit machine-readable output
-  -h, --help                           Print help
+      --config <PATH>        Configuration file; otherwise discover ripht.toml for this command
+      --app <APP>            Application root containing `composer.json` [default: .]
+      --dev                  Include Composer require-dev platform requirements
+      --composer-bin <PATH>  Composer executable or PHAR used for the application platform check
+      --json                 Emit machine-readable output
+  -h, --help                 Print help (see more with '--help')

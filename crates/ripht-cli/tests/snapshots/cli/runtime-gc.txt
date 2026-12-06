@@ -3,8 +3,7 @@ Delete every generation that is neither current nor in use
 Usage: ripht runtime gc [OPTIONS]
 
 Options:
-      --config <PATH>                  Configuration file; otherwise discover ripht.toml for this command
-      --dry-run                        Report what would be deleted and change nothing
-      --runtime-store <RUNTIME_STORE>  Runtime store directory
-      --json                           Emit machine-readable output
-  -h, --help                           Print help
+      --config <PATH>  Configuration file; otherwise discover ripht.toml for this command
+      --dry-run        Report what would be deleted and change nothing
+      --json           Emit machine-readable output
+  -h, --help           Print help (see more with '--help')

@@ -225,7 +225,7 @@ pub(crate) fn run(args: CheckRelease) -> DynResult<()> {
     report.record("system iconv", system_iconv(&php, &ripht));
     report.record("platform floor", platform_floor(&ripht));
     report.record(
-        "clean install, runtime selection, doctor and HTTP",
+        "clean install, runtime selection, doctor, HTTP and application packaging",
         onboarding(&root, scratch.path(), pin),
     );
 
@@ -238,23 +238,16 @@ fn onboarding(root: &Path, scratch: &Path, pin: &str) -> DynResult<String> {
 
     let ripht = root.join("bin/ripht");
     let runtime = root.join("runtime");
-    let store = home.join("runtime");
-    let result = run_onboarding(&ripht, &runtime, &home, &store, pin);
+    let result = run_onboarding(&ripht, &runtime, &home, pin);
 
-    let cleanup = remove_runtime(&ripht, &home, &store);
+    let cleanup = remove_runtime(&ripht, &home);
     let detail = result?;
     cleanup?;
 
     Ok(detail)
 }
 
-fn run_onboarding(
-    ripht: &Path,
-    runtime: &Path,
-    home: &Path,
-    store: &Path,
-    pin: &str,
-) -> DynResult<String> {
+fn run_onboarding(ripht: &Path, runtime: &Path, home: &Path, pin: &str) -> DynResult<String> {
     let help = stdout(clean_cli(ripht, home).arg("--help"))?;
     if !help.contains("serve") || !help.contains("runtime") {
         return Err(io::Error::other("ripht --help does not list serve and runtime").into());
@@ -288,9 +281,8 @@ echo 'ripht-ready|', PHP_VERSION, '|', (int) extension_loaded('swoole'), '|', (i
 
     let installed = stdout(
         clean_cli(ripht, home)
-            .args(["runtime", "--json", "--runtime-store"])
-            .arg(store)
-            .arg("install")
+            .current_dir(&app)
+            .args(["runtime", "--json", "install"])
             .arg(runtime),
     )?;
     let reply: Value = serde_json::from_str(&installed)?;
@@ -301,9 +293,7 @@ echo 'ripht-ready|', PHP_VERSION, '|', (int) extension_loaded('swoole'), '|', (i
     )?;
 
     let unselected = clean_cli(ripht, home)
-        .args(["runtime", "--json", "--runtime-store"])
-        .arg(store)
-        .arg("show")
+        .args(["runtime", "--json", "show"])
         .output()?;
     let reply: Value = serde_json::from_slice(&unselected.stdout)?;
     if unselected.status.success()
@@ -318,34 +308,37 @@ echo 'ripht-ready|', PHP_VERSION, '|', (int) extension_loaded('swoole'), '|', (i
         .into());
     }
 
+    stdout(clean_cli(ripht, home).args(["runtime", "use", generation.as_str()]))?;
+    check_runtime_profile(ripht, runtime, home, &app, pin)?;
+    check_http(ripht, home, &app, &expected)?;
+
+    let archive = home.join("app.tar");
     stdout(
         clean_cli(ripht, home)
-            .args(["runtime", "--runtime-store"])
-            .arg(store)
-            .args(["use", generation.as_str()]),
+            .current_dir(app)
+            .args(["app", "build", ".", "--output"])
+            .arg(&archive),
     )?;
-    check_runtime_profile(ripht, runtime, home, store, &app, pin)?;
-    check_http(ripht, home, store, &app, &expected)?;
+    if !archive.is_file() {
+        return Err(io::Error::other("ripht app build did not create an archive").into());
+    }
 
-    Ok(format!("PHP {pin}, HTTP 200 and graceful shutdown"))
+    Ok(format!(
+        "PHP {pin}, HTTP 200, graceful shutdown and application archive"
+    ))
 }
 
 fn check_runtime_profile(
     ripht: &Path,
     runtime: &Path,
     home: &Path,
-    store: &Path,
     app: &Path,
     pin: &str,
 ) -> DynResult<()> {
     let profile = RuntimeProfileMetadata::from_json(&fs::read_to_string(
         runtime.join("ripht-runtime.json"),
     )?)?;
-    let printed = stdout(
-        clean_cli(ripht, home)
-            .args(["ext", "list", "--json", "--runtime-store"])
-            .arg(store),
-    )?;
+    let printed = stdout(clean_cli(ripht, home).args(["ext", "list", "--json"]))?;
     let reply: Value = serde_json::from_str(&printed)?;
     if reply["data"]["extensions"] != serde_json::to_value(profile.extensions())? {
         return Err(
@@ -353,12 +346,7 @@ fn check_runtime_profile(
         );
     }
 
-    let printed = stdout(
-        clean_cli(ripht, home)
-            .args(["doctor", "--json", "--runtime-store"])
-            .arg(store)
-            .arg(app),
-    )?;
+    let printed = stdout(clean_cli(ripht, home).args(["doctor", "--json"]).arg(app))?;
     let reply: Value = serde_json::from_str(&printed)?;
     let data = &reply["data"];
     if data["runtime"]["php_version"] != pin
@@ -374,19 +362,12 @@ fn check_runtime_profile(
     Ok(())
 }
 
-fn check_http(
-    ripht: &Path,
-    home: &Path,
-    store: &Path,
-    app: &Path,
-    expected: &str,
-) -> DynResult<()> {
+fn check_http(ripht: &Path, home: &Path, app: &Path, expected: &str) -> DynResult<()> {
     let log = home.join("serve.log");
     let mut server = ChildGuard::spawn(
         clean_cli(ripht, home)
             .args(["serve", "--log-format", "json", "--addr", "127.0.0.1:0"])
-            .args(["--workers", "1", "--runtime-store"])
-            .arg(store)
+            .args(["--workers", "1"])
             .arg(app)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -485,7 +466,8 @@ fn clean_cli(ripht: &Path, home: &Path) -> Command {
     command
 }
 
-fn remove_runtime(ripht: &Path, home: &Path, store: &Path) -> DynResult<()> {
+fn remove_runtime(ripht: &Path, home: &Path) -> DynResult<()> {
+    let store = home.join(".ripht/builds");
     if !store.is_dir() {
         return Ok(());
     }
@@ -497,12 +479,7 @@ fn remove_runtime(ripht: &Path, home: &Path, store: &Path) -> DynResult<()> {
         Err(error) => return Err(error.into()),
     }
 
-    stdout(
-        clean_cli(ripht, home)
-            .args(["runtime", "--runtime-store"])
-            .arg(store)
-            .arg("gc"),
-    )?;
+    stdout(clean_cli(ripht, home).args(["runtime", "gc"]))?;
 
     Ok(())
 }
