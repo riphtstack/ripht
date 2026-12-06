@@ -51,7 +51,7 @@ fn loads_and_validates_a_generation() {
 
     let bundle = RuntimeBundle::load(temp.path()).unwrap();
 
-    assert_eq!(bundle.metadata().php_version(), "8.5.12");
+    assert_eq!(bundle.metadata().php_version(), "8.5.13");
     assert_eq!(bundle.metadata().provenance().provider(), "test-provider");
     assert!(bundle.php_command().is_ok());
 }
@@ -83,13 +83,25 @@ fn a_gnu_host_accepts_a_musl_runtime_generation() {
     );
 }
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn a_gnu_host_accepts_a_glibc_runtime_generation() {
+    let temp = tempdir().unwrap();
+    let target = support::provider_execution_target_triple();
+    support::write_bundle_for_target(temp.path(), &["swoole"], target);
+
+    let bundle = RuntimeBundle::load(temp.path()).unwrap();
+
+    assert_eq!(bundle.metadata().target().triple(), target);
+}
+
 #[test]
 fn rejects_a_build_lock_from_another_recipe() {
     let temp = tempdir().unwrap();
     write_bundle(temp.path());
     let path = temp.path().join("ripht-recipe.json");
     let mut recipe: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    recipe["php_version"] = serde_json::json!("8.5.13");
+    recipe["php_version"] = serde_json::json!("8.5.14");
     fs::write(path, serde_json::to_vec_pretty(&recipe).unwrap()).unwrap();
 
     assert!(matches!(

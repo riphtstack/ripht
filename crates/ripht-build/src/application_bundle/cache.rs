@@ -229,6 +229,22 @@ impl ApplicationCache {
         &self,
         archive: R,
     ) -> Result<ExtractedApplication, ApplicationBundleError> {
+        self.extract_with_manifest(archive)
+            .map(|(application, _)| application)
+    }
+
+    /// Extracts an archive and returns the manifest validated during extraction.
+    ///
+    /// The manifest describes the archive whose identity names the extracted
+    /// directory, including when an existing directory is reused.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::extract`].
+    pub fn extract_with_manifest<R: Read>(
+        &self,
+        archive: R,
+    ) -> Result<(ExtractedApplication, ApplicationManifest), ApplicationBundleError> {
         self.extract_from(archive, None)
     }
 
@@ -250,7 +266,13 @@ impl ApplicationCache {
         id: &ApplicationBundleId,
         archive: R,
     ) -> Result<ExtractedApplication, ApplicationBundleError> {
+        #[cfg(unix)]
+        if is_published(&self.path_of(id))? {
+            return Ok(self.application(id.clone(), ExtractionDisposition::Reused));
+        }
+
         self.extract_from(archive, Some(id))
+            .map(|(application, _)| application)
     }
 
     /// Re-reads the published tree of `id` and checks it against `manifest`.
@@ -322,16 +344,10 @@ impl ApplicationCache {
         &self,
         archive: R,
         expected: Option<&ApplicationBundleId>,
-    ) -> Result<ExtractedApplication, ApplicationBundleError> {
+    ) -> Result<(ExtractedApplication, ApplicationManifest), ApplicationBundleError> {
         #[cfg(unix)]
         {
             use super::stage::{Stage, remove_orphans};
-
-            if let Some(id) = expected
-                && is_published(&self.path_of(id))?
-            {
-                return Ok(self.application(id.clone(), ExtractionDisposition::Reused));
-            }
 
             // A sweep that fails must not stop an extraction.
             let _ = remove_orphans(&self.root);
@@ -339,7 +355,10 @@ impl ApplicationCache {
             let stage = Stage::create(&self.root)?;
 
             match self.fill(&stage, archive, expected) {
-                Ok(id) => self.publish(stage, id),
+                Ok((id, manifest)) => {
+                    let application = self.publish(stage, id)?;
+                    Ok((application, manifest))
+                }
                 Err(cause) => Err(discard_after(stage, cause)),
             }
         }
@@ -372,7 +391,7 @@ impl ApplicationCache {
         stage: &super::stage::Stage,
         archive: R,
         expected: Option<&ApplicationBundleId>,
-    ) -> Result<ApplicationBundleId, ApplicationBundleError> {
+    ) -> Result<(ApplicationBundleId, ApplicationManifest), ApplicationBundleError> {
         use crate::tree_identity::{LeadingSpec, extract_archive_with_leading};
 
         use super::manifest::{APPLICATION_MANIFEST_MEMBER, MAX_MANIFEST_BYTES};
@@ -408,7 +427,7 @@ impl ApplicationCache {
                 expected: expected.clone(),
                 actual: id,
             }),
-            _ => Ok(id),
+            _ => Ok((id, manifest)),
         }
     }
 

@@ -10,7 +10,8 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use ripht::advanced::runtime::RuntimeBundle;
+use ripht::advanced::build::RuntimeStoreError;
+use ripht::advanced::runtime::{RuntimeBundle, RuntimeBundleError};
 use ripht::advanced::serve::{
     HostRouterConfig, PoolConfig, ResolverConfig, RestartPolicy, ServePlan, ServeRequest,
     ServeResolver, ShutdownOutcome, ShutdownRequest, TraceSelection, WorkerCount, serve_directory,
@@ -235,16 +236,9 @@ pub(crate) fn run_ext(args: ExtArgs, config_file: Option<&Path>) -> Result<(), B
                         error.to_string(),
                     )
                 })?;
-            let bundle =
-                RuntimeBundle::load_current(config.runtime_store_path()).map_err(|error| {
-                    command_error(
-                        args.json,
-                        "ext.list",
-                        "runtime_load_failed",
-                        None,
-                        error.to_string(),
-                    )
-                })?;
+            let bundle = load_current_runtime(config.runtime_store_path()).map_err(|error| {
+                command_error(args.json, "ext.list", "runtime_load_failed", None, error)
+            })?;
             if args.json {
                 emit_json_response(
                     "ext.list",
@@ -295,20 +289,34 @@ pub(crate) fn run_ext(args: ExtArgs, config_file: Option<&Path>) -> Result<(), B
                     error.to_string(),
                 )
             })?;
-            let bundle =
-                RuntimeBundle::load_current(config.runtime_store_path()).map_err(|error| {
-                    command_error(
-                        args.json,
-                        "ext.check",
-                        "runtime_load_failed",
-                        None,
-                        error.to_string(),
-                    )
-                })?;
+            let bundle = load_current_runtime(config.runtime_store_path()).map_err(|error| {
+                command_error(args.json, "ext.check", "runtime_load_failed", None, error)
+            })?;
             let report = composer::check(&app, &bundle, args.composer_bin.as_deref(), args.dev);
             render_composer_check(&report, args.json)
         }
     }
+}
+
+fn load_current_runtime(store: &Path) -> Result<RuntimeBundle, String> {
+    RuntimeBundle::load_current(store).map_err(|error| match &error {
+        RuntimeBundleError::Io { path, source }
+            if path == store && source.kind() == std::io::ErrorKind::NotFound =>
+        {
+            format!(
+                "{error}. Run ripht runtime install <directory>, then ripht runtime use <generation>. Use the same --runtime-store value for both commands."
+            )
+        }
+        RuntimeBundleError::Lease(
+            RuntimeStoreError::NoCurrentGeneration
+            | RuntimeStoreError::CurrentUnusable { .. }
+            | RuntimeStoreError::GenerationMissing { .. },
+        ) => format!(
+            "{error} at {}. Run ripht runtime list with the same --runtime-store value. If the list is empty, run ripht runtime install <directory>. Then run ripht runtime use <generation>.",
+            store.display()
+        ),
+        _ => error.to_string(),
+    })
 }
 
 fn application_resolver_config(
@@ -369,7 +377,7 @@ pub(crate) fn run_doctor(
     overrides.runtime_store = args.runtime_store;
     let config = resolve_config(&app, config_file, overrides)
         .map_err(|error| doctor_preflight_error(args.json, "config", error))?;
-    let bundle = RuntimeBundle::load_current(config.runtime_store_path())
+    let bundle = load_current_runtime(config.runtime_store_path())
         .map_err(|error| doctor_preflight_error(args.json, "runtime", error))?;
     let composer = composer::check(&app, &bundle, args.composer_bin.as_deref(), args.dev);
     validate_probe_path(&args.probe_path)
@@ -546,7 +554,7 @@ fn run_serve(
     let config = resolve_config(&app, config_file, overrides)?;
     // The bundle holds the generation's lease, so it must stay in scope until
     // the server has stopped.
-    let bundle = RuntimeBundle::load_current(config.runtime_store_path())?;
+    let bundle = load_current_runtime(config.runtime_store_path())?;
     let composer = composer::check(&app, &bundle, args.composer_bin.as_deref(), args.dev);
     if !composer.is_satisfied() {
         return Err(Box::new(ServeFailure {
@@ -753,7 +761,7 @@ fn serve_start_failure(error: ServeError) -> Box<dyn Error> {
     if error.kind() == ServeErrorKind::PhpVersionMismatch {
         return Box::new(ServeFailure {
             reason_code: "php_version_mismatch",
-            message: error.to_string(),
+            message: format!("{error}. Select a runtime built for this ripht binary."),
         });
     }
 
@@ -1109,8 +1117,21 @@ fn composer_serve_failure_message(report: &composer::ComposerReport) -> String {
         composer::ComposerFailureCode::as_str,
     );
 
+    let next_step = match report.failure_code {
+        Some(composer::ComposerFailureCode::LockMissing) => {
+            " Generate composer.lock in the application directory."
+        }
+        Some(
+            composer::ComposerFailureCode::NotFound | composer::ComposerFailureCode::PathInvalid,
+        ) => " Use --composer-bin to select a Composer executable or PHAR.",
+        Some(composer::ComposerFailureCode::ExitNonzero) => {
+            " Run ripht ext check APP with the same runtime store and Composer options to see the unmet PHP requirements."
+        }
+        _ => "",
+    };
+
     format!(
-        "Composer platform check {} (reason_code={reason_code}, lock={lock}, exit_code={exit_code}, timed_out={}, stdout_truncated={}, stderr_truncated={})",
+        "Composer platform check {} (reason_code={reason_code}, lock={lock}, exit_code={exit_code}, timed_out={}, stdout_truncated={}, stderr_truncated={}).{next_step}",
         report.summary(),
         report.timed_out,
         report.stdout_truncated,

@@ -73,6 +73,8 @@ struct Cli {
 enum Task {
     /// Build deterministic source-pinned PHP beta archives.
     PackageBeta(beta_package::PackageBeta),
+    /// Install the staged PHP beta archives in clean Composer projects.
+    CheckBeta(beta_package::CheckBeta),
     /// Refuse a PHP prefix holding GNU libiconv or code for a newer macOS than its target.
     CheckPrefix(prefix_check::CheckPrefix),
     /// Check a packaged release tarball the way its users run it.
@@ -232,6 +234,7 @@ fn main() {
 fn run(cli: Cli) -> DynResult<()> {
     match cli.command {
         Task::PackageBeta(args) => beta_package::run(args),
+        Task::CheckBeta(args) => beta_package::check(args),
         Task::CheckPrefix(args) => prefix_check::run(args),
         Task::CheckRelease(args) => release_check::run(args),
         Task::CheckWorkspace => run_check_workspace(),

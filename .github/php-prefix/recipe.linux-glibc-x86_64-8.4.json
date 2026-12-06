@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "php_version": "8.4.27",
+  "php_version": "8.4.28",
   "target": {
     "triple": "x86_64-unknown-linux-gnu"
   },
@@ -247,5 +247,10 @@
     "file_path": "/etc/ripht/php",
     "scan_directory": "/etc/ripht/php/conf.d"
   },
-  "source_overrides": {}
+  "source_overrides": {
+    "php-src": {
+      "location": "https://www.php.net/distributions/php-8.4.28.tar.gz",
+      "sha256": "deffc88c60fcfb99f683a9f6689e9c91cf41b7cba50bd5f01a232a98c27f2cd4"
+    }
+  }
 }

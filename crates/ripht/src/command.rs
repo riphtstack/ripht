@@ -885,10 +885,10 @@ impl PreparedCommand {
 /// 3.01) for the linked PHP version, naming the command `program`.
 #[must_use]
 pub fn usage(program: &str) -> String {
-    let options = match ripht_php_sapi::PHP_VERSION_ID {
-        ..80500 => USAGE_OPTIONS_8_4,
-        80500..80600 => USAGE_OPTIONS,
-        _ => USAGE_OPTIONS_8_6,
+    let options = if ripht_php_sapi::PHP_VERSION_ID < 80500 {
+        USAGE_OPTIONS_8_4
+    } else {
+        USAGE_OPTIONS
     };
     format!(
         "Usage: {program} [options] [-f] <file> [--] [args...]\n   \
@@ -902,47 +902,6 @@ pub fn usage(program: &str) -> String {
 }
 
 const USAGE_OPTIONS: &str =
-    "  -a               Run as interactive shell (requires readline extension)
-  -c <path>|<file> Look for php.ini file in this directory
-  -n               No configuration (ini) files will be used
-  -d foo[=bar]     Define INI entry foo with value 'bar'
-  -e               Generate extended information for debugger/profiler
-  -f <file>        Parse and execute <file>.
-  -h               This help
-  -i               PHP information
-  -l               Syntax check only (lint)
-  -m               Show compiled in modules
-  -r <code>        Run PHP <code> without using script tags <?..?>
-  -B <begin_code>  Run PHP <begin_code> before processing input lines
-  -R <code>        Run PHP <code> for every input line
-  -F <file>        Parse and execute <file> for every input line
-  -E <end_code>    Run PHP <end_code> after processing all input lines
-  -H               Hide any passed arguments from external tools.
-  -S <addr>:<port> Run with built-in web server.
-  -t <docroot>     Specify document root <docroot> for built-in web server.
-  -s               Output HTML syntax highlighted source.
-  -v               Version number
-  -w               Output source with stripped comments and whitespace.
-
-  args...          Arguments passed to script. Use -- args when first argument
-                   starts with - or script is read from stdin
-
-  --ini            Show configuration file names
-  --ini=diff       Show INI entries that differ from the built-in default
-
-  --rf <name>      Show information about function <name>.
-  --rc <name>      Show information about class <name>.
-  --re <name>      Show information about extension <name>.
-  --rz <name>      Show information about Zend extension <name>.
-  --ri <name>      Show configuration for extension <name>.
-
-  --repeat <count> Repeat script execution <count> times.
-                   For internal purposes only.
-
-";
-
-/// php-cli 8.6's options: `-C` and `-q` are listed.
-const USAGE_OPTIONS_8_6: &str =
     "  -a               Run as interactive shell (requires readline extension)
   -c <path>|<file> Look for php.ini file in this directory
   -C               Do not chdir to the script's directory (no-op in CLI)
@@ -988,6 +947,7 @@ const USAGE_OPTIONS_8_6: &str =
 const USAGE_OPTIONS_8_4: &str =
     "  -a               Run as interactive shell (requires readline extension)
   -c <path>|<file> Look for php.ini file in this directory
+  -C               Do not chdir to the script's directory (no-op in CLI)
   -n               No configuration (ini) files will be used
   -d foo[=bar]     Define INI entry foo with value 'bar'
   -e               Generate extended information for debugger/profiler
@@ -996,6 +956,7 @@ const USAGE_OPTIONS_8_4: &str =
   -i               PHP information
   -l               Syntax check only (lint)
   -m               Show compiled in modules
+  -q               Do not output HTTP headers (no-op in CLI)
   -r <code>        Run PHP <code> without using script tags <?..?>
   -B <begin_code>  Run PHP <begin_code> before processing input lines
   -R <code>        Run PHP <code> for every input line

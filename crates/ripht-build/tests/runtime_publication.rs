@@ -775,7 +775,7 @@ fn orphan_stage_is_removed_and_never_activated() {
 
 fn recipe() -> RuntimeRecipe {
     RuntimeRecipe::builder(
-        "8.5.12",
+        "8.5.13",
         RuntimeTargetTriple::new("aarch64-apple-darwin").unwrap(),
         ExtensionInputs::new().resolve().unwrap(),
     )
@@ -809,7 +809,7 @@ fn profile() -> RuntimeProfileMetadata {
     RuntimeProfileMetadata::new(
         "sha256:runtime",
         "4".repeat(64),
-        "8.5.12",
+        "8.5.13",
         RuntimeSapi::Embed,
         ThreadModel::Nts,
         RuntimeTargetTriple::new("aarch64-apple-darwin").unwrap(),

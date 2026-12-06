@@ -188,6 +188,9 @@ fn json_command_load_failures_use_the_versioned_error_envelope() {
     let extension_report = json_report(&extension_output, "ext.list", false);
     assert!(extension_report["data"].is_null());
     assert_eq!(extension_report["error"]["code"], "runtime_load_failed");
+    let message = extension_report["error"]["message"].as_str().unwrap();
+    assert!(message.contains("ripht runtime install"));
+    assert!(message.contains("ripht runtime use"));
 }
 
 #[test]
@@ -515,7 +518,7 @@ fn ext_check_runs_composer_through_the_runtime_php_artifact() {
     let composer_output = temp.path().join("composer-output.json");
     fs::write(
         &composer_output,
-        r#"[{"name":"php","version":"8.5.12","status":"success"}]"#,
+        r#"[{"name":"php","version":"8.5.13","status":"success"}]"#,
     )
     .unwrap();
     let php_args = temp.path().join("php-args.log");
@@ -715,6 +718,7 @@ fn serve_rejects_a_missing_lock_before_binding() {
     assert!(!output.status.success());
     assert!(output.stdout.is_empty());
     assert!(String::from_utf8_lossy(&output.stderr).contains("lock=missing"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Generate composer.lock"));
     assert!(!String::from_utf8_lossy(&output.stderr).contains("listening"));
 
     let json_output = Command::new(env!("CARGO_BIN_EXE_ripht"))

@@ -994,7 +994,7 @@ fn build_publishes_a_generation_that_list_and_show_report_without_selecting_it()
         shown["data"]["generation"]["verification"]["outcome"],
         "verified"
     );
-    assert_eq!(shown["data"]["profile"]["php_version"], "8.5.12");
+    assert_eq!(shown["data"]["profile"]["php_version"], "8.5.13");
     assert!(
         shown["data"]["profile"]["extensions"]
             .as_array()
@@ -1266,6 +1266,43 @@ fn build_requires_its_inputs_and_takes_no_inspection_flags() {
     assert!(with_verify.stdout.is_empty());
     assert!(!fixture.fixture.store.exists());
     assert_eq!(fixture.run.scratch_entries(), Vec::<String>::new());
+}
+
+#[test]
+fn staged_build_accepts_an_artifact_in_place_of_provider_flags() {
+    let fixture = BuildFixture::new();
+    let worker = fixture.run.worker.to_str().unwrap();
+    fs::create_dir(fixture.fixture.temp.path().join("artifact")).unwrap();
+
+    let rejected = fixture.fixture.run(&[
+        "build",
+        "--prefix-artifact",
+        "artifact",
+        "--worker",
+        worker,
+        "--compiler",
+        "/unused/compiler",
+    ]);
+    assert_eq!(rejected.status.code(), Some(2), "{}", stderr(&rejected));
+
+    let build = fixture.fixture.run(&[
+        "--json",
+        "build",
+        "--prefix-artifact",
+        "artifact",
+        "--worker",
+        worker,
+    ]);
+    assert_eq!(build.status.code(), Some(1), "{}", stderr(&build));
+    let report = json_report(&build, "runtime.build", false);
+    assert_eq!(report["error"]["code"], "prefix_invalid");
+    assert!(
+        report["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("ripht-recipe.json")
+    );
+    assert!(!fixture.fixture.store.exists());
 }
 
 #[test]

@@ -123,7 +123,7 @@ fn short_provider_execution() -> ProviderCommandExecution {
 
 fn recipe(target: RuntimeTargetTriple) -> RuntimeRecipe {
     RuntimeRecipe::builder(
-        "8.5.12",
+        "8.5.13",
         target,
         ExtensionInputs {
             baseline: vec!["swoole".into(), "opcache".into()],
@@ -229,7 +229,7 @@ fn plan_is_deterministic_and_never_builds_a_shell_command() {
     assert_eq!(
         first.craft(),
         concat!(
-            "php-version: \"8.5.12\"\n",
+            "php-version: \"8.5.13\"\n",
             "clean-build: true\n",
             "extensions:\n",
             "  - \"curl\"\n",
@@ -431,7 +431,7 @@ fn plan_refuses_unstaged_source_overrides_and_foreign_targets() {
     let host = host_target();
     let provider = StaticPhpCliProvider::open(executable, pin(bytes, host.clone())).unwrap();
     let recipe_with_override = RuntimeRecipe::builder(
-        "8.5.12",
+        "8.5.13",
         runtime_target(),
         ExtensionInputs::new().resolve().unwrap(),
     )
@@ -474,7 +474,7 @@ async fn plan_stages_exact_source_override_bytes() {
     let source = directory.path().join("openssl.tar.gz");
     fs::write(&source, source_bytes).unwrap();
     let recipe = RuntimeRecipe::builder(
-        "8.5.12",
+        "8.5.13",
         runtime_target(),
         ExtensionInputs::new().resolve().unwrap(),
     )
@@ -537,7 +537,7 @@ fn source_override_requires_a_provider_archive_suffix() {
     let source = directory.path().join("openssl.source");
     fs::write(&source, source_bytes).unwrap();
     let recipe = RuntimeRecipe::builder(
-        "8.5.12",
+        "8.5.13",
         runtime_target(),
         ExtensionInputs::new().resolve().unwrap(),
     )
@@ -577,7 +577,7 @@ fn source_override_staging_rejects_incomplete_or_wrong_inputs() {
     let source = directory.path().join("openssl.tar.gz");
     fs::write(&source, b"wrong source").unwrap();
     let recipe = RuntimeRecipe::builder(
-        "8.5.12",
+        "8.5.13",
         runtime_target(),
         ExtensionInputs::new().resolve().unwrap(),
     )

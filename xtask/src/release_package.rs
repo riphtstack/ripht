@@ -3,11 +3,14 @@
 
 use std::fs;
 use std::io;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use clap::Args;
 use flate2::{Compression, GzBuilder};
+use ripht_build::RuntimeBuildLock;
+use ripht_runtime_manifest::RuntimeProfileMetadata;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -86,6 +89,10 @@ pub(crate) struct PackageRelease {
     #[arg(long)]
     artifact: PathBuf,
 
+    /// The frozen runtime generation built from this artifact and binary.
+    #[arg(long)]
+    runtime_generation: PathBuf,
+
     /// The Rust crate notices `cargo about generate` wrote.
     #[arg(long)]
     rust_notices: PathBuf,
@@ -156,6 +163,11 @@ enum Entry {
         bytes: Vec<u8>,
         mode: u32,
     },
+    GenerationFile {
+        path: String,
+        source: PathBuf,
+        mode: u32,
+    },
     Symlink {
         path: String,
         target: String,
@@ -180,14 +192,22 @@ pub(crate) fn run(args: PackageRelease) -> DynResult<()> {
     };
     require_empty(&args.output)?;
 
-    let sources = regular_files(&args.artifact.join("sources"))?;
-    let entries = entries(
+    let sources = source_assets(&args.artifact.join("sources"), &release.php_version)?;
+    let binary = fs::read(&args.binary)?;
+    let mut entries = entries(
         &release,
-        &fs::read(&args.binary)?,
+        &binary,
         &fs::read(&args.rust_notices)?,
         &args.artifact,
         &sources,
     )?;
+    append_generation(
+        &mut entries,
+        &args.runtime_generation,
+        &format!("{}/runtime", release.name()),
+    )?;
+    validate_generation(&args.runtime_generation, &args.artifact, &release, &binary)?;
+
     let mut released = vec![(
         format!("{}.tar.gz", release.name()),
         tarball(&entries, release.timestamp)?,
@@ -270,6 +290,83 @@ fn entries(
     Ok(entries)
 }
 
+fn validate_generation(
+    generation: &Path,
+    artifact: &Path,
+    release: &Release,
+    binary: &[u8],
+) -> DynResult<()> {
+    let stage: Value = serde_json::from_slice(&fs::read(artifact.join("stage.json"))?)?;
+    let lock = RuntimeBuildLock::from_json(&stage["build_lock"].to_string())?;
+    let profile = RuntimeProfileMetadata::from_json(&fs::read_to_string(
+        generation.join("ripht-runtime.json"),
+    )?)?;
+
+    if profile.php_version() != release.php_version
+        || profile.build_lock_sha256() != lock.sha256()?
+    {
+        return Err(io::Error::other(format!(
+            "{} does not match the PHP version and build lock in {}",
+            generation.display(),
+            artifact.display(),
+        ))
+        .into());
+    }
+
+    if profile.artifact_digests().worker() != format!("{:x}", Sha256::digest(binary)) {
+        return Err(io::Error::other(format!(
+            "{} does not use the release binary as its worker",
+            generation.display(),
+        ))
+        .into());
+    }
+
+    Ok(())
+}
+
+fn append_generation(
+    entries: &mut Vec<Entry>,
+    source: &Path,
+    archive_path: &str,
+) -> io::Result<()> {
+    let metadata = fs::symlink_metadata(source)?;
+    let mode = metadata.mode();
+
+    if mode & 0o222 != 0 || !(metadata.is_dir() || (metadata.is_file() && metadata.nlink() == 1)) {
+        return Err(io::Error::other(format!(
+            "{} is not a directory or regular file in a frozen generation",
+            source.display(),
+        )));
+    }
+
+    if metadata.is_dir() {
+        entries.push(Entry::Directory(format!("{archive_path}/")));
+        let mut members = fs::read_dir(source)?
+            .map(|entry| entry.map(|entry| entry.file_name()))
+            .collect::<io::Result<Vec<_>>>()?;
+        members.sort_unstable();
+
+        for member in members {
+            let name = member.to_str().ok_or_else(|| {
+                io::Error::other(format!("{} has a non-UTF-8 entry", source.display()))
+            })?;
+            append_generation(
+                entries,
+                &source.join(&member),
+                &format!("{archive_path}/{name}"),
+            )?;
+        }
+    } else {
+        entries.push(Entry::GenerationFile {
+            path: archive_path.to_string(),
+            source: source.to_path_buf(),
+            mode: if mode & 0o111 == 0 { 0o644 } else { 0o755 },
+        });
+    }
+
+    Ok(())
+}
+
 /// The regular files of `directory`, by name.
 pub(crate) fn regular_files(directory: &Path) -> DynResult<Vec<(String, Vec<u8>)>> {
     let mut files = Vec::new();
@@ -290,6 +387,16 @@ pub(crate) fn regular_files(directory: &Path) -> DynResult<Vec<(String, Vec<u8>)
     }
     files.sort_by(|left, right| left.0.cmp(&right.0));
     Ok(files)
+}
+
+fn source_assets(directory: &Path, php_version: &str) -> DynResult<Vec<(String, Vec<u8>)>> {
+    let mut sources = regular_files(directory)?;
+    for (name, _) in &mut sources {
+        if let Some(extension) = name.strip_prefix("php-src.") {
+            *name = format!("php-{php_version}.{extension}");
+        }
+    }
+    Ok(sources)
 }
 
 /// The NOTICE text: Ripht's own licenses and the files under each, the
@@ -374,7 +481,9 @@ fn notice(
          library, a <library>+<path> file is the license of code that library\n\
          bundles at <path>, and BUILD-LOCK.json names every exact source. The Rust\n\
          crates and standard library it links are listed with their licenses in\n\
-         THIRD-PARTY/rust.txt.\n",
+         THIRD-PARTY/rust.txt. runtime/worker is a copy of bin/ripht. runtime/php\n\
+         and runtime/prefix/ carry PHP and its static build prefix from the same\n\
+         PHP build under the same third-party licenses.\n",
         php = release.php_version,
     ));
     let statements = required_statements(summary);
@@ -532,6 +641,14 @@ fn tarball(entries: &[Entry], timestamp: u64) -> io::Result<Vec<u8>> {
                 header.set_mode(*mode);
                 header.set_size(bytes.len() as u64);
                 builder.append_data(&mut header, path, bytes.as_slice())?;
+            }
+            Entry::GenerationFile { path, source, mode } => {
+                let file = fs::File::open(source)?;
+
+                header.set_entry_type(tar::EntryType::Regular);
+                header.set_mode(*mode);
+                header.set_size(file.metadata()?.len());
+                builder.append_data(&mut header, path, file)?;
             }
             Entry::Symlink { path, target } => {
                 header.set_entry_type(tar::EntryType::Symlink);
@@ -900,6 +1017,20 @@ mod tests {
     }
 
     #[test]
+    fn php_sources_have_distinct_asset_names_across_versions() {
+        let sources = tempfile::tempdir().unwrap();
+        fs::write(sources.path().join("php-src.tar.gz"), b"php source").unwrap();
+
+        for version in ["8.4.28", "8.5.13", "8.6.0"] {
+            let assets = source_assets(sources.path(), version).unwrap();
+            assert_eq!(
+                assets,
+                vec![(format!("php-{version}.tar.gz"), b"php source".to_vec())]
+            );
+        }
+    }
+
+    #[test]
     fn the_tarball_holds_the_binary_the_php_name_and_the_notices() {
         let artifact = artifact(false);
         let bytes = tarball(&artifact_entries(artifact.path()), release().timestamp).unwrap();
@@ -938,6 +1069,58 @@ mod tests {
                 directory("R/lib/php/extensions"),
             ]
         );
+    }
+
+    #[test]
+    fn a_frozen_generation_retains_its_executable_files_in_the_tarball() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let generation = tempfile::tempdir().unwrap();
+        let worker = generation.path().join("worker");
+        fs::write(&worker, "worker").unwrap();
+        fs::set_permissions(&worker, fs::Permissions::from_mode(0o555)).unwrap();
+        fs::set_permissions(generation.path(), fs::Permissions::from_mode(0o555)).unwrap();
+
+        let mut entries = Vec::new();
+        let added = append_generation(&mut entries, generation.path(), "R/runtime");
+        fs::set_permissions(generation.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        added.unwrap();
+
+        let bytes = tarball(&entries, release().timestamp).unwrap();
+        assert_eq!(
+            listing(&bytes),
+            [
+                (
+                    "R/runtime/".to_string(),
+                    tar::EntryType::Directory,
+                    0o755,
+                    None
+                ),
+                (
+                    "R/runtime/worker".to_string(),
+                    tar::EntryType::Regular,
+                    0o755,
+                    None
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_generation_cannot_archive_a_symlink_even_with_a_relative_target() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let generation = tempfile::tempdir().unwrap();
+        symlink("worker", generation.path().join("php")).unwrap();
+        fs::set_permissions(generation.path(), fs::Permissions::from_mode(0o555)).unwrap();
+
+        let error = append_generation(&mut Vec::new(), generation.path(), "R/runtime")
+            .unwrap_err()
+            .to_string();
+        fs::set_permissions(generation.path(), fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(error.contains("php"), "{error}");
+        assert!(error.contains("frozen generation"), "{error}");
     }
 
     #[test]

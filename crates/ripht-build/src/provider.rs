@@ -2967,7 +2967,7 @@ mod tests {
         )
         .unwrap();
         let recipe = RuntimeRecipe::builder(
-            "8.5.12",
+            "8.5.13",
             runtime_target.clone(),
             ExtensionInputs::new().resolve().unwrap(),
         )
@@ -2986,7 +2986,7 @@ mod tests {
         let output = StaticPhpCliOutput::new_validated(
             recipe.sha256().unwrap(),
             "3.0.0-alpha1+ripht.1",
-            "8.5.12",
+            "8.5.13",
             runtime_target.clone(),
             BuiltExtensions::default(),
             vec![artifact.clone()],
@@ -3007,7 +3007,7 @@ mod tests {
         let replay_output = StaticPhpCliOutput::new_validated(
             recipe.sha256().unwrap(),
             "3.0.0-alpha1+ripht.1",
-            "8.5.12",
+            "8.5.13",
             runtime_target.clone(),
             BuiltExtensions::default(),
             vec![artifact.clone()],
@@ -3025,7 +3025,7 @@ mod tests {
         let replay_output = StaticPhpCliOutput::new_validated(
             recipe.sha256().unwrap(),
             "3.0.0-alpha1+ripht.1",
-            "8.5.12",
+            "8.5.13",
             runtime_target.clone(),
             changed_closure,
             vec![artifact.clone()],
@@ -3038,7 +3038,7 @@ mod tests {
         ));
 
         let another_recipe = RuntimeRecipe::builder(
-            "8.5.12",
+            "8.5.13",
             runtime_target.clone(),
             ExtensionInputs::new().resolve().unwrap(),
         )
@@ -3048,7 +3048,7 @@ mod tests {
         let output = StaticPhpCliOutput::new_validated(
             recipe.sha256().unwrap(),
             "3.0.0-alpha1+ripht.1",
-            "8.5.12",
+            "8.5.13",
             runtime_target,
             BuiltExtensions::default(),
             vec![artifact],
@@ -3088,7 +3088,7 @@ mod tests {
         )
         .unwrap();
         let recipe = RuntimeRecipe::builder(
-            "8.5.12",
+            "8.5.13",
             runtime_target.clone(),
             ExtensionInputs::new().resolve().unwrap(),
         )
@@ -3157,7 +3157,7 @@ mod tests {
         let replay_output = StaticPhpCliOutput::new_validated(
             recipe.sha256().unwrap(),
             "3.0.0-alpha1",
-            "8.5.12",
+            "8.5.13",
             runtime_target,
             BuiltExtensions::default(),
             vec![

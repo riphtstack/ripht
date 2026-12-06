@@ -100,7 +100,7 @@ echo json_encode([
 
 /// The stand-in for `composer check-platform-reqs --format=json`.
 const COMPOSER: &str =
-    "#!/bin/sh\nprintf '%s' '[{\"name\":\"php\",\"version\":\"8.5.12\",\"status\":\"success\"}]'\n";
+    "#!/bin/sh\nprintf '%s' '[{\"name\":\"php\",\"version\":\"8.5.13\",\"status\":\"success\"}]'\n";
 
 struct Fixture {
     temp: TempDirectory,
@@ -434,6 +434,66 @@ fn dechunk(mut body: &[u8]) -> Vec<u8> {
         decoded.extend_from_slice(&body[..size]);
         body = &body[size + 2..];
     }
+}
+
+#[test]
+fn serve_runs_an_unpacked_bundle_after_the_source_is_removed() {
+    let mut fixture = Fixture::new();
+    let archive = fixture.temp.path().join("app.tar");
+    let cache = fixture.temp.path().join("applications");
+
+    fs::create_dir(fixture.app.join("web")).expect("create bundle document root");
+    fs::write(
+        fixture.app.join("web/start.php"),
+        "<?php echo 'Application ready';",
+    )
+    .expect("write bundle entrypoint");
+
+    let built = Command::new(env!("CARGO_BIN_EXE_ripht"))
+        .args(["app", "build"])
+        .arg(&fixture.app)
+        .args(["--entrypoint", "web/start.php", "--output"])
+        .arg(&archive)
+        .output()
+        .expect("build application bundle");
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    fs::remove_dir_all(&fixture.app).expect("remove application source");
+
+    let unpacked = Command::new(env!("CARGO_BIN_EXE_ripht"))
+        .args(["app", "unpack"])
+        .arg(&archive)
+        .arg("--cache")
+        .arg(&cache)
+        .output()
+        .expect("unpack application bundle");
+    assert!(
+        unpacked.status.success(),
+        "{}",
+        String::from_utf8_lossy(&unpacked.stderr)
+    );
+
+    let report = String::from_utf8(unpacked.stdout).expect("UTF-8 unpack report");
+    let mut lines = report.lines();
+    fixture.app = PathBuf::from(lines.next().unwrap().strip_prefix("root: ").unwrap());
+    let entrypoint = Path::new(lines.next().unwrap().strip_prefix("entrypoint: ").unwrap());
+    let document_root = entrypoint.parent().unwrap().to_str().unwrap();
+    let entry_script = entrypoint.file_name().unwrap().to_str().unwrap();
+
+    let server = Server::start_with(
+        &fixture,
+        &[
+            "--document-root",
+            document_root,
+            "--entry-script",
+            entry_script,
+        ],
+    );
+    assert_eq!(server.get("/"), (200, b"Application ready".to_vec()));
+    server.stop();
 }
 
 /// A request's floor native answers through a `ripht` worker, a repeated std

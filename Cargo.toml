@@ -49,7 +49,7 @@ axum = "0.8"
 bitflags = "2.10"
 blake3 = "1.8.5"
 cap-fs-ext = "4.0"
-cap-std = "4.0"
+cap-std = "4.0.3"
 cargo_metadata = "0.23"
 command-group = { version = "5.0.1", features = ["with-tokio"] }
 console = "0.16"
@@ -94,7 +94,7 @@ ripht-php-worker = { version = "=0.3.0-beta.1", path = "crates/ripht-php-worker"
 ripht-php-protocol = { version = "=0.3.0-beta.1", path = "crates/ripht-php-protocol" }
 ripht-runtime-manifest = { version = "=0.3.0-beta.1", path = "crates/ripht-runtime-manifest" }
 ripht-build = { version = "=0.3.0-beta.1", path = "crates/ripht-build" }
-rustix = { version = "1.1.4", default-features = false, features = ["process", "std"] }
+rustix = { version = "1.1.6", default-features = false, features = ["process", "std"] }
 rayon = "1.12.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
@@ -109,7 +109,7 @@ tar = "0.4"
 thiserror = "2"
 terminal_size = "0.4.4"
 toml_edit = "0.23.10"
-tokio = "1.48"
+tokio = "1.53.3"
 tokio-stream = "0.1"
 tokio-util = "0.7"
 tower = { version = "0.5", features = ["util"] }
@@ -118,7 +118,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 unicode-segmentation = "1"
 unicode-width = "0.2"
 windows-sys = "0.61.2"
-zip = { version = "8.6", default-features = false, features = ["deflate"] }
+zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
 
 # A runtime bundle load digests the whole worker executable, the `ripht` binary
 # itself in tests. Unoptimized and without CPU SHA instructions, SHA-256 takes

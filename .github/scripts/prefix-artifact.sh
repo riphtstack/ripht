@@ -40,7 +40,7 @@ name="php-prefix-$platform-$pin"
 gh run download "$run_id" --repo "$GITHUB_REPOSITORY" --name "$name" --dir "$RUNNER_TEMP/download"
 (cd "$RUNNER_TEMP/download" && shasum -a 256 -c "$name.tar.gz.sha256")
 mkdir "$RUNNER_TEMP/artifact"
-tar -xzf "$RUNNER_TEMP/download/$name.tar.gz" -C "$RUNNER_TEMP/artifact"
+tar -xpzf "$RUNNER_TEMP/download/$name.tar.gz" -C "$RUNNER_TEMP/artifact"
 
 recorded="$RUNNER_TEMP/artifact/ripht-prefix.deps"
 if [ ! -f "$recorded" ]; then

@@ -25,7 +25,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tempfile::{TempDir, tempdir};
 
-const PHP_VERSION: &str = "8.5.12";
+const PHP_VERSION: &str = "8.5.13";
 const PROVIDER_VERSION: &str = "3.0.0-alpha1+ripht.1";
 const DIGEST: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 const SWOOLE_ARCHIVE: &[u8] = b"swoole source";
@@ -741,7 +741,7 @@ fn probe_inputs() -> (RuntimeRecipe, RuntimeBuildLock) {
             ResolvedArtifact::new(
                 "php-src",
                 ResolvedArtifactKind::Source,
-                "https://www.php.net/distributions/php-8.5.12.tar.xz",
+                "https://www.php.net/distributions/php-8.5.13.tar.xz",
                 DIGEST,
             )
             .unwrap(),
@@ -879,7 +879,7 @@ fn probe_accepts_the_loaded_set_measured_on_a_real_static_prefix() {
             ResolvedArtifact::new(
                 "php-src",
                 ResolvedArtifactKind::Source,
-                "https://www.php.net/distributions/php-8.5.12.tar.xz",
+                "https://www.php.net/distributions/php-8.5.13.tar.xz",
                 DIGEST,
             )
             .unwrap(),
