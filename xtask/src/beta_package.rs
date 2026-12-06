@@ -7,7 +7,7 @@ use std::process::Command;
 
 use clap::Args;
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
@@ -38,6 +38,17 @@ pub(crate) struct PackageBeta {
     /// New or empty directory that receives archives and checksums.
     #[arg(long)]
     output: PathBuf,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct CheckBeta {
+    /// Directory holding the ZIPs from package-beta.
+    #[arg(long)]
+    dist: PathBuf,
+
+    /// Composer executable running on a supported PHP.
+    #[arg(long)]
+    composer: PathBuf,
 }
 
 #[derive(Clone, Copy)]
@@ -113,6 +124,71 @@ pub(crate) fn run(args: PackageBeta) -> DynResult<()> {
         println!("{}  {}", artifact.sha256, artifact.file);
     }
     println!("source commit  {commit}");
+
+    Ok(())
+}
+
+pub(crate) fn check(args: CheckBeta) -> DynResult<()> {
+    let dist = args.dist.canonicalize()?;
+    let composer = args.composer.canonicalize()?;
+    let scratch = tempfile::tempdir()?;
+    let manifest: Value = serde_json::from_reader(File::open(dist.join("manifest.json"))?)?;
+    let version = manifest["version"].as_str().unwrap_or_default();
+    validate_version(version)?;
+
+    for (name, packages) in [("core", &PACKAGES[..1]), ("console", PACKAGES.as_slice())] {
+        let project = scratch.path().join(name);
+        fs::create_dir(&project)?;
+        let mut requirements = serde_json::Map::new();
+        for package in packages {
+            requirements.insert(package.composer_name.into(), json!(version));
+        }
+        let root = json!({
+            "require": requirements,
+            "repositories": [
+                {"packagist.org": false},
+                {"type": "artifact", "url": dist},
+            ],
+        });
+        fs::write(project.join("composer.json"), serde_json::to_vec(&root)?)?;
+
+        let status = Command::new(&composer)
+            .args([
+                "install",
+                "--no-interaction",
+                "--no-plugins",
+                "--no-scripts",
+                "--no-dev",
+            ])
+            .env("COMPOSER_DISABLE_NETWORK", "1")
+            .env("COMPOSER_HOME", scratch.path().join("composer"))
+            .current_dir(&project)
+            .status()?;
+        if !status.success() {
+            return Err(
+                io::Error::other(format!("{name} Composer install failed with {status}")).into(),
+            );
+        }
+
+        let installed: Value =
+            serde_json::from_reader(File::open(project.join("vendor/composer/installed.json"))?)?;
+        let installed = installed["packages"]
+            .as_array()
+            .ok_or_else(|| io::Error::other("Composer did not record installed packages"))?;
+        for package in packages {
+            if !installed
+                .iter()
+                .any(|entry| entry["name"] == package.composer_name && entry["version"] == version)
+            {
+                return Err(io::Error::other(format!(
+                    "{name} Composer install did not install {} {version}",
+                    package.composer_name
+                ))
+                .into());
+            }
+        }
+        println!("ok    {name} Composer install: {version}");
+    }
 
     Ok(())
 }
@@ -342,9 +418,8 @@ fn verify_archive(
 ) -> DynResult<()> {
     let file = File::open(output.join(&artifact.file))?;
     let mut archive = ZipArchive::new(file)?;
-    let mut names = (0..archive.len())
-        .map(|index| archive.by_index(index).map(|entry| entry.name().to_owned()))
-        .collect::<Result<Vec<_>, _>>()?;
+    archive.validate_header_consistency()?;
+    let mut names = archive.file_names().collect::<Result<Vec<_>, _>>()?;
 
     names.sort();
     if names != artifact.files {

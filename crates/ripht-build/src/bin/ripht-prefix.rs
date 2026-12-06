@@ -194,6 +194,7 @@ fn stage(args: StageArgs) -> Result<(), Box<dyn Error>> {
         serde_json::to_string_pretty(&json!({
             "prefix": prefix.path(),
             "php_version": recipe.php_version(),
+            "recipe": recipe,
             "identity": prefix.identity(),
             "build_lock": build_lock,
         }))?

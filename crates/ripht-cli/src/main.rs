@@ -15,6 +15,7 @@ use ripht::advanced::extension::EngineProcess;
 use ripht::advanced::extension::{FingerprintSecret, exit_by_signal};
 use serde::Serialize;
 
+mod app;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod composer;
 #[cfg(feature = "console")]
@@ -61,6 +62,16 @@ enum CommandKind {
         command(about = "Manage the installed PHP runtimes (not available on this platform)")
     )]
     Runtime(Box<runtime_args::RuntimeArgs>),
+    /// Build or unpack a PHP application bundle.
+    #[command(subcommand)]
+    #[cfg_attr(
+        not(any(target_os = "macos", target_os = "linux")),
+        allow(dead_code, reason = "application bundles require macOS or Linux"),
+        command(
+            about = "Build or unpack a PHP application bundle (not available on this platform)"
+        )
+    )]
+    App(app::AppCommand),
     /// Inspect the extensions selected by a runtime bundle.
     #[cfg_attr(
         not(any(target_os = "macos", target_os = "linux")),
@@ -402,6 +413,7 @@ fn run(cli: Cli, process: &EngineProcess) -> Result<ExitCode, Box<dyn Error>> {
         CommandKind::Runtime(args) => {
             runtime::execute(*args, config_file).map(|()| ExitCode::SUCCESS)
         }
+        CommandKind::App(command) => command.execute().map(|()| ExitCode::SUCCESS),
         CommandKind::Ext(args) => {
             host_commands::run_ext(args, config_file).map(|()| ExitCode::SUCCESS)
         }
@@ -417,6 +429,7 @@ fn run(cli: Cli, process: &EngineProcess) -> Result<ExitCode, Box<dyn Error>> {
         CommandKind::Run(args) => run::execute(args, cli.config.as_deref(), process),
         CommandKind::Serve(_) => Err(unsupported_command(false, "serve")),
         CommandKind::Runtime(args) => Err(unsupported_command(args.json, args.label())),
+        CommandKind::App(_) => Err("`ripht app` requires macOS or Linux".into()),
         CommandKind::Ext(args) => Err(match args.command {
             ExtCommand::List(args) => unsupported_command(args.json, "ext.list"),
             ExtCommand::Check(args) => unsupported_command(args.json, "ext.check"),
@@ -559,7 +572,7 @@ mod tests {
         let expected = if cfg!(any(target_os = "macos", target_os = "linux")) {
             0
         } else {
-            4
+            5
         };
 
         assert_eq!(marked, expected, "{help}");

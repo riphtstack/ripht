@@ -40,14 +40,18 @@ use ripht_runtime_manifest::{
     RuntimeProfileError, RuntimeProfileJsonError, RuntimeProfileMetadata, RuntimeProvenance,
     RuntimeSapi,
 };
+use serde::Deserialize;
+use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use thiserror::Error;
 
+use crate::spc_prefix::{copy_staged_prefix, read_verified, validate_ripht_worker};
 use crate::{
-    ProviderOutputError, RuntimeBuildLockJsonError, RuntimeBuildLockProfileError, RuntimeRecipe,
-    RuntimeRecipeError, RuntimeRecipeJsonError, RuntimeStoreError, StaticPhpCliLicenseError,
-    StaticPhpCliOutputReadError, StaticPhpCliPlatformInputs, StaticPhpCliPrefixError,
+    ProviderOutputError, RuntimeBuildLock, RuntimeBuildLockJsonError, RuntimeBuildLockProfileError,
+    RuntimeRecipe, RuntimeRecipeError, RuntimeRecipeJsonError, RuntimeStoreError,
+    StaticPhpCliLicenseError, StaticPhpCliOutputReadError, StaticPhpCliPlatformInputs,
+    StaticPhpCliPrefix, StaticPhpCliPrefixError, StaticPhpCliPrefixIdentity,
     StaticPhpCliProbeExecution, StaticPhpCliProvider, ingest_static_php_cli_licenses,
     materialize_static_php_cli_prefix_with_execution, read_static_php_cli_output,
 };
@@ -64,6 +68,17 @@ const NOTICES_DIRECTORY: &str = "notices";
 const PREFIX_DIRECTORY: &str = "prefix";
 const WORKER_FILE: &str = "worker";
 const PHP_FILE: &str = "php";
+
+const STAGE_FILE: &str = "stage.json";
+const STAGED_PREFIX: &str = "php";
+const PROVIDER_LICENSES: &str = "provider-licenses";
+
+#[derive(Deserialize)]
+struct StageMetadata<'a> {
+    identity: StaticPhpCliPrefixIdentity,
+    #[serde(borrow)]
+    build_lock: &'a RawValue,
+}
 
 /// The inputs of one runtime generation build.
 ///
@@ -117,6 +132,61 @@ pub struct RuntimeGenerationTree {
 }
 
 impl RuntimeGenerationTree {
+    /// Assembles a runtime generation from a trusted static PHP prefix artifact.
+    ///
+    /// The artifact contains `ripht-recipe.json`, `stage.json`, the staged
+    /// `php/` prefix, and the raw `provider-licenses/` export. The prefix is
+    /// copied into private scratch and reopened against its recorded identity.
+    /// The worker is a Ripht CLI binary linked against this prefix. Validation
+    /// runs both copied executables to verify their PHP version and extensions;
+    /// supply binaries and artifacts from builds you trust.
+    pub fn from_prefix_artifact(
+        artifact: &Path,
+        worker: &Path,
+        scratch: &Path,
+    ) -> Result<Self, RuntimeAssemblyError> {
+        let worker_bytes = read_worker(worker)?;
+        let recipe_path = artifact.join(RECIPE_FILE);
+        let recipe_bytes = read_verified(&recipe_path)?;
+        let recipe_text = std::str::from_utf8(&recipe_bytes).map_err(|error| {
+            io_error("decode", &recipe_path)(io::Error::new(io::ErrorKind::InvalidData, error))
+        })?;
+        let recipe = RuntimeRecipe::from_json(recipe_text)?;
+
+        let stage_path = artifact.join(STAGE_FILE);
+        let stage_bytes = read_verified(&stage_path)?;
+        let stage: StageMetadata<'_> = serde_json::from_slice(&stage_bytes).map_err(|source| {
+            RuntimeAssemblyError::StageMetadata {
+                path: stage_path,
+                source,
+            }
+        })?;
+        let build_lock = RuntimeBuildLock::from_json(stage.build_lock.get())?;
+
+        let (scratch, tree) = scratch_tree(scratch)?;
+        let prefix_path = tree.join(PREFIX_DIRECTORY);
+        copy_staged_prefix(&artifact.join(STAGED_PREFIX), &prefix_path)?;
+        let prefix = StaticPhpCliPrefix::open(&recipe, &build_lock, &prefix_path, &stage.identity)?;
+
+        let tree = finish_generation(
+            &recipe,
+            &build_lock,
+            &prefix,
+            &artifact.join(PROVIDER_LICENSES),
+            &worker_bytes,
+            scratch,
+            tree,
+        )?;
+        validate_ripht_worker(&recipe, &build_lock, &tree.path().join(WORKER_FILE)).map_err(
+            |source| RuntimeAssemblyError::WorkerProbe {
+                path: worker.to_path_buf(),
+                source,
+            },
+        )?;
+
+        Ok(tree)
+    }
+
     /// The generation tree to install: `prefix/`, `php`, `worker`, `notices/`,
     /// and the four `ripht-*.json` files.
     pub fn path(&self) -> &Path {
@@ -137,7 +207,7 @@ pub enum RuntimeAssemblyError {
     #[error(transparent)]
     Recipe(#[from] RuntimeRecipeError),
 
-    /// The recipe could not be serialized.
+    /// The recipe could not be read as JSON or serialized.
     #[error(transparent)]
     RecipeJson(#[from] RuntimeRecipeJsonError),
 
@@ -154,6 +224,16 @@ pub enum RuntimeAssemblyError {
     /// The build lock could not be serialized.
     #[error(transparent)]
     BuildLockJson(#[from] RuntimeBuildLockJsonError),
+
+    /// The staging tool's metadata is not a prefix identity and build lock.
+    #[error("invalid staging metadata {}: {source}", path.display())]
+    StageMetadata {
+        /// The metadata file.
+        path: PathBuf,
+        /// The JSON decoding failure.
+        #[source]
+        source: serde_json::Error,
+    },
 
     /// The prefix could not be materialized, or the staged PHP failed its probe,
     /// for example by loading an extension outside the build lock's closure.
@@ -186,6 +266,19 @@ pub enum RuntimeAssemblyError {
     WorkerEmpty {
         /// The path that was supplied.
         path: PathBuf,
+    },
+
+    /// The staged Ripht worker did not report the required version and extensions.
+    #[error(
+        "worker {} failed the staged PHP check: {source}. Build ripht against the artifact's PHP prefix and pass that binary",
+        path.display()
+    )]
+    WorkerProbe {
+        /// The worker path that was supplied.
+        path: PathBuf,
+        /// The executable or runtime probe failure.
+        #[source]
+        source: StaticPhpCliPrefixError,
     },
 
     /// A generation-relative artifact reference is invalid.
@@ -247,11 +340,12 @@ impl RuntimeAssemblyError {
         match self {
             Self::Recipe(_) | Self::RecipeJson(_) => "recipe_invalid",
             Self::ProviderOutput(_) | Self::BuildLock(_) => "provider_output_invalid",
-            Self::Prefix(_) => "prefix_invalid",
+            Self::Prefix(_) | Self::StageMetadata { .. } => "prefix_invalid",
             Self::WorkerMissing { .. }
             | Self::WorkerNotRegular { .. }
             | Self::WorkerNotExecutable { .. }
-            | Self::WorkerEmpty { .. } => "worker_invalid",
+            | Self::WorkerEmpty { .. }
+            | Self::WorkerProbe { .. } => "worker_invalid",
             Self::Licenses(_) | Self::LicenseJson(_) => "license_invalid",
             Self::BuildLockJson(_)
             | Self::ArtifactReference(_)
@@ -289,25 +383,11 @@ impl RuntimeGenerationBuild<'_> {
 
         let output = read_static_php_cli_output(self.recipe, self.provider_output)?;
         let build_lock = self.provider.build_lock(self.recipe, output)?;
-        let build_lock_sha256 = build_lock.sha256()?;
-
-        // The license bundle check refuses a path with a symbolic link in any
-        // component, and a temporary directory often has one (`/var` on macOS).
-        let scratch_root =
-            fs::canonicalize(self.scratch).map_err(io_error("resolve", self.scratch))?;
-        let scratch = tempfile::Builder::new()
-            .prefix(SCRATCH_PREFIX)
-            .tempdir_in(&scratch_root)
-            .map_err(io_error("create a scratch directory in", &scratch_root))?;
+        let (scratch, tree) = scratch_tree(self.scratch)?;
         let materialized = scratch.path().join("materialized");
-        let tree = scratch.path().join("generation");
+        fs::create_dir(&materialized).map_err(io_error("create", &materialized))?;
 
-        for directory in [&materialized, &tree] {
-            fs::create_dir(directory).map_err(io_error("create", directory))?;
-        }
-
-        // The materializer keeps a lock file beside its destination, so the
-        // prefix is built in its own directory and moved into the tree.
+        // Materialization leaves its lock beside the prefix, outside the generation.
         let prefix = materialize_static_php_cli_prefix_with_execution(
             self.recipe,
             &build_lock,
@@ -321,64 +401,94 @@ impl RuntimeGenerationBuild<'_> {
         fs::rename(prefix.path(), &prefix_destination)
             .map_err(io_error("move the prefix to", &prefix_destination))?;
 
-        let php_path = prefix_destination.join("bin/php");
-        let php = fs::read(&php_path).map_err(io_error("read", &php_path))?;
-
-        write_file(&tree.join(PHP_FILE), &php, 0o755)?;
-        write_file(&tree.join(WORKER_FILE), &worker, 0o755)?;
-
-        let metadata = RuntimeProfileMetadata::new(
-            runtime_fingerprint(&build_lock_sha256),
-            &build_lock_sha256,
-            self.recipe.php_version(),
-            RuntimeSapi::Embed,
-            self.recipe.thread_model(),
-            self.recipe.target().clone(),
-            build_lock.resolved_extensions().clone(),
-            RuntimeArtifacts::new(PREFIX_DIRECTORY, WORKER_FILE, PHP_FILE)?,
-            RuntimeArtifactDigests::new(sha256_hex(&worker), sha256_hex(&php))?,
-            RuntimeProvenance::new(build_lock.provider().provider())?
-                .with_provider_version(build_lock.provider().version())?
-                .with_source_digest(prefix.patched_files_sha256())?
-                .with_link_plan_digest(prefix.link_plan_sha256())?,
-        )?;
-
-        build_lock.validate_runtime_profile(self.recipe, &metadata)?;
-
-        let licenses = ingest_static_php_cli_licenses(
+        finish_generation(
+            self.recipe,
             &build_lock,
-            &metadata,
+            &prefix,
             self.license_export,
-            &tree.join(NOTICES_DIRECTORY),
-        )?;
-
-        write_file(
-            &tree.join(RECIPE_FILE),
-            self.recipe.to_json()?.as_bytes(),
-            0o644,
-        )?;
-        write_file(
-            &tree.join(BUILD_LOCK_FILE),
-            build_lock.to_json()?.as_bytes(),
-            0o644,
-        )?;
-        write_file(
-            &tree.join(RUNTIME_FILE),
-            metadata.to_json()?.as_bytes(),
-            0o644,
-        )?;
-        write_file(
-            &tree.join(LICENSES_FILE),
-            licenses.to_json()?.as_bytes(),
-            0o644,
-        )?;
-
-        Ok(RuntimeGenerationTree {
-            path: tree,
-            build_lock_sha256,
-            _scratch: scratch,
-        })
+            &worker,
+            scratch,
+            tree,
+        )
     }
+}
+
+fn scratch_tree(root: &Path) -> Result<(TempDir, PathBuf), RuntimeAssemblyError> {
+    // License export paths must be free of symlink components.
+    let root = fs::canonicalize(root).map_err(io_error("resolve", root))?;
+    let scratch = tempfile::Builder::new()
+        .prefix(SCRATCH_PREFIX)
+        .tempdir_in(&root)
+        .map_err(io_error("create a scratch directory in", &root))?;
+    let tree = scratch.path().join("generation");
+    fs::create_dir(&tree).map_err(io_error("create", &tree))?;
+
+    Ok((scratch, tree))
+}
+
+fn finish_generation(
+    recipe: &RuntimeRecipe,
+    build_lock: &RuntimeBuildLock,
+    prefix: &StaticPhpCliPrefix,
+    license_export: &Path,
+    worker: &[u8],
+    scratch: TempDir,
+    tree: PathBuf,
+) -> Result<RuntimeGenerationTree, RuntimeAssemblyError> {
+    let build_lock_sha256 = build_lock.sha256()?;
+    let php_path = tree.join(PREFIX_DIRECTORY).join("bin/php");
+    let php = fs::read(&php_path).map_err(io_error("read", &php_path))?;
+
+    write_file(&tree.join(PHP_FILE), &php, 0o755)?;
+    write_file(&tree.join(WORKER_FILE), worker, 0o755)?;
+
+    let metadata = RuntimeProfileMetadata::new(
+        runtime_fingerprint(&build_lock_sha256),
+        &build_lock_sha256,
+        recipe.php_version(),
+        RuntimeSapi::Embed,
+        recipe.thread_model(),
+        recipe.target().clone(),
+        build_lock.resolved_extensions().clone(),
+        RuntimeArtifacts::new(PREFIX_DIRECTORY, WORKER_FILE, PHP_FILE)?,
+        RuntimeArtifactDigests::new(sha256_hex(worker), sha256_hex(&php))?,
+        RuntimeProvenance::new(build_lock.provider().provider())?
+            .with_provider_version(build_lock.provider().version())?
+            .with_source_digest(prefix.patched_files_sha256())?
+            .with_link_plan_digest(prefix.link_plan_sha256())?,
+    )?;
+
+    build_lock.validate_runtime_profile(recipe, &metadata)?;
+
+    let licenses = ingest_static_php_cli_licenses(
+        build_lock,
+        &metadata,
+        license_export,
+        &tree.join(NOTICES_DIRECTORY),
+    )?;
+
+    write_file(&tree.join(RECIPE_FILE), recipe.to_json()?.as_bytes(), 0o644)?;
+    write_file(
+        &tree.join(BUILD_LOCK_FILE),
+        build_lock.to_json()?.as_bytes(),
+        0o644,
+    )?;
+    write_file(
+        &tree.join(RUNTIME_FILE),
+        metadata.to_json()?.as_bytes(),
+        0o644,
+    )?;
+    write_file(
+        &tree.join(LICENSES_FILE),
+        licenses.to_json()?.as_bytes(),
+        0o644,
+    )?;
+
+    Ok(RuntimeGenerationTree {
+        path: tree,
+        build_lock_sha256,
+        _scratch: scratch,
+    })
 }
 
 /// The profile's runtime fingerprint for a build lock.

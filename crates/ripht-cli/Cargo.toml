@@ -30,10 +30,11 @@ tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
-# `serve`, `ext`, `doctor`, and `runtime` run a static-php-cli runtime
-# generation, which exists on macOS and Linux only.
+# Application bundles and static-php-cli runtime generations are supported
+# on macOS and Linux.
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
 ripht = { workspace = true, features = ["app", "build", "native-functions", "runtime-bundle", "serve"] }
+tempfile.workspace = true
 
 [dev-dependencies]
 nix = { workspace = true, features = ["process", "term"] }

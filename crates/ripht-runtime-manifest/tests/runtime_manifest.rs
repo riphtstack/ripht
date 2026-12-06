@@ -424,8 +424,8 @@ fn php_version_id_reads_the_prefix_version_header() {
     fs::remove_file(prefix.join("include/php/main/php_version.h")).expect("remove header");
     assert_eq!(php_version_id(&prefix), None);
 
-    write_php_version_header(&prefix, "8.5.12");
-    assert_eq!(php_version_id(&prefix), Some(80_512));
+    write_php_version_header(&prefix, "8.5.13");
+    assert_eq!(php_version_id(&prefix), Some(80_513));
 
     write_php_version_header(&prefix, "8.6.0RC4");
     assert_eq!(php_version_id(&prefix), Some(80_600));
@@ -441,7 +441,7 @@ fn php_version_id_reads_the_prefix_version_header() {
 #[test]
 fn php_8_5_static_runtime_contract_accepts_swoole_with_or_without_stdext() {
     let (_prefix_dir, prefix) = prefix("static-runtime-8-5");
-    write_php_version_header(&prefix, "8.5.12");
+    write_php_version_header(&prefix, "8.5.13");
     write_php_config_contents(&prefix, b"#define HAVE_JIT 1\n#define SW_STDEXT 1\n");
 
     validate_static_runtime_contract(&prefix, true)
@@ -458,7 +458,7 @@ fn php_8_5_static_runtime_contract_accepts_swoole_with_or_without_stdext() {
 #[test]
 fn php_8_6_static_runtime_contract_refuses_swoole_stdext() {
     let (_prefix_dir, prefix) = prefix("static-runtime-8-6");
-    write_php_version_header(&prefix, "8.6.0RC7");
+    write_php_version_header(&prefix, "8.6.0");
     write_php_config_contents(&prefix, b"#define HAVE_JIT 1\n/* #undef SW_STDEXT */\n");
 
     // The object is archived whether or not stdext is configured, so it is
@@ -487,7 +487,7 @@ fn php_8_6_static_runtime_contract_refuses_swoole_stdext() {
 #[test]
 fn prefix_selection_refuses_php_8_6_with_swoole_stdext() {
     let (_prefix_dir, prefix) = prefix("selection-8-6-stdext");
-    write_php_version_header(&prefix, "8.6.0RC7");
+    write_php_version_header(&prefix, "8.6.0");
     write_php_config_contents(&prefix, b"#define HAVE_JIT 1\n/* #undef SW_STDEXT */\n");
     validate_runtime_prefix(&prefix, "macos", "aarch64", "", query_libs)
         .expect("an 8.6 prefix without stdext is selectable");
@@ -502,7 +502,7 @@ fn prefix_selection_refuses_php_8_6_with_swoole_stdext() {
 fn prefix_validation_refuses_php_below_the_security_floor() {
     let (_prefix_dir, prefix) = prefix("security-floor");
     validate_runtime_prefix(&prefix, "macos", "aarch64", "", query_libs)
-        .expect("8.5.12 is patched");
+        .expect("8.5.13 is patched");
 
     for (version, code) in [
         ("8.5.10", "RIPHT_PHP_SECURITY_FLOOR"),
@@ -520,7 +520,7 @@ fn prefix_validation_refuses_php_below_the_security_floor() {
         assert!(error.starts_with(code), "{version}: {error}");
     }
 
-    for version in ["8.4.27", "8.6.0RC7", "8.6.0"] {
+    for version in ["8.4.28", "8.6.0"] {
         write_php_version_header(&prefix, version);
         validate_runtime_prefix(&prefix, "macos", "aarch64", "", query_libs).expect(version);
     }
@@ -531,7 +531,7 @@ fn prefix_validation_refuses_an_unreadable_php_version() {
     let (_prefix_dir, prefix) = prefix("version-unreadable");
     fs::write(
         prefix.join("include/php/main/php_version.h"),
-        b"#define PHP_VERSION_ID 80512\n",
+        b"#define PHP_VERSION_ID 80513\n",
     )
     .expect("php_version.h");
     let error = validate_runtime_prefix(&prefix, "macos", "aarch64", "", query_libs)
@@ -556,7 +556,7 @@ fn prefix_validation_refuses_a_release_that_disagrees_with_its_version_id() {
     let (_prefix_dir, prefix) = prefix("version-id-mismatch");
     fs::write(
         prefix.join("include/php/main/php_version.h"),
-        b"#define PHP_VERSION \"8.5.12\"\n#define PHP_VERSION_ID 80427\n",
+        b"#define PHP_VERSION \"8.5.13\"\n#define PHP_VERSION_ID 80428\n",
     )
     .expect("php_version.h");
     let error = validate_runtime_prefix(&prefix, "macos", "aarch64", "", query_libs)
@@ -590,7 +590,7 @@ fn a_version_selector_refuses_a_prefix_of_another_branch() {
         prefix: prefix.clone(),
     };
     select_php_prefix("macos", "aarch64", "", &selected("8.5"), query_libs)
-        .expect("8.5.12 is an 8.5 prefix");
+        .expect("8.5.13 is an 8.5 prefix");
 
     let error = select_php_prefix("macos", "aarch64", "", &selected("8.4"), query_libs)
         .expect_err("an 8.5 prefix never stands in for 8.4");
@@ -1565,7 +1565,7 @@ fn prefix(name: &str) -> (TempDir, PathBuf) {
         fs::write(path, b"header").expect("header");
     }
     write_php_config_header(&prefix);
-    write_php_version_header(&prefix, "8.5.12");
+    write_php_version_header(&prefix, "8.5.13");
     write_plan(&prefix, "macos", "aarch64", None);
     (root, prefix)
 }
@@ -2098,7 +2098,7 @@ fn windows_prefix(name: &str) -> (TempDir, PathBuf) {
         fs::write(path, b"header").expect("header");
     }
     write_php_config_header(&prefix);
-    write_php_version_header(&prefix, "8.5.12");
+    write_php_version_header(&prefix, "8.5.13");
     write_windows_plan(&prefix, "msvc", windows_directives());
     (root, prefix)
 }

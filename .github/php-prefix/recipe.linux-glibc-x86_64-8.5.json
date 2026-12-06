@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "php_version": "8.5.12",
+  "php_version": "8.5.13",
   "target": {
     "triple": "x86_64-unknown-linux-gnu"
   },
@@ -248,6 +248,10 @@
     "ext-swoole": {
       "location": "https://github.com/swoole/swoole-src/archive/67cd7b1e3386245917144589a6aeac638d41a2a7.tar.gz",
       "sha256": "dca7036ae72a4309f3cdb52c2a8cab58e63fbc88fe722233b17916cf88320e19"
+    },
+    "php-src": {
+      "location": "https://www.php.net/distributions/php-8.5.13.tar.gz",
+      "sha256": "3aeb20a7e667e197929747f76047409196f91f0172357439319cba344df8b3e1"
     }
   }
 }

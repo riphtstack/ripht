@@ -4,7 +4,8 @@
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::{self, BufRead, BufReader};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc;
@@ -12,19 +13,23 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use clap::Args;
+use ripht_build::RuntimeGenerationId;
+use ripht_runtime_manifest::RuntimeProfileMetadata;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use super::release_package::{
     acknowledgments, lgpl, php_branch, regular_files, required_statements,
 };
-use super::{DynResult, workspace_root};
+use super::{ChildGuard, DynResult, workspace_root};
 
 const ICONV_ROUND_TRIP: &str =
     include_str!("../../crates/ripht-cli/tests/fixtures/iconv_round_trip.php");
 const SEPARATE_PROCESS_TEST: &str =
     include_str!("../../crates/ripht-cli/tests/fixtures/phpunit/SeparateTest.php");
 const CLOSED_READER_DEADLINE: Duration = Duration::from_secs(10);
+const SERVER_DEADLINE: Duration = Duration::from_secs(20);
+const REQUEST_DEADLINE: Duration = Duration::from_secs(5);
 const MACOS_SYSTEM_ICONV: &str = "/usr/lib/libiconv.2.dylib";
 
 /// The newest glibc a Linux release may require: Ubuntu 22.04's, the image
@@ -38,7 +43,7 @@ const PHP_ACKNOWLEDGMENT: &str = "This product includes PHP software";
 const RELINK_OFFER: &str = "To relink bin/ripht against a modified copy";
 
 /// The prefixes of the tarball paths a NOTICE cites.
-const CITED_PATHS: &[&str] = &["LICENSE", "THIRD-PARTY/", "bin/"];
+const CITED_PATHS: &[&str] = &["LICENSE", "THIRD-PARTY/", "bin/", "runtime/"];
 
 #[derive(Debug, Args)]
 pub(crate) struct CheckRelease {
@@ -107,7 +112,7 @@ impl Report {
 
 pub(crate) fn run(args: CheckRelease) -> DynResult<()> {
     let mut report = Report::default();
-    report.record("SHA256SUMS", verify_sums(&args.dist));
+    report.record("SHA256SUMS", Ok(verify_sums(&args.dist)?));
 
     let scratch = tempfile::tempdir()?;
     let root = extract(&args.dist, &scratch.path().join("release"))?;
@@ -219,8 +224,281 @@ pub(crate) fn run(args: CheckRelease) -> DynResult<()> {
     );
     report.record("system iconv", system_iconv(&php, &ripht));
     report.record("platform floor", platform_floor(&ripht));
+    report.record(
+        "clean install, runtime selection, doctor and HTTP",
+        onboarding(&root, scratch.path(), pin),
+    );
 
     report.finish()
+}
+
+fn onboarding(root: &Path, scratch: &Path, pin: &str) -> DynResult<String> {
+    let home = scratch.join("home");
+    fs::create_dir(&home)?;
+
+    let ripht = root.join("bin/ripht");
+    let runtime = root.join("runtime");
+    let store = home.join("runtime");
+    let result = run_onboarding(&ripht, &runtime, &home, &store, pin);
+
+    let cleanup = remove_runtime(&ripht, &home, &store);
+    let detail = result?;
+    cleanup?;
+
+    Ok(detail)
+}
+
+fn run_onboarding(
+    ripht: &Path,
+    runtime: &Path,
+    home: &Path,
+    store: &Path,
+    pin: &str,
+) -> DynResult<String> {
+    let help = stdout(clean_cli(ripht, home).arg("--help"))?;
+    if !help.contains("serve") || !help.contains("runtime") {
+        return Err(io::Error::other("ripht --help does not list serve and runtime").into());
+    }
+
+    let app = home.join("app");
+    let public = app.join("public");
+    fs::create_dir_all(&public)?;
+
+    let entry = public.join("index.php");
+    fs::write(
+        &entry,
+        r#"<?php echo 'ripht-ready|', PHP_VERSION, '|', (int) extension_loaded('swoole'), '|', (int) (opcache_get_status(false)['jit']['enabled'] === false);"#,
+    )?;
+
+    let expected = format!("ripht-ready|{pin}|{}|1", u8::from(php_branch(pin) == "8.5"));
+    expect(
+        stdout(
+            clean_cli(ripht, home)
+                .args(["run", "-d", "opcache.enable_cli=1"])
+                .arg(&entry),
+        )?,
+        &expected,
+    )?;
+
+    let installed = stdout(
+        clean_cli(ripht, home)
+            .args(["runtime", "--json", "--runtime-store"])
+            .arg(store)
+            .arg("install")
+            .arg(runtime),
+    )?;
+    let reply: Value = serde_json::from_str(&installed)?;
+    let generation = RuntimeGenerationId::parse(
+        reply["data"]["generation"]
+            .as_str()
+            .ok_or_else(|| io::Error::other(format!("runtime install returned {reply}")))?,
+    )?;
+
+    let unselected = clean_cli(ripht, home)
+        .args(["runtime", "--json", "--runtime-store"])
+        .arg(store)
+        .arg("show")
+        .output()?;
+    let reply: Value = serde_json::from_slice(&unselected.stdout)?;
+    if unselected.status.success()
+        || reply["error"]["code"] != "runtime_load_failed"
+        || !reply["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("the runtime store has no current generation"))
+    {
+        return Err(io::Error::other(format!(
+            "runtime show did not report the unselected store: {reply}"
+        ))
+        .into());
+    }
+
+    stdout(
+        clean_cli(ripht, home)
+            .args(["runtime", "--runtime-store"])
+            .arg(store)
+            .args(["use", generation.as_str()]),
+    )?;
+    check_runtime_profile(ripht, runtime, home, store, &app, pin)?;
+    check_http(ripht, home, store, &app, &expected)?;
+
+    Ok(format!("PHP {pin}, HTTP 200 and graceful shutdown"))
+}
+
+fn check_runtime_profile(
+    ripht: &Path,
+    runtime: &Path,
+    home: &Path,
+    store: &Path,
+    app: &Path,
+    pin: &str,
+) -> DynResult<()> {
+    let profile = RuntimeProfileMetadata::from_json(&fs::read_to_string(
+        runtime.join("ripht-runtime.json"),
+    )?)?;
+    let printed = stdout(
+        clean_cli(ripht, home)
+            .args(["ext", "list", "--json", "--runtime-store"])
+            .arg(store),
+    )?;
+    let reply: Value = serde_json::from_str(&printed)?;
+    if reply["data"]["extensions"] != serde_json::to_value(profile.extensions())? {
+        return Err(
+            io::Error::other(format!("ext list does not match the release: {reply}")).into(),
+        );
+    }
+
+    let printed = stdout(
+        clean_cli(ripht, home)
+            .args(["doctor", "--json", "--runtime-store"])
+            .arg(store)
+            .arg(app),
+    )?;
+    let reply: Value = serde_json::from_str(&printed)?;
+    let data = &reply["data"];
+    if data["runtime"]["php_version"] != pin
+        || data["worker_startup"] != "ok"
+        || data["application_probe"]["status"] != 200
+    {
+        return Err(io::Error::other(format!(
+            "doctor did not confirm PHP {pin} and HTTP 200: {reply}"
+        ))
+        .into());
+    }
+
+    Ok(())
+}
+
+fn check_http(
+    ripht: &Path,
+    home: &Path,
+    store: &Path,
+    app: &Path,
+    expected: &str,
+) -> DynResult<()> {
+    let log = home.join("serve.log");
+    let mut server = ChildGuard::spawn(
+        clean_cli(ripht, home)
+            .args(["serve", "--log-format", "json", "--addr", "127.0.0.1:0"])
+            .args(["--workers", "1", "--runtime-store"])
+            .arg(store)
+            .arg(app)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(fs::File::create(&log)?),
+    )?;
+
+    let response = read_http(&mut server, &log, expected);
+    let shutdown = stop_server(&mut server);
+    response?;
+    shutdown?;
+
+    Ok(())
+}
+
+fn read_http(server: &mut ChildGuard, log: &Path, expected: &str) -> DynResult<()> {
+    let deadline = Instant::now() + SERVER_DEADLINE;
+    let address = loop {
+        let contents = fs::read_to_string(log)?;
+        if let Some(address) = contents.lines().find_map(ready_address) {
+            break address;
+        }
+        if let Some(status) = server.try_wait()? {
+            return Err(io::Error::other(format!(
+                "ripht serve exited with {status} before becoming ready:\n{contents}"
+            ))
+            .into());
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::other(format!(
+                "ripht serve was not ready after {SERVER_DEADLINE:?}:\n{contents}"
+            ))
+            .into());
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+
+    let mut stream = TcpStream::connect_timeout(&address, REQUEST_DEADLINE)?;
+    stream.set_read_timeout(Some(REQUEST_DEADLINE))?;
+    stream.set_write_timeout(Some(REQUEST_DEADLINE))?;
+    stream.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?;
+
+    let mut response = String::new();
+    stream.take(64 * 1024).read_to_string(&mut response)?;
+
+    if !response.starts_with("HTTP/1.1 200 OK\r\n") || !response.ends_with(expected) {
+        return Err(io::Error::other(format!(
+            "ripht serve did not return HTTP 200 with {expected:?}: {response:?}"
+        ))
+        .into());
+    }
+
+    Ok(())
+}
+
+fn ready_address(line: &str) -> Option<SocketAddr> {
+    let event: Value = serde_json::from_str(line).ok()?;
+    if event["event"] != "server.ready" {
+        return None;
+    }
+
+    let address: SocketAddr = event["address"].as_str()?.parse().ok()?;
+    address.ip().is_loopback().then_some(address)
+}
+
+fn stop_server(server: &mut ChildGuard) -> DynResult<()> {
+    let Some(child) = server.child.as_mut() else {
+        return Ok(());
+    };
+
+    let signal = Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()?;
+    if !signal.success() {
+        return Err(
+            io::Error::other(format!("SIGTERM to ripht serve failed with {signal}")).into(),
+        );
+    }
+
+    match exit_before(child, Instant::now() + SERVER_DEADLINE)? {
+        Some(status) if status.success() => Ok(()),
+        Some(status) => {
+            Err(io::Error::other(format!("ripht serve exited with {status} after SIGTERM")).into())
+        }
+        None => Err(io::Error::other("ripht serve did not shut down after SIGTERM").into()),
+    }
+}
+
+fn clean_cli(ripht: &Path, home: &Path) -> Command {
+    let mut command = Command::new(ripht);
+    command.env_clear().env("HOME", home).current_dir(home);
+
+    if let Some(path) = std::env::var_os("PATH") {
+        command.env("PATH", path);
+    }
+
+    command
+}
+
+fn remove_runtime(ripht: &Path, home: &Path, store: &Path) -> DynResult<()> {
+    if !store.is_dir() {
+        return Ok(());
+    }
+
+    let current = store.join("current");
+    match fs::remove_file(current) {
+        Ok(()) => (),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+        Err(error) => return Err(error.into()),
+    }
+
+    stdout(
+        clean_cli(ripht, home)
+            .args(["runtime", "--runtime-store"])
+            .arg(store)
+            .arg("gc"),
+    )?;
+
+    Ok(())
 }
 
 /// Every file `SHA256SUMS` lists has its digest, and it lists every file.
@@ -285,10 +563,15 @@ fn extract(dist: &Path, destination: &Path) -> DynResult<PathBuf> {
 fn stdout(command: &mut Command) -> DynResult<String> {
     let output = command.stdin(Stdio::null()).output()?;
     if !output.status.success() {
+        let mut detail = String::from_utf8_lossy(&output.stderr);
+        if detail.trim().is_empty() {
+            detail = String::from_utf8_lossy(&output.stdout);
+        }
+
         return Err(io::Error::other(format!(
             "{command:?} exited with {}: {}",
             output.status,
-            String::from_utf8_lossy(&output.stderr).trim()
+            detail.trim(),
         ))
         .into());
     }

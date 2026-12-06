@@ -19,7 +19,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ..ExtensionInputs::new()
     }
     .resolve()?;
-    let recipe = RuntimeRecipe::builder("8.5.12", target.clone(), extensions)
+    let recipe = RuntimeRecipe::builder("8.5.13", target.clone(), extensions)
         .sapi(BuildSapi::Cli)
         .sapi(BuildSapi::Embed)
         .package("php")
@@ -34,12 +34,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         BuiltExtension::builtin(
             PhpExtensionName::new("curl")?,
             [ExtensionSource::Baseline],
-            Some("8.5.12".into()),
+            Some("8.5.13".into()),
         )?,
         BuiltExtension::builtin(
             PhpExtensionName::new("mbstring")?,
             [ExtensionSource::Baseline],
-            Some("8.5.12".into()),
+            Some("8.5.13".into()),
         )?,
         BuiltExtension::third_party(
             PhpExtensionName::new("swoole")?,
@@ -56,7 +56,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ResolvedArtifact::new(
                 "php",
                 ResolvedArtifactKind::Source,
-                "https://example.com/php-8.5.12.tar.xz",
+                "https://example.com/php-8.5.13.tar.xz",
                 "2".repeat(64),
             )?,
             ResolvedArtifact::new(

@@ -1,21 +1,20 @@
-//! `ripht runtime build`: a recipe and a finished provider run become a runtime
-//! generation in the store.
+//! `ripht runtime build` assembles a runtime from a staged prefix artifact
+//! or from a finished Static PHP CLI run.
 //!
 //! This module opens the inputs the store cannot derive (the recipe file, the
 //! provider identity, the platform identity) and maps every refusal to a stable
-//! error code. Assembly and publication are `RuntimeStore::build`.
+//! error code.
 
 use std::error::Error;
 use std::fs;
-#[cfg(feature = "test-support")]
 use std::path::Path;
 use std::time::Duration;
 
 use ripht::advanced::build::{
-    RuntimeBuildError, RuntimeGenerationBuild, StaticPhpCliPlatformExecution,
-    StaticPhpCliPlatformInputs, StaticPhpCliPlatformTools, StaticPhpCliProbeExecution,
-    StaticPhpCliProvider, collect_static_php_cli_platform_inputs, reviewed_static_php_cli_provider,
-    static_php_cli_execution_target,
+    RuntimeBuildError, RuntimeGenerationBuild, RuntimeGenerationTree, RuntimePublicationOutcome,
+    StaticPhpCliPlatformExecution, StaticPhpCliPlatformInputs, StaticPhpCliPlatformTools,
+    StaticPhpCliProbeExecution, StaticPhpCliProvider, collect_static_php_cli_platform_inputs,
+    reviewed_static_php_cli_provider, static_php_cli_execution_target,
 };
 use ripht::advanced::runtime::RuntimeBundleError;
 use ripht::build::RuntimeRecipe;
@@ -23,7 +22,7 @@ use ripht::runtime::ProviderPin;
 
 use super::Session;
 use crate::command_error;
-use crate::runtime_args::BuildArgs;
+use crate::runtime_args::{BuildArgs, ProviderBuildArgs};
 
 type BuildFailure = RuntimeBuildError<RuntimeBundleError>;
 
@@ -35,29 +34,57 @@ const PLATFORM_TOOL_OUTPUT_LIMIT_BYTES: usize = 1024 * 1024;
 impl Session {
     /// Builds the generation `args` describes and publishes it without selecting it.
     pub(super) fn build(&self, args: &BuildArgs) -> Result<(), Box<dyn Error>> {
+        let scratch = std::env::temp_dir();
+        let outcome = if let Some(artifact) = &args.prefix_artifact {
+            let tree =
+                RuntimeGenerationTree::from_prefix_artifact(artifact, &args.worker, &scratch)
+                    .map_err(|error| {
+                        self.input_failure(
+                            error.code(),
+                            format!("prefix artifact {}: {error}", artifact.display()),
+                        )
+                    })?;
+
+            self.store
+                .install(tree.path(), None)
+                .map_err(|error| self.fail(&error))?
+        } else {
+            let provider = args.provider.as_ref().ok_or_else(|| {
+                self.input_failure("provider_invalid", "missing provider inputs".to_owned())
+            })?;
+
+            self.build_from_provider(provider, &args.worker, &scratch)?
+        };
+
+        self.render_publication(&outcome, "built")
+    }
+
+    fn build_from_provider(
+        &self,
+        args: &ProviderBuildArgs,
+        worker: &Path,
+        scratch: &Path,
+    ) -> Result<RuntimePublicationOutcome, Box<dyn Error>> {
         let recipe = self.read_recipe(args)?;
         let provider = self.open_provider(args)?;
         let platform = self.platform_inputs(&recipe, args)?;
-        let scratch = std::env::temp_dir();
         let build = RuntimeGenerationBuild {
             recipe: &recipe,
             provider: &provider,
             platform: &platform,
             provider_output: &args.provider_output,
             license_export: &args.license_export,
-            worker: &args.worker,
-            scratch: &scratch,
+            worker,
+            scratch,
             probe: StaticPhpCliProbeExecution::default(),
         };
-        let outcome = self
-            .store
-            .build(&build, None)
-            .map_err(|error| self.build_failure(&error))?;
 
-        self.render_publication(&outcome, "built")
+        self.store
+            .build(&build, None)
+            .map_err(|error| self.build_failure(&error))
     }
 
-    fn read_recipe(&self, args: &BuildArgs) -> Result<RuntimeRecipe, Box<dyn Error>> {
+    fn read_recipe(&self, args: &ProviderBuildArgs) -> Result<RuntimeRecipe, Box<dyn Error>> {
         let text = fs::read_to_string(&args.recipe).map_err(|error| {
             self.input_failure(
                 "recipe_invalid",
@@ -74,7 +101,10 @@ impl Session {
     }
 
     /// Opens the provider executable against the pin it must match.
-    fn open_provider(&self, args: &BuildArgs) -> Result<StaticPhpCliProvider, Box<dyn Error>> {
+    fn open_provider(
+        &self,
+        args: &ProviderBuildArgs,
+    ) -> Result<StaticPhpCliProvider, Box<dyn Error>> {
         let invalid = |message: String| self.input_failure("provider_invalid", message);
 
         StaticPhpCliProvider::open(&args.provider, self.provider_pin(args)?)
@@ -87,7 +117,7 @@ impl Session {
     /// replaces the reviewed pin so tests can use a fixture provider. No other
     /// build has that flag, so an operator cannot substitute a pin.
     #[cfg(feature = "test-support")]
-    fn provider_pin(&self, args: &BuildArgs) -> Result<ProviderPin, Box<dyn Error>> {
+    fn provider_pin(&self, args: &ProviderBuildArgs) -> Result<ProviderPin, Box<dyn Error>> {
         match &args.provider_pin {
             Some(path) => self.read_pin_override(path),
             None => self.reviewed_pin(),
@@ -95,7 +125,7 @@ impl Session {
     }
 
     #[cfg(not(feature = "test-support"))]
-    fn provider_pin(&self, _args: &BuildArgs) -> Result<ProviderPin, Box<dyn Error>> {
+    fn provider_pin(&self, _args: &ProviderBuildArgs) -> Result<ProviderPin, Box<dyn Error>> {
         self.reviewed_pin()
     }
 
@@ -129,7 +159,7 @@ impl Session {
     fn platform_inputs(
         &self,
         recipe: &RuntimeRecipe,
-        args: &BuildArgs,
+        args: &ProviderBuildArgs,
     ) -> Result<StaticPhpCliPlatformInputs, Box<dyn Error>> {
         let invalid = |message: String| self.input_failure("platform_invalid", message);
         let tools = match (recipe.target().os(), &args.sdk) {

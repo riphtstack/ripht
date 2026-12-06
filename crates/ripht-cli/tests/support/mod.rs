@@ -623,7 +623,7 @@ pub struct ProviderRun {
     pub scratch: PathBuf,
 }
 
-const RUN_PHP_VERSION: &str = "8.5.12";
+const RUN_PHP_VERSION: &str = "8.5.13";
 const RUN_PROVIDER_VERSION: &str = "3.0.0-alpha1+ripht.1";
 const RUN_CORE_EXTENSIONS: [&str; 12] = [
     "Core",
@@ -891,7 +891,7 @@ fn write_run_buildroot(output: &Path, php: &str) {
     .unwrap();
     fs::write(
         buildroot.join("include/php/main/php_version.h"),
-        format!("#define PHP_VERSION \"{RUN_PHP_VERSION}\"\n#define PHP_VERSION_ID 80512\n"),
+        format!("#define PHP_VERSION \"{RUN_PHP_VERSION}\"\n#define PHP_VERSION_ID 80513\n"),
     )
     .unwrap();
 

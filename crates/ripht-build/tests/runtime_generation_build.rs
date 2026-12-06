@@ -16,10 +16,11 @@ use std::time::{Duration, Instant};
 use ripht_build::{
     BuildSapi, PackageSourcePolicy, RuntimeActivationMode, RuntimeAssemblyError, RuntimeBuildError,
     RuntimeBuildLock, RuntimeCurrentPointer, RuntimeGcOptions, RuntimeGenerationBuild,
-    RuntimeGenerationSelector, RuntimeGenerationState, RuntimeGenerationVerification,
-    RuntimePublicationDisposition, RuntimeRecipe, RuntimeSelectDisposition, RuntimeStore,
-    RuntimeVerification, StaticPhpCliOutputReadError, StaticPhpCliPlatformInputs,
-    StaticPhpCliPrefixError, StaticPhpCliProbeExecution, StaticPhpCliProvider,
+    RuntimeGenerationSelector, RuntimeGenerationState, RuntimeGenerationTree,
+    RuntimeGenerationVerification, RuntimePublicationDisposition, RuntimeRecipe,
+    RuntimeSelectDisposition, RuntimeStore, RuntimeVerification, StaticPhpCliOutputReadError,
+    StaticPhpCliPlatformInputs, StaticPhpCliPrefixError, StaticPhpCliProbeExecution,
+    StaticPhpCliProvider, materialize_static_php_cli_prefix, read_static_php_cli_output,
 };
 use ripht_runtime_manifest::{
     ExtensionInputs, ProviderPin, REQUIRED_PHP_HEADERS, RuntimeProfileMetadata, RuntimeTargetTriple,
@@ -31,7 +32,7 @@ mod support;
 
 use support::TestDirectory;
 
-const PHP_VERSION: &str = "8.5.12";
+const PHP_VERSION: &str = "8.5.13";
 const PROVIDER_VERSION: &str = "3.0.0-alpha1+ripht.1";
 const CORE_EXTENSIONS: [&str; 12] = [
     "Core",
@@ -51,6 +52,90 @@ const CORE_EXTENSIONS: [&str; 12] = [
 type Validator = fn(&Path) -> io::Result<()>;
 type Store = RuntimeStore<Validator>;
 type BuildError = RuntimeBuildError<io::Error>;
+
+#[test]
+fn a_relocated_prefix_artifact_builds_the_same_unselected_generation() {
+    let fixture = Fixture::new();
+    fixture.set_worker(
+        ripht_worker_script(PHP_VERSION, &["swoole", "ripht"], &["Zend OPcache"]).as_bytes(),
+    );
+    let store = fixture.store();
+    let existing = fixture.build_into(&store, None).unwrap();
+    let artifact = fixture.prefix_artifact();
+    let tree = RuntimeGenerationTree::from_prefix_artifact(
+        &artifact,
+        &fixture.worker(),
+        &fixture.scratch(),
+    )
+    .unwrap();
+    let staged = store.install(tree.path(), None).unwrap();
+
+    assert_eq!(staged.generation, existing.generation);
+    assert_eq!(staged.disposition, RuntimePublicationDisposition::Reused);
+    assert!(!fixture.store_root().join("current").exists());
+    assert!(artifact.join("php/bin/php").is_file());
+}
+
+#[test]
+fn a_prefix_artifact_with_a_changed_tree_is_refused() {
+    let fixture = Fixture::new();
+    let artifact = fixture.prefix_artifact();
+    fs::write(artifact.join("php/changed"), b"not staged").unwrap();
+    let result = RuntimeGenerationTree::from_prefix_artifact(
+        &artifact,
+        &fixture.worker(),
+        &fixture.scratch(),
+    );
+
+    assert!(matches!(
+        result,
+        Err(RuntimeAssemblyError::Prefix(
+            StaticPhpCliPrefixError::IdentityMismatch { .. }
+        ))
+    ));
+    fixture.assert_untouched();
+}
+
+#[test]
+fn a_staged_worker_mismatch_preserves_the_selected_generation() {
+    let fixture = Fixture::new();
+    let store = fixture.store();
+    let selected = fixture
+        .build_into(&store, Some(RuntimeActivationMode::Initialize))
+        .unwrap()
+        .generation;
+    let artifact = fixture.prefix_artifact();
+
+    for (version, modules, zend_modules, message) in [
+        (PHP_VERSION, &["ripht"][..], &[][..], "swoole"),
+        ("8.5.99", &["swoole", "ripht"][..], &[][..], "8.5.99"),
+        (
+            PHP_VERSION,
+            &["swoole", "ripht"][..],
+            &["Trace Module"][..],
+            "trace module",
+        ),
+    ] {
+        fixture.set_worker(ripht_worker_script(version, modules, zend_modules).as_bytes());
+
+        let error = RuntimeGenerationTree::from_prefix_artifact(
+            &artifact,
+            &fixture.worker(),
+            &fixture.scratch(),
+        )
+        .unwrap_err();
+
+        assert_eq!(error.code(), "worker_invalid");
+        assert!(error.to_string().contains(message), "{error}");
+        let listing = store.list(RuntimeVerification::Structural).unwrap();
+        assert_eq!(
+            listing.current,
+            RuntimeCurrentPointer::Selected(selected.clone())
+        );
+        assert_eq!(listing.generations.len(), 1);
+        assert!(fixture.scratch_entries().is_empty());
+    }
+}
 
 /// A pinned fake provider, its finished output, and everything else a build needs.
 struct Fixture {
@@ -129,6 +214,43 @@ impl Fixture {
             platform,
             probe: StaticPhpCliProbeExecution::default(),
         }
+    }
+
+    fn prefix_artifact(&self) -> PathBuf {
+        let artifact = self.root.path().join("artifact");
+        fs::create_dir(&artifact).unwrap();
+        let workspace = self.workspace();
+        let output = read_static_php_cli_output(&self.recipe, &workspace).unwrap();
+        let lock = self.provider.build_lock(&self.recipe, output).unwrap();
+        let prefix = materialize_static_php_cli_prefix(
+            &self.recipe,
+            &lock,
+            &workspace,
+            &artifact.join("php"),
+            &self.platform,
+        )
+        .unwrap();
+
+        fs::write(
+            artifact.join("ripht-recipe.json"),
+            self.recipe.to_json().unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            artifact.join("stage.json"),
+            serde_json::to_vec(&json!({
+                "prefix": prefix.path(),
+                "identity": prefix.identity(),
+                "build_lock": lock,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        write_license_export(&artifact.join("provider-licenses"));
+
+        let relocated = self.root.path().join("relocated-artifact");
+        fs::rename(&artifact, &relocated).unwrap();
+        relocated
     }
 
     fn workspace(&self) -> PathBuf {
@@ -249,6 +371,20 @@ fn validate_generation(path: &Path) -> io::Result<()> {
 /// A `bin/php` that reports `extensions` (plus the core set) and exits.
 fn php_script(extensions: &[&str]) -> String {
     format!("#!/bin/sh\nprintf '%s' '{}'\n", probe_json(extensions))
+}
+
+/// A `ripht` worker that reports its linked PHP when probed through `run`.
+fn ripht_worker_script(version: &str, extensions: &[&str], zend_extensions: &[&str]) -> String {
+    let mut profile: serde_json::Value = serde_json::from_str(&probe_json(extensions)).unwrap();
+    profile["php_version"] = json!(version);
+    profile["zend_extensions"] = json!(zend_extensions);
+
+    format!(
+        r#"#!/bin/sh
+[ "$1" = run ] && [ "$2" = -n ] && [ "$3" = -r ] || exit 2
+printf '%s' '{profile}'
+"#
+    )
 }
 
 /// A `bin/php` that creates `started`, waits for `release`, then reports.

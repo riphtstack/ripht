@@ -15,8 +15,9 @@ of the ripht-prefix staging tool.
   --spc DIR      static-php-cli checkout at the commit .github/php-prefix/spc-sha pins
   --work DIR     scratch directory: source overrides, staging, and the packaged
                  php-prefix-<platform>-<php version>.tar.gz with its .sha256
-  --out DIR      artifact directory to create: php/, licenses/, sources/,
-                 provider-overlay/, stage.json, ripht-prefix.deps
+  --out DIR      artifact directory to create: php/, provider-licenses/,
+                 licenses/, sources/, provider-overlay/, stage.json,
+                 ripht-recipe.json, ripht-prefix.deps
   --staging-deps print the ripht-prefix dependency list that
                  ripht-prefix.deps records, as this checkout resolves it, and exit
 
@@ -151,9 +152,11 @@ staging_deps > "$out/ripht-prefix.deps"
   --provider-source-sha256 "$source_sha256" \
   "${platform_args[@]}" --out "$out/php" > "$out/stage.json"
 cat "$out/stage.json"
+jq -e .recipe "$out/stage.json" > "$out/ripht-recipe.json"
 
 artifacts=$(jq -r '[.build_lock.artifacts[].name] | join(",")' "$out/stage.json")
-(cd "$spc" && php bin/spc dump-license "$artifacts" --no-interaction --dump-dir "$out/licenses")
+(cd "$spc" && php bin/spc dump-license "$artifacts" --no-interaction --dump-dir "$out/provider-licenses")
+cp -R "$out/provider-licenses" "$out/licenses"
 # php-src bundles code under its own licenses; each file keeps its path, with + for /.
 (cd "$spc/source/php-src" && find . -type f \( -iname 'LICEN[CS]E*' -o -iname 'COPYING*' -o -name NOTICE \) -not -path '*/tests/*' | sort) |
   while read -r file; do
@@ -188,7 +191,7 @@ base=$(basename "$recipe" .json)
 platform=${base#recipe.}
 platform=${platform%-*}
 name="php-prefix-$platform-$(jq -r .php_version "$recipe")"
-tar -czf "$work/$name.tar.gz" -C "$out" php licenses sources provider-overlay stage.json ripht-prefix.deps
+tar -czf "$work/$name.tar.gz" -C "$out" php provider-licenses licenses sources provider-overlay stage.json ripht-recipe.json ripht-prefix.deps
 (cd "$work" && shasum -a 256 "$name.tar.gz" | tee "$name.tar.gz.sha256")
 [ -z "${GITHUB_ENV:-}" ] || echo "NAME=$name" >> "$GITHUB_ENV"
 

@@ -50,7 +50,7 @@ pub(crate) enum RuntimeCommand {
     List(ListArgs),
     /// Publish a prebuilt runtime generation without selecting it.
     Install(InstallArgs),
-    /// Build a runtime generation from a recipe and a finished provider run.
+    /// Build a runtime generation from a staged prefix or finished provider run.
     Build(BuildArgs),
     /// Point `current` at a runtime generation.
     Use(UseArgs),
@@ -91,48 +91,78 @@ pub(crate) struct InstallArgs {
     pub(crate) path: PathBuf,
 }
 
-// `runtime build` runs no provider. The provider run (`craft`, then
-// `dump-license`) has already finished, and these arguments name what it wrote
-// and what ran it.
 #[derive(Debug, Args)]
 #[command(after_help = "\
-The recipe is the canonical runtime recipe JSON that `RuntimeRecipe::to_json` \
-writes; every generation holds one as ripht-recipe.json. The worker is any \
-executable file: Ripht does not produce one, and the command checks that it is \
-a non-empty executable, not that it links the generation's own libphp.a.
+Use --prefix-artifact with a trusted artifact from build-php-prefix.sh. \
+Ripht checks its recipe, build lock, prefix identity, and provider licenses. \
+Validation runs PHP in both the artifact and the supplied Ripht CLI worker.
 
-The provider is never executed. Its SHA-256 must equal the reviewed pin for \
-this host, which shows that you hold the reviewed executable and nothing about \
-what the provider run did; the provider output is validated on its own.
+The provider-run flags accept a recipe and the output of a finished Static PHP CLI run. \
+The provider executable must match the reviewed pin and is never run.
 
-Nothing is selected: build publishes the generation, then `ripht runtime use` \
-selects it. Building the same inputs again reports the existing generation. The \
-generation is assembled under the system temporary directory (TMPDIR) before it \
-is copied into the store.")]
+Pass a worker linked against the matching prefix. The generation is built in a temporary \
+directory and installed without selecting it. Select it with ripht runtime use.")]
 pub(crate) struct BuildArgs {
-    /// Runtime recipe JSON file.
-    #[arg(long, value_name = "FILE")]
-    pub(crate) recipe: PathBuf,
-    /// Worker executable the generation ships.
+    /// Artifact directory holding the recipe, staged PHP prefix, build metadata,
+    /// and provider license export.
+    #[arg(long, value_name = "DIR", conflicts_with = "ProviderBuildArgs")]
+    pub(crate) prefix_artifact: Option<PathBuf>,
+    /// Worker executable linked against the runtime prefix.
     #[arg(long, value_name = "PATH")]
     pub(crate) worker: PathBuf,
+    #[command(flatten)]
+    pub(crate) provider: Option<ProviderBuildArgs>,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct ProviderBuildArgs {
+    /// Runtime recipe JSON file.
+    #[arg(
+        long,
+        value_name = "FILE",
+        required = false,
+        required_unless_present = "prefix_artifact"
+    )]
+    pub(crate) recipe: PathBuf,
     /// Directory the provider run wrote: buildroot/, downloads/, source/php-src/.
-    #[arg(long, value_name = "DIR", help_heading = "Provider run")]
+    #[arg(
+        long,
+        value_name = "DIR",
+        help_heading = "Provider run",
+        required = false,
+        required_unless_present = "prefix_artifact"
+    )]
     pub(crate) provider_output: PathBuf,
     /// Directory the provider's license export wrote.
-    #[arg(long, value_name = "DIR", help_heading = "Provider run")]
+    #[arg(
+        long,
+        value_name = "DIR",
+        help_heading = "Provider run",
+        required = false,
+        required_unless_present = "prefix_artifact"
+    )]
     pub(crate) license_export: PathBuf,
     /// The Static PHP CLI executable that ran.
-    #[arg(long, value_name = "PATH", help_heading = "Provider run")]
+    #[arg(
+        long,
+        value_name = "PATH",
+        help_heading = "Provider run",
+        required = false,
+        required_unless_present = "prefix_artifact"
+    )]
     pub(crate) provider: PathBuf,
-    /// Provider pin JSON that replaces the reviewed pin; exists only in builds
-    /// with the `test-support` feature and is hidden from help so the help
-    /// text is the same in every build.
+    /// Provider pin override for test builds.
     #[cfg(feature = "test-support")]
     #[arg(long, value_name = "FILE", hide = true)]
     pub(crate) provider_pin: Option<PathBuf>,
     /// C compiler the provider run used.
-    #[arg(long, value_name = "PATH", help_heading = "Provider run")]
+    #[arg(
+        long,
+        value_name = "PATH",
+        help_heading = "Provider run",
+        required = false,
+        required_unless_present = "prefix_artifact"
+    )]
     pub(crate) compiler: PathBuf,
     /// macOS SDK directory the provider run used; macOS runtimes only.
     #[arg(long, value_name = "DIR", help_heading = "Provider run")]

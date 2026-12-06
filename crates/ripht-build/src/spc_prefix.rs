@@ -548,7 +548,11 @@ pub fn materialize_static_php_cli_prefix_with_execution(
         &prefix.join("bin/php"),
         Some(0o755),
     )?;
-    copy_tree(&buildroot.join("include/php"), &prefix.join("include/php"))?;
+    copy_tree(
+        &buildroot.join("include/php"),
+        &prefix.join("include/php"),
+        PrefixCopyMode::ProviderOutput,
+    )?;
     copy_archives(&buildroot.join("lib"), &prefix.join("lib"))?;
     copy_optional_pkgconfig(&buildroot, prefix)?;
 
@@ -1989,85 +1993,141 @@ fn copy_archives(source: &Path, destination: &Path) -> Result<(), StaticPhpCliPr
 fn copy_optional_pkgconfig(buildroot: &Path, prefix: &Path) -> Result<(), StaticPhpCliPrefixError> {
     let source = buildroot.join("lib/pkgconfig");
     match fs::symlink_metadata(&source) {
-        Ok(_) => copy_tree(&source, &prefix.join("lib/pkgconfig")),
+        Ok(_) => copy_tree(
+            &source,
+            &prefix.join("lib/pkgconfig"),
+            PrefixCopyMode::ProviderOutput,
+        ),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(io_error(&source, error)),
     }
 }
 
-fn copy_tree(source: &Path, destination: &Path) -> Result<(), StaticPhpCliPrefixError> {
+/// Copies a staged prefix into private scratch while retaining its mode digest.
+pub(crate) fn copy_staged_prefix(
+    source: &Path,
+    destination: &Path,
+) -> Result<(), StaticPhpCliPrefixError> {
+    copy_tree(source, destination, PrefixCopyMode::Staged)
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum PrefixCopyMode {
+    ProviderOutput,
+    Staged,
+}
+
+struct PrefixTreeCopy<'a> {
+    root_directory: &'a Dir,
+    root: &'a Path,
+    mode: PrefixCopyMode,
+}
+
+fn copy_tree(
+    source: &Path,
+    destination: &Path,
+    mode: PrefixCopyMode,
+) -> Result<(), StaticPhpCliPrefixError> {
     let (source_directory, source_snapshot) = open_source_directory(source)?;
-    fs::create_dir(destination)?;
-    let mut budget = PrefixTraversalBudget::new();
-    copy_cap_tree(
+    fs::create_dir(destination).map_err(|error| io_error(destination, error))?;
+    let copy = PrefixTreeCopy {
+        root_directory: &source_directory,
+        root: source,
+        mode,
+    };
+    copy.copy_children(
         &source_directory,
-        &source_directory,
-        source,
         Path::new(""),
         destination,
         0,
-        &mut budget,
+        &mut PrefixTraversalBudget::new(),
     )?;
     verify_ambient_source_directory(source, &source_directory, &source_snapshot)?;
-    Ok(())
+    copy.restore_directory_mode(source, destination, source_snapshot.mode)
 }
 
-fn copy_cap_tree(
-    root_directory: &Dir,
-    directory: &Dir,
-    root: &Path,
-    relative: &Path,
-    destination: &Path,
-    depth: usize,
-    budget: &mut PrefixTraversalBudget,
-) -> Result<(), StaticPhpCliPrefixError> {
-    if depth > MAX_PREFIX_TREE_DEPTH {
-        return Err(StaticPhpCliPrefixError::UnsafeInput {
-            path: root.join(relative),
-        });
-    }
-    for name in read_cap_names(directory, &root.join(relative), depth, budget)? {
-        let child_relative = relative.join(&name);
-        let child = root.join(&child_relative);
-        let target = destination.join(&name);
-        let metadata = directory
-            .symlink_metadata(&name)
-            .map_err(|source| io_error(&child, source))?;
-
-        if metadata.is_dir() && !metadata.file_type().is_symlink() {
-            let (child_directory, child_snapshot) =
-                open_source_child_directory(directory, &name, &child)?;
-            fs::create_dir(&target).map_err(|source| io_error(&target, source))?;
-            copy_cap_tree(
-                root_directory,
-                &child_directory,
-                root,
-                &child_relative,
-                &target,
-                depth + 1,
-                budget,
-            )?;
-            verify_source_child_directory(
-                directory,
-                &name,
-                &child,
-                &child_directory,
-                &child_snapshot,
-            )?;
-        } else if metadata.is_file() || metadata.file_type().is_symlink() {
-            copy_resolved_source_file(
-                root_directory,
-                root,
-                &child_relative,
-                &target,
-                None,
-                &mut BTreeSet::new(),
-            )?;
-        } else {
-            return Err(StaticPhpCliPrefixError::UnsafeInput { path: child });
+impl PrefixTreeCopy<'_> {
+    fn copy_children(
+        &self,
+        directory: &Dir,
+        relative: &Path,
+        destination: &Path,
+        depth: usize,
+        budget: &mut PrefixTraversalBudget,
+    ) -> Result<(), StaticPhpCliPrefixError> {
+        let path = self.root.join(relative);
+        if depth > MAX_PREFIX_TREE_DEPTH {
+            return Err(StaticPhpCliPrefixError::UnsafeInput { path });
         }
+
+        for name in read_cap_names(directory, &path, depth, budget)? {
+            let child_relative = relative.join(&name);
+            let child = path.join(&name);
+            let target = destination.join(&name);
+            let metadata = directory
+                .symlink_metadata(&name)
+                .map_err(|source| io_error(&child, source))?;
+
+            if metadata.is_dir() {
+                let (child_directory, child_snapshot) =
+                    open_source_child_directory(directory, &name, &child)?;
+
+                fs::create_dir(&target).map_err(|source| io_error(&target, source))?;
+                self.copy_children(
+                    &child_directory,
+                    &child_relative,
+                    &target,
+                    depth + 1,
+                    budget,
+                )?;
+                verify_source_child_directory(
+                    directory,
+                    &name,
+                    &child,
+                    &child_directory,
+                    &child_snapshot,
+                )?;
+                self.restore_directory_mode(&child, &target, child_snapshot.mode)?;
+            } else if metadata.is_file() {
+                copy_source_regular_file(directory, &name, &child, &target, None, self.mode)?;
+            } else if metadata.file_type().is_symlink()
+                && self.mode == PrefixCopyMode::ProviderOutput
+            {
+                copy_resolved_source_file(
+                    self.root_directory,
+                    self.root,
+                    &child_relative,
+                    &target,
+                    None,
+                    &mut BTreeSet::new(),
+                )?;
+            } else {
+                return Err(StaticPhpCliPrefixError::UnsafeInput { path: child });
+            }
+        }
+
+        Ok(())
     }
-    Ok(())
+
+    fn restore_directory_mode(
+        &self,
+        source: &Path,
+        destination: &Path,
+        mode: u32,
+    ) -> Result<(), StaticPhpCliPrefixError> {
+        if self.mode == PrefixCopyMode::Staged {
+            if mode & 0o700 != 0o700 {
+                return Err(StaticPhpCliPrefixError::UnsafeInput {
+                    path: source.to_path_buf(),
+                });
+            }
+
+            fs::set_permissions(destination, fs::Permissions::from_mode(mode & 0o777))
+                .map_err(|source| io_error(destination, source))?;
+        }
+
+        Ok(())
+    }
 }
 
 fn copy_resolved_source_file(
@@ -2128,6 +2188,7 @@ fn copy_resolved_source_components<'a>(
                 &child,
                 context.destination,
                 context.mode,
+                PrefixCopyMode::ProviderOutput,
             );
         }
         if metadata.file_type().is_symlink() {
@@ -2198,8 +2259,9 @@ fn copy_source_regular_file(
     path: &Path,
     destination: &Path,
     mode: Option<u32>,
+    copy_mode: PrefixCopyMode,
 ) -> Result<(), StaticPhpCliPrefixError> {
-    copy_source_regular_file_with(directory, name, path, destination, mode, || {})
+    copy_source_regular_file_with(directory, name, path, destination, mode, copy_mode, || {})
 }
 
 fn copy_source_regular_file_with(
@@ -2208,6 +2270,7 @@ fn copy_source_regular_file_with(
     path: &Path,
     destination: &Path,
     mode: Option<u32>,
+    copy_mode: PrefixCopyMode,
     after_copy: impl FnOnce(),
 ) -> Result<(), StaticPhpCliPrefixError> {
     let before = directory
@@ -2238,6 +2301,7 @@ fn copy_source_regular_file_with(
         &mut file,
         destination,
         mode.unwrap_or(opened.mode() & 0o777),
+        copy_mode,
     )?;
     after_copy();
     let current = directory
@@ -2501,7 +2565,12 @@ fn copy_regular(
     mode: Option<u32>,
 ) -> Result<(), StaticPhpCliPrefixError> {
     let (parent, name, mut file, _, expected) = open_verified_regular_file(source)?;
-    stream_to_new_file(&mut file, destination, mode.unwrap_or(0o644))?;
+    stream_to_new_file(
+        &mut file,
+        destination,
+        mode.unwrap_or(0o644),
+        PrefixCopyMode::ProviderOutput,
+    )?;
     verify_regular_file_unchanged(&parent, &name, source, &file, &expected)
 }
 
@@ -2519,13 +2588,13 @@ fn copy_regular_with_digest(
         });
     }
     file.rewind().map_err(|error| io_error(source, error))?;
-    stream_to_new_file(&mut file, destination, mode)?;
+    stream_to_new_file(&mut file, destination, mode, PrefixCopyMode::ProviderOutput)?;
     verify_regular_file_unchanged(&parent, &name, source, &file, &expected)?;
 
     Ok(())
 }
 
-fn read_verified(path: &Path) -> Result<Vec<u8>, StaticPhpCliPrefixError> {
+pub(crate) fn read_verified(path: &Path) -> Result<Vec<u8>, StaticPhpCliPrefixError> {
     read_verified_with_limit(path, MAX_PREFIX_METADATA_BYTES)
 }
 
@@ -2623,6 +2692,7 @@ fn stream_to_new_file(
     source: &mut File,
     destination: &Path,
     mode: u32,
+    copy_mode: PrefixCopyMode,
 ) -> Result<(), StaticPhpCliPrefixError> {
     let mut destination_file = OpenOptions::new()
         .write(true)
@@ -2642,6 +2712,12 @@ fn stream_to_new_file(
             .write_all(&buffer[..count])
             .map_err(|error| io_error(destination, error))?;
     }
+    if copy_mode == PrefixCopyMode::Staged {
+        destination_file
+            .set_permissions(fs::Permissions::from_mode(mode))
+            .map_err(|error| io_error(destination, error))?;
+    }
+
     destination_file
         .sync_all()
         .map_err(|error| io_error(destination, error))
@@ -2782,6 +2858,8 @@ struct RuntimeProbe {
     zts: bool,
     extensions: Vec<String>,
     #[serde(default)]
+    zend_extensions: Vec<String>,
+    #[serde(default)]
     functions: BTreeMap<String, bool>,
 }
 
@@ -2790,6 +2868,14 @@ struct RuntimeProbe {
 /// defines.
 const BUILD_OPTION_EXTENSIONS: [(&str, &str, &str); 1] = [("mbregex", "mbstring", "mb_ereg")];
 
+const RUNTIME_PROBE: &str = "echo json_encode(['php_version' => PHP_VERSION, 'sapi' => PHP_SAPI, 'zts' => PHP_ZTS, 'extensions' => get_loaded_extensions(), 'zend_extensions' => get_loaded_extensions(true), 'functions' => ['mb_ereg' => function_exists('mb_ereg')]], JSON_THROW_ON_ERROR);";
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum ProbeKind {
+    StockPhp,
+    RiphtWorker,
+}
+
 fn validate_runtime_executable(
     recipe: &RuntimeRecipe,
     build_lock: &RuntimeBuildLock,
@@ -2797,16 +2883,43 @@ fn validate_runtime_executable(
     expected_sha256: Option<&str>,
     execution: &StaticPhpCliProbeExecution,
 ) -> Result<BTreeSet<String>, StaticPhpCliPrefixError> {
-    let executable = PrivateExecutable::capture(&prefix.join("bin/php"), expected_sha256)?;
-    let output = run_private_executable(
-        &executable,
-        &[
-            "-n",
-            "-r",
-            "echo json_encode(['php_version' => PHP_VERSION, 'sapi' => PHP_SAPI, 'zts' => PHP_ZTS, 'extensions' => get_loaded_extensions(), 'functions' => ['mb_ereg' => function_exists('mb_ereg')]], JSON_THROW_ON_ERROR);",
-        ],
-        execution,
+    let php = PrivateExecutable::capture(&prefix.join("bin/php"), expected_sha256)?;
+
+    validate_runtime_probe(recipe, build_lock, &php, ProbeKind::StockPhp, execution)
+}
+
+pub(crate) fn validate_ripht_worker(
+    recipe: &RuntimeRecipe,
+    build_lock: &RuntimeBuildLock,
+    worker: &Path,
+) -> Result<(), StaticPhpCliPrefixError> {
+    // Ripht selects php-cli argument parsing when its executable name is php.
+    let worker = PrivateExecutable::capture_as(worker, None, "ripht")?;
+    let execution = StaticPhpCliProbeExecution::default();
+
+    validate_runtime_probe(
+        recipe,
+        build_lock,
+        &worker,
+        ProbeKind::RiphtWorker,
+        &execution,
     )?;
+
+    Ok(())
+}
+
+fn validate_runtime_probe(
+    recipe: &RuntimeRecipe,
+    build_lock: &RuntimeBuildLock,
+    executable: &PrivateExecutable,
+    kind: ProbeKind,
+    execution: &StaticPhpCliProbeExecution,
+) -> Result<BTreeSet<String>, StaticPhpCliPrefixError> {
+    let arguments: &[&str] = match kind {
+        ProbeKind::StockPhp => &["-n", "-r", RUNTIME_PROBE],
+        ProbeKind::RiphtWorker => &["run", "-n", "-r", RUNTIME_PROBE],
+    };
+    let output = run_private_executable(executable, arguments, execution)?;
     let probe: RuntimeProbe = serde_json::from_slice(&output).map_err(|source| {
         StaticPhpCliPrefixError::InvalidRuntimeProbe {
             detail: source.to_string(),
@@ -2823,8 +2936,11 @@ fn validate_runtime_executable(
             ),
         });
     }
-    let loaded = probe
-        .extensions
+    let mut extensions = probe.extensions;
+    if kind == ProbeKind::RiphtWorker {
+        extensions.extend(probe.zend_extensions);
+    }
+    let loaded = extensions
         .into_iter()
         .map(|extension| {
             extension
@@ -2839,6 +2955,10 @@ fn validate_runtime_executable(
         .map(|extension| extension.name().as_str())
         .chain(core_loaded_extensions(recipe.php_version()))
         .collect::<BTreeSet<_>>();
+    if kind == ProbeKind::RiphtWorker {
+        expected.insert("ripht");
+    }
+
     for (option, module, function) in BUILD_OPTION_EXTENSIONS {
         if expected.remove(option) {
             if probe.functions.get(function) != Some(&true) {
@@ -2968,11 +3088,19 @@ impl PrivateExecutable {
         source: &Path,
         expected_sha256: Option<&str>,
     ) -> Result<Self, StaticPhpCliPrefixError> {
+        Self::capture_as(source, expected_sha256, "php")
+    }
+
+    fn capture_as(
+        source: &Path,
+        expected_sha256: Option<&str>,
+        file_name: &str,
+    ) -> Result<Self, StaticPhpCliPrefixError> {
         let directory = tempfile::Builder::new()
             .prefix("ripht-php-probe-")
             .tempdir()
             .map_err(|source| StaticPhpCliPrefixError::RuntimeProbeIo { source })?;
-        let path = directory.path().join("php");
+        let path = directory.path().join(file_name);
         let sha256 = copy_verified_executable(source, &path)?;
         if expected_sha256.is_some_and(|expected| expected != sha256) {
             return Err(StaticPhpCliPrefixError::IdentityMismatch {
@@ -4014,6 +4142,56 @@ mod activation_tests {
     }
 
     #[test]
+    fn staged_prefix_copy_retains_file_permissions_under_a_restrictive_umask() {
+        const CHILD: &str = "RIPHT_TEST_STAGED_COPY_UMASK";
+
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new("/bin/sh")
+                .args(["-c", "umask 077; exec \"$@\"", "sh"])
+                .arg(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "spc_prefix::activation_tests::staged_prefix_copy_retains_file_permissions_under_a_restrictive_umask",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+
+            assert!(
+                output.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return;
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let staged = temp.path().join("staged");
+        let destination = temp.path().join("copy");
+
+        fs::create_dir(&staged).unwrap();
+        fs::write(staged.join("php"), b"executable bytes").unwrap();
+        fs::set_permissions(staged.join("php"), fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            fs::metadata(&staged).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+
+        copy_staged_prefix(&staged, &destination).unwrap();
+
+        assert_eq!(
+            fs::metadata(destination.join("php"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
+    }
+
+    #[test]
     fn source_target_change_after_read_is_rejected() {
         let root = tempfile::tempdir().unwrap();
         let target = root.path().join("target");
@@ -4027,6 +4205,7 @@ mod activation_tests {
             &target,
             &destination,
             None,
+            PrefixCopyMode::ProviderOutput,
             || fs::write(&target, b"replacement").unwrap(),
         );
 

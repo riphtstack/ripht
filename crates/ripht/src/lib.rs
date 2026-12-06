@@ -442,7 +442,9 @@ pub mod advanced {
         };
 
         #[cfg(all(feature = "build", unix))]
-        pub use ripht_build::{RuntimeAssemblyError, RuntimeBuildError, RuntimeGenerationBuild};
+        pub use ripht_build::{
+            RuntimeAssemblyError, RuntimeBuildError, RuntimeGenerationBuild, RuntimeGenerationTree,
+        };
 
         #[cfg(feature = "build")]
         pub use ripht_build::{

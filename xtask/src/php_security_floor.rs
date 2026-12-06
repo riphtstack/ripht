@@ -260,13 +260,15 @@ f\trefs/tags/php-8.6.0-dev
 
     #[test]
     fn a_newer_release_than_the_floor_or_a_pin_is_a_problem() {
+        let floor = security_floor("8.5").unwrap();
         let pins = vec![
-            (PathBuf::from("a.yml"), "8.5.12".to_string()),
-            (PathBuf::from("b.yml"), "8.4.27".to_string()),
+            (PathBuf::from("a.yml"), floor.to_string()),
+            (PathBuf::from("b.yml"), "8.4.28".to_string()),
         ];
-        assert!(branch_problems("8.5", release("8.5.12"), &pins).is_empty());
+        assert!(branch_problems("8.5", floor, &pins).is_empty());
 
-        let problems = branch_problems("8.5", release("8.5.13"), &pins);
+        let next_patch = floor.version_id() % 100 + 1;
+        let problems = branch_problems("8.5", release(&format!("8.5.{next_patch}")), &pins);
         assert_eq!(problems.len(), 2, "{problems:?}");
         assert!(problems[0].starts_with("RIPHT_PHP_SECURITY_FLOOR_STALE"));
         assert!(problems[1].starts_with("RIPHT_PHP_PIN_STALE: a.yml"));

@@ -5,7 +5,7 @@ Usage: ripht runtime [OPTIONS] [COMMAND]
 Commands:
   list      List the runtime generations in the store
   install   Publish a prebuilt runtime generation without selecting it
-  build     Build a runtime generation from a recipe and a finished provider run
+  build     Build a runtime generation from a staged prefix or finished provider run
   use       Point `current` at a runtime generation
   show      Show one runtime generation, by default the current one
   gc        Delete every generation that is neither current nor in use

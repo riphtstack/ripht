@@ -23,7 +23,7 @@ fn recipe(version: &str) -> String {
 fn craft_prints_the_manifest_for_a_patched_recipe() {
     let root = tempdir().unwrap();
     let path = root.path().join("recipe.json");
-    std::fs::write(&path, recipe("8.5.12")).unwrap();
+    std::fs::write(&path, recipe("8.5.13")).unwrap();
 
     let output = Command::new(env!("CARGO_BIN_EXE_ripht-prefix"))
         .args(["craft", "--recipe"])
@@ -39,14 +39,14 @@ fn craft_prints_the_manifest_for_a_patched_recipe() {
         String::from_utf8_lossy(&output.stderr)
     );
     let craft = String::from_utf8(output.stdout).unwrap();
-    assert!(craft.starts_with("php-version: \"8.5.12\"\n"), "{craft}");
+    assert!(craft.starts_with("php-version: \"8.5.13\"\n"), "{craft}");
 }
 
 #[test]
 fn an_unpatched_recipe_is_refused_naming_the_floor() {
     let root = tempdir().unwrap();
     let path = root.path().join("recipe.json");
-    let json = recipe("8.5.12").replace("\"8.5.12\"", "\"8.5.10\"");
+    let json = recipe("8.5.13").replace("\"8.5.13\"", "\"8.5.10\"");
     std::fs::write(&path, json).unwrap();
 
     let output = Command::new(env!("CARGO_BIN_EXE_ripht-prefix"))
@@ -70,7 +70,7 @@ fn craft_stages_a_source_given_as_name_and_path() {
     let archive = root.path().join("swoole.tar.gz");
     std::fs::write(&archive, b"swoole").unwrap();
     let json = RuntimeRecipe::builder(
-        "8.5.12",
+        "8.5.13",
         RuntimeTargetTriple::new("aarch64-apple-darwin").unwrap(),
         ExtensionInputs::new().resolve().unwrap(),
     )
@@ -126,7 +126,7 @@ fn craft_stages_a_source_given_as_name_and_path() {
 fn stage(target: &str, sdk: Option<&std::path::Path>) -> (bool, String) {
     let root = tempdir().unwrap();
     let json = RuntimeRecipe::builder(
-        "8.5.12",
+        "8.5.13",
         RuntimeTargetTriple::new(target).unwrap(),
         ExtensionInputs::new().resolve().unwrap(),
     )

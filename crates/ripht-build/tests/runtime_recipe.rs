@@ -5,7 +5,7 @@ use ripht_runtime_manifest::{ExtensionInputs, RuntimeTargetTriple};
 
 fn recipe() -> RuntimeRecipe {
     RuntimeRecipe::builder(
-        "8.5.12",
+        "8.5.13",
         RuntimeTargetTriple::new("aarch64-apple-darwin").unwrap(),
         ExtensionInputs {
             baseline: vec!["swoole".to_string(), "pdo_mysql".to_string()],
@@ -36,7 +36,7 @@ fn recipe() -> RuntimeRecipe {
 fn recipe_is_canonical_and_has_a_stable_identity() {
     let first = recipe();
     let second = RuntimeRecipe::builder(
-        "8.5.12",
+        "8.5.13",
         RuntimeTargetTriple::new("aarch64-apple-darwin").unwrap(),
         first.extensions().clone(),
     )
@@ -70,7 +70,7 @@ fn recipe_is_canonical_and_has_a_stable_identity() {
     );
     let expected = r#"{
   "schema_version": 1,
-  "php_version": "8.5.12",
+  "php_version": "8.5.13",
   "target": {
     "triple": "aarch64-apple-darwin"
   },
@@ -124,7 +124,7 @@ fn recipe_is_canonical_and_has_a_stable_identity() {
     assert_eq!(first.to_json().unwrap(), expected);
     assert_eq!(
         first.sha256().unwrap(),
-        "933019d82ed07b25a9045a41c7bbf89c47866fa707c75dc47c20093a6df0bca8",
+        "40d0f1eb465563ccb92142489a21d6ad19745ef081d05a6f52eea02dfdd97dde",
     );
 }
 
@@ -153,7 +153,7 @@ fn recipe_rejects_unknown_fields() {
 #[test]
 fn malformed_or_noncanonical_recipe_is_refused() {
     let missing_sapi = RuntimeRecipe::builder(
-        "8.5.12",
+        "8.5.13",
         RuntimeTargetTriple::new("x86_64-unknown-linux-musl").unwrap(),
         ExtensionInputs::new().resolve().unwrap(),
     )
@@ -177,7 +177,7 @@ fn malformed_or_noncanonical_recipe_is_refused() {
         "https://example.com/source\nheader",
     ] {
         let error = RuntimeRecipe::builder(
-            "8.5.12",
+            "8.5.13",
             RuntimeTargetTriple::new("x86_64-unknown-linux-musl").unwrap(),
             ExtensionInputs::new().resolve().unwrap(),
         )
@@ -187,7 +187,7 @@ fn malformed_or_noncanonical_recipe_is_refused() {
         assert!(matches!(error, RuntimeRecipeError::InvalidValue { .. }));
     }
 
-    for version in ["8.6.0RC7", "8.6.0RC10", "8.6.0", "8.5.12"] {
+    for version in ["8.6.0", "8.6.1", "8.5.13"] {
         assert!(
             RuntimeRecipe::builder(
                 version,
@@ -210,8 +210,8 @@ fn malformed_or_noncanonical_recipe_is_refused() {
         "8.6.0dev",
         "8.5",
         "8.5.x",
-        "8.5.12-rc1",
-        "08.5.12",
+        "8.5.13-rc1",
+        "08.5.13",
         "8.05.10",
         "8.5.010",
     ] {
@@ -230,7 +230,7 @@ fn malformed_or_noncanonical_recipe_is_refused() {
     }
 
     let error = RuntimeRecipe::builder(
-        "8.5.12",
+        "8.5.13",
         RuntimeTargetTriple::new("x86_64-unknown-linux-musl").unwrap(),
         ExtensionInputs::new().resolve().unwrap(),
     )
@@ -264,7 +264,7 @@ fn unpatched_or_unsupported_php_releases_are_refused() {
             "{version}: {error}"
         );
     }
-    for version in ["8.4.27", "8.5.12", "8.6.0RC7"] {
+    for version in ["8.4.28", "8.5.13", "8.6.0"] {
         RuntimeRecipe::builder(
             version,
             RuntimeTargetTriple::new("x86_64-unknown-linux-musl").unwrap(),
@@ -303,8 +303,8 @@ fn recipe_json_rejects_prior_schema_and_duplicate_keys() {
     }
 
     let duplicate_top_level = recipe().to_json().unwrap().replacen(
-        "\"php_version\": \"8.5.12\",",
-        "\"php_version\": \"8.5.12\",\n  \"php_version\": \"8.5.12\",",
+        "\"php_version\": \"8.5.13\",",
+        "\"php_version\": \"8.5.13\",\n  \"php_version\": \"8.5.13\",",
         1,
     );
     assert!(matches!(
@@ -326,7 +326,7 @@ fn recipe_json_rejects_prior_schema_and_duplicate_keys() {
 #[test]
 fn builder_rejects_duplicate_single_value_settings() {
     let builder = RuntimeRecipe::builder(
-        "8.5.12",
+        "8.5.13",
         RuntimeTargetTriple::new("aarch64-apple-darwin").unwrap(),
         ExtensionInputs::new().resolve().unwrap(),
     )
@@ -341,7 +341,7 @@ fn builder_rejects_duplicate_single_value_settings() {
     ));
 
     let builder = RuntimeRecipe::builder(
-        "8.5.12",
+        "8.5.13",
         RuntimeTargetTriple::new("aarch64-apple-darwin").unwrap(),
         ExtensionInputs::new().resolve().unwrap(),
     )
@@ -362,7 +362,7 @@ fn builder_rejects_duplicate_single_value_settings() {
 fn target_environment_is_part_of_recipe_identity() {
     let extensions = ExtensionInputs::new().resolve().unwrap();
     let gnu = RuntimeRecipe::builder(
-        "8.5.12",
+        "8.5.13",
         RuntimeTargetTriple::new("x86_64-unknown-linux-gnu").unwrap(),
         extensions.clone(),
     )
@@ -370,7 +370,7 @@ fn target_environment_is_part_of_recipe_identity() {
     .build()
     .unwrap();
     let musl = RuntimeRecipe::builder(
-        "8.5.12",
+        "8.5.13",
         RuntimeTargetTriple::new("x86_64-unknown-linux-musl").unwrap(),
         extensions,
     )

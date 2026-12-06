@@ -23,7 +23,7 @@ mod support;
 
 use support::{TempDirectory, tempdir};
 
-const PHP_VERSION: &str = "8.5.12";
+const PHP_VERSION: &str = "8.5.13";
 const PROVIDER_VERSION: &str = "3.0.0-alpha1+ripht.1";
 
 struct BuildFixture {
@@ -264,7 +264,7 @@ impl BuildFixture {
         let php = concat!(
             "#!/bin/sh\n",
             "printf '%s' ",
-            "'{\"php_version\":\"8.5.12\",\"sapi\":\"cli\",\"zts\":false,",
+            "'{\"php_version\":\"8.5.13\",\"sapi\":\"cli\",\"zts\":false,",
             "\"extensions\":[\"swoole\",\"Core\",\"date\",\"hash\",\"json\",",
             "\"lexbor\",\"pcre\",\"random\",\"Reflection\",\"SPL\",\"standard\",",
             "\"uri\",\"Zend OPcache\"]}'\n",
@@ -291,7 +291,7 @@ impl BuildFixture {
         .unwrap();
         fs::write(
             buildroot.join("include/php/main/php_version.h"),
-            format!("#define PHP_VERSION \"{PHP_VERSION}\"\n#define PHP_VERSION_ID 80512\n"),
+            format!("#define PHP_VERSION \"{PHP_VERSION}\"\n#define PHP_VERSION_ID 80513\n"),
         )
         .unwrap();
         for header in REQUIRED_PHP_HEADERS {

@@ -48,7 +48,7 @@ fn zlib_extensions() -> ripht_runtime_manifest::ResolvedExtensions {
 
 fn recipe(policy: PackageSourcePolicy) -> RuntimeRecipe {
     RuntimeRecipe::builder(
-        "8.5.12",
+        "8.5.13",
         RuntimeTargetTriple::new(host().0).unwrap(),
         zlib_extensions(),
     )
@@ -91,7 +91,7 @@ fn fixture_for_target(root: &Path, duplicate: bool, platform: &str, libc: Option
             "target": {"platform": platform, "libc": libc},
             "packages": packages,
             "targets": {"php": {
-                "version":"8.5.12",
+                "version":"8.5.13",
                 "thread-safety":"nts",
                 "sapis":["embed"],
                 "extensions": {
@@ -126,7 +126,7 @@ fn fixture_for_target(root: &Path, duplicate: bool, platform: &str, libc: Option
                 "source": {
                     "cache_type":"archive",
                     "filename":"php.tar.xz",
-                    "version":"8.5.12",
+                    "version":"8.5.13",
                     "config":{"domain":"https://www.php.net"},
                     "downloader":"StaticPHP\\Artifact\\Downloader\\Type\\PhpRelease"
                 },
@@ -172,7 +172,7 @@ fn linux_gnu_provider_output_validates_a_musl_runtime_recipe() {
     let workspace = tempdir().unwrap();
     fixture_for_target(workspace.path(), false, "linux-x86_64", Some("musl"));
     let recipe = RuntimeRecipe::builder(
-        "8.5.12",
+        "8.5.13",
         RuntimeTargetTriple::new("x86_64-unknown-linux-musl").unwrap(),
         zlib_extensions(),
     )
@@ -190,7 +190,7 @@ fn linux_gnu_provider_output_validates_a_musl_runtime_recipe() {
 fn a_linux_recipe_requires_the_libc_the_run_recorded() {
     let recipe = |triple: &str| {
         RuntimeRecipe::builder(
-            "8.5.12",
+            "8.5.13",
             RuntimeTargetTriple::new(triple).unwrap(),
             zlib_extensions(),
         )
@@ -233,7 +233,7 @@ fn output_uses_exact_manifest_artifacts_and_resolution_policy() {
             .unwrap();
 
     assert_eq!(output.provider_version(), "3.0.0-alpha1");
-    assert_eq!(output.php_version(), "8.5.12");
+    assert_eq!(output.php_version(), "8.5.13");
     assert_eq!(
         output
             .resolved_extensions()
@@ -290,7 +290,7 @@ fn a_source_run_binds_its_output_to_the_named_source() {
         source_build_lock(&recipe, read(), pin("3.0.0-alpha2")),
         Err(ProviderOutputError::ProviderVersionMismatch { .. })
     ));
-    let other = RuntimeRecipe::builder("8.5.13", recipe.target().clone(), zlib_extensions())
+    let other = RuntimeRecipe::builder("8.5.14", recipe.target().clone(), zlib_extensions())
         .sapi(BuildSapi::Embed)
         .build()
         .unwrap();
@@ -359,7 +359,7 @@ fn source_override_restores_declared_provenance_after_local_staging() {
     fixture(workspace.path(), false);
     let source = b"zlib source";
     let recipe = RuntimeRecipe::builder(
-        "8.5.12",
+        "8.5.13",
         RuntimeTargetTriple::new(host().0).unwrap(),
         zlib_extensions(),
     )
@@ -431,7 +431,7 @@ fn output_requires_every_recipe_selection() {
     let workspace = tempdir().unwrap();
     fixture(workspace.path(), false);
     let recipe = RuntimeRecipe::builder(
-        "8.5.12",
+        "8.5.13",
         RuntimeTargetTriple::new(host().0).unwrap(),
         zlib_extensions(),
     )
@@ -501,7 +501,7 @@ fn output_accepts_and_records_implicit_static_dependencies() {
     )
     .unwrap();
     let selected_recipe = RuntimeRecipe::builder(
-        "8.5.12",
+        "8.5.13",
         RuntimeTargetTriple::new(host().0).unwrap(),
         ExtensionInputs {
             baseline: vec!["zlib".into()],

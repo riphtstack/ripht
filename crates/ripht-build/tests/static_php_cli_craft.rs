@@ -9,7 +9,7 @@ use tempfile::tempdir;
 
 fn builder() -> ripht_build::RuntimeRecipeBuilder {
     RuntimeRecipe::builder(
-        "8.5.12",
+        "8.5.13",
         RuntimeTargetTriple::new("aarch64-apple-darwin").unwrap(),
         ExtensionInputs::new().resolve().unwrap(),
     )
@@ -26,7 +26,7 @@ fn a_recipe_without_overrides_renders_its_pinned_release() {
     )
     .unwrap();
 
-    assert!(craft.starts_with("php-version: \"8.5.12\"\n"), "{craft}");
+    assert!(craft.starts_with("php-version: \"8.5.13\"\n"), "{craft}");
     assert!(craft.contains("sapi:\n  - \"embed\"\n"), "{craft}");
     assert!(!craft.contains("custom-url"), "{craft}");
     assert_eq!(fs::read_dir(staging.path()).unwrap().count(), 0);
