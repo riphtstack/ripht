@@ -38,14 +38,34 @@ const RUNTIME_NOTICES_DIRECTORY: &str = "notices";
 const STATIC_PHP_LIBRARY: &str = "lib/libphp.a";
 const PHP_INCLUDE_DIRS: &[&str] = &["include/php", "php"];
 
-fn compatible_runtime_target_triple() -> Result<&'static str, RuntimeBundleError> {
-    match (std::env::consts::ARCH, std::env::consts::OS) {
-        ("aarch64", "macos") => Ok("aarch64-apple-darwin"),
-        ("x86_64", "macos") => Ok("x86_64-apple-darwin"),
-        ("aarch64", "linux") => Ok("aarch64-unknown-linux-musl"),
-        ("x86_64", "linux") => Ok("x86_64-unknown-linux-musl"),
-        (arch, os) => Err(RuntimeBundleError::UnsupportedHost { arch, os }),
+fn validate_runtime_target(actual: &str) -> Result<(), RuntimeBundleError> {
+    let (expected, compatible) = match (
+        std::env::consts::ARCH,
+        std::env::consts::OS,
+        cfg!(target_env = "gnu"),
+    ) {
+        ("aarch64", "macos", _) => ("aarch64-apple-darwin", None),
+        ("x86_64", "macos", _) => ("x86_64-apple-darwin", None),
+        ("aarch64", "linux", true) => (
+            "aarch64-unknown-linux-gnu",
+            Some("aarch64-unknown-linux-musl"),
+        ),
+        ("x86_64", "linux", true) => (
+            "x86_64-unknown-linux-gnu",
+            Some("x86_64-unknown-linux-musl"),
+        ),
+        ("aarch64", "linux", false) => ("aarch64-unknown-linux-musl", None),
+        ("x86_64", "linux", false) => ("x86_64-unknown-linux-musl", None),
+        (arch, os, _) => return Err(RuntimeBundleError::UnsupportedHost { arch, os }),
+    };
+    if actual == expected || compatible == Some(actual) {
+        return Ok(());
     }
+
+    Err(RuntimeBundleError::TargetMismatch {
+        expected,
+        actual: actual.to_string(),
+    })
 }
 
 /// A validated, immutable PHP runtime generation.
@@ -193,13 +213,7 @@ impl RuntimeBundle {
         if self.metadata.thread_model() != ThreadModel::Nts {
             return Err(RuntimeBundleError::UnsupportedThreadModel);
         }
-        let expected_target = compatible_runtime_target_triple()?;
-        if self.metadata.target().triple() != expected_target {
-            return Err(RuntimeBundleError::TargetMismatch {
-                expected: expected_target,
-                actual: self.metadata.target().triple().to_string(),
-            });
-        }
+        validate_runtime_target(self.metadata.target().triple())?;
 
         let prefix = self.root.join(self.metadata.artifacts().prefix().as_str());
         let worker = self.root.join(self.metadata.artifacts().worker().as_str());

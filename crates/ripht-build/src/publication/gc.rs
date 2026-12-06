@@ -1,12 +1,9 @@
 //! Garbage collection: retire, thaw, delete.
 //!
 //! A frozen generation cannot be deleted in place, because its directories are
-//! read-only. Collection first renames a candidate to
-//! `generations/.retired-<id>-<n>` inside the writable `generations/` directory,
-//! then thaws the tree top-down (`u+w` on each directory), then deletes it
-//! bottom-up. The rename is in place because a cross-parent rename of a read-only
-//! directory fails with `EACCES` on macOS; nothing is ever moved under
-//! `transactions/`, because recovery treats every entry there as a publication.
+//! read-only. Collection makes the root writable for the rename to
+//! `generations/.retired-<id>-<n>`, then thaws the tree top-down and deletes it
+//! bottom-up. The rename stays inside `generations/`.
 //!
 //! The exclusive `flock` on the candidate's inode is taken before the rename and
 //! held until the delete finishes, so a lease cannot be acquired on a generation
@@ -15,8 +12,8 @@
 //!
 //! | crash point | state left |
 //! |---|---|
-//! | before the rename | frozen `generations/<id>`; nothing to finish |
-//! | after the rename | frozen `generations/.retired-<id>-<n>` |
+//! | before the rename | `generations/<id>` with a writable root |
+//! | after the rename | `generations/.retired-<id>-<n>` with a writable root |
 //! | after the thaw | writable `generations/.retired-<id>-<n>` |
 //! | during the delete | partly emptied `generations/.retired-<id>-<n>` |
 
@@ -53,10 +50,10 @@ const COLLECTION_DEPTH_LIMIT: usize = 512;
 /// A point in a collection where a test can interrupt it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum GcStep {
-    /// The candidate is locked and not yet renamed.
+    /// The candidate's root is writable and the original name still exists.
     BeforeRename,
 
-    /// The candidate is renamed and still frozen.
+    /// The candidate is renamed and its children are still frozen.
     AfterRename,
 
     /// The candidate's directories are writable.
@@ -270,15 +267,23 @@ fn collect_generation(
         return Ok(Collection::Retired);
     }
 
-    step(interrupt, GcStep::BeforeRename, &path)?;
-    verify_opened_directory(generations, name, &path, &directory, "generation directory")?;
-
     let retired_name = next_retired_name(generations, generations_path, id)?;
     let retired_path = generations_path.join(&retired_name);
+    verify_opened_directory(generations, name, &path, &directory, "generation directory")?;
 
-    generations
-        .rename(name, generations, &retired_name)
-        .map_err(|source| io_error("retire generation", &path, source))?;
+    let permissions = lock
+        .metadata()
+        .map_err(|source| io_error("inspect generation directory", &path, source))?
+        .permissions();
+    lock.set_permissions(fs::Permissions::from_mode(permissions.mode() | 0o200))
+        .map_err(|source| io_error("thaw generation root", &path, source))?;
+    step(interrupt, GcStep::BeforeRename, &path)?;
+
+    if let Err(source) = generations.rename(name, generations, &retired_name) {
+        lock.set_permissions(permissions)
+            .map_err(|source| io_error("restore generation permissions", &path, source))?;
+        return Err(io_error("retire generation", &path, source));
+    }
     sync_cap_directory(generations, generations_path)?;
     step(interrupt, GcStep::AfterRename, &retired_path)?;
 

@@ -89,7 +89,10 @@ jobs:
       - name: Assemble the matching runtime generation
         run: |
           store="$RUNNER_TEMP/release-runtime"
-          result=$(target/release/ripht runtime --runtime-store "$store" --json build --prefix-artifact "$RUNNER_TEMP/artifact" --worker target/release/ripht)
+          if ! result=$(target/release/ripht runtime --runtime-store "$store" --json build --prefix-artifact "$RUNNER_TEMP/artifact" --worker target/release/ripht); then
+            printf '%s\n' "$result" >&2
+            exit 1
+          fi
           generation=$(jq -er '.data.generation | select(type == "string" and test("^[0-9a-f]{64}$"))' <<< "$result")
           echo "RIPHT_RELEASE_GENERATION=$store/generations/$generation" >> "$GITHUB_ENV"
 

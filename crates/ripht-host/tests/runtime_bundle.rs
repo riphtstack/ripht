@@ -83,6 +83,18 @@ fn a_gnu_host_accepts_a_musl_runtime_generation() {
     );
 }
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn a_gnu_host_accepts_a_glibc_runtime_generation() {
+    let temp = tempdir().unwrap();
+    let target = support::provider_execution_target_triple();
+    support::write_bundle_for_target(temp.path(), &["swoole"], target);
+
+    let bundle = RuntimeBundle::load(temp.path()).unwrap();
+
+    assert_eq!(bundle.metadata().target().triple(), target);
+}
+
 #[test]
 fn rejects_a_build_lock_from_another_recipe() {
     let temp = tempdir().unwrap();

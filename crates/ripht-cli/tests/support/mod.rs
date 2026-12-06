@@ -232,7 +232,7 @@ pub fn json_report(output: &Output, command: &str, ok: bool) -> serde_json::Valu
     assert_eq!(report["schema"], "ripht.cli");
     assert_eq!(report["schema_version"], 1);
     assert_eq!(report["command"], command);
-    assert_eq!(report["ok"], ok);
+    assert_eq!(report["ok"], ok, "{report}");
     if ok {
         assert!(!report["data"].is_null());
         assert!(report["error"].is_null());

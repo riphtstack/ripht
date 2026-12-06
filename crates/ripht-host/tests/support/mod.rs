@@ -107,7 +107,8 @@ pub fn write_variant_bundle(root: &Path, variant: &str) {
     fs::write(root.join("variant"), variant).unwrap();
 }
 
-pub fn metadata(
+fn metadata(
+    target: RuntimeTargetTriple,
     build_lock_sha256: &str,
     link_plan_digest: &str,
     provider: &ProviderPin,
@@ -119,7 +120,7 @@ pub fn metadata(
         "8.5.13",
         RuntimeSapi::Embed,
         ThreadModel::Nts,
-        RuntimeTargetTriple::new(compatible_runtime_target_triple()).unwrap(),
+        target,
         extensions,
         RuntimeArtifacts::new("prefix", "worker", "php").unwrap(),
         RuntimeArtifactDigests::new(
@@ -244,6 +245,10 @@ pub fn write_swoole_free_bundle(root: &Path) {
 /// plan records the boost asm coroutine context exactly when `baseline` names
 /// swoole, as the static runtime builder does.
 pub fn write_bundle_with_baseline(root: &Path, baseline: &[&str]) {
+    write_bundle_for_target(root, baseline, compatible_runtime_target_triple());
+}
+
+pub fn write_bundle_for_target(root: &Path, baseline: &[&str], target: &str) {
     fs::create_dir_all(root.join("prefix/include/php/main")).unwrap();
     fs::create_dir_all(root.join("prefix/include/php/Zend")).unwrap();
     fs::create_dir_all(root.join("prefix/lib")).unwrap();
@@ -273,7 +278,7 @@ pub fn write_bundle_with_baseline(root: &Path, baseline: &[&str]) {
     }
     .resolve()
     .unwrap();
-    let runtime_target = RuntimeTargetTriple::new(compatible_runtime_target_triple()).unwrap();
+    let runtime_target = RuntimeTargetTriple::new(target).unwrap();
     let recipe = RuntimeRecipe::builder("8.5.13", runtime_target.clone(), extensions)
         .sapi(BuildSapi::Embed)
         .package_source_policy(PackageSourcePolicy::PreferBinary)
@@ -344,7 +349,13 @@ pub fn write_bundle_with_baseline(root: &Path, baseline: &[&str]) {
     )
     .unwrap();
     let link_plan_digest = format!("{:x}", Sha256::digest(fs::read(link_plan_path).unwrap()));
-    let runtime = metadata(&build_lock_sha256, &link_plan_digest, &provider, closure);
+    let runtime = metadata(
+        runtime_target,
+        &build_lock_sha256,
+        &link_plan_digest,
+        &provider,
+        closure,
+    );
     let notice = b"PHP fixture license\n";
     let notice_name = "php_LICENSE.txt";
     let licenses = RuntimeLicenseManifest::new(

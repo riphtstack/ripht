@@ -187,13 +187,25 @@ fn a_crash_at_each_retirement_step_leaves_a_state_the_next_collection_finishes()
 
         match step {
             GcStep::BeforeRename => {
-                assert!(generations.join(stale.as_str()).is_dir());
+                let generation = generations.join(stale.as_str());
+                assert_ne!(
+                    fs::metadata(&generation).unwrap().permissions().mode() & 0o200,
+                    0
+                );
                 assert!(!retired.exists());
             }
             GcStep::AfterRename => {
                 assert!(!generations.join(stale.as_str()).exists());
+                assert_ne!(
+                    fs::metadata(&retired).unwrap().permissions().mode() & 0o200,
+                    0
+                );
                 assert_eq!(
-                    fs::metadata(&retired).unwrap().permissions().mode() & 0o222,
+                    fs::metadata(retired.join("prefix"))
+                        .unwrap()
+                        .permissions()
+                        .mode()
+                        & 0o222,
                     0
                 );
             }
