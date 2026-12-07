@@ -91,6 +91,9 @@ pub(crate) struct CleanArgs {
 
 #[derive(Debug, Args)]
 pub(crate) struct SetupArgs {
+    /// Install Ripht and PHP from an unpacked release.
+    #[arg(long, value_name = "DIR")]
+    pub(crate) from: Option<PathBuf>,
     /// Directory that should receive the php command (defaults to ~/.ripht/bin).
     #[arg(long, value_name = "DIR")]
     pub(crate) bin: Option<PathBuf>,

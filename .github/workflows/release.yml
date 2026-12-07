@@ -159,5 +159,7 @@ jobs:
           done
           version="${TAG#v}"
           git archive --format=tar.gz --prefix="ripht-$version/" -o "out/ripht-$version-source.tar.gz" HEAD
+          sed "s/@RIPHT_RELEASE_TAG@/$TAG/" scripts/install.sh > out/install.sh
+          sh -n out/install.sh
           (cd out && sha256sum -- * > SHA256SUMS)
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --prerelease --verify-tag --title "ripht $TAG" --notes "Draft release for $TAG." out/*

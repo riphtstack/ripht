@@ -30,6 +30,7 @@ mod add;
 mod build;
 mod download;
 mod selection;
+mod setup;
 
 pub(crate) use build::build;
 
@@ -65,6 +66,9 @@ pub(crate) fn execute(
 }
 
 pub(crate) fn setup(args: SetupArgs) -> Result<(), Box<dyn Error>> {
+    if let Some(source) = args.from.as_deref() {
+        return setup::install(source, args.bin.as_deref(), args.json);
+    }
     let directory = match args.bin {
         Some(path) => path,
         None => ripht_home()

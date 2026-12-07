@@ -4,11 +4,12 @@
 ))]
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use ripht::execution::PHP_VERSION;
+use ripht::{advanced::build::RuntimeStore, build::RuntimeBuildName};
 
 mod support;
 
@@ -58,6 +59,58 @@ impl Release {
     fn run(&self, args: &[&str]) -> Output {
         self.run_as(&self.launcher, args)
     }
+}
+
+#[test]
+fn setup_installs_the_release_and_reuses_its_launcher() {
+    let release = Release::new(true);
+    let source = release.root.path().to_str().unwrap();
+    let setup = ["setup", "--from", source, "--json"];
+    let first = json_report(&release.run(&setup), "setup", true);
+    assert_eq!(first["data"]["managed_php"], true);
+    assert_eq!(first["data"]["selected"], true);
+    let bin = release.home.join(".ripht/bin");
+    let launcher = bin.join("ripht");
+    let php = bin.join("php");
+    let inode = fs::metadata(&launcher).unwrap().ino();
+    assert_eq!(fs::read_link(&php).unwrap(), Path::new("ripht"));
+    assert!(
+        String::from_utf8_lossy(&release.run_as(&php, &["-v"]).stdout)
+            .starts_with(&format!("PHP {PHP_VERSION}"))
+    );
+    let again = json_report(&release.run(&setup), "setup", true);
+    assert_eq!(again["data"]["selected"], false);
+    assert_eq!(fs::metadata(&launcher).unwrap().ino(), inode);
+}
+
+#[test]
+fn setup_keeps_the_selected_build_and_an_unmanaged_php_command() {
+    let release = Release::new(true);
+    assert!(release.run(&["ext", "list"]).status.success());
+    let home = release.home.join(".ripht");
+    let store =
+        RuntimeStore::open(home.join("builds"), |_: &Path| Ok::<(), std::io::Error>(())).unwrap();
+    let current = store.default_build().unwrap().unwrap();
+    let name = RuntimeBuildName::parse("project-php").unwrap();
+    store.name_generation(&name, &current.generation).unwrap();
+    store.select_named(&name, &current.generation).unwrap();
+
+    let bin = home.join("bin");
+    fs::create_dir(&bin).unwrap();
+    let php = bin.join("php");
+    fs::write(&php, b"unmanaged PHP").unwrap();
+    let args = [
+        "setup",
+        "--from",
+        release.root.path().to_str().unwrap(),
+        "--json",
+    ];
+    let setup = json_report(&release.run(&args), "setup", true);
+    assert_eq!(setup["data"]["managed_php"], false);
+    assert_eq!(setup["data"]["selected"], false);
+    assert_eq!(fs::read(&php).unwrap(), b"unmanaged PHP");
+    assert_eq!(store.default_build().unwrap().unwrap().name, name);
+    assert!(bin.join("ripht").is_file());
 }
 
 #[test]

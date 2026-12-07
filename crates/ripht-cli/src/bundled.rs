@@ -85,14 +85,12 @@ pub(crate) fn locate(executable: &Path) -> Result<Option<PathBuf>, Box<Problem>>
     Ok(Some(runtime))
 }
 
-pub(crate) fn verify(executable: &Path, runtime: &Path) -> Result<(), Box<Problem>> {
+pub(crate) fn verify(executable: &Path, runtime: &Path) -> Result<String, Box<Problem>> {
     let bundle = RuntimeBundle::load(runtime).map_err(|error| failure(&error))?;
     let metadata = bundle.metadata();
-    let mut digest = Sha256::new();
-    let mut launcher = File::open(executable).map_err(|error| failure(&error))?;
-    io::copy(&mut launcher, &mut digest).map_err(|error| failure(&error))?;
+    let digest = executable_digest(executable).map_err(|error| failure(&error))?;
     if metadata.php_version() != ripht::execution::PHP_VERSION
-        || metadata.artifact_digests().worker() != format!("{:x}", digest.finalize())
+        || metadata.artifact_digests().worker() != digest
     {
         return Err(Box::new(Problem::reported(
             "bundled_php_mismatch",
@@ -100,7 +98,13 @@ pub(crate) fn verify(executable: &Path, runtime: &Path) -> Result<(), Box<Proble
         )));
     }
 
-    Ok(())
+    Ok(digest)
+}
+
+pub(crate) fn executable_digest(executable: &Path) -> io::Result<String> {
+    let mut digest = Sha256::new();
+    io::copy(&mut File::open(executable)?, &mut digest)?;
+    Ok(format!("{:x}", digest.finalize()))
 }
 
 fn present(path: &Path) -> Result<bool, Box<Problem>> {
