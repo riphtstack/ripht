@@ -134,25 +134,38 @@ fn extension_list_renders_the_typed_records() {
 fn json_command_load_failures_use_the_versioned_error_envelope() {
     let temp = tempdir().unwrap();
     let missing_store = temp.path().join("runtime/missing");
+    let branch = ripht_runtime_manifest::PhpRelease::parse(PHP_VERSION)
+        .unwrap()
+        .branch();
 
-    let extension_output = Command::new(env!("CARGO_BIN_EXE_ripht"))
-        .args([
-            "ext",
-            "list",
-            "--json",
-            "--runtime-store",
-            missing_store.to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
+    let ext_list = || {
+        let mut command = support::ripht_command(temp.path());
+        command.args(["ext", "list", "--runtime-store"]);
+        command.arg(&missing_store);
+        command
+    };
+    let extension_output = ext_list().arg("--json").output().unwrap();
 
     assert!(!extension_output.status.success());
     let extension_report = json_report(&extension_output, "ext.list", false);
     assert!(extension_report["data"].is_null());
     assert_eq!(extension_report["error"]["code"], "runtime_load_failed");
-    let message = extension_report["error"]["message"].as_str().unwrap();
-    assert!(message.contains("ripht add"));
-    assert!(message.contains("ripht use"));
+    assert_eq!(
+        extension_report["error"]["message"],
+        "No PHP build is ready to use."
+    );
+    assert_eq!(
+        extension_report["error"]["next"],
+        serde_json::json!(["ripht", "use", branch])
+    );
+
+    let text = ext_list().output().unwrap();
+    assert!(!text.status.success());
+    assert!(text.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8(text.stderr).unwrap(),
+        format!("error: No PHP build is ready to use.\n  next: ripht use {branch}\n")
+    );
 }
 
 #[cfg(unix)]
@@ -205,8 +218,8 @@ fn doctor_human_failures_use_stderr_without_profile_stdout() {
     assert!(!output.status.success());
     assert!(output.stdout.is_empty());
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("composer.lock is required"));
-    assert!(stderr.contains("runtime doctor found unsatisfied requirements"));
+    assert!(stderr.contains("Generate composer.lock"));
+    assert!(stderr.contains("ripht serve: PHP"));
     assert_eq!(stderr.matches("error:").count(), 1);
 }
 
@@ -245,6 +258,84 @@ fn doctor_json_executes_the_application_probe() {
     assert_eq!(report["data"]["application_probe"]["path"], "/");
     assert_eq!(report["data"]["application_probe"]["outcome"], "ok");
     assert_eq!(report["data"]["application_probe"]["status"], 200);
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_reports_cargo_config_and_checks_exact_php_builds() {
+    use ripht::build::RuntimeBuildName;
+    use std::path::Path;
+    use support::{
+        install_unselected_generation, open_store, provider_execution_target_triple, ripht_command,
+        write_bundle_with_worker_binary_for_target,
+    };
+
+    let temp = tempdir().unwrap();
+    let app = temp.path().join("app");
+    let store = temp.path().join("php-builds");
+    let bundle = |root: &Path, variant| {
+        write_bundle_with_worker_binary_for_target(
+            root,
+            Path::new(env!("CARGO_BIN_EXE_ripht")),
+            PHP_VERSION,
+            provider_execution_target_triple(),
+        );
+        fs::write(root.join("variant"), variant).unwrap();
+    };
+    let first = install_current_generation(&store, |root| bundle(root, "cedar"));
+    let second = install_unselected_generation(&store, |root| bundle(root, "maple"));
+    let typed_store = open_store(&store).unwrap();
+    typed_store
+        .name_generation(&RuntimeBuildName::parse("cedar").unwrap(), &first)
+        .unwrap();
+
+    fs::create_dir_all(app.join(".cargo")).unwrap();
+    fs::create_dir_all(app.join("public")).unwrap();
+    fs::write(app.join("public/index.php"), "<?php echo 'ok';").unwrap();
+    fs::write(app.join("Cargo.toml"), "[workspace]\n").unwrap();
+    fs::write(
+        app.join("ripht.toml"),
+        "[runtime]\nstore = \"../php-builds\"\n[php]\nbuild = \"cedar\"\n",
+    )
+    .unwrap();
+    let projection = app.join(".cargo/config.toml");
+    fs::write(
+        &projection,
+        "[env]\nRIPHT_PHP_PROJECT = { value = \"ripht.toml\", relative = true }\n",
+    )
+    .unwrap();
+
+    let doctor = || {
+        ripht_command(temp.path())
+            .env_remove("RIPHT_PHP_SAPI_PREFIX")
+            .env_remove("RIPHT_PHP_PROJECT")
+            .args(["doctor", "--json"])
+            .arg(&app)
+            .output()
+            .unwrap()
+    };
+    let ok = json_report(&doctor(), "doctor", true);
+    let choices = &ok["data"]["builds"];
+    assert_eq!(choices["agreement"], "match");
+    assert_eq!(choices["cargo"]["source"], "from .cargo/config.toml");
+    for name in ["run", "serve", "cargo"] {
+        assert_eq!(choices[name]["php_version"], PHP_VERSION);
+        assert_eq!(choices[name]["generation"], first.as_str());
+    }
+
+    fs::write(&projection, format!(
+        "[env]\nRIPHT_PHP_BUILD = \"{second}\"\nRIPHT_PHP_PROJECT = {{ value = \"ripht.toml\", relative = true }}\n"
+    )).unwrap();
+    let refused = json_report(&doctor(), "doctor", false);
+    assert_eq!(refused["data"]["builds"]["agreement"], "different");
+    assert_eq!(
+        refused["data"]["builds"]["cargo"]["php_version"],
+        PHP_VERSION
+    );
+    assert_eq!(
+        refused["data"]["builds"]["cargo"]["generation"],
+        second.as_str()
+    );
 }
 
 #[cfg(unix)]
@@ -328,7 +419,7 @@ fn unknown_config_key_fails_before_runtime_loading_without_echoing_its_value() {
 
     assert!(!output.status.success());
     let report = json_report(&output, "builds", false);
-    assert_eq!(report["error"]["code"], "config_invalid");
+    assert_eq!(report["error"]["code"], "config_key_unknown");
     assert_eq!(report["error"]["phase"], "config");
     assert!(!String::from_utf8_lossy(&output.stdout).contains("private-config-value-48291"));
 }
@@ -585,7 +676,7 @@ fn serve_json_redacts_external_composer_diagnostics() {
     let composer = temp.path().join("composer");
     fs::write(
         &composer,
-        "#!/bin/sh\nprintf 'password=secret-composer-value\\n' >&2\nexit 1\n",
+        "#!/bin/sh\nprintf '  password=secret-composer-value\\nmissing ext-curl  \\n' >&2\nexit 1\n",
     )
     .unwrap();
     let mut permissions = fs::metadata(&composer).unwrap().permissions();
@@ -619,7 +710,37 @@ fn serve_json_redacts_external_composer_diagnostics() {
         event["error"]
             .as_str()
             .unwrap()
-            .contains("stderr_truncated=false")
+            .contains("did not pass the Composer requirements check")
+    );
+    let checked = Command::new(env!("CARGO_BIN_EXE_ripht"))
+        .args([
+            "ext",
+            "check",
+            "--json",
+            "--runtime-store",
+            store.to_str().unwrap(),
+            "--app",
+            app.to_str().unwrap(),
+            "--composer-bin",
+            composer.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    let report = json_report(&checked, "ext.check", false);
+    assert_eq!(report["error"]["source"], "composer");
+    assert_eq!(
+        report["error"]["detail"],
+        "  password=secret-composer-value\nmissing ext-curl  \n"
+    );
+    assert_eq!(
+        report["error"]["next"],
+        serde_json::json!([
+            "ripht",
+            "ext",
+            "check",
+            "--app",
+            app.canonicalize().unwrap()
+        ])
     );
 }
 
@@ -648,7 +769,6 @@ fn serve_rejects_a_missing_lock_before_binding() {
 
     assert!(!output.status.success());
     assert!(output.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("lock=missing"));
     assert!(String::from_utf8_lossy(&output.stderr).contains("Generate composer.lock"));
     assert!(!String::from_utf8_lossy(&output.stderr).contains("listening"));
 
@@ -671,7 +791,12 @@ fn serve_rejects_a_missing_lock_before_binding() {
     assert_eq!(event["event"], "server.error");
     assert_eq!(event["error_code"], "serve_failed");
     assert_eq!(event["reason_code"], "composer_lock_missing");
-    assert!(event["error"].as_str().unwrap().contains("lock=missing"));
+    assert!(
+        event["error"]
+            .as_str()
+            .unwrap()
+            .contains("Generate composer.lock")
+    );
 }
 
 #[cfg(unix)]

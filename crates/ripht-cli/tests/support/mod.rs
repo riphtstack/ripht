@@ -270,35 +270,6 @@ pub fn json_report(output: &Output, command: &str, ok: bool) -> serde_json::Valu
     report
 }
 
-pub fn metadata(
-    php_version: &str,
-    build_lock_sha256: &str,
-    link_plan_digest: &str,
-    worker_digest: &str,
-    php_digest: &str,
-    provider: &ProviderPin,
-    extensions: BuiltExtensions,
-) -> RuntimeProfileMetadata {
-    RuntimeProfileMetadata::new(
-        "sha256:runtime",
-        build_lock_sha256,
-        php_version,
-        RuntimeSapi::Embed,
-        ThreadModel::Nts,
-        RuntimeTargetTriple::new(compatible_runtime_target_triple()).unwrap(),
-        extensions,
-        RuntimeArtifacts::new("prefix", "worker", "php").unwrap(),
-        RuntimeArtifactDigests::new(worker_digest, php_digest).unwrap(),
-        RuntimeProvenance::new(provider.provider())
-            .unwrap()
-            .with_provider_version(provider.version())
-            .unwrap()
-            .with_link_plan_digest(link_plan_digest)
-            .unwrap(),
-    )
-    .unwrap()
-}
-
 pub fn compatible_runtime_target_triple() -> &'static str {
     match (std::env::consts::ARCH, std::env::consts::OS) {
         ("aarch64", "macos") => "aarch64-apple-darwin",
@@ -446,16 +417,42 @@ pub fn write_bundle_with_extensions(
         "#!/bin/sh\n{marker_line}{trace_line}{trace_config}RIPHT_SMOKE_RUNTIME_FINGERPRINT=sha256:runtime RIPHT_SMOKE_RUNTIME_PHP_VERSION={PHP_VERSION} exec '{smoke_binary}' --worker normal\n"
     );
 
-    write_bundle_files(root, baseline, worker.as_bytes(), PHP_VERSION);
+    write_bundle_files(
+        root,
+        baseline,
+        worker.as_bytes(),
+        PHP_VERSION,
+        compatible_runtime_target_triple(),
+    );
 }
 
 /// Writes a bundle whose worker artifact is a copy of `worker`, the shape a
 /// runtime takes when `ripht` itself is its worker, recording `php_version`.
 pub fn write_bundle_with_worker_binary(root: &Path, worker: &Path, php_version: &str) {
-    write_bundle_files(root, &[], &fs::read(worker).unwrap(), php_version);
+    write_bundle_with_worker_binary_for_target(
+        root,
+        worker,
+        php_version,
+        compatible_runtime_target_triple(),
+    );
 }
 
-fn write_bundle_files(root: &Path, baseline: &[&str], worker: &[u8], php_version: &str) {
+pub fn write_bundle_with_worker_binary_for_target(
+    root: &Path,
+    worker: &Path,
+    php_version: &str,
+    target: &str,
+) {
+    write_bundle_files(root, &[], &fs::read(worker).unwrap(), php_version, target);
+}
+
+fn write_bundle_files(
+    root: &Path,
+    baseline: &[&str],
+    worker: &[u8],
+    php_version: &str,
+    target: &str,
+) {
     fs::create_dir_all(root.join("prefix/include/php/main")).unwrap();
     fs::create_dir_all(root.join("prefix/include/php/Zend")).unwrap();
     fs::create_dir_all(root.join("prefix/lib")).unwrap();
@@ -482,7 +479,7 @@ fn write_bundle_files(root: &Path, baseline: &[&str], worker: &[u8], php_version
     let archive = static_php_archive();
     fs::write(root.join("prefix/lib/libphp.a"), &archive).unwrap();
     let archive_digest = format!("{:x}", Sha256::digest(&archive));
-    let runtime_target = RuntimeTargetTriple::new(compatible_runtime_target_triple()).unwrap();
+    let runtime_target = RuntimeTargetTriple::new(target).unwrap();
     let recipe = RuntimeRecipe::builder(
         php_version,
         runtime_target.clone(),
@@ -589,15 +586,24 @@ exit "${RIPHT_TEST_PHP_EXIT:-0}"
         Sha256::digest(fs::read(root.join("worker")).unwrap())
     );
     let php_digest = format!("{:x}", Sha256::digest(fs::read(root.join("php")).unwrap()));
-    let runtime = metadata(
-        php_version,
+    let runtime = RuntimeProfileMetadata::new(
+        "sha256:runtime",
         &build_lock_sha256,
-        &link_plan_digest,
-        &worker_digest,
-        &php_digest,
-        &provider,
+        php_version,
+        RuntimeSapi::Embed,
+        ThreadModel::Nts,
+        runtime_target,
         closure,
-    );
+        RuntimeArtifacts::new("prefix", "worker", "php").unwrap(),
+        RuntimeArtifactDigests::new(&worker_digest, &php_digest).unwrap(),
+        RuntimeProvenance::new(provider.provider())
+            .unwrap()
+            .with_provider_version(provider.version())
+            .unwrap()
+            .with_link_plan_digest(&link_plan_digest)
+            .unwrap(),
+    )
+    .unwrap();
     let notice = b"PHP fixture license\n";
     let notice_name = "php_LICENSE.txt";
     let licenses = RuntimeLicenseManifest::new(

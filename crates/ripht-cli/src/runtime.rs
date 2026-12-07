@@ -19,10 +19,12 @@ use ripht::build::{
 use ripht::config::{ConfigOverrides, RiphtConfig};
 use serde::Serialize;
 
-use crate::host_commands::{resolve_php_config, ripht_home, runtime_store_path};
+use crate::host_commands::{
+    home_problem, resolve_php_config, ripht_home, runtime_store_path, settings_problem,
+};
 use crate::problem::{JsonProblem, Problem};
 use crate::runtime_args::{BuildOptions, SetupArgs};
-use crate::{JsonAlreadyRendered, command_error, emit_json_response};
+use crate::{JsonAlreadyRendered, command_error, emit_json_response, render_problem};
 
 mod add;
 mod download;
@@ -69,23 +71,20 @@ pub(crate) fn setup(args: SetupArgs) -> Result<(), Box<dyn Error>> {
                 })
             })
             .map_err(|error| {
-                command_error(
-                    args.json,
-                    "setup",
-                    "config_invalid",
-                    Some("config"),
-                    error.to_string(),
-                )
+                render_problem(args.json, "setup", Some("config"), home_problem(&error))
             })?
             .join("bin"),
     };
     std::fs::create_dir_all(&directory).map_err(|error| {
-        command_error(
+        render_problem(
             args.json,
             "setup",
-            "link_failed",
             Some("link"),
-            format!("Cannot create {}: {error}", directory.display()),
+            Problem::io(
+                "link_failed",
+                format!("Ripht couldn't create '{}'.", directory.display()),
+                &error,
+            ),
         )
     })?;
     link_php(args.json, "setup", &directory)
@@ -101,48 +100,50 @@ struct PhpLink {
 /// Makes `directory/php` a symlink to this binary. A link that already
 /// resolves to it is kept; any other file there is refused and left alone.
 fn link_php(json: bool, label: &'static str, directory: &Path) -> Result<(), Box<dyn Error>> {
-    let failed = |code, message: String| command_error(json, label, code, Some("link"), message);
+    let failed = |problem| render_problem(json, label, Some("link"), problem);
     let target = std::env::current_exe()
         .and_then(std::fs::canonicalize)
         .map_err(|error| {
-            failed(
+            failed(Problem::io(
                 "link_failed",
-                format!("cannot resolve this binary: {error}"),
-            )
+                "Ripht couldn't find its executable.",
+                &error,
+            ))
         })?;
     let link = std::path::absolute(directory.join("php")).map_err(|error| {
-        failed(
+        failed(Problem::io(
             "link_failed",
-            format!("cannot resolve {}: {error}", directory.display()),
-        )
+            format!("Ripht couldn't open '{}'.", directory.display()),
+            &error,
+        ))
     })?;
-
     let created = match std::fs::symlink_metadata(&link) {
         Ok(_) if std::fs::canonicalize(&link).is_ok_and(|resolved| resolved == target) => false,
         Ok(_) => {
-            return Err(failed(
+            return Err(failed(Problem::reported(
                 "link_exists",
                 format!(
-                    "{} exists and does not run {}",
-                    link.display(),
-                    target.display()
+                    "'{}' already runs another PHP. Choose a directory with --bin.",
+                    link.display()
                 ),
-            ));
+            )));
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             std::os::unix::fs::symlink(&target, &link).map_err(|error| {
-                failed(
+                failed(Problem::io(
                     "link_failed",
-                    format!("cannot link {}: {error}", link.display()),
-                )
+                    format!("Ripht couldn't create '{}'.", link.display()),
+                    &error,
+                ))
             })?;
             true
         }
         Err(error) => {
-            return Err(failed(
+            return Err(failed(Problem::io(
                 "link_failed",
-                format!("cannot read {}: {error}", link.display()),
-            ));
+                format!("Ripht couldn't read '{}'.", link.display()),
+                &error,
+            )));
         }
     };
 
@@ -176,14 +177,13 @@ impl Session {
         runtime_store: Option<PathBuf>,
         config_file: Option<&Path>,
     ) -> Result<Self, Box<dyn Error>> {
-        let invalid_config =
-            |message: String| command_error(json, label, "config_invalid", Some("config"), message);
+        let failed = |problem| render_problem(json, label, Some("config"), problem);
         let mut overrides = ConfigOverrides::default();
         overrides.runtime_store = runtime_store;
-        let config = resolve_php_config(config_file, overrides)
-            .map_err(|error| invalid_config(error.to_string()))?;
+        let config = resolve_php_config(Path::new("."), config_file, overrides)
+            .map_err(|error| failed(settings_problem(error.as_ref())))?;
         let store_path =
-            runtime_store_path(&config).map_err(|error| invalid_config(error.to_string()))?;
+            runtime_store_path(&config).map_err(|error| failed(home_problem(&error)))?;
         let validator: Validator = load_bundle;
         let store = RuntimeStore::open(&store_path, validator)
             .map_err(|error| store_failure(json, label, &error))?;
@@ -205,9 +205,16 @@ impl Session {
         command_error(self.json, self.label, code, phase, message)
     }
 
+    fn problem(&self, phase: Option<&'static str>, problem: Problem) -> Box<dyn Error> {
+        render_problem(self.json, self.label, phase, problem)
+    }
+
     fn parse_name(&self, name: &str) -> Result<RuntimeBuildName, Box<dyn Error>> {
         RuntimeBuildName::parse(name)
-            .map_err(|error| self.error("selector_invalid", None, error.to_string()))
+            .map_err(|error| self.problem(None,
+                Problem::reported("selector_invalid", format!("'{}' is not a valid PHP build name. Use up to 64 letters, numbers, dots, dashes or underscores.", name.escape_default()))
+                    .debug(error)
+            ))
     }
 
     fn fail(&self, error: &StoreError) -> Box<dyn Error> {
@@ -333,16 +340,6 @@ impl Session {
 
         self.render(&GcData::new(&report), &gc_text(&report), None)
     }
-
-    fn load_failure(&self, message: &str) -> Box<dyn Error> {
-        command_error(
-            self.json,
-            self.label,
-            "runtime_load_failed",
-            None,
-            message.to_owned(),
-        )
-    }
 }
 
 fn verification(verify: bool) -> RuntimeVerification {
@@ -363,7 +360,7 @@ fn failed_verification(entry: &RuntimeGenerationEntry) -> bool {
 
 /// Renders a store failure as the command's error, with its stable code.
 fn store_failure(json: bool, label: &'static str, error: &StoreError) -> Box<dyn Error> {
-    command_error(json, label, error.code(), None, error.to_string())
+    render_problem(json, label, None, Problem::store(error))
 }
 
 #[derive(Serialize)]
@@ -582,7 +579,7 @@ fn list_text(listing: &RuntimeStoreListing) -> String {
     }
 
     if listing.generations.is_empty() {
-        lines.push("no runtime generations".to_owned());
+        lines.push("No PHP builds installed.".to_owned());
     }
 
     for name in &listing.unrecognized {

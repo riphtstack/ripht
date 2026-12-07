@@ -257,7 +257,7 @@ async fn run_composer_with_timeout(
     };
     let (stdout, stderr) = join_capture_tasks(stdout_task, stderr_task).await?;
     let details = serde_json::from_slice(&stdout.bytes).ok();
-    let stderr_text = bounded_text(&stderr.bytes);
+    let stderr_text = String::from_utf8_lossy(&stderr.bytes);
     let exit_code = status.code();
 
     if !status.success() {
@@ -269,7 +269,7 @@ async fn run_composer_with_timeout(
             error: Some(if stderr_text.is_empty() {
                 format!("Composer exited with {status}")
             } else {
-                stderr_text
+                stderr_text.into_owned()
             }),
             exit_code,
             timed_out: false,
@@ -464,10 +464,6 @@ fn absolute_path(cwd: &Path, path: &Path) -> PathBuf {
     } else {
         cwd.join(path)
     }
-}
-
-fn bounded_text(bytes: &[u8]) -> String {
-    String::from_utf8_lossy(bytes).trim().to_string()
 }
 
 #[cfg(test)]

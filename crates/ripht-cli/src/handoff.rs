@@ -6,9 +6,9 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use clap::Parser;
-use ripht::advanced::build::{GenerationLease, RuntimeStore};
+use ripht::advanced::build::{GenerationLease, RuntimeStore, RuntimeStoreError};
 use ripht::build::{RuntimeBuildName, RuntimeGenerationId};
-use ripht::config::{ConfigError, ConfigOverrides, PhpSelection};
+use ripht::config::{ConfigOverrides, PhpSelection};
 
 use crate::host_commands::{resolve_config, resolve_php_config, runtime_store_path_if_available};
 use crate::{Cli, CommandKind, Problem, run};
@@ -84,7 +84,7 @@ pub(crate) fn enter(arguments: &[OsString]) -> Result<Option<Worker>, Box<Proble
             Err(_) => return Ok(None),
         }
     } else {
-        resolve_php_config(config_file, overrides)
+        resolve_php_config(Path::new("."), config_file, overrides)
             .map_err(|error| invalid_php_config(error.as_ref()))?
     };
     let selection = select_php(&config)?;
@@ -233,21 +233,7 @@ fn application(arguments: &[OsString]) -> Option<Startup> {
 }
 
 fn invalid_php_config(error: &(dyn std::error::Error + 'static)) -> Box<Problem> {
-    match error.downcast_ref::<ConfigError>() {
-        Some(ConfigError::MalformedFile { file, .. }) => Box::new(Problem::reported(
-            "config_toml_invalid",
-            format!("Ripht couldn't parse TOML in {}.", file.display()),
-        )),
-        Some(ConfigError::ReadFile { file, .. }) => Box::new(Problem::reported(
-            "config_file_unreadable",
-            format!("Ripht couldn't read {}.", file.display()),
-        )),
-        _ => Problem::with_debug(
-            "config_invalid",
-            "Ripht couldn't use the PHP configuration.",
-            error,
-        ),
-    }
+    Box::new(crate::host_commands::settings_problem(error))
 }
 
 fn worker_generation(executable: &Path) -> Option<(&Path, RuntimeGenerationId)> {
@@ -301,12 +287,8 @@ fn open_store(path: PathBuf) -> Result<Store, Box<Problem>> {
     .map_err(unavailable_build)
 }
 
-fn unavailable_build(error: impl std::error::Error) -> Box<Problem> {
-    Problem::with_debug(
-        "php_build_unavailable",
-        "Ripht couldn't open the selected PHP build.",
-        &error,
-    )
+fn unavailable_build(error: RuntimeStoreError<Infallible>) -> Box<Problem> {
+    Box::new(Problem::store(&error))
 }
 
 fn take_descriptor(child: bool) -> Option<OwnedFd> {

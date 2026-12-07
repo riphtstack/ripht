@@ -8,6 +8,7 @@
 
 mod build_contract;
 mod build_selection;
+pub mod cargo_selection;
 mod link_plan_gen;
 mod php_config;
 mod php_extension;

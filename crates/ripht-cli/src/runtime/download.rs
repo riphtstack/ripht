@@ -41,9 +41,12 @@ impl ReleaseSettings {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(settings),
             Err(error) => return Err(error),
         };
-        let config = contents
-            .parse::<DocumentMut>()
-            .map_err(|error| invalid(format!("Cannot read {}: {error}", path.display())))?;
+        let config = contents.parse::<DocumentMut>().map_err(|error| {
+            invalid(format!(
+                "Check the release settings in {}. {error}",
+                path.display()
+            ))
+        })?;
         if let Some(section) = config.get("release") {
             let section = section
                 .as_table_like()
@@ -115,21 +118,19 @@ impl Session {
             let executable = std::env::current_exe()
                 .and_then(|path| path.canonicalize())
                 .map_err(|error| {
-                    self.error(
-                        "php_executable_missing",
+                    self.problem(
                         Some("inputs"),
-                        format!("Ripht couldn't find its running executable. [os] {error}"),
+                        crate::problem::Problem::io(
+                            "php_executable_missing",
+                            "Ripht couldn't find its running executable.",
+                            &error,
+                        ),
                     )
                 })?;
-            let bundled_error = |error: &crate::problem::Problem| {
-                let problem = error.json();
-                self.error(problem.code, Some("inputs"), problem.message.into_owned())
-            };
-            if let Some(runtime) =
-                crate::bundled::locate(&executable).map_err(|error| bundled_error(&error))?
-            {
-                crate::bundled::verify(&executable, &runtime)
-                    .map_err(|error| bundled_error(&error))?;
+            let bundled_error =
+                |error: Box<crate::problem::Problem>| self.problem(Some("inputs"), *error);
+            if let Some(runtime) = crate::bundled::locate(&executable).map_err(bundled_error)? {
+                crate::bundled::verify(&executable, &runtime).map_err(bundled_error)?;
                 self.publish(&runtime, Some(linked))?;
                 return Ok(true);
             }
@@ -145,11 +146,17 @@ impl Session {
             )),
         };
         let fail = |error: io::Error| {
-            self.error(
-                "php_download_failed",
-                Some("download"),
-                format!("Ripht couldn't download PHP {name}. {error}"),
-            )
+            use crate::problem::{Problem, Source};
+            let code = "php_download_failed";
+            let what = format!("Ripht couldn't download PHP {name}.");
+            let problem = match error.kind() {
+                io::ErrorKind::InvalidData => Problem::reported(code, format!("{what} {error}")),
+                io::ErrorKind::NotFound if error.raw_os_error().is_none() => {
+                    Problem::reported(code, format!("{what} {error}"))
+                }
+                _ => Problem::reported(code, what).external(Source::Os, error),
+            };
+            self.problem(Some("download"), problem)
         };
         let home = crate::host_commands::ripht_home()
             .and_then(|home| {
@@ -379,10 +386,9 @@ fn fetch(url: &str, output: &mut impl Write, limit: u64, seconds: u32) -> io::Re
         diagnostics.rewind()?;
         let mut text = Vec::new();
         diagnostics.take(4096).read_to_end(&mut text)?;
-        return Err(io::Error::other(format!(
-            "[os] {}",
-            String::from_utf8_lossy(&text).trim_end()
-        )));
+        return Err(io::Error::other(
+            String::from_utf8_lossy(&text).into_owned(),
+        ));
     }
     Ok(())
 }

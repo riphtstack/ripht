@@ -15,6 +15,8 @@ use tempfile::NamedTempFile;
 use toml_edit::{DocumentMut, Item, Table, value};
 
 use super::{InstalledBuild, Session, StoreError};
+use crate::host_commands::bundle_problem;
+use crate::problem::{Problem, Source};
 
 mod cargo_project;
 
@@ -45,11 +47,14 @@ impl Session {
                 .map_err(|error| self.fail(&error))?,
             Err(error) => return Err(self.fail(&error)),
         };
-        let bundle = RuntimeBundle::load(lease.path())
-            .map_err(|error| self.load_failure(&error.to_string()))?;
+        let bundle = RuntimeBundle::load(lease.path()).map_err(|error| {
+            self.problem(
+                None,
+                bundle_problem(&error).with_code("runtime_load_failed"),
+            )
+        })?;
         let version = bundle.metadata().php_version();
-        probe_worker(&lease, version)
-            .map_err(|error| self.error("php_probe_failed", Some("probe"), error.to_string()))?;
+        probe_worker(&lease, version).map_err(|error| self.problem(Some("probe"), *error))?;
         let project = if global {
             None
         } else {
@@ -62,15 +67,26 @@ impl Session {
             } else {
                 name.as_str()
             };
-            cargo_project::reference(file)
-                .and_then(|()| set_project_build(file, pin))
-                .map_err(|error| {
-                    self.error(
+            cargo_project::reference(file).map_err(|error| {
+                self.problem(
+                    Some("config"),
+                    Problem::reported(
                         "config_write_failed",
-                        Some("config"),
-                        format!("Cannot write {}: {error}", file.display()),
+                        format!("Ripht couldn't connect Cargo to '{}'.", file.display()),
                     )
-                })?;
+                    .debug(error),
+                )
+            })?;
+            set_project_build(file, pin).map_err(|error| {
+                self.problem(
+                    Some("config"),
+                    Problem::io(
+                        "config_write_failed",
+                        format!("Ripht couldn't save '{}'.", file.display()),
+                        &error,
+                    ),
+                )
+            })?;
             default
         } else {
             Some(
@@ -159,8 +175,8 @@ impl Session {
 
     fn show_build(&self) -> Result<(), Box<dyn Error>> {
         let default = self.read_default()?;
-        let selected = crate::handoff::select_php(&self.config)
-            .map_err(|error| self.error("php_build_unavailable", None, error.to_string()))?;
+        let selected =
+            crate::handoff::select_php(&self.config).map_err(|error| self.problem(None, *error))?;
         let (lease, file, source) = match &selected {
             PhpSelection::Builtin { explicit } => (
                 None,
@@ -193,12 +209,33 @@ impl Session {
         let mut contents = String::new();
         File::open(lease.path().join("ripht-runtime.json"))
             .and_then(|file| file.take(LIMIT + 1).read_to_string(&mut contents))
-            .map_err(|error| self.load_failure(&error.to_string()))?;
+            .map_err(|error| {
+                self.problem(
+                    None,
+                    Problem::io(
+                        "runtime_load_failed",
+                        "Ripht couldn't read the PHP build information.",
+                        &error,
+                    ),
+                )
+            })?;
         if contents.len() as u64 > LIMIT {
-            return Err(self.load_failure("The PHP build report is too large."));
+            return Err(self.error(
+                "runtime_load_failed",
+                None,
+                "The PHP build report is too large.".to_owned(),
+            ));
         }
-        RuntimeProfileMetadata::from_json(&contents)
-            .map_err(|error| self.load_failure(&error.to_string()))
+        RuntimeProfileMetadata::from_json(&contents).map_err(|error| {
+            self.problem(
+                None,
+                Problem::reported(
+                    "runtime_load_failed",
+                    "The PHP build information is invalid.",
+                )
+                .debug(error),
+            )
+        })
     }
 
     fn render_selection(
@@ -332,17 +369,22 @@ fn write_project_document(
     Ok(())
 }
 
-fn probe_worker(lease: &GenerationLease, version: &str) -> Result<(), Box<dyn Error>> {
+fn probe_worker(lease: &GenerationLease, version: &str) -> Result<(), Box<Problem>> {
     let command = Command::new(lease.worker())
         .args(["run", "-n", "-r", "echo PHP_VERSION;"])
         .env("RIPHT_PHP_BUILD", "builtin")
         .timeout(Duration::from_secs(5))
         .timeout_grace(Duration::from_secs(1))
         .output_buffer(OutputBufferPolicy::unbounded().with_max_bytes(4096));
+    let code = "php_probe_failed";
+    let message = format!("Ripht couldn't start PHP {version}.");
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
-        .build()?;
-    let output = runtime.block_on(JobRunner::new().output_bytes(&command))?;
+        .build()
+        .map_err(|error| Box::new(Problem::io(code, message.clone(), &error)))?;
+    let output = runtime
+        .block_on(JobRunner::new().output_bytes(&command))
+        .map_err(|error| Box::new(Problem::reported(code, message.clone()).debug(error)))?;
     if output.outcome() == Outcome::Exited(0)
         && !output.truncated()
         && output.stdout() == version.as_bytes()
@@ -350,13 +392,9 @@ fn probe_worker(lease: &GenerationLease, version: &str) -> Result<(), Box<dyn Er
         return Ok(());
     }
     let stderr = output.stderr();
-    Err(if stderr.is_empty() {
-        format!(
-            "PHP {version} did not start as expected ({:?}).",
-            output.outcome()
-        )
-    } else {
-        format!("PHP {version} did not start as expected. [php] {stderr}")
+    let mut problem = Problem::reported(code, message).debug(format!("{:?}", output.outcome()));
+    if !stderr.is_empty() {
+        problem = problem.external(Source::Php, stderr);
     }
-    .into())
+    Err(Box::new(problem))
 }

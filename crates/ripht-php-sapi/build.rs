@@ -64,12 +64,12 @@
 //! libclang. `RIPHT_REQUIRE_BINDGEN=1` makes it fatal, for builds whose proof
 //! depends on the generated layouts.
 
-#[path = "build/selection.rs"]
-mod selection;
-
 use std::env;
 use std::path::{Path, PathBuf};
 
+use ripht_runtime_manifest::cargo_selection::{
+    self as selection, managed_php_prefix,
+};
 use ripht_runtime_manifest::{
     LINK_OWNER_ENV, LINK_PLAN, LinkPlanInput, PHP_8_5_VERSION_ID,
     PHP_8_6_VERSION_ID, PHP_CONFIG, PHP_PREFIX_ENV, PHP_VERSION_ENV,
@@ -300,8 +300,15 @@ fn find_php_prefix(
                 .flatten()
         });
     let explicit = explicit.or_else(|| {
-        selection::prefix(home.as_deref().map(Path::new))
-            .unwrap_or_else(|error| panic!("{error}"))
+        managed_php_prefix(
+            home.as_deref().map(Path::new),
+            |name| env::var_os(name),
+            |path| {
+                println!("cargo:rerun-if-changed={}", path.display());
+            },
+        )
+        .unwrap_or_else(|error| panic!("{error}"))
+        .map(|selection| selection.prefix)
     });
     let version = env::var_os(PHP_VERSION_ENV).map(|value| {
         value

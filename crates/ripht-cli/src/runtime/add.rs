@@ -11,6 +11,8 @@ use ripht::build::RuntimeBuildName;
 use tempfile::TempDir;
 
 use super::Session;
+use crate::host_commands::bundle_problem;
+use crate::problem::Problem;
 
 impl Session {
     pub(crate) fn add(&self, source: &Path, worker: Option<&Path>) -> Result<(), Box<dyn Error>> {
@@ -18,10 +20,9 @@ impl Session {
             let tree =
                 RuntimeGenerationTree::from_prefix_artifact(source, worker, &std::env::temp_dir())
                     .map_err(|error| {
-                        self.error(
-                            error.code(),
+                        self.problem(
                             Some("inputs"),
-                            format!("Cannot open {}: {error}", source.display()),
+                            Problem::from_library(&error).expect("registered PHP build error"),
                         )
                     })?;
             let (outcome, name) = self.publish(tree.path(), None)?;
@@ -52,11 +53,14 @@ impl Session {
     }
 
     fn archive_error(&self, path: &Path, error: io::Error) -> Box<dyn Error> {
-        self.error(
-            "runtime_load_failed",
-            Some("inputs"),
-            format!("Cannot read {}: {error}", path.display()),
-        )
+        let code = "runtime_load_failed";
+        let message = format!("Ripht couldn't open '{}' as a PHP build.", path.display());
+        let problem = if error.kind() == io::ErrorKind::InvalidData {
+            Problem::reported(code, message).debug(error)
+        } else {
+            Problem::io(code, message, &error)
+        };
+        self.problem(Some("inputs"), problem)
     }
 
     pub(super) fn publish(
@@ -64,8 +68,9 @@ impl Session {
         source: &Path,
         version: Option<&str>,
     ) -> Result<(RuntimePublicationOutcome, RuntimeBuildName), Box<dyn Error>> {
-        let bundle = RuntimeBundle::load(source)
-            .map_err(|error| self.error("runtime_invalid", None, error.to_string()))?;
+        let bundle = RuntimeBundle::load(source).map_err(|error| {
+            self.problem(None, bundle_problem(&error).with_code("runtime_invalid"))
+        })?;
         let actual = bundle.metadata().php_version();
         if let Some(expected) = version
             && expected != actual

@@ -162,7 +162,7 @@ fn a_verified_download_can_only_contain_safe_relative_paths() {
         failed["error"]["message"]
             .as_str()
             .unwrap()
-            .contains("invalid path")
+            .contains("as a PHP build")
     );
     assert_eq!(project.command(&["use"], true)["data"]["default"], EXISTING);
 }

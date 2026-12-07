@@ -325,6 +325,19 @@ fn main() -> ExitCode {
     let worker = match handoff::enter(&arguments) {
         Ok(worker) => worker,
         Err(problem) => {
+            if let Ok(Cli {
+                command: CommandKind::Doctor(args),
+                ..
+            }) = Cli::try_parse_from(&arguments)
+                && args.json
+            {
+                return exit_code(Err(render_problem(
+                    true,
+                    "doctor",
+                    Some("runtime"),
+                    problem.with_code("preflight_failed"),
+                )));
+            }
             problem.print_stderr();
             return ExitCode::FAILURE;
         }
@@ -585,14 +598,10 @@ fn run(cli: Cli, context: CommandContext<'_>) -> Result<ExitCode, Box<dyn Error>
             })
         }
         CommandKind::Setup(args) => runtime::setup(args).map(|()| ExitCode::SUCCESS),
-        CommandKind::App(command) => {
-            command
-                .execute()
-                .map(|()| ExitCode::SUCCESS)
-                .map_err(|error| {
-                    Box::<dyn Error>::from(Problem::reported("app_failed", error.to_string()))
-                })
-        }
+        CommandKind::App(command) => command
+            .execute()
+            .map(|()| ExitCode::SUCCESS)
+            .map_err(Box::<dyn Error>::from),
         CommandKind::Ext(args) => {
             host_commands::run_ext(args, config_file).map(|()| ExitCode::SUCCESS)
         }
@@ -683,15 +692,24 @@ fn command_error(
     phase: Option<&'static str>,
     message: String,
 ) -> Box<dyn Error> {
+    render_problem(json, command, phase, Problem::reported(code, message))
+}
+
+fn render_problem(
+    json: bool,
+    command: &'static str,
+    phase: Option<&'static str>,
+    problem: Problem,
+) -> Box<dyn Error> {
     if !json {
-        return Box::new(Problem::reported(code, message));
+        return Box::new(problem);
     }
 
     match emit_json_response(
         command,
         false,
         None::<()>,
-        Some(JsonProblem::reported(code, message, phase)),
+        Some(problem.json().phase(phase)),
     ) {
         Ok(()) => Box::new(JsonAlreadyRendered),
         Err(error) => error,

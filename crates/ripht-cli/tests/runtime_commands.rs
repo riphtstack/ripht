@@ -511,7 +511,7 @@ fn builds_reports_an_unreadable_working_directory_as_json() {
     assert_eq!(output.status.code(), Some(1));
     assert_eq!(
         json_report(&output, "builds", false)["error"]["code"],
-        "config_invalid"
+        "config_directory_unavailable"
     );
 }
 

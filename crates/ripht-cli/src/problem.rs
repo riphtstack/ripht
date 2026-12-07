@@ -14,36 +14,76 @@ use ripht::advanced::build::{
 };
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use ripht::advanced::runtime::RuntimeBundleError;
-use ripht::config::ConfigError;
+use ripht::config::{ConfigError, ConfigKey};
 
 use crate::Cli;
 
-const LIBRARY_CATALOG: &[(&[&str], &str)] = &[
-    (
-        ConfigError::ALL_CODES,
-        "Ripht couldn't use the application configuration.",
-    ),
+#[cfg(test)]
+const LIBRARY_CODES: &[&[&str]] = &[
+    ConfigError::ALL_CODES,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    (
-        RuntimeBundleError::ALL_CODES,
-        "Ripht couldn't load this PHP build.",
-    ),
+    RuntimeBundleError::ALL_CODES,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    (
-        RuntimeStoreError::<RuntimeBundleError>::ALL_CODES,
-        "Ripht couldn't use this PHP build.",
-    ),
+    RuntimeStoreError::<RuntimeBundleError>::ALL_CODES,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    (
-        RuntimeAssemblyError::ALL_CODES,
-        "Ripht couldn't finish building PHP.",
-    ),
+    RuntimeAssemblyError::ALL_CODES,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    RuntimePublicationStoreError::ALL_CODES,
 ];
 
 fn catalog_message(code: &str) -> Option<&'static str> {
-    LIBRARY_CATALOG
-        .iter()
-        .find_map(|(codes, message)| codes.contains(&code).then_some(*message))
+    Some(match code {
+        "config_directory_unavailable" => "Ripht couldn't open the working directory.",
+        "config_file_unreadable" => "Ripht couldn't read the project settings.",
+        "config_toml_invalid" => "The project settings contain invalid TOML.",
+        "config_key_unknown" => "The project settings contain an unknown setting.",
+        "config_section_invalid" => "A section of the project settings has the wrong format.",
+        "config_value_invalid" => "A project setting has an invalid value.",
+        "config_environment_duplicate" => "An environment setting was supplied twice.",
+        "config_front_controller_outside_public" => {
+            "The PHP entry script must be inside the public directory."
+        }
+        "config_scripts_conflict" => "Choose one PHP entry script.",
+        "config_path_not_portable" => "Use a relative UTF-8 path in the project settings.",
+        "runtime_file_unavailable" => "A file needed by the PHP build is missing or unreadable.",
+        "runtime_manifest_invalid" => "The PHP build information is missing or invalid.",
+        "runtime_identity_mismatch" | "runtime_tree_invalid" => {
+            "The PHP build files have changed or cannot be verified."
+        }
+        "runtime_licenses_invalid" | "license_invalid" => {
+            "The PHP build is missing valid license information."
+        }
+        "runtime_link_plan_invalid" | "prefix_invalid" => {
+            "The files needed to link PHP are missing or invalid."
+        }
+        "runtime_artifact_invalid" => "The PHP build contains a file Ripht can't use.",
+        "runtime_lease_failed" => "Ripht couldn't keep the PHP build open.",
+        "runtime_changed" | "build_changed" => "The PHP build changed while Ripht was opening it.",
+        "runtime_target_mismatch" => {
+            "This PHP build is for a different operating system or processor."
+        }
+        "runtime_host_unsupported" | "store_unsupported" => "Ripht can't use this PHP build here.",
+        "runtime_php_unsupported" => "This PHP build uses an unsupported PHP configuration.",
+        "runtime_worker_failed" | "worker_invalid" => {
+            "The executable for this PHP build could not start."
+        }
+        "build_is_default" => "Choose another default PHP build before removing this one.",
+        "build_name_reserved" => "Use a full PHP version or a custom name.",
+        "build_name_taken" => "That PHP build name is already in use.",
+        "build_name_version_mismatch" => "The build name and the PHP version must agree.",
+        "build_not_found" | "runtime_not_found" => "The requested PHP build is missing.",
+        "current_unusable" => "No PHP build is ready to use.",
+        "runtime_invalid" => "Ripht couldn't validate the PHP build.",
+        "runtime_not_ready" => "This PHP build is still being prepared or is incomplete.",
+        "selector_ambiguous" => "More than one PHP build matches that value.",
+        "selector_invalid" => "Enter a PHP version or a valid build name.",
+        "store_busy" => "This PHP build is in use. Try again after it has been released.",
+        "store_failed" => "Ripht couldn't read or save your PHP builds.",
+        "provider_output_invalid" => "The PHP build output is incomplete or invalid.",
+        "recipe_invalid" => "The PHP build settings are invalid.",
+        "runtime_build_failed" => "Ripht couldn't finish building PHP.",
+        _ => return None,
+    })
 }
 
 fn library_code(error: &(dyn Error + 'static)) -> Option<&'static str> {
@@ -117,6 +157,14 @@ impl Source {
 struct NextCommand(Vec<String>);
 
 impl NextCommand {
+    fn shell_text(&self) -> String {
+        self.0
+            .iter()
+            .map(|arg| shell_argument(arg))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
     fn help(arguments: &[OsString]) -> Self {
         let mut command = vec!["ripht".to_owned()];
         if let Ok(matches) = Cli::command()
@@ -153,6 +201,13 @@ pub(crate) struct JsonProblem<'a> {
     phase: Option<&'static str>,
     next: Option<&'a NextCommand>,
     detail: Option<&'a str>,
+}
+
+impl JsonProblem<'_> {
+    pub(crate) fn phase(mut self, phase: Option<&'static str>) -> Self {
+        self.phase = phase;
+        self
+    }
 }
 
 impl JsonProblem<'static> {
@@ -280,9 +335,99 @@ impl Problem {
 
     pub(crate) fn from_library(error: &(dyn Error + 'static)) -> Option<Self> {
         let code = library_code(error)?;
-        let mut problem = Self::reported(code, catalog_message(code)?);
-        problem.debug_detail = Some(error.to_string());
+        let mut problem = Self::reported(code, catalog_message(code)?).debug(error);
+        if let Some(error) = error.downcast_ref::<ConfigError>() {
+            problem = config_problem(error, problem);
+        }
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if let Some(error) = error.downcast_ref::<RuntimeStoreError<RuntimeBundleError>>() {
+            problem = Self::store(error);
+        }
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if let Some(bundle) = error.downcast_ref::<RuntimeBundleError>() {
+            match bundle {
+                RuntimeBundleError::Io { path, source } => {
+                    problem = Self::io(
+                        code,
+                        format!("Ripht couldn't read '{}'.", path.display()),
+                        source,
+                    );
+                }
+                RuntimeBundleError::Lease(source) => {
+                    problem = Self::store(source).with_code(code);
+                }
+                _ => {}
+            }
+        }
         Some(problem)
+    }
+
+    pub(crate) fn debug(mut self, error: impl fmt::Display) -> Self {
+        self.debug_detail = Some(error.to_string());
+        self
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn next(mut self, arguments: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.next = Some(NextCommand(arguments.into_iter().map(Into::into).collect()));
+        self
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn external(mut self, source: Source, detail: impl fmt::Display) -> Self {
+        self.source = source;
+        self.detail = Some(detail.to_string());
+        self
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn with_code(mut self, code: &'static str) -> Self {
+        self.code = code;
+        self
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn code(&self) -> &'static str {
+        self.code
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn store<E: Error + 'static>(error: &RuntimeStoreError<E>) -> Self {
+        let code = error.code();
+        let problem = Self::reported(
+            code,
+            catalog_message(code).expect("registered PHP build error"),
+        );
+        let problem = match error {
+            RuntimeStoreError::BuildNotFound { name } => {
+                Self::reported(code, format!("PHP build '{name}' is not installed."))
+                    .next(["ripht", "builds"])
+            }
+            RuntimeStoreError::NoCurrentGeneration
+            | RuntimeStoreError::CurrentUnusable { .. }
+            | RuntimeStoreError::GenerationMissing { .. } => problem.next(["ripht", "builds"]),
+            RuntimeStoreError::BuildChanged { name } => {
+                problem.next(["ripht", "use", name.as_str()])
+            }
+            RuntimeStoreError::BuildIsDefault { .. } => problem.next(["ripht", "use", "--global"]),
+            RuntimeStoreError::Storage(RuntimePublicationStoreError::Io { source, .. }) => {
+                problem.external(Source::Os, source)
+            }
+            RuntimeStoreError::Validation { source, .. } => {
+                Self::from_library(source).map_or(problem, |failure| failure.with_code(code))
+            }
+            _ => problem,
+        };
+        problem.debug(error)
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn io(
+        code: &'static str,
+        message: impl Into<Cow<'static, str>>,
+        error: &io::Error,
+    ) -> Self {
+        Self::reported(code, message).external(Source::Os, error)
     }
 
     pub(crate) fn unexplained(error: &dyn Error, strict: bool) -> Self {
@@ -291,6 +436,23 @@ impl Problem {
             Self::reported("internal_unexplained", "Ripht couldn't finish the command.");
         problem.debug_detail = Some(error.to_string());
         problem
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn log_message(&self) -> String {
+        let mut report = self.message().into_owned();
+        if let Some(detail) = self.detail(enabled("RIPHT_DEBUG")) {
+            if self.source == Source::Ripht {
+                report.push_str(&format!(" {detail}"));
+            } else {
+                report.push_str(&format!(" [{}] {detail}", self.source.tag()));
+            }
+        }
+        if let Some(next) = &self.next {
+            let command = next.shell_text();
+            report.push_str(&format!(" Next, run {command}."));
+        }
+        report.replace(['\r', '\n'], " ")
     }
 
     pub(crate) fn print_stderr(&self) {
@@ -334,10 +496,22 @@ impl Problem {
             }
         }
         if let Some(next) = &self.next {
-            writeln!(output, "  next: {}", next.0.join(" "))?;
+            let command = next.shell_text();
+            writeln!(output, "  next: {command}")?;
         }
         Ok(())
     }
+}
+
+fn shell_argument(value: &str) -> Cow<'_, str> {
+    if !value.is_empty()
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-_./=:".contains(&byte))
+    {
+        return Cow::Borrowed(value);
+    }
+    Cow::Owned(format!("'{}'", value.replace('\'', "'\\''")))
 }
 
 impl fmt::Display for Problem {
@@ -348,14 +522,52 @@ impl fmt::Display for Problem {
 
 impl Error for Problem {}
 
+fn config_problem(error: &ConfigError, mut problem: Problem) -> Problem {
+    use ConfigError::{InvalidSection, InvalidValue, MalformedFile, ReadFile, UnknownKey};
+    match error {
+        ReadFile { file, reason } => {
+            problem.what = format!("Ripht couldn't read '{}'.", file.display()).into();
+            problem.source = Source::Os;
+            problem.detail = Some(reason.to_string());
+        }
+        MalformedFile { file, location }
+        | UnknownKey { file, location }
+        | InvalidSection { file, location } => {
+            problem.why = Some(location.map_or_else(
+                || format!("Check '{}'.", file.display()),
+                |position| {
+                    format!(
+                        "Check '{}' at line {}, column {}.",
+                        file.display(),
+                        position.line,
+                        position.column
+                    )
+                },
+            ));
+        }
+        InvalidValue { key, site } => {
+            let setting = match key {
+                ConfigKey::Public => "the public directory",
+                ConfigKey::FrontController => "the PHP entry script",
+                ConfigKey::PhpBuild => "the PHP build name",
+                ConfigKey::RuntimeStore => "the directory for PHP builds",
+                ConfigKey::Address => "the listening address",
+                ConfigKey::Workers => "the number of PHP workers",
+                ConfigKey::TraceInclude | ConfigKey::TraceExclude => "the trace patterns",
+            };
+            problem.what = format!("Check {setting}.").into();
+            if let Some(file) = &site.file {
+                problem.why = Some(format!("See '{}'.", file.display()));
+            }
+        }
+        _ => {}
+    }
+    problem
+}
+
 impl From<ConfigError> for Box<Problem> {
     fn from(error: ConfigError) -> Self {
-        let mut problem = Problem::reported(
-            error.code(),
-            "Ripht couldn't use the application configuration.",
-        );
-        problem.debug_detail = Some(error.to_string());
-        Box::new(problem)
+        Box::new(Problem::from_library(&error).expect("registered project settings error"))
     }
 }
 
@@ -379,7 +591,7 @@ mod tests {
 
     #[test]
     fn library_codes_have_a_plain_message() {
-        for (codes, _) in LIBRARY_CATALOG {
+        for codes in LIBRARY_CODES {
             for code in *codes {
                 let message =
                     catalog_message(code).unwrap_or_else(|| panic!("missing message for {code}"));
@@ -394,10 +606,7 @@ mod tests {
         let error = ConfigError::ConflictingScripts;
         let classified = Problem::from_library(&error).unwrap();
         assert_eq!(classified.code, error.code());
-        assert_eq!(
-            classified.message(),
-            "Ripht couldn't use the application configuration."
-        );
+        assert_eq!(classified.message(), "Choose one PHP entry script.");
     }
 
     fn assert_plain(message: &str) {
@@ -438,6 +647,17 @@ mod tests {
             problem.write_to(&mut text, false).unwrap();
             assert!(!String::from_utf8(text).unwrap().contains("Usage:"));
         }
+    }
+
+    #[test]
+    fn the_composer_next_command_quotes_application_paths() {
+        let command = NextCommand(
+            ["ripht", "ext", "check", "--app", "Cedar Cable"]
+                .map(String::from)
+                .into(),
+        );
+        assert!(Cli::try_parse_from(&command.0).is_ok());
+        assert_eq!(command.shell_text(), "ripht ext check --app 'Cedar Cable'");
     }
 
     #[test]

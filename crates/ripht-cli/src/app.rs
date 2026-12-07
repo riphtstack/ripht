@@ -2,7 +2,6 @@ use std::path::PathBuf;
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::{
-    error::Error,
     fs::{self, File},
     io::{self, BufReader, BufWriter, Seek},
     path::{self, Path},
@@ -12,10 +11,13 @@ use clap::{Args, Subcommand};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use ripht::{
     advanced::build::{ApplicationCache, ExtractionDisposition},
-    build::{ApplicationBundleBuilder, ApplicationBundleLimits},
+    build::{ApplicationBundleBuilder, ApplicationBundleError, ApplicationBundleLimits},
 };
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use tempfile::NamedTempFile;
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use crate::problem::Problem;
 
 #[derive(Debug, Subcommand)]
 #[cfg_attr(
@@ -70,7 +72,7 @@ const BUNDLE_LIMITS: ApplicationBundleLimits = ApplicationBundleLimits {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 impl AppCommand {
-    pub(crate) fn execute(self) -> Result<(), Box<dyn Error>> {
+    pub(crate) fn execute(self) -> Result<(), Box<Problem>> {
         match self {
             Self::Pack(args) => pack(args),
             Self::Unpack(args) => unpack(args),
@@ -79,14 +81,22 @@ impl AppCommand {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn pack(args: PackArgs) -> Result<(), Box<dyn Error>> {
-    let app = fs::canonicalize(&args.app)
-        .map_err(|error| format!("cannot open application {}: {error}", args.app.display()))?;
+fn pack(args: PackArgs) -> Result<(), Box<Problem>> {
+    let app =
+        fs::canonicalize(&args.app).map_err(|error| open_problem("open", &args.app, &error))?;
     match fs::symlink_metadata(&args.output) {
-        Ok(_) => return Err(format!("output already exists: {}", args.output.display()).into()),
+        Ok(_) => {
+            return Err(Box::new(Problem::reported(
+                "app_failed",
+                format!(
+                    "{} already exists. Choose another output file.",
+                    args.output.display()
+                ),
+            )));
+        }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => {
-            return Err(format!("cannot inspect output {}: {error}", args.output.display()).into());
+            return Err(open_problem("inspect", &args.output, &error));
         }
     }
 
@@ -95,73 +105,68 @@ fn pack(args: PackArgs) -> Result<(), Box<dyn Error>> {
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let output_parent = fs::canonicalize(output_parent).map_err(|error| {
-        format!(
-            "cannot open output directory {}: {error}",
-            output_parent.display()
-        )
-    })?;
+    let output_parent = fs::canonicalize(output_parent)
+        .map_err(|error| open_problem("open", output_parent, &error))?;
 
     let inside_app = output_parent.starts_with(&app);
     let builder = ApplicationBundleBuilder::new(app, args.entrypoint, BUNDLE_LIMITS);
     // Keep the staged archive out of the source tree until scanning is complete.
     let prepared = if inside_app {
-        let mut scratch = tempfile::tempfile()
-            .map_err(|error| format!("cannot open temporary archive: {error}"))?;
-        let bundle = builder.write_to(BufWriter::new(&mut scratch))?;
+        let mut scratch =
+            tempfile::tempfile().map_err(|error| open_problem("create", &args.output, &error))?;
+        let bundle = builder
+            .write_to(BufWriter::new(&mut scratch))
+            .map_err(archive_problem)?;
         scratch
             .rewind()
-            .map_err(|error| format!("cannot rewind temporary archive: {error}"))?;
+            .map_err(|error| open_problem("read", &args.output, &error))?;
         Some((scratch, bundle))
     } else {
         None
     };
 
-    let mut staged = NamedTempFile::new_in(&output_parent).map_err(|error| {
-        format!(
-            "cannot stage archive in {}: {error}",
-            output_parent.display()
-        )
-    })?;
+    let mut staged = NamedTempFile::new_in(&output_parent)
+        .map_err(|error| open_problem("create", &args.output, &error))?;
     let bundle = if let Some((mut scratch, bundle)) = prepared {
         io::copy(&mut scratch, staged.as_file_mut())
-            .map_err(|error| format!("cannot stage archive {}: {error}", args.output.display()))?;
+            .map_err(|error| open_problem("write", &args.output, &error))?;
         bundle
     } else {
-        builder.write_to(BufWriter::new(staged.as_file_mut()))?
+        builder
+            .write_to(BufWriter::new(staged.as_file_mut()))
+            .map_err(archive_problem)?
     };
     staged
         .as_file()
         .sync_all()
-        .map_err(|error| format!("cannot finish archive {}: {error}", args.output.display()))?;
+        .map_err(|error| open_problem("save", &args.output, &error))?;
 
-    staged.persist_noclobber(&args.output).map_err(|error| {
-        format!(
-            "cannot publish archive {}: {}",
-            args.output.display(),
-            error.error
-        )
-    })?;
+    staged
+        .persist_noclobber(&args.output)
+        .map_err(|error| open_problem("save", &args.output, &error.error))?;
     println!("packed: {} ({})", args.output.display(), bundle.id());
     Ok(())
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn unpack(args: UnpackArgs) -> Result<(), Box<dyn Error>> {
-    let archive = File::open(&args.file)
-        .map_err(|error| format!("cannot open archive {}: {error}", args.file.display()))?;
-    let cache_root = path::absolute(&args.cache)
-        .map_err(|error| format!("cannot resolve cache {}: {error}", args.cache.display()))?;
-    let cache = ApplicationCache::open(cache_root, BUNDLE_LIMITS)?;
+fn unpack(args: UnpackArgs) -> Result<(), Box<Problem>> {
+    let archive =
+        File::open(&args.file).map_err(|error| open_problem("open", &args.file, &error))?;
+    let cache_root =
+        path::absolute(&args.cache).map_err(|error| open_problem("open", &args.cache, &error))?;
+    let cache = ApplicationCache::open(cache_root, BUNDLE_LIMITS).map_err(archive_problem)?;
     let (application, manifest) = cache
         .extract_with_manifest(BufReader::new(archive))
-        .map_err(|error| format!("cannot unpack archive {}: {error}", args.file.display()))?;
+        .map_err(archive_problem)?;
 
     if application.disposition() == ExtractionDisposition::Reused {
         cache.verify(application.id(), &manifest).map_err(|error| {
-            format!(
-                "cannot reuse cached application {}: {error}; choose a fresh directory with --cache",
-                application.root().display()
+            Box::new(
+                Problem::reported(
+                    "app_failed",
+                    "The unpacked files have changed. Choose a fresh directory with --cache.",
+                )
+                .debug(error),
             )
         })?;
     }
@@ -169,4 +174,35 @@ fn unpack(args: UnpackArgs) -> Result<(), Box<dyn Error>> {
     println!("root: {}", application.root().display());
     println!("entrypoint: {}", manifest.entrypoint());
     Ok(())
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn open_problem(action: &str, path: &Path, error: &io::Error) -> Box<Problem> {
+    Box::new(Problem::io(
+        "app_failed",
+        format!("Ripht couldn't {action} '{}'.", path.display()),
+        error,
+    ))
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn archive_problem(error: ApplicationBundleError) -> Box<Problem> {
+    let message = match &error {
+        ApplicationBundleError::Io { path, source, .. }
+        | ApplicationBundleError::CacheRoot { path, source } => {
+            return open_problem("open", path, source);
+        }
+        ApplicationBundleError::InvalidEntrypoint { entrypoint, .. }
+        | ApplicationBundleError::EntrypointMissing { entrypoint } => format!(
+            "Check that '{}' names a PHP file inside the application.",
+            entrypoint.escape_default()
+        ),
+        ApplicationBundleError::CacheRootUntrusted { .. }
+        | ApplicationBundleError::CacheEntryUntrusted { .. }
+        | ApplicationBundleError::NoUsableCacheRoot { .. } => {
+            "Choose a private directory you can write to with --cache.".into()
+        }
+        _ => "Ripht couldn't package or unpack those application files.".into(),
+    };
+    Box::new(Problem::reported("app_failed", message).debug(error))
 }

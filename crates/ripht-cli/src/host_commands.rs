@@ -3,7 +3,7 @@
 
 use std::error::Error;
 use std::fmt::Display;
-use std::io::{self, IsTerminal};
+use std::io::{self, IsTerminal, Write};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::{self, Path, PathBuf};
@@ -27,11 +27,14 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tracing_subscriber::EnvFilter;
 
 use crate::handoff::Worker;
-use crate::problem::{JsonProblem, Problem};
+use crate::problem::{Problem, Source, enabled};
+
+mod doctor_builds;
 use crate::{
-    DoctorArgs, ExtArgs, ExtCommand, JsonAlreadyRendered, LogFormat, ServeArgs, command_error,
-    composer, emit_json_response,
+    DoctorArgs, ExtArgs, ExtCommand, JsonAlreadyRendered, LogFormat, ServeArgs, composer,
+    emit_json_response, render_problem,
 };
+use doctor_builds::DoctorBuilds;
 
 /// Largest request body this binary accepts.
 ///
@@ -65,6 +68,7 @@ struct ComposerData<'a> {
 
 #[derive(Debug, Serialize)]
 struct DoctorData<'a> {
+    builds: &'a DoctorBuilds,
     runtime: &'a RuntimeProfileMetadata,
     composer: &'a composer::ComposerReport,
     worker_startup: &'static str,
@@ -98,20 +102,6 @@ impl std::fmt::Display for ServeErrorRendered {
 }
 
 impl Error for ServeErrorRendered {}
-
-#[derive(Debug)]
-struct ServeFailure {
-    reason_code: &'static str,
-    message: String,
-}
-
-impl std::fmt::Display for ServeFailure {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(&self.message)
-    }
-}
-
-impl Error for ServeFailure {}
 
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -156,6 +146,13 @@ impl ProbeFailure {
         self.report_status = report_status;
         self
     }
+
+    fn debug(mut self, error: impl Display) -> Self {
+        if enabled("RIPHT_DEBUG") {
+            self.message.push_str(&format!(" {error}"));
+        }
+        self
+    }
 }
 
 impl ServeArgs {
@@ -194,10 +191,11 @@ pub(crate) fn resolve_config(
 }
 
 pub(crate) fn resolve_php_config(
+    app_root: &Path,
     config_file: Option<&Path>,
     overrides: ConfigOverrides,
 ) -> Result<RiphtConfig, Box<dyn Error>> {
-    Ok(config_builder(Path::new("."), config_file)?
+    Ok(config_builder(app_root, config_file)?
         .cli(overrides)
         .build_php_selection()?)
 }
@@ -287,21 +285,13 @@ fn resolve_log_format(format: LogFormat, stderr_is_terminal: bool) -> LogFormat 
 pub(crate) fn run_ext(args: ExtArgs, config_file: Option<&Path>) -> Result<(), Box<dyn Error>> {
     match args.command {
         ExtCommand::List(args) => {
+            let report = |phase, problem| render_problem(args.json, "ext.list", phase, problem);
             let mut overrides = ConfigOverrides::default();
             overrides.runtime_store = args.runtime_store;
-            let config = resolve_config(&std::env::current_dir()?, config_file, overrides)
-                .map_err(|error| {
-                    command_error(
-                        args.json,
-                        "ext.list",
-                        "config_invalid",
-                        Some("config"),
-                        error.to_string(),
-                    )
-                })?;
-            let bundle = load_config_runtime(&config, !args.json).map_err(|error| {
-                command_error(args.json, "ext.list", "runtime_load_failed", None, error)
-            })?;
+            let config = resolve_config(Path::new("."), config_file, overrides)
+                .map_err(|error| report(Some("config"), settings_problem(error.as_ref())))?;
+            let bundle = load_config_runtime(&config, !args.json)
+                .map_err(|error| report(None, error.with_code("runtime_load_failed")))?;
             if args.json {
                 emit_json_response(
                     "ext.list",
@@ -332,47 +322,91 @@ pub(crate) fn run_ext(args: ExtArgs, config_file: Option<&Path>) -> Result<(), B
             Ok(())
         }
         ExtCommand::Check(args) => {
-            let app = args.app.canonicalize().map_err(|error| {
-                command_error(
-                    args.json,
-                    "ext.check",
-                    "application_unavailable",
-                    None,
-                    error.to_string(),
-                )
-            })?;
+            let report = |phase, problem| render_problem(args.json, "ext.check", phase, problem);
+            let app = args
+                .app
+                .canonicalize()
+                .map_err(|error| report(None, application_problem(&args.app, &error)))?;
             let mut overrides = ConfigOverrides::default();
             overrides.runtime_store = args.runtime_store;
-            let config = resolve_config(&app, config_file, overrides).map_err(|error| {
-                command_error(
-                    args.json,
-                    "ext.check",
-                    "config_invalid",
-                    Some("config"),
-                    error.to_string(),
-                )
-            })?;
-            let bundle = load_config_runtime(&config, !args.json).map_err(|error| {
-                command_error(args.json, "ext.check", "runtime_load_failed", None, error)
-            })?;
+            let config = resolve_config(&app, config_file, overrides)
+                .map_err(|error| report(Some("config"), settings_problem(error.as_ref())))?;
+            let bundle = load_config_runtime(&config, !args.json)
+                .map_err(|error| report(None, error.with_code("runtime_load_failed")))?;
             let report = composer::check(&app, &bundle, args.composer_bin.as_deref(), args.dev);
-            render_composer_check(&report, args.json)
+            render_composer_check(&report, &app, args.json)
         }
     }
 }
 
-fn load_config_runtime(config: &RiphtConfig, announce: bool) -> Result<RuntimeBundle, String> {
-    use ripht::config::PhpSelection;
+pub(crate) fn settings_problem(error: &(dyn Error + 'static)) -> Problem {
+    if let Some(problem) = Problem::from_library(error) {
+        return problem;
+    }
+    if let Some(error) = error.downcast_ref::<io::Error>() {
+        return Problem::io(
+            "config_directory_unavailable",
+            "Ripht couldn't open the working directory.",
+            error,
+        );
+    }
+    Problem::reported(
+        "config_invalid",
+        "Ripht couldn't read the project settings.",
+    )
+    .debug(error)
+}
 
-    let selection = crate::handoff::select_php(config).map_err(|error| error.to_string())?;
-    let store = runtime_store_path(config).map_err(|error| error.to_string())?;
+fn application_problem(path: &Path, error: &io::Error) -> Problem {
+    Problem::io(
+        "application_unavailable",
+        format!("Ripht couldn't open '{}'.", path.display()),
+        error,
+    )
+}
+
+pub(crate) fn home_problem(error: &io::Error) -> Problem {
+    Problem::reported(
+        "php_home_unavailable",
+        "Ripht couldn't find your PHP builds. Set RIPHT_HOME to a directory you can use.",
+    )
+    .debug(error)
+}
+
+pub(crate) fn bundle_problem(error: &RuntimeBundleError) -> Problem {
+    Problem::from_library(error).expect("registered PHP build error")
+}
+
+fn missing_build() -> Problem {
+    let branch = ripht_runtime_manifest::PhpRelease::parse(ripht::execution::PHP_VERSION)
+        .expect("the linked PHP release passed the build contract")
+        .branch();
+    Problem::reported("runtime_load_failed", "No PHP build is ready to use.").next([
+        "ripht",
+        "use",
+        branch.as_str(),
+    ])
+}
+
+fn load_config_runtime(
+    config: &RiphtConfig,
+    announce: bool,
+) -> Result<RuntimeBundle, Box<Problem>> {
+    use ripht::config::PhpSelection;
+    let selection = crate::handoff::select_php(config)?;
+    let store = runtime_store_path(config).map_err(|error| Box::new(home_problem(&error)))?;
     let lease = match selection {
         PhpSelection::Builtin { explicit: false } => {
             let executable = std::env::current_exe()
                 .and_then(|path| path.canonicalize())
-                .map_err(|error| error.to_string())?;
-            crate::bundled::install(&executable, config, announce)
-                .map_err(|error| error.to_string())?
+                .map_err(|error| {
+                    Problem::from_os(
+                        "php_executable_missing",
+                        "Ripht couldn't find its executable.",
+                        &error,
+                    )
+                })?;
+            crate::bundled::install(&executable, config, announce)?
         }
         PhpSelection::Builtin { explicit: true } => None,
         PhpSelection::Environment(lease)
@@ -381,41 +415,39 @@ fn load_config_runtime(config: &RiphtConfig, announce: bool) -> Result<RuntimeBu
     };
     match lease {
         Some(lease) => RuntimeBundle::load_generation(&store, lease.generation())
-            .map_err(|error| error.to_string()),
+            .map_err(|error| Box::new(bundle_problem(&error))),
         None => load_current_runtime(&store),
     }
 }
 
-fn load_worker_runtime(worker: &Worker) -> Result<RuntimeBundle, String> {
+fn load_worker_runtime(worker: &Worker) -> Result<RuntimeBundle, Box<Problem>> {
     RuntimeBundle::load_generation(worker.store(), worker.generation())
-        .map_err(|error| error.to_string())
+        .map_err(|error| Box::new(bundle_problem(&error)))
 }
 
-fn load_current_runtime(store: &Path) -> Result<RuntimeBundle, String> {
-    RuntimeBundle::load_current(store).map_err(|error| match &error {
-        RuntimeBundleError::Io { path, source }
-            if path == store && source.kind() == std::io::ErrorKind::NotFound =>
-        {
-            format!(
-                "{error}. Run ripht add <path>, then ripht use <name>. Use the same --runtime-store value for both commands."
-            )
-        }
-        RuntimeBundleError::Lease(
-            RuntimeStoreError::NoCurrentGeneration
-            | RuntimeStoreError::CurrentUnusable { .. }
-            | RuntimeStoreError::GenerationMissing { .. },
-        ) => format!(
-            "{error} at {}. Run ripht builds with the same --runtime-store value. If the list is empty, run ripht add <path>. Then run ripht use <name>.",
-            store.display()
-        ),
-        _ => error.to_string(),
+fn load_current_runtime(store: &Path) -> Result<RuntimeBundle, Box<Problem>> {
+    RuntimeBundle::load_current(store).map_err(|error| {
+        let problem = match &error {
+            RuntimeBundleError::Io { path, source }
+                if path == store && source.kind() == io::ErrorKind::NotFound =>
+            {
+                missing_build()
+            }
+            RuntimeBundleError::Lease(
+                RuntimeStoreError::NoCurrentGeneration
+                | RuntimeStoreError::CurrentUnusable { .. }
+                | RuntimeStoreError::GenerationMissing { .. },
+            ) => missing_build(),
+            _ => bundle_problem(&error),
+        };
+        Box::new(problem.debug(&error))
     })
 }
 
 fn application_resolver_config(
     document_root: &Path,
     entry_script: &Path,
-) -> Result<ResolverConfig, Box<dyn Error>> {
+) -> Result<ResolverConfig, Box<Problem>> {
     validate_relative_cli_path(document_root, "--document-root")?;
     validate_relative_cli_path(entry_script, "--entry-script")?;
 
@@ -427,9 +459,12 @@ fn application_resolver_config(
     Ok(config)
 }
 
-fn validate_relative_cli_path(path: &Path, flag: &str) -> Result<(), Box<dyn Error>> {
+fn validate_relative_cli_path(path: &Path, flag: &str) -> Result<(), Box<Problem>> {
     if path.as_os_str().is_empty() || path.is_absolute() {
-        return Err(format!("{flag} must be a non-empty path relative to APP").into());
+        return Err(Box::new(Problem::reported(
+            "application_path_invalid",
+            format!("{flag} needs a path inside the application directory."),
+        )));
     }
 
     if path.components().any(|component| {
@@ -438,7 +473,10 @@ fn validate_relative_cli_path(path: &Path, flag: &str) -> Result<(), Box<dyn Err
             std::path::Component::ParentDir | std::path::Component::Prefix(_)
         )
     }) {
-        return Err(format!("{flag} must not escape APP").into());
+        return Err(Box::new(Problem::reported(
+            "application_path_invalid",
+            format!("{flag} needs a path inside the application directory."),
+        )));
     }
 
     Ok(())
@@ -448,9 +486,12 @@ fn slash_path(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 
-fn validate_probe_path(path: &str) -> Result<(), Box<dyn Error>> {
+fn validate_probe_path(path: &str) -> Result<(), Box<Problem>> {
     if !path.starts_with('/') || path.contains(['?', '\\']) {
-        return Err("--probe-path must be an origin-form path without a query".into());
+        return Err(Box::new(Problem::reported(
+            "probe_path_invalid",
+            "Use a path starting with / and omit the query string in --probe-path.",
+        )));
     }
     Ok(())
 }
@@ -461,26 +502,34 @@ pub(crate) fn run_doctor(
     extensions: &RegisteredExtensions,
     worker: Option<&Worker>,
 ) -> Result<(), Box<dyn Error>> {
+    let failed = |phase, problem: Problem| {
+        render_problem(
+            args.json,
+            "doctor",
+            Some(phase),
+            problem.with_code("preflight_failed"),
+        )
+    };
     let app = args
         .app
         .canonicalize()
-        .map_err(|error| doctor_preflight_error(args.json, "application", error))?;
+        .map_err(|error| failed("application", application_problem(&args.app, &error)))?;
     let config = resolve_config(&app, config_file, args.config_overrides())
-        .map_err(|error| doctor_preflight_error(args.json, "config", error))?;
+        .map_err(|error| failed("config", settings_problem(error.as_ref())))?;
     let bundle = match worker {
         Some(worker) => load_worker_runtime(worker),
         None => {
             let store = runtime_store_path(&config)
-                .map_err(|error| doctor_preflight_error(args.json, "config", error))?;
+                .map_err(|error| failed("config", home_problem(&error)))?;
             load_current_runtime(&store)
         }
     }
-    .map_err(|error| doctor_preflight_error(args.json, "runtime", error))?;
-    let composer = composer::check(&app, &bundle, args.composer_bin.as_deref(), args.dev);
-    validate_probe_path(&args.probe_path)
-        .map_err(|error| doctor_preflight_error(args.json, "probe_path", error))?;
+    .map_err(|error| failed("runtime", *error))?;
+    validate_probe_path(&args.probe_path).map_err(|error| failed("probe_path", *error))?;
     let resolver_config = application_resolver_config(config.public(), config.entry_script())
-        .map_err(|error| doctor_preflight_error(args.json, "resolver", error))?;
+        .map_err(|error| failed("resolver", *error))?;
+    let builds = DoctorBuilds::inspect(&config, config_file, &bundle, worker);
+    let composer = composer::check(&app, &bundle, args.composer_bin.as_deref(), args.dev);
     let probe = probe_application(
         &app,
         &bundle,
@@ -499,7 +548,7 @@ pub(crate) fn run_doctor(
         })
         .map(|error| error.message.as_str());
     let application_probe_error = probe.as_ref().err().map(|error| error.message.as_str());
-    let healthy = composer.is_satisfied() && probe.is_ok();
+    let healthy = builds.healthy() && composer.is_satisfied() && probe.is_ok();
     let worker_startup = match probe.as_ref() {
         Ok(_) => "ok",
         Err(error) if matches!(error.phase, ProbePhase::WorkerStartup) => "failed",
@@ -530,81 +579,56 @@ pub(crate) fn run_doctor(
         },
     };
     let data = DoctorData {
+        builds: &builds,
         runtime: bundle.metadata(),
         composer: &composer,
         worker_startup,
         worker_error,
         application_probe,
     };
+    let failure = if !composer.is_satisfied() {
+        Some(composer_problem(&composer, &app, true).with_code("doctor_failed"))
+    } else if let Some(error) = application_probe_error {
+        Some(Problem::reported(
+            "doctor_failed",
+            format!("Ripht couldn't finish the application check. {error}"),
+        ))
+    } else if !builds.healthy() {
+        Some(
+            Problem::reported("doctor_failed", "The PHP build checks did not agree.")
+                .next(["ripht", "use"]),
+        )
+    } else {
+        None
+    };
     if args.json {
-        let error = (!healthy).then(|| {
-            JsonProblem::reported(
-                "doctor_failed",
-                "runtime doctor found unsatisfied requirements",
-                None,
-            )
-        });
-        emit_json_response("doctor", healthy, Some(data), error)?;
+        emit_json_response(
+            "doctor",
+            healthy,
+            Some(data),
+            failure.as_ref().map(Problem::json),
+        )?;
         if !healthy {
             return Err(Box::new(JsonAlreadyRendered));
         }
-    } else if healthy {
-        println!(
-            "ok: runtime bundle, Composer platform, worker startup, and application probe are satisfied"
-        );
+    } else if let Some(problem) = failure {
+        let _ = writeln!(io::stderr().lock(), "{}", builds.text());
+        return Err(Box::new(problem));
+    } else {
+        println!("{}", builds.text());
+        println!("OK. PHP started and the application answered the test request.");
         if let Ok(ProbeOutcome {
             cleanup: cleanup @ ProbeCleanup::Delayed(_),
             ..
         }) = probe
         {
-            println!("warning: {}", cleanup_delay_notice(cleanup));
+            println!("Warning: {}", cleanup_delay_notice(cleanup));
         }
-        print_profile(bundle.metadata());
-    } else {
-        let mut details = Vec::new();
-        if !composer.is_satisfied() {
-            details.push(composer_failure_message(&composer));
+        if enabled("RIPHT_DEBUG") {
+            print_profile(bundle.metadata());
         }
-        if let Some(error) = worker_error {
-            details.push(format!("PHP worker unavailable: {error}"));
-        }
-        if let Some(error) = application_probe_error {
-            details.push(format!("application probe failed: {error}"));
-        }
-        details.push(profile_message(bundle.metadata()));
-        details.push("runtime doctor found unsatisfied requirements".to_string());
-        return Err(Box::new(Problem::reported(
-            "doctor_check_failed",
-            details.join("\n"),
-        )));
     }
     Ok(())
-}
-
-fn doctor_preflight_error(
-    json: bool,
-    phase: &'static str,
-    error: impl std::fmt::Display,
-) -> Box<dyn Error> {
-    if json {
-        return match emit_json_response(
-            "doctor",
-            false,
-            None::<()>,
-            Some(JsonProblem::reported(
-                "preflight_failed",
-                error.to_string(),
-                Some(phase),
-            )),
-        ) {
-            Ok(()) => Box::new(JsonAlreadyRendered),
-            Err(render_error) => render_error,
-        };
-    }
-    Box::new(Problem::reported(
-        "preflight_failed",
-        format!("runtime doctor {phase} preflight failed: {error}"),
-    ))
 }
 
 /// Runs `ripht serve`, reporting a failure through the logger it installs.
@@ -614,31 +638,21 @@ pub(crate) fn serve(
     extensions: &RegisteredExtensions,
     worker: Option<&Worker>,
 ) -> Result<ExitCode, Box<dyn Error>> {
-    init_observability(args.log_format, args.log_level.as_deref())
-        .map_err(|error| Problem::reported("logging_invalid", error.to_string()))?;
+    init_observability(args.log_format, args.log_level.as_deref()).map_err(|error| {
+        Problem::reported("logging_invalid", "Check RIPHT_LOG_LEVEL or RUST_LOG.").debug(error)
+    })?;
 
     match run_serve(args, config_file, extensions, worker) {
         Ok(()) => Ok(ExitCode::SUCCESS),
         Err(error) => {
-            let error_text = error.to_string().replace(['\r', '\n'], " | ");
-            if let Some(failure) = error.downcast_ref::<ServeFailure>() {
-                tracing::error!(
-                    target: "ripht::server",
-                    event = "server.error",
-                    error_code = "serve_failed",
-                    reason_code = failure.reason_code,
-                    error = %error_text,
-                    "ripht serve failed"
-                );
-            } else {
-                tracing::error!(
-                    target: "ripht::server",
-                    event = "server.error",
-                    error_code = "serve_failed",
-                    error = %error_text,
-                    "ripht serve failed"
-                );
-            }
+            tracing::error!(
+                target: "ripht::server",
+                event = "server.error",
+                error_code = "serve_failed",
+                reason_code = error.code(),
+                error = %error.log_message(),
+                "ripht serve failed"
+            );
             Err(Box::new(ServeErrorRendered))
         }
     }
@@ -649,37 +663,48 @@ fn run_serve(
     config_file: Option<&Path>,
     extensions: &RegisteredExtensions,
     worker: Option<&Worker>,
-) -> Result<(), Box<dyn Error>> {
-    let app = args.app.canonicalize()?;
-    let config = resolve_config(&app, config_file, args.config_overrides())?;
+) -> Result<(), Box<Problem>> {
+    let app = args
+        .app
+        .canonicalize()
+        .map_err(|error| Box::new(application_problem(&args.app, &error)))?;
+    let config = resolve_config(&app, config_file, args.config_overrides())
+        .map_err(|error| Box::new(settings_problem(error.as_ref())))?;
     // The bundle holds the generation's lease, so it must stay in scope until
     // the server has stopped.
     let bundle = match worker {
         Some(worker) => load_worker_runtime(worker),
-        None => load_current_runtime(&runtime_store_path(&config)?),
+        None => load_current_runtime(
+            &runtime_store_path(&config).map_err(|error| Box::new(home_problem(&error)))?,
+        ),
     }?;
     let composer = composer::check(&app, &bundle, args.composer_bin.as_deref(), args.dev);
     if !composer.is_satisfied() {
-        return Err(Box::new(ServeFailure {
-            reason_code: composer.failure_code.map_or(
-                "composer_spawn_failed",
-                composer::ComposerFailureCode::as_str,
-            ),
-            message: format!(
-                "{}\nComposer platform check failed before serve startup",
-                composer_serve_failure_message(&composer)
-            ),
-        }));
+        return Err(Box::new(composer_problem(&composer, &app, false)));
     }
 
     let resolver_config = application_resolver_config(config.public(), config.entry_script())?;
-    let address: SocketAddr = config.address().parse()?;
+    let address: SocketAddr = config.address().parse().map_err(|error| {
+        Box::new(
+            Problem::reported(
+                "serve_address_invalid",
+                "Use an IP address and port for --addr.",
+            )
+            .debug(error),
+        )
+    })?;
     let workers = config.workers();
     let mut server = application_server(
         &app,
         &bundle,
         resolver_config,
-        host_pool_config(workers)?,
+        host_pool_config(workers).map_err(|error| {
+            Problem::with_debug(
+                "serve_workers_invalid",
+                "Ripht couldn't configure the requested PHP workers.",
+                error.as_ref(),
+            )
+        })?,
         extensions,
     )
     .bind(address);
@@ -694,7 +719,14 @@ fn run_serve(
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
-        .build()?;
+        .build()
+        .map_err(|error| {
+            Problem::from_os(
+                "serve_start_failed",
+                "Ripht couldn't start the web server.",
+                &error,
+            )
+        })?;
     runtime.block_on(async move {
         // Marks the start of worker startup: on macOS a worker binary new to the
         // machine is assessed on its first run, so the gap to `server.ready` can
@@ -706,7 +738,7 @@ fn run_serve(
             "ripht starting {} worker(s)",
             workers.get()
         );
-        let server = server.start().await.map_err(serve_start_failure)?;
+        let server = server.start().await.map_err(|error| Box::new(serve_problem(&error, bundle.metadata().php_version())))?;
         let local_address = server.local_address();
         let control = server.control();
         tracing::info!(
@@ -720,7 +752,7 @@ fn run_serve(
             Some("server signal".to_string()),
             Some(Duration::from_secs(5)),
             Some(Duration::from_secs(10)),
-        )?;
+        ).map_err(|error| Problem::with_debug("serve_stop_failed", "Ripht couldn't prepare to stop the web server.", &error))?;
         let shutdown = async move {
             #[cfg(unix)]
             {
@@ -742,14 +774,15 @@ fn run_serve(
 
         tokio::select! {
             result = &mut completion => {
-                result?;
+                result.map_err(|error| Box::new(serve_problem(&error, bundle.metadata().php_version())))?;
             }
             () = shutdown => {
-                control.request_shutdown(graceful_shutdown).await?;
-                completion.await?;
+                control.request_shutdown(graceful_shutdown).await
+                    .map_err(|error| Problem::with_debug("serve_stop_failed", "Ripht couldn't stop the web server.", &error))?;
+                completion.await.map_err(|error| Box::new(serve_problem(&error, bundle.metadata().php_version())))?;
             }
         }
-        Ok::<_, Box<dyn Error>>(())
+        Ok(())
     })
 }
 
@@ -795,8 +828,13 @@ fn probe_application(
     extensions: &RegisteredExtensions,
     probe_path: &str,
 ) -> Result<ProbeOutcome, ProbeFailure> {
-    let resolver = ServeResolver::new(app, resolver_config)
-        .map_err(|error| ProbeFailure::new(ProbePhase::Resolver, error.to_string()))?;
+    let resolver = ServeResolver::new(app, resolver_config).map_err(|error| {
+        ProbeFailure::new(
+            ProbePhase::Resolver,
+            "Check the application's public directory and PHP entry script.",
+        )
+        .debug(error)
+    })?;
     let plan = resolver.resolve(&ServeRequest::get(probe_path));
     if !matches!(
         plan,
@@ -808,8 +846,13 @@ fn probe_application(
         ));
     }
 
-    let config = host_pool_config(NonZeroU32::MIN)
-        .map_err(|error| ProbeFailure::new(ProbePhase::WorkerCommand, error.to_string()))?;
+    let config = host_pool_config(NonZeroU32::MIN).map_err(|error| {
+        ProbeFailure::new(
+            ProbePhase::WorkerCommand,
+            "Ripht couldn't prepare the PHP test process.",
+        )
+        .debug(error)
+    })?;
     let server = application_server(app, bundle, resolver_config.clone(), config, extensions)
         .bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)));
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -818,11 +861,14 @@ fn probe_application(
         .map_err(|error| {
             ProbeFailure::new(
                 ProbePhase::WorkerCommand,
-                format!("unable to create the application probe runtime: {error}"),
+                format!("Ripht couldn't start the application check. [os] {error}"),
             )
         })?;
     runtime.block_on(async move {
-        let server = server.start().await.map_err(probe_startup_failure)?;
+        let server = server
+            .start()
+            .await
+            .map_err(|error| probe_startup_failure(error, bundle.metadata().php_version()))?;
         let control = server.control();
         let mut facts = control.subscribe_facts();
         let operation = execute_probe_request(server.local_address(), probe_path, &mut facts).await;
@@ -858,37 +904,75 @@ fn probe_application(
     })
 }
 
-/// Gives a refused server start the stable reason code `ripht serve` logs when
-/// one exists.
-fn serve_start_failure(error: ServeError) -> Box<dyn Error> {
+fn serve_problem(error: &ServeError, selected: &str) -> Problem {
     if error.kind() == ServeErrorKind::PhpVersionMismatch {
-        return Box::new(ServeFailure {
-            reason_code: "php_version_mismatch",
-            message: format!("{error}. Select a runtime built for this ripht binary."),
-        });
+        return Problem::reported(
+            "php_version_mismatch",
+            format!(
+                "The selected build uses PHP {selected}. This Ripht executable uses PHP {}.",
+                ripht::execution::PHP_VERSION
+            ),
+        )
+        .next(["ripht", "use"])
+        .debug(error);
     }
-
-    Box::new(error)
+    if let Some(source) = std::iter::successors(error.source(), |error| (*error).source())
+        .find_map(|error| error.downcast_ref::<io::Error>())
+    {
+        let message = if source.kind() == io::ErrorKind::AddrInUse {
+            "That address is already in use. Choose another port with --addr."
+        } else {
+            "Ripht couldn't start or keep the web server running."
+        };
+        return Problem::io("serve_start_failed", message, source).debug(error);
+    }
+    let (code, message) = match error.kind() {
+        ServeErrorKind::Application => (
+            "serve_application_invalid",
+            "Ripht couldn't open the PHP application. Check its public directory and entry script.",
+        ),
+        ServeErrorKind::RuntimeIdentityMismatch => (
+            "serve_build_mismatch",
+            "The application expects a different PHP build.",
+        ),
+        ServeErrorKind::Resolver => (
+            "serve_resolver_invalid",
+            "Check the public directory and the PHP entry script.",
+        ),
+        ServeErrorKind::RuntimeBundle | ServeErrorKind::RuntimePathNotUtf8 => (
+            "serve_worker_unavailable",
+            "Ripht couldn't open the executable for the selected PHP build.",
+        ),
+        ServeErrorKind::MissingBindAddress => (
+            "serve_address_invalid",
+            "Supply a listening address with --addr.",
+        ),
+        ServeErrorKind::Extensions => (
+            "serve_extensions_invalid",
+            "Two application routes use the same address.",
+        ),
+        _ => (
+            "serve_start_failed",
+            "Ripht couldn't start or keep the web server running.",
+        ),
+    };
+    let problem = Problem::reported(code, message).debug(error);
+    if code == "serve_build_mismatch" {
+        problem.next(["ripht", "use"])
+    } else {
+        problem
+    }
 }
 
-/// Places a refused probe server start in the phase that failed: the runtime
-/// bundle records another PHP release, the bundle could not produce a worker
-/// command, or a worker never became ready.
-fn probe_startup_failure(error: ServeError) -> ProbeFailure {
-    if error.kind() == ServeErrorKind::PhpVersionMismatch {
-        return ProbeFailure::new(ProbePhase::PhpVersion, error.to_string());
-    }
-
-    let (phase, failure) = if error.kind().is_worker_command_failure() {
-        (
-            ProbePhase::WorkerCommand,
-            "PHP worker command is unavailable",
-        )
+fn probe_startup_failure(error: ServeError, selected: &str) -> ProbeFailure {
+    let phase = if error.kind() == ServeErrorKind::PhpVersionMismatch {
+        ProbePhase::PhpVersion
+    } else if error.kind().is_worker_command_failure() {
+        ProbePhase::WorkerCommand
     } else {
-        (ProbePhase::WorkerStartup, "PHP worker startup failed")
+        ProbePhase::WorkerStartup
     };
-
-    ProbeFailure::new(phase, format!("{failure}: {error}"))
+    ProbeFailure::new(phase, serve_problem(&error, selected).to_string())
 }
 
 /// Sends the probe request over loopback and checks the host's completion fact
@@ -963,7 +1047,7 @@ async fn probe_exchange(address: SocketAddr, probe_path: &str) -> Result<u16, Pr
     let request_failed = |error: std::io::Error| {
         ProbeFailure::new(
             ProbePhase::Request,
-            format!("application probe request failed: {error}"),
+            format!("Ripht couldn't send the test request. [os] {error}"),
         )
     };
     let mut stream = tokio::net::TcpStream::connect(address)
@@ -981,7 +1065,7 @@ async fn probe_exchange(address: SocketAddr, probe_path: &str) -> Result<u16, Pr
     stream.read_to_end(&mut reply).await.map_err(|error| {
         ProbeFailure::new(
             ProbePhase::Response,
-            format!("application probe body failed: {error}"),
+            format!("Ripht couldn't read the test response. [os] {error}"),
         )
     })?;
 
@@ -1170,81 +1254,67 @@ pub(crate) fn profile_message(profile: &RuntimeProfileMetadata) -> String {
 
 fn render_composer_check(
     report: &composer::ComposerReport,
+    app: &Path,
     json: bool,
 ) -> Result<(), Box<dyn Error>> {
+    let healthy = report.is_satisfied();
+    let problem =
+        (!healthy).then(|| composer_problem(report, app, true).with_code("composer_unsatisfied"));
     if json {
-        let error = (!report.is_satisfied()).then(|| {
-            JsonProblem::reported(
-                "composer_unsatisfied",
-                "Composer platform check is not satisfied",
-                None,
-            )
-        });
         emit_json_response(
             "ext.check",
-            report.is_satisfied(),
+            healthy,
             Some(ComposerData { composer: report }),
-            error,
+            problem.as_ref().map(Problem::json),
         )?;
-        if !report.is_satisfied() {
+        if !healthy {
             return Err(Box::new(JsonAlreadyRendered));
         }
-    } else if report.is_satisfied() {
-        println!("ok: Composer platform check {}", report.summary());
+    } else if let Some(problem) = problem {
+        return Err(Box::new(problem));
     } else {
-        return Err(Box::new(Problem::reported(
-            "composer_check_failed",
-            composer_failure_message(report),
-        )));
+        println!("Composer requirements {}", report.summary());
     }
-
     Ok(())
 }
 
-fn composer_failure_message(report: &composer::ComposerReport) -> String {
-    let mut lines = vec![format!("Composer platform check {}", report.summary())];
-
-    if let Some(error) = &report.error {
-        lines.push(format!("detail: {error}"));
+fn composer_problem(
+    report: &composer::ComposerReport,
+    app: &Path,
+    include_output: bool,
+) -> Problem {
+    use composer::ComposerFailureCode::{
+        ExitNonzero, InvalidJson, LockMissing, NotFound, PathInvalid, SpawnFailed, Timeout,
+    };
+    let code = report.failure_code.unwrap_or(SpawnFailed);
+    let message = match code {
+        LockMissing => {
+            "Generate composer.lock in the application directory before checking its PHP requirements."
+        }
+        NotFound => {
+            "Ripht couldn't find Composer. Install Composer or supply it with --composer-bin."
+        }
+        PathInvalid => "Check the Composer executable or PHAR supplied with --composer-bin.",
+        SpawnFailed => "Ripht couldn't start Composer.",
+        ExitNonzero => "This PHP build did not pass the Composer requirements check.",
+        Timeout => "Composer took too long to check the PHP requirements.",
+        InvalidJson => "Composer returned an unreadable requirements report.",
+    };
+    let mut problem = Problem::reported(code.as_str(), message);
+    if code == ExitNonzero {
+        if let Some(app) = app.to_str() {
+            problem = problem.next(["ripht", "ext", "check", "--app", app]);
+        }
+        if include_output
+            && let Some(text) = &report.error
+            && !text.is_empty()
+        {
+            problem = problem.external(Source::Composer, text);
+        }
+    } else if include_output && let Some(error) = &report.error {
+        problem = problem.debug(error);
     }
-
-    lines.join("\n")
-}
-
-fn composer_serve_failure_message(report: &composer::ComposerReport) -> String {
-    let lock = match report.lock {
-        composer::ComposerLockStatus::Used => "used",
-        composer::ComposerLockStatus::Missing => "missing",
-        composer::ComposerLockStatus::NotApplicable => "not_applicable",
-    };
-    let exit_code = report
-        .exit_code
-        .map_or_else(|| "none".to_string(), |code| code.to_string());
-    let reason_code = report.failure_code.map_or(
-        "composer_spawn_failed",
-        composer::ComposerFailureCode::as_str,
-    );
-
-    let next_step = match report.failure_code {
-        Some(composer::ComposerFailureCode::LockMissing) => {
-            " Generate composer.lock in the application directory."
-        }
-        Some(
-            composer::ComposerFailureCode::NotFound | composer::ComposerFailureCode::PathInvalid,
-        ) => " Use --composer-bin to select a Composer executable or PHAR.",
-        Some(composer::ComposerFailureCode::ExitNonzero) => {
-            " Run ripht ext check APP with the same runtime store and Composer options to see the unmet PHP requirements."
-        }
-        _ => "",
-    };
-
-    format!(
-        "Composer platform check {} (reason_code={reason_code}, lock={lock}, exit_code={exit_code}, timed_out={}, stdout_truncated={}, stderr_truncated={}).{next_step}",
-        report.summary(),
-        report.timed_out,
-        report.stdout_truncated,
-        report.stderr_truncated,
-    )
+    problem
 }
 
 #[cfg(test)]

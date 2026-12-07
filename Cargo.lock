@@ -1986,7 +1986,6 @@ dependencies = [
  "sha2",
  "tempfile",
  "thiserror",
- "toml_edit",
  "tracing",
  "tracing-subscriber",
 ]
