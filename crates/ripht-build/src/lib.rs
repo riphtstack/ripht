@@ -13,6 +13,8 @@
 
 mod application_bundle;
 mod build_lock;
+#[cfg(feature = "custom-build")]
+mod craft;
 mod directory_sync;
 mod exec_descriptor;
 mod platform;
@@ -27,9 +29,14 @@ mod recipe;
 mod rename_noreplace;
 #[cfg(unix)]
 mod runtime_build;
+#[cfg(all(unix, feature = "custom-build"))]
+mod spc_build;
 mod spc_license;
 mod spc_output;
 mod spc_prefix;
+#[cfg(all(unix, feature = "custom-build"))]
+mod spc_source;
+mod spc_stage;
 #[cfg(unix)]
 mod tree_identity;
 
@@ -45,6 +52,8 @@ pub use build_lock::{
     RuntimeBuildLockError, RuntimeBuildLockJsonError, RuntimeBuildLockProfileError,
     RuntimeBuildLockRecipeError,
 };
+#[cfg(feature = "custom-build")]
+pub use craft::{CraftImportError, ImportedCraft, import_static_php_cli_craft};
 #[cfg(target_os = "macos")]
 pub use platform::resolve_macos_developer_tool;
 pub use platform::{
@@ -91,6 +100,8 @@ pub use recipe::{
 pub use runtime_build::{
     RuntimeAssemblyError, RuntimeBuildError, RuntimeGenerationBuild, RuntimeGenerationTree,
 };
+#[cfg(all(unix, feature = "custom-build"))]
+pub use spc_build::{StaticPhpCliSourceBuild, StaticPhpCliSourceBuildError};
 pub use spc_license::{StaticPhpCliLicenseError, ingest_static_php_cli_licenses};
 pub use spc_output::{StaticPhpCliOutputReadError, read_static_php_cli_output};
 pub use spc_prefix::{
@@ -98,6 +109,11 @@ pub use spc_prefix::{
     StaticPhpCliPrefixActivationError, StaticPhpCliPrefixBackup, StaticPhpCliPrefixError,
     StaticPhpCliPrefixIdentity, StaticPhpCliProbeExecution, activate_static_php_cli_prefix,
     materialize_static_php_cli_prefix, materialize_static_php_cli_prefix_with_execution,
+};
+#[cfg(all(unix, feature = "custom-build"))]
+pub use spc_source::{StaticPhpCliSource, StaticPhpCliSourceError, static_php_cli_source_commit};
+pub use spc_stage::{
+    StagedStaticPhpCliPrefix, StaticPhpCliStageError, stage_static_php_cli_prefix,
 };
 #[cfg(unix)]
 pub use tree_identity::{

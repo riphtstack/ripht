@@ -17,6 +17,7 @@ required-features = ["cli"]
 
 [features]
 cli = ["dep:clap", "tokio/rt"]
+custom-build = ["dep:serde-saphyr", "tokio/fs"]
 
 [dependencies]
 ar_archive_writer.workspace = true
@@ -30,6 +31,7 @@ processkit.workspace = true
 ripht-runtime-manifest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+serde-saphyr = { workspace = true, optional = true }
 sha2.workspace = true
 tempfile.workspace = true
 tar.workspace = true

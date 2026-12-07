@@ -903,10 +903,10 @@ this way.
 `.github/scripts/build-php-prefix.sh` runs that whole sequence for one tracked
 recipe. It needs `jq`, Composer, and a PHP at or above its branch's security
 floor to run Static PHP CLI, and a Static PHP CLI checkout at the commit
-`.github/php-prefix/spc-sha` pins:
+`crates/ripht-build/src/spc-sha` pins:
 
 ```bash
-git clone https://github.com/crazywhalecc/static-php-cli spc && git -C spc checkout "$(cat .github/php-prefix/spc-sha)"
+git clone https://github.com/crazywhalecc/static-php-cli spc && git -C spc checkout "$(cat crates/ripht-build/src/spc-sha)"
 ```
 
 ```bash

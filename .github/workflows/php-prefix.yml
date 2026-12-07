@@ -45,7 +45,7 @@ jobs:
 
       # static-php-cli v3 has no release tag; the source is pinned by commit.
       - name: Read the static-php-cli pin
-        run: echo "SPC_SHA=$(cat .github/php-prefix/spc-sha)" >> "$GITHUB_ENV"
+        run: echo "SPC_SHA=$(cat crates/ripht-build/src/spc-sha)" >> "$GITHUB_ENV"
 
       - name: Check out static-php-cli
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2

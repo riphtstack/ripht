@@ -13,9 +13,8 @@ use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand};
 use ripht_build::{
-    RuntimeRecipe, StaticPhpCliPlatformExecution, StaticPhpCliPlatformTools,
-    collect_static_php_cli_platform_inputs, materialize_static_php_cli_prefix,
-    read_static_php_cli_output, render_static_php_cli_craft, source_build_lock,
+    RuntimeRecipe, StagedStaticPhpCliPrefix, StaticPhpCliPlatformExecution,
+    StaticPhpCliPlatformTools, render_static_php_cli_craft, stage_static_php_cli_prefix,
     static_php_cli_execution_target,
 };
 use ripht_runtime_manifest::ProviderPin;
@@ -154,7 +153,6 @@ fn stage(args: StageArgs) -> Result<(), Box<dyn Error>> {
             .into());
         }
     };
-    let output = read_static_php_cli_output(&recipe, &args.workspace)?;
     // The build metadata marks a run from source and names its commit; the
     // version before `+` is the one the run recorded.
     let provider = ProviderPin::new(
@@ -166,29 +164,23 @@ fn stage(args: StageArgs) -> Result<(), Box<dyn Error>> {
         static_php_cli_execution_target()?,
         &args.provider_source_sha256,
     )?;
-    let build_lock = source_build_lock(&recipe, output, provider)?;
-
     let execution = StaticPhpCliPlatformExecution::new(
         PLATFORM_TOOL_TIMEOUT,
         PLATFORM_TOOL_SHUTDOWN_GRACE,
         PLATFORM_TOOL_OUTPUT_LIMIT_BYTES,
     )?;
-    let platform = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?
-        .block_on(collect_static_php_cli_platform_inputs(
-            recipe.target(),
-            &tools,
-            &execution,
-        ))?;
-
-    let prefix = materialize_static_php_cli_prefix(
-        &recipe,
-        &build_lock,
-        &args.workspace,
-        &args.out,
-        &platform,
-    )?;
+    let StagedStaticPhpCliPrefix { prefix, build_lock } =
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(stage_static_php_cli_prefix(
+                &recipe,
+                &args.workspace,
+                &args.out,
+                provider,
+                &tools,
+                &execution,
+            ))?;
     println!(
         "{}",
         serde_json::to_string_pretty(&json!({

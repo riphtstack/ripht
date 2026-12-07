@@ -12,7 +12,7 @@ the static-php-cli overlay it was built with, and the resolved dependencies
 of the ripht-prefix staging tool.
 
   --recipe FILE  runtime recipe: .github/php-prefix/recipe.<platform>-<branch>.json
-  --spc DIR      static-php-cli checkout at the commit .github/php-prefix/spc-sha pins
+  --spc DIR      static-php-cli checkout at the commit crates/ripht-build/src/spc-sha pins
   --work DIR     scratch directory: source overrides, staging, and the packaged
                  php-prefix-<platform>-<php version>.tar.gz with its .sha256
   --out DIR      artifact directory to create: php/, provider-licenses/,
@@ -80,7 +80,7 @@ if [ "$os" = Darwin ]; then
   export MACOSX_DEPLOYMENT_TARGET
 fi
 
-pinned=$(cat "$repo/.github/php-prefix/spc-sha")
+pinned=$(cat "$repo/crates/ripht-build/src/spc-sha")
 head=$(git -C "$spc" rev-parse HEAD)
 [ "$head" = "$pinned" ] || fail "$spc is at $head; static-php-cli is pinned to $pinned"
 

@@ -98,6 +98,7 @@ rustix = { version = "1.1.6", default-features = false, features = ["process", "
 rayon = "1.12.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
+serde-saphyr = { version = "2.2", default-features = false, features = ["deserialize"] }
 sha2 = "0.10"
 signal-hook = "0.3.18"
 socket2 = { version = "0.6", features = ["all"] }
