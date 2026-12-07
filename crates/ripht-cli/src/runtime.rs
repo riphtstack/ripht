@@ -25,6 +25,7 @@ use crate::runtime_args::{BuildOptions, SetupArgs};
 use crate::{JsonAlreadyRendered, command_error, emit_json_response};
 
 mod add;
+mod download;
 mod selection;
 
 type StoreError = RuntimeStoreError<RuntimeBundleError>;

@@ -110,3 +110,21 @@ fn first_use_refuses_a_php_build_for_a_different_launcher() {
     );
     assert!(!release.home.join(".ripht").exists());
 }
+
+#[test]
+fn use_installs_the_matching_bundled_version_without_a_download() {
+    let release = Release::new(true);
+    let home = release.home.join(".ripht");
+    fs::create_dir(&home).unwrap();
+    fs::write(
+        home.join("config.toml"),
+        "[release]\nbase_url = 'invalid'\n",
+    )
+    .unwrap();
+    let output = release.run(&["use", PHP_VERSION, "--global", "--json"]);
+    assert_eq!(
+        json_report(&output, "use", true)["data"]["default"],
+        PHP_VERSION
+    );
+    assert!(!home.join("cache").exists());
+}

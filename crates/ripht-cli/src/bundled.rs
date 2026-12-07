@@ -1,6 +1,6 @@
 use std::fs::{self, File};
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use ripht::advanced::build::{GenerationLease, RuntimeStore};
 use ripht::advanced::runtime::RuntimeBundle;
@@ -16,17 +16,9 @@ pub(crate) fn install(
     config: &RiphtConfig,
     announce: bool,
 ) -> Result<Option<GenerationLease>, Box<Problem>> {
-    let Some(release) = executable
-        .parent()
-        .filter(|bin| bin.file_name().is_some_and(|name| name == "bin"))
-        .and_then(Path::parent)
-    else {
+    let Some(runtime) = locate(executable)? else {
         return Ok(None);
     };
-    let runtime = release.join("runtime");
-    if !present(&runtime)? {
-        return Ok(None);
-    }
     let Some(path) = runtime_store_path_if_available(config).map_err(|error| failure(&error))?
     else {
         return Ok(None);
@@ -43,21 +35,8 @@ pub(crate) fn install(
     {
         return Ok(Some(lease));
     }
-    let bundle = RuntimeBundle::load(&runtime).map_err(|error| failure(&error))?;
-    let metadata = bundle.metadata();
-    let mut digest = Sha256::new();
-    let mut launcher = File::open(executable).map_err(|error| failure(&error))?;
-    io::copy(&mut launcher, &mut digest).map_err(|error| failure(&error))?;
-    if metadata.php_version() != ripht::execution::PHP_VERSION
-        || metadata.artifact_digests().worker() != format!("{:x}", digest.finalize())
-    {
-        return Err(Box::new(Problem::reported(
-            "bundled_php_mismatch",
-            "The PHP build beside Ripht belongs to a different executable.",
-        )));
-    }
-
-    let version = metadata.php_version();
+    verify(executable, &runtime)?;
+    let version = ripht::execution::PHP_VERSION;
     let name = RuntimeBuildName::parse(version).map_err(|error| failure(&error))?;
     if announce {
         let _ = writeln!(
@@ -89,6 +68,39 @@ pub(crate) fn install(
     store
         .lease_default_worker()
         .map_err(|error| failure(&error))
+}
+
+pub(crate) fn locate(executable: &Path) -> Result<Option<PathBuf>, Box<Problem>> {
+    let Some(release) = executable
+        .parent()
+        .filter(|bin| bin.file_name().is_some_and(|name| name == "bin"))
+        .and_then(Path::parent)
+    else {
+        return Ok(None);
+    };
+    let runtime = release.join("runtime");
+    if !present(&runtime)? {
+        return Ok(None);
+    }
+    Ok(Some(runtime))
+}
+
+pub(crate) fn verify(executable: &Path, runtime: &Path) -> Result<(), Box<Problem>> {
+    let bundle = RuntimeBundle::load(runtime).map_err(|error| failure(&error))?;
+    let metadata = bundle.metadata();
+    let mut digest = Sha256::new();
+    let mut launcher = File::open(executable).map_err(|error| failure(&error))?;
+    io::copy(&mut launcher, &mut digest).map_err(|error| failure(&error))?;
+    if metadata.php_version() != ripht::execution::PHP_VERSION
+        || metadata.artifact_digests().worker() != format!("{:x}", digest.finalize())
+    {
+        return Err(Box::new(Problem::reported(
+            "bundled_php_mismatch",
+            "The PHP build beside Ripht belongs to a different executable.",
+        )));
+    }
+
+    Ok(())
 }
 
 fn present(path: &Path) -> Result<bool, Box<Problem>> {

@@ -35,10 +35,14 @@ impl Session {
             return self.show_build();
         };
         let name = self.parse_name(requested)?;
-        let lease = self
-            .store
-            .acquire_named(&name)
-            .map_err(|error| self.fail(&error))?;
+        let lease = match self.store.acquire_named(&name) {
+            Ok(lease) => lease,
+            Err(StoreError::BuildNotFound { .. }) if self.install_requested_php(requested)? => self
+                .store
+                .acquire_named(&name)
+                .map_err(|error| self.fail(&error))?,
+            Err(error) => return Err(self.fail(&error)),
+        };
         let bundle = RuntimeBundle::load(lease.path())
             .map_err(|error| self.load_failure(&error.to_string()))?;
         let version = bundle.metadata().php_version();

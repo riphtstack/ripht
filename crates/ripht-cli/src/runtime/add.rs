@@ -5,8 +5,9 @@ use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Component, Path, PathBuf};
 
 use flate2::read::MultiGzDecoder;
-use ripht::advanced::build::RuntimeGenerationTree;
+use ripht::advanced::build::{RuntimeGenerationTree, RuntimePublicationOutcome};
 use ripht::advanced::runtime::RuntimeBundle;
+use ripht::build::RuntimeBuildName;
 use tempfile::TempDir;
 
 use super::Session;
@@ -23,27 +24,59 @@ impl Session {
                             format!("Cannot open {}: {error}", source.display()),
                         )
                     })?;
-            return self.install(tree.path());
+            let (outcome, name) = self.publish(tree.path(), None)?;
+            return self.render_publication(&outcome, &name);
         }
-        if source.is_dir() {
-            return self.install(&runtime_directory(source));
-        }
-        let archive_error = |error: io::Error| {
-            self.error(
-                "runtime_load_failed",
-                Some("inputs"),
-                format!("Cannot read {}: {error}", source.display()),
-            )
+        let (outcome, name) = if source.is_dir() {
+            self.publish(&runtime_directory(source), None)?
+        } else {
+            let archive = File::open(source).map_err(|error| self.archive_error(source, error))?;
+            self.publish_archive(source, archive, None)?
         };
-        let scratch = TempDir::new().map_err(archive_error)?;
-        extract_runtime(source, scratch.path()).map_err(archive_error)?;
-        self.install(&archive_runtime(scratch.path()).map_err(archive_error)?)
+        self.render_publication(&outcome, &name)
     }
 
-    fn install(&self, source: &Path) -> Result<(), Box<dyn Error>> {
+    pub(super) fn publish_archive(
+        &self,
+        source: &Path,
+        archive: File,
+        version: Option<&str>,
+    ) -> Result<(RuntimePublicationOutcome, RuntimeBuildName), Box<dyn Error>> {
+        let archive_error = |error| self.archive_error(source, error);
+        let scratch = TempDir::new().map_err(archive_error)?;
+        extract_runtime(archive, scratch.path()).map_err(archive_error)?;
+        self.publish(
+            &archive_runtime(scratch.path()).map_err(archive_error)?,
+            version,
+        )
+    }
+
+    fn archive_error(&self, path: &Path, error: io::Error) -> Box<dyn Error> {
+        self.error(
+            "runtime_load_failed",
+            Some("inputs"),
+            format!("Cannot read {}: {error}", path.display()),
+        )
+    }
+
+    pub(super) fn publish(
+        &self,
+        source: &Path,
+        version: Option<&str>,
+    ) -> Result<(RuntimePublicationOutcome, RuntimeBuildName), Box<dyn Error>> {
         let bundle = RuntimeBundle::load(source)
             .map_err(|error| self.error("runtime_invalid", None, error.to_string()))?;
-        let name = self.parse_name(bundle.metadata().php_version())?;
+        let actual = bundle.metadata().php_version();
+        if let Some(expected) = version
+            && expected != actual
+        {
+            return Err(self.error(
+                "download_php_mismatch",
+                Some("inputs"),
+                format!("Ripht expected PHP {expected}, but the download contains PHP {actual}."),
+            ));
+        }
+        let name = self.parse_name(actual)?;
         let outcome = self
             .store
             .install(source, None)
@@ -51,7 +84,7 @@ impl Session {
         self.store
             .name_generation(&name, &outcome.generation)
             .map_err(|error| self.fail(&error))?;
-        self.render_publication(&outcome, &name)
+        Ok((outcome, name))
     }
 }
 
@@ -79,8 +112,8 @@ fn archive_runtime(root: &Path) -> io::Result<PathBuf> {
     Ok(runtime_directory(&entry.path()))
 }
 
-fn extract_runtime(source: &Path, destination: &Path) -> io::Result<()> {
-    let mut input = BufReader::new(File::open(source)?);
+fn extract_runtime(archive: File, destination: &Path) -> io::Result<()> {
+    let mut input = BufReader::new(archive);
     if input.fill_buf()?.starts_with(&[0x1f, 0x8b]) {
         unpack(MultiGzDecoder::new(input), destination)
     } else {

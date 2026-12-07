@@ -1858,6 +1858,7 @@ dependencies = [
  "clap",
  "command-group",
  "flate2",
+ "http",
  "libc",
  "nix 0.31.3",
  "processkit",
