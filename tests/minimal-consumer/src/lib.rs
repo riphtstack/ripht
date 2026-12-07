@@ -1,5 +1,9 @@
 //! External compile-time consumer of the public Ripht facade.
 
+#[cfg(all(doctest, feature = "full"))]
+#[doc = include_str!("../../../README.md")]
+mod facade_readme {}
+
 #[cfg(feature = "app")]
 /// Accepts a discovered PHP application without naming its implementation crate.
 pub fn accepts_app(_: &ripht::App) {}

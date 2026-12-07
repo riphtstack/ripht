@@ -40,3 +40,6 @@ serde_json = { version = "1", optional = true }
 
 [lints.rust]
 missing_docs = "warn"
+
+[dev-dependencies]
+tokio = { version = "1.53.3", features = ["rt-multi-thread", "signal"] }

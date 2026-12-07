@@ -1,0 +1,12 @@
+<?php
+
+declare(strict_types=1);
+
+[, $command, $flag] = $argv + [null, null, null];
+$name = trim((string) (file_get_contents('php://input') ?: stream_get_contents(STDIN)));
+if ($command !== 'greet' || $name === '') {
+    fwrite(STDERR, "usage: console greet [--loud] < name\n");
+    exit(3);
+}
+$line = sprintf('Hello, %s (%s)', $name, getenv('APP_MODE') ?: 'unset');
+echo ($flag === '--loud' ? strtoupper($line) : $line), "\n";

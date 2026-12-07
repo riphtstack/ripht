@@ -137,6 +137,12 @@ jobs:
             [ "$printed" = "$PHP_PIN" ] || exit 1
           done
 
+      - name: Test the Ripht README
+        if: matrix.battery == 'full'
+        env:
+          CARGO_TARGET_DIR: target/consumer-lld
+        run: cargo test --locked --manifest-path tests/minimal-consumer/Cargo.toml --features full --doc -- --test-threads=1
+
   macos:
     # macOS prefixes come from the PHP prefix workflow only on a public repository.
     if: ${{ !github.event.repository.private }}
@@ -188,3 +194,7 @@ jobs:
         run: |
           printed=$(cargo run -q --locked --manifest-path tests/minimal-consumer/Cargo.toml --bin ripht-minimal-consumer-run)
           [ "$printed" = "$PHP_PIN" ] || { echo "printed $printed"; exit 1; }
+
+      - name: Test the Ripht README
+        if: matrix.battery == 'full'
+        run: cargo test --locked --manifest-path tests/minimal-consumer/Cargo.toml --features full --doc -- --test-threads=1
