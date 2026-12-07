@@ -1,13 +1,15 @@
 //! Build names and the per-user default, written under the publication lock.
 
-use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::Path;
 
 use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::fs::{Dir, OpenOptions};
-use ripht_runtime_manifest::{PhpRelease, php_version};
+use ripht_runtime_manifest::{
+    NAMES_FILE, PhpRelease, RECORD_BYTE_LIMIT, RuntimeBuildNames as Names, SELECTION_FILE,
+    parse_build_names, parse_build_selection, php_version, resolve_build_name,
+};
 use toml_edit::{DocumentMut, value};
 
 use super::lease::{self, is_not_found};
@@ -23,12 +25,6 @@ use super::{
     verify_opened_file,
 };
 use crate::directory_sync;
-
-const NAMES_FILE: &str = "names.toml";
-const SELECTION_FILE: &str = "selection.toml";
-const RECORD_BYTE_LIMIT: u64 = 256 * 1024;
-
-type Names = BTreeMap<RuntimeBuildName, RuntimeGenerationId>;
 
 pub(super) fn list<E>(root: &Path) -> Result<Names, RuntimeStoreError<E>> {
     let Some(directory) = open_root(root)? else {
@@ -59,20 +55,7 @@ pub(super) fn read_names(
     let Some(doc) = read_record(root, directory, NAMES_FILE)? else {
         return Ok(Names::new());
     };
-    let path = root.join(NAMES_FILE);
-
-    doc.iter()
-        .map(|(name, id)| {
-            let name =
-                RuntimeBuildName::parse(name).map_err(|error| invalid_record(&path, error))?;
-            let id = id
-                .as_str()
-                .ok_or_else(|| invalid_record(&path, "expected a generation id"))?;
-            let id =
-                RuntimeGenerationId::parse(id).map_err(|error| invalid_record(&path, error))?;
-            Ok((name, id))
-        })
-        .collect()
+    parse_build_names(&doc).map_err(|error| invalid_record(&root.join(NAMES_FILE), error))
 }
 
 pub(super) fn read_selection(
@@ -82,20 +65,9 @@ pub(super) fn read_selection(
     let Some(doc) = read_record(root, directory, SELECTION_FILE)? else {
         return Ok(None);
     };
-    let path = root.join(SELECTION_FILE);
-    let name = doc
-        .get("name")
-        .and_then(toml_edit::Item::as_str)
-        .ok_or_else(|| invalid_record(&path, "expected a build name"))?;
-    let name = RuntimeBuildName::parse(name).map_err(|error| invalid_record(&path, error))?;
-    let id = doc
-        .get("generation")
-        .and_then(toml_edit::Item::as_str)
-        .ok_or_else(|| invalid_record(&path, "expected a generation id"))?;
-    let generation =
-        RuntimeGenerationId::parse(id).map_err(|error| invalid_record(&path, error))?;
-
-    Ok(Some(RuntimeBuildSelection { name, generation }))
+    parse_build_selection(&doc)
+        .map(Some)
+        .map_err(|error| invalid_record(&root.join(SELECTION_FILE), error))
 }
 
 pub(super) fn register<E>(
@@ -175,7 +147,7 @@ pub(super) fn select<E>(
         return Ok((selection, false));
     }
     let names = read_names(root, &writer.directory)?;
-    let (concrete, id) = resolve(&names, name).ok_or_else(|| build_not_found(name))?;
+    let (concrete, id) = resolve_build_name(&names, name).ok_or_else(|| build_not_found(name))?;
     if id != expected {
         return Err(RuntimeStoreError::BuildChanged { name: name.clone() });
     }
@@ -212,7 +184,7 @@ pub(super) fn acquire<E>(
         &directory,
         |directory, root| {
             let names = read_names(root, directory)?;
-            let (_, id) = resolve(&names, name).ok_or_else(|| build_not_found(name))?;
+            let (_, id) = resolve_build_name(&names, name).ok_or_else(|| build_not_found(name))?;
             Ok(id.clone())
         },
         check,
@@ -241,24 +213,6 @@ pub(super) fn acquire_default_worker<E>(
         &mut |_| {},
     )
     .map(Some)
-}
-
-fn resolve<'a>(
-    names: &'a Names,
-    name: &RuntimeBuildName,
-) -> Option<(&'a RuntimeBuildName, &'a RuntimeGenerationId)> {
-    if let Some(exact) = names.get_key_value(name) {
-        return Some(exact);
-    }
-
-    names
-        .iter()
-        .filter_map(|(candidate, id)| {
-            let release = PhpRelease::parse(candidate.as_str())?;
-            (release.branch() == name.as_str()).then_some((release, candidate, id))
-        })
-        .max_by_key(|(release, _, _)| *release)
-        .map(|(_, candidate, id)| (candidate, id))
 }
 
 fn build_not_found<E>(name: &RuntimeBuildName) -> RuntimeStoreError<E> {

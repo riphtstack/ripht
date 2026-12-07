@@ -96,10 +96,13 @@ fn add_and_switch_between_the_project_and_global_build() {
     let project = fixture.project();
     let config = project.join("ripht.toml");
     fs::write(&config, "# App settings\n[serve]\nworkers = 2\n").unwrap();
+    let cargo_project = fixture.root.path().join("cargo-ripht.toml");
+    fs::write(&cargo_project, "[php]\nbuild = \"cedar\"\n").unwrap();
     let branch = PHP_VERSION.rsplit_once('.').unwrap().0;
     let project_use = |args: &[&str]| {
         fixture
             .command(&project.join("src"))
+            .env("RIPHT_PHP_PROJECT", &cargo_project)
             .args(args)
             .output()
             .unwrap()
@@ -129,6 +132,95 @@ fn add_and_switch_between_the_project_and_global_build() {
         fixture.json(&["remove", "cedar"], false)["error"]["code"],
         "build_is_default"
     );
+}
+
+#[test]
+fn a_killed_project_switch_keeps_the_previous_cargo_pin() {
+    let fixture = Fixture::new();
+    let workspace = fixture.root.path().join("workspace");
+    let member = workspace.join("app");
+    let cargo = workspace.join(".cargo");
+    fs::create_dir_all(member.join("src")).unwrap();
+    fs::create_dir_all(&cargo).unwrap();
+    fs::write(
+        workspace.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"app\"]\nresolver = \"3\"\n",
+    )
+    .unwrap();
+    fs::write(
+        member.join("Cargo.toml"),
+        "[package]\nname = \"cedar-cable\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    fs::write(member.join("src/lib.rs"), "").unwrap();
+    let legacy = cargo.join("config");
+    fs::write(
+        &legacy,
+        "# Workspace settings\n[env]\nCEDAR_CABLE = \"test\"\n",
+    )
+    .unwrap();
+
+    let added = fixture.json(&["add", fixture.bundle().to_str().unwrap()], true);
+    let id =
+        ripht::build::RuntimeGenerationId::parse(added["data"]["generation"].as_str().unwrap())
+            .unwrap();
+    open_store(&fixture.store())
+        .unwrap()
+        .name_generation(&RuntimeBuildName::parse("cedar").unwrap(), &id)
+        .unwrap();
+    let pin = member.join("ripht.toml");
+    let previous = format!("[php]\nbuild = \"{PHP_VERSION}\"\n");
+    fs::write(&pin, &previous).unwrap();
+
+    let lock = File::open(&member).unwrap();
+    lock.lock().unwrap();
+    let mut switch = fixture
+        .command(&member)
+        .args(["use", "cedar", "--json"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let reference = loop {
+        let contents = fs::read_to_string(&legacy).unwrap();
+        if contents.contains("RIPHT_PHP_PROJECT") {
+            break contents;
+        }
+        if switch.try_wait().unwrap().is_some() || Instant::now() >= deadline {
+            let _ = switch.kill();
+            let output = switch.wait_with_output().unwrap();
+            panic!(
+                "Cargo reference was not written: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+    switch.kill().unwrap();
+    assert!(!switch.wait().unwrap().success());
+    drop(lock);
+    assert_eq!(fs::read_to_string(&pin).unwrap(), previous);
+    assert!(reference.contains("# Workspace settings\n[env]\nCEDAR_CABLE = \"test\""));
+    assert!(
+        reference.contains(r#"RIPHT_PHP_PROJECT = { value = "app/ripht.toml", relative = true }"#)
+    );
+    assert!(!cargo.join("config.toml").exists());
+
+    let output = fixture
+        .command(&member)
+        .args(["use", "cedar", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        json_report(&output, "use", true)["data"]["generation"],
+        id.as_str()
+    );
+    assert_eq!(
+        fs::read_to_string(&pin).unwrap(),
+        "[php]\nbuild = \"cedar\"\n"
+    );
+    assert_eq!(fs::read_to_string(&legacy).unwrap(), reference);
 }
 
 #[test]

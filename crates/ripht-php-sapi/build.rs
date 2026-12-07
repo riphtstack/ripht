@@ -64,6 +64,9 @@
 //! libclang. `RIPHT_REQUIRE_BINDGEN=1` makes it fatal, for builds whose proof
 //! depends on the generated layouts.
 
+#[path = "build/selection.rs"]
+mod selection;
+
 use std::env;
 use std::path::{Path, PathBuf};
 
@@ -121,6 +124,16 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed={PHP_PREFIX_ENV}");
     println!("cargo:rerun-if-env-changed={PHP_VERSION_ENV}");
+    for input in [
+        selection::BUILD_ENV,
+        selection::PROJECT_ENV,
+        selection::STORE_ENV,
+        selection::HOME_ENV,
+        "HOME",
+        "USERPROFILE",
+    ] {
+        println!("cargo:rerun-if-env-changed={input}");
+    }
     println!("cargo:rerun-if-env-changed={LINK_OWNER_ENV}");
     println!("cargo:rerun-if-env-changed=DOCS_RS");
     println!("cargo:rerun-if-env-changed=CC");
@@ -286,6 +299,10 @@ fn find_php_prefix(
                 .then(|| env::var("USERPROFILE").ok())
                 .flatten()
         });
+    let explicit = explicit.or_else(|| {
+        selection::prefix(home.as_deref().map(Path::new))
+            .unwrap_or_else(|error| panic!("{error}"))
+    });
     let version = env::var_os(PHP_VERSION_ENV).map(|value| {
         value
             .to_string_lossy()
@@ -534,20 +551,9 @@ fn generate_bindgen_validation(php_prefix: &Path, target_os: &str) {
         php_main_header.display()
     );
 
-    // Write only when the content differs. bindgen's CargoCallbacks emits a
-    // rerun-if-changed for this header, so rewriting it every run would bump its
-    // mtime and self-invalidate the build script — forcing a full recompile of
-    // this crate on every `cargo` invocation even with no source change.
-    let wrapper_path = out_dir.join("bindgen_wrapper.h");
-    let wrapper_current = fs::read_to_string(&wrapper_path).ok();
-    if wrapper_current.as_deref() != Some(wrapper_content.as_str()) {
-        fs::write(&wrapper_path, &wrapper_content)
-            .expect("Failed to write bindgen wrapper");
-    }
-
     let bindings = generate_catching_panic(|| {
         bindgen::Builder::default()
-            .header(wrapper_path.to_string_lossy())
+            .header_contents("bindgen_wrapper.h", &wrapper_content)
             .clang_arg(format!("-I{}", main_include.display()))
             .clang_arg(format!("-I{}", zend_include.display()))
             .clang_arg(format!("-I{}", tsrm_include.display()))

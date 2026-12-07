@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use ripht_runtime_manifest::{LicenseManifestError, RuntimeLicenseManifest};
+pub use ripht_runtime_manifest::{RuntimeGenerationId, RuntimeGenerationIdError};
 
 use crate::{RuntimeBuildLock, RuntimeBuildLockError, directory_sync};
 
@@ -90,45 +91,6 @@ pub enum RuntimeActivationMode {
 
     /// Replace the current pointer while retaining every immutable generation.
     ReplaceCurrent,
-}
-
-/// A validated content identity for an immutable runtime generation.
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub struct RuntimeGenerationId(String);
-
-impl RuntimeGenerationId {
-    /// Parses a lowercase SHA-256 generation identity.
-    pub fn parse(value: impl Into<String>) -> Result<Self, RuntimeGenerationIdError> {
-        let value = value.into();
-
-        if value.len() != 64
-            || !value
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
-        {
-            return Err(RuntimeGenerationIdError { value });
-        }
-
-        Ok(Self(value))
-    }
-
-    /// Returns the lowercase SHA-256 identity.
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl fmt::Display for RuntimeGenerationId {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.0)
-    }
-}
-
-/// An invalid runtime generation identity.
-#[derive(Debug, Error)]
-#[error("runtime generation identity must be one lowercase SHA-256 value, got `{value}`")]
-pub struct RuntimeGenerationIdError {
-    value: String,
 }
 
 /// The result of atomically publishing and activating a generation.

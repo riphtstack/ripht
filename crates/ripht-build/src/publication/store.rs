@@ -19,6 +19,8 @@ use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 
+pub use ripht_runtime_manifest::{RuntimeBuildName, RuntimeBuildNameError, RuntimeBuildSelection};
+
 #[cfg(unix)]
 use crate::tree_identity::{TreeIdentityError, TreeLimits};
 #[cfg(unix)]
@@ -45,61 +47,6 @@ pub(super) const IDENTITY_LIMITS: TreeLimits = TreeLimits {
     max_file_bytes: 4 * 1024 * 1024 * 1024,
     max_total_bytes: 16 * 1024 * 1024 * 1024,
 };
-
-/// A registered name for a PHP build.
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub struct RuntimeBuildName(String);
-
-impl RuntimeBuildName {
-    /// Parses up to 64 ASCII letters, digits, dots, dashes or underscores.
-    ///
-    /// The first character must be a letter or digit. `builtin` is reserved.
-    pub fn parse(value: impl AsRef<str>) -> Result<Self, RuntimeBuildNameError> {
-        let value = value.as_ref();
-        if value == "builtin"
-            || value.len() > 64
-            || !value
-                .as_bytes()
-                .first()
-                .is_some_and(u8::is_ascii_alphanumeric)
-            || !value
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
-        {
-            return Err(RuntimeBuildNameError);
-        }
-
-        Ok(Self(value.to_owned()))
-    }
-
-    /// Returns the registered name.
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl fmt::Display for RuntimeBuildName {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.0)
-    }
-}
-
-/// A build name that cannot be registered.
-#[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
-#[error(
-    "a PHP build name must start with a letter or digit and have at most 64 ASCII letters, digits, dots, dashes or underscores. builtin is reserved"
-)]
-pub struct RuntimeBuildNameError;
-
-/// The default PHP build recorded in `selection.toml`.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct RuntimeBuildSelection {
-    /// Exact registered name, after resolving a PHP branch such as `8.5`.
-    pub name: RuntimeBuildName,
-
-    /// The selected generation's content id.
-    pub generation: RuntimeGenerationId,
-}
 
 /// The shortest selector, in hex characters.
 const SELECTOR_MINIMUM_LENGTH: usize = 12;

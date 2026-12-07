@@ -16,6 +16,8 @@ use toml_edit::{DocumentMut, Item, Table, value};
 
 use super::{InstalledBuild, Session, StoreError};
 
+mod cargo_project;
+
 #[derive(Serialize)]
 struct SelectedPhp<'a> {
     version: &'a str,
@@ -60,13 +62,15 @@ impl Session {
             } else {
                 name.as_str()
             };
-            set_project_build(file, pin).map_err(|error| {
-                self.error(
-                    "config_write_failed",
-                    Some("config"),
-                    format!("Cannot write {}: {error}", file.display()),
-                )
-            })?;
+            cargo_project::reference(file)
+                .and_then(|()| set_project_build(file, pin))
+                .map_err(|error| {
+                    self.error(
+                        "config_write_failed",
+                        Some("config"),
+                        format!("Cannot write {}: {error}", file.display()),
+                    )
+                })?;
             default
         } else {
             Some(
@@ -294,9 +298,6 @@ fn project_document(path: &Path) -> io::Result<(DocumentMut, Option<fs::Permissi
 fn set_project_build(file: &Path, name: &str) -> io::Result<()> {
     let target = project_target(file)?;
     let directory = lock_project(&target, true)?;
-    let parent = target
-        .parent()
-        .expect("a locked configuration has a parent directory");
     let (mut config, permissions) = project_document(&target)?;
     let php = config
         .entry("php")
@@ -308,13 +309,25 @@ fn set_project_build(file: &Path, name: &str) -> io::Result<()> {
         return Ok(());
     }
     php.insert("build", value(name));
+    write_project_document(&target, &config, permissions, &directory)
+}
+
+fn write_project_document(
+    target: &Path,
+    config: &DocumentMut,
+    permissions: Option<fs::Permissions>,
+    directory: &File,
+) -> io::Result<()> {
+    let parent = target
+        .parent()
+        .expect("a locked configuration has a parent directory");
     let mut stage = NamedTempFile::new_in(parent)?;
     if let Some(permissions) = permissions {
         stage.as_file().set_permissions(permissions)?;
     }
     write!(stage, "{config}")?;
     stage.as_file().sync_all()?;
-    stage.persist(&target)?;
+    stage.persist(target)?;
     directory.sync_all()?;
     Ok(())
 }

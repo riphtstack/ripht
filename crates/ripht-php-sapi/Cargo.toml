@@ -64,6 +64,7 @@ harness = false
 bindgen = "0.72"
 cc = "1.2"
 ripht-runtime-manifest.workspace = true
+toml_edit.workspace = true
 
 [features]
 default = ["serde", "http"]

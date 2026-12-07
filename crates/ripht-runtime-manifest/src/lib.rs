@@ -7,6 +7,7 @@
 //! does not initialize PHP, start workers, or depend on an async runtime.
 
 mod build_contract;
+mod build_selection;
 mod link_plan_gen;
 mod php_config;
 mod php_extension;
@@ -29,6 +30,11 @@ pub use build_contract::{
     propagating_directive_for_target, sapi_shim_defines, select_php_prefix,
     selected_prefix_message, staged_link_plan, staged_link_plan_entry, validate_runtime_prefix,
     validate_static_runtime_contract, windows_crt_static_required,
+};
+pub use build_selection::{
+    NAMES_FILE, RECORD_BYTE_LIMIT, RuntimeBuildName, RuntimeBuildNameError, RuntimeBuildNames,
+    RuntimeBuildSelection, RuntimeGenerationId, RuntimeGenerationIdError, SELECTION_FILE,
+    parse_build_names, parse_build_selection, resolve_build_name,
 };
 pub use link_plan_gen::{
     GenerateError, archive_name, generate as generate_link_plan,
