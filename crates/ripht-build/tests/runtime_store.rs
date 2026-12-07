@@ -103,6 +103,53 @@ fn install_unselected(store: &Store, source: &Path) -> RuntimeGenerationId {
 }
 
 #[test]
+fn competing_named_installs_publish_only_the_winning_build() {
+    let fixture = TestDirectory::new("named-install");
+    let root = fixture.path().join("builds");
+    let one = source(&fixture, "cedar");
+    let two = source(&fixture, "pine");
+    let store = store(&root);
+    let other = self::store(&root);
+    let name = RuntimeBuildName::parse("custom").unwrap();
+    let other_name = name.clone();
+    let barrier = std::sync::Barrier::new(2);
+    let outcomes = thread::scope(|scope| {
+        let first = scope.spawn(|| {
+            barrier.wait();
+            store.install_named(&one, &name)
+        });
+        let second = scope.spawn(|| {
+            barrier.wait();
+            other.install_named(&two, &other_name)
+        });
+        [first.join().unwrap(), second.join().unwrap()]
+    });
+    let installed = outcomes
+        .iter()
+        .find_map(|result| result.as_ref().ok())
+        .unwrap();
+    assert!(
+        outcomes.iter().any(
+            |result| matches!(result, Err(StoreError::BuildNameTaken { name: found }) if found == &name)
+        ),
+        "{outcomes:?}"
+    );
+    assert_eq!(
+        store.named_builds().unwrap().get(&name),
+        Some(&installed.generation)
+    );
+    assert_eq!(
+        store
+            .list(RuntimeVerification::Structural)
+            .unwrap()
+            .generations
+            .len(),
+        1
+    );
+    assert!(store.default_build().unwrap().is_none());
+}
+
+#[test]
 fn collection_preserves_the_generations_recorded_in_names_and_selection() {
     let fixture = TestDirectory::new("named-build-gc");
     let store = store(&fixture.path().join("builds"));

@@ -120,13 +120,37 @@ fn archive_runtime(root: &Path) -> io::Result<PathBuf> {
 fn extract_runtime(archive: File, destination: &Path) -> io::Result<()> {
     let mut input = BufReader::new(archive);
     if input.fill_buf()?.starts_with(&[0x1f, 0x8b]) {
-        unpack(MultiGzDecoder::new(input), destination)
+        unpack(
+            MultiGzDecoder::new(input),
+            destination,
+            ArchiveKind::Runtime,
+        )
     } else {
-        unpack(input, destination)
+        unpack(input, destination, ArchiveKind::Runtime)
     }
 }
 
-fn unpack(read: impl Read, destination: &Path) -> io::Result<()> {
+pub(super) fn extract_release_source(archive: File, destination: &Path) -> io::Result<PathBuf> {
+    unpack(
+        MultiGzDecoder::new(archive),
+        destination,
+        ArchiveKind::Source,
+    )?;
+    let root = destination.join(RELEASE_SOURCE_ROOT);
+    if !root.join("Cargo.toml").is_file() {
+        return Err(invalid("the source archive has no Cargo.toml"));
+    }
+    Ok(root)
+}
+
+const RELEASE_SOURCE_ROOT: &str = concat!("ripht-", env!("CARGO_PKG_VERSION"));
+
+enum ArchiveKind {
+    Runtime,
+    Source,
+}
+
+fn unpack(read: impl Read, destination: &Path, archive_kind: ArchiveKind) -> io::Result<()> {
     const MAX_ENTRIES: usize = 32_768;
     const MAX_BYTES: u64 = 16 * 1024 * 1024 * 1024;
     let mut paths = BTreeSet::new();
@@ -142,6 +166,13 @@ fn unpack(read: impl Read, destination: &Path) -> io::Result<()> {
             return Err(invalid("the archive exceeds the extraction limits"));
         }
         let kind = entry.header().entry_type();
+        // git archive records the commit in a global PAX header.
+        if matches!(archive_kind, ArchiveKind::Source) && kind.is_pax_global_extensions() {
+            if index != 0 || size > 4096 {
+                return Err(invalid("the source archive contains invalid Git metadata"));
+            }
+            continue;
+        }
         if kind.is_gnu_longname() {
             if size > 4096 || long_name.is_some() {
                 return Err(invalid("the archive contains an invalid long path"));
@@ -166,11 +197,20 @@ fn unpack(read: impl Read, destination: &Path) -> io::Result<()> {
         {
             return Err(invalid("the archive contains an invalid path"));
         }
+        if matches!(archive_kind, ArchiveKind::Source) && !path.starts_with(RELEASE_SOURCE_ROOT) {
+            return Err(invalid(
+                "the source archive has an unexpected top-level directory",
+            ));
+        }
         if path.as_os_str().is_empty() && kind.is_dir() {
             continue;
         }
         // Release tarballs include a convenience link outside the PHP tree.
-        if kind.is_symlink() && path.ends_with("bin/php") && path.components().count() <= 3 {
+        if matches!(archive_kind, ArchiveKind::Runtime)
+            && kind.is_symlink()
+            && path.ends_with("bin/php")
+            && path.components().count() <= 3
+        {
             continue;
         }
         if path.as_os_str().is_empty() || (!kind.is_file() && !kind.is_dir()) {

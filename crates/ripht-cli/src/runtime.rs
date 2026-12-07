@@ -27,8 +27,11 @@ use crate::runtime_args::{BuildOptions, SetupArgs};
 use crate::{JsonAlreadyRendered, command_error, emit_json_response, render_problem};
 
 mod add;
+mod build;
 mod download;
 mod selection;
+
+pub(crate) use build::build;
 
 type StoreError = RuntimeStoreError<RuntimeBundleError>;
 type Validator = fn(&Path) -> Result<(), RuntimeBundleError>;

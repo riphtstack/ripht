@@ -15,16 +15,16 @@ use std::path::Path;
 
 use crate::tree_identity::{TreeIdentityError, copy_tree, tree_sha256};
 
-use super::reader;
 use super::store::{
-    IDENTITY_LIMITS, RuntimeGenerationSelector, RuntimeGenerationState, RuntimeSelectDisposition,
-    RuntimeSelectOutcome, RuntimeStoreError,
+    IDENTITY_LIMITS, RuntimeBuildName, RuntimeGenerationSelector, RuntimeGenerationState,
+    RuntimeSelectDisposition, RuntimeSelectOutcome, RuntimeStoreError,
 };
 use super::{
     Acquisition, GENERATIONS_DIRECTORY, LockWait, RuntimeActivationMode, RuntimeGenerationId,
     RuntimeGenerationIdError, RuntimeGenerationStore, RuntimePublicationError,
     RuntimePublicationOutcome, SelectionFailure, open_child_directory,
 };
+use super::{named, reader};
 
 /// Why the store's validator refused a tree.
 pub(super) enum StoreValidation<E> {
@@ -78,6 +78,22 @@ pub(super) fn install<V, E>(
 where
     V: Fn(&Path) -> Result<(), E>,
 {
+    install_with_name(root, validator, source, activation, None)
+}
+
+pub(super) fn install_with_name<V, E>(
+    root: &Path,
+    validator: &V,
+    source: &Path,
+    activation: Option<RuntimeActivationMode>,
+    name: Option<&RuntimeBuildName>,
+) -> Result<RuntimePublicationOutcome, RuntimeStoreError<E>>
+where
+    V: Fn(&Path) -> Result<(), E>,
+{
+    if let Some(name) = name {
+        named::require_concrete_name(name)?;
+    }
     let store = RuntimeGenerationStore::open(root)?;
     let acquisition = match activation {
         Some(_) => Acquisition::Strict,
@@ -93,6 +109,15 @@ where
             LockWait::Bounded,
         )
         .map_err(publication_error)?;
+    let mut names = if let Some(name) = name {
+        let names = named::read_names(&publisher.root, &publisher.directory)?;
+        if names.contains_key(name) {
+            return Err(RuntimeStoreError::BuildNameTaken { name: name.clone() });
+        }
+        Some(names)
+    } else {
+        None
+    };
     let stage = publisher.create_stage()?;
 
     copy_tree(source, stage.path(), &IDENTITY_LIMITS).map_err(|error| {
@@ -101,12 +126,20 @@ where
             source: error,
         }
     })?;
+    if let Some(name) = name {
+        named::require_name_version(name, &stage.path().join("prefix"))?;
+    }
 
-    match activation {
+    let outcome = match activation {
         Some(mode) => publisher.publish(stage, mode),
         None => publisher.publish_without_activation(stage),
     }
-    .map_err(publication_error)
+    .map_err(publication_error)?;
+    if let (Some(name), Some(names)) = (name, &mut names) {
+        names.insert(name.clone(), outcome.generation.clone());
+        named::write_under_publisher(&publisher, names)?;
+    }
+    Ok(outcome)
 }
 
 /// Activates the generation `selector` names.

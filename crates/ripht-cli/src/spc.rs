@@ -9,7 +9,7 @@ use std::process::{self, ExitCode};
 use std::time::Duration;
 
 use clap::Parser;
-use processkit::{Command, JobRunner, Outcome, OutputBufferPolicy, ProcessRunner};
+use processkit::{Command, JobRunner, Outcome, OutputBufferPolicy, ProcessResult, ProcessRunner};
 use toml_edit::DocumentMut;
 
 use crate::host_commands::ripht_home;
@@ -46,7 +46,7 @@ pub(super) fn execute(arguments: &[OsString]) -> Result<ExitCode, Box<Problem>> 
     ))
 }
 
-fn executable() -> Result<PathBuf, Box<Problem>> {
+pub(crate) fn executable() -> Result<PathBuf, Box<Problem>> {
     if let Some(value) = env::var_os("RIPHT_SPC").filter(|value| !value.is_empty()) {
         return path::absolute(Path::new(&value)).map_err(|error| {
             Box::new(start_problem(Path::new(&value)).external(Source::Os, error))
@@ -145,19 +145,7 @@ fn is_executable(path: &Path) -> bool {
 }
 
 fn require_version(program: &Path) -> Result<(), Box<Problem>> {
-    let command = Command::new(program)
-        .arg("--version")
-        .timeout(Duration::from_secs(5))
-        .timeout_grace(Duration::from_secs(1))
-        .output_buffer(OutputBufferPolicy::unbounded().with_max_bytes(4096));
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|error| Box::new(start_problem(program).external(Source::Os, error)))?;
-    let output = runtime
-        .block_on(JobRunner::new().output_bytes(&command))
-        .map_err(|error| Box::new(start_problem(program).external(Source::Os, error)))?;
-
+    let output = version_output(program, Duration::from_secs(5))?;
     if output.outcome() != Outcome::Exited(0) || output.truncated() {
         let mut problem = Problem::reported(
             "spc_version_unavailable",
@@ -171,10 +159,7 @@ fn require_version(program: &Path) -> Result<(), Box<Problem>> {
     }
 
     let stdout = String::from_utf8_lossy(output.stdout());
-    let version = stdout.lines().find_map(|line| {
-        let (name, version) = line.trim().split_once(' ')?;
-        matches!(name, "StaticPHP" | "static-php-cli" | "spc").then(|| version.trim())
-    });
+    let version = version_from_output(&stdout);
     if version.is_some_and(supported_version) {
         return Ok(());
     }
@@ -193,6 +178,42 @@ fn require_version(program: &Path) -> Result<(), Box<Problem>> {
         )
         .next(["ripht", "help", "spc"]),
     ))
+}
+
+pub(crate) fn installed_version(program: &Path) -> Option<String> {
+    if !is_executable(program) {
+        return None;
+    }
+    let output = version_output(program, Duration::from_secs(2)).ok()?;
+    if output.outcome() == Outcome::Exited(0) && !output.truncated() {
+        return version_from_output(&String::from_utf8_lossy(output.stdout())).map(str::to_owned);
+    }
+    None
+}
+
+fn version_output(
+    program: &Path,
+    timeout: Duration,
+) -> Result<ProcessResult<Vec<u8>>, Box<Problem>> {
+    let command = Command::new(program)
+        .arg("--version")
+        .timeout(timeout)
+        .timeout_grace(Duration::from_secs(1))
+        .output_buffer(OutputBufferPolicy::unbounded().with_max_bytes(4096));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| Box::new(start_problem(program).external(Source::Os, error)))?;
+    runtime
+        .block_on(JobRunner::new().output_bytes(&command))
+        .map_err(|error| Box::new(start_problem(program).external(Source::Os, error)))
+}
+
+fn version_from_output(stdout: &str) -> Option<&str> {
+    stdout.lines().find_map(|line| {
+        let (name, version) = line.trim().split_once(' ')?;
+        matches!(name, "StaticPHP" | "static-php-cli" | "spc").then(|| version.trim())
+    })
 }
 
 fn supported_version(version: &str) -> bool {

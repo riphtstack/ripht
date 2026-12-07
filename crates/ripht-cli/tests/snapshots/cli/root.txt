@@ -12,6 +12,7 @@ Commands:
   clean   Remove unused PHP builds
   setup   Set up the php command
   spc     Run an installed static-php-cli
+  build   Build and install a custom PHP build
   app     Pack or unpack a PHP application bundle
   ext     List or check the PHP extensions in the selected build
   doctor  Check that this app's PHP build meets its Composer requirements

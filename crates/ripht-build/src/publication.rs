@@ -407,16 +407,15 @@ impl RuntimeGenerationStore {
     where
         V: FnMut(&Path) -> Result<RuntimeGenerationId, E>,
     {
-        ensure_managed_directory(&self.root, &self.directory, GENERATIONS_DIRECTORY)?;
-        ensure_managed_directory(&self.root, &self.directory, STAGING_DIRECTORY)?;
-        ensure_managed_directory(&self.root, &self.directory, TRANSACTIONS_DIRECTORY)?;
-
         let (lock, lock_identity) = lock_publication(
             &self.root,
             &self.directory,
             lock_wait,
             PublicationAccess::Write,
         )?;
+        ensure_managed_directory(&self.root, &self.directory, GENERATIONS_DIRECTORY)?;
+        ensure_managed_directory(&self.root, &self.directory, STAGING_DIRECTORY)?;
+        ensure_managed_directory(&self.root, &self.directory, TRANSACTIONS_DIRECTORY)?;
 
         let mut publisher = RuntimeGenerationPublisher {
             directory: self
@@ -504,10 +503,12 @@ fn lock_publication(
     access: PublicationAccess,
 ) -> Result<(File, FileSnapshot), RuntimePublicationStoreError> {
     let path = root.join(LOCK_FILE);
-    let (lock, identity) = match access {
+    let (lock, original, created) = match access {
         #[cfg(unix)]
         PublicationAccess::Read => {
-            open_verified_file(directory, LOCK_FILE.as_ref(), &path, "publication lock")?
+            let (file, identity) =
+                open_verified_file(directory, LOCK_FILE.as_ref(), &path, "publication lock")?;
+            (file, identity, false)
         }
         PublicationAccess::Write => open_lock_file(root, directory)?,
     };
@@ -518,6 +519,19 @@ fn lock_publication(
         return Err(RuntimePublicationStoreError::PublisherBusy {
             root: root.to_path_buf(),
         });
+    }
+    if created {
+        lock.sync_all()
+            .map_err(|source| io_error("sync publication lock", &path, source))?;
+        sync_cap_directory(directory, root)?;
+    }
+    let identity = std_snapshot(
+        &lock
+            .metadata()
+            .map_err(|source| io_error("inspect publication lock", &path, source))?,
+    );
+    if !same_identity(&original, &identity) {
+        return Err(unsafe_path(&path, "publication lock changed while open"));
     }
 
     verify_opened_file(
@@ -2413,7 +2427,7 @@ fn sync_tree(path: &Path) -> Result<(), RuntimePublicationStoreError> {
 fn open_lock_file(
     root: &Path,
     directory: &Dir,
-) -> Result<(File, FileSnapshot), RuntimePublicationStoreError> {
+) -> Result<(File, FileSnapshot, bool), RuntimePublicationStoreError> {
     let path = root.join(LOCK_FILE);
     let mut create = CapOpenOptions::new();
     create
@@ -2425,18 +2439,12 @@ fn open_lock_file(
     match directory.open_with(LOCK_FILE, &create) {
         Ok(file) => {
             let file = file.into_std();
-            file.sync_all()
-                .map_err(|source| io_error("sync publication lock", &path, source))?;
-            let identity = verify_new_file(
-                directory,
-                LOCK_FILE.as_ref(),
-                &path,
-                &file,
-                "publication lock",
-            )?;
-            sync_cap_directory(directory, root)?;
-
-            Ok((file, identity))
+            let identity = std_snapshot(
+                &file
+                    .metadata()
+                    .map_err(|source| io_error("inspect publication lock", &path, source))?,
+            );
+            Ok((file, identity, true))
         }
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
             let before = directory
@@ -2457,16 +2465,7 @@ fn open_lock_file(
                 .map(cap_std::fs::File::into_std)
                 .map_err(|source| io_error("open publication lock", &path, source))?;
             let identity = cap_snapshot(&before);
-            verify_opened_file(
-                directory,
-                LOCK_FILE.as_ref(),
-                &path,
-                &file,
-                &identity,
-                "publication lock",
-            )?;
-
-            Ok((file, identity))
+            Ok((file, identity, false))
         }
         Err(source) => Err(io_error("create publication lock", &path, source)),
     }

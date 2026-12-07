@@ -463,6 +463,33 @@ fn rejects_a_thin_dependency_archive() {
 }
 
 #[test]
+fn linux_link_plan_includes_the_cxx_runtime_for_a_c_only_build() {
+    let fixture = Fixture::new("-lphp -lz");
+    let recipe = recipe("x86_64-unknown-linux-gnu");
+    let destination = fixture.destination("prefix");
+    materialize_static_php_cli_prefix(
+        &recipe,
+        &build_lock(&recipe),
+        &fixture.workspace,
+        &destination,
+        &StaticPhpCliPlatformInputs::Linux {
+            compiler_sha256: DIGEST.to_string(),
+        },
+    )
+    .unwrap();
+
+    let plan = plan(&destination, "x86_64-unknown-linux-gnu");
+    let directives = plan["directives"].as_array().unwrap();
+    assert_eq!(
+        directives
+            .iter()
+            .filter(|directive| *directive == "rustc-link-arg=-lstdc++")
+            .count(),
+        1
+    );
+}
+
+#[test]
 fn validates_php_config_without_executing_the_script() {
     let fixture = Fixture::new("-Lplaceholder -lphp -lz -lstdc++");
     let buildroot = fixture.workspace.join("buildroot");

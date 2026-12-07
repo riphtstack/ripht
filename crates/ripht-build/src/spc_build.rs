@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
-use std::io;
+use std::io::{self, Write};
 use std::path::Path;
 use std::time::Duration;
 
@@ -136,7 +136,13 @@ impl StaticPhpCliSourceBuild<'_> {
             self.tools,
             &execution,
         )
-        .await?;
+        .await
+        .inspect_err(|error| {
+            let _ = writeln!(
+                &log,
+                "[ripht] Couldn't prepare the PHP build for linking. {error}"
+            );
+        })?;
         let artifacts = staged
             .build_lock
             .artifacts()

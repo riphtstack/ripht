@@ -3487,6 +3487,7 @@ fn link_directives(
                 format!("rustc-link-arg={{prefix}}/{LINUX_DEPENDENCY_ARCHIVE}"),
             );
         }
+        push_once(&mut directives, "rustc-link-arg=-lstdc++".to_string());
         push_once(&mut directives, "rustc-link-lib=dylib=c".to_string());
         push_once(&mut directives, "rustc-link-lib=dylib=resolv".to_string());
     } else {

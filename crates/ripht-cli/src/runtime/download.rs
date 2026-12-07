@@ -16,6 +16,7 @@ use super::Session;
 
 const RELEASE_TAG: &str = concat!("v", env!("CARGO_PKG_VERSION"));
 const ARCHIVE_PREFIX: &str = concat!("ripht-", env!("CARGO_PKG_VERSION"), "-php");
+const SOURCE_ARCHIVE: &str = concat!("ripht-", env!("CARGO_PKG_VERSION"), "-source.tar.gz");
 const CHECKSUMS: &str = "SHA256SUMS";
 const METADATA_LIMIT: u64 = 512 * 1024;
 const ARCHIVE_LIMIT: u64 = 1024 * 1024 * 1024;
@@ -181,7 +182,13 @@ impl Session {
         let sums = release.checksums().map_err(fail)?;
         let checksum = checksum_for(&sums, &asset.name).map_err(fail)?;
         let cache = home.join("cache/releases").join(RELEASE_TAG);
-        let archive = verified_archive(&cache, asset, &checksum, !self.json).map_err(fail)?;
+        let archive = verified_archive(
+            &cache,
+            asset,
+            &checksum,
+            (!self.json).then_some("Downloading the PHP build…"),
+        )
+        .map_err(fail)?;
         self.publish_archive(&cache.join(&asset.name), archive, Some(version))?;
         Ok(true)
     }
@@ -220,15 +227,31 @@ impl Release {
     }
 
     fn checksums(&self) -> io::Result<String> {
-        let mut assets = self.assets.iter().filter(|asset| asset.name == CHECKSUMS);
-        let sums = assets
-            .next()
-            .filter(|_| assets.next().is_none())
-            .ok_or_else(|| invalid("The release must provide one SHA256SUMS file."))?;
+        let sums = self.asset(CHECKSUMS)?;
         let mut bytes = Vec::new();
         fetch(&sums.browser_download_url, &mut bytes, METADATA_LIMIT, 30)?;
         String::from_utf8(bytes).map_err(io::Error::other)
     }
+
+    fn asset(&self, name: &str) -> io::Result<&Asset> {
+        let mut assets = self.assets.iter().filter(|asset| asset.name == name);
+        assets
+            .next()
+            .filter(|_| assets.next().is_none())
+            .ok_or_else(|| invalid(format!("The release must provide one '{name}' file.")))
+    }
+}
+
+pub(super) fn source_archive(home: &Path, announce: bool) -> io::Result<File> {
+    let release = Release::fetch(&ReleaseSettings::read(home)?)?;
+    let asset = release.asset(SOURCE_ARCHIVE)?;
+    let checksum = checksum_for(&release.checksums()?, SOURCE_ARCHIVE)?;
+    verified_archive(
+        &home.join("cache/releases").join(RELEASE_TAG),
+        asset,
+        &checksum,
+        announce.then_some("Downloading the Rust source for this version of Ripht…"),
+    )
 }
 
 fn checksum_for(sums: &str, name: &str) -> io::Result<String> {
@@ -260,7 +283,7 @@ fn verified_archive(
     directory: &Path,
     asset: &Asset,
     checksum: &str,
-    announce: bool,
+    announcement: Option<&str>,
 ) -> io::Result<File> {
     fs::create_dir_all(directory)?;
     let lock = File::open(directory)?;
@@ -285,8 +308,8 @@ fn verified_archive(
     }
     stage.set_len(0)?;
     stage.rewind()?;
-    if announce {
-        let _ = writeln!(io::stderr().lock(), "Downloading the PHP build…");
+    if let Some(message) = announcement {
+        let _ = writeln!(io::stderr().lock(), "{message}");
     }
     fetch(&asset.browser_download_url, &mut stage, ARCHIVE_LIMIT, 300)?;
     if !verify(&mut stage, checksum)? {

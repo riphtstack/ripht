@@ -1,0 +1,584 @@
+use std::env;
+use std::error::Error;
+use std::ffi::OsStr;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use processkit::{
+    CancellationToken, Command, JobRunner, Outcome, OutputBufferPolicy, ProcessRunner, StdioMode,
+};
+use ripht::build::{BuildSapi, RuntimeBuildName};
+use ripht::config::PhpSelection;
+use ripht_build::{
+    RuntimeGenerationTree, RuntimeRecipe, StaticPhpCliPlatformTools, StaticPhpCliSource,
+    StaticPhpCliSourceBuild, StaticPhpCliSourceBuildError, StaticPhpCliSourceError,
+    import_static_php_cli_craft, static_php_cli_execution_target,
+};
+
+use super::{Session, StoreError, add::extract_release_source, download::source_archive};
+use crate::host_commands::{home_problem, ripht_home};
+use crate::problem::{Problem, Source};
+use crate::runtime_args::BuildArgs;
+
+const SPACE_BYTES: u128 = 4 * 1024 * 1024 * 1024;
+const CRAFT_LIMIT: u64 = 256 * 1024;
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
+
+struct StaticPhpSettings {
+    repository: &'static str,
+}
+
+impl Default for StaticPhpSettings {
+    fn default() -> Self {
+        Self {
+            repository: "https://github.com/crazywhalecc/static-php-cli.git",
+        }
+    }
+}
+
+pub(crate) fn build(args: BuildArgs, config: Option<&Path>) -> Result<(), Box<dyn Error>> {
+    let session = Session::open(
+        "build",
+        args.options.json,
+        args.options.runtime_store.clone(),
+        config,
+    )?;
+    session.build_php(args)
+}
+
+impl Session {
+    fn build_php(&self, args: BuildArgs) -> Result<(), Box<dyn Error>> {
+        let inputs = |problem| self.problem(Some("inputs"), problem);
+        let target = static_php_cli_execution_target().map_err(|error| {
+            inputs(
+                Problem::reported(
+                    "unsupported_platform",
+                    "Ripht builds PHP on macOS and Linux with glibc.",
+                )
+                .debug(error),
+            )
+        })?;
+        let craft = read_craft(&args.craft).map_err(|error| {
+            inputs(Problem::io(
+                "craft_unreadable",
+                format!("Ripht couldn't read '{}'.", args.craft.display()),
+                &error,
+            ))
+        })?;
+        let craft = import_static_php_cli_craft(&craft, target).map_err(|error| {
+            inputs(Problem::reported(
+                "craft_invalid",
+                format!("Check '{}'. {error}", args.craft.display()),
+            ))
+        })?;
+        let name = self.parse_name(
+            &args
+                .name
+                .clone()
+                .unwrap_or_else(|| format!("custom-{}", craft.recipe.php_version())),
+        )?;
+        self.check_new_name(&name, craft.recipe.php_version())?;
+        let cargo = find_program("cargo").ok_or_else(|| {
+            inputs(Problem::reported(
+                "cargo_missing",
+                format!(
+                    "Install Rust {} or later to build PHP with Ripht.",
+                    env!("CARGO_PKG_RUST_VERSION")
+                ),
+            ))
+        })?;
+        let tool = find_program(if cfg!(target_os = "macos") {
+            "xcrun"
+        } else {
+            "gcc"
+        })
+        .ok_or_else(|| {
+            inputs(Problem::reported(
+                "compiler_missing",
+                if cfg!(target_os = "macos") {
+                    "Install the Xcode Command Line Tools."
+                } else {
+                    "Install GCC and the native build tools."
+                },
+            ))
+        })?;
+        if find_program("git").is_none() {
+            return Err(inputs(Problem::reported(
+                "git_missing",
+                "Install Git to open the StaticPHP checkout.",
+            )));
+        }
+        if args.select {
+            self.check_project_selection()?;
+        }
+        let spc = match args.spc.as_deref() {
+            Some(path) => path.to_path_buf(),
+            None => match crate::spc::executable() {
+                Ok(path) => path,
+                Err(problem) if problem.code() == "spc_not_found" => {
+                    return Err(inputs(source_problem(
+                        &StaticPhpCliSourceError::Checkout(PathBuf::from("spc")),
+                        &args.craft,
+                        None,
+                    )));
+                }
+                Err(problem) => return Err(inputs(*problem)),
+            },
+        };
+        let selected = crate::handoff::select_php(&self.config).map_err(|error| inputs(*error))?;
+        let launcher = env::current_exe().map_err(|error| {
+            inputs(Problem::io(
+                "php_executable_missing",
+                "Ripht couldn't find its running executable.",
+                &error,
+            ))
+        })?;
+        let interpreter = match &selected {
+            PhpSelection::Builtin { .. } => launcher,
+            PhpSelection::Environment(lease)
+            | PhpSelection::Project { build: lease, .. }
+            | PhpSelection::GlobalDefault(lease) => lease.worker(),
+        };
+
+        let home = ripht_home()
+            .and_then(|home| {
+                home.ok_or_else(|| io::Error::other("Set RIPHT_HOME to a writable directory."))
+            })
+            .map_err(|error| inputs(home_problem(&error)))?;
+        let scratch = self.scratch(&home)?;
+        let log = home
+            .join("logs")
+            .join(
+                scratch
+                    .path()
+                    .file_name()
+                    .expect("a build directory has a name"),
+            )
+            .with_extension("log");
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .map_err(|error| {
+                inputs(Problem::io(
+                    "php_build_failed",
+                    "Ripht couldn't start the PHP build.",
+                    &error,
+                ))
+            })?;
+        runtime
+            .block_on(require_cargo_version(&cargo))
+            .map_err(inputs)?;
+        let source = runtime
+            .block_on(StaticPhpCliSource::prepare(&spc, scratch.path()))
+            .map_err(|error| {
+                let found = if matches!(error, StaticPhpCliSourceError::Checkout(_))
+                    && spc
+                        .canonicalize()
+                        .is_ok_and(|path| !path.ends_with("bin/spc"))
+                {
+                    crate::spc::installed_version(&spc)
+                } else {
+                    None
+                };
+                inputs(source_problem(&error, &args.craft, found.as_deref()))
+            })?;
+        if !craft.added_sapis.is_empty() {
+            let names = craft
+                .added_sapis
+                .iter()
+                .map(|sapi| match sapi {
+                    BuildSapi::Cli => "cli",
+                    BuildSapi::Embed => "embed",
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            self.progress(format_args!(
+                "Added the PHP build targets Ripht needs: {names}."
+            ));
+        }
+
+        let archive = source_archive(&home, !self.json).map_err(|error| {
+            let message = "Ripht couldn't download its Rust source.";
+            let problem = if error.kind() == io::ErrorKind::InvalidData {
+                Problem::reported("source_download_failed", format!("{message} {error}"))
+            } else {
+                Problem::io("source_download_failed", message, &error)
+            };
+            self.problem(Some("download"), problem)
+        })?;
+        let release = extract_release_source(archive, scratch.path()).map_err(|error| {
+            self.problem(
+                Some("download"),
+                Problem::reported(
+                    "source_archive_invalid",
+                    "Ripht couldn't open the downloaded Rust source.",
+                )
+                .debug(error),
+            )
+        })?;
+        let artifact = scratch.path().join("artifact");
+        fs::create_dir(&artifact)
+            .map_err(|error| self.build_problem("prepare the build files", &log, &error))?;
+        let prefix = artifact.join("php");
+        self.progress(format_args!(
+            "Checking the C build tools. Build log: {}",
+            log.display()
+        ));
+        let tree = runtime.block_on(async {
+            let cancel = CancellationToken::new();
+            let mut interrupt =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+                    .map_err(|error| self.build_problem("listen for Ctrl-C", &log, &error))?;
+            let watcher = tokio::spawn({
+                let cancel = cancel.clone();
+                async move {
+                    if interrupt.recv().await.is_some() {
+                        cancel.cancel();
+                    }
+                }
+            });
+            let result = async {
+                let tools = platform_tools(&tool, &cancel).await.map_err(|error| {
+                    self.problem(
+                        Some("tools"),
+                        Problem::reported(
+                            "compiler_unavailable",
+                            "Ripht couldn't use the native C build tools.",
+                        )
+                        .external(Source::Os, error),
+                    )
+                })?;
+                let overlay = release.join(".github/php-prefix/spc-overlay");
+                self.progress(format_args!(
+                    "Building PHP {}. This can take several minutes.",
+                    craft.recipe.php_version()
+                ));
+                let staged = StaticPhpCliSourceBuild {
+                    recipe: &craft.recipe,
+                    source: &source,
+                    ripht: &interpreter,
+                    php_build: OsStr::new("builtin"),
+                    store: Some(self.store.root()),
+                    workspace: scratch.path(),
+                    destination: &prefix,
+                    log: &log,
+                    iconv_overlay: (!args.no_iconv_overlay).then_some(overlay.as_path()),
+                    tools: &tools,
+                }
+                .run(&cancel)
+                .await
+                .map_err(|error| {
+                    if cancel.is_cancelled() {
+                        self.cancelled(&log)
+                    } else {
+                        self.spc_build_problem(&log, error)
+                    }
+                })?;
+                self.stage_metadata(&craft.recipe, &staged, &artifact, scratch.path(), &log)?;
+                let worker = self
+                    .link_worker(&cargo, &release, &prefix, scratch.path(), &log, &cancel)
+                    .await?;
+                if cancel.is_cancelled() {
+                    return Err(self.cancelled(&log));
+                }
+                RuntimeGenerationTree::from_prefix_artifact(&artifact, &worker, scratch.path())
+                    .map_err(|error| self.build_problem("verify the new PHP build", &log, &error))
+            }
+            .await;
+            watcher.abort();
+            if cancel.is_cancelled() {
+                Err(self.cancelled(&log))
+            } else {
+                result
+            }
+        })?;
+        let outcome = self
+            .store
+            .install_named(tree.path(), &name)
+            .map_err(|error| self.fail(&error))?;
+        if args.select {
+            self.select_installed_build(&name, &outcome.generation)
+        } else {
+            self.render_publication(&outcome, &name)
+        }
+    }
+
+    fn check_new_name(&self, name: &RuntimeBuildName, version: &str) -> Result<(), Box<dyn Error>> {
+        use ripht_runtime_manifest::PhpRelease;
+        if PhpRelease::parse(&format!("{name}.0")).is_some() {
+            return Err(self.fail(&StoreError::BuildNameReserved { name: name.clone() }));
+        }
+        if PhpRelease::parse(name.as_str()).is_some() && name.as_str() != version {
+            return Err(self.fail(&StoreError::BuildNameVersionMismatch {
+                name: name.clone(),
+                version: Some(version.to_owned()),
+            }));
+        }
+        if self
+            .store
+            .named_builds()
+            .map_err(|error| self.fail(&error))?
+            .contains_key(name)
+        {
+            return Err(self.fail(&StoreError::BuildNameTaken { name: name.clone() }));
+        }
+        Ok(())
+    }
+
+    fn scratch(&self, home: &Path) -> Result<tempfile::TempDir, Box<dyn Error>> {
+        let work = home.join("work");
+        let io_error = |error| {
+            self.problem(
+                Some("inputs"),
+                Problem::io(
+                    "php_build_failed",
+                    format!("Ripht couldn't open '{}'.", home.display()),
+                    &error,
+                ),
+            )
+        };
+        fs::create_dir_all(home.join("logs")).map_err(io_error)?;
+        fs::create_dir_all(&work).map_err(io_error)?;
+        let space = rustix::fs::statvfs(&work).map_err(|error| io_error(error.into()))?;
+        if u128::from(space.f_bavail) * u128::from(space.f_frsize) < SPACE_BYTES {
+            return Err(self.error(
+                "php_build_space",
+                Some("inputs"),
+                "Free at least 4 GiB where Ripht builds PHP.".to_owned(),
+            ));
+        }
+        tempfile::Builder::new()
+            .prefix("build-")
+            .tempdir_in(work)
+            .map_err(io_error)
+    }
+
+    fn stage_metadata(
+        &self,
+        recipe: &RuntimeRecipe,
+        staged: &ripht_build::StagedStaticPhpCliPrefix,
+        artifact: &Path,
+        workspace: &Path,
+        log: &Path,
+    ) -> Result<(), Box<dyn Error>> {
+        let file_error = |error| self.build_problem("prepare the staged PHP build", log, &error);
+        let recipe = recipe
+            .to_json()
+            .map_err(|error| self.build_problem("save the PHP build settings", log, &error))?;
+        fs::write(artifact.join("ripht-recipe.json"), recipe).map_err(file_error)?;
+        let stage = serde_json::to_vec(&serde_json::json!({
+            "identity": staged.prefix.identity(),
+            "build_lock": staged.build_lock
+        }))
+        .map_err(|error| self.build_problem("save the PHP build details", log, &error))?;
+        fs::write(artifact.join("stage.json"), stage).map_err(file_error)?;
+        fs::rename(
+            workspace.join("provider-licenses"),
+            artifact.join("provider-licenses"),
+        )
+        .map_err(file_error)?;
+        Ok(())
+    }
+
+    async fn link_worker(
+        &self,
+        cargo: &Path,
+        release: &Path,
+        prefix: &Path,
+        workspace: &Path,
+        log: &Path,
+        cancel: &CancellationToken,
+    ) -> Result<PathBuf, Box<dyn Error>> {
+        self.progress(format_args!("Linking Ripht against the new PHP build."));
+        let failed = |detail: Option<&dyn Error>| {
+            let mut problem = Problem::reported(
+                "worker_build_failed",
+                format!(
+                    "Cargo couldn't link Ripht with the new PHP build. See '{}'.",
+                    log.display()
+                ),
+            );
+            if let Some(error) = detail {
+                problem = problem.external(Source::Cargo, error);
+            }
+            self.problem(Some("worker"), problem)
+        };
+        let target = workspace.join("target");
+        let file = OpenOptions::new()
+            .append(true)
+            .open(log)
+            .map_err(|error| failed(Some(&error)))?;
+        let stderr = file.try_clone().map_err(|error| failed(Some(&error)))?;
+        let command = Command::new(cargo)
+            .args(["build", "--manifest-path"])
+            .arg(release.join("Cargo.toml"))
+            .args(["--locked", "--release", "-p", "ripht-cli", "--bin", "ripht"])
+            .current_dir(release)
+            .env("CARGO_TARGET_DIR", &target)
+            .env("RIPHT_PHP_SAPI_PREFIX", prefix)
+            .env_remove("CARGO_BUILD_TARGET")
+            .stdout(StdioMode::Piped)
+            .stderr(StdioMode::Piped)
+            .stdout_raw_tee(tokio::fs::File::from_std(file))
+            .stderr_raw_tee(tokio::fs::File::from_std(stderr))
+            .output_buffer(OutputBufferPolicy::unbounded().with_max_bytes(1024 * 1024))
+            .cancel_on(cancel.clone())
+            .cancel_grace(SHUTDOWN_GRACE);
+        let result = async { command.start().await?.drain().await }.await;
+        if cancel.is_cancelled() {
+            return Err(self.cancelled(log));
+        }
+        if result.map_err(|error| failed(Some(&error)))? != Outcome::Exited(0) {
+            return Err(failed(None));
+        }
+        let worker = workspace.join("ripht");
+        fs::copy(target.join("release/ripht"), &worker).map_err(|error| failed(Some(&error)))?;
+        Ok(worker)
+    }
+
+    fn progress(&self, text: std::fmt::Arguments<'_>) {
+        if !self.json {
+            let _ = writeln!(io::stderr().lock(), "{text}");
+        }
+    }
+
+    fn build_problem(&self, operation: &str, log: &Path, error: &dyn Error) -> Box<dyn Error> {
+        self.problem(
+            Some("build"),
+            Problem::reported(
+                "php_build_failed",
+                format!("Ripht couldn't {operation}. See '{}'.", log.display()),
+            )
+            .debug(error),
+        )
+    }
+
+    fn spc_build_problem(&self, log: &Path, error: StaticPhpCliSourceBuildError) -> Box<dyn Error> {
+        let message = format!("Ripht couldn't build PHP. See '{}'.", log.display());
+        let problem = match error {
+            StaticPhpCliSourceBuildError::Probe { operation, detail } => Problem::reported(
+                "php_build_failed",
+                format!("Ripht couldn't {operation}. See '{}'.", log.display()),
+            )
+            .external(Source::Spc, detail),
+            StaticPhpCliSourceBuildError::Php(_)
+            | StaticPhpCliSourceBuildError::ThreadSafePhp
+            | StaticPhpCliSourceBuildError::Overlay(_) => Problem::reported(
+                "php_build_failed",
+                format!("{error} Build log: '{}'.", log.display()),
+            ),
+            _ => Problem::reported("php_build_failed", message).debug(error),
+        };
+        self.problem(Some("build"), problem)
+    }
+
+    fn cancelled(&self, log: &Path) -> Box<dyn Error> {
+        self.error(
+            "php_build_cancelled",
+            Some("build"),
+            format!("PHP build canceled. See '{}'.", log.display()),
+        )
+    }
+}
+
+fn source_problem(error: &StaticPhpCliSourceError, craft: &Path, found: Option<&str>) -> Problem {
+    let message = match found {
+        Some(version) => format!("{error} It reports StaticPHP {}.", version.escape_default()),
+        None => error.to_string(),
+    };
+    let mut problem = Problem::reported("spc_source_invalid", message);
+    if let Some(next) = error.next_command(
+        StaticPhpSettings::default().repository,
+        &craft.to_string_lossy(),
+    ) {
+        problem = problem.next(next);
+    }
+    problem
+}
+
+fn read_craft(path: &Path) -> io::Result<String> {
+    let mut text = String::new();
+    File::open(path)?
+        .take(CRAFT_LIMIT + 1)
+        .read_to_string(&mut text)?;
+    if text.len() as u64 > CRAFT_LIMIT {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "craft.yml is too large",
+        ));
+    }
+    Ok(text)
+}
+
+fn find_program(name: &str) -> Option<PathBuf> {
+    let paths = env::var_os("PATH")?;
+    env::split_paths(&paths)
+        .map(|directory| directory.join(name))
+        .find(|file| {
+            fs::metadata(file).is_ok_and(|metadata| {
+                metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+            })
+        })
+        .and_then(|path| std::path::absolute(path).ok())
+}
+
+async fn require_cargo_version(cargo: &Path) -> Result<(), Problem> {
+    let command = Command::new(cargo)
+        .arg("--version")
+        .timeout(Duration::from_secs(2))
+        .timeout_grace(Duration::from_millis(200))
+        .output_buffer(OutputBufferPolicy::unbounded().with_max_bytes(4096));
+    let supported = |release: (u32, u32)| {
+        release
+            >= rust_release(env!("CARGO_PKG_RUST_VERSION"))
+                .expect("Cargo supplies the project MSRV")
+    };
+    if let Ok(output) = JobRunner::new().output_bytes(&command).await
+        && output.outcome() == Outcome::Exited(0)
+        && let Ok(stdout) = std::str::from_utf8(output.stdout())
+        && stdout
+            .split_whitespace()
+            .nth(1)
+            .and_then(rust_release)
+            .is_some_and(supported)
+    {
+        return Ok(());
+    }
+    Err(Problem::reported(
+        "cargo_version_unsupported",
+        format!(
+            "Ripht needs Cargo {} or later.",
+            env!("CARGO_PKG_RUST_VERSION")
+        ),
+    ))
+}
+
+fn rust_release(version: &str) -> Option<(u32, u32)> {
+    let mut parts = version.split('.');
+    Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
+}
+
+async fn platform_tools(
+    tool: &Path,
+    cancel: &CancellationToken,
+) -> Result<StaticPhpCliPlatformTools, Box<dyn Error>> {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = cancel;
+        Ok(StaticPhpCliPlatformTools::linux(tool.canonicalize()?)?)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let command = Command::new(tool)
+            .timeout(Duration::from_secs(10))
+            .cancel_on(cancel.clone())
+            .output_buffer(OutputBufferPolicy::unbounded().with_max_bytes(4096));
+        let clang = command.clone().args(["-f", "clang"]).run().await?;
+        let sdk = command.arg("--show-sdk-path").run().await?;
+        Ok(StaticPhpCliPlatformTools::macos(clang.trim(), sdk.trim())?)
+    }
+}

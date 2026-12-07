@@ -7,7 +7,7 @@ use std::time::Duration;
 use processkit::{Command, JobRunner, Outcome, OutputBufferPolicy, ProcessRunner};
 use ripht::advanced::build::{GenerationLease, PhpRelease};
 use ripht::advanced::runtime::RuntimeBundle;
-use ripht::build::{RuntimeBuildName, RuntimeBuildSelection};
+use ripht::build::{RuntimeBuildName, RuntimeBuildSelection, RuntimeGenerationId};
 use ripht::config::PhpSelection;
 use ripht::runtime::RuntimeProfileMetadata;
 use serde::Serialize;
@@ -30,6 +30,22 @@ struct SelectedPhp<'a> {
 }
 
 impl Session {
+    pub(super) fn check_project_selection(&self) -> Result<(), Box<dyn Error>> {
+        if let Some(file) = project_file(&self.config) {
+            cargo_project::workspace(&file).map_err(|error| {
+                self.problem(
+                    Some("config"),
+                    Problem::reported(
+                        "config_write_failed",
+                        format!("Ripht couldn't connect Cargo to '{}'.", file.display()),
+                    )
+                    .external(Source::Cargo, error),
+                )
+            })?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn use_build(
         &self,
         requested: Option<&str>,
@@ -47,6 +63,30 @@ impl Session {
                 .map_err(|error| self.fail(&error))?,
             Err(error) => return Err(self.fail(&error)),
         };
+        self.select_build(&name, &lease, global)
+    }
+
+    pub(super) fn select_installed_build(
+        &self,
+        name: &RuntimeBuildName,
+        expected: &RuntimeGenerationId,
+    ) -> Result<(), Box<dyn Error>> {
+        let lease = self
+            .store
+            .acquire_named(name)
+            .map_err(|error| self.fail(&error))?;
+        if lease.generation() != expected {
+            return Err(self.fail(&StoreError::BuildChanged { name: name.clone() }));
+        }
+        self.select_build(name, &lease, false)
+    }
+
+    fn select_build(
+        &self,
+        name: &RuntimeBuildName,
+        lease: &GenerationLease,
+        global: bool,
+    ) -> Result<(), Box<dyn Error>> {
         let bundle = RuntimeBundle::load(lease.path()).map_err(|error| {
             self.problem(
                 None,
@@ -54,7 +94,7 @@ impl Session {
             )
         })?;
         let version = bundle.metadata().php_version();
-        probe_worker(&lease, version).map_err(|error| self.problem(Some("probe"), *error))?;
+        probe_worker(lease, version).map_err(|error| self.problem(Some("probe"), *error))?;
         let project = if global {
             None
         } else {
@@ -91,14 +131,14 @@ impl Session {
         } else {
             Some(
                 self.store
-                    .select_named(&name, lease.generation())
+                    .select_named(name, lease.generation())
                     .map_err(|error| self.fail(&error))?,
             )
         };
 
         self.render_selection(
             version,
-            Some(&lease),
+            Some(lease),
             project.as_deref(),
             if project.is_some() {
                 "project"

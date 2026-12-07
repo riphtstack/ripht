@@ -893,6 +893,18 @@ where
         }
     }
 
+    /// Installs a generation and records an unused name under one store lock.
+    ///
+    /// The existing selection is retained until the caller selects the build.
+    #[cfg(unix)]
+    pub fn install_named(
+        &self,
+        source: &Path,
+        name: &RuntimeBuildName,
+    ) -> Result<RuntimePublicationOutcome, RuntimeStoreError<E>> {
+        publishing::install_with_name(&self.root, &self.validator, source, None, Some(name))
+    }
+
     /// Builds the generation `build` describes and publishes it as
     /// [`RuntimeStore::install`] does.
     ///

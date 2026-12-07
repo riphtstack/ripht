@@ -2125,9 +2125,7 @@ fn render_craft(recipe: &RuntimeRecipe, source_locations: &BTreeMap<String, Stri
     ];
 
     let configuration = recipe.php_configuration();
-    if configuration.file_path().is_none() && configuration.scan_directory().is_none() {
-        lines.push("build-options: {}".to_string());
-    } else {
+    if configuration.file_path().is_some() || configuration.scan_directory().is_some() {
         lines.push("build-options:".to_string());
         if let Some(path) = configuration.file_path() {
             lines.push(format!("  with-config-file-path: {}", yaml_string(path)));

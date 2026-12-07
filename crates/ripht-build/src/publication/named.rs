@@ -20,9 +20,9 @@ use super::store::{
 };
 use super::{
     FileSnapshot, GENERATIONS_DIRECTORY, LOCK_FILE, LockWait, PublicationAccess,
-    RuntimeGenerationId, RuntimePublicationStoreError, io_error, lock_publication,
-    open_child_directory, open_verified_file, sync_cap_directory, verify_new_file,
-    verify_opened_file,
+    RuntimeGenerationId, RuntimeGenerationPublisher, RuntimePublicationStoreError, io_error,
+    lock_publication, open_child_directory, open_verified_file, sync_cap_directory,
+    verify_new_file, verify_opened_file,
 };
 use crate::directory_sync;
 
@@ -75,9 +75,7 @@ pub(super) fn register<E>(
     name: &RuntimeBuildName,
     id: &RuntimeGenerationId,
 ) -> Result<(), RuntimeStoreError<E>> {
-    if PhpRelease::parse(&format!("{name}.0")).is_some() {
-        return Err(RuntimeStoreError::BuildNameReserved { name: name.clone() });
-    }
+    require_concrete_name(name)?;
     let Some(writer) = RecordWriter::open(root)? else {
         return Err(RuntimeStoreError::GenerationMissing {
             generation: id.clone(),
@@ -90,12 +88,34 @@ pub(super) fn register<E>(
         return Err(RuntimeStoreError::BuildNameTaken { name: name.clone() });
     }
     require_ready(root, &writer.directory, id)?;
+    let prefix = root
+        .join(GENERATIONS_DIRECTORY)
+        .join(id.as_str())
+        .join("prefix");
+    require_name_version(name, &prefix)?;
+    if names.get(name) == Some(id) {
+        return Ok(());
+    }
+    names.insert(name.clone(), id.clone());
+    writer.write_names(&names)?;
+    Ok(())
+}
+
+pub(super) fn require_concrete_name<E>(
+    name: &RuntimeBuildName,
+) -> Result<(), RuntimeStoreError<E>> {
+    if PhpRelease::parse(&format!("{name}.0")).is_some() {
+        return Err(RuntimeStoreError::BuildNameReserved { name: name.clone() });
+    }
+    Ok(())
+}
+
+pub(super) fn require_name_version<E>(
+    name: &RuntimeBuildName,
+    prefix: &Path,
+) -> Result<(), RuntimeStoreError<E>> {
     if PhpRelease::parse(name.as_str()).is_some() {
-        let prefix = root
-            .join(GENERATIONS_DIRECTORY)
-            .join(id.as_str())
-            .join("prefix");
-        let version = php_version(&prefix);
+        let version = php_version(prefix);
         if version.as_deref() != Some(name.as_str()) {
             return Err(RuntimeStoreError::BuildNameVersionMismatch {
                 name: name.clone(),
@@ -103,12 +123,27 @@ pub(super) fn register<E>(
             });
         }
     }
-    if names.get(name) == Some(id) {
-        return Ok(());
-    }
-    names.insert(name.clone(), id.clone());
-    writer.write_names(&names)?;
     Ok(())
+}
+
+pub(super) fn write_under_publisher<V>(
+    publisher: &RuntimeGenerationPublisher<V>,
+    names: &Names,
+) -> Result<(), RuntimePublicationStoreError> {
+    let root = &publisher.root;
+    let writer = RecordWriter {
+        root,
+        directory: publisher
+            .directory
+            .try_clone()
+            .map_err(|error| io_error("duplicate", root, error))?,
+        lock: publisher
+            ._lock
+            .try_clone()
+            .map_err(|error| io_error("duplicate", root, error))?,
+        identity: publisher.lock_identity,
+    };
+    writer.write_names(names)
 }
 
 pub(super) fn remove<E>(

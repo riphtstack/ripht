@@ -128,6 +128,12 @@ enum CommandKind {
         command(about = "Run an installed static-php-cli (not available on this platform)")
     )]
     Spc,
+    /// Build and install a custom PHP build.
+    #[cfg_attr(
+        not(any(target_os = "macos", target_os = "linux")),
+        command(about = "Build and install a custom PHP build (not available on this platform)")
+    )]
+    Build(runtime_args::BuildArgs),
     /// Pack or unpack a PHP application bundle.
     #[command(subcommand, arg_required_else_help = true)]
     #[cfg_attr(
@@ -363,9 +369,25 @@ fn main() -> ExitCode {
     };
     if !ripht::is_worker_process()
         && std::env::var_os("RIPHT_FORK_CHILD").is_none_or(|value| value != "1")
-        && let Some(arguments) = spc::arguments(&arguments)
     {
-        return exit_code(spc::execute(arguments).map_err(|problem| problem as Box<dyn Error>));
+        if let Some(arguments) = spc::arguments(&arguments) {
+            return exit_code(spc::execute(arguments).map_err(|problem| problem as Box<dyn Error>));
+        }
+        if arguments
+            .first()
+            .is_some_and(|argv0| !run::named_php(argv0))
+            && arguments
+                .iter()
+                .skip(1)
+                .take(3)
+                .any(|value| value == "build")
+            && let Ok(Cli {
+                config,
+                command: CommandKind::Build(args),
+            }) = Cli::try_parse_from(&arguments)
+        {
+            return exit_code(runtime::build(args, config.as_deref()).map(|()| ExitCode::SUCCESS));
+        }
     }
     let process = match engine::engine_extensions()
         .map_err(Box::<dyn Error>::from)
@@ -624,10 +646,11 @@ fn run(cli: Cli, context: CommandContext<'_>) -> Result<ExitCode, Box<dyn Error>
         }
         CommandKind::Setup(args) => runtime::setup(args).map(|()| ExitCode::SUCCESS),
         CommandKind::Spc => spc::execute(&[]).map_err(|problem| problem as Box<dyn Error>),
+        CommandKind::Build(args) => runtime::build(args, config_file).map(|()| ExitCode::SUCCESS),
         CommandKind::App(command) => command
             .execute()
             .map(|()| ExitCode::SUCCESS)
-            .map_err(Box::<dyn Error>::from),
+            .map_err(|problem| problem as Box<dyn Error>),
         CommandKind::Ext(args) => {
             host_commands::run_ext(args, config_file).map(|()| ExitCode::SUCCESS)
         }
@@ -652,6 +675,7 @@ fn run(cli: Cli, context: CommandContext<'_>) -> Result<ExitCode, Box<dyn Error>
         CommandKind::Clean(args) => Err(unsupported_command(args.options.json, "clean")),
         CommandKind::Setup(args) => Err(unsupported_command(args.json, "setup")),
         CommandKind::Spc => Err(unsupported_command(false, "spc")),
+        CommandKind::Build(args) => Err(unsupported_command(args.options.json, "build")),
         CommandKind::App(_) => Err(Box::new(Problem::reported(
             "unsupported_platform",
             "`ripht app` requires macOS or Linux",

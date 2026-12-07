@@ -18,6 +18,27 @@ pub(crate) struct BuildOptions {
 }
 
 #[derive(Debug, Args)]
+pub(crate) struct BuildArgs {
+    /// StaticPHP craft.yml file.
+    #[arg(value_name = "CRAFT")]
+    pub(crate) craft: PathBuf,
+    /// Name of this PHP build. Defaults to custom-<PHP version>.
+    #[arg(long)]
+    pub(crate) name: Option<String>,
+    /// Select this build after installation.
+    #[arg(long = "use")]
+    pub(crate) select: bool,
+    /// Supported StaticPHP checkout, or its bin/spc executable.
+    #[arg(long, value_name = "PATH")]
+    pub(crate) spc: Option<PathBuf>,
+    /// Build without the system-iconv overlay.
+    #[arg(long)]
+    pub(crate) no_iconv_overlay: bool,
+    #[command(flatten)]
+    pub(crate) options: BuildOptions,
+}
+
+#[derive(Debug, Args)]
 pub(crate) struct UseArgs {
     /// PHP branch, exact version, or installed build name.
     #[arg(value_name = "PHP")]

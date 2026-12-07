@@ -239,4 +239,17 @@ download-options:
         }
         assert!(import("php-version: 8.5.1").is_err());
     }
+
+    #[test]
+    fn skips_build_options_for_php_defaults() {
+        let imported = import("php-version: 8.5.13\nextensions: [iconv]").unwrap();
+        let stage = tempfile::tempdir().unwrap();
+        let manifest = crate::render_static_php_cli_craft(
+            &imported.recipe,
+            &std::collections::BTreeMap::new(),
+            stage.path(),
+        )
+        .unwrap();
+        assert!(!manifest.contains("build-options:"));
+    }
 }
