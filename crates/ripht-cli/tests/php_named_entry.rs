@@ -270,7 +270,7 @@ fn setup_reports_json_and_refuses_an_unreadable_directory() {
     );
     assert!(!output.status.success());
     assert!(
-        String::from_utf8_lossy(&output.stderr).contains("cannot read"),
+        String::from_utf8_lossy(&output.stderr).contains("couldn't read"),
         "{output:?}"
     );
 }
