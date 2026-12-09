@@ -73,6 +73,18 @@ async fn captured_descendant(controller: &ManagedServiceController) -> ProcessId
     .unwrap()
 }
 
+// A killed orphan stays in the process table as a zombie until its new parent reaps it.
+fn left_process_table(process: ProcessIdentity) -> bool {
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while process.is_current().unwrap() {
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    true
+}
+
 #[tokio::test]
 async fn successful_launch_rollback_releases_the_endpoint_before_acknowledgment() {
     let (mut configuration, guard, endpoint) = guarded();
@@ -155,7 +167,7 @@ async fn actor_panic_cleans_a_captured_term_resistant_tree_before_releasing_its_
 
     assert!(!identity.is_current().unwrap());
 
-    assert!(!descendant.is_current().unwrap());
+    assert!(left_process_table(descendant));
 
     assert!(endpoint.upgrade().is_none());
 }
@@ -190,7 +202,7 @@ fn runtime_shutdown_cleans_a_captured_term_resistant_tree_before_releasing_its_l
 
     assert!(!identity.is_current().unwrap());
 
-    assert!(!descendant.is_current().unwrap());
+    assert!(left_process_table(descendant));
 
     assert!(endpoint.upgrade().is_none());
 }
