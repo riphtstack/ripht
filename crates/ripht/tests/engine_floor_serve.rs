@@ -36,12 +36,13 @@ use ripht::advanced::execution::native::{
     self, ArgInfo, Function, NativeType, PhpValue, ReturnValue,
 };
 use ripht::advanced::extension::{EngineProcess, ForkBoot, RuntimeFloorExtension};
+use ripht::advanced::serve::{PoolConfig, WorkerCount};
 use ripht::app::RuntimeIdentity;
 use ripht::extension::{
     Capability, EngineExtension, ExtensionDescriptor, ExtensionError, ExtensionName,
     ExtensionRegistry, ExtensionSet, ExtensionVersion, RegisteredExtensions,
 };
-use ripht::{App, PoolConfig, RunningServer, RuntimeBundle, WorkerCount};
+use ripht::{App, PhpBuild, RunningServer};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
@@ -200,7 +201,7 @@ fn main() -> ExitCode {
         }
     };
 
-    if ripht::is_worker_process() {
+    if ripht::advanced::serve::is_worker_process() {
         return match run_worker(&process) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
@@ -244,7 +245,7 @@ fn run_worker(process: &EngineProcess) -> Result<(), Box<dyn Error>> {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
 
-    Ok(ripht::run_application_worker_in(process)?)
+    Ok(ripht::advanced::serve::run_application_worker_in(process)?)
 }
 
 /// Starts one server and runs every case against its single worker, reporting
@@ -548,7 +549,7 @@ impl Fixture {
     }
 
     async fn start(&self) -> Result<RunningServer, Box<dyn Error>> {
-        let bundle = RuntimeBundle::load(&self.runtime_root)?;
+        let bundle = PhpBuild::open(&self.runtime_root)?;
         let runtime = RuntimeIdentity::new(PHP_VERSION, self.fingerprint.clone())?;
         let autoload = fork_boot_autoload();
         let autoload = autoload
@@ -565,7 +566,7 @@ impl Fixture {
             .startup_timeout(STARTUP_TIMEOUT)
             .build()?;
 
-        Ok(ripht::serve(application, bundle)
+        Ok(ripht::advanced::serve::serve(application, bundle)
             .bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))
             .pool(pool)
             .extensions(&extensions())

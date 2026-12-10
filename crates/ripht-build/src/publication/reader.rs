@@ -1,4 +1,4 @@
-//! The non-mutating read path of [`RuntimeStore`](super::store::RuntimeStore).
+//! The non-mutating read path of [`BuildStore`](super::store::BuildStore).
 //!
 //! Nothing here takes the publisher lock, recovers a transaction, deletes an
 //! orphan, or creates a directory, so every function works while a publisher
@@ -17,12 +17,11 @@ use crate::tree_identity::tree_sha256;
 
 use super::lease::{SharedLock, is_not_found, lock_shared};
 use super::store::{
-    IDENTITY_LIMITS, RuntimeCurrentPointer, RuntimeGenerationEntry, RuntimeGenerationSelector,
-    RuntimeGenerationState, RuntimeGenerationVerification, RuntimeStoreError, RuntimeStoreListing,
-    RuntimeVerification,
+    BuildEntry, BuildSelector, BuildState, BuildStoreError, BuildStoreListing, BuildVerification,
+    CurrentBuild, IDENTITY_LIMITS, RuntimeVerification,
 };
 use super::{
-    CurrentPointer, GENERATIONS_DIRECTORY, RuntimeGenerationId, RuntimePublicationStoreError,
+    BuildId, CurrentPointer, GENERATIONS_DIRECTORY, RuntimePublicationStoreError,
     TRANSACTIONS_DIRECTORY, io_error, open_ambient_directory, open_child_directory,
     read_current_pointer, read_directory_names, validate_tree_frozen, validate_tree_shape,
 };
@@ -56,7 +55,7 @@ pub(super) fn open_optional_child(
 pub(super) fn generation_ids(
     root_dir: &Dir,
     root: &Path,
-) -> Result<Vec<RuntimeGenerationId>, RuntimePublicationStoreError> {
+) -> Result<Vec<BuildId>, RuntimePublicationStoreError> {
     let generations_path = root.join(GENERATIONS_DIRECTORY);
     let Some(generations) =
         open_optional_child(root_dir, GENERATIONS_DIRECTORY, &generations_path)?
@@ -68,7 +67,7 @@ pub(super) fn generation_ids(
     Ok(names
         .iter()
         .filter_map(|name| name.to_str())
-        .filter_map(|name| RuntimeGenerationId::parse(name.to_owned()).ok())
+        .filter_map(|name| BuildId::parse(name.to_owned()).ok())
         .collect())
 }
 
@@ -79,10 +78,10 @@ pub(super) fn classify_generation(
     generations: &Dir,
     name: &OsStr,
     path: &Path,
-) -> Result<Option<RuntimeGenerationState>, RuntimePublicationStoreError> {
+) -> Result<Option<BuildState>, RuntimePublicationStoreError> {
     match generations.symlink_metadata(name) {
         Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
-            return Ok(Some(RuntimeGenerationState::Damaged {
+            return Ok(Some(BuildState::Damaged {
                 reason: "generation must be a non-symlink directory".to_owned(),
             }));
         }
@@ -95,16 +94,16 @@ pub(super) fn classify_generation(
         Ok(()) => {}
         Err(error) if is_not_found(&error) => return Ok(None),
         Err(error) => {
-            return Ok(Some(RuntimeGenerationState::Damaged {
+            return Ok(Some(BuildState::Damaged {
                 reason: error.to_string(),
             }));
         }
     }
 
     match validate_tree_frozen(path) {
-        Ok(()) => Ok(Some(RuntimeGenerationState::Ready)),
+        Ok(()) => Ok(Some(BuildState::Ready)),
         Err(error) if is_not_found(&error) => Ok(None),
-        Err(_) => Ok(Some(RuntimeGenerationState::Publishing)),
+        Err(_) => Ok(Some(BuildState::Publishing)),
     }
 }
 
@@ -112,7 +111,7 @@ pub(super) fn classify_generation(
 pub(super) fn read_pointer_view(
     root_dir: &Dir,
     root: &Path,
-) -> Result<(CurrentPointer, RuntimeCurrentPointer), RuntimePublicationStoreError> {
+) -> Result<(CurrentPointer, CurrentBuild), RuntimePublicationStoreError> {
     let pointer = read_current_pointer(root_dir, root)?;
     let generations_path = root.join(GENERATIONS_DIRECTORY);
     let state = match &pointer {
@@ -134,24 +133,21 @@ pub(super) fn read_pointer_view(
 }
 
 /// The public view of `pointer`, given the state of the generation it names.
-pub(super) fn pointer_view(
-    pointer: &CurrentPointer,
-    state: Option<&RuntimeGenerationState>,
-) -> RuntimeCurrentPointer {
+pub(super) fn pointer_view(pointer: &CurrentPointer, state: Option<&BuildState>) -> CurrentBuild {
     match (pointer, state) {
-        (CurrentPointer::Absent, _) => RuntimeCurrentPointer::Absent,
-        (CurrentPointer::Unusable(reason), _) => RuntimeCurrentPointer::Damaged {
+        (CurrentPointer::Absent, _) => CurrentBuild::Absent,
+        (CurrentPointer::Unusable(reason), _) => CurrentBuild::Damaged {
             target: None,
             reason: reason.clone(),
         },
-        (CurrentPointer::Names(generation), Some(RuntimeGenerationState::Ready)) => {
-            RuntimeCurrentPointer::Selected(generation.clone())
+        (CurrentPointer::Names(generation), Some(BuildState::Ready)) => {
+            CurrentBuild::Selected(generation.clone())
         }
-        (CurrentPointer::Names(generation), Some(state)) => RuntimeCurrentPointer::Damaged {
+        (CurrentPointer::Names(generation), Some(state)) => CurrentBuild::Damaged {
             target: Some(generation.clone()),
             reason: format!("current generation is {state}"),
         },
-        (CurrentPointer::Names(generation), None) => RuntimeCurrentPointer::Damaged {
+        (CurrentPointer::Names(generation), None) => CurrentBuild::Damaged {
             target: Some(generation.clone()),
             reason: "current generation directory is missing".to_owned(),
         },
@@ -159,11 +155,11 @@ pub(super) fn pointer_view(
 }
 
 /// The public view of `pointer` read as text only.
-pub(super) fn textual_pointer_view(pointer: &CurrentPointer) -> RuntimeCurrentPointer {
+pub(super) fn textual_pointer_view(pointer: &CurrentPointer) -> CurrentBuild {
     match pointer {
-        CurrentPointer::Absent => RuntimeCurrentPointer::Absent,
-        CurrentPointer::Names(generation) => RuntimeCurrentPointer::Selected(generation.clone()),
-        CurrentPointer::Unusable(reason) => RuntimeCurrentPointer::Damaged {
+        CurrentPointer::Absent => CurrentBuild::Absent,
+        CurrentPointer::Names(generation) => CurrentBuild::Selected(generation.clone()),
+        CurrentPointer::Unusable(reason) => CurrentBuild::Damaged {
             target: None,
             reason: reason.clone(),
         },
@@ -172,17 +168,17 @@ pub(super) fn textual_pointer_view(pointer: &CurrentPointer) -> RuntimeCurrentPo
 
 /// Resolves a selector against generation ids.
 pub(super) fn resolve<E>(
-    ids: &[RuntimeGenerationId],
-    selector: &RuntimeGenerationSelector,
-) -> Result<RuntimeGenerationId, RuntimeStoreError<E>> {
+    ids: &[BuildId],
+    selector: &BuildSelector,
+) -> Result<BuildId, BuildStoreError<E>> {
     let mut matching = ids.iter().filter(|id| selector.matches(id));
 
     match (matching.next(), matching.next()) {
-        (None, _) => Err(RuntimeStoreError::NotFound {
+        (None, _) => Err(BuildStoreError::NotFound {
             selector: selector.to_string(),
         }),
         (Some(id), None) => Ok(id.clone()),
-        (Some(_), Some(_)) => Err(RuntimeStoreError::Ambiguous {
+        (Some(_), Some(_)) => Err(BuildStoreError::Ambiguous {
             selector: selector.to_string(),
             candidates: ids
                 .iter()
@@ -198,15 +194,15 @@ pub(super) fn list<V, E>(
     root: &Path,
     validator: &V,
     verification: RuntimeVerification,
-) -> Result<RuntimeStoreListing, RuntimeStoreError<E>>
+) -> Result<BuildStoreListing, BuildStoreError<E>>
 where
     V: Fn(&Path) -> Result<(), E>,
     E: fmt::Display,
 {
     let Some(root_dir) = open_root(root)? else {
-        return Ok(RuntimeStoreListing {
-            current: RuntimeCurrentPointer::Absent,
-            generations: Vec::new(),
+        return Ok(BuildStoreListing {
+            current: CurrentBuild::Absent,
+            builds: Vec::new(),
             unrecognized: Vec::new(),
             pending_transactions: 0,
         });
@@ -232,7 +228,7 @@ where
                 continue;
             }
 
-            let Ok(id) = RuntimeGenerationId::parse(text.to_owned()) else {
+            let Ok(id) = BuildId::parse(text.to_owned()) else {
                 unrecognized.push(text.to_owned());
 
                 continue;
@@ -247,13 +243,13 @@ where
             }
 
             let verification = match (&state, verification) {
-                (RuntimeGenerationState::Ready, RuntimeVerification::Full) => {
+                (BuildState::Ready, RuntimeVerification::Full) => {
                     Some(verify(generations, &id, &path, validator)?)
                 }
                 _ => None,
             };
 
-            entries.push(RuntimeGenerationEntry {
+            entries.push(BuildEntry {
                 selected: pointer.names(&id),
                 id,
                 path,
@@ -263,9 +259,9 @@ where
         }
     }
 
-    Ok(RuntimeStoreListing {
+    Ok(BuildStoreListing {
         current: pointer_view(&pointer, current_state.as_ref()),
-        generations: entries,
+        builds: entries,
         unrecognized,
         pending_transactions: count_transactions(&root_dir, root)?,
     })
@@ -275,14 +271,14 @@ where
 pub(super) fn show<V, E>(
     root: &Path,
     validator: &V,
-    selector: &RuntimeGenerationSelector,
+    selector: &BuildSelector,
     verification: RuntimeVerification,
-) -> Result<RuntimeGenerationEntry, RuntimeStoreError<E>>
+) -> Result<BuildEntry, BuildStoreError<E>>
 where
     V: Fn(&Path) -> Result<(), E>,
     E: fmt::Display,
 {
-    let not_found = || RuntimeStoreError::NotFound {
+    let not_found = || BuildStoreError::NotFound {
         selector: selector.to_string(),
     };
     let Some(root_dir) = open_root(root)? else {
@@ -297,13 +293,13 @@ where
         return Err(not_found());
     };
     let verification = match (&state, verification) {
-        (RuntimeGenerationState::Ready, RuntimeVerification::Full) => {
+        (BuildState::Ready, RuntimeVerification::Full) => {
             Some(verify(&generations, &id, &path, validator)?)
         }
         _ => None,
     };
 
-    Ok(RuntimeGenerationEntry {
+    Ok(BuildEntry {
         selected: read_current_pointer(&root_dir, root)?.names(&id),
         id,
         path,
@@ -317,15 +313,15 @@ where
 /// The lock keeps a collection from deleting the tree while it is read.
 pub(super) fn verify<V, E>(
     generations: &Dir,
-    id: &RuntimeGenerationId,
+    id: &BuildId,
     path: &Path,
     validator: &V,
-) -> Result<RuntimeGenerationVerification, RuntimePublicationStoreError>
+) -> Result<BuildVerification, RuntimePublicationStoreError>
 where
     V: Fn(&Path) -> Result<(), E>,
     E: fmt::Display,
 {
-    let invalid = |reason: &str| RuntimeGenerationVerification::Invalid {
+    let invalid = |reason: &str| BuildVerification::Invalid {
         reason: reason.to_owned(),
     };
     let _lock = match lock_shared(generations, id.as_str().as_ref(), path)? {
@@ -343,9 +339,9 @@ where
         Err(source) => return Ok(invalid(&source.to_string())),
     };
 
-    Ok(match RuntimeGenerationId::parse(digest) {
-        Ok(actual) if &actual == id => RuntimeGenerationVerification::Verified,
-        Ok(actual) => RuntimeGenerationVerification::IdentityMismatch { actual },
+    Ok(match BuildId::parse(digest) {
+        Ok(actual) if &actual == id => BuildVerification::Verified,
+        Ok(actual) => BuildVerification::IdentityMismatch { actual },
         Err(source) => invalid(&source.to_string()),
     })
 }

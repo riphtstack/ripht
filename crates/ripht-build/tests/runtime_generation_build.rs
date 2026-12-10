@@ -1,4 +1,4 @@
-//! `RuntimeStore::build` against a fake provider run.
+//! `BuildStore::build` against a fake provider run.
 //!
 //! The provider output is a fixture directory in the shape Static PHP CLI
 //! writes, and the "provider" is a shell script whose digest is pinned. Nothing
@@ -14,11 +14,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use ripht_build::{
-    BuildSapi, PackageSourcePolicy, RuntimeActivationMode, RuntimeAssemblyError, RuntimeBuildError,
-    RuntimeBuildLock, RuntimeCurrentPointer, RuntimeGcOptions, RuntimeGenerationBuild,
-    RuntimeGenerationSelector, RuntimeGenerationState, RuntimeGenerationTree,
-    RuntimeGenerationVerification, RuntimePublicationDisposition, RuntimeRecipe,
-    RuntimeSelectDisposition, RuntimeStore, RuntimeVerification, StaticPhpCliOutputReadError,
+    BuildAssembly, BuildSapi, BuildSelector, BuildState, BuildStore, BuildTree, BuildVerification,
+    CurrentBuild, PackageSourcePolicy, RuntimeActivationMode, RuntimeAssemblyError,
+    RuntimeBuildError, RuntimeBuildLock, RuntimeGcOptions, RuntimePublicationDisposition,
+    RuntimeRecipe, RuntimeSelectDisposition, RuntimeVerification, StaticPhpCliOutputReadError,
     StaticPhpCliPlatformInputs, StaticPhpCliPrefixError, StaticPhpCliProbeExecution,
     StaticPhpCliProvider, materialize_static_php_cli_prefix, read_static_php_cli_output,
 };
@@ -50,7 +49,7 @@ const CORE_EXTENSIONS: [&str; 12] = [
 ];
 
 type Validator = fn(&Path) -> io::Result<()>;
-type Store = RuntimeStore<Validator>;
+type Store = BuildStore<Validator>;
 type BuildError = RuntimeBuildError<io::Error>;
 
 #[test]
@@ -62,15 +61,11 @@ fn a_relocated_prefix_artifact_builds_the_same_unselected_generation() {
     let store = fixture.store();
     let existing = fixture.build_into(&store, None).unwrap();
     let artifact = fixture.prefix_artifact();
-    let tree = RuntimeGenerationTree::from_prefix_artifact(
-        &artifact,
-        &fixture.worker(),
-        &fixture.scratch(),
-    )
-    .unwrap();
+    let tree =
+        BuildTree::from_prefix_artifact(&artifact, &fixture.worker(), &fixture.scratch()).unwrap();
     let staged = store.install(tree.path(), None).unwrap();
 
-    assert_eq!(staged.generation, existing.generation);
+    assert_eq!(staged.build_id, existing.build_id);
     assert_eq!(staged.disposition, RuntimePublicationDisposition::Reused);
     assert!(!fixture.store_root().join("current").exists());
     assert!(artifact.join("php/bin/php").is_file());
@@ -81,11 +76,7 @@ fn a_prefix_artifact_with_a_changed_tree_is_refused() {
     let fixture = Fixture::new();
     let artifact = fixture.prefix_artifact();
     fs::write(artifact.join("php/changed"), b"not staged").unwrap();
-    let result = RuntimeGenerationTree::from_prefix_artifact(
-        &artifact,
-        &fixture.worker(),
-        &fixture.scratch(),
-    );
+    let result = BuildTree::from_prefix_artifact(&artifact, &fixture.worker(), &fixture.scratch());
 
     assert!(matches!(
         result,
@@ -103,7 +94,7 @@ fn a_staged_worker_mismatch_preserves_the_selected_generation() {
     let selected = fixture
         .build_into(&store, Some(RuntimeActivationMode::Initialize))
         .unwrap()
-        .generation;
+        .build_id;
     let artifact = fixture.prefix_artifact();
 
     for (version, modules, zend_modules, message) in [
@@ -118,21 +109,15 @@ fn a_staged_worker_mismatch_preserves_the_selected_generation() {
     ] {
         fixture.set_worker(ripht_worker_script(version, modules, zend_modules).as_bytes());
 
-        let error = RuntimeGenerationTree::from_prefix_artifact(
-            &artifact,
-            &fixture.worker(),
-            &fixture.scratch(),
-        )
-        .unwrap_err();
+        let error =
+            BuildTree::from_prefix_artifact(&artifact, &fixture.worker(), &fixture.scratch())
+                .unwrap_err();
 
         assert_eq!(error.code(), "worker_invalid");
         assert!(error.to_string().contains(message), "{error}");
         let listing = store.list(RuntimeVerification::Structural).unwrap();
-        assert_eq!(
-            listing.current,
-            RuntimeCurrentPointer::Selected(selected.clone())
-        );
-        assert_eq!(listing.generations.len(), 1);
+        assert_eq!(listing.current, CurrentBuild::Selected(selected.clone()));
+        assert_eq!(listing.builds.len(), 1);
         assert!(fixture.scratch_entries().is_empty());
     }
 }
@@ -276,17 +261,17 @@ impl Fixture {
     fn store(&self) -> Store {
         let validator: Validator = validate_generation;
 
-        RuntimeStore::open(self.store_root(), validator).unwrap()
+        BuildStore::open(self.store_root(), validator).unwrap()
     }
 
     /// Runs `build` with paths this fixture owns.
-    fn run<T>(&self, with: impl FnOnce(&RuntimeGenerationBuild<'_>) -> T) -> T {
+    fn run<T>(&self, with: impl FnOnce(&BuildAssembly<'_>) -> T) -> T {
         let workspace = self.workspace();
         let license_export = self.license_export();
         let worker = self.worker();
         let scratch = self.scratch();
 
-        with(&RuntimeGenerationBuild {
+        with(&BuildAssembly {
             recipe: &self.recipe,
             provider: &self.provider,
             platform: &self.platform,
@@ -664,18 +649,15 @@ fn a_build_publishes_a_generation_named_by_its_content_and_leaves_current_alone(
 
     let listing = store.list(RuntimeVerification::Full).unwrap();
 
-    assert_eq!(listing.current, RuntimeCurrentPointer::Absent);
+    assert_eq!(listing.current, CurrentBuild::Absent);
 
-    let [entry] = listing.generations.as_slice() else {
-        panic!("expected exactly one generation: {:?}", listing.generations);
+    let [entry] = listing.builds.as_slice() else {
+        panic!("expected exactly one generation: {:?}", listing.builds);
     };
 
-    assert_eq!(entry.id, outcome.generation);
-    assert_eq!(entry.state, RuntimeGenerationState::Ready);
-    assert_eq!(
-        entry.verification,
-        Some(RuntimeGenerationVerification::Verified)
-    );
+    assert_eq!(entry.id, outcome.build_id);
+    assert_eq!(entry.state, BuildState::Ready);
+    assert_eq!(entry.verification, Some(BuildVerification::Verified));
     assert!(!entry.selected);
     assert_eq!(fixture.scratch_entries(), Vec::<String>::new());
 
@@ -707,7 +689,7 @@ fn the_profile_records_the_worker_the_lock_and_the_typed_extension_records() {
     let root = store
         .root()
         .join("generations")
-        .join(outcome.generation.as_str());
+        .join(outcome.build_id.as_str());
     let profile = RuntimeProfileMetadata::from_json(
         &fs::read_to_string(root.join("ripht-runtime.json")).unwrap(),
     )
@@ -753,14 +735,14 @@ fn identical_builds_share_a_generation_id_and_the_second_reports_reuse() {
     let first = fixture.build_into(&store, None).unwrap();
     let second = fixture.build_into(&store, None).unwrap();
 
-    assert_eq!(first.generation, second.generation);
+    assert_eq!(first.build_id, second.build_id);
     assert_eq!(first.disposition, RuntimePublicationDisposition::Published);
     assert_eq!(second.disposition, RuntimePublicationDisposition::Reused);
     assert_eq!(
         store
             .list(RuntimeVerification::Structural)
             .unwrap()
-            .generations
+            .builds
             .len(),
         1
     );
@@ -778,13 +760,13 @@ fn a_different_worker_is_a_different_generation() {
 
     let second = fixture.build_into(&store, None).unwrap();
 
-    assert_ne!(first.generation, second.generation);
+    assert_ne!(first.build_id, second.build_id);
     assert_eq!(second.disposition, RuntimePublicationDisposition::Published);
     assert_eq!(
         store
             .list(RuntimeVerification::Structural)
             .unwrap()
-            .generations
+            .builds
             .len(),
         2
     );
@@ -802,9 +784,9 @@ fn an_activating_build_selects_the_generation_it_publishes() {
 
     assert_eq!(
         listing.current,
-        RuntimeCurrentPointer::Selected(outcome.generation.clone())
+        CurrentBuild::Selected(outcome.build_id.clone())
     );
-    assert!(listing.generations[0].selected);
+    assert!(listing.builds[0].selected);
 }
 
 #[test]
@@ -812,22 +794,20 @@ fn store_operations_succeed_while_a_build_prepares_its_source() {
     let fixture = Fixture::new();
     let store = fixture.store();
 
-    let first = fixture.build_into(&store, None).unwrap().generation;
+    let first = fixture.build_into(&store, None).unwrap().build_id;
 
     fixture.set_worker(b"#!/bin/sh\nexit 2\n");
 
     let second = fixture
         .build_into(&store, Some(RuntimeActivationMode::Initialize))
         .unwrap()
-        .generation;
+        .build_id;
 
     fixture.set_worker(b"#!/bin/sh\nexit 3\n");
 
     let (third, observed) = while_a_build_prepares(&fixture, &store, || {
         let listing = store.list(RuntimeVerification::Structural).unwrap();
-        let selected = store
-            .select(&RuntimeGenerationSelector::from(&first))
-            .unwrap();
+        let selected = store.select(&BuildSelector::from(&first)).unwrap();
         let collected = store.gc(RuntimeGcOptions::default()).unwrap();
         let entries = fs::read_dir(store.root().join("staging")).unwrap().count();
 
@@ -835,30 +815,24 @@ fn store_operations_succeed_while_a_build_prepares_its_source() {
     });
     let (listing, selected, collected, staging_entries) = observed;
 
-    assert_eq!(listing.generations.len(), 2);
-    assert_eq!(
-        listing.current,
-        RuntimeCurrentPointer::Selected(second.clone())
-    );
+    assert_eq!(listing.builds.len(), 2);
+    assert_eq!(listing.current, CurrentBuild::Selected(second.clone()));
     assert_eq!(selected.disposition, RuntimeSelectDisposition::Switched);
-    assert_eq!(selected.generation, first);
+    assert_eq!(selected.build_id, first);
     assert_eq!(collected.retired, vec![second]);
     assert_eq!(staging_entries, 0);
-    assert_ne!(third.generation, first);
+    assert_ne!(third.build_id, first);
     assert_eq!(third.disposition, RuntimePublicationDisposition::Published);
 
     let listing = store.list(RuntimeVerification::Full).unwrap();
     let ids = listing
-        .generations
+        .builds
         .iter()
         .map(|entry| entry.id.clone())
         .collect::<Vec<_>>();
 
-    assert_eq!(
-        listing.current,
-        RuntimeCurrentPointer::Selected(first.clone())
-    );
-    assert!(ids.contains(&first) && ids.contains(&third.generation));
+    assert_eq!(listing.current, CurrentBuild::Selected(first.clone()));
+    assert!(ids.contains(&first) && ids.contains(&third.build_id));
     assert_eq!(ids.len(), 2);
 }
 

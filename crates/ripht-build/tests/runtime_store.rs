@@ -8,12 +8,11 @@ use std::thread;
 use std::time::Duration;
 
 use ripht_build::{
-    RuntimeActivationMode, RuntimeBuildName, RuntimeBuildSelection, RuntimeCurrentPointer,
-    RuntimeGcKeepReason, RuntimeGcLeftoverOutcome, RuntimeGcOptions, RuntimeGenerationEntry,
-    RuntimeGenerationId, RuntimeGenerationSelector, RuntimeGenerationSelectorError,
-    RuntimeGenerationState, RuntimeGenerationStore, RuntimeGenerationVerification,
+    BuildEntry, BuildId, BuildName, BuildPublicationStore, BuildSelection, BuildSelector,
+    BuildSelectorError, BuildState, BuildStore, BuildStoreError, BuildVerification, CurrentBuild,
+    RuntimeActivationMode, RuntimeGcKeepReason, RuntimeGcLeftoverOutcome, RuntimeGcOptions,
     RuntimePublicationDisposition, RuntimePublicationStoreError, RuntimeSelectDisposition,
-    RuntimeStore, RuntimeStoreError, RuntimeVerification, TreeIdentityError, UnsupportedKind,
+    RuntimeVerification, TreeIdentityError, UnsupportedKind,
 };
 use sha2::{Digest, Sha256};
 
@@ -22,8 +21,8 @@ mod support;
 use support::{TestDirectory, make_tree_writable};
 
 type Validator = fn(&Path) -> io::Result<()>;
-type Store = RuntimeStore<Validator>;
-type StoreError = RuntimeStoreError<io::Error>;
+type Store = BuildStore<Validator>;
+type StoreError = BuildStoreError<io::Error>;
 
 fn make_tree_read_only(path: &Path) -> io::Result<()> {
     let metadata = fs::symlink_metadata(path)?;
@@ -64,7 +63,7 @@ fn validate_runtime(path: &Path) -> io::Result<()> {
 fn store(root: &Path) -> Store {
     let validator: Validator = validate_runtime;
 
-    RuntimeStore::open(root, validator).unwrap()
+    BuildStore::open(root, validator).unwrap()
 }
 
 /// Writes a runtime tree whose content, and so digest, depends on `label`.
@@ -83,23 +82,23 @@ fn source(parent: &TestDirectory, label: &str) -> PathBuf {
     path
 }
 
-fn selector(generation: &RuntimeGenerationId) -> RuntimeGenerationSelector {
-    RuntimeGenerationSelector::from(generation)
+fn selector(generation: &BuildId) -> BuildSelector {
+    BuildSelector::from(generation)
 }
 
-fn id(text: &str) -> RuntimeGenerationId {
-    RuntimeGenerationId::parse(text.to_owned()).unwrap()
+fn id(text: &str) -> BuildId {
+    BuildId::parse(text.to_owned()).unwrap()
 }
 
-fn install_current(store: &Store, source: &Path) -> RuntimeGenerationId {
+fn install_current(store: &Store, source: &Path) -> BuildId {
     store
         .install(source, Some(RuntimeActivationMode::ReplaceCurrent))
         .unwrap()
-        .generation
+        .build_id
 }
 
-fn install_unselected(store: &Store, source: &Path) -> RuntimeGenerationId {
-    store.install(source, None).unwrap().generation
+fn install_unselected(store: &Store, source: &Path) -> BuildId {
+    store.install(source, None).unwrap().build_id
 }
 
 #[test]
@@ -110,7 +109,7 @@ fn competing_named_installs_publish_only_the_winning_build() {
     let two = source(&fixture, "pine");
     let store = store(&root);
     let other = self::store(&root);
-    let name = RuntimeBuildName::parse("custom").unwrap();
+    let name = BuildName::parse("custom").unwrap();
     let other_name = name.clone();
     let barrier = std::sync::Barrier::new(2);
     let outcomes = thread::scope(|scope| {
@@ -136,13 +135,13 @@ fn competing_named_installs_publish_only_the_winning_build() {
     );
     assert_eq!(
         store.named_builds().unwrap().get(&name),
-        Some(&installed.generation)
+        Some(&installed.build_id)
     );
     assert_eq!(
         store
             .list(RuntimeVerification::Structural)
             .unwrap()
-            .generations
+            .builds
             .len(),
         1
     );
@@ -208,44 +207,44 @@ fn a_php_branch_resolves_by_release_and_refuses_a_stale_probe() {
     let older = install_php("8.5.9");
     let newer = install_php("8.5.13");
     let latest = install_php("8.5.14");
-    let older_name = RuntimeBuildName::parse("8.5.9").unwrap();
-    let newer_name = RuntimeBuildName::parse("8.5.13").unwrap();
-    let latest_name = RuntimeBuildName::parse("8.5.14").unwrap();
-    let branch = RuntimeBuildName::parse("8.5").unwrap();
+    let older_name = BuildName::parse("8.5.9").unwrap();
+    let newer_name = BuildName::parse("8.5.13").unwrap();
+    let latest_name = BuildName::parse("8.5.14").unwrap();
+    let branch = BuildName::parse("8.5").unwrap();
     assert!(matches!(
-        store.name_generation(&newer_name, &older),
+        store.name_build(&newer_name, &older),
         Err(StoreError::BuildNameVersionMismatch { name, .. }) if name == newer_name
     ));
-    store.name_generation(&older_name, &older).unwrap();
-    store.name_generation(&newer_name, &newer).unwrap();
+    store.name_build(&older_name, &older).unwrap();
+    store.name_build(&newer_name, &newer).unwrap();
     assert!(matches!(
-        store.name_generation(&branch, &older),
+        store.name_build(&branch, &older),
         Err(StoreError::BuildNameReserved { name }) if name == branch
     ));
 
     let probe = store.acquire_named(&branch).unwrap();
-    assert_eq!(probe.generation(), &newer);
-    store.name_generation(&latest_name, &latest).unwrap();
+    assert_eq!(probe.build_id(), &newer);
+    store.name_build(&latest_name, &latest).unwrap();
 
     assert!(matches!(
-        store.select_named(&branch, probe.generation()),
+        store.select_named(&branch, probe.build_id()),
         Err(StoreError::BuildChanged { name }) if name == branch
     ));
     assert_eq!(store.default_build().unwrap(), None);
 
     let probe = store.acquire_named(&branch).unwrap();
-    assert_eq!(probe.generation(), &latest);
+    assert_eq!(probe.build_id(), &latest);
     assert!(
         store
-            .select_named_if_unset(&branch, probe.generation())
+            .select_named_if_unset(&branch, probe.build_id())
             .unwrap()
     );
     assert!(!store.select_named_if_unset(&older_name, &older).unwrap());
     assert_eq!(
         store.default_build().unwrap(),
-        Some(RuntimeBuildSelection {
+        Some(BuildSelection {
             name: latest_name,
-            generation: latest,
+            build_id: latest,
         })
     );
 }
@@ -256,16 +255,14 @@ fn removing_a_name_and_collecting_respect_live_leases_and_the_default() {
     let store = store(&fixture.path().join("builds"));
     let stable = install_unselected(&store, &source(&fixture, "stable"));
     let development = install_unselected(&store, &source(&fixture, "development"));
-    let stable_name = RuntimeBuildName::parse("stable").unwrap();
-    let development_name = RuntimeBuildName::parse("development").unwrap();
-    store.name_generation(&stable_name, &stable).unwrap();
-    store
-        .name_generation(&development_name, &development)
-        .unwrap();
+    let stable_name = BuildName::parse("stable").unwrap();
+    let development_name = BuildName::parse("development").unwrap();
+    store.name_build(&stable_name, &stable).unwrap();
+    store.name_build(&development_name, &development).unwrap();
     store.select_named(&stable_name, &stable).unwrap();
 
     let lease = store.acquire_named(&development_name).unwrap();
-    assert_eq!(lease.generation(), &development);
+    assert_eq!(lease.build_id(), &development);
 
     assert!(matches!(
         store.remove_name(&development_name),
@@ -287,7 +284,7 @@ fn removing_a_name_and_collecting_respect_live_leases_and_the_default() {
     assert_eq!(store.remove_name(&development_name).unwrap(), development);
     assert_eq!(store.named_builds().unwrap().len(), 1);
 
-    let lease = store.acquire_generation(&development).unwrap();
+    let lease = store.acquire_build(&development).unwrap();
     assert!(
         store
             .gc(RuntimeGcOptions::default())
@@ -308,7 +305,7 @@ fn naming_selection_and_collection_use_the_publication_lock() {
     let fixture = TestDirectory::new("named-build-publication-lock");
     let store = store(&fixture.path().join("builds"));
     let id = install_unselected(&store, &source(&fixture, "stable"));
-    let name = RuntimeBuildName::parse("stable").unwrap();
+    let name = BuildName::parse("stable").unwrap();
     let lock = File::open(store.root().join(".publication.lock")).unwrap();
     lock.try_lock().unwrap();
 
@@ -318,13 +315,13 @@ fn naming_selection_and_collection_use_the_publication_lock() {
             StoreError::Storage(RuntimePublicationStoreError::PublisherBusy { .. })
         )
     };
-    assert!(busy(store.name_generation(&name, &id).unwrap_err()));
+    assert!(busy(store.name_build(&name, &id).unwrap_err()));
     assert!(busy(store.select_named(&name, &id).unwrap_err()));
     assert!(busy(store.remove_name(&name).unwrap_err()));
     assert!(busy(store.gc(RuntimeGcOptions::default()).unwrap_err()));
 
     drop(lock);
-    store.name_generation(&name, &id).unwrap();
+    store.name_build(&name, &id).unwrap();
     store.select_named(&name, &id).unwrap();
     let selection_file = store.root().join("selection.toml");
     let inode = fs::metadata(&selection_file).unwrap().ino();
@@ -435,7 +432,7 @@ fn listing_ids(store: &Store) -> Vec<String> {
     store
         .list(RuntimeVerification::Structural)
         .unwrap()
-        .generations
+        .builds
         .iter()
         .map(|entry| entry.id.as_str().to_owned())
         .collect()
@@ -484,11 +481,11 @@ fn snapshot_into(root: &Path, path: &Path, lines: &mut Vec<String>) {
 
 fn hold_publisher(
     root: &Path,
-) -> ripht_build::RuntimeGenerationPublisher<impl FnMut(&Path) -> io::Result<RuntimeGenerationId>> {
-    RuntimeGenerationStore::open(root)
+) -> ripht_build::BuildPublisher<impl FnMut(&Path) -> io::Result<BuildId>> {
+    BuildPublicationStore::open(root)
         .unwrap()
         .try_publisher(|path: &Path| {
-            RuntimeGenerationId::parse(canonical_digest(path))
+            BuildId::parse(canonical_digest(path))
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
         })
         .unwrap()
@@ -497,7 +494,7 @@ fn hold_publisher(
 fn retry_busy<T>(mut operation: impl FnMut() -> Result<T, StoreError>) -> Result<T, StoreError> {
     for _ in 0..5000 {
         match operation() {
-            Err(RuntimeStoreError::Storage(RuntimePublicationStoreError::PublisherBusy {
+            Err(BuildStoreError::Storage(RuntimePublicationStoreError::PublisherBusy {
                 ..
             })) => thread::sleep(Duration::from_millis(1)),
             other => return other,
@@ -517,7 +514,7 @@ fn the_store_computes_the_canonical_digest_and_uses_it_as_the_generation_id() {
         .install(&first, Some(RuntimeActivationMode::Initialize))
         .unwrap();
 
-    assert_eq!(outcome.generation.as_str(), canonical_digest(&first));
+    assert_eq!(outcome.build_id.as_str(), canonical_digest(&first));
     assert_eq!(
         outcome.disposition,
         RuntimePublicationDisposition::Published
@@ -525,12 +522,12 @@ fn the_store_computes_the_canonical_digest_and_uses_it_as_the_generation_id() {
     assert_eq!(outcome.previous, None);
     assert_eq!(
         current_target(&root),
-        PathBuf::from("generations").join(outcome.generation.as_str())
+        PathBuf::from("generations").join(outcome.build_id.as_str())
     );
 
     let executable = root
         .join("generations")
-        .join(outcome.generation.as_str())
+        .join(outcome.build_id.as_str())
         .join("worker");
 
     assert_eq!(
@@ -553,9 +550,9 @@ fn installing_identical_content_reuses_the_generation() {
 
     assert_eq!(first.disposition, RuntimePublicationDisposition::Published);
     assert_eq!(second.disposition, RuntimePublicationDisposition::Reused);
-    assert_eq!(second.generation, first.generation);
-    assert_eq!(third.generation, first.generation);
-    assert_eq!(listing_ids(&store), [first.generation.as_str()]);
+    assert_eq!(second.build_id, first.build_id);
+    assert_eq!(third.build_id, first.build_id);
+    assert_eq!(listing_ids(&store), [first.build_id.as_str()]);
 }
 
 #[test]
@@ -573,9 +570,7 @@ fn initialize_refuses_a_different_current_and_replace_switches_it() {
     assert!(
         matches!(
             error,
-            RuntimeStoreError::Storage(
-                RuntimePublicationStoreError::CurrentGenerationExists { .. }
-            )
+            BuildStoreError::Storage(RuntimePublicationStoreError::CurrentGenerationExists { .. })
         ),
         "{error:?}"
     );
@@ -601,16 +596,16 @@ fn install_without_activation_leaves_current_alone_until_select() {
 
     let listing = store.list(RuntimeVerification::Structural).unwrap();
 
-    assert_eq!(listing.current, RuntimeCurrentPointer::Absent);
-    assert_eq!(listing.generations.len(), 1);
-    assert!(!listing.generations[0].selected);
-    assert_eq!(listing.generations[0].state, RuntimeGenerationState::Ready);
+    assert_eq!(listing.current, CurrentBuild::Absent);
+    assert_eq!(listing.builds.len(), 1);
+    assert!(!listing.builds[0].selected);
+    assert_eq!(listing.builds[0].state, BuildState::Ready);
 
-    let prefix = RuntimeGenerationSelector::parse(&installed.as_str()[..12]).unwrap();
+    let prefix = BuildSelector::parse(&installed.as_str()[..12]).unwrap();
     let outcome = store.select(&prefix).unwrap();
 
-    assert_eq!(outcome.generation, installed);
-    assert_eq!(outcome.previous, RuntimeCurrentPointer::Absent);
+    assert_eq!(outcome.build_id, installed);
+    assert_eq!(outcome.previous, CurrentBuild::Absent);
     assert_eq!(outcome.disposition, RuntimeSelectDisposition::Switched);
     assert_eq!(
         current_target(&root),
@@ -633,17 +628,14 @@ fn list_show_and_lease_work_while_a_publisher_holds_the_lock() {
 
     let listing = store.list(RuntimeVerification::Full).unwrap();
 
-    assert_eq!(listing.generations.len(), 2);
+    assert_eq!(listing.builds.len(), 2);
     assert!(
         listing
-            .generations
+            .builds
             .iter()
-            .all(|entry| entry.verification == Some(RuntimeGenerationVerification::Verified))
+            .all(|entry| entry.verification == Some(BuildVerification::Verified))
     );
-    assert_eq!(
-        listing.current,
-        RuntimeCurrentPointer::Selected(current.clone())
-    );
+    assert_eq!(listing.current, CurrentBuild::Selected(current.clone()));
 
     let shown = store
         .show(&selector(&other), RuntimeVerification::Structural)
@@ -651,7 +643,7 @@ fn list_show_and_lease_work_while_a_publisher_holds_the_lock() {
 
     assert_eq!(shown.id, other);
     assert!(!shown.selected);
-    assert_eq!(store.acquire_lease().unwrap().generation(), &current);
+    assert_eq!(store.acquire_lease().unwrap().build_id(), &current);
 
     let dry_run = store.gc(RuntimeGcOptions { dry_run: true }).unwrap();
 
@@ -667,7 +659,7 @@ fn list_show_and_lease_work_while_a_publisher_holds_the_lock() {
         assert!(
             matches!(
                 error,
-                RuntimeStoreError::Storage(RuntimePublicationStoreError::PublisherBusy { .. })
+                BuildStoreError::Storage(RuntimePublicationStoreError::PublisherBusy { .. })
             ),
             "{error:?}"
         );
@@ -684,21 +676,21 @@ fn reading_never_creates_recovers_or_deletes_anything() {
     let store = store(&root);
     let listing = store.list(RuntimeVerification::Full).unwrap();
 
-    assert!(listing.generations.is_empty());
-    assert_eq!(listing.current, RuntimeCurrentPointer::Absent);
+    assert!(listing.builds.is_empty());
+    assert_eq!(listing.current, CurrentBuild::Absent);
     assert!(!root.exists());
     assert!(matches!(
         store
             .show(
-                &RuntimeGenerationSelector::parse("a".repeat(12)).unwrap(),
+                &BuildSelector::parse("a".repeat(12)).unwrap(),
                 RuntimeVerification::Structural,
             )
             .unwrap_err(),
-        RuntimeStoreError::NotFound { .. }
+        BuildStoreError::NotFound { .. }
     ));
     assert!(matches!(
-        store.select(&RuntimeGenerationSelector::parse("a".repeat(12)).unwrap()),
-        Err(RuntimeStoreError::NotFound { .. })
+        store.select(&BuildSelector::parse("a".repeat(12)).unwrap()),
+        Err(BuildStoreError::NotFound { .. })
     ));
     assert!(store.acquire_lease().is_err());
     assert!(
@@ -758,7 +750,7 @@ fn prefixes_resolve_uniquely_and_report_ambiguity() {
 
     let show = |text: &str| {
         store.show(
-            &RuntimeGenerationSelector::parse(text).unwrap(),
+            &BuildSelector::parse(text).unwrap(),
             RuntimeVerification::Structural,
         )
     };
@@ -771,7 +763,7 @@ fn prefixes_resolve_uniquely_and_report_ambiguity() {
     );
 
     match ambiguous {
-        RuntimeStoreError::Ambiguous {
+        BuildStoreError::Ambiguous {
             selector,
             candidates,
         } => {
@@ -786,31 +778,31 @@ fn prefixes_resolve_uniquely_and_report_ambiguity() {
     assert_eq!(show(&second).unwrap().id.as_str(), second);
     assert!(matches!(
         show("cccccccccccc").unwrap_err(),
-        RuntimeStoreError::NotFound { .. }
+        BuildStoreError::NotFound { .. }
     ));
 }
 
 #[test]
 fn malformed_selectors_are_typed_errors() {
     assert_eq!(
-        RuntimeGenerationSelector::parse("a".repeat(11)).unwrap_err(),
-        RuntimeGenerationSelectorError::Length { length: 11 }
+        BuildSelector::parse("a".repeat(11)).unwrap_err(),
+        BuildSelectorError::Length { length: 11 }
     );
     assert_eq!(
-        RuntimeGenerationSelector::parse("a".repeat(65)).unwrap_err(),
-        RuntimeGenerationSelectorError::Length { length: 65 }
+        BuildSelector::parse("a".repeat(65)).unwrap_err(),
+        BuildSelectorError::Length { length: 65 }
     );
     assert!(matches!(
-        RuntimeGenerationSelector::parse("AAAAAAAAAAAA").unwrap_err(),
-        RuntimeGenerationSelectorError::NotLowercaseHex { .. }
+        BuildSelector::parse("AAAAAAAAAAAA").unwrap_err(),
+        BuildSelectorError::NotLowercaseHex { .. }
     ));
     assert!(matches!(
-        RuntimeGenerationSelector::parse("ghijklmnopqr").unwrap_err(),
-        RuntimeGenerationSelectorError::NotLowercaseHex { .. }
+        BuildSelector::parse("ghijklmnopqr").unwrap_err(),
+        BuildSelectorError::NotLowercaseHex { .. }
     ));
-    assert_eq!(RuntimeGenerationSelector::MINIMUM_LENGTH, 12);
-    assert!(RuntimeGenerationSelector::parse("a".repeat(12)).is_ok());
-    assert!(RuntimeGenerationSelector::parse("a".repeat(64)).is_ok());
+    assert_eq!(BuildSelector::MINIMUM_LENGTH, 12);
+    assert!(BuildSelector::parse("a".repeat(12)).is_ok());
+    assert!(BuildSelector::parse("a".repeat(64)).is_ok());
 }
 
 #[test]
@@ -843,10 +835,7 @@ fn a_select_only_transaction_resumes_after_a_crash() {
         outcome.disposition,
         RuntimeSelectDisposition::AlreadyCurrent
     );
-    assert_eq!(
-        outcome.previous,
-        RuntimeCurrentPointer::Selected(second.clone())
-    );
+    assert_eq!(outcome.previous, CurrentBuild::Selected(second.clone()));
     assert!(!transaction.exists());
     assert_eq!(
         current_target(&root),
@@ -891,7 +880,7 @@ fn a_non_activating_transaction_publishes_without_touching_current() {
             .show(&selector(&interrupted), RuntimeVerification::Full)
             .unwrap()
             .verification,
-        Some(RuntimeGenerationVerification::Verified)
+        Some(BuildVerification::Verified)
     );
 }
 
@@ -924,7 +913,7 @@ fn a_non_activating_transaction_that_declares_a_switch_is_retained() {
     assert!(
         matches!(
             error,
-            RuntimeStoreError::Storage(RuntimePublicationStoreError::TransactionRetained { .. })
+            BuildStoreError::Storage(RuntimePublicationStoreError::TransactionRetained { .. })
         ),
         "{error:?}"
     );
@@ -1030,9 +1019,7 @@ fn a_transaction_with_a_torn_intent_or_extra_content_is_still_retained() {
         assert!(
             matches!(
                 error,
-                RuntimeStoreError::Storage(
-                    RuntimePublicationStoreError::TransactionRetained { .. }
-                )
+                BuildStoreError::Storage(RuntimePublicationStoreError::TransactionRetained { .. })
             ),
             "{label}: {error:?}"
         );
@@ -1127,7 +1114,7 @@ fn a_stale_or_inconsistent_intent_is_refused_without_bricking_the_read_path() {
             assert!(
                 matches!(
                     error,
-                    RuntimeStoreError::Storage(
+                    BuildStoreError::Storage(
                         RuntimePublicationStoreError::TransactionRetained { .. }
                     )
                 ),
@@ -1138,7 +1125,7 @@ fn a_stale_or_inconsistent_intent_is_refused_without_bricking_the_read_path() {
         let listing = store.list(RuntimeVerification::Full).unwrap();
 
         assert_eq!(listing.pending_transactions, 1, "{label}");
-        assert_eq!(listing.generations.len(), 1, "{label}");
+        assert_eq!(listing.builds.len(), 1, "{label}");
         assert!(store.acquire_lease().is_ok(), "{label}");
         assert!(transaction.is_dir(), "{label}");
 
@@ -1166,7 +1153,7 @@ fn a_tampered_generation_is_reported_and_refused() {
         .show(&selector(&bad), RuntimeVerification::Structural)
         .unwrap();
 
-    assert_eq!(cheap.state, RuntimeGenerationState::Ready);
+    assert_eq!(cheap.state, BuildState::Ready);
     assert_eq!(cheap.verification, None);
 
     match store
@@ -1174,7 +1161,7 @@ fn a_tampered_generation_is_reported_and_refused() {
         .unwrap()
         .verification
     {
-        Some(RuntimeGenerationVerification::IdentityMismatch { actual }) => {
+        Some(BuildVerification::IdentityMismatch { actual }) => {
             assert_eq!(
                 actual.as_str(),
                 canonical_digest(&root.join("generations").join(bad.as_str()))
@@ -1186,7 +1173,7 @@ fn a_tampered_generation_is_reported_and_refused() {
     let error = store.select(&selector(&bad)).unwrap_err();
 
     assert!(
-        matches!(error, RuntimeStoreError::IdentityMismatch { ref generation, .. } if generation == &bad),
+        matches!(error, BuildStoreError::IdentityMismatch { ref generation, .. } if generation == &bad),
         "{error:?}"
     );
     assert_eq!(
@@ -1210,11 +1197,11 @@ fn a_generation_whose_name_is_not_its_digest_is_never_selectable() {
 
     assert!(matches!(
         shown.verification,
-        Some(RuntimeGenerationVerification::IdentityMismatch { .. })
+        Some(BuildVerification::IdentityMismatch { .. })
     ));
     assert!(matches!(
         store.select(&selector(&id(&foreign))).unwrap_err(),
-        RuntimeStoreError::IdentityMismatch { .. }
+        BuildStoreError::IdentityMismatch { .. }
     ));
     assert!(!root.join("current").exists());
 }
@@ -1236,7 +1223,7 @@ fn the_validator_rejects_structure_and_the_listing_reports_it() {
         .unwrap()
         .verification
     {
-        Some(RuntimeGenerationVerification::Invalid { reason }) => {
+        Some(BuildVerification::Invalid { reason }) => {
             assert!(reason.contains("libphp.a"), "{reason}");
         }
         other => panic!("{other:?}"),
@@ -1246,7 +1233,7 @@ fn the_validator_rejects_structure_and_the_listing_reports_it() {
         store
             .install(&scratch.path().join("no-such-source"), None)
             .unwrap_err(),
-        RuntimeStoreError::Identity { .. }
+        BuildStoreError::Identity { .. }
     ));
 
     let unstructured = scratch.path().join("unstructured");
@@ -1256,7 +1243,7 @@ fn the_validator_rejects_structure_and_the_listing_reports_it() {
 
     assert!(matches!(
         store.install(&unstructured, None).unwrap_err(),
-        RuntimeStoreError::Validation { .. }
+        BuildStoreError::Validation { .. }
     ));
     assert!(listing_ids(&store).iter().all(|listed| listed == &name));
 }
@@ -1280,7 +1267,7 @@ fn a_dry_run_leaves_out_an_unfrozen_generation_a_publisher_may_be_finishing() {
         preview
             .kept
             .iter()
-            .all(|kept| kept.generation.as_str() != unfrozen)
+            .all(|kept| kept.build_id.as_str() != unfrozen)
     );
     assert!(unfrozen_path.is_dir());
 
@@ -1324,29 +1311,26 @@ fn unfrozen_and_damaged_entries_are_classified_and_never_selectable() {
     let listing = store.list(RuntimeVerification::Structural).unwrap();
     let state_of = |name: &str| {
         listing
-            .generations
+            .builds
             .iter()
             .find(|entry| entry.id.as_str() == name)
             .map(|entry| entry.state.clone())
     };
 
-    assert_eq!(
-        state_of(&publishing),
-        Some(RuntimeGenerationState::Publishing)
-    );
+    assert_eq!(state_of(&publishing), Some(BuildState::Publishing));
     assert!(matches!(
         state_of(&damaged),
-        Some(RuntimeGenerationState::Damaged { .. })
+        Some(BuildState::Damaged { .. })
     ));
-    assert_eq!(state_of(&ready), Some(RuntimeGenerationState::Ready));
+    assert_eq!(state_of(&ready), Some(BuildState::Ready));
     assert_eq!(listing.unrecognized, ["not-an-id"]);
-    assert_eq!(listing.generations.len(), 3);
+    assert_eq!(listing.builds.len(), 3);
 
     for name in [&publishing, &damaged] {
         let error = store.select(&selector(&id(name))).unwrap_err();
 
         assert!(
-            matches!(error, RuntimeStoreError::GenerationNotReady { .. }),
+            matches!(error, BuildStoreError::BuildNotReady { .. }),
             "{error:?}"
         );
     }
@@ -1354,11 +1338,11 @@ fn unfrozen_and_damaged_entries_are_classified_and_never_selectable() {
     assert!(matches!(
         store
             .show(
-                &RuntimeGenerationSelector::parse("ffff".repeat(3)).unwrap(),
+                &BuildSelector::parse("ffff".repeat(3)).unwrap(),
                 RuntimeVerification::Structural
             )
             .unwrap_err(),
-        RuntimeStoreError::NotFound { .. }
+        BuildStoreError::NotFound { .. }
     ));
 }
 
@@ -1389,7 +1373,7 @@ fn a_tampered_current_is_recovered_through_lenient_select() {
     assert!(
         matches!(
             strict,
-            RuntimeStoreError::Storage(RuntimePublicationStoreError::UnsafePath { .. })
+            BuildStoreError::Storage(RuntimePublicationStoreError::UnsafePath { .. })
         ),
         "{strict:?}"
     );
@@ -1397,7 +1381,7 @@ fn a_tampered_current_is_recovered_through_lenient_select() {
     let outcome = store.select(&selector(&healthy)).unwrap();
 
     assert_eq!(outcome.disposition, RuntimeSelectDisposition::Switched);
-    assert_eq!(outcome.previous, RuntimeCurrentPointer::Selected(broken));
+    assert_eq!(outcome.previous, CurrentBuild::Selected(broken));
     assert_eq!(
         current_target(&root),
         PathBuf::from("generations").join(healthy.as_str())
@@ -1444,17 +1428,17 @@ fn an_unusable_current_is_replaced_by_select_and_refuses_gc() {
         let error = store.gc(RuntimeGcOptions::default()).unwrap_err();
 
         assert!(
-            matches!(error, RuntimeStoreError::CurrentUnusable { .. }),
+            matches!(error, BuildStoreError::CurrentUnusable { .. }),
             "{label}: {error:?}"
         );
         assert_eq!(listing_ids(&store), [healthy.as_str()], "{label}");
         assert!(matches!(
             store.list(RuntimeVerification::Structural).unwrap().current,
-            RuntimeCurrentPointer::Damaged { target: None, .. }
+            CurrentBuild::Damaged { target: None, .. }
         ));
         assert!(matches!(
             store.acquire_lease().unwrap_err(),
-            RuntimeStoreError::CurrentUnusable { .. }
+            BuildStoreError::CurrentUnusable { .. }
         ));
 
         let outcome = store.select(&selector(&healthy)).unwrap();
@@ -1466,7 +1450,7 @@ fn an_unusable_current_is_replaced_by_select_and_refuses_gc() {
         );
         assert!(matches!(
             outcome.previous,
-            RuntimeCurrentPointer::Damaged { target: None, .. }
+            CurrentBuild::Damaged { target: None, .. }
         ));
         assert_eq!(
             current_target(&root),
@@ -1495,10 +1479,10 @@ fn gc_runs_around_a_damaged_current_and_never_removes_it() {
     assert_eq!(report.retired, [spare]);
     assert!(matches!(
         report.current,
-        RuntimeCurrentPointer::Damaged { target: Some(ref target), .. } if target == &broken
+        CurrentBuild::Damaged { target: Some(ref target), .. } if target == &broken
     ));
     assert_eq!(report.kept.len(), 1);
-    assert_eq!(report.kept[0].generation, broken);
+    assert_eq!(report.kept[0].build_id, broken);
     assert_eq!(report.kept[0].reason, RuntimeGcKeepReason::Current);
     assert!(broken_path.is_dir());
 }
@@ -1511,7 +1495,7 @@ fn a_lease_blocks_collection_of_a_formerly_current_generation_until_it_drops() {
     let first = install_current(&store, &source(&scratch, "first"));
     let lease = store.acquire_lease().unwrap();
 
-    assert_eq!(lease.generation(), &first);
+    assert_eq!(lease.build_id(), &first);
     assert_eq!(lease.path(), root.join("generations").join(first.as_str()));
 
     let second = install_current(&store, &source(&scratch, "second"));
@@ -1523,13 +1507,13 @@ fn a_lease_blocks_collection_of_a_formerly_current_generation_until_it_drops() {
         report
             .kept
             .iter()
-            .any(|kept| kept.generation == first && kept.reason == RuntimeGcKeepReason::Leased)
+            .any(|kept| kept.build_id == first && kept.reason == RuntimeGcKeepReason::Leased)
     );
     assert!(
         report
             .kept
             .iter()
-            .any(|kept| kept.generation == second && kept.reason == RuntimeGcKeepReason::Current)
+            .any(|kept| kept.build_id == second && kept.reason == RuntimeGcKeepReason::Current)
     );
     assert!(lease.path().is_dir());
 
@@ -1579,8 +1563,8 @@ fn a_lease_needs_no_write_access_to_the_generations_directory() {
     let lease = store.acquire_lease().unwrap();
     let listing = store.list(RuntimeVerification::Full).unwrap();
 
-    assert_eq!(listing.generations.len(), 1);
-    assert_eq!(lease.generation(), &listing.generations[0].id);
+    assert_eq!(listing.builds.len(), 1);
+    assert_eq!(lease.build_id(), &listing.builds[0].id);
 }
 
 #[test]
@@ -1609,13 +1593,13 @@ fn gc_keeps_leased_and_current_generations_and_a_dry_run_changes_nothing() {
         report
             .kept
             .iter()
-            .any(|kept| kept.generation == leased && kept.reason == RuntimeGcKeepReason::Leased)
+            .any(|kept| kept.build_id == leased && kept.reason == RuntimeGcKeepReason::Leased)
     );
     assert!(
         report
             .kept
             .iter()
-            .any(|kept| kept.generation == current && kept.reason == RuntimeGcKeepReason::Current)
+            .any(|kept| kept.build_id == current && kept.reason == RuntimeGcKeepReason::Current)
     );
 
     let mut remaining = vec![leased.as_str().to_owned(), current.as_str().to_owned()];
@@ -1660,7 +1644,7 @@ fn a_retained_transaction_blocks_collection() {
     assert!(
         matches!(
             error,
-            RuntimeStoreError::Storage(RuntimePublicationStoreError::TransactionRetained { .. })
+            BuildStoreError::Storage(RuntimePublicationStoreError::TransactionRetained { .. })
         ),
         "{error:?}"
     );
@@ -1675,13 +1659,7 @@ fn a_retained_transaction_blocks_collection() {
 /// Sets up a store whose first generation was current, then replaced.
 fn store_with_one_stale_generation(
     label: &str,
-) -> (
-    TestDirectory,
-    PathBuf,
-    Store,
-    RuntimeGenerationId,
-    RuntimeGenerationId,
-) {
+) -> (TestDirectory, PathBuf, Store, BuildId, BuildId) {
     let scratch = TestDirectory::new(label);
     let root = scratch.path().join("store");
     let store = store(&root);
@@ -1719,7 +1697,7 @@ fn an_interrupted_retirement_is_finished_by_the_next_collection() {
         );
         assert!(matches!(
             store.show(&selector(&stale), RuntimeVerification::Structural),
-            Err(RuntimeStoreError::NotFound { .. })
+            Err(BuildStoreError::NotFound { .. })
         ));
 
         store
@@ -1799,7 +1777,7 @@ fn reinstalling_a_collected_generation_publishes_it_again() {
 
     let outcome = store.install(&tree, None).unwrap();
 
-    assert_eq!(outcome.generation, stale);
+    assert_eq!(outcome.build_id, stale);
     assert_eq!(
         outcome.disposition,
         RuntimePublicationDisposition::Published
@@ -1809,7 +1787,7 @@ fn reinstalling_a_collected_generation_publishes_it_again() {
             .show(&selector(&stale), RuntimeVerification::Full)
             .unwrap()
             .verification,
-        Some(RuntimeGenerationVerification::Verified)
+        Some(BuildVerification::Verified)
     );
 }
 
@@ -1827,7 +1805,7 @@ fn hostile_sources_are_refused_before_anything_is_published() {
     assert!(
         matches!(
             error,
-            RuntimeStoreError::Identity {
+            BuildStoreError::Identity {
                 source: TreeIdentityError::UnsupportedEntry {
                     kind: UnsupportedKind::Symlink,
                     ..
@@ -1846,7 +1824,7 @@ fn hostile_sources_are_refused_before_anything_is_published() {
 
     assert!(matches!(
         store.install(&tree, None).unwrap_err(),
-        RuntimeStoreError::Identity {
+        BuildStoreError::Identity {
             source: TreeIdentityError::UnsupportedEntry {
                 kind: UnsupportedKind::HardLink,
                 ..
@@ -1903,12 +1881,12 @@ fn concurrent_select_gc_and_lease_keep_the_store_consistent() {
                 let installed =
                     retry_busy(|| store.install(tree, Some(RuntimeActivationMode::ReplaceCurrent)))
                         .unwrap()
-                        .generation;
+                        .build_id;
 
                 match retry_busy(|| store.select(&selector(&installed))) {
                     Ok(_)
-                    | Err(RuntimeStoreError::NotFound { .. })
-                    | Err(RuntimeStoreError::GenerationMissing { .. }) => {}
+                    | Err(BuildStoreError::NotFound { .. })
+                    | Err(BuildStoreError::BuildMissing { .. }) => {}
                     Err(other) => panic!("select: {other:?}"),
                 }
             }
@@ -1921,7 +1899,7 @@ fn concurrent_select_gc_and_lease_keep_the_store_consistent() {
                             .kept
                             .iter()
                             .any(|kept| kept.reason == RuntimeGcKeepReason::Current)
-                            || report.current == RuntimeCurrentPointer::Absent
+                            || report.current == CurrentBuild::Absent
                     ),
                     Err(other) => panic!("gc: {other:?}"),
                 }
@@ -1938,7 +1916,7 @@ fn concurrent_select_gc_and_lease_keep_the_store_consistent() {
                         assert!(metadata.is_dir());
                         assert_eq!(metadata.permissions().mode() & 0o222, 0);
                     }
-                    Err(RuntimeStoreError::LeaseContended) => {}
+                    Err(BuildStoreError::LeaseContended) => {}
                     Err(other) => panic!("lease: {other:?}"),
                 }
             }
@@ -1947,19 +1925,10 @@ fn concurrent_select_gc_and_lease_keep_the_store_consistent() {
 
     let listing = store.list(RuntimeVerification::Full).unwrap();
 
-    assert!(matches!(
-        listing.current,
-        RuntimeCurrentPointer::Selected(_)
-    ));
-    assert!(
-        listing
-            .generations
-            .iter()
-            .all(|entry: &RuntimeGenerationEntry| {
-                entry.state == RuntimeGenerationState::Ready
-                    && entry.verification == Some(RuntimeGenerationVerification::Verified)
-            })
-    );
+    assert!(matches!(listing.current, CurrentBuild::Selected(_)));
+    assert!(listing.builds.iter().all(|entry: &BuildEntry| {
+        entry.state == BuildState::Ready && entry.verification == Some(BuildVerification::Verified)
+    }));
     assert_eq!(listing.pending_transactions, 0);
     assert!(
         directory_names(&root.join("generations"))

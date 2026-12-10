@@ -13,8 +13,8 @@ use std::path::{Path, PathBuf};
 use std::thread;
 
 use ripht_build::{
-    BuildSapi, PackageSourcePolicy, ResolvedArtifact, ResolvedArtifactKind, RuntimeActivationMode,
-    RuntimeBuildLock, RuntimeGenerationId, RuntimeRecipe, RuntimeStore,
+    BuildId, BuildSapi, BuildStore, PackageSourcePolicy, ResolvedArtifact, ResolvedArtifactKind,
+    RuntimeActivationMode, RuntimeBuildLock, RuntimeRecipe,
 };
 use ripht_runtime_manifest::{
     BuiltExtension, BuiltExtensions, ExtensionInputs, ProviderPin, RuntimeArtifactDigests,
@@ -81,24 +81,24 @@ fn make_directories_writable(path: &Path) -> io::Result<()> {
 }
 
 /// Builds a generation with `write` in a scratch directory and installs it into
-/// the store at `store` through a real [`RuntimeStore`], so the result is a
+/// the store at `store` through a real [`BuildStore`], so the result is a
 /// content-addressed, frozen generation.
 pub fn install_generation<E: Debug + Display>(
     store: &Path,
     validator: impl Fn(&Path) -> Result<(), E>,
     activation: Option<RuntimeActivationMode>,
     write: impl FnOnce(&Path),
-) -> RuntimeGenerationId {
+) -> BuildId {
     let source = tempfile::tempdir().unwrap();
 
     write(source.path());
     fs::create_dir_all(store).unwrap();
 
-    RuntimeStore::open(store, validator)
+    BuildStore::open(store, validator)
         .unwrap()
         .install(source.path(), activation)
         .unwrap()
-        .generation
+        .build_id
 }
 
 /// A generation whose tree digest depends on `variant`.

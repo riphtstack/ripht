@@ -33,9 +33,9 @@ pub use build_contract::{
     validate_static_runtime_contract, windows_crt_static_required,
 };
 pub use build_selection::{
-    NAMES_FILE, RECORD_BYTE_LIMIT, RuntimeBuildName, RuntimeBuildNameError, RuntimeBuildNames,
-    RuntimeBuildSelection, RuntimeGenerationId, RuntimeGenerationIdError, SELECTION_FILE,
-    parse_build_names, parse_build_selection, resolve_build_name,
+    BuildId, BuildIdError, BuildName, BuildNameError, BuildNames, BuildSelection, NAMES_FILE,
+    RECORD_BYTE_LIMIT, SELECTION_FILE, parse_build_names, parse_build_selection,
+    resolve_build_name,
 };
 pub use link_plan_gen::{
     GenerateError, archive_name, generate as generate_link_plan,

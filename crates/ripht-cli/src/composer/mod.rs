@@ -5,7 +5,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use command_group::AsyncCommandGroup;
-use ripht::advanced::runtime::RuntimeBundle;
+use ripht::advanced::runtime::PhpBuild;
 use serde::Serialize;
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -107,7 +107,7 @@ struct CapturedOutput {
 
 pub(crate) fn check(
     app: &Path,
-    bundle: &RuntimeBundle,
+    bundle: &PhpBuild,
     composer_bin: Option<&Path>,
     dev: bool,
 ) -> ComposerReport {
@@ -188,7 +188,7 @@ pub(crate) fn check(
 
 async fn run_composer(
     invocation: ComposerInvocation,
-    bundle: &RuntimeBundle,
+    bundle: &PhpBuild,
     app: &Path,
     dev: bool,
 ) -> Result<ComposerReport, std::io::Error> {

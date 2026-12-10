@@ -20,7 +20,7 @@ use std::num::NonZeroU32;
 use std::path::Path;
 use std::time::Duration;
 
-use ripht::advanced::runtime::RuntimeBundle;
+use ripht::advanced::runtime::PhpBuild;
 use ripht::advanced::serve::ApplicationWorkerInit;
 use ripht_php_protocol::{
     PROTOCOL_VERSION, PhpRequestFrame, WorkerExecutionReport, WorkerIdentity, WorkerInit,
@@ -37,7 +37,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut input = std::io::stdin().lock();
     let mut output = std::io::stdout().lock();
     let init: WorkerInit<ApplicationWorkerInit> = read_frame(&mut input)?.ok_or("missing init")?;
-    RuntimeBundle::load(init.payload.runtime_root())?;
+    PhpBuild::open(init.payload.runtime_root())?;
     let pid = NonZeroU32::new(std::process::id()).ok_or("zero pid")?;
     let identity = WorkerIdentity::new(init.slot_id, init.generation, pid);
     let runtime = WorkerRuntimeIdentity::try_new(

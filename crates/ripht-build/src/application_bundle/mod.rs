@@ -27,11 +27,11 @@ pub use manifest::{APPLICATION_BUNDLE_SCHEMA, APPLICATION_MANIFEST_MEMBER, Appli
 /// An application bundle that was written: its identity and its manifest.
 ///
 /// A bundle packs an application's file tree into one uncompressed archive. It
-/// is not a `ripht::RuntimeBundle`: that type is a validated PHP runtime
+/// is not a `ripht::PhpBuild`: that type is a validated PHP runtime
 /// generation (libphp, worker, and profile) owned by the host, while an
 /// application bundle carries the application's own files. The identities are
 /// separate types, [`ApplicationBundleId`] and
-/// [`RuntimeGenerationId`](crate::RuntimeGenerationId).
+/// [`BuildId`](crate::BuildId).
 ///
 /// # Archive
 ///

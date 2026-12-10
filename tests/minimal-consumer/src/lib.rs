@@ -136,7 +136,7 @@ pub fn accepts_runtime_build(
     _: ripht::build::RuntimeRecipe,
     _: ripht::build::RuntimeBuildLock,
     _: ripht::build::ResolvedArtifactRepresentation,
-    _: ripht::advanced::build::RuntimeGenerationStore,
+    _: ripht::advanced::build::BuildPublicationStore,
     _: ripht::advanced::build::StaticPhpCliProvider,
     _: ripht::advanced::build::StaticPhpCliPlatformInputs,
     _: fn(
@@ -162,13 +162,13 @@ pub fn accepts_runtime_build(
 #[cfg(feature = "build")]
 /// Accepts the runtime store read values through facade-owned paths.
 pub fn accepts_runtime_store_read_values(
-    _: ripht::build::RuntimeCurrentPointer,
-    _: ripht::build::RuntimeGenerationEntry,
-    _: ripht::build::RuntimeGenerationSelector,
-    _: ripht::build::RuntimeGenerationSelectorError,
-    _: ripht::build::RuntimeGenerationState,
-    _: ripht::build::RuntimeGenerationVerification,
-    _: ripht::build::RuntimeStoreListing,
+    _: ripht::build::CurrentBuild,
+    _: ripht::build::BuildEntry,
+    _: ripht::build::BuildSelector,
+    _: ripht::build::BuildSelectorError,
+    _: ripht::build::BuildState,
+    _: ripht::build::BuildVerification,
+    _: ripht::build::BuildStoreListing,
 ) {
 }
 
@@ -188,10 +188,10 @@ pub fn accepts_runtime_store_write_values(
 #[cfg(feature = "build")]
 /// Accepts the runtime store, its lease, options, and error.
 pub fn accepts_runtime_store(
-    _: ripht::advanced::build::GenerationLease,
+    _: ripht::advanced::build::BuildLease,
     _: ripht::advanced::build::RuntimeGcOptions,
-    _: ripht::advanced::build::RuntimeStore<fn(&std::path::Path) -> Result<(), std::io::Error>>,
-    _: ripht::advanced::build::RuntimeStoreError<std::io::Error>,
+    _: ripht::advanced::build::BuildStore<fn(&std::path::Path) -> Result<(), std::io::Error>>,
+    _: ripht::advanced::build::BuildStoreError<std::io::Error>,
     _: ripht::advanced::build::RuntimeVerification,
 ) {
 }
@@ -263,14 +263,14 @@ pub fn accepts_build_contract(
 
 #[cfg(feature = "runtime-bundle")]
 /// Accepts a runtime bundle without enabling execution.
-pub fn accepts_bundle(_: ripht::advanced::runtime::RuntimeBundle) {}
+pub fn accepts_bundle(_: ripht::advanced::runtime::PhpBuild) {}
 
 #[cfg(feature = "runtime-bundle")]
 /// Loads a bundle and creates its worker command through facade-owned paths.
 pub fn bundle_worker_command(
     path: &std::path::Path,
-) -> Result<ripht::advanced::runtime::WorkerCommand, ripht::advanced::runtime::RuntimeBundleError> {
-    ripht::advanced::runtime::RuntimeBundle::load(path)?.worker_command(path)
+) -> Result<ripht::advanced::runtime::WorkerCommand, ripht::advanced::runtime::PhpBuildError> {
+    ripht::advanced::runtime::PhpBuild::open(path)?.worker_command(path)
 }
 
 #[cfg(feature = "runtime-bundle")]
@@ -593,15 +593,15 @@ const _: fn(
 
 #[cfg(feature = "serve")]
 const _: fn(
-    ripht::ServeBuilder,
+    ripht::advanced::serve::ServeBuilder,
     &ripht::extension::RegisteredExtensions,
-) -> ripht::ServeBuilder = ripht::ServeBuilder::extensions;
+) -> ripht::advanced::serve::ServeBuilder = ripht::advanced::serve::ServeBuilder::extensions;
 
 #[cfg(feature = "serve")]
 const _: fn(
     &ripht::extension::RegisteredExtensions,
 ) -> Result<(), ripht::ApplicationWorkerError> =
-    ripht::run_application_worker_with;
+    ripht::advanced::serve::run_application_worker_with;
 
 #[cfg(feature = "extension")]
 const _: fn(&ripht::extension::RegisteredExtensions) -> String =

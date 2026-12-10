@@ -367,7 +367,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    if !ripht::is_worker_process()
+    if !ripht::advanced::serve::is_worker_process()
         && std::env::var_os("RIPHT_FORK_CHILD").is_none_or(|value| value != "1")
     {
         if let Some(arguments) = spc::arguments(&arguments) {
@@ -401,7 +401,7 @@ fn main() -> ExitCode {
         }
     };
 
-    if ripht::is_worker_process() {
+    if ripht::advanced::serve::is_worker_process() {
         let code = exit_code(
             serve_as_worker(&process, worker.as_ref())
                 .map(|()| ExitCode::SUCCESS)
@@ -480,13 +480,15 @@ fn serve_as_worker(
 
     process.fingerprint_secret(FingerprintSecret::ephemeral()?)?;
 
-    if ripht::is_development_worker() {
-        return Ok(ripht::run_development_worker_in(process)?);
+    if ripht::advanced::serve::is_development_worker() {
+        return Ok(ripht::advanced::serve::run_development_worker_in(process)?);
     }
-    Ok(ripht::run_application_worker_in_with_php_binary(
-        process,
-        worker.map(handoff::Worker::php),
-    )?)
+    Ok(
+        ripht::advanced::serve::run_application_worker_in_with_php_binary(
+            process,
+            worker.map(handoff::Worker::php),
+        )?,
+    )
 }
 
 struct CommandContext<'a> {

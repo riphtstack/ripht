@@ -371,7 +371,7 @@ impl WorkerCommand {
         feature = "runtime-bundle",
         any(target_os = "macos", target_os = "linux")
     ))]
-    pub fn from_runtime_bundle(bundle: &crate::RuntimeBundle) -> Result<Self, RuntimeError> {
+    pub fn from_php_build(bundle: &crate::PhpBuild) -> Result<Self, RuntimeError> {
         let profile = bundle.metadata();
         let program = bundle.root().join(profile.artifacts().worker().as_str());
         let runtime_identity = WorkerRuntimeIdentity::try_new(

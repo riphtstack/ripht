@@ -10,8 +10,9 @@ use std::path::{self, Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use ripht::advanced::build::RuntimeStoreError;
-use ripht::advanced::runtime::{RuntimeBundle, RuntimeBundleError};
+use ripht::advanced::build::BuildStoreError;
+use ripht::advanced::runtime::{PhpBuild, PhpBuildError};
+use ripht::advanced::serve::ServeBuilder;
 use ripht::advanced::serve::{
     HostRouterConfig, PoolConfig, ResolverConfig, RestartPolicy, ServePlan, ServeRequest,
     ServeResolver, ShutdownOutcome, ShutdownRequest, TraceSelection, WorkerCount, serve_directory,
@@ -20,7 +21,7 @@ use ripht::config::{ConfigBuilder, ConfigKey, ConfigOverrides, ConfigSource, Rip
 use ripht::extension::RegisteredExtensions;
 use ripht::host::{FactReceiveError, FactSubscriber, HostFact, RequestCompletion};
 use ripht::runtime::{BuiltExtensions, RuntimeProfileMetadata};
-use ripht::{ServeBuilder, ServeError, ServeErrorKind, ServerControl};
+use ripht::{ServeError, ServeErrorKind, ServerControl};
 use serde::Serialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tracing_subscriber::EnvFilter;
@@ -213,7 +214,7 @@ pub(crate) fn runtime_store_path(config: &RiphtConfig) -> io::Result<PathBuf> {
 }
 
 pub(crate) fn runtime_store_path_if_available(config: &RiphtConfig) -> io::Result<Option<PathBuf>> {
-    if config.source_of(ConfigKey::RuntimeStore).source != ConfigSource::Default {
+    if config.source_of(ConfigKey::BuildStore).source != ConfigSource::Default {
         return Ok(Some(config.runtime_store_path().to_path_buf()));
     }
 
@@ -372,7 +373,7 @@ pub(crate) fn home_problem(error: &io::Error) -> Problem {
     .debug(error)
 }
 
-pub(crate) fn bundle_problem(error: &RuntimeBundleError) -> Problem {
+pub(crate) fn bundle_problem(error: &PhpBuildError) -> Problem {
     Problem::from_library(error).expect("registered PHP build error")
 }
 
@@ -387,10 +388,7 @@ fn missing_build() -> Problem {
     ])
 }
 
-fn load_config_runtime(
-    config: &RiphtConfig,
-    announce: bool,
-) -> Result<RuntimeBundle, Box<Problem>> {
+fn load_config_runtime(config: &RiphtConfig, announce: bool) -> Result<PhpBuild, Box<Problem>> {
     use ripht::config::PhpSelection;
     let selection = crate::handoff::select_php(config)?;
     let store = runtime_store_path(config).map_err(|error| Box::new(home_problem(&error)))?;
@@ -413,29 +411,29 @@ fn load_config_runtime(
         | PhpSelection::GlobalDefault(lease) => Some(lease),
     };
     match lease {
-        Some(lease) => RuntimeBundle::load_generation(&store, lease.generation())
+        Some(lease) => PhpBuild::by_id(&store, lease.build_id())
             .map_err(|error| Box::new(bundle_problem(&error))),
         None => load_current_runtime(&store),
     }
 }
 
-fn load_worker_runtime(worker: &Worker) -> Result<RuntimeBundle, Box<Problem>> {
-    RuntimeBundle::load_generation(worker.store(), worker.generation())
+fn load_worker_runtime(worker: &Worker) -> Result<PhpBuild, Box<Problem>> {
+    PhpBuild::by_id(worker.store(), worker.generation())
         .map_err(|error| Box::new(bundle_problem(&error)))
 }
 
-fn load_current_runtime(store: &Path) -> Result<RuntimeBundle, Box<Problem>> {
-    RuntimeBundle::load_current(store).map_err(|error| {
+fn load_current_runtime(store: &Path) -> Result<PhpBuild, Box<Problem>> {
+    PhpBuild::current(store).map_err(|error| {
         let problem = match &error {
-            RuntimeBundleError::Io { path, source }
+            PhpBuildError::Io { path, source }
                 if path == store && source.kind() == io::ErrorKind::NotFound =>
             {
                 missing_build()
             }
-            RuntimeBundleError::Lease(
-                RuntimeStoreError::NoCurrentGeneration
-                | RuntimeStoreError::CurrentUnusable { .. }
-                | RuntimeStoreError::GenerationMissing { .. },
+            PhpBuildError::Lease(
+                BuildStoreError::NoCurrentBuild
+                | BuildStoreError::CurrentUnusable { .. }
+                | BuildStoreError::BuildMissing { .. },
             ) => missing_build(),
             _ => bundle_problem(&error),
         };
@@ -795,7 +793,7 @@ fn run_serve(
 /// and with it the generation's lease.
 fn application_server(
     app: &Path,
-    bundle: &RuntimeBundle,
+    bundle: &PhpBuild,
     resolver: ResolverConfig,
     pool: PoolConfig,
     extensions: &RegisteredExtensions,
@@ -821,7 +819,7 @@ fn host_pool_config(workers: NonZeroU32) -> Result<PoolConfig, Box<dyn Error>> {
 
 fn probe_application(
     app: &Path,
-    bundle: &RuntimeBundle,
+    bundle: &PhpBuild,
     resolver_config: &ResolverConfig,
     extensions: &RegisteredExtensions,
     probe_path: &str,
@@ -937,7 +935,7 @@ fn serve_problem(error: &ServeError, selected: &str) -> Problem {
             "serve_resolver_invalid",
             "Check the public directory and the PHP entry script.",
         ),
-        ServeErrorKind::RuntimeBundle | ServeErrorKind::RuntimePathNotUtf8 => (
+        ServeErrorKind::PhpBuild | ServeErrorKind::RuntimePathNotUtf8 => (
             "serve_worker_unavailable",
             "Ripht couldn't open the executable for the selected PHP build.",
         ),

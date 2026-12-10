@@ -431,7 +431,7 @@ fn explicit_file_and_runtime_override_use_the_correct_directories() {
             .join("from-cli")
     );
     assert_eq!(
-        cli.source_of(ConfigKey::RuntimeStore).source,
+        cli.source_of(ConfigKey::BuildStore).source,
         ConfigSource::Cli
     );
 
@@ -484,7 +484,7 @@ fn serialization_omits_local_roots_and_provenance() {
     assert!(matches!(
         absolute.to_toml_string(),
         Err(ConfigError::NotPortable {
-            key: ConfigKey::RuntimeStore
+            key: ConfigKey::BuildStore
         })
     ));
 
@@ -499,7 +499,7 @@ fn serialization_omits_local_roots_and_provenance() {
         assert!(matches!(
             config.to_toml_string(),
             Err(ConfigError::NotPortable {
-                key: ConfigKey::RuntimeStore
+                key: ConfigKey::BuildStore
             })
         ));
     }

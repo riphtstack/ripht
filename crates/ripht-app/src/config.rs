@@ -23,7 +23,7 @@ pub enum ConfigKey {
     /// The PHP front controller below the public directory.
     FrontController,
     /// The runtime bundle directory.
-    RuntimeStore,
+    BuildStore,
     /// The PHP build pinned by the project.
     PhpBuild,
     /// The listening address.
@@ -432,7 +432,7 @@ impl RiphtConfig {
         match key {
             ConfigKey::PublicRoot => &self.public.origin,
             ConfigKey::FrontController => &self.front_controller.origin,
-            ConfigKey::RuntimeStore => &self.runtime_store.origin,
+            ConfigKey::BuildStore => &self.runtime_store.origin,
             ConfigKey::PhpBuild => &self.php_build.origin,
             ConfigKey::Address => &self.address.origin,
             ConfigKey::Workers => &self.workers.origin,
@@ -446,7 +446,7 @@ impl RiphtConfig {
         let public = portable_path(&self.public.value, ConfigKey::PublicRoot)?;
         let front_controller =
             portable_path(&self.front_controller.value, ConfigKey::FrontController)?;
-        let runtime_store = portable_path(&self.runtime_store.value, ConfigKey::RuntimeStore)?;
+        let runtime_store = portable_path(&self.runtime_store.value, ConfigKey::BuildStore)?;
         let trace_include = toml_string_array(&self.trace_include.value);
         let trace_exclude = toml_string_array(&self.trace_exclude.value);
 
@@ -533,7 +533,7 @@ impl ConfigBuilder {
     /// Reads the project PHP pin and runtime store settings for PHP CLI execution.
     pub fn build_php_selection(mut self) -> Result<RiphtConfig, ConfigError> {
         self.environment
-            .retain(|(key, _)| environment_key(key) == Some(ConfigKey::RuntimeStore));
+            .retain(|(key, _)| environment_key(key) == Some(ConfigKey::BuildStore));
         self.cli = ConfigOverrides {
             runtime_store: self.cli.runtime_store,
             ..ConfigOverrides::default()
@@ -637,7 +637,7 @@ impl Settings {
             match setting.value {
                 FileValue::Public(value) => self.set_public(value, site)?,
                 FileValue::FrontController(value) => self.set_front_controller(value, site)?,
-                FileValue::RuntimeStore(value) => self.set_runtime_store(value, site)?,
+                FileValue::BuildStore(value) => self.set_runtime_store(value, site)?,
                 FileValue::PhpBuild(value) => self.php_build.replace(Some(value), site),
                 FileValue::Address(value) => self.set_address(value, site)?,
                 FileValue::Workers(value) => self.set_workers(value, site)?,
@@ -668,7 +668,7 @@ impl Settings {
                 ConfigKey::FrontController => {
                     self.set_front_controller(PathBuf::from(value), site)?
                 }
-                ConfigKey::RuntimeStore => self.set_runtime_store(PathBuf::from(value), site)?,
+                ConfigKey::BuildStore => self.set_runtime_store(PathBuf::from(value), site)?,
                 ConfigKey::PhpBuild => unreachable!("PHP selection resolves its own override"),
                 ConfigKey::Address => {
                     self.set_address(os_string(value, ConfigKey::Address, &site)?, site)?
@@ -765,7 +765,7 @@ impl Settings {
         site: ConfigSourceSite,
     ) -> Result<(), ConfigError> {
         if value.as_os_str().is_empty() || value.as_os_str().as_encoded_bytes().contains(&0) {
-            return Err(invalid(ConfigKey::RuntimeStore, &site));
+            return Err(invalid(ConfigKey::BuildStore, &site));
         }
         self.runtime_store.replace(value, site);
         Ok(())
@@ -838,7 +838,7 @@ struct FileSetting {
 enum FileValue {
     Public(PathBuf),
     FrontController(PathBuf),
-    RuntimeStore(PathBuf),
+    BuildStore(PathBuf),
     PhpBuild(String),
     Address(String),
     Workers(u32),
@@ -901,7 +901,7 @@ fn parse_section(
         let key = match (section, name) {
             ("app", "public") => ConfigKey::PublicRoot,
             ("app", "front_controller") => ConfigKey::FrontController,
-            ("runtime", "store") => ConfigKey::RuntimeStore,
+            ("runtime", "store") => ConfigKey::BuildStore,
             ("php", "build") => ConfigKey::PhpBuild,
             ("serve", "address") => ConfigKey::Address,
             ("serve", "workers") => ConfigKey::Workers,
@@ -920,8 +920,8 @@ fn parse_section(
             ConfigKey::FrontController => {
                 FileValue::FrontController(PathBuf::from(string_item(item, key, &source)?))
             }
-            ConfigKey::RuntimeStore => {
-                FileValue::RuntimeStore(PathBuf::from(string_item(item, key, &source)?))
+            ConfigKey::BuildStore => {
+                FileValue::BuildStore(PathBuf::from(string_item(item, key, &source)?))
             }
             ConfigKey::PhpBuild => {
                 let build = string_item(item, key, &source)?;
@@ -1037,7 +1037,7 @@ fn environment_key(name: &OsStr) -> Option<ConfigKey> {
     match name.to_str()? {
         "RIPHT_APP_PUBLIC" => Some(ConfigKey::PublicRoot),
         "RIPHT_APP_FRONT_CONTROLLER" => Some(ConfigKey::FrontController),
-        "RIPHT_RUNTIME_STORE" => Some(ConfigKey::RuntimeStore),
+        "RIPHT_RUNTIME_STORE" => Some(ConfigKey::BuildStore),
         "RIPHT_SERVE_ADDRESS" => Some(ConfigKey::Address),
         "RIPHT_SERVE_WORKERS" => Some(ConfigKey::Workers),
         "RIPHT_SERVE_TRACE_INCLUDE" => Some(ConfigKey::TraceInclude),

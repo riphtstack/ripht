@@ -8,8 +8,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use ripht_build::{
-    BuildSapi, PackageSourcePolicy, ResolvedArtifact, ResolvedArtifactKind, RuntimeActivationMode,
-    RuntimeBuildLock, RuntimeGenerationId, RuntimeGenerationPublisher, RuntimeGenerationStore,
+    BuildId, BuildPublicationStore, BuildPublisher, BuildSapi, PackageSourcePolicy,
+    ResolvedArtifact, ResolvedArtifactKind, RuntimeActivationMode, RuntimeBuildLock,
     RuntimePublicationDisposition, RuntimePublicationError, RuntimePublicationInputsError,
     RuntimePublicationStoreError, RuntimeRecipe, validate_runtime_publication_inputs,
 };
@@ -26,7 +26,7 @@ use support::TestDirectory;
 const ALPHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const BETA: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
-type TestPublisher = RuntimeGenerationPublisher<fn(&Path) -> io::Result<RuntimeGenerationId>>;
+type TestPublisher = BuildPublisher<fn(&Path) -> io::Result<BuildId>>;
 
 fn make_tree_read_only(path: &Path) -> io::Result<()> {
     let metadata = fs::symlink_metadata(path)?;
@@ -43,18 +43,18 @@ fn make_tree_read_only(path: &Path) -> io::Result<()> {
 }
 
 fn publisher(root: &Path) -> TestPublisher {
-    let validator: fn(&Path) -> io::Result<RuntimeGenerationId> = validate_generation;
+    let validator: fn(&Path) -> io::Result<BuildId> = validate_generation;
 
-    RuntimeGenerationStore::open(root)
+    BuildPublicationStore::open(root)
         .unwrap()
         .try_publisher(validator)
         .unwrap()
 }
 
-fn validate_generation(path: &Path) -> io::Result<RuntimeGenerationId> {
+fn validate_generation(path: &Path) -> io::Result<BuildId> {
     let identity = fs::read_to_string(path.join("identity"))?;
 
-    RuntimeGenerationId::parse(identity.trim().to_owned())
+    BuildId::parse(identity.trim().to_owned())
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
@@ -100,7 +100,7 @@ fn clean_publication_activates_one_content_addressed_generation() {
         .publish(stage, RuntimeActivationMode::Initialize)
         .unwrap();
 
-    assert_eq!(outcome.generation.as_str(), ALPHA);
+    assert_eq!(outcome.build_id.as_str(), ALPHA);
     assert_eq!(outcome.previous, None);
     assert_eq!(
         outcome.disposition,
@@ -149,7 +149,7 @@ fn reuse_is_idempotent_and_replacement_requires_explicit_authority() {
         .publish(replacement, RuntimeActivationMode::ReplaceCurrent)
         .unwrap();
 
-    assert_eq!(published.generation.as_str(), BETA);
+    assert_eq!(published.build_id.as_str(), BETA);
     assert_eq!(published.previous.unwrap().as_str(), ALPHA);
     assert!(root.path().join("generations").join(ALPHA).is_dir());
     assert_eq!(
@@ -162,8 +162,8 @@ fn reuse_is_idempotent_and_replacement_requires_explicit_authority() {
 fn competing_publisher_is_refused() {
     let root = TestDirectory::new("lock");
     let _first = publisher(root.path());
-    let validator: fn(&Path) -> io::Result<RuntimeGenerationId> = validate_generation;
-    let error = RuntimeGenerationStore::open(root.path())
+    let validator: fn(&Path) -> io::Result<BuildId> = validate_generation;
+    let error = BuildPublicationStore::open(root.path())
         .unwrap()
         .try_publisher(validator)
         .unwrap_err();
@@ -321,8 +321,8 @@ fn tampered_recovery_transaction_is_retained_without_activation() {
     write_intent(&transaction, ALPHA, None, false);
     write_generation(&transaction.join("stage"), BETA);
 
-    let validator: fn(&Path) -> io::Result<RuntimeGenerationId> = validate_generation;
-    let error = RuntimeGenerationStore::open(root.path())
+    let validator: fn(&Path) -> io::Result<BuildId> = validate_generation;
+    let error = BuildPublicationStore::open(root.path())
         .unwrap()
         .try_publisher(validator)
         .unwrap_err();
@@ -344,15 +344,15 @@ fn symlinked_store_and_managed_paths_are_refused() {
     fs::create_dir(&target).unwrap();
     std::os::unix::fs::symlink(&target, &linked).unwrap();
     assert!(matches!(
-        RuntimeGenerationStore::open(&linked).unwrap_err(),
+        BuildPublicationStore::open(&linked).unwrap_err(),
         RuntimePublicationStoreError::UnsafePath { .. }
     ));
 
     let root = parent.path().join("store");
-    let store = RuntimeGenerationStore::open(&root).unwrap();
+    let store = BuildPublicationStore::open(&root).unwrap();
     fs::create_dir(root.join("outside-generations")).unwrap();
     std::os::unix::fs::symlink(root.join("outside-generations"), root.join("generations")).unwrap();
-    let validator: fn(&Path) -> io::Result<RuntimeGenerationId> = validate_generation;
+    let validator: fn(&Path) -> io::Result<BuildId> = validate_generation;
     assert!(matches!(
         store.try_publisher(validator).unwrap_err(),
         RuntimePublicationError::Store(RuntimePublicationStoreError::UnsafePath { .. })
@@ -364,9 +364,9 @@ fn current_pointer_cannot_escape_the_generation_store() {
     let root = TestDirectory::new("current-escape");
     drop(publisher(root.path()));
     std::os::unix::fs::symlink(root.path(), root.path().join("current")).unwrap();
-    let validator: fn(&Path) -> io::Result<RuntimeGenerationId> = validate_generation;
+    let validator: fn(&Path) -> io::Result<BuildId> = validate_generation;
 
-    let error = RuntimeGenerationStore::open(root.path())
+    let error = BuildPublicationStore::open(root.path())
         .unwrap()
         .try_publisher(validator)
         .unwrap_err();
@@ -400,9 +400,9 @@ fn current_generation_cannot_gain_a_symlink_after_publication() {
     fs::set_permissions(&library, fs::Permissions::from_mode(0o644)).unwrap();
     fs::remove_file(&library).unwrap();
     std::os::unix::fs::symlink(root.path().join(".publication.lock"), &library).unwrap();
-    let validator: fn(&Path) -> io::Result<RuntimeGenerationId> = validate_generation;
+    let validator: fn(&Path) -> io::Result<BuildId> = validate_generation;
 
-    let error = RuntimeGenerationStore::open(root.path())
+    let error = BuildPublicationStore::open(root.path())
         .unwrap()
         .try_publisher(validator)
         .unwrap_err();
@@ -436,7 +436,7 @@ fn current_pointer_replacement_during_validation_is_refused() {
 
         validate_generation(path)
     };
-    let error = RuntimeGenerationStore::open(root.path())
+    let error = BuildPublicationStore::open(root.path())
         .unwrap()
         .try_publisher(validator)
         .unwrap_err();
@@ -474,7 +474,7 @@ fn current_generation_directory_replacement_during_validation_is_refused() {
 
         validate_generation(path)
     };
-    let error = RuntimeGenerationStore::open(root.path())
+    let error = BuildPublicationStore::open(root.path())
         .unwrap()
         .try_publisher(validator)
         .unwrap_err();
@@ -539,7 +539,7 @@ fn publication_freezes_and_revalidates_complete_generation() {
     let root = TestDirectory::new("freeze-revalidate");
     let calls = Arc::new(AtomicU64::new(0));
     let observed = Arc::clone(&calls);
-    let store = RuntimeGenerationStore::open(root.path()).unwrap();
+    let store = BuildPublicationStore::open(root.path()).unwrap();
     let mut publisher = store
         .try_publisher(move |path: &Path| {
             let call = observed.fetch_add(1, Ordering::SeqCst) + 1;
@@ -571,7 +571,7 @@ fn publication_freezes_and_revalidates_complete_generation() {
                 }
             }
 
-            RuntimeGenerationId::parse(identity.trim().to_owned())
+            BuildId::parse(identity.trim().to_owned())
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
         })
         .unwrap();
@@ -606,10 +606,10 @@ fn replaced_lock_and_intent_paths_are_refused() {
     fs::write(&outside, b"outside").unwrap();
     fs::remove_file(&lock).unwrap();
     std::os::unix::fs::symlink(&outside, &lock).unwrap();
-    let validator: fn(&Path) -> io::Result<RuntimeGenerationId> = validate_generation;
+    let validator: fn(&Path) -> io::Result<BuildId> = validate_generation;
 
     assert!(matches!(
-        RuntimeGenerationStore::open(lock_root.path())
+        BuildPublicationStore::open(lock_root.path())
             .unwrap()
             .try_publisher(validator)
             .unwrap_err(),
@@ -625,7 +625,7 @@ fn replaced_lock_and_intent_paths_are_refused() {
     fs::hard_link(&hard_link_outside, &hard_link_lock).unwrap();
 
     assert!(matches!(
-        RuntimeGenerationStore::open(hard_link_root.path())
+        BuildPublicationStore::open(hard_link_root.path())
             .unwrap()
             .try_publisher(validator)
             .unwrap_err(),
@@ -652,7 +652,7 @@ fn replaced_lock_and_intent_paths_are_refused() {
     write_generation(&transaction.join("stage"), ALPHA);
 
     assert!(matches!(
-        RuntimeGenerationStore::open(intent_root.path())
+        BuildPublicationStore::open(intent_root.path())
             .unwrap()
             .try_publisher(validator)
             .unwrap_err(),
@@ -669,7 +669,7 @@ fn active_lock_and_intent_replacement_is_refused() {
     fs::write(&outside_lock, b"outside").unwrap();
     let replace_lock = lock_path.clone();
     let lock_target = outside_lock.clone();
-    let mut lock_publisher = RuntimeGenerationStore::open(lock_root.path())
+    let mut lock_publisher = BuildPublicationStore::open(lock_root.path())
         .unwrap()
         .try_publisher(move |path: &Path| {
             fs::remove_file(&replace_lock)?;
@@ -696,7 +696,7 @@ fn active_lock_and_intent_replacement_is_refused() {
     let intent_target = outside_intent.clone();
     let calls = Arc::new(AtomicU64::new(0));
     let observed = Arc::clone(&calls);
-    let mut intent_publisher = RuntimeGenerationStore::open(intent_root.path())
+    let mut intent_publisher = BuildPublicationStore::open(intent_root.path())
         .unwrap()
         .try_publisher(move |path: &Path| {
             let call = observed.fetch_add(1, Ordering::SeqCst) + 1;
@@ -733,7 +733,7 @@ fn oversized_publication_intent_is_refused_without_activation() {
     let store = root.path().to_path_buf();
     let calls = Arc::new(AtomicU64::new(0));
     let observed = Arc::clone(&calls);
-    let mut publisher = RuntimeGenerationStore::open(root.path())
+    let mut publisher = BuildPublicationStore::open(root.path())
         .unwrap()
         .try_publisher(move |path: &Path| {
             let call = observed.fetch_add(1, Ordering::SeqCst) + 1;

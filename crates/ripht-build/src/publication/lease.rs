@@ -38,10 +38,10 @@ use crate::runtime_build::WORKER_FILE;
 
 use super::filesystem::{self, FilesystemKind};
 use super::reader::{self, classify_generation};
-use super::store::{GenerationLease, RuntimeGenerationState, RuntimeStoreError};
+use super::store::{BuildLease, BuildState, BuildStoreError};
 use super::{
-    CurrentPointer, GENERATIONS_DIRECTORY, RuntimeGenerationId, RuntimePublicationStoreError,
-    io_error, open_child_directory, read_current_pointer, unsafe_path,
+    BuildId, CurrentPointer, GENERATIONS_DIRECTORY, RuntimePublicationStoreError, io_error,
+    open_child_directory, read_current_pointer, unsafe_path,
 };
 
 const LEASE_ATTEMPTS: usize = 64;
@@ -64,7 +64,7 @@ pub(super) enum LeaseStep {
 }
 
 /// Leases the generation `current` names under `root`.
-pub(super) fn acquire_current<E>(root: &Path) -> Result<GenerationLease, RuntimeStoreError<E>> {
+pub(super) fn acquire_current<E>(root: &Path) -> Result<BuildLease, BuildStoreError<E>> {
     acquire(root, &mut |_| {})
 }
 
@@ -72,9 +72,9 @@ pub(super) fn acquire_current<E>(root: &Path) -> Result<GenerationLease, Runtime
 pub(super) fn acquire<E>(
     root: &Path,
     observe: &mut dyn FnMut(LeaseStep),
-) -> Result<GenerationLease, RuntimeStoreError<E>> {
+) -> Result<BuildLease, BuildStoreError<E>> {
     let Some(root_dir) = reader::open_root(root)? else {
-        return Err(RuntimeStoreError::NoCurrentGeneration);
+        return Err(BuildStoreError::NoCurrentBuild);
     };
     acquire_from(
         root,
@@ -85,13 +85,13 @@ pub(super) fn acquire<E>(
     )
 }
 
-pub(super) fn acquire_generation<E>(
+pub(super) fn acquire_build<E>(
     root: &Path,
-    generation: &RuntimeGenerationId,
+    generation: &BuildId,
     check: LeaseCheck,
-) -> Result<GenerationLease, RuntimeStoreError<E>> {
+) -> Result<BuildLease, BuildStoreError<E>> {
     let Some(root_dir) = reader::open_root(root)? else {
-        return Err(RuntimeStoreError::GenerationMissing {
+        return Err(BuildStoreError::BuildMissing {
             generation: generation.clone(),
         });
     };
@@ -107,10 +107,10 @@ pub(super) fn acquire_generation<E>(
 pub(super) fn acquire_from<E>(
     root: &Path,
     root_dir: &Dir,
-    read_generation: impl Fn(&Dir, &Path) -> Result<RuntimeGenerationId, RuntimeStoreError<E>>,
+    read_generation: impl Fn(&Dir, &Path) -> Result<BuildId, BuildStoreError<E>>,
     check: LeaseCheck,
     observe: &mut dyn FnMut(LeaseStep),
-) -> Result<GenerationLease, RuntimeStoreError<E>> {
+) -> Result<BuildLease, BuildStoreError<E>> {
     let generations_path = root.join(GENERATIONS_DIRECTORY);
 
     for _ in 0..LEASE_ATTEMPTS {
@@ -122,7 +122,7 @@ pub(super) fn acquire_from<E>(
             {
                 Ok(generations) => generations,
                 Err(error) if is_not_found(&error) => {
-                    return Err(RuntimeStoreError::GenerationMissing { generation });
+                    return Err(BuildStoreError::BuildMissing { generation });
                 }
                 Err(error) => return Err(error.into()),
             };
@@ -130,7 +130,7 @@ pub(super) fn acquire_from<E>(
             Ok(directory) => directory,
             Err(error) if is_not_found(&error) => {
                 if read_generation(root_dir, root)? == generation {
-                    return Err(RuntimeStoreError::GenerationMissing { generation });
+                    return Err(BuildStoreError::BuildMissing { generation });
                 }
 
                 continue;
@@ -167,26 +167,26 @@ pub(super) fn acquire_from<E>(
 
         match check {
             LeaseCheck::Tree => match classify_generation(&generations, name.as_ref(), &path)? {
-                Some(RuntimeGenerationState::Ready) => {}
+                Some(BuildState::Ready) => {}
                 Some(state) => {
-                    return Err(RuntimeStoreError::GenerationNotReady { generation, state });
+                    return Err(BuildStoreError::BuildNotReady { generation, state });
                 }
                 None => continue,
             },
             LeaseCheck::Worker => validate_worker(&directory, &path, &lock)?,
         }
 
-        return Ok(GenerationLease::new(lock, generation, path));
+        return Ok(BuildLease::new(lock, generation, path));
     }
 
-    Err(RuntimeStoreError::LeaseContended)
+    Err(BuildStoreError::LeaseContended)
 }
 
 pub(super) fn adopt_worker<E>(
     root: &Path,
-    id: &RuntimeGenerationId,
+    id: &BuildId,
     descriptor: OwnedFd,
-) -> Result<Option<GenerationLease>, RuntimeStoreError<E>> {
+) -> Result<Option<BuildLease>, BuildStoreError<E>> {
     let lock = File::from(descriptor);
     let Some(root_dir) = reader::open_root(root)? else {
         return Ok(None);
@@ -218,10 +218,10 @@ pub(super) fn adopt_worker<E>(
             .map_err(|source| io_error("open generation directory", &path, source))?,
     );
     validate_worker(&directory, &path, &lock)?;
-    Ok(Some(GenerationLease::new(lock, id.clone(), path)))
+    Ok(Some(BuildLease::new(lock, id.clone(), path)))
 }
 
-pub(super) fn php_entry(lease: &GenerationLease) -> Result<PathBuf, RuntimePublicationStoreError> {
+pub(super) fn php_entry(lease: &BuildLease) -> Result<PathBuf, RuntimePublicationStoreError> {
     let root = lease
         .path()
         .parent()
@@ -231,7 +231,7 @@ pub(super) fn php_entry(lease: &GenerationLease) -> Result<PathBuf, RuntimePubli
         .ok_or_else(|| io_error("open", root, io::ErrorKind::NotFound.into()))?;
     let php_path = root.join("php");
     let php = link_directory(&directory, OsStr::new("php"), &php_path)?;
-    let name = OsStr::new(lease.generation().as_str());
+    let name = OsStr::new(lease.build_id().as_str());
     let generation_path = php_path.join(name);
     let generation = link_directory(&php, name, &generation_path)?;
     let entry = generation_path.join("php");
@@ -343,10 +343,10 @@ pub(super) fn lock_shared(
 }
 
 /// Refuses a network filesystem.
-pub(super) fn require_local<E>(file: &File, path: &Path) -> Result<(), RuntimeStoreError<E>> {
+pub(super) fn require_local<E>(file: &File, path: &Path) -> Result<(), BuildStoreError<E>> {
     match filesystem::classify(file) {
         Ok(FilesystemKind::Local) => Ok(()),
-        Ok(FilesystemKind::Network(filesystem)) => Err(RuntimeStoreError::NetworkFilesystem {
+        Ok(FilesystemKind::Network(filesystem)) => Err(BuildStoreError::NetworkFilesystem {
             path: path.to_path_buf(),
             filesystem,
         }),
@@ -364,13 +364,10 @@ pub(super) fn is_not_found(error: &RuntimePublicationStoreError) -> bool {
     )
 }
 
-fn read_current_generation<E>(
-    root_dir: &Dir,
-    root: &Path,
-) -> Result<RuntimeGenerationId, RuntimeStoreError<E>> {
+fn read_current_generation<E>(root_dir: &Dir, root: &Path) -> Result<BuildId, BuildStoreError<E>> {
     match read_current_pointer(root_dir, root)? {
-        CurrentPointer::Absent => Err(RuntimeStoreError::NoCurrentGeneration),
-        CurrentPointer::Unusable(reason) => Err(RuntimeStoreError::CurrentUnusable { reason }),
+        CurrentPointer::Absent => Err(BuildStoreError::NoCurrentBuild),
+        CurrentPointer::Unusable(reason) => Err(BuildStoreError::CurrentUnusable { reason }),
         CurrentPointer::Names(generation) => Ok(generation),
     }
 }

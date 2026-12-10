@@ -5,9 +5,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use processkit::{Command, JobRunner, Outcome, OutputBufferPolicy, ProcessRunner};
-use ripht::advanced::build::{GenerationLease, PhpRelease};
-use ripht::advanced::runtime::RuntimeBundle;
-use ripht::build::{RuntimeBuildName, RuntimeBuildSelection, RuntimeGenerationId};
+use ripht::advanced::build::{BuildLease, PhpRelease};
+use ripht::advanced::runtime::PhpBuild;
+use ripht::build::{BuildId, BuildName, BuildSelection};
 use ripht::config::PhpSelection;
 use ripht::runtime::RuntimeProfileMetadata;
 use serde::Serialize;
@@ -68,14 +68,14 @@ impl Session {
 
     pub(super) fn select_installed_build(
         &self,
-        name: &RuntimeBuildName,
-        expected: &RuntimeGenerationId,
+        name: &BuildName,
+        expected: &BuildId,
     ) -> Result<(), Box<dyn Error>> {
         let lease = self
             .store
             .acquire_named(name)
             .map_err(|error| self.fail(&error))?;
-        if lease.generation() != expected {
+        if lease.build_id() != expected {
             return Err(self.fail(&StoreError::BuildChanged { name: name.clone() }));
         }
         self.select_build(name, &lease, false)
@@ -83,11 +83,11 @@ impl Session {
 
     fn select_build(
         &self,
-        name: &RuntimeBuildName,
-        lease: &GenerationLease,
+        name: &BuildName,
+        lease: &BuildLease,
         global: bool,
     ) -> Result<(), Box<dyn Error>> {
-        let bundle = RuntimeBundle::load(lease.path()).map_err(|error| {
+        let bundle = PhpBuild::open(lease.path()).map_err(|error| {
             self.problem(
                 None,
                 bundle_problem(&error).with_code("runtime_load_failed"),
@@ -131,7 +131,7 @@ impl Session {
         } else {
             Some(
                 self.store
-                    .select_named(name, lease.generation())
+                    .select_named(name, lease.build_id())
                     .map_err(|error| self.fail(&error))?,
             )
         };
@@ -185,7 +185,7 @@ impl Session {
         )
     }
 
-    fn project_pins(&self, pin: &str, name: &RuntimeBuildName) -> Result<bool, Box<dyn Error>> {
+    fn project_pins(&self, pin: &str, name: &BuildName) -> Result<bool, Box<dyn Error>> {
         if pin == name.as_str() {
             return Ok(true);
         }
@@ -210,7 +210,7 @@ impl Session {
             .store
             .lease_named_worker(&branch)
             .map_err(|error| self.fail(&error))?;
-        Ok(selected.generation() == id)
+        Ok(selected.build_id() == id)
     }
 
     fn show_build(&self) -> Result<(), Box<dyn Error>> {
@@ -235,16 +235,13 @@ impl Session {
         self.render_selection(version, lease, file, source, default.as_ref())
     }
 
-    fn read_default(&self) -> Result<Option<RuntimeBuildSelection>, Box<dyn Error>> {
+    fn read_default(&self) -> Result<Option<BuildSelection>, Box<dyn Error>> {
         self.store
             .default_build()
             .map_err(|error| self.fail(&error))
     }
 
-    fn read_profile(
-        &self,
-        lease: &GenerationLease,
-    ) -> Result<RuntimeProfileMetadata, Box<dyn Error>> {
+    fn read_profile(&self, lease: &BuildLease) -> Result<RuntimeProfileMetadata, Box<dyn Error>> {
         const LIMIT: u64 = 1024 * 1024;
         let mut contents = String::new();
         File::open(lease.path().join("ripht-runtime.json"))
@@ -281,10 +278,10 @@ impl Session {
     fn render_selection(
         &self,
         version: &str,
-        lease: Option<&GenerationLease>,
+        lease: Option<&BuildLease>,
         file: Option<&Path>,
         source: &'static str,
-        default: Option<&RuntimeBuildSelection>,
+        default: Option<&BuildSelection>,
     ) -> Result<(), Box<dyn Error>> {
         let default = default.map(|selection| selection.name.as_str());
         let from = match source {
@@ -304,7 +301,7 @@ impl Session {
             &SelectedPhp {
                 version,
                 source,
-                generation: lease.map(|lease| lease.generation().as_str()),
+                generation: lease.map(|lease| lease.build_id().as_str()),
                 file,
                 default,
             },
@@ -409,7 +406,7 @@ fn write_project_document(
     Ok(())
 }
 
-fn probe_worker(lease: &GenerationLease, version: &str) -> Result<(), Box<Problem>> {
+fn probe_worker(lease: &BuildLease, version: &str) -> Result<(), Box<Problem>> {
     let command = Command::new(lease.worker())
         .args(["run", "-n", "-r", "echo PHP_VERSION;"])
         .env("RIPHT_PHP_BUILD", "builtin")

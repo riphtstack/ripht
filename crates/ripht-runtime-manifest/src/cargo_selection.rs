@@ -6,8 +6,8 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use crate::{
-    NAMES_FILE, RECORD_BYTE_LIMIT, RuntimeBuildName, RuntimeGenerationId, SELECTION_FILE,
-    parse_build_names, parse_build_selection, resolve_build_name,
+    BuildId, BuildName, NAMES_FILE, RECORD_BYTE_LIMIT, SELECTION_FILE, parse_build_names,
+    parse_build_selection, resolve_build_name,
 };
 use toml_edit::{DocumentMut, Item};
 
@@ -35,7 +35,7 @@ pub struct ManagedPhpPrefix {
     /// The PHP installation Cargo links.
     pub prefix: PathBuf,
     /// The immutable build id.
-    pub generation: RuntimeGenerationId,
+    pub generation: BuildId,
     /// The origin of this choice.
     pub source: CargoPhpSource,
 }
@@ -86,7 +86,7 @@ pub fn managed_php_prefix(
     };
 
     let (generation, source) = if let Some(build) = build {
-        let generation = if let Ok(id) = RuntimeGenerationId::parse(build) {
+        let generation = if let Ok(id) = BuildId::parse(build) {
             id
         } else {
             let lookup = installed_build(&store, build, &mut watch);
@@ -107,7 +107,7 @@ pub fn managed_php_prefix(
             return Ok(None);
         };
         let selection = parse_build_selection(&doc).map_err(|error| at_path(&path, error))?;
-        (selection.generation, CargoPhpSource::Default)
+        (selection.build_id, CargoPhpSource::Default)
     };
     let prefix = store
         .join("generations")
@@ -139,8 +139,8 @@ fn installed_build(
     store: &Path,
     build: &str,
     watch: &mut impl FnMut(&Path),
-) -> io::Result<RuntimeGenerationId> {
-    let name = RuntimeBuildName::parse(build)
+) -> io::Result<BuildId> {
+    let name = BuildName::parse(build)
         .map_err(|error| invalid(format!("Invalid PHP build name '{build}': {error}")))?;
     let path = store.join(NAMES_FILE);
     let names = read_document(&path, Some(RECORD_BYTE_LIMIT), watch)?

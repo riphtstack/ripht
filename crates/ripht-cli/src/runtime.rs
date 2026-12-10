@@ -7,14 +7,13 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use ripht::advanced::build::{
-    RuntimeGcOptions, RuntimePublicationDisposition, RuntimePublicationOutcome, RuntimeStore,
-    RuntimeStoreError, RuntimeVerification,
+    BuildStore, BuildStoreError, RuntimeGcOptions, RuntimePublicationDisposition,
+    RuntimePublicationOutcome, RuntimeVerification,
 };
-use ripht::advanced::runtime::{RuntimeBundle, RuntimeBundleError};
+use ripht::advanced::runtime::{PhpBuild, PhpBuildError};
 use ripht::build::{
-    RuntimeBuildName, RuntimeBuildSelection, RuntimeCurrentPointer, RuntimeGcReport,
-    RuntimeGenerationEntry, RuntimeGenerationId, RuntimeGenerationVerification,
-    RuntimeStoreListing,
+    BuildEntry, BuildId, BuildName, BuildSelection, BuildStoreListing, BuildVerification,
+    CurrentBuild, RuntimeGcReport,
 };
 use ripht::config::{ConfigOverrides, RiphtConfig};
 use serde::Serialize;
@@ -34,12 +33,12 @@ mod setup;
 
 pub(crate) use build::build;
 
-type StoreError = RuntimeStoreError<RuntimeBundleError>;
-type Validator = fn(&Path) -> Result<(), RuntimeBundleError>;
+type StoreError = BuildStoreError<PhpBuildError>;
+type Validator = fn(&Path) -> Result<(), PhpBuildError>;
 
 /// The structural check every generation must pass: it loads as a runtime bundle.
-fn load_bundle(path: &Path) -> Result<(), RuntimeBundleError> {
-    RuntimeBundle::load(path).map(|_| ())
+fn load_bundle(path: &Path) -> Result<(), PhpBuildError> {
+    PhpBuild::open(path).map(|_| ())
 }
 
 /// One invocation: its JSON command name, its output mode, and its store.
@@ -47,7 +46,7 @@ pub(crate) struct Session {
     label: &'static str,
     json: bool,
     config: RiphtConfig,
-    store: RuntimeStore<Validator>,
+    store: BuildStore<Validator>,
 }
 
 pub(crate) fn execute(
@@ -192,7 +191,7 @@ impl Session {
         let store_path =
             runtime_store_path(&config).map_err(|error| failed(home_problem(&error)))?;
         let validator: Validator = load_bundle;
-        let store = RuntimeStore::open(&store_path, validator)
+        let store = BuildStore::open(&store_path, validator)
             .map_err(|error| store_failure(json, label, &error))?;
 
         Ok(Self {
@@ -216,8 +215,8 @@ impl Session {
         render_problem(self.json, self.label, phase, problem)
     }
 
-    fn parse_name(&self, name: &str) -> Result<RuntimeBuildName, Box<dyn Error>> {
-        RuntimeBuildName::parse(name)
+    fn parse_name(&self, name: &str) -> Result<BuildName, Box<dyn Error>> {
+        BuildName::parse(name)
             .map_err(|error| self.problem(None,
                 Problem::reported("selector_invalid", format!("'{}' is not a valid PHP build name. Use up to 64 letters, numbers, dots, dashes or underscores.", name.escape_default()))
                     .debug(error)
@@ -266,14 +265,14 @@ impl Session {
             .list(verification(verify))
             .map_err(|error| self.fail(&error))?;
         let failed = listing
-            .generations
+            .builds
             .iter()
             .filter(|entry| failed_verification(entry))
             .count();
         let failure = (failed > 0).then(|| {
             format!(
                 "{failed} of {} PHP builds failed verification",
-                listing.generations.len()
+                listing.builds.len()
             )
         });
 
@@ -317,7 +316,7 @@ impl Session {
     fn render_publication(
         &self,
         outcome: &RuntimePublicationOutcome,
-        name: &RuntimeBuildName,
+        name: &BuildName,
     ) -> Result<(), Box<dyn Error>> {
         let text = match outcome.disposition {
             RuntimePublicationDisposition::Published => {
@@ -331,7 +330,7 @@ impl Session {
         self.render(
             &PublicationData {
                 name: name.as_str(),
-                generation: outcome.generation.as_str(),
+                generation: outcome.build_id.as_str(),
                 disposition: outcome.disposition.code(),
             },
             &text,
@@ -358,11 +357,11 @@ fn verification(verify: bool) -> RuntimeVerification {
 }
 
 /// Whether `--verify` ran on this generation and it did not pass.
-fn failed_verification(entry: &RuntimeGenerationEntry) -> bool {
+fn failed_verification(entry: &BuildEntry) -> bool {
     entry
         .verification
         .as_ref()
-        .is_some_and(|outcome| *outcome != RuntimeGenerationVerification::Verified)
+        .is_some_and(|outcome| *outcome != BuildVerification::Verified)
 }
 
 /// Renders a store failure as the command's error, with its stable code.
@@ -384,13 +383,13 @@ enum PointerView<'a> {
 }
 
 impl<'a> PointerView<'a> {
-    fn new(pointer: &'a RuntimeCurrentPointer) -> Self {
+    fn new(pointer: &'a CurrentBuild) -> Self {
         match pointer {
-            RuntimeCurrentPointer::Absent => Self::Absent,
-            RuntimeCurrentPointer::Selected(generation) => Self::Selected {
+            CurrentBuild::Absent => Self::Absent,
+            CurrentBuild::Selected(generation) => Self::Selected {
                 generation: generation.as_str(),
             },
-            RuntimeCurrentPointer::Damaged { target, reason } => Self::Damaged {
+            CurrentBuild::Damaged { target, reason } => Self::Damaged {
                 generation: target.as_ref().map(|generation| generation.as_str()),
                 reason,
             },
@@ -407,13 +406,13 @@ enum VerificationView<'a> {
 }
 
 impl<'a> VerificationView<'a> {
-    fn new(verification: &'a RuntimeGenerationVerification) -> Self {
+    fn new(verification: &'a BuildVerification) -> Self {
         match verification {
-            RuntimeGenerationVerification::Verified => Self::Verified,
-            RuntimeGenerationVerification::IdentityMismatch { actual } => Self::IdentityMismatch {
+            BuildVerification::Verified => Self::Verified,
+            BuildVerification::IdentityMismatch { actual } => Self::IdentityMismatch {
                 actual: actual.as_str(),
             },
-            RuntimeGenerationVerification::Invalid { reason } => Self::Invalid { reason },
+            BuildVerification::Invalid { reason } => Self::Invalid { reason },
         }
     }
 }
@@ -429,7 +428,7 @@ struct GenerationView<'a> {
 }
 
 impl<'a> GenerationView<'a> {
-    fn new(entry: &'a RuntimeGenerationEntry) -> Self {
+    fn new(entry: &'a BuildEntry) -> Self {
         Self {
             id: entry.id.as_str(),
             path: entry.path.to_string_lossy(),
@@ -453,9 +452,9 @@ struct ListData<'a> {
 
 impl<'a> ListData<'a> {
     fn new(
-        listing: &'a RuntimeStoreListing,
-        names: &'a BTreeMap<RuntimeBuildName, RuntimeGenerationId>,
-        default: Option<&'a RuntimeBuildSelection>,
+        listing: &'a BuildStoreListing,
+        names: &'a BTreeMap<BuildName, BuildId>,
+        default: Option<&'a BuildSelection>,
     ) -> Self {
         Self {
             current: PointerView::new(&listing.current),
@@ -467,11 +466,7 @@ impl<'a> ListData<'a> {
                 })
                 .collect(),
             default: default.map(|selection| selection.name.as_str()),
-            generations: listing
-                .generations
-                .iter()
-                .map(GenerationView::new)
-                .collect(),
+            generations: listing.builds.iter().map(GenerationView::new).collect(),
             unrecognized: &listing.unrecognized,
             pending_transactions: listing.pending_transactions,
         }
@@ -528,7 +523,7 @@ impl<'a> GcData<'a> {
                 .kept
                 .iter()
                 .map(|kept| KeptView {
-                    generation: kept.generation.as_str(),
+                    generation: kept.build_id.as_str(),
                     reason: kept.reason.code(),
                     detail: kept.reason.reason(),
                 })
@@ -546,35 +541,35 @@ impl<'a> GcData<'a> {
     }
 }
 
-fn pointer_text(pointer: &RuntimeCurrentPointer) -> String {
+fn pointer_text(pointer: &CurrentBuild) -> String {
     match pointer {
-        RuntimeCurrentPointer::Absent => "none".to_owned(),
-        RuntimeCurrentPointer::Selected(generation) => generation.to_string(),
-        RuntimeCurrentPointer::Damaged {
+        CurrentBuild::Absent => "none".to_owned(),
+        CurrentBuild::Selected(generation) => generation.to_string(),
+        CurrentBuild::Damaged {
             target: Some(generation),
             reason,
         } => format!("{generation} (damaged: {reason})"),
-        RuntimeCurrentPointer::Damaged {
+        CurrentBuild::Damaged {
             target: None,
             reason,
         } => format!("damaged: {reason}"),
     }
 }
 
-fn verification_text(verification: &RuntimeGenerationVerification) -> String {
+fn verification_text(verification: &BuildVerification) -> String {
     match verification {
-        RuntimeGenerationVerification::Verified => "verified".to_owned(),
-        RuntimeGenerationVerification::IdentityMismatch { actual } => {
+        BuildVerification::Verified => "verified".to_owned(),
+        BuildVerification::IdentityMismatch { actual } => {
             format!("identity mismatch (content digest {actual})")
         }
-        RuntimeGenerationVerification::Invalid { reason } => format!("invalid: {reason}"),
+        BuildVerification::Invalid { reason } => format!("invalid: {reason}"),
     }
 }
 
-fn list_text(listing: &RuntimeStoreListing) -> String {
+fn list_text(listing: &BuildStoreListing) -> String {
     let mut lines = vec![format!("current: {}", pointer_text(&listing.current))];
 
-    for entry in &listing.generations {
+    for entry in &listing.builds {
         let marker = if entry.selected { '*' } else { ' ' };
         let mut line = format!("{marker} {} {}", entry.id, entry.state);
 
@@ -585,7 +580,7 @@ fn list_text(listing: &RuntimeStoreListing) -> String {
         lines.push(line);
     }
 
-    if listing.generations.is_empty() {
+    if listing.builds.is_empty() {
         lines.push("No PHP builds installed.".to_owned());
     }
 
@@ -621,7 +616,7 @@ fn gc_text(report: &RuntimeGcReport) -> String {
             None => kept.reason.code().to_owned(),
         };
 
-        lines.push(format!("kept {} ({reason})", kept.generation));
+        lines.push(format!("kept {} ({reason})", kept.build_id));
     }
 
     for leftover in &report.leftovers {

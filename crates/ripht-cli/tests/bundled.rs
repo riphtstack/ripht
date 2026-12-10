@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use ripht::execution::PHP_VERSION;
-use ripht::{advanced::build::RuntimeStore, build::RuntimeBuildName};
+use ripht::{advanced::build::BuildStore, build::BuildName};
 
 mod support;
 
@@ -89,11 +89,11 @@ fn setup_keeps_the_selected_build_and_an_unmanaged_php_command() {
     assert!(release.run(&["ext", "list"]).status.success());
     let home = release.home.join(".ripht");
     let store =
-        RuntimeStore::open(home.join("builds"), |_: &Path| Ok::<(), std::io::Error>(())).unwrap();
+        BuildStore::open(home.join("builds"), |_: &Path| Ok::<(), std::io::Error>(())).unwrap();
     let current = store.default_build().unwrap().unwrap();
-    let name = RuntimeBuildName::parse("project-php").unwrap();
-    store.name_generation(&name, &current.generation).unwrap();
-    store.select_named(&name, &current.generation).unwrap();
+    let name = BuildName::parse("project-php").unwrap();
+    store.name_build(&name, &current.build_id).unwrap();
+    store.select_named(&name, &current.build_id).unwrap();
 
     let bin = home.join("bin");
     fs::create_dir(&bin).unwrap();

@@ -21,15 +21,13 @@ use std::time::{Duration, Instant};
 use ripht::Environment;
 use ripht::advanced::extension::HostControlExtension;
 use ripht::advanced::runtime::RuntimeError;
+use ripht::advanced::serve::{PoolConfig, ServeBuilder, WorkerCount};
 use ripht::app::RuntimeIdentity;
 use ripht::extension::{
     Capability, EngineExtension, ExtensionDescriptor, ExtensionError, ExtensionName,
     ExtensionRegistry, ExtensionSet, ExtensionVersion, RegisteredExtensions,
 };
-use ripht::{
-    App, PoolConfig, RuntimeBundle, ServeBuilder, ServeError, ServeErrorKind, ShutdownPhase,
-    WorkerCount,
-};
+use ripht::{App, PhpBuild, ServeError, ServeErrorKind, ShutdownPhase};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -107,7 +105,7 @@ fn hello() -> Result<RegisteredExtensions, ExtensionError> {
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
-    if ripht::is_worker_process() {
+    if ripht::advanced::serve::is_worker_process() {
         return run_worker();
     }
 
@@ -133,7 +131,9 @@ fn run_worker() -> Result<(), Box<dyn Error>> {
         host_control()?
     };
 
-    Ok(ripht::run_application_worker_with(&extensions)?)
+    Ok(ripht::advanced::serve::run_application_worker_with(
+        &extensions,
+    )?)
 }
 
 async fn run() -> Result<(), Box<dyn Error>> {
@@ -180,7 +180,7 @@ impl Fixture {
         mode: &str,
         pids: &PidDirectory,
     ) -> Result<ServeBuilder, Box<dyn Error>> {
-        let bundle = RuntimeBundle::load(&self.runtime_root)?;
+        let bundle = PhpBuild::open(&self.runtime_root)?;
         let runtime = RuntimeIdentity::new(PHP_VERSION, self.fingerprint.clone())?;
         let pids_text = pids.path().to_string_lossy().into_owned();
 
@@ -196,7 +196,9 @@ impl Fixture {
         )?;
         let address = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
 
-        Ok(ripht::serve(application, bundle).pool(pool).bind(address))
+        Ok(ripht::advanced::serve::serve(application, bundle)
+            .pool(pool)
+            .bind(address))
     }
 }
 

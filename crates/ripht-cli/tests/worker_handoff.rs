@@ -15,7 +15,7 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use ripht::advanced::build::{RuntimeGcOptions, RuntimeStore};
+use ripht::advanced::build::{BuildStore, RuntimeGcOptions};
 use ripht::build::RuntimeGcKeepReason;
 use ripht::execution::PHP_VERSION;
 use support::{
@@ -68,14 +68,12 @@ fn handoff_keeps_an_unregistered_build_leased_and_hides_the_descriptor() {
         thread::sleep(Duration::from_millis(5));
     }
 
-    let store = RuntimeStore::open(&builds, |_: &Path| Ok::<(), Infallible>(())).unwrap();
+    let store = BuildStore::open(&builds, |_: &Path| Ok::<(), Infallible>(())).unwrap();
     let report = store.gc(RuntimeGcOptions { dry_run: false }).unwrap();
     assert!(
-        report
-            .kept
-            .iter()
-            .any(|entry| entry.generation == id
-                && matches!(entry.reason, RuntimeGcKeepReason::Leased))
+        report.kept.iter().any(
+            |entry| entry.build_id == id && matches!(entry.reason, RuntimeGcKeepReason::Leased)
+        )
     );
     assert!(report.retired.is_empty());
     fs::write(pause.join("resume"), "").unwrap();
@@ -156,12 +154,9 @@ fn php_selection_ignores_serve_settings_and_uses_the_explicit_run_config() {
             PHP_VERSION,
         );
     });
-    let store = RuntimeStore::open(&builds, |_: &Path| Ok::<(), Infallible>(())).unwrap();
+    let store = BuildStore::open(&builds, |_: &Path| Ok::<(), Infallible>(())).unwrap();
     store
-        .name_generation(
-            &ripht::build::RuntimeBuildName::parse("pinned").unwrap(),
-            &id,
-        )
+        .name_build(&ripht::build::BuildName::parse("pinned").unwrap(), &id)
         .unwrap();
 
     let site = root.path().join("ripht.toml");

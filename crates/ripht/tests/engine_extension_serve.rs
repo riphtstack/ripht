@@ -21,6 +21,7 @@ use ripht::advanced::execution::native::{
     self, ArgInfo, Function, NativeType, PhpValue, ReturnValue,
 };
 use ripht::advanced::extension::{MountPrefix, Router, routing};
+use ripht::advanced::serve::ServeBuilder;
 use ripht::advanced::serve::{
     HostRouterConfig, PoolConfig, RouteMountError, ServeError as HostServeError, WorkerCount,
 };
@@ -29,7 +30,7 @@ use ripht::extension::{
     Capability, EngineExtension, ExtensionDescriptor, ExtensionError, ExtensionName,
     ExtensionRegistry, ExtensionSet, ExtensionVersion, RegisteredExtensions,
 };
-use ripht::{App, RuntimeBundle, ServeBuilder, ServeError, ServeErrorKind};
+use ripht::{App, PhpBuild, ServeError, ServeErrorKind};
 use tempfile::TempDir;
 
 use support::serve_fixture::{PHP_VERSION, request, stop, write_runtime_bundle};
@@ -205,7 +206,7 @@ fn colliding_extensions() -> Result<RegisteredExtensions, ExtensionError> {
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
-    if ripht::is_worker_process() {
+    if ripht::advanced::serve::is_worker_process() {
         return run_worker();
     }
 
@@ -223,7 +224,7 @@ fn run_worker() -> Result<(), Box<dyn Error>> {
     } else {
         hello_extensions()?
     };
-    let outcome = ripht::run_application_worker_with(&extensions);
+    let outcome = ripht::advanced::serve::run_application_worker_with(&extensions);
 
     if let Err(error) = &outcome
         && let Some(log) = std::env::var_os(WORKER_FAILURE_LOG_ENV)
@@ -293,7 +294,7 @@ impl Fixture {
         address: SocketAddr,
         values: [(&str, &str); N],
     ) -> Result<ServeBuilder, Box<dyn Error>> {
-        let bundle = RuntimeBundle::load(&self.runtime_root)?;
+        let bundle = PhpBuild::open(&self.runtime_root)?;
         let runtime = RuntimeIdentity::new(PHP_VERSION, self.fingerprint.clone())?;
         let environment = Environment::builder().values("test", values);
 
@@ -303,7 +304,7 @@ impl Fixture {
             runtime,
         )?;
 
-        Ok(ripht::serve(application, bundle).bind(address))
+        Ok(ripht::advanced::serve::serve(application, bundle).bind(address))
     }
 }
 

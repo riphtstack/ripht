@@ -5,9 +5,9 @@ use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Component, Path, PathBuf};
 
 use flate2::read::MultiGzDecoder;
-use ripht::advanced::build::{RuntimeGenerationTree, RuntimePublicationOutcome};
-use ripht::advanced::runtime::RuntimeBundle;
-use ripht::build::RuntimeBuildName;
+use ripht::advanced::build::{BuildTree, RuntimePublicationOutcome};
+use ripht::advanced::runtime::PhpBuild;
+use ripht::build::BuildName;
 use tempfile::TempDir;
 
 use super::Session;
@@ -17,14 +17,13 @@ use crate::problem::Problem;
 impl Session {
     pub(crate) fn add(&self, source: &Path, worker: Option<&Path>) -> Result<(), Box<dyn Error>> {
         if let Some(worker) = worker {
-            let tree =
-                RuntimeGenerationTree::from_prefix_artifact(source, worker, &std::env::temp_dir())
-                    .map_err(|error| {
-                        self.problem(
-                            Some("inputs"),
-                            Problem::from_library(&error).expect("registered PHP build error"),
-                        )
-                    })?;
+            let tree = BuildTree::from_prefix_artifact(source, worker, &std::env::temp_dir())
+                .map_err(|error| {
+                    self.problem(
+                        Some("inputs"),
+                        Problem::from_library(&error).expect("registered PHP build error"),
+                    )
+                })?;
             let (outcome, name) = self.publish(tree.path(), None)?;
             return self.render_publication(&outcome, &name);
         }
@@ -42,7 +41,7 @@ impl Session {
         source: &Path,
         archive: File,
         version: Option<&str>,
-    ) -> Result<(RuntimePublicationOutcome, RuntimeBuildName), Box<dyn Error>> {
+    ) -> Result<(RuntimePublicationOutcome, BuildName), Box<dyn Error>> {
         let archive_error = |error| self.archive_error(source, error);
         let scratch = TempDir::new().map_err(archive_error)?;
         extract_runtime(archive, scratch.path()).map_err(archive_error)?;
@@ -67,8 +66,8 @@ impl Session {
         &self,
         source: &Path,
         version: Option<&str>,
-    ) -> Result<(RuntimePublicationOutcome, RuntimeBuildName), Box<dyn Error>> {
-        let bundle = RuntimeBundle::load(source).map_err(|error| {
+    ) -> Result<(RuntimePublicationOutcome, BuildName), Box<dyn Error>> {
+        let bundle = PhpBuild::open(source).map_err(|error| {
             self.problem(None, bundle_problem(&error).with_code("runtime_invalid"))
         })?;
         let actual = bundle.metadata().php_version();
@@ -87,7 +86,7 @@ impl Session {
             .install(source, None)
             .map_err(|error| self.fail(&error))?;
         self.store
-            .name_generation(&name, &outcome.generation)
+            .name_build(&name, &outcome.build_id)
             .map_err(|error| self.fail(&error))?;
         Ok((outcome, name))
     }

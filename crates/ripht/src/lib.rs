@@ -19,9 +19,6 @@ pub use app::App;
 #[cfg(feature = "app")]
 pub use ripht_app::RiphtConfig;
 
-#[cfg(feature = "app")]
-pub use ripht_app::ApplicationPlan;
-
 #[cfg(feature = "ast")]
 pub use ripht_php_ast::SourceEngine;
 
@@ -65,15 +62,15 @@ pub mod environment {
 #[cfg(feature = "ast")]
 pub mod ast {
     pub use ripht_php_ast::{
-        CodeNodeRecord, DeclarationQuery, DeclarationQueryPayload, DeclarationRecord,
-        DiagnosticLocation, DiagnosticLocationError, DiagnosticProvenance, DiagnosticRecord,
-        DiagnosticRecordError, DiagnosticRecordField, DiagnosticSeverity, DiagnosticSource,
-        DiagnosticSpan, InvalidRootReason, NodeQuery, NodeQueryPayload, ParseErrorRecord,
-        ParsePayload, ProjectIndexPayload, ReferenceQuery, ReferenceQueryPayload, ReferenceRecord,
-        SignatureParameterRecord, SourceError, SourceFactQuery, SourceFactQueryPayload,
-        SourceFactRecord, SourceFileIdentityRecord, SourceFileRecord, SourceInputError,
-        SourceMetadata, SpanRecord, TokenQuery, TokenQueryPayload, TokenRecord, TypeQuery,
-        TypeQueryPayload, TypeQueryWarningRecord, TypeRecord,
+        CodeNodeRecord, DeclarationKind, DeclarationQuery, DeclarationQueryPayload,
+        DeclarationRecord, DiagnosticLocation, DiagnosticLocationError, DiagnosticProvenance,
+        DiagnosticRecord, DiagnosticRecordError, DiagnosticRecordField, DiagnosticSeverity,
+        DiagnosticSource, DiagnosticSpan, InvalidRootReason, NodeQuery, NodeQueryPayload,
+        ParseErrorRecord, ParsePayload, ProjectIndexPayload, ReferenceQuery, ReferenceQueryPayload,
+        ReferenceRecord, SignatureParameterRecord, SourceError, SourceFactQuery,
+        SourceFactQueryPayload, SourceFactRecord, SourceFileIdentityRecord, SourceFileRecord,
+        SourceInputError, SourceMetadata, SpanRecord, TokenQuery, TokenQueryPayload, TokenRecord,
+        TypeQuery, TypeQueryPayload, TypeQueryWarningRecord, TypeRecord,
     };
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -117,10 +114,8 @@ mod process_env;
 
 #[cfg(feature = "serve")]
 pub use serve::{
-    AppServer, ApplicationWorkerError, ApplicationWorkerErrorKind, DevelopmentServer,
-    ListenAddress, RunningServer, ServeBuilder, ServeError, ServeErrorKind, ServerControl,
-    WorkerSource, is_development_worker, is_worker_process, run_application_worker,
-    run_application_worker_with, serve,
+    AppServer, ApplicationWorkerError, ApplicationWorkerErrorKind, ListenAddress, RunningServer,
+    ServeError, ServeErrorKind, ServerControl, WorkerSource,
 };
 
 /// Linked worker dispatch for applications with an async entrypoint.
@@ -131,23 +126,14 @@ pub mod worker {
     pub use crate::serve::dispatch_with;
 }
 
-#[cfg(all(
-    feature = "serve",
-    feature = "native-functions",
-    any(target_os = "linux", target_os = "macos")
-))]
-pub use serve::{
-    run_application_worker_in, run_application_worker_in_with_php_binary, run_development_worker_in,
-};
-
 #[cfg(feature = "serve")]
 pub use ripht_host::{
-    PoolConfig, PoolConfigBuilder, PoolConfigError, RestartPolicy, ShutdownOutcome, ShutdownPhase,
-    ShutdownRequest, ShutdownRequestBuilder, ShutdownRequestError, TraceSelection, WorkerCount,
+    ShutdownOutcome, ShutdownPhase, ShutdownRequest, ShutdownRequestBuilder, ShutdownRequestError,
+    TraceSelection,
 };
 
 #[cfg(feature = "runtime-bundle")]
-pub use ripht_host::{RuntimeBundle, RuntimeBundleError};
+pub use ripht_host::{PhpBuild, PhpBuildError};
 
 /// Execute one PHP request and collect its buffered result.
 ///
@@ -187,33 +173,30 @@ pub mod runtime {
 ///
 /// The application bundle values (`ApplicationBundle`, `ApplicationBundleBuilder`,
 /// `ApplicationBundleId`, `ApplicationManifest`, `ApplicationBundleLimits`) describe
-/// an application's file tree. They are unrelated to `ripht::RuntimeBundle`, which is a
+/// an application's file tree. They are unrelated to `ripht::PhpBuild`, which is a
 /// validated PHP runtime generation.
 #[cfg(feature = "build")]
 pub mod build {
     #[cfg(unix)]
     pub use ripht_build::{
-        PathRefusal, RuntimeGenerationTree, TreeIdentityError, TreeLimit, UnarchivableReason,
-        UnsupportedKind,
+        BuildTree, PathRefusal, TreeIdentityError, TreeLimit, UnarchivableReason, UnsupportedKind,
     };
 
     pub use ripht_build::{
         APPLICATION_BUNDLE_SCHEMA, APPLICATION_MANIFEST_MEMBER, ApplicationBundle,
         ApplicationBundleBuilder, ApplicationBundleError, ApplicationBundleId,
-        ApplicationBundleIdError, ApplicationBundleLimits, ApplicationManifest, BuildSapi,
+        ApplicationBundleIdError, ApplicationBundleLimits, ApplicationManifest, BuildEntry,
+        BuildId, BuildIdError, BuildName, BuildNameError, BuildSapi, BuildSelection, BuildSelector,
+        BuildSelectorError, BuildState, BuildStoreListing, BuildVerification, CurrentBuild,
         PackageSourcePolicy, PhpConfigurationLayout, RESOLVED_BUILD_LOCK_SCHEMA_VERSION,
         RUNTIME_RECIPE_SCHEMA_VERSION, ResolvedArtifact, ResolvedArtifactKind,
         ResolvedArtifactRepresentation, ReviewedProviderAcquisitionTools, ReviewedProviderCache,
         ReviewedProviderError, ReviewedStaticPhpCliProvider, RuntimeBuildLock,
         RuntimeBuildLockCreateError, RuntimeBuildLockError, RuntimeBuildLockJsonError,
-        RuntimeBuildLockProfileError, RuntimeBuildLockRecipeError, RuntimeBuildName,
-        RuntimeBuildNameError, RuntimeBuildSelection, RuntimeCurrentPointer, RuntimeGcKeepReason,
-        RuntimeGcKept, RuntimeGcLeftover, RuntimeGcLeftoverOutcome, RuntimeGcReport,
-        RuntimeGenerationEntry, RuntimeGenerationId, RuntimeGenerationIdError,
-        RuntimeGenerationSelector, RuntimeGenerationSelectorError, RuntimeGenerationState,
-        RuntimeGenerationVerification, RuntimeRecipe, RuntimeRecipeBuilder, RuntimeRecipeError,
-        RuntimeRecipeJsonError, RuntimeSelectDisposition, RuntimeSelectOutcome,
-        RuntimeStoreListing, SourceOverride, StaticPhpCliBootstrapError,
+        RuntimeBuildLockProfileError, RuntimeBuildLockRecipeError, RuntimeGcKeepReason,
+        RuntimeGcKept, RuntimeGcLeftover, RuntimeGcLeftoverOutcome, RuntimeGcReport, RuntimeRecipe,
+        RuntimeRecipeBuilder, RuntimeRecipeError, RuntimeRecipeJsonError, RuntimeSelectDisposition,
+        RuntimeSelectOutcome, SourceOverride, StaticPhpCliBootstrapError,
         StaticPhpCliBootstrapExecution, StaticPhpCliBootstrapOutput,
         acquire_reviewed_static_php_cli_provider, reviewed_static_php_cli_provider,
     };
@@ -321,12 +304,14 @@ pub mod advanced {
     /// Caller-defined Composer lookup and structural entrypoint discovery.
     #[cfg(feature = "app")]
     pub mod app {
+        pub use ripht_app::ApplicationPlan;
+
         /// Combines a discovered application, environment, and runtime identity for an advanced host.
         pub fn plan(
             app: crate::App,
             environment: crate::Environment,
             runtime: crate::app::RuntimeIdentity,
-        ) -> core::result::Result<crate::ApplicationPlan, crate::app::PlanError> {
+        ) -> core::result::Result<ApplicationPlan, crate::app::PlanError> {
             app.into_plan(environment, runtime)
         }
 
@@ -447,7 +432,7 @@ pub mod advanced {
         };
 
         #[cfg(feature = "runtime-bundle")]
-        pub use ripht_host::{RuntimeBundle, RuntimeBundleError};
+        pub use ripht_host::{PhpBuild, PhpBuildError};
     }
 
     /// Static PHP build and link contracts.
@@ -462,29 +447,27 @@ pub mod advanced {
 
         #[cfg(feature = "build")]
         pub use ripht_build::{
-            GenerationLease, RuntimeGcOptions, RuntimeStore, RuntimeStoreError, RuntimeVerification,
+            BuildLease, BuildStore, BuildStoreError, RuntimeGcOptions, RuntimeVerification,
         };
 
         #[cfg(all(feature = "build", unix))]
-        pub use ripht_build::{
-            RuntimeAssemblyError, RuntimeBuildError, RuntimeGenerationBuild, RuntimeGenerationTree,
-        };
+        pub use ripht_build::{BuildAssembly, BuildTree, RuntimeAssemblyError, RuntimeBuildError};
 
         #[cfg(feature = "build")]
         pub use ripht_build::{
-            CapturedBuildTool, ProviderCommandCancellation, ProviderCommandExecution,
-            ProviderCommandExecutionError, ProviderCommandOutcome, ProviderCommandOutput,
-            ProviderCommandPlan, ProviderExecutableDisposition, ProviderExecutableError,
-            ProviderExecutablePublication, ProviderOutputError, ProviderPlanError,
-            ReviewedProviderAcquisitionTools, ReviewedProviderCache, ReviewedProviderError,
-            ReviewedStaticPhpCliProvider, RuntimeActivationMode, RuntimeGenerationPublisher,
-            RuntimeGenerationStage, RuntimeGenerationStore, RuntimePublicationDisposition,
-            RuntimePublicationError, RuntimePublicationInputsError, RuntimePublicationOutcome,
-            RuntimePublicationStoreError, StaticPhpCliBootstrapCancellation,
-            StaticPhpCliBootstrapError, StaticPhpCliBootstrapExecution,
-            StaticPhpCliBootstrapInputs, StaticPhpCliBootstrapOutput, StaticPhpCliBootstrapTools,
-            StaticPhpCliBuildPlan, StaticPhpCliCommandFailure, StaticPhpCliLicenseError,
-            StaticPhpCliOutput, StaticPhpCliOutputReadError, StaticPhpCliPlatformCommandFailure,
+            BuildPublicationStore, BuildPublisher, BuildStage, CapturedBuildTool,
+            ProviderCommandCancellation, ProviderCommandExecution, ProviderCommandExecutionError,
+            ProviderCommandOutcome, ProviderCommandOutput, ProviderCommandPlan,
+            ProviderExecutableDisposition, ProviderExecutableError, ProviderExecutablePublication,
+            ProviderOutputError, ProviderPlanError, ReviewedProviderAcquisitionTools,
+            ReviewedProviderCache, ReviewedProviderError, ReviewedStaticPhpCliProvider,
+            RuntimeActivationMode, RuntimePublicationDisposition, RuntimePublicationError,
+            RuntimePublicationInputsError, RuntimePublicationOutcome, RuntimePublicationStoreError,
+            StaticPhpCliBootstrapCancellation, StaticPhpCliBootstrapError,
+            StaticPhpCliBootstrapExecution, StaticPhpCliBootstrapInputs,
+            StaticPhpCliBootstrapOutput, StaticPhpCliBootstrapTools, StaticPhpCliBuildPlan,
+            StaticPhpCliCommandFailure, StaticPhpCliLicenseError, StaticPhpCliOutput,
+            StaticPhpCliOutputReadError, StaticPhpCliPlatformCommandFailure,
             StaticPhpCliPlatformError, StaticPhpCliPlatformExecution, StaticPhpCliPlatformInputs,
             StaticPhpCliPlatformTools, StaticPhpCliPrefix, StaticPhpCliPrefixActivation,
             StaticPhpCliPrefixActivationError, StaticPhpCliPrefixBackup, StaticPhpCliPrefixError,
@@ -545,7 +528,17 @@ pub mod advanced {
     #[cfg(feature = "serve")]
     pub mod serve {
         pub use crate::serve::{
-            ApplicationWorkerInit, ConfiguredServeBuilder, DevelopmentWorkerInit, serve_directory,
+            ApplicationWorkerInit, ConfiguredServeBuilder, DevelopmentServer,
+            DevelopmentWorkerInit, ServeBuilder, is_development_worker, is_worker_process,
+            run_application_worker, run_application_worker_with, serve, serve_directory,
+        };
+        #[cfg(all(
+            feature = "native-functions",
+            any(target_os = "linux", target_os = "macos")
+        ))]
+        pub use crate::serve::{
+            run_application_worker_in, run_application_worker_in_with_php_binary,
+            run_development_worker_in,
         };
         pub use ripht_host::{
             AdmissionError, CompletionAction, ConnectionMetadata, ControlError, ControlSnapshot,

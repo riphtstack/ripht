@@ -7,7 +7,7 @@ use std::process::{Child, Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use ripht::build::RuntimeBuildName;
+use ripht::build::BuildName;
 use ripht::execution::PHP_VERSION;
 use serde_json::Value;
 
@@ -85,9 +85,9 @@ fn add_and_switch_between_the_project_and_global_build() {
     assert_eq!(fixture.json(&["use"], true)["data"]["source"], "builtin");
 
     let store = open_store(&fixture.store()).unwrap();
-    let id = ripht::build::RuntimeGenerationId::parse(expected_id).unwrap();
-    let custom = RuntimeBuildName::parse("cedar").unwrap();
-    store.name_generation(&custom, &id).unwrap();
+    let id = ripht::build::BuildId::parse(expected_id).unwrap();
+    let custom = BuildName::parse("cedar").unwrap();
+    store.name_build(&custom, &id).unwrap();
     assert_eq!(
         fixture.json(&["use", "cedar", "--global"], true)["data"]["default"],
         "cedar"
@@ -161,12 +161,10 @@ fn a_killed_project_switch_keeps_the_previous_cargo_pin() {
     .unwrap();
 
     let added = fixture.json(&["add", fixture.bundle().to_str().unwrap()], true);
-    let id =
-        ripht::build::RuntimeGenerationId::parse(added["data"]["generation"].as_str().unwrap())
-            .unwrap();
+    let id = ripht::build::BuildId::parse(added["data"]["generation"].as_str().unwrap()).unwrap();
     open_store(&fixture.store())
         .unwrap()
-        .name_generation(&RuntimeBuildName::parse("cedar").unwrap(), &id)
+        .name_build(&BuildName::parse("cedar").unwrap(), &id)
         .unwrap();
     let pin = member.join("ripht.toml");
     let previous = format!("[php]\nbuild = \"{PHP_VERSION}\"\n");
@@ -246,7 +244,7 @@ fn a_failed_worker_probe_leaves_the_default_and_project_pin_unchanged() {
     });
     let store = open_store(&fixture.store()).unwrap();
     store
-        .name_generation(&RuntimeBuildName::parse("bad-probe").unwrap(), &id)
+        .name_build(&BuildName::parse("bad-probe").unwrap(), &id)
         .unwrap();
     let config = project.join("ripht.toml");
     let initial = format!("[php]\nbuild = '{PHP_VERSION}'\n");
@@ -303,7 +301,7 @@ fn clean_keeps_named_builds_and_previews_collection() {
         install_unselected_generation(&store_path, |tree| write_variant_bundle(tree, "unused"));
     let store = open_store(&store_path).unwrap();
     store
-        .name_generation(&RuntimeBuildName::parse("maple").unwrap(), &named)
+        .name_build(&BuildName::parse("maple").unwrap(), &named)
         .unwrap();
     let path = store_path.join("generations").join(unused.as_str());
     let preview = fixture.json(&["clean", "--dry-run"], true);

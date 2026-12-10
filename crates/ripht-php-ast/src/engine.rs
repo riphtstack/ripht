@@ -82,7 +82,20 @@ impl SourceEngine {
     ) -> Result<ProjectIndex, SourceError> {
         self.check_process()?;
         self.project_cache
-            .index(root, include_vendor, descriptor_fingerprint)
+            .index(root, include_vendor, descriptor_fingerprint, false)
+    }
+
+    /// Rebuilds the project snapshot from its current files.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn refresh_index(
+        &self,
+        root: &Path,
+        include_vendor: bool,
+        descriptor_fingerprint: Option<&str>,
+    ) -> Result<ProjectIndex, SourceError> {
+        self.check_process()?;
+        self.project_cache
+            .index(root, include_vendor, descriptor_fingerprint, true)
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -339,7 +352,7 @@ impl ProjectIndex {
             root: self.root().to_string(),
             file_identities: self.file_identities().to_vec(),
             file_count: self.files().len(),
-            declaration_count: self.declarations().len(),
+            declaration_count: self.all_declarations().len(),
             type_count: self.types().len(),
             token_count: self.tokens().len(),
             node_count: self.nodes().len(),
@@ -355,7 +368,7 @@ impl ProjectIndex {
         &'a self,
         query: &'a DeclarationQuery,
     ) -> impl Iterator<Item = &'a super::records::DeclarationRecord> + 'a {
-        self.declarations()
+        self.all_declarations()
             .iter()
             .filter(|declaration| query.matches(declaration))
     }

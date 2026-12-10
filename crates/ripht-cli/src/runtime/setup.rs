@@ -4,8 +4,8 @@ use std::io;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 
-use ripht::advanced::build::RuntimeStore;
-use ripht::build::RuntimeBuildName;
+use ripht::advanced::build::BuildStore;
+use ripht::build::BuildName;
 use ripht::execution::PHP_VERSION;
 use serde::Serialize;
 use tempfile::NamedTempFile;
@@ -33,8 +33,8 @@ pub(super) fn install(source: &Path, bin: Option<&Path>, json: bool) -> Result<(
 
     let store_error = |error: StoreError| store_failure(json, "setup", &error);
     let validator: Validator = load_bundle;
-    let store = RuntimeStore::open(home.join("builds"), validator).map_err(store_error)?;
-    let name = RuntimeBuildName::parse(PHP_VERSION).expect("PHP version is a valid build name");
+    let store = BuildStore::open(home.join("builds"), validator).map_err(store_error)?;
+    let name = BuildName::parse(PHP_VERSION).expect("PHP version is a valid build name");
     let lease = match store.lease_named_worker(&name) {
         Ok(lease) => lease,
         Err(StoreError::BuildNotFound { .. }) => {
@@ -56,7 +56,7 @@ pub(super) fn install(source: &Path, bin: Option<&Path>, json: bool) -> Result<(
     let managed_php =
         ensure_php_link(&php, &destination).map_err(|error| file_problem(json, &php, &error))?;
     let selected = store
-        .select_named_if_unset(&name, lease.generation())
+        .select_named_if_unset(&name, lease.build_id())
         .map_err(store_error)?;
     if json {
         emit_json_response(

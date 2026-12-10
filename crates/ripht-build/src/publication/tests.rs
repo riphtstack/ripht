@@ -19,9 +19,9 @@ use super::gc::{self, GcStep};
 use super::lease::{self, LeaseStep};
 use super::reader;
 use super::{
-    GENERATIONS_DIRECTORY, RuntimeActivationMode, RuntimeGcOptions, RuntimeGenerationId,
-    RuntimeGenerationSelector, RuntimeGenerationVerification, RuntimeStore, RuntimeStoreError,
-    RuntimeVerification, open_child_directory, read_directory_names,
+    BuildId, BuildSelector, BuildStore, BuildStoreError, BuildVerification, GENERATIONS_DIRECTORY,
+    RuntimeActivationMode, RuntimeGcOptions, RuntimeVerification, open_child_directory,
+    read_directory_names,
 };
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -93,22 +93,22 @@ fn validate(path: &Path) -> io::Result<()> {
     fs::metadata(path.join("prefix/lib/libphp.a")).map(|_| ())
 }
 
-fn open(root: &Path) -> RuntimeStore<Validator> {
-    RuntimeStore::open(root, validate as Validator).unwrap()
+fn open(root: &Path) -> BuildStore<Validator> {
+    BuildStore::open(root, validate as Validator).unwrap()
 }
 
-fn selector(generation: &RuntimeGenerationId) -> RuntimeGenerationSelector {
-    RuntimeGenerationSelector::from(generation)
+fn selector(generation: &BuildId) -> BuildSelector {
+    BuildSelector::from(generation)
 }
 
-fn install(store: &RuntimeStore<Validator>, source: &Path, current: bool) -> RuntimeGenerationId {
+fn install(store: &BuildStore<Validator>, source: &Path, current: bool) -> BuildId {
     store
         .install(
             source,
             current.then_some(RuntimeActivationMode::ReplaceCurrent),
         )
         .unwrap()
-        .generation
+        .build_id
 }
 
 fn names(path: &Path) -> Vec<String> {
@@ -141,14 +141,7 @@ fn crash_at(target: GcStep, occurrence: usize) -> impl FnMut(GcStep) -> io::Resu
 }
 
 /// A store whose first generation was current and was then replaced.
-fn store_with_stale_generation(
-    label: &str,
-) -> (
-    Scratch,
-    RuntimeStore<Validator>,
-    RuntimeGenerationId,
-    RuntimeGenerationId,
-) {
+fn store_with_stale_generation(label: &str) -> (Scratch, BuildStore<Validator>, BuildId, BuildId) {
     let scratch = Scratch::new(label);
     let store = open(&scratch.root());
     let stale = install(&store, &scratch.source("stale"), true);
@@ -181,7 +174,7 @@ fn a_crash_at_each_retirement_step_leaves_a_state_the_next_collection_finishes()
         .unwrap_err();
 
         assert!(
-            matches!(error, RuntimeStoreError::Storage(_)),
+            matches!(error, BuildStoreError::Storage(_)),
             "{step:?}: {error:?}"
         );
 
@@ -232,7 +225,7 @@ fn a_crash_at_each_retirement_step_leaves_a_state_the_next_collection_finishes()
 
         assert!(listing.unrecognized.is_empty(), "{step:?}");
         assert_eq!(
-            listing.generations.iter().any(|entry| entry.id == stale),
+            listing.builds.iter().any(|entry| entry.id == stale),
             step == GcStep::BeforeRename,
             "{step:?}"
         );
@@ -348,7 +341,7 @@ fn verify_reports_contended_while_a_collection_holds_the_shared_lock() {
     assert!(
         matches!(
             &outcome,
-            RuntimeGenerationVerification::Invalid { reason } if reason.contains("being retired")
+            BuildVerification::Invalid { reason } if reason.contains("being retired")
         ),
         "{outcome:?}"
     );
@@ -378,7 +371,7 @@ fn verify_reports_vanished_after_a_collection_retires_the_generation() {
     assert!(
         matches!(
             &outcome,
-            RuntimeGenerationVerification::Invalid { reason } if reason.contains("no longer exists")
+            BuildVerification::Invalid { reason } if reason.contains("no longer exists")
         ),
         "{outcome:?}"
     );
@@ -402,7 +395,7 @@ fn a_lease_rejects_a_generation_selected_away_from_after_it_was_locked() {
     })
     .unwrap();
 
-    assert_eq!(lease.generation(), &second);
+    assert_eq!(lease.build_id(), &second);
     assert_eq!(
         steps,
         [
@@ -412,7 +405,7 @@ fn a_lease_rejects_a_generation_selected_away_from_after_it_was_locked() {
             LeaseStep::Locked
         ]
     );
-    assert_ne!(lease.generation(), &first);
+    assert_ne!(lease.build_id(), &first);
 }
 
 #[test]
@@ -433,7 +426,7 @@ fn a_lease_rejects_a_directory_that_was_renamed_after_it_was_locked() {
     .unwrap_err();
 
     assert!(
-        matches!(error, RuntimeStoreError::GenerationMissing { ref generation } if generation == &only),
+        matches!(error, BuildStoreError::BuildMissing { ref generation } if generation == &only),
         "{error:?}"
     );
 }
@@ -469,7 +462,7 @@ fn a_lease_locks_the_inode_of_the_directory_current_names_now() {
     .unwrap();
     let published = scratch.root().join("generations").join(x.as_str());
 
-    assert_eq!(lease.generation(), &x);
+    assert_eq!(lease.build_id(), &x);
     assert_eq!(
         lease.locked_inode(),
         fs::metadata(&published).unwrap().ino()
@@ -551,7 +544,7 @@ fn a_lease_retries_while_a_collector_holds_the_directory() {
         });
         let lease = lease::acquire_current::<io::Error>(&scratch.root()).unwrap();
 
-        assert_eq!(lease.generation(), &only);
+        assert_eq!(lease.build_id(), &only);
         release.join().unwrap();
     });
 }
@@ -567,7 +560,7 @@ fn a_lease_gives_up_when_the_directory_stays_locked() {
 
     assert!(matches!(
         lease::acquire_current::<io::Error>(&scratch.root()),
-        Err(RuntimeStoreError::LeaseContended)
+        Err(BuildStoreError::LeaseContended)
     ));
 }
 
@@ -582,7 +575,7 @@ fn a_lease_refuses_an_unfrozen_current_generation() {
 
     assert!(matches!(
         store.acquire_lease().unwrap_err(),
-        RuntimeStoreError::GenerationNotReady { .. }
+        BuildStoreError::BuildNotReady { .. }
     ));
 }
 

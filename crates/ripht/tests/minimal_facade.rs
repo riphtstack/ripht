@@ -55,7 +55,7 @@ fn environment_types_are_available_from_the_facade() {
 #[cfg(feature = "app")]
 #[test]
 fn application_plan_is_available_from_the_facade() {
-    fn accepts_plan(_: ripht::ApplicationPlan) {}
+    fn accepts_plan(_: ripht::advanced::app::ApplicationPlan) {}
     fn accepts_identity(_: ripht::app::RuntimeIdentity, _: ripht::app::SourceIdentity) {}
     fn accepts_error(_: ripht::app::PlanError) {}
 
@@ -224,7 +224,7 @@ fn serving_and_worker_types_are_available_from_the_facade() {
     ) {
     }
     fn accepts_stable_server(
-        _: ripht::ServeBuilder,
+        _: ripht::advanced::serve::ServeBuilder,
         _: ripht::RunningServer,
         _: ripht::ServerControl,
         _: ripht::ServeError,
@@ -234,7 +234,7 @@ fn serving_and_worker_types_are_available_from_the_facade() {
     ) {
     }
     fn accepts_stable_server_policy(
-        _: ripht::PoolConfig,
+        _: ripht::advanced::serve::PoolConfig,
         _: ripht::ShutdownRequest,
         _: ripht::ShutdownOutcome,
         _: ripht::ShutdownPhase,
@@ -273,8 +273,9 @@ fn serving_and_worker_types_are_available_from_the_facade() {
     let _ = accepts_advanced_mounts;
     let _ = accepts_advanced_server::<(), fn() -> (), ()>;
     let _ = TestInit;
-    let _ = ripht::is_worker_process as fn() -> bool;
-    let _ = ripht::run_application_worker as fn() -> Result<(), ripht::ApplicationWorkerError>;
+    let _ = ripht::advanced::serve::is_worker_process as fn() -> bool;
+    let _ = ripht::advanced::serve::run_application_worker
+        as fn() -> Result<(), ripht::ApplicationWorkerError>;
 }
 
 #[cfg(all(feature = "serve", unix))]
@@ -329,7 +330,7 @@ fn unix_service_types_are_available_from_the_facade() {
 #[cfg(feature = "runtime-bundle")]
 #[test]
 fn bundle_types_are_available_from_the_advanced_modules() {
-    fn accepts_bundle(_: ripht::advanced::runtime::RuntimeBundle) {}
+    fn accepts_bundle(_: ripht::advanced::runtime::PhpBuild) {}
     fn accepts_link_plan(_: ripht::advanced::build::LinkPlanOutput) {}
     fn accepts_bundle_support(
         _: ripht::advanced::build::GenerateError,
@@ -375,13 +376,13 @@ fn runtime_store_types_are_available_from_the_facade() {
     type Validator = fn(&std::path::Path) -> Result<(), std::io::Error>;
 
     fn accepts_read_values(
-        _: ripht::build::RuntimeCurrentPointer,
-        _: ripht::build::RuntimeGenerationEntry,
-        _: ripht::build::RuntimeGenerationSelector,
-        _: ripht::build::RuntimeGenerationSelectorError,
-        _: ripht::build::RuntimeGenerationState,
-        _: ripht::build::RuntimeGenerationVerification,
-        _: ripht::build::RuntimeStoreListing,
+        _: ripht::build::CurrentBuild,
+        _: ripht::build::BuildEntry,
+        _: ripht::build::BuildSelector,
+        _: ripht::build::BuildSelectorError,
+        _: ripht::build::BuildState,
+        _: ripht::build::BuildVerification,
+        _: ripht::build::BuildStoreListing,
     ) {
     }
     fn accepts_write_values(
@@ -395,10 +396,10 @@ fn runtime_store_types_are_available_from_the_facade() {
     ) {
     }
     fn accepts_store(
-        _: ripht::advanced::build::GenerationLease,
+        _: ripht::advanced::build::BuildLease,
         _: ripht::advanced::build::RuntimeGcOptions,
-        _: ripht::advanced::build::RuntimeStore<Validator>,
-        _: ripht::advanced::build::RuntimeStoreError<std::io::Error>,
+        _: ripht::advanced::build::BuildStore<Validator>,
+        _: ripht::advanced::build::BuildStoreError<std::io::Error>,
         _: ripht::advanced::build::RuntimeVerification,
     ) {
     }
@@ -467,8 +468,8 @@ impl Drop for TempDirectory {
 #[cfg(all(feature = "build", unix))]
 #[test]
 fn a_runtime_store_installs_selects_and_lists_through_facade_paths() {
-    use ripht::advanced::build::{RuntimeStore, RuntimeVerification};
-    use ripht::build::{RuntimeCurrentPointer, RuntimeGenerationSelector};
+    use ripht::advanced::build::{BuildStore, RuntimeVerification};
+    use ripht::build::{BuildSelector, CurrentBuild};
 
     let scratch = TempDirectory(tempfile::tempdir().expect("scratch").keep());
     let source = scratch.path().join("runtime");
@@ -478,20 +479,16 @@ fn a_runtime_store_installs_selects_and_lists_through_facade_paths() {
 
     let validator: fn(&std::path::Path) -> Result<(), std::io::Error> =
         |path| std::fs::metadata(path.join("prefix/libphp.a")).map(|_| ());
-    let store = RuntimeStore::open(scratch.path().join("store"), validator).expect("store");
+    let store = BuildStore::open(scratch.path().join("store"), validator).expect("store");
     let installed = store.install(&source, None).expect("install");
-    let selector =
-        RuntimeGenerationSelector::parse(&installed.generation.as_str()[..12]).expect("selector");
+    let selector = BuildSelector::parse(&installed.build_id.as_str()[..12]).expect("selector");
 
     store.select(&selector).expect("select");
 
     let listing = store.list(RuntimeVerification::Full).expect("list");
 
-    assert_eq!(
-        listing.current,
-        RuntimeCurrentPointer::Selected(installed.generation)
-    );
-    assert_eq!(listing.generations.len(), 1);
+    assert_eq!(listing.current, CurrentBuild::Selected(installed.build_id));
+    assert_eq!(listing.builds.len(), 1);
 }
 
 #[cfg(all(feature = "build", unix))]

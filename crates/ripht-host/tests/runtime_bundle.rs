@@ -3,10 +3,10 @@ use std::fs;
 use std::path::Path;
 
 use ripht_build::{
-    RuntimeActivationMode, RuntimeBuildName, RuntimeGcKeepReason, RuntimeGcOptions,
-    RuntimeGenerationId, RuntimeGenerationState, RuntimeStore, RuntimeStoreError,
+    BuildId, BuildName, BuildState, BuildStore, BuildStoreError, RuntimeActivationMode,
+    RuntimeGcKeepReason, RuntimeGcOptions,
 };
-use ripht_host::{RuntimeBundle, RuntimeBundleError, RuntimeProfileMetadata};
+use ripht_host::{PhpBuild, PhpBuildError, RuntimeProfileMetadata};
 use ripht_runtime_manifest::RuntimeLicenseManifest;
 use sha2::{Digest, Sha256};
 
@@ -49,7 +49,7 @@ fn loads_and_validates_a_generation() {
     let temp = tempdir().unwrap();
     write_bundle(temp.path());
 
-    let bundle = RuntimeBundle::load(temp.path()).unwrap();
+    let bundle = PhpBuild::open(temp.path()).unwrap();
 
     assert_eq!(bundle.metadata().php_version(), "8.5.13");
     assert_eq!(bundle.metadata().provenance().provider(), "test-provider");
@@ -62,7 +62,7 @@ fn a_gnu_host_accepts_a_musl_runtime_generation() {
     let temp = tempdir().unwrap();
     write_bundle(temp.path());
 
-    let bundle = RuntimeBundle::load(temp.path()).unwrap();
+    let bundle = PhpBuild::open(temp.path()).unwrap();
     let link_plan: serde_json::Value = serde_json::from_slice(
         &fs::read(temp.path().join("prefix/lib/ripht-link-plan.json")).unwrap(),
     )
@@ -90,7 +90,7 @@ fn a_gnu_host_accepts_a_glibc_runtime_generation() {
     let target = support::provider_execution_target_triple();
     support::write_bundle_for_target(temp.path(), &["swoole"], target);
 
-    let bundle = RuntimeBundle::load(temp.path()).unwrap();
+    let bundle = PhpBuild::open(temp.path()).unwrap();
 
     assert_eq!(bundle.metadata().target().triple(), target);
 }
@@ -105,8 +105,8 @@ fn rejects_a_build_lock_from_another_recipe() {
     fs::write(path, serde_json::to_vec_pretty(&recipe).unwrap()).unwrap();
 
     assert!(matches!(
-        RuntimeBundle::load(temp.path()),
-        Err(RuntimeBundleError::BuildIdentity(_))
+        PhpBuild::open(temp.path()),
+        Err(PhpBuildError::BuildIdentity(_))
     ));
 }
 
@@ -117,8 +117,8 @@ fn rejects_a_tampered_license_notice() {
     fs::write(temp.path().join("notices/php_LICENSE.txt"), b"substitute").unwrap();
 
     assert!(matches!(
-        RuntimeBundle::load(temp.path()),
-        Err(RuntimeBundleError::LicenseBundle(_))
+        PhpBuild::open(temp.path()),
+        Err(PhpBuildError::LicenseBundle(_))
     ));
 }
 
@@ -133,8 +133,8 @@ fn rejects_a_link_plan_from_another_build_lock() {
     replace_link_plan(temp.path(), link_plan);
 
     assert!(matches!(
-        RuntimeBundle::load(temp.path()),
-        Err(RuntimeBundleError::LinkPlanSourceMismatch {
+        PhpBuild::open(temp.path()),
+        Err(PhpBuildError::LinkPlanSourceMismatch {
             field: "build_lock_sha256",
             ..
         })
@@ -152,8 +152,8 @@ fn rejects_a_link_plan_without_source_identity() {
     replace_link_plan(temp.path(), link_plan);
 
     assert!(matches!(
-        RuntimeBundle::load(temp.path()),
-        Err(RuntimeBundleError::LinkPlanSourceMismatch {
+        PhpBuild::open(temp.path()),
+        Err(PhpBuildError::LinkPlanSourceMismatch {
             field: "php_version",
             actual: None,
             ..
@@ -172,8 +172,8 @@ fn rejects_a_link_plan_from_another_provider_executable() {
     replace_link_plan(temp.path(), link_plan);
 
     assert!(matches!(
-        RuntimeBundle::load(temp.path()),
-        Err(RuntimeBundleError::LinkPlanSourceMismatch {
+        PhpBuild::open(temp.path()),
+        Err(PhpBuildError::LinkPlanSourceMismatch {
             field: "staticphp_builder_sha256",
             ..
         })
@@ -191,8 +191,8 @@ fn rejects_a_link_plan_without_boost_asm_swoole_context() {
     replace_link_plan(temp.path(), link_plan);
 
     assert!(matches!(
-        RuntimeBundle::load(temp.path()),
-        Err(RuntimeBundleError::LinkPlanSourceMismatch {
+        PhpBuild::open(temp.path()),
+        Err(PhpBuildError::LinkPlanSourceMismatch {
             field: "swoole_coroutine_context",
             ..
         })
@@ -204,7 +204,7 @@ fn loads_a_generation_without_swoole_and_without_a_coroutine_context() {
     let temp = tempdir().unwrap();
     write_swoole_free_bundle(temp.path());
 
-    let bundle = RuntimeBundle::load(temp.path()).unwrap();
+    let bundle = PhpBuild::open(temp.path()).unwrap();
 
     assert!(bundle.metadata().extensions().is_empty());
 }
@@ -220,8 +220,8 @@ fn rejects_a_coroutine_context_on_a_generation_without_swoole() {
     replace_link_plan(temp.path(), link_plan);
 
     assert!(matches!(
-        RuntimeBundle::load(temp.path()),
-        Err(RuntimeBundleError::UnexpectedLinkPlanSource {
+        PhpBuild::open(temp.path()),
+        Err(PhpBuildError::UnexpectedLinkPlanSource {
             field: "swoole_coroutine_context",
             ..
         })
@@ -238,8 +238,8 @@ fn rejects_a_hard_linked_generation_manifest() {
     fs::hard_link(&manifest, &alias).unwrap();
 
     assert!(matches!(
-        RuntimeBundle::load(temp.path()),
-        Err(RuntimeBundleError::UnsafeFileIdentity {
+        PhpBuild::open(temp.path()),
+        Err(PhpBuildError::UnsafeFileIdentity {
             label: "ripht-build-lock.json",
             ..
         })
@@ -254,8 +254,8 @@ fn rejects_a_hard_linked_runtime_artifact() {
     fs::hard_link(temp.path().join("worker"), temp.path().join("worker-alias")).unwrap();
 
     assert!(matches!(
-        RuntimeBundle::load(temp.path()),
-        Err(RuntimeBundleError::UnsafeFileIdentity {
+        PhpBuild::open(temp.path()),
+        Err(PhpBuildError::UnsafeFileIdentity {
             label: "worker",
             ..
         })
@@ -273,24 +273,24 @@ fn accepts_the_top_level_php_include_layout() {
     )
     .unwrap();
 
-    assert!(RuntimeBundle::load(temp.path()).is_ok());
+    assert!(PhpBuild::open(temp.path()).is_ok());
 }
 
-fn load_bundle(path: &Path) -> Result<(), RuntimeBundleError> {
-    RuntimeBundle::load(path).map(|_| ())
+fn load_bundle(path: &Path) -> Result<(), PhpBuildError> {
+    PhpBuild::open(path).map(|_| ())
 }
 
-type Validator = fn(&Path) -> Result<(), RuntimeBundleError>;
+type Validator = fn(&Path) -> Result<(), PhpBuildError>;
 
-fn store_at(root: &Path) -> RuntimeStore<Validator> {
-    RuntimeStore::open(root, load_bundle as Validator).unwrap()
+fn store_at(root: &Path) -> BuildStore<Validator> {
+    BuildStore::open(root, load_bundle as Validator).unwrap()
 }
 
 fn install_variant(
     store: &Path,
     variant: &str,
     activation: Option<RuntimeActivationMode>,
-) -> RuntimeGenerationId {
+) -> BuildId {
     install_generation(store, load_bundle, activation, |root| {
         write_variant_bundle(root, variant)
     })
@@ -307,7 +307,7 @@ fn current_must_be_a_relative_in_store_link() {
         Path::new("generations").join(generation.as_str())
     );
 
-    let bundle = RuntimeBundle::load_current(temp.path()).unwrap();
+    let bundle = PhpBuild::current(temp.path()).unwrap();
 
     assert_eq!(
         bundle.root(),
@@ -328,9 +328,9 @@ fn load_current_refuses_a_generation_name_that_is_not_a_digest() {
     std::os::unix::fs::symlink("generations/abc", temp.path().join("current")).unwrap();
 
     assert!(matches!(
-        RuntimeBundle::load_current(temp.path()),
-        Err(RuntimeBundleError::Lease(
-            RuntimeStoreError::CurrentUnusable { .. }
+        PhpBuild::current(temp.path()),
+        Err(PhpBuildError::Lease(
+            BuildStoreError::CurrentUnusable { .. }
         ))
     ));
 }
@@ -345,13 +345,11 @@ fn load_current_refuses_a_generation_that_is_not_frozen() {
     std::os::unix::fs::symlink(format!("generations/{name}"), temp.path().join("current")).unwrap();
 
     assert!(matches!(
-        RuntimeBundle::load_current(temp.path()),
-        Err(RuntimeBundleError::Lease(
-            RuntimeStoreError::GenerationNotReady {
-                state: RuntimeGenerationState::Publishing,
-                ..
-            }
-        ))
+        PhpBuild::current(temp.path()),
+        Err(PhpBuildError::Lease(BuildStoreError::BuildNotReady {
+            state: BuildState::Publishing,
+            ..
+        }))
     ));
 }
 
@@ -361,7 +359,7 @@ fn a_current_bundle_keeps_its_generation_from_collection_until_the_last_clone_dr
     let temp = tempdir().unwrap();
     let store = store_at(temp.path());
     let leased = install_variant(temp.path(), "a", Some(RuntimeActivationMode::Initialize));
-    let bundle = RuntimeBundle::load_current(temp.path()).unwrap();
+    let bundle = PhpBuild::current(temp.path()).unwrap();
     let current = install_variant(
         temp.path(),
         "b",
@@ -375,7 +373,7 @@ fn a_current_bundle_keeps_its_generation_from_collection_until_the_last_clone_dr
         report
             .kept
             .iter()
-            .any(|kept| kept.generation == leased && kept.reason == RuntimeGcKeepReason::Leased)
+            .any(|kept| kept.build_id == leased && kept.reason == RuntimeGcKeepReason::Leased)
     );
 
     let clone = bundle.clone();
@@ -399,7 +397,38 @@ fn a_current_bundle_keeps_its_generation_from_collection_until_the_last_clone_dr
         report
             .kept
             .iter()
-            .any(|kept| kept.generation == current && kept.reason == RuntimeGcKeepReason::Current)
+            .any(|kept| kept.build_id == current && kept.reason == RuntimeGcKeepReason::Current)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn the_named_default_and_legacy_current_are_independent() {
+    let temp = tempdir().unwrap();
+    let store = store_at(temp.path());
+    let legacy = install_variant(
+        temp.path(),
+        "legacy",
+        Some(RuntimeActivationMode::Initialize),
+    );
+    let named = install_variant(temp.path(), "named", None);
+    let name = BuildName::parse("stable").unwrap();
+
+    assert!(PhpBuild::default(temp.path()).unwrap().is_none());
+    store.name_build(&name, &named).unwrap();
+    store.select_named(&name, &named).unwrap();
+    assert!(
+        PhpBuild::default(temp.path())
+            .unwrap()
+            .unwrap()
+            .root()
+            .ends_with(named.as_str())
+    );
+    assert!(
+        PhpBuild::current(temp.path())
+            .unwrap()
+            .root()
+            .ends_with(legacy.as_str())
     );
 }
 
@@ -410,17 +439,17 @@ fn a_named_bundle_and_a_bundle_loaded_by_id_both_hold_leases() {
     let store = store_at(temp.path());
     let named = install_variant(temp.path(), "named", None);
     let exact = install_variant(temp.path(), "exact", None);
-    let name = RuntimeBuildName::parse("stable").unwrap();
-    store.name_generation(&name, &named).unwrap();
+    let name = BuildName::parse("stable").unwrap();
+    store.name_build(&name, &named).unwrap();
 
-    let named_bundle = RuntimeBundle::load_named(temp.path(), &name).unwrap();
-    let exact_bundle = RuntimeBundle::load_generation(temp.path(), &exact).unwrap();
+    let named_bundle = PhpBuild::named(temp.path(), &name).unwrap();
+    let exact_bundle = PhpBuild::by_id(temp.path(), &exact).unwrap();
 
     assert!(named_bundle.root().ends_with(named.as_str()));
     assert!(exact_bundle.root().ends_with(exact.as_str()));
     assert!(matches!(
         store.remove_name(&name),
-        Err(RuntimeStoreError::LeaseContended)
+        Err(BuildStoreError::LeaseContended)
     ));
     assert!(
         store
@@ -446,7 +475,7 @@ fn a_plain_load_holds_no_lease() {
     let store = store_at(temp.path());
     let leased = install_variant(temp.path(), "a", Some(RuntimeActivationMode::Initialize));
     let path = temp.path().join("generations").join(leased.as_str());
-    let bundle = RuntimeBundle::load(&path).unwrap();
+    let bundle = PhpBuild::open(&path).unwrap();
 
     install_variant(
         temp.path(),
@@ -468,8 +497,8 @@ fn incomplete_static_prefix_is_rejected() {
     fs::remove_file(temp.path().join("prefix/lib/libphp.a")).unwrap();
 
     assert!(matches!(
-        RuntimeBundle::load(temp.path()),
-        Err(RuntimeBundleError::Io { .. })
+        PhpBuild::open(temp.path()),
+        Err(PhpBuildError::Io { .. })
     ));
 }
 
@@ -484,8 +513,8 @@ fn invalid_link_plan_is_rejected_after_artifact_shape_validation() {
     .unwrap();
 
     assert!(matches!(
-        RuntimeBundle::load(temp.path()),
-        Err(RuntimeBundleError::DigestMismatch {
+        PhpBuild::open(temp.path()),
+        Err(PhpBuildError::DigestMismatch {
             label: "link plan",
             ..
         })
@@ -522,7 +551,7 @@ fn a_macos_generation_without_a_link_plan_is_accepted() {
     metadata["provenance"]["link_plan_digest"] = serde_json::Value::Null;
     replace_runtime_metadata(temp.path(), metadata);
 
-    RuntimeBundle::load(temp.path()).expect("a generation with no staged link plan must load");
+    PhpBuild::open(temp.path()).expect("a generation with no staged link plan must load");
 }
 
 /// Prefix admission must run the complete macOS derivation before a worker can
@@ -547,8 +576,8 @@ fn a_macos_generation_with_an_unusable_derived_plan_is_rejected() {
     replace_runtime_metadata(temp.path(), metadata);
 
     assert!(matches!(
-        RuntimeBundle::load(temp.path()),
-        Err(RuntimeBundleError::InvalidLinkPlan { detail, .. })
+        PhpBuild::open(temp.path()),
+        Err(PhpBuildError::InvalidLinkPlan { detail, .. })
             if detail.contains("RIPHT_LINK_PLAN_REQUIRED")
                 && detail.contains("exactly one is required")
     ));
@@ -580,8 +609,8 @@ fn a_macos_generation_rejects_an_escaping_php_config_symlink() {
     replace_runtime_metadata(generation.path(), metadata);
 
     assert!(matches!(
-        RuntimeBundle::load(generation.path()),
-        Err(RuntimeBundleError::SymlinkArtifact {
+        PhpBuild::open(generation.path()),
+        Err(PhpBuildError::SymlinkArtifact {
             label: "php-config",
             path,
         }) if path.ends_with("prefix/bin/php-config")
@@ -606,8 +635,8 @@ fn a_linux_generation_without_a_link_plan_is_rejected() {
     replace_runtime_metadata(temp.path(), metadata);
 
     assert!(matches!(
-        RuntimeBundle::load(temp.path()),
-        Err(RuntimeBundleError::InvalidLinkPlan { detail, .. })
+        PhpBuild::open(temp.path()),
+        Err(PhpBuildError::InvalidLinkPlan { detail, .. })
             if detail.contains("RIPHT_LINK_PLAN_REQUIRED")
     ));
 }
@@ -627,8 +656,8 @@ fn missing_link_plan_digest_is_rejected() {
     replace_runtime_metadata(temp.path(), metadata);
 
     assert!(matches!(
-        RuntimeBundle::load(temp.path()),
-        Err(RuntimeBundleError::MissingLinkPlanDigest)
+        PhpBuild::open(temp.path()),
+        Err(PhpBuildError::MissingLinkPlanDigest)
     ));
 }
 
@@ -639,8 +668,8 @@ fn link_plan_digest_without_a_staged_plan_is_rejected() {
     fs::remove_file(temp.path().join("prefix/lib/ripht-link-plan.json")).unwrap();
 
     assert!(matches!(
-        RuntimeBundle::load(temp.path()),
-        Err(RuntimeBundleError::UnexpectedLinkPlanDigest)
+        PhpBuild::open(temp.path()),
+        Err(PhpBuildError::UnexpectedLinkPlanDigest)
     ));
 }
 
@@ -657,8 +686,8 @@ fn non_executable_php_is_rejected() {
     fs::set_permissions(&php, permissions).unwrap();
 
     assert!(matches!(
-        RuntimeBundle::load(temp.path()),
-        Err(RuntimeBundleError::NotExecutable(path)) if path.ends_with("php")
+        PhpBuild::open(temp.path()),
+        Err(PhpBuildError::NotExecutable(path)) if path.ends_with("php")
     ));
 }
 
@@ -674,8 +703,8 @@ fn symlinked_php_executable_is_rejected() {
     symlink(&outside, temp.path().join("php")).unwrap();
 
     assert!(matches!(
-        RuntimeBundle::load(temp.path()),
-        Err(RuntimeBundleError::SymlinkArtifact {
+        PhpBuild::open(temp.path()),
+        Err(PhpBuildError::SymlinkArtifact {
             label: "artifact",
             ..
         })
@@ -695,8 +724,8 @@ fn symlinked_required_artifact_is_rejected() {
     symlink(&outside, temp.path().join("prefix/lib/libphp.a")).unwrap();
 
     assert!(matches!(
-        RuntimeBundle::load(temp.path()),
-        Err(RuntimeBundleError::SymlinkArtifact { .. })
+        PhpBuild::open(temp.path()),
+        Err(PhpBuildError::SymlinkArtifact { .. })
     ));
 }
 
@@ -713,8 +742,8 @@ fn symlinked_required_directory_is_rejected() {
     symlink(&outside, &include).unwrap();
 
     assert!(matches!(
-        RuntimeBundle::load(temp.path()),
-        Err(RuntimeBundleError::SymlinkArtifact { .. })
+        PhpBuild::open(temp.path()),
+        Err(PhpBuildError::SymlinkArtifact { .. })
     ));
 }
 
@@ -730,8 +759,8 @@ fn symlinked_runtime_metadata_is_rejected() {
     symlink(&outside, temp.path().join("ripht-runtime.json")).unwrap();
 
     assert!(matches!(
-        RuntimeBundle::load(temp.path()),
-        Err(RuntimeBundleError::SymlinkArtifact { .. })
+        PhpBuild::open(temp.path()),
+        Err(PhpBuildError::SymlinkArtifact { .. })
     ));
 }
 
@@ -746,7 +775,7 @@ fn a_spawned_worker_is_told_it_is_a_worker() {
     let temp = tempdir().unwrap();
     write_bundle(temp.path());
 
-    let bundle = RuntimeBundle::load(temp.path()).expect("bundle loads");
+    let bundle = PhpBuild::open(temp.path()).expect("bundle loads");
     let command = bundle.worker_command(temp.path()).expect("worker command");
 
     assert_eq!(
@@ -762,12 +791,12 @@ fn a_spawned_worker_is_told_it_is_a_worker() {
 fn worker_command_rejects_a_replaced_worker_after_load() {
     let temp = tempdir().unwrap();
     write_bundle(temp.path());
-    let bundle = RuntimeBundle::load(temp.path()).unwrap();
+    let bundle = PhpBuild::open(temp.path()).unwrap();
     fs::write(temp.path().join("worker"), b"#!/bin/sh\nexit 1\n").unwrap();
 
     assert!(matches!(
         bundle.worker_command(temp.path()),
-        Err(RuntimeBundleError::DigestMismatch {
+        Err(PhpBuildError::DigestMismatch {
             label: "worker",
             ..
         })
@@ -778,11 +807,11 @@ fn worker_command_rejects_a_replaced_worker_after_load() {
 fn php_command_rejects_a_replaced_php_after_load() {
     let temp = tempdir().unwrap();
     write_bundle(temp.path());
-    let bundle = RuntimeBundle::load(temp.path()).unwrap();
+    let bundle = PhpBuild::open(temp.path()).unwrap();
     fs::write(temp.path().join("php"), b"#!/bin/sh\nexit 1\n").unwrap();
 
     assert!(matches!(
         bundle.php_command(),
-        Err(RuntimeBundleError::DigestMismatch { label: "php", .. })
+        Err(PhpBuildError::DigestMismatch { label: "php", .. })
     ));
 }

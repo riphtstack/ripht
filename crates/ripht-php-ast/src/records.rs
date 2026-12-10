@@ -539,6 +539,47 @@ impl TokenRecord {
     }
 }
 
+/// A PHP declaration classification used by the Rust index API.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum DeclarationKind {
+    /// Class declaration.
+    Class,
+    /// Interface declaration.
+    Interface,
+    /// Trait declaration.
+    Trait,
+    /// Enum declaration.
+    Enum,
+    /// Free function declaration.
+    Function,
+    /// Constant declared outside a type.
+    Constant,
+    /// Constant declared on a type.
+    ClassConstant,
+    /// Method declaration.
+    Method,
+    /// Property declaration.
+    Property,
+}
+
+impl DeclarationKind {
+    /// Returns the spelling used in source records and JSON queries.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Class => "class",
+            Self::Interface => "interface",
+            Self::Trait => "trait",
+            Self::Enum => "enum",
+            Self::Function => "function",
+            Self::Constant => "constant",
+            Self::ClassConstant => "class-constant",
+            Self::Method => "method",
+            Self::Property => "property",
+        }
+    }
+}
+
 /// A projected PHP declaration.
 #[derive(Clone, Debug, Serialize)]
 pub struct DeclarationRecord {

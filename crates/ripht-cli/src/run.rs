@@ -436,7 +436,7 @@ fn serve_development(
     else {
         eprintln!(
             "[{}] Failed to listen on {shown}:{port} (reason: no such host)",
-            ripht::DevelopmentServer::log_time()
+            ripht::advanced::serve::DevelopmentServer::log_time()
         );
         return Ok(ExitCode::from(1));
     };
@@ -454,10 +454,11 @@ fn serve_development(
         .and_then(std::num::NonZeroU32::new)
         .unwrap_or(std::num::NonZeroU32::MIN);
 
-    let mut server = ripht::DevelopmentServer::new(socket, &document_root, startup, php_binary)
-        .server_name(host)
-        .workers(workers)
-        .extensions(process.registered());
+    let mut server =
+        ripht::advanced::serve::DevelopmentServer::new(socket, &document_root, startup, php_binary)
+            .server_name(host)
+            .workers(workers)
+            .extensions(process.registered());
     if let Some(router) = router {
         let path = std::path::absolute(router)?;
         if !path.is_file() {
@@ -478,14 +479,14 @@ fn serve_development(
             Err(error) => {
                 eprintln!(
                     "[{}] Failed to listen on {shown}:{port} (reason: {error})",
-                    ripht::DevelopmentServer::log_time()
+                    ripht::advanced::serve::DevelopmentServer::log_time()
                 );
                 return Ok(ExitCode::from(1));
             }
         };
         eprintln!(
             "[{}] PHP {} Development Server (http://{shown}:{}) started",
-            ripht::DevelopmentServer::log_time(),
+            ripht::advanced::serve::DevelopmentServer::log_time(),
             ripht::execution::PHP_VERSION,
             running.local_address().port()
         );

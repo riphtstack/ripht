@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use ripht::Environment;
 use ripht::app::RuntimeIdentity;
-use ripht::{App, RuntimeBundle, TraceSelection};
+use ripht::{App, PhpBuild, TraceSelection};
 use tempfile::TempDir;
 
 mod support;
@@ -15,8 +15,8 @@ mod support;
 use support::serve_fixture::{PHP_VERSION, request, stop, write_runtime_bundle};
 
 fn main() -> Result<(), Box<dyn Error>> {
-    if ripht::is_worker_process() {
-        ripht::run_application_worker()?;
+    if ripht::advanced::serve::is_worker_process() {
+        ripht::advanced::serve::run_application_worker()?;
         return Ok(());
     }
 
@@ -33,14 +33,14 @@ async fn run() -> Result<(), Box<dyn Error>> {
     write_application(&application_root)?;
     let fingerprint = write_runtime_bundle(&runtime_root, &std::env::current_exe()?)?;
 
-    let bundle = RuntimeBundle::load(&runtime_root)?;
+    let bundle = PhpBuild::open(&runtime_root)?;
     let runtime = RuntimeIdentity::new(PHP_VERSION, fingerprint)?;
     let application = ripht::advanced::app::plan(
         App::discover(&application_root)?,
         Environment::builder().build()?,
         runtime,
     )?;
-    let server = ripht::serve(application, bundle)
+    let server = ripht::advanced::serve::serve(application, bundle)
         .bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))
         .trace_selection(TraceSelection::new(vec!["strtoupper".to_string()], vec![]))
         .start()

@@ -14,8 +14,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use ripht::Environment;
+use ripht::advanced::app::ApplicationPlan;
 use ripht::app::RuntimeIdentity;
-use ripht::{App, ApplicationPlan, RuntimeBundle};
+use ripht::{App, PhpBuild};
 use ripht_build::{
     ApplicationBundleBuilder, ApplicationBundleLimits, ApplicationCache, ExtractionDisposition,
 };
@@ -34,8 +35,8 @@ const LIMITS: ApplicationBundleLimits = ApplicationBundleLimits {
 };
 
 fn main() -> Result<(), Box<dyn Error>> {
-    if ripht::is_worker_process() {
-        ripht::run_application_worker()?;
+    if ripht::advanced::serve::is_worker_process() {
+        ripht::advanced::serve::run_application_worker()?;
         return Ok(());
     }
 
@@ -112,7 +113,7 @@ async fn serve_expecting(
     runtime_root: &Path,
     extension_dir: PathBuf,
 ) -> Result<(), Box<dyn Error>> {
-    let server = ripht::serve(application, RuntimeBundle::load(runtime_root)?)
+    let server = ripht::advanced::serve::serve(application, PhpBuild::open(runtime_root)?)
         .bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))
         .start()
         .await?;

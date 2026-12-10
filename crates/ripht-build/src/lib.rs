@@ -3,12 +3,12 @@
 //! Reproducible construction of static PHP runtimes.
 //!
 //! This crate owns construction inputs and provider execution, the
-//! content-addressed [`RuntimeStore`] of runtime generations, and the
+//! content-addressed [`BuildStore`] of runtime generations, and the
 //! deterministic [`ApplicationBundle`] archive of an application's file tree
 //! with its content-addressed [`ApplicationCache`]. Product configuration
 //! remains with the consumer.
 //!
-//! [`RuntimeStore::build`] turns a recipe and a finished provider run into a
+//! [`BuildStore::build`] turns a recipe and a finished provider run into a
 //! generation, with a caller-supplied worker executable. It runs no provider.
 
 mod application_bundle;
@@ -80,16 +80,14 @@ pub use provider_catalog::{
     ReviewedProviderError, ReviewedStaticPhpCliProvider, reviewed_static_php_cli_provider,
 };
 pub use publication::{
-    GenerationLease, RuntimeActivationMode, RuntimeBuildName, RuntimeBuildNameError,
-    RuntimeBuildSelection, RuntimeCurrentPointer, RuntimeGcKeepReason, RuntimeGcKept,
-    RuntimeGcLeftover, RuntimeGcLeftoverOutcome, RuntimeGcOptions, RuntimeGcReport,
-    RuntimeGenerationEntry, RuntimeGenerationId, RuntimeGenerationIdError,
-    RuntimeGenerationPublisher, RuntimeGenerationSelector, RuntimeGenerationSelectorError,
-    RuntimeGenerationStage, RuntimeGenerationState, RuntimeGenerationStore,
-    RuntimeGenerationVerification, RuntimePublicationDisposition, RuntimePublicationError,
-    RuntimePublicationInputsError, RuntimePublicationOutcome, RuntimePublicationStoreError,
-    RuntimeSelectDisposition, RuntimeSelectOutcome, RuntimeStore, RuntimeStoreError,
-    RuntimeStoreListing, RuntimeVerification, validate_runtime_publication_inputs,
+    BuildEntry, BuildId, BuildIdError, BuildLease, BuildName, BuildNameError,
+    BuildPublicationStore, BuildPublisher, BuildSelection, BuildSelector, BuildSelectorError,
+    BuildStage, BuildState, BuildStore, BuildStoreError, BuildStoreListing, BuildVerification,
+    CurrentBuild, RuntimeActivationMode, RuntimeGcKeepReason, RuntimeGcKept, RuntimeGcLeftover,
+    RuntimeGcLeftoverOutcome, RuntimeGcOptions, RuntimeGcReport, RuntimePublicationDisposition,
+    RuntimePublicationError, RuntimePublicationInputsError, RuntimePublicationOutcome,
+    RuntimePublicationStoreError, RuntimeSelectDisposition, RuntimeSelectOutcome,
+    RuntimeVerification, validate_runtime_publication_inputs,
 };
 pub use recipe::{
     BuildSapi, PackageSourcePolicy, PhpConfigurationLayout, RUNTIME_RECIPE_SCHEMA_VERSION,
@@ -97,9 +95,7 @@ pub use recipe::{
     SourceOverride,
 };
 #[cfg(unix)]
-pub use runtime_build::{
-    RuntimeAssemblyError, RuntimeBuildError, RuntimeGenerationBuild, RuntimeGenerationTree,
-};
+pub use runtime_build::{BuildAssembly, BuildTree, RuntimeAssemblyError, RuntimeBuildError};
 #[cfg(all(unix, feature = "custom-build"))]
 pub use spc_build::{StaticPhpCliSourceBuild, StaticPhpCliSourceBuildError};
 pub use spc_license::{StaticPhpCliLicenseError, ingest_static_php_cli_licenses};

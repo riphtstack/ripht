@@ -4,14 +4,14 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use ripht::advanced::runtime::RuntimeBundle;
+use ripht::advanced::runtime::PhpBuild;
 use ripht::config::{ConfigOverrides, PhpSelection, RiphtConfig};
 use ripht_runtime_manifest::cargo_selection::{
     BUILD_ENV, CargoPhpSource, HOME_ENV, PROJECT_ENV, STORE_ENV, managed_php_prefix,
 };
 use ripht_runtime_manifest::{
-    PHP_PREFIX_ENV, PHP_VERSION_ENV, RuntimeGenerationId, php_version, prefix_candidates,
-    query_libs, select_php_prefix,
+    BuildId, PHP_PREFIX_ENV, PHP_VERSION_ENV, php_version, prefix_candidates, query_libs,
+    select_php_prefix,
 };
 use serde::Serialize;
 use toml_edit::{DocumentMut, Item};
@@ -37,11 +37,7 @@ struct BuildChoice {
 }
 
 impl BuildChoice {
-    fn selected(
-        version: &str,
-        id: Option<&RuntimeGenerationId>,
-        source: impl Into<String>,
-    ) -> Self {
+    fn selected(version: &str, id: Option<&BuildId>, source: impl Into<String>) -> Self {
         Self {
             php_version: Some(version.to_owned()),
             generation: id.map(|id| id.as_str().to_owned()),
@@ -74,7 +70,7 @@ impl DoctorBuilds {
     pub(super) fn inspect(
         config: &RiphtConfig,
         config_file: Option<&Path>,
-        bundle: &RuntimeBundle,
+        bundle: &PhpBuild,
         worker: Option<&Worker>,
     ) -> Self {
         let run =
@@ -88,7 +84,7 @@ impl DoctorBuilds {
         let serve_id = worker
             .map(Worker::generation)
             .cloned()
-            .or_else(|| RuntimeGenerationId::parse(bundle.root().file_name()?.to_str()?).ok());
+            .or_else(|| BuildId::parse(bundle.root().file_name()?.to_str()?).ok());
         let serve_source = worker
             .and_then(|worker| selection_source(config, worker.generation()))
             .unwrap_or_else(|| {
@@ -174,7 +170,7 @@ fn run_choice(config: &RiphtConfig) -> BuildChoice {
                 unreachable!("installed PHP selection")
             };
             match php_version(&lease.path().join("prefix")) {
-                Some(version) => BuildChoice::selected(&version, Some(lease.generation()), source),
+                Some(version) => BuildChoice::selected(&version, Some(lease.build_id()), source),
                 None => BuildChoice::unavailable(
                     "unavailable",
                     Some("The selected PHP build has no readable version.".into()),
@@ -185,15 +181,15 @@ fn run_choice(config: &RiphtConfig) -> BuildChoice {
     }
 }
 
-fn selection_source(config: &RiphtConfig, id: &RuntimeGenerationId) -> Option<String> {
+fn selection_source(config: &RiphtConfig, id: &BuildId) -> Option<String> {
     let selection = handoff::select_php(config).ok()?;
     let (lease, source) = described(&selection)?;
-    (lease.generation() == id).then_some(source)
+    (lease.build_id() == id).then_some(source)
 }
 
 fn described(
-    selection: &PhpSelection<ripht::advanced::build::GenerationLease>,
-) -> Option<(&ripht::advanced::build::GenerationLease, String)> {
+    selection: &PhpSelection<ripht::advanced::build::BuildLease>,
+) -> Option<(&ripht::advanced::build::BuildLease, String)> {
     match selection {
         PhpSelection::Environment(lease) => Some((lease, "from RIPHT_PHP_BUILD".into())),
         PhpSelection::Project { file, build } => Some((build, format!("from {}", file.display()))),
@@ -202,7 +198,7 @@ fn described(
     }
 }
 
-fn cargo_choice(project: &Path, bundle: &RuntimeBundle) -> BuildChoice {
+fn cargo_choice(project: &Path, bundle: &PhpBuild) -> BuildChoice {
     if !project
         .ancestors()
         .any(|path| path.join("Cargo.toml").is_file())
@@ -224,7 +220,7 @@ fn cargo_choice(project: &Path, bundle: &RuntimeBundle) -> BuildChoice {
 
 fn configured_cargo_choice(
     project: &Path,
-    bundle: &RuntimeBundle,
+    bundle: &PhpBuild,
 ) -> Result<BuildChoice, Box<dyn std::error::Error>> {
     let settings = cargo_settings(project)?;
     let env = |key: &str| {
@@ -305,7 +301,7 @@ fn configured_cargo_choice(
             .root()
             .file_name()
             .and_then(|name| name.to_str())
-            .and_then(|id| RuntimeGenerationId::parse(id).ok());
+            .and_then(|id| BuildId::parse(id).ok());
     }
     Ok(BuildChoice::selected(&version, generation.as_ref(), origin))
 }

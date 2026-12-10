@@ -17,15 +17,15 @@ pub const SELECTION_FILE: &str = "selection.toml";
 pub const RECORD_BYTE_LIMIT: u64 = 256 * 1024;
 
 /// A map from PHP build names to immutable generation ids.
-pub type RuntimeBuildNames = BTreeMap<RuntimeBuildName, RuntimeGenerationId>;
+pub type BuildNames = BTreeMap<BuildName, BuildId>;
 
 /// A validated content identity for an immutable runtime generation.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub struct RuntimeGenerationId(String);
+pub struct BuildId(String);
 
-impl RuntimeGenerationId {
+impl BuildId {
     /// Parses a lowercase SHA-256 generation identity.
-    pub fn parse(value: impl Into<String>) -> Result<Self, RuntimeGenerationIdError> {
+    pub fn parse(value: impl Into<String>) -> Result<Self, BuildIdError> {
         let value = value.into();
 
         if value.len() != 64
@@ -33,7 +33,7 @@ impl RuntimeGenerationId {
                 .bytes()
                 .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
         {
-            return Err(RuntimeGenerationIdError { value });
+            return Err(BuildIdError { value });
         }
 
         Ok(Self(value))
@@ -45,7 +45,7 @@ impl RuntimeGenerationId {
     }
 }
 
-impl fmt::Display for RuntimeGenerationId {
+impl fmt::Display for BuildId {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(&self.0)
     }
@@ -54,19 +54,19 @@ impl fmt::Display for RuntimeGenerationId {
 /// An invalid runtime generation identity.
 #[derive(Debug, Error)]
 #[error("runtime generation identity must be one lowercase SHA-256 value, got `{value}`")]
-pub struct RuntimeGenerationIdError {
+pub struct BuildIdError {
     value: String,
 }
 
 /// A registered name for a PHP build.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub struct RuntimeBuildName(String);
+pub struct BuildName(String);
 
-impl RuntimeBuildName {
+impl BuildName {
     /// Parses up to 64 ASCII letters, digits, dots, dashes or underscores.
     ///
     /// The first character must be a letter or digit. `builtin` is reserved.
-    pub fn parse(value: impl AsRef<str>) -> Result<Self, RuntimeBuildNameError> {
+    pub fn parse(value: impl AsRef<str>) -> Result<Self, BuildNameError> {
         let value = value.as_ref();
         if value == "builtin"
             || value.len() > 64
@@ -78,7 +78,7 @@ impl RuntimeBuildName {
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
         {
-            return Err(RuntimeBuildNameError);
+            return Err(BuildNameError);
         }
 
         Ok(Self(value.to_owned()))
@@ -90,7 +90,7 @@ impl RuntimeBuildName {
     }
 }
 
-impl fmt::Display for RuntimeBuildName {
+impl fmt::Display for BuildName {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(&self.0)
     }
@@ -101,30 +101,30 @@ impl fmt::Display for RuntimeBuildName {
 #[error(
     "a PHP build name must start with a letter or digit and have at most 64 ASCII letters, digits, dots, dashes or underscores. builtin is reserved"
 )]
-pub struct RuntimeBuildNameError;
+pub struct BuildNameError;
 
 /// The default PHP build recorded in `selection.toml`.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct RuntimeBuildSelection {
+pub struct BuildSelection {
     /// Exact registered name, after resolving a PHP branch such as `8.5`.
-    pub name: RuntimeBuildName,
+    pub name: BuildName,
 
     /// The selected generation's content id.
-    pub generation: RuntimeGenerationId,
+    pub build_id: BuildId,
 }
 
 /// Parses a build store's name map.
 ///
 /// # Errors
 /// Returns an error if a name or generation id is invalid.
-pub fn parse_build_names(doc: &DocumentMut) -> io::Result<RuntimeBuildNames> {
+pub fn parse_build_names(doc: &DocumentMut) -> io::Result<BuildNames> {
     doc.iter()
         .map(|(name, id)| {
-            let name = RuntimeBuildName::parse(name).map_err(invalid_record)?;
+            let name = BuildName::parse(name).map_err(invalid_record)?;
             let id = id
                 .as_str()
                 .ok_or_else(|| invalid_record("expected a generation id"))?;
-            let id = RuntimeGenerationId::parse(id).map_err(invalid_record)?;
+            let id = BuildId::parse(id).map_err(invalid_record)?;
             Ok((name, id))
         })
         .collect()
@@ -134,7 +134,7 @@ pub fn parse_build_names(doc: &DocumentMut) -> io::Result<RuntimeBuildNames> {
 ///
 /// # Errors
 /// Returns an error if the build name or generation id is invalid.
-pub fn parse_build_selection(doc: &DocumentMut) -> io::Result<RuntimeBuildSelection> {
+pub fn parse_build_selection(doc: &DocumentMut) -> io::Result<BuildSelection> {
     let name = doc
         .get("name")
         .and_then(Item::as_str)
@@ -143,9 +143,9 @@ pub fn parse_build_selection(doc: &DocumentMut) -> io::Result<RuntimeBuildSelect
         .get("generation")
         .and_then(Item::as_str)
         .ok_or_else(|| invalid_record("expected a generation id"))?;
-    Ok(RuntimeBuildSelection {
-        name: RuntimeBuildName::parse(name).map_err(invalid_record)?,
-        generation: RuntimeGenerationId::parse(generation).map_err(invalid_record)?,
+    Ok(BuildSelection {
+        name: BuildName::parse(name).map_err(invalid_record)?,
+        build_id: BuildId::parse(generation).map_err(invalid_record)?,
     })
 }
 
@@ -155,9 +155,9 @@ fn invalid_record(reason: impl ToString) -> io::Error {
 
 /// Resolves a registered name or the newest installed release on a PHP branch.
 pub fn resolve_build_name<'a>(
-    names: &'a RuntimeBuildNames,
-    name: &RuntimeBuildName,
-) -> Option<(&'a RuntimeBuildName, &'a RuntimeGenerationId)> {
+    names: &'a BuildNames,
+    name: &BuildName,
+) -> Option<(&'a BuildName, &'a BuildId)> {
     if let Some(exact) = names.get_key_value(name) {
         return Some(exact);
     }

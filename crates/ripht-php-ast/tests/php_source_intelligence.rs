@@ -81,8 +81,8 @@ fn indexes_queries_and_invalidates_immutable_snapshots() {
         .expect("refresh project index");
     assert_eq!(changed.generation(), 2);
     assert_ne!(first.fingerprint(), changed.fingerprint());
-    assert_eq!(first.declarations().len(), 1);
-    assert_eq!(changed.declarations().len(), 2);
+    assert_eq!(first.all_declarations().len(), 1);
+    assert_eq!(changed.all_declarations().len(), 2);
 }
 
 #[test]

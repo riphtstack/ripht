@@ -263,7 +263,7 @@ fn doctor_json_executes_the_application_probe() {
 #[cfg(unix)]
 #[test]
 fn doctor_reports_cargo_config_and_checks_exact_php_builds() {
-    use ripht::build::RuntimeBuildName;
+    use ripht::build::BuildName;
     use std::path::Path;
     use support::{
         install_unselected_generation, open_store, provider_execution_target_triple, ripht_command,
@@ -286,7 +286,7 @@ fn doctor_reports_cargo_config_and_checks_exact_php_builds() {
     let second = install_unselected_generation(&store, |root| bundle(root, "maple"));
     let typed_store = open_store(&store).unwrap();
     typed_store
-        .name_generation(&RuntimeBuildName::parse("cedar").unwrap(), &first)
+        .name_build(&BuildName::parse("cedar").unwrap(), &first)
         .unwrap();
 
     fs::create_dir_all(app.join(".cargo")).unwrap();

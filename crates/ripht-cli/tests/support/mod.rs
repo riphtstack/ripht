@@ -17,12 +17,12 @@ use std::process::{Command, Output};
 use std::thread;
 
 use ripht::advanced::build::{
-    PhpRelease, REQUIRED_PHP_HEADERS, RuntimeActivationMode, RuntimeStore, RuntimeStoreError,
+    BuildStore, BuildStoreError, PhpRelease, REQUIRED_PHP_HEADERS, RuntimeActivationMode,
 };
-use ripht::advanced::runtime::{RuntimeBundle, RuntimeBundleError};
+use ripht::advanced::runtime::{PhpBuild, PhpBuildError};
 use ripht::build::{
-    BuildSapi, PackageSourcePolicy, ResolvedArtifact, ResolvedArtifactKind, RuntimeBuildLock,
-    RuntimeGenerationId, RuntimeRecipe,
+    BuildId, BuildSapi, PackageSourcePolicy, ResolvedArtifact, ResolvedArtifactKind,
+    RuntimeBuildLock, RuntimeRecipe,
 };
 use ripht::execution::PHP_VERSION;
 use ripht::runtime::{
@@ -174,41 +174,41 @@ fn make_directories_writable(path: &Path) -> io::Result<()> {
 }
 
 /// The structural check `ripht` applies to every generation: it loads as a runtime bundle.
-pub fn load_bundle(path: &Path) -> Result<(), RuntimeBundleError> {
-    RuntimeBundle::load(path).map(|_| ())
+pub fn load_bundle(path: &Path) -> Result<(), PhpBuildError> {
+    PhpBuild::open(path).map(|_| ())
 }
 
-pub type FixtureStore = RuntimeStore<fn(&Path) -> Result<(), RuntimeBundleError>>;
+pub type FixtureStore = BuildStore<fn(&Path) -> Result<(), PhpBuildError>>;
 
-pub fn open_store(root: &Path) -> Result<FixtureStore, RuntimeStoreError<RuntimeBundleError>> {
-    let validator: fn(&Path) -> Result<(), RuntimeBundleError> = load_bundle;
+pub fn open_store(root: &Path) -> Result<FixtureStore, BuildStoreError<PhpBuildError>> {
+    let validator: fn(&Path) -> Result<(), PhpBuildError> = load_bundle;
 
-    RuntimeStore::open(root, validator)
+    BuildStore::open(root, validator)
 }
 
 /// Builds a generation with `write` in a scratch directory and installs it into
-/// the store at `store` through a real [`RuntimeStore`], so the result is a
+/// the store at `store` through a real [`BuildStore`], so the result is a
 /// content-addressed, frozen generation.
 pub fn install_generation<E: Debug + std::fmt::Display>(
     store: &Path,
     validator: impl Fn(&Path) -> Result<(), E>,
     activation: Option<RuntimeActivationMode>,
     write: impl FnOnce(&Path),
-) -> RuntimeGenerationId {
+) -> BuildId {
     let source = tempfile::tempdir().unwrap();
 
     write(source.path());
     fs::create_dir_all(store).unwrap();
 
-    RuntimeStore::open(store, validator)
+    BuildStore::open(store, validator)
         .unwrap()
         .install(source.path(), activation)
         .unwrap()
-        .generation
+        .build_id
 }
 
 /// Installs the generation `write` builds and makes it current.
-pub fn install_current_generation(store: &Path, write: impl FnOnce(&Path)) -> RuntimeGenerationId {
+pub fn install_current_generation(store: &Path, write: impl FnOnce(&Path)) -> BuildId {
     install_generation(
         store,
         load_bundle,
@@ -218,10 +218,7 @@ pub fn install_current_generation(store: &Path, write: impl FnOnce(&Path)) -> Ru
 }
 
 /// Installs the generation `write` builds and leaves `current` alone.
-pub fn install_unselected_generation(
-    store: &Path,
-    write: impl FnOnce(&Path),
-) -> RuntimeGenerationId {
+pub fn install_unselected_generation(store: &Path, write: impl FnOnce(&Path)) -> BuildId {
     install_generation(store, load_bundle, None, write)
 }
 

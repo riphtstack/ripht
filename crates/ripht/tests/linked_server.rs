@@ -96,7 +96,7 @@ fn child_main(args: &[String]) -> Result<(), Box<dyn Error>> {
     let app = ripht::App::discover("app")?.environment(environment);
     #[cfg(feature = "native-functions")]
     let app = {
-        let parameter = if args[4] == "mismatch" && ripht::is_worker_process() {
+        let parameter = if args[4] == "mismatch" && ripht::advanced::serve::is_worker_process() {
             "environment"
         } else {
             "mode"

@@ -10,9 +10,10 @@
 use std::process::{Command, ExitCode};
 use std::thread;
 
+use ripht::ApplicationWorkerErrorKind;
 use ripht::advanced::extension::EngineProcess;
+use ripht::advanced::serve::run_application_worker;
 use ripht::extension::RegisteredExtensions;
-use ripht::{ApplicationWorkerErrorKind, run_application_worker};
 
 const CASE: &str = "RIPHT_ENVIRONMENT_THREADS_CASE";
 const WORKER_MARKERS: [&str; 2] = ["RIPHT_WORKER", "RIPHT_WORKER_FUNCTION_TRACING"];
@@ -110,7 +111,7 @@ fn main() -> ExitCode {
                 .expect("the engine process enters");
             park_a_thread();
             worker_with_another_thread(
-                ripht::run_application_worker_in(&process)
+                ripht::advanced::serve::run_application_worker_in(&process)
                     .expect_err("the floor worker refuses to start"),
             );
             return ExitCode::SUCCESS;

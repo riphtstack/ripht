@@ -13,10 +13,10 @@ use std::time::Duration;
 
 use ripht::Environment;
 use ripht::app::RuntimeIdentity;
-use ripht::{App, RuntimeBundle, ShutdownRequest};
+use ripht::{App, PhpBuild, ShutdownRequest};
 fn main() -> Result<(), Box<dyn Error>> {
-    if ripht::is_worker_process() {
-        ripht::run_application_worker()?;
+    if ripht::advanced::serve::is_worker_process() {
+        ripht::advanced::serve::run_application_worker()?;
         return Ok(());
     }
 
@@ -34,7 +34,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
         return Err("expected exactly two arguments".into());
     }
 
-    let bundle = RuntimeBundle::load(runtime_root)?;
+    let bundle = PhpBuild::open(runtime_root)?;
     let runtime = RuntimeIdentity::new(
         bundle.metadata().php_version(),
         bundle.metadata().runtime_fingerprint(),
@@ -49,7 +49,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
         .drain(Duration::from_secs(5))
         .deadline(Duration::from_secs(10))
         .build()?;
-    let server = ripht::serve(application, bundle)
+    let server = ripht::advanced::serve::serve(application, bundle)
         .bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 8080)))
         .start()
         .await?;

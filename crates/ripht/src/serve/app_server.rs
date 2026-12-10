@@ -1,7 +1,7 @@
 use std::net::{AddrParseError, SocketAddr};
 use std::time::Duration;
 
-use ripht_host::{HostRouterConfig, RuntimeBundle, ServeResolver, WorkerCommand};
+use ripht_host::{HostRouterConfig, PhpBuild, ServeResolver, WorkerCommand};
 use ripht_php_worker::{PhpWorker, WorkerEngine, WorkerRuntimeIdentity};
 use serde::{Deserialize, Serialize};
 use tokio::signal::unix::{SignalKind, signal};
@@ -48,11 +48,11 @@ pub enum WorkerSource {
     #[default]
     Linked,
     /// Use the verified worker executable included in this build.
-    Build(Box<RuntimeBundle>),
+    Build(Box<PhpBuild>),
 }
 
-impl From<RuntimeBundle> for WorkerSource {
-    fn from(build: RuntimeBundle) -> Self {
+impl From<PhpBuild> for WorkerSource {
+    fn from(build: PhpBuild) -> Self {
         Self::Build(Box::new(build))
     }
 }

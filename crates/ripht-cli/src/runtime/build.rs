@@ -10,10 +10,10 @@ use std::time::Duration;
 use processkit::{
     CancellationToken, Command, JobRunner, Outcome, OutputBufferPolicy, ProcessRunner, StdioMode,
 };
-use ripht::build::{BuildSapi, RuntimeBuildName};
+use ripht::build::{BuildName, BuildSapi};
 use ripht::config::PhpSelection;
 use ripht_build::{
-    RuntimeGenerationTree, RuntimeRecipe, StaticPhpCliPlatformTools, StaticPhpCliSource,
+    BuildTree, RuntimeRecipe, StaticPhpCliPlatformTools, StaticPhpCliSource,
     StaticPhpCliSourceBuild, StaticPhpCliSourceBuildError, StaticPhpCliSourceError,
     import_static_php_cli_craft, static_php_cli_execution_target,
 };
@@ -285,7 +285,7 @@ impl Session {
                 if cancel.is_cancelled() {
                     return Err(self.cancelled(&log));
                 }
-                RuntimeGenerationTree::from_prefix_artifact(&artifact, &worker, scratch.path())
+                BuildTree::from_prefix_artifact(&artifact, &worker, scratch.path())
                     .map_err(|error| self.build_problem("verify the new PHP build", &log, &error))
             }
             .await;
@@ -301,13 +301,13 @@ impl Session {
             .install_named(tree.path(), &name)
             .map_err(|error| self.fail(&error))?;
         if args.select {
-            self.select_installed_build(&name, &outcome.generation)
+            self.select_installed_build(&name, &outcome.build_id)
         } else {
             self.render_publication(&outcome, &name)
         }
     }
 
-    fn check_new_name(&self, name: &RuntimeBuildName, version: &str) -> Result<(), Box<dyn Error>> {
+    fn check_new_name(&self, name: &BuildName, version: &str) -> Result<(), Box<dyn Error>> {
         use ripht_runtime_manifest::PhpRelease;
         if PhpRelease::parse(&format!("{name}.0")).is_some() {
             return Err(self.fail(&StoreError::BuildNameReserved { name: name.clone() }));

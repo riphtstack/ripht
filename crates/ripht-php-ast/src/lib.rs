@@ -44,13 +44,14 @@ pub use policy::{ProjectSourcePolicy, SourceFactPolicy};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use project::{ProjectIndex, project_php_files, project_watch_directories};
 pub use records::{
-    CodeNodeRecord, DeclarationQueryPayload, DeclarationRecord, DiagnosticLocation,
-    DiagnosticLocationError, DiagnosticProvenance, DiagnosticRecord, DiagnosticRecordError,
-    DiagnosticRecordField, DiagnosticSeverity, DiagnosticSource, DiagnosticSpan, ErrorPayload,
-    NodeQueryPayload, ParseErrorRecord, ParsePayload, ProjectIndexPayload, ReferenceQueryPayload,
-    ReferenceRecord, SignatureParameterRecord, SourceFactQueryPayload, SourceFactRecord,
-    SourceFileIdentityRecord, SourceFileRecord, SourceMetadata, SpanRecord, TokenQueryPayload,
-    TokenRecord, TypeQueryPayload, TypeQueryWarningRecord, TypeRecord,
+    CodeNodeRecord, DeclarationKind, DeclarationQueryPayload, DeclarationRecord,
+    DiagnosticLocation, DiagnosticLocationError, DiagnosticProvenance, DiagnosticRecord,
+    DiagnosticRecordError, DiagnosticRecordField, DiagnosticSeverity, DiagnosticSource,
+    DiagnosticSpan, ErrorPayload, NodeQueryPayload, ParseErrorRecord, ParsePayload,
+    ProjectIndexPayload, ReferenceQueryPayload, ReferenceRecord, SignatureParameterRecord,
+    SourceFactQueryPayload, SourceFactRecord, SourceFileIdentityRecord, SourceFileRecord,
+    SourceMetadata, SpanRecord, TokenQueryPayload, TokenRecord, TypeQueryPayload,
+    TypeQueryWarningRecord, TypeRecord,
 };
 pub use request::{
     DeclarationQuery, NodeQuery, ReferenceQuery, SourceFactQuery, SourceRequest, TokenQuery,
@@ -439,7 +440,7 @@ fn collect_statement_declarations(
 
                 declarations.push(declaration(
                     source,
-                    "class",
+                    DeclarationKind::Class,
                     &name,
                     context.namespace.clone(),
                     None,
@@ -462,7 +463,7 @@ fn collect_statement_declarations(
 
                 declarations.push(declaration(
                     source,
-                    "interface",
+                    DeclarationKind::Interface,
                     &name,
                     context.namespace.clone(),
                     None,
@@ -890,7 +891,7 @@ fn collect_trait_declarations(
 
     declarations.push(declaration(
         source,
-        "trait",
+        DeclarationKind::Trait,
         &name,
         context.namespace.clone(),
         None,
@@ -919,7 +920,7 @@ fn collect_enum_declarations(
 
     declarations.push(declaration(
         source,
-        "enum",
+        DeclarationKind::Enum,
         &name,
         context.namespace.clone(),
         None,
@@ -945,7 +946,7 @@ fn collect_function_declaration(
     let name = local_name(&function.name);
     declarations.push(declaration(
         source,
-        "function",
+        DeclarationKind::Function,
         &name,
         context.namespace.clone(),
         None,
@@ -965,7 +966,7 @@ fn collect_constant_declarations(
         let name = local_name(&item.name);
         declarations.push(declaration(
             source,
-            "constant",
+            DeclarationKind::Constant,
             &name,
             context.namespace.clone(),
             None,
@@ -999,7 +1000,7 @@ fn collect_member_declarations(
                     let name = local_name(&item.name);
                     declarations.push(declaration(
                         source,
-                        "class-constant",
+                        DeclarationKind::ClassConstant,
                         &name,
                         context.namespace.clone(),
                         Some(declaring_type.to_string()),
@@ -1028,7 +1029,7 @@ fn collect_method_declaration(
 
     declarations.push(declaration(
         source,
-        "method",
+        DeclarationKind::Method,
         &name,
         context.namespace.clone(),
         Some(declaring_type.to_string()),
@@ -1075,7 +1076,7 @@ fn collect_property_item(
 
     declarations.push(declaration(
         source,
-        "property",
+        DeclarationKind::Property,
         &name,
         context.namespace.clone(),
         Some(declaring_type.to_string()),
@@ -1088,7 +1089,7 @@ fn collect_property_item(
 #[allow(clippy::too_many_arguments)]
 fn declaration(
     source: &AnalysisSource,
-    kind: &'static str,
+    kind: DeclarationKind,
     name: &str,
     namespace: Option<String>,
     declaring_type: Option<String>,
@@ -1097,7 +1098,7 @@ fn declaration(
     name_span: Span,
 ) -> DeclarationRecord {
     DeclarationRecord {
-        kind,
+        kind: kind.as_str(),
         name: name.to_string(),
         namespace,
         declaring_type,

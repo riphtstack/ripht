@@ -6,8 +6,8 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use clap::Parser;
-use ripht::advanced::build::{GenerationLease, RuntimeStore, RuntimeStoreError};
-use ripht::build::{RuntimeBuildName, RuntimeGenerationId};
+use ripht::advanced::build::{BuildLease, BuildStore, BuildStoreError};
+use ripht::build::{BuildId, BuildName};
 use ripht::config::{ConfigOverrides, PhpSelection};
 
 use crate::host_commands::{resolve_config, resolve_php_config, runtime_store_path_if_available};
@@ -17,7 +17,7 @@ const LEASE_ENV: &str = "RIPHT_LEASE_FD";
 
 pub(crate) struct Worker {
     store: PathBuf,
-    lease: GenerationLease,
+    lease: BuildLease,
     php: PathBuf,
 }
 
@@ -26,8 +26,8 @@ impl Worker {
         &self.store
     }
 
-    pub(crate) fn generation(&self) -> &RuntimeGenerationId {
-        self.lease.generation()
+    pub(crate) fn generation(&self) -> &BuildId {
+        self.lease.build_id()
     }
 
     pub(crate) fn php(&self) -> &Path {
@@ -38,7 +38,7 @@ impl Worker {
 /// Runs before the engine starts, while the process is still single-threaded.
 pub(crate) fn enter(arguments: &[OsString]) -> Result<Option<Worker>, Box<Problem>> {
     let fork_child = std::env::var_os("RIPHT_FORK_CHILD").is_some_and(|value| value == "1");
-    let child = fork_child || ripht::is_worker_process();
+    let child = fork_child || ripht::advanced::serve::is_worker_process();
     let passed = take_descriptor(child);
     let executable = std::env::current_exe()
         .and_then(|path| path.canonicalize())
@@ -118,7 +118,7 @@ pub(crate) fn enter(arguments: &[OsString]) -> Result<Option<Worker>, Box<Proble
 
 pub(crate) fn select_php(
     config: &ripht::config::RiphtConfig,
-) -> Result<PhpSelection<GenerationLease>, Box<Problem>> {
+) -> Result<PhpSelection<BuildLease>, Box<Problem>> {
     let choice = std::env::var_os("RIPHT_PHP_BUILD");
     if choice.as_deref().is_some_and(|value| value == "builtin") {
         return Ok(PhpSelection::Builtin { explicit: true });
@@ -143,10 +143,10 @@ pub(crate) fn select_php(
                     "Ripht couldn't find your home directory. Set RIPHT_HOME.",
                 ))
             })?;
-            if let Ok(id) = RuntimeGenerationId::parse(name) {
+            if let Ok(id) = BuildId::parse(name) {
                 return store.lease_worker(&id).map_err(unavailable_build);
             }
-            let name = RuntimeBuildName::parse(name).map_err(|error| {
+            let name = BuildName::parse(name).map_err(|error| {
                 Problem::with_debug(
                     "php_build_invalid",
                     "Ripht couldn't use the requested PHP build name.",
@@ -236,7 +236,7 @@ fn invalid_php_config(error: &(dyn std::error::Error + 'static)) -> Box<Problem>
     Box::new(crate::host_commands::settings_problem(error))
 }
 
-fn worker_generation(executable: &Path) -> Option<(&Path, RuntimeGenerationId)> {
+fn worker_generation(executable: &Path) -> Option<(&Path, BuildId)> {
     if executable.file_name()? != "worker" {
         return None;
     }
@@ -245,13 +245,13 @@ fn worker_generation(executable: &Path) -> Option<(&Path, RuntimeGenerationId)> 
     if generations.file_name()? != "generations" {
         return None;
     }
-    let id = RuntimeGenerationId::parse(generation.file_name()?.to_str()?).ok()?;
+    let id = BuildId::parse(generation.file_name()?.to_str()?).ok()?;
     Some((generations.parent()?, id))
 }
 
 fn start_worker(
     root: &Path,
-    id: RuntimeGenerationId,
+    id: BuildId,
     descriptor: Option<OwnedFd>,
 ) -> Result<Worker, Box<Problem>> {
     let store = open_store(root.to_path_buf())?;
@@ -278,16 +278,16 @@ fn start_worker(
     })
 }
 
-type Store = RuntimeStore<fn(&Path) -> Result<(), Infallible>>;
+type Store = BuildStore<fn(&Path) -> Result<(), Infallible>>;
 fn open_store(path: PathBuf) -> Result<Store, Box<Problem>> {
-    RuntimeStore::open(
+    BuildStore::open(
         path,
         (|_: &Path| Ok(())) as fn(&Path) -> Result<(), Infallible>,
     )
     .map_err(unavailable_build)
 }
 
-fn unavailable_build(error: RuntimeStoreError<Infallible>) -> Box<Problem> {
+fn unavailable_build(error: BuildStoreError<Infallible>) -> Box<Problem> {
     Box::new(Problem::store(&error))
 }
 

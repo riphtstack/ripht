@@ -1,12 +1,12 @@
 //! Assembly of a runtime generation from a finished provider run.
 //!
-//! [`RuntimeGenerationBuild`] names the inputs: a recipe, the directory a
+//! [`BuildAssembly`] names the inputs: a recipe, the directory a
 //! provider run wrote, the provider license export, an explicit worker
-//! executable, and a scratch directory. [`RuntimeGenerationBuild::assemble`]
+//! executable, and a scratch directory. [`BuildAssembly::assemble`]
 //! validates the provider output, resolves the build lock, materializes and
 //! probes the static PHP prefix, and writes the complete generation tree into
-//! the scratch directory. [`RuntimeStore::build`](crate::RuntimeStore::build)
-//! then hands that tree to [`RuntimeStore::install`](crate::RuntimeStore::install).
+//! the scratch directory. [`BuildStore::build`](crate::BuildStore::build)
+//! then hands that tree to [`BuildStore::install`](crate::BuildStore::install).
 //!
 //! Everything here happens outside the store. Assembly takes no store lock and
 //! does not create the store root, so `select`, `gc`, and `list` are not held up
@@ -20,7 +20,7 @@
 //! workspace links a worker against a generation's own prefix. Assembly checks
 //! that the worker is a non-empty, executable, regular file and records its
 //! SHA-256 in the runtime profile. It does not check what the worker links or
-//! that it starts; a consumer's own validator (for example `RuntimeBundle::load`)
+//! that it starts; a consumer's own validator (for example `PhpBuild::open`)
 //! checks the assembled tree when the store publishes it.
 //!
 //! # The runtime fingerprint
@@ -48,8 +48,8 @@ use thiserror::Error;
 
 use crate::spc_prefix::{copy_staged_prefix, read_verified, validate_ripht_worker};
 use crate::{
-    ProviderOutputError, RuntimeBuildLock, RuntimeBuildLockJsonError, RuntimeBuildLockProfileError,
-    RuntimeRecipe, RuntimeRecipeError, RuntimeRecipeJsonError, RuntimeStoreError,
+    BuildStoreError, ProviderOutputError, RuntimeBuildLock, RuntimeBuildLockJsonError,
+    RuntimeBuildLockProfileError, RuntimeRecipe, RuntimeRecipeError, RuntimeRecipeJsonError,
     StaticPhpCliLicenseError, StaticPhpCliOutputReadError, StaticPhpCliPlatformInputs,
     StaticPhpCliPrefix, StaticPhpCliPrefixError, StaticPhpCliPrefixIdentity,
     StaticPhpCliProbeExecution, StaticPhpCliProvider, ingest_static_php_cli_licenses,
@@ -87,7 +87,7 @@ struct StageMetadata<'a> {
 /// `worker`, and writes only inside a private directory it creates under
 /// `scratch`.
 #[derive(Clone, Copy, Debug)]
-pub struct RuntimeGenerationBuild<'a> {
+pub struct BuildAssembly<'a> {
     /// The recipe the provider output was produced for.
     pub recipe: &'a RuntimeRecipe,
 
@@ -125,13 +125,13 @@ pub struct RuntimeGenerationBuild<'a> {
 /// `.ripht-build-*`, inside the caller's scratch location; it never leaves
 /// anything inside a store.
 #[derive(Debug)]
-pub struct RuntimeGenerationTree {
+pub struct BuildTree {
     path: PathBuf,
     build_lock_sha256: String,
     _scratch: TempDir,
 }
 
-impl RuntimeGenerationTree {
+impl BuildTree {
     /// Assembles a runtime generation from a trusted static PHP prefix artifact.
     ///
     /// The artifact contains `ripht-recipe.json`, `stage.json`, the staged
@@ -321,7 +321,7 @@ pub enum RuntimeAssemblyError {
     },
 }
 
-/// Why [`RuntimeStore::build`](crate::RuntimeStore::build) failed.
+/// Why [`BuildStore::build`](crate::BuildStore::build) failed.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum RuntimeBuildError<E> {
@@ -331,7 +331,7 @@ pub enum RuntimeBuildError<E> {
 
     /// The assembled tree was refused or could not be published.
     #[error(transparent)]
-    Store(#[from] RuntimeStoreError<E>),
+    Store(#[from] BuildStoreError<E>),
 }
 
 impl RuntimeAssemblyError {
@@ -378,7 +378,7 @@ impl<E> RuntimeBuildError<E> {
     }
 }
 
-impl RuntimeGenerationBuild<'_> {
+impl BuildAssembly<'_> {
     /// Assembles the generation tree in a private scratch directory.
     ///
     /// The steps are: check the worker, read and validate the provider output,
@@ -386,7 +386,7 @@ impl RuntimeGenerationBuild<'_> {
     /// prefix's `bin/php` and the worker beside it, write the runtime profile,
     /// ingest the licenses, and write the recipe, build lock, profile, and license
     /// manifest. Any failure removes the scratch directory.
-    pub fn assemble(&self) -> Result<RuntimeGenerationTree, RuntimeAssemblyError> {
+    pub fn assemble(&self) -> Result<BuildTree, RuntimeAssemblyError> {
         let worker = read_worker(self.worker)?;
 
         self.recipe.validate()?;
@@ -444,7 +444,7 @@ fn finish_generation(
     worker: &[u8],
     scratch: TempDir,
     tree: PathBuf,
-) -> Result<RuntimeGenerationTree, RuntimeAssemblyError> {
+) -> Result<BuildTree, RuntimeAssemblyError> {
     let build_lock_sha256 = build_lock.sha256()?;
     let php_path = tree.join(PREFIX_DIRECTORY).join("bin/php");
     let php = fs::read(&php_path).map_err(io_error("read", &php_path))?;
@@ -494,7 +494,7 @@ fn finish_generation(
         0o644,
     )?;
 
-    Ok(RuntimeGenerationTree {
+    Ok(BuildTree {
         path: tree,
         build_lock_sha256,
         _scratch: scratch,

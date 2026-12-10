@@ -19,8 +19,8 @@ use cap_std::fs::{
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub use ripht_runtime_manifest::{BuildId, BuildIdError};
 use ripht_runtime_manifest::{LicenseManifestError, RuntimeLicenseManifest};
-pub use ripht_runtime_manifest::{RuntimeGenerationId, RuntimeGenerationIdError};
 
 use crate::{RuntimeBuildLock, RuntimeBuildLockError, directory_sync};
 
@@ -41,12 +41,11 @@ mod store;
 mod tests;
 
 pub use store::{
-    GenerationLease, RuntimeBuildName, RuntimeBuildNameError, RuntimeBuildSelection,
-    RuntimeCurrentPointer, RuntimeGcKeepReason, RuntimeGcKept, RuntimeGcLeftover,
-    RuntimeGcLeftoverOutcome, RuntimeGcOptions, RuntimeGcReport, RuntimeGenerationEntry,
-    RuntimeGenerationSelector, RuntimeGenerationSelectorError, RuntimeGenerationState,
-    RuntimeGenerationVerification, RuntimeSelectDisposition, RuntimeSelectOutcome, RuntimeStore,
-    RuntimeStoreError, RuntimeStoreListing, RuntimeVerification,
+    BuildEntry, BuildLease, BuildName, BuildNameError, BuildSelection, BuildSelector,
+    BuildSelectorError, BuildState, BuildStore, BuildStoreError, BuildStoreListing,
+    BuildVerification, CurrentBuild, RuntimeGcKeepReason, RuntimeGcKept, RuntimeGcLeftover,
+    RuntimeGcLeftoverOutcome, RuntimeGcOptions, RuntimeGcReport, RuntimeSelectDisposition,
+    RuntimeSelectOutcome, RuntimeVerification,
 };
 
 const PUBLICATION_INTENT_SCHEMA_VERSION: u32 = 2;
@@ -97,13 +96,13 @@ pub enum RuntimeActivationMode {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RuntimePublicationOutcome {
     /// The generation selected by the caller-supplied validator.
-    pub generation: RuntimeGenerationId,
+    pub build_id: BuildId,
 
     /// The generation that was current before an activating publication, when one existed.
     ///
     /// It is always `None` for a publication that does not activate, which never
     /// reads the current pointer.
-    pub previous: Option<RuntimeGenerationId>,
+    pub previous: Option<BuildId>,
 
     /// Whether the immutable generation directory was newly published or reused.
     pub disposition: RuntimePublicationDisposition,
@@ -235,7 +234,7 @@ pub enum RuntimePublicationStoreError {
         root: PathBuf,
 
         /// The already active generation.
-        current: RuntimeGenerationId,
+        current: BuildId,
     },
 
     /// A managed path has a type or target that publication never creates.
@@ -314,21 +313,21 @@ pub enum RuntimePublicationError<E> {
 }
 
 /// A content-addressed runtime generation store.
-pub struct RuntimeGenerationStore {
+pub struct BuildPublicationStore {
     directory: Dir,
     root: PathBuf,
 }
 
-impl fmt::Debug for RuntimeGenerationStore {
+impl fmt::Debug for BuildPublicationStore {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
-            .debug_struct("RuntimeGenerationStore")
+            .debug_struct("BuildPublicationStore")
             .field("root", &self.root)
             .finish_non_exhaustive()
     }
 }
 
-impl RuntimeGenerationStore {
+impl BuildPublicationStore {
     /// Opens or creates a generation store without following a symlink at its root.
     pub fn open(root: impl AsRef<Path>) -> Result<Self, RuntimePublicationStoreError> {
         let root = root.as_ref();
@@ -384,9 +383,9 @@ impl RuntimeGenerationStore {
     pub fn try_publisher<V, E>(
         &self,
         validator: V,
-    ) -> Result<RuntimeGenerationPublisher<V>, RuntimePublicationError<E>>
+    ) -> Result<BuildPublisher<V>, RuntimePublicationError<E>>
     where
-        V: FnMut(&Path) -> Result<RuntimeGenerationId, E>,
+        V: FnMut(&Path) -> Result<BuildId, E>,
     {
         self.try_publisher_with(validator, Acquisition::Strict, LockWait::Immediate)
     }
@@ -403,9 +402,9 @@ impl RuntimeGenerationStore {
         validator: V,
         acquisition: Acquisition,
         lock_wait: LockWait,
-    ) -> Result<RuntimeGenerationPublisher<V>, RuntimePublicationError<E>>
+    ) -> Result<BuildPublisher<V>, RuntimePublicationError<E>>
     where
-        V: FnMut(&Path) -> Result<RuntimeGenerationId, E>,
+        V: FnMut(&Path) -> Result<BuildId, E>,
     {
         let (lock, lock_identity) = lock_publication(
             &self.root,
@@ -417,7 +416,7 @@ impl RuntimeGenerationStore {
         ensure_managed_directory(&self.root, &self.directory, STAGING_DIRECTORY)?;
         ensure_managed_directory(&self.root, &self.directory, TRANSACTIONS_DIRECTORY)?;
 
-        let mut publisher = RuntimeGenerationPublisher {
+        let mut publisher = BuildPublisher {
             directory: self
                 .directory
                 .try_clone()
@@ -445,7 +444,7 @@ impl RuntimeGenerationStore {
 }
 
 /// Exclusive publication authority for one runtime generation store.
-pub struct RuntimeGenerationPublisher<V> {
+pub struct BuildPublisher<V> {
     directory: Dir,
     root: PathBuf,
     validator: V,
@@ -466,7 +465,7 @@ enum Acquisition {
     Lenient,
 }
 
-/// How long [`RuntimeGenerationStore::try_publisher_with`] waits for a
+/// How long [`BuildPublicationStore::try_publisher_with`] waits for a
 /// contended publication lock before reporting
 /// [`RuntimePublicationStoreError::PublisherBusy`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -579,18 +578,18 @@ fn acquire_publication_lock(
     Ok(false)
 }
 
-impl<V> fmt::Debug for RuntimeGenerationPublisher<V> {
+impl<V> fmt::Debug for BuildPublisher<V> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
-            .debug_struct("RuntimeGenerationPublisher")
+            .debug_struct("BuildPublisher")
             .field("root", &self.root)
             .finish_non_exhaustive()
     }
 }
 
-impl<V> RuntimeGenerationPublisher<V> {
+impl<V> BuildPublisher<V> {
     /// Creates a uniquely owned staging directory on the store filesystem.
-    pub fn create_stage(&self) -> Result<RuntimeGenerationStage, RuntimePublicationStoreError> {
+    pub fn create_stage(&self) -> Result<BuildStage, RuntimePublicationStoreError> {
         let staging = self.root.join(STAGING_DIRECTORY);
         let staging_directory =
             open_child_directory(&self.directory, STAGING_DIRECTORY.as_ref(), &staging)?;
@@ -605,7 +604,7 @@ impl<V> RuntimeGenerationPublisher<V> {
                     sync_cap_directory(&staging_directory, &staging)?;
                     let directory = open_child_directory(&staging_directory, name.as_ref(), &path)?;
 
-                    return Ok(RuntimeGenerationStage {
+                    return Ok(BuildStage {
                         directory,
                         parent: staging_directory.try_clone().map_err(|source| {
                             io_error("clone staging directory", &staging, source)
@@ -628,19 +627,19 @@ impl<V> RuntimeGenerationPublisher<V> {
     }
 }
 
-impl<V, E> RuntimeGenerationPublisher<V>
+impl<V, E> BuildPublisher<V>
 where
-    V: FnMut(&Path) -> Result<RuntimeGenerationId, E>,
+    V: FnMut(&Path) -> Result<BuildId, E>,
 {
     /// Returns the current generation after revalidating its complete runtime tree.
-    pub fn current(&mut self) -> Result<Option<RuntimeGenerationId>, RuntimePublicationError<E>> {
+    pub fn current(&mut self) -> Result<Option<BuildId>, RuntimePublicationError<E>> {
         self.current_generation()
     }
 
     /// Validates, durably publishes, and atomically activates a runtime stage.
     pub fn publish(
         &mut self,
-        stage: RuntimeGenerationStage,
+        stage: BuildStage,
         mode: RuntimeActivationMode,
     ) -> Result<RuntimePublicationOutcome, RuntimePublicationError<E>> {
         self.publish_inner(stage, Some(mode))
@@ -654,14 +653,14 @@ where
     /// always `None`.
     pub fn publish_without_activation(
         &mut self,
-        stage: RuntimeGenerationStage,
+        stage: BuildStage,
     ) -> Result<RuntimePublicationOutcome, RuntimePublicationError<E>> {
         self.publish_inner(stage, None)
     }
 
     fn publish_inner(
         &mut self,
-        mut stage: RuntimeGenerationStage,
+        mut stage: BuildStage,
         mode: Option<RuntimeActivationMode>,
     ) -> Result<RuntimePublicationOutcome, RuntimePublicationError<E>> {
         self.verify_lock_binding()?;
@@ -687,7 +686,7 @@ where
 
         if previous.as_ref() == Some(&generation) {
             return Ok(RuntimePublicationOutcome {
-                generation,
+                build_id: generation,
                 previous,
                 disposition: RuntimePublicationDisposition::Reused,
             });
@@ -722,7 +721,7 @@ where
 
         if mode.is_none() && generation_exists {
             return Ok(RuntimePublicationOutcome {
-                generation,
+                build_id: generation,
                 previous,
                 disposition,
             });
@@ -766,7 +765,7 @@ where
         self.resume_transaction(&transaction, &intent, &intent_binding)?;
 
         Ok(RuntimePublicationOutcome {
-            generation,
+            build_id: generation,
             previous,
             disposition,
         })
@@ -778,10 +777,7 @@ where
     /// pointer is replaced rather than refused. The target is shape-checked,
     /// frozen-checked, and rehashed before a select-only transaction is recorded,
     /// and a crash after that point is finished by [`Self::recover`].
-    fn select_existing(
-        &mut self,
-        generation: &RuntimeGenerationId,
-    ) -> Result<Selection, SelectionFailure<E>> {
+    fn select_existing(&mut self, generation: &BuildId) -> Result<Selection, SelectionFailure<E>> {
         self.verify_lock_binding()?;
 
         let generation_path = self.generation_path(generation);
@@ -868,13 +864,12 @@ where
                     }
                 };
 
-            let generation =
-                RuntimeGenerationId::parse(intent.generation.clone()).map_err(|error| {
-                    RuntimePublicationStoreError::TransactionRetained {
-                        path: transaction.path.clone(),
-                        reason: error.to_string(),
-                    }
-                })?;
+            let generation = BuildId::parse(intent.generation.clone()).map_err(|error| {
+                RuntimePublicationStoreError::TransactionRetained {
+                    path: transaction.path.clone(),
+                    reason: error.to_string(),
+                }
+            })?;
             let generation_path = self.generation_path(&generation);
             let stage_path = transaction.path.join("stage");
 
@@ -900,17 +895,16 @@ where
         transaction.verify_binding()?;
         intent_binding.verify(&transaction.directory)?;
 
-        let generation =
-            RuntimeGenerationId::parse(intent.generation.clone()).map_err(|error| {
-                RuntimePublicationStoreError::TransactionRetained {
-                    path: transaction.path.clone(),
-                    reason: error.to_string(),
-                }
-            })?;
+        let generation = BuildId::parse(intent.generation.clone()).map_err(|error| {
+            RuntimePublicationStoreError::TransactionRetained {
+                path: transaction.path.clone(),
+                reason: error.to_string(),
+            }
+        })?;
         let previous = intent
             .previous
             .as_ref()
-            .map(|value| RuntimeGenerationId::parse(value.clone()))
+            .map(|value| BuildId::parse(value.clone()))
             .transpose()
             .map_err(|error| RuntimePublicationStoreError::TransactionRetained {
                 path: transaction.path.clone(),
@@ -1035,8 +1029,8 @@ where
     fn activate_generation(
         &mut self,
         transaction: &PublicationTransaction,
-        generation: &RuntimeGenerationId,
-        previous: Option<&RuntimeGenerationId>,
+        generation: &BuildId,
+        previous: Option<&BuildId>,
         replace_current: bool,
     ) -> Result<(), RuntimePublicationError<E>> {
         let observed = match self.acquisition {
@@ -1058,8 +1052,8 @@ where
                 path: transaction.path.clone(),
                 reason: format!(
                     "expected current generation {:?}, found {:?}",
-                    previous.map(RuntimeGenerationId::as_str),
-                    observed.generation().map(RuntimeGenerationId::as_str),
+                    previous.map(BuildId::as_str),
+                    observed.generation().map(BuildId::as_str),
                 ),
             }
             .into());
@@ -1070,9 +1064,7 @@ where
         Ok(())
     }
 
-    fn current_generation(
-        &mut self,
-    ) -> Result<Option<RuntimeGenerationId>, RuntimePublicationError<E>> {
+    fn current_generation(&mut self) -> Result<Option<BuildId>, RuntimePublicationError<E>> {
         self.verify_lock_binding()?;
         let current = self.root.join(CURRENT_POINTER);
 
@@ -1138,7 +1130,7 @@ where
         Ok(Some(generation))
     }
 
-    fn validate(&mut self, path: &Path) -> Result<RuntimeGenerationId, RuntimePublicationError<E>> {
+    fn validate(&mut self, path: &Path) -> Result<BuildId, RuntimePublicationError<E>> {
         self.verify_root_binding()?;
         let result =
             (self.validator)(path).map_err(|source| RuntimePublicationError::Validation {
@@ -1153,7 +1145,7 @@ where
     fn switch_current(
         &self,
         transaction: &PublicationTransaction,
-        generation: &RuntimeGenerationId,
+        generation: &BuildId,
     ) -> Result<(), RuntimePublicationStoreError> {
         transaction.verify_binding()?;
 
@@ -1225,7 +1217,7 @@ where
         ))
     }
 
-    fn generation_path(&self, generation: &RuntimeGenerationId) -> PathBuf {
+    fn generation_path(&self, generation: &BuildId) -> PathBuf {
         self.root
             .join(GENERATIONS_DIRECTORY)
             .join(generation.as_str())
@@ -1233,7 +1225,7 @@ where
 
     fn verify_stage_ownership(
         &self,
-        stage: &RuntimeGenerationStage,
+        stage: &BuildStage,
     ) -> Result<(), RuntimePublicationStoreError> {
         let expected_parent = self.root.join(STAGING_DIRECTORY);
 
@@ -1314,7 +1306,7 @@ where
 
 /// A store-owned runtime staging directory.
 #[derive(Debug)]
-pub struct RuntimeGenerationStage {
+pub struct BuildStage {
     directory: Dir,
     parent: Dir,
     name: OsString,
@@ -1323,7 +1315,7 @@ pub struct RuntimeGenerationStage {
     owned: bool,
 }
 
-impl RuntimeGenerationStage {
+impl BuildStage {
     /// Returns the directory where the caller writes the complete runtime tree.
     pub fn path(&self) -> &Path {
         &self.path
@@ -1344,7 +1336,7 @@ impl RuntimeGenerationStage {
     }
 }
 
-impl Drop for RuntimeGenerationStage {
+impl Drop for BuildStage {
     fn drop(&mut self) {
         if self.owned
             && let Ok(directory) = self.directory.try_clone()
@@ -1381,19 +1373,19 @@ impl PublicationIntent {
 /// The `current` pointer read as text, without validating its generation.
 enum CurrentPointer {
     Absent,
-    Names(RuntimeGenerationId),
+    Names(BuildId),
     Unusable(String),
 }
 
 impl CurrentPointer {
-    fn generation(&self) -> Option<&RuntimeGenerationId> {
+    fn generation(&self) -> Option<&BuildId> {
         match self {
             Self::Names(generation) => Some(generation),
             Self::Absent | Self::Unusable(_) => None,
         }
     }
 
-    fn names(&self, generation: &RuntimeGenerationId) -> bool {
+    fn names(&self, generation: &BuildId) -> bool {
         self.generation() == Some(generation)
     }
 }
@@ -1458,7 +1450,7 @@ fn read_current_link(root: &Dir) -> io::Result<PathBuf> {
     }
 }
 
-/// A generation activated by [`RuntimeGenerationPublisher::select_existing`].
+/// A generation activated by [`BuildPublisher::select_existing`].
 struct Selection {
     previous: CurrentPointer,
     switched: bool,
@@ -1467,7 +1459,7 @@ struct Selection {
 /// Why a selection did not happen.
 enum SelectionFailure<E> {
     Publication(RuntimePublicationError<E>),
-    IdentityMismatch { actual: RuntimeGenerationId },
+    IdentityMismatch { actual: BuildId },
 }
 
 impl<E> From<RuntimePublicationStoreError> for SelectionFailure<E> {
@@ -1684,7 +1676,7 @@ impl PublicationIntentBinding {
 fn parse_current_target(
     pointer: &Path,
     target: &Path,
-) -> Result<RuntimeGenerationId, RuntimePublicationStoreError> {
+) -> Result<BuildId, RuntimePublicationStoreError> {
     let components = target.components().collect::<Vec<_>>();
 
     if components.len() != 2 || components[0] != Component::Normal(GENERATIONS_DIRECTORY.as_ref()) {
@@ -1700,12 +1692,11 @@ fn parse_current_target(
     }
     .ok_or_else(|| unsafe_path(pointer, "current generation identity must be UTF-8"))?;
 
-    RuntimeGenerationId::parse(value.to_owned())
-        .map_err(|error| unsafe_path(pointer, error.to_string()))
+    BuildId::parse(value.to_owned()).map_err(|error| unsafe_path(pointer, error.to_string()))
 }
 
 struct CurrentGenerationBinding {
-    generation: RuntimeGenerationId,
+    generation: BuildId,
     generation_directory: Dir,
     generation_identity: FileSnapshot,
     generation_path: PathBuf,

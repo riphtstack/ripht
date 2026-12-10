@@ -44,6 +44,10 @@ pub enum Error {
     #[cfg(all(feature = "app", feature = "native-functions"))]
     #[error("{0}")]
     Native(#[from] crate::NativeFunctionError),
+    /// PHP source could not be indexed.
+    #[cfg(feature = "ast")]
+    #[error("{0}")]
+    Source(#[from] ripht_php_ast::SourceError),
     /// Another caller currently occupies the non-ZTS PHP engine.
     #[cfg(feature = "run")]
     #[error("another caller is inside the PHP engine")]
@@ -92,10 +96,18 @@ impl Error {
             Self::Environment(_) => "environment.invalid",
             #[cfg(feature = "env")]
             Self::EnvironmentValue(_) => "environment.invalid_value",
-            #[cfg(not(any(feature = "app", feature = "env", feature = "run", feature = "serve")))]
-            _ => unreachable!("no errors can be constructed without facade features"),
+            #[cfg(not(any(
+                feature = "app",
+                feature = "env",
+                feature = "run",
+                feature = "serve",
+                feature = "ast"
+            )))]
+            _ => match *self {},
             #[cfg(all(feature = "app", feature = "native-functions"))]
             Self::Native(_) => "native.registration_failed",
+            #[cfg(feature = "ast")]
+            Self::Source(_) => "source.index_failed",
             #[cfg(feature = "run")]
             Self::ConcurrentEntry => "execution.concurrent_entry",
             #[cfg(feature = "run")]

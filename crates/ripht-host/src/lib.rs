@@ -107,6 +107,11 @@ mod lifecycle;
 pub mod managed_service;
 #[cfg(feature = "http")]
 mod mount;
+#[cfg(all(
+    feature = "runtime-bundle",
+    any(target_os = "macos", target_os = "linux")
+))]
+mod php_build;
 #[cfg(feature = "http")]
 mod php_mime;
 #[cfg(feature = "http")]
@@ -118,11 +123,6 @@ mod request;
 mod resolver;
 #[cfg(feature = "http")]
 mod runtime;
-#[cfg(all(
-    feature = "runtime-bundle",
-    any(target_os = "macos", target_os = "linux")
-))]
-mod runtime_bundle;
 #[cfg(feature = "http")]
 mod server;
 #[cfg(unix)]
@@ -184,6 +184,11 @@ pub use resolver::{
     ServeRequest, ServeResolver, StaticPlan,
 };
 // Named by public signatures here; the types belong to the internal `ripht-php-protocol` crate.
+#[cfg(all(
+    feature = "runtime-bundle",
+    any(target_os = "macos", target_os = "linux")
+))]
+pub use php_build::{PhpBuild, PhpBuildError};
 #[cfg(feature = "http")]
 #[doc(hidden)]
 pub use ripht_php_protocol::{
@@ -201,11 +206,6 @@ pub use ripht_runtime_manifest::{
 };
 #[cfg(feature = "http")]
 pub use runtime::{RuntimeError, WorkerCommand, WorkerRequestControl, serve_router};
-#[cfg(all(
-    feature = "runtime-bundle",
-    any(target_os = "macos", target_os = "linux")
-))]
-pub use runtime_bundle::{RuntimeBundle, RuntimeBundleError};
 #[cfg(feature = "http")]
 pub use server::{RunningServer, ServeError, ServerBuilder};
 #[cfg(feature = "http")]

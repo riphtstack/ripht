@@ -9,9 +9,9 @@ use std::sync::Arc;
 
 use ripht_app::{ApplicationPlan, PlanError, RiphtConfig, WebEntrypoint};
 use ripht_host::{
-    DynamicRequest, HostRouterConfig, PhpRequestPayload, PhpResponseEvent, PoolConfig,
-    ResolverConfig, RouteMount, RuntimeAdapter, RuntimeBundle, RuntimeBundleError, RuntimeError,
-    ServeResolver, TraceSelection, WorkerCount, project_request,
+    DynamicRequest, HostRouterConfig, PhpBuild, PhpBuildError, PhpRequestPayload, PhpResponseEvent,
+    PoolConfig, ResolverConfig, RouteMount, RuntimeAdapter, RuntimeError, ServeResolver,
+    TraceSelection, WorkerCount, project_request,
 };
 use serde::{Deserialize, Serialize};
 
@@ -33,7 +33,7 @@ const DEFAULT_BODY_LIMIT: usize = 128 * 1024 * 1024;
 /// startup; Ripht derives the standard worker initialization from the runtime
 /// bundle.
 #[must_use]
-pub fn serve(application: ApplicationPlan, runtime: RuntimeBundle) -> ServeBuilder {
+pub fn serve(application: ApplicationPlan, runtime: PhpBuild) -> ServeBuilder {
     ServeBuilder::new(ServeApplication::Plan(Box::new(application)), runtime)
 }
 
@@ -46,7 +46,7 @@ pub fn serve(application: ApplicationPlan, runtime: RuntimeBundle) -> ServeBuild
 /// the bundle's own identity is the one workers must announce. Everything else
 /// matches [`serve`], including the standard worker initialization.
 #[must_use]
-pub fn serve_directory(root: impl Into<PathBuf>, runtime: RuntimeBundle) -> ServeBuilder {
+pub fn serve_directory(root: impl Into<PathBuf>, runtime: PhpBuild) -> ServeBuilder {
     ServeBuilder::new(ServeApplication::Directory(root.into()), runtime)
 }
 
@@ -68,7 +68,7 @@ impl ServeApplication {
 /// Progressive configuration for one PHP HTTP server.
 pub struct ServeBuilder {
     application: ServeApplication,
-    runtime: RuntimeBundle,
+    runtime: PhpBuild,
     address: Option<SocketAddr>,
     pool: PoolConfig,
     resolver: Option<ResolverConfig>,
@@ -82,7 +82,7 @@ pub struct ServeBuilder {
 }
 
 impl ServeBuilder {
-    fn new(application: ServeApplication, runtime: RuntimeBundle) -> Self {
+    fn new(application: ServeApplication, runtime: PhpBuild) -> Self {
         Self {
             application,
             runtime,
@@ -287,7 +287,7 @@ pub fn run_application_worker_with(
     let function_tracing = take_worker_markers()?;
 
     ripht_php_worker::PhpWorker::new(|init: ApplicationWorkerInit| {
-        let bundle = RuntimeBundle::load(init.runtime_root())?;
+        let bundle = PhpBuild::open(init.runtime_root())?;
         PhpVersionMismatch::check(bundle.metadata().php_version())?;
         let current = std::env::current_exe()?.canonicalize()?;
         let expected = bundle
@@ -387,7 +387,7 @@ pub fn run_application_worker_in_with_php_binary(
     let function_tracing = take_worker_markers()?;
 
     let worker = ripht_php_worker::PhpWorker::new(move |init: ApplicationWorkerInit| {
-        let bundle = RuntimeBundle::load(init.runtime_root())?;
+        let bundle = PhpBuild::open(init.runtime_root())?;
         PhpVersionMismatch::check(bundle.metadata().php_version())?;
         let current = std::env::current_exe()?.canonicalize()?;
         let expected = bundle
@@ -637,7 +637,7 @@ impl RuntimeAdapter<DynamicRequest> for DevelopmentPhpAdapter {
 /// [`is_worker_process`] and before [`run_application_worker_in`].
 #[must_use]
 pub fn is_development_worker() -> bool {
-    crate::is_worker_process() && std::env::var_os(DEVELOPMENT_WORKER_ENV).is_some()
+    is_worker_process() && std::env::var_os(DEVELOPMENT_WORKER_ENV).is_some()
 }
 
 /// Runs a [`DevelopmentServer`] worker inside an entered
@@ -1064,7 +1064,7 @@ impl Error for PhpVersionMismatch {}
 
 fn validate_runtime_identity(
     application: &ApplicationPlan,
-    runtime: &RuntimeBundle,
+    runtime: &PhpBuild,
 ) -> Result<(), ServeError> {
     let expected = application.runtime();
     let actual = runtime.metadata();
@@ -1102,7 +1102,7 @@ fn validate_runtime_identity_values(
 
 fn worker_commands(
     application: &ServeApplication,
-    runtime: &RuntimeBundle,
+    runtime: &PhpBuild,
     pool: &PoolConfig,
     extension_fingerprint: &str,
     function_tracing: bool,
@@ -1240,9 +1240,9 @@ impl ServeError {
         )
     }
 
-    fn runtime_bundle(error: ripht_host::RuntimeBundleError) -> Self {
+    fn runtime_bundle(error: ripht_host::PhpBuildError) -> Self {
         Self::with_source(
-            ServeErrorKind::RuntimeBundle,
+            ServeErrorKind::PhpBuild,
             format!("preparing the runtime bundle worker: {error}"),
             error,
         )
@@ -1312,7 +1312,7 @@ pub enum ServeErrorKind {
     /// The application resolver could not be built.
     Resolver,
     /// The validated runtime bundle could not produce a worker command.
-    RuntimeBundle,
+    PhpBuild,
     /// Available parallelism could not be read for an automatic pool.
     AvailableParallelism,
     /// The generic host startup or lifecycle transaction failed.
@@ -1328,7 +1328,7 @@ impl ServeErrorKind {
     #[must_use]
     pub fn is_worker_command_failure(self) -> bool {
         match self {
-            Self::RuntimeBundle | Self::RuntimePathNotUtf8 => true,
+            Self::PhpBuild | Self::RuntimePathNotUtf8 => true,
             Self::MissingBindAddress
             | Self::Address
             | Self::WorkerNotReady
@@ -1450,7 +1450,7 @@ impl Error for ApplicationWorkerError {
 
 #[derive(Debug)]
 enum ApplicationWorkerBootstrapError {
-    RuntimeBundle(RuntimeBundleError),
+    PhpBuild(PhpBuildError),
     PhpVersion(PhpVersionMismatch),
     Io(std::io::Error),
     RuntimeIdentity(ripht_php_worker::WorkerRuntimeIdentityError),
@@ -1473,7 +1473,7 @@ enum ApplicationWorkerBootstrapError {
 impl fmt::Display for ApplicationWorkerBootstrapError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::RuntimeBundle(error) => {
+            Self::PhpBuild(error) => {
                 write!(formatter, "validating the runtime bundle: {error}")
             }
             Self::PhpVersion(error) => error.fmt(formatter),
@@ -1504,7 +1504,7 @@ impl fmt::Display for ApplicationWorkerBootstrapError {
 impl Error for ApplicationWorkerBootstrapError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::RuntimeBundle(error) => Some(error),
+            Self::PhpBuild(error) => Some(error),
             Self::PhpVersion(error) => Some(error),
             Self::Io(error) => Some(error),
             Self::RuntimeIdentity(error) => Some(error),
@@ -1523,9 +1523,9 @@ impl Error for ApplicationWorkerBootstrapError {
     }
 }
 
-impl From<RuntimeBundleError> for ApplicationWorkerBootstrapError {
-    fn from(error: RuntimeBundleError) -> Self {
-        Self::RuntimeBundle(error)
+impl From<PhpBuildError> for ApplicationWorkerBootstrapError {
+    fn from(error: PhpBuildError) -> Self {
+        Self::PhpBuild(error)
     }
 }
 
@@ -1700,7 +1700,7 @@ mod tests {
             (ServeErrorKind::PhpVersionMismatch, false),
             (ServeErrorKind::RuntimePathNotUtf8, true),
             (ServeErrorKind::Resolver, false),
-            (ServeErrorKind::RuntimeBundle, true),
+            (ServeErrorKind::PhpBuild, true),
             (ServeErrorKind::AvailableParallelism, false),
             (ServeErrorKind::Host, false),
             (ServeErrorKind::Extensions, false),

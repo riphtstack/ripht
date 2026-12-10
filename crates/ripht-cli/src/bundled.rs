@@ -2,9 +2,9 @@ use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use ripht::advanced::build::{GenerationLease, RuntimeStore};
-use ripht::advanced::runtime::RuntimeBundle;
-use ripht::build::RuntimeBuildName;
+use ripht::advanced::build::{BuildLease, BuildStore};
+use ripht::advanced::runtime::PhpBuild;
+use ripht::build::BuildName;
 use ripht::config::RiphtConfig;
 use sha2::{Digest, Sha256};
 
@@ -15,7 +15,7 @@ pub(crate) fn install(
     executable: &Path,
     config: &RiphtConfig,
     announce: bool,
-) -> Result<Option<GenerationLease>, Box<Problem>> {
+) -> Result<Option<BuildLease>, Box<Problem>> {
     let Some(runtime) = locate(executable)? else {
         return Ok(None);
     };
@@ -27,7 +27,7 @@ pub(crate) fn install(
         return Ok(None);
     }
 
-    let store = RuntimeStore::open(&path, |path: &Path| RuntimeBundle::load(path).map(drop))
+    let store = BuildStore::open(&path, |path: &Path| PhpBuild::open(path).map(drop))
         .map_err(|error| failure(&error))?;
     if let Some(lease) = store
         .lease_default_worker()
@@ -37,7 +37,7 @@ pub(crate) fn install(
     }
     verify(executable, &runtime)?;
     let version = ripht::execution::PHP_VERSION;
-    let name = RuntimeBuildName::parse(version).map_err(|error| failure(&error))?;
+    let name = BuildName::parse(version).map_err(|error| failure(&error))?;
     if announce {
         let _ = writeln!(
             io::stderr().lock(),
@@ -48,13 +48,13 @@ pub(crate) fn install(
         .install(&runtime, None)
         .map_err(|error| failure(&error))?;
     let lease = store
-        .lease_worker(&outcome.generation)
+        .lease_worker(&outcome.build_id)
         .map_err(|error| failure(&error))?;
     store
-        .name_generation(&name, lease.generation())
+        .name_build(&name, lease.build_id())
         .map_err(|error| failure(&error))?;
     if store
-        .select_named_if_unset(&name, lease.generation())
+        .select_named_if_unset(&name, lease.build_id())
         .map_err(|error| failure(&error))?
     {
         if announce {
@@ -86,7 +86,7 @@ pub(crate) fn locate(executable: &Path) -> Result<Option<PathBuf>, Box<Problem>>
 }
 
 pub(crate) fn verify(executable: &Path, runtime: &Path) -> Result<String, Box<Problem>> {
-    let bundle = RuntimeBundle::load(runtime).map_err(|error| failure(&error))?;
+    let bundle = PhpBuild::open(runtime).map_err(|error| failure(&error))?;
     let metadata = bundle.metadata();
     let digest = executable_digest(executable).map_err(|error| failure(&error))?;
     if metadata.php_version() != ripht::execution::PHP_VERSION

@@ -6,12 +6,12 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use ripht_build::{
-    BuildSapi, PackageSourcePolicy, RuntimeActivationMode, RuntimeGenerationId,
-    RuntimeGenerationStore, RuntimePublicationDisposition, RuntimePublicationError,
-    RuntimePublicationStoreError, RuntimeRecipe, StaticPhpCliPlatformInputs, StaticPhpCliProvider,
+    BuildId, BuildPublicationStore, BuildSapi, PackageSourcePolicy, RuntimeActivationMode,
+    RuntimePublicationDisposition, RuntimePublicationError, RuntimePublicationStoreError,
+    RuntimeRecipe, StaticPhpCliPlatformInputs, StaticPhpCliProvider,
     ingest_static_php_cli_licenses, materialize_static_php_cli_prefix, read_static_php_cli_output,
 };
-use ripht_host::RuntimeBundle;
+use ripht_host::PhpBuild;
 use ripht_runtime_manifest::{
     ExtensionInputs, ProviderPin, REQUIRED_PHP_HEADERS, RuntimeArtifactDigests, RuntimeArtifacts,
     RuntimeProfileMetadata, RuntimeProvenance, RuntimeSapi, RuntimeTargetTriple, ThreadModel,
@@ -316,12 +316,12 @@ struct BuildEvidence {
 fn complete_runtime_build_is_the_only_generation_that_becomes_current() {
     let fixture = BuildFixture::new();
     let store_root = fixture.root.path().join("runtime-store");
-    let store = RuntimeGenerationStore::open(&store_root).unwrap();
+    let store = BuildPublicationStore::open(&store_root).unwrap();
     let mut publisher = store.try_publisher(validate_generation).unwrap();
     let stage = publisher.create_stage().unwrap();
     let evidence = fixture.construct_generation(stage.path());
 
-    let staged_bundle = RuntimeBundle::load(stage.path()).unwrap();
+    let staged_bundle = PhpBuild::open(stage.path()).unwrap();
     assert_eq!(
         staged_bundle.metadata().build_lock_sha256(),
         evidence.build_lock_sha256,
@@ -340,16 +340,16 @@ fn complete_runtime_build_is_the_only_generation_that_becomes_current() {
     );
     assert_eq!(
         publisher.current().unwrap().as_ref(),
-        Some(&outcome.generation)
+        Some(&outcome.build_id)
     );
 
-    let current = RuntimeBundle::load_current(&store_root).unwrap();
+    let current = PhpBuild::current(&store_root).unwrap();
     assert_eq!(current.metadata(), staged_bundle.metadata());
     assert_eq!(
         current.root(),
         store_root
             .join("generations")
-            .join(outcome.generation.as_str())
+            .join(outcome.build_id.as_str())
             .canonicalize()
             .unwrap(),
     );
@@ -365,7 +365,7 @@ fn complete_runtime_build_is_the_only_generation_that_becomes_current() {
     assert!(!interrupted_path.exists());
     assert_eq!(
         publisher.current().unwrap().as_ref(),
-        Some(&outcome.generation)
+        Some(&outcome.build_id)
     );
 
     let tampered = publisher.create_stage().unwrap();
@@ -381,10 +381,10 @@ fn complete_runtime_build_is_the_only_generation_that_becomes_current() {
     ));
     assert_eq!(
         publisher.current().unwrap().as_ref(),
-        Some(&outcome.generation)
+        Some(&outcome.build_id)
     );
 
-    let competing_store = RuntimeGenerationStore::open(&store_root).unwrap();
+    let competing_store = BuildPublicationStore::open(&store_root).unwrap();
     assert!(matches!(
         competing_store.try_publisher(validate_generation),
         Err(RuntimePublicationError::Store(
@@ -393,11 +393,11 @@ fn complete_runtime_build_is_the_only_generation_that_becomes_current() {
     ));
 }
 
-fn validate_generation(path: &Path) -> io::Result<RuntimeGenerationId> {
-    RuntimeBundle::load(path)
+fn validate_generation(path: &Path) -> io::Result<BuildId> {
+    PhpBuild::open(path)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
 
-    RuntimeGenerationId::parse(hash_tree(path)?)
+    BuildId::parse(hash_tree(path)?)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))
 }
 

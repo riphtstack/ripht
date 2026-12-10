@@ -10,10 +10,10 @@ use serde::Serialize;
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use ripht::advanced::build::{
-    RuntimeAssemblyError, RuntimeBuildError, RuntimePublicationStoreError, RuntimeStoreError,
+    BuildStoreError, RuntimeAssemblyError, RuntimeBuildError, RuntimePublicationStoreError,
 };
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-use ripht::advanced::runtime::RuntimeBundleError;
+use ripht::advanced::runtime::PhpBuildError;
 use ripht::config::{ConfigError, ConfigKey};
 
 use crate::Cli;
@@ -22,9 +22,9 @@ use crate::Cli;
 const LIBRARY_CODES: &[&[&str]] = &[
     ConfigError::ALL_CODES,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    RuntimeBundleError::ALL_CODES,
+    PhpBuildError::ALL_CODES,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    RuntimeStoreError::<RuntimeBundleError>::ALL_CODES,
+    BuildStoreError::<PhpBuildError>::ALL_CODES,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     RuntimeAssemblyError::ALL_CODES,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -93,16 +93,16 @@ fn library_code(error: &(dyn Error + 'static)) -> Option<&'static str> {
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
-        if let Some(error) = error.downcast_ref::<RuntimeBundleError>() {
+        if let Some(error) = error.downcast_ref::<PhpBuildError>() {
             return Some(error.code());
         }
-        if let Some(error) = error.downcast_ref::<RuntimeStoreError<RuntimeBundleError>>() {
+        if let Some(error) = error.downcast_ref::<BuildStoreError<PhpBuildError>>() {
             return Some(error.code());
         }
         if let Some(error) = error.downcast_ref::<RuntimeAssemblyError>() {
             return Some(error.code());
         }
-        if let Some(error) = error.downcast_ref::<RuntimeBuildError<RuntimeBundleError>>() {
+        if let Some(error) = error.downcast_ref::<RuntimeBuildError<PhpBuildError>>() {
             return Some(error.code());
         }
         if let Some(error) = error.downcast_ref::<RuntimePublicationStoreError>() {
@@ -340,20 +340,20 @@ impl Problem {
             problem = config_problem(error, problem);
         }
         #[cfg(any(target_os = "macos", target_os = "linux"))]
-        if let Some(error) = error.downcast_ref::<RuntimeStoreError<RuntimeBundleError>>() {
+        if let Some(error) = error.downcast_ref::<BuildStoreError<PhpBuildError>>() {
             problem = Self::store(error);
         }
         #[cfg(any(target_os = "macos", target_os = "linux"))]
-        if let Some(bundle) = error.downcast_ref::<RuntimeBundleError>() {
+        if let Some(bundle) = error.downcast_ref::<PhpBuildError>() {
             match bundle {
-                RuntimeBundleError::Io { path, source } => {
+                PhpBuildError::Io { path, source } => {
                     problem = Self::io(
                         code,
                         format!("Ripht couldn't read '{}'.", path.display()),
                         source,
                     );
                 }
-                RuntimeBundleError::Lease(source) => {
+                PhpBuildError::Lease(source) => {
                     problem = Self::store(source).with_code(code);
                 }
                 _ => {}
@@ -392,28 +392,26 @@ impl Problem {
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    pub(crate) fn store<E: Error + 'static>(error: &RuntimeStoreError<E>) -> Self {
+    pub(crate) fn store<E: Error + 'static>(error: &BuildStoreError<E>) -> Self {
         let code = error.code();
         let problem = Self::reported(
             code,
             catalog_message(code).expect("registered PHP build error"),
         );
         let problem = match error {
-            RuntimeStoreError::BuildNotFound { name } => {
+            BuildStoreError::BuildNotFound { name } => {
                 Self::reported(code, format!("PHP build '{name}' is not installed."))
                     .next(["ripht", "builds"])
             }
-            RuntimeStoreError::NoCurrentGeneration
-            | RuntimeStoreError::CurrentUnusable { .. }
-            | RuntimeStoreError::GenerationMissing { .. } => problem.next(["ripht", "builds"]),
-            RuntimeStoreError::BuildChanged { name } => {
-                problem.next(["ripht", "use", name.as_str()])
-            }
-            RuntimeStoreError::BuildIsDefault { .. } => problem.next(["ripht", "use", "--global"]),
-            RuntimeStoreError::Storage(RuntimePublicationStoreError::Io { source, .. }) => {
+            BuildStoreError::NoCurrentBuild
+            | BuildStoreError::CurrentUnusable { .. }
+            | BuildStoreError::BuildMissing { .. } => problem.next(["ripht", "builds"]),
+            BuildStoreError::BuildChanged { name } => problem.next(["ripht", "use", name.as_str()]),
+            BuildStoreError::BuildIsDefault { .. } => problem.next(["ripht", "use", "--global"]),
+            BuildStoreError::Storage(RuntimePublicationStoreError::Io { source, .. }) => {
                 problem.external(Source::Os, source)
             }
-            RuntimeStoreError::Validation { source, .. } => {
+            BuildStoreError::Validation { source, .. } => {
                 Self::from_library(source).map_or(problem, |failure| failure.with_code(code))
             }
             _ => problem,
@@ -550,7 +548,7 @@ fn config_problem(error: &ConfigError, mut problem: Problem) -> Problem {
                 ConfigKey::PublicRoot => "the public directory",
                 ConfigKey::FrontController => "the PHP entry script",
                 ConfigKey::PhpBuild => "the PHP build name",
-                ConfigKey::RuntimeStore => "the directory for PHP builds",
+                ConfigKey::BuildStore => "the directory for PHP builds",
                 ConfigKey::Address => "the listening address",
                 ConfigKey::Workers => "the number of PHP workers",
                 ConfigKey::TraceInclude | ConfigKey::TraceExclude => "the trace patterns",

@@ -2,12 +2,11 @@ use std::io;
 use std::path::PathBuf;
 
 use ripht_build::{
-    RuntimeGcKeepReason, RuntimeGcLeftoverOutcome, RuntimeGenerationId,
-    RuntimeGenerationSelectorError, RuntimeGenerationState, RuntimePublicationDisposition,
-    RuntimePublicationStoreError, RuntimeStoreError,
+    BuildId, BuildSelectorError, BuildState, BuildStoreError, RuntimeGcKeepReason,
+    RuntimeGcLeftoverOutcome, RuntimePublicationDisposition, RuntimePublicationStoreError,
 };
 
-type StoreError = RuntimeStoreError<io::Error>;
+type StoreError = BuildStoreError<io::Error>;
 
 fn io_error() -> io::Error {
     io::Error::other("refused")
@@ -17,8 +16,8 @@ fn path() -> PathBuf {
     PathBuf::from("store")
 }
 
-fn generation() -> RuntimeGenerationId {
-    RuntimeGenerationId::parse("a".repeat(64)).unwrap()
+fn generation() -> BuildId {
+    BuildId::parse("a".repeat(64)).unwrap()
 }
 
 fn publication_errors() -> [(RuntimePublicationStoreError, &'static str); 6] {
@@ -66,73 +65,71 @@ fn publication_errors() -> [(RuntimePublicationStoreError, &'static str); 6] {
 fn store_errors() -> Vec<(StoreError, &'static str)> {
     let mut errors = vec![
         (
-            RuntimeStoreError::Storage(RuntimePublicationStoreError::PublisherBusy {
-                root: path(),
-            }),
+            BuildStoreError::Storage(RuntimePublicationStoreError::PublisherBusy { root: path() }),
             "store_busy",
         ),
         (
-            RuntimeStoreError::Storage(RuntimePublicationStoreError::UnsupportedPlatform),
+            BuildStoreError::Storage(RuntimePublicationStoreError::UnsupportedPlatform),
             "store_failed",
         ),
         (
-            RuntimeStoreError::Validation {
+            BuildStoreError::Validation {
                 path: path(),
                 source: io_error(),
             },
             "runtime_invalid",
         ),
         (
-            RuntimeStoreError::Digest(RuntimeGenerationId::parse("x").unwrap_err()),
+            BuildStoreError::Digest(BuildId::parse("x").unwrap_err()),
             "runtime_tree_invalid",
         ),
         (
-            RuntimeStoreError::Selector(RuntimeGenerationSelectorError::Length { length: 1 }),
+            BuildStoreError::Selector(BuildSelectorError::Length { length: 1 }),
             "selector_invalid",
         ),
         (
-            RuntimeStoreError::NotFound {
+            BuildStoreError::NotFound {
                 selector: "aaaaaaaaaaaa".to_owned(),
             },
             "runtime_not_found",
         ),
         (
-            RuntimeStoreError::Ambiguous {
+            BuildStoreError::Ambiguous {
                 selector: "aaaaaaaaaaaa".to_owned(),
                 candidates: vec![generation()],
             },
             "selector_ambiguous",
         ),
         (
-            RuntimeStoreError::GenerationMissing {
+            BuildStoreError::BuildMissing {
                 generation: generation(),
             },
             "runtime_not_found",
         ),
         (
-            RuntimeStoreError::GenerationNotReady {
+            BuildStoreError::BuildNotReady {
                 generation: generation(),
-                state: RuntimeGenerationState::Publishing,
+                state: BuildState::Publishing,
             },
             "runtime_not_ready",
         ),
         (
-            RuntimeStoreError::IdentityMismatch {
+            BuildStoreError::IdentityMismatch {
                 generation: generation(),
                 actual: generation(),
             },
             "runtime_identity_mismatch",
         ),
-        (RuntimeStoreError::NoCurrentGeneration, "current_unusable"),
+        (BuildStoreError::NoCurrentBuild, "current_unusable"),
         (
-            RuntimeStoreError::CurrentUnusable {
+            BuildStoreError::CurrentUnusable {
                 reason: "dangling".to_owned(),
             },
             "current_unusable",
         ),
-        (RuntimeStoreError::LeaseContended, "store_busy"),
+        (BuildStoreError::LeaseContended, "store_busy"),
         (
-            RuntimeStoreError::NetworkFilesystem {
+            BuildStoreError::NetworkFilesystem {
                 path: path(),
                 filesystem: "nfs".to_owned(),
             },
@@ -142,7 +139,7 @@ fn store_errors() -> Vec<(StoreError, &'static str)> {
 
     #[cfg(unix)]
     errors.push((
-        RuntimeStoreError::Identity {
+        BuildStoreError::Identity {
             path: path(),
             source: ripht_build::TreeIdentityError::UnsafeRoot { path: path() },
         },
@@ -168,18 +165,18 @@ fn store_errors_have_stable_codes() {
 
 #[test]
 fn generation_states_have_stable_codes() {
-    let damaged = RuntimeGenerationState::Damaged {
+    let damaged = BuildState::Damaged {
         reason: "symlink".to_owned(),
     };
 
-    assert_eq!(RuntimeGenerationState::Ready.code(), "ready");
-    assert_eq!(RuntimeGenerationState::Publishing.code(), "publishing");
+    assert_eq!(BuildState::Ready.code(), "ready");
+    assert_eq!(BuildState::Publishing.code(), "publishing");
     assert_eq!(damaged.code(), "damaged");
-    assert!(RuntimeGenerationState::Ready.is_ready());
-    assert!(!RuntimeGenerationState::Publishing.is_ready());
+    assert!(BuildState::Ready.is_ready());
+    assert!(!BuildState::Publishing.is_ready());
     assert!(!damaged.is_ready());
-    assert_eq!(RuntimeGenerationState::Ready.reason(), None);
-    assert_eq!(RuntimeGenerationState::Publishing.reason(), None);
+    assert_eq!(BuildState::Ready.reason(), None);
+    assert_eq!(BuildState::Publishing.reason(), None);
     assert_eq!(damaged.reason(), Some("symlink"));
 }
 

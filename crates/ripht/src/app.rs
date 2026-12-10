@@ -17,10 +17,18 @@ mod request;
 #[cfg(feature = "run")]
 pub use request::{AppCommand, AppRequestError, AppWebRequest};
 
+#[cfg(all(feature = "ast", any(target_os = "linux", target_os = "macos")))]
+mod index;
+
+#[cfg(all(feature = "ast", any(target_os = "linux", target_os = "macos")))]
+pub use index::IndexRefresh;
+
 /// A discovered PHP application and its request environment.
 #[derive(Clone, Debug)]
 pub struct App {
     project: ripht_app::App,
+    #[cfg(all(feature = "ast", any(target_os = "linux", target_os = "macos")))]
+    source: std::sync::Arc<std::sync::OnceLock<crate::SourceEngine>>,
     pub(crate) config: Option<RiphtConfig>,
     #[cfg(feature = "run")]
     pub(crate) environment: Option<Environment>,
@@ -33,6 +41,8 @@ impl App {
     pub fn discover(path: impl AsRef<Path>) -> Result<Self, DiscoveryError> {
         Ok(Self {
             project: ripht_app::App::discover(path)?,
+            #[cfg(all(feature = "ast", any(target_os = "linux", target_os = "macos")))]
+            source: Default::default(),
             config: None,
             #[cfg(feature = "run")]
             environment: None,

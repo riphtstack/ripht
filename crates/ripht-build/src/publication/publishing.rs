@@ -1,4 +1,4 @@
-//! The publisher-backed operations of [`RuntimeStore`](super::store::RuntimeStore):
+//! The publisher-backed operations of [`BuildStore`](super::store::BuildStore):
 //! installation and selection.
 //!
 //! Both run the generation publisher and its transaction machinery. The store
@@ -16,13 +16,13 @@ use std::path::Path;
 use crate::tree_identity::{TreeIdentityError, copy_tree, tree_sha256};
 
 use super::store::{
-    IDENTITY_LIMITS, RuntimeBuildName, RuntimeGenerationSelector, RuntimeGenerationState,
-    RuntimeSelectDisposition, RuntimeSelectOutcome, RuntimeStoreError,
+    BuildName, BuildSelector, BuildState, BuildStoreError, IDENTITY_LIMITS,
+    RuntimeSelectDisposition, RuntimeSelectOutcome,
 };
 use super::{
-    Acquisition, GENERATIONS_DIRECTORY, LockWait, RuntimeActivationMode, RuntimeGenerationId,
-    RuntimeGenerationIdError, RuntimeGenerationStore, RuntimePublicationError,
-    RuntimePublicationOutcome, SelectionFailure, open_child_directory,
+    Acquisition, BuildId, BuildIdError, BuildPublicationStore, GENERATIONS_DIRECTORY, LockWait,
+    RuntimeActivationMode, RuntimePublicationError, RuntimePublicationOutcome, SelectionFailure,
+    open_child_directory,
 };
 use super::{named, reader};
 
@@ -35,13 +35,13 @@ pub(super) enum StoreValidation<E> {
     Identity(TreeIdentityError),
 
     /// The digest was not a generation id.
-    Digest(RuntimeGenerationIdError),
+    Digest(BuildIdError),
 }
 
 /// The publisher validator for a store: structure, then canonical digest.
 pub(super) fn identity_validator<V, E>(
     validator: &V,
-) -> impl FnMut(&Path) -> Result<RuntimeGenerationId, StoreValidation<E>> + '_
+) -> impl FnMut(&Path) -> Result<BuildId, StoreValidation<E>> + '_
 where
     V: Fn(&Path) -> Result<(), E>,
 {
@@ -50,20 +50,20 @@ where
 
         let digest = tree_sha256(path, &IDENTITY_LIMITS).map_err(StoreValidation::Identity)?;
 
-        RuntimeGenerationId::parse(digest).map_err(StoreValidation::Digest)
+        BuildId::parse(digest).map_err(StoreValidation::Digest)
     }
 }
 
 /// Restores the caller's error type from a publisher failure.
 pub(super) fn publication_error<E>(
     error: RuntimePublicationError<StoreValidation<E>>,
-) -> RuntimeStoreError<E> {
+) -> BuildStoreError<E> {
     match error {
-        RuntimePublicationError::Store(error) => RuntimeStoreError::Storage(error),
+        RuntimePublicationError::Store(error) => BuildStoreError::Storage(error),
         RuntimePublicationError::Validation { path, source } => match source {
-            StoreValidation::Structure(source) => RuntimeStoreError::Validation { path, source },
-            StoreValidation::Identity(source) => RuntimeStoreError::Identity { path, source },
-            StoreValidation::Digest(error) => RuntimeStoreError::Digest(error),
+            StoreValidation::Structure(source) => BuildStoreError::Validation { path, source },
+            StoreValidation::Identity(source) => BuildStoreError::Identity { path, source },
+            StoreValidation::Digest(error) => BuildStoreError::Digest(error),
         },
     }
 }
@@ -74,7 +74,7 @@ pub(super) fn install<V, E>(
     validator: &V,
     source: &Path,
     activation: Option<RuntimeActivationMode>,
-) -> Result<RuntimePublicationOutcome, RuntimeStoreError<E>>
+) -> Result<RuntimePublicationOutcome, BuildStoreError<E>>
 where
     V: Fn(&Path) -> Result<(), E>,
 {
@@ -86,15 +86,15 @@ pub(super) fn install_with_name<V, E>(
     validator: &V,
     source: &Path,
     activation: Option<RuntimeActivationMode>,
-    name: Option<&RuntimeBuildName>,
-) -> Result<RuntimePublicationOutcome, RuntimeStoreError<E>>
+    name: Option<&BuildName>,
+) -> Result<RuntimePublicationOutcome, BuildStoreError<E>>
 where
     V: Fn(&Path) -> Result<(), E>,
 {
     if let Some(name) = name {
         named::require_concrete_name(name)?;
     }
-    let store = RuntimeGenerationStore::open(root)?;
+    let store = BuildPublicationStore::open(root)?;
     let acquisition = match activation {
         Some(_) => Acquisition::Strict,
         None => Acquisition::Lenient,
@@ -112,7 +112,7 @@ where
     let mut names = if let Some(name) = name {
         let names = named::read_names(&publisher.root, &publisher.directory)?;
         if names.contains_key(name) {
-            return Err(RuntimeStoreError::BuildNameTaken { name: name.clone() });
+            return Err(BuildStoreError::BuildNameTaken { name: name.clone() });
         }
         Some(names)
     } else {
@@ -121,7 +121,7 @@ where
     let stage = publisher.create_stage()?;
 
     copy_tree(source, stage.path(), &IDENTITY_LIMITS).map_err(|error| {
-        RuntimeStoreError::Identity {
+        BuildStoreError::Identity {
             path: source.to_path_buf(),
             source: error,
         }
@@ -136,7 +136,7 @@ where
     }
     .map_err(publication_error)?;
     if let (Some(name), Some(names)) = (name, &mut names) {
-        names.insert(name.clone(), outcome.generation.clone());
+        names.insert(name.clone(), outcome.build_id.clone());
         named::write_under_publisher(&publisher, names)?;
     }
     Ok(outcome)
@@ -146,20 +146,20 @@ where
 pub(super) fn select<V, E>(
     root: &Path,
     validator: &V,
-    selector: &RuntimeGenerationSelector,
-) -> Result<RuntimeSelectOutcome, RuntimeStoreError<E>>
+    selector: &BuildSelector,
+) -> Result<RuntimeSelectOutcome, BuildStoreError<E>>
 where
     V: Fn(&Path) -> Result<(), E>,
     E: fmt::Display,
 {
-    let not_found = || RuntimeStoreError::NotFound {
+    let not_found = || BuildStoreError::NotFound {
         selector: selector.to_string(),
     };
     let Some(root_dir) = reader::open_root(root)? else {
         return Err(not_found());
     };
     let generation = reader::resolve(&reader::generation_ids(&root_dir, root)?, selector)?;
-    let store = RuntimeGenerationStore::open(root)?;
+    let store = BuildPublicationStore::open(root)?;
     // `select` runs the same `try_publisher_with` machinery as `install` and
     // gets the same bounded backoff, for the same reason: two callers racing
     // to activate the same generation should converge on one `Switched` and
@@ -180,14 +180,14 @@ where
         generation.as_str().as_ref(),
         &generations_path.join(generation.as_str()),
     )? {
-        None => return Err(RuntimeStoreError::GenerationMissing { generation }),
-        Some(RuntimeGenerationState::Ready) => {}
-        Some(state) => return Err(RuntimeStoreError::GenerationNotReady { generation, state }),
+        None => return Err(BuildStoreError::BuildMissing { generation }),
+        Some(BuildState::Ready) => {}
+        Some(state) => return Err(BuildStoreError::BuildNotReady { generation, state }),
     }
 
     match publisher.select_existing(&generation) {
         Ok(selection) => Ok(RuntimeSelectOutcome {
-            generation,
+            build_id: generation,
             previous: reader::textual_pointer_view(&selection.previous),
             disposition: if selection.switched {
                 RuntimeSelectDisposition::Switched
@@ -197,7 +197,7 @@ where
         }),
         Err(SelectionFailure::Publication(error)) => Err(publication_error(error)),
         Err(SelectionFailure::IdentityMismatch { actual }) => {
-            Err(RuntimeStoreError::IdentityMismatch { generation, actual })
+            Err(BuildStoreError::IdentityMismatch { generation, actual })
         }
     }
 }

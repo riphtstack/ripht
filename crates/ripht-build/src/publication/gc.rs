@@ -36,14 +36,13 @@ use super::reader::{
     read_pointer_view,
 };
 use super::store::{
-    RuntimeCurrentPointer, RuntimeGcKeepReason, RuntimeGcKept, RuntimeGcLeftover,
-    RuntimeGcLeftoverOutcome, RuntimeGcOptions, RuntimeGcReport, RuntimeGenerationState,
-    RuntimeStoreError,
+    BuildState, BuildStoreError, CurrentBuild, RuntimeGcKeepReason, RuntimeGcKept,
+    RuntimeGcLeftover, RuntimeGcLeftoverOutcome, RuntimeGcOptions, RuntimeGcReport,
 };
 use super::{
-    Acquisition, CurrentPointer, GENERATIONS_DIRECTORY, LockWait, RuntimeGenerationId,
-    RuntimeGenerationStore, RuntimePublicationStoreError, io_error, open_child_directory,
-    read_directory_names, sync_cap_directory, unsafe_path, verify_opened_directory,
+    Acquisition, BuildId, BuildPublicationStore, CurrentPointer, GENERATIONS_DIRECTORY, LockWait,
+    RuntimePublicationStoreError, io_error, open_child_directory, read_directory_names,
+    sync_cap_directory, unsafe_path, verify_opened_directory,
 };
 
 /// The deepest directory nesting collection will thaw and delete.
@@ -72,7 +71,7 @@ pub(super) fn collect<V, E>(
     root: &Path,
     validator: &V,
     options: RuntimeGcOptions,
-) -> Result<RuntimeGcReport, RuntimeStoreError<E>>
+) -> Result<RuntimeGcReport, BuildStoreError<E>>
 where
     V: Fn(&Path) -> Result<(), E>,
 {
@@ -86,14 +85,14 @@ pub(super) fn collect_with<V, E>(
     validator: &V,
     options: RuntimeGcOptions,
     interrupt: Interrupt<'_>,
-) -> Result<RuntimeGcReport, RuntimeStoreError<E>>
+) -> Result<RuntimeGcReport, BuildStoreError<E>>
 where
     V: Fn(&Path) -> Result<(), E>,
 {
     let Some(root_dir) = open_root(root)? else {
         return Ok(RuntimeGcReport {
             dry_run: options.dry_run,
-            current: RuntimeCurrentPointer::Absent,
+            current: CurrentBuild::Absent,
             retired: Vec::new(),
             kept: Vec::new(),
             leftovers: Vec::new(),
@@ -104,7 +103,7 @@ where
     let publisher = if options.dry_run {
         None
     } else {
-        let store = RuntimeGenerationStore::open(root)?;
+        let store = BuildPublicationStore::open(root)?;
 
         Some(
             store
@@ -124,14 +123,14 @@ where
     let (pointer, current) = read_pointer_view(&root_dir, root)?;
     let protected = match &pointer {
         CurrentPointer::Unusable(reason) => {
-            return Err(RuntimeStoreError::CurrentUnusable {
+            return Err(BuildStoreError::CurrentUnusable {
                 reason: reason.clone(),
             });
         }
         CurrentPointer::Names(generation) => Some(generation.clone()),
         CurrentPointer::Absent => None,
     };
-    let default = read_selection(root, &root_dir)?.map(|selection| selection.generation);
+    let default = read_selection(root, &root_dir)?.map(|selection| selection.build_id);
     let registered = read_names(root, &root_dir)?;
     let named_ids: BTreeSet<_> = registered.values().collect();
     let mut report = RuntimeGcReport {
@@ -181,7 +180,7 @@ where
     for name in &names {
         let Some(id) = name
             .to_str()
-            .and_then(|name| RuntimeGenerationId::parse(name.to_owned()).ok())
+            .and_then(|name| BuildId::parse(name.to_owned()).ok())
         else {
             continue;
         };
@@ -195,7 +194,7 @@ where
         };
         if let Some(reason) = reason {
             report.kept.push(RuntimeGcKept {
-                generation: id,
+                build_id: id,
                 reason,
             });
             continue;
@@ -210,7 +209,7 @@ where
         )? {
             Collection::Retired => report.retired.push(id),
             Collection::Kept(reason) => report.kept.push(RuntimeGcKept {
-                generation: id,
+                build_id: id,
                 reason,
             }),
             Collection::Vanished | Collection::InFlight => {}
@@ -234,7 +233,7 @@ enum Collection {
 fn collect_generation(
     generations: &Dir,
     generations_path: &Path,
-    id: &RuntimeGenerationId,
+    id: &BuildId,
     dry_run: bool,
     interrupt: Interrupt<'_>,
 ) -> Result<Collection, RuntimePublicationStoreError> {
@@ -255,7 +254,7 @@ fn collect_generation(
     if dry_run
         && matches!(
             classify_generation(generations, name, &path)?,
-            Some(RuntimeGenerationState::Publishing)
+            Some(BuildState::Publishing)
         )
     {
         return Ok(Collection::InFlight);
@@ -456,7 +455,7 @@ fn step(
 fn next_retired_name(
     generations: &Dir,
     generations_path: &Path,
-    id: &RuntimeGenerationId,
+    id: &BuildId,
 ) -> Result<OsString, RuntimePublicationStoreError> {
     for sequence in 0_u32..1024 {
         let name = OsString::from(format!("{RETIRED_PREFIX}{id}-{sequence}"));

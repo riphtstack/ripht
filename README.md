@@ -130,7 +130,7 @@ web      public/index.php
 
 Discovery is plain file reading. With `default-features = false, features = ["app"]` you can inspect a project on a machine with no PHP build at all.
 
-When you are ready to serve, `App::into_plan` turns the descriptor into an `ApplicationPlan`: the discovered app plus its environment and the identity of the PHP build that will run it. [Serve the app](#serve-the-app) hands that plan to `ripht::serve`.
+When you are ready to serve, `App::into_plan` turns the descriptor into an `ApplicationPlan`: the discovered app plus its environment and the identity of the PHP build that will run it. [Serve the app](#serve-the-app) hands that plan to `ripht::advanced::serve::serve`.
 
 ## Configuration and environment that reach PHP
 
@@ -304,18 +304,19 @@ use std::time::Duration;
 
 use ripht::Environment;
 use ripht::app::RuntimeIdentity;
-use ripht::{App, PoolConfig, RuntimeBundle, ShutdownRequest, WorkerCount};
+use ripht::{App, PhpBuild, ShutdownRequest};
+use ripht::advanced::serve::{PoolConfig, WorkerCount};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    if ripht::is_worker_process() {
-        ripht::run_application_worker()?;
+    if ripht::advanced::serve::is_worker_process() {
+        ripht::advanced::serve::run_application_worker()?;
         return Ok(());
     }
     tokio::runtime::Runtime::new()?.block_on(serve())
 }
 
 async fn serve() -> Result<(), Box<dyn std::error::Error>> {
-    let bundle = RuntimeBundle::load(std::env::args_os().nth(1).ok_or("pass a PHP build directory")?)?;
+    let bundle = PhpBuild::open(std::env::args_os().nth(1).ok_or("pass a PHP build directory")?)?;
     let runtime = RuntimeIdentity::new(
         bundle.metadata().php_version(),
         bundle.metadata().runtime_fingerprint(),
@@ -331,7 +332,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         .max_requests(NonZeroU32::new(500).ok_or("zero requests")?)
         .build()?;
 
-    let server = ripht::serve(plan, bundle)
+    let server = ripht::advanced::serve::serve(plan, bundle)
         .bind(SocketAddr::from(([127, 0, 0, 1], 8080)))
         .pool(pool)
         .start()

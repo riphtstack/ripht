@@ -7,26 +7,23 @@ use std::path::Path;
 use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::fs::{Dir, OpenOptions};
 use ripht_runtime_manifest::{
-    NAMES_FILE, PhpRelease, RECORD_BYTE_LIMIT, RuntimeBuildNames as Names, SELECTION_FILE,
+    BuildNames as Names, NAMES_FILE, PhpRelease, RECORD_BYTE_LIMIT, SELECTION_FILE,
     parse_build_names, parse_build_selection, php_version, resolve_build_name,
 };
 use toml_edit::{DocumentMut, value};
 
 use super::lease::{self, is_not_found};
 use super::reader::{classify_generation, open_optional_child, open_root};
-use super::store::{
-    GenerationLease, RuntimeBuildName, RuntimeBuildSelection, RuntimeGenerationState,
-    RuntimeStoreError,
-};
+use super::store::{BuildLease, BuildName, BuildSelection, BuildState, BuildStoreError};
 use super::{
-    FileSnapshot, GENERATIONS_DIRECTORY, LOCK_FILE, LockWait, PublicationAccess,
-    RuntimeGenerationId, RuntimeGenerationPublisher, RuntimePublicationStoreError, io_error,
-    lock_publication, open_child_directory, open_verified_file, sync_cap_directory,
-    verify_new_file, verify_opened_file,
+    BuildId, BuildPublisher, FileSnapshot, GENERATIONS_DIRECTORY, LOCK_FILE, LockWait,
+    PublicationAccess, RuntimePublicationStoreError, io_error, lock_publication,
+    open_child_directory, open_verified_file, sync_cap_directory, verify_new_file,
+    verify_opened_file,
 };
 use crate::directory_sync;
 
-pub(super) fn list<E>(root: &Path) -> Result<Names, RuntimeStoreError<E>> {
+pub(super) fn list<E>(root: &Path) -> Result<Names, BuildStoreError<E>> {
     let Some(directory) = open_root(root)? else {
         return Ok(Names::new());
     };
@@ -36,9 +33,7 @@ pub(super) fn list<E>(root: &Path) -> Result<Names, RuntimeStoreError<E>> {
     Ok(read_names(root, &directory)?)
 }
 
-pub(super) fn default_build<E>(
-    root: &Path,
-) -> Result<Option<RuntimeBuildSelection>, RuntimeStoreError<E>> {
+pub(super) fn default_build<E>(root: &Path) -> Result<Option<BuildSelection>, BuildStoreError<E>> {
     let Some(directory) = open_root(root)? else {
         return Ok(None);
     };
@@ -61,7 +56,7 @@ pub(super) fn read_names(
 pub(super) fn read_selection(
     root: &Path,
     directory: &Dir,
-) -> Result<Option<RuntimeBuildSelection>, RuntimePublicationStoreError> {
+) -> Result<Option<BuildSelection>, RuntimePublicationStoreError> {
     let Some(doc) = read_record(root, directory, SELECTION_FILE)? else {
         return Ok(None);
     };
@@ -72,12 +67,12 @@ pub(super) fn read_selection(
 
 pub(super) fn register<E>(
     root: &Path,
-    name: &RuntimeBuildName,
-    id: &RuntimeGenerationId,
-) -> Result<(), RuntimeStoreError<E>> {
+    name: &BuildName,
+    id: &BuildId,
+) -> Result<(), BuildStoreError<E>> {
     require_concrete_name(name)?;
     let Some(writer) = RecordWriter::open(root)? else {
-        return Err(RuntimeStoreError::GenerationMissing {
+        return Err(BuildStoreError::BuildMissing {
             generation: id.clone(),
         });
     };
@@ -85,7 +80,7 @@ pub(super) fn register<E>(
     if let Some(existing) = names.get(name)
         && existing != id
     {
-        return Err(RuntimeStoreError::BuildNameTaken { name: name.clone() });
+        return Err(BuildStoreError::BuildNameTaken { name: name.clone() });
     }
     require_ready(root, &writer.directory, id)?;
     let prefix = root
@@ -101,23 +96,21 @@ pub(super) fn register<E>(
     Ok(())
 }
 
-pub(super) fn require_concrete_name<E>(
-    name: &RuntimeBuildName,
-) -> Result<(), RuntimeStoreError<E>> {
+pub(super) fn require_concrete_name<E>(name: &BuildName) -> Result<(), BuildStoreError<E>> {
     if PhpRelease::parse(&format!("{name}.0")).is_some() {
-        return Err(RuntimeStoreError::BuildNameReserved { name: name.clone() });
+        return Err(BuildStoreError::BuildNameReserved { name: name.clone() });
     }
     Ok(())
 }
 
 pub(super) fn require_name_version<E>(
-    name: &RuntimeBuildName,
+    name: &BuildName,
     prefix: &Path,
-) -> Result<(), RuntimeStoreError<E>> {
+) -> Result<(), BuildStoreError<E>> {
     if PhpRelease::parse(name.as_str()).is_some() {
         let version = php_version(prefix);
         if version.as_deref() != Some(name.as_str()) {
-            return Err(RuntimeStoreError::BuildNameVersionMismatch {
+            return Err(BuildStoreError::BuildNameVersionMismatch {
                 name: name.clone(),
                 version,
             });
@@ -127,7 +120,7 @@ pub(super) fn require_name_version<E>(
 }
 
 pub(super) fn write_under_publisher<V>(
-    publisher: &RuntimeGenerationPublisher<V>,
+    publisher: &BuildPublisher<V>,
     names: &Names,
 ) -> Result<(), RuntimePublicationStoreError> {
     let root = &publisher.root;
@@ -146,17 +139,14 @@ pub(super) fn write_under_publisher<V>(
     writer.write_names(names)
 }
 
-pub(super) fn remove<E>(
-    root: &Path,
-    name: &RuntimeBuildName,
-) -> Result<RuntimeGenerationId, RuntimeStoreError<E>> {
+pub(super) fn remove<E>(root: &Path, name: &BuildName) -> Result<BuildId, BuildStoreError<E>> {
     let Some(writer) = RecordWriter::open(root)? else {
         return Err(build_not_found(name));
     };
     let mut names = read_names(root, &writer.directory)?;
     let id = names.remove(name).ok_or_else(|| build_not_found(name))?;
     if read_selection(root, &writer.directory)?.is_some_and(|selection| &selection.name == name) {
-        return Err(RuntimeStoreError::BuildIsDefault { name: name.clone() });
+        return Err(BuildStoreError::BuildIsDefault { name: name.clone() });
     }
 
     let _generation_lock = lock_for_removal(root, &writer.directory, &id)?;
@@ -166,10 +156,10 @@ pub(super) fn remove<E>(
 
 pub(super) fn select<E>(
     root: &Path,
-    name: &RuntimeBuildName,
-    expected: &RuntimeGenerationId,
+    name: &BuildName,
+    expected: &BuildId,
     if_unset: bool,
-) -> Result<(RuntimeBuildSelection, bool), RuntimeStoreError<E>> {
+) -> Result<(BuildSelection, bool), BuildStoreError<E>> {
     let Some(writer) = RecordWriter::open(root)? else {
         return Err(build_not_found(name));
     };
@@ -184,29 +174,29 @@ pub(super) fn select<E>(
     let names = read_names(root, &writer.directory)?;
     let (concrete, id) = resolve_build_name(&names, name).ok_or_else(|| build_not_found(name))?;
     if id != expected {
-        return Err(RuntimeStoreError::BuildChanged { name: name.clone() });
+        return Err(BuildStoreError::BuildChanged { name: name.clone() });
     }
     require_ready(root, &writer.directory, id)?;
 
-    let selection = RuntimeBuildSelection {
+    let selection = BuildSelection {
         name: concrete.clone(),
-        generation: id.clone(),
+        build_id: id.clone(),
     };
     if current.as_ref() == Some(&selection) {
         return Ok((selection, false));
     }
     let mut doc = DocumentMut::new();
     doc["name"] = value(selection.name.as_str());
-    doc["generation"] = value(selection.generation.as_str());
+    doc["generation"] = value(selection.build_id.as_str());
     writer.replace(SELECTION_FILE, &doc.to_string(), || Ok(()))?;
     Ok((selection, true))
 }
 
 pub(super) fn acquire<E>(
     root: &Path,
-    name: &RuntimeBuildName,
+    name: &BuildName,
     check: lease::LeaseCheck,
-) -> Result<GenerationLease, RuntimeStoreError<E>> {
+) -> Result<BuildLease, BuildStoreError<E>> {
     let Some(directory) = open_root(root)? else {
         return Err(build_not_found(name));
     };
@@ -227,9 +217,10 @@ pub(super) fn acquire<E>(
     )
 }
 
-pub(super) fn acquire_default_worker<E>(
+pub(super) fn acquire_default<E>(
     root: &Path,
-) -> Result<Option<GenerationLease>, RuntimeStoreError<E>> {
+    check: lease::LeaseCheck,
+) -> Result<Option<BuildLease>, BuildStoreError<E>> {
     let Some(directory) = open_root(root)? else {
         return Ok(None);
     };
@@ -243,27 +234,23 @@ pub(super) fn acquire_default_worker<E>(
         root,
         &directory,
         // The shared publication lock keeps this selection stable until the inode is leased.
-        |_, _| Ok(selection.generation.clone()),
-        lease::LeaseCheck::Worker,
+        |_, _| Ok(selection.build_id.clone()),
+        check,
         &mut |_| {},
     )
     .map(Some)
 }
 
-fn build_not_found<E>(name: &RuntimeBuildName) -> RuntimeStoreError<E> {
-    RuntimeStoreError::BuildNotFound { name: name.clone() }
+fn build_not_found<E>(name: &BuildName) -> BuildStoreError<E> {
+    BuildStoreError::BuildNotFound { name: name.clone() }
 }
 
-fn require_ready<E>(
-    root: &Path,
-    directory: &Dir,
-    id: &RuntimeGenerationId,
-) -> Result<(), RuntimeStoreError<E>> {
+fn require_ready<E>(root: &Path, directory: &Dir, id: &BuildId) -> Result<(), BuildStoreError<E>> {
     let generations_path = root.join(GENERATIONS_DIRECTORY);
     let Some(generations) =
         open_optional_child(directory, GENERATIONS_DIRECTORY, &generations_path)?
     else {
-        return Err(RuntimeStoreError::GenerationMissing {
+        return Err(BuildStoreError::BuildMissing {
             generation: id.clone(),
         });
     };
@@ -272,12 +259,12 @@ fn require_ready<E>(
         id.as_str().as_ref(),
         &generations_path.join(id.as_str()),
     )? {
-        Some(RuntimeGenerationState::Ready) => Ok(()),
-        Some(state) => Err(RuntimeStoreError::GenerationNotReady {
+        Some(BuildState::Ready) => Ok(()),
+        Some(state) => Err(BuildStoreError::BuildNotReady {
             generation: id.clone(),
             state,
         }),
-        None => Err(RuntimeStoreError::GenerationMissing {
+        None => Err(BuildStoreError::BuildMissing {
             generation: id.clone(),
         }),
     }
@@ -286,8 +273,8 @@ fn require_ready<E>(
 fn lock_for_removal<E>(
     root: &Path,
     directory: &Dir,
-    id: &RuntimeGenerationId,
-) -> Result<Option<File>, RuntimeStoreError<E>> {
+    id: &BuildId,
+) -> Result<Option<File>, BuildStoreError<E>> {
     let generations_path = root.join(GENERATIONS_DIRECTORY);
     let Some(generations) =
         open_optional_child(directory, GENERATIONS_DIRECTORY, &generations_path)?
@@ -305,7 +292,7 @@ fn lock_for_removal<E>(
     lease::require_local(&lock, &path)?;
     match lock.try_lock() {
         Ok(()) => Ok(Some(lock)),
-        Err(fs::TryLockError::WouldBlock) => Err(RuntimeStoreError::LeaseContended),
+        Err(fs::TryLockError::WouldBlock) => Err(BuildStoreError::LeaseContended),
         Err(fs::TryLockError::Error(source)) => {
             Err(io_error("lock generation directory", &path, source).into())
         }

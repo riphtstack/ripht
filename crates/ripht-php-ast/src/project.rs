@@ -100,6 +100,7 @@ impl ProjectIndexCache {
         root: &Path,
         include_vendor: bool,
         project_descriptor_fingerprint: Option<&str>,
+        rebuild: bool,
     ) -> Result<ProjectIndex, SourceError> {
         let root = normalize_root(root)?;
         let request_fingerprint = self.request_fingerprint(project_descriptor_fingerprint);
@@ -135,7 +136,8 @@ impl ProjectIndexCache {
                 self.identity_limit,
             )?;
 
-            if let Some(index) = state.entries.get(&cache_key)
+            if !rebuild
+                && let Some(index) = state.entries.get(&cache_key)
                 && index.fingerprint() == scan.fingerprint
                 && index.generation() == generation
             {
@@ -353,8 +355,16 @@ impl ProjectIndex {
     }
 
     /// Returns the indexed declarations.
-    pub fn declarations(&self) -> &[DeclarationRecord] {
+    pub fn all_declarations(&self) -> &[DeclarationRecord] {
         &self.0.declarations
+    }
+
+    /// Returns the declarations of one PHP kind.
+    pub fn declarations(&self, kind: crate::DeclarationKind) -> Vec<&DeclarationRecord> {
+        self.all_declarations()
+            .iter()
+            .filter(|declaration| declaration.kind == kind.as_str())
+            .collect()
     }
 
     /// Returns the indexed PHP types.
@@ -1353,7 +1363,9 @@ mod tests {
                 let root = root.path().to_path_buf();
                 thread::spawn(move || {
                     barrier.wait();
-                    cache.index(&root, false, None).expect("index project")
+                    cache
+                        .index(&root, false, None, false)
+                        .expect("index project")
                 })
             })
             .collect::<Vec<_>>();
@@ -1411,13 +1423,15 @@ mod tests {
         write_source(&first, "src/App.php", "<?php final class App {}");
         write_source(&second, "src/Other.php", "<?php final class Other {}");
         let cache = cache(1);
-        let initial = cache.index(first.path(), false, None).expect("index first");
+        let initial = cache
+            .index(first.path(), false, None, false)
+            .expect("index first");
 
         let second = cache
-            .index(second.path(), false, None)
+            .index(second.path(), false, None, false)
             .expect("evict first entry");
         let rebuilt = cache
-            .index(first.path(), false, None)
+            .index(first.path(), false, None, false)
             .expect("rebuild first");
 
         assert_eq!(initial.generation(), 1);
@@ -1436,10 +1450,12 @@ mod tests {
         write_source(&first, "src/App.php", "<?php final class App {}");
         write_source(&second, "src/Other.php", "<?php final class Other {}");
         let cache = cache(1);
-        let initial = cache.index(first.path(), false, None).expect("index first");
+        let initial = cache
+            .index(first.path(), false, None, false)
+            .expect("index first");
 
         cache
-            .index(second.path(), false, None)
+            .index(second.path(), false, None, false)
             .expect("evict first entry");
         write_source(
             &first,
@@ -1447,7 +1463,7 @@ mod tests {
             "<?php final class App { public const int VERSION = 2; }",
         );
         let changed = cache
-            .index(first.path(), false, None)
+            .index(first.path(), false, None, false)
             .expect("rebuild first");
 
         assert_eq!(changed.generation(), 3);
@@ -1465,18 +1481,22 @@ mod tests {
         let mut cache = cache(1);
         cache.identity_limit = 2;
 
-        let held = cache.index(first.path(), false, None).expect("index first");
+        let held = cache
+            .index(first.path(), false, None, false)
+            .expect("index first");
         cache
-            .index(second.path(), false, None)
+            .index(second.path(), false, None, false)
             .expect("index second");
-        cache.index(third.path(), false, None).expect("index third");
+        cache
+            .index(third.path(), false, None, false)
+            .expect("index third");
         write_source(
             &first,
             "First.php",
             "<?php final class First { public const int VERSION = 2; }",
         );
         let rebuilt = cache
-            .index(first.path(), false, None)
+            .index(first.path(), false, None, false)
             .expect("reindex evicted project");
 
         let state = cache.state.lock().expect("lock cache");
@@ -1830,7 +1850,7 @@ mod tests {
         assert!(poisoner.join().is_err());
 
         let error = cache
-            .index(root.path(), false, None)
+            .index(root.path(), false, None, false)
             .expect_err("poisoned state fails");
 
         assert!(matches!(
@@ -1861,7 +1881,7 @@ mod tests {
         assert!(poisoner.join().is_err());
 
         let error = cache
-            .index(&root_path, false, None)
+            .index(&root_path, false, None, false)
             .expect_err("poisoned gate fails");
 
         assert!(matches!(
@@ -1880,7 +1900,7 @@ mod tests {
         cache.state.lock().expect("lock state").next_generation = u64::MAX;
 
         let error = cache
-            .index(root.path(), false, None)
+            .index(root.path(), false, None, false)
             .expect_err("overflow must fail");
 
         assert!(matches!(error, SourceError::GenerationOverflow { .. }));
@@ -1968,9 +1988,11 @@ mod tests {
             |_| None,
         );
 
-        let first = cache.index(root.path(), false, None).expect("serial index");
+        let first = cache
+            .index(root.path(), false, None, false)
+            .expect("serial index");
         let second = cache
-            .index(root.path(), false, None)
+            .index(root.path(), false, None, false)
             .expect("reuse serial index");
 
         assert!(cache.pool.is_none());
@@ -1998,7 +2020,9 @@ mod tests {
         fs::create_dir(&root).expect("create whitespace root");
         fs::write(root.join("App.php"), "<?php final class App {}").expect("write source");
 
-        let index = cache(8).index(&root, false, None).expect("index project");
+        let index = cache(8)
+            .index(&root, false, None, false)
+            .expect("index project");
 
         assert_eq!(
             index.root(),

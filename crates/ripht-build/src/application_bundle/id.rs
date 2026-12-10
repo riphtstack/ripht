@@ -7,7 +7,7 @@ use thiserror::Error;
 /// A validated content identity for an application bundle.
 ///
 /// The value is the lowercase SHA-256 of the uncompressed archive bytes. It is
-/// a different type from [`RuntimeGenerationId`](crate::RuntimeGenerationId),
+/// a different type from [`BuildId`](crate::BuildId),
 /// which names a PHP runtime generation, so one cannot stand in for the other.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct ApplicationBundleId(String);
