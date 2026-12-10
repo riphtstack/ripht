@@ -1,0 +1,79 @@
+//! PHP application discovery and requests.
+
+use std::path::Path;
+
+use ripht_app::{ApplicationPlan, Environment};
+
+pub use ripht_app::{
+    ComposerAutoload, ComposerProject, ConsoleEntrypoint, DiscoveryError, DiscoveryFingerprint,
+    Entrypoints, PlanError, ProjectCandidate, ProjectDescriptor, ProjectDiscovery, ProjectPath,
+    ProjectRoot, ProjectSelection, Psr0Root, Psr4Root, Requirement, RequirementScope,
+    RuntimeIdentity, SourceIdentity, WebEntrypoint,
+};
+
+#[cfg(feature = "run")]
+mod request;
+
+#[cfg(feature = "run")]
+pub use request::{AppCommand, AppRequestError, AppWebRequest};
+
+/// A discovered PHP application and its request environment.
+#[derive(Clone, Debug)]
+pub struct App {
+    project: ripht_app::App,
+    #[cfg(feature = "run")]
+    environment: Option<Environment>,
+}
+
+impl App {
+    /// Discovers a Composer project at or above the supplied path.
+    pub fn discover(path: impl AsRef<Path>) -> Result<Self, DiscoveryError> {
+        Ok(Self {
+            project: ripht_app::App::discover(path)?,
+            #[cfg(feature = "run")]
+            environment: None,
+        })
+    }
+
+    /// Returns the application's canonical root directory.
+    pub fn root(&self) -> &Path {
+        self.descriptor().root().path()
+    }
+
+    /// Returns the parsed Composer project.
+    pub fn composer(&self) -> &ComposerProject {
+        self.descriptor().composer()
+    }
+
+    /// Returns the discovered web entrypoint.
+    pub fn web(&self) -> Option<&WebEntrypoint> {
+        self.descriptor().entrypoints().web()
+    }
+
+    /// Returns the discovered console entrypoint.
+    pub fn console(&self) -> Option<&ConsoleEntrypoint> {
+        self.descriptor().entrypoints().console()
+    }
+
+    /// Returns the application's discovery fingerprint.
+    pub fn fingerprint(&self) -> &DiscoveryFingerprint {
+        self.descriptor().fingerprint()
+    }
+
+    /// Returns the immutable discovered project metadata.
+    pub fn descriptor(&self) -> &ProjectDescriptor {
+        self.project.descriptor()
+    }
+
+    /// Sets environment values for the application's PHP requests.
+    #[cfg(feature = "run")]
+    pub fn environment(mut self, environment: Environment) -> Self {
+        self.environment = Some(environment);
+        self
+    }
+
+    /// Moves the discovered project into a plan with an explicit environment and runtime.
+    pub fn into_plan(self, environment: Environment, runtime: RuntimeIdentity) -> ApplicationPlan {
+        self.project.into_plan(environment, runtime)
+    }
+}

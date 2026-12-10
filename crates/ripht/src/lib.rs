@@ -14,7 +14,7 @@ compile_error!(
 );
 
 #[cfg(feature = "app")]
-pub use ripht_app::App;
+pub use app::App;
 
 #[cfg(feature = "app")]
 pub use ripht_app::ApplicationPlan;
@@ -35,16 +35,7 @@ pub use execution_error::ExecutionError;
 pub use ripht_app::Environment;
 
 #[cfg(feature = "app")]
-pub mod app {
-    //! Stable PHP application descriptors and Composer metadata.
-
-    pub use ripht_app::{
-        ComposerAutoload, ComposerProject, ConsoleEntrypoint, DiscoveryError, DiscoveryFingerprint,
-        Entrypoints, PlanError, ProjectCandidate, ProjectDescriptor, ProjectDiscovery, ProjectPath,
-        ProjectRoot, ProjectSelection, Psr0Root, Psr4Root, Requirement, RequirementScope,
-        RuntimeIdentity, SourceIdentity, WebEntrypoint,
-    };
-}
+pub mod app;
 
 /// Typed application and host configuration with per-key provenance.
 #[cfg(feature = "app")]
