@@ -209,7 +209,7 @@ const _: fn(
 /// Accepts the reviewed provider bootstrap without a direct process dependency.
 pub fn accepts_provider_bootstrap(
     _: ripht::advanced::build::StaticPhpCliBootstrapCancellation,
-    _: ripht::advanced::build::StaticPhpCliBootstrapExecution,
+    _: ripht::build::StaticPhpCliBootstrapExecution,
     _: ripht::advanced::build::StaticPhpCliBootstrapInputs,
     _: ripht::advanced::build::StaticPhpCliBootstrapTools,
 ) {
@@ -263,14 +263,14 @@ pub fn accepts_build_contract(
 
 #[cfg(feature = "runtime-bundle")]
 /// Accepts a runtime bundle without enabling execution.
-pub fn accepts_bundle(_: ripht::advanced::runtime::PhpBuild) {}
+pub fn accepts_bundle(_: ripht::PhpBuild) {}
 
 #[cfg(feature = "runtime-bundle")]
 /// Loads a bundle and creates its worker command through facade-owned paths.
 pub fn bundle_worker_command(
     path: &std::path::Path,
-) -> Result<ripht::advanced::runtime::WorkerCommand, ripht::advanced::runtime::PhpBuildError> {
-    ripht::advanced::runtime::PhpBuild::open(path)?.worker_command(path)
+) -> Result<ripht::advanced::runtime::WorkerCommand, ripht::PhpBuildError> {
+    ripht::PhpBuild::open(path)?.worker_command(path)
 }
 
 #[cfg(feature = "runtime-bundle")]
@@ -294,8 +294,8 @@ pub fn accepts_host(
 #[cfg(feature = "serve")]
 /// Accepts the host snapshot query outcomes through the serving module.
 pub fn accepts_host_query(
-    _: ripht::advanced::serve::HostSnapshotChange,
-    _: ripht::advanced::serve::HostSnapshotUnavailable,
+    _: ripht::host::HostSnapshotChange,
+    _: ripht::host::HostSnapshotUnavailable,
 ) {
 }
 
@@ -304,7 +304,7 @@ pub fn accepts_host_query(
 pub fn accepts_host_support(
     _: ripht::advanced::serve::PoolConfigError,
     _: ripht::advanced::serve::ConnectionMetadata,
-    _: ripht::advanced::serve::WorkerIdentityFacts,
+    _: ripht::host::WorkerIdentity,
     _: ripht::advanced::serve::WorkerControlAction,
     _: ripht::advanced::serve::WorkerProtocolError,
 ) {
@@ -315,8 +315,8 @@ pub fn accepts_host_support(
 pub fn accepts_host_runtime_support(
     _: ripht::advanced::runtime::WorkerRuntimeIdentity,
     _: ripht::advanced::runtime::WorkerRuntimeIdentityError,
-    _: ripht::advanced::serve::PhpTrace,
-    _: ripht::advanced::serve::PhpTraceNode,
+    _: ripht::host::PhpTrace,
+    _: ripht::host::PhpTraceNode,
 ) {
 }
 
@@ -324,7 +324,7 @@ pub fn accepts_host_runtime_support(
 /// Extracts a trace event without naming host implementation crates.
 pub fn trace_from_event(
     event: ripht::advanced::serve::PhpResponseEvent,
-) -> Option<ripht::advanced::serve::PhpTrace> {
+) -> Option<ripht::host::PhpTrace> {
     match event {
         ripht::advanced::serve::PhpResponseEvent::Trace { trace } => Some(trace),
         _ => None,
@@ -397,8 +397,8 @@ pub fn accepts_directory_identity(_: ripht::advanced::watch::DirectoryIdentity) 
 #[cfg(feature = "native-functions")]
 /// Accepts the opt-in native PHP implementation API.
 pub fn accepts_native_function(
-    _: ripht::internals::php::native::Function,
-    _: ripht::internals::php::native::PhpValue,
+    _: ripht::advanced::execution::native::Function,
+    _: ripht::PhpValue,
 ) {
 }
 
@@ -406,8 +406,8 @@ pub fn accepts_native_function(
 /// Converts JSON through the native PHP value adapter.
 pub fn native_value(
     value: serde_json::Value,
-) -> Result<ripht::internals::php::native::PhpValue, ripht::internals::php::native::NativeError> {
-    ripht::internals::php::native::PhpValue::try_from(value)
+) -> Result<ripht::PhpValue, ripht::advanced::execution::native::NativeError> {
+    ripht::PhpValue::try_from(value)
 }
 
 #[cfg(feature = "private-process-events")]
@@ -416,8 +416,8 @@ pub fn accepts_private_process_events(
     _: ripht::internals::process_events::capabilities::CapabilityScope,
     _: ripht::internals::process_events::capabilities::DeliveryGuard,
     _: ripht::internals::process_events::capabilities::Event,
-    _: ripht::internals::process_events::events::ProcessEventOptions,
-    _: ripht::internals::process_events::events::WakeStatus,
+    _: ripht::process::ProcessEventOptions,
+    _: ripht::process::WakeStatus,
 ) {
 }
 
@@ -444,7 +444,7 @@ pub fn accepts_managed_service_support(
     _: ripht::advanced::serve::managed_service::ManagedServiceCleanupCompletion,
     _: ripht::advanced::serve::managed_service::ManagedServiceCleanupError,
     _: ripht::advanced::serve::managed_service::ManagedServiceCompletion,
-    _: ripht::advanced::serve::managed_service::ManagedServiceExit,
+    _: ripht::host::ManagedServiceExit,
     _: ripht::advanced::serve::managed_service::ManagedServiceHealth,
 ) {
 }
@@ -454,7 +454,7 @@ pub fn accepts_managed_service_support(
 pub fn accepts_managed_service_outcomes(
     _: ripht::advanced::serve::managed_service::ManagedServiceLaunchError,
     _: ripht::advanced::serve::managed_service::ManagedServicePhase,
-    _: ripht::advanced::serve::managed_service::ManagedServiceRefusal,
+    _: ripht::host::ManagedServiceRefusal,
     _: ripht::advanced::serve::managed_service::ManagedServiceWaitError,
 ) {
 }

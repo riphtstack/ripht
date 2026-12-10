@@ -1,3 +1,5 @@
+use std::sync::PoisonError;
+
 use crate::app::App;
 use crate::ast::ProjectIndex;
 use crate::{Result, SourceEngine};
@@ -20,11 +22,15 @@ impl App {
 
     /// Indexes the project's PHP source with an explicit refresh policy.
     pub fn index_with(&self, refresh: IndexRefresh) -> Result<ProjectIndex> {
-        let engine = match self.source.get() {
-            Some(engine) => engine,
-            None => {
-                let engine = SourceEngine::builder().build()?;
-                self.source.get_or_init(|| engine)
+        let engine = {
+            let mut cached = self.source.lock().unwrap_or_else(PoisonError::into_inner);
+            match cached.as_ref().filter(|engine| engine.is_current_process()) {
+                Some(engine) => engine.clone(),
+                None => {
+                    let engine = SourceEngine::builder().build()?;
+                    *cached = Some(engine.clone());
+                    engine
+                }
             }
         };
 

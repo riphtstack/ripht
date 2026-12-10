@@ -5,9 +5,10 @@ use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Component, Path, PathBuf};
 
 use flate2::read::MultiGzDecoder;
-use ripht::advanced::build::{BuildTree, RuntimePublicationOutcome};
-use ripht::advanced::runtime::PhpBuild;
+use ripht::PhpBuild;
+use ripht::advanced::build::RuntimePublicationOutcome;
 use ripht::build::BuildName;
+use ripht::build::BuildTree;
 use tempfile::TempDir;
 
 use super::Session;

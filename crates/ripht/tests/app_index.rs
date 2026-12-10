@@ -1,17 +1,15 @@
-#![cfg(all(
-    feature = "app",
-    feature = "ast",
-    any(target_os = "macos", target_os = "linux")
-))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn main() {}
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::fs;
 
-use ripht::App;
-use ripht::app::IndexRefresh;
-use ripht::ast::DeclarationKind;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn main() -> ripht::Result<()> {
+    use ripht::App;
+    use ripht::app::IndexRefresh;
+    use ripht::ast::DeclarationKind;
 
-#[test]
-fn app_index_filters_declarations_and_refreshes_after_file_changes() -> ripht::Result<()> {
     let project = tempfile::tempdir().unwrap();
     fs::write(project.path().join("composer.json"), "{}").unwrap();
     let source = project.path().join("greeter.php");
@@ -37,5 +35,29 @@ fn app_index_filters_declarations_and_refreshes_after_file_changes() -> ripht::R
     assert_eq!(next.declarations(DeclarationKind::Class).len(), 2);
     assert!(next.declarations(DeclarationKind::Function).is_empty());
     assert!(next.generation() > first.generation());
+
+    // SAFETY: the source-only test runs from a single-threaded main.
+    let child = unsafe { libc::fork() };
+    assert!(child >= 0, "{}", std::io::Error::last_os_error());
+    if child == 0 {
+        let indexed = (|| {
+            let first = app.index()?;
+            fs::write(&source, "<?php class Greeter {}").unwrap();
+            let refreshed = app.index()?;
+            Ok::<bool, ripht::Error>(
+                first.declarations(DeclarationKind::Class).len() == 2
+                    && refreshed.declarations(DeclarationKind::Class).len() == 1
+                    && refreshed.generation() > first.generation()
+                    && app.index()?.generation() == refreshed.generation(),
+            )
+        })()
+        .unwrap_or(false);
+        // SAFETY: the child returns its result without dropping the parent's fixture.
+        unsafe { libc::_exit(i32::from(!indexed)) };
+    }
+    let mut status = 0;
+    // SAFETY: status is writable and child is the pid returned by fork.
+    assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
+    assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
     Ok(())
 }

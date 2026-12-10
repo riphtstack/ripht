@@ -742,6 +742,26 @@ impl Write for SharedOutput {
     }
 }
 
+#[cfg(unix)]
+fn defer_shutdown_to_host() -> io::Result<()> {
+    extern "C" fn defer(_signal: libc::c_int) {}
+
+    // Caught dispositions let exec'd application programs use their own handlers.
+    // SAFETY: sigaction reads an initialized action and writes no previous action.
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        libc::sigemptyset(&mut action.sa_mask);
+        action.sa_flags = libc::SA_RESTART;
+        action.sa_sigaction = defer as *const () as usize;
+        for signal in [libc::SIGINT, libc::SIGTERM] {
+            if libc::sigaction(signal, &action, std::ptr::null_mut()) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1114,24 +1134,4 @@ mod tests {
 
         (reader, writer)
     }
-}
-
-#[cfg(unix)]
-fn defer_shutdown_to_host() -> io::Result<()> {
-    extern "C" fn defer(_signal: libc::c_int) {}
-
-    // Caught dispositions let exec'd application programs use their own handlers.
-    // SAFETY: sigaction reads an initialized action and writes no previous action.
-    unsafe {
-        let mut action: libc::sigaction = std::mem::zeroed();
-        libc::sigemptyset(&mut action.sa_mask);
-        action.sa_flags = libc::SA_RESTART;
-        action.sa_sigaction = defer as *const () as usize;
-        for signal in [libc::SIGINT, libc::SIGTERM] {
-            if libc::sigaction(signal, &action, std::ptr::null_mut()) != 0 {
-                return Err(io::Error::last_os_error());
-            }
-        }
-    }
-    Ok(())
 }

@@ -10,10 +10,9 @@ use std::ffi::c_void;
 use std::fs;
 
 use ripht::Engine;
+use ripht::PhpValue;
 use ripht::advanced::execution::SapiConfig;
-use ripht::advanced::execution::native::{
-    self, ArgInfo, Function, NativeType, PhpValue, ReturnValue,
-};
+use ripht::advanced::execution::native::{self, ArgInfo, Function, NativeType, ReturnValue};
 use ripht::advanced::extension::{MountPrefix, Router, native_functions, route_mounts};
 use ripht::execution::WebRequest;
 use ripht::extension::{

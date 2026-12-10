@@ -130,7 +130,7 @@ web      public/index.php
 
 Discovery is plain file reading. With `default-features = false, features = ["app"]` you can inspect a project on a machine with no PHP build at all.
 
-When you are ready to serve, `App::into_plan` turns the descriptor into an `ApplicationPlan`: the discovered app plus its environment and the identity of the PHP build that will run it. [Serve the app](#serve-the-app) hands that plan to `ripht::advanced::serve::serve`.
+`ripht::advanced::app::plan` combines the app, its environment, and a PHP build identity into an `ApplicationPlan`. [Serve the app](#serve-the-app) hands that plan to `ripht::advanced::serve::serve`.
 
 ## Configuration and environment that reach PHP
 
@@ -167,7 +167,7 @@ APP_ENV=production from deploy
 {"hello":"Rust","engine":"ripht","mode":"production"}
 ```
 
-Pass the resolved `Environment` to `App::into_plan` and serving workers get the same value; the serving example below does.
+Pass the resolved `Environment` to `ripht::advanced::app::plan` and serving workers get the same value; the serving example below does.
 
 `App::discover` is structural: it never applies configuration by itself. For a server, attach the `RiphtConfig` with `ApplicationPlan::with_config` to use its public directory and front controller.
 
@@ -366,7 +366,8 @@ A Rust closure becomes a PHP function. Enable the `native-functions` feature and
 ```rust no_run
 use ripht::App;
 use ripht::advanced::execution::SapiConfig;
-use ripht::advanced::execution::native::{self, ArgInfo, NativeType, OwnedFunction, PhpException, PhpValue, ZvalRef};
+use ripht::advanced::execution::native::{self, ArgInfo, NativeType, OwnedFunction, ZvalRef};
+use ripht::{PhpException, PhpValue};
 use ripht::execution::WebRequest;
 
 static SLUG_ARGS: [ArgInfo; 2] = [

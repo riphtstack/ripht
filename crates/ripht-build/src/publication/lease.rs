@@ -92,7 +92,7 @@ pub(super) fn acquire_build<E>(
 ) -> Result<BuildLease, BuildStoreError<E>> {
     let Some(root_dir) = reader::open_root(root)? else {
         return Err(BuildStoreError::BuildMissing {
-            generation: generation.clone(),
+            build_id: generation.clone(),
         });
     };
     acquire_from(
@@ -122,7 +122,9 @@ pub(super) fn acquire_from<E>(
             {
                 Ok(generations) => generations,
                 Err(error) if is_not_found(&error) => {
-                    return Err(BuildStoreError::BuildMissing { generation });
+                    return Err(BuildStoreError::BuildMissing {
+                        build_id: generation,
+                    });
                 }
                 Err(error) => return Err(error.into()),
             };
@@ -130,7 +132,9 @@ pub(super) fn acquire_from<E>(
             Ok(directory) => directory,
             Err(error) if is_not_found(&error) => {
                 if read_generation(root_dir, root)? == generation {
-                    return Err(BuildStoreError::BuildMissing { generation });
+                    return Err(BuildStoreError::BuildMissing {
+                        build_id: generation,
+                    });
                 }
 
                 continue;
@@ -169,7 +173,10 @@ pub(super) fn acquire_from<E>(
             LeaseCheck::Tree => match classify_generation(&generations, name.as_ref(), &path)? {
                 Some(BuildState::Ready) => {}
                 Some(state) => {
-                    return Err(BuildStoreError::BuildNotReady { generation, state });
+                    return Err(BuildStoreError::BuildNotReady {
+                        build_id: generation,
+                        state,
+                    });
                 }
                 None => continue,
             },

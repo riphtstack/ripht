@@ -117,7 +117,7 @@ pub(crate) fn enter(arguments: &[OsString]) -> Result<Option<Worker>, Box<Proble
 }
 
 pub(crate) fn select_php(
-    config: &ripht::config::RiphtConfig,
+    config: &ripht::RiphtConfig,
 ) -> Result<PhpSelection<BuildLease>, Box<Problem>> {
     let choice = std::env::var_os("RIPHT_PHP_BUILD");
     if choice.as_deref().is_some_and(|value| value == "builtin") {

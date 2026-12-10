@@ -570,7 +570,7 @@ fn initialize_refuses_a_different_current_and_replace_switches_it() {
     assert!(
         matches!(
             error,
-            BuildStoreError::Storage(RuntimePublicationStoreError::CurrentGenerationExists { .. })
+            BuildStoreError::Storage(RuntimePublicationStoreError::CurrentBuildExists { .. })
         ),
         "{error:?}"
     );
@@ -1173,7 +1173,7 @@ fn a_tampered_generation_is_reported_and_refused() {
     let error = store.select(&selector(&bad)).unwrap_err();
 
     assert!(
-        matches!(error, BuildStoreError::IdentityMismatch { ref generation, .. } if generation == &bad),
+        matches!(error, BuildStoreError::IdentityMismatch { ref build_id, .. } if build_id == &bad),
         "{error:?}"
     );
     assert_eq!(

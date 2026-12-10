@@ -180,9 +180,18 @@ where
         generation.as_str().as_ref(),
         &generations_path.join(generation.as_str()),
     )? {
-        None => return Err(BuildStoreError::BuildMissing { generation }),
+        None => {
+            return Err(BuildStoreError::BuildMissing {
+                build_id: generation,
+            });
+        }
         Some(BuildState::Ready) => {}
-        Some(state) => return Err(BuildStoreError::BuildNotReady { generation, state }),
+        Some(state) => {
+            return Err(BuildStoreError::BuildNotReady {
+                build_id: generation,
+                state,
+            });
+        }
     }
 
     match publisher.select_existing(&generation) {
@@ -197,7 +206,10 @@ where
         }),
         Err(SelectionFailure::Publication(error)) => Err(publication_error(error)),
         Err(SelectionFailure::IdentityMismatch { actual }) => {
-            Err(BuildStoreError::IdentityMismatch { generation, actual })
+            Err(BuildStoreError::IdentityMismatch {
+                build_id: generation,
+                actual,
+            })
         }
     }
 }

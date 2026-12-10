@@ -27,7 +27,7 @@ fn publication_errors() -> [(RuntimePublicationStoreError, &'static str); 6] {
             "store_busy",
         ),
         (
-            RuntimePublicationStoreError::CurrentGenerationExists {
+            RuntimePublicationStoreError::CurrentBuildExists {
                 root: path(),
                 current: generation(),
             },
@@ -102,20 +102,20 @@ fn store_errors() -> Vec<(StoreError, &'static str)> {
         ),
         (
             BuildStoreError::BuildMissing {
-                generation: generation(),
+                build_id: generation(),
             },
             "runtime_not_found",
         ),
         (
             BuildStoreError::BuildNotReady {
-                generation: generation(),
+                build_id: generation(),
                 state: BuildState::Publishing,
             },
             "runtime_not_ready",
         ),
         (
             BuildStoreError::IdentityMismatch {
-                generation: generation(),
+                build_id: generation(),
                 actual: generation(),
             },
             "runtime_identity_mismatch",

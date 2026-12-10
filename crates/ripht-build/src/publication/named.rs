@@ -73,7 +73,7 @@ pub(super) fn register<E>(
     require_concrete_name(name)?;
     let Some(writer) = RecordWriter::open(root)? else {
         return Err(BuildStoreError::BuildMissing {
-            generation: id.clone(),
+            build_id: id.clone(),
         });
     };
     let mut names = read_names(root, &writer.directory)?;
@@ -251,7 +251,7 @@ fn require_ready<E>(root: &Path, directory: &Dir, id: &BuildId) -> Result<(), Bu
         open_optional_child(directory, GENERATIONS_DIRECTORY, &generations_path)?
     else {
         return Err(BuildStoreError::BuildMissing {
-            generation: id.clone(),
+            build_id: id.clone(),
         });
     };
     match classify_generation(
@@ -261,11 +261,11 @@ fn require_ready<E>(root: &Path, directory: &Dir, id: &BuildId) -> Result<(), Bu
     )? {
         Some(BuildState::Ready) => Ok(()),
         Some(state) => Err(BuildStoreError::BuildNotReady {
-            generation: id.clone(),
+            build_id: id.clone(),
             state,
         }),
         None => Err(BuildStoreError::BuildMissing {
-            generation: id.clone(),
+            build_id: id.clone(),
         }),
     }
 }

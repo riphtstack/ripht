@@ -44,7 +44,7 @@ pub mod app;
 pub mod config {
     pub use ripht_app::{
         ConfigBuilder, ConfigDirectory, ConfigError, ConfigKey, ConfigOrigin, ConfigOverrides,
-        ConfigSource, ConfigSourceSite, PhpSelection, RiphtConfig, SourceLocation,
+        ConfigSource, ConfigSourceSite, PhpSelection, SourceLocation,
     };
 }
 
@@ -253,7 +253,7 @@ pub mod host {
         HostSnapshotChange, HostSnapshotCursor, HostSnapshotState, HostSnapshotUnavailable,
         PhpAbortReason, PhpExecutionMessage, PhpExecutionReport, PhpMessageLevel, PhpShutdownState,
         PhpTrace, PhpTraceNode, RequestCompletion, RequestId, RequestOutcome, RequestRoute,
-        RequestTrace, ShutdownPhase, WorkerExit, WorkerIdentity, WorkerState, WorkerStatus,
+        RequestTrace, WorkerExit, WorkerIdentity, WorkerState, WorkerStatus,
     };
 
     #[cfg(unix)]
@@ -292,9 +292,8 @@ pub mod advanced {
     #[cfg(feature = "ast")]
     pub mod ast {
         pub use ripht_php_ast::{
-            JsonSourceAdapter, ProjectSourcePolicy, SourceEngine, SourceEngineBuilder,
-            SourceFactPolicy, SourceRequest, dispatch_query_json, error_json,
-            final_expression_range,
+            JsonSourceAdapter, ProjectSourcePolicy, SourceEngineBuilder, SourceFactPolicy,
+            SourceRequest, dispatch_query_json, error_json, final_expression_range,
         };
 
         #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -334,7 +333,14 @@ pub mod advanced {
 
         /// Native PHP function registration through the host's SAPI config.
         #[cfg(feature = "native-functions")]
-        pub use ripht_php_sapi::native;
+        pub mod native {
+            pub use ripht_php_sapi::native::{
+                ArgInfo, Call, Class, Function, Handler, NativeError, NativeResult, NativeType,
+                OwnedFunction, PhpKey, PhpResult, ReturnValue, ZendType, ZvalRef,
+                builtin_function_names, class_declared, configure, configure_classes,
+                configure_owned, configure_startup, invoke, invoke_throwing, zend_string,
+            };
+        }
     }
 
     /// Capability registries handed to extensions while they register.
@@ -430,9 +436,6 @@ pub mod advanced {
         pub use ripht_host::{
             RuntimeError, WorkerCommand, WorkerRuntimeIdentity, WorkerRuntimeIdentityError,
         };
-
-        #[cfg(feature = "runtime-bundle")]
-        pub use ripht_host::{PhpBuild, PhpBuildError};
     }
 
     /// Static PHP build and link contracts.
@@ -451,7 +454,7 @@ pub mod advanced {
         };
 
         #[cfg(all(feature = "build", unix))]
-        pub use ripht_build::{BuildAssembly, BuildTree, RuntimeAssemblyError, RuntimeBuildError};
+        pub use ripht_build::{BuildAssembly, RuntimeAssemblyError, RuntimeBuildError};
 
         #[cfg(feature = "build")]
         pub use ripht_build::{
@@ -459,26 +462,22 @@ pub mod advanced {
             ProviderCommandCancellation, ProviderCommandExecution, ProviderCommandExecutionError,
             ProviderCommandOutcome, ProviderCommandOutput, ProviderCommandPlan,
             ProviderExecutableDisposition, ProviderExecutableError, ProviderExecutablePublication,
-            ProviderOutputError, ProviderPlanError, ReviewedProviderAcquisitionTools,
-            ReviewedProviderCache, ReviewedProviderError, ReviewedStaticPhpCliProvider,
-            RuntimeActivationMode, RuntimePublicationDisposition, RuntimePublicationError,
-            RuntimePublicationInputsError, RuntimePublicationOutcome, RuntimePublicationStoreError,
-            StaticPhpCliBootstrapCancellation, StaticPhpCliBootstrapError,
-            StaticPhpCliBootstrapExecution, StaticPhpCliBootstrapInputs,
-            StaticPhpCliBootstrapOutput, StaticPhpCliBootstrapTools, StaticPhpCliBuildPlan,
-            StaticPhpCliCommandFailure, StaticPhpCliLicenseError, StaticPhpCliOutput,
-            StaticPhpCliOutputReadError, StaticPhpCliPlatformCommandFailure,
-            StaticPhpCliPlatformError, StaticPhpCliPlatformExecution, StaticPhpCliPlatformInputs,
-            StaticPhpCliPlatformTools, StaticPhpCliPrefix, StaticPhpCliPrefixActivation,
-            StaticPhpCliPrefixActivationError, StaticPhpCliPrefixBackup, StaticPhpCliPrefixError,
-            StaticPhpCliPrefixIdentity, StaticPhpCliProbeExecution, StaticPhpCliProvider,
-            acquire_reviewed_static_php_cli_provider, activate_static_php_cli_prefix,
+            ProviderOutputError, ProviderPlanError, RuntimeActivationMode,
+            RuntimePublicationDisposition, RuntimePublicationError, RuntimePublicationInputsError,
+            RuntimePublicationOutcome, RuntimePublicationStoreError,
+            StaticPhpCliBootstrapCancellation, StaticPhpCliBootstrapInputs,
+            StaticPhpCliBootstrapTools, StaticPhpCliBuildPlan, StaticPhpCliCommandFailure,
+            StaticPhpCliLicenseError, StaticPhpCliOutput, StaticPhpCliOutputReadError,
+            StaticPhpCliPlatformCommandFailure, StaticPhpCliPlatformError,
+            StaticPhpCliPlatformExecution, StaticPhpCliPlatformInputs, StaticPhpCliPlatformTools,
+            StaticPhpCliPrefix, StaticPhpCliPrefixActivation, StaticPhpCliPrefixActivationError,
+            StaticPhpCliPrefixBackup, StaticPhpCliPrefixError, StaticPhpCliPrefixIdentity,
+            StaticPhpCliProbeExecution, StaticPhpCliProvider, activate_static_php_cli_prefix,
             bootstrap_reviewed_static_php_cli_provider, collect_static_php_cli_platform_inputs,
             ingest_static_php_cli_licenses, materialize_static_php_cli_prefix,
             materialize_static_php_cli_prefix_with_execution, read_static_php_cli_output,
-            render_static_php_cli_craft, reuse_reviewed_static_php_cli_provider,
-            reviewed_static_php_cli_provider, source_build_lock, static_php_cli_execution_target,
-            validate_runtime_publication_inputs,
+            render_static_php_cli_craft, reuse_reviewed_static_php_cli_provider, source_build_lock,
+            static_php_cli_execution_target, validate_runtime_publication_inputs,
         };
 
         #[cfg(all(feature = "build", target_os = "macos"))]
@@ -541,25 +540,20 @@ pub mod advanced {
             run_development_worker_in,
         };
         pub use ripht_host::{
-            AdmissionError, CompletionAction, ConnectionMetadata, ControlError, ControlSnapshot,
-            DeadlineError, DynamicRequest, ExitAction, FactChannelError, FactPublishOutcome,
-            FactPublisher, FactReceiveError, FactSubscriber, ForwardedHeader, HOST_FACT_CAPACITY,
-            HiddenFiles, HostControl, HostFact, HostRouterConfig, HostRouterConfigError,
-            HostRuntime, HostSnapshotChange, HostSnapshotUnavailable, Job, Lease,
-            MAX_FACT_CAPACITY, MountPrefix, MountPrefixError, PhaseDeadline, PhpAbortReason,
-            PhpExecutionMessage, PhpExecutionReport, PhpMessageLevel, PhpPlan, PhpRequestPayload,
-            PhpResponseEvent, PhpShutdownState, PhpTrace, PhpTraceNode, PoolBuildError, PoolConfig,
-            PoolConfigBuilder, PoolConfigError, PoolError, PrecompressedEncoding, ProxyNetwork,
-            ProxyNetworkError, PublicRoot, RequestProjectionError, ResolverBuildError,
-            ResolverConfig, RestartPolicy, RouteMount, RouteMountError, RunningServer,
-            RuntimeAdapter, ServeError, ServeMode, ServePlan, ServeRequest, ServeResolver,
-            ServerBuilder, ServerControl, SharedHostRuntime, ShutdownOutcome, ShutdownPhase,
-            ShutdownRequest, ShutdownRequestBuilder, ShutdownRequestError, StaticFileError,
-            StaticPlan, StatusBody, SymlinkPolicy, TimeoutPhase, TraceSelection, TrustedProxies,
-            WorkerControlAction, WorkerCount, WorkerExit, WorkerIdentity as WorkerIdentityFacts,
+            AdmissionError, CompletionAction, ConnectionMetadata, ControlError, DeadlineError,
+            DynamicRequest, ExitAction, FactChannelError, FactPublishOutcome, FactPublisher,
+            ForwardedHeader, HOST_FACT_CAPACITY, HiddenFiles, HostControl, HostRouterConfig,
+            HostRouterConfigError, HostRuntime, Job, Lease, MAX_FACT_CAPACITY, MountPrefix,
+            MountPrefixError, PhaseDeadline, PhpPlan, PhpRequestPayload, PhpResponseEvent,
+            PoolBuildError, PoolConfig, PoolConfigBuilder, PoolConfigError, PoolError,
+            PrecompressedEncoding, ProxyNetwork, ProxyNetworkError, PublicRoot,
+            RequestProjectionError, ResolverBuildError, ResolverConfig, RestartPolicy, RouteMount,
+            RouteMountError, RuntimeAdapter, ServeMode, ServePlan, ServeRequest, ServeResolver,
+            ServerBuilder, SharedHostRuntime, StaticFileError, StaticPlan, StatusBody,
+            SymlinkPolicy, TimeoutPhase, TrustedProxies, WorkerControlAction, WorkerCount,
             WorkerMemoryPolicy, WorkerMemoryPolicyError, WorkerPool, WorkerProtocolError,
-            WorkerRequestControl, WorkerState, WorkerStatus, fact_channel, host_router,
-            project_request, serve_router, static_response,
+            WorkerRequestControl, fact_channel, host_router, project_request, serve_router,
+            static_response,
         };
 
         /// Generic child-service lifecycle.
@@ -569,10 +563,9 @@ pub mod advanced {
                 ManagedService, ManagedServiceCleanup, ManagedServiceCleanupCompletion,
                 ManagedServiceCleanupError, ManagedServiceCompletion, ManagedServiceConfig,
                 ManagedServiceControlError, ManagedServiceController, ManagedServiceDrain,
-                ManagedServiceExit, ManagedServiceFailureGuard, ManagedServiceHealth,
-                ManagedServiceLaunchError, ManagedServiceOutcome, ManagedServicePhase,
-                ManagedServiceReadiness, ManagedServiceRefusal, ManagedServiceStatus,
-                ManagedServiceStop, ManagedServiceWait, ManagedServiceWaitError,
+                ManagedServiceFailureGuard, ManagedServiceHealth, ManagedServiceLaunchError,
+                ManagedServicePhase, ManagedServiceStatus, ManagedServiceStop, ManagedServiceWait,
+                ManagedServiceWaitError,
             };
         }
 
@@ -609,15 +602,14 @@ pub mod advanced {
 
 /// Opt-in implementation APIs for native hosts that reach below the facade.
 pub mod internals {
-    /// PHP engine implementation APIs.
-    #[cfg(feature = "native-functions")]
-    pub mod php {
-        pub use ripht_php_sapi::native;
-    }
-
     /// Process-event implementation APIs behind the `private-process-events` feature.
     #[cfg(feature = "private-process-events")]
     pub mod process_events {
-        pub use ripht_host::process::{capabilities, events};
+        pub use ripht_host::process::capabilities;
+
+        /// Diagnostics for the process-event backend.
+        pub mod events {
+            pub use ripht_host::process::events::{ProcessEventOperation, TokenKind};
+        }
     }
 }

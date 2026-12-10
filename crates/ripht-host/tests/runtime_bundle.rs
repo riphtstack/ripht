@@ -414,11 +414,11 @@ fn the_named_default_and_legacy_current_are_independent() {
     let named = install_variant(temp.path(), "named", None);
     let name = BuildName::parse("stable").unwrap();
 
-    assert!(PhpBuild::default(temp.path()).unwrap().is_none());
+    assert!(PhpBuild::selected(temp.path()).unwrap().is_none());
     store.name_build(&name, &named).unwrap();
     store.select_named(&name, &named).unwrap();
     assert!(
-        PhpBuild::default(temp.path())
+        PhpBuild::selected(temp.path())
             .unwrap()
             .unwrap()
             .root()

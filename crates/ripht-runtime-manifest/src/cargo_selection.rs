@@ -35,7 +35,7 @@ pub struct ManagedPhpPrefix {
     /// The PHP installation Cargo links.
     pub prefix: PathBuf,
     /// The immutable build id.
-    pub generation: BuildId,
+    pub build_id: BuildId,
     /// The origin of this choice.
     pub source: CargoPhpSource,
 }
@@ -130,7 +130,7 @@ pub fn managed_php_prefix(
     }
     Ok(Some(ManagedPhpPrefix {
         prefix,
-        generation,
+        build_id: generation,
         source,
     }))
 }

@@ -229,7 +229,7 @@ pub enum RuntimePublicationStoreError {
 
     /// A different current generation exists and replacement was not authorized.
     #[error("runtime generation {current} is already current in {root}")]
-    CurrentGenerationExists {
+    CurrentBuildExists {
         /// The generation store whose current pointer cannot be replaced.
         root: PathBuf,
 
@@ -284,7 +284,7 @@ impl RuntimePublicationStoreError {
     pub fn code(&self) -> &'static str {
         match self {
             Self::PublisherBusy { .. } => "store_busy",
-            Self::CurrentGenerationExists { .. }
+            Self::CurrentBuildExists { .. }
             | Self::UnsafePath { .. }
             | Self::TransactionRetained { .. }
             | Self::UnsupportedPlatform
@@ -677,7 +677,7 @@ where
             && current != &generation
             && mode == Some(RuntimeActivationMode::Initialize)
         {
-            return Err(RuntimePublicationStoreError::CurrentGenerationExists {
+            return Err(RuntimePublicationStoreError::CurrentBuildExists {
                 root: self.root.clone(),
                 current: current.clone(),
             }

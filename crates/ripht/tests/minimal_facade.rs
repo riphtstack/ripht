@@ -67,7 +67,7 @@ fn application_plan_is_available_from_the_facade() {
 #[cfg(feature = "app")]
 #[test]
 fn typed_configuration_is_available_from_the_facade() {
-    fn accepts_config(_: ripht::config::RiphtConfig) {}
+    fn accepts_config(_: ripht::RiphtConfig) {}
     fn accepts_builder(_: ripht::config::ConfigBuilder) {}
     fn accepts_error(_: ripht::config::ConfigError) {}
 
@@ -180,8 +180,8 @@ fn serving_and_worker_types_are_available_from_the_facade() {
     }
     fn accepts_host(_: ripht::host::HostSnapshot) {}
     fn accepts_host_query(
-        _: ripht::advanced::serve::HostSnapshotChange,
-        _: ripht::advanced::serve::HostSnapshotUnavailable,
+        _: ripht::host::HostSnapshotChange,
+        _: ripht::host::HostSnapshotUnavailable,
     ) {
     }
     fn accepts_host_facts(
@@ -190,7 +190,7 @@ fn serving_and_worker_types_are_available_from_the_facade() {
         _: ripht::host::RequestTrace,
         _: ripht::host::WorkerStatus,
         _: ripht::host::WorkerIdentity,
-        _: ripht::host::ShutdownPhase,
+        _: ripht::ShutdownPhase,
     ) {
     }
     fn accepts_process(
@@ -205,7 +205,7 @@ fn serving_and_worker_types_are_available_from_the_facade() {
     fn accepts_host_support(
         _: ripht::advanced::serve::PoolConfigError,
         _: ripht::advanced::serve::ConnectionMetadata,
-        _: ripht::advanced::serve::WorkerIdentityFacts,
+        _: ripht::host::WorkerIdentity,
         _: ripht::advanced::serve::WorkerControlAction,
         _: ripht::advanced::serve::WorkerProtocolError,
     ) {
@@ -213,8 +213,8 @@ fn serving_and_worker_types_are_available_from_the_facade() {
     fn accepts_host_runtime_support(
         _: ripht::advanced::runtime::WorkerRuntimeIdentity,
         _: ripht::advanced::runtime::WorkerRuntimeIdentityError,
-        _: ripht::advanced::serve::PhpTrace,
-        _: ripht::advanced::serve::PhpTraceNode,
+        _: ripht::host::PhpTrace,
+        _: ripht::host::PhpTraceNode,
     ) {
     }
     fn accepts_worker_errors(
@@ -244,8 +244,8 @@ fn serving_and_worker_types_are_available_from_the_facade() {
     fn accepts_advanced_server<I, F, A>(
         _: ripht::advanced::serve::ServerBuilder<I, F, A>,
         _: ripht::advanced::serve::ConfiguredServeBuilder<I>,
-        _: ripht::advanced::serve::RunningServer,
-        _: ripht::advanced::serve::ServeError,
+        _: ripht::RunningServer,
+        _: ripht::ServeError,
     ) {
     }
     fn accepts_advanced_mounts(
@@ -288,14 +288,14 @@ fn unix_service_types_are_available_from_the_facade() {
         _: ripht::advanced::serve::managed_service::ManagedServiceCleanupCompletion,
         _: ripht::advanced::serve::managed_service::ManagedServiceCleanupError,
         _: ripht::advanced::serve::managed_service::ManagedServiceCompletion,
-        _: ripht::advanced::serve::managed_service::ManagedServiceExit,
+        _: ripht::host::ManagedServiceExit,
         _: ripht::advanced::serve::managed_service::ManagedServiceHealth,
     ) {
     }
     fn accepts_managed_service_outcomes(
         _: ripht::advanced::serve::managed_service::ManagedServiceLaunchError,
         _: ripht::advanced::serve::managed_service::ManagedServicePhase,
-        _: ripht::advanced::serve::managed_service::ManagedServiceRefusal,
+        _: ripht::host::ManagedServiceRefusal,
         _: ripht::advanced::serve::managed_service::ManagedServiceWaitError,
     ) {
     }
@@ -330,7 +330,7 @@ fn unix_service_types_are_available_from_the_facade() {
 #[cfg(feature = "runtime-bundle")]
 #[test]
 fn bundle_types_are_available_from_the_advanced_modules() {
-    fn accepts_bundle(_: ripht::advanced::runtime::PhpBuild) {}
+    fn accepts_bundle(_: ripht::PhpBuild) {}
     fn accepts_link_plan(_: ripht::advanced::build::LinkPlanOutput) {}
     fn accepts_bundle_support(
         _: ripht::advanced::build::GenerateError,

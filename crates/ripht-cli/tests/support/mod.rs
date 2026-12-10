@@ -19,7 +19,6 @@ use std::thread;
 use ripht::advanced::build::{
     BuildStore, BuildStoreError, PhpRelease, REQUIRED_PHP_HEADERS, RuntimeActivationMode,
 };
-use ripht::advanced::runtime::{PhpBuild, PhpBuildError};
 use ripht::build::{
     BuildId, BuildSapi, PackageSourcePolicy, ResolvedArtifact, ResolvedArtifactKind,
     RuntimeBuildLock, RuntimeRecipe,
@@ -30,6 +29,7 @@ use ripht::runtime::{
     RuntimeArtifacts, RuntimeLicenseEntry, RuntimeLicenseManifest, RuntimeProfileMetadata,
     RuntimeProvenance, RuntimeSapi, RuntimeTargetTriple, ThreadModel,
 };
+use ripht::{PhpBuild, PhpBuildError};
 use sha2::{Digest, Sha256};
 
 /// A temporary directory removed on drop, even after it held a frozen generation.

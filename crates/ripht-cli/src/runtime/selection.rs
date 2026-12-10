@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use processkit::{Command, JobRunner, Outcome, OutputBufferPolicy, ProcessRunner};
+use ripht::PhpBuild;
 use ripht::advanced::build::{BuildLease, PhpRelease};
-use ripht::advanced::runtime::PhpBuild;
 use ripht::build::{BuildId, BuildName, BuildSelection};
 use ripht::config::PhpSelection;
 use ripht::runtime::RuntimeProfileMetadata;
@@ -311,7 +311,7 @@ impl Session {
     }
 }
 
-fn project_file(config: &ripht::config::RiphtConfig) -> Option<PathBuf> {
+fn project_file(config: &ripht::RiphtConfig) -> Option<PathBuf> {
     if let Some(path) = config.config_file() {
         return Some(path.to_path_buf());
     }

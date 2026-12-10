@@ -129,7 +129,9 @@ impl PhpBuild {
         Ok(bundle)
     }
 
-    /// Loads the generation selected by an immutable runtime store's `current` link.
+    /// Loads the build from the store's legacy `current` link.
+    ///
+    /// Returns an error when the link or its build is missing.
     ///
     /// The generation is leased before it is validated, so it cannot be retired
     /// between the two. `current` must be a relative link to
@@ -148,13 +150,13 @@ impl PhpBuild {
     }
 
     /// Loads one exact content id and holds its generation lease.
-    pub fn by_id(store: impl AsRef<Path>, generation: &BuildId) -> Result<Self, PhpBuildError> {
+    pub fn by_id(store: impl AsRef<Path>, build_id: &BuildId) -> Result<Self, PhpBuildError> {
         let store = Self::open_store(store.as_ref())?;
-        Self::lease_and_open(store.acquire_build(generation))
+        Self::lease_and_open(store.acquire_build(build_id))
     }
 
-    /// Opens the named default build, if one has been selected.
-    pub fn default(store: impl AsRef<Path>) -> Result<Option<Self>, PhpBuildError> {
+    /// Opens the user default set by `ripht use`, or returns `Ok(None)` before a default is set.
+    pub fn selected(store: impl AsRef<Path>) -> Result<Option<Self>, PhpBuildError> {
         let store = match Self::open_store(store.as_ref()) {
             Err(PhpBuildError::Io { source, .. })
                 if source.kind() == std::io::ErrorKind::NotFound =>
@@ -236,7 +238,7 @@ impl PhpBuild {
     fn revalidate(&self) -> Result<Self, PhpBuildError> {
         let mut current = Self::open(&self.root)?;
         if current.metadata != self.metadata {
-            return Err(PhpBuildError::GenerationChanged(self.root.clone()));
+            return Err(PhpBuildError::BuildChanged(self.root.clone()));
         }
 
         current.lease = self.lease.clone();
@@ -909,7 +911,7 @@ pub enum PhpBuildError {
     /// The requested store generation could not be leased.
     Lease(BuildStoreError<Infallible>),
     /// The generation's runtime profile changed after this bundle was loaded.
-    GenerationChanged(PathBuf),
+    BuildChanged(PathBuf),
     /// A bundle artifact resolves outside the generation directory.
     ArtifactEscapes {
         /// Metadata-relative path that resolved outside the bundle.
@@ -983,7 +985,7 @@ impl PhpBuildError {
             | Self::NotExecutable(_)
             | Self::ArtifactEscapes { .. } => "runtime_artifact_invalid",
             Self::Lease(_) => "runtime_lease_failed",
-            Self::GenerationChanged(_) => "runtime_changed",
+            Self::BuildChanged(_) => "runtime_changed",
             Self::TargetMismatch { .. } => "runtime_target_mismatch",
             Self::UnsupportedHost { .. } => "runtime_host_unsupported",
             Self::UnsupportedSapi | Self::UnsupportedThreadModel => "runtime_php_unsupported",
@@ -1086,7 +1088,7 @@ impl fmt::Display for PhpBuildError {
                 path.display()
             ),
             Self::Lease(error) => write!(formatter, "runtime current generation: {error}"),
-            Self::GenerationChanged(path) => write!(
+            Self::BuildChanged(path) => write!(
                 formatter,
                 "runtime generation changed after validation: {}",
                 path.display()

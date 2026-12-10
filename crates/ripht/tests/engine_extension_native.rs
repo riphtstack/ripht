@@ -4,7 +4,7 @@ mod support;
 
 use std::ffi::{CStr, c_void};
 
-use ripht::advanced::execution::native::PhpValue;
+use ripht::PhpValue;
 use ripht::advanced::execution::native::{ArgInfo, Function, NativeType, ReturnValue};
 #[cfg(feature = "serve")]
 use ripht::advanced::extension::HostControlExtension;

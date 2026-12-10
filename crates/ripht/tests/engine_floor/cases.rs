@@ -22,9 +22,10 @@ use std::process::{Child, Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
 use ripht::Engine;
+use ripht::PhpValue;
 use ripht::advanced::execution::SapiConfig;
 use ripht::advanced::execution::native;
-use ripht::advanced::execution::native::{ArgInfo, NativeType, PhpValue};
+use ripht::advanced::execution::native::{ArgInfo, NativeType};
 use ripht::advanced::extension::{
     DuplexSocket, EngineProcess, EngineProcessError, FingerprintSecret, ForkBoot,
     RuntimeFloorExtension, native_functions, owned_native_functions,

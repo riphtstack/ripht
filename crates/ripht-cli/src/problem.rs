@@ -9,11 +9,11 @@ use clap::error::{ContextKind, ErrorKind};
 use serde::Serialize;
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+use ripht::PhpBuildError;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use ripht::advanced::build::{
     BuildStoreError, RuntimeAssemblyError, RuntimeBuildError, RuntimePublicationStoreError,
 };
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-use ripht::advanced::runtime::PhpBuildError;
 use ripht::config::{ConfigError, ConfigKey};
 
 use crate::Cli;

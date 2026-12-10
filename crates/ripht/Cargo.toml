@@ -80,6 +80,7 @@ windows-sys = { workspace = true, optional = true, features = [
 ripht-build = { workspace = true, optional = true }
 
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dev-dependencies]
+libc.workspace = true
 ripht-build.workspace = true
 
 [dev-dependencies]
@@ -92,6 +93,12 @@ tokio = { workspace = true, features = ["io-util", "macros", "rt-multi-thread", 
 name = "alloc_counters_installed"
 path = "tests/alloc_counters_installed.rs"
 harness = false
+
+[[test]]
+name = "app_index"
+path = "tests/app_index.rs"
+harness = false
+required-features = ["app", "ast"]
 
 [[test]]
 name = "stable_serve"

@@ -600,27 +600,27 @@ pub enum BuildStoreError<E> {
     },
 
     /// The generation directory does not exist.
-    #[error("runtime generation {generation} does not exist")]
+    #[error("runtime generation {build_id} does not exist")]
     BuildMissing {
         /// The missing generation.
-        generation: BuildId,
+        build_id: BuildId,
     },
 
     /// The generation is not a ready, frozen tree.
-    #[error("runtime generation {generation} is not ready: {state}")]
+    #[error("runtime generation {build_id} is not ready: {state}")]
     BuildNotReady {
         /// The generation that cannot be used.
-        generation: BuildId,
+        build_id: BuildId,
 
         /// Its condition.
         state: BuildState,
     },
 
     /// A generation's tree does not hash to its directory name.
-    #[error("runtime generation {generation} has the content digest {actual}")]
+    #[error("runtime generation {build_id} has the content digest {actual}")]
     IdentityMismatch {
         /// The generation name.
-        generation: BuildId,
+        build_id: BuildId,
 
         /// The digest of the tree on disk.
         actual: BuildId,

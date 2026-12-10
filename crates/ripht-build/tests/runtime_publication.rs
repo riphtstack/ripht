@@ -138,9 +138,7 @@ fn reuse_is_idempotent_and_replacement_requires_explicit_authority() {
         publisher
             .publish(refused, RuntimeActivationMode::Initialize)
             .unwrap_err(),
-        RuntimePublicationError::Store(
-            RuntimePublicationStoreError::CurrentGenerationExists { .. }
-        )
+        RuntimePublicationError::Store(RuntimePublicationStoreError::CurrentBuildExists { .. })
     ));
 
     let replacement = publisher.create_stage().unwrap();

@@ -426,7 +426,7 @@ fn a_lease_rejects_a_directory_that_was_renamed_after_it_was_locked() {
     .unwrap_err();
 
     assert!(
-        matches!(error, BuildStoreError::BuildMissing { ref generation } if generation == &only),
+        matches!(error, BuildStoreError::BuildMissing { ref build_id } if build_id == &only),
         "{error:?}"
     );
 }

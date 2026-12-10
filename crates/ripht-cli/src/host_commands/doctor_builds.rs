@@ -4,8 +4,9 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use ripht::advanced::runtime::PhpBuild;
-use ripht::config::{ConfigOverrides, PhpSelection, RiphtConfig};
+use ripht::PhpBuild;
+use ripht::RiphtConfig;
+use ripht::config::{ConfigOverrides, PhpSelection};
 use ripht_runtime_manifest::cargo_selection::{
     BUILD_ENV, CargoPhpSource, HOME_ENV, PROJECT_ENV, STORE_ENV, managed_php_prefix,
 };
@@ -244,7 +245,7 @@ fn configured_cargo_choice(
     } else {
         match managed_php_prefix(home.as_deref(), env, |_| {})? {
             Some(selected) => {
-                generation = Some(selected.generation);
+                generation = Some(selected.build_id);
                 let origin = match selected.source {
                     CargoPhpSource::Environment => source(BUILD_ENV),
                     CargoPhpSource::Project(path) => {

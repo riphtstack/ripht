@@ -4,10 +4,9 @@ use std::ffi::c_void;
 use std::path::PathBuf;
 
 use ripht::Engine;
+use ripht::PhpValue;
 use ripht::advanced::execution::SapiConfig;
-use ripht::advanced::execution::native::{
-    self, ArgInfo, Function, NativeType, PhpValue, ReturnValue,
-};
+use ripht::advanced::execution::native::{self, ArgInfo, Function, NativeType, ReturnValue};
 use ripht::execution::WebRequest;
 
 unsafe extern "C" fn zif_ripht_content_hash(

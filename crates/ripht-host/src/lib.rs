@@ -171,6 +171,11 @@ pub use http::{
 pub use lifecycle::{DeadlineError, PhaseDeadline, TimeoutPhase};
 #[cfg(feature = "http")]
 pub use mount::{MountPrefix, MountPrefixError, RouteMount, RouteMountError};
+#[cfg(all(
+    feature = "runtime-bundle",
+    any(target_os = "macos", target_os = "linux")
+))]
+pub use php_build::{PhpBuild, PhpBuildError};
 #[cfg(feature = "http")]
 pub use pool::{
     AdmissionError, CompletionAction, ExitAction, Job, Lease, PoolBuildError, PoolError,
@@ -184,11 +189,6 @@ pub use resolver::{
     ServeRequest, ServeResolver, StaticPlan,
 };
 // Named by public signatures here; the types belong to the internal `ripht-php-protocol` crate.
-#[cfg(all(
-    feature = "runtime-bundle",
-    any(target_os = "macos", target_os = "linux")
-))]
-pub use php_build::{PhpBuild, PhpBuildError};
 #[cfg(feature = "http")]
 #[doc(hidden)]
 pub use ripht_php_protocol::{

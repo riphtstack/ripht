@@ -28,7 +28,7 @@ pub use index::IndexRefresh;
 pub struct App {
     project: ripht_app::App,
     #[cfg(all(feature = "ast", any(target_os = "linux", target_os = "macos")))]
-    source: std::sync::Arc<std::sync::OnceLock<crate::SourceEngine>>,
+    source: std::sync::Arc<std::sync::Mutex<Option<crate::SourceEngine>>>,
     pub(crate) config: Option<RiphtConfig>,
     #[cfg(feature = "run")]
     pub(crate) environment: Option<Environment>,
