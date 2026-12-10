@@ -11,7 +11,7 @@ fn main() -> ripht::Result<()> {
 With the [greeter files](#run-the-server) in place, run `cargo run`. In another terminal:
 
 ```sh
-http --ignore-stdin --check-status --body 'http://127.0.0.1:8080/hello?name=Rust'
+http --body 'http://127.0.0.1:8080/hello?name=Rust'
 ```
 
 ```json
