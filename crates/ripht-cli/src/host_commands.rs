@@ -8,9 +8,10 @@ use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::{self, Path, PathBuf};
 use std::process::ExitCode;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ripht::advanced::build::BuildStoreError;
+use ripht::advanced::extension::SignalStop;
 use ripht::advanced::serve::ServeBuilder;
 use ripht::advanced::serve::{
     HostRouterConfig, PoolConfig, ResolverConfig, RestartPolicy, ServePlan, ServeRequest,
@@ -19,12 +20,14 @@ use ripht::advanced::serve::{
 use ripht::config::{ConfigBuilder, ConfigKey, ConfigOverrides, ConfigSource};
 use ripht::extension::RegisteredExtensions;
 use ripht::host::{FactReceiveError, FactSubscriber, HostFact, RequestCompletion};
+use ripht::process::ObservedSignal;
 use ripht::runtime::{BuiltExtensions, RuntimeProfileMetadata};
 use ripht::{PhpBuild, PhpBuildError};
 use ripht::{RiphtConfig, ShutdownOutcome, ShutdownRequest, TraceSelection};
 use ripht::{ServeError, ServeErrorKind, ServerControl};
 use serde::Serialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::signal::unix::{SignalKind, signal};
 use tracing_subscriber::EnvFilter;
 
 use crate::handoff::Worker;
@@ -645,7 +648,8 @@ pub(crate) fn serve(
     })?;
 
     match run_serve(args, config_file, extensions, worker) {
-        Ok(()) => Ok(ExitCode::SUCCESS),
+        Ok(None) => Ok(ExitCode::SUCCESS),
+        Ok(Some(stop)) => Err(Box::new(crate::run::SignalExit(stop))),
         Err(error) => {
             tracing::error!(
                 target: "ripht::server",
@@ -665,7 +669,7 @@ fn run_serve(
     config_file: Option<&Path>,
     extensions: &RegisteredExtensions,
     worker: Option<&Worker>,
-) -> Result<(), Box<Problem>> {
+) -> Result<Option<SignalStop>, Box<Problem>> {
     let app = args
         .app
         .canonicalize()
@@ -710,7 +714,8 @@ fn run_serve(
         })?,
         extensions,
     )
-    .bind(address);
+    .bind(address)
+    .drain_workers_on_signal();
     let traced = !config.trace_includes().is_empty() || !config.trace_excludes().is_empty();
     server = server.function_tracing(traced);
     if traced {
@@ -731,6 +736,16 @@ fn run_serve(
             )
         })?;
     runtime.block_on(async move {
+        let signal_error = |error: io::Error| {
+            Problem::from_os(
+                "serve_start_failed",
+                "Ripht couldn't listen for shutdown signals.",
+                &error,
+            )
+        };
+        let mut interrupt = signal(SignalKind::interrupt()).map_err(signal_error)?;
+        let mut terminate = signal(SignalKind::terminate()).map_err(signal_error)?;
+
         // Marks the start of worker startup: on macOS a worker binary new to the
         // machine is assessed on its first run, so the gap to `server.ready` can
         // reach the worker startup timeout.
@@ -741,7 +756,35 @@ fn run_serve(
             "ripht starting {} worker(s)",
             workers.get()
         );
-        let server = server.start().await.map_err(|error| Box::new(serve_problem(&error, bundle.metadata().php_version())))?;
+        let (cancel_start, cancelled) = tokio::sync::watch::channel(false);
+        let startup = server.start_with_cancellation(cancelled);
+        tokio::pin!(startup);
+        let startup_error =
+            |error: ServeError| Box::new(serve_problem(&error, bundle.metadata().php_version()));
+        let server = 'startup: {
+            let signal = tokio::select! {
+                biased;
+                _ = interrupt.recv() => ObservedSignal::Interrupt,
+                _ = terminate.recv() => ObservedSignal::Terminate,
+                result = &mut startup => break 'startup result.map_err(startup_error)?,
+            };
+            let stop = SignalStop {
+                signal,
+                deadline: Instant::now() + Duration::from_secs(10),
+            };
+            cancel_start.send_replace(true);
+            match startup.await {
+                Ok(server) => {
+                    let request = ShutdownRequest::forced(Some("startup interrupted".to_owned()));
+                    server.shutdown(request).await.map_err(startup_error)?;
+                }
+                Err(error) if error.kind() == ServeErrorKind::WorkerCleanup => {
+                    return Err(startup_error(error));
+                }
+                Err(_) => {}
+            }
+            return Ok(Some(stop));
+        };
         let local_address = server.local_address();
         let control = server.control();
         tracing::info!(
@@ -751,37 +794,71 @@ fn run_serve(
             workers = workers.get(),
             "ripht listening on {local_address}"
         );
-        let graceful_shutdown = ShutdownRequest::graceful().reason("server signal").drain(Duration::from_secs(5)).deadline(Duration::from_secs(10)).build().map_err(|error| Problem::with_debug("serve_stop_failed", "Ripht couldn't prepare to stop the web server.", &error))?;
-        let shutdown = async move {
-            #[cfg(unix)]
-            {
-                let mut terminate =
-                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                        .expect("install SIGTERM handler");
-                tokio::select! {
-                    _ = tokio::signal::ctrl_c() => {},
-                    _ = terminate.recv() => {},
-                }
-            }
-            #[cfg(not(unix))]
-            {
-                let _ = tokio::signal::ctrl_c().await;
-            }
-        };
         let completion = server.wait();
         tokio::pin!(completion);
+        let outcome = 'serve: {
+            tokio::select! {
+                biased;
+                result = &mut completion => break 'serve result,
+                _ = interrupt.recv() => {}
+                _ = terminate.recv() => {}
+            }
 
-        tokio::select! {
-            result = &mut completion => {
-                result.map_err(|error| Box::new(serve_problem(&error, bundle.metadata().php_version())))?;
+            let stop_error = |error: ServeError| {
+                Problem::with_debug(
+                    "serve_stop_failed",
+                    "Ripht couldn't stop the web server.",
+                    &error,
+                )
+            };
+            let graceful = ShutdownRequest::graceful()
+                .reason("server signal")
+                .drain(Duration::from_secs(5))
+                .deadline(Duration::from_secs(10))
+                .build()
+                .map_err(|error| {
+                    Problem::with_debug(
+                        "serve_stop_failed",
+                        "Ripht couldn't prepare to stop the web server.",
+                        &error,
+                    )
+                })?;
+            control
+                .request_shutdown(graceful)
+                .await
+                .map_err(stop_error)?;
+
+            tokio::select! {
+                biased;
+                result = &mut completion => break 'serve result,
+                _ = interrupt.recv() => {}
+                _ = terminate.recv() => {}
             }
-            () = shutdown => {
-                control.request_shutdown(graceful_shutdown).await
-                    .map_err(|error| Problem::with_debug("serve_stop_failed", "Ripht couldn't stop the web server.", &error))?;
-                completion.await.map_err(|error| Box::new(serve_problem(&error, bundle.metadata().php_version())))?;
-            }
+            let forced = ShutdownRequest::forced(Some("second server signal".to_owned()));
+            let snapshot = control.request_shutdown(forced).await.map_err(stop_error)?;
+            tracing::info!(
+                target: "ripht::server",
+                event = "server.forced_shutdown",
+                reason = snapshot.reason.as_deref(),
+                "ripht forcing shutdown after a second signal"
+            );
+            completion.await
         }
-        Ok(())
+        .map_err(|error| Box::new(serve_problem(&error, bundle.metadata().php_version())))?;
+
+        let abandoned = outcome.abandoned_request_ids.len();
+        if abandoned != 0 {
+            let requests = if abandoned == 1 {
+                "request"
+            } else {
+                "requests"
+            };
+            return Err(Box::new(Problem::reported(
+                "serve_requests_abandoned",
+                format!("Ripht stopped before {abandoned} queued {requests} could run."),
+            )));
+        }
+        Ok(None)
     })
 }
 

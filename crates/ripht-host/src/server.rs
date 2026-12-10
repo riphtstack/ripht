@@ -13,7 +13,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{AbortHandle, JoinError, JoinHandle};
 
-use crate::host::ListenerStopReason;
+use crate::host::{ListenerStopReason, startup_cancelled};
 use crate::mount::validate_mounts;
 use crate::{
     DynamicRequest, FactSubscriber, HostRouterConfig, HostRuntime, RouteMount, RouteMountError,
@@ -174,6 +174,31 @@ where
     ///
     /// Returns a typed mount, bind, runtime, trace-delivery, or cleanup failure.
     pub async fn start(self) -> Result<RunningServer, ServeError> {
+        self.start_inner(None).await
+    }
+
+    /// Starts the server with a caller-controlled startup cancellation signal.
+    ///
+    /// If sending `true` interrupts startup, its workers are reaped before the
+    /// interruption error is returned. A signal racing with successful startup
+    /// can return a running server. The caller must shut it down.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same failures as [`Self::start`] and
+    /// [`RuntimeError::StartupInterrupted`] when cancelled.
+    #[doc(hidden)]
+    pub async fn start_with_cancellation(
+        self,
+        cancellation: watch::Receiver<bool>,
+    ) -> Result<RunningServer, ServeError> {
+        self.start_inner(Some(cancellation)).await
+    }
+
+    async fn start_inner(
+        self,
+        mut cancellation: Option<watch::Receiver<bool>>,
+    ) -> Result<RunningServer, ServeError> {
         validate_mounts(&self.mounts, self.router.status_path()).map_err(ServeError::RouteMount)?;
 
         let listener =
@@ -187,20 +212,35 @@ where
             address: self.address,
             source,
         })?;
-        let (runtime, startup_facts) =
-            HostRuntime::start_with_facts(self.pool, self.commands, self.init, self.resolver)
-                .await
-                .map_err(ServeError::Runtime)?;
+        let (runtime, startup_facts) = HostRuntime::start_with_facts_inner(
+            self.pool,
+            self.commands,
+            self.init,
+            self.resolver,
+            cancellation.clone(),
+        )
+        .await
+        .map_err(ServeError::Runtime)?;
         let runtime = Arc::new(runtime);
         let control = runtime.control();
 
-        if let Some(selection) = self.trace_selection
-            && let Err(operation) = control.set_trace_selection(selection).await
-        {
+        let configured = tokio::select! {
+            biased;
+            () = startup_cancelled(cancellation.as_mut()) => Err(RuntimeError::StartupInterrupted),
+            result = async {
+                if let Some(selection) = self.trace_selection {
+                    control.set_trace_selection(selection).await?;
+                }
+                Ok(())
+            } => result,
+        };
+        if let Err(operation) = configured {
+            let reason = match operation {
+                RuntimeError::StartupInterrupted => "server startup interrupted",
+                _ => "trace selection failed during startup",
+            };
             let cleanup = control
-                .shutdown(ShutdownRequest::forced(Some(
-                    "trace selection failed during startup".to_string(),
-                )))
+                .shutdown(ShutdownRequest::forced(Some(reason.to_owned())))
                 .await;
 
             return match cleanup {

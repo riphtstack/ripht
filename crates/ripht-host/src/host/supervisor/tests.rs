@@ -582,7 +582,7 @@ async fn startup_error_is_prompt_while_supervisor_retains_cleanup_ownership() {
         background_failures: test_background_failures(),
         snapshot_origin: test_snapshot_origin(),
     };
-    let task = tokio::spawn(supervisor.launch());
+    let task = tokio::spawn(supervisor.launch(None));
 
     let startup = tokio::time::timeout(Duration::from_millis(250), ready_rx)
         .await

@@ -13,9 +13,10 @@ use crate::app::RuntimeIdentity;
 use crate::{App, Result, ShutdownRequest};
 
 use super::{
-    APP_SERVER_WORKER_ENV, ApplicationWorkerBootstrapError, ApplicationWorkerError, PoolConfig,
-    RunningServer, ServeError, ServeErrorKind, StandardPhpAdapter, TraceSelection, WorkerCount,
-    observed_protocol_failure, project_resolver_config, take_worker_markers,
+    APP_SERVER_WORKER_ENV, ApplicationWorkerBootstrapError, ApplicationWorkerError,
+    DRAIN_WORKER_ON_SIGNAL_ENV, PoolConfig, RunningServer, ServeError, ServeErrorKind,
+    StandardPhpAdapter, TraceSelection, WorkerCount, observed_protocol_failure,
+    project_resolver_config, take_worker_markers,
 };
 
 #[cfg(not(feature = "native-functions"))]
@@ -378,6 +379,7 @@ impl LinkedWorkerInit {
                     ripht_php_worker::WORKER_ENV,
                     ripht_php_worker::WORKER_TRACE_ENV,
                     APP_SERVER_WORKER_ENV,
+                    DRAIN_WORKER_ON_SIGNAL_ENV,
                     LINKED_WORKER_ENV,
                 ]
                 .iter()

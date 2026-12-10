@@ -716,6 +716,16 @@ where
         init: I,
         resolver: ServeResolver,
     ) -> Result<(Self, FactSubscriber), RuntimeError> {
+        Self::start_with_facts_inner(config, commands, init, resolver, None).await
+    }
+
+    pub(crate) async fn start_with_facts_inner(
+        config: PoolConfig,
+        commands: Vec<WorkerCommand>,
+        init: I,
+        resolver: ServeResolver,
+        startup_cancel: Option<watch::Receiver<bool>>,
+    ) -> Result<(Self, FactSubscriber), RuntimeError> {
         let command_count =
             u32::try_from(commands.len()).map_err(|_| RuntimeError::TooManyCommands)?;
         let count = NonZeroU32::new(command_count).ok_or(RuntimeError::MissingCommands)?;
@@ -757,21 +767,24 @@ where
         let (control, control_rx) = mpsc::channel(8);
         let (ready_tx, ready_rx) = oneshot::channel();
 
-        tokio::spawn(run_supervisor(Supervisor {
-            config,
-            pool,
-            commands,
-            init: Arc::clone(&init),
-            admission_rx,
-            maintenance_rx,
-            control_rx,
-            status_tx,
-            ready_tx,
-            capacity: Arc::clone(&capacity),
-            facts: facts.clone(),
-            background_failures: background_failures.clone(),
-            snapshot_origin,
-        }));
+        tokio::spawn(run_supervisor(
+            Supervisor {
+                config,
+                pool,
+                commands,
+                init: Arc::clone(&init),
+                admission_rx,
+                maintenance_rx,
+                control_rx,
+                status_tx,
+                ready_tx,
+                capacity: Arc::clone(&capacity),
+                facts: facts.clone(),
+                background_failures: background_failures.clone(),
+                snapshot_origin,
+            },
+            startup_cancel,
+        ));
         ready_rx
             .await
             .map_err(|_| RuntimeError::SupervisorClosed)??;
@@ -1207,6 +1220,15 @@ fn stop_listener(listener_stop: &Mutex<Option<ListenerStop>>, reason: ListenerSt
         let _ = stop.supervisor.send(reason);
         let _ = stop.listener.send(());
     }
+}
+
+pub(crate) async fn startup_cancelled(cancellation: Option<&mut watch::Receiver<bool>>) {
+    if let Some(cancellation) = cancellation
+        && cancellation.wait_for(|cancelled| *cancelled).await.is_ok()
+    {
+        return;
+    }
+    std::future::pending().await
 }
 
 /// Stops listener acceptance, then asks the supervisor to begin or tighten

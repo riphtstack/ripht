@@ -33,7 +33,7 @@ use super::slot::{
 };
 use super::{
     AdmissionCapacity, AdmissionCommand, BackgroundFailures, ShutdownCompletion, ShutdownOutcome,
-    TraceConfiguration, TraceSelection, Work,
+    TraceConfiguration, TraceSelection, Work, startup_cancelled,
 };
 use crate::access::AccessObserver;
 use crate::pool::{ConfigurationFailureAction, FailedSpawnOwnership};
@@ -351,12 +351,14 @@ struct SupervisorRuntime<I, P> {
     event_open: bool,
 }
 
-pub(super) async fn run_supervisor<I, P>(supervisor: Supervisor<I, P>)
-where
+pub(super) async fn run_supervisor<I, P>(
+    supervisor: Supervisor<I, P>,
+    startup_cancel: Option<watch::Receiver<bool>>,
+) where
     I: Clone + Serialize + Send + Sync + 'static,
     P: Serialize + Send + Sync + 'static,
 {
-    supervisor.launch().await;
+    supervisor.launch(startup_cancel).await;
 }
 
 impl<I, P> Supervisor<I, P>
@@ -364,8 +366,8 @@ where
     I: Clone + Serialize + Send + Sync + 'static,
     P: Serialize + Send + Sync + 'static,
 {
-    async fn launch(mut self) {
-        let children = match self.start_initial_children().await {
+    async fn launch(mut self, mut startup_cancel: Option<watch::Receiver<bool>>) {
+        let children = match self.start_initial_children(&mut startup_cancel).await {
             Ok(children) => children,
             Err(failure) => {
                 let BootstrapFailure {
@@ -374,8 +376,18 @@ where
                     failed,
                 } = failure;
                 let retained = bootstrap_owned_children(ready, failed);
-                let _ = self.ready_tx.send(Err(error));
-                cleanup_bootstrap_children(retained).await;
+                if let Some(cancelled) = startup_cancel {
+                    cleanup_bootstrap_children(retained).await;
+                    let error = if *cancelled.borrow() {
+                        RuntimeError::StartupInterrupted
+                    } else {
+                        error
+                    };
+                    let _ = self.ready_tx.send(Err(error));
+                } else {
+                    let _ = self.ready_tx.send(Err(error));
+                    cleanup_bootstrap_children(retained).await;
+                }
                 return;
             }
         };
@@ -385,15 +397,17 @@ where
 
     async fn start_initial_children(
         &mut self,
+        startup_cancel: &mut Option<watch::Receiver<bool>>,
     ) -> Result<BTreeMap<u32, ChildWorker>, BootstrapFailure> {
         let mut children = BTreeMap::new();
         for (slot_id, command) in &self.commands {
-            match ChildWorker::spawn(
+            match ChildWorker::spawn_until(
                 command,
                 *slot_id,
                 NonZeroU64::MIN,
                 self.init.as_ref().clone(),
                 self.config.startup_timeout(),
+                startup_cancelled(startup_cancel.as_mut()),
             )
             .await
             {

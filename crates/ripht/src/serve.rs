@@ -78,6 +78,7 @@ pub struct ServeBuilder {
     mounts: Vec<RouteMount>,
     linked_natives: LinkedNatives,
     app_server: bool,
+    drain_workers_on_signal: bool,
 }
 
 impl ServeBuilder {
@@ -98,7 +99,17 @@ impl ServeBuilder {
             mounts: Vec::new(),
             linked_natives: LinkedNatives::new(),
             app_server: false,
+            drain_workers_on_signal: false,
         }
+    }
+
+    /// Lets standard PHP workers finish requests when they receive SIGINT or SIGTERM.
+    ///
+    /// The host must handle these signals and request shutdown.
+    #[must_use]
+    pub fn drain_workers_on_signal(mut self) -> Self {
+        self.drain_workers_on_signal = true;
+        self
     }
 
     /// Sets the resolver policy for an advanced host.
@@ -199,13 +210,33 @@ impl ServeBuilder {
     /// Returns a typed application, runtime, resolver, worker-command, or host
     /// lifecycle failure.
     pub async fn start(self) -> Result<RunningServer, ServeError> {
+        self.start_inner(None).await
+    }
+
+    /// Starts the server with a caller-controlled startup cancellation signal.
+    ///
+    /// If sending `true` interrupts startup, its workers are reaped before the
+    /// interruption error is returned. A signal racing with successful startup
+    /// can return a running server. The caller must shut it down.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same failures as [`Self::start`] and
+    /// [`ServeErrorKind::StartupInterrupted`] when cancelled.
+    #[doc(hidden)]
+    pub async fn start_with_cancellation(
+        self,
+        cancellation: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<RunningServer, ServeError> {
+        self.start_inner(Some(cancellation)).await
+    }
+
+    async fn start_inner(
+        self,
+        cancellation: Option<tokio::sync::watch::Receiver<bool>>,
+    ) -> Result<RunningServer, ServeError> {
         let init = ApplicationWorkerInit::new(self.runtime.root())?;
-        ConfiguredServeBuilder {
-            builder: self,
-            init,
-        }
-        .start()
-        .await
+        self.worker(init).start_inner(cancellation).await
     }
 }
 
@@ -322,7 +353,7 @@ pub fn run_application_worker_with(
 
         Ok(ripht_php_worker::WorkerEngine::new(runtime))
     })
-    .drain_on_signal(settings.app_server)
+    .drain_on_signal(settings.app_server || settings.drain_on_signal)
     .extension_fingerprint(fingerprint::worker_fingerprint(extensions))
     .serve()
     .map_err(ApplicationWorkerError::worker)
@@ -431,7 +462,7 @@ pub fn run_application_worker_in_with_php_binary(
 
         Ok(ripht_php_worker::WorkerEngine::new(runtime))
     })
-    .drain_on_signal(settings.app_server)
+    .drain_on_signal(settings.app_server || settings.drain_on_signal)
     .extension_fingerprint(fingerprint::worker_fingerprint(process.registered()));
     let capabilities = process.capability_runtime();
     let worker = worker.request_scope(move || capabilities.enter());
@@ -703,21 +734,26 @@ pub fn run_development_worker_in(
 }
 
 const APP_SERVER_WORKER_ENV: &str = "RIPHT_APP_SERVER_WORKER";
+const DRAIN_WORKER_ON_SIGNAL_ENV: &str = "RIPHT_WORKER_DRAIN_ON_SIGNAL";
 
 struct WorkerSettings {
     function_tracing: bool,
     app_server: bool,
+    drain_on_signal: bool,
 }
 
 fn take_worker_markers() -> Result<WorkerSettings, ApplicationWorkerError> {
     let settings = WorkerSettings {
         function_tracing: ripht_php_worker::trace_observer_requested(),
         app_server: std::env::var_os(APP_SERVER_WORKER_ENV).is_some_and(|value| value == "1"),
+        drain_on_signal: std::env::var_os(DRAIN_WORKER_ON_SIGNAL_ENV)
+            .is_some_and(|value| value == "1"),
     };
     crate::process_env::remove_while_single_threaded(&[
         ripht_php_worker::WORKER_ENV,
         ripht_php_worker::WORKER_TRACE_ENV,
         APP_SERVER_WORKER_ENV,
+        DRAIN_WORKER_ON_SIGNAL_ENV,
     ])
     .map_err(ApplicationWorkerError::environment)?;
     Ok(settings)
@@ -772,6 +808,13 @@ where
     /// every worker before returning a failure that follows worker startup;
     /// extension routes are validated before any worker starts.
     pub async fn start(self) -> Result<RunningServer, ServeError> {
+        self.start_inner(None).await
+    }
+
+    async fn start_inner(
+        self,
+        cancellation: Option<tokio::sync::watch::Receiver<bool>>,
+    ) -> Result<RunningServer, ServeError> {
         let ServeBuilder {
             application,
             runtime,
@@ -784,6 +827,7 @@ where
             mounts,
             linked_natives,
             app_server,
+            drain_workers_on_signal,
         } = self.builder;
 
         PhpVersionMismatch::check(runtime.metadata().php_version())
@@ -814,6 +858,12 @@ where
                 .map(|command| command.env(APP_SERVER_WORKER_ENV, "1"))
                 .collect();
         }
+        if drain_workers_on_signal {
+            commands = commands
+                .into_iter()
+                .map(|command| command.env(DRAIN_WORKER_ON_SIGNAL_ENV, "1"))
+                .collect();
+        }
         let mut server = ripht_host::ServerBuilder::new(
             address,
             pool,
@@ -831,11 +881,12 @@ where
             server = server.mount(mount);
         }
 
-        server
-            .start()
-            .await
-            .map(RunningServer::new)
-            .map_err(ServeError::host)
+        match cancellation {
+            Some(cancellation) => server.start_with_cancellation(cancellation).await,
+            None => server.start().await,
+        }
+        .map(RunningServer::new)
+        .map_err(ServeError::host)
     }
 }
 
@@ -1144,7 +1195,9 @@ fn worker_commands_with(
         let mut command = command()?;
         if let ServeApplication::Plan(plan) = application {
             for entry in plan.environment().entries() {
-                command = command.env(entry.key().as_os_str(), entry.value().as_os_str());
+                if entry.key().as_os_str() != DRAIN_WORKER_ON_SIGNAL_ENV {
+                    command = command.env(entry.key().as_os_str(), entry.value().as_os_str());
+                }
             }
         }
         commands.push(
@@ -1280,6 +1333,13 @@ impl ServeError {
     fn host(error: ripht_host::ServeError) -> Self {
         let kind = match error {
             ripht_host::ServeError::RouteMount(_) => ServeErrorKind::Extensions,
+            ripht_host::ServeError::Runtime(RuntimeError::StartupInterrupted) => {
+                ServeErrorKind::StartupInterrupted
+            }
+            ripht_host::ServeError::Cleanup { .. }
+            | ripht_host::ServeError::Runtime(
+                RuntimeError::StartupCleanup { .. } | RuntimeError::Cleanup { .. },
+            ) => ServeErrorKind::WorkerCleanup,
             _ => ServeErrorKind::Host,
         };
 
@@ -1315,6 +1375,8 @@ pub enum ServeErrorKind {
     Address,
     /// A worker failed before announcing readiness.
     WorkerNotReady,
+    /// Startup was cancelled and the workers were reaped.
+    StartupInterrupted,
     /// Worker mode was entered without dispatching the worker.
     WorkerDispatch,
     /// One or more requests could not finish during shutdown.
@@ -1340,6 +1402,8 @@ pub enum ServeErrorKind {
     PhpBuild,
     /// Available parallelism could not be read for an automatic pool.
     AvailableParallelism,
+    /// A host operation failed and its worker cleanup also failed.
+    WorkerCleanup,
     /// The generic host startup or lifecycle transaction failed.
     Host,
     /// Registered extension routes were refused: they overlap each other or the
@@ -1357,6 +1421,7 @@ impl ServeErrorKind {
             Self::MissingBindAddress
             | Self::Address
             | Self::WorkerNotReady
+            | Self::StartupInterrupted
             | Self::WorkerDispatch
             | Self::RequestsAbandoned
             | Self::NestedRuntime
@@ -1366,6 +1431,7 @@ impl ServeErrorKind {
             | Self::PhpVersionMismatch
             | Self::Resolver
             | Self::AvailableParallelism
+            | Self::WorkerCleanup
             | Self::Host
             | Self::Extensions => false,
         }

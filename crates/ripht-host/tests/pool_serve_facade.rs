@@ -166,6 +166,46 @@ async fn binding_failure_does_not_start_workers() {
 }
 
 #[tokio::test]
+async fn cancelled_startup_reaps_ready_and_booting_workers_before_returning() {
+    let temp = TempDir::new().expect("tempdir");
+    let marker = temp.path().join("pids");
+    let held = WorkerCommand::new(PathBuf::from(env!("CARGO_BIN_EXE_ripht-host-smoke")))
+        .expect("absolute smoke command")
+        .arg("--worker")
+        .arg("hang-ready")
+        .arg(marker.as_os_str());
+    let (cancel, cancelled) = tokio::sync::watch::channel(false);
+    let startup = ServerBuilder::new(
+        "127.0.0.1:0".parse().expect("listener address"),
+        flood_config(),
+        vec![command(&marker), held],
+        init(),
+        resolver(&temp),
+        || TestAdapter,
+        router(),
+    )
+    .start_with_cancellation(cancelled);
+    let interrupt = async {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while marker_pids(&marker).len() < 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("both worker processes started");
+        cancel.send_replace(true);
+    };
+    let (result, ()) = tokio::join!(startup, interrupt);
+
+    assert!(matches!(
+        result,
+        Err(ServeError::Runtime(RuntimeError::StartupInterrupted))
+    ));
+    assert_eq!(marker_pids(&marker).len(), 2);
+    assert_all_reaped(&marker);
+}
+
+#[tokio::test]
 async fn control_stops_listener_and_reaps_workers() {
     let temp = TempDir::new().expect("tempdir");
     let marker = temp.path().join("pids");

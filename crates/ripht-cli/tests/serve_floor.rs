@@ -19,7 +19,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::num::NonZeroU64;
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::process::CommandExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::mpsc;
@@ -94,6 +94,7 @@ header('Content-Type: application/json');
 echo json_encode([
     'worker' => getenv('RIPHT_WORKER'),
     'tracing' => getenv('RIPHT_WORKER_FUNCTION_TRACING'),
+    'drain' => getenv('RIPHT_WORKER_DRAIN_ON_SIGNAL'),
     'version' => is_string($version) ? trim($version) : null,
 ]);
 "#;
@@ -116,17 +117,17 @@ impl Fixture {
 
     /// A fixture whose runtime bundle records `php_version`.
     fn recording(php_version: &str) -> Self {
+        Self::with_worker(Path::new(env!("CARGO_BIN_EXE_ripht")), php_version)
+    }
+
+    fn with_worker(worker: &Path, php_version: &str) -> Self {
         let temp = tempdir().expect("temporary directory");
         let store = temp.path().join("runtime/default");
         let app = temp.path().join("app");
         let composer = temp.path().join("composer");
 
         install_current_generation(&store, |generation| {
-            support::write_bundle_with_worker_binary(
-                generation,
-                Path::new(env!("CARGO_BIN_EXE_ripht")),
-                php_version,
-            );
+            support::write_bundle_with_worker_binary(generation, worker, php_version);
         });
 
         fs::create_dir_all(app.join("public")).expect("create public");
@@ -218,9 +219,35 @@ impl Server {
 
     /// Starts `ripht serve` with `flags` after the log and address flags.
     fn start_with(fixture: &Fixture, flags: &[&str]) -> Self {
+        let mut server = Self::spawn(fixture, flags);
+        let deadline = Instant::now() + READY_BOUND;
+        let mut seen = Vec::new();
+
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let Ok(line) = server.stderr.recv_timeout(remaining) else {
+                panic!(
+                    "ripht serve reported no listener; stderr:\n{}",
+                    seen.join("\n")
+                );
+            };
+            let event = serde_json::from_str::<Value>(&line).unwrap_or(Value::Null);
+            seen.push(line);
+
+            if event["event"] == "server.ready"
+                && let Some(address) = event["address"].as_str()
+            {
+                server.address = address.to_owned();
+                return server;
+            }
+        }
+    }
+
+    fn spawn(fixture: &Fixture, flags: &[&str]) -> Self {
         let flags = [&["--log-format", "json", "--addr", "127.0.0.1:0"], flags].concat();
         let mut child = fixture
             .ripht("serve", &flags)
+            .process_group(0)
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
@@ -236,38 +263,14 @@ impl Server {
             }
         });
 
-        let deadline = Instant::now() + READY_BOUND;
-        let mut seen = Vec::new();
-
-        loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            let Ok(line) = stderr.recv_timeout(remaining) else {
-                let _ = child.kill();
-                let status = child.wait().expect("reap ripht serve");
-
-                panic!(
-                    "ripht serve reported no listener ({status}); stderr:\n{}",
-                    seen.join("\n")
-                );
-            };
-            let event = serde_json::from_str::<Value>(&line).unwrap_or(Value::Null);
-
-            seen.push(line);
-
-            if event["event"] == "server.ready"
-                && let Some(address) = event["address"].as_str()
-            {
-                return Self {
-                    child,
-                    address: address.to_owned(),
-                    stderr,
-                };
-            }
+        Self {
+            child,
+            address: String::new(),
+            stderr,
         }
     }
 
-    /// Sends `GET path` and returns the status and the raw body.
-    fn get(&self, path: &str) -> (u16, Vec<u8>) {
+    fn request(&self, path: &str) -> TcpStream {
         let mut stream = TcpStream::connect(&self.address).expect("connect to ripht serve");
 
         stream
@@ -279,7 +282,15 @@ impl Server {
                     .as_bytes(),
             )
             .expect("send the request");
+        stream
+    }
 
+    /// Sends `GET path` and returns the status and the raw body.
+    fn get(&self, path: &str) -> (u16, Vec<u8>) {
+        Self::read_response(self.request(path))
+    }
+
+    fn read_response(mut stream: TcpStream) -> (u16, Vec<u8>) {
         let mut reply = Vec::new();
 
         stream.read_to_end(&mut reply).expect("read the response");
@@ -317,15 +328,33 @@ impl Server {
             .unwrap_or_else(|error| panic!("GET {path} is not JSON ({error}): {text}"))
     }
 
+    fn signal_group(&self, signal: libc::c_int) {
+        assert_eq!(self.signal(true, signal), 0);
+    }
+
+    fn signal(&self, group: bool, signal: libc::c_int) -> libc::c_int {
+        let pid = libc::pid_t::try_from(self.child.id()).expect("pid fits pid_t");
+        // SAFETY: the unreaped child leads the isolated process group for this fixture.
+        unsafe { libc::kill(if group { -pid } else { pid }, signal) }
+    }
+
+    fn wait_for_listener_to_close(&self, deadline: Instant) {
+        let address = self.address.parse().expect("numeric listener address");
+        while TcpStream::connect_timeout(&address, Duration::from_millis(100)).is_ok() {
+            assert!(
+                Instant::now() < deadline,
+                "ripht kept accepting connections"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     /// Stops the server with SIGTERM and requires a clean exit; an unclean one
     /// fails with the stderr lines that followed the listener report.
     fn stop(mut self) {
-        let pid = libc::pid_t::try_from(self.child.id()).expect("pid fits pid_t");
+        assert_eq!(self.signal(false, libc::SIGTERM), 0);
 
-        // SAFETY: `pid` names this test's own live child, which has not been reaped.
-        assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
-
-        let status = wait_bounded(&mut self.child);
+        let status = wait_bounded(&mut self.child).expect("ripht serve exits");
 
         if status.success() {
             return;
@@ -351,10 +380,180 @@ impl Server {
 impl Drop for Server {
     fn drop(&mut self) {
         if let Ok(None) = self.child.try_wait() {
-            let _ = self.child.kill();
+            let _ = self.signal(true, libc::SIGKILL);
             let _ = self.child.wait();
         }
     }
+}
+
+fn blocking_front_controller(fixture: &Fixture) -> (PathBuf, PathBuf) {
+    fs::write(
+        fixture.app.join("public/index.php"),
+        r#"<?php
+        $root = dirname(__DIR__);
+        touch($root . '/request-started');
+        $deadline = microtime(true) + 15;
+        while (!is_file($root . '/release-request') && microtime(true) < $deadline) {
+            usleep(10000);
+            clearstatcache();
+        }
+        echo is_file($root . '/release-request') ? 'request finished' : 'request timed out';
+        "#,
+    )
+    .expect("write front controller");
+    (
+        fixture.app.join("request-started"),
+        fixture.app.join("release-request"),
+    )
+}
+
+fn wait_for_marker(started: &Path) {
+    let deadline = Instant::now() + REQUEST_BOUND;
+    while !started.is_file() {
+        assert!(
+            Instant::now() < deadline,
+            "missing startup marker {started:?}"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn serve_reaps_the_worker_when_startup_is_interrupted() {
+    let scratch = tempdir().expect("worker fixture directory");
+    let worker = scratch.path().join("held-worker");
+    fs::write(
+        &worker,
+        r#"#!/bin/sh
+if [ "$1" = --version ]; then exit 0; fi
+printf '%s\n' "$$" > worker-pid
+/bin/mv worker-pid worker-started
+exec /bin/sleep 30
+"#,
+    )
+    .expect("write held worker");
+    let fixture = Fixture::with_worker(&worker, PHP_VERSION);
+    for (group, signal) in [
+        (false, libc::SIGINT),
+        (false, libc::SIGTERM),
+        (true, libc::SIGINT),
+        (true, libc::SIGTERM),
+    ] {
+        let mut server = Server::spawn(&fixture, &["--workers", "1"]);
+        let started = fixture.app.join("worker-started");
+        wait_for_marker(&started);
+        let worker_pid = fs::read_to_string(&started)
+            .expect("worker pid")
+            .trim()
+            .parse::<libc::pid_t>()
+            .expect("valid worker pid");
+        assert_eq!(server.signal(group, signal), 0);
+        let status = wait_bounded(&mut server.child).expect("ripht serve exits");
+        let mut stderr = Vec::new();
+        let deadline = Instant::now() + REQUEST_BOUND;
+        while let Ok(line) = server
+            .stderr
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        {
+            stderr.push(line);
+        }
+        let stderr = stderr.join("\n");
+        assert_eq!(status.signal(), Some(signal), "{stderr}");
+        assert!(!stderr.contains("server.ready"), "{stderr}");
+        // SAFETY: signal zero only checks whether the fixture worker's PID exists.
+        assert_eq!(unsafe { libc::kill(worker_pid, 0) }, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH)
+        );
+        fs::remove_file(started).expect("reset worker startup marker");
+    }
+}
+
+#[test]
+fn serve_drains_an_in_flight_request_on_group_signals() {
+    let fixture = Fixture::new();
+    let (started, release) = blocking_front_controller(&fixture);
+
+    for signal in [libc::SIGINT, libc::SIGTERM] {
+        let mut server = Server::start_with(&fixture, &["--workers", "1"]);
+        let response = server.request("/");
+        wait_for_marker(&started);
+        server.signal_group(signal);
+        server.wait_for_listener_to_close(Instant::now() + Duration::from_secs(4));
+        fs::write(&release, "").expect("release PHP");
+        assert_eq!(
+            Server::read_response(response),
+            (200, b"request finished".to_vec())
+        );
+        assert!(
+            wait_bounded(&mut server.child)
+                .expect("ripht serve exits")
+                .success()
+        );
+        fs::remove_file(&started).expect("reset started marker");
+        fs::remove_file(&release).expect("reset release marker");
+    }
+}
+
+#[test]
+fn serve_forces_on_a_second_group_signal_and_reports_abandoned_requests() {
+    let fixture = Fixture::new();
+    let (started, _release) = blocking_front_controller(&fixture);
+    let mut server = Server::start_with(&fixture, &["--workers", "1"]);
+    let _active = server.request("/");
+    wait_for_marker(&started);
+
+    // A refusal proves the pool queue is full while the sole worker is active.
+    let queued = (0..129).map(|_| server.request("/")).collect::<Vec<_>>();
+    for stream in &queued {
+        stream.set_nonblocking(true).expect("poll queued clients");
+    }
+    let admitted_deadline = Instant::now() + REQUEST_BOUND;
+    let mut status_line = [0; 12];
+    while !queued.iter().any(|stream| {
+        matches!(stream.peek(&mut status_line), Ok(12)) && &status_line[9..] == b"503"
+    }) {
+        assert!(
+            Instant::now() < admitted_deadline,
+            "host did not report a full queue"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    server.signal_group(libc::SIGINT);
+    server.wait_for_listener_to_close(Instant::now() + REQUEST_BOUND);
+    server.signal_group(libc::SIGINT);
+    let status = wait_bounded(&mut server.child).expect("ripht serve exits");
+    assert!(!status.success(), "shutdown abandoned queued requests");
+    let log_deadline = Instant::now() + REQUEST_BOUND;
+    let mut forced_by_signal = false;
+    let error = loop {
+        let line = server
+            .stderr
+            .recv_timeout(log_deadline.saturating_duration_since(Instant::now()))
+            .expect("Ripht logs the abandoned requests");
+        let event = serde_json::from_str::<Value>(&line).unwrap_or(Value::Null);
+        if event["event"] == "server.forced_shutdown" && event["reason"] == "second server signal" {
+            forced_by_signal = true;
+        }
+        if event["reason_code"] == "serve_requests_abandoned" {
+            break event;
+        }
+    };
+    assert!(
+        forced_by_signal,
+        "ripht reports the reason for forcing shutdown"
+    );
+    let count = error["error"]
+        .as_str()
+        .and_then(|message| message.strip_prefix("Ripht stopped before "))
+        .and_then(|message| message.split_once(" queued "))
+        .and_then(|(count, _)| count.parse::<usize>().ok());
+    assert!(
+        count.is_some_and(|count| (1..=128).contains(&count)),
+        "{error}"
+    );
 }
 
 /// Waits for `child` within [`EXIT_BOUND`], reading its piped stdout and stderr.
@@ -371,7 +570,11 @@ fn finish_bounded(mut child: Child) -> Output {
         let _ = stderr.read_to_end(&mut bytes);
         bytes
     });
-    let status = wait_bounded(&mut child);
+    let status = wait_bounded(&mut child).unwrap_or_else(|| {
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("ripht exceeded {EXIT_BOUND:?}");
+    });
 
     Output {
         status,
@@ -389,19 +592,16 @@ fn another_php() -> &'static str {
         .expect("the security floor names more than one release")
 }
 
-fn wait_bounded(child: &mut Child) -> ExitStatus {
+fn wait_bounded(child: &mut Child) -> Option<ExitStatus> {
     let deadline = Instant::now() + EXIT_BOUND;
 
     loop {
         if let Some(status) = child.try_wait().expect("wait for ripht") {
-            return status;
+            return Some(status);
         }
 
         if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-
-            panic!("ripht exceeded {EXIT_BOUND:?}");
+            return None;
         }
 
         thread::sleep(Duration::from_millis(10));
@@ -565,6 +765,10 @@ fn serve_request_children_are_not_workers() {
     assert_eq!(
         child["worker"], false,
         "the worker marker reached the request: {child}"
+    );
+    assert_eq!(
+        child["drain"], false,
+        "PHP sees the worker drain marker: {child}"
     );
     assert_eq!(
         child["tracing"], false,

@@ -1173,6 +1173,34 @@ impl ChildWorker {
         payload: T,
         timeout: Duration,
     ) -> Result<Self, SpawnFailure> {
+        Self::spawn_until(
+            command,
+            slot_id,
+            generation,
+            payload,
+            timeout,
+            std::future::pending(),
+        )
+        .await
+    }
+
+    pub(crate) async fn spawn_until<T: Serialize>(
+        command: &WorkerCommand,
+        slot_id: u32,
+        generation: NonZeroU64,
+        payload: T,
+        timeout: Duration,
+        cancelled: impl std::future::Future<Output = ()>,
+    ) -> Result<Self, SpawnFailure> {
+        tokio::pin!(cancelled);
+        tokio::select! {
+            biased;
+            () = &mut cancelled => return Err(SpawnFailure {
+                error: RuntimeError::StartupInterrupted,
+                retained: None,
+            }),
+            () = std::future::ready(()) => {}
+        }
         let deadline = crate::lifecycle::tokio_deadline_after(tokio::time::Instant::now(), timeout)
             .map_err(|_| SpawnFailure {
                 error: RuntimeError::DeadlineOverflow(TimeoutPhase::Startup),
@@ -1252,10 +1280,12 @@ impl ChildWorker {
 
             Ok::<_, RuntimeError>((identity, stdin, stdout))
         };
-        let setup = tokio::time::timeout_at(deadline, setup)
-            .await
-            .map_err(|_| RuntimeError::StartupTimeout)
-            .and_then(|result| result);
+        let setup = tokio::select! {
+            biased;
+            () = &mut cancelled => Err(RuntimeError::StartupInterrupted),
+            result = tokio::time::timeout_at(deadline, setup) =>
+                result.map_err(|_| RuntimeError::StartupTimeout).and_then(|result| result),
+        };
         let (identity, stdin, stdout) = match setup {
             Ok(parts) => parts,
             Err(error) => {
@@ -1739,6 +1769,8 @@ pub enum RuntimeError {
     MissingStdout,
     /// Worker handshake exceeded its deadline.
     StartupTimeout,
+    /// Worker startup was cancelled before the server began accepting traffic.
+    StartupInterrupted,
     /// Runtime profile metadata failed validation before worker startup.
     InvalidRuntimeProfile(Box<crate::RuntimeProfileError>),
     /// Worker reported a different static PHP runtime than requested.
@@ -1879,6 +1911,7 @@ impl std::fmt::Display for RuntimeError {
             Self::MissingStdin => formatter.write_str("spawned worker has no stdin pipe"),
             Self::MissingStdout => formatter.write_str("spawned worker has no stdout pipe"),
             Self::StartupTimeout => formatter.write_str("worker startup timed out"),
+            Self::StartupInterrupted => formatter.write_str("worker startup interrupted"),
             Self::InvalidRuntimeProfile(error) => {
                 write!(formatter, "invalid PHP runtime profile: {error}")
             }
