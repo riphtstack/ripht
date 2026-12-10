@@ -24,6 +24,8 @@ pub struct App {
     pub(crate) config: Option<RiphtConfig>,
     #[cfg(feature = "run")]
     pub(crate) environment: Option<Environment>,
+    #[cfg(feature = "native-functions")]
+    pub(crate) functions: Vec<crate::NativeFunction>,
 }
 
 impl App {
@@ -34,6 +36,8 @@ impl App {
             config: None,
             #[cfg(feature = "run")]
             environment: None,
+            #[cfg(feature = "native-functions")]
+            functions: Vec::new(),
         })
     }
 

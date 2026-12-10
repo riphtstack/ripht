@@ -11,9 +11,12 @@ use crate::{App, Result, ShutdownRequest};
 
 use super::{
     ApplicationWorkerBootstrapError, ApplicationWorkerError, PoolConfig, RunningServer, ServeError,
-    ServeErrorKind, StandardPhpAdapter, TraceSelection, WorkerCount, configure_worker_engine,
-    observed_protocol_failure, project_resolver_config, take_worker_markers,
+    ServeErrorKind, StandardPhpAdapter, TraceSelection, WorkerCount, observed_protocol_failure,
+    project_resolver_config, take_worker_markers,
 };
+
+#[cfg(not(feature = "native-functions"))]
+use super::configure_worker_engine;
 
 const LINKED_WORKER_ENV: &str = "RIPHT_LINKED_WORKER";
 
@@ -116,6 +119,9 @@ impl AppServer {
     /// Call from ordinary `main`, before starting a Tokio runtime.
     pub fn run(self) -> Result<()> {
         if is_linked_worker() {
+            #[cfg(feature = "native-functions")]
+            return dispatch_with(&self.app).map(|_| ());
+            #[cfg(not(feature = "native-functions"))]
             return dispatch().map(|_| ());
         }
         if tokio::runtime::Handle::try_current().is_ok() {
@@ -199,7 +205,11 @@ impl AppServer {
                 let mut environment = Vec::new();
                 self.app.request_environment(&mut environment)?;
                 let init = LinkedWorkerInit { environment };
-                let worker = linked_command(trace_selection.is_some())?;
+                #[cfg(feature = "native-functions")]
+                let fingerprint = crate::native_function::fingerprint(&self.app.functions);
+                #[cfg(not(feature = "native-functions"))]
+                let fingerprint = String::new();
+                let worker = linked_command(trace_selection.is_some(), &fingerprint)?;
                 let commands = vec![worker; super::worker_count(pool.workers())?];
                 let mut server = ripht_host::ServerBuilder::new(
                     address,
@@ -234,8 +244,14 @@ impl AppServer {
                     build.metadata().runtime_fingerprint(),
                 )?;
                 let environment = self.app.environment.take().unwrap_or_default();
+                #[cfg(feature = "native-functions")]
+                let typed_fingerprint = crate::native_function::fingerprint(&self.app.functions);
                 let plan = self.app.into_plan(environment, runtime)?;
                 let mut server = super::serve(plan, *build).pool(pool).bind(address);
+                #[cfg(feature = "native-functions")]
+                if !typed_fingerprint.is_empty() {
+                    server.typed_fingerprint = Some(typed_fingerprint);
+                }
                 if let Some(selection) = trace_selection {
                     server = server.function_tracing(true).trace_selection(selection);
                 }
@@ -288,7 +304,7 @@ fn linked_runtime()
     WorkerRuntimeIdentity::try_new(format!("linked-php:{version}"), version, Vec::new())
 }
 
-fn linked_command(function_tracing: bool) -> Result<WorkerCommand> {
+fn linked_command(function_tracing: bool, fingerprint: &str) -> Result<WorkerCommand> {
     let executable = std::env::current_exe().map_err(ServeError::io)?;
     let runtime = linked_runtime()
         .map_err(|error| ServeError::with_source(ServeErrorKind::Host, error.to_string(), error))?;
@@ -299,7 +315,8 @@ fn linked_command(function_tracing: bool) -> Result<WorkerCommand> {
         .env(ripht_php_worker::WORKER_ENV, ripht_php_worker::WORKER_TOKEN)
         .env(LINKED_WORKER_ENV, "1")
         .function_tracing(function_tracing)
-        .runtime_identity(runtime);
+        .runtime_identity(runtime)
+        .extension_fingerprint(fingerprint);
     let mut args = std::env::args_os();
     if let Some(arg0) = args.next() {
         command = command.arg0(arg0);
@@ -320,22 +337,47 @@ fn is_linked_worker() -> bool {
 /// Call before creating any threads or a Tokio runtime. Returns `true` when
 /// this process has served its worker requests and `main` should return.
 pub fn dispatch() -> Result<bool> {
+    dispatch_linked(
+        #[cfg(feature = "native-functions")]
+        &[],
+    )
+}
+
+/// Dispatches a linked worker with the functions registered on `app`.
+///
+/// Call in synchronous `main` before creating any threads or a Tokio runtime.
+#[cfg(feature = "native-functions")]
+pub fn dispatch_with(app: &App) -> Result<bool> {
+    dispatch_linked(&app.functions)
+}
+
+fn dispatch_linked(
+    #[cfg(feature = "native-functions")] functions: &[crate::NativeFunction],
+) -> Result<bool> {
     if !is_linked_worker() {
         return Ok(false);
     }
     let function_tracing = take_worker_markers()?;
     crate::process_env::remove_while_single_threaded(&[LINKED_WORKER_ENV])
         .map_err(ApplicationWorkerError::environment)?;
+    #[cfg(feature = "native-functions")]
+    let fingerprint = crate::native_function::fingerprint(functions);
     let worker = PhpWorker::new(move |init: LinkedWorkerInit| {
         let config = ripht_php_sapi::SapiConfig::new()
             .sapi_name("embed")
             .function_tracing(function_tracing);
+        #[cfg(feature = "native-functions")]
+        crate::native_function::configure(functions, Some(config))
+            .map_err(ApplicationWorkerBootstrapError::TypedRegistration)?;
+        #[cfg(not(feature = "native-functions"))]
         configure_worker_engine(config, &Default::default())
             .map_err(ApplicationWorkerBootstrapError::Configure)?;
         ripht_php_sapi::Engine::start()?;
         let engine = WorkerEngine::new(linked_runtime()?).environment(init.environment);
         Ok::<_, ApplicationWorkerBootstrapError>(engine)
     });
+    #[cfg(feature = "native-functions")]
+    let worker = worker.extension_fingerprint(fingerprint);
     worker.serve().map_err(ApplicationWorkerError::worker)?;
     Ok(true)
 }

@@ -490,6 +490,8 @@ pub enum NativeType {
     Array = ffi::IS_ARRAY,
     /// `object`.
     Object = ffi::IS_OBJECT,
+    /// `void`: a return type for a function with no result.
+    Void = 14,
     /// `never`: a return type only, for a function that does not return.
     Never = 17,
 }
@@ -586,6 +588,19 @@ impl ArgInfo {
             name,
             type_info: type_info(native_type, allow_null),
             default_value: ptr::null(),
+        }
+    }
+
+    /// Generates a nullable argument row with a PHP `null` default.
+    ///
+    /// `name` must point to a process-lifetime nul-terminated string.
+    pub const fn default_null(
+        name: *const c_char,
+        native_type: NativeType,
+    ) -> Self {
+        Self {
+            default_value: c"null".as_ptr(),
+            ..Self::nullable(name, native_type, true)
         }
     }
 }

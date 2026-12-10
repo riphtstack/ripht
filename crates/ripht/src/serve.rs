@@ -21,6 +21,8 @@ use crate::extension::fingerprint::{self, LinkedNatives};
 
 mod app_server;
 
+#[cfg(feature = "native-functions")]
+pub use app_server::dispatch_with;
 pub use app_server::{AppServer, ListenAddress, WorkerSource, dispatch};
 
 const DEFAULT_BODY_LIMIT: usize = 128 * 1024 * 1024;
@@ -75,6 +77,8 @@ pub struct ServeBuilder {
     function_tracing: bool,
     mounts: Vec<RouteMount>,
     linked_natives: LinkedNatives,
+    #[cfg(feature = "native-functions")]
+    typed_fingerprint: Option<String>,
 }
 
 impl ServeBuilder {
@@ -94,6 +98,8 @@ impl ServeBuilder {
             function_tracing: true,
             mounts: Vec::new(),
             linked_natives: LinkedNatives::new(),
+            #[cfg(feature = "native-functions")]
+            typed_fingerprint: None,
         }
     }
 
@@ -769,6 +775,8 @@ where
             function_tracing,
             mounts,
             linked_natives,
+            #[cfg(feature = "native-functions")]
+            typed_fingerprint,
         } = self.builder;
 
         PhpVersionMismatch::check(runtime.metadata().php_version())
@@ -784,11 +792,14 @@ where
         };
         let resolver = ServeResolver::new(application.root(), &resolver_config)
             .map_err(ServeError::resolver)?;
+        let fingerprint = fingerprint::render(&linked_natives);
+        #[cfg(feature = "native-functions")]
+        let fingerprint = typed_fingerprint.unwrap_or(fingerprint);
         let commands = worker_commands(
             &application,
             &runtime,
             &pool,
-            &fingerprint::render(&linked_natives),
+            &fingerprint,
             function_tracing,
         )?;
 
@@ -1444,6 +1455,8 @@ enum ApplicationWorkerBootstrapError {
     Io(std::io::Error),
     RuntimeIdentity(ripht_php_worker::WorkerRuntimeIdentityError),
     Configure(ripht_php_sapi::SapiError),
+    #[cfg(feature = "native-functions")]
+    TypedRegistration(crate::NativeFunctionError),
     EngineStartup(ripht_php_sapi::SapiError),
     EngineConfig(crate::command::CommandConfigError),
     #[cfg(all(
@@ -1469,6 +1482,8 @@ impl fmt::Display for ApplicationWorkerBootstrapError {
                 write!(formatter, "validating runtime identity: {error}")
             }
             Self::Configure(error) => write!(formatter, "configuring the PHP engine: {error}"),
+            #[cfg(feature = "native-functions")]
+            Self::TypedRegistration(error) => error.fmt(formatter),
             Self::EngineStartup(error) => write!(formatter, "starting the PHP engine: {error}"),
             Self::EngineConfig(error) => write!(formatter, "configuring the PHP engine: {error}"),
             #[cfg(all(
@@ -1494,6 +1509,8 @@ impl Error for ApplicationWorkerBootstrapError {
             Self::Io(error) => Some(error),
             Self::RuntimeIdentity(error) => Some(error),
             Self::Configure(error) => Some(error),
+            #[cfg(feature = "native-functions")]
+            Self::TypedRegistration(error) => Some(error),
             Self::EngineStartup(error) => Some(error),
             Self::EngineConfig(error) => Some(error),
             #[cfg(all(

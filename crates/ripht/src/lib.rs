@@ -100,6 +100,15 @@ pub mod command;
 
 mod error;
 
+#[cfg(all(feature = "app", feature = "native-functions"))]
+mod native_function;
+
+#[cfg(all(feature = "app", feature = "native-functions"))]
+pub use native_function::{NativeFunction, NativeFunctionError};
+
+#[cfg(feature = "native-functions")]
+pub use ripht_php_sapi::native::{PhpException, PhpValue};
+
 #[cfg(feature = "serve")]
 mod serve;
 
@@ -118,6 +127,8 @@ pub use serve::{
 #[cfg(feature = "serve")]
 pub mod worker {
     pub use crate::serve::dispatch;
+    #[cfg(feature = "native-functions")]
+    pub use crate::serve::dispatch_with;
 }
 
 #[cfg(all(

@@ -40,6 +40,10 @@ pub enum Error {
     #[cfg(feature = "env")]
     #[error("{0}")]
     EnvironmentValue(#[from] ripht_app::VarError),
+    /// An application native function could not be registered.
+    #[cfg(all(feature = "app", feature = "native-functions"))]
+    #[error("{0}")]
+    Native(#[from] crate::NativeFunctionError),
     /// Another caller currently occupies the non-ZTS PHP engine.
     #[cfg(feature = "run")]
     #[error("another caller is inside the PHP engine")]
@@ -90,6 +94,8 @@ impl Error {
             Self::EnvironmentValue(_) => "environment.invalid_value",
             #[cfg(not(any(feature = "app", feature = "env", feature = "run", feature = "serve")))]
             _ => unreachable!("no errors can be constructed without facade features"),
+            #[cfg(all(feature = "app", feature = "native-functions"))]
+            Self::Native(_) => "native.registration_failed",
             #[cfg(feature = "run")]
             Self::ConcurrentEntry => "execution.concurrent_entry",
             #[cfg(feature = "run")]

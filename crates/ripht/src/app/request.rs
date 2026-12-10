@@ -209,6 +209,8 @@ impl AppWebRequest<'_> {
             .build(script)
             .map_err(AppRequestError::Web)?;
         self.app.request_environment(&mut context.env_vars)?;
+        #[cfg(feature = "native-functions")]
+        crate::native_function::configure(&self.app.functions, None)?;
         run(context)
     }
 }
@@ -260,6 +262,8 @@ impl AppCommand<'_> {
             .resolve_entrypoint(console.script().declared(), false)?;
         let mut context = self.request.build(script).map_err(AppRequestError::Cli)?;
         self.app.request_environment(&mut context.env_vars)?;
+        #[cfg(feature = "native-functions")]
+        crate::native_function::configure(&self.app.functions, None)?;
         run(context)
     }
 }

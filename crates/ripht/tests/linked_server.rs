@@ -18,16 +18,21 @@ fn main() -> Result<(), Box<dyn Error>> {
     fs::write(root.join("composer.json"), "{}")?;
     fs::write(
         root.join("public/index.php"),
-        "<?php echo getmypid(), ':', getenv('APP_ENV');",
+        "<?php echo getmypid(), ':', function_exists('greeter_mode') ? greeter_mode(getenv('APP_ENV')) : getenv('APP_ENV');",
     )?;
 
+    let expected = if cfg!(feature = "native-functions") {
+        ":PRODUCTION"
+    } else {
+        ":production"
+    };
     for (signal, kind) in [(libc::SIGINT, "int"), (libc::SIGTERM, "term")] {
         let address = unused_address()?;
         let mut child = spawn(project.path(), address, kind)?;
         let first = response(address, &mut child.0)?;
         let second = response(address, &mut child.0)?;
-        assert!(first.ends_with(":production"));
-        assert!(second.ends_with(":production"));
+        assert!(first.ends_with(expected));
+        assert!(second.ends_with(expected));
         assert_ne!(first, second, "max_requests recycles the worker");
         assert_eq!(
             unsafe { libc::kill(child.0.id() as libc::pid_t, signal) },
@@ -52,7 +57,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let address = unused_address()?;
     let mut child = spawn(project.path(), address, "async")?;
-    assert!(response(address, &mut child.0)?.ends_with(":production"));
+    assert!(response(address, &mut child.0)?.ends_with(expected));
     assert_eq!(
         unsafe { libc::kill(child.0.id() as libc::pid_t, libc::SIGTERM) },
         0
@@ -64,6 +69,15 @@ fn main() -> Result<(), Box<dyn Error>> {
     let error = String::from_utf8(output.stderr)?;
     assert!(error.contains("ready"), "{error}");
     assert!(error.contains("stdout"), "{error}");
+
+    #[cfg(feature = "native-functions")]
+    {
+        let output = command(project.path(), unused_address()?, "mismatch").output()?;
+        assert!(!output.status.success());
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains("worker extension mismatch"), "{error}");
+    }
+
     Ok(())
 }
 
@@ -72,9 +86,6 @@ fn child_main(args: &[String]) -> Result<(), Box<dyn Error>> {
     assert_eq!(std::env::var("APP_ENV")?, "local");
     assert!(Path::new("app/composer.json").is_file());
     eprintln!("server prelude");
-    if args[4] == "async" && ripht::worker::dispatch()? {
-        return Ok(());
-    }
     if args[4] == "stdout" {
         println!("stdout prelude");
         io::stdout().flush()?;
@@ -82,11 +93,30 @@ fn child_main(args: &[String]) -> Result<(), Box<dyn Error>> {
     let environment = ripht::Environment::builder()
         .values("application", [("APP_ENV", "production")])
         .build()?;
-    let builder = ripht::App::discover("app")?
-        .environment(environment)
-        .serve(args[2].as_str())
-        .workers(1)
-        .max_requests(1);
+    let app = ripht::App::discover("app")?.environment(environment);
+    #[cfg(feature = "native-functions")]
+    let app = {
+        let parameter = if args[4] == "mismatch" && ripht::is_worker_process() {
+            "environment"
+        } else {
+            "mode"
+        };
+        app.function(ripht::NativeFunction::new(
+            "greeter_mode",
+            [parameter],
+            |mode: &str| mode.to_uppercase(),
+        )?)?
+    };
+    if args[4] == "async" {
+        #[cfg(feature = "native-functions")]
+        let dispatched = ripht::worker::dispatch_with(&app)?;
+        #[cfg(not(feature = "native-functions"))]
+        let dispatched = ripht::worker::dispatch()?;
+        if dispatched {
+            return Ok(());
+        }
+    }
+    let builder = app.serve(args[2].as_str()).workers(1).max_requests(1);
     if args[4] == "async" {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
