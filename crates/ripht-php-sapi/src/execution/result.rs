@@ -184,7 +184,10 @@ impl ExecutionResult {
     }
 
     /// All values for `name` (case-insensitive).
-    pub fn header_values(&self, name: &str) -> Vec<&str> {
+    pub fn header_values<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> impl Iterator<Item = &'a str> + 'a {
         self.headers
             .iter()
             .filter(|h| {
@@ -192,7 +195,6 @@ impl ExecutionResult {
                     .eq_ignore_ascii_case(name)
             })
             .map(|h| h.value())
-            .collect()
     }
 
     /// Status is 2xx.
@@ -271,7 +273,11 @@ mod tests {
 
         assert_eq!(result.status(), 201);
         assert_eq!(result.header("SET-COOKIE"), Some("first=1"));
-        assert_eq!(result.header_values("set-cookie"), ["first=1", "second=2"]);
+        assert!(
+            result
+                .header_values("set-cookie")
+                .eq(["first=1", "second=2"])
+        );
         assert_eq!(result.headers().count(), 2);
         assert_eq!(result.messages().count(), 0);
         let bytes: &[u8] = result.body();

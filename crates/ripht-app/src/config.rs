@@ -129,10 +129,20 @@ pub struct ConfigOrigin {
     /// The source of the effective setting.
     winner: ConfigSourceSite,
     /// Sources overridden by the winner or earlier layers.
-    pub overridden: Vec<ConfigSourceSite>,
+    overridden: Vec<ConfigSourceSite>,
 }
 
 impl ConfigOrigin {
+    /// Returns the effective source.
+    pub fn winner(&self) -> &ConfigSourceSite {
+        &self.winner
+    }
+
+    /// Returns the sources replaced by later layers, oldest first.
+    pub fn overridden(&self) -> &[ConfigSourceSite] {
+        &self.overridden
+    }
+
     fn default() -> Self {
         Self {
             winner: ConfigSourceSite::new(ConfigSource::Default),
@@ -172,10 +182,10 @@ impl<T> Setting<T> {
 #[derive(Clone, Default)]
 pub struct ConfigOverrides {
     /// Application-root-relative public directory.
-    pub public: Option<PathBuf>,
+    pub public_root: Option<PathBuf>,
     /// Application-root-relative front controller.
     pub front_controller: Option<PathBuf>,
-    /// Public-root-relative script, set by the `--entry-script` CLI flag.
+    /// Script path relative to the public root, set by the `--entry-script` flag.
     pub entry_script: Option<PathBuf>,
     /// Runtime bundle directory, relative to the invocation directory when not absolute.
     pub runtime_store: Option<PathBuf>,
@@ -193,7 +203,7 @@ impl fmt::Debug for ConfigOverrides {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("ConfigOverrides")
-            .field("public", &self.public.is_some())
+            .field("public_root", &self.public_root.is_some())
             .field("front_controller", &self.front_controller.is_some())
             .field("entry_script", &self.entry_script.is_some())
             .field("runtime_store", &self.runtime_store.is_some())
@@ -369,7 +379,7 @@ impl RiphtConfig {
 
     /// Returns the source of the effective setting.
     pub fn source_of(&self, key: ConfigKey) -> &ConfigSourceSite {
-        &self.origin(key).winner
+        self.origin(key).winner()
     }
 
     /// Returns the canonical selected application root.
@@ -693,7 +703,7 @@ impl Settings {
         }
 
         let site = ConfigSourceSite::new(source);
-        if let Some(value) = overrides.public {
+        if let Some(value) = overrides.public_root {
             self.set_public(value, site.clone())?;
         }
         if let Some(value) = overrides.front_controller {

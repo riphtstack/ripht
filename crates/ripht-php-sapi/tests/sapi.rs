@@ -2941,7 +2941,9 @@ fn test_header_edge_cases_duplicate_set_cookie_headers() {
     let result = Engine::execute(exec)
         .expect("header edge cases (duplicate) request execution failed");
 
-    let set_cookies = result.header_values("Set-Cookie");
+    let set_cookies = result
+        .header_values("Set-Cookie")
+        .collect::<Vec<_>>();
     assert_eq!(
         set_cookies.len(),
         3,

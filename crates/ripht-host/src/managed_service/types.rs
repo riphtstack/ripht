@@ -78,7 +78,7 @@ impl ManagedServiceConfig {
     /// The guard freezes the hard budget at its first observation, including
     /// observations made before the actor is launched.
     #[must_use]
-    pub fn failure_guard(
+    pub fn with_failure_guard(
         mut self,
         endpoint: Arc<FailureReceiver>,
         kill_after: Duration,

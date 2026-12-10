@@ -197,11 +197,10 @@ fn dotenv_values_preserve_non_utf8_bytes() {
     let directory = tempfile::tempdir().expect("directory");
     let path = directory.path().join(".env");
     std::fs::write(&path, b"OPAQUE=before-\xff-after\n").expect("dotenv");
-    let builder = Environment::builder().dotenv_file(DotenvFile::required(
-        EnvironmentSource::named("fixture"),
-        &path,
-    ));
-    let environment = builder.build().expect("environment");
+    let environment = Environment::builder()
+        .dotenv_required(&path)
+        .build()
+        .expect("environment");
 
     assert_eq!(
         environment
@@ -218,10 +217,9 @@ fn dotenv_values_preserve_non_utf8_bytes() {
         environment.var("MISSING"),
         Err(ripht_app::VarError::NotPresent)
     );
-    assert_eq!(
-        environment.source_of("OPAQUE").unwrap().to_string(),
-        "fixture line 1"
-    );
+    let source = environment.source_of("OPAQUE").unwrap();
+    assert_eq!(source.source().path(), Some(path.as_path()));
+    assert_eq!(source.line(), Some(1));
 
     let view = environment.select(&EnvironmentSelection::all());
     let mut command = Command::new("/usr/bin/env");

@@ -112,8 +112,8 @@ mod native {
 
     fn disabled_signals() -> ProcessEventOptions {
         ProcessEventOptions::default()
-            .interrupt(false)
-            .terminate(false)
+            .observe_interrupt(false)
+            .observe_terminate(false)
     }
 
     fn wake_consume_handshake() -> CaseResult {
@@ -571,14 +571,14 @@ mod native {
     fn selective_signal_options() -> CaseResult {
         selective_signal_case(
             "interrupt-only",
-            ProcessEventOptions::default().terminate(false),
+            ProcessEventOptions::default().observe_terminate(false),
             ObservedSignal::Interrupt,
             libc::SIGINT,
             libc::SIGTERM,
         )?;
         selective_signal_case(
             "terminate-only",
-            ProcessEventOptions::default().interrupt(false),
+            ProcessEventOptions::default().observe_interrupt(false),
             ObservedSignal::Terminate,
             libc::SIGTERM,
             libc::SIGINT,

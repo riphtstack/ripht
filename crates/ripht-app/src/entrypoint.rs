@@ -55,6 +55,9 @@ pub struct ConsoleEntrypoint {
 
 impl ConsoleEntrypoint {
     /// Returns the discovered console script.
+    ///
+    /// Validate the declared path again before executing it when the
+    /// application files can change.
     pub fn script(&self) -> &ProjectPath {
         &self.script
     }
@@ -74,6 +77,9 @@ impl WebEntrypoint {
     }
 
     /// Returns the discovered front controller.
+    ///
+    /// Validate the declared path again before executing it when the
+    /// application files can change.
     pub fn front_controller(&self) -> &ProjectPath {
         &self.front_controller
     }

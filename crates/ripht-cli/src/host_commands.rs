@@ -15,7 +15,6 @@ use ripht::advanced::runtime::{RuntimeBundle, RuntimeBundleError};
 use ripht::advanced::serve::{
     HostRouterConfig, PoolConfig, ResolverConfig, RestartPolicy, ServePlan, ServeRequest,
     ServeResolver, ShutdownOutcome, ShutdownRequest, TraceSelection, WorkerCount, serve_directory,
-    with_resolver, with_router,
 };
 use ripht::config::{ConfigBuilder, ConfigKey, ConfigOverrides, ConfigSource, RiphtConfig};
 use ripht::extension::RegisteredExtensions;
@@ -158,7 +157,7 @@ impl ProbeFailure {
 impl ServeArgs {
     pub(crate) fn config_overrides(&self) -> ConfigOverrides {
         let mut overrides = ConfigOverrides::default();
-        overrides.public = self.document_root.clone();
+        overrides.public_root = self.document_root.clone();
         overrides.entry_script = self.entry_script.clone();
         overrides.runtime_store = self.runtime_store.clone();
         overrides.address = self.addr.clone();
@@ -173,7 +172,7 @@ impl ServeArgs {
 impl DoctorArgs {
     pub(crate) fn config_overrides(&self) -> ConfigOverrides {
         let mut overrides = ConfigOverrides::default();
-        overrides.public = self.document_root.clone();
+        overrides.public_root = self.document_root.clone();
         overrides.entry_script = self.entry_script.clone();
         overrides.runtime_store = self.runtime_store.clone();
         overrides
@@ -805,15 +804,13 @@ fn application_server(
     pool: PoolConfig,
     extensions: &RegisteredExtensions,
 ) -> ServeBuilder {
-    let server = serve_directory(app, bundle.clone())
+    serve_directory(app, bundle.clone())
         .pool(pool)
-        .extensions(extensions);
-    let server = with_resolver(server, resolver);
-
-    with_router(
-        server,
-        HostRouterConfig::new(NonZeroUsize::new(REQUEST_BODY_LIMIT).expect("nonzero body limit")),
-    )
+        .extensions(extensions)
+        .resolver(resolver)
+        .router(HostRouterConfig::new(
+            NonZeroUsize::new(REQUEST_BODY_LIMIT).expect("nonzero body limit"),
+        ))
 }
 
 fn host_pool_config(workers: NonZeroU32) -> Result<PoolConfig, Box<dyn Error>> {

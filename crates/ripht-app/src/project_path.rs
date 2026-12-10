@@ -29,6 +29,9 @@ impl ProjectPath {
     }
 
     /// Returns the absolute path.
+    ///
+    /// Composer paths are lexically normalized and may name missing paths or
+    /// locations outside the project. Entrypoints are canonical at discovery.
     pub fn absolute(&self) -> &Path {
         &self.absolute
     }

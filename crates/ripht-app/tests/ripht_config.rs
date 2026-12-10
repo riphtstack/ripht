@@ -108,7 +108,7 @@ fn trace_patterns_preserve_order_and_all_five_sources() {
         assert_eq!(
             config
                 .origin(key)
-                .overridden
+                .overridden()
                 .iter()
                 .map(|site| site.source)
                 .collect::<Vec<_>>(),
@@ -207,7 +207,7 @@ fn all_five_layers_keep_winning_and_overridden_sources() {
     assert_eq!(
         config
             .origin(ConfigKey::Workers)
-            .overridden
+            .overridden()
             .iter()
             .map(|site| site.source)
             .collect::<Vec<_>>(),
@@ -350,7 +350,7 @@ fn paths_scripts_and_address_are_checked_before_consumption() {
     fs::remove_file(root.path().join("ripht.toml")).expect("remove");
     let config = ConfigBuilder::new(root.path(), root.path())
         .cli(overrides(|set| {
-            set.public = Some(PathBuf::from("web"));
+            set.public_root = Some(PathBuf::from("web"));
             set.entry_script = Some(PathBuf::from("start.php"));
             set.address = Some(String::from("localhost:0"));
         }))
@@ -360,7 +360,7 @@ fn paths_scripts_and_address_are_checked_before_consumption() {
     assert_eq!(config.address(), "localhost:0");
 
     let root_public = ConfigBuilder::new(root.path(), root.path())
-        .cli(overrides(|set| set.public = Some(PathBuf::from("."))))
+        .cli(overrides(|set| set.public_root = Some(PathBuf::from("."))))
         .build()
         .expect("application root may be public");
     assert_eq!(root_public.public_root(), Path::new("."));
@@ -369,7 +369,9 @@ fn paths_scripts_and_address_are_checked_before_consumption() {
     for public in ["../outside", "/absolute", ""] {
         assert!(matches!(
             ConfigBuilder::new(root.path(), root.path())
-                .overrides(overrides(|set| set.public = Some(PathBuf::from(public))))
+                .overrides(overrides(
+                    |set| set.public_root = Some(PathBuf::from(public))
+                ))
                 .build(),
             Err(ConfigError::InvalidValue {
                 key: ConfigKey::PublicRoot,

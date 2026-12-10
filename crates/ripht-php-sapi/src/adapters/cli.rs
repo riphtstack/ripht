@@ -33,7 +33,7 @@ impl std::fmt::Display for CliRequestError {
 
 /// Builder for CLI-style PHP requests.
 ///
-/// Configure arguments, stdin, environment, and INI overrides.
+/// Configure arguments, request input (`php://input`), environment, and INI overrides.
 #[derive(Debug, Clone)]
 pub struct CliRequest {
     stdin: Vec<u8>,

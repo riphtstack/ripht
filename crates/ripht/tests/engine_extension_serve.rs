@@ -23,7 +23,6 @@ use ripht::advanced::execution::native::{
 use ripht::advanced::extension::{MountPrefix, Router, routing};
 use ripht::advanced::serve::{
     HostRouterConfig, PoolConfig, RouteMountError, ServeError as HostServeError, WorkerCount,
-    with_router,
 };
 use ripht::app::RuntimeIdentity;
 use ripht::extension::{
@@ -408,7 +407,10 @@ async fn refuses_a_mount_on_the_status_path_before_the_listener_binds(
     let router = HostRouterConfig::new(NonZeroUsize::new(1024 * 1024).expect("nonzero limit"))
         .status_route("/_ripht/status")?;
     let probe = TcpListener::bind(loopback())?;
-    let builder = with_router(fixture.builder(probe.local_addr()?)?, router).extensions(&status);
+    let builder = fixture
+        .builder(probe.local_addr()?)?
+        .router(router)
+        .extensions(&status);
 
     let error = refused(builder).await?;
 

@@ -35,7 +35,7 @@ pub fn serve(application: ApplicationPlan, runtime: RuntimeBundle) -> ServeBuild
 /// bundle, without a discovered application plan.
 ///
 /// Workers run in `root` and receive no application environment. Requests
-/// resolve through [`ResolverConfig::default`] until [`with_resolver`] replaces
+/// resolve through [`ResolverConfig::default`] until [`ServeBuilder::resolver`] replaces
 /// it, relative to `root`. No declared runtime identity exists to compare, so
 /// the bundle's own identity is the one workers must announce. Everything else
 /// matches [`serve`], including the standard worker initialization.
@@ -90,6 +90,32 @@ impl ServeBuilder {
             function_tracing: true,
             mounts: Vec::new(),
             linked_natives: LinkedNatives::new(),
+        }
+    }
+
+    /// Sets the resolver policy for an advanced host.
+    #[must_use]
+    pub fn resolver(mut self, resolver: ResolverConfig) -> Self {
+        self.resolver = Some(resolver);
+        self
+    }
+
+    /// Sets the HTTP router policy for an advanced host.
+    #[must_use]
+    pub fn router(mut self, router: HostRouterConfig) -> Self {
+        self.router = router;
+        self
+    }
+
+    /// Supplies an advanced worker's initialization record.
+    #[must_use]
+    pub fn worker<I>(self, init: I) -> ConfiguredServeBuilder<I>
+    where
+        I: Clone + Serialize + Send + Sync + 'static,
+    {
+        ConfiguredServeBuilder {
+            builder: self,
+            init,
         }
     }
 
@@ -714,15 +740,6 @@ pub struct ConfiguredServeBuilder<I> {
     init: I,
 }
 
-/// Replaces the standard worker initialization record for a custom worker.
-#[must_use]
-pub fn with_worker<I>(builder: ServeBuilder, init: I) -> ConfiguredServeBuilder<I>
-where
-    I: Clone + Serialize + Send + Sync + 'static,
-{
-    ConfiguredServeBuilder { builder, init }
-}
-
 impl<I> ConfiguredServeBuilder<I>
 where
     I: Clone + Serialize + Send + Sync + 'static,
@@ -936,21 +953,6 @@ impl ServerControl {
             .await
             .map_err(ServeError::host_runtime)
     }
-}
-
-/// Replaces the application resolver policy for the stable application
-/// wrapper.
-#[must_use]
-pub fn with_resolver(mut builder: ServeBuilder, resolver: ResolverConfig) -> ServeBuilder {
-    builder.resolver = Some(resolver);
-    builder
-}
-
-/// Replaces the HTTP router policy for the stable application wrapper.
-#[must_use]
-pub fn with_router(mut builder: ServeBuilder, router: HostRouterConfig) -> ServeBuilder {
-    builder.router = router;
-    builder
 }
 
 #[derive(Default)]

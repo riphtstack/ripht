@@ -520,7 +520,6 @@ pub mod advanced {
     pub mod serve {
         pub use crate::serve::{
             ApplicationWorkerInit, ConfiguredServeBuilder, DevelopmentWorkerInit, serve_directory,
-            with_resolver, with_router, with_worker,
         };
         pub use ripht_host::{
             AdmissionError, CompletionAction, ConnectionMetadata, ControlError, ControlSnapshot,
