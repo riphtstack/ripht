@@ -7,11 +7,12 @@ use std::process::Command;
 use std::sync::Arc;
 
 /// An immutable, OS-native environment assembled from caller-ordered layers.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Environment {
     data: Arc<EnvironmentData>,
 }
 
+#[derive(Default)]
 struct EnvironmentData {
     sources: Vec<EnvironmentSource>,
     assignments: Vec<EnvironmentEntry>,

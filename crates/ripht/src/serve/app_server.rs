@@ -1,0 +1,341 @@
+use std::net::{AddrParseError, SocketAddr};
+use std::time::Duration;
+
+use ripht_host::{HostRouterConfig, RuntimeBundle, ServeResolver, WorkerCommand};
+use ripht_php_worker::{PhpWorker, WorkerEngine, WorkerRuntimeIdentity};
+use serde::{Deserialize, Serialize};
+use tokio::signal::unix::{SignalKind, signal};
+
+use crate::app::RuntimeIdentity;
+use crate::{App, Result, ShutdownRequest};
+
+use super::{
+    ApplicationWorkerBootstrapError, ApplicationWorkerError, PoolConfig, RunningServer, ServeError,
+    ServeErrorKind, StandardPhpAdapter, TraceSelection, WorkerCount, configure_worker_engine,
+    observed_protocol_failure, project_resolver_config, take_worker_markers,
+};
+
+const LINKED_WORKER_ENV: &str = "RIPHT_LINKED_WORKER";
+
+/// An IP address and port for an application server.
+pub struct ListenAddress(std::result::Result<SocketAddr, AddrParseError>);
+
+impl From<SocketAddr> for ListenAddress {
+    fn from(address: SocketAddr) -> Self {
+        Self(Ok(address))
+    }
+}
+
+impl From<&str> for ListenAddress {
+    fn from(address: &str) -> Self {
+        Self(address.parse())
+    }
+}
+
+impl From<String> for ListenAddress {
+    fn from(address: String) -> Self {
+        Self::from(address.as_str())
+    }
+}
+
+/// The executable that serves PHP requests.
+#[derive(Default)]
+pub enum WorkerSource {
+    /// Re-execute the current program and use its linked PHP.
+    #[default]
+    Linked,
+    /// Use the verified worker executable included in this build.
+    Build(Box<RuntimeBundle>),
+}
+
+impl From<RuntimeBundle> for WorkerSource {
+    fn from(build: RuntimeBundle) -> Self {
+        Self::Build(Box::new(build))
+    }
+}
+
+/// Settings for an application's HTTP server.
+pub struct AppServer {
+    app: App,
+    address: ListenAddress,
+    source: WorkerSource,
+    workers: Option<u32>,
+    queue: Option<u32>,
+    max_requests: Option<u32>,
+    request_timeout: Option<Duration>,
+}
+
+impl App {
+    /// Serves this application on a numeric IP address and port.
+    pub fn serve(self, address: impl Into<ListenAddress>) -> AppServer {
+        AppServer {
+            app: self,
+            address: address.into(),
+            source: WorkerSource::Linked,
+            workers: None,
+            queue: None,
+            max_requests: None,
+            request_timeout: None,
+        }
+    }
+}
+
+impl AppServer {
+    /// Chooses the worker executable.
+    pub fn worker_source(mut self, source: impl Into<WorkerSource>) -> Self {
+        self.source = source.into();
+        self
+    }
+
+    /// Sets how many PHP workers the server runs.
+    pub fn workers(mut self, workers: u32) -> Self {
+        self.workers = Some(workers);
+        self
+    }
+
+    /// Sets how many requests can wait for a PHP worker.
+    pub fn queue(mut self, queue: u32) -> Self {
+        self.queue = Some(queue);
+        self
+    }
+
+    /// Sets how many requests each worker serves before it is replaced.
+    pub fn max_requests(mut self, max_requests: u32) -> Self {
+        self.max_requests = Some(max_requests);
+        self
+    }
+
+    /// Sets the deadline for a PHP request.
+    pub fn request_timeout(mut self, timeout: Duration) -> Self {
+        self.request_timeout = Some(timeout);
+        self
+    }
+
+    /// Runs the worker or serves until shutdown, draining on SIGINT and SIGTERM.
+    ///
+    /// Call from ordinary `main`, before starting a Tokio runtime.
+    pub fn run(self) -> Result<()> {
+        if is_linked_worker() {
+            return dispatch().map(|_| ());
+        }
+        if tokio::runtime::Handle::try_current().is_ok() {
+            return Err(ServeError::without_source(
+                ServeErrorKind::NestedRuntime,
+                "AppServer::run needs a synchronous main. Use AppServer::start inside Tokio.",
+            )
+            .into());
+        }
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .map_err(ServeError::io)?;
+        runtime.block_on(async move {
+            let mut interrupt = signal(SignalKind::interrupt()).map_err(ServeError::io)?;
+            let mut terminate = signal(SignalKind::terminate()).map_err(ServeError::io)?;
+            let server = self.start().await?;
+            let control = server.control();
+            let finished = server.wait();
+            tokio::pin!(finished);
+
+            tokio::select! {
+                outcome = &mut finished => {
+                    outcome?;
+                    return Ok(());
+                }
+                _ = interrupt.recv() => {}
+                _ = terminate.recv() => {}
+            }
+            let shutdown = ShutdownRequest::graceful()
+                .reason("server signal")
+                .drain(Duration::from_secs(5))
+                .deadline(Duration::from_secs(10))
+                .build()
+                .map_err(|error| {
+                    ServeError::with_source(ServeErrorKind::Host, error.to_string(), error)
+                })?;
+            control.request_shutdown(shutdown).await?;
+            finished.await?;
+            Ok(())
+        })
+    }
+
+    /// Starts the listener and the PHP worker pool in the parent process.
+    ///
+    /// Call [`crate::worker::dispatch`] in synchronous `main` before creating
+    /// the runtime when the current program supplies the worker.
+    pub async fn start(mut self) -> Result<RunningServer> {
+        if is_linked_worker() {
+            return Err(ServeError::without_source(
+                ServeErrorKind::WorkerNotReady,
+                "Call ripht::worker::dispatch in main before starting Tokio.",
+            )
+            .into());
+        }
+        let pool = self.pool()?;
+        let address = self.address.0.map_err(|error| {
+            ServeError::with_source(
+                ServeErrorKind::Address,
+                "Use an IP address and port for the Ripht listener.",
+                error,
+            )
+        })?;
+        let trace_selection = self.app.config.as_ref().and_then(|config| {
+            if config.trace_includes().is_empty() && config.trace_excludes().is_empty() {
+                None
+            } else {
+                Some(TraceSelection::new(
+                    config.trace_includes().to_vec(),
+                    config.trace_excludes().to_vec(),
+                ))
+            }
+        });
+
+        match self.source {
+            WorkerSource::Linked => {
+                let config = project_resolver_config(self.app.config.as_ref(), self.app.web())?;
+                let resolver =
+                    ServeResolver::new(self.app.root(), &config).map_err(ServeError::resolver)?;
+                let mut environment = Vec::new();
+                self.app.request_environment(&mut environment)?;
+                let init = LinkedWorkerInit { environment };
+                let worker = linked_command(trace_selection.is_some())?;
+                let commands = vec![worker; super::worker_count(pool.workers())?];
+                let mut server = ripht_host::ServerBuilder::new(
+                    address,
+                    pool,
+                    commands,
+                    init,
+                    resolver,
+                    StandardPhpAdapter::default,
+                    HostRouterConfig::new(
+                        super::NonZeroUsize::new(super::DEFAULT_BODY_LIMIT)
+                            .expect("default body limit is nonzero"),
+                    ),
+                );
+                if let Some(selection) = trace_selection {
+                    server = server.trace_selection(selection);
+                }
+                let server = server.start().await.map_err(|error| {
+                    if observed_protocol_failure(&error) {
+                        return ServeError::with_source(
+                            ServeErrorKind::WorkerNotReady,
+                            format!("PHP worker was not ready. Output written to stdout before worker startup can interrupt the handshake. {error}"),
+                            error,
+                        );
+                    }
+                    ServeError::host(error)
+                })?;
+                Ok(RunningServer::new(server))
+            }
+            WorkerSource::Build(build) => {
+                let runtime = RuntimeIdentity::new(
+                    build.metadata().php_version(),
+                    build.metadata().runtime_fingerprint(),
+                )?;
+                let environment = self.app.environment.take().unwrap_or_default();
+                let plan = self.app.into_plan(environment, runtime)?;
+                let mut server = super::serve(plan, *build).pool(pool).bind(address);
+                if let Some(selection) = trace_selection {
+                    server = server.function_tracing(true).trace_selection(selection);
+                }
+                Ok(server.start().await?)
+            }
+        }
+    }
+
+    fn pool(&self) -> Result<PoolConfig> {
+        let workers = self
+            .workers
+            .or_else(|| {
+                self.app
+                    .config
+                    .as_ref()
+                    .map(|config| config.workers().get())
+            })
+            .unwrap_or(1);
+        let mut builder = PoolConfig::builder(WorkerCount::Fixed(nonzero("workers", workers)?));
+        if let Some(queue) = self.queue {
+            builder = builder.queue(nonzero("queue", queue)?);
+        }
+        if let Some(max_requests) = self.max_requests {
+            builder = builder.max_requests(nonzero("max_requests", max_requests)?);
+        }
+        if let Some(timeout) = self.request_timeout {
+            builder = builder.request_timeout(timeout);
+        }
+        builder.build().map_err(|error| {
+            ServeError::with_source(ServeErrorKind::Pool, error.to_string(), error).into()
+        })
+    }
+}
+
+fn nonzero(name: &str, value: u32) -> Result<super::NonZeroU32> {
+    super::NonZeroU32::new(value).ok_or_else(|| {
+        ServeError::without_source(ServeErrorKind::Pool, format!("{name} must be at least one"))
+            .into()
+    })
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct LinkedWorkerInit {
+    environment: Vec<(String, String)>,
+}
+
+fn linked_runtime()
+-> std::result::Result<WorkerRuntimeIdentity, ripht_host::WorkerRuntimeIdentityError> {
+    let version = ripht_php_sapi::PHP_VERSION;
+    WorkerRuntimeIdentity::try_new(format!("linked-php:{version}"), version, Vec::new())
+}
+
+fn linked_command(function_tracing: bool) -> Result<WorkerCommand> {
+    let executable = std::env::current_exe().map_err(ServeError::io)?;
+    let runtime = linked_runtime()
+        .map_err(|error| ServeError::with_source(ServeErrorKind::Host, error.to_string(), error))?;
+    let mut command = WorkerCommand::new(executable)
+        .map_err(ServeError::host_runtime)?
+        .current_dir(std::env::current_dir().map_err(ServeError::io)?)
+        .replace_envs(std::env::vars_os())
+        .env(ripht_php_worker::WORKER_ENV, ripht_php_worker::WORKER_TOKEN)
+        .env(LINKED_WORKER_ENV, "1")
+        .function_tracing(function_tracing)
+        .runtime_identity(runtime);
+    let mut args = std::env::args_os();
+    if let Some(arg0) = args.next() {
+        command = command.arg0(arg0);
+    }
+    for arg in args {
+        command = command.arg(arg);
+    }
+    Ok(command)
+}
+
+fn is_linked_worker() -> bool {
+    super::is_worker_process()
+        && std::env::var_os(LINKED_WORKER_ENV).is_some_and(|value| value == "1")
+}
+
+/// Runs this process as a linked worker when the host spawned it as one.
+///
+/// Call before creating any threads or a Tokio runtime. Returns `true` when
+/// this process has served its worker requests and `main` should return.
+pub fn dispatch() -> Result<bool> {
+    if !is_linked_worker() {
+        return Ok(false);
+    }
+    let function_tracing = take_worker_markers()?;
+    crate::process_env::remove_while_single_threaded(&[LINKED_WORKER_ENV])
+        .map_err(ApplicationWorkerError::environment)?;
+    let worker = PhpWorker::new(move |init: LinkedWorkerInit| {
+        let config = ripht_php_sapi::SapiConfig::new()
+            .sapi_name("embed")
+            .function_tracing(function_tracing);
+        configure_worker_engine(config, &Default::default())
+            .map_err(ApplicationWorkerBootstrapError::Configure)?;
+        ripht_php_sapi::Engine::start()?;
+        let engine = WorkerEngine::new(linked_runtime()?).environment(init.environment);
+        Ok::<_, ApplicationWorkerBootstrapError>(engine)
+    });
+    worker.serve().map_err(ApplicationWorkerError::worker)?;
+    Ok(true)
+}

@@ -21,9 +21,9 @@ pub use request::{AppCommand, AppRequestError, AppWebRequest};
 #[derive(Clone, Debug)]
 pub struct App {
     project: ripht_app::App,
-    config: Option<RiphtConfig>,
+    pub(crate) config: Option<RiphtConfig>,
     #[cfg(feature = "run")]
-    environment: Option<Environment>,
+    pub(crate) environment: Option<Environment>,
 }
 
 impl App {
@@ -86,8 +86,15 @@ impl App {
         self
     }
 
-    /// Moves the discovered project into a plan with an explicit environment and runtime.
-    pub fn into_plan(self, environment: Environment, runtime: RuntimeIdentity) -> ApplicationPlan {
-        self.project.into_plan(environment, runtime)
+    pub(crate) fn into_plan(
+        self,
+        environment: Environment,
+        runtime: RuntimeIdentity,
+    ) -> Result<ApplicationPlan, PlanError> {
+        let plan = self.project.into_plan(environment, runtime);
+        match self.config {
+            Some(config) => plan.with_config(config),
+            None => Ok(plan),
+        }
     }
 }

@@ -279,11 +279,13 @@ async fn serve(
     };
     let serve_result = serve_router(listener, router, shutdown).await;
     let shutdown_result = runtime
-        .shutdown(ShutdownRequest::graceful(
-            Some("server signal".to_string()),
-            Some(Duration::from_millis(100)),
-            Some(Duration::from_secs(2)),
-        )?)
+        .shutdown(
+            ShutdownRequest::graceful()
+                .reason("server signal")
+                .drain(Duration::from_millis(100))
+                .deadline(Duration::from_secs(2))
+                .build()?,
+        )
         .await;
     serve_result?;
     shutdown_result?;

@@ -54,7 +54,7 @@ fn command(marker: &Path) -> WorkerCommand {
         .expect("absolute smoke command")
         .arg("--worker")
         .arg("normal")
-        .arg(marker.to_string_lossy())
+        .arg(marker.as_os_str())
 }
 
 fn host_request_command(marker: &Path) -> WorkerCommand {
@@ -62,7 +62,7 @@ fn host_request_command(marker: &Path) -> WorkerCommand {
         .expect("absolute smoke command")
         .arg("--worker")
         .arg("host-request")
-        .arg(marker.to_string_lossy())
+        .arg(marker.as_os_str())
 }
 
 /// A grace long enough that the request which asks to drain finishes inside it;

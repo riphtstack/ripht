@@ -25,7 +25,7 @@ process = ["dep:ripht-host"]
 terminal = ["dep:ripht-terminal"]
 watch = ["dep:ripht-host", "ripht-host/watch"]
 extension = []
-serve = ["app", "run", "runtime", "process", "runtime-bundle", "extension", "ripht-host/http", "dep:axum", "dep:ripht-php-worker", "dep:serde"]
+serve = ["app", "run", "runtime", "process", "runtime-bundle", "extension", "ripht-host/http", "dep:axum", "dep:tokio", "tokio/rt-multi-thread", "tokio/signal", "tokio/macros", "dep:ripht-php-worker", "dep:serde"]
 runtime-bundle = ["runtime", "dep:ripht-host", "ripht-host/runtime-bundle"]
 build-contract = ["runtime"]
 native-functions = ["run", "extension", "process", "ripht-php-sapi/serde", "dep:getrandom", "dep:hex", "dep:hmac", "dep:libc", "dep:nix", "dep:polling", "dep:sha2", "dep:socket2", "dep:tokio", "dep:windows-sys", "dep:dunce"]
@@ -33,6 +33,7 @@ private-process-events = ["process"]
 full = ["app", "ast", "env", "extension", "serve", "runtime-bundle", "build", "build-contract", "native-functions", "terminal", "watch"]
 
 [dependencies]
+thiserror.workspace = true
 axum = { workspace = true, optional = true }
 ripht-app = { workspace = true, optional = true }
 ripht-host = { workspace = true, optional = true }
@@ -194,3 +195,9 @@ required-features = ["native-functions"]
 default-target = "x86_64-unknown-linux-gnu"
 targets = ["aarch64-apple-darwin"]
 features = ["full"]
+
+[[test]]
+name = "linked_server"
+path = "tests/linked_server.rs"
+harness = false
+required-features = ["serve"]

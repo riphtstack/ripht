@@ -7,7 +7,7 @@ use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use ripht_app::{ApplicationPlan, PlanError};
+use ripht_app::{ApplicationPlan, PlanError, RiphtConfig, WebEntrypoint};
 use ripht_host::{
     DynamicRequest, HostRouterConfig, PhpRequestPayload, PhpResponseEvent, PoolConfig,
     ResolverConfig, RouteMount, RuntimeAdapter, RuntimeBundle, RuntimeBundleError, RuntimeError,
@@ -18,6 +18,10 @@ use serde::{Deserialize, Serialize};
 use crate::command::extension_dir;
 use crate::extension::RegisteredExtensions;
 use crate::extension::fingerprint::{self, LinkedNatives};
+
+mod app_server;
+
+pub use app_server::{AppServer, ListenAddress, WorkerSource, dispatch};
 
 const DEFAULT_BODY_LIMIT: usize = 128 * 1024 * 1024;
 
@@ -976,13 +980,24 @@ impl RuntimeAdapter<DynamicRequest> for StandardPhpAdapter {
 }
 
 fn resolver_config(application: &ApplicationPlan) -> Result<ResolverConfig, ServeError> {
-    let (public_root, entry) = match application.config() {
+    project_resolver_config(
+        application.config(),
+        application.descriptor().entrypoints().web(),
+    )
+}
+
+fn project_resolver_config(
+    config: Option<&RiphtConfig>,
+    web: Option<&WebEntrypoint>,
+) -> Result<ResolverConfig, ServeError> {
+    let (public_root, entry) = match config {
         Some(config) => (
             config.public_root().to_path_buf(),
             config.front_controller().to_path_buf(),
         ),
         None => {
-            let web = application.require_web().map_err(ServeError::application)?;
+            let web =
+                web.ok_or_else(|| ServeError::application(PlanError::MissingWebEntrypoint))?;
             (
                 web.public_root().declared().to_path_buf(),
                 web.front_controller().declared().to_path_buf(),
@@ -1121,6 +1136,16 @@ fn worker_commands_with(
     Ok(commands)
 }
 
+fn observed_protocol_failure(error: &ripht_host::ServeError) -> bool {
+    match error {
+        ripht_host::ServeError::Runtime(
+            RuntimeError::Protocol(_) | RuntimeError::StartupTimeout | RuntimeError::UnexpectedEof,
+        ) => true,
+        ripht_host::ServeError::Cleanup { operation, .. } => observed_protocol_failure(operation),
+        _ => false,
+    }
+}
+
 fn required_address(address: Option<SocketAddr>) -> Result<SocketAddr, ServeError> {
     address.ok_or_else(ServeError::missing_bind_address)
 }
@@ -1237,6 +1262,10 @@ impl ServeError {
         )
     }
 
+    fn io(error: std::io::Error) -> Self {
+        Self::with_source(ServeErrorKind::Host, error.to_string(), error)
+    }
+
     /// Returns the stable failure category.
     #[must_use]
     pub fn kind(&self) -> ServeErrorKind {
@@ -1250,6 +1279,14 @@ impl ServeError {
 pub enum ServeErrorKind {
     /// The builder has no listener address.
     MissingBindAddress,
+    /// The listener address is not a numeric IP address and port.
+    Address,
+    /// A worker failed before announcing readiness.
+    WorkerNotReady,
+    /// Blocking server startup was called inside Tokio.
+    NestedRuntime,
+    /// Worker pool settings are invalid.
+    Pool,
     /// The application plan has no required serving input.
     Application,
     /// The selected runtime bundle does not match the application plan.
@@ -1282,6 +1319,10 @@ impl ServeErrorKind {
         match self {
             Self::RuntimeBundle | Self::RuntimePathNotUtf8 => true,
             Self::MissingBindAddress
+            | Self::Address
+            | Self::WorkerNotReady
+            | Self::NestedRuntime
+            | Self::Pool
             | Self::Application
             | Self::RuntimeIdentityMismatch
             | Self::PhpVersionMismatch

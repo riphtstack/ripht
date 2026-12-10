@@ -77,50 +77,16 @@ enum ShutdownDeadline {
 }
 
 impl ShutdownRequest {
-    /// Creates a graceful shutdown request with ordered relative deadlines.
-    ///
-    /// # Errors
-    ///
-    /// - [`ShutdownRequestError::DeadlinesOutOfOrder`] — both deadlines are
-    ///   set and the soft deadline exceeds the hard deadline.
-    pub fn graceful(
-        reason: Option<String>,
-        soft_deadline: Option<Duration>,
-        hard_deadline: Option<Duration>,
-    ) -> Result<Self, ShutdownRequestError> {
-        if matches!((soft_deadline, hard_deadline), (Some(soft), Some(hard)) if soft > hard) {
-            return Err(ShutdownRequestError::DeadlinesOutOfOrder);
+    /// Builds a graceful shutdown request.
+    pub fn graceful() -> ShutdownRequestBuilder {
+        ShutdownRequestBuilder {
+            request: Self {
+                reason: None,
+                soft_deadline: None,
+                hard_deadline: None,
+                force: false,
+            },
         }
-
-        Ok(Self {
-            reason,
-            soft_deadline: soft_deadline.map(ShutdownDeadline::Relative),
-            hard_deadline: hard_deadline.map(ShutdownDeadline::Relative),
-            force: false,
-        })
-    }
-
-    /// Creates a graceful shutdown request with ordered absolute deadlines.
-    ///
-    /// # Errors
-    ///
-    /// - [`ShutdownRequestError::DeadlinesOutOfOrder`] — both deadlines are
-    ///   set and the soft deadline occurs after the hard deadline.
-    pub fn graceful_until(
-        reason: Option<String>,
-        soft_deadline: Option<Instant>,
-        hard_deadline: Option<Instant>,
-    ) -> Result<Self, ShutdownRequestError> {
-        if matches!((soft_deadline, hard_deadline), (Some(soft), Some(hard)) if soft > hard) {
-            return Err(ShutdownRequestError::DeadlinesOutOfOrder);
-        }
-
-        Ok(Self {
-            reason,
-            soft_deadline: soft_deadline.map(ShutdownDeadline::Absolute),
-            hard_deadline: hard_deadline.map(ShutdownDeadline::Absolute),
-            force: false,
-        })
     }
 
     /// Creates an immediate forced shutdown request.
@@ -141,6 +107,63 @@ impl ShutdownRequest {
             .hard_deadline
             .map(|deadline| deadline.relative_to(origin));
         self
+    }
+}
+
+/// Configures the drain and deadline for a graceful host shutdown.
+#[derive(Debug, Clone)]
+pub struct ShutdownRequestBuilder {
+    request: ShutdownRequest,
+}
+
+impl ShutdownRequestBuilder {
+    /// Sets the shutdown reason.
+    pub fn reason(mut self, reason: impl Into<String>) -> Self {
+        self.request.reason = Some(reason.into());
+        self
+    }
+
+    /// Sets how long admitted requests may drain before cancellation.
+    pub fn drain(mut self, duration: Duration) -> Self {
+        self.request.soft_deadline = Some(ShutdownDeadline::Relative(duration));
+        self
+    }
+
+    /// Sets how long the host may stop workers before forced cleanup.
+    pub fn deadline(mut self, duration: Duration) -> Self {
+        self.request.hard_deadline = Some(ShutdownDeadline::Relative(duration));
+        self
+    }
+
+    /// Sets the instant at which the host cancels work still draining.
+    pub fn drain_until(mut self, instant: Instant) -> Self {
+        self.request.soft_deadline = Some(ShutdownDeadline::Absolute(instant));
+        self
+    }
+
+    /// Sets the instant at which the host forces cleanup.
+    pub fn deadline_at(mut self, instant: Instant) -> Self {
+        self.request.hard_deadline = Some(ShutdownDeadline::Absolute(instant));
+        self
+    }
+
+    /// Validates the deadlines and returns the shutdown request.
+    pub fn build(self) -> Result<ShutdownRequest, ShutdownRequestError> {
+        match (self.request.soft_deadline, self.request.hard_deadline) {
+            (
+                Some(ShutdownDeadline::Relative(drain)),
+                Some(ShutdownDeadline::Relative(deadline)),
+            ) if drain > deadline => Err(ShutdownRequestError::DeadlinesOutOfOrder),
+            (
+                Some(ShutdownDeadline::Absolute(drain)),
+                Some(ShutdownDeadline::Absolute(deadline)),
+            ) if drain > deadline => Err(ShutdownRequestError::DeadlinesOutOfOrder),
+            (Some(ShutdownDeadline::Relative(_)), Some(ShutdownDeadline::Absolute(_)))
+            | (Some(ShutdownDeadline::Absolute(_)), Some(ShutdownDeadline::Relative(_))) => {
+                Err(ShutdownRequestError::MixedDeadlineClocks)
+            }
+            _ => Ok(self.request),
+        }
     }
 }
 
@@ -166,11 +189,19 @@ impl ShutdownDeadline {
 pub enum ShutdownRequestError {
     /// The soft deadline occurs after the hard deadline.
     DeadlinesOutOfOrder,
+    /// The drain and deadline were set using different clocks.
+    MixedDeadlineClocks,
 }
 
 impl std::fmt::Display for ShutdownRequestError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("soft shutdown deadline must not exceed hard deadline")
+        match self {
+            Self::DeadlinesOutOfOrder => {
+                formatter.write_str("soft shutdown deadline must not exceed hard deadline")
+            }
+            Self::MixedDeadlineClocks => formatter
+                .write_str("use durations for both shutdown deadlines or instants for both"),
+        }
     }
 }
 
@@ -338,12 +369,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn shutdown_deadlines_use_one_clock() {
+        let result = ShutdownRequest::graceful()
+            .drain(Duration::from_secs(1))
+            .deadline_at(Instant::now() + Duration::from_secs(2))
+            .build();
+
+        assert_eq!(result, Err(ShutdownRequestError::MixedDeadlineClocks));
+    }
+
+    #[test]
     fn shutdown_deadlines_must_be_ordered() {
-        let result = ShutdownRequest::graceful(
-            None,
-            Some(Duration::from_secs(2)),
-            Some(Duration::from_secs(1)),
-        );
+        let result = ShutdownRequest::graceful()
+            .drain(Duration::from_secs(2))
+            .deadline(Duration::from_secs(1))
+            .build();
 
         assert_eq!(result, Err(ShutdownRequestError::DeadlinesOutOfOrder));
     }
@@ -351,12 +391,11 @@ mod tests {
     #[test]
     fn absolute_shutdown_deadlines_are_measured_from_acceptance_origin() {
         let origin = Instant::now();
-        let request = ShutdownRequest::graceful_until(
-            None,
-            Some(origin + Duration::from_secs(2)),
-            Some(origin + Duration::from_secs(4)),
-        )
-        .expect("ordered deadlines");
+        let request = ShutdownRequest::graceful()
+            .drain_until(origin + Duration::from_secs(2))
+            .deadline_at(origin + Duration::from_secs(4))
+            .build()
+            .expect("ordered deadlines");
         let mut control = HostControl::running(1);
 
         let snapshot = control
@@ -370,12 +409,12 @@ mod tests {
     #[test]
     fn graceful_shutdown_drains_before_cancelling_and_forcing() {
         let mut control = HostControl::running(4);
-        let request = ShutdownRequest::graceful(
-            Some("deploy".to_string()),
-            Some(Duration::from_secs(2)),
-            Some(Duration::from_secs(4)),
-        )
-        .expect("ordered deadlines");
+        let request = ShutdownRequest::graceful()
+            .reason("deploy")
+            .drain(Duration::from_secs(2))
+            .deadline(Duration::from_secs(4))
+            .build()
+            .expect("ordered deadlines");
 
         assert_eq!(
             control.request_shutdown(request).expect("shutdown").phase,
@@ -394,7 +433,7 @@ mod tests {
     #[test]
     fn empty_pool_finishes_a_graceful_drain() {
         let mut control = HostControl::running(0);
-        let request = ShutdownRequest::graceful(None, None, None).expect("valid request");
+        let request = ShutdownRequest::graceful().build().expect("valid request");
 
         control.request_shutdown(request).expect("shutdown");
 
@@ -411,12 +450,11 @@ mod tests {
         control
             .request_shutdown(ShutdownRequest::forced(Some("urgent".to_string())))
             .expect("forced shutdown");
-        let graceful = ShutdownRequest::graceful(
-            None,
-            Some(Duration::from_secs(10)),
-            Some(Duration::from_secs(20)),
-        )
-        .expect("graceful shutdown");
+        let graceful = ShutdownRequest::graceful()
+            .drain(Duration::from_secs(10))
+            .deadline(Duration::from_secs(20))
+            .build()
+            .expect("graceful shutdown");
         let snapshot = control
             .request_shutdown(graceful)
             .expect("repeated shutdown");

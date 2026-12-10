@@ -31,8 +31,10 @@ pub use ripht_php_sapi::Engine;
 #[cfg(feature = "run")]
 pub use command::Command;
 
-#[cfg(feature = "run")]
-pub use execution_error::ExecutionError;
+pub use error::Error;
+
+/// The result of a Ripht facade operation.
+pub type Result<T> = core::result::Result<T, Error>;
 
 #[cfg(feature = "env")]
 pub use ripht_app::Environment;
@@ -96,8 +98,7 @@ pub mod alloc;
 #[cfg(feature = "run")]
 pub mod command;
 
-#[cfg(feature = "run")]
-mod execution_error;
+mod error;
 
 #[cfg(feature = "serve")]
 mod serve;
@@ -107,10 +108,17 @@ mod process_env;
 
 #[cfg(feature = "serve")]
 pub use serve::{
-    ApplicationWorkerError, ApplicationWorkerErrorKind, DevelopmentServer, RunningServer,
-    ServeBuilder, ServeError, ServeErrorKind, ServerControl, is_development_worker,
-    is_worker_process, run_application_worker, run_application_worker_with, serve,
+    AppServer, ApplicationWorkerError, ApplicationWorkerErrorKind, DevelopmentServer,
+    ListenAddress, RunningServer, ServeBuilder, ServeError, ServeErrorKind, ServerControl,
+    WorkerSource, is_development_worker, is_worker_process, run_application_worker,
+    run_application_worker_with, serve,
 };
+
+/// Linked worker dispatch for applications with an async entrypoint.
+#[cfg(feature = "serve")]
+pub mod worker {
+    pub use crate::serve::dispatch;
+}
 
 #[cfg(all(
     feature = "serve",
@@ -124,7 +132,7 @@ pub use serve::{
 #[cfg(feature = "serve")]
 pub use ripht_host::{
     PoolConfig, PoolConfigBuilder, PoolConfigError, RestartPolicy, ShutdownOutcome, ShutdownPhase,
-    ShutdownRequest, ShutdownRequestError, TraceSelection, WorkerCount,
+    ShutdownRequest, ShutdownRequestBuilder, ShutdownRequestError, TraceSelection, WorkerCount,
 };
 
 #[cfg(feature = "runtime-bundle")]
@@ -139,13 +147,11 @@ pub use ripht_host::{RuntimeBundle, RuntimeBundleError};
 ///
 /// # Errors
 ///
-/// Returns [`ExecutionError::ConcurrentEntry`] when another caller is inside
+/// Returns [`Error::ConcurrentEntry`] when another caller is inside
 /// PHP. Other SAPI execution failures retain their typed source error.
 #[cfg(feature = "run")]
-pub fn run(
-    context: execution::ExecutionContext,
-) -> Result<execution::ExecutionResult, ExecutionError> {
-    Engine::execute(context).map_err(ExecutionError::from)
+pub fn run(context: execution::ExecutionContext) -> Result<execution::ExecutionResult> {
+    Engine::execute(context).map_err(Error::from)
 }
 
 #[cfg(feature = "runtime")]
@@ -304,6 +310,15 @@ pub mod advanced {
     /// Caller-defined Composer lookup and structural entrypoint discovery.
     #[cfg(feature = "app")]
     pub mod app {
+        /// Combines a discovered application, environment, and runtime identity for an advanced host.
+        pub fn plan(
+            app: crate::App,
+            environment: crate::Environment,
+            runtime: crate::app::RuntimeIdentity,
+        ) -> core::result::Result<crate::ApplicationPlan, crate::app::PlanError> {
+            app.into_plan(environment, runtime)
+        }
+
         pub use ripht_app::{
             ComposerLocation, ComposerManifestMatch, EntrypointPolicy, discover_entrypoints,
             discover_from, locate_composer_from, parse_composer,
@@ -535,12 +550,12 @@ pub mod advanced {
             ResolverConfig, RestartPolicy, RouteMount, RouteMountError, RunningServer,
             RuntimeAdapter, ServeError, ServeMode, ServePlan, ServeRequest, ServeResolver,
             ServerBuilder, ServerControl, SharedHostRuntime, ShutdownOutcome, ShutdownPhase,
-            ShutdownRequest, ShutdownRequestError, StaticFileError, StaticPlan, StatusBody,
-            SymlinkPolicy, TimeoutPhase, TraceSelection, TrustedProxies, WorkerControlAction,
-            WorkerCount, WorkerExit, WorkerIdentity as WorkerIdentityFacts, WorkerMemoryPolicy,
-            WorkerMemoryPolicyError, WorkerPool, WorkerProtocolError, WorkerRequestControl,
-            WorkerState, WorkerStatus, fact_channel, host_router, project_request, serve_router,
-            static_response,
+            ShutdownRequest, ShutdownRequestBuilder, ShutdownRequestError, StaticFileError,
+            StaticPlan, StatusBody, SymlinkPolicy, TimeoutPhase, TraceSelection, TrustedProxies,
+            WorkerControlAction, WorkerCount, WorkerExit, WorkerIdentity as WorkerIdentityFacts,
+            WorkerMemoryPolicy, WorkerMemoryPolicyError, WorkerPool, WorkerProtocolError,
+            WorkerRequestControl, WorkerState, WorkerStatus, fact_channel, host_router,
+            project_request, serve_router, static_response,
         };
 
         /// Generic child-service lifecycle.

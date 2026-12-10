@@ -98,19 +98,29 @@ pub fn is_worker_process() -> bool {
 /// The identity a started worker announces for its engine.
 ///
 /// Returned by the bootstrap once it has started the process-global engine
-/// through [`Engine::start`]. Engine execution goes through the `Engine`
-/// namespace directly, so this carries only the runtime identity to announce.
+/// through [`Engine::start`]. The worker applies the request environment to
+/// each execution context.
 #[non_exhaustive]
 pub struct WorkerEngine {
     /// What this worker reports about the runtime it is running.
     pub runtime: WorkerRuntimeIdentity,
+    environment: Vec<(String, String)>,
 }
 
 impl WorkerEngine {
     /// An engine that announces `runtime`.
     #[must_use]
     pub fn new(runtime: WorkerRuntimeIdentity) -> Self {
-        Self { runtime }
+        Self {
+            runtime,
+            environment: Vec::new(),
+        }
+    }
+
+    /// Sets the PHP environment for requests handled by this worker.
+    pub fn environment(mut self, environment: Vec<(String, String)>) -> Self {
+        self.environment = environment;
+        self
     }
 }
 
@@ -400,13 +410,14 @@ where
             match execution_context(&payload) {
                 Ok(context) => {
                     let _request_scope = open_request_scope(self.request_scope.as_deref())?;
-                    let context = context
+                    let mut context = context
                         .var("RIPHT_REQUEST_ID", request_id.to_string())
                         .var("RIPHT_WORKER_ID", request_identity.slot_id().to_string())
                         .var(
                             "RIPHT_WORKER_GENERATION",
                             request_identity.generation().get().to_string(),
                         );
+                    context.env_vars.extend(engine.environment.iter().cloned());
                     let report = Engine::execute_with_sink_and_options(context, sink, options)
                         .map_err(WorkerError::Execution)?;
 

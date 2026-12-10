@@ -163,11 +163,12 @@ impl HostRequestPort {
             return Ok(refused(HostRefusal::ShuttingDown));
         };
         let grace = self.inner.grace;
-        let Ok(request) = ShutdownRequest::graceful(
-            Some(DRAIN_REASON.to_string()),
-            Some(grace),
-            Some(grace.saturating_mul(2)),
-        ) else {
+        let Ok(request) = ShutdownRequest::graceful()
+            .reason(DRAIN_REASON)
+            .drain(grace)
+            .deadline(grace.saturating_mul(2))
+            .build()
+        else {
             return Ok(refused(HostRefusal::Rejected));
         };
 
@@ -628,7 +629,11 @@ mod tests {
         );
         assert_eq!(
             requests[0],
-            ShutdownRequest::graceful(Some(DRAIN_REASON.to_string()), Some(GRACE), Some(GRACE * 2))
+            ShutdownRequest::graceful()
+                .reason(DRAIN_REASON)
+                .drain(GRACE)
+                .deadline(GRACE * 2)
+                .build()
                 .expect("ordered deadlines"),
             "soft is the grace and hard is twice it"
         );
@@ -654,12 +659,12 @@ mod tests {
 
         assert_eq!(
             requests,
-            [ShutdownRequest::graceful(
-                Some(DRAIN_REASON.to_string()),
-                Some(Duration::ZERO),
-                Some(Duration::ZERO)
-            )
-            .expect("ordered deadlines")]
+            [ShutdownRequest::graceful()
+                .reason(DRAIN_REASON)
+                .drain(Duration::ZERO)
+                .deadline(Duration::ZERO)
+                .build()
+                .expect("ordered deadlines")]
         );
     }
 

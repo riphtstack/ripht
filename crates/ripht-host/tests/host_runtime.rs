@@ -129,7 +129,7 @@ fn command(mode: &str, marker: &Path) -> WorkerCommand {
         .expect("absolute smoke command")
         .arg("--worker")
         .arg(mode)
-        .arg(marker.to_string_lossy())
+        .arg(marker.as_os_str())
 }
 
 fn config(
@@ -538,7 +538,9 @@ async fn graceful_shutdown_publishes_completion_after_reaping_idle_worker() {
     )
     .await
     .expect("runtime");
-    let request = ShutdownRequest::graceful(None, None, None).expect("graceful request");
+    let request = ShutdownRequest::graceful()
+        .build()
+        .expect("graceful request");
 
     let outcome = tokio::time::timeout(Duration::from_secs(1), runtime.shutdown(request))
         .await

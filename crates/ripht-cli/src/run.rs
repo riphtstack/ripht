@@ -535,11 +535,11 @@ async fn stop(
         &mut impl std::future::Future<Output = Result<ripht::ShutdownOutcome, ripht::ServeError>>,
     >,
 ) -> Result<(), Box<dyn Error>> {
-    let request = ripht::ShutdownRequest::graceful(
-        Some("development server signal".to_string()),
-        Some(std::time::Duration::from_secs(5)),
-        Some(std::time::Duration::from_secs(10)),
-    )?;
+    let request = ripht::ShutdownRequest::graceful()
+        .reason("development server signal")
+        .drain(std::time::Duration::from_secs(5))
+        .deadline(std::time::Duration::from_secs(10))
+        .build()?;
     control.request_shutdown(request).await?;
     completion.await?;
     Ok(())

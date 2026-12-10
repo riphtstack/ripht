@@ -58,7 +58,9 @@ pub struct WorkerCommand {
     /// Worker executable.
     program: PathBuf,
     /// Worker-mode command arguments.
-    args: Vec<String>,
+    args: Vec<OsString>,
+    #[cfg(unix)]
+    arg0: Option<OsString>,
     /// Explicit environment passed to the worker.
     env: BTreeMap<OsString, OsString>,
     /// Optional application working directory.
@@ -351,6 +353,8 @@ impl WorkerCommand {
         Ok(Self {
             program,
             args: Vec::new(),
+            #[cfg(unix)]
+            arg0: None,
             env: BTreeMap::new(),
             current_dir: None,
             runtime: None,
@@ -388,8 +392,15 @@ impl WorkerCommand {
     }
 
     /// Appends one worker-mode argument.
-    pub fn arg(mut self, arg: impl Into<String>) -> Self {
+    pub fn arg(mut self, arg: impl Into<OsString>) -> Self {
         self.args.push(arg.into());
+        self
+    }
+
+    /// Sets the argument the worker sees as the program name.
+    #[cfg(unix)]
+    pub fn arg0(mut self, arg0: impl Into<OsString>) -> Self {
+        self.arg0 = Some(arg0.into());
         self
     }
 
@@ -1163,6 +1174,11 @@ impl ChildWorker {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
+
+        #[cfg(unix)]
+        if let Some(arg0) = &command.arg0 {
+            process.arg0(arg0);
+        }
 
         if let Some(current_dir) = command.current_dir.as_ref() {
             process.current_dir(current_dir);

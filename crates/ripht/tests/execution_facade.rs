@@ -1,25 +1,25 @@
 #![cfg(feature = "run")]
 
-use std::error::Error;
+use std::error::Error as _;
 use std::path::PathBuf;
 
 use ripht::advanced::execution::SapiError;
 use ripht::command::CommandExecutionError;
 use ripht::execution::{ExecutionError as SapiExecutionError, WebRequest};
-use ripht::{Engine, ExecutionError, run};
+use ripht::{Engine, Error, run};
 
 #[test]
 fn overlapping_entry_has_one_facade_reason_code() {
-    const CODE: &str = ExecutionError::ConcurrentEntry.code();
+    const CODE: &str = Error::ConcurrentEntry.code();
 
-    let execution = ExecutionError::from(SapiExecutionError::WrongThread);
-    let initialization = ExecutionError::from(SapiError::WrongThread);
-    let command = ExecutionError::from(CommandExecutionError::Execution(
+    let execution = Error::from(SapiExecutionError::WrongThread);
+    let initialization = Error::from(SapiError::WrongThread);
+    let command = Error::from(CommandExecutionError::Execution(
         SapiExecutionError::WrongThread,
     ));
 
     for error in [execution, initialization, command] {
-        assert!(matches!(error, ExecutionError::ConcurrentEntry));
+        assert!(matches!(error, Error::ConcurrentEntry));
         assert_eq!(error.code(), CODE);
     }
 
@@ -28,22 +28,22 @@ fn overlapping_entry_has_one_facade_reason_code() {
 
 #[test]
 fn other_failures_preserve_typed_sources() {
-    let execution = ExecutionError::from(SapiExecutionError::ScriptNotFound(PathBuf::from(
+    let execution = Error::from(SapiExecutionError::ScriptNotFound(PathBuf::from(
         "missing.php",
     )));
-    let lazy_initialization = ExecutionError::from(SapiExecutionError::Initialization(
+    let lazy_initialization = Error::from(SapiExecutionError::Initialization(
         SapiError::InvalidSapiName("em\0bed".into()),
     ));
-    let initialization = ExecutionError::from(SapiError::NotInitialized);
-    let command = ExecutionError::from(CommandExecutionError::InvalidOperand);
+    let initialization = Error::from(SapiError::NotInitialized);
+    let command = Error::from(CommandExecutionError::InvalidOperand);
 
-    assert!(matches!(execution, ExecutionError::Execution(_)));
+    assert!(matches!(execution, Error::Execution(_)));
     assert!(matches!(
         lazy_initialization,
-        ExecutionError::Initialization(SapiError::InvalidSapiName(_))
+        Error::Initialization(SapiError::InvalidSapiName(_))
     ));
-    assert!(matches!(initialization, ExecutionError::Initialization(_)));
-    assert!(matches!(command, ExecutionError::Command(_)));
+    assert!(matches!(initialization, Error::Initialization(_)));
+    assert!(matches!(command, Error::Command(_)));
     assert!(
         lazy_initialization
             .source()

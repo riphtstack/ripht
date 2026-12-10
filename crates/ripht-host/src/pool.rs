@@ -1229,7 +1229,7 @@ mod tests {
             payload: "queued",
         })
         .expect("queued job");
-        pool.request_shutdown(ShutdownRequest::graceful(None, None, None).expect("shutdown"))
+        pool.request_shutdown(ShutdownRequest::graceful().build().expect("shutdown"))
             .expect("shutdown");
 
         assert_eq!(
@@ -1276,7 +1276,7 @@ mod tests {
             payload: "queued",
         })
         .expect("queued job");
-        pool.request_shutdown(ShutdownRequest::graceful(None, None, None).expect("shutdown"))
+        pool.request_shutdown(ShutdownRequest::graceful().build().expect("shutdown"))
             .expect("shutdown");
 
         assert_eq!(
@@ -1467,7 +1467,7 @@ mod tests {
         })
         .expect("job");
         pool.lease_next(0).expect("lease").expect("job");
-        let request = ShutdownRequest::graceful(None, None, None).expect("shutdown");
+        let request = ShutdownRequest::graceful().build().expect("shutdown");
 
         pool.request_shutdown(request).expect("shutdown");
 
@@ -1508,7 +1508,7 @@ mod tests {
             payload: "queued",
         })
         .expect("queued job");
-        let request = ShutdownRequest::graceful(None, None, None).expect("shutdown");
+        let request = ShutdownRequest::graceful().build().expect("shutdown");
 
         pool.request_shutdown(request).expect("shutdown");
 
@@ -1540,7 +1540,7 @@ mod tests {
             payload: "queued",
         })
         .expect("queued job");
-        let request = ShutdownRequest::graceful(None, None, None).expect("shutdown");
+        let request = ShutdownRequest::graceful().build().expect("shutdown");
 
         pool.request_shutdown(request).expect("shutdown");
 
@@ -1725,7 +1725,7 @@ mod tests {
         lease(&mut pool, 7);
         pool.recycle_after_request(identity, 7)
             .expect("recycle mark");
-        pool.request_shutdown(ShutdownRequest::graceful(None, None, None).expect("shutdown"))
+        pool.request_shutdown(ShutdownRequest::graceful().build().expect("shutdown"))
             .expect("shutdown");
 
         assert_eq!(pool.complete(identity, 7), Ok(CompletionAction::Recycle));

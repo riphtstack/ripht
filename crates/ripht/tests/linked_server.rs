@@ -1,0 +1,180 @@
+use std::error::Error;
+use std::fs;
+use std::io::{self, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+fn main() -> Result<(), Box<dyn Error>> {
+    let args = std::env::args().collect::<Vec<_>>();
+    if args.get(1).is_some_and(|arg| arg == "--linked-server") {
+        return child_main(&args);
+    }
+
+    let project = tempfile::tempdir()?;
+    let root = project.path().join("app");
+    fs::create_dir_all(root.join("public"))?;
+    fs::write(root.join("composer.json"), "{}")?;
+    fs::write(
+        root.join("public/index.php"),
+        "<?php echo getmypid(), ':', getenv('APP_ENV');",
+    )?;
+
+    for (signal, kind) in [(libc::SIGINT, "int"), (libc::SIGTERM, "term")] {
+        let address = unused_address()?;
+        let mut child = spawn(project.path(), address, kind)?;
+        let first = response(address, &mut child.0)?;
+        let second = response(address, &mut child.0)?;
+        assert!(first.ends_with(":production"));
+        assert!(second.ends_with(":production"));
+        assert_ne!(first, second, "max_requests recycles the worker");
+        assert_eq!(
+            unsafe { libc::kill(child.0.id() as libc::pid_t, signal) },
+            0
+        );
+        wait_for_exit(&mut child.0)?;
+        assert!(TcpStream::connect(address).is_err());
+    }
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(async {
+        let error = ripht::App::discover(&root)?
+            .serve("127.0.0.1:0")
+            .run()
+            .unwrap_err();
+        assert!(matches!(error, ripht::Error::Serve(error)
+            if error.kind() == ripht::ServeErrorKind::NestedRuntime));
+        Ok::<(), ripht::Error>(())
+    })?;
+
+    let address = unused_address()?;
+    let mut child = spawn(project.path(), address, "async")?;
+    assert!(response(address, &mut child.0)?.ends_with(":production"));
+    assert_eq!(
+        unsafe { libc::kill(child.0.id() as libc::pid_t, libc::SIGTERM) },
+        0
+    );
+    wait_for_exit(&mut child.0)?;
+
+    let output = command(project.path(), unused_address()?, "stdout").output()?;
+    assert!(!output.status.success());
+    let error = String::from_utf8(output.stderr)?;
+    assert!(error.contains("ready"), "{error}");
+    assert!(error.contains("stdout"), "{error}");
+    Ok(())
+}
+
+fn child_main(args: &[String]) -> Result<(), Box<dyn Error>> {
+    assert_eq!(args[3], "relative root");
+    assert_eq!(std::env::var("APP_ENV")?, "local");
+    assert!(Path::new("app/composer.json").is_file());
+    eprintln!("server prelude");
+    if args[4] == "async" && ripht::worker::dispatch()? {
+        return Ok(());
+    }
+    if args[4] == "stdout" {
+        println!("stdout prelude");
+        io::stdout().flush()?;
+    }
+    let environment = ripht::Environment::builder()
+        .values("application", [("APP_ENV", "production")])
+        .build()?;
+    let builder = ripht::App::discover("app")?
+        .environment(environment)
+        .serve(args[2].as_str())
+        .workers(1)
+        .max_requests(1);
+    if args[4] == "async" {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        return runtime.block_on(async move {
+            let mut terminate =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+            let server = builder.start().await?;
+            terminate.recv().await;
+            server
+                .shutdown(ripht::ShutdownRequest::graceful().build()?)
+                .await?;
+            Ok(())
+        });
+    }
+    builder.run().map_err(Into::into)
+}
+
+fn unused_address() -> io::Result<SocketAddr> {
+    TcpListener::bind("127.0.0.1:0")?.local_addr()
+}
+
+fn command(dir: &Path, address: SocketAddr, kind: &str) -> Command {
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .current_dir(dir)
+        .args([
+            "--linked-server",
+            &address.to_string(),
+            "relative root",
+            kind,
+        ])
+        .env("APP_ENV", "local")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null());
+    command
+}
+
+struct ServerChild(Child);
+
+impl Drop for ServerChild {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn spawn(dir: &Path, address: SocketAddr, kind: &str) -> io::Result<ServerChild> {
+    command(dir, address, kind).spawn().map(ServerChild)
+}
+
+fn wait_for_exit(child: &mut Child) -> io::Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while child.try_wait()?.is_none() {
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "server did not drain",
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    if child.wait()?.success() {
+        return Ok(());
+    }
+    Err(io::Error::other("server exited with failure"))
+}
+
+fn response(address: SocketAddr, child: &mut Child) -> io::Result<String> {
+    let deadline = Instant::now() + Duration::from_secs(12);
+    let mut stream = loop {
+        match TcpStream::connect_timeout(&address, Duration::from_millis(200)) {
+            Ok(stream) => break stream,
+            Err(error) => {
+                if Instant::now() >= deadline || child.try_wait()?.is_some() {
+                    return Err(error);
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    };
+    stream.set_read_timeout(Some(Duration::from_secs(8)))?;
+    stream.write_all(b"GET / HTTP/1.0\r\nHost: localhost\r\n\r\n")?;
+    let mut response = String::new();
+    stream.read_to_string(&mut response)?;
+    assert!(
+        response.starts_with("HTTP/1.0 200 ") || response.starts_with("HTTP/1.1 200 "),
+        "{response}"
+    );
+    Ok(response.split_once("\r\n\r\n").unwrap().1.to_owned())
+}

@@ -324,7 +324,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         .values("defaults", [("APP_ENV", "local")])
         .values("deploy", [("APP_ENV", "production")])
         .build()?;
-    let plan = App::discover("greeter")?.into_plan(environment, runtime);
+    let plan = ripht::advanced::app::plan(App::discover("greeter")?, environment, runtime)?;
 
     let pool = PoolConfig::builder(WorkerCount::Fixed(NonZeroU32::new(4).ok_or("zero workers")?))
         .request_timeout(Duration::from_secs(5))
@@ -339,7 +339,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     println!("listening on http://{} with {} workers", server.local_address(), server.control().snapshot()?.workers().len());
 
     tokio::signal::ctrl_c().await?;
-    let shutdown = ShutdownRequest::graceful(Some("ctrl-c".into()), Some(Duration::from_secs(5)), Some(Duration::from_secs(10)))?;
+    let shutdown = ShutdownRequest::graceful().reason("ctrl-c").drain(Duration::from_secs(5)).deadline(Duration::from_secs(10)).build()?;
     server.shutdown(shutdown).await?;
     Ok(())
 }

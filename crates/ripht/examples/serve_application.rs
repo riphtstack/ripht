@@ -39,13 +39,16 @@ async fn run() -> Result<(), Box<dyn Error>> {
         bundle.metadata().php_version(),
         bundle.metadata().runtime_fingerprint(),
     )?;
-    let application =
-        App::discover(&application_root)?.into_plan(Environment::builder().build()?, runtime);
-    let shutdown = ShutdownRequest::graceful(
-        Some("interrupt".to_string()),
-        Some(Duration::from_secs(5)),
-        Some(Duration::from_secs(10)),
+    let application = ripht::advanced::app::plan(
+        App::discover(&application_root)?,
+        Environment::builder().build()?,
+        runtime,
     )?;
+    let shutdown = ShutdownRequest::graceful()
+        .reason("interrupt")
+        .drain(Duration::from_secs(5))
+        .deadline(Duration::from_secs(10))
+        .build()?;
     let server = ripht::serve(application, bundle)
         .bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 8080)))
         .start()

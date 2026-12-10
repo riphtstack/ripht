@@ -189,8 +189,11 @@ impl Fixture {
             [(WORKER_MODE_ENV, mode), (PID_DIR_ENV, pids_text.as_str())],
         );
 
-        let application =
-            App::discover(&self.application_root)?.into_plan(environment.build()?, runtime);
+        let application = ripht::advanced::app::plan(
+            App::discover(&self.application_root)?,
+            environment.build()?,
+            runtime,
+        )?;
         let address = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
 
         Ok(ripht::serve(application, bundle).pool(pool).bind(address))

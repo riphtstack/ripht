@@ -26,11 +26,11 @@ pub use ripht::execution::PHP_VERSION;
 /// A graceful shutdown that does not complete is forced, and the timeout is
 /// reported after the forced cleanup.
 pub async fn stop(server: RunningServer, control: ServerControl) -> Result<(), Box<dyn Error>> {
-    let shutdown = ShutdownRequest::graceful(
-        Some("serve test complete".to_string()),
-        Some(Duration::from_secs(1)),
-        Some(Duration::from_secs(2)),
-    )?;
+    let shutdown = ShutdownRequest::graceful()
+        .reason("serve test complete")
+        .drain(Duration::from_secs(1))
+        .deadline(Duration::from_secs(2))
+        .build()?;
     let forced_shutdown = ShutdownRequest::forced(Some("serve test timeout".to_string()));
     let cleanup = tokio::time::timeout(Duration::from_secs(5), server.shutdown(shutdown)).await;
     let outcome = match cleanup {

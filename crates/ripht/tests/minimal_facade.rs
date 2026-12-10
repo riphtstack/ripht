@@ -111,13 +111,14 @@ fn indexed_source_identity_attaches_to_application_plan() {
         "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
     )
     .expect("runtime fixture");
-    let plan = app
-        .into_plan(
-            Environment::builder().build().expect("environment"),
-            runtime,
-        )
-        .with_source(source)
-        .expect("application plan");
+    let plan = ripht::advanced::app::plan(
+        app,
+        Environment::builder().build().expect("environment"),
+        runtime,
+    )
+    .expect("application plan")
+    .with_source(source)
+    .expect("application plan");
 
     assert_eq!(
         plan.source().expect("source identity").fingerprint(),

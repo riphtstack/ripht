@@ -10,7 +10,7 @@ use ripht::advanced::execution::{SapiConfig, SapiError};
 use ripht::command::{CommandAction, CommandExecutionError};
 use ripht::execution::ExecutionError as SapiExecutionError;
 use ripht::execution::WebRequest;
-use ripht::{Engine, ExecutionError, run};
+use ripht::{Engine, Error, run};
 
 const CASE_ENV: &str = "RIPHT_FACADE_LAZY_START_CASE";
 const TEST_NAME: &str = "facade_lazy_start_error_cases";
@@ -22,9 +22,9 @@ fn configure_invalid_sapi_name() {
         .expect("configuration should be accepted before startup validation");
 }
 
-fn assert_facade_initialization_error(error: ExecutionError) {
+fn assert_facade_initialization_error(error: Error) {
     match error {
-        ExecutionError::Initialization(SapiError::InvalidSapiName(name)) => {
+        Error::Initialization(SapiError::InvalidSapiName(name)) => {
             assert_eq!(name, "em\0bed");
         }
         other => panic!("expected the exact invalid SAPI name error, got {other:?}"),
@@ -74,7 +74,7 @@ fn run_case(case: &str) {
                 ),
             }
 
-            assert_facade_initialization_error(ExecutionError::from(command_error));
+            assert_facade_initialization_error(Error::from(command_error));
             assert!(!Engine::is_initialized());
         }
         other => panic!("unknown facade lazy-start child case {other:?}"),

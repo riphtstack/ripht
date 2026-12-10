@@ -124,12 +124,12 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         tokio::signal::ctrl_c()
             .await
             .expect("install Ctrl-C handler");
-        let request = ShutdownRequest::graceful(
-            Some("Ctrl-C".to_string()),
-            Some(Duration::from_secs(2)),
-            Some(Duration::from_secs(5)),
-        )
-        .expect("ordered shutdown deadlines");
+        let request = ShutdownRequest::graceful()
+            .reason("Ctrl-C")
+            .drain(Duration::from_secs(2))
+            .deadline(Duration::from_secs(5))
+            .build()
+            .expect("ordered shutdown deadlines");
         shutdown_runtime
             .shutdown(request)
             .await

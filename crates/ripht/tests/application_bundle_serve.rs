@@ -76,8 +76,11 @@ async fn run() -> Result<(), Box<dyn Error>> {
 
     let fingerprint = write_runtime_bundle(&runtime_root, &std::env::current_exe()?)?;
     let runtime = RuntimeIdentity::new(PHP_VERSION, fingerprint)?;
-    let application = App::discover(extracted.root())?
-        .into_plan(Environment::builder().build()?, runtime.clone());
+    let application = ripht::advanced::app::plan(
+        App::discover(extracted.root())?,
+        Environment::builder().build()?,
+        runtime.clone(),
+    )?;
 
     serve_expecting(
         application,
@@ -93,7 +96,11 @@ async fn run() -> Result<(), Box<dyn Error>> {
         format!("extension_dir=\"{}\"\n", ini_extensions.display()),
     )?;
     let environment = Environment::builder().values("test", [("PHPRC", &ini)]);
-    let application = App::discover(extracted.root())?.into_plan(environment.build()?, runtime);
+    let application = ripht::advanced::app::plan(
+        App::discover(extracted.root())?,
+        environment.build()?,
+        runtime,
+    )?;
 
     serve_expecting(application, &runtime_root, ini_extensions).await
 }

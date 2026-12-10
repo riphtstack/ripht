@@ -297,8 +297,11 @@ impl Fixture {
         let runtime = RuntimeIdentity::new(PHP_VERSION, self.fingerprint.clone())?;
         let environment = Environment::builder().values("test", values);
 
-        let application =
-            App::discover(&self.application_root)?.into_plan(environment.build()?, runtime);
+        let application = ripht::advanced::app::plan(
+            App::discover(&self.application_root)?,
+            environment.build()?,
+            runtime,
+        )?;
 
         Ok(ripht::serve(application, bundle).bind(address))
     }

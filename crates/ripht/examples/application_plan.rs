@@ -21,7 +21,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         "8.5",
         "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
     )?;
-    let plan = app.into_plan(environment.build()?, runtime);
+    let plan = ripht::advanced::app::plan(app, environment.build()?, runtime)?;
 
     println!("project={}", plan.root().display());
     println!("php={}", plan.runtime().php_version());

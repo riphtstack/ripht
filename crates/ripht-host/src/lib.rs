@@ -145,7 +145,7 @@ pub use config::{
 #[cfg(feature = "http")]
 pub use control::{
     ControlError, ControlSnapshot, HostControl, ShutdownPhase, ShutdownRequest,
-    ShutdownRequestError,
+    ShutdownRequestBuilder, ShutdownRequestError,
 };
 #[cfg(feature = "http")]
 pub use fact_delivery::{

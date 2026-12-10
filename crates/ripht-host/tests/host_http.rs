@@ -531,7 +531,7 @@ fn command_mode(mode: &str, marker: &Path) -> WorkerCommand {
         .expect("command")
         .arg("--worker")
         .arg(mode)
-        .arg(marker.to_string_lossy())
+        .arg(marker.as_os_str())
 }
 
 fn config(workers: u32, queue: u32, timeout: Duration) -> PoolConfig {

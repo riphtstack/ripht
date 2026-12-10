@@ -248,7 +248,7 @@ async fn draining_worker_receives_trace_selection_before_leasing_queued_work() {
         payload: deadline_work(tokio::time::Instant::now() + Duration::from_secs(1)),
     })
     .expect("queued work");
-    pool.request_shutdown(ShutdownRequest::graceful(None, None, None).expect("shutdown"))
+    pool.request_shutdown(ShutdownRequest::graceful().build().expect("shutdown"))
         .expect("draining pool");
     assert_eq!(
         pool.status().next().expect("worker status").state,
@@ -476,7 +476,7 @@ fn revision_exhaustion_replaces_the_cached_snapshot_with_a_typed_failure() {
     );
     let (status_tx, status) =
         watch::channel(HostSnapshotPublication::Snapshot(Arc::new(exhausted)));
-    pool.request_shutdown(ShutdownRequest::graceful(None, None, None).expect("shutdown"))
+    pool.request_shutdown(ShutdownRequest::graceful().build().expect("shutdown"))
         .expect("shutdown transition");
 
     publish_status_if_changed(
@@ -517,8 +517,12 @@ fn changed_worker_and_shutdown_facts_follow_supervisor_order() {
     };
     assert_eq!(worker.state, WorkerState::Idle);
 
-    pool.request_shutdown(ShutdownRequest::graceful(None, None, None).expect("graceful shutdown"))
-        .expect("shutdown");
+    pool.request_shutdown(
+        ShutdownRequest::graceful()
+            .build()
+            .expect("graceful shutdown"),
+    )
+    .expect("shutdown");
     publish_status_if_changed(
         &status_tx,
         &facts,
@@ -862,12 +866,11 @@ async fn expired_idle_deadline_becomes_inert_during_shutdown() {
     );
     runtime
         .transition_shutdown(
-            ShutdownRequest::graceful(
-                None,
-                Some(Duration::from_secs(10)),
-                Some(Duration::from_secs(20)),
-            )
-            .expect("shutdown request"),
+            ShutdownRequest::graceful()
+                .drain(Duration::from_secs(10))
+                .deadline(Duration::from_secs(20))
+                .build()
+                .expect("shutdown request"),
         )
         .expect("shutdown transition");
 
@@ -1041,12 +1044,11 @@ async fn next_deadline_selects_every_source_and_the_earliest_candidate() {
     let (mut runtime, _maintenance) = deadline_runtime(config, pool);
     runtime
         .transition_shutdown(
-            ShutdownRequest::graceful(
-                None,
-                Some(Duration::from_secs(10)),
-                Some(Duration::from_secs(20)),
-            )
-            .expect("shutdown request"),
+            ShutdownRequest::graceful()
+                .drain(Duration::from_secs(10))
+                .deadline(Duration::from_secs(20))
+                .build()
+                .expect("shutdown request"),
         )
         .expect("shutdown transition");
     assert_eq!(
@@ -1057,12 +1059,11 @@ async fn next_deadline_selects_every_source_and_the_earliest_candidate() {
     tokio::time::advance(Duration::from_secs(3)).await;
     runtime
         .transition_shutdown(
-            ShutdownRequest::graceful(
-                None,
-                Some(Duration::from_secs(8)),
-                Some(Duration::from_secs(15)),
-            )
-            .expect("tighter shutdown request"),
+            ShutdownRequest::graceful()
+                .drain(Duration::from_secs(8))
+                .deadline(Duration::from_secs(15))
+                .build()
+                .expect("tighter shutdown request"),
         )
         .expect("tighter shutdown transition");
     assert_eq!(
@@ -1111,12 +1112,11 @@ async fn next_deadline_selects_every_source_and_the_earliest_candidate() {
     runtime.idle_since.insert(0, mixed_started);
     runtime
         .transition_shutdown(
-            ShutdownRequest::graceful(
-                None,
-                Some(Duration::from_secs(10)),
-                Some(Duration::from_secs(20)),
-            )
-            .expect("shutdown request"),
+            ShutdownRequest::graceful()
+                .drain(Duration::from_secs(10))
+                .deadline(Duration::from_secs(20))
+                .build()
+                .expect("shutdown request"),
         )
         .expect("shutdown transition");
     runtime.retained_retry_at = Some(mixed_started + Duration::from_secs(5));
@@ -2270,7 +2270,7 @@ async fn graceful_shutdown_publishes_after_control_already_reaches_stopped() {
     let mut pool = WorkerPool::<Work<()>>::from_fixed(config).expect("fixed pool");
     let identity = WorkerIdentity::new(0, NonZeroU64::MIN, NonZeroU32::MIN);
     pool.mark_ready(identity).expect("ready worker");
-    pool.request_shutdown(ShutdownRequest::graceful(None, None, None).expect("shutdown"))
+    pool.request_shutdown(ShutdownRequest::graceful().build().expect("shutdown"))
         .expect("graceful shutdown");
     pool.worker_exited_during_shutdown(identity, WorkerExit::Clean)
         .expect("worker reap");
@@ -2373,7 +2373,9 @@ async fn draining_shutdown_still_waits_for_a_worker_that_has_no_process_yet() {
 
     runtime
         .transition_shutdown(
-            ShutdownRequest::graceful(None, Some(Duration::from_secs(10)), None)
+            ShutdownRequest::graceful()
+                .drain(Duration::from_secs(10))
+                .build()
                 .expect("shutdown request"),
         )
         .expect("graceful shutdown");
@@ -2663,18 +2665,18 @@ async fn shutdown_answer(
 #[tokio::test]
 async fn a_while_running_shutdown_does_not_change_one_that_has_begun() {
     let (mut runtime, _senders, _identity) = leased_runtime();
-    let operator = ShutdownRequest::graceful(
-        Some("deploy".to_string()),
-        Some(Duration::from_secs(300)),
-        Some(Duration::from_secs(600)),
-    )
-    .expect("ordered deadlines");
-    let php = ShutdownRequest::graceful(
-        Some("php host drain".to_string()),
-        Some(Duration::from_secs(1)),
-        Some(Duration::from_secs(2)),
-    )
-    .expect("ordered deadlines");
+    let operator = ShutdownRequest::graceful()
+        .reason("deploy")
+        .drain(Duration::from_secs(300))
+        .deadline(Duration::from_secs(600))
+        .build()
+        .expect("ordered deadlines");
+    let php = ShutdownRequest::graceful()
+        .reason("php host drain")
+        .drain(Duration::from_secs(1))
+        .deadline(Duration::from_secs(2))
+        .build()
+        .expect("ordered deadlines");
     let begun = shutdown_answer(&mut runtime, operator, ShutdownScope::Any).await;
 
     assert_eq!(begun.phase, ShutdownPhase::Draining);
@@ -2697,7 +2699,9 @@ async fn a_while_running_shutdown_reports_a_later_phase_without_changing_it() {
         ShutdownScope::Any,
     )
     .await;
-    let graceful = ShutdownRequest::graceful(None, Some(Duration::from_secs(9)), None)
+    let graceful = ShutdownRequest::graceful()
+        .drain(Duration::from_secs(9))
+        .build()
         .expect("ordered deadlines");
     let answer = shutdown_answer(&mut runtime, graceful, ShutdownScope::WhileRunning).await;
 
@@ -2707,12 +2711,12 @@ async fn a_while_running_shutdown_reports_a_later_phase_without_changing_it() {
 #[tokio::test]
 async fn a_while_running_shutdown_begins_a_shutdown_that_has_not() {
     let (mut runtime, _senders, _identity) = leased_runtime();
-    let php = ShutdownRequest::graceful(
-        Some("php host drain".to_string()),
-        Some(Duration::from_secs(1)),
-        Some(Duration::from_secs(2)),
-    )
-    .expect("ordered deadlines");
+    let php = ShutdownRequest::graceful()
+        .reason("php host drain")
+        .drain(Duration::from_secs(1))
+        .deadline(Duration::from_secs(2))
+        .build()
+        .expect("ordered deadlines");
     let answer = shutdown_answer(&mut runtime, php, ShutdownScope::WhileRunning).await;
 
     assert_eq!(answer.phase, ShutdownPhase::Draining);

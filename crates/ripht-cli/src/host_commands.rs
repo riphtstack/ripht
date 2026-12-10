@@ -752,11 +752,7 @@ fn run_serve(
             workers = workers.get(),
             "ripht listening on {local_address}"
         );
-        let graceful_shutdown = ShutdownRequest::graceful(
-            Some("server signal".to_string()),
-            Some(Duration::from_secs(5)),
-            Some(Duration::from_secs(10)),
-        ).map_err(|error| Problem::with_debug("serve_stop_failed", "Ripht couldn't prepare to stop the web server.", &error))?;
+        let graceful_shutdown = ShutdownRequest::graceful().reason("server signal").drain(Duration::from_secs(5)).deadline(Duration::from_secs(10)).build().map_err(|error| Problem::with_debug("serve_stop_failed", "Ripht couldn't prepare to stop the web server.", &error))?;
         let shutdown = async move {
             #[cfg(unix)]
             {

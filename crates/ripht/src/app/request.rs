@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use crate::app::App;
 use crate::execution::{CliRequest, ExecutionResult, Method, WebRequest};
-use crate::{ExecutionError, run};
+use crate::run;
 
 impl App {
     /// Builds a GET request to the application's front controller.
@@ -39,7 +39,10 @@ impl App {
         }
     }
 
-    fn request_environment(&self, vars: &mut Vec<(String, String)>) -> Result<(), AppRequestError> {
+    pub(crate) fn request_environment(
+        &self,
+        vars: &mut Vec<(String, String)>,
+    ) -> Result<(), AppRequestError> {
         let Some(environment) = &self.environment else {
             return Ok(());
         };
@@ -185,7 +188,7 @@ impl AppWebRequest<'_> {
     }
 
     /// Runs the front controller and buffers its response.
-    pub fn send(self) -> Result<ExecutionResult, AppRequestError> {
+    pub fn send(self) -> crate::Result<ExecutionResult> {
         let (public_directory, script) = match &self.app.config {
             Some(config) => (config.public_root(), config.front_controller()),
             None => self.app.web().map_or(
@@ -206,7 +209,7 @@ impl AppWebRequest<'_> {
             .build(script)
             .map_err(AppRequestError::Web)?;
         self.app.request_environment(&mut context.env_vars)?;
-        run(context).map_err(AppRequestError::Execution)
+        run(context)
     }
 }
 
@@ -247,7 +250,7 @@ impl AppCommand<'_> {
     }
 
     /// Runs the console script and buffers its output.
-    pub fn output(self) -> Result<ExecutionResult, AppRequestError> {
+    pub fn output(self) -> crate::Result<ExecutionResult> {
         let console = self
             .app
             .console()
@@ -257,7 +260,7 @@ impl AppCommand<'_> {
             .resolve_entrypoint(console.script().declared(), false)?;
         let mut context = self.request.build(script).map_err(AppRequestError::Cli)?;
         self.app.request_environment(&mut context.env_vars)?;
-        run(context).map_err(AppRequestError::Execution)
+        run(context)
     }
 }
 
@@ -282,8 +285,6 @@ pub enum AppRequestError {
     Web(crate::execution::WebRequestError),
     /// The CLI request could not be built.
     Cli(crate::execution::CliRequestError),
-    /// PHP could not run the request.
-    Execution(ExecutionError),
 }
 
 impl fmt::Display for AppRequestError {
@@ -299,7 +300,6 @@ impl fmt::Display for AppRequestError {
             Self::EnvironmentValue(key) => write!(f, "PHP requires a UTF-8 value for {key}"),
             Self::Web(error) => error.fmt(f),
             Self::Cli(error) => error.fmt(f),
-            Self::Execution(error) => error.fmt(f),
         }
     }
 }
@@ -310,7 +310,6 @@ impl Error for AppRequestError {
             Self::Entrypoint { source, .. } => Some(source),
             Self::Web(error) => Some(error),
             Self::Cli(error) => Some(error),
-            Self::Execution(error) => Some(error),
             Self::MissingConsole(_) | Self::EnvironmentKey(_) | Self::EnvironmentValue(_) => None,
         }
     }

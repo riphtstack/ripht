@@ -556,8 +556,11 @@ impl Fixture {
             .ok_or("the fork boot fixture path is not UTF-8")?;
         let environment = Environment::builder().values("test", [(FORK_BOOT_ENV, autoload)]);
 
-        let application =
-            App::discover(&self.application_root)?.into_plan(environment.build()?, runtime);
+        let application = ripht::advanced::app::plan(
+            App::discover(&self.application_root)?,
+            environment.build()?,
+            runtime,
+        )?;
         let pool = PoolConfig::builder(WorkerCount::Fixed(NonZeroU32::MIN))
             .startup_timeout(STARTUP_TIMEOUT)
             .build()?;
