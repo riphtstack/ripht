@@ -1,51 +1,28 @@
 # Ripht
 
-[![CI](https://github.com/riphtstack/ripht/actions/workflows/ci.yml/badge.svg)](https://github.com/riphtstack/ripht/actions/workflows/ci.yml)
-[![License: MIT AND PHP-3.01](https://img.shields.io/badge/license-MIT%20AND%20PHP--3.01-blue.svg)](#status-and-license)
+**Ripht runs PHP inside your Rust binary.** This serves a Composer app with four PHP workers.
 
-**Ripht runs PHP inside your Rust binary.** The program below finds your Composer app, calls its PHP entry point, and reads the response in Rust.
-
-```rust no_run
-use ripht::App;
-use ripht::execution::WebRequest;
-
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let app = App::discover("greeter")?;
-    let web = app.descriptor().entrypoints().web().ok_or("greeter has no public/index.php")?;
-
-    let request = WebRequest::get()
-        .uri("/hello?name=Rust")
-        .build(web.front_controller().absolute())?;
-    let response = ripht::run(request)?;
-
-    println!("{} {}", response.status(), response.header("Content-Type").unwrap_or("-"));
-    print!("{}", response.text());
-    Ok(())
+```rust,no_run
+fn main() -> ripht::Result<()> {
+    ripht::App::discover("greeter")?.serve("127.0.0.1:8080").workers(4).run()
 }
 ```
 
-```text
-200 application/json
+With the [greeter files](#run-the-server) in place, run `cargo run`. In another terminal:
+
+```sh
+http --ignore-stdin --check-status --body 'http://127.0.0.1:8080/hello?name=Rust'
+```
+
+```json
 {"hello":"Rust","engine":"ripht"}
 ```
 
-The sections below keep building on this one app:
+[Server](#run-the-server) · [One request](#send-one-request) · [Console](#run-the-console-script) · [App](#what-app-discovers) · [Configuration](#configure-the-app) · [Native functions](#call-rust-from-php) · [Source index](#index-php-source) · [CLI and PHP builds](#the-ripht-cli) · [Crates and features](#crates-and-features) · [Platform](#platform) · [Status and license](#status-and-license)
 
-- [Run PHP in your Rust project](#run-php-in-your-rust-project)
-- [One descriptor for the app](#one-descriptor-for-the-app)
-- [Configuration and environment that reach PHP](#configuration-and-environment-that-reach-php)
-- [The same app from the command line](#the-same-app-from-the-command-line)
-- [Own the response](#own-the-response)
-- [Serve the app](#serve-the-app)
-- [PHP functions written in Rust](#php-functions-written-in-rust)
-- [PHP tools from Rust](#php-tools-from-rust)
-- [Your PHP, compiled into your binary](#your-php-compiled-into-your-binary)
-- [The `ripht` CLI](#the-ripht-cli)
-- [Crates and features](#crates-and-features)
+## Run the server
 
-## Run PHP in your Rust project
-
-The app is two files. `greeter/composer.json`:
+Create a Cargo binary project with `cargo new greeter-host` and put the Rust program in `src/main.rs`. Next to `Cargo.toml`, create `greeter/composer.json`:
 
 ```json
 {
@@ -54,7 +31,7 @@ The app is two files. `greeter/composer.json`:
 }
 ```
 
-`greeter/public/index.php`:
+Give it a front controller at `greeter/public/index.php`:
 
 ```php
 <?php
@@ -63,364 +40,215 @@ declare(strict_types=1);
 
 header('Content-Type: application/json');
 
-echo json_encode(
-    ['hello' => $_GET['name'] ?? 'world', 'engine' => 'ripht'],
-    JSON_THROW_ON_ERROR,
-), "\n";
+$greeting = ['hello' => $_GET['name'] ?? 'world', 'engine' => 'ripht'];
+$environment = getenv('APP_ENV');
+if (isset($_GET['show_env']) && $environment !== false) {
+    $greeting['mode'] = $environment;
+}
+
+echo json_encode($greeting, JSON_THROW_ON_ERROR), "\n";
 ```
 
-Create a Cargo binary project under your home directory, put `greeter/` in it next to `Cargo.toml`, and paste the first program into `src/main.rs`. [Install the `ripht` CLI](#the-ripht-cli) (one command), then run these from the directory with `Cargo.toml`:
+On Apple Silicon macOS or x86_64 Linux with glibc, [install the CLI](#the-ripht-cli), then run these from `greeter-host`:
 
 ```sh
-cargo add ripht@0.3.0-beta.1
+cargo add ripht@0.4.0-beta.1 --features serve
 ripht use 8.5
 cargo run
 ```
 
-`ripht use 8.5` gives Cargo a checksum-verified PHP 8.5 build, and `cargo build` links it into your binary.
-
-<details>
-<summary>Working from a checkout instead</summary>
-
-Pin the Git dependency and point the build at a compatible PHP prefix:
-
-```toml
-[dependencies]
-ripht = { git = "https://github.com/riphtstack/ripht", rev = "<commit>" }
-```
+`ripht use 8.5` selects the PHP build Cargo links. To build from a Ripht checkout and an existing [PHP prefix](#build-php-with-your-extensions), run these in a fresh `greeter-host` Cargo project:
 
 ```sh
+cargo add ripht --path /path/to/ripht/crates/ripht --features serve
 RIPHT_PHP_SAPI_PREFIX=/path/to/php-prefix cargo run
 ```
 
-On Linux and Windows the prefix also carries its staged link plan, `lib/ripht-link-plan.json`. [Static PHP builds](#your-php-compiled-into-your-binary) explains where prefixes come from.
+Cargo statically links PHP's embed SAPI into the executable. `App::serve` starts workers by re-executing that binary, so you don't need to package a worker or install PHP on the server. Code before `run()` also runs in each worker. Send startup logs to stderr because stdout carries the worker protocol. During bootstrap, each worker changes to the app root and loads the app's environment if you attached one.
 
-</details>
+I use separate OS processes so PHP can crash in one worker and leave the others serving. The pool replaces crashed workers by default. Each process costs memory and a PHP startup, and your workers still share anything they write to the same files, cache, or database.
 
-## One descriptor for the app
+Use `run()` from a synchronous `main`. Ctrl-C or SIGTERM starts a 5-second drain with a 10-second shutdown deadline. A second signal forces shutdown. To limit an individual PHP request, set `request_timeout` on the server before `run()`.
 
-`ripht` is a facade: it re-exports the workspace crates behind Cargo features, and `ripht::App` is the front door. The first program read only the front controller from `App`. The same descriptor also gives you the Composer package and its PSR-4 roots:
+## Send one request
 
-```rust no_run
+Stop the server and replace `src/main.rs` with this. `send()` invokes the greeter's front controller in the current process, so this version can run with port 8080 occupied.
+
+```rust,no_run
 use ripht::App;
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> ripht::Result<()> {
     let app = App::discover("greeter")?;
-    let descriptor = app.descriptor();
-
-    println!("package  {}", descriptor.composer().package().unwrap_or("<unnamed>"));
-    for root in descriptor.composer().autoload().psr4() {
-        println!("psr-4    {} -> {}", root.namespace(), root.path().declared().display());
-    }
-    if let Some(web) = descriptor.entrypoints().web() {
-        println!("web      {}", web.front_controller().declared().display());
-    }
-    if let Some(console) = descriptor.entrypoints().console() {
-        println!("console  {}", console.script().declared().display());
-    }
-    Ok(())
-}
-```
-
-```text
-package  acme/greeter
-psr-4    Greeter\ -> src/
-web      public/index.php
-```
-
-Discovery is plain file reading. With `default-features = false, features = ["app"]` you can inspect a project on a machine with no PHP build at all.
-
-`ripht::advanced::app::plan` combines the app, its environment, and a PHP build identity into an `ApplicationPlan`. [Serve the app](#serve-the-app) hands that plan to `ripht::advanced::serve::serve`.
-
-## Configuration and environment that reach PHP
-
-Configuration values and environment values both record where they came from. This program prints the source of the public directory, then sets `APP_ENV` twice and passes the winning value to PHP:
-
-```rust no_run
-use ripht::config::ConfigKey;
-use ripht::{App, Environment, RiphtConfig};
-
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let config = RiphtConfig::load("greeter")?;
-    println!("public dir {} from {}", config.public_root().display(), config.source_of(ConfigKey::PublicRoot));
-
-    let environment = Environment::builder()
-        .values("defaults", [("APP_ENV", "local")])
-        .values("deploy", [("APP_ENV", "production")])
-        .build()?;
-    let mode = environment.var("APP_ENV")?;
-    let source = environment.source_of("APP_ENV").ok_or("APP_ENV has no source")?;
-    println!("APP_ENV={mode} from {source}");
-
-    let app = App::discover("greeter")?.config(config)?.environment(environment);
     let response = app.get("/hello?name=Rust").send()?;
+
+    println!("{}", response.status());
     print!("{}", response.text());
     Ok(())
 }
 ```
 
-Add `'mode' => getenv('APP_ENV')` to the array in `greeter/public/index.php` first. Then the program prints:
-
 ```text
-public dir public from Default
-APP_ENV=production from deploy
-{"hello":"Rust","engine":"ripht","mode":"production"}
+200
+{"hello":"Rust","engine":"ripht"}
 ```
 
-Pass the resolved `Environment` to `ripht::advanced::app::plan` and serving workers get the same value; the serving example below does.
+`send()` buffers the response. Read the headers with `response.headers()`, or take the bytes with `response.into_body()`. For a POST, use `app.post(uri).content_type("application/json").body(bytes).send()`.
 
-`App::discover` is structural: it never applies configuration by itself. For a server, attach the `RiphtConfig` with `ApplicationPlan::with_config` to use its public directory and front controller.
+Ripht uses non-ZTS PHP. The embed engine runs one request per process at a time, so Ripht can use Zend's process-wide globals without the thread-local lookups of a ZTS build. If a second thread enters while PHP is busy, the second call returns `ripht::Error::ConcurrentEntry`. The request and response APIs use safe Rust. Inside `send()`, a segfault in PHP or one of its C extensions takes down the calling process. Use the server's worker pool when you need parallel requests in separate processes.
 
-## The same app from the command line
+## Run the console script
 
-Most PHP apps have a console side. Give the greeter one, `greeter/bin/console`:
+The greeter can also take a name from `php://input`. Put this in `greeter/bin/console`:
 
 ```php
 <?php
 
 declare(strict_types=1);
 
-[, $command, $flag] = $argv + [null, null, null];
-$name = trim((string) (file_get_contents('php://input') ?: stream_get_contents(STDIN)));
-if ($command !== 'greet' || $name === '') {
-    fwrite(STDERR, "usage: console greet [--loud] < name\n");
-    exit(3);
+$input = file_get_contents('php://input');
+if ($input === false) {
+    exit(1);
 }
-$line = sprintf('Hello, %s (%s)', $name, getenv('APP_ENV') ?: 'unset');
-echo ($flag === '--loud' ? strtoupper($line) : $line), "\n";
+
+$greeting = 'Hello, ' . trim($input);
+echo in_array('--loud', $argv, true) ? strtoupper($greeting) : $greeting, "\n";
 ```
 
-Run it as an embedded CLI request with arguments and environment, and read its exit status. `CliRequest::input` supplies `php://input`; PHP's `STDIN` and `php://stdin` read the host process's own stdin. The script reads whichever has input, so `echo Rust | ripht run greeter/bin/console greet` works too.
+```rust,no_run
+use ripht::App;
 
-```rust no_run
-use ripht::{App, Engine};
-use ripht::execution::CliRequest;
-
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> ripht::Result<()> {
     let app = App::discover("greeter")?;
-    let console = app.descriptor().entrypoints().console().ok_or("greeter has no bin/console")?;
+    let output = app.command(["--loud"]).input("Rust\n").output()?;
 
-    let request = CliRequest::new()
-        .arg("greet")
-        .arg("--loud")
-        .env("APP_ENV", "production")
-        .input("Rust\n")
-        .build(console.script().absolute())?;
-    let result = Engine::execute(request)?;
-
-    print!("{}", result.text());
-    println!("exit status {}", result.exit_status());
+    print!("{}", output.text());
+    println!("exit status {}", output.exit_status());
     Ok(())
 }
 ```
 
 ```text
-HELLO, RUST (PRODUCTION)
+HELLO, RUST
 exit status 0
 ```
 
-Call it without `greet` and `exit(3)` comes back as `exit status 3`. For parsing real `php` command lines, [`ripht::Command::parse`](crates/ripht/src/command.rs) takes `&[OsString]` and keeps operands and program arguments as OS strings.
+`AppCommand::input` fills `php://input`. It doesn't feed the host process's `STDIN` or `php://stdin`. Check `exit_status()` when your script uses `exit(n)` to tell its caller that a command failed.
 
-## Own the response
+## What App discovers
 
-`ripht::run` buffers. When the response should stream into your own transport, hand Ripht a `ResponseSink`: headers arrive before any body bytes, then writes, flushes, and a finish or an abort.
+`App::discover("greeter")` looks for `composer.json` at or above the supplied path. The descriptor records `public/index.php` for `get()` and `bin/console` for `command()`, along with the package name and its PSR-4 roots.
 
-```rust no_run
-use std::time::{Duration, Instant};
+```rust,no_run
+use ripht::App;
 
-use ripht::{App, Engine};
-use ripht::advanced::execution::{ExecutionOptions, ResponseSink, SinkResult};
-use ripht::execution::{AbortReason, ResponseHeader, WebRequest};
-
-#[derive(Default)]
-struct Stdout {
-    finished: bool,
-}
-
-impl ResponseSink for Stdout {
-    fn send_headers(&mut self, status: u16, headers: &[ResponseHeader]) -> SinkResult {
-        println!("status {status}");
-        for header in headers {
-            println!("{}: {}", header.name(), header.value());
-        }
-        SinkResult::Continue
-    }
-
-    fn write(&mut self, bytes: &[u8]) -> SinkResult {
-        print!("{}", String::from_utf8_lossy(bytes));
-        SinkResult::Continue
-    }
-
-    fn flush(&mut self) -> SinkResult {
-        SinkResult::Continue
-    }
-
-    fn finish(&mut self) -> SinkResult {
-        self.finished = true;
-        SinkResult::Continue
-    }
-
-    fn abort(&mut self, reason: AbortReason) {
-        eprintln!("aborted: {reason:?}");
-    }
-
-    fn is_finished(&self) -> bool {
-        self.finished
-    }
-}
-
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> ripht::Result<()> {
     let app = App::discover("greeter")?;
-    let web = app.descriptor().entrypoints().web().ok_or("greeter has no public/index.php")?;
-    let request = WebRequest::get().uri("/hello?name=Rust").build(web.front_controller().absolute())?;
-
-    let options = ExecutionOptions::default().deadline(Instant::now() + Duration::from_secs(2));
-    let report = Engine::execute_with_sink_and_options(request, Stdout::default(), options)?;
-
-    println!("timed out: {}, abort reason: {:?}", report.timed_out, report.abort_reason);
+    println!("package {}", app.composer().package().unwrap_or("<unnamed>"));
+    for root in app.composer().autoload().psr4() {
+        println!("{} -> {}", root.namespace(), root.path().declared().display());
+    }
+    if let Some(web) = app.web() {
+        println!("web {}", web.front_controller().declared().display());
+    }
+    if let Some(console) = app.console() {
+        println!("console {}", console.script().declared().display());
+    }
     Ok(())
 }
 ```
 
 ```text
-status 200
-Content-Type: application/json
-{"hello":"Rust","engine":"ripht"}
-timed out: false, abort reason: None
+package acme/greeter
+Greeter\ -> src/
+web public/index.php
+console bin/console
 ```
 
-The `ExecutionReport` says how the request ended: exit status, whether PHP finished early with `fastcgi_finish_request()`, whether the client left, and whether the deadline passed. The deadline is checked at output edges and can end delivery while PHP finishes the script. For served apps, the pool's end-to-end `request_timeout` in the next section is the hard limit.
+For a tool that only reads Composer metadata, use `ripht` with `default-features = false` and `features = ["app"]`. Cargo won't need a PHP prefix.
 
-Ripht links non-ZTS PHP, so Zend's executor globals are process-wide. If a second thread calls into the engine while PHP runs, that call returns an error. Your request and response code stays in safe Rust, but a crash in PHP or a C extension can still take down the process.
+## Configure the app
 
-## Serve the app
+`RiphtConfig::load` reads the app's configuration. Attach it with `App::config` to use its public directory and front controller in `send()` and `serve()`. I keep `source_of` handy when a deploy sets something I also set locally. Here the front controller uses the default public directory, and the `deploy` layer sets `APP_ENV`.
 
-This is a Rust host and worker in one program. It needs `ripht`'s `serve` feature (macOS or Linux) and `tokio` with `rt-multi-thread` and `signal`. The plan comes from the same `App`, the same two `APP_ENV` sources, and the identity of the PHP build that will run it:
+```rust,no_run
+use ripht::config::ConfigKey;
+use ripht::{App, Environment, RiphtConfig};
 
-```rust no_run
-use std::net::SocketAddr;
-use std::num::NonZeroU32;
-use std::time::Duration;
+fn main() -> ripht::Result<()> {
+    let config = RiphtConfig::load("greeter")?;
+    println!(
+        "public dir {} from {}",
+        config.public_root().display(),
+        config.source_of(ConfigKey::PublicRoot),
+    );
 
-use ripht::Environment;
-use ripht::app::RuntimeIdentity;
-use ripht::{App, PhpBuild, ShutdownRequest};
-use ripht::advanced::serve::{PoolConfig, WorkerCount};
-
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    if ripht::advanced::serve::is_worker_process() {
-        ripht::advanced::serve::run_application_worker()?;
-        return Ok(());
-    }
-    tokio::runtime::Runtime::new()?.block_on(serve())
-}
-
-async fn serve() -> Result<(), Box<dyn std::error::Error>> {
-    let bundle = PhpBuild::open(std::env::args_os().nth(1).ok_or("pass a PHP build directory")?)?;
-    let runtime = RuntimeIdentity::new(
-        bundle.metadata().php_version(),
-        bundle.metadata().runtime_fingerprint(),
-    )?;
     let environment = Environment::builder()
         .values("defaults", [("APP_ENV", "local")])
         .values("deploy", [("APP_ENV", "production")])
         .build()?;
-    let plan = ripht::advanced::app::plan(App::discover("greeter")?, environment, runtime)?;
+    println!("APP_ENV from {}", environment.source_of("APP_ENV").unwrap());
 
-    let pool = PoolConfig::builder(WorkerCount::Fixed(NonZeroU32::new(4).ok_or("zero workers")?))
-        .request_timeout(Duration::from_secs(5))
-        .max_requests(NonZeroU32::new(500).ok_or("zero requests")?)
-        .build()?;
-
-    let server = ripht::advanced::serve::serve(plan, bundle)
-        .bind(SocketAddr::from(([127, 0, 0, 1], 8080)))
-        .pool(pool)
-        .start()
-        .await?;
-    println!("listening on http://{} with {} workers", server.local_address(), server.control().snapshot()?.workers().len());
-
-    tokio::signal::ctrl_c().await?;
-    let shutdown = ShutdownRequest::graceful().reason("ctrl-c").drain(Duration::from_secs(5)).deadline(Duration::from_secs(10)).build()?;
-    server.shutdown(shutdown).await?;
+    let app = App::discover("greeter")?.config(config)?.environment(environment);
+    let uri = "/hello?name=Rust&show_env=1";
+    print!("{}", app.get(uri).send()?.text());
+    let preview = app.get(uri).env("APP_ENV", "preview").send()?;
+    print!("{}", preview.text());
     Ok(())
 }
 ```
 
-I use one process per worker so a PHP crash leaves the other workers running. The pool replaces the crashed process by default (`RestartPolicy::OnCrash`). The request that worker was serving can fail, and workers still share the same files, caches and database. Parallel requests cost PHP startup and memory per worker, the same trade [RoadRunner](https://roadrunner.dev) makes with its separate PHP workers.
-
-The pool builder can also bound the queue (`queue`) and sample each worker's resident memory (`worker_memory`). A busy worker over its threshold is recycled after its current request finishes.
-
-The host starts the executable named in the PHP build's `artifacts.worker`, and the worker checks its own canonical path against it at startup. Both sides check the linked PHP version. This program needs a verified PHP build whose worker is this program; the prebuilt Ripht worker registers its own extensions, so the host refuses it. This release has no command that makes such a build for your own program. [`stable_serve.rs`](crates/ripht/tests/stable_serve.rs) assembles a test one and sends an HTTP request (`cargo test -p ripht --features serve --test stable_serve --locked`, from a checkout with a PHP prefix). [`serve_application.rs`](crates/ripht/examples/serve_application.rs) takes the app path as an argument, and [`pool_policy.rs`](crates/ripht/examples/pool_policy.rs) shows the remaining pool options.
-
-To serve the greeter with the packaged build instead, lock its Composer dependencies and start `ripht serve`:
-
-```sh
-composer --working-dir=greeter update --no-interaction
-ripht serve greeter
+```text
+public dir public from default
+APP_ENV from deploy
+{"hello":"Rust","engine":"ripht","mode":"production"}
+{"hello":"Rust","engine":"ripht","mode":"preview"}
 ```
 
-## PHP functions written in Rust
+Set `APP_ENV` on the request when you want to try a different value for one call. If you pass the app to `serve()` with the attached environment, its linked workers start with `APP_ENV=production`.
 
-A Rust closure becomes a PHP function. Enable the `native-functions` feature and register the closure before PHP starts; it stays registered for the life of the process. Its errors become PHP exceptions, and a panic inside it becomes a PHP `Error` without unregistering it.
+## Call Rust from PHP
 
-```rust no_run
-use ripht::App;
-use ripht::advanced::execution::SapiConfig;
-use ripht::advanced::execution::native::{self, ArgInfo, NativeType, OwnedFunction, ZvalRef};
-use ripht::{PhpException, PhpValue};
-use ripht::execution::WebRequest;
+Enable `native-functions` with `cargo add ripht@0.4.0-beta.1 --features native-functions`. Give `NativeFunction::new` the PHP function name, the parameter names, and a Rust closure. The closure's signature supplies the PHP types.
 
-static SLUG_ARGS: [ArgInfo; 2] = [
-    ArgInfo::return_type(NativeType::String, 1),
-    ArgInfo::required(c"title".as_ptr(), NativeType::String),
-];
+```rust,no_run
+use ripht::{App, NativeFunction, PhpException};
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // SAFETY: SLUG_ARGS is a static whose row 0 comes from `ArgInfo::return_type`
-    // and whose parameter row comes from `ArgInfo::required` with a static C-string name.
-    let slug = unsafe {
-        OwnedFunction::throwing(c"greeter_slug", &SLUG_ARGS, 1, |call| {
-            let title = call.typed_arg(1, ZvalRef::string)?;
-            if title.trim().is_empty() {
-                return Err(PhpException::argument_value(1, "must not be empty"));
-            }
-            let slug = title
-                .split(|c: char| !c.is_ascii_alphanumeric())
-                .filter(|word| !word.is_empty())
-                .map(str::to_ascii_lowercase)
-                .collect::<Vec<_>>()
-                .join("-");
-            Ok(PhpValue::from(slug))
-        })?
-    };
-    native::configure_owned(SapiConfig::new(), &[], vec![slug])?;
+fn main() -> ripht::Result<()> {
+    let slug = NativeFunction::new("greeter_slug", ["title"], |title: &str| {
+        if title.trim().is_empty() {
+            return Err(PhpException::argument_value(1, "must not be empty"));
+        }
 
-    let app = App::discover("greeter")?;
-    let web = app.descriptor().entrypoints().web().ok_or("greeter has no public/index.php")?;
-    let response = ripht::run(WebRequest::get().uri("/?title=Hello,+Rust!").build(web.front_controller().absolute())?)?;
+        let words: Vec<_> = title.split_ascii_whitespace().collect();
+        Ok(words.join("-").to_ascii_lowercase())
+    })?;
+
+    let app = App::discover("greeter")?.function(slug)?;
+    let response = app.get("/hello?name=Rust&title=Hello+Rust").send()?;
     print!("{}", response.text());
     Ok(())
 }
 ```
 
-To try it, temporarily replace the body of `greeter/public/index.php` with `echo greeter_slug($_GET['title']), "\n";`. The program prints `hello-rust`, and `greeter_slug('')` throws a `ValueError` you can catch in PHP. The raw `extern "C"` form is there when you need it ([`native_php_function.rs`](crates/ripht/examples/native_php_function.rs)).
+In `greeter/public/index.php`, give the greeting a slug when the query has a title:
 
-A closure registered in one process is not inherited by the worker processes of a served app. For that, package the registration as an `EngineExtension`. `ExtensionSet` validates dependencies before anything registers. Give the host its set with `ServeBuilder::extensions` and register the worker's with `run_application_worker_with`. At handshake the host and worker compare the names and versions of their PHP, offload and duplex extensions, and a mismatch refuses the worker.
+```diff
++if (isset($_GET['title'])) {
++    $greeting['slug'] = greeter_slug($_GET['title']);
++}
++
+ echo json_encode($greeting, JSON_THROW_ON_ERROR), "\n";
+```
 
-| Registry | What it registers | Feature |
-|---|---|---|
-| `php()` | Native functions callable from PHP | `native-functions` |
-| `offload()` | Named jobs that take bytes and return one reply, on the worker's Rust thread pool | `native-functions` |
-| `duplex()` | Named sockets with PHP on one end and a Rust handler on a dedicated thread in the worker | `native-functions` |
-| `host()` | An axum `Router` mounted on the HTTP host beside PHP | `serve` |
+```json
+{"hello":"Rust","engine":"ripht","slug":"hello-rust"}
+```
 
-[`engine_extension.rs`](crates/ripht/examples/engine_extension.rs) shows dependency order, and [`extension/mod.rs`](crates/ripht/src/extension/mod.rs) documents each registry.
+Register the functions before PHP starts in the process. `App::function` also supplies the registration to the linked workers when you use that app with `serve()`. The Rust call site is safe, and PHP applies the calling file's `strict_types` setting to scalar arguments. Ripht borrows a UTF-8 string for the duration of the callback. The closure returns an owned `String` for PHP.
 
-Offload and duplex calls from PHP go through [`RuntimeFloorExtension`](crates/ripht/src/extension/floor/mod.rs), which you add to the `ExtensionSet` of the process running PHP. Its 28 `ripht_*` functions cover descriptor and process-event waits (`ripht_reactor_watch`, `ripht_reactor_wait`), sockets, memory readings, offload and duplex. Host status, drain and recycling are a separate [`HostControlExtension`](crates/ripht/src/extension/host_control.rs), with `serve` and `native-functions`.
+## Index PHP source
 
-## PHP tools from Rust
-
-Give the greeter a class, `greeter/src/Greeting.php`:
+Put a class in `greeter/src/Greeting.php`:
 
 ```php
 <?php
@@ -431,194 +259,100 @@ namespace Greeter;
 
 final class Greeting
 {
-    public function __construct(private string $name)
+    public function line(string $name): string
     {
-    }
-
-    public function line(): string
-    {
-        return "Hello, {$this->name}";
+        return "Hello, {$name}";
     }
 }
 ```
 
-Then index the app and query its declarations:
+`App::index()` reads the PHP files from the app root. The greeter doesn't need a Composer install for this query.
 
-```rust no_run
-use std::num::NonZeroUsize;
+```rust,no_run
+use ripht::App;
+use ripht::ast::DeclarationKind;
 
-use ripht::{App, SourceEngine};
-use ripht::advanced::ast::{ProjectSourcePolicy, SourceFactPolicy};
-use ripht::ast::DeclarationQuery;
-
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let app = App::discover("greeter")?;
-    let descriptor = app.descriptor();
-    let source = SourceEngine::builder()
-        .worker_count(NonZeroUsize::MIN)
-        .project_policy(ProjectSourcePolicy::common())
-        .fact_policy(SourceFactPolicy::default())
-        .build()?;
-    let index = source.index(descriptor.root().path(), false, Some(descriptor.fingerprint().as_str()))?;
-
-    let classes = index.query_declarations(&DeclarationQuery {
-        kind: Some("class".to_string()),
-        ..DeclarationQuery::default()
-    });
-    println!("{} classes", classes.declarations.len());
+fn main() -> ripht::Result<()> {
+    let index = App::discover("greeter")?.index()?;
+    for class in index.declarations(DeclarationKind::Class) {
+        println!("{}", class.name);
+    }
     Ok(())
 }
 ```
 
 ```text
-1 classes
+Greeting
 ```
 
-For the process, filesystem and terminal APIs, start here:
+On macOS and Linux, `app` and `ast` are enough to index a project with default features disabled. `app.index_with(ripht::app::IndexRefresh::Rebuild)` forces a fresh snapshot when you need one.
 
-| Need | Where |
+## The `ripht` CLI
+
+The CLI is a Ripht binary with PHP linked in. Install it on Apple Silicon macOS or x86_64 Linux with glibc:
+
+```sh
+curl -fsSL https://github.com/riphtstack/ripht/releases/download/v0.4.0-beta.1/install.sh | sh
+```
+
+The installer verifies the release archive against `SHA256SUMS` and prints an `export` command for your shell. Run the export, then use `ripht run -v` from a directory without a project PHP selection to see the build the installer provided.
+
+| To | Run |
 |---|---|
-| Wait on child exits, signals, work notifications and deadlines from one owner | `ripht::process::ProcessEventWait` (macOS, Linux) |
-| Watch files and batch the changes | `ripht::advanced::watch::FilesystemWatcher` |
-| Raw terminal input that restores the terminal on exit | `ripht::terminal::{RawMode, TerminalInput}` (Unix and Windows) |
-| Index a PHP project | `ripht::SourceEngine` (macOS, Linux) |
+| Run a PHP script | `ripht run script.php` |
+| Serve a Composer app with the CLI's worker | `ripht serve greeter` after `composer --working-dir=greeter update --no-interaction` |
+| Choose PHP for this project | `ripht use 8.5` |
+| List installed PHP builds | `ripht builds` |
+| Check the app and the PHP Cargo will link | `ripht doctor greeter` |
 
-## Your PHP, compiled into your binary
+Use the CLI's server with the greeter's first `public/index.php` or omit the `title` query. The `greeter_slug` function belongs to the Rust program that registers it.
 
-The PHP inside your binary is a static build: PHP and the extensions you choose, compiled once and linked into the Rust executable. It runs without a separate PHP installation. The binary still uses platform libraries, such as libSystem and the system libiconv on macOS.
+### Build PHP with your extensions
 
-Ripht's build system drives [static-php-cli](https://github.com/crazywhalecc/static-php-cli), which does the compiling, and turns its output into a build Cargo can link and Ripht can verify. Check out the [pinned StaticPHP commit](crates/ripht-build/src/spc-sha), run `composer install --no-dev` inside that checkout, then:
+Ripht drives [static-php-cli](https://github.com/crazywhalecc/static-php-cli) to compile PHP and the extensions you pick. Check out the [pinned static-php-cli commit](crates/ripht-build/src/spc-sha) and run `composer install --no-dev` there. In your Cargo project, pass static-php-cli's `craft.yml` to Ripht:
 
 ```sh
 ripht build craft.yml --spc /path/to/static-php-cli --use
 ```
 
-`craft.yml` is static-php-cli's own build file; Ripht adds the `embed` and `cli` SAPIs it needs and refuses keys it does not support, by name. `--use` selects the new build for this project, and the next `cargo build` links it. The command downloads the Rust source archive from the published release that matches your `ripht` executable, to link the build's worker.
-
-Version switching works the same way. `ripht::execution::PHP_VERSION` is the version linked into your binary:
-
-```rust no_run
-fn main() {
-    println!("{}", ripht::execution::PHP_VERSION);
-}
-```
-
-In the same Cargo project, select PHP 8.4 and build again:
-
-```sh
-ripht use 8.4
-cargo run
-```
-
-```text
-8.4.28
-```
-
-Run `ripht use 8.5` and the next build links 8.5.13 again. With a project pin, the CLI and Cargo read the same PHP selection; an explicit `RIPHT_PHP_SAPI_PREFIX` overrides Cargo's choice. `ripht doctor` reports what each tool selected.
-
-From Rust, `ripht::runtime::ExtensionInputs` resolves the extension set (baseline, Composer `ext-*` requirements, explicit additions) and `ripht::build::RuntimeRecipe::builder` constructs a build recipe from it:
-
-```rust
-use ripht::build::{BuildSapi, RuntimeRecipe};
-use ripht::runtime::{ExtensionInputs, RuntimeTargetTriple};
-
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let extensions = ExtensionInputs {
-        baseline: vec!["curl".into(), "mbstring".into()],
-        composer_required: vec!["ext-pdo_mysql".into()],
-        explicit_additions: vec!["redis".into()],
-    }
-    .resolve()?;
-    let recipe = RuntimeRecipe::builder("8.5.13", RuntimeTargetTriple::new("aarch64-apple-darwin")?, extensions)
-        .sapi(BuildSapi::Cli)
-        .sapi(BuildSapi::Embed)
-        .build()?;
-    println!("PHP {} for {} with {} extensions", recipe.php_version(), recipe.target().triple(), recipe.extensions().len());
-    Ok(())
-}
-```
-
-```text
-PHP 8.5.13 for aarch64-apple-darwin with 4 extensions
-```
-
-## The `ripht` CLI
-
-The `ripht` command is itself a Rust binary with PHP inside, built from this workspace. Install it with one command:
-
-```sh
-curl -fsSL https://github.com/riphtstack/ripht/releases/download/v0.3.0-beta.1/install.sh | sh
-```
-
-The installer verifies the download against the release's `SHA256SUMS`, sets up PHP 8.5, and prints an `export` command. Run it in your current shell, then:
-
-```sh
-ripht run -v
-```
-
-If the installer added the `php` link, `php -v` uses Ripht too.
-
-| Task | Command |
-|---|---|
-| Run a PHP script, inline code or the built-in server | `ripht run script.php`, `ripht run -r 'echo PHP_VERSION;'`, `ripht run -S localhost:8000` |
-| Serve an app with a worker pool (after `composer update`) | `ripht serve greeter` |
-| Pick PHP for this project, or the default for unpinned projects | `ripht use 8.4`, `ripht use 8.5 --global` |
-| See installed builds | `ripht builds` |
-| Check that run, serve and Cargo agree, and the app's Composer requirements | `ripht doctor greeter` |
-| List PHP extensions, or check them against the app's lock file | `ripht ext list`, `ripht ext check --app greeter` |
-| Build a custom PHP | `ripht build craft.yml --spc <checkout> --use` |
-| Run static-php-cli itself | `ripht spc <args>` |
-| Package an app for deployment | `ripht app pack greeter --output greeter.tar` |
-| Link the running Ripht executable as `php` | `ripht setup` |
-| Install from a verified, unpacked release | `ripht setup --from <dir>` |
-
-`ripht <command> --help` has the details for each one.
+Ripht adds the `cli` and `embed` SAPIs and uses the matching release source archive to link the CLI worker. `--use` selects the build for the project so the next `cargo build` links it. An explicit `RIPHT_PHP_SAPI_PREFIX` takes precedence. A prefix includes `lib/libphp.a` and the headers under `include/php/`. Linux and Windows also require a staged `lib/ripht-link-plan.json`. The executable still uses system libraries.
 
 ## Crates and features
 
-| Crate | What it does |
-|---|---|
-| [`ripht`](#ripht) | The facade: one dependency, features select the rest |
-| [`ripht-php-sapi`](crates/ripht-php-sapi/README.md) | The embed SAPI: requests, responses, sinks, hooks, native functions |
-| [`ripht-app`](crates/ripht-app/README.md) | `App`, Composer discovery, configuration and environment with provenance |
-| [`ripht-host`](crates/ripht-host/README.md) | HTTP serving, worker pools, admission, shutdown, process events, file watching |
-| [`ripht-php-worker`](crates/ripht-php-worker/README.md) | The private bridge between the host and its PHP workers |
-| [`ripht-php-protocol`](crates/ripht-php-protocol/README.md) | The versioned wire contract between hosts and PHP workers |
-| [`ripht-php-ast`](crates/ripht-php-ast/README.md) | PHP source indexing and queries |
-| [`ripht-build`](crates/ripht-build/README.md) | Build recipes, locks, the PHP build store, static-php-cli integration |
-| [`ripht-runtime-manifest`](crates/ripht-runtime-manifest/README.md) | Runtime profiles, extension records, the static-link contract |
-| [`ripht-terminal`](crates/ripht-terminal/README.md) | Terminal facts, raw input, restoration |
-| [`ripht-console`](crates/ripht-console/README.md) | Themed terminal rendering, content model and prompts for tools |
-| [`ripht-cli`](crates/ripht-cli/README.md) | The `ripht` command |
+Start with the [`ripht` facade](https://docs.rs/ripht) and enable the features you need. The workspace crates are also available individually.
 
-Features of `ripht`:
-
-| Feature | Unlocks |
+| Crate | Use it for |
 |---|---|
-| `app`, `ast`, `env`, `run`, `runtime` | Default. Discovery, source indexing, environment, in-process execution, runtime records |
-| `serve` | HTTP serving with a worker pool (macOS, Linux) |
-| `native-functions` | Native function registration and the optional `RuntimeFloorExtension`; links PHP |
+| [`ripht-php-sapi`](crates/ripht-php-sapi/README.md) | Embedding PHP, streaming responses, or registering lower-level native callbacks |
+| [`ripht-app`](crates/ripht-app/README.md) | Composer discovery, configuration, and environment |
+| [`ripht-host`](crates/ripht-host/README.md) | HTTP routing, worker supervision, and process events |
+| [`ripht-php-worker`](crates/ripht-php-worker/README.md) and [`ripht-php-protocol`](crates/ripht-php-protocol/README.md) | The private worker bridge and its wire format |
+| [`ripht-php-ast`](crates/ripht-php-ast/README.md) | PHP declaration indexing and queries |
+| [`ripht-build`](crates/ripht-build/README.md) and [`ripht-runtime-manifest`](crates/ripht-runtime-manifest/README.md) | Build recipes, the PHP build store, and static-link validation |
+| [`ripht-terminal`](crates/ripht-terminal/README.md) and [`ripht-console`](crates/ripht-console/README.md) | Terminal input, restoration, rendering, and prompts |
+| [`ripht-cli`](crates/ripht-cli/README.md) | The `ripht` executable |
+
+| Feature | Enables |
+|---|---|
+| `app`, `ast`, `env`, `run`, `runtime` | Defaults for discovery, source indexing, environment, execution, and runtime records |
+| `serve` | HTTP serving with a PHP worker pool |
+| `native-functions` | Registering Rust functions callable from PHP. Keep `app` enabled for `App::function`. |
 | `extension` | `EngineExtension` and `ExtensionSet` |
-| `build` | Build recipes and the PHP build store, without `run` (macOS, Linux) |
-| `runtime-bundle` | Loading verified PHP builds (macOS, Linux) |
-| `build-contract` | The static-link contract checks |
-| `process`, `terminal`, `watch` | Process events, terminal control, file watching |
-| `full` | All of the above, on macOS and Linux |
+| `build`, `build-contract`, `runtime-bundle` | Build recipes and store, prefix contract, and loading verified PHP builds |
+| `process`, `terminal`, `watch` | Process events, raw terminal input, and file watching |
+| `full` | The public feature set on macOS and Linux |
 
-`private-process-events` stays opt-in: it exposes the lower-level Process Events surface for hosts that compose it directly.
-
-Anything that links PHP (`run`, and so the defaults, `serve` and `native-functions`) needs a static PHP build at compile time; `ripht use` provides one. `build` alone does not link PHP.
+`run` links PHP. The defaults, `serve`, and `native-functions` enable it. For more programs to run from a checkout, see [`crates/ripht/examples`](crates/ripht/examples).
 
 ## Platform
 
-- Rust 1.96 or newer.
-- Release builds for macOS arm64 and Linux x86_64 (glibc). `serve`, `build`, `runtime-bundle` and so `full` require macOS or Linux.
-- Windows awaits native release proof; building there needs MSVC with `+crt-static` and a staged link plan.
-- PHP 8.4, 8.5 and 8.6. The minimum versions in this release are 8.4.28, 8.5.13 and 8.6.0. The stock PHP 8.5 builds include Swoole.
-- Ripht requires non-ZTS PHP. [Own the response](#own-the-response) covers the in-process engine and [Serve the app](#serve-the-app) the worker processes.
+- Rust 1.96 or later.
+- Release binaries target macOS arm64 and Linux x86_64 with glibc. `serve`, `build`, and `runtime-bundle` require macOS or Linux.
+- Windows awaits native release proof. Building on Windows requires MSVC with `+crt-static` and a staged link plan.
+- Ripht requires non-ZTS PHP. The PHP floors are 8.4.28, 8.5.13, and 8.6.0 for their respective branches.
 
 ## Status and license
 
-Ripht is in beta (0.3.0-beta.1). Its embed SAPI started life as [ripht-php-sapi](https://github.com/jhavenz/ripht-php-sapi), which this workspace replaces.
+Ripht 0.4.0-beta.1 is a beta. Pre-1.0 releases can change the public API.
 
-`ripht` and `ripht-host` are `MIT AND PHP-3.01`; `ripht-php-sapi` is `MIT AND PostgreSQL AND PHP-3.01` (the PostgreSQL text is in its vendored [`ps_title.c`](crates/ripht-php-sapi/csrc/vendor/php-8.5/ps_title.c)). See [LICENSE](LICENSE), [LICENSE-PHP](LICENSE-PHP) and each crate's manifest.
+`ripht` and `ripht-host` are `MIT AND PHP-3.01`. `ripht-php-sapi` is `MIT AND PostgreSQL AND PHP-3.01` (the PostgreSQL terms are in its vendored [`ps_title.c`](crates/ripht-php-sapi/csrc/vendor/php-8.5/ps_title.c)). See [LICENSE](LICENSE), [LICENSE-PHP](LICENSE-PHP), and the crate manifests.
