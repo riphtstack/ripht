@@ -5,20 +5,13 @@
 use std::error::Error;
 use std::ffi::OsStr;
 
-use ripht::advanced::environment::EnvironmentBuilder;
-use ripht::environment::EnvironmentSource;
+use ripht::Environment;
 
 fn main() -> Result<(), Box<dyn Error>> {
-    let mut builder = EnvironmentBuilder::new();
-    builder.add_values(
-        EnvironmentSource::named("project defaults"),
-        [("APP_ENV", "local"), ("WORKERS", "2")],
-    )?;
-    builder.add_values(
-        EnvironmentSource::named("deployment"),
-        [("APP_ENV", "production")],
-    )?;
-    let environment = builder.build();
+    let builder = Environment::builder()
+        .values("project defaults", [("APP_ENV", "local"), ("WORKERS", "2")])
+        .values("deployment", [("APP_ENV", "production")]);
+    let environment = builder.build()?;
     let mode = environment
         .get(OsStr::new("APP_ENV"))
         .expect("example defines APP_ENV");

@@ -1523,7 +1523,7 @@ mod tests {
     use std::net::{Ipv4Addr, SocketAddrV4};
     use std::path::Path;
 
-    use ripht_app::{App, EnvironmentBuilder, EnvironmentSource, RuntimeIdentity};
+    use ripht_app::{App, RuntimeIdentity};
 
     use super::*;
 
@@ -1605,23 +1605,20 @@ mod tests {
     fn application_plan() -> ApplicationPlan {
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/project");
         let app = App::discover(fixture).expect("application fixture");
-        let mut environment = EnvironmentBuilder::new();
-        environment
-            .add_values(
-                EnvironmentSource::named("test"),
-                [
-                    ("APP_ENV", "test"),
-                    (ripht_php_worker::WORKER_ENV, "untrusted-override"),
-                ],
-            )
-            .expect("test environment");
+        let environment = crate::Environment::builder().values(
+            "test",
+            [
+                ("APP_ENV", "test"),
+                (ripht_php_worker::WORKER_ENV, "untrusted-override"),
+            ],
+        );
         let runtime = RuntimeIdentity::new(
             "8.5.0",
             "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
         )
         .expect("runtime identity");
 
-        app.into_plan(environment.build(), runtime)
+        app.into_plan(environment.build().expect("environment"), runtime)
     }
 
     #[test]

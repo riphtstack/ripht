@@ -11,7 +11,7 @@ use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::PathBuf;
 use std::time::Duration;
 
-use ripht::advanced::environment::EnvironmentBuilder;
+use ripht::Environment;
 use ripht::app::RuntimeIdentity;
 use ripht::{App, RuntimeBundle, ShutdownRequest};
 fn main() -> Result<(), Box<dyn Error>> {
@@ -40,7 +40,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
         bundle.metadata().runtime_fingerprint(),
     )?;
     let application =
-        App::discover(&application_root)?.into_plan(EnvironmentBuilder::new().build(), runtime);
+        App::discover(&application_root)?.into_plan(Environment::builder().build()?, runtime);
     let shutdown = ShutdownRequest::graceful(
         Some("interrupt".to_string()),
         Some(Duration::from_secs(5)),

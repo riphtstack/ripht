@@ -18,11 +18,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use ripht::advanced::environment::EnvironmentBuilder;
+use ripht::Environment;
 use ripht::advanced::extension::HostControlExtension;
 use ripht::advanced::runtime::RuntimeError;
 use ripht::app::RuntimeIdentity;
-use ripht::environment::EnvironmentSource;
 use ripht::extension::{
     Capability, EngineExtension, ExtensionDescriptor, ExtensionError, ExtensionName,
     ExtensionRegistry, ExtensionSet, ExtensionVersion, RegisteredExtensions,
@@ -183,16 +182,15 @@ impl Fixture {
     ) -> Result<ServeBuilder, Box<dyn Error>> {
         let bundle = RuntimeBundle::load(&self.runtime_root)?;
         let runtime = RuntimeIdentity::new(PHP_VERSION, self.fingerprint.clone())?;
-        let mut environment = EnvironmentBuilder::new();
         let pids_text = pids.path().to_string_lossy().into_owned();
 
-        environment.add_values(
-            EnvironmentSource::named("test"),
+        let environment = Environment::builder().values(
+            "test",
             [(WORKER_MODE_ENV, mode), (PID_DIR_ENV, pids_text.as_str())],
-        )?;
+        );
 
         let application =
-            App::discover(&self.application_root)?.into_plan(environment.build(), runtime);
+            App::discover(&self.application_root)?.into_plan(environment.build()?, runtime);
         let address = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
 
         Ok(ripht::serve(application, bundle).pool(pool).bind(address))

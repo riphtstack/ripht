@@ -28,10 +28,10 @@ pub use entrypoint::{
     ConsoleEntrypoint, EntrypointPolicy, Entrypoints, WebEntrypoint, discover_entrypoints,
 };
 pub use environment::{
-    DotenvFile, DuplicateKeyPolicy, Environment, EnvironmentBuilder, EnvironmentEntry,
-    EnvironmentInputError, EnvironmentIssue, EnvironmentIssueKind, EnvironmentIssueSeverity,
-    EnvironmentKey, EnvironmentPattern, EnvironmentSelection, EnvironmentSource, EnvironmentValue,
-    EnvironmentView,
+    DotenvFile, DuplicateKeyPolicy, Environment, EnvironmentBuildError, EnvironmentBuilder,
+    EnvironmentEntry, EnvironmentInputError, EnvironmentIssue, EnvironmentIssueKind,
+    EnvironmentIssueSeverity, EnvironmentKey, EnvironmentPattern, EnvironmentSelection,
+    EnvironmentSource, EnvironmentSourceSite, EnvironmentValue, EnvironmentView, VarError,
 };
 pub use error::DiscoveryError;
 pub use fingerprint::DiscoveryFingerprint;

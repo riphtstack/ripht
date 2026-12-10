@@ -86,7 +86,7 @@ fn indexed_source_identity_attaches_to_application_plan() {
     use std::num::NonZeroUsize;
     use std::path::Path;
 
-    use ripht::advanced::environment::EnvironmentBuilder;
+    use ripht::Environment;
     use ripht::app::{RuntimeIdentity, SourceIdentity};
     use ripht::{App, SourceEngine};
 
@@ -112,7 +112,10 @@ fn indexed_source_identity_attaches_to_application_plan() {
     )
     .expect("runtime fixture");
     let plan = app
-        .into_plan(EnvironmentBuilder::new().build(), runtime)
+        .into_plan(
+            Environment::builder().build().expect("environment"),
+            runtime,
+        )
         .with_source(source)
         .expect("application plan");
 

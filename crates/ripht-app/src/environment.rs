@@ -21,6 +21,34 @@ struct EnvironmentData {
 }
 
 impl Environment {
+    /// Builds an environment from caller-ordered layers.
+    pub fn builder() -> EnvironmentBuilder {
+        EnvironmentBuilder::default()
+    }
+
+    /// Returns a UTF-8 value, distinguishing absent and non-UTF-8 values.
+    pub fn var(&self, key: &str) -> Result<&str, VarError> {
+        self.var_os(key)
+            .ok_or(VarError::NotPresent)?
+            .to_str()
+            .ok_or(VarError::NotUnicode)
+    }
+
+    /// Returns the OS-native value for a name.
+    pub fn var_os(&self, key: &str) -> Option<&OsStr> {
+        self.get(OsStr::new(key))
+            .map(|entry| entry.value().as_os_str())
+    }
+
+    /// Returns the source of the effective assignment without its value.
+    pub fn source_of(&self, key: &str) -> Option<EnvironmentSourceSite<'_>> {
+        self.get(OsStr::new(key))
+            .map(|entry| EnvironmentSourceSite {
+                source: entry.source(),
+                line: entry.line(),
+            })
+    }
+
     /// Returns the sources in the order the builder applied them.
     pub fn sources(&self) -> &[EnvironmentSource] {
         &self.data.sources
@@ -85,6 +113,46 @@ impl fmt::Debug for Environment {
             .field("entry_count", &self.data.entries.len())
             .field("issue_count", &self.data.issues.len())
             .finish()
+    }
+}
+
+/// An environment value that could not be read as UTF-8.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum VarError {
+    /// The environment has no assignment for the requested name.
+    #[error("environment variable is not set")]
+    NotPresent,
+    /// The value cannot be represented as UTF-8.
+    #[error("environment variable is not UTF-8")]
+    NotUnicode,
+}
+
+/// The name and location of an environment assignment.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct EnvironmentSourceSite<'a> {
+    source: &'a EnvironmentSource,
+    line: Option<u32>,
+}
+
+impl<'a> EnvironmentSourceSite<'a> {
+    /// Returns the source that supplied the assignment.
+    pub fn source(&self) -> &'a EnvironmentSource {
+        self.source
+    }
+
+    /// Returns the one-based line for a dotenv assignment.
+    pub fn line(&self) -> Option<u32> {
+        self.line
+    }
+}
+
+impl fmt::Display for EnvironmentSourceSite<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.source.name())?;
+        if let Some(line) = self.line {
+            write!(f, " line {line}")?;
+        }
+        Ok(())
     }
 }
 
@@ -215,6 +283,39 @@ impl EnvironmentSource {
     /// Returns the source path when this source represents a file.
     pub fn path(&self) -> Option<&Path> {
         self.path.as_deref()
+    }
+}
+
+impl From<&str> for EnvironmentSource {
+    fn from(name: &str) -> Self {
+        Self::named(name)
+    }
+}
+
+impl From<String> for EnvironmentSource {
+    fn from(name: String) -> Self {
+        Self::named(name)
+    }
+}
+
+/// The first input error encountered while building an environment.
+#[derive(Debug, thiserror::Error)]
+#[error("environment source {name}: {error}", name = .site.name())]
+pub struct EnvironmentBuildError {
+    site: EnvironmentSource,
+    #[source]
+    error: EnvironmentInputError,
+}
+
+impl EnvironmentBuildError {
+    /// Returns the layer that failed.
+    pub fn site(&self) -> &EnvironmentSource {
+        &self.site
+    }
+
+    /// Returns the input error from the layer.
+    pub fn input_error(&self) -> &EnvironmentInputError {
+        &self.error
     }
 }
 
@@ -443,6 +544,7 @@ impl DotenvFile {
 /// Builds an immutable environment from explicitly ordered sources.
 #[derive(Default)]
 pub struct EnvironmentBuilder {
+    error: Option<EnvironmentBuildError>,
     duplicate_keys: DuplicateKeyPolicy,
     sources: Vec<EnvironmentSource>,
     assignments: Vec<EnvironmentEntry>,
@@ -464,23 +566,33 @@ impl fmt::Debug for EnvironmentBuilder {
 }
 
 impl EnvironmentBuilder {
-    /// Creates an empty builder.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     /// Selects the duplicate-key behavior for later dotenv inputs.
-    pub fn duplicate_keys(&mut self, policy: DuplicateKeyPolicy) -> &mut Self {
+    pub fn duplicate_keys(mut self, policy: DuplicateKeyPolicy) -> Self {
         self.duplicate_keys = policy;
         self
     }
 
-    /// Adds one in-memory layer. Later layers replace earlier effective values.
-    pub fn add_values<I, K, V>(
+    /// Adds one named layer. Later layers replace earlier effective values.
+    pub fn values<I, K, V>(mut self, source: impl Into<EnvironmentSource>, values: I) -> Self
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: Into<OsString>,
+        V: Into<OsString>,
+    {
+        if self.error.is_none() {
+            let site = source.into();
+            if let Err(error) = self.insert_values(&site, values) {
+                self.error = Some(EnvironmentBuildError { site, error });
+            }
+        }
+        self
+    }
+
+    fn insert_values<I, K, V>(
         &mut self,
-        source: EnvironmentSource,
+        source: &EnvironmentSource,
         values: I,
-    ) -> Result<&mut Self, EnvironmentInputError>
+    ) -> Result<(), EnvironmentInputError>
     where
         I: IntoIterator<Item = (K, V)>,
         K: Into<OsString>,
@@ -498,14 +610,44 @@ impl EnvironmentBuilder {
             })
             .collect::<Result<Vec<_>, EnvironmentInputError>>()?;
 
-        self.sources.push(source);
+        self.sources.push(source.clone());
         self.extend_entries(entries);
 
-        Ok(self)
+        Ok(())
     }
 
-    /// Reads and adds one dotenv file. Missing optional files add no source.
-    pub fn add_dotenv(&mut self, file: DotenvFile) -> Result<&mut Self, EnvironmentInputError> {
+    /// Adds a dotenv file when it exists.
+    pub fn dotenv(self, path: impl AsRef<Path>) -> Self {
+        let path = path.as_ref();
+        self.dotenv_file(DotenvFile::optional(
+            EnvironmentSource::named(path.display().to_string()),
+            path,
+        ))
+    }
+
+    /// Adds a dotenv file and reports an error if it is missing.
+    pub fn dotenv_required(self, path: impl AsRef<Path>) -> Self {
+        let path = path.as_ref();
+        self.dotenv_file(DotenvFile::required(
+            EnvironmentSource::named(path.display().to_string()),
+            path,
+        ))
+    }
+
+    /// Adds a dotenv file with a caller-supplied source name and policy.
+    pub fn dotenv_file(mut self, file: DotenvFile) -> Self {
+        if self.error.is_none()
+            && let Err(error) = self.insert_dotenv(&file)
+        {
+            self.error = Some(EnvironmentBuildError {
+                site: file.source,
+                error,
+            });
+        }
+        self
+    }
+
+    fn insert_dotenv(&mut self, file: &DotenvFile) -> Result<(), EnvironmentInputError> {
         let bytes = match std::fs::read(
             file.source
                 .path()
@@ -513,7 +655,7 @@ impl EnvironmentBuilder {
         ) {
             Ok(bytes) => bytes,
             Err(error) if !file.required && error.kind() == io::ErrorKind::NotFound => {
-                return Ok(self);
+                return Ok(());
             }
             Err(error) if file.required && error.kind() == io::ErrorKind::NotFound => {
                 return Err(EnvironmentInputError::RequiredFileMissing {
@@ -529,15 +671,15 @@ impl EnvironmentBuilder {
         };
         let parsed = parse_dotenv(&bytes, &file.source, self.duplicate_keys)?;
 
-        self.sources.push(file.source);
+        self.sources.push(file.source.clone());
         self.issues.extend(parsed.issues);
         self.extend_entries(parsed.entries);
 
-        Ok(self)
+        Ok(())
     }
 
-    /// Appends a previously built environment without flattening provenance.
-    pub fn add_environment(&mut self, environment: &Environment) -> &mut Self {
+    /// Appends a previously built environment with its source history.
+    pub fn environment(mut self, environment: &Environment) -> Self {
         self.sources
             .extend(environment.data.sources.iter().cloned());
         self.issues.extend(environment.data.issues.iter().cloned());
@@ -547,22 +689,17 @@ impl EnvironmentBuilder {
     }
 
     /// Adds a caller-owned diagnostic.
-    pub fn add_issue(&mut self, issue: EnvironmentIssue) -> &mut Self {
+    pub fn issue(mut self, issue: EnvironmentIssue) -> Self {
         self.issues.push(issue);
         self
     }
 
-    /// Returns the current effective entry while the environment is assembled.
-    pub fn get(&self, key: &OsStr) -> Option<&EnvironmentEntry> {
-        self.entries
-            .iter()
-            .find(|(candidate, _)| compare_key_bytes(candidate.as_os_str(), key).is_eq())
-            .map(|(_, entry)| entry)
-    }
-
-    /// Finishes the immutable environment.
-    pub fn build(self) -> Environment {
-        Environment {
+    /// Finishes the environment or returns the first input error.
+    pub fn build(self) -> Result<Environment, EnvironmentBuildError> {
+        if let Some(error) = self.error {
+            return Err(error);
+        }
+        Ok(Environment {
             data: Arc::new(EnvironmentData {
                 sources: self.sources,
                 assignments: self.assignments,
@@ -570,7 +707,7 @@ impl EnvironmentBuilder {
                 history: self.history,
                 issues: self.issues,
             }),
-        }
+        })
     }
 
     fn extend_entries(&mut self, entries: impl IntoIterator<Item = EnvironmentEntry>) {

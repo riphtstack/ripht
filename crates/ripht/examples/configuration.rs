@@ -17,7 +17,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     println!("workers: {}", config.workers());
     println!(
         "public source: {:?}",
-        config.origin(ConfigKey::PublicRoot).winner.source
+        config.source_of(ConfigKey::PublicRoot).source
     );
     Ok(())
 }

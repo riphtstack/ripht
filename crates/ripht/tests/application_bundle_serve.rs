@@ -13,9 +13,8 @@ use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use ripht::advanced::environment::EnvironmentBuilder;
+use ripht::Environment;
 use ripht::app::RuntimeIdentity;
-use ripht::environment::EnvironmentSource;
 use ripht::{App, ApplicationPlan, RuntimeBundle};
 use ripht_build::{
     ApplicationBundleBuilder, ApplicationBundleLimits, ApplicationCache, ExtractionDisposition,
@@ -78,7 +77,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
     let fingerprint = write_runtime_bundle(&runtime_root, &std::env::current_exe()?)?;
     let runtime = RuntimeIdentity::new(PHP_VERSION, fingerprint)?;
     let application = App::discover(extracted.root())?
-        .into_plan(EnvironmentBuilder::new().build(), runtime.clone());
+        .into_plan(Environment::builder().build()?, runtime.clone());
 
     serve_expecting(
         application,
@@ -93,9 +92,8 @@ async fn run() -> Result<(), Box<dyn Error>> {
         &ini,
         format!("extension_dir=\"{}\"\n", ini_extensions.display()),
     )?;
-    let mut environment = EnvironmentBuilder::new();
-    environment.add_values(EnvironmentSource::named("test"), [("PHPRC", &ini)])?;
-    let application = App::discover(extracted.root())?.into_plan(environment.build(), runtime);
+    let environment = Environment::builder().values("test", [("PHPRC", &ini)]);
+    let application = App::discover(extracted.root())?.into_plan(environment.build()?, runtime);
 
     serve_expecting(application, &runtime_root, ini_extensions).await
 }

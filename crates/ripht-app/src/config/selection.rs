@@ -1,7 +1,7 @@
 use std::ffi::OsStr;
 use std::path::PathBuf;
 
-use super::{ConfigError, ConfigKey, ConfigSource, ConfigSourceSite, RiphtConfig, invalid};
+use super::{ConfigError, ConfigKey, ConfigSourceSite, RiphtConfig, invalid};
 
 /// The PHP build to use and the setting that selected it.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -36,7 +36,7 @@ impl<T> PhpSelection<T> {
         default_build: impl FnOnce() -> Result<Option<T>, E>,
     ) -> Result<Self, E> {
         if let Some(value) = environment {
-            let site = ConfigSourceSite::new(ConfigSource::Environment);
+            let site = ConfigSourceSite::environment("RIPHT_PHP_BUILD");
             let requested = value
                 .to_str()
                 .filter(|build| !build.trim().is_empty())

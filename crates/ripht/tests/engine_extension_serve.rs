@@ -16,7 +16,7 @@ use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use ripht::advanced::environment::EnvironmentBuilder;
+use ripht::Environment;
 use ripht::advanced::execution::native::{
     self, ArgInfo, Function, NativeType, PhpValue, ReturnValue,
 };
@@ -26,7 +26,6 @@ use ripht::advanced::serve::{
     with_router,
 };
 use ripht::app::RuntimeIdentity;
-use ripht::environment::EnvironmentSource;
 use ripht::extension::{
     Capability, EngineExtension, ExtensionDescriptor, ExtensionError, ExtensionName,
     ExtensionRegistry, ExtensionSet, ExtensionVersion, RegisteredExtensions,
@@ -297,12 +296,10 @@ impl Fixture {
     ) -> Result<ServeBuilder, Box<dyn Error>> {
         let bundle = RuntimeBundle::load(&self.runtime_root)?;
         let runtime = RuntimeIdentity::new(PHP_VERSION, self.fingerprint.clone())?;
-        let mut environment = EnvironmentBuilder::new();
-
-        environment.add_values(EnvironmentSource::named("test"), values)?;
+        let environment = Environment::builder().values("test", values);
 
         let application =
-            App::discover(&self.application_root)?.into_plan(environment.build(), runtime);
+            App::discover(&self.application_root)?.into_plan(environment.build()?, runtime);
 
         Ok(ripht::serve(application, bundle).bind(address))
     }

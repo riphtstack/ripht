@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use ripht_app::{ApplicationPlan, Environment};
+use ripht_app::{ApplicationPlan, Environment, RiphtConfig};
 
 pub use ripht_app::{
     ComposerAutoload, ComposerProject, ConsoleEntrypoint, DiscoveryError, DiscoveryFingerprint,
@@ -21,6 +21,7 @@ pub use request::{AppCommand, AppRequestError, AppWebRequest};
 #[derive(Clone, Debug)]
 pub struct App {
     project: ripht_app::App,
+    config: Option<RiphtConfig>,
     #[cfg(feature = "run")]
     environment: Option<Environment>,
 }
@@ -30,6 +31,7 @@ impl App {
     pub fn discover(path: impl AsRef<Path>) -> Result<Self, DiscoveryError> {
         Ok(Self {
             project: ripht_app::App::discover(path)?,
+            config: None,
             #[cfg(feature = "run")]
             environment: None,
         })
@@ -63,6 +65,18 @@ impl App {
     /// Returns the immutable discovered project metadata.
     pub fn descriptor(&self) -> &ProjectDescriptor {
         self.project.descriptor()
+    }
+
+    /// Attaches configuration for the application's canonical root.
+    pub fn config(mut self, config: RiphtConfig) -> Result<Self, PlanError> {
+        if self.config.is_some() {
+            return Err(PlanError::ConfigAlreadyAttached);
+        }
+        if config.app_root() != self.root() {
+            return Err(PlanError::ConfigRootMismatch);
+        }
+        self.config = Some(config);
+        Ok(self)
     }
 
     /// Sets environment values for the application's PHP requests.

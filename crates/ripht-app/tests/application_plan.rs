@@ -3,8 +3,7 @@ use std::fs;
 use std::path::Path;
 
 use ripht_app::{
-    App, ApplicationPlan, EnvironmentBuilder, EnvironmentSource, PlanError, ProjectRoot,
-    RuntimeIdentity, SourceIdentity,
+    App, ApplicationPlan, Environment, PlanError, ProjectRoot, RuntimeIdentity, SourceIdentity,
 };
 use static_assertions::{assert_impl_all, assert_not_impl_any};
 use tempfile::TempDir;
@@ -34,16 +33,10 @@ fn project(console: bool, web: bool) -> TempDir {
 
 fn plan(path: &Path) -> ApplicationPlan {
     let app = App::discover(path).expect("discovery");
-    let mut environment = EnvironmentBuilder::new();
-    environment
-        .add_values(
-            EnvironmentSource::named("fixture"),
-            [("SECRET", "private-value-48291")],
-        )
-        .expect("environment");
+    let environment = Environment::builder().values("fixture", [("SECRET", "private-value-48291")]);
     let runtime = RuntimeIdentity::new("8.5", RUNTIME_DIGEST).expect("runtime");
 
-    app.into_plan(environment.build(), runtime)
+    app.into_plan(environment.build().expect("environment"), runtime)
 }
 
 #[test]

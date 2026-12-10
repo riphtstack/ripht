@@ -137,37 +137,23 @@ When you are ready to serve, `App::into_plan` turns the descriptor into an `Appl
 Configuration values and environment values both record where they came from. This program prints the source of the public directory, then sets `APP_ENV` twice and passes the winning value to PHP:
 
 ```rust no_run
-use std::ffi::OsStr;
-
-use ripht::App;
-use ripht::advanced::environment::EnvironmentBuilder;
-use ripht::config::{ConfigBuilder, ConfigKey};
-use ripht::environment::EnvironmentSource;
-use ripht::execution::WebRequest;
+use ripht::config::ConfigKey;
+use ripht::{App, Environment, RiphtConfig};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let config = ConfigBuilder::new("greeter", std::env::current_dir()?)
-        .environment(std::env::vars_os())
+    let config = RiphtConfig::load("greeter")?;
+    println!("public dir {} from {}", config.public_root().display(), config.source_of(ConfigKey::PublicRoot));
+
+    let environment = Environment::builder()
+        .values("defaults", [("APP_ENV", "local")])
+        .values("deploy", [("APP_ENV", "production")])
         .build()?;
-    println!("public dir {} from {:?}", config.public_root().display(), config.origin(ConfigKey::PublicRoot).winner.source);
+    let mode = environment.var("APP_ENV")?;
+    let source = environment.source_of("APP_ENV").ok_or("APP_ENV has no source")?;
+    println!("APP_ENV={mode} from {source}");
 
-    let mut environment = EnvironmentBuilder::new();
-    environment.add_values(EnvironmentSource::named("defaults"), [("APP_ENV", "local")])?;
-    environment.add_values(EnvironmentSource::named("deploy"), [("APP_ENV", "production")])?;
-    let environment = environment.build();
-
-    let mode = environment.get(OsStr::new("APP_ENV")).ok_or("APP_ENV is unset")?;
-    let mode_value = mode.value().as_os_str().to_string_lossy().into_owned();
-    println!("APP_ENV={mode_value} from {}", mode.source().name());
-
-    let app = App::discover("greeter")?;
-    let web = app.descriptor().entrypoints().web().ok_or("greeter has no public/index.php")?;
-    let response = ripht::run(
-        WebRequest::get()
-            .uri("/hello?name=Rust")
-            .env("APP_ENV", mode_value)
-            .build(web.front_controller().absolute())?,
-    )?;
+    let app = App::discover("greeter")?.config(config)?.environment(environment);
+    let response = app.get("/hello?name=Rust").send()?;
     print!("{}", response.text());
     Ok(())
 }
@@ -316,9 +302,8 @@ use std::net::SocketAddr;
 use std::num::NonZeroU32;
 use std::time::Duration;
 
-use ripht::advanced::environment::EnvironmentBuilder;
+use ripht::Environment;
 use ripht::app::RuntimeIdentity;
-use ripht::environment::EnvironmentSource;
 use ripht::{App, PoolConfig, RuntimeBundle, ShutdownRequest, WorkerCount};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -335,10 +320,11 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         bundle.metadata().php_version(),
         bundle.metadata().runtime_fingerprint(),
     )?;
-    let mut environment = EnvironmentBuilder::new();
-    environment.add_values(EnvironmentSource::named("defaults"), [("APP_ENV", "local")])?;
-    environment.add_values(EnvironmentSource::named("deploy"), [("APP_ENV", "production")])?;
-    let plan = App::discover("greeter")?.into_plan(environment.build(), runtime);
+    let environment = Environment::builder()
+        .values("defaults", [("APP_ENV", "local")])
+        .values("deploy", [("APP_ENV", "production")])
+        .build()?;
+    let plan = App::discover("greeter")?.into_plan(environment, runtime);
 
     let pool = PoolConfig::builder(WorkerCount::Fixed(NonZeroU32::new(4).ok_or("zero workers")?))
         .request_timeout(Duration::from_secs(5))

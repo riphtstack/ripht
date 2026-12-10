@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use ripht_app::{
-    App, ConfigBuilder, ConfigError, ConfigKey, ConfigOverrides, ConfigSource, EnvironmentBuilder,
+    App, ConfigBuilder, ConfigError, ConfigKey, ConfigOverrides, ConfigSource, Environment,
     PlanError, RuntimeIdentity, SourceLocation,
 };
 
@@ -40,7 +40,7 @@ fn defaults_and_file_discovery_keep_path_bases_distinct() {
     assert!(defaults.trace_includes().is_empty());
     assert!(defaults.trace_excludes().is_empty());
     assert_eq!(
-        defaults.origin(ConfigKey::PublicRoot).winner.source,
+        defaults.source_of(ConfigKey::PublicRoot).source,
         ConfigSource::Default
     );
 
@@ -59,7 +59,7 @@ fn defaults_and_file_discovery_keep_path_bases_distinct() {
         root.path().canonicalize().expect("root").join("build/php")
     );
     assert_eq!(
-        config.origin(ConfigKey::PublicRoot).winner.location,
+        config.source_of(ConfigKey::PublicRoot).location,
         Some(SourceLocation {
             line: 2,
             column: 10
@@ -104,7 +104,7 @@ fn trace_patterns_preserve_order_and_all_five_sources() {
     );
     assert_eq!(config.trace_excludes(), ["Builder\\Hidden"]);
     for key in [ConfigKey::TraceInclude, ConfigKey::TraceExclude] {
-        assert_eq!(config.origin(key).winner.source, ConfigSource::Builder);
+        assert_eq!(config.source_of(key).source, ConfigSource::Builder);
         assert_eq!(
             config
                 .origin(key)
@@ -142,11 +142,11 @@ fn explicit_empty_trace_lists_clear_lower_precedence_patterns() {
     assert!(config.trace_includes().is_empty());
     assert!(config.trace_excludes().is_empty());
     assert_eq!(
-        config.origin(ConfigKey::TraceInclude).winner.source,
+        config.source_of(ConfigKey::TraceInclude).source,
         ConfigSource::Builder
     );
     assert_eq!(
-        config.origin(ConfigKey::TraceExclude).winner.source,
+        config.source_of(ConfigKey::TraceExclude).source,
         ConfigSource::Builder
     );
 }
@@ -201,7 +201,7 @@ fn all_five_layers_keep_winning_and_overridden_sources() {
 
     assert_eq!(config.workers().get(), 5);
     assert_eq!(
-        config.origin(ConfigKey::Workers).winner.source,
+        config.source_of(ConfigKey::Workers).source,
         ConfigSource::Builder
     );
     assert_eq!(
@@ -429,7 +429,7 @@ fn explicit_file_and_runtime_override_use_the_correct_directories() {
             .join("from-cli")
     );
     assert_eq!(
-        cli.origin(ConfigKey::RuntimeStore).winner.source,
+        cli.source_of(ConfigKey::RuntimeStore).source,
         ConfigSource::Cli
     );
 
@@ -511,7 +511,7 @@ fn project_plan_accepts_only_matching_configuration() {
 
     let runtime =
         RuntimeIdentity::new("8.5", format!("sha256:{}", "a".repeat(64))).expect("runtime");
-    let environment = EnvironmentBuilder::new().build();
+    let environment = Environment::builder().build().expect("environment");
     let plan = App::discover(first.path())
         .expect("app")
         .into_plan(environment, runtime);
@@ -533,7 +533,7 @@ fn project_plan_accepts_only_matching_configuration() {
     ));
 
     let another = App::discover(first.path()).expect("app").into_plan(
-        EnvironmentBuilder::new().build(),
+        Environment::builder().build().expect("environment"),
         RuntimeIdentity::new("8.5", format!("sha256:{}", "a".repeat(64))).expect("runtime"),
     );
     let other = ConfigBuilder::new(second.path(), second.path())

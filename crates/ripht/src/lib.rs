@@ -17,6 +17,9 @@ compile_error!(
 pub use app::App;
 
 #[cfg(feature = "app")]
+pub use ripht_app::RiphtConfig;
+
+#[cfg(feature = "app")]
 pub use ripht_app::ApplicationPlan;
 
 #[cfg(feature = "ast")]
@@ -50,8 +53,9 @@ pub mod config {
 #[cfg(feature = "env")]
 pub mod environment {
     pub use ripht_app::{
-        EnvironmentEntry, EnvironmentInputError, EnvironmentIssue, EnvironmentIssueKind,
-        EnvironmentIssueSeverity, EnvironmentKey, EnvironmentSource, EnvironmentValue,
+        EnvironmentBuildError, EnvironmentEntry, EnvironmentInputError, EnvironmentIssue,
+        EnvironmentIssueKind, EnvironmentIssueSeverity, EnvironmentKey, EnvironmentSource,
+        EnvironmentSourceSite, EnvironmentValue, VarError,
     };
 }
 

@@ -69,6 +69,7 @@ pub struct ConfigSourceSite {
     pub file: Option<PathBuf>,
     /// The position of a TOML setting, if available.
     pub location: Option<SourceLocation>,
+    variable: Option<OsString>,
 }
 
 impl ConfigSourceSite {
@@ -77,6 +78,14 @@ impl ConfigSourceSite {
             source,
             file: None,
             location: None,
+            variable: None,
+        }
+    }
+
+    fn environment(name: impl Into<OsString>) -> Self {
+        Self {
+            variable: Some(name.into()),
+            ..Self::new(ConfigSource::Environment)
         }
     }
 
@@ -85,6 +94,31 @@ impl ConfigSourceSite {
             source: ConfigSource::File,
             file: Some(path.to_path_buf()),
             location,
+            variable: None,
+        }
+    }
+}
+
+impl fmt::Display for ConfigSourceSite {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.source {
+            ConfigSource::Default => f.write_str("default"),
+            ConfigSource::File => {
+                if let Some(file) = &self.file {
+                    let name = file.file_name().unwrap_or(file.as_os_str());
+                    write!(f, "{}", name.to_string_lossy())?;
+                }
+                if let Some(location) = self.location {
+                    write!(f, " line {}", location.line)?;
+                }
+                Ok(())
+            }
+            ConfigSource::Environment => match &self.variable {
+                Some(name) => write!(f, "{}", name.to_string_lossy()),
+                None => f.write_str("process environment"),
+            },
+            ConfigSource::Cli => f.write_str("command line"),
+            ConfigSource::Builder => f.write_str("Rust override"),
         }
     }
 }
@@ -93,7 +127,7 @@ impl ConfigSourceSite {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ConfigOrigin {
     /// The source of the effective setting.
-    pub winner: ConfigSourceSite,
+    winner: ConfigSourceSite,
     /// Sources overridden by the winner or earlier layers.
     pub overridden: Vec<ConfigSourceSite>,
 }
@@ -320,6 +354,24 @@ impl fmt::Debug for RiphtConfig {
 }
 
 impl RiphtConfig {
+    /// Loads the application's file and the current Ripht environment settings.
+    pub fn load(path: impl Into<PathBuf>) -> Result<Self, ConfigError> {
+        Self::builder(path)
+            .discover_ancestor_config(std::env::home_dir())
+            .environment(std::env::vars_os())
+            .build()
+    }
+
+    /// Builds configuration for an application with explicit layers.
+    pub fn builder(path: impl Into<PathBuf>) -> ConfigBuilder {
+        ConfigBuilder::new(path, ".")
+    }
+
+    /// Returns the source of the effective setting.
+    pub fn source_of(&self, key: ConfigKey) -> &ConfigSourceSite {
+        &self.origin(key).winner
+    }
+
     /// Returns the canonical selected application root.
     pub fn app_root(&self) -> &Path {
         &self.app_root
@@ -600,7 +652,7 @@ impl Settings {
                 return Err(ConfigError::DuplicateEnvironment { key });
             }
 
-            let site = ConfigSourceSite::new(ConfigSource::Environment);
+            let site = ConfigSourceSite::environment(name);
             match key {
                 ConfigKey::PublicRoot => self.set_public(PathBuf::from(value), site)?,
                 ConfigKey::FrontController => {

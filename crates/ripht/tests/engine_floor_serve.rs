@@ -31,13 +31,12 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use ripht::advanced::environment::EnvironmentBuilder;
+use ripht::Environment;
 use ripht::advanced::execution::native::{
     self, ArgInfo, Function, NativeType, PhpValue, ReturnValue,
 };
 use ripht::advanced::extension::{EngineProcess, ForkBoot, RuntimeFloorExtension};
 use ripht::app::RuntimeIdentity;
-use ripht::environment::EnvironmentSource;
 use ripht::extension::{
     Capability, EngineExtension, ExtensionDescriptor, ExtensionError, ExtensionName,
     ExtensionRegistry, ExtensionSet, ExtensionVersion, RegisteredExtensions,
@@ -555,15 +554,10 @@ impl Fixture {
         let autoload = autoload
             .to_str()
             .ok_or("the fork boot fixture path is not UTF-8")?;
-        let mut environment = EnvironmentBuilder::new();
-
-        environment.add_values(
-            EnvironmentSource::named("test"),
-            [(FORK_BOOT_ENV, autoload)],
-        )?;
+        let environment = Environment::builder().values("test", [(FORK_BOOT_ENV, autoload)]);
 
         let application =
-            App::discover(&self.application_root)?.into_plan(environment.build(), runtime);
+            App::discover(&self.application_root)?.into_plan(environment.build()?, runtime);
         let pool = PoolConfig::builder(WorkerCount::Fixed(NonZeroU32::MIN))
             .startup_timeout(STARTUP_TIMEOUT)
             .build()?;

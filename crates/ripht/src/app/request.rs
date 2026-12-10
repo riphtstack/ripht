@@ -186,15 +186,18 @@ impl AppWebRequest<'_> {
 
     /// Runs the front controller and buffers its response.
     pub fn send(self) -> Result<ExecutionResult, AppRequestError> {
-        let (public_directory, script) = self.app.web().map_or(
-            (Path::new("public"), Path::new("public/index.php")),
-            |web| {
-                (
-                    web.public_root().declared(),
-                    web.front_controller().declared(),
-                )
-            },
-        );
+        let (public_directory, script) = match &self.app.config {
+            Some(config) => (config.public_root(), config.front_controller()),
+            None => self.app.web().map_or(
+                (Path::new("public"), Path::new("public/index.php")),
+                |web| {
+                    (
+                        web.public_root().declared(),
+                        web.front_controller().declared(),
+                    )
+                },
+            ),
+        };
         let script = self.app.resolve_entrypoint(script, false)?;
         let public_directory = self.app.resolve_entrypoint(public_directory, true)?;
         let mut context = self

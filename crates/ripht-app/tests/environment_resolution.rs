@@ -3,9 +3,9 @@ use std::process::Command;
 use std::sync::Arc;
 
 use ripht_app::{
-    DotenvFile, DuplicateKeyPolicy, Environment, EnvironmentBuilder, EnvironmentInputError,
-    EnvironmentIssueKind, EnvironmentIssueSeverity, EnvironmentPattern, EnvironmentSelection,
-    EnvironmentSource, EnvironmentValue, Redactor,
+    DotenvFile, DuplicateKeyPolicy, Environment, EnvironmentInputError, EnvironmentIssueKind,
+    EnvironmentIssueSeverity, EnvironmentPattern, EnvironmentSelection, EnvironmentSource,
+    EnvironmentValue, Redactor,
 };
 use static_assertions::assert_impl_all;
 
@@ -21,17 +21,10 @@ fn value<'environment>(environment: &'environment Environment, key: &str) -> &'e
 
 #[test]
 fn later_layers_win_without_losing_provenance() {
-    let mut builder = EnvironmentBuilder::new();
-    builder
-        .add_values(
-            EnvironmentSource::named("defaults"),
-            [("MODE", "base"), ("PORT", "8080")],
-        )
-        .expect("defaults");
-    builder
-        .add_values(EnvironmentSource::named("process"), [("MODE", "prod")])
-        .expect("process");
-    let environment = builder.build();
+    let builder = Environment::builder()
+        .values("defaults", [("MODE", "base"), ("PORT", "8080")])
+        .values("process", [("MODE", "prod")]);
+    let environment = builder.build().expect("environment");
 
     assert_eq!(value(&environment, "MODE"), OsStr::new("prod"));
     assert_eq!(environment.history(OsStr::new("MODE")).len(), 2);
@@ -52,22 +45,18 @@ fn composing_environments_preserves_sources_history_and_issues() {
     let path = directory.path().join(".env");
     std::fs::write(&path, b"MODE=base\nMODE=local\n").expect("dotenv");
 
-    let mut first = EnvironmentBuilder::new();
-    first.duplicate_keys(DuplicateKeyPolicy::Warning);
-    first
-        .add_dotenv(DotenvFile::required(
+    let first = Environment::builder()
+        .duplicate_keys(DuplicateKeyPolicy::Warning)
+        .dotenv_file(DotenvFile::required(
             EnvironmentSource::named(".env"),
             &path,
-        ))
-        .expect("base environment");
-    let first = first.build();
+        ));
+    let first = first.build().expect("environment");
 
-    let mut combined = EnvironmentBuilder::new();
-    combined.add_environment(&first);
-    combined
-        .add_values(EnvironmentSource::named("process"), [("MODE", "prod")])
-        .expect("process");
-    let combined = combined.build();
+    let combined = Environment::builder()
+        .environment(&first)
+        .values("process", [("MODE", "prod")]);
+    let combined = combined.build().expect("environment");
 
     assert_eq!(combined.sources().len(), 2);
     assert_eq!(combined.history(OsStr::new("MODE")).len(), 3);
@@ -88,15 +77,13 @@ fn dotenv_diagnostics_are_typed_and_value_free() {
         b"\xef\xbb\xbfBAD=first\r\nFLAG=true\nFLAG=\"false\" \nBAD LINE\n",
     )
     .expect("dotenv");
-    let mut builder = EnvironmentBuilder::new();
-    builder.duplicate_keys(DuplicateKeyPolicy::Error);
-    builder
-        .add_dotenv(DotenvFile::required(
+    let builder = Environment::builder()
+        .duplicate_keys(DuplicateKeyPolicy::Error)
+        .dotenv_file(DotenvFile::required(
             EnvironmentSource::named("fixture"),
             &path,
-        ))
-        .expect("parsed diagnostics");
-    let environment = builder.build();
+        ));
+    let environment = builder.build().expect("environment");
     let kinds = environment
         .issues()
         .iter()
@@ -123,14 +110,11 @@ fn unicode_whitespace_is_trimmed_from_utf8_dotenv_values() {
     let directory = tempfile::tempdir().expect("directory");
     let path = directory.path().join(".env");
     std::fs::write(&path, "\u{2003}MODE=value\u{2003}\n").expect("dotenv");
-    let mut builder = EnvironmentBuilder::new();
-    builder
-        .add_dotenv(DotenvFile::required(
-            EnvironmentSource::named("fixture"),
-            &path,
-        ))
-        .expect("Unicode whitespace");
-    let environment = builder.build();
+    let builder = Environment::builder().dotenv_file(DotenvFile::required(
+        EnvironmentSource::named("fixture"),
+        &path,
+    ));
+    let environment = builder.build().expect("environment");
 
     assert_eq!(value(&environment, "MODE"), OsStr::new("value"));
     assert!(environment.issues().iter().any(|issue| {
@@ -142,67 +126,66 @@ fn unicode_whitespace_is_trimmed_from_utf8_dotenv_values() {
 fn optional_and_required_files_have_distinct_outcomes() {
     let directory = tempfile::tempdir().expect("directory");
     let missing = directory.path().join("missing.env");
-    let mut builder = EnvironmentBuilder::new();
+    assert!(
+        Environment::builder()
+            .dotenv(&missing)
+            .build()
+            .unwrap()
+            .sources()
+            .is_empty()
+    );
 
-    builder
-        .add_dotenv(DotenvFile::optional(
-            EnvironmentSource::named("optional"),
-            &missing,
-        ))
-        .expect("missing optional file");
-    assert!(builder.build().sources().is_empty());
-
-    let mut builder = EnvironmentBuilder::new();
-    let error = builder
-        .add_dotenv(DotenvFile::required(
-            EnvironmentSource::named("required"),
-            &missing,
-        ))
+    let error = Environment::builder()
+        .dotenv_required(&missing)
+        .build()
         .expect_err("missing required file");
-
     assert!(matches!(
-        error,
-        EnvironmentInputError::RequiredFileMissing { path } if path == missing
+        error.input_error(),
+        EnvironmentInputError::RequiredFileMissing { path } if *path == missing
     ));
 }
 
 #[test]
-fn invalid_names_and_nul_values_are_rejected_transactionally() {
-    let mut builder = EnvironmentBuilder::new();
-    let error = builder
-        .add_values(
-            EnvironmentSource::named("invalid"),
+fn build_reports_the_first_invalid_layer_without_its_values() {
+    let error = Environment::builder()
+        .values(
+            "invalid",
             [
                 (OsString::from("GOOD"), OsString::from("ok")),
                 (OsString::from("BAD=NAME"), OsString::from("secret")),
             ],
         )
+        .values("later", [("", "unused")])
+        .build()
         .expect_err("invalid name");
 
     assert!(matches!(
-        &error,
+        error.input_error(),
         EnvironmentInputError::KeyContainsEquals { .. }
     ));
     assert!(!format!("{error:?}").contains("secret"));
     assert!(!error.to_string().contains("secret"));
-    assert!(builder.build().entries().next().is_none());
+    assert_eq!(error.site().name(), "invalid");
 
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStringExt;
 
-        let mut builder = EnvironmentBuilder::new();
-        let error = builder
-            .add_values(
-                EnvironmentSource::named("invalid"),
+        let error = Environment::builder()
+            .values(
+                "invalid",
                 [(
                     OsString::from("KEY"),
                     OsString::from_vec(b"bad\0value".to_vec()),
                 )],
             )
+            .build()
             .expect_err("NUL value");
 
-        assert!(matches!(error, EnvironmentInputError::ValueContainsNul));
+        assert!(matches!(
+            error.input_error(),
+            EnvironmentInputError::ValueContainsNul
+        ));
     }
 }
 
@@ -214,18 +197,30 @@ fn dotenv_values_preserve_non_utf8_bytes() {
     let directory = tempfile::tempdir().expect("directory");
     let path = directory.path().join(".env");
     std::fs::write(&path, b"OPAQUE=before-\xff-after\n").expect("dotenv");
-    let mut builder = EnvironmentBuilder::new();
-    builder
-        .add_dotenv(DotenvFile::required(
-            EnvironmentSource::named("fixture"),
-            &path,
-        ))
-        .expect("non-UTF-8 value");
-    let environment = builder.build();
+    let builder = Environment::builder().dotenv_file(DotenvFile::required(
+        EnvironmentSource::named("fixture"),
+        &path,
+    ));
+    let environment = builder.build().expect("environment");
 
     assert_eq!(
-        value(&environment, "OPAQUE").as_bytes(),
+        environment
+            .var_os("OPAQUE")
+            .expect("effective value")
+            .as_bytes(),
         b"before-\xff-after"
+    );
+    assert_eq!(
+        environment.var("OPAQUE"),
+        Err(ripht_app::VarError::NotUnicode)
+    );
+    assert_eq!(
+        environment.var("MISSING"),
+        Err(ripht_app::VarError::NotPresent)
+    );
+    assert_eq!(
+        environment.source_of("OPAQUE").unwrap().to_string(),
+        "fixture line 1"
     );
 
     let view = environment.select(&EnvironmentSelection::all());
@@ -244,14 +239,11 @@ fn dotenv_values_preserve_non_utf8_bytes() {
 
 #[test]
 fn exact_and_prefix_selection_return_borrowed_values() {
-    let mut builder = EnvironmentBuilder::new();
-    builder
-        .add_values(
-            EnvironmentSource::named("fixture"),
-            [("PATH", "/bin"), ("LC_ALL", "C"), ("SECRET", "hidden")],
-        )
-        .expect("values");
-    let environment = builder.build();
+    let builder = Environment::builder().values(
+        "fixture",
+        [("PATH", "/bin"), ("LC_ALL", "C"), ("SECRET", "hidden")],
+    );
+    let environment = builder.build().expect("environment");
     let selection = EnvironmentSelection::none()
         .include(EnvironmentPattern::exact("PATH").expect("exact"))
         .include(EnvironmentPattern::prefix("LC_").expect("prefix"));
@@ -285,11 +277,8 @@ fn selection_patterns_reject_invalid_inputs() {
 
 #[test]
 fn command_projection_distinguishes_replacement_from_overlay() {
-    let mut builder = EnvironmentBuilder::new();
-    builder
-        .add_values(EnvironmentSource::named("fixture"), [("ONLY", "selected")])
-        .expect("values");
-    let environment = builder.build();
+    let builder = Environment::builder().values("fixture", [("ONLY", "selected")]);
+    let environment = builder.build().expect("environment");
     let view = environment.select(&EnvironmentSelection::all());
 
     let mut replacement = Command::new("program");
@@ -317,14 +306,8 @@ fn command_projection_distinguishes_replacement_from_overlay() {
 #[test]
 fn selected_values_reach_only_the_child_process() {
     let before = std::env::vars_os().collect::<Vec<_>>();
-    let mut builder = EnvironmentBuilder::new();
-    builder
-        .add_values(
-            EnvironmentSource::named("fixture"),
-            [("RIPHT_ENV_CHILD_PROOF", "visible")],
-        )
-        .expect("values");
-    let environment = builder.build();
+    let builder = Environment::builder().values("fixture", [("RIPHT_ENV_CHILD_PROOF", "visible")]);
+    let environment = builder.build().expect("environment");
     let view = environment.select(&EnvironmentSelection::all());
     let mut command = Command::new("/usr/bin/env");
     view.replace_command(&mut command);
@@ -343,13 +326,10 @@ fn selected_values_reach_only_the_child_process() {
 #[test]
 fn debug_output_never_contains_environment_values() {
     let secret = "debug-must-not-reveal-this";
-    let mut builder = EnvironmentBuilder::new();
-    builder
-        .add_values(EnvironmentSource::named("fixture"), [("API_KEY", secret)])
-        .expect("secret");
+    let builder = Environment::builder().values("fixture", [("API_KEY", secret)]);
 
     assert!(!format!("{builder:?}").contains(secret));
-    let environment = builder.build();
+    let environment = builder.build().expect("environment");
     assert!(!format!("{environment:?}").contains(secret));
     assert!(!format!("{:?}", environment.get(OsStr::new("API_KEY"))).contains(secret));
     assert!(!format!("{:?}", EnvironmentValue::new(secret).expect("value")).contains(secret));
@@ -359,11 +339,8 @@ fn debug_output_never_contains_environment_values() {
 
 #[test]
 fn immutable_environment_supports_concurrent_selection() {
-    let mut builder = EnvironmentBuilder::new();
-    builder
-        .add_values(EnvironmentSource::named("fixture"), [("MODE", "prod")])
-        .expect("values");
-    let environment = Arc::new(builder.build());
+    let builder = Environment::builder().values("fixture", [("MODE", "prod")]);
+    let environment = Arc::new(builder.build().expect("environment"));
     let threads = (0..8)
         .map(|_| {
             let environment = Arc::clone(&environment);
@@ -476,25 +453,19 @@ fn generic_redaction_handles_nested_and_encoded_assignments_idempotently() {
 fn windows_names_compare_case_insensitively_and_preserve_later_spelling() {
     use std::os::windows::ffi::OsStringExt;
 
-    let mut builder = EnvironmentBuilder::new();
-    builder
-        .add_values(EnvironmentSource::named("first"), [("Päth", "first")])
-        .expect("first");
-    builder
-        .add_values(EnvironmentSource::named("second"), [("PÄTH", "second")])
-        .expect("second");
+    let builder = Environment::builder()
+        .values("first", [("Päth", "first")])
+        .values("second", [("PÄTH", "second")]);
     let first_surrogate = OsString::from_wide(&[0xd800, b'a' as u16]);
     let later_surrogate = OsString::from_wide(&[0xd800, b'A' as u16]);
-    builder
-        .add_values(
-            EnvironmentSource::named("surrogates"),
-            [
-                (first_surrogate, OsString::from("first")),
-                (later_surrogate.clone(), OsString::from("second")),
-            ],
-        )
-        .expect("unpaired surrogate names");
-    let environment = builder.build();
+    let builder = builder.values(
+        "surrogates",
+        [
+            (first_surrogate, OsString::from("first")),
+            (later_surrogate.clone(), OsString::from("second")),
+        ],
+    );
+    let environment = builder.build().expect("environment");
     let selection =
         EnvironmentSelection::none().include(EnvironmentPattern::prefix("pä").expect("prefix"));
 
