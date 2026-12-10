@@ -46,7 +46,7 @@ pub type ReturnValue = ffi::zval;
 const ARRAY_KEY_INDEX: u8 = 0;
 const ARRAY_KEY_STRING: u8 = 1;
 const MAX_VALUE_DEPTH: usize = 128;
-const MAY_BE_ANY: u32 = (1 << 18) - 1;
+const MAY_BE_ANY: u32 = (1 << (ffi::IS_RESOURCE + 1)) - (1 << ffi::IS_NULL);
 
 /// Result alias used throughout the native bridge.
 pub type NativeResult<T> = Result<T, NativeError>;

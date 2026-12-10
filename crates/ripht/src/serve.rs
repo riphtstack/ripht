@@ -78,8 +78,6 @@ pub struct ServeBuilder {
     mounts: Vec<RouteMount>,
     linked_natives: LinkedNatives,
     app_server: bool,
-    #[cfg(feature = "native-functions")]
-    typed_fingerprint: Option<String>,
 }
 
 impl ServeBuilder {
@@ -100,8 +98,6 @@ impl ServeBuilder {
             mounts: Vec::new(),
             linked_natives: LinkedNatives::new(),
             app_server: false,
-            #[cfg(feature = "native-functions")]
-            typed_fingerprint: None,
         }
     }
 
@@ -788,8 +784,6 @@ where
             mounts,
             linked_natives,
             app_server,
-            #[cfg(feature = "native-functions")]
-            typed_fingerprint,
         } = self.builder;
 
         PhpVersionMismatch::check(runtime.metadata().php_version())
@@ -806,8 +800,6 @@ where
         let resolver = ServeResolver::new(application.root(), &resolver_config)
             .map_err(ServeError::resolver)?;
         let fingerprint = fingerprint::render(&linked_natives);
-        #[cfg(feature = "native-functions")]
-        let fingerprint = typed_fingerprint.unwrap_or(fingerprint);
         let mut commands = worker_commands(
             &application,
             &runtime,

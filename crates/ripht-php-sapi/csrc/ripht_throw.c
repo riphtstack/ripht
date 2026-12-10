@@ -411,3 +411,103 @@ int ripht_throw_named(
     } zend_end_try();
     return status;
 }
+
+
+static bool ripht_parse_native_argument(zval *arg, uint32_t mask, uint32_t number) {
+    if (Z_ISREF_P(arg)) {
+        zval value;
+        ZVAL_COPY_DEREF(&value, arg);
+        zval_ptr_dtor(arg);
+        ZVAL_COPY_VALUE(arg, &value);
+    }
+
+    bool nullable = (mask & MAY_BE_NULL) != 0;
+    bool is_null = false;
+    bool parsed;
+    zend_expected_type expected;
+    zval scalar;
+    ZVAL_UNDEF(&scalar);
+
+    switch (mask & ~MAY_BE_NULL) {
+        case MAY_BE_BOOL: {
+            bool value;
+            expected = nullable ? Z_EXPECTED_BOOL_OR_NULL : Z_EXPECTED_BOOL;
+            parsed = zend_parse_arg_bool(arg, &value, &is_null, nullable, number);
+            if (parsed && !is_null) {
+                ZVAL_BOOL(&scalar, value);
+            }
+            break;
+        }
+        case MAY_BE_LONG: {
+            zend_long value;
+            expected = nullable ? Z_EXPECTED_LONG_OR_NULL : Z_EXPECTED_LONG;
+            parsed = zend_parse_arg_long(arg, &value, &is_null, nullable, number);
+            if (parsed && !is_null) {
+                ZVAL_LONG(&scalar, value);
+            }
+            break;
+        }
+        case MAY_BE_DOUBLE: {
+            double value;
+            expected = nullable ? Z_EXPECTED_DOUBLE_OR_NULL : Z_EXPECTED_DOUBLE;
+            parsed = zend_parse_arg_double(arg, &value, &is_null, nullable, number);
+            if (parsed && !is_null) {
+                ZVAL_DOUBLE(&scalar, value);
+            }
+            break;
+        }
+        case MAY_BE_STRING: {
+            zend_string *value;
+            expected = nullable ? Z_EXPECTED_STRING_OR_NULL : Z_EXPECTED_STRING;
+            parsed = zend_parse_arg_str(arg, &value, nullable, number);
+            break;
+        }
+        default:
+            return true;
+    }
+
+    if (!parsed) {
+        if (!EG(exception)) {
+            zend_wrong_parameter_type_error(number, expected, arg);
+        }
+        return false;
+    }
+    if (!Z_ISUNDEF(scalar)) {
+        zval_ptr_dtor(arg);
+        ZVAL_COPY_VALUE(arg, &scalar);
+    }
+    return true;
+}
+
+bool ripht_parse_native_arguments(
+    zend_execute_data *execute_data,
+    const zend_internal_arg_info *parameters,
+    uint32_t count
+) {
+    if (ripht_bailout_latched() || EG(exception)) {
+        return false;
+    }
+
+    bool parsed = false;
+    zend_try {
+        uint32_t given = ZEND_CALL_NUM_ARGS(execute_data);
+        uint32_t required = execute_data->func->common.required_num_args;
+        if (given < required || given > count) {
+            zend_wrong_parameters_count_error(required, count);
+        } else {
+            parsed = true;
+            for (uint32_t index = 0; index < given; index++) {
+                zval *arg = ZEND_CALL_ARG(execute_data, index + 1);
+                uint32_t mask = ZEND_TYPE_PURE_MASK(parameters[index].type);
+                if (!ripht_parse_native_argument(arg, mask, index + 1) || EG(exception)) {
+                    parsed = false;
+                    break;
+                }
+            }
+        }
+    } zend_catch {
+        ripht_bailout_latch();
+        parsed = false;
+    } zend_end_try();
+    return parsed;
+}

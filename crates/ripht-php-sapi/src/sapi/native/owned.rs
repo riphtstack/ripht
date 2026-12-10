@@ -167,6 +167,44 @@ impl OwnedFunction {
         )
     }
 
+    /// Checks arity and parses scalar parameters with PHP's calling rules
+    /// before passing the call frame to a throwing closure.
+    ///
+    /// # Safety
+    ///
+    /// As [`Self::throwing`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::throwing`].
+    pub unsafe fn throwing_parsed(
+        name: &'static CStr,
+        arg_info: &'static [ArgInfo],
+        num_args: u32,
+        handler: impl for<'frame> Fn(&'frame Call<'frame>) -> PhpResult<PhpValue>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Result<Self, SapiError> {
+        // SAFETY: the caller guarantees Zend-compatible arginfo. The closure
+        // runs only after the table has been validated and bound to PHP.
+        unsafe {
+            Self::throwing(name, arg_info, num_args, move |call| {
+                // No Call arguments have been borrowed when PHP parses the frame.
+                let parsed = ffi::ripht_parse_native_arguments(
+                    call.execute_data,
+                    arg_info[1..].as_ptr(),
+                    num_args,
+                );
+                if parsed {
+                    handler(call)
+                } else {
+                    Ok(PhpValue::Null)
+                }
+            })
+        }
+    }
+
     fn build(
         name: &'static CStr,
         arg_info: &'static [ArgInfo],

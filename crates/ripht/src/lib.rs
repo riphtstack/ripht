@@ -311,7 +311,7 @@ pub mod advanced {
             app: crate::App,
             environment: crate::Environment,
             runtime: crate::app::RuntimeIdentity,
-        ) -> core::result::Result<ApplicationPlan, crate::app::PlanError> {
+        ) -> crate::Result<ApplicationPlan> {
             app.into_plan(environment, runtime)
         }
 

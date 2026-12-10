@@ -11,18 +11,53 @@ fn typed_functions_reflect_and_execute_their_rust_signatures()
     fs::write(project.path().join("composer.json"), "{}")?;
     fs::create_dir(project.path().join("public"))?;
     fs::write(
+        project.path().join("strict.php"),
+        r#"<?php declare(strict_types=1);
+        $strictErrors = [];
+        foreach ([
+            fn() => greeter_format(5, null, null),
+            fn() => greeter_format('River', '5', null),
+            fn() => greeter_format('River', null, 1),
+        ] as $call) {
+            try { $call(); } catch (TypeError $e) { $strictErrors[] = $e->getMessage(); }
+        }
+        return $strictErrors;"#,
+    )?;
+    fs::write(
         project.path().join("public/index.php"),
         r#"<?php
         $f = new ReflectionFunction('greeter_format');
         $p = $f->getParameters();
+        $mixed = new ReflectionFunction('greeter_mixed');
+        $count = '5';
+        $alias = &$count;
+        $label = new class {
+            public function __toString(): string { return 'River'; }
+        };
+        $failure = new class {
+            public function __toString(): string { throw new LogicException('conversion failed'); }
+        };
+        if (isset($_GET['fatal'])) {
+            greeter_format(new class {
+                public function __toString(): string { trigger_error('conversion stopped', E_USER_ERROR); }
+            }, null, null);
+            echo 'unreachable';
+            return;
+        }
         $wrong = [];
+        $messages = [];
         foreach ([
             fn() => greeter_format(),
             fn() => greeter_format("bad", null, null, null, 0),
             fn() => greeter_format("\xff", null, null),
             fn() => greeter_format('panic', null, null),
+            fn() => greeter_format($failure, null, null),
         ] as $call) {
-            try { $call(); } catch (Throwable $e) { $wrong[] = $e::class; }
+            try { $call(); }
+            catch (Throwable $e) {
+                $wrong[] = $e::class;
+                $messages[] = $e->getMessage();
+            }
         }
         echo json_encode([
             'return' => (string)$f->getReturnType(),
@@ -35,7 +70,11 @@ fn typed_functions_reflect_and_execute_their_rust_signatures()
             'plain' => greeter_count(),
             'void' => (string)(new ReflectionFunction('greeter_finish'))->getReturnType(),
             'map' => greeter_mixed(['name' => 'Ripht']),
+            'mixed' => [(string)$mixed->getReturnType(), (string)$mixed->getParameters()[0]->getType()],
+            'weak' => [greeter_format(5, $alias, null, '2.5'), greeter_format('river', null, 1), $count, greeter_format($label, null, null)],
+            'strict' => require dirname(__DIR__) . '/strict.php',
             'throws' => $wrong,
+            'messages' => $messages,
         ]);"#,
     )?;
     let format = NativeFunction::new(
@@ -78,9 +117,39 @@ fn typed_functions_reflect_and_execute_their_rust_signatures()
     );
 
     let body = app.get("/").send()?.into_body();
-    let facts: serde_json::Value = serde_json::from_slice(&body)?;
+    let mut facts: serde_json::Value = serde_json::from_slice(&body)?;
+    let facts = facts.as_object_mut().unwrap();
+    let messages = facts.remove("messages").unwrap();
+    assert!(
+        messages[0]
+            .as_str()
+            .unwrap()
+            .contains("at least 3 arguments")
+    );
+    assert!(
+        messages[1]
+            .as_str()
+            .unwrap()
+            .contains("at most 4 arguments")
+    );
+    assert!(
+        messages[2]
+            .as_str()
+            .unwrap()
+            .contains("Argument #1 ($label) must be valid UTF-8")
+    );
+    assert_eq!(messages[4], "conversion failed");
+    let strict = facts.remove("strict").unwrap();
+    for (error, expected) in strict.as_array().unwrap().iter().zip([
+        "Argument #1 ($label) must be of type string",
+        "Argument #2 ($count) must be of type ?int",
+        "Argument #3 ($loud) must be of type ?bool",
+    ]) {
+        assert!(error.as_str().unwrap().contains(expected), "{error}");
+    }
+    assert_eq!(strict.as_array().unwrap().len(), 3);
     assert_eq!(
-        facts,
+        serde_json::Value::Object(facts.clone()),
         serde_json::json!({
             "return": "string",
             "names": ["label", "count", "loud", "weight"],
@@ -92,10 +161,24 @@ fn typed_functions_reflect_and_execute_their_rust_signatures()
             "plain": 4,
             "void": "void",
             "map": {"name": "Ripht"},
-            "throws": ["ArgumentCountError", "ArgumentCountError", "ValueError", "Error"],
+            "mixed": ["mixed", "mixed"],
+            "weak": ["5:5:2.5", "RIVER:0:0", "5", "River:0:0"],
+            "throws": ["ArgumentCountError", "ArgumentCountError", "ValueError", "Error", "LogicException"],
         })
     );
+    let fatal = app.get("/?fatal=1").send()?;
+    assert_ne!(fatal.exit_status(), 0);
     assert_eq!(app.clone().get("/").send()?.body(), body);
+    let runtime = ripht::app::RuntimeIdentity::new(
+        ripht_php_sapi::PHP_VERSION,
+        format!("sha256:{}", "f".repeat(64)),
+    )?;
+    assert!(matches!(
+        ripht::advanced::app::plan(app, ripht::Environment::default(), runtime),
+        Err(ripht::Error::Native(
+            ripht::NativeFunctionError::LinkedWorkerRequired
+        ))
+    ));
     assert!(App::discover(project.path())?.get("/").send().is_err());
     Ok(())
 }

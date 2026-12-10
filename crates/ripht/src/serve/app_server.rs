@@ -273,15 +273,9 @@ impl AppServer {
                     build.metadata().runtime_fingerprint(),
                 )?;
                 let environment = self.app.environment.take().unwrap_or_default();
-                #[cfg(feature = "native-functions")]
-                let typed_fingerprint = crate::native_function::fingerprint(&self.app.functions);
                 let plan = self.app.into_plan(environment, runtime)?;
                 let mut server = super::serve(plan, *build).pool(pool).bind(address);
                 server.app_server = true;
-                #[cfg(feature = "native-functions")]
-                if !typed_fingerprint.is_empty() {
-                    server.typed_fingerprint = Some(typed_fingerprint);
-                }
                 if let Some(selection) = trace_selection {
                     server = server.function_tracing(true).trace_selection(selection);
                 }

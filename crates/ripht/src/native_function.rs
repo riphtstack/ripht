@@ -4,10 +4,11 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 
 use ripht_php_sapi::native::{
-    self, ArgInfo, Call, NativeResult, NativeType, OwnedFunction, PhpException, PhpResult,
-    PhpValue, ZvalRef,
+    self, ArgInfo, Call, NativeError, NativeResult, NativeType, OwnedFunction, PhpException,
+    PhpResult, PhpValue, ZvalRef,
 };
 use ripht_php_sapi::{SapiConfig, SapiError};
+#[cfg(feature = "serve")]
 use sha2::{Digest, Sha256};
 
 use crate::App;
@@ -54,8 +55,12 @@ impl NativeFunction {
     /// [`PhpException`] as its error.
     ///
     /// ```compile_fail
+    /// use std::sync::Mutex;
     /// use ripht::NativeFunction;
-    /// let function = NativeFunction::new("borrowed", ["name"], |name: &str| name);
+    /// static SAVED: Mutex<Option<&'static str>> = Mutex::new(None);
+    /// let function = NativeFunction::new("borrowed", ["name"], |name: &str| {
+    ///     *SAVED.lock().unwrap() = Some(name);
+    /// });
     /// ```
     pub fn new<S, const N: usize>(
         name: impl Into<String>,
@@ -142,20 +147,7 @@ impl NativeFunction {
 
         // SAFETY: the validated C strings and the full arginfo table live for
         // the process, with one return row and exactly count argument rows.
-        unsafe {
-            OwnedFunction::throwing(name, info, count, move |call| {
-                if call.num_args() < required || call.num_args() > count {
-                    return Err(PhpException::argument_count(
-                        if call.num_args() < required {
-                            required
-                        } else {
-                            count
-                        },
-                    ));
-                }
-                callback(call)
-            })
-        }
+        unsafe { OwnedFunction::throwing_parsed(name, info, count, move |call| callback(call)) }
     }
 }
 
@@ -177,6 +169,9 @@ fn identifier(name: &str) -> bool {
 
 impl App {
     /// Registers a PHP function for this application's engine.
+    ///
+    /// PHP retains the first function registration for the process. Clones of
+    /// the application share the original closures.
     pub fn function(self, function: NativeFunction) -> Result<Self, NativeFunctionError> {
         let mut app = self;
         if app
@@ -221,6 +216,9 @@ pub enum NativeFunctionError {
     /// The process already configured a different set of application functions.
     #[error("PHP already has a different application function registration in this process")]
     DifferentRegistration,
+    /// The selected host cannot run this application's Rust functions.
+    #[error("serve this app with a linked worker to run its Rust PHP functions")]
+    LinkedWorkerRequired,
     /// Creating the process-wide PHP registration failed.
     #[error("PHP could not register the application functions: {0}")]
     Engine(#[from] SapiError),
@@ -243,6 +241,9 @@ pub(crate) fn configure(
         .map_err(|_| NativeFunctionError::DifferentRegistration)?;
     if let Some(registration) = installed.as_ref() {
         let Registration::Installed(previous) = registration else {
+            if functions.is_empty() && worker_config.is_none() {
+                return Ok(());
+            }
             return Err(NativeFunctionError::DifferentRegistration);
         };
         if previous.len() == functions.len()
@@ -345,8 +346,14 @@ trait Argument {
 
     fn value<'frame>(value: &ZvalRef<'frame>) -> NativeResult<Self::Value<'frame>>;
 
-    fn read<'frame>(call: &'frame Call<'frame>, index: usize) -> NativeResult<Self::Value<'frame>> {
+    fn read<'frame>(call: &'frame Call<'frame>, index: usize) -> PhpResult<Self::Value<'frame>> {
         call.typed_arg(index, Self::value)
+            .map_err(|error| match error {
+                NativeError::InvalidUtf8 => {
+                    PhpException::argument_value(index, "must be valid UTF-8")
+                }
+                other => other.into(),
+            })
     }
 }
 
@@ -384,11 +391,11 @@ impl Argument for PhpValue {
         value.owned_value()
     }
 
-    fn read<'frame>(call: &'frame Call<'frame>, index: usize) -> NativeResult<Self> {
+    fn read<'frame>(call: &'frame Call<'frame>, index: usize) -> PhpResult<Self> {
         if index > call.num_args() as usize {
             return Ok(Self::Null);
         }
-        call.typed_arg(index, Self::value)
+        Ok(call.typed_arg(index, Self::value)?)
     }
 }
 
@@ -406,11 +413,11 @@ impl<A: Argument> Argument for Option<A> {
         A::value(value).map(Some)
     }
 
-    fn read<'frame>(call: &'frame Call<'frame>, index: usize) -> NativeResult<Self::Value<'frame>> {
-        if index > call.num_args() as usize {
+    fn read<'frame>(call: &'frame Call<'frame>, index: usize) -> PhpResult<Self::Value<'frame>> {
+        if index > call.num_args() as usize || call.arg_value(index)?.is_null() {
             return Ok(None);
         }
-        call.typed_arg(index, Self::value)
+        A::read(call, index).map(Some)
     }
 }
 

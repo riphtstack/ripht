@@ -812,3 +812,30 @@ mod host_control {
         assert_eq!(error.code(), "extension.duplicate_name");
     }
 }
+
+#[cfg(feature = "app")]
+#[test]
+fn a_failed_typed_registration_leaves_plain_apps_usable() -> Result<(), Box<dyn std::error::Error>>
+{
+    let project = tempfile::tempdir()?;
+    std::fs::write(project.path().join("composer.json"), "{}")?;
+    std::fs::create_dir(project.path().join("public"))?;
+    std::fs::write(
+        project.path().join("public/index.php"),
+        "<?php echo 'ready';",
+    )?;
+    let app = ripht::App::discover(project.path())?;
+    ripht::Engine::start()?;
+
+    let typed = app
+        .clone()
+        .function(ripht::NativeFunction::new("greeter_status", [], || {
+            "ready".to_owned()
+        })?)?;
+    assert!(matches!(
+        typed.get("/").send(),
+        Err(ripht::Error::Native(ripht::NativeFunctionError::Engine(_)))
+    ));
+    assert_eq!(app.get("/").send()?.body(), b"ready");
+    Ok(())
+}

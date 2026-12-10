@@ -779,6 +779,12 @@ unsafe extern "C" {
     pub fn ripht_sapi_execution_time_remaining(microseconds: *mut u64)
     -> c_int;
 
+    pub(super) fn ripht_parse_native_arguments(
+        execute_data: *mut c_void,
+        parameters: *const super::native::ArgInfo,
+        count: u32,
+    ) -> bool;
+
     /// Throws `TypeError` for argument `arg_num` of the active native:
     /// `…(): Argument #n ($name) must be of type <expected>, <given> given`.
     ///

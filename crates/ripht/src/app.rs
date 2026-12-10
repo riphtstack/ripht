@@ -104,10 +104,14 @@ impl App {
         self,
         environment: Environment,
         runtime: RuntimeIdentity,
-    ) -> Result<ApplicationPlan, PlanError> {
+    ) -> crate::Result<ApplicationPlan> {
+        #[cfg(feature = "native-functions")]
+        if !self.functions.is_empty() {
+            return Err(crate::NativeFunctionError::LinkedWorkerRequired.into());
+        }
         let plan = self.project.into_plan(environment, runtime);
         match self.config {
-            Some(config) => plan.with_config(config),
+            Some(config) => Ok(plan.with_config(config)?),
             None => Ok(plan),
         }
     }

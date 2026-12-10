@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.4.0-beta.1] - Unreleased
+
+- `NativeType::Void` declares a void return type. `ArgInfo::default_null` declares a nullable parameter with a null default.
+- `OwnedFunction::throwing_parsed` applies PHP's scalar argument and arity rules before calling Rust.
+
 ## [0.3.0-beta.1] - Unreleased
 
 Changes since `0.1.0-rc.9`.
