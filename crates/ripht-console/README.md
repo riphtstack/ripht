@@ -8,7 +8,7 @@ A command produces a value, and exactly one place turns that value into bytes: s
 
 ```toml
 [dependencies]
-ripht-console = "=0.3.0-beta.1"
+ripht-console = "=0.4.0-beta.1"
 ```
 
 API documentation: <https://docs.rs/ripht-console>.

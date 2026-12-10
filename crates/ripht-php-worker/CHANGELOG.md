@@ -1,6 +1,6 @@
 # Changelog
 
-## [0.3.0-beta.1] - Unreleased
+## [0.4.0-beta.1] - Unreleased
 
 Initial release of `ripht-php-worker`, the private bridge between a host and
 the PHP worker processes it spawns. The crate re-exports the framed wire

@@ -10,7 +10,7 @@ Most applications depend on [`ripht`](https://docs.rs/ripht), which re-exports t
 
 ```toml
 [dependencies]
-ripht-runtime-manifest = "=0.3.0-beta.1"
+ripht-runtime-manifest = "=0.4.0-beta.1"
 ```
 
 API documentation: <https://docs.rs/ripht-runtime-manifest>.

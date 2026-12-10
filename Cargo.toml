@@ -33,7 +33,7 @@ default-members = [
 resolver = "3"
 
 [workspace.package]
-version = "0.3.0-beta.1"
+version = "0.4.0-beta.1"
 edition = "2024"
 rust-version = "1.96"
 license = "MIT"
@@ -83,17 +83,17 @@ notify = "8.2.0"
 object = { version = "0.39", default-features = false, features = ["std", "read"] }
 percent-encoding = "2.3"
 processkit = { version = "3.3.1", default-features = false, features = ["process-control"] }
-ripht = { version = "=0.3.0-beta.1", path = "crates/ripht" }
-ripht-app = { version = "=0.3.0-beta.1", path = "crates/ripht-app" }
-ripht-host = { version = "=0.3.0-beta.1", path = "crates/ripht-host", default-features = false }
-ripht-terminal = { version = "=0.3.0-beta.1", path = "crates/ripht-terminal" }
-ripht-console = { version = "=0.3.0-beta.1", path = "crates/ripht-console" }
-ripht-php-ast = { version = "=0.3.0-beta.1", path = "crates/ripht-php-ast" }
-ripht-php-sapi = { version = "=0.3.0-beta.1", path = "crates/ripht-php-sapi", default-features = false, features = ["http"] }
-ripht-php-worker = { version = "=0.3.0-beta.1", path = "crates/ripht-php-worker" }
-ripht-php-protocol = { version = "=0.3.0-beta.1", path = "crates/ripht-php-protocol" }
-ripht-runtime-manifest = { version = "=0.3.0-beta.1", path = "crates/ripht-runtime-manifest" }
-ripht-build = { version = "=0.3.0-beta.1", path = "crates/ripht-build" }
+ripht = { version = "=0.4.0-beta.1", path = "crates/ripht" }
+ripht-app = { version = "=0.4.0-beta.1", path = "crates/ripht-app" }
+ripht-host = { version = "=0.4.0-beta.1", path = "crates/ripht-host", default-features = false }
+ripht-terminal = { version = "=0.4.0-beta.1", path = "crates/ripht-terminal" }
+ripht-console = { version = "=0.4.0-beta.1", path = "crates/ripht-console" }
+ripht-php-ast = { version = "=0.4.0-beta.1", path = "crates/ripht-php-ast" }
+ripht-php-sapi = { version = "=0.4.0-beta.1", path = "crates/ripht-php-sapi", default-features = false, features = ["http"] }
+ripht-php-worker = { version = "=0.4.0-beta.1", path = "crates/ripht-php-worker" }
+ripht-php-protocol = { version = "=0.4.0-beta.1", path = "crates/ripht-php-protocol" }
+ripht-runtime-manifest = { version = "=0.4.0-beta.1", path = "crates/ripht-runtime-manifest" }
+ripht-build = { version = "=0.4.0-beta.1", path = "crates/ripht-build" }
 rustix = { version = "1.1.6", default-features = false, features = ["process", "std"] }
 rayon = "1.12.0"
 serde = { version = "1", features = ["derive"] }
