@@ -121,6 +121,7 @@ fn an_invalid_checksum_leaves_the_default_and_project_pin_in_place() {
         "0".repeat(64),
         b"incomplete PHP download".to_vec(),
     );
+    drop(std::net::TcpStream::connect(server.url.strip_prefix("http://").unwrap()).unwrap());
     project.registry(&server);
     let failed = project.command(&["use", DOWNLOAD], false);
     assert_eq!(failed["error"]["code"], "php_download_failed");
@@ -264,13 +265,34 @@ impl Server {
                     .unwrap();
                 let mut reader = BufReader::new(&mut stream);
                 let mut request = String::new();
-                reader.read_line(&mut request).unwrap();
-                for line in reader.lines() {
-                    if line.unwrap().is_empty() {
-                        break;
+                match reader.read_line(&mut request) {
+                    Ok(0) => continue,
+                    Ok(_) => {}
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::WouldBlock
+                                | std::io::ErrorKind::TimedOut
+                                | std::io::ErrorKind::ConnectionReset
+                        ) =>
+                    {
+                        continue;
                     }
+                    Err(error) => panic!("{error}"),
                 }
-                let path = request.split_whitespace().nth(1).unwrap();
+                let Some(path) = request
+                    .strip_prefix("GET ")
+                    .and_then(|line| line.split_whitespace().next())
+                else {
+                    continue;
+                };
+                let headers_complete = reader
+                    .lines()
+                    .map_while(Result::ok)
+                    .any(|line| line.is_empty());
+                if !headers_complete {
+                    continue;
+                }
                 sent.lock().unwrap().push(path.to_owned());
                 let (status, body): (&str, &[u8]) = routes
                     .get(path)
