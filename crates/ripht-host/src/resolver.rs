@@ -1071,7 +1071,7 @@ impl ServeRequest {
     }
 
     /// Sets the combined `Accept-Encoding` field value.
-    pub fn with_accept_encoding(mut self, accept_encoding: impl Into<String>) -> Self {
+    pub fn accept_encoding(mut self, accept_encoding: impl Into<String>) -> Self {
         self.accept_encoding = accept_encoding.into();
         self
     }
@@ -1667,7 +1667,7 @@ mod tests {
 
         let ServePlan::StaticFile(plan) = fixture
             .resolver
-            .resolve(&ServeRequest::get("/assets/app.css").with_accept_encoding("gzip, br;q=1"))
+            .resolve(&ServeRequest::get("/assets/app.css").accept_encoding("gzip, br;q=1"))
         else {
             panic!("expected static file");
         };
@@ -1683,7 +1683,7 @@ mod tests {
 
         for (coding, suffix) in [("gzip", "gz"), ("zstd", "zst")] {
             let request = ServeRequest::get("/assets/app.css")
-                .with_accept_encoding(format!("{coding}, identity;q=0"));
+                .accept_encoding(format!("{coding}, identity;q=0"));
             let ServePlan::StaticFile(plan) = fixture.resolver.resolve(&request) else {
                 panic!("expected {coding} representation");
             };
@@ -1699,7 +1699,7 @@ mod tests {
 
         for suffix in ["gz", "zst"] {
             let request = ServeRequest::get("/assets/app.css")
-                .with_accept_encoding(format!("{suffix}, identity;q=0"));
+                .accept_encoding(format!("{suffix}, identity;q=0"));
 
             assert_eq!(fixture.resolver.resolve(&request), ServePlan::NotAcceptable);
         }
@@ -1710,7 +1710,7 @@ mod tests {
         let fixture = Fixture::front_controller();
         fs::remove_file(fixture._temp.path().join("public/assets/app.css.gz"))
             .expect("remove gzip variant");
-        let request = ServeRequest::get("/assets/app.css").with_accept_encoding("gzip");
+        let request = ServeRequest::get("/assets/app.css").accept_encoding("gzip");
         let ServePlan::StaticFile(plan) = fixture.resolver.resolve(&request) else {
             panic!("expected identity representation");
         };
@@ -1722,8 +1722,7 @@ mod tests {
     fn implicit_identity_wins_over_lower_quality_encoding() {
         let fixture = Fixture::front_controller();
 
-        let request =
-            ServeRequest::get("/assets/app.css").with_accept_encoding("gzip;q=0.9, br;q=0.4");
+        let request = ServeRequest::get("/assets/app.css").accept_encoding("gzip;q=0.9, br;q=0.4");
         let ServePlan::StaticFile(plan) = fixture.resolver.resolve(&request) else {
             panic!("expected static file");
         };
@@ -1736,7 +1735,7 @@ mod tests {
         let fixture = Fixture::front_controller();
 
         for value in ["br;q=0", "br;q=0.5, identity;q=0.8", ""] {
-            let request = ServeRequest::get("/assets/app.css").with_accept_encoding(value);
+            let request = ServeRequest::get("/assets/app.css").accept_encoding(value);
             let ServePlan::StaticFile(plan) = fixture.resolver.resolve(&request) else {
                 panic!("expected identity static file for {value:?}");
             };
@@ -1748,8 +1747,7 @@ mod tests {
     #[test]
     fn wildcard_selects_available_encoding_and_can_exclude_identity() {
         let fixture = Fixture::front_controller();
-        let request =
-            ServeRequest::get("/assets/app.css").with_accept_encoding("*;q=0.7, identity;q=0");
+        let request = ServeRequest::get("/assets/app.css").accept_encoding("*;q=0.7, identity;q=0");
         let ServePlan::StaticFile(plan) = fixture.resolver.resolve(&request) else {
             panic!("expected encoded static file");
         };
@@ -1758,7 +1756,7 @@ mod tests {
         assert_eq!(
             fixture
                 .resolver
-                .resolve(&ServeRequest::get("/assets/app.css").with_accept_encoding("*;q=0")),
+                .resolve(&ServeRequest::get("/assets/app.css").accept_encoding("*;q=0")),
             ServePlan::NotAcceptable
         );
     }

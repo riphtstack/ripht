@@ -4,7 +4,7 @@
 
 use std::path::PathBuf;
 
-use ripht_php_sapi::{RiphtSapi, WebRequest};
+use ripht_php_sapi::{Engine, WebRequest};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -15,29 +15,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let reqs = [
         (
-            WebRequest::get().with_uri("/?action=readwrite"),
+            WebRequest::get().uri("/?action=readwrite"),
             "Read/Write cycle:",
         ),
         (
-            WebRequest::get().with_uri("/?action=many_files&count=20"),
+            WebRequest::get().uri("/?action=many_files&count=20"),
             "Multiple files:",
         ),
         (
-            WebRequest::get().with_uri("/?action=large_file&size=512"),
+            WebRequest::get().uri("/?action=large_file&size=512"),
             "Large file (512KB):",
         ),
         (
-            WebRequest::get().with_uri("/?action=sqlite&rows=500"),
+            WebRequest::get().uri("/?action=sqlite&rows=500"),
             "SQLite (500 rows):",
         ),
     ];
 
     for (req, msg) in reqs {
         let ctx = req.build(&script)?;
-        let result = RiphtSapi::execute(ctx)?;
+        let result = Engine::execute(ctx)?;
 
         println!("{msg}");
-        println!("{}\n", result.body_string());
+        println!("{}\n", result.text());
     }
 
     Ok(())

@@ -15,7 +15,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use ripht_php_sapi::{
-    AbortReason, ExecutionOptions, ResponseHeader, ResponseSink, RiphtSapi,
+    AbortReason, Engine, ExecutionOptions, ResponseHeader, ResponseSink,
     SinkResult, WebRequest,
 };
 
@@ -72,12 +72,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // A generous deadline: this request completes well inside it, and the
     // report shows a clean run.
     let ctx = WebRequest::get().build(script("sink_events.php"))?;
-    let report = RiphtSapi::execute_with_sink_and_options(
+    let report = Engine::execute_with_sink_and_options(
         ctx,
         PrintingSink::default(),
-        ExecutionOptions::with_deadline(
-            Instant::now() + Duration::from_secs(30),
-        ),
+        ExecutionOptions::default()
+            .deadline(Instant::now() + Duration::from_secs(30)),
     )?;
 
     println!(

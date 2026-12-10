@@ -14,7 +14,7 @@ use std::os::raw::c_void;
 use ripht_php_sapi::native::{
     ArgInfo, Function, NativeType, PhpValue, ReturnValue,
 };
-use ripht_php_sapi::{CliRequest, RiphtSapi, SapiConfig, native};
+use ripht_php_sapi::{CliRequest, Engine, SapiConfig, native};
 
 unsafe extern "C" fn zif_ripht_disabled_probe(
     execute_data: *mut c_void,
@@ -57,7 +57,7 @@ fn a_disabled_native_is_skipped_and_the_engine_starts() {
     )
     .expect("configure must precede the first start() in this binary");
 
-    let result = RiphtSapi::execute_cli(
+    let result = Engine::execute_cli(
         CliRequest::new().build_inline(
             b"echo (int) function_exists('ripht_disabled_probe'), \
               (int) function_exists('fastcgi_finish_request');"

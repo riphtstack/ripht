@@ -52,7 +52,7 @@ mod private_php_worker {
     use std::fmt;
 
     use super::DemoInit;
-    use ripht_php_sapi::{RiphtSapi, SapiConfig, SapiError};
+    use ripht_php_sapi::{Engine, SapiConfig, SapiError};
     use ripht_php_worker::{
         PhpWorker, WorkerEngine, WorkerRuntimeIdentity, WorkerRuntimeIdentityError,
         trace_observer_requested,
@@ -99,7 +99,7 @@ mod private_php_worker {
     }
 
     pub(super) fn run() -> Result<(), Box<dyn std::error::Error>> {
-        RiphtSapi::configure(
+        Engine::configure(
             SapiConfig::new()
                 .sapi_name("embed")
                 .function_tracing(trace_observer_requested()),
@@ -107,7 +107,7 @@ mod private_php_worker {
         // The bootstrap owns engine startup, so a worker that cannot start its
         // engine never announces itself ready.
         PhpWorker::new(|_init: DemoInit| {
-            RiphtSapi::start()?;
+            Engine::start()?;
             Ok::<_, BootstrapError>(WorkerEngine::new(WorkerRuntimeIdentity::try_new(
                 "fixture:php-host",
                 "fixture",

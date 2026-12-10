@@ -19,7 +19,7 @@ pub use selection::PhpSelection;
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum ConfigKey {
     /// The public directory below the selected application root.
-    Public,
+    PublicRoot,
     /// The PHP front controller below the public directory.
     FrontController,
     /// The runtime bundle directory.
@@ -331,24 +331,13 @@ impl RiphtConfig {
     }
 
     /// Returns the public directory relative to the application root.
-    pub fn public(&self) -> &Path {
+    pub fn public_root(&self) -> &Path {
         &self.public.value
     }
 
     /// Returns the front controller relative to the application root.
     pub fn front_controller(&self) -> &Path {
         &self.front_controller.value
-    }
-
-    /// Returns the front controller relative to the public directory.
-    pub fn entry_script(&self) -> &Path {
-        if self.public.value == Path::new(".") {
-            return &self.front_controller.value;
-        }
-        self.front_controller
-            .value
-            .strip_prefix(&self.public.value)
-            .expect("validated front controller is inside public")
     }
 
     /// Returns the runtime store relative to its source directory, or absolute.
@@ -379,7 +368,7 @@ impl RiphtConfig {
     /// Returns the winning source and overridden-source history for one setting.
     pub fn origin(&self, key: ConfigKey) -> &ConfigOrigin {
         match key {
-            ConfigKey::Public => &self.public.origin,
+            ConfigKey::PublicRoot => &self.public.origin,
             ConfigKey::FrontController => &self.front_controller.origin,
             ConfigKey::RuntimeStore => &self.runtime_store.origin,
             ConfigKey::PhpBuild => &self.php_build.origin,
@@ -392,7 +381,7 @@ impl RiphtConfig {
 
     /// Serializes only portable setting values, without roots or source metadata.
     pub fn to_toml_string(&self) -> Result<String, ConfigError> {
-        let public = portable_path(&self.public.value, ConfigKey::Public)?;
+        let public = portable_path(&self.public.value, ConfigKey::PublicRoot)?;
         let front_controller =
             portable_path(&self.front_controller.value, ConfigKey::FrontController)?;
         let runtime_store = portable_path(&self.runtime_store.value, ConfigKey::RuntimeStore)?;
@@ -469,7 +458,7 @@ impl ConfigBuilder {
     }
 
     /// Supplies the highest-precedence Rust settings.
-    pub fn builder(mut self, overrides: ConfigOverrides) -> Self {
+    pub fn overrides(mut self, overrides: ConfigOverrides) -> Self {
         self.builder = overrides;
         self
     }
@@ -613,7 +602,7 @@ impl Settings {
 
             let site = ConfigSourceSite::new(ConfigSource::Environment);
             match key {
-                ConfigKey::Public => self.set_public(PathBuf::from(value), site)?,
+                ConfigKey::PublicRoot => self.set_public(PathBuf::from(value), site)?,
                 ConfigKey::FrontController => {
                     self.set_front_controller(PathBuf::from(value), site)?
                 }
@@ -685,7 +674,7 @@ impl Settings {
 
     fn set_public(&mut self, value: PathBuf, site: ConfigSourceSite) -> Result<(), ConfigError> {
         if !valid_relative_path(&value) {
-            return Err(invalid(ConfigKey::Public, &site));
+            return Err(invalid(ConfigKey::PublicRoot, &site));
         }
         let value = normalized_relative_path(&value);
         if self.front_controller.origin.winner.source == ConfigSource::Default {
@@ -848,7 +837,7 @@ fn parse_section(
         }
 
         let key = match (section, name) {
-            ("app", "public") => ConfigKey::Public,
+            ("app", "public") => ConfigKey::PublicRoot,
             ("app", "front_controller") => ConfigKey::FrontController,
             ("runtime", "store") => ConfigKey::RuntimeStore,
             ("php", "build") => ConfigKey::PhpBuild,
@@ -863,7 +852,9 @@ fn parse_section(
         };
         let source = ConfigSourceSite::file(path, location);
         let value = match key {
-            ConfigKey::Public => FileValue::Public(PathBuf::from(string_item(item, key, &source)?)),
+            ConfigKey::PublicRoot => {
+                FileValue::Public(PathBuf::from(string_item(item, key, &source)?))
+            }
             ConfigKey::FrontController => {
                 FileValue::FrontController(PathBuf::from(string_item(item, key, &source)?))
             }
@@ -982,7 +973,7 @@ fn os_string(
 
 fn environment_key(name: &OsStr) -> Option<ConfigKey> {
     match name.to_str()? {
-        "RIPHT_APP_PUBLIC" => Some(ConfigKey::Public),
+        "RIPHT_APP_PUBLIC" => Some(ConfigKey::PublicRoot),
         "RIPHT_APP_FRONT_CONTROLLER" => Some(ConfigKey::FrontController),
         "RIPHT_RUNTIME_STORE" => Some(ConfigKey::RuntimeStore),
         "RIPHT_SERVE_ADDRESS" => Some(ConfigKey::Address),

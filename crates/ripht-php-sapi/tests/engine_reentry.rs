@@ -15,7 +15,7 @@ use ripht_php_sapi::native::{
     ArgInfo, Function, NativeType, PhpValue, ReturnValue,
 };
 use ripht_php_sapi::{
-    ExecutionError, ExecutionHooks, RiphtSapi, SapiError, WebRequest, native,
+    Engine, ExecutionError, ExecutionHooks, SapiError, WebRequest, native,
 };
 
 static STARTUP_START: Mutex<Option<String>> = Mutex::new(None);
@@ -36,7 +36,7 @@ fn describe<T>(result: Result<T, impl std::fmt::Debug>) -> String {
 }
 
 extern "C" fn start_from_startup() {
-    *STARTUP_START.lock().unwrap() = Some(describe(RiphtSapi::start()));
+    *STARTUP_START.lock().unwrap() = Some(describe(Engine::start()));
 }
 
 unsafe extern "C" fn zif_ripht_reenter(
@@ -47,7 +47,7 @@ unsafe extern "C" fn zif_ripht_reenter(
     // `invoke` contains every panic.
     let _ = unsafe {
         native::invoke(execute_data, return_value, PhpValue::Null, |_| {
-            let nested = RiphtSapi::execute(
+            let nested = Engine::execute(
                 WebRequest::get()
                     .build(hello())
                     .unwrap(),
@@ -78,14 +78,14 @@ struct ReentersFromHooks;
 impl ExecutionHooks for ReentersFromHooks {
     fn on_request_started(&mut self) {
         let mut results = HOOK_RESULTS.lock().unwrap();
-        results.push(describe(RiphtSapi::execute(
+        results.push(describe(Engine::execute(
             WebRequest::get()
                 .build(hello())
                 .unwrap(),
         )));
-        results.push(describe(RiphtSapi::start()));
-        RiphtSapi::shutdown();
-        results.push(RiphtSapi::is_initialized().to_string());
+        results.push(describe(Engine::start()));
+        Engine::shutdown();
+        results.push(Engine::is_initialized().to_string());
     }
 }
 
@@ -95,7 +95,7 @@ fn engine_calls_from_inside_an_engine_call_are_refused() {
         .expect("startup hook before start");
     native::configure(ripht_php_sapi::SapiConfig::new(), functions())
         .expect("natives before start");
-    RiphtSapi::start().expect("the engine starts");
+    Engine::start().expect("the engine starts");
     assert_eq!(
         STARTUP_START
             .lock()
@@ -105,7 +105,7 @@ fn engine_calls_from_inside_an_engine_call_are_refused() {
         "start() from a startup hook"
     );
 
-    let hooked = RiphtSapi::execute_with_hooks(
+    let hooked = Engine::execute_with_hooks(
         WebRequest::get()
             .build(hello())
             .unwrap(),
@@ -114,10 +114,10 @@ fn engine_calls_from_inside_an_engine_call_are_refused() {
     .expect("the outer request completes");
     assert!(
         hooked
-            .body_string()
+            .text()
             .contains("Hello"),
         "{}",
-        hooked.body_string()
+        hooked.text()
     );
     assert_eq!(
         *HOOK_RESULTS.lock().unwrap(),
@@ -136,26 +136,22 @@ fn engine_calls_from_inside_an_engine_call_are_refused() {
         .path()
         .join("reenter.php");
     std::fs::write(&script, "<?php echo ripht_reenter();").unwrap();
-    let from_native = RiphtSapi::execute(
+    let from_native = Engine::execute(
         WebRequest::get()
             .build(&script)
             .unwrap(),
     )
     .expect("the outer request completes");
     assert_eq!(
-        from_native.body_string(),
+        from_native.text(),
         format!("{:?}", ExecutionError::ReentrantCall)
     );
 
-    let after = RiphtSapi::execute(
+    let after = Engine::execute(
         WebRequest::get()
             .build(hello())
             .unwrap(),
     )
     .expect("the engine still serves");
-    assert!(
-        after
-            .body_string()
-            .contains("Hello")
-    );
+    assert!(after.text().contains("Hello"));
 }

@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ripht_php_sapi::{
-    AbortReason, ExecutionControl, ExecutionOptions, ExecutionReport,
-    ResponseHeader, ResponseSink, RiphtSapi, SinkResult, WebRequest,
+    AbortReason, Engine, ExecutionControl, ExecutionOptions, ExecutionReport,
+    ResponseHeader, ResponseSink, SinkResult, WebRequest,
 };
 use serde_json::Value;
 
@@ -272,8 +272,7 @@ fn execute_with_resiliency_sink(
         Arc::clone(&control),
         scenario.execution,
     );
-    let execution =
-        RiphtSapi::execute_with_sink_and_options(ctx, sink, options);
+    let execution = Engine::execute_with_sink_and_options(ctx, sink, options);
 
     match execution {
         Ok(report) => report_runtime(
@@ -302,7 +301,7 @@ fn build_request(
     let mut request = WebRequest::get();
 
     for sidecar in sidecars {
-        request = request.with_env(sidecar.env_name, sidecar.path_string());
+        request = request.env(sidecar.env_name, sidecar.path_string());
     }
 
     request
@@ -317,10 +316,11 @@ fn options_for_execution(
     match execution {
         ResiliencyExecution::DeadlinePreDelivery
         | ResiliencyExecution::DeadlineShutdownCleanup => {
-            ExecutionOptions::with_control(control)
+            ExecutionOptions::default()
+                .control(control)
                 .deadline(Instant::now() - Duration::from_secs(1))
         }
-        _ => ExecutionOptions::with_control(control),
+        _ => ExecutionOptions::default().control(control),
     }
 }
 

@@ -38,14 +38,14 @@ pub struct ProcessEventOptions {
 impl ProcessEventOptions {
     /// Chooses whether the waiter observes interrupt requests.
     #[must_use]
-    pub const fn with_interrupt(mut self, observe: bool) -> Self {
+    pub const fn interrupt(mut self, observe: bool) -> Self {
         self.interrupt = observe;
         self
     }
 
     /// Chooses whether the waiter observes graceful termination requests.
     #[must_use]
-    pub const fn with_terminate(mut self, observe: bool) -> Self {
+    pub const fn terminate(mut self, observe: bool) -> Self {
         self.terminate = observe;
         self
     }
@@ -560,8 +560,8 @@ impl ProcessEventWait {
         Self::after_fork(
             wake,
             ProcessEventOptions::default()
-                .with_interrupt(false)
-                .with_terminate(false),
+                .interrupt(false)
+                .terminate(false),
         )
     }
 
@@ -965,16 +965,8 @@ mod tests {
 
         assert!(options.observes(ObservedSignal::Interrupt));
         assert!(options.observes(ObservedSignal::Terminate));
-        assert!(
-            !options
-                .with_interrupt(false)
-                .observes(ObservedSignal::Interrupt)
-        );
-        assert!(
-            !options
-                .with_terminate(false)
-                .observes(ObservedSignal::Terminate)
-        );
+        assert!(!options.interrupt(false).observes(ObservedSignal::Interrupt));
+        assert!(!options.terminate(false).observes(ObservedSignal::Terminate));
     }
 
     #[test]
@@ -1142,8 +1134,8 @@ mod tests {
         let mut waiter = ProcessEventWait::after_fork(
             receiver,
             ProcessEventOptions::default()
-                .with_interrupt(false)
-                .with_terminate(false),
+                .interrupt(false)
+                .terminate(false),
         )
         .expect("claim bounded wake receiver");
         let deadline = Instant::now()

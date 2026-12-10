@@ -11,8 +11,7 @@
 use std::path::PathBuf;
 
 use ripht_php_sapi::{
-    AbortReason, ResponseHeader, ResponseSink, RiphtSapi, SinkResult,
-    WebRequest,
+    AbortReason, Engine, ResponseHeader, ResponseSink, SinkResult, WebRequest,
 };
 
 /// Collects the body and reports when the response finished.
@@ -62,7 +61,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/php_scripts/early_finish_demo.php");
 
-    let report = RiphtSapi::execute_with_sink(
+    let report = Engine::execute_with_sink(
         WebRequest::get().build(script)?,
         EarlySink::default(),
     )?;

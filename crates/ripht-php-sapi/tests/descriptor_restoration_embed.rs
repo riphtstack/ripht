@@ -104,7 +104,7 @@ fn execute_cli(path: impl AsRef<Path>) -> ExecutionResult {
         .build(path)
         .expect("build failed");
 
-    RiphtSapi::execute(request).expect("execute failed")
+    Engine::execute(request).expect("execute failed")
 }
 
 fn assert_table_unchanged(expected: &BTreeSet<i32>, after: &str) {
@@ -299,7 +299,7 @@ fn cli_family_sapi_child_case() {
 
     assert!(matches!(sapi_name.as_str(), "cli" | "micro"));
     let standard_identity = ProcessStandardIdentity::capture();
-    RiphtSapi::configure(SapiConfig::new().sapi_name(sapi_name.clone()))
+    Engine::configure(SapiConfig::new().sapi_name(sapi_name.clone()))
         .expect("configure must precede the first start() in this process");
 
     let path = script("descriptor_plain.php");
@@ -308,7 +308,7 @@ fn cli_family_sapi_child_case() {
     // open, then duplicates them. Prove both halves: the direct handles survive
     // the warmup, and later duplicate-backed requests leave the table flat.
     let warmup = execute_cli(&path);
-    assert_eq!(warmup.body_string(), "plain");
+    assert_eq!(warmup.text(), "plain");
 
     standard_identity.assert_unchanged("the direct-handle request");
     write_output_markers(STDOUT_WARMUP_MARKER, STDERR_WARMUP_MARKER);
@@ -316,7 +316,7 @@ fn cli_family_sapi_child_case() {
     let booted = census();
     for round in 1..=REQUESTS {
         let result = execute_cli(&path);
-        assert_eq!(result.status_code(), 200, "request {round} failed");
+        assert_eq!(result.status(), 200, "request {round} failed");
     }
     assert_table_unchanged(
         &booted,
@@ -372,17 +372,17 @@ fn serving_sapi_releases_only_invocation_owned_descriptors_case() {
     assert_cli_family_sapi_ownership("cli");
     assert_cli_family_sapi_ownership("micro");
 
-    RiphtSapi::configure(SapiConfig::new().sapi_name("embed"))
+    Engine::configure(SapiConfig::new().sapi_name("embed"))
         .expect("configure must precede the first start() in this binary");
 
     // Boot the engine before the baseline census: the descriptors PHP opens at
     // module startup belong to the booted table, not to the requests below.
-    RiphtSapi::start().expect("engine failed to start");
+    Engine::start().expect("engine failed to start");
     let booted = census();
 
     for round in 1..=REQUESTS {
         let result = execute_cli(script("descriptor_plain.php"));
-        assert_eq!(result.status_code(), 200, "request {round} failed");
+        assert_eq!(result.status(), 200, "request {round} failed");
     }
     assert_table_unchanged(&booted, "200 ordinary requests");
 
@@ -390,7 +390,7 @@ fn serving_sapi_releases_only_invocation_owned_descriptors_case() {
     let request = CliRequest::new()
         .build(script("sink_events.php"))
         .expect("build failed");
-    let duplicate_registration = RiphtSapi::execute_with_hooks(
+    let duplicate_registration = Engine::execute_with_hooks(
         request,
         DuplicateRegistrationHooks::new(Arc::clone(
             &duplicate_registration_attempted,
@@ -402,7 +402,7 @@ fn serving_sapi_releases_only_invocation_owned_descriptors_case() {
     assert_table_unchanged(&booted, "rejected duplicate stdio constants");
 
     let closed = execute_cli(script("descriptor_closes_std.php"));
-    assert_eq!(closed.body_string(), "closed");
+    assert_eq!(closed.text(), "closed");
     assert_table_unchanged(&booted, "a script closed its standard streams");
 
     for (fd, name) in [(0, "stdin"), (1, "stdout"), (2, "stderr")] {
@@ -412,7 +412,7 @@ fn serving_sapi_releases_only_invocation_owned_descriptors_case() {
     }
 
     let own_file = execute_cli(script("descriptor_own_file.php"));
-    assert_eq!(own_file.body_string(), "own-file-ok");
+    assert_eq!(own_file.text(), "own-file-ok");
     assert_table_unchanged(&booted, "a request left its own file open");
 
     // cURL requests a FILE* from STDOUT. Linux adds a filter first so PHP must
@@ -427,7 +427,7 @@ fn serving_sapi_releases_only_invocation_owned_descriptors_case() {
     assert_eq!(file_cast.exit_status(), 0);
     assert_eq!(
         file_cast
-            .body_string()
+            .text()
             .to_ascii_lowercase(),
         "file-cast-ok"
     );
@@ -438,11 +438,11 @@ fn serving_sapi_releases_only_invocation_owned_descriptors_case() {
     assert_table_unchanged(&booted, "a request called exit(3)");
 
     let request = CliRequest::new()
-        .with_ini("memory_limit", "8M")
+        .ini("memory_limit", "8M")
         .build(script("descriptor_fatal.php"))
         .expect("build failed");
-    let fatal = RiphtSapi::execute(request).expect("fatal execution failed");
-    assert_eq!(fatal.status_code(), 200);
+    let fatal = Engine::execute(request).expect("fatal execution failed");
+    assert_eq!(fatal.status(), 200);
     assert_ne!(fatal.exit_status(), 0);
     assert_table_unchanged(&booted, "a contained fatal bailout");
 
@@ -450,10 +450,10 @@ fn serving_sapi_releases_only_invocation_owned_descriptors_case() {
     let request = WebRequest::get()
         .build(script("sink_events.php"))
         .expect("build failed");
-    let cancelled = RiphtSapi::execute_with_sink_and_options(
+    let cancelled = Engine::execute_with_sink_and_options(
         request,
         StoppingSink::new(DeliveryStop::Cancel, Arc::clone(&control)),
-        ExecutionOptions::with_control(control),
+        ExecutionOptions::default().control(control),
     )
     .expect("cancelled execution failed");
     assert!(cancelled.aborted);
@@ -464,10 +464,10 @@ fn serving_sapi_releases_only_invocation_owned_descriptors_case() {
     let request = WebRequest::get()
         .build(script("sink_events.php"))
         .expect("build failed");
-    let self_closed = RiphtSapi::execute_with_sink_and_options(
+    let self_closed = Engine::execute_with_sink_and_options(
         request,
         StoppingSink::new(DeliveryStop::ClientClose, Arc::clone(&control)),
-        ExecutionOptions::with_control(control),
+        ExecutionOptions::default().control(control),
     )
     .expect("client-closed execution failed");
     assert!(self_closed.client_closed);
@@ -475,7 +475,7 @@ fn serving_sapi_releases_only_invocation_owned_descriptors_case() {
     assert_table_unchanged(&booted, "the sink reported a closed client");
 
     let recovered = execute_cli(script("descriptor_plain.php"));
-    assert_eq!(recovered.body_string(), "plain");
+    assert_eq!(recovered.text(), "plain");
     assert_table_unchanged(&booted, "the recovery request");
 }
 

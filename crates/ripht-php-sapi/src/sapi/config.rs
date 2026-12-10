@@ -3,8 +3,8 @@
 //! [`SapiConfig`] is a builder for the values PHP reads once at module
 //! startup: the SAPI name (`php_sapi_name()`), pretty name, `SERVER_SOFTWARE`,
 //! module-level INI entries, and `php.ini` discovery behavior. Apply it via
-//! [`super::RiphtSapi::configure`] before the first explicit
-//! [`super::RiphtSapi::start`], executor acquisition, or execution. The
+//! [`super::Engine::configure`] before the first explicit
+//! [`super::Engine::start`], executor acquisition, or execution. The
 //! defaults below are live at module startup.
 
 use std::collections::HashSet;
@@ -89,7 +89,7 @@ pub fn validate_ini_directive(
 /// SAPI identity and PHP startup configuration.
 ///
 /// Apply before the first start or execution call via
-/// [`super::RiphtSapi::configure()`]. Everything here is read once at
+/// [`super::Engine::configure()`]. Everything here is read once at
 /// engine startup; INI entries are parsed at the end of module startup
 /// and override any discovered `php.ini`. Omitting configuration keeps
 /// the defaults below.
@@ -125,9 +125,9 @@ pub fn validate_ini_directive(
 /// # Examples
 ///
 /// ```no_run
-/// use ripht_php_sapi::{RiphtSapi, SapiConfig};
+/// use ripht_php_sapi::{Engine, SapiConfig};
 ///
-/// RiphtSapi::configure(
+/// Engine::configure(
 ///     SapiConfig::new()
 ///         .sapi_name("embed")
 ///         .ini_entry("memory_limit", "256M")
@@ -366,12 +366,12 @@ impl SapiConfig {
 
     /// Registers the per-function tracer when the engine starts.
     ///
-    /// Must be set before the first explicit [`RiphtSapi::start`], executor
+    /// Must be set before the first explicit [`Engine::start`], executor
     /// acquisition, or execution, because each consumes the module MINIT
     /// registration window inside `php_module_startup`. A process that starts
     /// without it cannot gain it later.
     ///
-    /// [`RiphtSapi::start`]: crate::RiphtSapi::start
+    /// [`Engine::start`]: crate::Engine::start
     #[must_use]
     pub fn function_tracing(mut self, enabled: bool) -> Self {
         self.function_tracing = enabled;
@@ -479,7 +479,7 @@ impl SapiConfig {
     /// `php_ini_path_override`, and `executable_location` pointers for the
     /// lifetime of the process, so the resolved buffers are intentionally
     /// leaked (`Box::leak`) rather than owned. Call this exactly once, from the
-    /// one-time engine init in [`super::RiphtSapi`]; repeated calls leak
+    /// one-time engine init in [`super::Engine`]; repeated calls leak
     /// additional memory.
     pub(crate) fn resolve(self) -> Result<ResolvedConfig, SapiError> {
         fn leak_null_terminated(s: String) -> &'static [u8] {
@@ -655,7 +655,7 @@ impl SapiConfig {
 /// which `php_module_startup` discards; catching it here keeps that silent
 /// loss from ever reaching the engine. Collisions with names PHP or another
 /// extension registers cannot be known until startup, where
-/// [`super::RiphtSapi`] verifies the table instead.
+/// [`super::Engine`] verifies the table instead.
 fn reject_duplicate_native_names(
     entries: &[zend_function_entry],
 ) -> Result<(), SapiError> {

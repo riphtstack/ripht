@@ -18,7 +18,7 @@ use ripht_php_sapi::native::{
     ArgInfo, Function, NativeType, PhpValue, ReturnValue,
 };
 use ripht_php_sapi::{
-    ExecutionError, RiphtSapi, SapiConfig, SapiError, WebRequest, native,
+    Engine, ExecutionError, SapiConfig, SapiError, WebRequest, native,
 };
 
 /// Set by the parking native once it holds the engine.
@@ -136,13 +136,13 @@ fn engine_rejects_overlap_and_recovers_on_its_carrier() {
             )
             .expect("configure should precede the first start");
 
-            RiphtSapi::start().expect("engine should initialize");
+            Engine::start().expect("engine should initialize");
             let exec = WebRequest::get()
                 .build(php_script_path("hello.php"))
                 .expect("failed to build WebRequest");
-            let result = RiphtSapi::execute(exec)
+            let result = Engine::execute(exec)
                 .expect("first carrier request should succeed");
-            assert!(result.body_string().contains("Hello"));
+            assert!(result.text().contains("Hello"));
 
             carrier_ready_tx
                 .send(())
@@ -151,39 +151,39 @@ fn engine_rejects_overlap_and_recovers_on_its_carrier() {
             let exec = WebRequest::get()
                 .build(php_script_path("engine_occupancy.php"))
                 .expect("failed to build parking request");
-            let parked = RiphtSapi::execute(exec)
+            let parked = Engine::execute(exec)
                 .expect("parking request should complete");
-            assert!(parked.body_string().contains("parked"));
+            assert!(parked.text().contains("parked"));
 
             let exec = WebRequest::get()
                 .build(php_script_path("stack_probe.php"))
                 .expect("failed to build stack probe request");
-            let result = RiphtSapi::execute(exec)
+            let result = Engine::execute(exec)
                 .expect("stack probe should complete as a PHP-level failure");
             assert!(
-                !result.body_string().contains("unreachable"),
+                !result.text().contains("unreachable"),
                 "unbounded recursion must not run to completion"
             );
             assert!(
-                result.exit_status() != 0 || result.status_code() >= 500,
+                result.exit_status() != 0 || result.status() >= 500,
                 "stack probe should surface a PHP failure, got exit={} status={}",
                 result.exit_status(),
-                result.status_code()
+                result.status()
             );
 
             let exec = WebRequest::get()
                 .build(php_script_path("hello.php"))
                 .expect("failed to build recovery WebRequest");
-            let result = RiphtSapi::execute(exec)
+            let result = Engine::execute(exec)
                 .expect("execute after the overlap probe should succeed");
-            assert!(result.body_string().contains("Hello"));
+            assert!(result.text().contains("Hello"));
 
-            let executor = RiphtSapi::executor()
+            let executor = Engine::executor()
                 .expect("executor should be available before shutdown");
 
-            RiphtSapi::shutdown();
+            Engine::shutdown();
             assert!(
-                !RiphtSapi::is_initialized(),
+                !Engine::is_initialized(),
                 "is_initialized should be false after shutdown"
             );
 
@@ -198,13 +198,13 @@ fn engine_rejects_overlap_and_recovers_on_its_carrier() {
                 "execute after shutdown should fail with ShutDown, got {error:?}"
             );
 
-            let error = RiphtSapi::start().expect_err("start after shutdown should fail");
+            let error = Engine::start().expect_err("start after shutdown should fail");
             assert!(
                 matches!(error, SapiError::ShutDown),
                 "start after shutdown should fail with ShutDown, got {error:?}"
             );
 
-            RiphtSapi::shutdown();
+            Engine::shutdown();
         })
         .expect("failed to spawn the engine carrier");
 
@@ -221,7 +221,7 @@ fn engine_rejects_overlap_and_recovers_on_its_carrier() {
         "carrier should have parked inside the engine"
     );
 
-    let foreign_start = RiphtSapi::start().err();
+    let foreign_start = Engine::start().err();
     assert!(
         matches!(foreign_start, Some(SapiError::WrongThread)),
         "start while the carrier is inside the engine should fail with \

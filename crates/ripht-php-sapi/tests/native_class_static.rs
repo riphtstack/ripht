@@ -13,7 +13,7 @@ use ripht_php_sapi::native::{
     ArgInfo, Class, Function, NativeType, PhpException, PhpValue, ReturnValue,
     ZvalRef,
 };
-use ripht_php_sapi::{CliRequest, RiphtSapi, SapiConfig, SapiError, native};
+use ripht_php_sapi::{CliRequest, Engine, SapiConfig, SapiError, native};
 
 /// Slots held per key. In a real host this lives in the host process and is
 /// shared by every worker.
@@ -127,18 +127,18 @@ fn php_calls_static_methods_on_a_class_the_host_registered() {
         native::configure_classes(&CLASSES),
         Err(SapiError::AlreadyConfigured)
     ));
-    RiphtSapi::configure(SapiConfig::new())
+    Engine::configure(SapiConfig::new())
         .expect("configure before the first start");
 
     let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/php_scripts/native_class_static.php");
-    let result = RiphtSapi::execute(
+    let result = Engine::execute(
         CliRequest::new()
             .build(&script)
             .expect("request"),
     )
     .expect("script ran");
-    let body = result.body_string();
+    let body = result.text();
 
     let parsed: serde_json::Value = serde_json::from_str(body.trim())
         .unwrap_or_else(|error| panic!("not JSON ({error}): {body}"));

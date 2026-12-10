@@ -12,12 +12,12 @@ fn main() -> Result<(), Box<dyn Error>> {
         .environment(std::env::vars_os())
         .build()?;
 
-    println!("public: {}", config.public().display());
+    println!("public: {}", config.public_root().display());
     println!("front controller: {}", config.front_controller().display());
     println!("workers: {}", config.workers());
     println!(
         "public source: {:?}",
-        config.origin(ConfigKey::Public).winner.source
+        config.origin(ConfigKey::PublicRoot).winner.source
     );
     Ok(())
 }

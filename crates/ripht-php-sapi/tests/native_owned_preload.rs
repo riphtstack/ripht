@@ -17,7 +17,7 @@ use std::path::PathBuf;
 use ripht_php_sapi::native::{
     self, ArgInfo, Function, NativeType, OwnedFunction, PhpValue, ReturnValue,
 };
-use ripht_php_sapi::{CliRequest, RiphtSapi, SapiConfig};
+use ripht_php_sapi::{CliRequest, Engine, SapiConfig};
 
 static NO_ARGS: [ArgInfo; 1] = [ArgInfo::return_type(NativeType::Mixed, 0)];
 
@@ -82,21 +82,18 @@ fn preload_runs_before_natives_answer_and_both_kinds_answer_after() {
 
     native::configure_owned(config, &CLASSIC, vec![owned])
         .expect("configure precedes the first start()");
-    RiphtSapi::start().expect("the engine starts and preloads");
+    Engine::start().expect("the engine starts and preloads");
 
     // PHP 8.4's OPcache starts only under an allow-listed SAPI, and `embed` is
     // not one (`accel_find_sapi`, ext/opcache/ZendAccelerator.c); 8.5 dropped
     // the list. Without OPcache nothing preloads, and the natives still answer.
     if ripht_php_sapi::PHP_VERSION_ID < 80500 {
         assert!(!out.exists(), "PHP 8.4 preloaded under the embed SAPI");
-        let result = RiphtSapi::execute_cli(CliRequest::new().build_inline(
+        let result = Engine::execute_cli(CliRequest::new().build_inline(
             "echo json_encode([function_exists('opcache_get_status') && opcache_get_status(false) !== false, owned_preload(), owned_preload_classic()]);",
         ))
         .expect("a request runs");
-        assert_eq!(
-            result.body_string(),
-            r#"[false,"preload-captured","classic"]"#
-        );
+        assert_eq!(result.text(), r#"[false,"preload-captured","classic"]"#);
         return;
     }
 
@@ -115,13 +112,10 @@ fn preload_runs_before_natives_answer_and_both_kinds_answer_after() {
         })
     );
 
-    let result = RiphtSapi::execute_cli(CliRequest::new().build_inline(
+    let result = Engine::execute_cli(CliRequest::new().build_inline(
         "echo json_encode([opcache_get_status(false)['preload_statistics']['memory_consumption'] > 0, owned_preload(), owned_preload_classic()]);",
     ))
     .expect("a request runs");
 
-    assert_eq!(
-        result.body_string(),
-        r#"[true,"preload-captured","classic"]"#
-    );
+    assert_eq!(result.text(), r#"[true,"preload-captured","classic"]"#);
 }

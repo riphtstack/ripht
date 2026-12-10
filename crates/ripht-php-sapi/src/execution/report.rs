@@ -5,7 +5,7 @@ use super::{AbortReason, ExecutionMessage};
 /// What happened to a sink-executed request, from the host's point of view.
 ///
 /// Returned by
-/// [`RiphtSapi::execute_with_sink`](crate::RiphtSapi::execute_with_sink)
+/// [`Engine::execute_with_sink`](crate::Engine::execute_with_sink)
 /// and its `_and_options` sibling. The response itself went to your
 /// [`ResponseSink`](crate::ResponseSink); this is the outcome.
 ///

@@ -125,14 +125,14 @@ impl CliRequest {
     /// satisfy the bound; a caller holding an `OsString` passes `into_vec()`
     /// and keeps every byte the shell gave it.
     #[must_use]
-    pub fn with_arg(mut self, s: impl Into<Vec<u8>>) -> Self {
+    pub fn arg(mut self, s: impl Into<Vec<u8>>) -> Self {
         self.argv.push(s.into());
         self
     }
 
-    /// Appends multiple CLI arguments; see [`CliRequest::with_arg`] for byte handling.
+    /// Appends multiple CLI arguments; see [`CliRequest::arg`] for byte handling.
     #[must_use]
-    pub fn with_args<I, S>(mut self, iter: I) -> Self
+    pub fn args<I, S>(mut self, iter: I) -> Self
     where
         I: IntoIterator<Item = S>,
         S: Into<Vec<u8>>,
@@ -149,14 +149,14 @@ impl CliRequest {
     /// `php://input`; the `STDIN` constant stays bound to the host
     /// process's real stdin.
     #[must_use]
-    pub fn with_stdin(mut self, bytes: impl Into<Vec<u8>>) -> Self {
+    pub fn input(mut self, bytes: impl Into<Vec<u8>>) -> Self {
         self.stdin = bytes.into();
         self
     }
 
     /// Adds an environment variable visible to the script.
     #[must_use]
-    pub fn with_env(
+    pub fn env(
         mut self,
         key: impl Into<String>,
         value: impl Into<String>,
@@ -166,9 +166,9 @@ impl CliRequest {
         self
     }
 
-    /// Adds multiple environment variables; see [`CliRequest::with_env`].
+    /// Adds multiple environment variables; see [`CliRequest::env`].
     #[must_use]
-    pub fn with_envs<I, K, V>(mut self, iter: I) -> Self
+    pub fn envs<I, K, V>(mut self, iter: I) -> Self
     where
         I: IntoIterator<Item = (K, V)>,
         K: Into<String>,
@@ -184,7 +184,7 @@ impl CliRequest {
 
     /// Adds a `php.ini` override applied for this request.
     #[must_use]
-    pub fn with_ini(
+    pub fn ini(
         mut self,
         key: impl Into<String>,
         value: impl Into<String>,
@@ -194,9 +194,9 @@ impl CliRequest {
         self
     }
 
-    /// Adds multiple `php.ini` overrides; see [`CliRequest::with_ini`].
+    /// Adds multiple `php.ini` overrides; see [`CliRequest::ini`].
     #[must_use]
-    pub fn with_ini_overrides<I, K, V>(mut self, iter: I) -> Self
+    pub fn ini_overrides<I, K, V>(mut self, iter: I) -> Self
     where
         I: IntoIterator<Item = (K, V)>,
         K: Into<String>,
@@ -212,7 +212,7 @@ impl CliRequest {
     /// Sets the `$_SERVER['PWD']` working-directory value; it does not change
     /// the host process's working directory.
     #[must_use]
-    pub fn with_working_dir(mut self, path: impl Into<PathBuf>) -> Self {
+    pub fn working_dir(mut self, path: impl Into<PathBuf>) -> Self {
         self.working_dir = Some(path.into());
 
         self
@@ -226,7 +226,7 @@ impl CliRequest {
     }
 
     /// Builds a command that executes PHP source from the process's stdin.
-    /// The caller supplies stdin as an open descriptor; `with_stdin` configures
+    /// The caller supplies stdin as an open descriptor; `input` configures
     /// `php://input` and does not replace that descriptor.
     #[must_use]
     pub fn build_stdin(self) -> CliCommand {
@@ -285,7 +285,7 @@ impl CliRequest {
     /// the terminal or the process's stdin, in one request. Its program is
     /// `Standard input code`, or `script`, which php-cli names but does not
     /// run. The shell exists only where
-    /// [`RiphtSapi::has_interactive_shell`](crate::RiphtSapi::has_interactive_shell)
+    /// [`Engine::has_interactive_shell`](crate::Engine::has_interactive_shell)
     /// says so; elsewhere the command fails with
     /// [`ExecutionError::InteractiveShellUnavailable`](crate::ExecutionError::InteractiveShellUnavailable).
     #[must_use]
@@ -434,7 +434,7 @@ impl CliRequest {
     ///
     /// The script path is prepended as `$argv[0]` exactly as spelled (a
     /// relative path stays relative), ahead of arguments added with
-    /// [`CliRequest::with_arg`].
+    /// [`CliRequest::arg`].
     ///
     /// # Errors
     ///
@@ -481,7 +481,7 @@ impl CliRequest {
     /// itself (as `php -v` or `php -r` would) rather than a named script:
     /// `PHP_SELF`, `SCRIPT_NAME`, `SCRIPT_FILENAME`, and `PATH_TRANSLATED` are
     /// blank and no `$argv` is synthesized. The script at `script_path` still
-    /// runs, but arguments added with [`CliRequest::with_arg`] are ignored.
+    /// runs, but arguments added with [`CliRequest::arg`] are ignored.
     ///
     /// # Errors
     ///
@@ -557,7 +557,7 @@ pub(crate) mod tests {
         let script_path = php_script_path("hello.php");
 
         let ctx = CliRequest::new()
-            .with_arg("ignored")
+            .arg("ignored")
             .build_interpreter_probe(&script_path)
             .expect("failed to build CLI interpreter probe");
 
@@ -592,7 +592,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn test_cli_execution_captures_messages() {
-        use crate::RiphtSapi;
+        use crate::Engine;
 
         let script_path = php_script_path("error_log_test.php");
 
@@ -600,21 +600,19 @@ pub(crate) mod tests {
             .build(&script_path)
             .expect("failed to build CLI request");
 
-        let result = RiphtSapi::execute(ctx).expect("execution should succeed");
+        let result = Engine::execute(ctx).expect("execution should succeed");
 
         assert!(
             result
-                .all_messages()
+                .messages()
                 .any(|_| true),
             "CLI execution should capture error_log messages"
         );
 
         assert!(
-            result
-                .all_messages()
-                .any(|m| m
-                    .message
-                    .contains("Test error log message")),
+            result.messages().any(|m| m
+                .message
+                .contains("Test error log message")),
             "Should contain the error_log message"
         );
     }

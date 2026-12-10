@@ -344,7 +344,7 @@ pub struct Function {
 /// pointer it contains must remain valid for the life of the process.
 ///
 /// This is the explicit raw-native startup seam. Ordinary hosts should use
-/// [`RiphtSapi::configure`](crate::RiphtSapi::configure) instead.
+/// [`Engine::configure`](crate::Engine::configure) instead.
 ///
 /// # Name collisions
 ///
@@ -381,7 +381,7 @@ pub fn configure(
     config: crate::SapiConfig,
     functions: &'static [Function],
 ) -> Result<(), crate::SapiError> {
-    crate::RiphtSapi::configure_with_native_functions(config, functions)
+    crate::Engine::configure_with_native_functions(config, functions)
 }
 
 /// The names of the functions Ripht registers itself.
@@ -765,7 +765,7 @@ impl<'frame> Call<'frame> {
     }
 
     /// Borrows the request-scoped state the host attached with
-    /// [`ExecutionOptions::with_request_state`](crate::ExecutionOptions::with_request_state).
+    /// [`ExecutionOptions::request_state`](crate::ExecutionOptions::request_state).
     ///
     /// Returns `None` outside a request, when the host attached no state of
     /// type `T`, and on every execute path that takes no
@@ -775,7 +775,7 @@ impl<'frame> Call<'frame> {
     /// The borrow ends with this call, so the reference cannot outlive the
     /// native handler that asked for it. The request releases the state when
     /// it ends, never earlier; `T::drop` must not panic (see
-    /// [`ExecutionOptions::with_request_state`](crate::ExecutionOptions::with_request_state)).
+    /// [`ExecutionOptions::request_state`](crate::ExecutionOptions::request_state)).
     ///
     /// ```compile_fail
     /// use std::ffi::c_void;

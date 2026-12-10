@@ -4,7 +4,7 @@
 
 use std::path::PathBuf;
 
-use ripht_php_sapi::{RiphtSapi, WebRequest};
+use ripht_php_sapi::{Engine, WebRequest};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -24,12 +24,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     for (name, query) in cases {
         let exec = WebRequest::get()
-            .with_uri(format!("/?{}", query))
+            .uri(format!("/?{}", query))
             .build(&script)?;
-        let result = RiphtSapi::execute(exec)?;
+        let result = Engine::execute(exec)?;
 
         if let Ok(json) =
-            serde_json::from_slice::<serde_json::Value>(&result.body())
+            serde_json::from_slice::<serde_json::Value>(result.body())
         {
             let peak = json["peak_after"]
                 .as_u64()
@@ -39,7 +39,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             println!("{:.<30} peak={:.1}MB", name, peak);
         } else {
-            println!("{:.<30} {}", name, result.status_code());
+            println!("{:.<30} {}", name, result.status());
         }
     }
 
@@ -47,12 +47,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     for i in 1..=3 {
         let exec = WebRequest::get()
-            .with_uri("/?action=allocate&size=3000")
+            .uri("/?action=allocate&size=3000")
             .build(&script)?;
-        let result = RiphtSapi::execute(exec)?;
+        let result = Engine::execute(exec)?;
 
         if let Ok(json) =
-            serde_json::from_slice::<serde_json::Value>(&result.body())
+            serde_json::from_slice::<serde_json::Value>(result.body())
         {
             let peak = json["peak_after"]
                 .as_u64()

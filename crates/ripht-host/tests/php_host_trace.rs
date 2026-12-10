@@ -11,7 +11,7 @@ use ripht_host::{
     RuntimeError, ServeResolver, ShutdownRequest, TraceSelection, WorkerCommand, WorkerCount,
     host_router, project_request, serve_router,
 };
-use ripht_php_sapi::{RiphtSapi, SapiConfig};
+use ripht_php_sapi::{Engine, SapiConfig};
 use ripht_php_worker::{
     PhpWorker, WorkerEngine, WorkerRuntimeIdentity, WorkerRuntimeIdentityError,
     trace_observer_requested,
@@ -112,13 +112,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn worker() -> Result<(), Box<dyn std::error::Error>> {
-    RiphtSapi::configure(
+    Engine::configure(
         SapiConfig::new()
             .sapi_name("embed")
             .function_tracing(trace_observer_requested()),
     )?;
     PhpWorker::new(|_init: TestInit| {
-        RiphtSapi::start().expect("engine failed to start");
+        Engine::start().expect("engine failed to start");
         Ok::<_, WorkerRuntimeIdentityError>(WorkerEngine::new(WorkerRuntimeIdentity::try_new(
             "fixture:php-trace",
             "fixture",

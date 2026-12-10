@@ -57,7 +57,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     native::configure(SapiConfig::new().sapi_name("cli"), native_functions())?;
 
     let result = Engine::execute(WebRequest::get().build(example_script("native_function.php"))?)?;
-    let body = result.body_string();
+    let body = result.text();
 
     println!("{body}");
     if result.exit_status() != 0 {

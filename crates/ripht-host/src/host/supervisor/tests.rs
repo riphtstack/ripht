@@ -849,7 +849,7 @@ async fn runtime_without_deadlines_stays_quiescent_until_explicit_wake() {
 async fn expired_idle_deadline_becomes_inert_during_shutdown() {
     let idle_timeout = Duration::from_secs(5);
     let config = test_config()
-        .with_idle_timeout(idle_timeout)
+        .recycle_idle_after(idle_timeout)
         .expect("idle timeout");
     let mut pool = WorkerPool::from_fixed(config.clone()).expect("fixed pool");
     pool.mark_ready(WorkerIdentity::new(0, NonZeroU64::MIN, NonZeroU32::MIN))
@@ -1027,7 +1027,7 @@ async fn next_deadline_selects_every_source_and_the_earliest_candidate() {
 
     let idle_timeout = Duration::from_secs(9);
     let config = test_config()
-        .with_idle_timeout(idle_timeout)
+        .recycle_idle_after(idle_timeout)
         .expect("idle timeout");
     let pool = WorkerPool::from_fixed(config.clone()).expect("fixed pool");
     let (mut runtime, _maintenance) = deadline_runtime(config, pool);
@@ -1097,7 +1097,7 @@ async fn next_deadline_selects_every_source_and_the_earliest_candidate() {
 
     let mixed_started = tokio::time::Instant::now();
     let config = test_config()
-        .with_idle_timeout(Duration::from_secs(11))
+        .recycle_idle_after(Duration::from_secs(11))
         .expect("idle timeout");
     let mut pool = WorkerPool::from_fixed(config.clone()).expect("fixed pool");
     pool.mark_ready(WorkerIdentity::new(0, NonZeroU64::MIN, NonZeroU32::MIN))

@@ -10,7 +10,7 @@
 
 use std::path::PathBuf;
 
-use ripht_php_sapi::{RiphtSapi, from_http_request};
+use ripht_php_sapi::{Engine, from_http_request};
 
 fn script() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/php_scripts/api.php")
@@ -28,7 +28,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Method, URI (query string included), headers (as HTTP_* server
     // vars), and body all map across automatically.
     let ctx = from_http_request(request, script())?;
-    let result = RiphtSapi::execute(ctx)?;
+    let result = Engine::execute(ctx)?;
 
     // ...and back: status, headers, and body as an http::Response.
     let response = result.into_http_response();

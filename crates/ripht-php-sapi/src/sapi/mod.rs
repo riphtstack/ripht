@@ -1,7 +1,7 @@
 //! Core SAPI implementation and PHP lifecycle management.
 //!
 //! Handles module startup/shutdown (MINIT/MSHUTDOWN), callback registration,
-//! and provides the primary `RiphtSapi` interface for script execution.
+//! and provides the primary `Engine` interface for script execution.
 //!
 //! Adheres to the Common Gateway Interface (CGI) Version 1.1 specification for environment variable semantics.
 //!
@@ -59,7 +59,7 @@ static SAPI_CONFIG: OnceLock<SapiConfig> = OnceLock::new();
 /// process.
 pub(crate) static RESOLVED_CONFIG: OnceLock<ResolvedConfig> = OnceLock::new();
 
-/// Latched by [`RiphtSapi::shutdown`]; the engine never restarts in-process.
+/// Latched by [`Engine::shutdown`]; the engine never restarts in-process.
 /// It mirrors the engine, which shuts down once per process.
 static ENGINE_SHUT_DOWN: AtomicBool = AtomicBool::new(false);
 /// Latched when a request's startup fails: PHP may have published request state
@@ -282,7 +282,7 @@ pub(crate) fn enter_engine(kind: EntryKind) -> Result<EngineEntry, SapiError> {
 /// acquiring request-local authority without a live PHP invocation, or held
 /// for one body of a built-in native's C entry.
 fn enter_native_callback() -> Result<EngineEntry, SapiError> {
-    RiphtSapi::currently_ready()?;
+    Engine::currently_ready()?;
     enter_engine(EntryKind::Inner)
 }
 
@@ -393,7 +393,7 @@ pub enum SapiError {
     #[error("PHP initialization failed: {0}")]
     InitializationFailed(String),
 
-    /// [`RiphtSapi::configure`] came after the first initialization attempt.
+    /// [`Engine::configure`] came after the first initialization attempt.
     ///
     /// Initialization is process-global and one-shot, so configuration closes
     /// whether that attempt succeeds or fails.
@@ -402,7 +402,7 @@ pub enum SapiError {
     )]
     AlreadyInitialized,
 
-    /// [`RiphtSapi::configure`] was called twice.
+    /// [`Engine::configure`] was called twice.
     #[error("SAPI already configured — configure() can only be called once")]
     AlreadyConfigured,
 
@@ -530,7 +530,7 @@ pub enum SapiError {
     )]
     LibraryNotFound,
 
-    /// [`RiphtSapi::shutdown`] ran; the engine cannot restart in-process.
+    /// [`Engine::shutdown`] ran; the engine cannot restart in-process.
     #[error(
         "PHP engine has been shut down; the non-ZTS engine cannot restart in this process"
     )]
@@ -594,11 +594,11 @@ pub enum SapiError {
 /// `configure(…)?; execute(…)?` for ordinary execution, or
 /// `configure(…)?; start()?` when a process must prove PHP is ready before it
 /// accepts work.
-pub struct RiphtSapi {
+pub struct Engine {
     _marker: std::marker::PhantomData<*mut ()>,
 }
 
-impl RiphtSapi {
+impl Engine {
     /// Apply custom SAPI configuration before the first initialization attempt.
     ///
     /// Must be called before PHP initialization is first attempted. Returns
@@ -636,7 +636,7 @@ impl RiphtSapi {
     /// up. `start` is idempotent against a healthy engine — a redundant call
     /// observes the already-initialized engine and returns `Ok(())` — so
     /// independent components may each call it defensively at startup. Set any
-    /// configuration through [`RiphtSapi::configure`] *before* the first
+    /// configuration through [`Engine::configure`] *before* the first
     /// `start`, `executor`, or execution call. Execution APIs also start the
     /// engine, so an explicit `start` is optional for ordinary execution. Call
     /// it at a process boot boundary when PHP must be ready before the process
@@ -644,7 +644,7 @@ impl RiphtSapi {
     ///
     /// # Errors
     ///
-    /// Returns [`SapiError::ShutDown`] after [`RiphtSapi::shutdown`],
+    /// Returns [`SapiError::ShutDown`] after [`Engine::shutdown`],
     /// [`SapiError::EngineRetired`] after a failed request startup, and
     /// [`SapiError::WrongThread`] when another execution currently occupies the
     /// engine. From inside this thread's own engine call it returns `Ok(())`
@@ -697,7 +697,7 @@ impl RiphtSapi {
             ENGINE_STARTUP_BEGUN.store(true, Ordering::Release);
 
             #[cfg(feature = "tracing")]
-            info!("Initializing RiphtSapi");
+            info!("Initializing Engine");
 
             let config = SAPI_CONFIG
                 .get()
@@ -958,9 +958,9 @@ impl RiphtSapi {
     /// Idempotent, and a no-op when the engine never initialized, failed to
     /// initialize, is currently occupied by another execution, or is called
     /// from inside this thread's own engine call (a hook or a native). After
-    /// shutdown, [`RiphtSapi::is_initialized`] returns `false`, execution
+    /// shutdown, [`Engine::is_initialized`] returns `false`, execution
     /// APIs fail with [`ExecutionError::ShutDown`], and
-    /// [`RiphtSapi::start`] fails with [`SapiError::ShutDown`] — the
+    /// [`Engine::start`] fails with [`SapiError::ShutDown`] — the
     /// non-ZTS engine cannot restart in-process.
     pub fn shutdown() {
         if PHP_INIT_RESULT
@@ -1264,7 +1264,7 @@ impl RiphtSapi {
     /// [`ExecutionOptions`]: a cooperative deadline, a shared
     /// [`ExecutionControl`](crate::ExecutionControl) for host-side
     /// cancellation, and request-scoped state for natives
-    /// ([`ExecutionOptions::with_request_state`]).
+    /// ([`ExecutionOptions::request_state`]).
     ///
     /// # Errors
     ///

@@ -20,7 +20,7 @@ use std::os::raw::c_void;
 use ripht_php_sapi::native::{
     ArgInfo, Function, NativeType, PhpValue, ReturnValue,
 };
-use ripht_php_sapi::{RiphtSapi, SapiConfig, SapiError, native};
+use ripht_php_sapi::{Engine, SapiConfig, SapiError, native};
 
 unsafe extern "C" fn zif_strlen_impostor(
     execute_data: *mut c_void,
@@ -67,10 +67,10 @@ fn a_native_named_like_a_php_function_fails_engine_startup() {
     native::configure(SapiConfig::new(), native_functions())
         .expect("configure must precede the first start() in this binary");
 
-    let first = RiphtSapi::start().err();
+    let first = Engine::start().err();
     assert_eq!(collided_name(first), "strlen");
 
-    let second = RiphtSapi::start().err();
+    let second = Engine::start().err();
     assert_eq!(collided_name(second), "strlen");
 
     assert!(matches!(
@@ -78,5 +78,5 @@ fn a_native_named_like_a_php_function_fails_engine_startup() {
         Err(SapiError::AlreadyInitialized)
     ));
 
-    RiphtSapi::shutdown();
+    Engine::shutdown();
 }

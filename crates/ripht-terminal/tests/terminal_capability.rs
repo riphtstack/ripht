@@ -382,10 +382,10 @@ fn color_measurement_is_explicit() {
 #[test]
 fn public_value_constructors_preserve_invariants() {
     let config = TerminalInputConfig::default()
-        .with_mouse_capture()
-        .with_focus_events()
-        .with_bracketed_paste()
-        .with_keyboard_enhancements(KeyboardEnhancementFlags::REPORT_EVENT_TYPES);
+        .mouse_capture()
+        .focus_events()
+        .bracketed_paste()
+        .keyboard_enhancements(KeyboardEnhancementFlags::REPORT_EVENT_TYPES);
 
     assert_eq!(
         config.modes(),
@@ -764,10 +764,10 @@ fn events() -> io::Result<()> {
 
 fn configured_input() -> io::Result<TerminalInput> {
     let config = TerminalInputConfig::default()
-        .with_mouse_capture()
-        .with_focus_events()
-        .with_bracketed_paste()
-        .with_keyboard_enhancements(
+        .mouse_capture()
+        .focus_events()
+        .bracketed_paste()
+        .keyboard_enhancements(
             KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
                 | KeyboardEnhancementFlags::REPORT_EVENT_TYPES,
         );

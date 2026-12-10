@@ -98,7 +98,7 @@ fn a_consumer_that_owns_its_worker_configures_the_sapi_from_the_registry() {
 
     assert_eq!(result.exit_status(), 0);
     assert!(!result.has_errors());
-    assert_eq!(result.body_string(), "custom-worker-ok");
+    assert_eq!(result.text(), "custom-worker-ok");
 
     let prefixes: Vec<String> = route_mounts(&registered)
         .iter()

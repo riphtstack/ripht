@@ -1,12 +1,12 @@
 use std::num::NonZeroU32;
 
-use ripht_php_sapi::{MAX_TRACE_NODES, RiphtSapi, SapiConfig, SapiError};
+use ripht_php_sapi::{Engine, MAX_TRACE_NODES, SapiConfig, SapiError};
 
 #[test]
 fn excessive_automatic_trace_limit_fails_before_php_startup() {
     let requested = NonZeroU32::new(MAX_TRACE_NODES + 1)
         .expect("the native ceiling has test headroom");
-    RiphtSapi::configure(
+    Engine::configure(
         SapiConfig::new()
             .function_tracing(true)
             .automatic_trace_node_limit(requested),
@@ -14,7 +14,7 @@ fn excessive_automatic_trace_limit_fails_before_php_startup() {
     .expect("configuration should remain deferred until startup validation");
 
     assert!(matches!(
-        RiphtSapi::start(),
+        Engine::start(),
         Err(SapiError::AutomaticTraceNodeLimitExceedsMaximum {
             requested: value,
             maximum: MAX_TRACE_NODES,

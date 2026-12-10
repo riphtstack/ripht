@@ -7,7 +7,7 @@
 use std::os::raw::c_void;
 use std::sync::Once;
 
-use ripht_php_sapi::{RiphtSapi, SapiConfig};
+use ripht_php_sapi::{Engine, SapiConfig};
 
 unsafe extern "C" {
     fn ripht_sapi_emalloc(size: usize) -> *mut c_void;
@@ -19,9 +19,9 @@ fn start_engine() {
     static START: Once = Once::new();
 
     START.call_once(|| {
-        RiphtSapi::configure(SapiConfig::new())
+        Engine::configure(SapiConfig::new())
             .expect("configure before the first start");
-        RiphtSapi::start().expect("the engine starts");
+        Engine::start().expect("the engine starts");
     });
 }
 

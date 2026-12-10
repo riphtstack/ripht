@@ -29,7 +29,7 @@ use ripht_host::process::ObservedSignal;
 use ripht_host::process::capabilities::CapabilityRuntime;
 #[cfg(unix)]
 use ripht_host::process::capabilities::{CapabilityError, CapabilityScope};
-use ripht_php_sapi::{RiphtSapi, SapiConfig, SapiError};
+use ripht_php_sapi::{Engine, SapiConfig, SapiError};
 
 #[cfg(unix)]
 use super::SignalSubscribers;
@@ -215,7 +215,7 @@ impl EngineProcess {
 
         configure_engine(config, &self.registered).map_err(EngineProcessError::Engine)?;
         fork::set_ini(&self.facts.fork, &inherited);
-        RiphtSapi::start().map_err(EngineProcessError::Engine)?;
+        Engine::start().map_err(EngineProcessError::Engine)?;
         #[cfg(unix)]
         ignore_sigpipe();
 
@@ -572,7 +572,7 @@ pub(crate) fn configure_engine(
     let owned = registered.owned_native_functions();
 
     if functions.is_empty() && owned.is_empty() {
-        return RiphtSapi::configure(config);
+        return Engine::configure(config);
     }
 
     ripht_php_sapi::native::configure_owned(config, functions, owned.to_vec())

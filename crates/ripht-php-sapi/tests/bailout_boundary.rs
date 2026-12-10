@@ -20,7 +20,7 @@ use ripht_php_sapi::native::{
     self, ArgInfo, Function, NativeType, OwnedFunction, PhpException, PhpValue,
     ReturnValue, ZvalRef,
 };
-use ripht_php_sapi::{ExecutionResult, RiphtSapi, SapiConfig, WebRequest};
+use ripht_php_sapi::{Engine, ExecutionResult, SapiConfig, WebRequest};
 
 const CASE_ENV: &str = "RIPHT_BAILOUT_BOUNDARY_CASE";
 const DIRECTORY_ENV: &str = "RIPHT_BAILOUT_BOUNDARY_DIRECTORY";
@@ -328,8 +328,8 @@ fn hello() -> PathBuf {
 }
 
 fn text(result: &ExecutionResult) -> String {
-    let mut text = result.body_string();
-    for message in result.all_messages() {
+    let mut text = result.text();
+    for message in result.messages() {
         text.push('\n');
         text.push_str(&message.message);
     }
@@ -340,7 +340,7 @@ fn serves(label: &str, result: Result<ExecutionResult, impl std::fmt::Debug>) {
     let result = result.unwrap_or_else(|error| panic!("{label}: {error:?}"));
     assert!(
         result
-            .body_string()
+            .text()
             .contains("Hello"),
         "{label}: {}",
         text(&result)
@@ -352,7 +352,7 @@ fn serves(label: &str, result: Result<ExecutionResult, impl std::fmt::Debug>) {
 fn run_case(case: &Case, directory: &Path) {
     native::configure_owned((case.config)(), functions(), owned_functions())
         .expect("configure precedes start");
-    RiphtSapi::start().expect("the engine starts");
+    Engine::start().expect("the engine starts");
 
     for (name, source) in case.files {
         std::fs::write(directory.join(name), source).unwrap();
@@ -362,13 +362,12 @@ fn run_case(case: &Case, directory: &Path) {
         .headers
         .iter()
         .fold(WebRequest::get(), |request, (name, value)| {
-            request.with_header(*name, *value)
+            request.header(*name, *value)
         })
         .build(&script)
         .unwrap();
 
-    let failed =
-        RiphtSapi::execute(request).expect("the fatal request returns");
+    let failed = Engine::execute(request).expect("the fatal request returns");
     let output = text(&failed);
     let fatal_at = output
         .find(case.fatal)
@@ -391,7 +390,7 @@ fn probe(name: &str, hello: &Path) {
     let elsewhere = thread::spawn({
         let hello = hello.to_path_buf();
         move || {
-            RiphtSapi::execute(
+            Engine::execute(
                 WebRequest::get()
                     .build(&hello)
                     .unwrap(),
@@ -404,14 +403,14 @@ fn probe(name: &str, hello: &Path) {
 
     serves(
         &format!("{name}: this thread"),
-        RiphtSapi::execute(
+        Engine::execute(
             WebRequest::get()
                 .build(hello)
                 .unwrap(),
         ),
     );
 
-    let setting = thread::spawn(|| RiphtSapi::set_ini("precision", "5"))
+    let setting = thread::spawn(|| Engine::set_ini("precision", "5"))
         .join()
         .unwrap();
     assert!(setting.is_ok(), "{name}: a setting: {setting:?}");

@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use ripht_php_sapi::native::{
     self, ArgInfo, Function, NativeType, PhpValue, ReturnValue,
 };
-use ripht_php_sapi::{CliRequest, RiphtSapi, SapiConfig};
+use ripht_php_sapi::{CliRequest, Engine, SapiConfig};
 
 static PAYLOAD_DROPS: AtomicUsize = AtomicUsize::new(0);
 static RECOVERY_CALLS: AtomicUsize = AtomicUsize::new(0);
@@ -98,9 +98,9 @@ fn recursively_panicking_payload_is_abandoned_and_php_continues() {
         .expect("valid request");
 
     let result =
-        RiphtSapi::execute(request).expect("PHP execution after native panic");
+        Engine::execute(request).expect("PHP execution after native panic");
 
-    assert_eq!(result.body_string().trim(), "contained:alive");
+    assert_eq!(result.text().trim(), "contained:alive");
     assert_eq!(PAYLOAD_DROPS.load(Ordering::Relaxed), 0);
     assert_eq!(RECOVERY_CALLS.load(Ordering::Relaxed), 1);
 }

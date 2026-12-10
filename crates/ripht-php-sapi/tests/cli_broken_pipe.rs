@@ -12,8 +12,8 @@ use std::rc::Rc;
 use tempfile::TempDir;
 
 use ripht_php_sapi::{
-    AbortReason, CliRequest, ExecutionContext, ResponseHeader, ResponseSink,
-    RiphtSapi, SinkResult, WebRequest,
+    AbortReason, CliRequest, Engine, ExecutionContext, ResponseHeader,
+    ResponseSink, SinkResult, WebRequest,
 };
 
 struct Scratch(TempDir);
@@ -74,11 +74,11 @@ const WRITES_AFTER: &str = "<?php echo 'first'; flush(); echo 'second'; \
 
 #[test]
 fn a_closed_reader_stops_a_cli_script_with_255() {
-    RiphtSapi::start().unwrap();
+    Engine::start().unwrap();
     let scratch = Scratch::new("stop");
     let seen = Rc::new(RefCell::new(Vec::new()));
 
-    let result = RiphtSapi::execute_streaming_fallible(
+    let result = Engine::execute_streaming_fallible(
         cli(&scratch.script(WRITES_AFTER)),
         closed_reader(&seen),
     )
@@ -95,14 +95,14 @@ fn a_closed_reader_stops_a_cli_script_with_255() {
 
 #[test]
 fn a_closed_reader_stops_an_inline_cli_command() {
-    RiphtSapi::start().unwrap();
+    Engine::start().unwrap();
     let scratch = Scratch::new("inline");
     let seen = Rc::new(RefCell::new(Vec::new()));
     let source = WRITES_AFTER
         .trim_start_matches("<?php ")
         .replace("MARKER", &format!("{:?}", scratch.marker()));
 
-    let result = RiphtSapi::execute_cli_streaming_fallible(
+    let result = Engine::execute_cli_streaming_fallible(
         CliRequest::new().build_inline(source),
         closed_reader(&seen),
     )
@@ -115,11 +115,11 @@ fn a_closed_reader_stops_an_inline_cli_command() {
 
 #[test]
 fn ignore_user_abort_runs_on_with_its_output_discarded() {
-    RiphtSapi::start().unwrap();
+    Engine::start().unwrap();
     let scratch = Scratch::new("ignore");
     let seen = Rc::new(RefCell::new(Vec::new()));
 
-    let result = RiphtSapi::execute_streaming_fallible(
+    let result = Engine::execute_streaming_fallible(
         cli(&scratch.script(&WRITES_AFTER.replacen(
             "<?php ",
             "<?php ignore_user_abort(true); ",
@@ -169,10 +169,10 @@ impl ResponseSink for RefusesFlush {
 
 #[test]
 fn a_refused_flush_stops_a_cli_script() {
-    RiphtSapi::start().unwrap();
+    Engine::start().unwrap();
     let scratch = Scratch::new("flush");
 
-    let report = RiphtSapi::execute_with_sink(
+    let report = Engine::execute_with_sink(
         cli(&scratch.script(WRITES_AFTER)),
         RefusesFlush::default(),
     )
@@ -185,11 +185,11 @@ fn a_refused_flush_stops_a_cli_script() {
 
 #[test]
 fn a_closed_web_client_leaves_the_script_running() {
-    RiphtSapi::start().unwrap();
+    Engine::start().unwrap();
     let scratch = Scratch::new("web");
     let seen = Rc::new(RefCell::new(Vec::new()));
 
-    let result = RiphtSapi::execute_streaming_fallible(
+    let result = Engine::execute_streaming_fallible(
         WebRequest::get()
             .build(scratch.script(WRITES_AFTER))
             .unwrap(),
@@ -230,10 +230,10 @@ impl ResponseSink for RefusesHeaders {
 
 #[test]
 fn refused_headers_stop_a_cli_script() {
-    RiphtSapi::start().unwrap();
+    Engine::start().unwrap();
     let scratch = Scratch::new("headers");
 
-    let report = RiphtSapi::execute_with_sink(
+    let report = Engine::execute_with_sink(
         cli(&scratch.script(WRITES_AFTER)),
         RefusesHeaders,
     )
@@ -245,16 +245,16 @@ fn refused_headers_stop_a_cli_script() {
 
 #[test]
 fn a_host_reporting_its_reader_gone_stops_a_cli_script() {
-    RiphtSapi::start().unwrap();
+    Engine::start().unwrap();
     let scratch = Scratch::new("control");
     let control =
         std::sync::Arc::new(ripht_php_sapi::ExecutionControl::default());
     control.mark_client_closed();
 
-    let report = RiphtSapi::execute_with_sink_and_options(
+    let report = Engine::execute_with_sink_and_options(
         cli(&scratch.script(WRITES_AFTER)),
         RefusesHeaders,
-        ripht_php_sapi::ExecutionOptions::with_control(control),
+        ripht_php_sapi::ExecutionOptions::default().control(control),
     )
     .unwrap();
 
@@ -264,11 +264,11 @@ fn a_host_reporting_its_reader_gone_stops_a_cli_script() {
 
 #[test]
 fn a_closed_reader_stops_phpinfo() {
-    RiphtSapi::start().unwrap();
+    Engine::start().unwrap();
     let chunks = Rc::new(RefCell::new(0_usize));
     let counted = Rc::clone(&chunks);
 
-    let result = RiphtSapi::execute_cli_streaming_fallible(
+    let result = Engine::execute_cli_streaming_fallible(
         CliRequest::new().build_info(),
         move |_| {
             *counted.borrow_mut() += 1;

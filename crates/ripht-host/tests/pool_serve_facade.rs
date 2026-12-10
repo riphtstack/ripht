@@ -582,7 +582,7 @@ async fn overlapping_mounts_are_refused_before_bind_and_worker_spawn() {
 #[tokio::test]
 async fn a_mount_on_the_status_path_is_refused_before_bind_and_worker_spawn() {
     let router = router()
-        .with_status_path("/_ripht/status")
+        .status_route("/_ripht/status")
         .expect("status path");
 
     let error = refused(vec![mount("/_ripht", "a")], router).await;

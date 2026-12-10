@@ -1,6 +1,6 @@
 use super::env::scripts_dir;
 use super::protocol::{Method, Request, Response, read_message, write_message};
-use ripht_php_sapi::{RiphtSapi, WebRequest};
+use ripht_php_sapi::{Engine, WebRequest};
 use serde_bytes::ByteBuf;
 use std::io::{self, BufReader, BufWriter};
 
@@ -12,7 +12,7 @@ pub fn maybe_run_worker() {
 }
 
 fn run_worker_loop() {
-    RiphtSapi::start().expect("start PHP engine");
+    Engine::start().expect("start PHP engine");
 
     let stdin = io::stdin().lock();
     let stdout = io::stdout().lock();
@@ -86,17 +86,17 @@ fn execute_php(
     };
 
     if let Some(ref u) = uri {
-        builder = builder.with_uri(u);
+        builder = builder.uri(u);
     }
 
     if let Some(ref ct) = content_type {
-        builder = builder.with_content_type(ct);
+        builder = builder.content_type(ct);
     }
 
     if let Some(ref b) = body {
-        builder = builder.with_body(b.to_vec());
+        builder = builder.body(b.to_vec());
         if content_type.is_none() {
-            builder = builder.with_content_type("application/octet-stream");
+            builder = builder.content_type("application/octet-stream");
         }
     }
 
@@ -109,10 +109,10 @@ fn execute_php(
         }
     };
 
-    match RiphtSapi::execute(ctx) {
+    match Engine::execute(ctx) {
         Ok(result) => Response::Exec {
-            status: result.status_code(),
-            body: result.body().to_vec(),
+            status: result.status(),
+            body: result.into_body(),
         },
         Err(e) => Response::Error {
             message: format!("Execution failed: {}", e),

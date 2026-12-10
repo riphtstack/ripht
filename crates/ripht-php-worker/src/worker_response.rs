@@ -123,7 +123,7 @@ where
         Ok(self)
     }
 
-    /// Takes the sole sink passed to `RiphtSapi::execute_with_sink_and_options`.
+    /// Takes the sole sink passed to `Engine::execute_with_sink_and_options`.
     ///
     /// Available before or after [`host_request_writer`](Self::host_request_writer).
     pub fn take_sink(&mut self) -> Result<WorkerResponseSink<W>, WorkerResponseError> {

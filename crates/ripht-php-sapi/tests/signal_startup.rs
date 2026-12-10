@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use ripht_php_sapi::native::{
     ArgInfo, Function, NativeType, PhpValue, ReturnValue,
 };
-use ripht_php_sapi::{CliRequest, RiphtSapi, SapiConfig, native};
+use ripht_php_sapi::{CliRequest, Engine, SapiConfig, native};
 
 unsafe extern "C" {
     fn ripht_test_signal_in_critical_section(signo: c_int) -> c_int;
@@ -91,14 +91,14 @@ fn functions() -> &'static [Function] {
 fn a_signal_raised_while_interruptions_are_blocked_runs_when_they_unblock() {
     native::configure(SapiConfig::new(), functions())
         .expect("configure precedes start");
-    RiphtSapi::start().expect("the engine starts");
+    Engine::start().expect("the engine starts");
 
     for _ in 0..3 {
-        let result = RiphtSapi::execute_cli(
+        let result = Engine::execute_cli(
             CliRequest::new().build_inline("echo ripht_test_signal();"),
         )
         .expect("a request runs");
-        assert_eq!(result.body_string(), "1");
+        assert_eq!(result.text(), "1");
     }
 
     // A handler the host installs after startup keeps receiving its signal:
@@ -114,11 +114,11 @@ fn a_signal_raised_while_interruptions_are_blocked_runs_when_they_unblock() {
         );
     }
     for _ in 0..3 {
-        let result = RiphtSapi::execute_cli(
+        let result = Engine::execute_cli(
             CliRequest::new().build_inline("ripht_test_raise();"),
         )
         .expect("a request runs");
-        assert_eq!(result.status_code(), 200);
+        assert_eq!(result.status(), 200);
     }
     assert_eq!(HOST_HITS.load(Ordering::SeqCst), 3);
     // SAFETY: reads the current disposition without changing it.

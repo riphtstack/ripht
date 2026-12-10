@@ -11,15 +11,14 @@ mod error;
 mod fingerprint;
 mod plan;
 mod project;
+mod project_path;
 mod redaction;
 mod requirement;
 
 use std::io;
 use std::path::{Path, PathBuf};
 
-pub use composer::{
-    ComposerAutoload, ComposerPath, ComposerProject, Psr0Root, Psr4Root, parse_composer,
-};
+pub use composer::{ComposerAutoload, ComposerProject, Psr0Root, Psr4Root, parse_composer};
 pub use config::{
     ConfigBuilder, ConfigDirectory, ConfigError, ConfigKey, ConfigOrigin, ConfigOverrides,
     ConfigSource, ConfigSourceSite, PhpSelection, RiphtConfig, SourceLocation,
@@ -41,6 +40,7 @@ pub use project::{
     ComposerLocation, ComposerManifestMatch, ProjectCandidate, ProjectDiscovery, ProjectRoot,
     ProjectSelection, discover_from, locate_composer_from,
 };
+pub use project_path::ProjectPath;
 pub use redaction::Redactor;
 pub use requirement::{Requirement, RequirementScope};
 

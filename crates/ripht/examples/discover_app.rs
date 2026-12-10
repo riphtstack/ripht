@@ -17,10 +17,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         descriptor.composer().package().unwrap_or("<unnamed>")
     );
     if let Some(console) = descriptor.entrypoints().console() {
-        println!("console={}", console.relative_path().display());
+        println!("console={}", console.script().declared().display());
     }
     if let Some(web) = descriptor.entrypoints().web() {
-        println!("public={}", web.public_root().display());
+        println!("public={}", web.public_root().declared().display());
     }
 
     Ok(())

@@ -173,7 +173,7 @@ impl PoolConfig {
     /// # Errors
     ///
     /// - [`PoolConfigError::InvalidIdleTimeout`] — `idle_timeout` is zero.
-    pub fn with_idle_timeout(mut self, idle_timeout: Duration) -> Result<Self, PoolConfigError> {
+    pub fn recycle_idle_after(mut self, idle_timeout: Duration) -> Result<Self, PoolConfigError> {
         if idle_timeout.is_zero() {
             return Err(PoolConfigError::InvalidIdleTimeout);
         }
@@ -544,12 +544,12 @@ mod tests {
             .expect("pool config");
 
         assert_eq!(
-            config.clone().with_idle_timeout(Duration::ZERO),
+            config.clone().recycle_idle_after(Duration::ZERO),
             Err(PoolConfigError::InvalidIdleTimeout)
         );
         assert_eq!(
             config
-                .with_idle_timeout(Duration::from_secs(5))
+                .recycle_idle_after(Duration::from_secs(5))
                 .expect("idle recycling")
                 .idle_timeout(),
             Some(Duration::from_secs(5))

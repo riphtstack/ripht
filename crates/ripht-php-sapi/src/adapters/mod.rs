@@ -106,7 +106,7 @@ impl From<CliRequestError> for AdapterError {
 ///     adapter.build("/var/www/index.php")
 /// }
 ///
-/// let ctx = prepare(WebRequest::get().with_uri("/health"))?;
+/// let ctx = prepare(WebRequest::get().uri("/health"))?;
 /// # Ok::<(), AdapterError>(())
 /// ```
 pub trait PhpSapiAdapter {

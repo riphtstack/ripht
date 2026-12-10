@@ -31,7 +31,7 @@ fn reflect(target: ReflectionTarget, name: OsString) -> (i32, Vec<u8>) {
         .expect("prepare reflection command");
     let result = command.execute().expect("execute reflection command");
 
-    (result.exit_status(), result.body().to_vec())
+    (result.exit_status(), result.into_body())
 }
 
 #[test]

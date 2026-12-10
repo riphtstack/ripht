@@ -31,7 +31,7 @@ pub fn accepts_app_discovery(
 ))]
 /// Accepts PHP source intelligence without naming Mago or the leaf crate.
 pub fn accepts_source_intelligence(
-    _: ripht::SourceIntelligence,
+    _: ripht::SourceEngine,
     _: ripht::ast::ProjectIndex,
     _: ripht::ast::TypeQuery,
     _: ripht::ast::SourceError,

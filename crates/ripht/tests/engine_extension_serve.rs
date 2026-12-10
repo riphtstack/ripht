@@ -409,7 +409,7 @@ async fn refuses_a_mount_on_the_status_path_before_the_listener_binds(
 ) -> Result<(), Box<dyn Error>> {
     let status = mounted(vec![Mounting::new("status", "/_ripht", appended_router)])?;
     let router = HostRouterConfig::new(NonZeroUsize::new(1024 * 1024).expect("nonzero limit"))
-        .with_status_path("/_ripht/status")?;
+        .status_route("/_ripht/status")?;
     let probe = TcpListener::bind(loopback())?;
     let builder = with_router(fixture.builder(probe.local_addr()?)?, router).extensions(&status);
 
@@ -475,7 +475,7 @@ async fn reports_an_occupied_port_as_a_host_failure(
 ///
 /// The worker binary is this executable, and the application environment
 /// selects the colliding extension set. PHP refuses the additional-function
-/// table when it holds a taken name, so `RiphtSapi::start` returns
+/// table when it holds a taken name, so `Engine::start` returns
 /// `SapiError::NativeFunctionCollision`, and the worker exits before it announces
 /// readiness. The pool's startup timeout is longer than
 /// `COLLIDING_START_BOUND`, so a `start` that returns inside the bound noticed

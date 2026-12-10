@@ -4,9 +4,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use ripht_php_sapi::{
-    AbortReason, CliRequest, ExecutionContext, ExecutionError,
-    ExecutionOptions, NoOpHooks, ResponseHeader, ResponseSink, RiphtSapi,
-    SapiConfig, SapiError, SinkResult, WebRequest,
+    AbortReason, CliRequest, Engine, ExecutionContext, ExecutionError,
+    ExecutionOptions, NoOpHooks, ResponseHeader, ResponseSink, SapiConfig,
+    SapiError, SinkResult, WebRequest,
 };
 
 const CASE_ENV: &str = "RIPHT_LAZY_START_CASE";
@@ -73,7 +73,7 @@ fn cli_command() -> ripht_php_sapi::CliCommand {
 }
 
 fn configure_invalid_sapi_name() {
-    RiphtSapi::configure(SapiConfig::new().sapi_name("em\0bed"))
+    Engine::configure(SapiConfig::new().sapi_name("em\0bed"))
         .expect("configuration should be stored before startup validation");
 }
 
@@ -98,14 +98,14 @@ fn assert_sapi_initialization_error(error: SapiError) {
 }
 
 fn run_case(case: &str) {
-    assert!(!RiphtSapi::is_initialized());
+    assert!(!Engine::is_initialized());
 
     match case {
         "buffered_success" => {
-            let result = RiphtSapi::execute(web_context())
+            let result = Engine::execute(web_context())
                 .expect("cold buffered execution should start PHP");
 
-            assert!(RiphtSapi::is_initialized());
+            assert!(Engine::is_initialized());
             assert_eq!(result.exit_status(), 0);
             assert_eq!(result.body(), b"Hello from PHP!");
         }
@@ -114,22 +114,22 @@ fn run_case(case: &str) {
                 .join("tests/php_scripts/lazy_start_missing.php");
             assert!(!path.exists());
 
-            let error = RiphtSapi::execute(ExecutionContext::script(&path))
+            let error = Engine::execute(ExecutionContext::script(&path))
                 .expect_err("missing script should be rejected after startup");
 
-            assert!(RiphtSapi::is_initialized());
+            assert!(Engine::is_initialized());
             assert!(
                 matches!(error, ExecutionError::ScriptNotFound(found) if found == path)
             );
             assert!(matches!(
-                RiphtSapi::configure(SapiConfig::new()),
+                Engine::configure(SapiConfig::new()),
                 Err(SapiError::AlreadyInitialized)
             ));
         }
         "executor_error" => {
             configure_invalid_sapi_name();
 
-            let error = match RiphtSapi::executor() {
+            let error = match Engine::executor() {
                 Ok(_) => panic!(
                     "invalid startup configuration should refuse an executor"
                 ),
@@ -137,65 +137,65 @@ fn run_case(case: &str) {
             };
 
             assert_sapi_initialization_error(error);
-            assert!(!RiphtSapi::is_initialized());
+            assert!(!Engine::is_initialized());
         }
         "execute_error" => {
             configure_invalid_sapi_name();
 
-            let error = RiphtSapi::execute(web_context()).expect_err(
+            let error = Engine::execute(web_context()).expect_err(
                 "invalid startup configuration should refuse execute",
             );
 
             assert_execution_initialization_error(error);
-            assert!(!RiphtSapi::is_initialized());
+            assert!(!Engine::is_initialized());
         }
         "execute_cli_error" => {
             configure_invalid_sapi_name();
 
-            let error = RiphtSapi::execute_cli(cli_command()).expect_err(
+            let error = Engine::execute_cli(cli_command()).expect_err(
                 "invalid startup configuration should refuse execute_cli",
             );
 
             assert_execution_initialization_error(error);
-            assert!(!RiphtSapi::is_initialized());
+            assert!(!Engine::is_initialized());
         }
         "execute_cli_streaming_error" => {
             configure_invalid_sapi_name();
 
-            let error = RiphtSapi::execute_cli_streaming(cli_command(), |_| {})
+            let error = Engine::execute_cli_streaming(cli_command(), |_| {})
                 .expect_err(
                     "invalid startup configuration should refuse execute_cli_streaming",
                 );
 
             assert_execution_initialization_error(error);
-            assert!(!RiphtSapi::is_initialized());
+            assert!(!Engine::is_initialized());
         }
         "execute_streaming_error" => {
             configure_invalid_sapi_name();
 
-            let error = RiphtSapi::execute_streaming(web_context(), |_| {})
+            let error = Engine::execute_streaming(web_context(), |_| {})
                 .expect_err(
                     "invalid startup configuration should refuse execute_streaming",
                 );
 
             assert_execution_initialization_error(error);
-            assert!(!RiphtSapi::is_initialized());
+            assert!(!Engine::is_initialized());
         }
         "execute_with_hooks_error" => {
             configure_invalid_sapi_name();
 
-            let error = RiphtSapi::execute_with_hooks(web_context(), NoOpHooks)
+            let error = Engine::execute_with_hooks(web_context(), NoOpHooks)
                 .expect_err(
                     "invalid startup configuration should refuse execute_with_hooks",
                 );
 
             assert_execution_initialization_error(error);
-            assert!(!RiphtSapi::is_initialized());
+            assert!(!Engine::is_initialized());
         }
         "execute_with_sink_error" => {
             configure_invalid_sapi_name();
 
-            let error = RiphtSapi::execute_with_sink(
+            let error = Engine::execute_with_sink(
                 web_context(),
                 DiscardSink,
             )
@@ -204,12 +204,12 @@ fn run_case(case: &str) {
             );
 
             assert_execution_initialization_error(error);
-            assert!(!RiphtSapi::is_initialized());
+            assert!(!Engine::is_initialized());
         }
         "execute_with_sink_and_options_error" => {
             configure_invalid_sapi_name();
 
-            let error = RiphtSapi::execute_with_sink_and_options(
+            let error = Engine::execute_with_sink_and_options(
                 web_context(),
                 DiscardSink,
                 ExecutionOptions::default(),
@@ -219,27 +219,27 @@ fn run_case(case: &str) {
             );
 
             assert_execution_initialization_error(error);
-            assert!(!RiphtSapi::is_initialized());
+            assert!(!Engine::is_initialized());
         }
         "cached_startup_error" => {
             configure_invalid_sapi_name();
 
-            let first = RiphtSapi::execute_cli(cli_command())
+            let first = Engine::execute_cli(cli_command())
                 .expect_err("first startup attempt should preserve its cause");
             assert_execution_initialization_error(first);
 
-            let second = RiphtSapi::execute_cli(cli_command()).expect_err(
+            let second = Engine::execute_cli(cli_command()).expect_err(
                 "second execution should return the cached startup cause",
             );
             assert_execution_initialization_error(second);
 
-            let retry = RiphtSapi::start()
+            let retry = Engine::start()
                 .expect_err("retry should return the cached startup cause");
             assert_sapi_initialization_error(retry);
 
-            assert!(!RiphtSapi::is_initialized());
+            assert!(!Engine::is_initialized());
             assert!(matches!(
-                RiphtSapi::configure(SapiConfig::new()),
+                Engine::configure(SapiConfig::new()),
                 Err(SapiError::AlreadyInitialized)
             ));
         }

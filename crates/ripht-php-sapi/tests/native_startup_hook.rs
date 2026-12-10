@@ -13,7 +13,7 @@ use std::sync::{Mutex, OnceLock};
 use ripht_php_sapi::native::{
     self, ArgInfo, Class, Function, NativeType, PhpValue, ReturnValue,
 };
-use ripht_php_sapi::{CliRequest, RiphtSapi, SapiError};
+use ripht_php_sapi::{CliRequest, Engine, SapiError};
 
 /// `zend_op_array *(*)(zend_file_handle *, int)`; both pointers stay opaque.
 type CompileFile =
@@ -134,7 +134,7 @@ fn the_startup_hook_installs_an_engine_hook_from_rust() {
     ));
     assert_eq!(HOOK_CALLS.load(Ordering::Relaxed), 0, "nothing ran yet");
 
-    RiphtSapi::start().expect("engine starts");
+    Engine::start().expect("engine starts");
     assert_eq!(
         HOOK_CALLS.load(Ordering::Relaxed),
         1,
@@ -157,13 +157,13 @@ fn the_startup_hook_installs_an_engine_hook_from_rust() {
 
     let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/php_scripts/native_startup_hook.php");
-    let result = RiphtSapi::execute(
+    let result = Engine::execute(
         CliRequest::new()
             .build(&script)
             .expect("request"),
     )
     .expect("script ran");
-    let body = result.body_string();
+    let body = result.text();
 
     assert_eq!(
         body.trim(),

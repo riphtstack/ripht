@@ -8,7 +8,7 @@
 
 use std::path::PathBuf;
 
-use ripht_php_sapi::{RiphtSapi, WebRequest};
+use ripht_php_sapi::{Engine, WebRequest};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let script_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -19,7 +19,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     println!("Executing PHP script with streaming output...\n");
 
-    let _result = RiphtSapi::execute_streaming(exec, |chunk| {
+    let _result = Engine::execute_streaming(exec, |chunk| {
         print!("{}", String::from_utf8_lossy(chunk));
         std::io::Write::flush(&mut std::io::stdout()).ok();
     })?;

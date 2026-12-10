@@ -9,7 +9,7 @@ use std::ffi::c_void;
 use ripht_php_sapi::native::{
     self, ArgInfo, Function, NativeType, PhpValue, ReturnValue,
 };
-use ripht_php_sapi::{RiphtSapi, SapiConfig, WebRequest};
+use ripht_php_sapi::{Engine, SapiConfig, WebRequest};
 
 static RETURNS_BOOL: [ArgInfo; 1] = [ArgInfo::return_type(NativeType::Bool, 0)];
 
@@ -46,7 +46,7 @@ fn functions() -> &'static [Function] {
 fn a_native_finishes_the_response_once_while_the_script_runs_on() {
     native::configure(SapiConfig::new(), functions())
         .expect("configure precedes start");
-    RiphtSapi::start().expect("the engine starts");
+    Engine::start().expect("the engine starts");
 
     let directory = tempfile::Builder::new()
         .prefix("ripht-native-finish-")
@@ -68,7 +68,7 @@ fn a_native_finishes_the_response_once_while_the_script_runs_on() {
     )
     .unwrap();
 
-    let result = RiphtSapi::execute(
+    let result = Engine::execute(
         WebRequest::get()
             .build(&script)
             .unwrap(),
@@ -76,7 +76,7 @@ fn a_native_finishes_the_response_once_while_the_script_runs_on() {
     .expect("the request runs");
     let recorded = std::fs::read_to_string(&returns);
 
-    assert_eq!(result.body_string(), "buffered");
-    assert_eq!(result.header_val("X-Finished"), Some("yes"));
+    assert_eq!(result.text(), "buffered");
+    assert_eq!(result.header("X-Finished"), Some("yes"));
     assert_eq!(recorded.unwrap(), "[true,false]");
 }

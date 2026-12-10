@@ -1,6 +1,6 @@
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
-use ripht_php_sapi::RiphtSapi;
+use ripht_php_sapi::Engine;
 
 pub type Case = (&'static str, fn());
 
@@ -34,7 +34,7 @@ pub fn run_on_carrier(
                 }
             }));
 
-            RiphtSapi::shutdown();
+            Engine::shutdown();
 
             if let Err(payload) = outcome {
                 resume_unwind(payload);

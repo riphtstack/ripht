@@ -80,7 +80,7 @@ pub enum ExecutionError {
     ReentrantCall,
 
     /// A request's startup failed earlier in this process; see
-    /// [`RiphtSapi::is_retired`](super::RiphtSapi::is_retired).
+    /// [`Engine::is_retired`](super::Engine::is_retired).
     #[error(
         "PHP engine is retired: a request's startup failed in this process, so no further \
          request may run; start a new process"
@@ -152,10 +152,10 @@ impl From<SapiError> for ExecutionError {
     }
 }
 
-/// Execution surface of [`RiphtSapi`](super::RiphtSapi).
+/// Execution surface of [`Engine`](super::Engine).
 ///
 /// Same execute methods as the namespace, with identical semantics — obtain
-/// one via [`RiphtSapi::executor`](super::RiphtSapi::executor) when you want to
+/// one via [`Engine::executor`](super::Engine::executor) when you want to
 /// start the engine once and execute many times. The private marker keeps
 /// the type `!Send`/`!Sync` and un-constructible outside `executor()`.
 pub struct Executor {
@@ -164,9 +164,9 @@ pub struct Executor {
 
 impl Executor {
     pub(super) fn new() -> Result<Self, SapiError> {
-        match super::RiphtSapi::currently_ready() {
+        match super::Engine::currently_ready() {
             Ok(()) => {}
-            Err(SapiError::NotInitialized) => super::RiphtSapi::start()?,
+            Err(SapiError::NotInitialized) => super::Engine::start()?,
             Err(error) => return Err(error),
         }
 
@@ -175,7 +175,7 @@ impl Executor {
         })
     }
 
-    /// Buffered execution — see [`RiphtSapi::execute`](super::RiphtSapi::execute).
+    /// Buffered execution — see [`Engine::execute`](super::Engine::execute).
     pub fn execute(
         &self,
         ctx: ExecutionContext,
@@ -250,7 +250,7 @@ impl Executor {
             .as_ref()
             .map_or(std::ptr::null(), |path| path.as_ptr());
 
-        let _entry = super::RiphtSapi::enter_engine_scope()
+        let _entry = super::Engine::enter_engine_scope()
             .map_err(ExecutionError::from)?;
         let server_ctx = match sink {
             Some(sink) => {
@@ -354,7 +354,7 @@ impl Executor {
         }
     }
 
-    /// Streaming execution — see [`RiphtSapi::execute_streaming`](super::RiphtSapi::execute_streaming).
+    /// Streaming execution — see [`Engine::execute_streaming`](super::Engine::execute_streaming).
     pub fn execute_streaming<F>(
         &self,
         ctx: ExecutionContext,
@@ -367,7 +367,7 @@ impl Executor {
     }
 
     /// Streaming execution whose callback may refuse a chunk — see
-    /// [`RiphtSapi::execute_streaming_fallible`](super::RiphtSapi::execute_streaming_fallible).
+    /// [`Engine::execute_streaming_fallible`](super::Engine::execute_streaming_fallible).
     pub fn execute_streaming_fallible<F>(
         &self,
         ctx: ExecutionContext,
@@ -393,7 +393,7 @@ impl Executor {
         // Held for the whole execution: the engine is this thread's until the
         // guard drops, and the hand-off around `php_execute_script` lets PHP
         // call back in on whatever thread the host is using.
-        let _entry = super::RiphtSapi::enter_engine_scope()
+        let _entry = super::Engine::enter_engine_scope()
             .map_err(ExecutionError::from)?;
 
         if !ctx.script_path.exists() {
@@ -432,7 +432,7 @@ impl Executor {
         }
     }
 
-    /// Sink execution — see [`RiphtSapi::execute_with_sink`](super::RiphtSapi::execute_with_sink).
+    /// Sink execution — see [`Engine::execute_with_sink`](super::Engine::execute_with_sink).
     pub fn execute_with_sink<S>(
         &self,
         ctx: ExecutionContext,
@@ -448,7 +448,7 @@ impl Executor {
         )
     }
 
-    /// Sink execution with options — see [`RiphtSapi::execute_with_sink_and_options`](super::RiphtSapi::execute_with_sink_and_options).
+    /// Sink execution with options — see [`Engine::execute_with_sink_and_options`](super::Engine::execute_with_sink_and_options).
     pub fn execute_with_sink_and_options<S>(
         &self,
         mut ctx: ExecutionContext,
@@ -467,7 +467,7 @@ impl Executor {
         // Held for the whole execution: the engine is this thread's until the
         // guard drops, and the hand-off around `php_execute_script` lets PHP
         // call back in on whatever thread the host is using.
-        let _entry = super::RiphtSapi::enter_engine_scope()
+        let _entry = super::Engine::enter_engine_scope()
             .map_err(ExecutionError::from)?;
 
         if !ctx.script_path.exists() {
@@ -530,7 +530,7 @@ impl Executor {
         }
     }
 
-    /// Hook execution — see [`RiphtSapi::execute_with_hooks`](super::RiphtSapi::execute_with_hooks).
+    /// Hook execution — see [`Engine::execute_with_hooks`](super::Engine::execute_with_hooks).
     pub fn execute_with_hooks<H: ExecutionHooks + 'static>(
         &self,
         mut ctx: ExecutionContext,
@@ -545,7 +545,7 @@ impl Executor {
         // Held for the whole execution: the engine is this thread's until the
         // guard drops, and the hand-off around `php_execute_script` lets PHP
         // call back in on whatever thread the host is using.
-        let _entry = super::RiphtSapi::enter_engine_scope()
+        let _entry = super::Engine::enter_engine_scope()
             .map_err(ExecutionError::from)?;
 
         if !ctx.script_path.exists() {
@@ -1015,7 +1015,7 @@ impl RequestGuard {
     fn fail_startup(self) -> ExecutionError {
         // First, so a panic in the teardown below cannot leave the engine
         // running.
-        super::RiphtSapi::retire();
+        super::Engine::retire();
         let ctx_ptr = self.ctx_ptr;
         let trace_session = self.trace_session;
         let reset_trace_state = self.reset_trace_state;

@@ -133,9 +133,9 @@ impl<T> WorkerExecution<T> {
     /// When a host writer was attached, the options carry the request's
     /// [`HostPort`] as request state, and the request releases it when it ends.
     pub fn into_payload_and_options(self) -> (T, ExecutionOptions) {
-        let options = ExecutionOptions::with_control(self.control);
+        let options = ExecutionOptions::default().control(self.control);
         let options = match self.host_port {
-            Some(port) => options.with_request_state(Arc::new(port)),
+            Some(port) => options.request_state(Arc::new(port)),
             None => options,
         };
 

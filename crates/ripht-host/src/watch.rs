@@ -56,7 +56,7 @@ impl FilesystemEvent {
     }
 
     /// Mark this event as requiring a full rescan.
-    pub fn with_rescan(mut self) -> Self {
+    pub fn rescan(mut self) -> Self {
         self.rescan = true;
 
         self

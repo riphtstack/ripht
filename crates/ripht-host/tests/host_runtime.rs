@@ -768,7 +768,7 @@ async fn configured_idle_timeout_recycles_without_polling() {
     let temp = TempDir::new().expect("tempdir");
     let marker = temp.path().join("pids");
     let config = config(1, 1, 10, Duration::from_secs(1), Duration::from_secs(1))
-        .with_idle_timeout(Duration::from_millis(25))
+        .recycle_idle_after(Duration::from_millis(25))
         .expect("idle timeout");
     let runtime = HostRuntime::<TestInit, TestRequest>::start(
         config,

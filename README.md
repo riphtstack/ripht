@@ -14,12 +14,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let web = app.descriptor().entrypoints().web().ok_or("greeter has no public/index.php")?;
 
     let request = WebRequest::get()
-        .with_uri("/hello?name=Rust")
-        .build(web.front_controller_path())?;
+        .uri("/hello?name=Rust")
+        .build(web.front_controller().absolute())?;
     let response = ripht::run(request)?;
 
-    println!("{} {}", response.status_code(), response.header_val("Content-Type").unwrap_or("-"));
-    print!("{}", response.body_string());
+    println!("{} {}", response.status(), response.header("Content-Type").unwrap_or("-"));
+    print!("{}", response.text());
     Ok(())
 }
 ```
@@ -113,10 +113,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("psr-4    {} -> {}", root.namespace(), root.path().declared().display());
     }
     if let Some(web) = descriptor.entrypoints().web() {
-        println!("web      {}", web.front_controller().display());
+        println!("web      {}", web.front_controller().declared().display());
     }
     if let Some(console) = descriptor.entrypoints().console() {
-        println!("console  {}", console.relative_path().display());
+        println!("console  {}", console.script().declared().display());
     }
     Ok(())
 }
@@ -134,7 +134,7 @@ When you are ready to serve, `App::into_plan` turns the descriptor into an `Appl
 
 ## Configuration and environment that reach PHP
 
-Configuration values and environment values both record where they came from. This program prints the source of the public directory, then sets `APP_MODE` twice and passes the winning value to PHP:
+Configuration values and environment values both record where they came from. This program prints the source of the public directory, then sets `APP_ENV` twice and passes the winning value to PHP:
 
 ```rust no_run
 use std::ffi::OsStr;
@@ -149,35 +149,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config = ConfigBuilder::new("greeter", std::env::current_dir()?)
         .environment(std::env::vars_os())
         .build()?;
-    println!("public dir {} from {:?}", config.public().display(), config.origin(ConfigKey::Public).winner.source);
+    println!("public dir {} from {:?}", config.public_root().display(), config.origin(ConfigKey::PublicRoot).winner.source);
 
     let mut environment = EnvironmentBuilder::new();
-    environment.add_values(EnvironmentSource::named("defaults"), [("APP_MODE", "development")])?;
-    environment.add_values(EnvironmentSource::named("deploy"), [("APP_MODE", "production")])?;
+    environment.add_values(EnvironmentSource::named("defaults"), [("APP_ENV", "local")])?;
+    environment.add_values(EnvironmentSource::named("deploy"), [("APP_ENV", "production")])?;
     let environment = environment.build();
 
-    let mode = environment.get(OsStr::new("APP_MODE")).ok_or("APP_MODE is unset")?;
+    let mode = environment.get(OsStr::new("APP_ENV")).ok_or("APP_ENV is unset")?;
     let mode_value = mode.value().as_os_str().to_string_lossy().into_owned();
-    println!("APP_MODE={mode_value} from {}", mode.source().name());
+    println!("APP_ENV={mode_value} from {}", mode.source().name());
 
     let app = App::discover("greeter")?;
     let web = app.descriptor().entrypoints().web().ok_or("greeter has no public/index.php")?;
     let response = ripht::run(
         WebRequest::get()
-            .with_uri("/hello?name=Rust")
-            .with_env("APP_MODE", mode_value)
-            .build(web.front_controller_path())?,
+            .uri("/hello?name=Rust")
+            .env("APP_ENV", mode_value)
+            .build(web.front_controller().absolute())?,
     )?;
-    print!("{}", response.body_string());
+    print!("{}", response.text());
     Ok(())
 }
 ```
 
-Add `'mode' => getenv('APP_MODE')` to the array in `greeter/public/index.php` first. Then the program prints:
+Add `'mode' => getenv('APP_ENV')` to the array in `greeter/public/index.php` first. Then the program prints:
 
 ```text
 public dir public from Default
-APP_MODE=production from deploy
+APP_ENV=production from deploy
 {"hello":"Rust","engine":"ripht","mode":"production"}
 ```
 
@@ -200,11 +200,11 @@ if ($command !== 'greet' || $name === '') {
     fwrite(STDERR, "usage: console greet [--loud] < name\n");
     exit(3);
 }
-$line = sprintf('Hello, %s (%s)', $name, getenv('APP_MODE') ?: 'unset');
+$line = sprintf('Hello, %s (%s)', $name, getenv('APP_ENV') ?: 'unset');
 echo ($flag === '--loud' ? strtoupper($line) : $line), "\n";
 ```
 
-Run it as an embedded CLI request with arguments and environment, and read its exit status. `CliRequest::with_stdin` supplies `php://input`; PHP's `STDIN` and `php://stdin` read the host process's own stdin. The script reads whichever has input, so `echo Rust | ripht run greeter/bin/console greet` works too.
+Run it as an embedded CLI request with arguments and environment, and read its exit status. `CliRequest::input` supplies `php://input`; PHP's `STDIN` and `php://stdin` read the host process's own stdin. The script reads whichever has input, so `echo Rust | ripht run greeter/bin/console greet` works too.
 
 ```rust no_run
 use ripht::{App, Engine};
@@ -215,14 +215,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let console = app.descriptor().entrypoints().console().ok_or("greeter has no bin/console")?;
 
     let request = CliRequest::new()
-        .with_arg("greet")
-        .with_arg("--loud")
-        .with_env("APP_MODE", "production")
-        .with_stdin("Rust\n")
-        .build(console.path())?;
+        .arg("greet")
+        .arg("--loud")
+        .env("APP_ENV", "production")
+        .input("Rust\n")
+        .build(console.script().absolute())?;
     let result = Engine::execute(request)?;
 
-    print!("{}", result.body_string());
+    print!("{}", result.text());
     println!("exit status {}", result.exit_status());
     Ok(())
 }
@@ -286,9 +286,9 @@ impl ResponseSink for Stdout {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let app = App::discover("greeter")?;
     let web = app.descriptor().entrypoints().web().ok_or("greeter has no public/index.php")?;
-    let request = WebRequest::get().with_uri("/hello?name=Rust").build(web.front_controller_path())?;
+    let request = WebRequest::get().uri("/hello?name=Rust").build(web.front_controller().absolute())?;
 
-    let options = ExecutionOptions::with_deadline(Instant::now() + Duration::from_secs(2));
+    let options = ExecutionOptions::default().deadline(Instant::now() + Duration::from_secs(2));
     let report = Engine::execute_with_sink_and_options(request, Stdout::default(), options)?;
 
     println!("timed out: {}, abort reason: {:?}", report.timed_out, report.abort_reason);
@@ -309,7 +309,7 @@ Ripht links non-ZTS PHP, so Zend's executor globals are process-wide. If a secon
 
 ## Serve the app
 
-This is a Rust host and worker in one program. It needs `ripht`'s `serve` feature (macOS or Linux) and `tokio` with `rt-multi-thread` and `signal`. The plan comes from the same `App`, the same two `APP_MODE` sources, and the identity of the PHP build that will run it:
+This is a Rust host and worker in one program. It needs `ripht`'s `serve` feature (macOS or Linux) and `tokio` with `rt-multi-thread` and `signal`. The plan comes from the same `App`, the same two `APP_ENV` sources, and the identity of the PHP build that will run it:
 
 ```rust no_run
 use std::net::SocketAddr;
@@ -336,8 +336,8 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         bundle.metadata().runtime_fingerprint(),
     )?;
     let mut environment = EnvironmentBuilder::new();
-    environment.add_values(EnvironmentSource::named("defaults"), [("APP_MODE", "development")])?;
-    environment.add_values(EnvironmentSource::named("deploy"), [("APP_MODE", "production")])?;
+    environment.add_values(EnvironmentSource::named("defaults"), [("APP_ENV", "local")])?;
+    environment.add_values(EnvironmentSource::named("deploy"), [("APP_ENV", "production")])?;
     let plan = App::discover("greeter")?.into_plan(environment.build(), runtime);
 
     let pool = PoolConfig::builder(WorkerCount::Fixed(NonZeroU32::new(4).ok_or("zero workers")?))
@@ -409,8 +409,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let app = App::discover("greeter")?;
     let web = app.descriptor().entrypoints().web().ok_or("greeter has no public/index.php")?;
-    let response = ripht::run(WebRequest::get().with_uri("/?title=Hello,+Rust!").build(web.front_controller_path())?)?;
-    print!("{}", response.body_string());
+    let response = ripht::run(WebRequest::get().uri("/?title=Hello,+Rust!").build(web.front_controller().absolute())?)?;
+    print!("{}", response.text());
     Ok(())
 }
 ```
@@ -459,14 +459,14 @@ Then index the app and query its declarations:
 ```rust no_run
 use std::num::NonZeroUsize;
 
-use ripht::{App, SourceIntelligence};
+use ripht::{App, SourceEngine};
 use ripht::advanced::ast::{ProjectSourcePolicy, SourceFactPolicy};
 use ripht::ast::DeclarationQuery;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let app = App::discover("greeter")?;
     let descriptor = app.descriptor();
-    let source = SourceIntelligence::builder()
+    let source = SourceEngine::builder()
         .worker_count(NonZeroUsize::MIN)
         .project_policy(ProjectSourcePolicy::common())
         .fact_policy(SourceFactPolicy::default())
@@ -493,7 +493,7 @@ For the process, filesystem and terminal APIs, start here:
 | Wait on child exits, signals, work notifications and deadlines from one owner | `ripht::process::ProcessEventWait` (macOS, Linux) |
 | Watch files and batch the changes | `ripht::advanced::watch::FilesystemWatcher` |
 | Raw terminal input that restores the terminal on exit | `ripht::terminal::{RawMode, TerminalInput}` (Unix and Windows) |
-| Index a PHP project | `ripht::SourceIntelligence` (macOS, Linux) |
+| Index a PHP project | `ripht::SourceEngine` (macOS, Linux) |
 
 ## Your PHP, compiled into your binary
 

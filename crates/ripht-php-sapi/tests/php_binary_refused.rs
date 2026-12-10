@@ -5,7 +5,7 @@
 
 #![cfg(unix)]
 
-use ripht_php_sapi::{CliRequest, RiphtSapi, SapiConfig};
+use ripht_php_sapi::{CliRequest, Engine, SapiConfig};
 
 #[test]
 fn php_binary_stays_empty_for_a_location_that_does_not_run() {
@@ -16,15 +16,15 @@ fn php_binary_stays_empty_for_a_location_that_does_not_run() {
     let location = directory.path().join("php");
     std::fs::write(&location, "not a program").unwrap();
 
-    RiphtSapi::configure(
+    Engine::configure(
         SapiConfig::new().executable_location(location.to_str().unwrap()),
     )
     .expect("configure precedes start");
-    RiphtSapi::start().expect("the engine starts");
-    let result = RiphtSapi::execute_cli(
+    Engine::start().expect("the engine starts");
+    let result = Engine::execute_cli(
         CliRequest::new().build_inline(r#"var_dump(PHP_BINARY);"#),
     )
     .expect("the request runs");
 
-    assert_eq!(result.body_string(), "string(0) \"\"\n");
+    assert_eq!(result.text(), "string(0) \"\"\n");
 }

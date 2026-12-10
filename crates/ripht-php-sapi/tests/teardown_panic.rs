@@ -24,8 +24,8 @@ use tracing::{Event, Level, Subscriber};
 use tracing_subscriber::{layer::Context, prelude::*, registry::LookupSpan};
 
 use ripht_php_sapi::{
-    AbortReason, CliRequest, ExecutionError, ResponseHeader, ResponseSink,
-    RiphtSapi, SinkResult,
+    AbortReason, CliRequest, Engine, ExecutionError, ResponseHeader,
+    ResponseSink, SinkResult,
 };
 
 static PAYLOAD_DROPS: AtomicUsize = AtomicUsize::new(0);
@@ -131,7 +131,7 @@ fn a_panicking_sink_destructor_does_not_replace_the_execution_error() {
         .expect("build CLI request")
         .ini("this.ini.key.does.not.exist", "1");
 
-    let outcome = RiphtSapi::execute_with_sink(context, PanicOnDrop);
+    let outcome = Engine::execute_with_sink(context, PanicOnDrop);
 
     assert!(
         matches!(outcome, Err(ExecutionError::IniOverrideFailed { .. })),
@@ -144,7 +144,7 @@ fn a_panicking_sink_destructor_does_not_replace_the_execution_error() {
 
     // Reaching here at all proves the panic did not escape. The engine must
     // also still be usable, which is the guard's actual promise.
-    let second = RiphtSapi::execute(
+    let second = Engine::execute(
         CliRequest::new()
             .build(php_script_path("hello.php"))
             .expect("build CLI request"),

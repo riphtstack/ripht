@@ -38,9 +38,7 @@ use std::marker::PhantomData;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
-use ripht_php_sapi::{
-    ResponseHeader, ResponseSink, RiphtSapi, SinkResult, TraceError, TracePatterns,
-};
+use ripht_php_sapi::{Engine, ResponseHeader, ResponseSink, SinkResult, TraceError, TracePatterns};
 use serde::de::DeserializeOwned;
 use thiserror::Error;
 
@@ -72,7 +70,7 @@ pub use ripht_php_protocol::WORKER_TOKEN;
 /// Reports whether the host requested trace-observer registration for this
 /// worker process.
 ///
-/// A bootstrap must consult this before its first [`RiphtSapi::start`]
+/// A bootstrap must consult this before its first [`Engine::start`]
 /// call and pass the result to
 /// [`ripht_php_sapi::SapiConfig::function_tracing`].
 #[must_use]
@@ -100,7 +98,7 @@ pub fn is_worker_process() -> bool {
 /// The identity a started worker announces for its engine.
 ///
 /// Returned by the bootstrap once it has started the process-global engine
-/// through [`RiphtSapi::start`]. Engine execution goes through the `RiphtSapi`
+/// through [`Engine::start`]. Engine execution goes through the `Engine`
 /// namespace directly, so this carries only the runtime identity to announce.
 #[non_exhaustive]
 pub struct WorkerEngine {
@@ -409,7 +407,7 @@ where
                             "RIPHT_WORKER_GENERATION",
                             request_identity.generation().get().to_string(),
                         );
-                    let report = RiphtSapi::execute_with_sink_and_options(context, sink, options)
+                    let report = Engine::execute_with_sink_and_options(context, sink, options)
                         .map_err(WorkerError::Execution)?;
 
                     run_after_request(self.after_request.as_deref())?;
@@ -505,7 +503,7 @@ fn open_request_scope(
 /// selection work and reports an empty tree rather than no tree.
 fn apply_trace_selection(selection: TraceSelection) -> Result<(), ripht_php_sapi::TraceError> {
     if selection.include.is_empty() && selection.exclude.is_empty() {
-        return RiphtSapi::clear_trace_patterns();
+        return Engine::clear_trace_patterns();
     }
 
     let mut patterns = TracePatterns::new();
@@ -516,12 +514,12 @@ fn apply_trace_selection(selection: TraceSelection) -> Result<(), ripht_php_sapi
         patterns = patterns.exclude(pattern);
     }
 
-    match RiphtSapi::set_trace_patterns(&patterns) {
+    match Engine::set_trace_patterns(&patterns) {
         Ok(()) => Ok(()),
         Err(error) => {
             // The public SAPI clears a refused pattern set. Disarm as well so
             // this worker emits no empty trace for the rejected generation.
-            let _ = RiphtSapi::clear_trace_patterns();
+            let _ = Engine::clear_trace_patterns();
             Err(error)
         }
     }

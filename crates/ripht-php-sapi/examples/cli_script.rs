@@ -9,7 +9,7 @@
 
 use std::path::PathBuf;
 
-use ripht_php_sapi::{CliRequest, RiphtSapi};
+use ripht_php_sapi::{CliRequest, Engine};
 
 fn script() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -17,26 +17,26 @@ fn script() -> PathBuf {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // A successful run. with_stdin() feeds PHP's request input stream —
+    // A successful run. input() feeds PHP's request input stream —
     // the script reads it via php://input (the STDIN constant stays bound
     // to the host process's real stdin).
     let request = CliRequest::new()
-        .with_arg("build")
-        .with_arg("--verbose")
-        .with_env("GREETING", "hello from Rust")
-        .with_stdin("piped input\n")
+        .arg("build")
+        .arg("--verbose")
+        .env("GREETING", "hello from Rust")
+        .input("piped input\n")
         .build(script())?;
 
-    let result = RiphtSapi::execute(request)?;
-    print!("{}", result.body_string());
+    let result = Engine::execute(request)?;
+    print!("{}", result.text());
     assert_eq!(result.exit_status(), 0);
 
     // A failing run: exit(3) comes back as an exit status, not an Err.
     let request = CliRequest::new()
-        .with_arg("--fail")
+        .arg("--fail")
         .build(script())?;
 
-    let result = RiphtSapi::execute(request)?;
+    let result = Engine::execute(request)?;
     println!("exit status: {}", result.exit_status());
     assert_eq!(result.exit_status(), 3);
 

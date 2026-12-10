@@ -3,8 +3,8 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use ripht_php_sapi::{
-    ExecutionHooks, ExecutionOptions, ExecutionReport, ExecutionResult,
-    OutputAction, RiphtSapi, WebRequest,
+    Engine, ExecutionHooks, ExecutionOptions, ExecutionReport, ExecutionResult,
+    OutputAction, WebRequest,
 };
 
 use crate::{
@@ -43,7 +43,7 @@ impl RuntimeAdapter for RiphtBufferedAdapter {
             Err(err) => return request_failure(self, case, started_at, err),
         };
 
-        match RiphtSapi::execute(ctx) {
+        match Engine::execute(ctx) {
             Ok(result) => result_runtime(
                 self.name(),
                 self.mode(),
@@ -91,7 +91,7 @@ impl RuntimeAdapter for RiphtStreamingAdapter {
         let body = Rc::new(RefCell::new(Vec::new()));
         let captured_body = Rc::clone(&body);
 
-        let execution = RiphtSapi::execute_streaming(ctx, move |chunk| {
+        let execution = Engine::execute_streaming(ctx, move |chunk| {
             captured_body
                 .borrow_mut()
                 .extend_from_slice(chunk);
@@ -144,7 +144,7 @@ impl RuntimeAdapter for RiphtHooksAdapter {
 
         let hooks = RecordingHooks::default();
         let state = hooks.state();
-        let execution = RiphtSapi::execute_with_hooks(ctx, hooks);
+        let execution = Engine::execute_with_hooks(ctx, hooks);
 
         match execution {
             Ok(result) => {
@@ -197,7 +197,7 @@ impl RuntimeAdapter for RiphtSinkAdapter {
 
         let sink = RecordingSink::new();
         let events = sink.clone();
-        let execution = RiphtSapi::execute_with_sink(ctx, sink);
+        let execution = Engine::execute_with_sink(ctx, sink);
 
         match execution {
             Ok(report) => report_runtime(
@@ -245,7 +245,7 @@ impl RuntimeAdapter for RiphtSinkWithOptionsAdapter {
 
         let sink = RecordingSink::new();
         let events = sink.clone();
-        let execution = RiphtSapi::execute_with_sink_and_options(
+        let execution = Engine::execute_with_sink_and_options(
             ctx,
             sink,
             ExecutionOptions::default(),
@@ -281,19 +281,19 @@ fn build_request(
     let mut request = request_builder(case);
 
     if let Some(uri) = &case.uri {
-        request = request.with_uri(uri.as_str());
+        request = request.uri(uri.as_str());
     }
 
     if let Some(body) = &case.body {
-        request = request.with_body(body.clone());
+        request = request.body(body.clone());
     }
 
     if let Some(content_type) = case.content_type {
-        request = request.with_content_type(content_type);
+        request = request.content_type(content_type);
     }
 
     for (key, value) in &case.env {
-        request = request.with_env(key.as_str(), value.as_str());
+        request = request.env(key.as_str(), value.as_str());
     }
 
     request
@@ -344,11 +344,11 @@ fn result_runtime(
         runtime: runtime.to_string(),
         mode,
         case: case.name.to_string(),
-        status_code: Some(result.status_code()),
+        status_code: Some(result.status()),
         exit_status: Some(result.exit_status()),
         headers: result_headers(&result),
-        body: body.unwrap_or_else(|| result.body()),
         messages: result_messages(&result),
+        body: body.unwrap_or_else(|| result.into_body()),
         report: None,
         events: events.unwrap_or_default(),
         duration_ms: started_at
@@ -388,14 +388,14 @@ fn report_runtime(
 
 fn result_headers(result: &ExecutionResult) -> Vec<HeaderValue> {
     result
-        .all_headers()
+        .headers()
         .map(|header| HeaderValue::new(header.name(), header.value()))
         .collect()
 }
 
 fn result_messages(result: &ExecutionResult) -> Vec<RuntimeMessage> {
     result
-        .all_messages()
+        .messages()
         .map(|message| RuntimeMessage {
             level: message.level.to_string(),
             message: message.message.clone(),

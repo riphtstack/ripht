@@ -15,7 +15,7 @@ Every Ripht crate is published at the same version and pins the others exactly. 
 | Static file serving + `ServeResolver` policy | Supported |
 | Worker pool, supervision, framed protocol | Alpha, may change |
 | `RuntimeAdapter` + `PhpResponseEvent` seam | Experimental |
-| Status route (`HostRouterConfig::with_status_path`) | Opt-in, off by default |
+| Status route (`HostRouterConfig::status_route`) | Opt-in, off by default |
 
 ## Choose the job
 
@@ -123,7 +123,7 @@ use ripht_host::{ResolverConfig, ServePlan, ServeRequest, ServeResolver, static_
 
 # async fn example() -> Result<(), Box<dyn std::error::Error>> {
 let resolver = ServeResolver::new(Path::new("."), &ResolverConfig::default())?;
-let request = ServeRequest::get("/assets/app.css").with_accept_encoding("br, gzip");
+let request = ServeRequest::get("/assets/app.css").accept_encoding("br, gzip");
 
 if let ServePlan::StaticFile(plan) = resolver.resolve(&request) {
     let response = static_response(plan, &Method::GET, &HeaderMap::new()).await?;
@@ -213,7 +213,7 @@ Expected: `pool tuning ok`.
 
 `HostRuntime` owns the validated worker pool, exact child processes and generations, bounded admission, concurrent request dispatch, recycling, crash recovery, status, and deadline-driven shutdown. `host_router` owns resolver dispatch, capability-safe static responses, sanitized refusal responses, and dynamic worker admission. Applications implement `RuntimeAdapter<DynamicRequest>` to project the resolved PHP request with `project_request` or their own host-owned payload and consume validated `PhpResponseEvent` values.
 
-`HostRouterConfig` requires a nonzero dynamic request-body limit; there is no default request-body limit. Ordinary dynamic responses have a 128 MiB per-response cap, adjustable with `with_response_buffer_limit`. The router-wide aggregate budget defaults to that final per-response limit and can be overridden with `with_response_buffer_budget`; it measures logical body bytes retained by this `HostRouter`, fails fast with sanitized `503` responses when exhausted, and does not measure worker buffers, adapter retention, allocator capacity, process RSS, or another router's bodies. A non-`HEAD` response with a body-eligible `text/event-stream` content type uses the bounded streaming path and does not consume this ordinary-response budget; `HEAD`, `204`, `205`, and `304` responses retain their normal buffered/bodyless HTTP behavior. An optional, explicitly chosen absolute status path exposes sanitized JSON worker and queue state; no status route is installed by default.
+`HostRouterConfig` requires a nonzero dynamic request-body limit; there is no default request-body limit. Ordinary dynamic responses have a 128 MiB per-response cap, adjustable with `response_buffer_limit`. The router-wide aggregate budget defaults to that final per-response limit and can be overridden with `response_buffer_budget`; it measures logical body bytes retained by this `HostRouter`, fails fast with sanitized `503` responses when exhausted, and does not measure worker buffers, adapter retention, allocator capacity, process RSS, or another router's bodies. A non-`HEAD` response with a body-eligible `text/event-stream` content type uses the bounded streaming path and does not consume this ordinary-response budget; `HEAD`, `204`, `205`, and `304` responses retain their normal buffered/bodyless HTTP behavior. An optional, explicitly chosen absolute status path exposes sanitized JSON worker and queue state; no status route is installed by default.
 
 The library installs no signal handlers. SIGTERM-to-drain wiring — catching a signal and calling `HostControl`/`HostRuntime::shutdown` — is owned by the consuming host process.
 
@@ -241,7 +241,7 @@ use ripht_host::{ResolverConfig, ServePlan, ServeRequest, ServeResolver, static_
 # async fn example() -> Result<(), Box<dyn std::error::Error>> {
 let resolver = ServeResolver::new(Path::new("."), &ResolverConfig::default())
     .expect("project contains the configured public root and PHP entry point");
-let request = ServeRequest::get("/assets/app.css").with_accept_encoding("br, gzip;q=0.8");
+let request = ServeRequest::get("/assets/app.css").accept_encoding("br, gzip;q=0.8");
 
 if let ServePlan::StaticFile(plan) = resolver.resolve(&request) {
     let response = static_response(plan, &Method::GET, &HeaderMap::new()).await?;

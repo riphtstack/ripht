@@ -5,7 +5,7 @@
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use ripht_php_sapi::{RiphtSapi, WebRequest};
+use ripht_php_sapi::{Engine, WebRequest};
 
 fn generate_boundary() -> String {
     let timestamp = SystemTime::now()
@@ -37,20 +37,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     .into_bytes();
 
     let exec = WebRequest::post()
-        .with_content_type(format!(
-            "multipart/form-data; boundary={}",
-            boundary
-        ))
-        .with_body(body)
+        .content_type(format!("multipart/form-data; boundary={}", boundary))
+        .body(body)
         .build(&script_path)?;
 
-    let result = RiphtSapi::execute(exec)?;
+    let result = Engine::execute(exec)?;
 
-    if result.status_code() == 200 {
+    if result.status() == 200 {
         println!("File uploaded successfully");
-        println!("Response: {}", result.body_string());
+        println!("Response: {}", result.text());
     } else {
-        eprintln!("Upload failed with status: {}", result.status_code());
+        eprintln!("Upload failed with status: {}", result.status());
     }
 
     Ok(())

@@ -116,10 +116,10 @@ option. What gets traced within a registered engine stays changeable at
 runtime; whether the engine can trace at all does not.
 
 ```rust,no_run
-use ripht_php_sapi::{RiphtSapi, SapiConfig};
+use ripht_php_sapi::{Engine, SapiConfig};
 
-RiphtSapi::configure(SapiConfig::new().function_tracing(true))?;
-RiphtSapi::start()?;
+Engine::configure(SapiConfig::new().function_tracing(true))?;
+Engine::start()?;
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
@@ -130,10 +130,10 @@ module entry is present on every build, whether or not tracing is requested.
 request without a restart:
 
 ```rust,no_run
-use ripht_php_sapi::{RiphtSapi, TracePatterns};
+use ripht_php_sapi::{Engine, TracePatterns};
 
-RiphtSapi::start()?;
-RiphtSapi::set_trace_patterns(
+Engine::start()?;
+Engine::set_trace_patterns(
     &TracePatterns::new()
         .include("App\\*")
         .exclude("Illuminate\\Support\\Str::*"),
@@ -186,20 +186,20 @@ use ripht_php_sapi::prelude::*;
 let script = std::path::Path::new("index.php");
 
 let req = WebRequest::get()
-    .with_uri("/?id=123")
-    .with_header("User-Agent", "Ripht")
+    .uri("/?id=123")
+    .header("User-Agent", "Ripht")
     .build(&script)
     .expect("build failed");
 
-let res = RiphtSapi::execute(req).expect("execution failed");
+let res = Engine::execute(req).expect("execution failed");
 
-assert_eq!(res.status_code(), 200);
-println!("{}", res.body_string());
+assert_eq!(res.status(), 200);
+println!("{}", res.text());
 ```
 
 Execution starts the process-global engine on demand. Apply `SapiConfig` before
 the first explicit start, executor acquisition, or execution. Call
-`RiphtSapi::start()` explicitly only to prove PHP is ready before accepting
+`Engine::start()` explicitly only to prove PHP is ready before accepting
 work, to select isolated INI startup, or before using live INI and trace
 controls.
 
@@ -218,17 +218,17 @@ let method_str = "pUt";
 let method = Method::try_from(method_str).expect("invalid method");
 
 let req = WebRequest::new(method)
-    .with_uri("/users/42")
-    .with_content_type("application/json")
-    .with_body(r#"{"name": "Alice", "email": "alice@example.com"}"#)
-    .with_header("Authorization", "Bearer token123")
+    .uri("/users/42")
+    .content_type("application/json")
+    .body(r#"{"name": "Alice", "email": "alice@example.com"}"#)
+    .header("Authorization", "Bearer token123")
     .build(&script)
     .expect("build failed");
 
-let res = RiphtSapi::execute(req).expect("execution failed");
+let res = Engine::execute(req).expect("execution failed");
 
-println!("Status: {}", res.status_code());
-println!("Response: {}", res.body_string());
+println!("Status: {}", res.status());
+println!("Response: {}", res.text());
 ```
 
 ### CLI Example
@@ -241,14 +241,14 @@ use ripht_php_sapi::prelude::*;
 let script = std::path::Path::new("script.php");
 
 let req = CliRequest::new()
-    .with_arg("my-argument")
-    .with_env("MY_ENV_VAR", "value")
+    .arg("my-argument")
+    .env("MY_ENV_VAR", "value")
     .build(&script)
     .expect("build failed");
 
-let res = RiphtSapi::execute(req).expect("execution failed");
+let res = Engine::execute(req).expect("execution failed");
 
-println!("{}", res.body_string());
+println!("{}", res.text());
 ```
 
 ### Hooks Example
@@ -278,7 +278,7 @@ let ctx = WebRequest::get()
     .build("index.php")
     .expect("build failed");
 
-RiphtSapi::execute_with_hooks(ctx, StreamHooks).expect("execution failed");
+Engine::execute_with_hooks(ctx, StreamHooks).expect("execution failed");
 ```
 
 ### Sinks, deadlines, and reports

@@ -15,8 +15,8 @@ use ripht_host::{
     WorkerCommand, WorkerCount, host_router, project_request, serve_router,
 };
 use ripht_php_sapi::{
-    AbortReason, ExecutionControl, ExecutionOptions, ExecutionReport, ResponseHeader, ResponseSink,
-    RiphtSapi, SapiConfig, SinkResult,
+    AbortReason, Engine, ExecutionControl, ExecutionOptions, ExecutionReport, ResponseHeader,
+    ResponseSink, SapiConfig, SinkResult,
 };
 use ripht_php_worker::{
     PhpRequestFrame, PhpWorker, ShutdownRelay, WorkerAbortReason, WorkerControlAction,
@@ -144,8 +144,11 @@ echo 'late';
 
     let control = Arc::new(ExecutionControl::default());
     control.mark_client_closed();
-    let frames =
-        execute_response_probe(&controlled, ExecutionOptions::with_control(control), None)?;
+    let frames = execute_response_probe(
+        &controlled,
+        ExecutionOptions::default().control(control),
+        None,
+    )?;
     assert!(matches!(
         &frames[..],
         [
@@ -196,8 +199,7 @@ fn verify_dynamic_shutdown_relay_bridge() -> Result<(), Box<dyn std::error::Erro
             Ok(Some(shutdown_relay(format!("sample-{sample}"))))
         })?;
     let sink = session.take_sink()?;
-    let report =
-        RiphtSapi::execute_with_sink(ripht_php_sapi::ExecutionContext::script(&early), sink)?;
+    let report = Engine::execute_with_sink(ripht_php_sapi::ExecutionContext::script(&early), sink)?;
     let completed = completed_request(10, identity)?;
     session.complete(report, completed)?;
 
@@ -243,8 +245,7 @@ fn verify_dynamic_shutdown_relay_bridge() -> Result<(), Box<dyn std::error::Erro
             }
         })?;
     let sink = session.take_sink()?;
-    let report =
-        RiphtSapi::execute_with_sink(ripht_php_sapi::ExecutionContext::script(&early), sink)?;
+    let report = Engine::execute_with_sink(ripht_php_sapi::ExecutionContext::script(&early), sink)?;
     let completed = completed_request(11, identity)?;
     let error = session.complete(report, completed).unwrap_err();
 
@@ -451,7 +452,7 @@ fn execute_response_probe(
         |limit| WorkerResponseSession::with_buffer_limit(writer.clone(), 9, identity, limit),
     );
     let sink = session.take_sink()?;
-    let report = RiphtSapi::execute_with_sink_and_options(
+    let report = Engine::execute_with_sink_and_options(
         ripht_php_sapi::ExecutionContext::script(script),
         sink,
         options,
@@ -706,7 +707,7 @@ where
 
     let (script, options) = request.into_payload_and_options();
     let sink = FinishSignalSink::new(finish_tx);
-    let report = RiphtSapi::execute_with_sink_and_options(
+    let report = Engine::execute_with_sink_and_options(
         ripht_php_sapi::ExecutionContext::script(script),
         sink,
         options,
@@ -725,7 +726,7 @@ where
 }
 
 fn worker() -> Result<(), Box<dyn std::error::Error>> {
-    RiphtSapi::configure(
+    Engine::configure(
         SapiConfig::new()
             .sapi_name("embed")
             .function_tracing(ripht_php_worker::trace_observer_requested()),
@@ -733,7 +734,7 @@ fn worker() -> Result<(), Box<dyn std::error::Error>> {
     // The same loop the engine ships, so this exercises what production runs
     // rather than a second implementation that happens to agree with it.
     PhpWorker::new(|_init: TestInit| {
-        RiphtSapi::start().expect("engine failed to start");
+        Engine::start().expect("engine failed to start");
         Ok::<_, WorkerRuntimeIdentityError>(WorkerEngine::new(WorkerRuntimeIdentity::try_new(
             "fixture:request-map",
             "fixture",
@@ -921,8 +922,8 @@ fn verify_modern_php_projection(
             }
         }))?;
         let expected_host = authority.unwrap_or("h3.test:9443");
-        let mut result = RiphtSapi::execute(execution_context(&frame)?)?;
-        let mapped: Value = serde_json::from_slice(&result.take_body())?;
+        let result = Engine::execute(execution_context(&frame)?)?;
+        let mapped: Value = serde_json::from_slice(result.body())?;
         assert_eq!(mapped["server"]["host"], expected_host);
         assert_eq!(mapped["server"]["te"], Value::Null);
     }

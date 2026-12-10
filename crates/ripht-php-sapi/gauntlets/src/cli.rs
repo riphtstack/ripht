@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use ripht_php_sapi::{CliRequest, RiphtSapi};
+use ripht_php_sapi::{CliRequest, Engine};
 
 use crate::{
     CliParityReport, GauntletCase, ParityComparison, RuntimeFailure,
@@ -104,10 +104,10 @@ fn build_cli_parity_report(generated_unix_epoch_secs: u64) -> CliParityReport {
 
 fn execute_ripht_cli(case: &GauntletCase) -> RuntimeResult {
     let started_at = Instant::now();
-    let mut request = CliRequest::new().with_stdin(CLI_STDIN.to_vec());
+    let mut request = CliRequest::new().input(CLI_STDIN.to_vec());
 
     for arg in CLI_ARGS {
-        request = request.with_arg(*arg);
+        request = request.arg(*arg);
     }
 
     // Mirror the php_cli invocation exactly — run from the scripts directory
@@ -130,22 +130,22 @@ fn execute_ripht_cli(case: &GauntletCase) -> RuntimeResult {
         }
     };
 
-    match RiphtSapi::execute(ctx) {
+    match Engine::execute(ctx) {
         Ok(result) => RuntimeResult {
             runtime: "ripht".to_string(),
             mode: RuntimeMode::RiphtBuffered,
             case: case.name.to_string(),
-            status_code: Some(result.status_code()),
+            status_code: Some(result.status()),
             exit_status: Some(result.exit_status()),
             headers: Vec::new(),
-            body: result.body(),
             messages: result
-                .all_messages()
+                .messages()
                 .map(|message| RuntimeMessage {
                     level: message.level.to_string(),
                     message: message.message.clone(),
                 })
                 .collect(),
+            body: result.into_body(),
             report: None,
             events: Vec::new(),
             duration_ms: started_at

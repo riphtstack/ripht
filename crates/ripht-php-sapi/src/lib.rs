@@ -9,22 +9,22 @@
 //! # Quick start
 //!
 //! ```no_run
-//! use ripht_php_sapi::{RiphtSapi, WebRequest};
+//! use ripht_php_sapi::{Engine, WebRequest};
 //!
 //! let request = WebRequest::get()
-//!     .with_uri("/api/users?id=42")
+//!     .uri("/api/users?id=42")
 //!     .build("/var/www/index.php")
 //!     .expect("valid request");
 //!
-//! let result = RiphtSapi::execute(request).expect("execution");
-//! println!("{}: {}", result.status_code(), result.body_string());
+//! let result = Engine::execute(request).expect("execution");
+//! println!("{}: {}", result.status(), result.text());
 //! ```
 //!
 //! Execution starts the engine on demand, so the simple path above needs no
 //! explicit boot. Configuration and live lifecycle operations do not start it:
 //! configure before the first explicit start, executor acquisition, or
 //! execution, and call
-//! `RiphtSapi::start()?` before setting INI or trace patterns. See [`RiphtSapi`]
+//! `Engine::start()?` before setting INI or trace patterns. See [`Engine`]
 //! for the full contract.
 //!
 //! Building the crate needs a static PHP prefix
@@ -48,7 +48,7 @@
 //! | Settings cannot change under a running script | INI and trace setters claim the engine like an execution |
 //! | PHP's own callbacks may arrive on any thread | the execution hand-off around script execution |
 //! | An idle engine accepts any thread | non-ZTS globals are process-wide, not thread-affine |
-//! | Shutdown is permanent for the process | [`RiphtSapi::shutdown`], then [`SapiError::ShutDown`] |
+//! | Shutdown is permanent for the process | [`Engine::shutdown`], then [`SapiError::ShutDown`] |
 //!
 //! ## What the host must guarantee
 //!
@@ -67,7 +67,7 @@
 //!
 //! - A request whose startup fails, such as a body parse that exhausts
 //!   `memory_limit`, is shut down once and then
-//!   [retires](RiphtSapi::is_retired) the engine: PHP may have published
+//!   [retires](Engine::is_retired) the engine: PHP may have published
 //!   request state it never finished initializing, so every later request and
 //!   setting returns [`SapiError::EngineRetired`]. Replace the process.
 //! - PHP ends the whole process with exit status 137 once a request crosses
@@ -84,11 +84,11 @@
 //!
 //! | You want | Call | Returns |
 //! |---|---|---|
-//! | The whole response, buffered | [`RiphtSapi::execute`] | [`ExecutionResult`] |
-//! | Output chunks as PHP writes them | [`RiphtSapi::execute_streaming`] | [`ExecutionResult`] |
-//! | Lifecycle callbacks (start, headers, output, finish) | [`RiphtSapi::execute_with_hooks`] | [`ExecutionResult`] |
-//! | Full host control: status/header/body events + outcome report | [`RiphtSapi::execute_with_sink`] | [`ExecutionReport`] |
-//! | Sink plus a deadline or host-side cancellation | [`RiphtSapi::execute_with_sink_and_options`] | [`ExecutionReport`] |
+//! | The whole response, buffered | [`Engine::execute`] | [`ExecutionResult`] |
+//! | Output chunks as PHP writes them | [`Engine::execute_streaming`] | [`ExecutionResult`] |
+//! | Lifecycle callbacks (start, headers, output, finish) | [`Engine::execute_with_hooks`] | [`ExecutionResult`] |
+//! | Full host control: status/header/body events + outcome report | [`Engine::execute_with_sink`] | [`ExecutionReport`] |
+//! | Sink plus a deadline or host-side cancellation | [`Engine::execute_with_sink_and_options`] | [`ExecutionReport`] |
 //!
 //! `execute` buffers the entire body in memory with no size cap — switch to
 //! a sink or streaming for large or unbounded output.
@@ -104,10 +104,10 @@
 //! consumes that startup window:
 //!
 //! ```no_run
-//! use ripht_php_sapi::{RiphtSapi, SapiConfig};
+//! use ripht_php_sapi::{Engine, SapiConfig};
 //!
-//! RiphtSapi::configure(SapiConfig::new().function_tracing(true))?;
-//! RiphtSapi::start()?;
+//! Engine::configure(SapiConfig::new().function_tracing(true))?;
+//! Engine::start()?;
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
@@ -120,10 +120,10 @@
 //! once per distinct function per request, so nothing needs invalidating:
 //!
 //! ```no_run
-//! use ripht_php_sapi::{RiphtSapi, TracePatterns};
+//! use ripht_php_sapi::{Engine, TracePatterns};
 //!
-//! RiphtSapi::start()?;
-//! RiphtSapi::set_trace_patterns(
+//! Engine::start()?;
+//! Engine::set_trace_patterns(
 //!     &TracePatterns::new()
 //!         .include("App\\*")
 //!         .include("Illuminate\\Database\\*")
@@ -133,9 +133,9 @@
 //! ```
 //!
 //! The tree then arrives on [`ExecutionResult::trace`] and
-//! [`ExecutionReport::trace`]. [`RiphtSapi::set_trace_enabled`] pauses without
-//! discarding the selection, [`RiphtSapi::clear_trace_patterns`] stops, and
-//! [`RiphtSapi::trace_capability`] reports whether the engine can trace at all.
+//! [`ExecutionReport::trace`]. [`Engine::set_trace_enabled`] pauses without
+//! discarding the selection, [`Engine::clear_trace_patterns`] stops, and
+//! [`Engine::trace_capability`] reports whether the engine can trace at all.
 //! Automatic execute sessions reserve at most 4,096 nodes by default; hosts can
 //! change that startup bound with [`SapiConfig::automatic_trace_node_limit`].
 //!
@@ -147,14 +147,14 @@
 //!
 //! ```no_run
 //! use ripht_php_sapi::native::{self, PhpValue};
-//! use ripht_php_sapi::{RiphtSapi, SapiConfig};
+//! use ripht_php_sapi::{Engine, SapiConfig};
 //!
-//! RiphtSapi::configure(
+//! Engine::configure(
 //!     SapiConfig::new()
 //!         .function_tracing(true)
 //!         .automatic_trace_sessions(false),
 //! )?;
-//! RiphtSapi::start()?;
+//! Engine::start()?;
 //!
 //! # unsafe extern "C" fn host_request(
 //! #     execute_data: *mut std::ffi::c_void,
@@ -216,9 +216,9 @@ pub use adapters::{
 };
 
 pub use sapi::{
-    BufferedResponseSink, ExecutionError, Executor, IniDirectiveError,
-    RiphtSapi, SapiConfig, SapiError, StreamingResponseSink,
-    capture_process_title, native, validate_ini_directive,
+    BufferedResponseSink, Engine, ExecutionError, Executor, IniDirectiveError,
+    SapiConfig, SapiError, StreamingResponseSink, capture_process_title,
+    native, validate_ini_directive,
 };
 
 pub use execution::{
@@ -255,10 +255,10 @@ pub const PHP_VERSION: &str = php_version::LINKED_VERSION;
 pub mod prelude {
     pub use crate::{
         AbortReason, AdapterError, BufferedResponseSink, CliCommand,
-        CliRequest, CliRequestError, ExecutionContext, ExecutionControl,
-        ExecutionHooks, ExecutionMessage, ExecutionOptions, ExecutionReport,
-        ExecutionResult, Executor, Method, NoOpHooks, OutputAction,
-        PhpSapiAdapter, ResponseHeader, ResponseSink, RiphtSapi, SapiConfig,
+        CliRequest, CliRequestError, Engine, ExecutionContext,
+        ExecutionControl, ExecutionHooks, ExecutionMessage, ExecutionOptions,
+        ExecutionReport, ExecutionResult, Executor, Method, NoOpHooks,
+        OutputAction, PhpSapiAdapter, ResponseHeader, ResponseSink, SapiConfig,
         SapiError, SinkResult, StreamingCallback, StreamingResponseSink,
         SyslogLevel, WebRequest, WebRequestError,
     };

@@ -568,7 +568,7 @@ pub unsafe extern "C" fn ripht_sapi_getenv(
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use crate::{RiphtSapi, WebRequest, php_script_path};
+    use crate::{Engine, WebRequest, php_script_path};
 
     use super::*;
 
@@ -700,13 +700,13 @@ pub(crate) mod tests {
         let post_data = b"test data".to_vec();
 
         let exec = WebRequest::post()
-            .with_content_type("application/x-www-form-urlencoded")
-            .with_body(post_data)
+            .content_type("application/x-www-form-urlencoded")
+            .body(post_data)
             .build(&script_path)
             .expect("failed to build POST WebRequest");
 
         let _result =
-            RiphtSapi::execute(exec).expect("POST request execution failed");
+            Engine::execute(exec).expect("POST request execution failed");
 
         unsafe {
             let mut buffer = vec![0u8; 100];
@@ -740,8 +740,8 @@ pub(crate) mod tests {
             .build(&script_path)
             .expect("failed to build WebRequest");
 
-        let _result = RiphtSapi::execute(exec)
-            .expect("hello.php request execution failed");
+        let _result =
+            Engine::execute(exec).expect("hello.php request execution failed");
 
         unsafe {
             let ctx = Box::new(ServerContext::new());
@@ -779,8 +779,8 @@ pub(crate) mod tests {
         let exec = WebRequest::get()
             .build(&script_path)
             .expect("failed to build WebRequest");
-        let _result = RiphtSapi::execute(exec)
-            .expect("hello.php request execution failed");
+        let _result =
+            Engine::execute(exec).expect("hello.php request execution failed");
 
         unsafe {
             let mut header = super::ffi::sapi_header_struct::default();
@@ -805,8 +805,8 @@ pub(crate) mod tests {
             .build(&script_path)
             .expect("failed to build WebRequest");
 
-        let _result = RiphtSapi::execute(exec)
-            .expect("hello.php request execution failed");
+        let _result =
+            Engine::execute(exec).expect("hello.php request execution failed");
 
         unsafe {
             let ctx = Box::new(ServerContext::new());
@@ -841,8 +841,8 @@ pub(crate) mod tests {
             .build(&script_path)
             .expect("failed to build WebRequest");
 
-        let _result = RiphtSapi::execute(exec)
-            .expect("hello.php request execution failed");
+        let _result =
+            Engine::execute(exec).expect("hello.php request execution failed");
 
         unsafe {
             let ctx = Box::new(ServerContext::new());
@@ -877,8 +877,8 @@ pub(crate) mod tests {
             .build(&script_path)
             .expect("failed to build WebRequest");
 
-        let _result = RiphtSapi::execute(exec)
-            .expect("hello.php request execution failed");
+        let _result =
+            Engine::execute(exec).expect("hello.php request execution failed");
 
         unsafe {
             let ctx = Box::new(ServerContext::new());
@@ -918,8 +918,8 @@ pub(crate) mod tests {
             .build(&script_path)
             .expect("failed to build WebRequest");
 
-        let _result = RiphtSapi::execute(exec)
-            .expect("hello.php request execution failed");
+        let _result =
+            Engine::execute(exec).expect("hello.php request execution failed");
 
         unsafe {
             let ctx = Box::new(ServerContext::new());

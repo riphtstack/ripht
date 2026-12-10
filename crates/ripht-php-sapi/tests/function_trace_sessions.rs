@@ -14,7 +14,7 @@ use ripht_php_sapi::native::{
     ArgInfo, Function, NativeError, NativeType, PhpValue, ReturnValue,
 };
 use ripht_php_sapi::{
-    CliRequest, RiphtSapi, SapiConfig, TraceError, TracePatterns, native,
+    CliRequest, Engine, SapiConfig, TraceError, TracePatterns, native,
 };
 
 unsafe extern "C" {
@@ -168,12 +168,12 @@ fn begin_case(pattern: &str) -> MutexGuard<'static, ()> {
     let guard = TEST_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    RiphtSapi::start().expect("engine failed to start");
+    Engine::start().expect("engine failed to start");
 
     // SAFETY: the test lock serializes every request in this binary, and no
     // trace session is intentionally retained across `begin_case`.
     unsafe { ripht_tracer_reset() };
-    RiphtSapi::set_trace_patterns(&TracePatterns::new().include(pattern))
+    Engine::set_trace_patterns(&TracePatterns::new().include(pattern))
         .expect("patterns");
 
     guard
@@ -194,19 +194,19 @@ fn run_fixture(name: &str) -> String {
     let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/php_scripts")
         .join(name);
-    let mut result = RiphtSapi::execute(
+    let mut result = Engine::execute(
         CliRequest::new()
             .build(script)
             .expect("trace fixture must build"),
     )
     .expect("trace fixture failed");
 
-    assert_eq!(result.status_code(), 200);
+    assert_eq!(result.status(), 200);
     assert!(
         result.take_trace().is_none(),
         "a manual host must not receive one execute-wide trace"
     );
-    result.body_string()
+    result.text()
 }
 
 fn inactive_fibers_need_no_trace_session() {

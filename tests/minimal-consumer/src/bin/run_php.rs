@@ -27,5 +27,5 @@ fn run(script: &Path) -> Result<String, Box<dyn Error>> {
     if result.exit_status() != 0 {
         return Err(format!("PHP exited with status {}", result.exit_status()).into());
     }
-    Ok(result.body_string())
+    Ok(result.text())
 }

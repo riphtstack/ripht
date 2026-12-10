@@ -81,7 +81,7 @@ fn run_collects_the_buffered_php_result() {
     assert!(Engine::is_initialized());
     assert_eq!(result.exit_status(), 0);
     assert_eq!(
-        result.body_str().expect("UTF-8 body"),
+        result.try_text().expect("UTF-8 body"),
         "{\"hello\":\"world\",\"engine\":\"ripht\"}\n"
     );
 }

@@ -1440,7 +1440,7 @@ mod tests {
     #[test]
     fn configured_idle_timeout_marks_only_expired_idle_workers() {
         let config = config(10)
-            .with_idle_timeout(Duration::from_secs(5))
+            .recycle_idle_after(Duration::from_secs(5))
             .expect("idle timeout");
         let mut pool = WorkerPool::from_fixed(config).expect("fixed pool");
         let identity = ready(&mut pool);

@@ -43,8 +43,7 @@ fn guarded_with(
     let weak = Arc::downgrade(&endpoint);
     let configuration = ManagedServiceConfig::new(launch, generation)
         .command_capacity(NonZeroUsize::new(1).unwrap());
-    let (configuration, guard) =
-        configuration.with_failure_guard(endpoint, Duration::from_millis(20));
+    let (configuration, guard) = configuration.failure_guard(endpoint, Duration::from_millis(20));
 
     (configuration, guard, weak)
 }

@@ -15,7 +15,7 @@ use ripht_php_sapi::native::{
     self, ArgInfo, Function, NativeType, OwnedFunction, PhpException, PhpValue,
     ReturnValue, ZvalRef,
 };
-use ripht_php_sapi::{CliRequest, RiphtSapi, SapiConfig, SapiError};
+use ripht_php_sapi::{CliRequest, Engine, SapiConfig, SapiError};
 
 static NO_ARGS: [ArgInfo; 1] = [ArgInfo::return_type(NativeType::Mixed, 0)];
 
@@ -153,7 +153,7 @@ fn engine() -> &'static Arc<AtomicUsize> {
             owned_functions(Arc::clone(&beta_calls)),
         )
         .expect("configure must precede the first start() in this binary");
-        RiphtSapi::start().expect("the engine starts with owned natives");
+        Engine::start().expect("the engine starts with owned natives");
 
         beta_calls
     })
@@ -162,9 +162,9 @@ fn engine() -> &'static Arc<AtomicUsize> {
 fn run(code: &str) -> serde_json::Value {
     engine();
 
-    let result = RiphtSapi::execute_cli(CliRequest::new().build_inline(code))
+    let result = Engine::execute_cli(CliRequest::new().build_inline(code))
         .expect("the script runs");
-    let body = result.body_string();
+    let body = result.text();
 
     serde_json::from_str(body.trim())
         .unwrap_or_else(|error| panic!("no JSON ({error}): {body}"))

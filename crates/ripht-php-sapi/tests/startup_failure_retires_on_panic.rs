@@ -8,8 +8,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use ripht_php_sapi::{
-    AbortReason, ExecutionError, ExecutionOptions, ResponseHeader,
-    ResponseSink, RiphtSapi, SapiConfig, SinkResult, WebRequest,
+    AbortReason, Engine, ExecutionError, ExecutionOptions, ResponseHeader,
+    ResponseSink, SapiConfig, SinkResult, WebRequest,
 };
 
 /// Request state whose destructor misbehaves, like host code with a broken `Drop`.
@@ -53,14 +53,14 @@ impl ResponseSink for DiscardSink {
 
 #[test]
 fn a_panicking_teardown_still_retires_the_engine() {
-    RiphtSapi::configure(
+    Engine::configure(
         SapiConfig::new()
             .ini_entry("memory_limit", "2M")
             .ini_entry("post_max_size", "64M")
             .ini_entry("max_input_vars", "1000000"),
     )
     .expect("configure precedes the first start()");
-    RiphtSapi::start().expect("the engine starts");
+    Engine::start().expect("the engine starts");
 
     let boundary = "retire-boundary";
     let mut body = String::new();
@@ -73,26 +73,25 @@ fn a_panicking_teardown_still_retires_the_engine() {
     let hello = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/php_scripts/hello.php");
     let request = WebRequest::post()
-        .with_content_type(format!("multipart/form-data; boundary={boundary}"))
-        .with_body(body.into_bytes())
+        .content_type(format!("multipart/form-data; boundary={boundary}"))
+        .body(body.into_bytes())
         .build(&hello)
         .unwrap();
 
     let failed = catch_unwind(AssertUnwindSafe(|| {
-        RiphtSapi::execute_with_sink_and_options(
+        Engine::execute_with_sink_and_options(
             request,
             DiscardSink,
-            ExecutionOptions::default()
-                .with_request_state(Arc::new(PanicOnDrop)),
+            ExecutionOptions::default().request_state(Arc::new(PanicOnDrop)),
         )
     }));
     assert!(
         !matches!(failed, Ok(Ok(_))),
         "the oversized body must fail request startup"
     );
-    assert!(RiphtSapi::is_retired());
+    assert!(Engine::is_retired());
     assert!(matches!(
-        RiphtSapi::execute(
+        Engine::execute(
             WebRequest::get()
                 .build(&hello)
                 .unwrap()

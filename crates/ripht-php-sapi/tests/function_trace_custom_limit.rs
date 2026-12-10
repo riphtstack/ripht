@@ -1,11 +1,11 @@
 use std::num::NonZeroU32;
 use std::path::PathBuf;
 
-use ripht_php_sapi::{CliRequest, RiphtSapi, SapiConfig, TracePatterns};
+use ripht_php_sapi::{CliRequest, Engine, SapiConfig, TracePatterns};
 
 #[test]
 fn custom_automatic_trace_limit_reaches_the_execute_boundary() {
-    RiphtSapi::configure(
+    Engine::configure(
         SapiConfig::new()
             .function_tracing(true)
             .automatic_trace_node_limit(
@@ -15,15 +15,15 @@ fn custom_automatic_trace_limit_reaches_the_execute_boundary() {
     .expect("configuration must precede engine startup");
     // Start before touching patterns: `set_trace_patterns` requires a running
     // engine, and starting here applies the configured node limit at boot.
-    RiphtSapi::start().expect("engine failed to start");
-    RiphtSapi::set_trace_patterns(
+    Engine::start().expect("engine failed to start");
+    Engine::set_trace_patterns(
         &TracePatterns::new().include("AutomaticLimit\\*"),
     )
     .expect("patterns");
 
     let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/php_scripts/trace_automatic_limit.php");
-    let mut result = RiphtSapi::execute(
+    let mut result = Engine::execute(
         CliRequest::new()
             .build(script)
             .expect("automatic-limit fixture must build"),

@@ -230,7 +230,7 @@ impl WebRequest {
 
     /// Sets the request URI; anything after `?` becomes `QUERY_STRING`.
     #[must_use]
-    pub fn with_uri(mut self, uri: impl Into<String>) -> Self {
+    pub fn uri(mut self, uri: impl Into<String>) -> Self {
         self.uri = Some(uri.into());
         self
     }
@@ -239,7 +239,7 @@ impl WebRequest {
     ///
     /// `Content-Type` and `Content-Length` map to `CONTENT_TYPE`/`CONTENT_LENGTH`.
     #[must_use]
-    pub fn with_header(
+    pub fn header(
         mut self,
         name: impl Into<String>,
         value: impl Into<String>,
@@ -249,9 +249,9 @@ impl WebRequest {
         self
     }
 
-    /// Adds multiple request headers; see [`WebRequest::with_header`] for `$_SERVER` naming.
+    /// Adds multiple request headers; see [`WebRequest::header`] for `$_SERVER` naming.
     #[must_use]
-    pub fn with_headers<I, K, V>(mut self, iter: I) -> Self
+    pub fn headers<I, K, V>(mut self, iter: I) -> Self
     where
         I: IntoIterator<Item = (K, V)>,
         K: Into<String>,
@@ -266,7 +266,7 @@ impl WebRequest {
 
     /// Adds a cookie, delivered to PHP through the `Cookie` header and `$_COOKIE`.
     #[must_use]
-    pub fn with_cookie(
+    pub fn cookie(
         mut self,
         name: impl Into<String>,
         value: impl Into<String>,
@@ -276,9 +276,9 @@ impl WebRequest {
         self
     }
 
-    /// Adds multiple cookies; see [`WebRequest::with_cookie`].
+    /// Adds multiple cookies; see [`WebRequest::cookie`].
     #[must_use]
-    pub fn with_cookies<I, K, V>(mut self, iter: I) -> Self
+    pub fn cookies<I, K, V>(mut self, iter: I) -> Self
     where
         I: IntoIterator<Item = (K, V)>,
         K: Into<String>,
@@ -293,86 +293,83 @@ impl WebRequest {
 
     /// Sets the raw request body, replacing any previously set body.
     #[must_use]
-    pub fn with_body(mut self, bytes: impl Into<Vec<u8>>) -> Self {
+    pub fn body(mut self, bytes: impl Into<Vec<u8>>) -> Self {
         self.body = bytes.into();
         self
     }
 
-    /// Adds a `Content-Type` header; shorthand for [`WebRequest::with_header`].
+    /// Adds a `Content-Type` header; shorthand for [`WebRequest::header`].
     #[must_use]
-    pub fn with_content_type(self, ct: impl Into<String>) -> Self {
-        self.with_header("Content-Type", ct)
+    pub fn content_type(self, ct: impl Into<String>) -> Self {
+        self.header("Content-Type", ct)
     }
 
     /// Adds a preassembled `Cookie` header string as an alternative to
-    /// individual [`WebRequest::with_cookie`] pairs.
+    /// individual [`WebRequest::cookie`] pairs.
     #[must_use]
-    pub fn with_raw_cookie_header(
-        self,
-        cookie_string: impl Into<String>,
-    ) -> Self {
-        self.with_header("Cookie", cookie_string)
+    pub fn raw_cookie_header(self, cookie_string: impl Into<String>) -> Self {
+        self.header("Cookie", cookie_string)
     }
 
     /// Sets `$_SERVER['SERVER_NAME']` (default `localhost`).
     #[must_use]
-    pub fn with_server_name(mut self, name: impl Into<String>) -> Self {
+    pub fn server_name(mut self, name: impl Into<String>) -> Self {
         self.server_name = name.into();
         self
     }
 
     /// Sets `$_SERVER['SERVER_PORT']` (default `80`).
     #[must_use]
-    pub fn with_server_port(mut self, port: u16) -> Self {
+    pub fn server_port(mut self, port: u16) -> Self {
         self.server_port = port;
         self
     }
 
     /// Sets `$_SERVER['SERVER_PROTOCOL']` (default `HTTP/1.1`).
     #[must_use]
-    pub fn with_server_protocol(mut self, proto: impl Into<String>) -> Self {
+    pub fn server_protocol(mut self, proto: impl Into<String>) -> Self {
         self.server_protocol = proto.into();
         self
     }
 
     /// Sets the client address reported as `$_SERVER['REMOTE_ADDR']`.
     #[must_use]
-    pub fn with_remote_addr(mut self, addr: impl Into<String>) -> Self {
+    pub fn remote_addr(mut self, addr: impl Into<String>) -> Self {
         self.remote_addr = addr.into();
         self
     }
 
     /// Sets the client port reported as `$_SERVER['REMOTE_PORT']`.
     #[must_use]
-    pub fn with_remote_port(mut self, port: u16) -> Self {
+    pub fn remote_port(mut self, port: u16) -> Self {
         self.remote_port = port;
         self
     }
 
     /// Sets `$_SERVER['SERVER_ADDR']`.
     #[must_use]
-    pub fn with_server_addr(mut self, addr: impl Into<String>) -> Self {
+    pub fn server_addr(mut self, addr: impl Into<String>) -> Self {
         self.server_addr = addr.into();
         self
     }
 
     /// Marks the request as HTTPS: sets `$_SERVER['HTTPS']` and the request scheme.
     #[must_use]
-    pub fn with_https(mut self, enabled: bool) -> Self {
+    pub fn https(mut self, enabled: bool) -> Self {
         self.https = enabled;
         self
     }
 
     /// Sets `$_SERVER['DOCUMENT_ROOT']`; defaults to the script's parent directory.
     #[must_use]
-    pub fn with_document_root(mut self, path: impl Into<PathBuf>) -> Self {
+    pub fn document_root(mut self, path: impl Into<PathBuf>) -> Self {
         self.document_root = Some(path.into());
         self
     }
 
     #[must_use]
     /// Overrides the URI-derived `SCRIPT_NAME` and `PHP_SELF` values.
-    pub fn with_script_name(mut self, name: impl Into<String>) -> Self {
+    pub fn script_name(mut self, name: impl Into<String>) -> Self {
         self.script_name = Some(name.into());
         self
     }
@@ -380,14 +377,14 @@ impl WebRequest {
     /// Sets `$_SERVER['PATH_INFO']`; `PATH_TRANSLATED` is derived from it and
     /// the document root.
     #[must_use]
-    pub fn with_path_info(mut self, path: impl Into<String>) -> Self {
+    pub fn path_info(mut self, path: impl Into<String>) -> Self {
         self.path_info = Some(path.into());
         self
     }
 
     /// Adds an environment variable visible to the script.
     #[must_use]
-    pub fn with_env(
+    pub fn env(
         mut self,
         key: impl Into<String>,
         value: impl Into<String>,
@@ -398,9 +395,9 @@ impl WebRequest {
         self
     }
 
-    /// Adds multiple environment variables; see [`WebRequest::with_env`].
+    /// Adds multiple environment variables; see [`WebRequest::env`].
     #[must_use]
-    pub fn with_envs<I, K, V>(mut self, iter: I) -> Self
+    pub fn envs<I, K, V>(mut self, iter: I) -> Self
     where
         I: IntoIterator<Item = (K, V)>,
         K: Into<String>,
@@ -416,7 +413,7 @@ impl WebRequest {
 
     /// Adds a `php.ini` override applied for this request.
     #[must_use]
-    pub fn with_ini(
+    pub fn ini(
         mut self,
         key: impl Into<String>,
         value: impl Into<String>,
@@ -427,9 +424,9 @@ impl WebRequest {
         self
     }
 
-    /// Adds multiple `php.ini` overrides; see [`WebRequest::with_ini`].
+    /// Adds multiple `php.ini` overrides; see [`WebRequest::ini`].
     #[must_use]
-    pub fn with_ini_overrides<I, K, V>(mut self, iter: I) -> Self
+    pub fn ini_overrides<I, K, V>(mut self, iter: I) -> Self
     where
         I: IntoIterator<Item = (K, V)>,
         K: Into<String>,
@@ -697,7 +694,7 @@ pub(crate) mod tests {
 
         let context =
             WebRequest::from_http_parts(parts, b"request body".to_vec())
-                .with_script_name("/index.php")
+                .script_name("/index.php")
                 .build(php_script_path("hello.php"))
                 .expect("web execution context");
 
@@ -756,7 +753,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn test_web_execution_captures_messages() {
-        use crate::RiphtSapi;
+        use crate::Engine;
 
         let script_path = php_script_path("error_log_test.php");
 
@@ -764,21 +761,19 @@ pub(crate) mod tests {
             .build(&script_path)
             .expect("failed to build Web request");
 
-        let result = RiphtSapi::execute(ctx).expect("execution should succeed");
+        let result = Engine::execute(ctx).expect("execution should succeed");
 
         assert!(
             result
-                .all_messages()
+                .messages()
                 .any(|_| true),
             "Web execution should capture error_log messages"
         );
 
         assert!(
-            result
-                .all_messages()
-                .any(|m| m
-                    .message
-                    .contains("Test error log message")),
+            result.messages().any(|m| m
+                .message
+                .contains("Test error log message")),
             "Should contain the error_log message"
         );
     }

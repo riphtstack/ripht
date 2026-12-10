@@ -251,7 +251,7 @@ pub fn configure_owned(
     functions: &'static [Function],
     owned: Vec<OwnedFunction>,
 ) -> Result<(), SapiError> {
-    crate::RiphtSapi::configure(
+    crate::Engine::configure(
         config
             .with_native_functions(functions)
             .with_owned_functions(owned),

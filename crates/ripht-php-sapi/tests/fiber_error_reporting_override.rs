@@ -9,7 +9,7 @@
 
 use std::path::PathBuf;
 
-use ripht_php_sapi::{CliRequest, RiphtSapi, SapiConfig};
+use ripht_php_sapi::{CliRequest, Engine, SapiConfig};
 
 /// `E_ALL & ~E_USER_WARNING`: the fiber's `trigger_error` warning is masked
 /// and its compile fatal is not.
@@ -17,7 +17,7 @@ const ALL_BUT_USER_WARNING: &str = "30207";
 
 #[test]
 fn a_configured_error_reporting_applies_inside_fibers() {
-    RiphtSapi::configure(
+    Engine::configure(
         SapiConfig::new()
             .ignore_php_ini(true)
             .ini_entry("error_reporting", ALL_BUT_USER_WARNING),
@@ -31,8 +31,8 @@ fn a_configured_error_reporting_applies_inside_fibers() {
         .build(&script_path)
         .expect("failed to build CLI request");
     let result =
-        RiphtSapi::execute(exec).expect("fiber_errors.php execution failed");
-    let body = result.body_string();
+        Engine::execute(exec).expect("fiber_errors.php execution failed");
+    let body = result.text();
 
     assert!(
         body.starts_with(&format!(

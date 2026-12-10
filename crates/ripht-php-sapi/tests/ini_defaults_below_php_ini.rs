@@ -3,7 +3,7 @@
 //!
 //! Its own binary: configuration happens once per process.
 
-use ripht_php_sapi::{RiphtSapi, SapiConfig, WebRequest};
+use ripht_php_sapi::{Engine, SapiConfig, WebRequest};
 
 #[test]
 fn php_ini_wins_over_the_sapi_defaults() {
@@ -25,19 +25,19 @@ fn php_ini_wins_over_the_sapi_defaults() {
     )
     .unwrap();
 
-    RiphtSapi::configure(
+    Engine::configure(
         SapiConfig::new()
             .ini_path(ini.to_str().unwrap())
             .ini_default("precision", "5"),
     )
     .expect("configure precedes start");
-    RiphtSapi::start().expect("the engine starts");
-    let result = RiphtSapi::execute(
+    Engine::start().expect("the engine starts");
+    let result = Engine::execute(
         WebRequest::get()
             .build(&script)
             .unwrap(),
     )
     .expect("the request runs");
 
-    assert_eq!(result.body_string(), "GPCS|1|GP|5");
+    assert_eq!(result.text(), "GPCS|1|GP|5");
 }

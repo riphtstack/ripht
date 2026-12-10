@@ -595,15 +595,15 @@ impl LintScripts {
         let mut messages = Vec::new();
         for path in self.paths {
             let command = CliRequest::new()
-                .with_working_dir(&self.working_dir)
+                .working_dir(&self.working_dir)
                 .build_lint(PathBuf::from(&path))
                 .map_err(|_| ExecutionError::ScriptNotFound(PathBuf::from(path)))?;
-            let mut result = lint(command)?;
+            let result = lint(command)?;
             if result.exit_status() != 0 {
                 exit_status = result.exit_status();
             }
-            body.append(&mut result.take_body());
-            messages.extend(result.all_messages().cloned());
+            messages.extend(result.messages().cloned());
+            body.append(&mut result.into_body());
         }
         Ok(ExecutionResult::new(
             200,
@@ -676,23 +676,23 @@ impl CommandAction {
     /// Returns a typed request or argument error, or `UnsupportedAction` for
     /// help, version, and INI actions that require host policy.
     pub fn prepare(self, working_dir: &Path) -> Result<PreparedCommand, CommandExecutionError> {
-        let request = CliRequest::new().with_working_dir(working_dir);
+        let request = CliRequest::new().working_dir(working_dir);
         match self {
             Self::Script { path, arguments } => {
-                let request = request.with_args(program_bytes(arguments)?);
+                let request = request.args(program_bytes(arguments)?);
                 request
                     .build(PathBuf::from(path))
                     .map(PreparedCommand::Script)
                     .map_err(CommandExecutionError::Request)
             }
             Self::Inline { code, arguments } => {
-                let request = request.with_args(program_bytes(arguments)?);
+                let request = request.args(program_bytes(arguments)?);
                 Ok(PreparedCommand::Native(
                     request.build_inline(command_bytes(code)?),
                 ))
             }
             Self::Stdin { arguments } => {
-                let request = request.with_args(program_bytes(arguments)?);
+                let request = request.args(program_bytes(arguments)?);
                 Ok(PreparedCommand::Native(request.build_stdin()))
             }
             Self::LineLoop {
@@ -701,7 +701,7 @@ impl CommandAction {
                 end,
                 arguments,
             } => {
-                let request = request.with_args(program_bytes(arguments)?);
+                let request = request.args(program_bytes(arguments)?);
                 let each = match each {
                     Some(LineAction::Code(code)) => Some(CliLineAction::Code(command_bytes(code)?)),
                     Some(LineAction::Script(path)) => {
@@ -716,7 +716,7 @@ impl CommandAction {
                 )))
             }
             Self::Interactive { script, arguments } => {
-                let request = request.with_args(program_bytes(arguments)?);
+                let request = request.args(program_bytes(arguments)?);
                 let script = script.map(PathBuf::from);
                 Ok(PreparedCommand::Native(
                     request.build_interactive(script.as_deref()),

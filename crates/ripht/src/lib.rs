@@ -20,10 +20,10 @@ pub use ripht_app::App;
 pub use ripht_app::ApplicationPlan;
 
 #[cfg(feature = "ast")]
-pub use ripht_php_ast::SourceEngine as SourceIntelligence;
+pub use ripht_php_ast::SourceEngine;
 
 #[cfg(feature = "run")]
-pub use ripht_php_sapi::RiphtSapi as Engine;
+pub use ripht_php_sapi::Engine;
 
 #[cfg(feature = "run")]
 pub use command::Command;
@@ -39,10 +39,10 @@ pub mod app {
     //! Stable PHP application descriptors and Composer metadata.
 
     pub use ripht_app::{
-        ComposerAutoload, ComposerPath, ComposerProject, ConsoleEntrypoint, DiscoveryError,
-        DiscoveryFingerprint, Entrypoints, PlanError, ProjectCandidate, ProjectDescriptor,
-        ProjectDiscovery, ProjectRoot, ProjectSelection, Psr0Root, Psr4Root, Requirement,
-        RequirementScope, RuntimeIdentity, SourceIdentity, WebEntrypoint,
+        ComposerAutoload, ComposerProject, ConsoleEntrypoint, DiscoveryError, DiscoveryFingerprint,
+        Entrypoints, PlanError, ProjectCandidate, ProjectDescriptor, ProjectDiscovery, ProjectPath,
+        ProjectRoot, ProjectSelection, Psr0Root, Psr4Root, Requirement, RequirementScope,
+        RuntimeIdentity, SourceIdentity, WebEntrypoint,
     };
 }
 

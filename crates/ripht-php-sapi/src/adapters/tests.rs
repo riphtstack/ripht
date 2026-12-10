@@ -343,7 +343,7 @@ fn test_web_adapter_trait_implementation() {
     let script_path = php_script_path("hello.php");
 
     let context = WebRequest::get()
-        .with_uri("/test")
+        .uri("/test")
         .build(&script_path)
         .expect("should build successfully");
 
@@ -389,7 +389,7 @@ fn test_cli_adapter_trait_implementation() {
     let script_path = php_script_path("hello.php");
 
     let context = CliRequest::new()
-        .with_arg("--test")
+        .arg("--test")
         .build(&script_path)
         .expect("should build successfully");
 

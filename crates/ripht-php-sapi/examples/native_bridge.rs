@@ -7,7 +7,7 @@ use std::os::raw::c_void;
 use ripht_php_sapi::native::{
     self, ArgInfo, Function, NativeResult, NativeType, PhpValue, ReturnValue,
 };
-use ripht_php_sapi::{RiphtSapi, SapiConfig, WebRequest};
+use ripht_php_sapi::{Engine, SapiConfig, WebRequest};
 
 unsafe extern "C" fn zif_ripht_bridge_echo(
     execute_data: *mut c_void,
@@ -207,12 +207,12 @@ echo json_encode([
     let previous_panic_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(|_| {}));
 
-    let result = RiphtSapi::execute(WebRequest::get().build(&script_path)?);
+    let result = Engine::execute(WebRequest::get().build(&script_path)?);
 
     std::panic::set_hook(previous_panic_hook);
 
     let result = result?;
-    let body = result.body_string();
+    let body = result.text();
 
     std::fs::remove_file(script_path).ok();
 

@@ -6,12 +6,12 @@
 use std::time::{Duration, Instant};
 
 use ripht_php_sapi::{
-    RiphtSapi, SapiError, TraceError, TracePatterns, WebRequest,
+    Engine, SapiError, TraceError, TracePatterns, WebRequest,
 };
 
 #[test]
 fn settings_are_refused_while_a_script_runs() {
-    RiphtSapi::start().expect("the engine starts");
+    Engine::start().expect("the engine starts");
     let directory = tempfile::Builder::new()
         .prefix("ripht-settings-")
         .tempdir()
@@ -38,7 +38,7 @@ fn settings_are_refused_while_a_script_runs() {
     let worker = std::thread::spawn({
         let script = script.clone();
         move || {
-            RiphtSapi::execute(
+            Engine::execute(
                 WebRequest::get()
                     .build(&script)
                     .unwrap(),
@@ -51,11 +51,11 @@ fn settings_are_refused_while_a_script_runs() {
         std::thread::sleep(Duration::from_millis(1));
     }
 
-    let set = RiphtSapi::set_ini("precision", "3");
-    let get = RiphtSapi::get_ini("precision");
-    let trace = RiphtSapi::set_trace_patterns(&TracePatterns::new());
-    let cleared = RiphtSapi::clear_trace_patterns();
-    let enabled = RiphtSapi::set_trace_enabled(false);
+    let set = Engine::set_ini("precision", "3");
+    let get = Engine::get_ini("precision");
+    let trace = Engine::set_trace_patterns(&TracePatterns::new());
+    let cleared = Engine::clear_trace_patterns();
+    let enabled = Engine::set_trace_enabled(false);
     std::fs::write(&release, b"").unwrap();
     let result = worker
         .join()
@@ -70,13 +70,9 @@ fn settings_are_refused_while_a_script_runs() {
             "{refused:?}"
         );
     }
-    assert_eq!(
-        result.body_string(),
-        "14",
-        "the script's precision was changed"
-    );
+    assert_eq!(result.text(), "14", "the script's precision was changed");
 
-    RiphtSapi::set_ini("precision", "3")
+    Engine::set_ini("precision", "3")
         .expect("a setting between requests applies");
-    assert_eq!(RiphtSapi::get_ini("precision").as_deref(), Some("3"));
+    assert_eq!(Engine::get_ini("precision").as_deref(), Some("3"));
 }

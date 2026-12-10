@@ -6,10 +6,10 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
 
-use ripht_php_sapi::{RiphtSapi, WebRequest};
+use ripht_php_sapi::{Engine, WebRequest};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    RiphtSapi::start()?;
+    Engine::start()?;
     let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/php_scripts")
         .join("api.php");
@@ -35,16 +35,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         let exec = WebRequest::get().build(&script)?;
 
-        match RiphtSapi::execute(exec) {
+        match Engine::execute(exec) {
             Ok(result) => {
                 let body = result.body();
                 write!(
                     stream,
                     "HTTP/1.1 {}\r\nContent-Length: {}\r\n\r\n",
-                    result.status_code(),
+                    result.status(),
                     body.len()
                 )?;
-                stream.write_all(&body)?;
+                stream.write_all(body)?;
             }
             Err(e) => {
                 write!(stream, "HTTP/1.1 500\r\n\r\nError: {}", e)?;

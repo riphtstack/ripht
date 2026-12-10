@@ -10,7 +10,7 @@
 use std::path::PathBuf;
 
 use ripht_php_sapi::{
-    ExecutionError, RiphtSapi, SapiConfig, SapiError, WebRequest,
+    Engine, ExecutionError, SapiConfig, SapiError, WebRequest,
 };
 
 fn php_script_path(name: &str) -> PathBuf {
@@ -42,24 +42,24 @@ fn a_failed_request_startup_retires_the_engine() {
         .ini_entry("post_max_size", "64M")
         .ini_entry("max_input_vars", "1000000")
         .ini_entry("max_input_nesting_level", "64");
-    RiphtSapi::configure(config).expect("configure precedes the first start()");
-    RiphtSapi::start().expect("the engine starts");
+    Engine::configure(config).expect("configure precedes the first start()");
+    Engine::start().expect("the engine starts");
 
     let hello = php_script_path("hello.php");
-    let before = RiphtSapi::execute(
+    let before = Engine::execute(
         WebRequest::get()
             .build(&hello)
             .unwrap(),
     )
     .expect("a request before the failure runs");
-    assert_eq!(before.status_code(), 200);
-    assert!(!RiphtSapi::is_retired());
+    assert_eq!(before.status(), 200);
+    assert!(!Engine::is_retired());
 
     let (content_type, body) = oversized_multipart();
-    let failed = RiphtSapi::execute(
+    let failed = Engine::execute(
         WebRequest::post()
-            .with_content_type(content_type)
-            .with_body(body)
+            .content_type(content_type)
+            .body(body)
             .build(&hello)
             .unwrap(),
     );
@@ -68,7 +68,7 @@ fn a_failed_request_startup_retires_the_engine() {
         "an out-of-memory body parse fails request startup: {failed:?}"
     );
 
-    let after = RiphtSapi::execute(
+    let after = Engine::execute(
         WebRequest::get()
             .build(&hello)
             .unwrap(),
@@ -78,10 +78,10 @@ fn a_failed_request_startup_retires_the_engine() {
         "a request after a failed startup is refused: {after:?}"
     );
     assert!(matches!(
-        RiphtSapi::set_ini("precision", "4"),
+        Engine::set_ini("precision", "4"),
         Err(SapiError::EngineRetired)
     ));
-    assert!(RiphtSapi::is_retired());
-    assert!(!RiphtSapi::is_initialized());
-    assert!(matches!(RiphtSapi::start(), Err(SapiError::EngineRetired)));
+    assert!(Engine::is_retired());
+    assert!(!Engine::is_initialized());
+    assert!(matches!(Engine::start(), Err(SapiError::EngineRetired)));
 }

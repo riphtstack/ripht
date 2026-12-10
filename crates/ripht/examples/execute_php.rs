@@ -9,18 +9,16 @@ use ripht::{execution::WebRequest, run};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let request = WebRequest::get()
-        .with_uri("/hello?name=Rust")
-        .with_header("Accept", "application/json")
+        .uri("/hello?name=Rust")
+        .header("Accept", "application/json")
         .build(example_script("request.php"))?;
     let result = run(request)?;
-    let body = result.body_string();
+    let body = result.text();
 
-    println!("status: {}", result.status_code());
+    println!("status: {}", result.status());
     println!(
         "content-type: {}",
-        result
-            .header_val("Content-Type")
-            .unwrap_or("<not provided>")
+        result.header("Content-Type").unwrap_or("<not provided>")
     );
     print!("{body}");
 
@@ -33,8 +31,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         return Err("PHP emitted diagnostics".into());
     }
-    if result.status_code() != 200
-        || result.header_val("Content-Type") != Some("application/json")
+    if result.status() != 200
+        || result.header("Content-Type") != Some("application/json")
         || body != "{\"hello\":\"Rust\",\"engine\":\"ripht\"}\n"
     {
         return Err("PHP returned an unexpected response".into());

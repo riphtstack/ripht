@@ -446,14 +446,17 @@ fn load_current_runtime(store: &Path) -> Result<RuntimeBundle, Box<Problem>> {
 
 fn application_resolver_config(
     document_root: &Path,
-    entry_script: &Path,
+    front_controller: &Path,
 ) -> Result<ResolverConfig, Box<Problem>> {
     validate_relative_cli_path(document_root, "--document-root")?;
+    let entry_script = front_controller
+        .strip_prefix(document_root)
+        .unwrap_or(front_controller);
     validate_relative_cli_path(entry_script, "--entry-script")?;
 
     let mut config = ResolverConfig::default();
     config.public_root = document_root.to_path_buf();
-    config.entry = document_root.join(entry_script);
+    config.entry = front_controller.to_path_buf();
     config.index = vec![slash_path(entry_script), "index.html".to_string()];
 
     Ok(config)
@@ -526,8 +529,9 @@ pub(crate) fn run_doctor(
     }
     .map_err(|error| failed("runtime", *error))?;
     validate_probe_path(&args.probe_path).map_err(|error| failed("probe_path", *error))?;
-    let resolver_config = application_resolver_config(config.public(), config.entry_script())
-        .map_err(|error| failed("resolver", *error))?;
+    let resolver_config =
+        application_resolver_config(config.public_root(), config.front_controller())
+            .map_err(|error| failed("resolver", *error))?;
     let builds = DoctorBuilds::inspect(&config, config_file, &bundle, worker);
     let composer = composer::check(&app, &bundle, args.composer_bin.as_deref(), args.dev);
     let probe = probe_application(
@@ -683,7 +687,8 @@ fn run_serve(
         return Err(Box::new(composer_problem(&composer, &app, false)));
     }
 
-    let resolver_config = application_resolver_config(config.public(), config.entry_script())?;
+    let resolver_config =
+        application_resolver_config(config.public_root(), config.front_controller())?;
     let address: SocketAddr = config.address().parse().map_err(|error| {
         Box::new(
             Problem::reported(

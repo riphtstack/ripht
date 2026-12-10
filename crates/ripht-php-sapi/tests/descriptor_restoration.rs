@@ -71,7 +71,7 @@ fn script(name: &str) -> PathBuf {
 }
 
 fn engine() {
-    RiphtSapi::start().expect("engine failed to start");
+    Engine::start().expect("engine failed to start");
 }
 
 /// The count is the whole point, so it is asserted at a scale where a leak
@@ -86,9 +86,9 @@ fn two_hundred_requests_leave_the_table_where_they_found_it() {
         let request = CliRequest::new()
             .build(&path)
             .expect("build failed");
-        let result = RiphtSapi::execute(request).expect("execute failed");
+        let result = Engine::execute(request).expect("execute failed");
 
-        assert_eq!(result.status_code(), 200, "request {round} failed");
+        assert_eq!(result.status(), 200, "request {round} failed");
     }
 
     let after = census();
@@ -130,10 +130,10 @@ fn every_ending_leaves_the_table_where_it_found_it() {
 
         for _ in 0..20 {
             let request = CliRequest::new()
-                .with_ini("memory_limit", "8M")
+                .ini("memory_limit", "8M")
                 .build(&path)
                 .expect("build failed");
-            let _ = RiphtSapi::execute(request);
+            let _ = Engine::execute(request);
         }
 
         let after = census();
@@ -159,9 +159,9 @@ fn the_process_keeps_its_own_standard_streams() {
     let request = CliRequest::new()
         .build(&path)
         .expect("build failed");
-    let result = RiphtSapi::execute(request).expect("execute failed");
+    let result = Engine::execute(request).expect("execute failed");
 
-    assert_eq!(result.body_string(), "closed");
+    assert_eq!(result.text(), "closed");
 
     for (fd, name) in [(0, "stdin"), (1, "stdout"), (2, "stderr")] {
         // SAFETY: querying flags on a descriptor this process owns.
@@ -179,10 +179,10 @@ fn the_process_keeps_its_own_standard_streams() {
     let request = CliRequest::new()
         .build(script("descriptor_plain.php"))
         .expect("build failed");
-    let result = RiphtSapi::execute(request).expect("execute failed");
+    let result = Engine::execute(request).expect("execute failed");
 
     assert_eq!(
-        result.body_string(),
+        result.text(),
         "plain",
         "the engine stopped producing output after a script closed its streams"
     );
@@ -243,7 +243,7 @@ fn the_sink_path_the_worker_uses_leaves_the_table_where_it_found_it() {
             .build(&path)
             .expect("build failed");
         let report =
-            RiphtSapi::execute_with_sink(request, CountingSink::default())
+            Engine::execute_with_sink(request, CountingSink::default())
                 .expect("execute_with_sink failed");
 
         assert_eq!(report.status_code, 200, "request {round} failed");
@@ -271,10 +271,10 @@ fn a_scripts_own_file_is_usable_for_the_whole_request() {
     let request = CliRequest::new()
         .build(script("descriptor_own_file.php"))
         .expect("build failed");
-    let result = RiphtSapi::execute(request).expect("execute failed");
+    let result = Engine::execute(request).expect("execute failed");
 
     assert_eq!(
-        result.body_string(),
+        result.text(),
         "own-file-ok",
         "a script could not read back what it had just written to its own \
          open file"
@@ -305,7 +305,7 @@ static CARRIER_CASES: &[support::Case] = &[
 ];
 
 fn configure_engine() {
-    RiphtSapi::configure(SapiConfig::new().sapi_name("embed"))
+    Engine::configure(SapiConfig::new().sapi_name("embed"))
         .expect("carrier configuration must precede engine initialization");
 }
 

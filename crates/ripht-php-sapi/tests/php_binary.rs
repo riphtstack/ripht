@@ -6,7 +6,7 @@
 
 #![cfg(unix)]
 
-use ripht_php_sapi::{CliRequest, RiphtSapi, SapiConfig};
+use ripht_php_sapi::{CliRequest, Engine, SapiConfig};
 
 #[test]
 fn php_binary_keeps_a_symlinked_location_as_given() {
@@ -18,12 +18,12 @@ fn php_binary_keeps_a_symlinked_location_as_given() {
     std::os::unix::fs::symlink(std::env::current_exe().unwrap(), &link)
         .unwrap();
 
-    RiphtSapi::configure(
+    Engine::configure(
         SapiConfig::new().executable_location(link.to_str().unwrap()),
     )
     .expect("configure precedes start");
-    RiphtSapi::start().expect("the engine starts");
-    let result = RiphtSapi::execute_cli(
+    Engine::start().expect("the engine starts");
+    let result = Engine::execute_cli(
         CliRequest::new().build_inline(
             r#"echo PHP_BINARY, "|", constant("PHP_BINARY"), "|"; debug_zval_dump((new ReflectionConstant("PHP_BINARY"))->getValue());"#,
         ),
@@ -33,7 +33,7 @@ fn php_binary_keeps_a_symlinked_location_as_given() {
     let link = link.to_str().unwrap();
     // Interned, as PHP registers it: requests share it without counting.
     assert_eq!(
-        result.body_string(),
+        result.text(),
         format!("{link}|{link}|string({}) \"{link}\" interned\n", link.len())
     );
 }

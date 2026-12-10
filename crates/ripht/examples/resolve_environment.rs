@@ -12,22 +12,22 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut builder = EnvironmentBuilder::new();
     builder.add_values(
         EnvironmentSource::named("project defaults"),
-        [("APP_MODE", "development"), ("WORKERS", "2")],
+        [("APP_ENV", "local"), ("WORKERS", "2")],
     )?;
     builder.add_values(
         EnvironmentSource::named("deployment"),
-        [("APP_MODE", "production")],
+        [("APP_ENV", "production")],
     )?;
     let environment = builder.build();
     let mode = environment
-        .get(OsStr::new("APP_MODE"))
-        .expect("example defines APP_MODE");
+        .get(OsStr::new("APP_ENV"))
+        .expect("example defines APP_ENV");
 
     println!("mode={}", mode.value().as_os_str().to_string_lossy());
     println!("source={}", mode.source().name());
     println!(
         "history={}",
-        environment.history(OsStr::new("APP_MODE")).len()
+        environment.history(OsStr::new("APP_ENV")).len()
     );
 
     Ok(())

@@ -17,7 +17,7 @@ fn engine_and_execution_types_are_available_from_the_facade() {
 #[cfg(all(feature = "ast", any(target_os = "linux", target_os = "macos")))]
 #[test]
 fn source_intelligence_types_are_available_from_the_facade() {
-    fn accepts_engine(_: ripht::SourceIntelligence) {}
+    fn accepts_engine(_: ripht::SourceEngine) {}
     fn accepts_index(_: ripht::ast::ProjectIndex) {}
     fn accepts_query(_: ripht::ast::TypeQuery) {}
     fn accepts_policy(_: ripht::advanced::ast::SourceFactPolicy) {}
@@ -88,12 +88,12 @@ fn indexed_source_identity_attaches_to_application_plan() {
 
     use ripht::advanced::environment::EnvironmentBuilder;
     use ripht::app::{RuntimeIdentity, SourceIdentity};
-    use ripht::{App, SourceIntelligence};
+    use ripht::{App, SourceEngine};
 
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/project");
     let app = App::discover(&fixture).expect("project discovery");
     let root = app.descriptor().root().clone();
-    let engine = SourceIntelligence::builder()
+    let engine = SourceEngine::builder()
         .worker_count(NonZeroUsize::MIN)
         .build()
         .expect("source engine");

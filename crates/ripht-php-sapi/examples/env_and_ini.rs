@@ -1,7 +1,7 @@
 //! Per-request environment variables and INI overrides.
 //!
-//! `with_env` values reach the script through `getenv()`/`$_ENV`;
-//! `with_ini` overrides apply for this request only and are restored
+//! `env` values reach the script through `getenv()`/`$_ENV`;
+//! `ini` overrides apply for this request only and are restored
 //! afterwards. Startup-consumed settings (`output_buffering`,
 //! `variables_order`, ...) can't change per request — set those via
 //! `SapiConfig` (see `config_and_ini.rs`).
@@ -10,7 +10,7 @@
 
 use std::path::PathBuf;
 
-use ripht_php_sapi::{RiphtSapi, WebRequest};
+use ripht_php_sapi::{Engine, WebRequest};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let script_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -18,16 +18,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .join("env_and_ini.php");
 
     let exec = WebRequest::get()
-        .with_env("FOO", "bar")
-        .with_env("HELLO", "world")
-        .with_ini("display_errors", "1")
-        .with_ini("memory_limit", "64M")
+        .env("FOO", "bar")
+        .env("HELLO", "world")
+        .ini("display_errors", "1")
+        .ini("memory_limit", "64M")
         .build(&script_path)?;
 
-    let result = RiphtSapi::execute(exec)?;
+    let result = Engine::execute(exec)?;
 
-    println!("Status: {}", result.status_code());
-    println!("{}", result.body_string());
+    println!("Status: {}", result.status());
+    println!("{}", result.text());
 
     Ok(())
 }

@@ -1,58 +1,21 @@
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use crate::{ComposerLocation, DiscoveryError, Requirement, RequirementScope};
-
-/// An absolute path derived from Composer metadata.
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub struct ComposerPath {
-    declared: PathBuf,
-    path: PathBuf,
-}
-
-impl ComposerPath {
-    fn from_declared(root: &Path, declared: impl Into<PathBuf>) -> Self {
-        let declared = declared.into();
-        let path = if declared.is_absolute() {
-            normalize_path(&declared)
-        } else {
-            normalize_path(&root.join(&declared))
-        };
-
-        Self { declared, path }
-    }
-
-    pub(crate) fn manifest(path: PathBuf) -> Self {
-        Self {
-            declared: PathBuf::from("composer.json"),
-            path,
-        }
-    }
-
-    /// Returns the value declared in `composer.json`.
-    pub fn declared(&self) -> &Path {
-        &self.declared
-    }
-
-    /// Returns the absolute, lexically normalized path.
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-}
+use crate::{ComposerLocation, DiscoveryError, ProjectPath, Requirement, RequirementScope};
 
 /// One PSR-4 namespace-to-directory mapping.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct Psr4Root {
     namespace: String,
-    path: ComposerPath,
+    path: ProjectPath,
 }
 
 /// One PSR-0 namespace-to-directory mapping.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct Psr0Root {
     namespace: String,
-    path: ComposerPath,
+    path: ProjectPath,
 }
 
 impl Psr0Root {
@@ -62,7 +25,7 @@ impl Psr0Root {
     }
 
     /// Returns the mapped source path.
-    pub fn path(&self) -> &ComposerPath {
+    pub fn path(&self) -> &ProjectPath {
         &self.path
     }
 }
@@ -74,7 +37,7 @@ impl Psr4Root {
     }
 
     /// Returns the mapped source path.
-    pub fn path(&self) -> &ComposerPath {
+    pub fn path(&self) -> &ProjectPath {
         &self.path
     }
 }
@@ -84,8 +47,8 @@ impl Psr4Root {
 pub struct ComposerAutoload {
     psr0: Vec<Psr0Root>,
     psr4: Vec<Psr4Root>,
-    classmap: Vec<ComposerPath>,
-    files: Vec<ComposerPath>,
+    classmap: Vec<ProjectPath>,
+    files: Vec<ProjectPath>,
 }
 
 impl ComposerAutoload {
@@ -100,12 +63,12 @@ impl ComposerAutoload {
     }
 
     /// Returns the classmap source paths.
-    pub fn classmap(&self) -> &[ComposerPath] {
+    pub fn classmap(&self) -> &[ProjectPath] {
         &self.classmap
     }
 
     /// Returns the files Composer loads eagerly.
-    pub fn files(&self) -> &[ComposerPath] {
+    pub fn files(&self) -> &[ProjectPath] {
         &self.files
     }
 }
@@ -113,7 +76,7 @@ impl ComposerAutoload {
 /// Parsed metadata from one Composer project.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ComposerProject {
-    path: ComposerPath,
+    path: ProjectPath,
     package: Option<String>,
     vendor_directory: PathBuf,
     autoload: ComposerAutoload,
@@ -139,7 +102,11 @@ impl ComposerProject {
             .get("config")
             .and_then(|config| config.get("vendor-dir"))
             .and_then(Value::as_str)
-            .map(|declared| ComposerPath::from_declared(root, declared).path)
+            .map(|declared| {
+                ProjectPath::from_declared(root, declared)
+                    .absolute()
+                    .to_path_buf()
+            })
             .unwrap_or_else(|| root.join("vendor"));
         let package = manifest
             .get("name")
@@ -151,7 +118,7 @@ impl ComposerProject {
 
         Ok((
             Self {
-                path: ComposerPath::manifest(path),
+                path: ProjectPath::resolved(PathBuf::from("composer.json"), path),
                 package,
                 vendor_directory,
                 autoload,
@@ -165,7 +132,7 @@ impl ComposerProject {
 
     /// Returns the selected `composer.json` path.
     pub fn path(&self) -> &Path {
-        self.path.path()
+        self.path.absolute()
     }
 
     /// Returns the Composer package name when it is a string.
@@ -221,7 +188,7 @@ fn parse_autoload(root: &Path, value: Option<&Value>) -> ComposerAutoload {
                 .flat_map(|(namespace, paths)| {
                     strings(paths).into_iter().map(|declared| Psr0Root {
                         namespace: namespace.clone(),
-                        path: ComposerPath::from_declared(root, declared),
+                        path: ProjectPath::from_declared(root, declared),
                     })
                 })
                 .collect()
@@ -232,7 +199,7 @@ fn parse_autoload(root: &Path, value: Option<&Value>) -> ComposerAutoload {
             for declared in strings(paths) {
                 psr4.push(Psr4Root {
                     namespace: namespace.clone(),
-                    path: ComposerPath::from_declared(root, declared),
+                    path: ProjectPath::from_declared(root, declared),
                 });
             }
         }
@@ -245,13 +212,13 @@ fn parse_autoload(root: &Path, value: Option<&Value>) -> ComposerAutoload {
             .get("classmap")
             .map_or_else(Vec::new, strings)
             .into_iter()
-            .map(|path| ComposerPath::from_declared(root, path))
+            .map(|path| ProjectPath::from_declared(root, path))
             .collect(),
         files: object
             .get("files")
             .map_or_else(Vec::new, strings)
             .into_iter()
-            .map(|path| ComposerPath::from_declared(root, path))
+            .map(|path| ProjectPath::from_declared(root, path))
             .collect(),
     }
 }
@@ -285,20 +252,4 @@ fn parse_requirements(manifest: &Value) -> (Vec<Requirement>, Vec<(String, Requi
     }
 
     (requirements, names)
-}
-
-fn normalize_path(path: &Path) -> PathBuf {
-    let mut normalized = PathBuf::new();
-
-    for component in path.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                normalized.pop();
-            }
-            component => normalized.push(component.as_os_str()),
-        }
-    }
-
-    normalized
 }

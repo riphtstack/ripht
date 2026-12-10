@@ -1,6 +1,6 @@
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
-use crate::{RiphtSapi, SapiConfig};
+use crate::{Engine, SapiConfig};
 
 type Case = (&'static str, fn());
 
@@ -51,10 +51,7 @@ fn php_cases_run_on_one_carrier() {
         .name("ripht-php-unit-cases".to_owned())
         .spawn(|| {
             let outcome = catch_unwind(AssertUnwindSafe(|| {
-                RiphtSapi::configure(
-                    SapiConfig::new().sapi_name("embed"),
-                )
-                .expect(
+                Engine::configure(SapiConfig::new().sapi_name("embed")).expect(
                     "carrier configuration must precede engine initialization",
                 );
 
@@ -64,7 +61,7 @@ fn php_cases_run_on_one_carrier() {
                 }
             }));
 
-            RiphtSapi::shutdown();
+            Engine::shutdown();
 
             if let Err(payload) = outcome {
                 resume_unwind(payload);

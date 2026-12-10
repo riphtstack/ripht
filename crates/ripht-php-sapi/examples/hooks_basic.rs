@@ -8,7 +8,7 @@
 use std::path::{Path, PathBuf};
 
 use ripht_php_sapi::{
-    ExecutionHooks, ExecutionMessage, ExecutionResult, OutputAction, RiphtSapi,
+    Engine, ExecutionHooks, ExecutionMessage, ExecutionResult, OutputAction,
     WebRequest,
 };
 
@@ -23,11 +23,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     println!("Executing PHP script with lifecycle hooks...\n");
 
-    let result = RiphtSapi::execute_with_hooks(exec, hooks)?;
+    let result = Engine::execute_with_hooks(exec, hooks)?;
 
     println!("Execution complete!");
-    println!("Status: {}", result.status_code());
-    println!("Body: {}", result.body_string());
+    println!("Status: {}", result.status());
+    println!("Body: {}", result.text());
 
     Ok(())
 }
@@ -96,7 +96,7 @@ impl ExecutionHooks for LifecycleObserver {
     fn on_request_finished(&mut self, result: &ExecutionResult) {
         self.log(&format!(
             "request_finished: status={}, body_len={}",
-            result.status_code(),
+            result.status(),
             result.body().len()
         ));
     }

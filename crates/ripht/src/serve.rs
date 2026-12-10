@@ -283,7 +283,7 @@ pub fn run_application_worker_with(
 
         configure_worker_engine(config, extensions)
             .map_err(ApplicationWorkerBootstrapError::Configure)?;
-        ripht_php_sapi::RiphtSapi::start()?;
+        ripht_php_sapi::Engine::start()?;
 
         Ok(ripht_php_worker::WorkerEngine::new(runtime))
     })
@@ -688,7 +688,7 @@ fn configure_worker_engine(
     let owned = extensions.owned_native_functions();
 
     if functions.is_empty() && owned.is_empty() {
-        return ripht_php_sapi::RiphtSapi::configure(config);
+        return ripht_php_sapi::Engine::configure(config);
     }
 
     ripht_php_sapi::native::configure_owned(config, functions, owned.to_vec())
@@ -699,7 +699,7 @@ fn configure_worker_engine(
     config: ripht_php_sapi::SapiConfig,
     _extensions: &RegisteredExtensions,
 ) -> Result<(), ripht_php_sapi::SapiError> {
-    ripht_php_sapi::RiphtSapi::configure(config)
+    ripht_php_sapi::Engine::configure(config)
 }
 
 /// Reports whether this process was launched as a Ripht worker.
@@ -976,14 +976,14 @@ impl RuntimeAdapter<DynamicRequest> for StandardPhpAdapter {
 fn resolver_config(application: &ApplicationPlan) -> Result<ResolverConfig, ServeError> {
     let (public_root, entry) = match application.config() {
         Some(config) => (
-            config.public().to_path_buf(),
+            config.public_root().to_path_buf(),
             config.front_controller().to_path_buf(),
         ),
         None => {
             let web = application.require_web().map_err(ServeError::application)?;
             (
-                web.public_root().to_path_buf(),
-                web.front_controller().to_path_buf(),
+                web.public_root().declared().to_path_buf(),
+                web.front_controller().declared().to_path_buf(),
             )
         }
     };
@@ -1610,7 +1610,7 @@ mod tests {
             .add_values(
                 EnvironmentSource::named("test"),
                 [
-                    ("APP_MODE", "test"),
+                    ("APP_ENV", "test"),
                     (ripht_php_worker::WORKER_ENV, "untrusted-override"),
                 ],
             )
@@ -1776,7 +1776,7 @@ mod tests {
         assert_eq!(commands.len(), 1);
         for command in commands {
             assert_eq!(command.expected_extension_fingerprint(), "hello@1.0.0");
-            assert_eq!(command.environment().get(OsStr::new("APP_MODE")), None);
+            assert_eq!(command.environment().get(OsStr::new("APP_ENV")), None);
             assert_eq!(
                 command
                     .environment()
@@ -1812,7 +1812,7 @@ mod tests {
         for command in commands {
             assert_eq!(command.expected_extension_fingerprint(), "hello@1.0.0");
             assert_eq!(
-                command.environment().get(OsStr::new("APP_MODE")),
+                command.environment().get(OsStr::new("APP_ENV")),
                 Some(&"test".into())
             );
             assert!(

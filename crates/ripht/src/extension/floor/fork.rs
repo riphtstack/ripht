@@ -42,7 +42,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use ripht_php_sapi::{CliRequest, RiphtSapi, SapiConfig};
+use ripht_php_sapi::{CliRequest, Engine, SapiConfig};
 
 use super::children;
 use super::mac::{self, FingerprintSecret, FingerprintState};
@@ -684,7 +684,7 @@ fn boot_child(
 
     process::configure_engine(config, registered)
         .map_err(|error| ChildBootError::Engine(error.to_string()))?;
-    RiphtSapi::start().map_err(|error| ChildBootError::Engine(error.to_string()))?;
+    Engine::start().map_err(|error| ChildBootError::Engine(error.to_string()))?;
     #[cfg(unix)]
     process::ignore_sigpipe();
 
@@ -706,10 +706,10 @@ fn boot_child(
 /// process without returning.
 fn run_boot_php(autoload: &[u8], handle: u64) -> i32 {
     let command = CliRequest::new()
-        .with_env(FORK_CHILD_HANDLE, handle.to_string())
+        .env(FORK_CHILD_HANDLE, handle.to_string())
         .build_inline(boot_code(autoload));
 
-    let executed = RiphtSapi::execute_cli_streaming(command, |chunk| {
+    let executed = Engine::execute_cli_streaming(command, |chunk| {
         let mut stdout = io::stdout().lock();
 
         let _ = stdout.write_all(chunk);

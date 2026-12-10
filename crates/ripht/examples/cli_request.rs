@@ -10,13 +10,13 @@ use ripht::{Engine, execution::CliRequest};
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let script = example_script("cli.php");
     let request = CliRequest::new()
-        .with_arg("build")
-        .with_arg("--verbose")
-        .with_env("GREETING", "hello from Rust")
-        .with_stdin("piped input\n")
+        .arg("build")
+        .arg("--verbose")
+        .env("GREETING", "hello from Rust")
+        .input("piped input\n")
         .build(&script)?;
     let result = Engine::execute(request)?;
-    let body = result.body_string();
+    let body = result.text();
 
     print!("{body}");
     if result.exit_status() != 0 {
@@ -28,7 +28,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("PHP observed unexpected CLI request data".into());
     }
 
-    let failed = CliRequest::new().with_arg("--fail").build(script)?;
+    let failed = CliRequest::new().arg("--fail").build(script)?;
     let result = Engine::execute(failed)?;
 
     println!("second exit status: {}", result.exit_status());

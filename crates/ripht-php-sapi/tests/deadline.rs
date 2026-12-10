@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ripht_php_sapi::{
-    AbortReason, ExecutionOptions, ResponseHeader, ResponseSink, RiphtSapi,
+    AbortReason, Engine, ExecutionOptions, ResponseHeader, ResponseSink,
     SinkResult, WebRequest,
 };
 
@@ -80,12 +80,11 @@ fn deadline_is_cooperative_not_preemptive() {
         .expect("request");
 
     let started = Instant::now();
-    let report = RiphtSapi::execute_with_sink_and_options(
+    let report = Engine::execute_with_sink_and_options(
         ctx,
         sink,
-        ExecutionOptions::with_deadline(
-            Instant::now() + Duration::from_millis(100),
-        ),
+        ExecutionOptions::default()
+            .deadline(Instant::now() + Duration::from_millis(100)),
     )
     .expect("execution proceeds despite the expired deadline");
     let elapsed = started.elapsed();

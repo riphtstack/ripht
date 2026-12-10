@@ -9,7 +9,7 @@ use std::path::Path;
 use tempfile::TempDir;
 
 use ripht_php_sapi::{
-    AbortReason, ExecutionResult, ResponseHeader, ResponseSink, RiphtSapi,
+    AbortReason, Engine, ExecutionResult, ResponseHeader, ResponseSink,
     ScriptRouter, SinkResult, WebRequest,
 };
 
@@ -75,19 +75,19 @@ echo 'router:', $uri;
 
 fn routed(directory: &Path, uri: &str, then_script: bool) -> ExecutionResult {
     let mut context = WebRequest::get()
-        .with_uri(uri)
+        .uri(uri)
         .build(directory.join("target.php"))
         .expect("the target exists");
     context.router = Some(ScriptRouter {
         script: directory.join("router.php"),
         then_script,
     });
-    RiphtSapi::execute(context).expect("the request runs")
+    Engine::execute(context).expect("the request runs")
 }
 
 #[test]
 fn a_router_handles_or_declines_each_request() {
-    RiphtSapi::start().expect("the engine starts");
+    Engine::start().expect("the engine starts");
     let fixture = fixture();
     let directory = fixture.path();
 
@@ -101,13 +101,13 @@ fn a_router_handles_or_declines_each_request() {
         ("/exits", true, "left", false),
     ] {
         let result = routed(directory, uri, then_script);
-        assert_eq!(result.body_string(), body, "{uri} {then_script}");
+        assert_eq!(result.text(), body, "{uri} {then_script}");
         assert_eq!(result.router_declined(), declined, "{uri} {then_script}");
     }
 
     // A streaming request reports the decline too, and streams the target.
     let mut context = WebRequest::get()
-        .with_uri("/declines")
+        .uri("/declines")
         .build(directory.join("target.php"))
         .unwrap();
     context.router = Some(ScriptRouter {
@@ -116,7 +116,7 @@ fn a_router_handles_or_declines_each_request() {
     });
     let streamed = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
     let sink = std::rc::Rc::clone(&streamed);
-    let result = RiphtSapi::execute_streaming(context, move |chunk| {
+    let result = Engine::execute_streaming(context, move |chunk| {
         sink.borrow_mut()
             .extend_from_slice(chunk);
     })
@@ -131,7 +131,7 @@ fn a_router_handles_or_declines_each_request() {
         ("/page", false, false),
     ] {
         let mut context = WebRequest::get()
-            .with_uri(uri)
+            .uri(uri)
             .build(directory.join("target.php"))
             .unwrap();
         context.router = Some(ScriptRouter {
@@ -139,7 +139,7 @@ fn a_router_handles_or_declines_each_request() {
             then_script,
         });
         let heard = std::rc::Rc::new(std::cell::Cell::new(false));
-        RiphtSapi::execute_with_sink(
+        Engine::execute_with_sink(
             context,
             DeclineRecorder {
                 declined: std::rc::Rc::clone(&heard),
@@ -151,13 +151,13 @@ fn a_router_handles_or_declines_each_request() {
     }
 
     // Without a router the target runs and nothing declines.
-    let plain = RiphtSapi::execute(
+    let plain = Engine::execute(
         WebRequest::get()
-            .with_uri("/declines")
+            .uri("/declines")
             .build(directory.join("target.php"))
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(plain.body_string(), "target:-:target.php");
+    assert_eq!(plain.text(), "target:-:target.php");
     assert!(!plain.router_declined());
 }

@@ -7,7 +7,7 @@ use std::{error::Error, num::NonZeroUsize, path::Path};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use ripht::{
-    App, SourceIntelligence,
+    App, SourceEngine,
     advanced::ast::{ProjectSourcePolicy, SourceFactPolicy},
     ast::DeclarationQuery,
 };
@@ -23,7 +23,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/project");
     let app = App::discover(&root)?;
     let descriptor = app.descriptor();
-    let source = SourceIntelligence::builder()
+    let source = SourceEngine::builder()
         .worker_count(NonZeroUsize::MIN)
         .project_policy(ProjectSourcePolicy::common())
         .fact_policy(SourceFactPolicy::default().executable_method("execute"))

@@ -5,7 +5,7 @@
 
 #[cfg(feature = "tracing")]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    use ripht_php_sapi::{RiphtSapi, WebRequest};
+    use ripht_php_sapi::{Engine, WebRequest};
     use std::path::PathBuf;
     use tracing::info;
 
@@ -25,9 +25,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // - INFO: Lifecycle milestones
     // - DEBUG: Request details and status
     // - TRACE: Internal plumbing and data flow
-    let result = RiphtSapi::execute(exec)?;
+    let result = Engine::execute(exec)?;
 
-    info!("Done. Status: {}", result.status_code());
+    info!("Done. Status: {}", result.status());
 
     Ok(())
 }

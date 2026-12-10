@@ -6,7 +6,7 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 
-use ripht_php_sapi::{ExecutionHooks, RiphtSapi, WebRequest};
+use ripht_php_sapi::{Engine, ExecutionHooks, WebRequest};
 
 struct PanicsBeforeStartup;
 
@@ -18,12 +18,12 @@ impl ExecutionHooks for PanicsBeforeStartup {
 
 #[test]
 fn a_panic_before_request_startup_skips_request_shutdown() {
-    RiphtSapi::start().expect("the engine starts");
+    Engine::start().expect("the engine starts");
     let hello = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/php_scripts/hello.php");
 
     let panicked = catch_unwind(AssertUnwindSafe(|| {
-        RiphtSapi::execute_with_hooks(
+        Engine::execute_with_hooks(
             WebRequest::get()
                 .build(&hello)
                 .unwrap(),
@@ -33,19 +33,19 @@ fn a_panic_before_request_startup_skips_request_shutdown() {
     assert!(panicked.is_err(), "the hook's panic reaches the caller");
 
     for _ in 0..3 {
-        let result = RiphtSapi::execute(
+        let result = Engine::execute(
             WebRequest::get()
                 .build(&hello)
                 .unwrap(),
         )
         .expect("a later request runs");
-        assert_eq!(result.status_code(), 200);
+        assert_eq!(result.status(), 200);
         assert!(
             result
-                .body_string()
+                .text()
                 .contains("Hello"),
             "{}",
-            result.body_string()
+            result.text()
         );
     }
 }

@@ -679,7 +679,7 @@ async fn server(
     server_with_config(
         runtime,
         HostRouterConfig::new(NonZeroUsize::new(1024 * 1024).expect("body limit"))
-            .with_status_path("/_ripht/status")
+            .status_route("/_ripht/status")
             .expect("status path"),
     )
     .await
@@ -967,7 +967,7 @@ async fn ordinary_response_waits_for_response_end_and_enforces_host_buffer_limit
     );
     let router_config =
         HostRouterConfig::new(NonZeroUsize::new(1024 * 1024).expect("request body limit"))
-            .with_response_buffer_limit(NonZeroUsize::new(8).expect("response buffer limit"));
+            .response_buffer_limit(NonZeroUsize::new(8).expect("response buffer limit"));
     let (address, shutdown, task) = server_with_config(Arc::clone(&runtime), router_config).await;
 
     let mut stream = tokio::net::TcpStream::connect(address)
@@ -1033,7 +1033,7 @@ async fn ordinary_response_lease_releases_at_exact_body_boundary_after_drain() {
     );
     let router_config =
         HostRouterConfig::new(NonZeroUsize::new(1024 * 1024).expect("request body limit"))
-            .with_response_buffer_budget(NonZeroUsize::new(8).expect("exact response budget"));
+            .response_buffer_budget(NonZeroUsize::new(8).expect("exact response budget"));
     let (address, shutdown, task) = server_with_config(Arc::clone(&runtime), router_config).await;
 
     let first = request(address, "/ordinary").await;
@@ -1072,7 +1072,7 @@ async fn aggregate_response_buffer_rejects_held_body_and_recovers_after_close() 
     );
     let router_config =
         HostRouterConfig::new(NonZeroUsize::new(1024 * 1024).expect("request body limit"))
-            .with_response_buffer_budget(
+            .response_buffer_budget(
                 NonZeroUsize::new(HELD_BODY).expect("aggregate response budget"),
             );
     let (address, shutdown, task) = held_response_server(Arc::clone(&runtime), router_config);
@@ -2490,9 +2490,7 @@ async fn slow_sse_reader_backpressures_the_worker_pipe() {
     );
     let router_config =
         HostRouterConfig::new(NonZeroUsize::new(1024 * 1024).expect("request body limit"))
-            .with_response_buffer_budget(
-                NonZeroUsize::new(1024).expect("aggregate response budget"),
-            );
+            .response_buffer_budget(NonZeroUsize::new(1024).expect("aggregate response budget"));
     let (address, shutdown, task) = server_with_config(Arc::clone(&runtime), router_config).await;
     let mut stream = tokio::net::TcpStream::connect(address)
         .await
@@ -2877,7 +2875,7 @@ async fn production_router_emits_one_redacted_access_event_per_request() {
         .expect("runtime"),
     );
     let router_config = HostRouterConfig::new(NonZeroUsize::new(1024 * 1024).expect("body limit"))
-        .with_status_path(format!("{prefix}/_ripht/status"))
+        .status_route(format!("{prefix}/_ripht/status"))
         .expect("status path");
     let (address, shutdown, task) = server_with_config(Arc::clone(&runtime), router_config).await;
 
@@ -2951,9 +2949,9 @@ async fn a_custom_status_body_is_served_and_still_observed() {
         .expect("runtime"),
     );
     let router_config = HostRouterConfig::new(NonZeroUsize::new(1024 * 1024).expect("body limit"))
-        .with_status_path(format!("{prefix}/_host/status"))
+        .status_route(format!("{prefix}/_host/status"))
         .expect("status path")
-        .with_status_body(|status| {
+        .status_body(|status| {
             serde_json::json!({
                 "contract": 2,
                 "worker_slots": status.workers().len(),

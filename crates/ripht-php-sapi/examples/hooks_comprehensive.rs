@@ -8,7 +8,7 @@
 use std::path::{Path, PathBuf};
 
 use ripht_php_sapi::{
-    ExecutionHooks, ExecutionMessage, ExecutionResult, OutputAction, RiphtSapi,
+    Engine, ExecutionHooks, ExecutionMessage, ExecutionResult, OutputAction,
     WebRequest,
 };
 
@@ -26,17 +26,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("We'll filter out X-Powered-By header as a demo.\n");
     println!("--- Lifecycle Events ---\n");
 
-    let result = RiphtSapi::execute_with_hooks(exec, hooks)?;
-    let headers = result.all_headers();
+    let result = Engine::execute_with_hooks(exec, hooks)?;
+    let headers = result.headers();
 
     println!("\n--- Final Result ---\n");
-    println!("Status: {}", result.status_code());
+    println!("Status: {}", result.status());
     let headers_vec: Vec<_> = headers.collect();
     println!("Headers ({}):", headers_vec.len());
     for header in &headers_vec {
         println!("  {}: {}", header.name(), header.value());
     }
-    println!("\nBody:\n{}", result.body_string());
+    println!("\nBody:\n{}", result.text());
 
     Ok(())
 }
@@ -185,10 +185,10 @@ impl ExecutionHooks for ComprehensiveHooks {
         println!(
             "[{:>6}μs] Request finished: status={}, body={} bytes, headers={}, messages={}",
             self.elapsed_ms(),
-            result.status_code(),
+            result.status(),
             result.body().len(),
-            result.all_headers().count(),
-            result.all_messages().count()
+            result.headers().count(),
+            result.messages().count()
         );
 
         if self.error_count > 0 || self.warning_count > 0 {

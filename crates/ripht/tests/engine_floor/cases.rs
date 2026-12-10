@@ -414,7 +414,7 @@ fn cli_config() -> SapiConfig {
 /// Runs inline PHP and returns its output parsed as JSON.
 fn run_json(code: &str) -> Result<Value, Box<dyn Error>> {
     let result = Engine::execute_cli(CliRequest::new().build_inline(code))?;
-    let body = result.body_string();
+    let body = result.text();
 
     serde_json::from_str(&body).map_err(|error| format!("{error}: {body}").into())
 }

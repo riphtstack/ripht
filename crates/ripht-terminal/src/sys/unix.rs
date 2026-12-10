@@ -180,10 +180,10 @@ mod tests {
     #[test]
     fn all_modes_emit_exact_activation_and_reverse_restoration_sequences() {
         let config = TerminalInputConfig::default()
-            .with_mouse_capture()
-            .with_focus_events()
-            .with_bracketed_paste()
-            .with_keyboard_enhancements(
+            .mouse_capture()
+            .focus_events()
+            .bracketed_paste()
+            .keyboard_enhancements(
                 KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
                     | KeyboardEnhancementFlags::REPORT_EVENT_TYPES,
             );
@@ -205,7 +205,7 @@ mod tests {
 
     #[test]
     fn partial_activation_remains_restorable() {
-        let config = TerminalInputConfig::default().with_focus_events();
+        let config = TerminalInputConfig::default().focus_events();
         let mut writer = FailOnce { failed: false };
         let mut modes = UnixInputModes::new();
 
@@ -217,7 +217,7 @@ mod tests {
 
     #[test]
     fn partial_activation_and_failed_rollback_remain_retryable() {
-        let config = TerminalInputConfig::default().with_focus_events();
+        let config = TerminalInputConfig::default().focus_events();
         let mut activation = FailOnce { failed: false };
         let mut modes = UnixInputModes::new();
 
@@ -233,7 +233,7 @@ mod tests {
 
     #[test]
     fn failed_restore_can_be_retried() {
-        let config = TerminalInputConfig::default().with_bracketed_paste();
+        let config = TerminalInputConfig::default().bracketed_paste();
         let mut modes = UnixInputModes::new();
 
         modes

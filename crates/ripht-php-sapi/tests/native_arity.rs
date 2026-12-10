@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use ripht_php_sapi::native::{
     ArgInfo, Function, NativeType, PhpValue, ReturnValue,
 };
-use ripht_php_sapi::{CliRequest, RiphtSapi, SapiConfig, SapiError, native};
+use ripht_php_sapi::{CliRequest, Engine, SapiConfig, SapiError, native};
 
 static NONE_CALLS: AtomicUsize = AtomicUsize::new(0);
 static TWO_CALLS: AtomicUsize = AtomicUsize::new(0);
@@ -100,7 +100,7 @@ fn php_reports_the_declared_required_argument_count() {
     native::configure(SapiConfig::new(), native_functions())
         .expect("configure must precede the first start() in this binary");
     assert!(matches!(
-        RiphtSapi::configure(SapiConfig::new()),
+        Engine::configure(SapiConfig::new()),
         Err(SapiError::AlreadyConfigured)
     ));
 
@@ -111,10 +111,10 @@ fn php_reports_the_declared_required_argument_count() {
         .expect("failed to build CLI request");
 
     let result =
-        RiphtSapi::execute(exec).expect("native_arity.php execution failed");
-    assert_eq!(result.status_code(), 200);
+        Engine::execute(exec).expect("native_arity.php execution failed");
+    assert_eq!(result.status(), 200);
 
-    let body = result.body_string();
+    let body = result.text();
     let parsed: serde_json::Value = serde_json::from_str(body.trim())
         .unwrap_or_else(|error| {
             panic!("native_arity.php did not emit JSON ({error}): {body}")

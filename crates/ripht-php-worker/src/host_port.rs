@@ -150,7 +150,7 @@ struct PortInner {
 /// [`WorkerInputFrame::HostReply`](crate::WorkerInputFrame::HostReply) arrives,
 /// and reports how the wait ended as a [`HostCallOutcome`].
 ///
-/// Attached to the request through `ExecutionOptions::with_request_state` and
+/// Attached to the request through `ExecutionOptions::request_state` and
 /// read back by a native with `Call::request_state::<HostPort>()`. It is cheap
 /// to clone and belongs to one request: once the request completes, every clone
 /// reports [`HostCallOutcome::Unavailable`].

@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use ripht_php_sapi::native::{
     ArgInfo, Function, NativeType, PhpValue, ReturnValue,
 };
-use ripht_php_sapi::{CliRequest, RiphtSapi, SapiConfig, native};
+use ripht_php_sapi::{CliRequest, Engine, SapiConfig, native};
 
 unsafe extern "C" fn zif_ripht_make_data_map(
     execute_data: *mut c_void,
@@ -98,10 +98,10 @@ fn exact_stdclass_maps_roundtrip_and_unsupported_values_are_refused() {
         .expect("failed to build CLI request");
 
     let result =
-        RiphtSapi::execute(exec).expect("native_data_map.php execution failed");
-    assert_eq!(result.status_code(), 200);
+        Engine::execute(exec).expect("native_data_map.php execution failed");
+    assert_eq!(result.status(), 200);
 
-    let body = result.body_string();
+    let body = result.text();
     let parsed: serde_json::Value = serde_json::from_str(body.trim())
         .unwrap_or_else(|error| {
             panic!("native_data_map.php did not emit JSON ({error}): {body}")

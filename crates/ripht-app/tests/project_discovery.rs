@@ -291,6 +291,13 @@ fn composer_source_maps_and_requirements_are_typed() {
     assert_eq!(psr4.len(), 3);
     assert_eq!(psr4[0].namespace(), "Acme\\");
     assert_eq!(psr4[0].path().declared(), Path::new("src"));
+    assert_eq!(
+        psr4[0].path().as_ref(),
+        root.path()
+            .canonicalize()
+            .expect("application root")
+            .join("src")
+    );
     assert_eq!(composer.autoload().classmap().len(), 1);
     assert_eq!(composer.autoload().files().len(), 1);
     assert_eq!(composer.development_autoload().psr4().len(), 1);
@@ -307,6 +314,24 @@ fn composer_source_maps_and_requirements_are_typed() {
         requirement.package() == "phpunit/phpunit"
             && requirement.scope() == RequirementScope::Development
     }));
+}
+
+#[test]
+fn composer_preserves_absolute_psr4_declarations() {
+    let outside = tempfile::tempdir().expect("source directory");
+    let absolute = outside
+        .path()
+        .canonicalize()
+        .expect("absolute source directory");
+    let manifest = serde_json::json!({
+        "autoload": { "psr-4": { "Greeter\\": &absolute } }
+    });
+    let app = project(&manifest.to_string());
+    let app = App::discover(app.path()).expect("app");
+    let path = app.descriptor().composer().autoload().psr4()[0].path();
+
+    assert_eq!(path.declared(), absolute);
+    assert_eq!(path.absolute(), absolute);
 }
 
 #[test]
@@ -357,7 +382,7 @@ fn console_detection_uses_order_and_bounded_php_evidence() {
         discover_entrypoints(root.path(), &EntrypointPolicy::default()).expect("entrypoints");
 
     assert_eq!(
-        entrypoints.console().expect("console").relative_path(),
+        entrypoints.console().expect("console").script().declared(),
         Path::new("bin/console")
     );
 
@@ -365,7 +390,7 @@ fn console_detection_uses_order_and_bounded_php_evidence() {
     let entrypoints =
         discover_entrypoints(root.path(), &EntrypointPolicy::default()).expect("entrypoints");
     assert_eq!(
-        entrypoints.console().expect("console").relative_path(),
+        entrypoints.console().expect("console").script().declared(),
         Path::new("console")
     );
 }
@@ -384,7 +409,7 @@ fn php_extension_is_sufficient_and_directories_are_not_scripts() {
     let entrypoints = discover_entrypoints(root.path(), &policy).expect("entrypoints");
 
     assert_eq!(
-        entrypoints.console().expect("console").relative_path(),
+        entrypoints.console().expect("console").script().declared(),
         Path::new("bin/console.php")
     );
 }
@@ -400,9 +425,12 @@ fn public_root_detection_uses_order_and_requires_a_front_controller() {
         discover_entrypoints(root.path(), &EntrypointPolicy::default()).expect("entrypoints");
     let web = entrypoints.web().expect("web entrypoint");
 
-    assert_eq!(web.public_root(), Path::new("web"));
-    assert_eq!(web.front_controller(), Path::new("web/index.php"));
-    assert!(web.front_controller_path().is_absolute());
+    assert_eq!(web.public_root().declared(), Path::new("web"));
+    assert_eq!(
+        web.front_controller().declared(),
+        Path::new("web/index.php")
+    );
+    assert!(web.front_controller().absolute().is_absolute());
 }
 
 #[test]
@@ -467,7 +495,7 @@ fn entrypoint_discovery_accepts_inside_links_and_rejects_outside_links() {
         discover_entrypoints(&root, &EntrypointPolicy::default()).expect("entrypoints");
 
     assert_eq!(
-        entrypoints.console().expect("console").relative_path(),
+        entrypoints.console().expect("console").script().declared(),
         Path::new("bin/console")
     );
     assert!(entrypoints.web().is_none());
@@ -516,10 +544,16 @@ fn descriptors_retain_resolved_entrypoint_targets_after_link_changes() {
     fs::remove_file(&declared).expect("remove inside link");
     symlink(&outside, &declared).expect("outside link");
 
-    assert_eq!(entrypoint.relative_path(), Path::new("bin/console"));
-    assert_eq!(entrypoint.path(), inside.canonicalize().expect("inside"));
+    assert_eq!(entrypoint.script().declared(), Path::new("bin/console"));
+    assert_eq!(
+        entrypoint.script().absolute(),
+        inside.canonicalize().expect("inside")
+    );
     assert_eq!(descriptor.fingerprint(), &fingerprint);
-    assert_ne!(entrypoint.path(), declared.canonicalize().expect("outside"));
+    assert_ne!(
+        entrypoint.script().absolute(),
+        declared.canonicalize().expect("outside")
+    );
 }
 
 #[test]
@@ -776,7 +810,7 @@ fn structural_entrypoint_discovery_does_not_parse_composer() {
         discover_entrypoints(root.path(), &EntrypointPolicy::default()).expect("entrypoints");
 
     assert_eq!(
-        entrypoints.console().expect("console").relative_path(),
+        entrypoints.console().expect("console").script().declared(),
         Path::new("artisan")
     );
 }

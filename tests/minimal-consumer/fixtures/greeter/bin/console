@@ -8,5 +8,5 @@ if ($command !== 'greet' || $name === '') {
     fwrite(STDERR, "usage: console greet [--loud] < name\n");
     exit(3);
 }
-$line = sprintf('Hello, %s (%s)', $name, getenv('APP_MODE') ?: 'unset');
+$line = sprintf('Hello, %s (%s)', $name, getenv('APP_ENV') ?: 'unset');
 echo ($flag === '--loud' ? strtoupper($line) : $line), "\n";

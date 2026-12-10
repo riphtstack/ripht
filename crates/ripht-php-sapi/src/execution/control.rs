@@ -9,7 +9,7 @@ use super::AbortReason;
 /// Shared handle for controlling a request from another thread.
 ///
 /// Wrap one in an `Arc`, hand it to
-/// [`ExecutionOptions::with_control`], keep a clone on the host side, and
+/// [`ExecutionOptions::control`], keep a clone on the host side, and
 /// you can cancel the request or mark the client gone while PHP runs.
 ///
 /// Like deadlines, control signals are **cooperative**: the engine observes
@@ -25,7 +25,7 @@ use super::AbortReason;
 /// use ripht_php_sapi::{ExecutionControl, ExecutionOptions};
 ///
 /// let control = Arc::new(ExecutionControl::default());
-/// let options = ExecutionOptions::with_control(Arc::clone(&control));
+/// let options = ExecutionOptions::default().control(Arc::clone(&control));
 ///
 /// // ...from any thread, while the request runs:
 /// control.cancel();
@@ -222,22 +222,6 @@ pub struct ExecutionOptions {
 }
 
 impl ExecutionOptions {
-    /// Options carrying a shared [`ExecutionControl`].
-    pub fn with_control(control: Arc<ExecutionControl>) -> Self {
-        Self {
-            control: Some(control),
-            ..Self::default()
-        }
-    }
-
-    /// Options carrying only a deadline.
-    pub fn with_deadline(deadline: Instant) -> Self {
-        Self {
-            deadline: Some(deadline),
-            ..Self::default()
-        }
-    }
-
     /// Adds or replaces the deadline.
     pub fn deadline(mut self, deadline: Instant) -> Self {
         self.deadline = Some(deadline);
@@ -273,9 +257,9 @@ impl ExecutionOptions {
     /// use std::sync::Arc;
     /// use ripht_php_sapi::ExecutionOptions;
     ///
-    /// let _ = ExecutionOptions::default().with_request_state(Arc::new(Rc::new(0)));
+    /// let _ = ExecutionOptions::default().request_state(Arc::new(Rc::new(0)));
     /// ```
-    pub fn with_request_state<T: Any + Send + Sync>(
+    pub fn request_state<T: Any + Send + Sync>(
         mut self,
         state: Arc<T>,
     ) -> Self {
@@ -312,7 +296,8 @@ mod tests {
         let control = Arc::new(ExecutionControl::default());
 
         assert!(
-            ExecutionOptions::with_control(Arc::clone(&control))
+            ExecutionOptions::default()
+                .control(Arc::clone(&control))
                 .into_parts()
                 .is_some()
         );
@@ -320,7 +305,8 @@ mod tests {
         control.cancel();
 
         assert!(
-            ExecutionOptions::with_control(control)
+            ExecutionOptions::default()
+                .control(control)
                 .into_parts()
                 .is_none()
         );
@@ -331,7 +317,8 @@ mod tests {
         let control = Arc::new(ExecutionControl::default());
 
         assert!(
-            ExecutionOptions::with_control(Arc::clone(&control))
+            ExecutionOptions::default()
+                .control(Arc::clone(&control))
                 .into_parts()
                 .is_some()
         );
@@ -339,7 +326,8 @@ mod tests {
         control.mark_client_closed();
 
         assert!(
-            ExecutionOptions::with_control(control)
+            ExecutionOptions::default()
+                .control(control)
                 .into_parts()
                 .is_none()
         );
@@ -352,7 +340,8 @@ mod tests {
         ));
 
         assert!(
-            ExecutionOptions::with_control(Arc::clone(&control))
+            ExecutionOptions::default()
+                .control(Arc::clone(&control))
                 .into_parts()
                 .is_some()
         );
@@ -360,7 +349,8 @@ mod tests {
         assert!(control.deadline_exceeded(Instant::now()));
 
         assert!(
-            ExecutionOptions::with_control(control)
+            ExecutionOptions::default()
+                .control(control)
                 .deadline(Instant::now())
                 .into_parts()
                 .is_none()
@@ -405,9 +395,9 @@ mod tests {
         struct Second(u8);
 
         let options = ExecutionOptions::default()
-            .with_request_state(Arc::new(First(1)))
-            .with_request_state(Arc::new(Second(2)))
-            .with_request_state(Arc::new(First(3)));
+            .request_state(Arc::new(First(1)))
+            .request_state(Arc::new(Second(2)))
+            .request_state(Arc::new(First(3)));
         let (_, state) = options
             .into_parts()
             .expect("unclaimed control");
@@ -432,7 +422,7 @@ mod tests {
     fn cloned_options_share_one_state_value() {
         let value = Arc::new(7_u32);
         let options =
-            ExecutionOptions::default().with_request_state(Arc::clone(&value));
+            ExecutionOptions::default().request_state(Arc::clone(&value));
         let copy = options.clone();
 
         assert_eq!(Arc::strong_count(&value), 3);

@@ -15,7 +15,7 @@ use std::os::raw::c_void;
 use ripht_php_sapi::native::{
     ArgInfo, Function, NativeType, PhpValue, ReturnValue,
 };
-use ripht_php_sapi::{RiphtSapi, SapiConfig, SapiError, native};
+use ripht_php_sapi::{Engine, SapiConfig, SapiError, native};
 
 unsafe extern "C" fn zif_ripht_duplicate_probe(
     execute_data: *mut c_void,
@@ -63,7 +63,7 @@ fn two_natives_differing_only_in_case_are_refused_at_resolve() {
     native::configure(SapiConfig::new(), native_functions())
         .expect("configure must precede the first start() in this binary");
 
-    let refused = RiphtSapi::start().err();
+    let refused = Engine::start().err();
 
     // `reject_duplicate_native_names` reports the entry that repeats a name
     // already seen, which is the second spelling.
@@ -75,7 +75,7 @@ fn two_natives_differing_only_in_case_are_refused_at_resolve() {
     }
 
     assert!(matches!(
-        RiphtSapi::start(),
+        Engine::start(),
         Err(SapiError::NativeFunctionCollision { .. })
     ));
 }

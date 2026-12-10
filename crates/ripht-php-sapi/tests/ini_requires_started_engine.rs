@@ -3,20 +3,20 @@
 //! to run before any `start()`, and no other test in the process may boot the
 //! engine first. A single test keeps the pre-start state guaranteed.
 
-use ripht_php_sapi::{RiphtSapi, SapiError};
+use ripht_php_sapi::{Engine, SapiError};
 
 #[test]
 fn ini_access_before_start_is_refused() {
     // The engine is never started in this process: the associated INI functions
     // must refuse rather than reach Zend FFI against an uninitialized engine.
-    let refused = RiphtSapi::set_ini("memory_limit", "256M");
+    let refused = Engine::set_ini("memory_limit", "256M");
     assert!(
         matches!(refused, Err(SapiError::NotInitialized)),
         "set_ini before start() must refuse with NotInitialized, got {refused:?}"
     );
 
     assert_eq!(
-        RiphtSapi::get_ini("memory_limit"),
+        Engine::get_ini("memory_limit"),
         None,
         "get_ini before start() must report None"
     );

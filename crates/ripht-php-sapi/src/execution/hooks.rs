@@ -19,7 +19,7 @@ pub enum OutputAction {
 }
 
 /// Hooks that observe nothing — the default for plain
-/// [`execute`](crate::RiphtSapi::execute).
+/// [`execute`](crate::Engine::execute).
 pub struct NoOpHooks;
 
 impl ExecutionHooks for NoOpHooks {}
@@ -28,10 +28,10 @@ impl ExecutionHooks for NoOpHooks {}
 /// output ([`OutputAction::Done`]).
 ///
 /// Despite the name, this does **not** stream: through
-/// [`execute_with_hooks`](crate::RiphtSapi::execute_with_hooks) the closure
+/// [`execute_with_hooks`](crate::Engine::execute_with_hooks) the closure
 /// runs once, after the request completes, with the full buffered output.
 /// For chunk-by-chunk delivery use
-/// [`execute_streaming`](crate::RiphtSapi::execute_streaming) or a
+/// [`execute_streaming`](crate::Engine::execute_streaming) or a
 /// [`ResponseSink`](crate::ResponseSink).
 pub struct StreamingCallback<F> {
     output_fn: F,

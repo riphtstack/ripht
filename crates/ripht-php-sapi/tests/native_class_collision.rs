@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use ripht_php_sapi::native::{
     self, ArgInfo, Class, Function, NativeType, PhpValue, ReturnValue,
 };
-use ripht_php_sapi::{RiphtSapi, SapiError};
+use ripht_php_sapi::{Engine, SapiError};
 
 unsafe extern "C" fn zim_noop(
     execute_data: *mut c_void,
@@ -69,13 +69,13 @@ fn a_class_named_like_a_core_class_fails_startup() {
     native::configure_startup(startup_hook)
         .expect("hook configured before start");
 
-    match RiphtSapi::start() {
+    match Engine::start() {
         Err(SapiError::NativeClassCollision { name }) => {
             assert_eq!(name, "arrayobject");
         }
         other => panic!("expected NativeClassCollision, got {other:?}"),
     }
-    assert!(!RiphtSapi::is_initialized());
+    assert!(!Engine::is_initialized());
     assert!(
         !HOOK_RAN.load(Ordering::Relaxed),
         "the startup hook is skipped once a class collided"

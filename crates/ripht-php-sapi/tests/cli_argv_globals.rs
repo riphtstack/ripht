@@ -7,11 +7,11 @@
 
 use std::path::PathBuf;
 
-use ripht_php_sapi::{CliRequest, RiphtSapi};
+use ripht_php_sapi::{CliRequest, Engine};
 
 #[test]
 fn building_server_variables_keeps_a_reassigned_argv() {
-    RiphtSapi::start().expect("the engine starts");
+    Engine::start().expect("the engine starts");
     let directory = tempfile::Builder::new()
         .prefix("ripht-argv-globals-")
         .tempdir()
@@ -36,12 +36,12 @@ fn building_server_variables_keeps_a_reassigned_argv() {
     )
     .unwrap();
 
-    let result = RiphtSapi::execute(
+    let result = Engine::execute(
         CliRequest::new()
             .build(PathBuf::from(&script))
             .unwrap(),
     )
     .expect("the script runs");
 
-    assert_eq!(result.body_string(), "1;1;kept;set;destructed;");
+    assert_eq!(result.text(), "1;1;kept;set;destructed;");
 }

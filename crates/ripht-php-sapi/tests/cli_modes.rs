@@ -11,16 +11,16 @@
 
 use std::os::unix::fs::PermissionsExt;
 
-use ripht_php_sapi::{CliRequest, ExecutionError, RiphtSapi};
+use ripht_php_sapi::{CliRequest, Engine, ExecutionError};
 
 #[test]
 fn a_binary_that_exports_no_shell_callbacks_has_no_interactive_shell() {
-    RiphtSapi::start().expect("the engine starts");
+    Engine::start().expect("the engine starts");
     let exported = cfg!(libphp_cli_sapi) && cfg!(target_os = "macos");
-    assert_eq!(RiphtSapi::has_interactive_shell(), exported);
+    assert_eq!(Engine::has_interactive_shell(), exported);
     if !exported {
         assert!(matches!(
-            RiphtSapi::execute_cli(CliRequest::new().build_interactive(None)),
+            Engine::execute_cli(CliRequest::new().build_interactive(None)),
             Err(ExecutionError::InteractiveShellUnavailable)
         ));
     }
@@ -39,7 +39,7 @@ fn a_binary_that_exports_no_shell_callbacks_has_no_interactive_shell() {
         CliRequest::new().build_strip(&source),
         CliRequest::new().build_highlight(&source),
     ] {
-        let refused = RiphtSapi::execute_cli(command.expect("the file exists"));
+        let refused = Engine::execute_cli(command.expect("the file exists"));
         assert!(
             matches!(&refused, Err(ExecutionError::SourceOpenFailed(path)) if *path == source),
             "{refused:?}"

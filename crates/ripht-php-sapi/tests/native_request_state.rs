@@ -20,8 +20,8 @@ use ripht_php_sapi::native::{
     self, ArgInfo, Function, NativeType, PhpValue, ReturnValue,
 };
 use ripht_php_sapi::{
-    AbortReason, ExecutionOptions, ExecutionReport, ResponseHeader,
-    ResponseSink, RiphtSapi, SapiConfig, SinkResult, WebRequest,
+    AbortReason, Engine, ExecutionOptions, ExecutionReport, ResponseHeader,
+    ResponseSink, SapiConfig, SinkResult, WebRequest,
 };
 
 /// Drops of [`Marker`] since the last reset.
@@ -312,12 +312,12 @@ fn run(
     let mut request = WebRequest::get();
 
     if let Some(seconds) = max_execution_time {
-        request = request.with_ini("max_execution_time", seconds);
+        request = request.ini("max_execution_time", seconds);
     }
 
     let sink = CollectingSink::default();
     let body = Arc::clone(&sink.body);
-    let report = RiphtSapi::execute_with_sink_and_options(
+    let report = Engine::execute_with_sink_and_options(
         request
             .build(script(script_name))
             .expect("valid request"),
@@ -349,7 +349,7 @@ fn state_visible_and_dropped_with_the_request() {
         "native_request_state.php",
         None,
         ExecutionOptions::default()
-            .with_request_state(Arc::new(Marker { label: "alpha" })),
+            .request_state(Arc::new(Marker { label: "alpha" })),
     );
 
     assert!(report.php_success, "{body}");
@@ -370,7 +370,7 @@ fn state_visible_and_dropped_with_the_request() {
         "native_request_state.php",
         None,
         ExecutionOptions::default()
-            .with_request_state(Arc::new(Marker { label: "beta" })),
+            .request_state(Arc::new(Marker { label: "beta" })),
     );
 
     assert!(report.php_success, "{body}");
@@ -393,7 +393,7 @@ fn state_is_absent_when_not_set_or_another_type() {
     let (body, _) = run(
         "native_request_state.php",
         None,
-        ExecutionOptions::default().with_request_state(Arc::new(Unrelated)),
+        ExecutionOptions::default().request_state(Arc::new(Unrelated)),
     );
 
     assert_eq!(body["label"], "none");
@@ -403,7 +403,7 @@ fn state_is_absent_when_not_set_or_another_type() {
     let sink = CollectingSink::default();
     let body = Arc::clone(&sink.body);
 
-    RiphtSapi::execute_with_sink(
+    Engine::execute_with_sink(
         WebRequest::get()
             .build(script("native_request_state.php"))
             .expect("valid request"),
@@ -425,8 +425,8 @@ fn attaching_the_same_type_replaces_the_first() {
     MARKER_DROPS.store(0, Ordering::SeqCst);
 
     let options = ExecutionOptions::default()
-        .with_request_state(Arc::new(Marker { label: "first" }))
-        .with_request_state(Arc::new(Marker { label: "second" }));
+        .request_state(Arc::new(Marker { label: "first" }))
+        .request_state(Arc::new(Marker { label: "second" }));
 
     assert_eq!(
         MARKER_DROPS.load(Ordering::SeqCst),

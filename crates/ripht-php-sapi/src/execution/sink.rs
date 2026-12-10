@@ -51,7 +51,7 @@ pub enum AbortReason {
 ///
 /// The host-control counterpart to buffered execution: pass an
 /// implementation to
-/// [`RiphtSapi::execute_with_sink`](crate::RiphtSapi::execute_with_sink)
+/// [`Engine::execute_with_sink`](crate::Engine::execute_with_sink)
 /// and stream status, headers, and body straight to your transport.
 ///
 /// # Call order

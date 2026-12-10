@@ -1144,8 +1144,8 @@ mod tests {
     fn quarantined_completion_is_retired_without_an_exit_event() {
         let (_, receiver) = wake_channel().expect("create test wake channel");
         let options = ProcessEventOptions::default()
-            .with_interrupt(false)
-            .with_terminate(false);
+            .interrupt(false)
+            .terminate(false);
         let mut backend = PlatformBackend::after_fork(receiver, options)
             .expect("create signal-free macOS backend");
         let process = process(73, 102);
@@ -1178,8 +1178,8 @@ mod tests {
     fn quarantined_registration_retries_cleanup_and_rejects_its_stale_generation() {
         let (_, receiver) = wake_channel().expect("create test wake channel");
         let options = ProcessEventOptions::default()
-            .with_interrupt(false)
-            .with_terminate(false);
+            .interrupt(false)
+            .terminate(false);
         let mut backend = PlatformBackend::after_fork(receiver, options)
             .expect("create signal-free macOS backend");
         let old_process = process(74, 103);
@@ -1253,8 +1253,8 @@ mod tests {
     fn malformed_batch_defers_valid_facts_and_state_changes() {
         let (_, receiver) = wake_channel().expect("create test wake channel");
         let options = ProcessEventOptions::default()
-            .with_interrupt(false)
-            .with_terminate(false);
+            .interrupt(false)
+            .terminate(false);
         let mut backend = PlatformBackend::after_fork(receiver, options)
             .expect("create signal-free macOS backend");
         let process = process(75, 105);
@@ -1321,8 +1321,8 @@ mod tests {
     fn consumption_drains_only_the_snapshotted_bytes_and_reuses_the_event_buffer() {
         let (sender, receiver) = wake_channel().expect("create test wake channel");
         let options = ProcessEventOptions::default()
-            .with_interrupt(false)
-            .with_terminate(false);
+            .interrupt(false)
+            .terminate(false);
         let mut backend = PlatformBackend::after_fork(receiver, options)
             .expect("create signal-free macOS backend");
         assert_eq!(
@@ -1388,7 +1388,7 @@ mod tests {
         );
 
         let (sender, receiver) = wake_channel().expect("create the proof wake channel");
-        let options = ProcessEventOptions::default().with_interrupt(false);
+        let options = ProcessEventOptions::default().interrupt(false);
         let mut backend = PlatformBackend::after_fork(receiver, options)
             .expect("create a waiter after the signal is already pending");
 
@@ -1437,7 +1437,7 @@ mod tests {
             wake_channel().expect("create startup wake channel");
         let startup_backend = PlatformBackend::after_fork(
             startup_receiver,
-            ProcessEventOptions::default().with_interrupt(false),
+            ProcessEventOptions::default().interrupt(false),
         )
         .expect("create a waiter without consuming its startup signal");
         drop(startup_backend);
@@ -1453,7 +1453,7 @@ mod tests {
             wake_channel().expect("create retained-fact wake channel");
         let mut fact_backend = PlatformBackend::after_fork(
             fact_receiver,
-            ProcessEventOptions::default().with_interrupt(false),
+            ProcessEventOptions::default().interrupt(false),
         )
         .expect("create a waiter for a retained signal fact");
         fact_backend

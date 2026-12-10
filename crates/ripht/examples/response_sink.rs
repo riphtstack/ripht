@@ -69,7 +69,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let sink = TransportSink {
         state: Rc::clone(&state),
     };
-    let options = ExecutionOptions::with_deadline(Instant::now() + Duration::from_secs(30));
+    let options = ExecutionOptions::default().deadline(Instant::now() + Duration::from_secs(30));
     let report = Engine::execute_with_sink_and_options(request, sink, options)?;
     let state = state.borrow();
 

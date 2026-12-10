@@ -10,7 +10,7 @@ use ripht_php_sapi::native::{
     ArgInfo, Function, NativeError, NativeType, PhpValue, ReturnValue,
 };
 use ripht_php_sapi::{
-    CliRequest, RiphtSapi, SapiConfig, TraceError, TracePatterns, native,
+    CliRequest, Engine, SapiConfig, TraceError, TracePatterns, native,
 };
 
 unsafe extern "C" {
@@ -238,7 +238,7 @@ fn begin_case() -> MutexGuard<'static, ()> {
     let guard = TEST_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    RiphtSapi::start().expect("engine failed to start");
+    Engine::start().expect("engine failed to start");
 
     // SAFETY: this binary's lock excludes concurrent requests and test-hook
     // mutation. Reset releases retained sessions before counters are cleared.
@@ -247,7 +247,7 @@ fn begin_case() -> MutexGuard<'static, ()> {
         ripht_tracer_test_reset_fiber_storage_metrics();
     }
     assert_storage_metrics(0, 0, 0, 0);
-    RiphtSapi::set_trace_patterns(
+    Engine::set_trace_patterns(
         &TracePatterns::new().include("LazyFiberTrace\\*"),
     )
     .expect("patterns");
@@ -270,19 +270,19 @@ fn run_fixture(name: &str) -> String {
     let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/php_scripts")
         .join(name);
-    let mut result = RiphtSapi::execute(
+    let mut result = Engine::execute(
         CliRequest::new()
             .build(script)
             .expect("failure fixture must build"),
     )
     .expect("failure fixture failed");
 
-    assert_eq!(result.status_code(), 200);
+    assert_eq!(result.status(), 200);
     assert!(
         result.take_trace().is_none(),
         "a manual host must not receive one execute-wide trace"
     );
-    result.body_string()
+    result.text()
 }
 
 fn stack_allocation_failure_counts_each_lost_call() {

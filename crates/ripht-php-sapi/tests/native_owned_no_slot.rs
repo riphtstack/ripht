@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use ripht_php_sapi::native::{
     self, ArgInfo, NativeType, OwnedFunction, PhpValue,
 };
-use ripht_php_sapi::{RiphtSapi, SapiConfig, SapiError};
+use ripht_php_sapi::{Engine, SapiConfig, SapiError};
 
 unsafe extern "C" {
     /// `Zend/zend_extensions.h`: the next reserved slot index, or -1.
@@ -46,13 +46,12 @@ fn owned_natives_without_a_free_slot_refuse_startup() {
     native::configure_owned(SapiConfig::new(), &[], vec![owned])
         .expect("configure precedes the first start()");
 
-    let error =
-        RiphtSapi::start().expect_err("no slot is left for the closure");
+    let error = Engine::start().expect_err("no slot is left for the closure");
 
     assert!(
         matches!(error, SapiError::NativeSlotUnavailable),
         "{error:?}"
     );
     assert!(CLAIMED.load(Ordering::Relaxed) > 0);
-    assert!(!RiphtSapi::is_initialized());
+    assert!(!Engine::is_initialized());
 }

@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use ripht_php_sapi::{
-    ExecutionContext, IniDirectiveError, RiphtSapi, SapiConfig,
+    Engine, ExecutionContext, IniDirectiveError, SapiConfig,
     validate_ini_directive,
 };
 
@@ -28,7 +28,7 @@ fn first_startup_ignores_ambient_ini_and_restores_selectors() {
         let explicit_ini = std::env::var("RIPHT_INI_EXPLICIT_PATH")
             .expect("configured explicit ini path");
 
-        RiphtSapi::configure(
+        Engine::configure(
             SapiConfig::new()
                 .ini_entries(vec![])
                 .ini_path(&explicit_ini),
@@ -37,17 +37,17 @@ fn first_startup_ignores_ambient_ini_and_restores_selectors() {
 
         // SAFETY: The dedicated child runs this one test with no concurrent
         // process-environment readers or writers during PHP initialization.
-        unsafe { RiphtSapi::start_with_isolated_ini() }
+        unsafe { Engine::start_with_isolated_ini() }
             .expect("isolated PHP startup");
 
         assert_eq!(std::env::var_os("PHPRC"), phprc);
         assert_eq!(std::env::var_os("PHP_INI_SCAN_DIR"), scan_dir);
 
         let result =
-            RiphtSapi::execute(ExecutionContext::script(PathBuf::from(script)))
+            Engine::execute(ExecutionContext::script(PathBuf::from(script)))
                 .expect("PHP ini inspection");
         let body = result
-            .body_str()
+            .try_text()
             .expect("UTF-8 PHP output");
         let ambient_dir = PathBuf::from(phprc.expect("configured PHPRC"));
         let ambient_scan_dir =

@@ -37,7 +37,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // Accept-Encoding negotiation picks the precompressed variant.
-    let request = ServeRequest::get("/app.css").with_accept_encoding("gzip");
+    let request = ServeRequest::get("/app.css").accept_encoding("gzip");
     if let ServePlan::StaticFile(plan) = resolver.resolve(&request) {
         let response = static_response(plan, &Method::GET, &HeaderMap::new()).await?;
         println!(

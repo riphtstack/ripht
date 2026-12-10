@@ -4,7 +4,7 @@
 
 use std::path::PathBuf;
 
-use ripht_php_sapi::{RiphtSapi, WebRequest};
+use ripht_php_sapi::{Engine, WebRequest};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let script_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -13,10 +13,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let exec = WebRequest::get().build(&script_path)?;
 
-    let result = RiphtSapi::execute(exec)?;
+    let result = Engine::execute(exec)?;
 
-    println!("Body: {}", result.body_string());
-    println!("Status: {}", result.status_code());
+    println!("Body: {}", result.text());
+    println!("Status: {}", result.status());
 
     if result.has_errors() {
         eprintln!("PHP errors occurred:");

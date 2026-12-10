@@ -100,7 +100,7 @@ impl HostRouterConfig {
     }
 
     /// Sets the maximum logical body size for one ordinary dynamic response.
-    pub fn with_response_buffer_limit(mut self, limit: NonZeroUsize) -> Self {
+    pub fn response_buffer_limit(mut self, limit: NonZeroUsize) -> Self {
         self.response_buffer_limit = limit;
         self
     }
@@ -109,10 +109,10 @@ impl HostRouterConfig {
     ///
     /// The budget covers logical body bytes retained by one router instance
     /// across concurrent ordinary dynamic responses. It defaults to the final
-    /// value passed to [`Self::with_response_buffer_limit`]. It does not include
+    /// value passed to [`Self::response_buffer_limit`]. It does not include
     /// streamable responses, worker memory, or process memory outside the host's
     /// retained ordinary response bodies.
-    pub fn with_response_buffer_budget(mut self, budget: NonZeroUsize) -> Self {
+    pub fn response_buffer_budget(mut self, budget: NonZeroUsize) -> Self {
         self.response_buffer_budget = Some(budget);
         self
     }
@@ -131,10 +131,7 @@ impl HostRouterConfig {
     ///   exactly one absolute origin path: it must start with a single `/`
     ///   and carry no scheme, authority, query, fragment, whitespace, or
     ///   router meta-characters (`{`, `}`, `*`, `:`).
-    pub fn with_status_path(
-        mut self,
-        path: impl Into<String>,
-    ) -> Result<Self, HostRouterConfigError> {
+    pub fn status_route(mut self, path: impl Into<String>) -> Result<Self, HostRouterConfigError> {
         let path = path.into();
         let uri = path.parse::<Uri>().ok();
         let is_exact_origin_path = uri.as_ref().is_some_and(|uri| {
@@ -168,9 +165,9 @@ impl HostRouterConfig {
     /// part of its product contract sets its own renderer here rather than
     /// routing the path itself, which would leave the request unobserved.
     ///
-    /// Has no effect unless [`Self::with_status_path`] enabled the route.
+    /// Has no effect unless [`Self::status_route`] enabled the route.
     #[must_use]
-    pub fn with_status_body(
+    pub fn status_body(
         mut self,
         body: impl Fn(&HostSnapshot) -> serde_json::Value + Send + Sync + 'static,
     ) -> Self {
@@ -2090,19 +2087,19 @@ mod tests {
             "/status\n",
         ] {
             assert_eq!(
-                config.clone().with_status_path(path).err(),
+                config.clone().status_route(path).err(),
                 Some(HostRouterConfigError::InvalidStatusPath),
                 "{path} is not one absolute origin path"
             );
         }
 
-        assert!(config.with_status_path("/_ripht/status").is_ok());
+        assert!(config.status_route("/_ripht/status").is_ok());
     }
 
     #[test]
     fn response_buffer_budget_follows_limit_unless_overridden() {
         let config = HostRouterConfig::new(NonZeroUsize::new(8).expect("body limit"))
-            .with_response_buffer_limit(NonZeroUsize::new(4).expect("response limit"));
+            .response_buffer_limit(NonZeroUsize::new(4).expect("response limit"));
         assert_eq!(
             config
                 .response_buffer_budget
@@ -2110,7 +2107,7 @@ mod tests {
             NonZeroUsize::new(4).expect("response limit")
         );
 
-        let config = config.with_response_buffer_budget(NonZeroUsize::new(12).expect("budget"));
+        let config = config.response_buffer_budget(NonZeroUsize::new(12).expect("budget"));
         assert_eq!(config.response_buffer_budget, NonZeroUsize::new(12));
     }
 
@@ -2315,8 +2312,7 @@ mod tests {
         }
 
         fn plan(&self, accept_encoding: &str) -> StaticPlan {
-            let request =
-                ServeRequest::get("/assets/app.css").with_accept_encoding(accept_encoding);
+            let request = ServeRequest::get("/assets/app.css").accept_encoding(accept_encoding);
             let ServePlan::StaticFile(plan) = self.resolver.resolve(&request) else {
                 panic!("expected static file");
             };

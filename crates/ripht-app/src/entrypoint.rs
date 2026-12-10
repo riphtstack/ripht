@@ -2,7 +2,7 @@ use std::fs::File;
 use std::io::{Read, Result as IoResult};
 use std::path::{Component, Path, PathBuf};
 
-use crate::DiscoveryError;
+use crate::{DiscoveryError, ProjectPath};
 
 const SCRIPT_PROBE_BYTES: u64 = 256;
 const CONSOLE_CANDIDATES: &[&str] = &["artisan", "bin/console", "console", "bin/app"];
@@ -50,56 +50,32 @@ impl Default for EntrypointPolicy {
 /// A structurally discovered PHP console script.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ConsoleEntrypoint {
-    relative_path: PathBuf,
-    path: PathBuf,
+    script: ProjectPath,
 }
 
 impl ConsoleEntrypoint {
-    /// Returns the path relative to the project root.
-    pub fn relative_path(&self) -> &Path {
-        &self.relative_path
-    }
-
-    /// Returns the resolved entrypoint target captured during discovery.
-    ///
-    /// The declared relative path may resolve differently after filesystem
-    /// changes. Validate it again before execution when the project is mutable.
-    pub fn path(&self) -> &Path {
-        &self.path
+    /// Returns the discovered console script.
+    pub fn script(&self) -> &ProjectPath {
+        &self.script
     }
 }
 
 /// A structurally discovered public root and front controller.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WebEntrypoint {
-    public_root: PathBuf,
-    public_root_path: PathBuf,
-    front_controller: PathBuf,
-    front_controller_path: PathBuf,
+    public_root: ProjectPath,
+    front_controller: ProjectPath,
 }
 
 impl WebEntrypoint {
-    /// Returns the public-root path relative to the project root.
-    pub fn public_root(&self) -> &Path {
+    /// Returns the discovered public root.
+    pub fn public_root(&self) -> &ProjectPath {
         &self.public_root
     }
 
-    /// Returns the resolved public-root target captured during discovery.
-    pub fn public_root_path(&self) -> &Path {
-        &self.public_root_path
-    }
-
-    /// Returns the front-controller path relative to the project root.
-    pub fn front_controller(&self) -> &Path {
+    /// Returns the discovered front controller.
+    pub fn front_controller(&self) -> &ProjectPath {
         &self.front_controller
-    }
-
-    /// Returns the resolved front-controller target captured during discovery.
-    ///
-    /// The declared relative path may resolve differently after filesystem
-    /// changes. Validate it again before execution when the project is mutable.
-    pub fn front_controller_path(&self) -> &Path {
-        &self.front_controller_path
     }
 }
 
@@ -124,16 +100,16 @@ impl Entrypoints {
     pub(crate) fn console_paths(&self) -> Option<(&Path, &Path)> {
         self.console
             .as_ref()
-            .map(|entry| (entry.relative_path(), entry.path()))
+            .map(|entry| (entry.script().declared(), entry.script().absolute()))
     }
 
     pub(crate) fn web_paths(&self) -> Option<(&Path, &Path, &Path, &Path)> {
         self.web.as_ref().map(|entry| {
             (
-                entry.public_root(),
-                entry.public_root_path(),
-                entry.front_controller(),
-                entry.front_controller_path(),
+                entry.public_root().declared(),
+                entry.public_root().absolute(),
+                entry.front_controller().declared(),
+                entry.front_controller().absolute(),
             )
         })
     }
@@ -170,8 +146,7 @@ fn console_entrypoint(root: &Path, relative: &Path) -> Option<ConsoleEntrypoint>
     }
 
     Some(ConsoleEntrypoint {
-        relative_path: relative.to_path_buf(),
-        path,
+        script: ProjectPath::resolved(relative.to_path_buf(), path),
     })
 }
 
@@ -181,10 +156,8 @@ fn web_entrypoint(root: &Path, relative: &Path) -> Option<WebEntrypoint> {
     let front_controller_path = resolve_contained_file(root, &root.join(&front_controller))?;
 
     Some(WebEntrypoint {
-        public_root: relative.to_path_buf(),
-        public_root_path,
-        front_controller,
-        front_controller_path,
+        public_root: ProjectPath::resolved(relative.to_path_buf(), public_root_path),
+        front_controller: ProjectPath::resolved(front_controller, front_controller_path),
     })
 }
 

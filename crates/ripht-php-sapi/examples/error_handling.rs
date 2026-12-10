@@ -4,7 +4,7 @@
 
 use std::path::PathBuf;
 
-use ripht_php_sapi::{RiphtSapi, SyslogLevel, WebRequest};
+use ripht_php_sapi::{Engine, SyslogLevel, WebRequest};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let script_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -12,10 +12,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .join("errors.php");
 
     let exec = WebRequest::get().build(&script_path)?;
-    let result = RiphtSapi::execute(exec)?;
+    let result = Engine::execute(exec)?;
 
-    println!("Status: {}", result.status_code());
-    println!("Body: {}", result.body_string());
+    println!("Status: {}", result.status());
+    println!("Body: {}", result.text());
 
     if result.has_errors() {
         eprintln!("\nPHP Errors:");
@@ -24,10 +24,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    let all_msgs = result.all_messages();
+    let all_msgs = result.messages();
 
     let has_messages = result
-        .all_messages()
+        .messages()
         .any(|_| true);
     if !has_messages {
         println!("\nNo PHP errors or warnings detected");

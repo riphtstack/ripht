@@ -66,25 +66,25 @@ impl TerminalInputConfig {
     }
 
     /// Requests mouse button, motion, and wheel events.
-    pub fn with_mouse_capture(mut self) -> Self {
+    pub fn mouse_capture(mut self) -> Self {
         self.modes.insert(TerminalInputModes::MOUSE);
         self
     }
 
     /// Requests terminal focus events.
-    pub fn with_focus_events(mut self) -> Self {
+    pub fn focus_events(mut self) -> Self {
         self.modes.insert(TerminalInputModes::FOCUS);
         self
     }
 
     /// Requests bracketed-paste events.
-    pub fn with_bracketed_paste(mut self) -> Self {
+    pub fn bracketed_paste(mut self) -> Self {
         self.modes.insert(TerminalInputModes::BRACKETED_PASTE);
         self
     }
 
     /// Requests progressive keyboard enhancements.
-    pub fn with_keyboard_enhancements(mut self, flags: KeyboardEnhancementFlags) -> Self {
+    pub fn keyboard_enhancements(mut self, flags: KeyboardEnhancementFlags) -> Self {
         self.keyboard = flags;
         self
     }

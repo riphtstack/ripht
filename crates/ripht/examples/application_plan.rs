@@ -15,7 +15,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let app = App::discover(&fixture)?;
 
     let mut environment = EnvironmentBuilder::new();
-    environment.add_values(EnvironmentSource::named("example"), [("APP_MODE", "demo")])?;
+    environment.add_values(EnvironmentSource::named("example"), [("APP_ENV", "demo")])?;
 
     // The empty byte string is an example fixture, not a PHP runtime artifact.
     // A host supplies a fingerprint derived from its selected runtime inputs.
@@ -29,9 +29,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     println!("php={}", plan.runtime().php_version());
     println!(
         "console={}",
-        plan.require_console()?.relative_path().display()
+        plan.require_console()?.script().declared().display()
     );
-    println!("web={}", plan.require_web()?.front_controller().display());
+    println!(
+        "web={}",
+        plan.require_web()?.front_controller().declared().display()
+    );
 
     Ok(())
 }

@@ -17,7 +17,7 @@ use ripht_php_sapi::native::{
     self, ArgInfo, Function, NativeError, NativeType, PhpException, PhpValue,
     ReturnValue, ZvalRef,
 };
-use ripht_php_sapi::{CliRequest, RiphtSapi, SapiConfig};
+use ripht_php_sapi::{CliRequest, Engine, SapiConfig};
 
 unsafe extern "C" {
     /// `Zend/zend.h`; a null class entry throws `Error`.
@@ -256,13 +256,13 @@ fn handler_errors_reach_php_as_exceptions() {
 
     let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/php_scripts/native_throw.php");
-    let result = RiphtSapi::execute(
+    let result = Engine::execute(
         CliRequest::new()
             .build(&script)
             .expect("request"),
     )
     .expect("native_throw.php ran");
-    let body = result.body_string();
+    let body = result.text();
     assert!(!body.contains("unreachable"), "exit kept unwinding: {body}");
     let parsed: serde_json::Value = serde_json::from_str(body.trim())
         .unwrap_or_else(|error| {
@@ -536,13 +536,13 @@ fn handler_errors_reach_php_as_exceptions() {
 fn assert_constructor_exit_stands() {
     let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/php_scripts/native_throw_exit.php");
-    let result = RiphtSapi::execute(
+    let result = Engine::execute(
         CliRequest::new()
             .build(&script)
             .expect("request"),
     )
     .expect("native_throw_exit.php ran");
-    let body = result.body_string();
+    let body = result.text();
 
     assert_eq!(body, "before\n", "the exit stood: {body}");
     assert_eq!(result.exit_status(), 3, "{body}");

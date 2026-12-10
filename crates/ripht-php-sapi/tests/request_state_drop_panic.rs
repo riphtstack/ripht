@@ -14,8 +14,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ripht_php_sapi::{
-    AbortReason, ExecutionError, ExecutionOptions, ResponseHeader,
-    ResponseSink, RiphtSapi, SinkResult, WebRequest,
+    AbortReason, Engine, ExecutionError, ExecutionOptions, ResponseHeader,
+    ResponseSink, SinkResult, WebRequest,
 };
 
 static STATE_DROPS: AtomicUsize = AtomicUsize::new(0);
@@ -71,7 +71,7 @@ fn script() -> PathBuf {
 }
 
 fn options() -> ExecutionOptions {
-    ExecutionOptions::default().with_request_state(Arc::new(PanicOnDrop))
+    ExecutionOptions::default().request_state(Arc::new(PanicOnDrop))
 }
 
 #[test]
@@ -79,7 +79,7 @@ fn a_panicking_state_destructor_leaves_the_engine_usable() {
     STATE_DROPS.store(0, Ordering::SeqCst);
 
     let normal = catch_unwind(AssertUnwindSafe(|| {
-        RiphtSapi::execute_with_sink_and_options(
+        Engine::execute_with_sink_and_options(
             request()
                 .build(script())
                 .expect("valid request"),
@@ -95,7 +95,7 @@ fn a_panicking_state_destructor_leaves_the_engine_usable() {
     assert_eq!(STATE_DROPS.load(Ordering::SeqCst), 1);
 
     let early = catch_unwind(AssertUnwindSafe(|| {
-        RiphtSapi::execute_with_sink_and_options(
+        Engine::execute_with_sink_and_options(
             request()
                 .build(script())
                 .expect("valid request")
@@ -111,7 +111,7 @@ fn a_panicking_state_destructor_leaves_the_engine_usable() {
     );
     assert_eq!(STATE_DROPS.load(Ordering::SeqCst), 2);
 
-    let after = RiphtSapi::execute(
+    let after = Engine::execute(
         request()
             .build(script())
             .expect("valid request"),

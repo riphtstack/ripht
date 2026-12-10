@@ -95,19 +95,19 @@ pub fn execution_context(frame: &PhpRequestFrame) -> Result<ExecutionContext, Re
             )
         });
     let mut request = WebRequest::from_http_parts(parts, frame.body().to_vec())
-        .with_uri(frame.request_uri())
-        .with_script_name(frame.script_name())
-        .with_document_root(document_root)
-        .with_server_name(server_name)
-        .with_server_port(connection.local_addr().port())
-        .with_server_addr(connection.local_addr().ip().to_string())
-        .with_remote_addr(connection.remote_addr().ip().to_string())
-        .with_remote_port(connection.remote_addr().port())
-        .with_server_protocol(frame.protocol())
-        .with_https(connection.tls());
+        .uri(frame.request_uri())
+        .script_name(frame.script_name())
+        .document_root(document_root)
+        .server_name(server_name)
+        .server_port(connection.local_addr().port())
+        .server_addr(connection.local_addr().ip().to_string())
+        .remote_addr(connection.remote_addr().ip().to_string())
+        .remote_port(connection.remote_addr().port())
+        .server_protocol(frame.protocol())
+        .https(connection.tls());
 
     if !frame.path_info().is_empty() {
-        request = request.with_path_info(frame.path_info());
+        request = request.path_info(frame.path_info());
     }
 
     let mut context = request.build(script).map_err(RequestMapError::Sapi)?;

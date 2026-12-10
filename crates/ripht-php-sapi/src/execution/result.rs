@@ -3,10 +3,10 @@ use super::message::{ExecutionMessage, SyslogLevel};
 
 /// The completed response: status, headers, body, and diagnostics.
 ///
-/// Returned by [`execute`](crate::RiphtSapi::execute),
-/// [`execute_streaming`](crate::RiphtSapi::execute_streaming) (body
+/// Returned by [`execute`](crate::Engine::execute),
+/// [`execute_streaming`](crate::Engine::execute_streaming) (body
 /// **empty** — the chunks went to your callback), and
-/// [`execute_with_hooks`](crate::RiphtSapi::execute_with_hooks) (body
+/// [`execute_with_hooks`](crate::Engine::execute_with_hooks) (body
 /// empty for chunks your hook consumed with `OutputAction::Done`).
 ///
 /// A PHP-level failure is not a Rust error: check
@@ -16,10 +16,10 @@ use super::message::{ExecutionMessage, SyslogLevel};
 ///
 /// | Method | Returns | Cost |
 /// |---|---|---|
-/// | [`body`](Self::body) | `Vec<u8>` | **clones** the body |
-/// | [`take_body`](Self::take_body) | `Vec<u8>` | moves it out (result keeps an empty body) |
-/// | [`body_string`](Self::body_string) | `String` | clones, lossy UTF-8 |
-/// | [`body_str`](Self::body_str) | `&str` | borrows, strict UTF-8 |
+/// | [`body`](Self::body) | `&[u8]` | borrows the bytes |
+/// | [`into_body`](Self::into_body) | `Vec<u8>` | consumes the response |
+/// | [`text`](Self::text) | `String` | clones, lossy UTF-8 |
+/// | [`try_text`](Self::try_text) | `&str` | borrows, strict UTF-8 |
 #[must_use]
 #[derive(Debug, Clone)]
 pub struct ExecutionResult {
@@ -61,33 +61,28 @@ impl ExecutionResult {
         }
     }
 
-    /// The body, **cloned**. Prefer [`body_str`](Self::body_str) to borrow
-    /// or [`take_body`](Self::take_body) to move.
-    pub fn body(&self) -> Vec<u8> {
-        self.body.to_owned()
+    /// Returns the response body as bytes.
+    pub fn body(&self) -> &[u8] {
+        &self.body
     }
 
-    /// Moves the body out, leaving this result's body empty.
-    pub fn take_body(&mut self) -> Vec<u8> {
-        std::mem::take(&mut self.body)
+    /// Consumes the response and returns its body.
+    pub fn into_body(self) -> Vec<u8> {
+        self.body
     }
 
     /// The body as an owned `String`, invalid UTF-8 replaced.
-    pub fn body_string(&self) -> String {
-        if self.body.is_empty() {
-            return String::default();
-        }
-
+    pub fn text(&self) -> String {
         String::from_utf8_lossy(&self.body).into_owned()
     }
 
     /// The body borrowed as `&str`; errors on invalid UTF-8.
-    pub fn body_str(&self) -> Result<&str, std::str::Utf8Error> {
+    pub fn try_text(&self) -> Result<&str, std::str::Utf8Error> {
         std::str::from_utf8(&self.body)
     }
 
     /// HTTP status the script set (200 unless changed).
-    pub fn status_code(&self) -> u16 {
+    pub fn status(&self) -> u16 {
         self.status
     }
 
@@ -120,7 +115,7 @@ impl ExecutionResult {
     }
 
     /// Every diagnostic captured during the request.
-    pub fn all_messages(&self) -> impl Iterator<Item = &ExecutionMessage> {
+    pub fn messages(&self) -> impl Iterator<Item = &ExecutionMessage> {
         self.messages.iter()
     }
 
@@ -173,12 +168,12 @@ impl ExecutionResult {
     }
 
     /// Every response header, in the order PHP sent them.
-    pub fn all_headers(&self) -> impl Iterator<Item = &ResponseHeader> {
+    pub fn headers(&self) -> impl Iterator<Item = &ResponseHeader> {
         self.headers.iter()
     }
 
     /// First value for `name` (case-insensitive), if present.
-    pub fn header_val(&self, name: &str) -> Option<&str> {
+    pub fn header(&self, name: &str) -> Option<&str> {
         self.headers
             .iter()
             .find(|h| {
@@ -189,7 +184,7 @@ impl ExecutionResult {
     }
 
     /// All values for `name` (case-insensitive).
-    pub fn header_vals(&self, name: &str) -> Vec<&str> {
+    pub fn header_values(&self, name: &str) -> Vec<&str> {
         self.headers
             .iter()
             .filter(|h| {
@@ -257,5 +252,33 @@ impl ExecutionResult {
 impl From<ExecutionResult> for http::Response<Vec<u8>> {
     fn from(res: ExecutionResult) -> Self {
         res.into_http_response()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn response_accessors_keep_body_bytes_and_header_order() {
+        let body = vec![b'a', 0xff];
+        let original = body.as_ptr();
+        let headers = vec![
+            ResponseHeader::new("Set-Cookie", "first=1"),
+            ResponseHeader::new("set-cookie", "second=2"),
+        ];
+        let result = ExecutionResult::new(201, 0, body, headers, Vec::new());
+
+        assert_eq!(result.status(), 201);
+        assert_eq!(result.header("SET-COOKIE"), Some("first=1"));
+        assert_eq!(result.header_values("set-cookie"), ["first=1", "second=2"]);
+        assert_eq!(result.headers().count(), 2);
+        assert_eq!(result.messages().count(), 0);
+        let bytes: &[u8] = result.body();
+        assert_eq!(bytes.as_ptr(), original);
+        assert!(result.try_text().is_err());
+        assert_eq!(result.text(), "a\u{fffd}");
+        let body = result.into_body();
+        assert_eq!(body.as_ptr(), original);
     }
 }

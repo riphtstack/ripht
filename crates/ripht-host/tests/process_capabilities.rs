@@ -10,8 +10,8 @@ mod native {
 
     fn options() -> ProcessEventOptions {
         ProcessEventOptions::default()
-            .with_interrupt(false)
-            .with_terminate(false)
+            .interrupt(false)
+            .terminate(false)
     }
 
     struct Child(libc::pid_t);

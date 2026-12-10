@@ -4,7 +4,7 @@
 
 use std::path::PathBuf;
 
-use ripht_php_sapi::{RiphtSapi, WebRequest};
+use ripht_php_sapi::{Engine, WebRequest};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let script_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -14,17 +14,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let body =
         "name=John%20Doe&email=john%40example.com&message=Hello%20from%20Rust!";
     let exec = WebRequest::post()
-        .with_content_type("application/x-www-form-urlencoded")
-        .with_body(body.as_bytes().to_vec())
+        .content_type("application/x-www-form-urlencoded")
+        .body(body.as_bytes().to_vec())
         .build(&script_path)?;
 
-    let result = RiphtSapi::execute(exec)?;
+    let result = Engine::execute(exec)?;
 
-    if result.status_code() == 200 {
+    if result.status() == 200 {
         println!("Form submitted successfully");
-        println!("Response: {}", result.body_string());
+        println!("Response: {}", result.text());
     } else {
-        eprintln!("Request failed with status: {}", result.status_code());
+        eprintln!("Request failed with status: {}", result.status());
     }
 
     Ok(())

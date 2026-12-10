@@ -25,9 +25,8 @@ fn defaults_and_file_discovery_keep_path_bases_distinct() {
         .build()
         .expect("defaults");
 
-    assert_eq!(defaults.public(), Path::new("public"));
+    assert_eq!(defaults.public_root(), Path::new("public"));
     assert_eq!(defaults.front_controller(), Path::new("public/index.php"));
-    assert_eq!(defaults.entry_script(), Path::new("index.php"));
     assert_eq!(
         defaults.runtime_store_path(),
         invocation
@@ -41,7 +40,7 @@ fn defaults_and_file_discovery_keep_path_bases_distinct() {
     assert!(defaults.trace_includes().is_empty());
     assert!(defaults.trace_excludes().is_empty());
     assert_eq!(
-        defaults.origin(ConfigKey::Public).winner.source,
+        defaults.origin(ConfigKey::PublicRoot).winner.source,
         ConfigSource::Default
     );
 
@@ -54,14 +53,13 @@ fn defaults_and_file_discovery_keep_path_bases_distinct() {
         .build()
         .expect("file");
 
-    assert_eq!(config.public(), Path::new("web"));
-    assert_eq!(config.entry_script(), Path::new("index.php"));
+    assert_eq!(config.public_root(), Path::new("web"));
     assert_eq!(
         config.runtime_store_path(),
         root.path().canonicalize().expect("root").join("build/php")
     );
     assert_eq!(
-        config.origin(ConfigKey::Public).winner.location,
+        config.origin(ConfigKey::PublicRoot).winner.location,
         Some(SourceLocation {
             line: 2,
             column: 10
@@ -90,7 +88,7 @@ fn trace_patterns_preserve_order_and_all_five_sources() {
             set.trace_include = Some(vec!["Cli\\First".to_string(), "Cli\\Second".to_string()]);
             set.trace_exclude = Some(vec!["Cli\\Hidden".to_string()]);
         }))
-        .builder(overrides(|set| {
+        .overrides(overrides(|set| {
             set.trace_include = Some(vec![
                 "Builder\\First".to_string(),
                 "Builder\\Second".to_string(),
@@ -134,7 +132,7 @@ fn explicit_empty_trace_lists_clear_lower_precedence_patterns() {
     .expect("config");
 
     let config = ConfigBuilder::new(root.path(), root.path())
-        .builder(overrides(|set| {
+        .overrides(overrides(|set| {
             set.trace_include = Some(Vec::new());
             set.trace_exclude = Some(Vec::new());
         }))
@@ -197,7 +195,7 @@ fn all_five_layers_keep_winning_and_overridden_sources() {
     let config = ConfigBuilder::new(root.path(), invocation.path())
         .environment([pair("RIPHT_SERVE_WORKERS", "3")])
         .cli(overrides(|set| set.workers = Some(4)))
-        .builder(overrides(|set| set.workers = Some(5)))
+        .overrides(overrides(|set| set.workers = Some(5)))
         .build()
         .expect("precedence");
 
@@ -342,7 +340,7 @@ fn paths_scripts_and_address_are_checked_before_consumption() {
     .expect("config");
     assert!(matches!(
         ConfigBuilder::new(root.path(), root.path())
-            .builder(overrides(
+            .overrides(overrides(
                 |set| set.front_controller = Some(PathBuf::from("web/index.php"))
             ))
             .build(),
@@ -359,23 +357,22 @@ fn paths_scripts_and_address_are_checked_before_consumption() {
         .build()
         .expect("CLI values");
     assert_eq!(config.front_controller(), Path::new("web/start.php"));
-    assert_eq!(config.entry_script(), Path::new("start.php"));
     assert_eq!(config.address(), "localhost:0");
 
     let root_public = ConfigBuilder::new(root.path(), root.path())
         .cli(overrides(|set| set.public = Some(PathBuf::from("."))))
         .build()
         .expect("application root may be public");
-    assert_eq!(root_public.public(), Path::new("."));
-    assert_eq!(root_public.entry_script(), Path::new("index.php"));
+    assert_eq!(root_public.public_root(), Path::new("."));
+    assert_eq!(root_public.front_controller(), Path::new("index.php"));
 
     for public in ["../outside", "/absolute", ""] {
         assert!(matches!(
             ConfigBuilder::new(root.path(), root.path())
-                .builder(overrides(|set| set.public = Some(PathBuf::from(public))))
+                .overrides(overrides(|set| set.public = Some(PathBuf::from(public))))
                 .build(),
             Err(ConfigError::InvalidValue {
-                key: ConfigKey::Public,
+                key: ConfigKey::PublicRoot,
                 ..
             })
         ));
@@ -383,7 +380,7 @@ fn paths_scripts_and_address_are_checked_before_consumption() {
     for address in [":8080", "localhost:65536", "localhost:invalid"] {
         assert!(matches!(
             ConfigBuilder::new(root.path(), root.path())
-                .builder(overrides(|set| set.address = Some(String::from(address))))
+                .overrides(overrides(|set| set.address = Some(String::from(address))))
                 .build(),
             Err(ConfigError::InvalidValue {
                 key: ConfigKey::Address,
@@ -453,7 +450,7 @@ fn serialization_omits_local_roots_and_provenance() {
     let invocation = tempfile::tempdir().expect("invocation");
     let config = ConfigBuilder::new(root.path(), invocation.path())
         .environment([pair("RIPHT_SERVE_ADDRESS", "localhost:9090")])
-        .builder(overrides(|set| {
+        .overrides(overrides(|set| {
             set.trace_include = Some(vec!["App\\*".to_string(), "Domain\\Service::*".to_string()]);
             set.trace_exclude = Some(vec!["App\\Hidden::*".to_string()]);
         }))
@@ -477,7 +474,7 @@ fn serialization_omits_local_roots_and_provenance() {
     assert_eq!(reloaded.trace_excludes(), ["App\\Hidden::*"]);
 
     let absolute = ConfigBuilder::new(root.path(), invocation.path())
-        .builder(overrides(|set| {
+        .overrides(overrides(|set| {
             set.runtime_store = Some(root.path().join("private-runtime"))
         }))
         .build()
@@ -492,7 +489,7 @@ fn serialization_omits_local_roots_and_provenance() {
     #[cfg(unix)]
     for path in ["C:/private/runtime", r"..\private-runtime"] {
         let config = ConfigBuilder::new(root.path(), invocation.path())
-            .builder(overrides(|set| {
+            .overrides(overrides(|set| {
                 set.runtime_store = Some(PathBuf::from(path))
             }))
             .build()
@@ -522,7 +519,10 @@ fn project_plan_accepts_only_matching_configuration() {
         .build()
         .expect("matching config");
     let plan = plan.with_config(config).expect("attach");
-    assert_eq!(plan.config().expect("config").public(), Path::new("public"));
+    assert_eq!(
+        plan.config().expect("config").public_root(),
+        Path::new("public")
+    );
 
     let other = ConfigBuilder::new(second.path(), second.path())
         .build()

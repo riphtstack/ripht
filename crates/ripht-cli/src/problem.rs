@@ -547,7 +547,7 @@ fn config_problem(error: &ConfigError, mut problem: Problem) -> Problem {
         }
         InvalidValue { key, site } => {
             let setting = match key {
-                ConfigKey::Public => "the public directory",
+                ConfigKey::PublicRoot => "the public directory",
                 ConfigKey::FrontController => "the PHP entry script",
                 ConfigKey::PhpBuild => "the PHP build name",
                 ConfigKey::RuntimeStore => "the directory for PHP builds",

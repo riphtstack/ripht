@@ -7,7 +7,7 @@ use std::os::raw::c_void;
 use ripht_php_sapi::native::{
     ArgInfo, Function, NativeType, PhpValue, ReturnValue,
 };
-use ripht_php_sapi::{RiphtSapi, SapiConfig, WebRequest, native};
+use ripht_php_sapi::{Engine, SapiConfig, WebRequest, native};
 
 unsafe extern "C" fn zif_ripht_content_hash(
     execute_data: *mut c_void,
@@ -66,9 +66,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "<?php echo 'The rust computed hash is: '.ripht_content_hash('native php bridge');",
     )?;
 
-    let result = RiphtSapi::execute(WebRequest::get().build(&script_path)?)?;
+    let result = Engine::execute(WebRequest::get().build(&script_path)?)?;
 
-    println!("{}", result.body_string());
+    println!("{}", result.text());
 
     std::fs::remove_file(script_path).ok();
 

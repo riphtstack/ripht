@@ -4,7 +4,7 @@
 
 use std::path::PathBuf;
 
-use ripht_php_sapi::{RiphtSapi, WebRequest};
+use ripht_php_sapi::{Engine, WebRequest};
 
 fn percent_encode(s: &str) -> String {
     let mut result = String::new();
@@ -43,13 +43,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let encoded = percent_encode(data);
 
         let req = WebRequest::get()
-            .with_uri(format!("/?data={}", encoded))
+            .uri(format!("/?data={}", encoded))
             .build(&script)?;
 
-        let mut result = RiphtSapi::execute(req)?;
+        let result = Engine::execute(req)?;
 
         if let Ok(json) =
-            serde_json::from_slice::<serde_json::Value>(&result.take_body())
+            serde_json::from_slice::<serde_json::Value>(result.body())
         {
             let received = json["received_query"]
                 .as_str()
@@ -59,7 +59,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             println!("{:.<25} {}", name, if ok { "OK" } else { "MISMATCH" });
         } else {
-            println!("{:.<25} {}", name, result.status_code());
+            println!("{:.<25} {}", name, result.status());
         }
     }
 
@@ -68,18 +68,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let json_body = r#"{"message":"Привет, мир! 🌍","chinese":"你好世界"}"#;
 
     let req = WebRequest::post()
-        .with_content_type("application/json")
-        .with_body(json_body.as_bytes().to_vec())
+        .content_type("application/json")
+        .body(json_body.as_bytes().to_vec())
         .build(&script)?;
 
-    let result = RiphtSapi::execute(req)?;
+    let result = Engine::execute(req)?;
 
     let body_len = result.body().len();
-    println!(
-        "  Status: {} (body: {} bytes)",
-        result.status_code(),
-        body_len
-    );
+    println!("  Status: {} (body: {} bytes)", result.status(), body_len);
 
     Ok(())
 }

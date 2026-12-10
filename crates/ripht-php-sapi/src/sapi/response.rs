@@ -117,7 +117,7 @@ impl ResponseLifecycle {
 /// A [`ResponseSink`] that collects the body into memory.
 ///
 /// This is what buffered execution uses internally. Note that
-/// [`execute_with_sink`](crate::RiphtSapi::execute_with_sink) consumes its
+/// [`execute_with_sink`](crate::Engine::execute_with_sink) consumes its
 /// sink by value and does not return it — to read collected output back
 /// after sink execution, wrap shared state (`Arc<Mutex<..>>`) in your own
 /// sink instead. Use this type directly when you drive it yourself.
@@ -243,7 +243,7 @@ impl StreamState {
 ///
 /// The closure sees chunks in write order; headers, flushes, and
 /// completion are handled internally. This is what
-/// [`execute_streaming`](crate::RiphtSapi::execute_streaming) wraps around
+/// [`execute_streaming`](crate::Engine::execute_streaming) wraps around
 /// your callback.
 pub struct StreamingResponseSink<F>
 where
@@ -306,7 +306,7 @@ where
 
 /// A [`ResponseSink`] whose closure decides, per body chunk, whether delivery
 /// goes on: what
-/// [`execute_streaming_fallible`](crate::RiphtSapi::execute_streaming_fallible)
+/// [`execute_streaming_fallible`](crate::Engine::execute_streaming_fallible)
 /// wraps around your callback.
 pub(crate) struct FallibleStreamingSink<F>
 where
