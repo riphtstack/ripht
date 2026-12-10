@@ -55,7 +55,7 @@ pub enum Error {
     /// A request's startup failed earlier in this process, so the engine runs
     /// no further request; replace the process.
     #[cfg(feature = "run")]
-    #[error("the PHP engine is retired: a request startup failed in this process")]
+    #[error("the PHP engine is retired: a request's startup failed in this process")]
     Retired,
     /// An engine call was made from inside an engine call on the same thread,
     /// such as a hook or a native.

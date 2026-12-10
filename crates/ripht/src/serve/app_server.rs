@@ -1,4 +1,7 @@
+use std::ffi::OsString;
+use std::io;
 use std::net::{AddrParseError, SocketAddr};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use ripht_host::{HostRouterConfig, PhpBuild, ServeResolver, WorkerCommand};
@@ -10,9 +13,9 @@ use crate::app::RuntimeIdentity;
 use crate::{App, Result, ShutdownRequest};
 
 use super::{
-    ApplicationWorkerBootstrapError, ApplicationWorkerError, PoolConfig, RunningServer, ServeError,
-    ServeErrorKind, StandardPhpAdapter, TraceSelection, WorkerCount, observed_protocol_failure,
-    project_resolver_config, take_worker_markers,
+    APP_SERVER_WORKER_ENV, ApplicationWorkerBootstrapError, ApplicationWorkerError, PoolConfig,
+    RunningServer, ServeError, ServeErrorKind, StandardPhpAdapter, TraceSelection, WorkerCount,
+    observed_protocol_failure, project_resolver_config, take_worker_markers,
 };
 
 #[cfg(not(feature = "native-functions"))]
@@ -124,6 +127,7 @@ impl AppServer {
             #[cfg(not(feature = "native-functions"))]
             return dispatch().map(|_| ());
         }
+        require_parent()?;
         if tokio::runtime::Handle::try_current().is_ok() {
             return Err(ServeError::without_source(
                 ServeErrorKind::NestedRuntime,
@@ -146,7 +150,7 @@ impl AppServer {
 
             tokio::select! {
                 outcome = &mut finished => {
-                    outcome?;
+                    check_shutdown(outcome?)?;
                     return Ok(());
                 }
                 _ = interrupt.recv() => {}
@@ -161,15 +165,27 @@ impl AppServer {
                     ServeError::with_source(ServeErrorKind::Host, error.to_string(), error)
                 })?;
             control.request_shutdown(shutdown).await?;
-            finished.await?;
-            Ok(())
+            let reason = || Some("second server signal".to_owned());
+            let outcome = tokio::select! {
+                outcome = &mut finished => outcome?,
+                _ = interrupt.recv() => {
+                    control.request_shutdown(ShutdownRequest::forced(reason())).await?;
+                    finished.await?
+                }
+                _ = terminate.recv() => {
+                    control.request_shutdown(ShutdownRequest::forced(reason())).await?;
+                    finished.await?
+                }
+            };
+            check_shutdown(outcome)
         })
     }
 
     /// Starts the listener and the PHP worker pool in the parent process.
     ///
     /// Call [`crate::worker::dispatch`] in synchronous `main` before creating
-    /// the runtime when the current program supplies the worker.
+    /// the runtime when the current program supplies the worker. When
+    /// registering native functions, use `ripht::worker::dispatch_with(&app)`.
     pub async fn start(mut self) -> Result<RunningServer> {
         if is_linked_worker() {
             return Err(ServeError::without_source(
@@ -178,6 +194,7 @@ impl AppServer {
             )
             .into());
         }
+        require_parent()?;
         let pool = self.pool()?;
         let address = self.address.0.map_err(|error| {
             ServeError::with_source(
@@ -202,9 +219,21 @@ impl AppServer {
                 let config = project_resolver_config(self.app.config.as_ref(), self.app.web())?;
                 let resolver =
                     ServeResolver::new(self.app.root(), &config).map_err(ServeError::resolver)?;
-                let mut environment = Vec::new();
-                self.app.request_environment(&mut environment)?;
-                let init = LinkedWorkerInit { environment };
+                let environment = self.app.environment.as_ref().map(|environment| {
+                    environment
+                        .entries()
+                        .map(|entry| {
+                            (
+                                entry.key().as_os_str().to_owned(),
+                                entry.value().as_os_str().to_owned(),
+                            )
+                        })
+                        .collect()
+                });
+                let init = LinkedWorkerInit {
+                    root: self.app.root().to_owned(),
+                    environment,
+                };
                 #[cfg(feature = "native-functions")]
                 let fingerprint = crate::native_function::fingerprint(&self.app.functions);
                 #[cfg(not(feature = "native-functions"))]
@@ -230,7 +259,7 @@ impl AppServer {
                     if observed_protocol_failure(&error) {
                         return ServeError::with_source(
                             ServeErrorKind::WorkerNotReady,
-                            format!("PHP worker was not ready. Output written to stdout before worker startup can interrupt the handshake. {error}"),
+                            "PHP worker was not ready. Output written to stdout before worker startup can interrupt the handshake.",
                             error,
                         );
                     }
@@ -248,6 +277,7 @@ impl AppServer {
                 let typed_fingerprint = crate::native_function::fingerprint(&self.app.functions);
                 let plan = self.app.into_plan(environment, runtime)?;
                 let mut server = super::serve(plan, *build).pool(pool).bind(address);
+                server.app_server = true;
                 #[cfg(feature = "native-functions")]
                 if !typed_fingerprint.is_empty() {
                     server.typed_fingerprint = Some(typed_fingerprint);
@@ -293,9 +323,80 @@ fn nonzero(name: &str, value: u32) -> Result<super::NonZeroU32> {
     })
 }
 
+fn require_parent() -> Result<()> {
+    if super::is_worker_process() {
+        return Err(ServeError::without_source(
+            ServeErrorKind::WorkerDispatch,
+            "Call ripht::advanced::serve::run_application_worker for this PHP build's worker.",
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn check_shutdown(outcome: crate::ShutdownOutcome) -> Result<()> {
+    if outcome.abandoned_request_ids.is_empty() {
+        return Ok(());
+    }
+    Err(ServeError::without_source(
+        ServeErrorKind::RequestsAbandoned,
+        format!(
+            "{} PHP requests could not finish during shutdown.",
+            outcome.abandoned_request_ids.len()
+        ),
+    )
+    .into())
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 struct LinkedWorkerInit {
-    environment: Vec<(String, String)>,
+    root: PathBuf,
+    environment: Option<Vec<(OsString, OsString)>>,
+}
+
+impl LinkedWorkerInit {
+    fn apply(self) -> std::result::Result<(), ApplicationWorkerBootstrapError> {
+        std::env::set_current_dir(&self.root)?;
+        let Some(environment) = self.environment else {
+            return Ok(());
+        };
+        if environment.iter().any(|(key, value)| {
+            let key = key.as_encoded_bytes();
+            key.is_empty()
+                || key.contains(&b'=')
+                || key.contains(&0)
+                || value.as_encoded_bytes().contains(&0)
+        }) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid PHP worker environment",
+            )
+            .into());
+        }
+        crate::process_env::while_single_threaded(|| {
+            let previous: Vec<_> = std::env::vars_os().map(|(key, _)| key).collect();
+            for key in previous {
+                // SAFETY: the worker bootstrap is single-threaded.
+                unsafe { std::env::remove_var(key) };
+            }
+            for (key, value) in environment {
+                if [
+                    ripht_php_worker::WORKER_ENV,
+                    ripht_php_worker::WORKER_TRACE_ENV,
+                    APP_SERVER_WORKER_ENV,
+                    LINKED_WORKER_ENV,
+                ]
+                .iter()
+                .any(|reserved| key == *reserved)
+                {
+                    continue;
+                }
+                // SAFETY: the worker bootstrap is single-threaded.
+                unsafe { std::env::set_var(key, value) };
+            }
+        })
+        .map_err(ApplicationWorkerBootstrapError::WorkerEnvironment)
+    }
 }
 
 fn linked_runtime()
@@ -305,15 +406,21 @@ fn linked_runtime()
 }
 
 fn linked_command(function_tracing: bool, fingerprint: &str) -> Result<WorkerCommand> {
+    #[cfg(target_os = "linux")]
+    let executable = PathBuf::from("/proc/self/exe");
+    #[cfg(not(target_os = "linux"))]
     let executable = std::env::current_exe().map_err(ServeError::io)?;
     let runtime = linked_runtime()
         .map_err(|error| ServeError::with_source(ServeErrorKind::Host, error.to_string(), error))?;
-    let mut command = WorkerCommand::new(executable)
-        .map_err(ServeError::host_runtime)?
+    let command = WorkerCommand::new(executable).map_err(ServeError::host_runtime)?;
+    #[cfg(target_os = "macos")]
+    let command = command.pin_executable().map_err(ServeError::host_runtime)?;
+    let mut command = command
         .current_dir(std::env::current_dir().map_err(ServeError::io)?)
         .replace_envs(std::env::vars_os())
         .env(ripht_php_worker::WORKER_ENV, ripht_php_worker::WORKER_TOKEN)
         .env(LINKED_WORKER_ENV, "1")
+        .env(APP_SERVER_WORKER_ENV, "1")
         .function_tracing(function_tracing)
         .runtime_identity(runtime)
         .extension_fingerprint(fingerprint);
@@ -357,15 +464,17 @@ fn dispatch_linked(
     if !is_linked_worker() {
         return Ok(false);
     }
-    let function_tracing = take_worker_markers()?;
+    let settings = take_worker_markers()?;
     crate::process_env::remove_while_single_threaded(&[LINKED_WORKER_ENV])
         .map_err(ApplicationWorkerError::environment)?;
     #[cfg(feature = "native-functions")]
     let fingerprint = crate::native_function::fingerprint(functions);
     let worker = PhpWorker::new(move |init: LinkedWorkerInit| {
+        init.apply()?;
         let config = ripht_php_sapi::SapiConfig::new()
             .sapi_name("embed")
-            .function_tracing(function_tracing);
+            .function_tracing(settings.function_tracing)
+            .server_environment(true);
         #[cfg(feature = "native-functions")]
         crate::native_function::configure(functions, Some(config))
             .map_err(ApplicationWorkerBootstrapError::TypedRegistration)?;
@@ -373,9 +482,9 @@ fn dispatch_linked(
         configure_worker_engine(config, &Default::default())
             .map_err(ApplicationWorkerBootstrapError::Configure)?;
         ripht_php_sapi::Engine::start()?;
-        let engine = WorkerEngine::new(linked_runtime()?).environment(init.environment);
-        Ok::<_, ApplicationWorkerBootstrapError>(engine)
-    });
+        Ok::<_, ApplicationWorkerBootstrapError>(WorkerEngine::new(linked_runtime()?))
+    })
+    .drain_on_signal(true);
     #[cfg(feature = "native-functions")]
     let worker = worker.extension_fingerprint(fingerprint);
     worker.serve().map_err(ApplicationWorkerError::worker)?;

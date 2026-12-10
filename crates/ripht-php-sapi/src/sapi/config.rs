@@ -195,6 +195,8 @@ pub struct SapiConfig {
     /// changeable at runtime, because the engine re-consults the selection on
     /// every request.
     pub function_tracing: bool,
+    /// Imports the process environment into web requests' `$_SERVER`.
+    pub server_environment: bool,
     /// Start one trace session around every execute call when tracing is
     /// registered. Persistent hosts that own request boundaries can disable
     /// this and use the generic session API from their callbacks. Default:
@@ -262,6 +264,7 @@ impl Default for SapiConfig {
             ini_path: None,
             executable_location: None,
             function_tracing: false,
+            server_environment: false,
             automatic_trace_sessions: true,
             automatic_trace_node_limit: DEFAULT_AUTOMATIC_TRACE_NODE_LIMIT,
             fastcgi_finish_request_compatibility: true,
@@ -375,6 +378,13 @@ impl SapiConfig {
     #[must_use]
     pub fn function_tracing(mut self, enabled: bool) -> Self {
         self.function_tracing = enabled;
+        self
+    }
+
+    /// Imports the process environment into web requests' `$_SERVER`.
+    #[must_use]
+    pub fn server_environment(mut self, enabled: bool) -> Self {
+        self.server_environment = enabled;
         self
     }
 
@@ -639,6 +649,7 @@ impl SapiConfig {
             ini_path,
             executable_location,
             function_tracing: self.function_tracing,
+            server_environment: self.server_environment,
             automatic_trace_sessions: self.automatic_trace_sessions,
             automatic_trace_node_limit: self.automatic_trace_node_limit,
             native_functions,
@@ -688,6 +699,7 @@ fn reject_duplicate_native_names(
 /// Process-lifetime C-compatible pointers for the SAPI module struct.
 /// Created via [`SapiConfig::resolve`] and stored in a `OnceLock`.
 pub(crate) struct ResolvedConfig {
+    pub server_environment: bool,
     pub sapi_name: &'static [u8],
     pub pretty_name: &'static [u8],
     pub server_software: &'static str,

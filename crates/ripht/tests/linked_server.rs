@@ -2,6 +2,7 @@ use std::error::Error;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -16,15 +17,30 @@ fn main() -> Result<(), Box<dyn Error>> {
     let root = project.path().join("app");
     fs::create_dir_all(root.join("public"))?;
     fs::write(root.join("composer.json"), "{}")?;
+    fs::write(project.path().join("php.ini"), "variables_order=EGPCS\n")?;
     fs::write(
         root.join("public/index.php"),
-        "<?php echo getmypid(), ':', function_exists('greeter_mode') ? greeter_mode(getenv('APP_ENV')) : getenv('APP_ENV');",
+        r#"<?php
+        if (isset($_GET['drain'])) {
+            $root = dirname(__DIR__);
+            touch($root . '/request-started');
+            $until = microtime(true) + 5;
+            while (!file_exists($root . '/request-release') && microtime(true) < $until) {
+                usleep(10000);
+                clearstatcache();
+            }
+        }
+        $mode = getenv('APP_ENV');
+        $reported = function_exists('greeter_mode') ? greeter_mode($mode) : $mode;
+        echo implode(':', [getmypid(), $reported, $_ENV['APP_ENV'] ?? '',
+            $_SERVER['APP_ENV'] ?? '', getenv('CALLER_ONLY') === false ? 'missing' : 'present',
+            basename(getcwd())]);"#,
     )?;
 
     let expected = if cfg!(feature = "native-functions") {
-        ":PRODUCTION"
+        ":PRODUCTION:production:production:missing:app"
     } else {
-        ":production"
+        ":production:production:production:missing:app"
     };
     for (signal, kind) in [(libc::SIGINT, "int"), (libc::SIGTERM, "term")] {
         let address = unused_address()?;
@@ -34,10 +50,20 @@ fn main() -> Result<(), Box<dyn Error>> {
         assert!(first.ends_with(expected));
         assert!(second.ends_with(expected));
         assert_ne!(first, second, "max_requests recycles the worker");
+        let draining = request(address, &mut child.0, "/?drain=1")?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !root.join("request-started").is_file() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(root.join("request-started").is_file());
         assert_eq!(
-            unsafe { libc::kill(child.0.id() as libc::pid_t, signal) },
+            unsafe { libc::kill(-(child.0.id() as libc::pid_t), signal) },
             0
         );
+        fs::write(root.join("request-release"), "")?;
+        assert!(read_response(draining)?.ends_with(expected));
+        fs::remove_file(root.join("request-started"))?;
+        fs::remove_file(root.join("request-release"))?;
         wait_for_exit(&mut child.0)?;
         assert!(TcpStream::connect(address).is_err());
     }
@@ -52,6 +78,23 @@ fn main() -> Result<(), Box<dyn Error>> {
             .unwrap_err();
         assert!(matches!(error, ripht::Error::Serve(error)
             if error.kind() == ripht::ServeErrorKind::NestedRuntime));
+        let error = ripht::App::discover(&root)?
+            .serve("localhost:8000")
+            .start()
+            .await
+            .err()
+            .expect("a hostname is not a numeric listener");
+        assert!(matches!(error, ripht::Error::Serve(error)
+            if error.kind() == ripht::ServeErrorKind::Address && error.source().is_some()));
+        let error = ripht::App::discover(&root)?
+            .serve("127.0.0.1:0")
+            .workers(0)
+            .start()
+            .await
+            .err()
+            .expect("the pool needs at least one worker");
+        assert!(matches!(error, ripht::Error::Serve(error)
+            if error.kind() == ripht::ServeErrorKind::Pool));
         Ok::<(), ripht::Error>(())
     })?;
 
@@ -63,6 +106,13 @@ fn main() -> Result<(), Box<dyn Error>> {
         0
     );
     wait_for_exit(&mut child.0)?;
+
+    let output = command(project.path(), unused_address()?, "worker")
+        .env(ripht_php_worker::WORKER_ENV, ripht_php_worker::WORKER_TOKEN)
+        .output()?;
+    assert!(!output.status.success());
+    let error = String::from_utf8(output.stderr)?;
+    assert!(error.contains("run_application_worker"), "{error}");
 
     let output = command(project.path(), unused_address()?, "stdout").output()?;
     assert!(!output.status.success());
@@ -90,8 +140,10 @@ fn child_main(args: &[String]) -> Result<(), Box<dyn Error>> {
         println!("stdout prelude");
         io::stdout().flush()?;
     }
+    let ini = std::env::current_dir()?.join("php.ini");
     let environment = ripht::Environment::builder()
         .values("application", [("APP_ENV", "production")])
+        .values("ini", [("PHPRC", ini)])
         .build()?;
     let app = ripht::App::discover("app")?.environment(environment);
     #[cfg(feature = "native-functions")]
@@ -150,6 +202,8 @@ fn command(dir: &Path, address: SocketAddr, kind: &str) -> Command {
             kind,
         ])
         .env("APP_ENV", "local")
+        .env("CALLER_ONLY", "1")
+        .process_group(0)
         .stdin(Stdio::null())
         .stdout(Stdio::null());
     command
@@ -186,6 +240,10 @@ fn wait_for_exit(child: &mut Child) -> io::Result<()> {
 }
 
 fn response(address: SocketAddr, child: &mut Child) -> io::Result<String> {
+    read_response(request(address, child, "/")?)
+}
+
+fn request(address: SocketAddr, child: &mut Child, uri: &str) -> io::Result<TcpStream> {
     let deadline = Instant::now() + Duration::from_secs(12);
     let mut stream = loop {
         match TcpStream::connect_timeout(&address, Duration::from_millis(200)) {
@@ -199,7 +257,11 @@ fn response(address: SocketAddr, child: &mut Child) -> io::Result<String> {
         }
     };
     stream.set_read_timeout(Some(Duration::from_secs(8)))?;
-    stream.write_all(b"GET / HTTP/1.0\r\nHost: localhost\r\n\r\n")?;
+    write!(stream, "GET {uri} HTTP/1.0\r\nHost: localhost\r\n\r\n")?;
+    Ok(stream)
+}
+
+fn read_response(mut stream: TcpStream) -> io::Result<String> {
     let mut response = String::new();
     stream.read_to_string(&mut response)?;
     assert!(

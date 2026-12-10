@@ -400,11 +400,15 @@ pub unsafe extern "C" fn ripht_sapi_register_server_variables(
 
         contain_panic("ripht_sapi_register_server_variables", (), || {
             let ctx = get_context().map(|ctx_ptr| &*ctx_ptr);
-            if ctx.is_some_and(ServerContext::is_cli) {
-                // php-cli's `$_SERVER` starts from the process environment
-                // and names no server software (`sapi_cli_register_variables`).
+            let cli = ctx.is_some_and(ServerContext::is_cli);
+            if cli
+                || RESOLVED_CONFIG
+                    .get()
+                    .is_some_and(|config| config.server_environment)
+            {
                 ffi::ripht_sapi_import_environment(track_vars_array);
-            } else {
+            }
+            if !cli {
                 let sw = RESOLVED_CONFIG
                     .get()
                     .map(|c| c.server_software)

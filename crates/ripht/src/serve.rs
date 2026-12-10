@@ -77,6 +77,7 @@ pub struct ServeBuilder {
     function_tracing: bool,
     mounts: Vec<RouteMount>,
     linked_natives: LinkedNatives,
+    app_server: bool,
     #[cfg(feature = "native-functions")]
     typed_fingerprint: Option<String>,
 }
@@ -98,6 +99,7 @@ impl ServeBuilder {
             function_tracing: true,
             mounts: Vec::new(),
             linked_natives: LinkedNatives::new(),
+            app_server: false,
             #[cfg(feature = "native-functions")]
             typed_fingerprint: None,
         }
@@ -284,7 +286,7 @@ pub fn run_application_worker() -> Result<(), ApplicationWorkerError> {
 pub fn run_application_worker_with(
     extensions: &RegisteredExtensions,
 ) -> Result<(), ApplicationWorkerError> {
-    let function_tracing = take_worker_markers()?;
+    let settings = take_worker_markers()?;
 
     ripht_php_worker::PhpWorker::new(|init: ApplicationWorkerInit| {
         let bundle = PhpBuild::open(init.runtime_root())?;
@@ -314,7 +316,8 @@ pub fn run_application_worker_with(
         // Explicit: a Swoole build gates its runtime on this SAPI name, so a new default must not reach it.
         let config = ripht_php_sapi::SapiConfig::new()
             .sapi_name("embed")
-            .function_tracing(function_tracing)
+            .function_tracing(settings.function_tracing)
+            .server_environment(settings.app_server)
             .ini_default("extension_dir", extension_dir(bundle.root())?);
 
         configure_worker_engine(config, extensions)
@@ -323,6 +326,7 @@ pub fn run_application_worker_with(
 
         Ok(ripht_php_worker::WorkerEngine::new(runtime))
     })
+    .drain_on_signal(settings.app_server)
     .extension_fingerprint(fingerprint::worker_fingerprint(extensions))
     .serve()
     .map_err(ApplicationWorkerError::worker)
@@ -384,7 +388,7 @@ pub fn run_application_worker_in_with_php_binary(
     process: &crate::extension::floor::EngineProcess,
     php_binary: Option<&Path>,
 ) -> Result<(), ApplicationWorkerError> {
-    let function_tracing = take_worker_markers()?;
+    let settings = take_worker_markers()?;
 
     let worker = ripht_php_worker::PhpWorker::new(move |init: ApplicationWorkerInit| {
         let bundle = PhpBuild::open(init.runtime_root())?;
@@ -415,7 +419,8 @@ pub fn run_application_worker_in_with_php_binary(
         // Explicit: a Swoole build gates its runtime on this SAPI name, so a new default must not reach it.
         let mut config = ripht_php_sapi::SapiConfig::new()
             .sapi_name("embed")
-            .function_tracing(function_tracing)
+            .function_tracing(settings.function_tracing)
+            .server_environment(settings.app_server)
             .ini_default("extension_dir", extension_dir(bundle.root())?);
         if let Some(php_binary) = php_binary {
             let path = php_binary.to_str().ok_or_else(|| {
@@ -430,6 +435,7 @@ pub fn run_application_worker_in_with_php_binary(
 
         Ok(ripht_php_worker::WorkerEngine::new(runtime))
     })
+    .drain_on_signal(settings.app_server)
     .extension_fingerprint(fingerprint::worker_fingerprint(process.registered()));
     let capabilities = process.capability_runtime();
     let worker = worker.request_scope(move || capabilities.enter());
@@ -656,7 +662,7 @@ pub fn is_development_worker() -> bool {
 pub fn run_development_worker_in(
     process: &crate::extension::floor::EngineProcess,
 ) -> Result<(), ApplicationWorkerError> {
-    let function_tracing = take_worker_markers()?;
+    let function_tracing = take_worker_markers()?.function_tracing;
     crate::process_env::remove_while_single_threaded(&[DEVELOPMENT_WORKER_ENV])
         .map_err(ApplicationWorkerError::environment)?;
 
@@ -700,19 +706,25 @@ pub fn run_development_worker_in(
     worker.serve().map_err(ApplicationWorkerError::worker)
 }
 
-/// Reads whether the host armed function tracing, then removes the worker and
-/// tracing markers from the process environment, so a process a request spawns
-/// is not taken for a worker. Returns whether tracing was armed.
-fn take_worker_markers() -> Result<bool, ApplicationWorkerError> {
-    let function_tracing = ripht_php_worker::trace_observer_requested();
+const APP_SERVER_WORKER_ENV: &str = "RIPHT_APP_SERVER_WORKER";
 
+struct WorkerSettings {
+    function_tracing: bool,
+    app_server: bool,
+}
+
+fn take_worker_markers() -> Result<WorkerSettings, ApplicationWorkerError> {
+    let settings = WorkerSettings {
+        function_tracing: ripht_php_worker::trace_observer_requested(),
+        app_server: std::env::var_os(APP_SERVER_WORKER_ENV).is_some_and(|value| value == "1"),
+    };
     crate::process_env::remove_while_single_threaded(&[
         ripht_php_worker::WORKER_ENV,
         ripht_php_worker::WORKER_TRACE_ENV,
+        APP_SERVER_WORKER_ENV,
     ])
     .map_err(ApplicationWorkerError::environment)?;
-
-    Ok(function_tracing)
+    Ok(settings)
 }
 
 #[cfg(feature = "native-functions")]
@@ -775,6 +787,7 @@ where
             function_tracing,
             mounts,
             linked_natives,
+            app_server,
             #[cfg(feature = "native-functions")]
             typed_fingerprint,
         } = self.builder;
@@ -795,7 +808,7 @@ where
         let fingerprint = fingerprint::render(&linked_natives);
         #[cfg(feature = "native-functions")]
         let fingerprint = typed_fingerprint.unwrap_or(fingerprint);
-        let commands = worker_commands(
+        let mut commands = worker_commands(
             &application,
             &runtime,
             &pool,
@@ -803,6 +816,12 @@ where
             function_tracing,
         )?;
 
+        if app_server {
+            commands = commands
+                .into_iter()
+                .map(|command| command.env(APP_SERVER_WORKER_ENV, "1"))
+                .collect();
+        }
         let mut server = ripht_host::ServerBuilder::new(
             address,
             pool,
@@ -1149,10 +1168,20 @@ fn worker_commands_with(
 
 fn observed_protocol_failure(error: &ripht_host::ServeError) -> bool {
     match error {
-        ripht_host::ServeError::Runtime(
-            RuntimeError::Protocol(_) | RuntimeError::StartupTimeout | RuntimeError::UnexpectedEof,
-        ) => true,
+        ripht_host::ServeError::Runtime(error) => runtime_startup_failure(error),
         ripht_host::ServeError::Cleanup { operation, .. } => observed_protocol_failure(operation),
+        _ => false,
+    }
+}
+
+fn runtime_startup_failure(error: &RuntimeError) -> bool {
+    match error {
+        RuntimeError::Protocol(_) | RuntimeError::StartupTimeout | RuntimeError::UnexpectedEof => {
+            true
+        }
+        RuntimeError::Io(error) => error.kind() == std::io::ErrorKind::UnexpectedEof,
+        RuntimeError::StartupCleanup { startup, .. } => runtime_startup_failure(startup),
+        RuntimeError::Cleanup { operation, .. } => runtime_startup_failure(operation),
         _ => false,
     }
 }
@@ -1294,6 +1323,10 @@ pub enum ServeErrorKind {
     Address,
     /// A worker failed before announcing readiness.
     WorkerNotReady,
+    /// Worker mode was entered without dispatching the worker.
+    WorkerDispatch,
+    /// One or more requests could not finish during shutdown.
+    RequestsAbandoned,
     /// Blocking server startup was called inside Tokio.
     NestedRuntime,
     /// Worker pool settings are invalid.
@@ -1332,6 +1365,8 @@ impl ServeErrorKind {
             Self::MissingBindAddress
             | Self::Address
             | Self::WorkerNotReady
+            | Self::WorkerDispatch
+            | Self::RequestsAbandoned
             | Self::NestedRuntime
             | Self::Pool
             | Self::Application
@@ -1453,6 +1488,7 @@ enum ApplicationWorkerBootstrapError {
     PhpBuild(PhpBuildError),
     PhpVersion(PhpVersionMismatch),
     Io(std::io::Error),
+    WorkerEnvironment(crate::process_env::OtherThreads),
     RuntimeIdentity(ripht_php_worker::WorkerRuntimeIdentityError),
     Configure(ripht_php_sapi::SapiError),
     #[cfg(feature = "native-functions")]
@@ -1477,7 +1513,8 @@ impl fmt::Display for ApplicationWorkerBootstrapError {
                 write!(formatter, "validating the runtime bundle: {error}")
             }
             Self::PhpVersion(error) => error.fmt(formatter),
-            Self::Io(error) => write!(formatter, "resolving the worker executable: {error}"),
+            Self::Io(error) => error.fmt(formatter),
+            Self::WorkerEnvironment(_) => formatter.write_str("setting the PHP worker environment"),
             Self::RuntimeIdentity(error) => {
                 write!(formatter, "validating runtime identity: {error}")
             }
@@ -1507,6 +1544,7 @@ impl Error for ApplicationWorkerBootstrapError {
             Self::PhpBuild(error) => Some(error),
             Self::PhpVersion(error) => Some(error),
             Self::Io(error) => Some(error),
+            Self::WorkerEnvironment(error) => Some(error),
             Self::RuntimeIdentity(error) => Some(error),
             Self::Configure(error) => Some(error),
             #[cfg(feature = "native-functions")]

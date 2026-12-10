@@ -57,6 +57,8 @@ use ripht_php_protocol::{
 pub struct WorkerCommand {
     /// Worker executable.
     program: PathBuf,
+    #[cfg(target_os = "macos")]
+    executable_identity: Option<(u64, u64)>,
     /// Worker-mode command arguments.
     args: Vec<OsString>,
     #[cfg(unix)]
@@ -352,6 +354,8 @@ impl WorkerCommand {
 
         Ok(Self {
             program,
+            #[cfg(target_os = "macos")]
+            executable_identity: None,
             args: Vec::new(),
             #[cfg(unix)]
             arg0: None,
@@ -361,6 +365,15 @@ impl WorkerCommand {
             extension_fingerprint: String::new(),
             process_faults: ProcessFaults::default(),
         })
+    }
+
+    /// Refuses to start another worker if the executable path changes identity.
+    #[cfg(target_os = "macos")]
+    pub fn pin_executable(mut self) -> Result<Self, RuntimeError> {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = self.program.metadata().map_err(RuntimeError::Io)?;
+        self.executable_identity = Some((metadata.dev(), metadata.ino()));
+        Ok(self)
     }
 
     /// Creates a hermetic worker command from a validated runtime bundle.
@@ -1165,6 +1178,20 @@ impl ChildWorker {
                 error: RuntimeError::DeadlineOverflow(TimeoutPhase::Startup),
                 retained: None,
             })?;
+        #[cfg(target_os = "macos")]
+        if let Some(expected) = command.executable_identity {
+            use std::os::unix::fs::MetadataExt;
+            if !command
+                .program
+                .metadata()
+                .is_ok_and(|metadata| (metadata.dev(), metadata.ino()) == expected)
+            {
+                return Err(SpawnFailure {
+                    error: RuntimeError::WorkerExecutableChanged(command.program.clone()),
+                    retained: None,
+                });
+            }
+        }
         let mut process = Command::new(&command.program);
         process
             .args(&command.args)
@@ -1683,6 +1710,8 @@ pub enum RuntimeError {
     MissingProgram,
     /// Worker executable path is not absolute.
     ProgramMustBeAbsolute,
+    /// The executable path no longer refers to the pinned worker.
+    WorkerExecutableChanged(PathBuf),
     /// Process or transport I/O failed.
     Io(std::io::Error),
     /// The host could not duplicate stdout for worker application output.
@@ -1825,6 +1854,11 @@ impl std::fmt::Display for RuntimeError {
                     "worker application stdout preparation failed: {error}"
                 )
             }
+            Self::WorkerExecutableChanged(path) => write!(
+                formatter,
+                "worker executable {} changed; restart the server",
+                path.display()
+            ),
             Self::MissingProgram => formatter.write_str("worker executable is required"),
             Self::ProgramMustBeAbsolute => {
                 formatter.write_str("worker executable path must be absolute")

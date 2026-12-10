@@ -98,29 +98,18 @@ pub fn is_worker_process() -> bool {
 /// The identity a started worker announces for its engine.
 ///
 /// Returned by the bootstrap once it has started the process-global engine
-/// through [`Engine::start`]. The worker applies the request environment to
-/// each execution context.
+/// through [`Engine::start`].
 #[non_exhaustive]
 pub struct WorkerEngine {
     /// What this worker reports about the runtime it is running.
     pub runtime: WorkerRuntimeIdentity,
-    environment: Vec<(String, String)>,
 }
 
 impl WorkerEngine {
     /// An engine that announces `runtime`.
     #[must_use]
     pub fn new(runtime: WorkerRuntimeIdentity) -> Self {
-        Self {
-            runtime,
-            environment: Vec::new(),
-        }
-    }
-
-    /// Sets the PHP environment for requests handled by this worker.
-    pub fn environment(mut self, environment: Vec<(String, String)>) -> Self {
-        self.environment = environment;
-        self
+        Self { runtime }
     }
 }
 
@@ -128,6 +117,10 @@ impl WorkerEngine {
 #[non_exhaustive]
 #[derive(Debug, Error)]
 pub enum WorkerError {
+    /// Installing shutdown signal handlers failed.
+    #[cfg(unix)]
+    #[error("installing worker shutdown signal handlers")]
+    ShutdownSignals(#[source] io::Error),
     /// Reading the init frame failed, or it carried something unreadable.
     #[error("reading the worker init frame")]
     Init(#[source] ripht_php_protocol::ProtocolError),
@@ -202,6 +195,8 @@ pub enum WorkerError {
 /// Drives one worker process from handshake to clean end of stream.
 pub struct PhpWorker<I, B> {
     bootstrap: B,
+    #[cfg(unix)]
+    drain_on_signal: bool,
     buffer_limit: usize,
     extensions: String,
     relay: Option<RelaySource>,
@@ -229,6 +224,8 @@ where
     pub fn new(bootstrap: B) -> Self {
         Self {
             bootstrap,
+            #[cfg(unix)]
+            drain_on_signal: false,
             buffer_limit: DEFAULT_RESPONSE_BUFFER_LIMIT,
             extensions: String::new(),
             relay: None,
@@ -236,6 +233,14 @@ where
             after_request: None,
             payload: PhantomData,
         }
+    }
+
+    /// Keeps HTTP workers running while the host drains after SIGINT or SIGTERM.
+    #[cfg(unix)]
+    #[must_use]
+    pub fn drain_on_signal(mut self, enabled: bool) -> Self {
+        self.drain_on_signal = enabled;
+        self
     }
 
     /// Sets the largest ordinary response body held before it is sent.
@@ -316,6 +321,10 @@ where
     /// *request* is not one of these — it is answered with a status and the
     /// worker stays available.
     pub fn serve(self) -> Result<(), WorkerError> {
+        #[cfg(unix)]
+        if self.drain_on_signal {
+            defer_shutdown_to_host().map_err(WorkerError::ShutdownSignals)?;
+        }
         let mut requests = request_stream().map_err(WorkerError::RequestStream)?;
         let init: WorkerInit<I> = read_frame(&mut requests)
             .map_err(WorkerError::Init)?
@@ -410,14 +419,13 @@ where
             match execution_context(&payload) {
                 Ok(context) => {
                     let _request_scope = open_request_scope(self.request_scope.as_deref())?;
-                    let mut context = context
+                    let context = context
                         .var("RIPHT_REQUEST_ID", request_id.to_string())
                         .var("RIPHT_WORKER_ID", request_identity.slot_id().to_string())
                         .var(
                             "RIPHT_WORKER_GENERATION",
                             request_identity.generation().get().to_string(),
                         );
-                    context.env_vars.extend(engine.environment.iter().cloned());
                     let report = Engine::execute_with_sink_and_options(context, sink, options)
                         .map_err(WorkerError::Execution)?;
 
@@ -1106,4 +1114,24 @@ mod tests {
 
         (reader, writer)
     }
+}
+
+#[cfg(unix)]
+fn defer_shutdown_to_host() -> io::Result<()> {
+    extern "C" fn defer(_signal: libc::c_int) {}
+
+    // Caught dispositions let exec'd application programs use their own handlers.
+    // SAFETY: sigaction reads an initialized action and writes no previous action.
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        libc::sigemptyset(&mut action.sa_mask);
+        action.sa_flags = libc::SA_RESTART;
+        action.sa_sigaction = defer as *const () as usize;
+        for signal in [libc::SIGINT, libc::SIGTERM] {
+            if libc::sigaction(signal, &action, std::ptr::null_mut()) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+    }
+    Ok(())
 }
