@@ -20,7 +20,7 @@ Run under the name `php` (`ripht runtime link-php DIR` makes `DIR/php`), it take
 
 Release tarballs for macOS arm64 and Linux glibc x86_64 hold `bin/ripht`, `bin/php -> ripht`, and the notices of everything linked into it.
 
-`cargo install ripht-cli --version =0.4.0-beta.1` builds against a static PHP prefix you provide: set `RIPHT_PHP_SAPI_PREFIX` to it, as the [`ripht-php-sapi`](https://docs.rs/ripht-php-sapi) README describes.
+`cargo install ripht-cli --version =0.4.0-beta.2` builds against a static PHP prefix you provide: set `RIPHT_PHP_SAPI_PREFIX` to it, as the [`ripht-php-sapi`](https://docs.rs/ripht-php-sapi) README describes.
 
 ## Features
 

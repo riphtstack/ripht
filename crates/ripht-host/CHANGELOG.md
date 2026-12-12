@@ -1,6 +1,6 @@
 # Changelog
 
-## [0.4.0-beta.1] - Unreleased
+## [0.4.0-beta.2] - Unreleased
 
 First release of `ripht-host`, the PHP-first HTTP host and worker-pool
 runtime.

@@ -52,7 +52,7 @@ echo json_encode($greeting, JSON_THROW_ON_ERROR), "\n";
 On Apple Silicon macOS or x86_64 Linux with glibc, [install the CLI](#the-ripht-cli), then run these from `greeter-host`:
 
 ```sh
-cargo add ripht@0.4.0-beta.1 --features serve
+cargo add ripht@0.4.0-beta.2 --features serve
 ripht use 8.5
 cargo run
 ```
@@ -209,7 +209,7 @@ Set `APP_ENV` on the request when you want to try a different value for one call
 
 ## Call Rust from PHP
 
-Enable `native-functions` with `cargo add ripht@0.4.0-beta.1 --features native-functions`. Give `NativeFunction::new` the PHP function name, the parameter names, and a Rust closure. The closure's signature supplies the PHP types.
+Enable `native-functions` with `cargo add ripht@0.4.0-beta.2 --features native-functions`. Give `NativeFunction::new` the PHP function name, the parameter names, and a Rust closure. The closure's signature supplies the PHP types.
 
 ```rust,no_run
 use ripht::{App, NativeFunction, PhpException};
@@ -293,7 +293,7 @@ On macOS and Linux, `app` and `ast` are enough to index a project with default f
 The CLI is a Ripht binary with PHP linked in. Install it on Apple Silicon macOS or x86_64 Linux with glibc:
 
 ```sh
-curl -fsSL https://github.com/riphtstack/ripht/releases/download/v0.4.0-beta.1/install.sh | sh
+curl -fsSL https://github.com/riphtstack/ripht/releases/download/v0.4.0-beta.2/install.sh | sh
 ```
 
 The installer verifies the release archive against `SHA256SUMS` and prints an `export` command for your shell. Run the export, then use `ripht run -v` from a directory without a project PHP selection to see the build the installer provided.
@@ -354,6 +354,6 @@ Start with the [`ripht` facade](https://docs.rs/ripht) and enable the features y
 
 ## Status and license
 
-Ripht 0.4.0-beta.1 is a beta. Pre-1.0 releases can change the public API.
+Ripht 0.4.0-beta.2 is a beta. Pre-1.0 releases can change the public API.
 
 `ripht` and `ripht-host` are `MIT AND PHP-3.01`. `ripht-php-sapi` is `MIT AND PostgreSQL AND PHP-3.01` (the PostgreSQL terms are in its vendored [`ps_title.c`](crates/ripht-php-sapi/csrc/vendor/php-8.5/ps_title.c)). See [LICENSE](LICENSE), [LICENSE-PHP](LICENSE-PHP), and the crate manifests.
