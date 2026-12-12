@@ -520,7 +520,12 @@ async fn fails_startup_when_a_worker_native_collides_with_a_php_function(
     assert_eq!(error.kind(), ServeErrorKind::Host, "{error}");
     assert!(source_of::<RouteMountError>(&error).is_none());
 
-    let worker_said = fs::read_to_string(&failure_log)?;
+    let worker_said = within(
+        REQUEST_BOUND,
+        "the colliding worker's failure log",
+        written(&failure_log),
+    )
+    .await?;
 
     println!("engine_extension_serve: colliding worker reported: {worker_said}");
 
@@ -545,6 +550,17 @@ async fn within<T>(bound: Duration, what: &str, future: impl Future<Output = T>)
             format!("{what} did not finish within {bound:?}"),
         )
     })
+}
+
+/// Waits for `path` to hold text. The worker writes it after its stream has
+/// already ended, so `start` can return before the write lands.
+async fn written(path: &Path) -> String {
+    loop {
+        match fs::read_to_string(path) {
+            Ok(text) if !text.is_empty() => return text,
+            _ => tokio::time::sleep(Duration::from_millis(20)).await,
+        }
+    }
 }
 
 /// Starts `builder` and returns the error that `start` reports.
