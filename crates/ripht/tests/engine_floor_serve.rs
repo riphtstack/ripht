@@ -31,7 +31,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use ripht::Environment;
+use ripht::EnvVars;
 use ripht::PhpValue;
 use ripht::advanced::execution::native::{self, ArgInfo, Function, NativeType, ReturnValue};
 use ripht::advanced::extension::{EngineProcess, ForkBoot, RuntimeFloorExtension};
@@ -554,11 +554,11 @@ impl Fixture {
         let autoload = autoload
             .to_str()
             .ok_or("the fork boot fixture path is not UTF-8")?;
-        let environment = Environment::builder().values("test", [(FORK_BOOT_ENV, autoload)]);
+        let env_vars = EnvVars::builder().values("test", [(FORK_BOOT_ENV, autoload)]);
 
         let application = ripht::advanced::app::plan(
             App::discover(&self.application_root)?,
-            environment.build()?,
+            env_vars.build()?,
             runtime,
         )?;
         let pool = PoolConfig::builder(WorkerCount::Fixed(NonZeroU32::MIN))

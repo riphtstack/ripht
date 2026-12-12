@@ -6,29 +6,29 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
-/// An immutable, OS-native environment assembled from caller-ordered layers.
+/// Immutable, OS-native environment variables assembled from caller-ordered layers.
 #[derive(Clone, Default)]
-pub struct Environment {
-    data: Arc<EnvironmentData>,
+pub struct EnvVars {
+    data: Arc<EnvVarsData>,
 }
 
 #[derive(Default)]
-struct EnvironmentData {
-    sources: Vec<EnvironmentSource>,
-    assignments: Vec<EnvironmentEntry>,
-    entries: BTreeMap<EnvironmentKey, EnvironmentEntry>,
-    history: BTreeMap<EnvironmentKey, Vec<EnvironmentEntry>>,
-    issues: Vec<EnvironmentIssue>,
+struct EnvVarsData {
+    sources: Vec<EnvVarSource>,
+    assignments: Vec<EnvVar>,
+    entries: BTreeMap<EnvVarKey, EnvVar>,
+    history: BTreeMap<EnvVarKey, Vec<EnvVar>>,
+    issues: Vec<EnvVarIssue>,
 }
 
-impl Environment {
-    /// Builds an environment from caller-ordered layers.
-    pub fn builder() -> EnvironmentBuilder {
-        EnvironmentBuilder::default()
+impl EnvVars {
+    /// Builds environment variables from caller-ordered layers.
+    pub fn builder() -> EnvVarsBuilder {
+        EnvVarsBuilder::default()
     }
 
     /// Returns a UTF-8 value, distinguishing absent and non-UTF-8 values.
-    pub fn var(&self, key: &str) -> Result<&str, VarError> {
+    pub fn var(&self, key: impl AsRef<OsStr>) -> Result<&str, VarError> {
         self.var_os(key)
             .ok_or(VarError::NotPresent)?
             .to_str()
@@ -36,32 +36,23 @@ impl Environment {
     }
 
     /// Returns the OS-native value for a name.
-    pub fn var_os(&self, key: &str) -> Option<&OsStr> {
-        self.get(OsStr::new(key))
-            .map(|entry| entry.value().as_os_str())
-    }
-
-    /// Returns the source of the effective assignment without its value.
-    pub fn source_of(&self, key: &str) -> Option<EnvironmentSourceSite<'_>> {
-        self.get(OsStr::new(key))
-            .map(|entry| EnvironmentSourceSite {
-                source: entry.source(),
-                line: entry.line(),
-            })
+    pub fn var_os(&self, key: impl AsRef<OsStr>) -> Option<&OsStr> {
+        self.get(key).map(|entry| entry.value().as_os_str())
     }
 
     /// Returns the sources in the order the builder applied them.
-    pub fn sources(&self) -> &[EnvironmentSource] {
+    pub fn sources(&self) -> &[EnvVarSource] {
         &self.data.sources
     }
 
-    /// Returns the effective environment entries in key order.
-    pub fn entries(&self) -> impl ExactSizeIterator<Item = &EnvironmentEntry> {
+    /// Returns the effective variables in key order.
+    pub fn entries(&self) -> impl ExactSizeIterator<Item = &EnvVar> {
         self.data.entries.values()
     }
 
     /// Returns the effective entry for `key`.
-    pub fn get(&self, key: &OsStr) -> Option<&EnvironmentEntry> {
+    pub fn get(&self, key: impl AsRef<OsStr>) -> Option<&EnvVar> {
+        let key = key.as_ref();
         self.data
             .entries
             .iter()
@@ -70,7 +61,8 @@ impl Environment {
     }
 
     /// Returns every assignment for `key` in resolution order.
-    pub fn history(&self, key: &OsStr) -> &[EnvironmentEntry] {
+    pub fn history(&self, key: impl AsRef<OsStr>) -> &[EnvVar] {
+        let key = key.as_ref();
         self.data
             .history
             .iter()
@@ -79,9 +71,7 @@ impl Environment {
     }
 
     /// Returns every key and its complete assignment history.
-    pub fn histories(
-        &self,
-    ) -> impl ExactSizeIterator<Item = (&EnvironmentKey, &[EnvironmentEntry])> {
+    pub fn histories(&self) -> impl ExactSizeIterator<Item = (&EnvVarKey, &[EnvVar])> {
         self.data
             .history
             .iter()
@@ -89,12 +79,12 @@ impl Environment {
     }
 
     /// Returns diagnostics recorded while parsing environment sources.
-    pub fn issues(&self) -> &[EnvironmentIssue] {
+    pub fn issues(&self) -> &[EnvVarIssue] {
         &self.data.issues
     }
 
     /// Borrows the effective entries selected by `selection`.
-    pub fn select(&self, selection: &EnvironmentSelection) -> EnvironmentView<'_> {
+    pub fn select(&self, selection: &EnvVarSelection) -> EnvVarsView<'_> {
         let entries = self
             .data
             .entries
@@ -102,14 +92,14 @@ impl Environment {
             .filter(|entry| selection.matches(entry.key()))
             .collect();
 
-        EnvironmentView { entries }
+        EnvVarsView { entries }
     }
 }
 
-impl fmt::Debug for Environment {
+impl fmt::Debug for EnvVars {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
-            .debug_struct("Environment")
+            .debug_struct("EnvVars")
             .field("sources", &self.data.sources)
             .field("entry_count", &self.data.entries.len())
             .field("issue_count", &self.data.issues.len())
@@ -120,7 +110,7 @@ impl fmt::Debug for Environment {
 /// An environment value that could not be read as UTF-8.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum VarError {
-    /// The environment has no assignment for the requested name.
+    /// No variable has the requested name.
     #[error("environment variable is not set")]
     NotPresent,
     /// The value cannot be represented as UTF-8.
@@ -128,53 +118,24 @@ pub enum VarError {
     NotUnicode,
 }
 
-/// The name and location of an environment assignment.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct EnvironmentSourceSite<'a> {
-    source: &'a EnvironmentSource,
-    line: Option<u32>,
-}
-
-impl<'a> EnvironmentSourceSite<'a> {
-    /// Returns the source that supplied the assignment.
-    pub fn source(&self) -> &'a EnvironmentSource {
-        self.source
-    }
-
-    /// Returns the one-based line for a dotenv assignment.
-    pub fn line(&self) -> Option<u32> {
-        self.line
-    }
-}
-
-impl fmt::Display for EnvironmentSourceSite<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.source.name())?;
-        if let Some(line) = self.line {
-            write!(f, " line {line}")?;
-        }
-        Ok(())
-    }
-}
-
 /// A validated environment name.
 #[derive(Clone)]
-pub struct EnvironmentKey(OsString);
+pub struct EnvVarKey(OsString);
 
-impl EnvironmentKey {
+impl EnvVarKey {
     /// Validates an OS-native environment name.
-    pub fn new(key: impl Into<OsString>) -> Result<Self, EnvironmentInputError> {
+    pub fn new(key: impl Into<OsString>) -> Result<Self, EnvVarInputError> {
         let key = key.into();
         let bytes = key.as_encoded_bytes();
 
         if bytes.is_empty() {
-            return Err(EnvironmentInputError::EmptyKey);
+            return Err(EnvVarInputError::EmptyKey);
         }
         if bytes.contains(&b'=') {
-            return Err(EnvironmentInputError::KeyContainsEquals { key });
+            return Err(EnvVarInputError::KeyContainsEquals { key });
         }
         if bytes.contains(&0) {
-            return Err(EnvironmentInputError::KeyContainsNul { key });
+            return Err(EnvVarInputError::KeyContainsNul { key });
         }
 
         Ok(Self(key))
@@ -186,33 +147,33 @@ impl EnvironmentKey {
     }
 }
 
-impl PartialEq for EnvironmentKey {
+impl PartialEq for EnvVarKey {
     fn eq(&self, other: &Self) -> bool {
         compare_key_bytes(self.as_os_str(), other.as_os_str()).is_eq()
     }
 }
 
-impl Eq for EnvironmentKey {}
+impl Eq for EnvVarKey {}
 
-impl PartialOrd for EnvironmentKey {
+impl PartialOrd for EnvVarKey {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
         Some(self.cmp(other))
     }
 }
 
-impl Ord for EnvironmentKey {
+impl Ord for EnvVarKey {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         compare_key_bytes(self.as_os_str(), other.as_os_str())
     }
 }
 
-impl AsRef<OsStr> for EnvironmentKey {
+impl AsRef<OsStr> for EnvVarKey {
     fn as_ref(&self) -> &OsStr {
         self.as_os_str()
     }
 }
 
-impl fmt::Debug for EnvironmentKey {
+impl fmt::Debug for EnvVarKey {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.0.fmt(formatter)
     }
@@ -220,15 +181,15 @@ impl fmt::Debug for EnvironmentKey {
 
 /// An OS-native environment value whose debug form never reveals its bytes.
 #[derive(Clone, Eq, PartialEq)]
-pub struct EnvironmentValue(OsString);
+pub struct EnvVarValue(OsString);
 
-impl EnvironmentValue {
+impl EnvVarValue {
     /// Validates an OS-native environment value.
-    pub fn new(value: impl Into<OsString>) -> Result<Self, EnvironmentInputError> {
+    pub fn new(value: impl Into<OsString>) -> Result<Self, EnvVarInputError> {
         let value = value.into();
 
         if value.as_encoded_bytes().contains(&0) {
-            return Err(EnvironmentInputError::ValueContainsNul);
+            return Err(EnvVarInputError::ValueContainsNul);
         }
 
         Ok(Self(value))
@@ -240,26 +201,26 @@ impl EnvironmentValue {
     }
 }
 
-impl AsRef<OsStr> for EnvironmentValue {
+impl AsRef<OsStr> for EnvVarValue {
     fn as_ref(&self) -> &OsStr {
         self.as_os_str()
     }
 }
 
-impl fmt::Debug for EnvironmentValue {
+impl fmt::Debug for EnvVarValue {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("EnvironmentValue(<redacted>)")
+        formatter.write_str("EnvVarValue(<redacted>)")
     }
 }
 
 /// One environment source supplied by the caller.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct EnvironmentSource {
+pub struct EnvVarSource {
     name: String,
     path: Option<PathBuf>,
 }
 
-impl EnvironmentSource {
+impl EnvVarSource {
     /// Creates a named in-memory source.
     pub fn named(name: impl Into<String>) -> Self {
         Self {
@@ -287,61 +248,61 @@ impl EnvironmentSource {
     }
 }
 
-impl From<&str> for EnvironmentSource {
+impl From<&str> for EnvVarSource {
     fn from(name: &str) -> Self {
         Self::named(name)
     }
 }
 
-impl From<String> for EnvironmentSource {
+impl From<String> for EnvVarSource {
     fn from(name: String) -> Self {
         Self::named(name)
     }
 }
 
-/// The first input error encountered while building an environment.
+/// The first input error encountered while building environment variables.
 #[derive(Debug, thiserror::Error)]
 #[error("environment source {name}: {error}", name = .site.name())]
-pub struct EnvironmentBuildError {
-    site: EnvironmentSource,
+pub struct EnvVarsBuildError {
+    site: EnvVarSource,
     #[source]
-    error: EnvironmentInputError,
+    error: EnvVarInputError,
 }
 
-impl EnvironmentBuildError {
+impl EnvVarsBuildError {
     /// Returns the layer that failed.
-    pub fn site(&self) -> &EnvironmentSource {
+    pub fn site(&self) -> &EnvVarSource {
         &self.site
     }
 
     /// Returns the input error from the layer.
-    pub fn input_error(&self) -> &EnvironmentInputError {
+    pub fn input_error(&self) -> &EnvVarInputError {
         &self.error
     }
 }
 
-/// One effective or historical environment assignment.
+/// One effective or historical environment variable assignment.
 #[derive(Clone, Eq, PartialEq)]
-pub struct EnvironmentEntry {
-    key: EnvironmentKey,
-    value: EnvironmentValue,
-    source: EnvironmentSource,
+pub struct EnvVar {
+    key: EnvVarKey,
+    value: EnvVarValue,
+    source: EnvVarSource,
     line: Option<u32>,
 }
 
-impl EnvironmentEntry {
+impl EnvVar {
     /// Returns the assignment name.
-    pub fn key(&self) -> &EnvironmentKey {
+    pub fn key(&self) -> &EnvVarKey {
         &self.key
     }
 
     /// Returns the assignment value.
-    pub fn value(&self) -> &EnvironmentValue {
+    pub fn value(&self) -> &EnvVarValue {
         &self.value
     }
 
     /// Returns the source that supplied this assignment.
-    pub fn source(&self) -> &EnvironmentSource {
+    pub fn source(&self) -> &EnvVarSource {
         &self.source
     }
 
@@ -351,10 +312,10 @@ impl EnvironmentEntry {
     }
 }
 
-impl fmt::Debug for EnvironmentEntry {
+impl fmt::Debug for EnvVar {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
-            .debug_struct("EnvironmentEntry")
+            .debug_struct("EnvVar")
             .field("key", &self.key)
             .field("value", &"<redacted>")
             .field("source", &self.source)
@@ -365,7 +326,7 @@ impl fmt::Debug for EnvironmentEntry {
 
 /// Severity attached to an environment diagnostic.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum EnvironmentIssueSeverity {
+pub enum EnvVarIssueSeverity {
     /// The source was accepted with a warning.
     Warning,
     /// Part of the source could not be accepted.
@@ -375,7 +336,7 @@ pub enum EnvironmentIssueSeverity {
 /// Stable categories for environment diagnostics.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
-pub enum EnvironmentIssueKind {
+pub enum EnvVarIssueKind {
     /// A dotenv file starts with a UTF-8 byte-order mark.
     BomPrefix,
     /// A dotenv line uses CRLF line endings.
@@ -401,7 +362,7 @@ pub enum EnvironmentIssueKind {
     Custom(String),
 }
 
-impl EnvironmentIssueKind {
+impl EnvVarIssueKind {
     /// Returns the stable machine-readable diagnostic code.
     pub fn code(&self) -> &str {
         match self {
@@ -422,23 +383,23 @@ impl EnvironmentIssueKind {
 
 /// One value-free environment diagnostic.
 #[derive(Clone, Eq, PartialEq)]
-pub struct EnvironmentIssue {
-    severity: EnvironmentIssueSeverity,
-    kind: EnvironmentIssueKind,
+pub struct EnvVarIssue {
+    severity: EnvVarIssueSeverity,
+    kind: EnvVarIssueKind,
     message: String,
-    key: Option<EnvironmentKey>,
-    source: Option<EnvironmentSource>,
+    key: Option<EnvVarKey>,
+    source: Option<EnvVarSource>,
     line: Option<u32>,
 }
 
-impl EnvironmentIssue {
+impl EnvVarIssue {
     /// Creates a caller-owned diagnostic without an environment value.
     pub fn new(
-        severity: EnvironmentIssueSeverity,
-        kind: EnvironmentIssueKind,
+        severity: EnvVarIssueSeverity,
+        kind: EnvVarIssueKind,
         message: impl Into<String>,
-        key: Option<EnvironmentKey>,
-        source: Option<EnvironmentSource>,
+        key: Option<EnvVarKey>,
+        source: Option<EnvVarSource>,
         line: Option<u32>,
     ) -> Self {
         Self {
@@ -452,12 +413,12 @@ impl EnvironmentIssue {
     }
 
     /// Returns the diagnostic severity.
-    pub fn severity(&self) -> EnvironmentIssueSeverity {
+    pub fn severity(&self) -> EnvVarIssueSeverity {
         self.severity
     }
 
     /// Returns the diagnostic category.
-    pub fn kind(&self) -> &EnvironmentIssueKind {
+    pub fn kind(&self) -> &EnvVarIssueKind {
         &self.kind
     }
 
@@ -467,12 +428,12 @@ impl EnvironmentIssue {
     }
 
     /// Returns the affected name when one is available.
-    pub fn key(&self) -> Option<&EnvironmentKey> {
+    pub fn key(&self) -> Option<&EnvVarKey> {
         self.key.as_ref()
     }
 
     /// Returns the affected source when one is available.
-    pub fn source(&self) -> Option<&EnvironmentSource> {
+    pub fn source(&self) -> Option<&EnvVarSource> {
         self.source.as_ref()
     }
 
@@ -482,10 +443,10 @@ impl EnvironmentIssue {
     }
 }
 
-impl fmt::Debug for EnvironmentIssue {
+impl fmt::Debug for EnvVarIssue {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
-            .debug_struct("EnvironmentIssue")
+            .debug_struct("EnvVarIssue")
             .field("severity", &self.severity)
             .field("kind", &self.kind)
             .field("key", &self.key)
@@ -510,29 +471,29 @@ pub enum DuplicateKeyPolicy {
 /// A required or optional dotenv input.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DotenvFile {
-    source: EnvironmentSource,
+    source: EnvVarSource,
     required: bool,
 }
 
 impl DotenvFile {
     /// Creates an optional dotenv input.
-    pub fn optional(source: EnvironmentSource, path: impl Into<PathBuf>) -> Self {
+    pub fn optional(source: EnvVarSource, path: impl Into<PathBuf>) -> Self {
         Self {
-            source: EnvironmentSource::file(source.name, path),
+            source: EnvVarSource::file(source.name, path),
             required: false,
         }
     }
 
     /// Creates a required dotenv input.
-    pub fn required(source: EnvironmentSource, path: impl Into<PathBuf>) -> Self {
+    pub fn required(source: EnvVarSource, path: impl Into<PathBuf>) -> Self {
         Self {
-            source: EnvironmentSource::file(source.name, path),
+            source: EnvVarSource::file(source.name, path),
             required: true,
         }
     }
 
     /// Returns the file source.
-    pub fn source(&self) -> &EnvironmentSource {
+    pub fn source(&self) -> &EnvVarSource {
         &self.source
     }
 
@@ -542,22 +503,22 @@ impl DotenvFile {
     }
 }
 
-/// Builds an immutable environment from explicitly ordered sources.
+/// Builds immutable environment variables from explicitly ordered sources.
 #[derive(Default)]
-pub struct EnvironmentBuilder {
-    error: Option<EnvironmentBuildError>,
+pub struct EnvVarsBuilder {
+    error: Option<EnvVarsBuildError>,
     duplicate_keys: DuplicateKeyPolicy,
-    sources: Vec<EnvironmentSource>,
-    assignments: Vec<EnvironmentEntry>,
-    entries: BTreeMap<EnvironmentKey, EnvironmentEntry>,
-    history: BTreeMap<EnvironmentKey, Vec<EnvironmentEntry>>,
-    issues: Vec<EnvironmentIssue>,
+    sources: Vec<EnvVarSource>,
+    assignments: Vec<EnvVar>,
+    entries: BTreeMap<EnvVarKey, EnvVar>,
+    history: BTreeMap<EnvVarKey, Vec<EnvVar>>,
+    issues: Vec<EnvVarIssue>,
 }
 
-impl fmt::Debug for EnvironmentBuilder {
+impl fmt::Debug for EnvVarsBuilder {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
-            .debug_struct("EnvironmentBuilder")
+            .debug_struct("EnvVarsBuilder")
             .field("duplicate_keys", &self.duplicate_keys)
             .field("sources", &self.sources)
             .field("assignment_count", &self.assignments.len())
@@ -566,7 +527,7 @@ impl fmt::Debug for EnvironmentBuilder {
     }
 }
 
-impl EnvironmentBuilder {
+impl EnvVarsBuilder {
     /// Selects the duplicate-key behavior for later dotenv inputs.
     pub fn duplicate_keys(mut self, policy: DuplicateKeyPolicy) -> Self {
         self.duplicate_keys = policy;
@@ -574,7 +535,7 @@ impl EnvironmentBuilder {
     }
 
     /// Adds one named layer. Later layers replace earlier effective values.
-    pub fn values<I, K, V>(mut self, source: impl Into<EnvironmentSource>, values: I) -> Self
+    pub fn values<I, K, V>(mut self, source: impl Into<EnvVarSource>, values: I) -> Self
     where
         I: IntoIterator<Item = (K, V)>,
         K: Into<OsString>,
@@ -583,7 +544,7 @@ impl EnvironmentBuilder {
         if self.error.is_none() {
             let site = source.into();
             if let Err(error) = self.insert_values(&site, values) {
-                self.error = Some(EnvironmentBuildError { site, error });
+                self.error = Some(EnvVarsBuildError { site, error });
             }
         }
         self
@@ -591,9 +552,9 @@ impl EnvironmentBuilder {
 
     fn insert_values<I, K, V>(
         &mut self,
-        source: &EnvironmentSource,
+        source: &EnvVarSource,
         values: I,
-    ) -> Result<(), EnvironmentInputError>
+    ) -> Result<(), EnvVarInputError>
     where
         I: IntoIterator<Item = (K, V)>,
         K: Into<OsString>,
@@ -602,14 +563,14 @@ impl EnvironmentBuilder {
         let entries = values
             .into_iter()
             .map(|(key, value)| {
-                Ok(EnvironmentEntry {
-                    key: EnvironmentKey::new(key)?,
-                    value: EnvironmentValue::new(value)?,
+                Ok(EnvVar {
+                    key: EnvVarKey::new(key)?,
+                    value: EnvVarValue::new(value)?,
                     source: source.clone(),
                     line: None,
                 })
             })
-            .collect::<Result<Vec<_>, EnvironmentInputError>>()?;
+            .collect::<Result<Vec<_>, EnvVarInputError>>()?;
 
         self.sources.push(source.clone());
         self.extend_entries(entries);
@@ -621,7 +582,7 @@ impl EnvironmentBuilder {
     pub fn dotenv(self, path: impl AsRef<Path>) -> Self {
         let path = path.as_ref();
         self.dotenv_file(DotenvFile::optional(
-            EnvironmentSource::named(path.display().to_string()),
+            EnvVarSource::named(path.display().to_string()),
             path,
         ))
     }
@@ -630,7 +591,7 @@ impl EnvironmentBuilder {
     pub fn dotenv_required(self, path: impl AsRef<Path>) -> Self {
         let path = path.as_ref();
         self.dotenv_file(DotenvFile::required(
-            EnvironmentSource::named(path.display().to_string()),
+            EnvVarSource::named(path.display().to_string()),
             path,
         ))
     }
@@ -640,7 +601,7 @@ impl EnvironmentBuilder {
         if self.error.is_none()
             && let Err(error) = self.insert_dotenv(&file)
         {
-            self.error = Some(EnvironmentBuildError {
+            self.error = Some(EnvVarsBuildError {
                 site: file.source,
                 error,
             });
@@ -648,7 +609,7 @@ impl EnvironmentBuilder {
         self
     }
 
-    fn insert_dotenv(&mut self, file: &DotenvFile) -> Result<(), EnvironmentInputError> {
+    fn insert_dotenv(&mut self, file: &DotenvFile) -> Result<(), EnvVarInputError> {
         let bytes = match std::fs::read(
             file.source
                 .path()
@@ -659,12 +620,12 @@ impl EnvironmentBuilder {
                 return Ok(());
             }
             Err(error) if file.required && error.kind() == io::ErrorKind::NotFound => {
-                return Err(EnvironmentInputError::RequiredFileMissing {
+                return Err(EnvVarInputError::RequiredFileMissing {
                     path: file.source.path.clone().expect("dotenv path"),
                 });
             }
             Err(source) => {
-                return Err(EnvironmentInputError::ReadFile {
+                return Err(EnvVarInputError::ReadFile {
                     path: file.source.path.clone().expect("dotenv path"),
                     source,
                 });
@@ -679,29 +640,28 @@ impl EnvironmentBuilder {
         Ok(())
     }
 
-    /// Appends a previously built environment with its source history.
-    pub fn environment(mut self, environment: &Environment) -> Self {
-        self.sources
-            .extend(environment.data.sources.iter().cloned());
-        self.issues.extend(environment.data.issues.iter().cloned());
-        self.extend_entries(environment.data.assignments.iter().cloned());
+    /// Appends previously built environment variables with their source history.
+    pub fn env_vars(mut self, env_vars: &EnvVars) -> Self {
+        self.sources.extend(env_vars.data.sources.iter().cloned());
+        self.issues.extend(env_vars.data.issues.iter().cloned());
+        self.extend_entries(env_vars.data.assignments.iter().cloned());
 
         self
     }
 
     /// Adds a caller-owned diagnostic.
-    pub fn issue(mut self, issue: EnvironmentIssue) -> Self {
+    pub fn issue(mut self, issue: EnvVarIssue) -> Self {
         self.issues.push(issue);
         self
     }
 
-    /// Finishes the environment or returns the first input error.
-    pub fn build(self) -> Result<Environment, EnvironmentBuildError> {
+    /// Finishes the environment variables or returns the first input error.
+    pub fn build(self) -> Result<EnvVars, EnvVarsBuildError> {
         if let Some(error) = self.error {
             return Err(error);
         }
-        Ok(Environment {
-            data: Arc::new(EnvironmentData {
+        Ok(EnvVars {
+            data: Arc::new(EnvVarsData {
                 sources: self.sources,
                 assignments: self.assignments,
                 entries: self.entries,
@@ -711,7 +671,7 @@ impl EnvironmentBuilder {
         })
     }
 
-    fn extend_entries(&mut self, entries: impl IntoIterator<Item = EnvironmentEntry>) {
+    fn extend_entries(&mut self, entries: impl IntoIterator<Item = EnvVar>) {
         for entry in entries {
             self.assignments.push(entry.clone());
             let mut history = self.history.remove(&entry.key).unwrap_or_default();
@@ -724,23 +684,23 @@ impl EnvironmentBuilder {
 }
 
 struct ParsedDotenv {
-    entries: Vec<EnvironmentEntry>,
-    issues: Vec<EnvironmentIssue>,
+    entries: Vec<EnvVar>,
+    issues: Vec<EnvVarIssue>,
 }
 
 fn parse_dotenv(
     bytes: &[u8],
-    source: &EnvironmentSource,
+    source: &EnvVarSource,
     duplicate_keys: DuplicateKeyPolicy,
-) -> Result<ParsedDotenv, EnvironmentInputError> {
+) -> Result<ParsedDotenv, EnvVarInputError> {
     let mut entries = Vec::new();
     let mut issues = Vec::new();
     let mut seen = BTreeSet::new();
 
     if bytes.starts_with(&[0xef, 0xbb, 0xbf]) {
         issues.push(issue(
-            EnvironmentIssueSeverity::Warning,
-            EnvironmentIssueKind::BomPrefix,
+            EnvVarIssueSeverity::Warning,
+            EnvVarIssueKind::BomPrefix,
             "file starts with a UTF-8 BOM",
             None,
             source,
@@ -756,8 +716,8 @@ fn parse_dotenv(
 
         if crlf {
             issues.push(issue(
-                EnvironmentIssueSeverity::Warning,
-                EnvironmentIssueKind::CrlfLineEnding,
+                EnvVarIssueSeverity::Warning,
+                EnvVarIssueKind::CrlfLineEnding,
                 "line uses CRLF line ending",
                 None,
                 source,
@@ -772,8 +732,8 @@ fn parse_dotenv(
 
         let Some(separator) = content.iter().position(|byte| *byte == b'=') else {
             issues.push(issue(
-                EnvironmentIssueSeverity::Error,
-                EnvironmentIssueKind::MalformedLine,
+                EnvVarIssueSeverity::Error,
+                EnvVarIssueKind::MalformedLine,
                 "line is not KEY=value",
                 None,
                 source,
@@ -785,12 +745,12 @@ fn parse_dotenv(
         let key_bytes = &content[..separator];
         if !valid_dotenv_key(key_bytes) {
             issues.push(issue(
-                EnvironmentIssueSeverity::Error,
-                EnvironmentIssueKind::MalformedKey,
+                EnvVarIssueSeverity::Error,
+                EnvVarIssueKind::MalformedKey,
                 "line contains an invalid environment name",
                 os_string(key_bytes)
                     .ok()
-                    .and_then(|key| EnvironmentKey::new(key).ok()),
+                    .and_then(|key| EnvVarKey::new(key).ok()),
                 source,
                 Some(line_number),
             ));
@@ -798,18 +758,18 @@ fn parse_dotenv(
             continue;
         }
 
-        let key = EnvironmentKey::new(os_string(key_bytes)?)?;
+        let key = EnvVarKey::new(os_string(key_bytes)?)?;
         if !seen.insert(key.clone()) {
             let severity = match duplicate_keys {
-                DuplicateKeyPolicy::Warning => Some(EnvironmentIssueSeverity::Warning),
-                DuplicateKeyPolicy::Error => Some(EnvironmentIssueSeverity::Error),
+                DuplicateKeyPolicy::Warning => Some(EnvVarIssueSeverity::Warning),
+                DuplicateKeyPolicy::Error => Some(EnvVarIssueSeverity::Error),
                 DuplicateKeyPolicy::Silent => None,
             };
 
             if let Some(severity) = severity {
                 issues.push(issue(
                     severity,
-                    EnvironmentIssueKind::DuplicateKey,
+                    EnvVarIssueKind::DuplicateKey,
                     "environment name is defined more than once in this file",
                     Some(key.clone()),
                     source,
@@ -822,8 +782,8 @@ fn parse_dotenv(
         let trimmed = trim(original);
         if original != trim_end(original) {
             issues.push(issue(
-                EnvironmentIssueSeverity::Warning,
-                EnvironmentIssueKind::TrailingWhitespace,
+                EnvVarIssueSeverity::Warning,
+                EnvVarIssueKind::TrailingWhitespace,
                 "environment value has trailing whitespace",
                 Some(key.clone()),
                 source,
@@ -832,8 +792,8 @@ fn parse_dotenv(
         }
         if trimmed.is_empty() {
             issues.push(issue(
-                EnvironmentIssueSeverity::Warning,
-                EnvironmentIssueKind::EmptyValue,
+                EnvVarIssueSeverity::Warning,
+                EnvVarIssueKind::EmptyValue,
                 "environment value is empty",
                 Some(key.clone()),
                 source,
@@ -842,8 +802,8 @@ fn parse_dotenv(
         }
         if quoted(trimmed) {
             issues.push(issue(
-                EnvironmentIssueSeverity::Warning,
-                EnvironmentIssueKind::QuotedValue,
+                EnvVarIssueSeverity::Warning,
+                EnvVarIssueKind::QuotedValue,
                 "environment value is quoted",
                 Some(key.clone()),
                 source,
@@ -853,8 +813,8 @@ fn parse_dotenv(
         if std::str::from_utf8(trimmed).is_ok_and(|value| value.contains(['“', '”', '‘', '’']))
         {
             issues.push(issue(
-                EnvironmentIssueSeverity::Warning,
-                EnvironmentIssueKind::SmartQuotes,
+                EnvVarIssueSeverity::Warning,
+                EnvVarIssueKind::SmartQuotes,
                 "environment value uses smart quotes",
                 Some(key.clone()),
                 source,
@@ -863,8 +823,8 @@ fn parse_dotenv(
         }
         if matches!(trimmed, b"true" | b"false" | b"TRUE" | b"FALSE") {
             issues.push(issue(
-                EnvironmentIssueSeverity::Warning,
-                EnvironmentIssueKind::StringBoolean,
+                EnvVarIssueSeverity::Warning,
+                EnvVarIssueKind::StringBoolean,
                 "environment value looks like a string boolean",
                 Some(key.clone()),
                 source,
@@ -872,9 +832,9 @@ fn parse_dotenv(
             ));
         }
 
-        entries.push(EnvironmentEntry {
+        entries.push(EnvVar {
             key,
-            value: EnvironmentValue::new(os_string(strip_quotes(trimmed))?)?,
+            value: EnvVarValue::new(os_string(strip_quotes(trimmed))?)?,
             source: source.clone(),
             line: Some(line_number),
         });
@@ -884,14 +844,14 @@ fn parse_dotenv(
 }
 
 fn issue(
-    severity: EnvironmentIssueSeverity,
-    kind: EnvironmentIssueKind,
+    severity: EnvVarIssueSeverity,
+    kind: EnvVarIssueKind,
     message: &str,
-    key: Option<EnvironmentKey>,
-    source: &EnvironmentSource,
+    key: Option<EnvVarKey>,
+    source: &EnvVarSource,
     line: Option<u32>,
-) -> EnvironmentIssue {
-    EnvironmentIssue::new(severity, kind, message, key, Some(source.clone()), line)
+) -> EnvVarIssue {
+    EnvVarIssue::new(severity, kind, message, key, Some(source.clone()), line)
 }
 
 fn valid_dotenv_key(key: &[u8]) -> bool {
@@ -940,57 +900,57 @@ fn strip_quotes(value: &[u8]) -> &[u8] {
 }
 
 #[cfg(unix)]
-fn os_string(bytes: &[u8]) -> Result<OsString, EnvironmentInputError> {
+fn os_string(bytes: &[u8]) -> Result<OsString, EnvVarInputError> {
     use std::os::unix::ffi::OsStringExt;
 
     Ok(OsString::from_vec(bytes.to_vec()))
 }
 
 #[cfg(not(unix))]
-fn os_string(bytes: &[u8]) -> Result<OsString, EnvironmentInputError> {
+fn os_string(bytes: &[u8]) -> Result<OsString, EnvVarInputError> {
     String::from_utf8(bytes.to_vec())
         .map(OsString::from)
-        .map_err(|_| EnvironmentInputError::InvalidFileEncoding)
+        .map_err(|_| EnvVarInputError::InvalidFileEncoding)
 }
 
 /// One validated exact or prefix selection rule.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct EnvironmentPattern {
-    kind: EnvironmentPatternKind,
+pub struct EnvVarPattern {
+    kind: EnvVarPatternKind,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-enum EnvironmentPatternKind {
-    Exact(EnvironmentKey),
+enum EnvVarPatternKind {
+    Exact(EnvVarKey),
     Prefix(OsString),
 }
 
-impl EnvironmentPattern {
+impl EnvVarPattern {
     /// Creates an exact-name rule.
-    pub fn exact(key: impl Into<OsString>) -> Result<Self, EnvironmentInputError> {
-        EnvironmentKey::new(key).map(|key| Self {
-            kind: EnvironmentPatternKind::Exact(key),
+    pub fn exact(key: impl Into<OsString>) -> Result<Self, EnvVarInputError> {
+        EnvVarKey::new(key).map(|key| Self {
+            kind: EnvVarPatternKind::Exact(key),
         })
     }
 
     /// Creates a nonempty OS-native prefix rule.
-    pub fn prefix(prefix: impl Into<OsString>) -> Result<Self, EnvironmentInputError> {
+    pub fn prefix(prefix: impl Into<OsString>) -> Result<Self, EnvVarInputError> {
         let prefix = prefix.into();
         let bytes = prefix.as_encoded_bytes();
 
         if bytes.is_empty() || bytes.contains(&b'=') || bytes.contains(&0) {
-            return Err(EnvironmentInputError::InvalidPattern { pattern: prefix });
+            return Err(EnvVarInputError::InvalidPattern { pattern: prefix });
         }
 
         Ok(Self {
-            kind: EnvironmentPatternKind::Prefix(prefix),
+            kind: EnvVarPatternKind::Prefix(prefix),
         })
     }
 
-    fn matches(&self, key: &EnvironmentKey) -> bool {
+    fn matches(&self, key: &EnvVarKey) -> bool {
         match &self.kind {
-            EnvironmentPatternKind::Exact(expected) => expected == key,
-            EnvironmentPatternKind::Prefix(prefix) => key_has_prefix(key.as_os_str(), prefix),
+            EnvVarPatternKind::Exact(expected) => expected == key,
+            EnvVarPatternKind::Prefix(prefix) => key_has_prefix(key.as_os_str(), prefix),
         }
     }
 }
@@ -1055,12 +1015,12 @@ fn compare_windows_key_units(left: &[u16], right: &[u16]) -> std::cmp::Ordering 
 
 /// A caller-owned set of environment names to expose.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct EnvironmentSelection {
+pub struct EnvVarSelection {
     all: bool,
-    patterns: Vec<EnvironmentPattern>,
+    patterns: Vec<EnvVarPattern>,
 }
 
-impl EnvironmentSelection {
+impl EnvVarSelection {
     /// Selects every effective entry.
     pub fn all() -> Self {
         Self {
@@ -1078,31 +1038,29 @@ impl EnvironmentSelection {
     }
 
     /// Adds one exact or prefix rule.
-    pub fn include(mut self, pattern: EnvironmentPattern) -> Self {
+    pub fn include(mut self, pattern: EnvVarPattern) -> Self {
         self.patterns.push(pattern);
         self
     }
 
-    fn matches(&self, key: &EnvironmentKey) -> bool {
+    fn matches(&self, key: &EnvVarKey) -> bool {
         self.all || self.patterns.iter().any(|pattern| pattern.matches(key))
     }
 }
 
-/// A borrowed projection of an immutable environment.
-pub struct EnvironmentView<'environment> {
-    entries: Vec<&'environment EnvironmentEntry>,
+/// A borrowed projection of immutable environment variables.
+pub struct EnvVarsView<'env_vars> {
+    entries: Vec<&'env_vars EnvVar>,
 }
 
-impl<'environment> EnvironmentView<'environment> {
+impl<'env_vars> EnvVarsView<'env_vars> {
     /// Returns selected entries in key order.
-    pub fn entries(&self) -> &[&'environment EnvironmentEntry] {
+    pub fn entries(&self) -> &[&'env_vars EnvVar] {
         &self.entries
     }
 
     /// Iterates over borrowed OS-native name and value pairs.
-    pub fn iter(
-        &self,
-    ) -> impl ExactSizeIterator<Item = (&'environment OsStr, &'environment OsStr)> {
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = (&'env_vars OsStr, &'env_vars OsStr)> {
         self.entries
             .iter()
             .map(|entry| (entry.key().as_os_str(), entry.value().as_os_str()))
@@ -1120,10 +1078,10 @@ impl<'environment> EnvironmentView<'environment> {
     }
 }
 
-impl fmt::Debug for EnvironmentView<'_> {
+impl fmt::Debug for EnvVarsView<'_> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
-            .debug_struct("EnvironmentView")
+            .debug_struct("EnvVarsView")
             .field("entry_count", &self.entries.len())
             .finish()
     }
@@ -1132,7 +1090,7 @@ impl fmt::Debug for EnvironmentView<'_> {
 /// Invalid caller input or a required dotenv read failure.
 #[derive(thiserror::Error)]
 #[non_exhaustive]
-pub enum EnvironmentInputError {
+pub enum EnvVarInputError {
     /// An environment name was empty.
     #[error("environment name is empty")]
     EmptyKey,
@@ -1178,7 +1136,7 @@ pub enum EnvironmentInputError {
     InvalidFileEncoding,
 }
 
-impl fmt::Debug for EnvironmentInputError {
+impl fmt::Debug for EnvVarInputError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::EmptyKey => formatter.write_str("EmptyKey"),

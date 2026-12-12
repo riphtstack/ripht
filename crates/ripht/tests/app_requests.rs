@@ -1,9 +1,10 @@
 #![cfg(all(feature = "app", feature = "run"))]
 
 use std::fs;
+use std::path::Path;
 
 use ripht::App;
-use ripht::Environment;
+use ripht::EnvVars;
 use ripht::execution::Method;
 
 #[test]
@@ -26,12 +27,12 @@ fn app_requests_use_the_discovered_entrypoints_and_request_environment() {
     )
     .unwrap();
 
-    let env = Environment::builder()
+    let env = EnvVars::builder()
         .values("application", [("APP_ENV", "local")])
         .build()
         .unwrap();
     let before = std::env::var_os("APP_ENV");
-    let app = App::discover(project.path()).unwrap().environment(env);
+    let app = App::discover(project.path()).unwrap().env_vars(env);
 
     let response = app
         .request(Method::Post, "/hello?name=Rust")
@@ -75,9 +76,9 @@ fn app_refuses_an_entrypoint_that_moves_outside_the_project() {
 }
 
 #[test]
-fn explicit_config_and_environment_reach_the_front_controller() {
+fn loaded_config_and_env_vars_reach_the_front_controller() {
+    use ripht::EnvVars;
     use ripht::config::ConfigKey;
-    use ripht::{Environment, RiphtConfig};
 
     let project = tempfile::tempdir().unwrap();
     fs::write(project.path().join("composer.json"), "{}").unwrap();
@@ -93,31 +94,49 @@ fn explicit_config_and_environment_reach_the_front_controller() {
     )
     .unwrap();
 
-    let config = RiphtConfig::load(project.path()).unwrap();
-    assert_eq!(
-        config.source_of(ConfigKey::PublicRoot).to_string(),
-        "ripht.toml line 2"
-    );
-
-    let env = Environment::builder()
+    let env = EnvVars::builder()
         .values("default", [("APP_ENV", "local")])
         .values("deploy", [("APP_ENV", "production")])
         .build()
         .unwrap();
     assert_eq!(env.var("APP_ENV").unwrap(), "production");
-    assert_eq!(env.source_of("APP_ENV").unwrap().to_string(), "deploy");
-
-    let other = tempfile::tempdir().unwrap();
-    let other_config = RiphtConfig::builder(other.path()).build().unwrap();
-    assert!(matches!(
-        App::discover(project.path()).unwrap().config(other_config),
-        Err(ripht::app::PlanError::ConfigRootMismatch)
-    ));
+    assert_eq!(env.get("APP_ENV").unwrap().source().name(), "deploy");
 
     let app = App::discover(project.path())
         .unwrap()
-        .config(config)
+        .load_config()
         .unwrap()
-        .environment(env);
+        .env_vars(env);
+    assert_eq!(
+        app.config()
+            .unwrap()
+            .origin(ConfigKey::PublicRoot)
+            .winner()
+            .to_string(),
+        "ripht.toml line 2"
+    );
     assert_eq!(app.get("/").send().unwrap().text(), "site:production");
+}
+
+#[test]
+fn a_second_load_config_replaces_the_first() {
+    let project = tempfile::tempdir().unwrap();
+    fs::write(project.path().join("composer.json"), "{}").unwrap();
+    fs::create_dir(project.path().join("site")).unwrap();
+    fs::create_dir(project.path().join("web")).unwrap();
+    fs::write(
+        project.path().join("ripht.toml"),
+        "[app]\npublic = 'site'\n",
+    )
+    .unwrap();
+
+    let app = App::discover(project.path())
+        .unwrap()
+        .load_config()
+        .unwrap();
+    assert_eq!(app.config().unwrap().public_root(), Path::new("site"));
+
+    fs::write(project.path().join("ripht.toml"), "[app]\npublic = 'web'\n").unwrap();
+    let app = app.load_config().unwrap();
+    assert_eq!(app.config().unwrap().public_root(), Path::new("web"));
 }

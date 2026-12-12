@@ -3,7 +3,7 @@ use std::fs;
 use std::path::Path;
 
 use ripht_app::{
-    App, ApplicationPlan, Environment, PlanError, ProjectRoot, RuntimeIdentity, SourceIdentity,
+    App, ApplicationPlan, EnvVars, PlanError, ProjectRoot, RuntimeIdentity, SourceIdentity,
 };
 use static_assertions::{assert_impl_all, assert_not_impl_any};
 use tempfile::TempDir;
@@ -33,14 +33,14 @@ fn project(console: bool, web: bool) -> TempDir {
 
 fn plan(path: &Path) -> ApplicationPlan {
     let app = App::discover(path).expect("discovery");
-    let environment = Environment::builder().values("fixture", [("SECRET", "private-value-48291")]);
+    let env_vars = EnvVars::builder().values("fixture", [("SECRET", "private-value-48291")]);
     let runtime = RuntimeIdentity::new("8.5", RUNTIME_DIGEST).expect("runtime");
 
-    app.into_plan(environment.build().expect("environment"), runtime)
+    app.into_plan(env_vars.build().expect("env vars"), runtime)
 }
 
 #[test]
-fn plan_captures_project_environment_and_runtime_without_php() {
+fn plan_captures_project_env_vars_and_runtime_without_php() {
     let fixture = project(true, true);
     let plan = plan(fixture.path());
 
@@ -48,8 +48,8 @@ fn plan_captures_project_environment_and_runtime_without_php() {
     assert_eq!(plan.runtime().php_version(), "8.5");
     assert_eq!(plan.runtime().fingerprint(), RUNTIME_DIGEST);
     assert_eq!(
-        plan.environment()
-            .get(OsStr::new("SECRET"))
+        plan.env_vars()
+            .get("SECRET")
             .expect("secret")
             .value()
             .as_os_str(),

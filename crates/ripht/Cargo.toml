@@ -147,7 +147,7 @@ name = "discover_app"
 required-features = ["app"]
 
 [[example]]
-name = "resolve_environment"
+name = "resolve_env_vars"
 required-features = ["env"]
 
 [[example]]

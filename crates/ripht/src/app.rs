@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use ripht_app::{ApplicationPlan, Environment, RiphtConfig};
+use ripht_app::{ApplicationPlan, ConfigError, EnvVars, RiphtConfig};
 
 pub use ripht_app::{
     ComposerAutoload, ComposerProject, ConsoleEntrypoint, DiscoveryError, DiscoveryFingerprint,
@@ -23,7 +23,7 @@ mod index;
 #[cfg(all(feature = "ast", any(target_os = "linux", target_os = "macos")))]
 pub use index::IndexRefresh;
 
-/// A discovered PHP application and its request environment.
+/// A discovered PHP application and its request environment variables.
 #[derive(Clone, Debug)]
 pub struct App {
     project: ripht_app::App,
@@ -31,7 +31,7 @@ pub struct App {
     source: std::sync::Arc<std::sync::Mutex<Option<crate::SourceEngine>>>,
     pub(crate) config: Option<RiphtConfig>,
     #[cfg(feature = "run")]
-    pub(crate) environment: Option<Environment>,
+    pub(crate) env_vars: Option<EnvVars>,
     #[cfg(feature = "native-functions")]
     pub(crate) functions: Vec<crate::NativeFunction>,
 }
@@ -45,7 +45,7 @@ impl App {
             source: Default::default(),
             config: None,
             #[cfg(feature = "run")]
-            environment: None,
+            env_vars: None,
             #[cfg(feature = "native-functions")]
             functions: Vec::new(),
         })
@@ -81,35 +81,34 @@ impl App {
         self.project.descriptor()
     }
 
-    /// Attaches configuration for the application's canonical root.
-    pub fn config(mut self, config: RiphtConfig) -> Result<Self, PlanError> {
-        if self.config.is_some() {
-            return Err(PlanError::ConfigAlreadyAttached);
-        }
-        if config.app_root() != self.root() {
-            return Err(PlanError::ConfigRootMismatch);
-        }
-        self.config = Some(config);
+    /// Loads the application's `ripht.toml` and `RIPHT_*` settings, replacing any loaded before.
+    pub fn load_config(mut self) -> Result<Self, ConfigError> {
+        self.config = Some(RiphtConfig::load(self.root())?);
         Ok(self)
     }
 
-    /// Sets environment values for the application's PHP requests.
+    /// Returns the configuration loaded by [`App::load_config`].
+    pub fn config(&self) -> Option<&RiphtConfig> {
+        self.config.as_ref()
+    }
+
+    /// Sets environment variables for the application's PHP requests.
     #[cfg(feature = "run")]
-    pub fn environment(mut self, environment: Environment) -> Self {
-        self.environment = Some(environment);
+    pub fn env_vars(mut self, env_vars: EnvVars) -> Self {
+        self.env_vars = Some(env_vars);
         self
     }
 
     pub(crate) fn into_plan(
         self,
-        environment: Environment,
+        env_vars: EnvVars,
         runtime: RuntimeIdentity,
     ) -> crate::Result<ApplicationPlan> {
         #[cfg(feature = "native-functions")]
         if !self.functions.is_empty() {
             return Err(crate::NativeFunctionError::LinkedWorkerRequired.into());
         }
-        let plan = self.project.into_plan(environment, runtime);
+        let plan = self.project.into_plan(env_vars, runtime);
         match self.config {
             Some(config) => Ok(plan.with_config(config)?),
             None => Ok(plan),

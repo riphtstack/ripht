@@ -174,7 +174,7 @@ fn typed_functions_reflect_and_execute_their_rust_signatures()
         format!("sha256:{}", "f".repeat(64)),
     )?;
     assert!(matches!(
-        ripht::advanced::app::plan(app, ripht::Environment::default(), runtime),
+        ripht::advanced::app::plan(app, ripht::EnvVars::default(), runtime),
         Err(ripht::Error::Native(
             ripht::NativeFunctionError::LinkedWorkerRequired
         ))

@@ -3,7 +3,7 @@ use std::path::Path;
 use thiserror::Error;
 
 use crate::{
-    ConsoleEntrypoint, Environment, ProjectDescriptor, ProjectRoot, RiphtConfig, WebEntrypoint,
+    ConsoleEntrypoint, EnvVars, ProjectDescriptor, ProjectRoot, RiphtConfig, WebEntrypoint,
 };
 
 /// An immutable identity for the PHP runtime selected by a host.
@@ -116,22 +116,18 @@ impl SourceIdentity {
 #[derive(Clone, Debug)]
 pub struct ApplicationPlan {
     descriptor: ProjectDescriptor,
-    environment: Environment,
+    env_vars: EnvVars,
     runtime: RuntimeIdentity,
     source: Option<SourceIdentity>,
     config: Option<RiphtConfig>,
 }
 
 impl ApplicationPlan {
-    /// Captures validated project, environment, and runtime facts.
-    pub fn new(
-        descriptor: ProjectDescriptor,
-        environment: Environment,
-        runtime: RuntimeIdentity,
-    ) -> Self {
+    /// Captures validated project, environment-variable, and runtime facts.
+    pub fn new(descriptor: ProjectDescriptor, env_vars: EnvVars, runtime: RuntimeIdentity) -> Self {
         Self {
             descriptor,
-            environment,
+            env_vars,
             runtime,
             source: None,
             config: None,
@@ -171,9 +167,9 @@ impl ApplicationPlan {
         &self.descriptor
     }
 
-    /// Returns the immutable effective environment and its provenance.
-    pub fn environment(&self) -> &Environment {
-        &self.environment
+    /// Returns the immutable effective environment variables and their provenance.
+    pub fn env_vars(&self) -> &EnvVars {
+        &self.env_vars
     }
 
     /// Returns the selected PHP runtime identity.

@@ -34,7 +34,7 @@ pub use error::Error;
 pub type Result<T> = core::result::Result<T, Error>;
 
 #[cfg(feature = "env")]
-pub use ripht_app::Environment;
+pub use ripht_app::EnvVars;
 
 #[cfg(feature = "app")]
 pub mod app;
@@ -48,13 +48,12 @@ pub mod config {
     };
 }
 
-/// Stable immutable environment values, provenance, and diagnostics.
+/// Stable immutable environment variables, provenance, and diagnostics.
 #[cfg(feature = "env")]
-pub mod environment {
+pub mod env_vars {
     pub use ripht_app::{
-        EnvironmentBuildError, EnvironmentEntry, EnvironmentInputError, EnvironmentIssue,
-        EnvironmentIssueKind, EnvironmentIssueSeverity, EnvironmentKey, EnvironmentSource,
-        EnvironmentSourceSite, EnvironmentValue, VarError,
+        EnvVar, EnvVarInputError, EnvVarIssue, EnvVarIssueKind, EnvVarIssueSeverity, EnvVarKey,
+        EnvVarSource, EnvVarValue, EnvVarsBuildError, VarError,
     };
 }
 
@@ -279,12 +278,12 @@ pub mod advanced {
         pub use ripht_host::watch::DirectoryIdentity;
     }
 
-    /// Caller-ordered environment resolution, selection, and redaction.
+    /// Caller-ordered environment-variable resolution, selection, and redaction.
     #[cfg(feature = "env")]
-    pub mod environment {
+    pub mod env_vars {
         pub use ripht_app::{
-            DotenvFile, DuplicateKeyPolicy, EnvironmentBuilder, EnvironmentPattern,
-            EnvironmentSelection, EnvironmentView, Redactor,
+            DotenvFile, DuplicateKeyPolicy, EnvVarPattern, EnvVarSelection, EnvVarsBuilder,
+            EnvVarsView, Redactor,
         };
     }
 
@@ -305,13 +304,13 @@ pub mod advanced {
     pub mod app {
         pub use ripht_app::ApplicationPlan;
 
-        /// Combines a discovered application, environment, and runtime identity for an advanced host.
+        /// Combines a discovered application, environment variables, and runtime identity for an advanced host.
         pub fn plan(
             app: crate::App,
-            environment: crate::Environment,
+            env_vars: crate::EnvVars,
             runtime: crate::app::RuntimeIdentity,
         ) -> crate::Result<ApplicationPlan> {
-            app.into_plan(environment, runtime)
+            app.into_plan(env_vars, runtime)
         }
 
         pub use ripht_app::{

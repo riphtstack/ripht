@@ -39,18 +39,18 @@ impl App {
         }
     }
 
-    pub(crate) fn request_environment(
+    pub(crate) fn request_env_vars(
         &self,
         vars: &mut Vec<(String, String)>,
     ) -> Result<(), AppRequestError> {
-        let Some(environment) = &self.environment else {
+        let Some(env_vars) = &self.env_vars else {
             return Ok(());
         };
-        for entry in environment.entries() {
+        for entry in env_vars.entries() {
             let name = entry.key().as_os_str();
             let key = name
                 .to_str()
-                .ok_or_else(|| AppRequestError::EnvironmentKey(name.to_owned()))?;
+                .ok_or_else(|| AppRequestError::EnvVarKey(name.to_owned()))?;
             if vars.iter().any(|(name, _)| name == key) {
                 continue;
             }
@@ -58,7 +58,7 @@ impl App {
                 .value()
                 .as_os_str()
                 .to_str()
-                .ok_or_else(|| AppRequestError::EnvironmentValue(key.to_owned()))?;
+                .ok_or_else(|| AppRequestError::EnvVarValue(key.to_owned()))?;
             vars.push((key.to_owned(), value.to_owned()));
         }
 
@@ -208,7 +208,7 @@ impl AppWebRequest<'_> {
             .document_root(public_directory)
             .build(script)
             .map_err(AppRequestError::Web)?;
-        self.app.request_environment(&mut context.env_vars)?;
+        self.app.request_env_vars(&mut context.env_vars)?;
         #[cfg(feature = "native-functions")]
         crate::native_function::configure(&self.app.functions, None)?;
         run(context)
@@ -261,7 +261,7 @@ impl AppCommand<'_> {
             .app
             .resolve_entrypoint(console.script().declared(), false)?;
         let mut context = self.request.build(script).map_err(AppRequestError::Cli)?;
-        self.app.request_environment(&mut context.env_vars)?;
+        self.app.request_env_vars(&mut context.env_vars)?;
         #[cfg(feature = "native-functions")]
         crate::native_function::configure(&self.app.functions, None)?;
         run(context)
@@ -282,9 +282,9 @@ pub enum AppRequestError {
     /// No console script was discovered in the application.
     MissingConsole(PathBuf),
     /// An application environment name cannot be represented by the SAPI.
-    EnvironmentKey(OsString),
+    EnvVarKey(OsString),
     /// The named application environment value cannot be represented by the SAPI.
-    EnvironmentValue(String),
+    EnvVarValue(String),
     /// The web request could not be built.
     Web(crate::execution::WebRequestError),
     /// The CLI request could not be built.
@@ -298,10 +298,10 @@ impl fmt::Display for AppRequestError {
             Self::MissingConsole(root) => {
                 write!(f, "no PHP console script found in {}", root.display())
             }
-            Self::EnvironmentKey(key) => {
+            Self::EnvVarKey(key) => {
                 write!(f, "PHP requires a UTF-8 environment name: {key:?}")
             }
-            Self::EnvironmentValue(key) => write!(f, "PHP requires a UTF-8 value for {key}"),
+            Self::EnvVarValue(key) => write!(f, "PHP requires a UTF-8 value for {key}"),
             Self::Web(error) => error.fmt(f),
             Self::Cli(error) => error.fmt(f),
         }
@@ -314,7 +314,7 @@ impl Error for AppRequestError {
             Self::Entrypoint { source, .. } => Some(source),
             Self::Web(error) => Some(error),
             Self::Cli(error) => Some(error),
-            Self::MissingConsole(_) | Self::EnvironmentKey(_) | Self::EnvironmentValue(_) => None,
+            Self::MissingConsole(_) | Self::EnvVarKey(_) | Self::EnvVarValue(_) => None,
         }
     }
 }

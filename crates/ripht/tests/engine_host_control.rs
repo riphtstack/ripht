@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use ripht::Environment;
+use ripht::EnvVars;
 use ripht::advanced::extension::HostControlExtension;
 use ripht::advanced::runtime::RuntimeError;
 use ripht::advanced::serve::{PoolConfig, ServeBuilder, WorkerCount};
@@ -184,14 +184,14 @@ impl Fixture {
         let runtime = RuntimeIdentity::new(PHP_VERSION, self.fingerprint.clone())?;
         let pids_text = pids.path().to_string_lossy().into_owned();
 
-        let environment = Environment::builder().values(
+        let env_vars = EnvVars::builder().values(
             "test",
             [(WORKER_MODE_ENV, mode), (PID_DIR_ENV, pids_text.as_str())],
         );
 
         let application = ripht::advanced::app::plan(
             App::discover(&self.application_root)?,
-            environment.build()?,
+            env_vars.build()?,
             runtime,
         )?;
         let address = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));

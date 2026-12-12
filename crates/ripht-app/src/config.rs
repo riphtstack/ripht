@@ -377,11 +377,6 @@ impl RiphtConfig {
         ConfigBuilder::new(path, ".")
     }
 
-    /// Returns the source of the effective setting.
-    pub fn source_of(&self, key: ConfigKey) -> &ConfigSourceSite {
-        self.origin(key).winner()
-    }
-
     /// Returns the canonical selected application root.
     pub fn app_root(&self) -> &Path {
         &self.app_root

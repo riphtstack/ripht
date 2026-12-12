@@ -16,7 +16,7 @@ pub enum Error {
     #[cfg(feature = "app")]
     #[error("{0}")]
     Config(#[from] ripht_app::ConfigError),
-    /// Application configuration did not match the project.
+    /// An application plan could not be built.
     #[cfg(feature = "app")]
     #[error("{0}")]
     Plan(#[from] ripht_app::PlanError),
@@ -32,14 +32,14 @@ pub enum Error {
     #[cfg(feature = "serve")]
     #[error("{0}")]
     Serve(#[from] crate::ServeError),
-    /// Building the application environment failed.
+    /// Building the application's environment variables failed.
     #[cfg(feature = "env")]
     #[error("{0}")]
-    Environment(#[from] ripht_app::EnvironmentBuildError),
+    EnvVars(#[from] ripht_app::EnvVarsBuildError),
     /// An application environment variable could not be read as UTF-8.
     #[cfg(feature = "env")]
     #[error("{0}")]
-    EnvironmentValue(#[from] ripht_app::VarError),
+    EnvVarValue(#[from] ripht_app::VarError),
     /// An application native function could not be registered.
     #[cfg(all(feature = "app", feature = "native-functions"))]
     #[error("{0}")]
@@ -93,9 +93,9 @@ impl Error {
             #[cfg(feature = "serve")]
             Self::Serve(_) => "serve.failed",
             #[cfg(feature = "env")]
-            Self::Environment(_) => "environment.invalid",
+            Self::EnvVars(_) => "env_vars.invalid",
             #[cfg(feature = "env")]
-            Self::EnvironmentValue(_) => "environment.invalid_value",
+            Self::EnvVarValue(_) => "env_vars.invalid_value",
             #[cfg(not(any(
                 feature = "app",
                 feature = "env",

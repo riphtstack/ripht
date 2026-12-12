@@ -64,7 +64,7 @@ cargo add ripht --path /path/to/ripht/crates/ripht --features serve
 RIPHT_PHP_SAPI_PREFIX=/path/to/php-prefix cargo run
 ```
 
-Cargo statically links PHP's embed SAPI into the executable. `App::serve` starts workers by re-executing that binary, so you don't need to package a worker or install PHP on the server. Code before `run()` also runs in each worker. Send startup logs to stderr because stdout carries the worker protocol. During bootstrap, each worker changes to the app root and loads the app's environment if you attached one.
+Cargo statically links PHP's embed SAPI into the executable. `App::serve` starts workers by re-executing that binary, so you don't need to package a worker or install PHP on the server. Code before `run()` also runs in each worker. Send startup logs to stderr because stdout carries the worker protocol. During bootstrap, each worker changes to the app root and loads the app's environment variables if you attached them.
 
 I use separate OS processes so PHP can crash in one worker and leave the others serving. The pool replaces crashed workers by default. Each process costs memory and a PHP startup, and your workers still share anything they write to the same files, cache, or database.
 
@@ -168,27 +168,28 @@ For a tool that only reads Composer metadata, use `ripht` with `default-features
 
 ## Configure the app
 
-`RiphtConfig::load` reads the app's configuration. Attach it with `App::config` to use its public directory and front controller in `send()` and `serve()`. I keep `source_of` handy when a deploy sets something I also set locally. Here the front controller uses the default public directory, and the `deploy` layer sets `APP_ENV`.
+`App::load_config` reads the app's `ripht.toml` and `RIPHT_*` settings, and `send()` and `serve()` use its public directory and front controller. I keep `origin` handy when a deploy sets something I also set locally. Here the front controller uses the default public directory, and the `deploy` layer sets `APP_ENV`.
 
 ```rust,no_run
 use ripht::config::ConfigKey;
-use ripht::{App, Environment, RiphtConfig};
+use ripht::{App, EnvVars};
 
 fn main() -> ripht::Result<()> {
-    let config = RiphtConfig::load("greeter")?;
+    let app = App::discover("greeter")?.load_config()?;
+    let config = app.config().unwrap();
     println!(
         "public dir {} from {}",
         config.public_root().display(),
-        config.source_of(ConfigKey::PublicRoot),
+        config.origin(ConfigKey::PublicRoot).winner(),
     );
 
-    let environment = Environment::builder()
+    let env_vars = EnvVars::builder()
         .values("defaults", [("APP_ENV", "local")])
         .values("deploy", [("APP_ENV", "production")])
         .build()?;
-    println!("APP_ENV from {}", environment.source_of("APP_ENV").unwrap());
+    println!("APP_ENV from {}", env_vars.get("APP_ENV").unwrap().source().name());
 
-    let app = App::discover("greeter")?.config(config)?.environment(environment);
+    let app = app.env_vars(env_vars);
     let uri = "/hello?name=Rust&show_env=1";
     print!("{}", app.get(uri).send()?.text());
     let preview = app.get(uri).env("APP_ENV", "preview").send()?;
@@ -204,7 +205,7 @@ APP_ENV from deploy
 {"hello":"Rust","engine":"ripht","mode":"preview"}
 ```
 
-Set `APP_ENV` on the request when you want to try a different value for one call. If you pass the app to `serve()` with the attached environment, its linked workers start with `APP_ENV=production`.
+Set `APP_ENV` on the request when you want to try a different value for one call. If you pass the app to `serve()` with its environment variables attached, its linked workers start with `APP_ENV=production`.
 
 ## Call Rust from PHP
 
@@ -324,7 +325,7 @@ Start with the [`ripht` facade](https://docs.rs/ripht) and enable the features y
 | Crate | Use it for |
 |---|---|
 | [`ripht-php-sapi`](crates/ripht-php-sapi/README.md) | Embedding PHP, streaming responses, or registering lower-level native callbacks |
-| [`ripht-app`](crates/ripht-app/README.md) | Composer discovery, configuration, and environment |
+| [`ripht-app`](crates/ripht-app/README.md) | Composer discovery, configuration, and environment variables |
 | [`ripht-host`](crates/ripht-host/README.md) | HTTP routing, worker supervision, and process events |
 | [`ripht-php-worker`](crates/ripht-php-worker/README.md) and [`ripht-php-protocol`](crates/ripht-php-protocol/README.md) | The private worker bridge and its wire format |
 | [`ripht-php-ast`](crates/ripht-php-ast/README.md) | PHP declaration indexing and queries |
@@ -334,7 +335,7 @@ Start with the [`ripht` facade](https://docs.rs/ripht) and enable the features y
 
 | Feature | Enables |
 |---|---|
-| `app`, `ast`, `env`, `run`, `runtime` | Defaults for discovery, source indexing, environment, execution, and runtime records |
+| `app`, `ast`, `env`, `run`, `runtime` | Defaults for discovery, source indexing, environment variables, execution, and runtime records |
 | `serve` | HTTP serving with a PHP worker pool |
 | `native-functions` | Registering Rust functions callable from PHP. Keep `app` enabled for `App::function`. |
 | `extension` | `EngineExtension` and `ExtensionSet` |

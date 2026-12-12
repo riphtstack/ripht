@@ -16,7 +16,7 @@ use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use ripht::Environment;
+use ripht::EnvVars;
 use ripht::PhpValue;
 use ripht::advanced::execution::native::{self, ArgInfo, Function, NativeType, ReturnValue};
 use ripht::advanced::extension::{MountPrefix, Router, routing};
@@ -282,23 +282,23 @@ impl Fixture {
 
     /// Starts a builder for the fixture application, bound to `address`.
     fn builder(&self, address: SocketAddr) -> Result<ServeBuilder, Box<dyn Error>> {
-        self.builder_with_environment(address, [])
+        self.builder_with_env_vars(address, [])
     }
 
     /// Starts a builder whose workers also receive `values` in their
     /// environment.
-    fn builder_with_environment<const N: usize>(
+    fn builder_with_env_vars<const N: usize>(
         &self,
         address: SocketAddr,
         values: [(&str, &str); N],
     ) -> Result<ServeBuilder, Box<dyn Error>> {
         let bundle = PhpBuild::open(&self.runtime_root)?;
         let runtime = RuntimeIdentity::new(PHP_VERSION, self.fingerprint.clone())?;
-        let environment = Environment::builder().values("test", values);
+        let env_vars = EnvVars::builder().values("test", values);
 
         let application = ripht::advanced::app::plan(
             App::discover(&self.application_root)?,
-            environment.build()?,
+            env_vars.build()?,
             runtime,
         )?;
 
@@ -494,7 +494,7 @@ async fn fails_startup_when_a_worker_native_collides_with_a_php_function(
         .startup_timeout(COLLIDING_STARTUP_TIMEOUT)
         .build()?;
     let builder = fixture
-        .builder_with_environment(
+        .builder_with_env_vars(
             loopback(),
             [
                 (WORKER_MODE_ENV, COLLIDING_WORKER),

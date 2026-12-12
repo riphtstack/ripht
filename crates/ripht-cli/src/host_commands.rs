@@ -218,7 +218,7 @@ pub(crate) fn runtime_store_path(config: &RiphtConfig) -> io::Result<PathBuf> {
 }
 
 pub(crate) fn runtime_store_path_if_available(config: &RiphtConfig) -> io::Result<Option<PathBuf>> {
-    if config.source_of(ConfigKey::BuildStore).source != ConfigSource::Default {
+    if config.origin(ConfigKey::BuildStore).winner().source != ConfigSource::Default {
         return Ok(Some(config.runtime_store_path().to_path_buf()));
     }
 

@@ -13,7 +13,7 @@ use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use ripht::Environment;
+use ripht::EnvVars;
 use ripht::advanced::app::ApplicationPlan;
 use ripht::app::RuntimeIdentity;
 use ripht::{App, PhpBuild};
@@ -79,7 +79,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
     let runtime = RuntimeIdentity::new(PHP_VERSION, fingerprint)?;
     let application = ripht::advanced::app::plan(
         App::discover(extracted.root())?,
-        Environment::builder().build()?,
+        EnvVars::builder().build()?,
         runtime.clone(),
     )?;
 
@@ -96,12 +96,9 @@ async fn run() -> Result<(), Box<dyn Error>> {
         &ini,
         format!("extension_dir=\"{}\"\n", ini_extensions.display()),
     )?;
-    let environment = Environment::builder().values("test", [("PHPRC", &ini)]);
-    let application = ripht::advanced::app::plan(
-        App::discover(extracted.root())?,
-        environment.build()?,
-        runtime,
-    )?;
+    let env_vars = EnvVars::builder().values("test", [("PHPRC", &ini)]);
+    let application =
+        ripht::advanced::app::plan(App::discover(extracted.root())?, env_vars.build()?, runtime)?;
 
     serve_expecting(application, &runtime_root, ini_extensions).await
 }

@@ -11,7 +11,7 @@ use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::PathBuf;
 use std::time::Duration;
 
-use ripht::Environment;
+use ripht::EnvVars;
 use ripht::app::RuntimeIdentity;
 use ripht::{App, PhpBuild, ShutdownRequest};
 fn main() -> Result<(), Box<dyn Error>> {
@@ -41,7 +41,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
     )?;
     let application = ripht::advanced::app::plan(
         App::discover(&application_root)?,
-        Environment::builder().build()?,
+        EnvVars::builder().build()?,
         runtime,
     )?;
     let shutdown = ShutdownRequest::graceful()

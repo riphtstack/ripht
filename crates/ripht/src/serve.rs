@@ -1194,7 +1194,7 @@ fn worker_commands_with(
     for _ in 0..command_count {
         let mut command = command()?;
         if let ServeApplication::Plan(plan) = application {
-            for entry in plan.environment().entries() {
+            for entry in plan.env_vars().entries() {
                 if entry.key().as_os_str() != DRAIN_WORKER_ON_SIGNAL_ENV {
                     command = command.env(entry.key().as_os_str(), entry.value().as_os_str());
                 }
@@ -1761,7 +1761,7 @@ mod tests {
     fn application_plan() -> ApplicationPlan {
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/project");
         let app = App::discover(fixture).expect("application fixture");
-        let environment = crate::Environment::builder().values(
+        let env_vars = crate::EnvVars::builder().values(
             "test",
             [
                 ("APP_ENV", "test"),
@@ -1774,7 +1774,7 @@ mod tests {
         )
         .expect("runtime identity");
 
-        app.into_plan(environment.build().expect("environment"), runtime)
+        app.into_plan(env_vars.build().expect("env vars"), runtime)
     }
 
     #[test]

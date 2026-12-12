@@ -6,14 +6,14 @@ use std::error::Error;
 use std::path::Path;
 
 use ripht::App;
-use ripht::Environment;
+use ripht::EnvVars;
 use ripht::app::RuntimeIdentity;
 
 fn main() -> Result<(), Box<dyn Error>> {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/project");
     let app = App::discover(&fixture)?;
 
-    let environment = Environment::builder().values("example", [("APP_ENV", "demo")]);
+    let env_vars = EnvVars::builder().values("example", [("APP_ENV", "demo")]);
 
     // The empty byte string is an example fixture, not a PHP runtime artifact.
     // A host supplies a fingerprint derived from its selected runtime inputs.
@@ -21,7 +21,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         "8.5",
         "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
     )?;
-    let plan = ripht::advanced::app::plan(app, environment.build()?, runtime)?;
+    let plan = ripht::advanced::app::plan(app, env_vars.build()?, runtime)?;
 
     println!("project={}", plan.root().display());
     println!("php={}", plan.runtime().php_version());

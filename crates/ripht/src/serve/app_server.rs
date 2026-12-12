@@ -220,8 +220,8 @@ impl AppServer {
                 let config = project_resolver_config(self.app.config.as_ref(), self.app.web())?;
                 let resolver =
                     ServeResolver::new(self.app.root(), &config).map_err(ServeError::resolver)?;
-                let environment = self.app.environment.as_ref().map(|environment| {
-                    environment
+                let env_vars = self.app.env_vars.as_ref().map(|env_vars| {
+                    env_vars
                         .entries()
                         .map(|entry| {
                             (
@@ -233,7 +233,7 @@ impl AppServer {
                 });
                 let init = LinkedWorkerInit {
                     root: self.app.root().to_owned(),
-                    environment,
+                    environment: env_vars,
                 };
                 #[cfg(feature = "native-functions")]
                 let fingerprint = crate::native_function::fingerprint(&self.app.functions);
@@ -273,8 +273,8 @@ impl AppServer {
                     build.metadata().php_version(),
                     build.metadata().runtime_fingerprint(),
                 )?;
-                let environment = self.app.environment.take().unwrap_or_default();
-                let plan = self.app.into_plan(environment, runtime)?;
+                let env_vars = self.app.env_vars.take().unwrap_or_default();
+                let plan = self.app.into_plan(env_vars, runtime)?;
                 let mut server = super::serve(plan, *build).pool(pool).bind(address);
                 server.app_server = true;
                 if let Some(selection) = trace_selection {

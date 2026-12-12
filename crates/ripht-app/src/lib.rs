@@ -6,7 +6,7 @@ mod composer;
 mod config;
 mod descriptor;
 mod entrypoint;
-mod environment;
+mod env_vars;
 mod error;
 mod fingerprint;
 mod plan;
@@ -27,11 +27,10 @@ pub use descriptor::ProjectDescriptor;
 pub use entrypoint::{
     ConsoleEntrypoint, EntrypointPolicy, Entrypoints, WebEntrypoint, discover_entrypoints,
 };
-pub use environment::{
-    DotenvFile, DuplicateKeyPolicy, Environment, EnvironmentBuildError, EnvironmentBuilder,
-    EnvironmentEntry, EnvironmentInputError, EnvironmentIssue, EnvironmentIssueKind,
-    EnvironmentIssueSeverity, EnvironmentKey, EnvironmentPattern, EnvironmentSelection,
-    EnvironmentSource, EnvironmentSourceSite, EnvironmentValue, EnvironmentView, VarError,
+pub use env_vars::{
+    DotenvFile, DuplicateKeyPolicy, EnvVar, EnvVarInputError, EnvVarIssue, EnvVarIssueKind,
+    EnvVarIssueSeverity, EnvVarKey, EnvVarPattern, EnvVarSelection, EnvVarSource, EnvVarValue,
+    EnvVars, EnvVarsBuildError, EnvVarsBuilder, EnvVarsView, VarError,
 };
 pub use error::DiscoveryError;
 pub use fingerprint::DiscoveryFingerprint;
@@ -86,8 +85,8 @@ impl App {
     }
 
     /// Moves the discovered project into an immutable application plan.
-    pub fn into_plan(self, environment: Environment, runtime: RuntimeIdentity) -> ApplicationPlan {
-        ApplicationPlan::new(self.descriptor, environment, runtime)
+    pub fn into_plan(self, env_vars: EnvVars, runtime: RuntimeIdentity) -> ApplicationPlan {
+        ApplicationPlan::new(self.descriptor, env_vars, runtime)
     }
 }
 

@@ -141,11 +141,11 @@ fn child_main(args: &[String]) -> Result<(), Box<dyn Error>> {
         io::stdout().flush()?;
     }
     let ini = std::env::current_dir()?.join("php.ini");
-    let environment = ripht::Environment::builder()
+    let env_vars = ripht::EnvVars::builder()
         .values("application", [("APP_ENV", "production")])
         .values("ini", [("PHPRC", ini)])
         .build()?;
-    let app = ripht::App::discover("app")?.environment(environment);
+    let app = ripht::App::discover("app")?.env_vars(env_vars);
     #[cfg(feature = "native-functions")]
     let app = {
         let parameter = if args[4] == "mismatch" && ripht::advanced::serve::is_worker_process() {

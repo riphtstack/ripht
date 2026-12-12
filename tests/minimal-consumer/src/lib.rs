@@ -48,20 +48,20 @@ pub fn accepts_source_policy(
 }
 
 #[cfg(feature = "env")]
-/// Accepts immutable environment values without naming the implementation crate.
-pub fn accepts_environment(
-    _: ripht::Environment,
-    _: ripht::environment::EnvironmentEntry,
-    _: ripht::environment::EnvironmentIssue,
+/// Accepts immutable environment variables without naming the implementation crate.
+pub fn accepts_env_vars(
+    _: ripht::EnvVars,
+    _: ripht::env_vars::EnvVar,
+    _: ripht::env_vars::EnvVarIssue,
 ) {
 }
 
 #[cfg(feature = "env")]
-/// Accepts caller-owned environment resolution and selection controls.
-pub fn accepts_environment_controls(
-    _: ripht::advanced::environment::EnvironmentBuilder,
-    _: ripht::advanced::environment::EnvironmentSelection,
-    _: ripht::advanced::environment::Redactor,
+/// Accepts caller-owned environment-variable resolution and selection controls.
+pub fn accepts_env_var_controls(
+    _: ripht::advanced::env_vars::EnvVarsBuilder,
+    _: ripht::advanced::env_vars::EnvVarSelection,
+    _: ripht::advanced::env_vars::Redactor,
 ) {
 }
 

@@ -5,7 +5,7 @@ use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::Path;
 use std::time::Duration;
 
-use ripht::Environment;
+use ripht::EnvVars;
 use ripht::app::RuntimeIdentity;
 use ripht::{App, PhpBuild, TraceSelection};
 use tempfile::TempDir;
@@ -37,7 +37,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
     let runtime = RuntimeIdentity::new(PHP_VERSION, fingerprint)?;
     let application = ripht::advanced::app::plan(
         App::discover(&application_root)?,
-        Environment::builder().build()?,
+        EnvVars::builder().build()?,
         runtime,
     )?;
     let server = ripht::advanced::serve::serve(application, bundle)
