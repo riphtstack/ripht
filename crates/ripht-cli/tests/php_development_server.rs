@@ -383,9 +383,17 @@ fn a_router_runs_first_and_declines_to_the_file_or_script() {
 fn a_signal_ends_the_server_as_it_ends_php() {
     let directory = fixture();
     let cwd = directory.path();
+    // php prints its banner before it installs its SIGINT handler; a served
+    // request proves the handler is in place.
+    let serving = |server: Server| {
+        server.request("GET", "/");
+        server
+    };
     for signal in [libc::SIGINT, libc::SIGTERM] {
-        let (_, stock) = Server::start(stock_php(), &["-t", "root"], None, cwd).stop_by(signal);
-        let (_, ripht) = Server::start(ripht(), &["run", "-t", "root"], None, cwd).stop_by(signal);
+        let stock = serving(Server::start(stock_php(), &["-t", "root"], None, cwd));
+        let (_, stock) = stock.stop_by(signal);
+        let ripht = serving(Server::start(ripht(), &["run", "-t", "root"], None, cwd));
+        let (_, ripht) = ripht.stop_by(signal);
         assert_eq!(
             (ripht.code(), ripht.signal()),
             (stock.code(), stock.signal()),
