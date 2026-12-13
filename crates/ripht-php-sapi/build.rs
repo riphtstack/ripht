@@ -11,7 +11,7 @@
 //! - `include/php/` (PHP headers for FFI validation)
 //!
 //! macOS derives linker inputs from the prefix's own `bin/php-config` when no
-//! plan is staged. Linux and Windows require a staged schema-5 link plan.
+//! plan is staged. Linux and Windows require a staged link plan.
 //! Windows supports the MSVC target environment only, built with
 //! `-C target-feature=+crt-static`.
 //!

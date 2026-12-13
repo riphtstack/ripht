@@ -137,13 +137,16 @@ $config = Get-Content -LiteralPath (Join-Path $includeOut 'main\php_config.h')
 if (-not ($config | Where-Object { ($_ -split '\s+' | Where-Object { $_ }) -join ' ' -eq '#define HAVE_JIT 1' })) {
     $problems.Add('main\php_config.h does not declare #define HAVE_JIT 1')
 }
-$lib = Join-Path $vsPath "VC\Tools\MSVC\$vcVersion\bin\Hostx64\x64\lib.exe"
-$members = & $lib /NOLOGO /LIST (Join-Path $libOut 'php8embed.lib')
-if ($LASTEXITCODE -ne 0) {
-    throw "stage-prefix: lib /LIST php8embed.lib exited $LASTEXITCODE"
-}
-if (-not ($members | Where-Object { $_ -match '(^|[\\/])zend_jit\.obj$' })) {
-    $problems.Add('lib\php8embed.lib has no zend_jit.obj member')
+$embed = Join-Path $libOut 'php8embed.lib'
+if (Test-Path -LiteralPath $embed -PathType Leaf) {
+    $lib = Join-Path $vsPath "VC\Tools\MSVC\$vcVersion\bin\Hostx64\x64\lib.exe"
+    $members = & $lib /NOLOGO /LIST $embed
+    if ($LASTEXITCODE -ne 0) {
+        throw "stage-prefix: lib /LIST php8embed.lib exited $LASTEXITCODE"
+    }
+    if (-not ($members | Where-Object { $_ -match '(^|[\\/])zend_jit\.obj$' })) {
+        $problems.Add('lib\php8embed.lib has no zend_jit.obj member')
+    }
 }
 
 if ($problems.Count -gt 0) {

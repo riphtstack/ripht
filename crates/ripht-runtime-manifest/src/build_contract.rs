@@ -497,6 +497,9 @@ pub enum PrefixValidationError {
     MissingHeaders,
     /// Headers from [`WINDOWS_REQUIRED_PHP_HEADERS`] are absent.
     MissingWindowsHeaders(Vec<&'static str>),
+    /// Neither Windows configuration header is present, so thread safety
+    /// cannot be read.
+    MissingWindowsConfigHeader,
     /// The prefix's PHP is unsupported, unpatched, or thread-safe.
     PhpRelease(PrefixReleaseError),
     /// A [`PHP_VERSION_ENV`] selector named a prefix holding another branch.
@@ -541,6 +544,11 @@ impl std::fmt::Display for PrefixValidationError {
                 formatter,
                 "RIPHT_STATIC_PHP_HEADERS_MISSING: the Windows prefix is missing include/php/{}",
                 headers.join(", include/php/")
+            ),
+            Self::MissingWindowsConfigHeader => write!(
+                formatter,
+                "RIPHT_STATIC_PHP_HEADERS_MISSING: the Windows prefix has neither include/php/{}",
+                WINDOWS_CONFIG_HEADERS.join(" nor include/php/")
             ),
             Self::PhpRelease(error) => error.fmt(formatter),
             Self::BranchMismatch { selected, found } => write!(
@@ -753,21 +761,29 @@ fn validate_php_prefix_result(
             derive_link_plan(prefix, target_os, target_arch, target_env, &mut *query_libs)?
         }
         LinkPlanInput::Staged(plan) => {
-            if let Ok(bytes) = fs::read(plan.path())
-                && let Ok(LinkPlanSchema::Older(found) | LinkPlanSchema::Newer(found)) =
-                    link_plan_schema(&bytes)
+            let invalid = |detail| PrefixValidationError::InvalidLinkPlan {
+                path: plan.path().to_path_buf(),
+                detail,
+            };
+            let bytes = fs::read(plan.path())
+                .map_err(|error| invalid(format!("read {}: {error}", plan.path().display())))?;
+            if let Ok(LinkPlanSchema::Older(found) | LinkPlanSchema::Newer(found)) =
+                link_plan_schema(&bytes)
             {
                 return Err(PrefixValidationError::UnsupportedLinkPlanSchema {
                     path: plan.path().to_path_buf(),
                     found,
                 });
             }
-            cargo_plan(target_os, target_arch, target_env, prefix, plan.path()).map_err(
-                |detail| PrefixValidationError::InvalidLinkPlan {
-                    path: plan.path().to_path_buf(),
-                    detail,
-                },
-            )?
+            cargo_plan_from_bytes(
+                target_os,
+                target_arch,
+                target_env,
+                prefix,
+                &bytes,
+                &plan.path().display().to_string(),
+            )
+            .map_err(invalid)?
         }
     };
 
@@ -852,9 +868,7 @@ fn validate_windows_prefix(prefix: &Path) -> Result<(), PrefixValidationError> {
         .into_iter()
         .any(|header| regular_file(&include_dir.join(header)))
     {
-        return Err(PrefixValidationError::MissingWindowsHeaders(
-            WINDOWS_CONFIG_HEADERS.to_vec(),
-        ));
+        return Err(PrefixValidationError::MissingWindowsConfigHeader);
     }
 
     Ok(())
@@ -1319,8 +1333,8 @@ fn schema_message(label: &str, found: u32) -> String {
     if found < LINK_PLAN_SCHEMA_VERSION {
         format!(
             "RIPHT_LINK_PLAN_OUTDATED: {label} was staged by an older Ripht (link plan schema \
-             {found}; this Ripht reads schema {LINK_PLAN_SCHEMA_VERSION}); stage the prefix again \
-             with this Ripht"
+             {found}; this Ripht reads schema {LINK_PLAN_SCHEMA_VERSION}); rebuild or download the \
+             prefix with this Ripht"
         )
     } else {
         format!(

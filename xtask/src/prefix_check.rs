@@ -100,7 +100,8 @@ fn problems(artifact: &Path, tools: &ToolOutput) -> DynResult<Vec<String>> {
         }
     }
 
-    let config = fs::read_to_string(artifact.join(PHP_CONFIG_HEADER)).unwrap_or_default();
+    let config = fs::read_to_string(artifact.join(PHP_CONFIG_HEADER))
+        .map_err(|error| io::Error::other(format!("{PHP_CONFIG_HEADER}: {error}")))?;
     if !config
         .lines()
         .any(|line| line.split_whitespace().eq(["#define", "HAVE_JIT", "1"]))

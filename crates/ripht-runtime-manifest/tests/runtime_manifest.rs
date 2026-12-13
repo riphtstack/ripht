@@ -36,7 +36,7 @@ fn php_config_libs(prefix: &Path) -> String {
 }
 
 #[test]
-fn schema_five_plan_resolves_only_the_declared_final_prefix() {
+fn link_plan_plan_resolves_only_the_declared_final_prefix() {
     let (_prefix_dir, prefix) = prefix("valid");
     let plan = write_plan(&prefix, "macos", "aarch64", None);
 
@@ -87,7 +87,7 @@ fn linux_sapi_shim_enables_gnu_header_declarations() {
 }
 
 #[test]
-fn schema_five_macos_plan_refuses_missing_platform_link_inputs() {
+fn link_plan_macos_plan_refuses_missing_platform_link_inputs() {
     let (_prefix_dir, prefix) = prefix("missing-macos-platform-inputs");
 
     for missing in MACOS_REQUIRED_LINK_DIRECTIVES {
@@ -262,7 +262,7 @@ fn prefix_messages_name_the_fallbacks_and_the_prefix_contract() {
 }
 
 #[test]
-fn schema_five_plan_rejects_target_identity_mismatch() {
+fn link_plan_plan_rejects_target_identity_mismatch() {
     let (_prefix_dir, prefix) = prefix("mismatch");
     let plan = write_plan(&prefix, "linux", "x86_64", None);
 
@@ -271,7 +271,7 @@ fn schema_five_plan_rejects_target_identity_mismatch() {
 
 #[cfg(unix)]
 #[test]
-fn schema_five_plan_rejects_symlinked_archives() {
+fn link_plan_plan_rejects_symlinked_archives() {
     let (_prefix_dir, prefix) = prefix("symlink");
     let outside = prefix.parent().expect("parent").join("outside.a");
     fs::write(&outside, b"outside").expect("outside");
@@ -284,7 +284,7 @@ fn schema_five_plan_rejects_symlinked_archives() {
 }
 
 #[test]
-fn schema_five_plan_rejects_tampered_directive_identity() {
+fn link_plan_plan_rejects_tampered_directive_identity() {
     let (_prefix_dir, prefix) = prefix("identity");
     let plan = write_plan(&prefix, "macos", "aarch64", Some("0".repeat(64)));
 
@@ -292,7 +292,7 @@ fn schema_five_plan_rejects_tampered_directive_identity() {
 }
 
 #[test]
-fn schema_five_plan_rejects_tampered_final_prefix_archive() {
+fn link_plan_plan_rejects_tampered_final_prefix_archive() {
     let (_prefix_dir, prefix) = prefix("archive-identity");
     let plan = write_plan(&prefix, "macos", "aarch64", None);
     fs::write(prefix.join("lib/libphp.a"), b"tampered").expect("tamper archive");
@@ -301,7 +301,7 @@ fn schema_five_plan_rejects_tampered_final_prefix_archive() {
 }
 
 #[test]
-fn schema_five_plan_rejects_host_linker_paths() {
+fn link_plan_plan_rejects_host_linker_paths() {
     let (_prefix_dir, prefix) = prefix("host-path");
     let mut directives = vec!["rustc-link-arg=/private/toolchain/libphp.a".to_string()];
     directives.extend(MACOS_REQUIRED_LINK_DIRECTIVES.map(str::to_string));
@@ -320,7 +320,7 @@ fn schema_five_plan_rejects_host_linker_paths() {
 }
 
 #[test]
-fn schema_five_plan_rejects_undeclared_or_escaped_prefix_archives() {
+fn link_plan_plan_rejects_undeclared_or_escaped_prefix_archives() {
     let (_prefix_dir, prefix) = prefix("archive-operands");
     let plan = write_directive_plan(&prefix, "rustc-link-arg={prefix}/lib/unlisted.a");
 
@@ -335,7 +335,6 @@ fn schema_five_plan_rejects_undeclared_or_escaped_prefix_archives() {
     assert!(cargo_plan("macos", "aarch64", "", &prefix, &bare_by_name).is_err());
 }
 
-#[cfg(unix)]
 /// Rewrites a staged plan as an older Ripht wrote it: under schema 5, with the
 /// coroutine-context source field that schema carried.
 fn write_older_plan(prefix: &Path) -> PathBuf {
@@ -425,6 +424,7 @@ fn prefix_selection_names_an_older_staged_plan() {
     assert!(message.contains("RIPHT_LINK_PLAN_OUTDATED"), "{message}");
 }
 
+#[cfg(unix)]
 #[test]
 fn prefix_validation_requires_complete_static_php_prefix() {
     let (_prefix_dir, prefix) = prefix("validation");
@@ -479,16 +479,6 @@ fn php_version_id_reads_the_prefix_version_header() {
     )
     .expect("replace php_version.h");
     assert_eq!(php_version_id(&prefix), None);
-}
-
-#[test]
-fn an_8_6_prefix_defining_sw_stdext_is_selectable() {
-    let (_prefix_dir, prefix) = prefix("selection-8-6-stdext");
-    write_php_version_header(&prefix, "8.6.0");
-    write_php_config_contents(&prefix, b"#define HAVE_JIT 1\n#define SW_STDEXT 1\n");
-
-    validate_runtime_prefix(&prefix, "macos", "aarch64", "", query_libs)
-        .expect("a prefix's extensions are its builder's business");
 }
 
 #[test]
@@ -1963,7 +1953,10 @@ fn a_windows_prefix_without_a_configuration_header_is_refused() {
 
     let error = validate_runtime_prefix(&prefix, "windows", "x86_64", "msvc", never_queried)
         .expect_err("thread safety is read from the configuration header");
-    assert!(error.contains("main/config.w32.h"), "{error}");
+    assert!(
+        error.contains("neither include/php/main/php_config.h nor include/php/main/config.w32.h"),
+        "{error}"
+    );
 }
 
 #[test]

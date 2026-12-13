@@ -1,4 +1,4 @@
-//! Writes the staged schema-5 link plan for a Windows static PHP prefix.
+//! Writes the staged link plan for a Windows static PHP prefix.
 //!
 //! ```text
 //! cargo run -p ripht-runtime-manifest --example windows_link_plan -- <prefix> <spc-libs-file>
