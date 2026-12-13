@@ -8,4 +8,4 @@ if ($input === false) {
 }
 
 $greeting = 'Hello, ' . trim($input);
-echo in_array('--loud', $argv, true) ? strtoupper($greeting) : $greeting, "\n";
+echo in_array('--loud', $argv, strict: true) ? strtoupper($greeting) : $greeting, "\n";

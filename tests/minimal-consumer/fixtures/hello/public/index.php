@@ -11,11 +11,11 @@ if ($environment !== false) {
 
 function greet(string $name): string
 {
-    return json_encode(['hello' => $name], JSON_THROW_ON_ERROR);
+    return json_encode(['hello' => $name], flags: JSON_THROW_ON_ERROR);
 }
 
 $name = $_GET['name'] ?? 'world';
-if (isset($_GET['title'])) {
+if (isset($_GET['title']) && function_exists('slugify')) {
     $name = slugify($_GET['title']);
 }
 
