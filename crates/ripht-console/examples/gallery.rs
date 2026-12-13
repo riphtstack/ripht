@@ -63,7 +63,11 @@ fn gallery() -> Vec<Element> {
                 Column::aligned_end("size"),
             ],
             rows: vec![
-                vec![Text::new("swoole"), Text::new("6.0.2"), Text::new("2.1M")],
+                vec![
+                    Text::new("igbinary"),
+                    Text::new("3.2.16"),
+                    Text::new("0.3M"),
+                ],
                 vec![
                     Text::new("pdo_mysql"),
                     Text::new("8.5.12"),

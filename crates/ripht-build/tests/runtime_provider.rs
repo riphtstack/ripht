@@ -126,7 +126,7 @@ fn recipe(target: RuntimeTargetTriple) -> RuntimeRecipe {
         "8.5.13",
         target,
         ExtensionInputs {
-            baseline: vec!["swoole".into(), "opcache".into()],
+            baseline: vec!["igbinary".into(), "opcache".into()],
             composer_required: vec!["ext-curl".into()],
             explicit_additions: vec![],
         }
@@ -233,8 +233,8 @@ fn plan_is_deterministic_and_never_builds_a_shell_command() {
             "clean-build: true\n",
             "extensions:\n",
             "  - \"curl\"\n",
+            "  - \"igbinary\"\n",
             "  - \"opcache\"\n",
-            "  - \"swoole\"\n",
             "packages:\n",
             "  - \"libjpeg\"\n",
             "sapi:\n",

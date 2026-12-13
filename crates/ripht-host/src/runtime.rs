@@ -2499,18 +2499,18 @@ mod tests {
             )
             .expect("identity")
         };
-        let base = identity("a".repeat(64).as_str(), "8.5.9", &["curl", "swoole"]);
+        let base = identity("a".repeat(64).as_str(), "8.5.9", &["curl", "igbinary"]);
 
         let fingerprint_differs = describe_runtime_mismatch(
             &base,
-            &identity("b".repeat(64).as_str(), "8.5.9", &["curl", "swoole"]),
+            &identity("b".repeat(64).as_str(), "8.5.9", &["curl", "igbinary"]),
         );
         assert!(fingerprint_differs.contains("expected fingerprint"));
 
         // Identical fingerprints: only the version or the extension set differs.
         let version_differs = describe_runtime_mismatch(
             &base,
-            &identity("a".repeat(64).as_str(), "8.5.7", &["curl", "swoole"]),
+            &identity("a".repeat(64).as_str(), "8.5.7", &["curl", "igbinary"]),
         );
         assert!(version_differs.contains("PHP version differs"));
         assert!(version_differs.contains("8.5.7"));
@@ -2520,7 +2520,7 @@ mod tests {
             &identity("a".repeat(64).as_str(), "8.5.9", &["curl"]),
         );
         assert!(extensions_differ.contains("extensions differ"));
-        assert!(extensions_differ.contains("swoole"));
+        assert!(extensions_differ.contains("igbinary"));
     }
 
     #[test]

@@ -270,14 +270,14 @@ fn run_onboarding(ripht: &Path, runtime: &Path, home: &Path, pin: &str) -> DynRe
         &entry,
         r#"<?php
 $opcache = opcache_get_status(false);
-$jit_off = $opcache === false
-    ? isset($_SERVER['REQUEST_METHOD'])
-    : ($opcache['jit']['enabled'] ?? null) === false;
-echo 'ripht-ready|', PHP_VERSION, '|', (int) extension_loaded('swoole'), '|', (int) $jit_off;
+$served = isset($_SERVER['REQUEST_METHOD']);
+$jit_compiled = $opcache === false ? $served : isset($opcache['jit']);
+$jit_off = $opcache === false ? $served : ($opcache['jit']['enabled'] ?? null) === false;
+echo 'ripht-ready|', PHP_VERSION, '|', (int) $jit_compiled, '|', (int) $jit_off;
 "#,
     )?;
 
-    let expected = format!("ripht-ready|{pin}|{}|1", u8::from(php_branch(pin) == "8.5"));
+    let expected = format!("ripht-ready|{pin}|1|1");
     expect(
         stdout(
             clean_cli(ripht, home)

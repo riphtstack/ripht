@@ -423,15 +423,15 @@ fn built(names: &[&str]) -> BuiltExtensions {
 fn an_ordered_set_of_extension_names_answers_lookups_by_str() {
     use std::collections::{BTreeMap, BTreeSet};
 
-    let names = ["curl", "mbstring", "swoole"]
+    let names = ["curl", "igbinary", "mbstring"]
         .into_iter()
         .map(name)
         .collect::<BTreeSet<_>>();
 
-    assert!(names.contains("swoole"));
+    assert!(names.contains("igbinary"));
     assert!(names.contains("curl"));
     assert!(!names.contains("redis"));
-    assert!(!names.contains("Swoole"));
+    assert!(!names.contains("Igbinary"));
     assert_eq!(
         names.get("mbstring").map(PhpExtensionName::as_str),
         Some("mbstring")
@@ -440,10 +440,10 @@ fn an_ordered_set_of_extension_names_answers_lookups_by_str() {
     let versions = names
         .iter()
         .cloned()
-        .zip(["8.5.12", "8.5.12", "6.0.0"])
+        .zip(["8.5.12", "3.2.16", "8.5.12"])
         .collect::<BTreeMap<_, _>>();
 
-    assert_eq!(versions.get("swoole"), Some(&"6.0.0"));
+    assert_eq!(versions.get("igbinary"), Some(&"3.2.16"));
     assert_eq!(versions.get("redis"), None);
 }
 
@@ -498,17 +498,17 @@ fn dependency_sorts_after_every_requesting_source() {
 #[test]
 fn built_extensions_serialize_provenance_origin_version_and_artifact() {
     let extensions = BuiltExtensions::new([
-        BuiltExtension::third_party(
-            name("swoole"),
-            [ExtensionSource::Explicit],
-            Some("6.0.2".to_string()),
-            ExtensionArtifact::new(DIGEST, "https://example.com/swoole.tgz").unwrap(),
-        )
-        .unwrap(),
         BuiltExtension::builtin(
             name("libxml"),
             [ExtensionSource::Dependency],
             Some("8.5.0".to_string()),
+        )
+        .unwrap(),
+        BuiltExtension::third_party(
+            name("igbinary"),
+            [ExtensionSource::Explicit],
+            Some("3.2.16".to_string()),
+            ExtensionArtifact::new(DIGEST, "https://example.com/igbinary-3.2.16.tgz").unwrap(),
         )
         .unwrap(),
     ])
@@ -517,21 +517,21 @@ fn built_extensions_serialize_provenance_origin_version_and_artifact() {
     assert_eq!(
         serde_json::to_string(&extensions).unwrap(),
         concat!(
-            r#"[{"name":"libxml","sources":["dependency"],"origin":"builtin","#,
-            r#""version":"8.5.0","artifact":null},"#,
-            r#"{"name":"swoole","sources":["explicit"],"origin":"third_party","#,
-            r#""version":"6.0.2","artifact":{"sha256":"306c6ca7407560340797866e077e053627ad409277d1b9da58106fce4cf717cb","#,
-            r#""location":"https://example.com/swoole.tgz"}}]"#,
+            r#"[{"name":"igbinary","sources":["explicit"],"origin":"third_party","#,
+            r#""version":"3.2.16","artifact":{"sha256":"306c6ca7407560340797866e077e053627ad409277d1b9da58106fce4cf717cb","#,
+            r#""location":"https://example.com/igbinary-3.2.16.tgz"}},"#,
+            r#"{"name":"libxml","sources":["dependency"],"origin":"builtin","#,
+            r#""version":"8.5.0","artifact":null}]"#,
         )
     );
-    assert_eq!(extensions.as_slice()[0].origin(), ExtensionOrigin::Builtin);
     assert_eq!(
-        extensions.as_slice()[1].origin(),
+        extensions.as_slice()[0].origin(),
         ExtensionOrigin::ThirdParty
     );
+    assert_eq!(extensions.as_slice()[1].origin(), ExtensionOrigin::Builtin);
     assert_eq!(
-        extensions.as_slice()[1].artifact().unwrap().location(),
-        "https://example.com/swoole.tgz"
+        extensions.as_slice()[0].artifact().unwrap().location(),
+        "https://example.com/igbinary-3.2.16.tgz"
     );
     assert_eq!(
         serde_json::from_str::<BuiltExtensions>(&serde_json::to_string(&extensions).unwrap())

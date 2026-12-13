@@ -67,8 +67,8 @@ fn craft_stages_a_source_given_as_name_and_path() {
     use sha2::{Digest, Sha256};
 
     let root = tempdir().unwrap();
-    let archive = root.path().join("swoole.tar.gz");
-    std::fs::write(&archive, b"swoole").unwrap();
+    let archive = root.path().join("igbinary.tar.gz");
+    std::fs::write(&archive, b"igbinary").unwrap();
     let json = RuntimeRecipe::builder(
         "8.5.13",
         RuntimeTargetTriple::new("aarch64-apple-darwin").unwrap(),
@@ -76,9 +76,9 @@ fn craft_stages_a_source_given_as_name_and_path() {
     )
     .sapi(BuildSapi::Embed)
     .source_override(
-        "ext-swoole",
-        "https://example.com/swoole.tar.gz",
-        format!("{:x}", Sha256::digest(b"swoole")),
+        "ext-igbinary",
+        "https://example.com/igbinary.tar.gz",
+        format!("{:x}", Sha256::digest(b"igbinary")),
     )
     .unwrap()
     .build()
@@ -101,7 +101,7 @@ fn craft_stages_a_source_given_as_name_and_path() {
             .unwrap()
     };
 
-    let output = craft(&format!("ext-swoole={}", archive.display()));
+    let output = craft(&format!("ext-igbinary={}", archive.display()));
     assert!(
         output.status.success(),
         "{}",
@@ -110,10 +110,10 @@ fn craft_stages_a_source_given_as_name_and_path() {
     assert!(
         String::from_utf8(output.stdout)
             .unwrap()
-            .contains("ext-swoole:file://")
+            .contains("ext-igbinary:file://")
     );
 
-    for malformed in ["ext-swoole", "=path", "ext-swoole="] {
+    for malformed in ["ext-igbinary", "=path", "ext-igbinary="] {
         let output = craft(malformed);
         assert!(!output.status.success(), "{malformed}");
         assert!(

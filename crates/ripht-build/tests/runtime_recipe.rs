@@ -8,7 +8,7 @@ fn recipe() -> RuntimeRecipe {
         "8.5.13",
         RuntimeTargetTriple::new("aarch64-apple-darwin").unwrap(),
         ExtensionInputs {
-            baseline: vec!["swoole".to_string(), "pdo_mysql".to_string()],
+            baseline: vec!["igbinary".to_string(), "pdo_mysql".to_string()],
             composer_required: vec!["ext-curl".to_string()],
             explicit_additions: vec!["redis".to_string()],
         }
@@ -87,6 +87,12 @@ fn recipe_is_canonical_and_has_a_stable_identity() {
       ]
     },
     {
+      "name": "igbinary",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
       "name": "pdo_mysql",
       "sources": [
         "baseline"
@@ -96,12 +102,6 @@ fn recipe_is_canonical_and_has_a_stable_identity() {
       "name": "redis",
       "sources": [
         "explicit"
-      ]
-    },
-    {
-      "name": "swoole",
-      "sources": [
-        "baseline"
       ]
     }
   ],
@@ -124,7 +124,7 @@ fn recipe_is_canonical_and_has_a_stable_identity() {
     assert_eq!(first.to_json().unwrap(), expected);
     assert_eq!(
         first.sha256().unwrap(),
-        "40d0f1eb465563ccb92142489a21d6ad19745ef081d05a6f52eea02dfdd97dde",
+        "64f095e945c14e63881d9de17322282cc59d24d61671f8776250a04204222a4a",
     );
 }
 

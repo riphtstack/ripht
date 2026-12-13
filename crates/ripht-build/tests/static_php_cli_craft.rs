@@ -35,29 +35,29 @@ fn a_recipe_without_overrides_renders_its_pinned_release() {
 #[test]
 fn an_override_is_staged_verified_and_named_by_its_staged_path() {
     let sources = tempdir().unwrap();
-    let archive = sources.path().join("swoole.tar.gz");
-    fs::write(&archive, b"swoole source").unwrap();
-    let digest = format!("{:x}", Sha256::digest(b"swoole source"));
+    let archive = sources.path().join("igbinary.tar.gz");
+    fs::write(&archive, b"igbinary source").unwrap();
+    let digest = format!("{:x}", Sha256::digest(b"igbinary source"));
     let recipe = builder()
         .source_override(
-            "swoole",
-            "https://codeload.github.com/swoole/swoole-src/tar.gz/abc.tar.gz",
+            "igbinary",
+            "https://codeload.github.com/igbinary/igbinary/tar.gz/abc.tar.gz",
             digest,
         )
         .unwrap()
         .build()
         .unwrap();
     let staging = tempdir().unwrap();
-    let archives = BTreeMap::from([("swoole".to_string(), archive.clone())]);
+    let archives = BTreeMap::from([("igbinary".to_string(), archive.clone())]);
 
     let craft = render_static_php_cli_craft(&recipe, &archives, staging.path()).unwrap();
     let staged = fs::canonicalize(staging.path())
         .unwrap()
-        .join("swoole.tar.gz");
-    assert_eq!(fs::read(&staged).unwrap(), b"swoole source");
+        .join("igbinary.tar.gz");
+    assert_eq!(fs::read(&staged).unwrap(), b"igbinary source");
     assert!(
         craft.contains(&format!(
-            "  custom-url:\n    - \"swoole:file://{}\"",
+            "  custom-url:\n    - \"igbinary:file://{}\"",
             staged.display()
         )),
         "{craft}"
@@ -74,7 +74,7 @@ fn an_override_is_staged_verified_and_named_by_its_staged_path() {
         Err(ProviderPlanError::MissingSourceArchive { .. })
     ));
     let stray = BTreeMap::from([
-        ("swoole".to_string(), archive),
+        ("igbinary".to_string(), archive),
         ("redis".to_string(), PathBuf::from("/nonexistent")),
     ]);
     assert!(matches!(

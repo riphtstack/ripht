@@ -40,7 +40,7 @@ fn recipe(php_version: &str) -> RuntimeRecipe {
         php_version,
         RuntimeTargetTriple::new("aarch64-apple-darwin").unwrap(),
         ExtensionInputs {
-            baseline: vec!["swoole".into()],
+            baseline: vec!["igbinary".into()],
             composer_required: vec!["ext-curl".into()],
             explicit_additions: vec![],
         }
@@ -179,7 +179,7 @@ fn lock_records_exact_source_decisions_in_canonical_order() {
             "      \"artifact\": null\n",
             "    }},\n",
             "    {{\n",
-            "      \"name\": \"swoole\",\n",
+            "      \"name\": \"igbinary\",\n",
             "      \"sources\": [\n",
             "        \"baseline\"\n",
             "      ],\n",
@@ -526,14 +526,14 @@ fn lock_records_and_validates_the_provider_extension_closure() {
         )
         .unwrap(),
         BuiltExtension::builtin(
-            extension_name("implicit_dependency"),
-            [ExtensionSource::Dependency],
+            extension_name("igbinary"),
+            [ExtensionSource::Baseline],
             Some("8.5.13".to_string()),
         )
         .unwrap(),
         BuiltExtension::builtin(
-            extension_name("swoole"),
-            [ExtensionSource::Baseline],
+            extension_name("implicit_dependency"),
+            [ExtensionSource::Dependency],
             Some("8.5.13".to_string()),
         )
         .unwrap(),
@@ -554,7 +554,7 @@ fn lock_records_and_validates_the_provider_extension_closure() {
             .iter()
             .map(|extension| extension.name().as_str())
             .collect::<Vec<_>>(),
-        vec!["curl", "implicit_dependency", "swoole"]
+        vec!["curl", "igbinary", "implicit_dependency"]
     );
     assert_eq!(
         RuntimeBuildLock::from_json(&build_lock.to_json().unwrap()).unwrap(),
@@ -585,7 +585,7 @@ fn lock_records_and_validates_the_provider_extension_closure() {
     ));
 
     let incomplete = BuiltExtensions::new([BuiltExtension::builtin(
-        extension_name("swoole"),
+        extension_name("igbinary"),
         [ExtensionSource::Baseline],
         None,
     )

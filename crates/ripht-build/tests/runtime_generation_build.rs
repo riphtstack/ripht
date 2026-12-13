@@ -56,7 +56,7 @@ type BuildError = RuntimeBuildError<io::Error>;
 fn a_relocated_prefix_artifact_builds_the_same_unselected_generation() {
     let fixture = Fixture::new();
     fixture.set_worker(
-        ripht_worker_script(PHP_VERSION, &["swoole", "ripht"], &["Zend OPcache"]).as_bytes(),
+        ripht_worker_script(PHP_VERSION, &["igbinary", "ripht"], &["Zend OPcache"]).as_bytes(),
     );
     let store = fixture.store();
     let existing = fixture.build_into(&store, None).unwrap();
@@ -98,11 +98,11 @@ fn a_staged_worker_mismatch_preserves_the_selected_generation() {
     let artifact = fixture.prefix_artifact();
 
     for (version, modules, zend_modules, message) in [
-        (PHP_VERSION, &["ripht"][..], &[][..], "swoole"),
-        ("8.5.99", &["swoole", "ripht"][..], &[][..], "8.5.99"),
+        (PHP_VERSION, &["ripht"][..], &[][..], "igbinary"),
+        ("8.5.99", &["igbinary", "ripht"][..], &[][..], "8.5.99"),
         (
             PHP_VERSION,
-            &["swoole", "ripht"][..],
+            &["igbinary", "ripht"][..],
             &["Trace Module"][..],
             "trace module",
         ),
@@ -133,7 +133,7 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        Self::with_extensions(&["swoole"], &["swoole"])
+        Self::with_extensions(&["igbinary"], &["igbinary"])
     }
 
     /// A fixture whose recipe requests `baseline` and whose staged `bin/php`
@@ -378,7 +378,7 @@ fn gated_php_script(started: &Path, release: &Path) -> String {
         "#!/bin/sh\n: > '{}'\nwhile [ ! -e '{}' ]; do /bin/sleep 0.05; done\nprintf '%s' '{}'\n",
         started.display(),
         release.display(),
-        probe_json(&["swoole"]),
+        probe_json(&["igbinary"]),
     )
 }
 
@@ -425,7 +425,7 @@ fn write_provider_output(workspace: &Path) {
             },
             "packages": [
                 {"name": "php", "type": "target", "artifact": "php-src"},
-                {"name": "ext-swoole", "type": "php-extension", "artifact": null}
+                {"name": "ext-igbinary", "type": "php-extension", "artifact": null}
             ],
             "targets": {
                 "php": {
@@ -433,8 +433,8 @@ fn write_provider_output(workspace: &Path) {
                     "thread-safety": "nts",
                     "sapis": ["cli", "embed"],
                     "extensions": {
-                        "all": ["swoole"],
-                        "static": ["swoole"],
+                        "all": ["igbinary"],
+                        "static": ["igbinary"],
                         "shared": []
                     }
                 }
@@ -714,7 +714,7 @@ fn the_profile_records_the_worker_the_lock_and_the_typed_extension_records() {
         profile
             .extensions()
             .iter()
-            .any(|extension| extension.name().as_str() == "swoole")
+            .any(|extension| extension.name().as_str() == "igbinary")
     );
     assert_eq!(
         profile.provenance().provider_version(),
@@ -959,7 +959,7 @@ fn tampered_provider_output_is_refused() {
 
 #[test]
 fn provider_output_that_lacks_a_recipe_extension_is_refused() {
-    let fixture = Fixture::with_extensions(&["swoole", "mbstring"], &["swoole"]);
+    let fixture = Fixture::with_extensions(&["igbinary", "mbstring"], &["igbinary"]);
 
     assert_assembly_refused(&fixture, |error| {
         matches!(error, RuntimeAssemblyError::ProviderOutput(_))
@@ -983,7 +983,7 @@ fn provider_output_from_another_provider_release_is_refused() {
 
 #[test]
 fn a_prefix_that_loads_an_unlisted_extension_is_refused() {
-    let fixture = Fixture::with_extensions(&["swoole"], &["swoole", "bcmath"]);
+    let fixture = Fixture::with_extensions(&["igbinary"], &["igbinary", "bcmath"]);
 
     assert_assembly_refused(&fixture, |error| {
         matches!(
@@ -997,14 +997,14 @@ fn a_prefix_that_loads_an_unlisted_extension_is_refused() {
 
 #[test]
 fn a_prefix_that_omits_a_listed_extension_is_refused() {
-    let fixture = Fixture::with_extensions(&["swoole"], &[]);
+    let fixture = Fixture::with_extensions(&["igbinary"], &[]);
 
     assert_assembly_refused(&fixture, |error| {
         matches!(
             error,
             RuntimeAssemblyError::Prefix(StaticPhpCliPrefixError::MissingRuntimeExtension {
                 extension
-            }) if extension == "swoole"
+            }) if extension == "igbinary"
         )
     });
 }

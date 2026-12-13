@@ -52,7 +52,7 @@ impl BuildFixture {
         }
 
         let extensions = ExtensionInputs {
-            baseline: vec!["swoole".to_string()],
+            baseline: vec!["igbinary".to_string()],
             ..ExtensionInputs::new()
         }
         .resolve()
@@ -239,7 +239,7 @@ impl BuildFixture {
             },
                 "packages": [
                     {"name": "php", "type": "target", "artifact": "php-src"},
-                    {"name": "ext-swoole", "type": "php-extension", "artifact": null}
+                    {"name": "ext-igbinary", "type": "php-extension", "artifact": null}
                 ],
                 "targets": {
                     "php": {
@@ -247,8 +247,8 @@ impl BuildFixture {
                         "thread-safety": "nts",
                         "sapis": ["cli", "embed"],
                         "extensions": {
-                            "all": ["swoole"],
-                            "static": ["swoole"],
+                            "all": ["igbinary"],
+                            "static": ["igbinary"],
                             "shared": []
                         }
                     }
@@ -265,7 +265,7 @@ impl BuildFixture {
             "#!/bin/sh\n",
             "printf '%s' ",
             "'{\"php_version\":\"8.5.13\",\"sapi\":\"cli\",\"zts\":false,",
-            "\"extensions\":[\"swoole\",\"Core\",\"date\",\"hash\",\"json\",",
+            "\"extensions\":[\"igbinary\",\"Core\",\"date\",\"hash\",\"json\",",
             "\"lexbor\",\"pcre\",\"random\",\"Reflection\",\"SPL\",\"standard\",",
             "\"uri\",\"Zend OPcache\"]}'\n",
         );

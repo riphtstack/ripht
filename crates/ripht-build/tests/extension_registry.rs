@@ -28,8 +28,8 @@ use tempfile::{TempDir, tempdir};
 const PHP_VERSION: &str = "8.5.13";
 const PROVIDER_VERSION: &str = "3.0.0-alpha1+ripht.1";
 const DIGEST: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-const SWOOLE_ARCHIVE: &[u8] = b"swoole source";
-const SWOOLE_URL: &str = "https://example.com/swoole-6.0.2.tgz";
+const IGBINARY_ARCHIVE: &[u8] = b"igbinary source";
+const IGBINARY_URL: &str = "https://example.com/igbinary-3.2.16.tgz";
 
 fn sha256(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
@@ -65,14 +65,14 @@ fn name(value: &str) -> PhpExtensionName {
     PhpExtensionName::new(value).unwrap()
 }
 
-/// Requests `zlib` from the baseline and `swoole` explicitly.
+/// Requests `zlib` from the baseline and `igbinary` explicitly.
 fn recipe() -> RuntimeRecipe {
     RuntimeRecipe::builder(
         PHP_VERSION,
         RuntimeTargetTriple::new(host().0).unwrap(),
         ExtensionInputs {
             baseline: vec!["zlib".into()],
-            explicit_additions: vec!["swoole".into()],
+            explicit_additions: vec!["igbinary".into()],
             ..ExtensionInputs::new()
         }
         .resolve()
@@ -94,9 +94,9 @@ fn provider() -> ProviderPin {
     .unwrap()
 }
 
-/// Writes a provider workspace whose static closure is `curl`, `swoole`, and
+/// Writes a provider workspace whose static closure is `curl`, `igbinary`, and
 /// `zlib`. `curl` is requested by nothing, `zlib` is a PHP-bundled extension, and
-/// `swoole` carries its own downloaded artifact.
+/// `igbinary` carries its own downloaded artifact.
 fn write_workspace(root: &Path) {
     fs::create_dir_all(root.join("buildroot")).unwrap();
     fs::create_dir_all(root.join("downloads")).unwrap();
@@ -107,14 +107,14 @@ fn write_workspace(root: &Path) {
             {"name":"zlib", "type":"library", "artifact":"zlib"},
             {"name":"ext-zlib", "type":"php-extension", "artifact":null},
             {"name":"ext-curl", "type":"php-extension", "artifact":null},
-            {"name":"ext-swoole", "type":"php-extension", "artifact":"swoole"}
+            {"name":"ext-igbinary", "type":"php-extension", "artifact":"igbinary"}
         ]),
-        &json!(["curl", "swoole", "zlib"]),
+        &json!(["curl", "igbinary", "zlib"]),
     );
     fs::write(root.join("downloads/php.tar.xz"), b"php source").unwrap();
     fs::write(root.join("downloads/zlib.tar.gz"), b"zlib source").unwrap();
-    fs::write(root.join("downloads/swoole.tgz"), SWOOLE_ARCHIVE).unwrap();
-    write_cache(root, Some("6.0.2"));
+    fs::write(root.join("downloads/igbinary.tgz"), IGBINARY_ARCHIVE).unwrap();
+    write_cache(root, Some("3.2.16"));
 }
 
 fn write_manifest(root: &Path, packages: &Value, static_extensions: &Value) {
@@ -146,15 +146,15 @@ fn write_manifest(root: &Path, packages: &Value, static_extensions: &Value) {
     .unwrap();
 }
 
-fn write_cache(root: &Path, swoole_version: Option<&str>) {
-    let mut swoole = json!({
+fn write_cache(root: &Path, igbinary_version: Option<&str>) {
+    let mut igbinary = json!({
         "cache_type": "archive",
-        "filename": "swoole.tgz",
-        "config": {"url": SWOOLE_URL},
+        "filename": "igbinary.tgz",
+        "config": {"url": IGBINARY_URL},
         "downloader": "StaticPHP\\Artifact\\Downloader\\Type\\Url"
     });
-    if let Some(version) = swoole_version {
-        swoole["version"] = json!(version);
+    if let Some(version) = igbinary_version {
+        igbinary["version"] = json!(version);
     }
     fs::write(
         root.join("downloads/.cache.json"),
@@ -173,7 +173,7 @@ fn write_cache(root: &Path, swoole_version: Option<&str>) {
                 "config": {"repo": "madler/zlib"},
                 "downloader": "StaticPHP\\Artifact\\Downloader\\Type\\GitHubRelease"
             }},
-            "swoole": {"source": swoole}
+            "igbinary": {"source": igbinary}
         }))
         .unwrap(),
     )
@@ -216,7 +216,7 @@ fn selection_labels_requested_sources_and_closure_only_additions() {
             .collect::<Vec<_>>(),
         vec![
             ("curl", vec![ExtensionSource::Dependency]),
-            ("swoole", vec![ExtensionSource::Explicit]),
+            ("igbinary", vec![ExtensionSource::Explicit]),
             ("zlib", vec![ExtensionSource::Baseline]),
         ]
     );
@@ -234,13 +234,13 @@ fn version_is_php_for_bundled_extensions_and_the_recorded_one_for_third_party() 
         assert_eq!(record.version(), Some(PHP_VERSION));
         assert!(record.artifact().is_none());
     }
-    let swoole = record(&output, "swoole");
-    assert_eq!(swoole.origin(), ExtensionOrigin::ThirdParty);
-    assert_eq!(swoole.version(), Some("6.0.2"));
+    let igbinary = record(&output, "igbinary");
+    assert_eq!(igbinary.origin(), ExtensionOrigin::ThirdParty);
+    assert_eq!(igbinary.version(), Some("3.2.16"));
 
     write_cache(workspace.path(), None);
     let unversioned = read_output(workspace.path());
-    assert_eq!(record(&unversioned, "swoole").version(), None);
+    assert_eq!(record(&unversioned, "igbinary").version(), None);
 }
 
 #[test]
@@ -250,16 +250,16 @@ fn third_party_artifact_pins_the_digest_and_location_the_lock_holds() {
     let output = read_output(workspace.path());
     let lock = lock_from(&output);
 
-    let swoole = record(&output, "swoole").artifact().unwrap();
-    assert_eq!(swoole.sha256(), sha256(SWOOLE_ARCHIVE));
-    assert_eq!(swoole.location(), SWOOLE_URL);
+    let igbinary = record(&output, "igbinary").artifact().unwrap();
+    assert_eq!(igbinary.sha256(), sha256(IGBINARY_ARCHIVE));
+    assert_eq!(igbinary.location(), IGBINARY_URL);
     let locked = lock
         .artifacts()
         .iter()
-        .find(|artifact| artifact.name() == "swoole")
+        .find(|artifact| artifact.name() == "igbinary")
         .unwrap();
-    assert_eq!(locked.sha256(), swoole.sha256());
-    assert_eq!(locked.location(), swoole.location());
+    assert_eq!(locked.sha256(), igbinary.sha256());
+    assert_eq!(locked.location(), igbinary.location());
     assert!(record(&output, "zlib").artifact().is_none());
     lock.validate_recipe(&recipe()).unwrap();
 }
@@ -290,12 +290,12 @@ fn unsupported_selections_are_refused() {
         {"name":"php", "type":"target", "artifact":"php-src"},
         {"name":"zlib", "type":"library", "artifact":"zlib"},
         {"name":"ext-zlib", "type":"php-extension", "artifact":null},
-        {"name":"ext-swoole", "type":"php-extension", "artifact":"swoole"}
+        {"name":"ext-igbinary", "type":"php-extension", "artifact":"igbinary"}
     ]);
     write_manifest(
         workspace.path(),
         &packages,
-        &json!(["curl", "swoole", "zlib"]),
+        &json!(["curl", "igbinary", "zlib"]),
     );
     assert!(matches!(
         read_static_php_cli_output(&recipe(), workspace.path()).unwrap_err(),
@@ -307,9 +307,9 @@ fn unsupported_selections_are_refused() {
             {"name":"php", "type":"target", "artifact":"php-src"},
             {"name":"zlib", "type":"library", "artifact":"zlib"},
             {"name": bad_name, "type":"php-extension", "artifact":null},
-            {"name":"ext-swoole", "type":"php-extension", "artifact":"swoole"}
+            {"name":"ext-igbinary", "type":"php-extension", "artifact":"igbinary"}
         ]);
-        write_manifest(workspace.path(), &packages, &json!(["swoole", "zlib"]));
+        write_manifest(workspace.path(), &packages, &json!(["igbinary", "zlib"]));
         assert!(
             matches!(
                 read_static_php_cli_output(&recipe(), workspace.path()).unwrap_err(),
@@ -335,7 +335,7 @@ fn recipe_bytes_do_not_change_with_the_extension_records() {
 
     assert_eq!(RUNTIME_RECIPE_SCHEMA_VERSION, 1);
     assert!(json.contains("\"schema_version\": 1"));
-    assert!(json.contains("\"name\": \"swoole\""));
+    assert!(json.contains("\"name\": \"igbinary\""));
     assert!(!json.contains("origin"));
     assert_eq!(RuntimeRecipe::from_json(&json).unwrap(), recipe());
 }
@@ -353,14 +353,14 @@ fn a_lock_refuses_an_extension_artifact_it_does_not_hold() {
         RuntimeBuildLock::from_json(&forged.to_string()).unwrap_err(),
         RuntimeBuildLockJsonError::Invalid(RuntimeBuildLockError::ExtensionArtifactNotLocked {
             extension,
-        }) if extension == "swoole"
+        }) if extension == "igbinary"
     ));
 
     let unlocked = BuiltExtension::third_party(
-        name("swoole"),
+        name("igbinary"),
         [ExtensionSource::Explicit],
         None,
-        ExtensionArtifact::new("e".repeat(64), SWOOLE_URL).unwrap(),
+        ExtensionArtifact::new("e".repeat(64), IGBINARY_URL).unwrap(),
     )
     .unwrap();
     let closure = BuiltExtensions::new([
@@ -395,7 +395,7 @@ fn a_lock_refuses_sources_that_disagree_with_the_recipe() {
     .unwrap();
     let closure = BuiltExtensions::new([
         mislabeled,
-        record(&output, "swoole").clone(),
+        record(&output, "igbinary").clone(),
         record(&output, "zlib").clone(),
     ])
     .unwrap();
@@ -506,13 +506,13 @@ fn reading_one_workspace_twice_produces_identical_lock_bytes() {
     write_manifest(
         workspace.path(),
         &json!([
-            {"name":"ext-swoole", "type":"php-extension", "artifact":"swoole"},
+            {"name":"ext-igbinary", "type":"php-extension", "artifact":"igbinary"},
             {"name":"ext-curl", "type":"php-extension", "artifact":null},
             {"name":"ext-zlib", "type":"php-extension", "artifact":null},
             {"name":"zlib", "type":"library", "artifact":"zlib"},
             {"name":"php", "type":"target", "artifact":"php-src"}
         ]),
-        &json!(["zlib", "swoole", "curl"]),
+        &json!(["zlib", "igbinary", "curl"]),
     );
     let reordered = lock_from(&read_output(workspace.path()));
     assert_eq!(first.to_json().unwrap(), reordered.to_json().unwrap());
@@ -535,7 +535,7 @@ const CORE_EXTENSIONS: [&str; 12] = [
     "Zend OPcache",
 ];
 
-/// The 53 names a real SPC-built PHP 8.5.12 CLI reported from
+/// The 53 names a real SPC-built PHP 8.5.13 CLI reported from
 /// `bin/php -n -r 'echo json_encode(get_loaded_extensions());'`.
 const MEASURED_LOADED: [&str; 53] = [
     "Core",
@@ -564,6 +564,7 @@ const MEASURED_LOADED: [&str; 53] = [
     "exif",
     "dom",
     "igbinary",
+    "intl",
     "msgpack",
     "mysqlnd",
     "mysqli",
@@ -583,7 +584,6 @@ const MEASURED_LOADED: [&str; 53] = [
     "SimpleXML",
     "sockets",
     "sodium",
-    "swoole",
     "tokenizer",
     "Phar",
     "xml",

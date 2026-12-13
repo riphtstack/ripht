@@ -1436,7 +1436,7 @@ mod tests {
         let rendered = laid_out(&[Element::Table {
             columns: vec![Column::new("name"), Column::aligned_end("size")],
             rows: vec![
-                vec![Text::new("swoole"), Text::new("12")],
+                vec![Text::new("igbinary"), Text::new("12")],
                 vec![Text::new("pdo"), Text::new("4")],
             ],
             hidden: 0,
@@ -1444,9 +1444,9 @@ mod tests {
 
         let lines: Vec<&str> = rendered.lines().collect();
 
-        assert_eq!(lines[0], "  name    size");
-        assert_eq!(lines[1], "  swoole    12");
-        assert_eq!(lines[2], "  pdo        4");
+        assert_eq!(lines[0], "  name      size");
+        assert_eq!(lines[1], "  igbinary    12");
+        assert_eq!(lines[2], "  pdo          4");
     }
 
     #[test]

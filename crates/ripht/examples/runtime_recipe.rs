@@ -15,7 +15,7 @@ use ripht::runtime::{
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let target = RuntimeTargetTriple::new("aarch64-apple-darwin")?;
     let extensions = ExtensionInputs {
-        baseline: vec!["curl".into(), "mbstring".into(), "swoole".into()],
+        baseline: vec!["curl".into(), "igbinary".into(), "mbstring".into()],
         ..ExtensionInputs::new()
     }
     .resolve()?;
@@ -26,26 +26,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .package_source_policy(PackageSourcePolicy::SourceOnly)
         .build()?;
     let provider = ProviderPin::new("example-provider", "1.0.0", target, "1".repeat(64))?;
-    let swoole_location = "https://example.com/swoole-6.0.2.tar.gz";
-    let swoole_sha256 = "3".repeat(64);
+    let igbinary_location = "https://example.com/igbinary-3.2.16.tgz";
+    let igbinary_sha256 = "3".repeat(64);
     // A provider reports what it compiled: `curl` and `mbstring` come with PHP,
-    // `swoole` comes from its own artifact, which the lock must also hold.
+    // `igbinary` comes from its own artifact, which the lock must also hold.
     let closure = BuiltExtensions::new([
         BuiltExtension::builtin(
             PhpExtensionName::new("curl")?,
             [ExtensionSource::Baseline],
             Some("8.5.13".into()),
         )?,
+        BuiltExtension::third_party(
+            PhpExtensionName::new("igbinary")?,
+            [ExtensionSource::Baseline],
+            Some("3.2.16".into()),
+            ExtensionArtifact::new(&igbinary_sha256, igbinary_location)?,
+        )?,
         BuiltExtension::builtin(
             PhpExtensionName::new("mbstring")?,
             [ExtensionSource::Baseline],
             Some("8.5.13".into()),
-        )?,
-        BuiltExtension::third_party(
-            PhpExtensionName::new("swoole")?,
-            [ExtensionSource::Baseline],
-            Some("6.0.2".into()),
-            ExtensionArtifact::new(&swoole_sha256, swoole_location)?,
         )?,
     ])?;
     let build_lock = RuntimeBuildLock::new_with_resolved_extensions(
@@ -60,10 +60,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "2".repeat(64),
             )?,
             ResolvedArtifact::new(
-                "swoole",
+                "igbinary",
                 ResolvedArtifactKind::Source,
-                swoole_location,
-                swoole_sha256,
+                igbinary_location,
+                igbinary_sha256,
             )?,
         ],
     )?;
