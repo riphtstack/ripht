@@ -3,8 +3,7 @@
 //!
 //! Its own test binary: natives are configured before the first `start()`, and
 //! PHP boots once per process. The engine cases run in one `#[test]` because
-//! libtest gives each test its own thread, and a Swoole build keeps per-thread
-//! state that only the thread that started the engine has.
+//! they share that one engine and its startup configuration.
 
 use std::os::raw::c_void;
 use std::sync::Arc;

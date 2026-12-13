@@ -418,9 +418,10 @@ impl EngineProcess {
 
     /// Opens the process-event capability scope for one PHP execution.
     ///
-    /// Keep the returned guard through request shutdown. Sender callbacks may
-    /// use the floor's captured runtime from serialized carrier threads; waiter
-    /// operations remain bound to this calling thread.
+    /// Keep the returned guard through request shutdown. Senders may use the
+    /// floor's captured runtime from any thread, including host threads that
+    /// never enter the engine; waiter operations remain bound to this calling
+    /// thread.
     ///
     /// # Errors
     ///

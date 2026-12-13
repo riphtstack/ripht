@@ -187,7 +187,7 @@ fn configure_engine() {
             .automatic_trace_sessions(false),
         trace_native_functions(),
     )
-    .expect("carrier configuration must precede engine initialization");
+    .expect("configuration must precede engine initialization");
 }
 
 fn run_fixture(name: &str) -> String {
@@ -258,7 +258,7 @@ fn a_request_selection_records_without_automatic_sessions() {
     assert_eq!(names, ["Traced\\Outer::handle"]);
 }
 
-static CARRIER_CASES: &[support::Case] = &[
+static ENGINE_CASES: &[support::Case] = &[
     (
         "inactive_fibers_need_no_trace_session",
         inactive_fibers_need_no_trace_session,
@@ -278,10 +278,10 @@ static CARRIER_CASES: &[support::Case] = &[
 ];
 
 #[test]
-fn function_trace_sessions_cases_run_on_one_carrier() {
-    support::run_on_carrier(
+fn function_trace_sessions_cases_run_in_order() {
+    support::run_cases(
         "function_trace_sessions",
-        CARRIER_CASES,
+        ENGINE_CASES,
         4,
         configure_engine,
     );

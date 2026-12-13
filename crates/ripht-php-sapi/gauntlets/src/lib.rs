@@ -15,7 +15,7 @@ mod sink;
 mod smoke;
 
 #[cfg(test)]
-mod php_carrier_tests;
+mod php_case_tests;
 
 pub use artifact::{
     ARTIFACT_DIR_ENV, artifact_path, artifact_report_path, write_json_artifact,

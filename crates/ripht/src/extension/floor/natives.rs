@@ -18,7 +18,7 @@
 //!   own: every owned native captures the floor's capability runtime, whose
 //!   execution scope records its calling thread and keeps the waiter table behind
 //!   that check. Named from any other thread it is refused `wrong_thread`; sender
-//!   operations alone use the runtime's synchronized carrier store. Nothing can
+//!   operations alone use the runtime's synchronized sender store. Nothing can
 //!   adopt a waiter onto another thread.
 //! - **Rust-owned forking** (`ripht_process_run`): re-execs `current_exe` as a fresh
 //!   sibling over an inherited socket, returning `{ok, handle, pid}` — PHP writes
@@ -385,8 +385,8 @@ fn reactor_unwatch(_waiter: &str, _token: &str) -> PhpValue {
     protocol::unsupported_platform()
 }
 
-/// A sender is not a waiter: the capability layer lets any serialized carrier
-/// notify through one.
+/// A sender is not a waiter: the capability layer lets any thread notify through
+/// one.
 #[cfg(unix)]
 fn reactor_notify(runtime: &CapabilityRuntime, sender: &str) -> PhpValue {
     match runtime.notify(sender) {
@@ -935,7 +935,7 @@ fn std_stream(reactor: &Reactor, call: &Call<'_>) -> NativeResult<PhpValue> {
 /// busy loop and then writes one byte to an offload socketpair. The read handle
 /// is returned for PHP to arm with `onReadable`; the fiber suspends and the
 /// reactor keeps serving other timers/fibers while the CPU work runs OFF the
-/// carrier thread. The thread never enters the PHP engine, so the occupancy
+/// PHP thread. The thread never enters the PHP engine, so the occupancy
 /// model is untouched — this is the non-ZTS escape hatch for CPU-bound work.
 fn offload_thread(reactor: &Reactor, call: &Call<'_>) -> NativeResult<PhpValue> {
     let units = call.arg_value(1)?.int()?.max(0) as u64;
@@ -1066,7 +1066,7 @@ fn offload_call(pool: &OffloadPool, reactor: &Reactor, call: &Call<'_>) -> Nativ
 }
 
 /// Spawns the detached offload worker: it runs `units` iterations of a pure-Rust
-/// busy loop OFF the carrier thread, then signals completion with one byte on
+/// busy loop OFF the PHP thread, then signals completion with one byte on
 /// `write_fd`. Kept a free function — not a closure nested in the handler's
 /// `unsafe { native::invoke(..) }` — so the thread body stays outside that
 /// `unsafe` scope. The worker never enters the PHP engine, so occupancy is

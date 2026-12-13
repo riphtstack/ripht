@@ -203,7 +203,7 @@ fn startup_credentials_round_trip_without_loss_or_relaxing_validation() {
 }
 
 #[test]
-fn sender_supports_carrier_threads_without_mutating_shared_state() {
+fn sender_supports_other_threads_without_mutating_shared_state() {
     let listener = FailureListener::bind(generation()).unwrap();
     let sender = std::sync::Arc::new(FailureSender::connect(listener.credentials()).unwrap());
     let thread_sender = sender.clone();

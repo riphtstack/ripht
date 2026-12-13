@@ -2,8 +2,8 @@
 //!
 //! Endpoints survive a single-threaded fork on the execution thread. Waiters never do:
 //! the first callback on the surviving execution thread drops inherited waiters before
-//! accessing a handle. Other callback carriers access only senders.
-//! Senders alone use a synchronized execution store across callback carriers. Eligible fork
+//! accessing a handle. Other threads access only senders.
+//! Senders alone use a synchronized execution store across threads. Eligible fork
 //! parents are single-threaded, outside callbacks, with that store unlocked.
 
 use std::fmt;
@@ -27,7 +27,7 @@ use super::events::{
 
 /// The process-event capabilities issued by one engine process.
 ///
-/// Clone it for serialized sender callback carriers. A caller opens one
+/// Clone it for senders used on other threads. A caller opens one
 /// [`CapabilityScope`] per PHP execution; receiver and waiter operations remain
 /// bound to that scope's thread.
 #[derive(Clone)]
@@ -168,7 +168,7 @@ impl Drop for StateClaim<'_> {
 /// Owns every capability issued by one host PHP execution.
 ///
 /// Keep this guard alive through PHP request shutdown. The PHP execution and any fork
-/// must enter on this thread. Senders may be used on serialized callback carriers;
+/// must enter on this thread. Senders may be used on any thread;
 /// receivers and waiters remain on this thread. Every fork parent must be single-threaded
 /// and outside a capability callback, so the shared sender store cannot be inherited locked.
 #[must_use]
@@ -245,7 +245,7 @@ impl CapabilityScope {
         self.runtime.create_recoverable_channel()
     }
 
-    /// Duplicates one sender for a serialized callback carrier.
+    /// Duplicates one sender for use on another thread.
     ///
     /// # Errors
     /// Returns invalid capability or kernel duplication failures.
@@ -907,7 +907,7 @@ impl CapabilityRuntime {
         })
     }
 
-    /// Duplicates this process's sender endpoint on any callback carrier.
+    /// Duplicates this process's sender endpoint on any thread.
     ///
     /// # Errors
     /// Returns invalid capability or kernel duplication failures.

@@ -116,27 +116,20 @@ impl Drop for StartupEnvironmentMask {
 /// Which thread, if any, is inside the engine right now.
 ///
 /// The non-ZTS engine keeps request state in process globals, so two threads
-/// executing engine code at once corrupts it. What that requires is *mutual
-/// exclusion*, not thread affinity — and the difference matters, because a
-/// coroutine host hands one logical execution between OS threads as it runs.
-/// Swoole creates a thread per coroutine and serializes PHP across them, so an
-/// affinity check refuses every callback it makes while an exclusion check
-/// admits exactly the ones that are safe.
-///
-/// Ripht enforces the half it can see: no two threads inside Ripht's own code.
-/// That PHP itself is serialized is the host's contract — Ripht does not drive
-/// PHP's scheduler and cannot observe it.
+/// executing engine code at once corrupts it. Successive executions may use
+/// different threads; within one, every entry comes from the thread that
+/// started it, including the callbacks PHP makes while its script runs.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Occupancy {
-    /// No execution in flight. Any thread may claim it. Safe because non-ZTS
-    /// globals are process-wide rather than thread-affine.
+    /// No execution in flight. Any thread may claim it: non-ZTS globals are
+    /// process-wide, and each request refreshes the stack bounds PHP checks.
     Idle,
     /// A thread is running engine code. `depth` counts same-thread re-entry;
     /// any other thread is refused, because that is provable concurrency.
     InRipht { carrier: ThreadId, depth: u32 },
-    /// Control has been handed to PHP and Ripht is touching nothing. A native
-    /// arriving here is, by the host contract, carrying this same execution.
-    InPhp,
+    /// Control has been handed to PHP on `carrier`, and Ripht is touching
+    /// nothing. Only a callback on `carrier` may enter.
+    InPhp { carrier: ThreadId },
 }
 
 /// Which caller is inside the engine; mirrors PHP's one non-ZTS engine per process.
@@ -352,7 +345,9 @@ impl Drop for EngineEntry {
                     depth: depth - 1,
                 }
             }
-            _ if self.from_php => Occupancy::InPhp,
+            Occupancy::InRipht { carrier, .. } if self.from_php => {
+                Occupancy::InPhp { carrier }
+            }
             _ => Occupancy::Idle,
         };
     }
@@ -362,8 +357,7 @@ impl Drop for EngineEntry {
 ///
 /// The distinction is load-bearing. An execution already handed to PHP must
 /// refuse a *new* execution — two would run PHP at once — while still
-/// admitting the callbacks PHP itself makes, which are that same execution
-/// arriving on whatever thread the host is carrying it with.
+/// admitting the callbacks PHP itself makes on the thread running it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum EntryKind {
     /// Starts or ends a span: `start`, the `execute*` family, `shutdown`.
@@ -380,12 +374,10 @@ pub(crate) enum EntryKind {
 ///
 /// # Errors
 ///
-/// [`SapiError::WrongThread`] when another thread is inside engine code, and
-/// for an [`EntryKind::Outer`] or [`EntryKind::Setting`] entry while PHP runs;
-/// [`SapiError::ReentrantCall`] for an [`EntryKind::Outer`] entry made from
-/// inside this thread's own span, such as a hook or a native.
-/// Overlap is the one thing this can prove: a thread-affinity check would
-/// refuse legitimate hand-offs, while this refuses only genuine overlap.
+/// [`SapiError::WrongThread`] when another thread is inside engine code or
+/// runs PHP, and for an [`EntryKind::Outer`] or [`EntryKind::Setting`] entry
+/// while PHP runs; [`SapiError::ReentrantCall`] for an [`EntryKind::Outer`]
+/// entry made from inside this thread's own span, such as a hook or a native.
 pub(crate) fn enter_engine(kind: EntryKind) -> Result<EngineEntry, SapiError> {
     let current = std::thread::current().id();
     let mut state = occupancy();
@@ -404,14 +396,13 @@ pub(crate) fn enter_engine(kind: EntryKind) -> Result<EngineEntry, SapiError> {
             Ok(EngineEntry { from_php: false })
         }
         Occupancy::InRipht { .. } => Err(SapiError::WrongThread),
-        Occupancy::InPhp if kind == EntryKind::Inner => {
-            *state = Occupancy::InRipht {
-                carrier: current,
-                depth: 1,
-            };
+        Occupancy::InPhp { carrier }
+            if carrier == current && kind == EntryKind::Inner =>
+        {
+            *state = Occupancy::InRipht { carrier, depth: 1 };
             Ok(EngineEntry { from_php: true })
         }
-        Occupancy::InPhp => Err(SapiError::WrongThread),
+        Occupancy::InPhp { .. } => Err(SapiError::WrongThread),
         Occupancy::Idle => {
             *state = Occupancy::InRipht {
                 carrier: current,
@@ -435,10 +426,9 @@ fn enter_native_callback() -> Result<EngineEntry, SapiError> {
 
 /// Marks the span in which Ripht has handed control to PHP.
 ///
-/// Held across `php_execute_script` only. While it lives, a native called from
-/// PHP may claim the engine from any thread; on drop the calling thread — the
-/// same one, since a C call returns where it left — takes the engine back at
-/// the depth it had.
+/// Held across `php_execute_script` only. While it lives, a native PHP calls
+/// on the same thread may claim the engine; on drop that thread takes the
+/// engine back at the depth it had.
 #[must_use = "the hand-off ends as soon as this guard drops"]
 pub(crate) struct EngineHandoff {
     depth: u32,
@@ -448,15 +438,15 @@ impl EngineHandoff {
     /// Releases the engine to PHP for the duration of the returned guard.
     pub(crate) fn begin() -> Self {
         let mut state = occupancy();
-        let depth = match *state {
-            Occupancy::InRipht { depth, .. } => depth,
+        let (carrier, depth) = match *state {
+            Occupancy::InRipht { carrier, depth } => (carrier, depth),
             // A hand-off outside an entry cannot happen through the crate's own
             // call paths; restoring depth 1 keeps the state machine closed
             // rather than asserting against a case that has no caller.
-            _ => 1,
+            _ => (std::thread::current().id(), 1),
         };
 
-        *state = Occupancy::InPhp;
+        *state = Occupancy::InPhp { carrier };
 
         Self { depth }
     }
@@ -701,15 +691,15 @@ pub enum SapiError {
     )]
     ReentrantCall,
 
-    /// Another thread is inside the engine — see the crate docs' thread model.
+    /// Another thread is inside the engine or running PHP — see the crate docs'
+    /// thread model.
     ///
-    /// The engine excludes concurrent callers, not foreign ones. A host may
-    /// hand one execution between threads, which is what a coroutine runtime
-    /// does; what it may not do is run engine code on two threads at once.
+    /// Executions may use different threads one after another; within one,
+    /// PHP's callbacks must arrive on the thread running it.
     #[error(
-        "PHP call attempted while another thread is inside the engine. This non-ZTS build \
-         keeps request state in process globals, so engine calls must not overlap — a host \
-         may move one execution between threads, but only one at a time"
+        "PHP call attempted while another thread is inside the engine or running PHP. This \
+         non-ZTS build keeps request state in process globals, so engine calls must not \
+         overlap, and PHP's callbacks must arrive on the thread running it"
     )]
     WrongThread,
 }
@@ -1701,7 +1691,7 @@ mod tests {
     }
 
     #[test]
-    fn serialized_inner_callback_can_change_carrier_threads() {
+    fn an_inner_entry_is_refused_from_another_thread_while_php_runs() {
         let _test = ENGINE_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1710,19 +1700,19 @@ mod tests {
         let handoff = EngineHandoff::begin();
 
         std::thread::spawn(|| {
-            let inner = enter_engine(EntryKind::Inner)
-                .expect("serialized PHP callback should claim the new carrier");
             assert!(matches!(
-                *occupancy(),
-                Occupancy::InRipht { depth: 1, .. }
+                enter_engine(EntryKind::Inner),
+                Err(SapiError::WrongThread)
             ));
-            drop(inner);
-            assert_eq!(*occupancy(), Occupancy::InPhp);
         })
         .join()
-        .expect("callback carrier should exit cleanly");
+        .expect("the foreign thread should exit cleanly");
 
-        assert_eq!(*occupancy(), Occupancy::InPhp);
+        let inner = enter_engine(EntryKind::Inner)
+            .expect("a callback on the thread running PHP enters");
+        assert!(matches!(*occupancy(), Occupancy::InRipht { depth: 1, .. }));
+        drop(inner);
+        assert!(matches!(*occupancy(), Occupancy::InPhp { .. }));
         drop(handoff);
         assert!(matches!(*occupancy(), Occupancy::InRipht { depth: 1, .. }));
         drop(outer);

@@ -698,75 +698,6 @@ void ripht_sapi_refresh_stack_limits(void) {
 #endif
 }
 
-typedef struct {
-    zend_resource *stream_out;
-    zend_resource *stream_err;
-} ripht_stdio_cleanup;
-
-static int ripht_stdio_cleanup_resource_type = -1;
-
-static void ripht_clear_owned_no_close(zend_resource *resource) {
-    php_stream *stream;
-
-    /* The regular resource list owns the zend_resource allocation until its
-     * final destroy pass. An earlier fclose invalidates it in place by setting
-     * type to -1 and ptr to NULL, so this check never follows a stale stream. */
-    if (
-        resource == NULL
-        || (
-            resource->type != php_file_le_stream()
-            && resource->type != php_file_le_pstream()
-        )
-    ) {
-        return;
-    }
-
-    stream = (php_stream *) resource->ptr;
-    if (stream != NULL) {
-        stream->flags &= ~PHP_STREAM_FLAG_NO_CLOSE;
-    }
-}
-
-static void ripht_stdio_cleanup_dtor(zend_resource *resource) {
-    ripht_stdio_cleanup *cleanup;
-
-    cleanup = (ripht_stdio_cleanup *) resource->ptr;
-    if (cleanup == NULL) {
-        return;
-    }
-
-    ripht_clear_owned_no_close(cleanup->stream_out);
-    ripht_clear_owned_no_close(cleanup->stream_err);
-    efree(cleanup);
-}
-
-int ripht_sapi_register_stdio_cleanup_resource(int module_number) {
-    ripht_stdio_cleanup_resource_type = zend_register_list_destructors_ex(
-        ripht_stdio_cleanup_dtor,
-        NULL,
-        "ripht invocation stdio cleanup",
-        module_number
-    );
-
-    return ripht_stdio_cleanup_resource_type == FAILURE ? FAILURE : SUCCESS;
-}
-
-static void ripht_register_stdio_cleanup(
-    zend_resource *stream_out,
-    zend_resource *stream_err
-) {
-    ripht_stdio_cleanup *cleanup;
-
-    if (stream_out == NULL && stream_err == NULL) {
-        return;
-    }
-
-    cleanup = emalloc(sizeof(*cleanup));
-    cleanup->stream_out = stream_out;
-    cleanup->stream_err = stream_err;
-    zend_register_resource(cleanup, ripht_stdio_cleanup_resource_type);
-}
-
 /* A duplicate the request opened must not outlive the request in a process PHP
  * spawns. Descriptors 0, 1, and 2 are the process's own and keep their flags.
  * A failed call leaves the descriptor inheritable and nothing else changed.
@@ -811,41 +742,25 @@ static void ripht_stdio_set_binary(php_socket_t fd) {
 #endif
 }
 
-static zend_resource *ripht_register_stream_constant(
+/* A rejected constant owns and destroys its value, so the stream must not be
+ * read after registration fails. */
+static void ripht_register_stream_constant(
     php_stream *stream,
     const char *name,
     size_t name_length
 ) {
     zend_constant constant;
-    zend_resource *resource;
 
-    /* Capture the resource while the stream is live. A rejected constant owns
-     * and destroys its value, so neither pointer may be read after failure. */
-    resource = stream->res;
     php_stream_to_zval(stream, &constant.value);
     Z_CONSTANT_FLAGS(constant.value) = 0;
     constant.name = zend_string_init_interned(name, name_length, 0);
-
-#if PHP_VERSION_ID >= 80500
-    if (zend_register_constant(&constant) == NULL) {
-        return NULL;
-    }
-#else
-    /* Before 8.5 the registration returns zend_result, not the constant. */
-    if (zend_register_constant(&constant) != SUCCESS) {
-        return NULL;
-    }
-#endif
-
-    return resource;
+    (void) zend_register_constant(&constant);
 }
 
 void ripht_sapi_register_cli_file_handles(void) {
     php_stream *stream_in;
     php_stream *stream_out;
     php_stream *stream_err;
-    zend_resource *registered_out;
-    zend_resource *registered_err;
     php_socket_t in_fd;
     php_socket_t out_fd;
     php_socket_t err_fd;
@@ -874,13 +789,10 @@ void ripht_sapi_register_cli_file_handles(void) {
      * gone in roughly 80,000 requests -- surfacing as an EMFILE a long way from
      * here.
      *
-     * Without the flag the request's resource destructor normally closes each
-     * stream, which closes the duplicate and nothing else. An extension may mark
-     * stdout and stderr with PHP_STREAM_FLAG_NO_CLOSE in its RSHUTDOWN (Swoole
-     * does). A private resource registered after both streams clears that flag
-     * during Zend's reverse resource shutdown, immediately before their ordinary
-     * destructors run. A script that calls `fclose(STDOUT)` still closes its own
-     * copy; the next request opens a fresh one.
+     * Without the flag the request's resource destructor closes each stream,
+     * which closes the duplicate and nothing else. A script that calls
+     * `fclose(STDOUT)` still closes its own copy; the next request opens a
+     * fresh one.
      *
      * A stream that holds the process descriptor itself (0, 1, or 2, as the
      * cli and micro paths hand out for the first stream) is marked
@@ -958,30 +870,9 @@ void ripht_sapi_register_cli_file_handles(void) {
         stream_err->flags |= PHP_STREAM_FLAG_NO_RSCR_DTOR_CLOSE;
     }
 
-    (void) ripht_register_stream_constant(
-        stream_in,
-        "STDIN",
-        sizeof("STDIN") - 1
-    );
-    registered_out = ripht_register_stream_constant(
-        stream_out,
-        "STDOUT",
-        sizeof("STDOUT") - 1
-    );
-    registered_err = ripht_register_stream_constant(
-        stream_err,
-        "STDERR",
-        sizeof("STDERR") - 1
-    );
-
-    /* The cleanup resource is inserted after stderr and therefore runs
-     * immediately before stderr and stdout in zend_close_rsrc_list's reverse
-     * walk, after every RSHUTDOWN. Runtime descriptor identity protects direct
-     * cli/micro process handles while still closing their later duplicates. */
-    ripht_register_stdio_cleanup(
-        out_fd == STDOUT_FILENO ? NULL : registered_out,
-        err_fd == STDERR_FILENO ? NULL : registered_err
-    );
+    ripht_register_stream_constant(stream_in, "STDIN", sizeof("STDIN") - 1);
+    ripht_register_stream_constant(stream_out, "STDOUT", sizeof("STDOUT") - 1);
+    ripht_register_stream_constant(stream_err, "STDERR", sizeof("STDERR") - 1);
 }
 
 void ripht_cli_shell_writes_for_request(int cli);

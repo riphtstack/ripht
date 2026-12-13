@@ -149,8 +149,8 @@ uint64_t ripht_tracer_session_calls(uint64_t id);
 uint64_t ripht_tracer_session_unbalanced(uint64_t id);
 
 /* The active session and logical Fiber are host correlation points. Both are
- * zero outside an active trace, so a persistent host can bind its runtime's
- * coroutine identifier without owning observer state. */
+ * zero outside an active trace, so a host can bind its own request or task
+ * identifier without owning observer state. */
 uint64_t ripht_tracer_active_session(void);
 uint32_t ripht_tracer_active_fiber(void);
 

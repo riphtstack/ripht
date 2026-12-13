@@ -4,46 +4,31 @@ use ripht_php_sapi::Engine;
 
 pub type Case = (&'static str, fn());
 
-pub fn run_on_carrier(
+/// Runs `cases` in order after `setup`, then shuts the engine down.
+///
+/// One engine serves the process, its configuration must precede the first
+/// start, and the cases share process-wide INI and trace state, so they run in
+/// a fixed order rather than as separate tests.
+pub fn run_cases(
     suite: &'static str,
     cases: &'static [Case],
     expected: usize,
     setup: fn(),
 ) {
-    assert_eq!(
-        cases.len(),
-        expected,
-        "{suite} carrier case table is incomplete"
-    );
+    assert_eq!(cases.len(), expected, "{suite} case table is incomplete");
 
-    let carrier_name = format!("ripht-php-{suite}");
-    let expected_name = carrier_name.clone();
-    let carrier = std::thread::Builder::new()
-        .name(carrier_name)
-        .spawn(move || {
-            let outcome = catch_unwind(AssertUnwindSafe(|| {
-                assert_eq!(
-                    std::thread::current().name(),
-                    Some(expected_name.as_str())
-                );
-                setup();
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        setup();
 
-                for &(name, case) in cases {
-                    eprintln!("[{suite}] {name}");
-                    case();
-                }
-            }));
+        for &(name, case) in cases {
+            eprintln!("[{suite}] {name}");
+            case();
+        }
+    }));
 
-            Engine::shutdown();
+    Engine::shutdown();
 
-            if let Err(payload) = outcome {
-                resume_unwind(payload);
-            }
-        })
-        .expect("failed to spawn the PHP carrier thread")
-        .join();
-
-    if let Err(payload) = carrier {
+    if let Err(payload) = outcome {
         resume_unwind(payload);
     }
 }

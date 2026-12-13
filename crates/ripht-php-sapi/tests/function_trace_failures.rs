@@ -263,7 +263,7 @@ fn configure_engine() {
             .automatic_trace_sessions(false),
         trace_native_functions(),
     )
-    .expect("carrier configuration must precede engine initialization");
+    .expect("configuration must precede engine initialization");
 }
 
 fn run_fixture(name: &str) -> String {
@@ -395,7 +395,7 @@ fn assert_storage_metrics(
     }
 }
 
-static CARRIER_CASES: &[support::Case] = &[
+static ENGINE_CASES: &[support::Case] = &[
     (
         "stack_allocation_failure_counts_each_lost_call",
         stack_allocation_failure_counts_each_lost_call,
@@ -435,10 +435,10 @@ static CARRIER_CASES: &[support::Case] = &[
 ];
 
 #[test]
-fn function_trace_failures_cases_run_on_one_carrier() {
-    support::run_on_carrier(
+fn function_trace_failures_cases_run_in_order() {
+    support::run_cases(
         "function_trace_failures",
-        CARRIER_CASES,
+        ENGINE_CASES,
         9,
         configure_engine,
     );

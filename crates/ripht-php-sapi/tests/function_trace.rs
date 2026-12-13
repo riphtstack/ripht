@@ -54,7 +54,7 @@ fn configure_engine() {
             .sapi_name("embed")
             .function_tracing(true),
     )
-    .expect("carrier configuration must precede engine initialization");
+    .expect("configuration must precede engine initialization");
 }
 
 /// Booting with tracing requested succeeds, which is itself the proof.
@@ -866,7 +866,7 @@ fn a_setting_made_during_a_scoped_request_waits_for_it() {
     assert_eq!(names(&trace_fixture()), ["Traced\\Inner::leaf"; 4]);
 }
 
-static CARRIER_CASES: &[support::Case] = &[
+static ENGINE_CASES: &[support::Case] = &[
     (
         "engine_boots_with_function_tracing_requested",
         engine_boots_with_function_tracing_requested,
@@ -952,16 +952,16 @@ static CARRIER_CASES: &[support::Case] = &[
 ];
 
 #[cfg(feature = "tracer-test-hooks")]
-const EXPECTED_CARRIER_CASES: usize = 21;
+const EXPECTED_ENGINE_CASES: usize = 21;
 #[cfg(not(feature = "tracer-test-hooks"))]
-const EXPECTED_CARRIER_CASES: usize = 20;
+const EXPECTED_ENGINE_CASES: usize = 20;
 
 #[test]
-fn function_trace_cases_run_on_one_carrier() {
-    support::run_on_carrier(
+fn function_trace_cases_run_in_order() {
+    support::run_cases(
         "function_trace",
-        CARRIER_CASES,
-        EXPECTED_CARRIER_CASES,
+        ENGINE_CASES,
+        EXPECTED_ENGINE_CASES,
         configure_engine,
     );
 }

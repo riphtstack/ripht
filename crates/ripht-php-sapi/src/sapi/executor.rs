@@ -92,8 +92,8 @@ pub enum ExecutionError {
     )]
     EngineRetired,
 
-    /// Another caller occupies the engine. Serialized calls may run on
-    /// different threads; the refusal is about overlap, not thread identity.
+    /// Another caller occupies the engine. Successive calls may use different
+    /// threads.
     #[error(
         "PHP call attempted while another caller is inside the engine; non-ZTS PHP \
          permits one engine call at a time"

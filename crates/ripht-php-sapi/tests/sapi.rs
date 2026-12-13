@@ -3700,8 +3700,35 @@ fn fiber_reports_warnings_and_fatals_at_the_outer_level() {
     assert_eq!(result.exit_status(), 255, "{body}");
 }
 
-static CARRIER_CASES: &[support::Case] = &[
+/// An execution on another thread checks recursion against that thread's
+/// stack: each request takes the bounds of the thread running it, so a small
+/// stack ends in PHP's catchable error instead of an overflow.
+fn deep_recursion_on_a_small_stack_thread_is_a_php_error() {
+    Engine::start().expect("engine failed to start");
+
+    let body = std::thread::Builder::new()
+        .stack_size(512 * 1024)
+        .spawn(|| {
+            let exec = CliRequest::new()
+                .build(php_script_path("deep_callback_recursion.php"))
+                .expect("failed to build CLI request");
+            Engine::execute(exec)
+                .expect("deep_callback_recursion.php execution failed")
+                .text()
+        })
+        .expect("failed to spawn the small-stack thread")
+        .join()
+        .expect("the small-stack thread should finish without overflowing");
+
+    assert!(body.starts_with("Maximum call stack size of "), "{body}");
+}
+
+static ENGINE_CASES: &[support::Case] = &[
     ("execute_hello_php", execute_hello_php),
+    (
+        "deep_recursion_on_a_small_stack_thread_is_a_php_error",
+        deep_recursion_on_a_small_stack_thread_is_a_php_error,
+    ),
     (
         "fastcgi_finish_request_finalizes_response_once",
         fastcgi_finish_request_finalizes_response_once,
@@ -4022,10 +4049,10 @@ static CARRIER_CASES: &[support::Case] = &[
 
 fn configure_engine() {
     Engine::configure(ripht_php_sapi::SapiConfig::new().sapi_name("embed"))
-        .expect("carrier configuration must precede engine initialization");
+        .expect("configuration must precede engine initialization");
 }
 
 #[test]
-fn sapi_cases_run_on_one_carrier() {
-    support::run_on_carrier("sapi", CARRIER_CASES, 92, configure_engine);
+fn sapi_cases_run_in_order() {
+    support::run_cases("sapi", ENGINE_CASES, 93, configure_engine);
 }

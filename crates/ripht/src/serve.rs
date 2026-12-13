@@ -339,7 +339,7 @@ pub fn run_application_worker_with(
             metadata.php_version(),
             php_extensions,
         )?;
-        // Explicit: a Swoole build gates its runtime on this SAPI name, so a new default must not reach it.
+        // Explicit: served requests rely on embed's stdio duplicates and `opcache.enable`; a changed default must not reach serving.
         let config = serving_sapi_config()
             .sapi_name("embed")
             .function_tracing(settings.function_tracing)
@@ -442,7 +442,7 @@ pub fn run_application_worker_in_with_php_binary(
             php_extensions,
         )?;
 
-        // Explicit: a Swoole build gates its runtime on this SAPI name, so a new default must not reach it.
+        // Explicit: served requests rely on embed's stdio duplicates and `opcache.enable`; a changed default must not reach serving.
         let mut config = serving_sapi_config()
             .sapi_name("embed")
             .function_tracing(settings.function_tracing)

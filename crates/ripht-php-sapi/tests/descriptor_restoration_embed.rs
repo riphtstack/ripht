@@ -1,15 +1,11 @@
 //! Descriptor ownership under the SAPI name used by the serving host.
 //!
 //! `php_stream_url_wrap_php` gives the embed SAPI duplicates of descriptors
-//! 0, 1, and 2 for the request constants. An extension's request-shutdown
-//! function may then mark `STDOUT` and `STDERR` with `PHP_STREAM_FLAG_NO_CLOSE`
-//! (Swoole does, in `PHP_RSHUTDOWN_FUNCTION(swoole)`). Without a stream-local
-//! ownership rule, Zend releases the three resources but preserves those two
-//! handles, leaking two descriptors per invocation.
+//! 0, 1, and 2 for the request constants, and every way a request can end must
+//! release all three while leaving the process's own descriptors open.
 //!
 //! This guard lives in one test binary and one test because configuration
-//! is process-global (and a Swoole build does not support changing carrier
-//! threads).
+//! is process-global.
 
 #![cfg(unix)]
 
@@ -335,7 +331,7 @@ fn cli_family_sapi_child() {
     static CASES: &[support::Case] =
         &[("cli_family_sapi_child", cli_family_sapi_child_case)];
 
-    support::run_on_carrier("descriptor-cli-family", CASES, 1, || {});
+    support::run_cases("descriptor-cli-family", CASES, 1, || {});
 }
 
 fn assert_cli_family_sapi_ownership(sapi_name: &str) {
@@ -418,7 +414,7 @@ fn serving_sapi_releases_only_invocation_owned_descriptors_case() {
     // cURL requests a FILE* from STDOUT. Linux adds a filter first so PHP must
     // use its FOPENCOOKIE cast path; Darwin exercises the direct stdio cast.
     // Both paths depend on the original php_stream_ops pointer and on Zend's
-    // ordinary cast cleanup running after the no-close flag is cleared.
+    // ordinary cast cleanup.
     let (cast_directory, cast_script) = file_cast_script();
     let file_cast = execute_cli(&cast_script);
     cast_directory
@@ -486,5 +482,5 @@ fn serving_sapi_releases_only_invocation_owned_descriptors() {
         serving_sapi_releases_only_invocation_owned_descriptors_case,
     )];
 
-    support::run_on_carrier("descriptor-embed", CASES, 1, || {});
+    support::run_cases("descriptor-embed", CASES, 1, || {});
 }

@@ -350,8 +350,8 @@ mod native {
             let (sender, _) = runtime.create_channel().unwrap();
             let _duplicate = runtime.clone_sender(&sender).unwrap();
             let (recoverable, _) = runtime.create_recoverable_channel().unwrap();
-            let carrier = runtime.clone();
-            std::thread::spawn(move || carrier.clone_sender(&recoverable).unwrap())
+            let other_thread = runtime.clone();
+            std::thread::spawn(move || other_thread.clone_sender(&recoverable).unwrap())
                 .join()
                 .unwrap();
         }

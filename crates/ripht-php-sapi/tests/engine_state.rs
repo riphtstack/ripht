@@ -1,11 +1,11 @@
-//! Engine state-machine coverage: wrong-thread rejection, sequential carrier
+//! Engine state-machine coverage: wrong-thread rejection, sequential
 //! execution, recovery, and the shutdown latch.
 //!
 //! These probes poison the process-wide engine — the shutdown latch is
 //! permanent for the process — so they live in their own integration-test
 //! binary, which cargo runs as a separate process from `tests/sapi.rs`.
-//! The named carrier owns initialization, requests, recovery, and shutdown.
-//! The libtest thread only attempts a concurrent entry while that carrier is
+//! The named engine thread owns initialization, requests, recovery, and shutdown.
+//! The libtest thread only attempts a concurrent entry while that thread is
 //! parked inside a native function.
 
 use std::ffi::c_void;
@@ -117,12 +117,12 @@ fn php_script_path(name: &str) -> PathBuf {
 }
 
 #[test]
-fn engine_rejects_overlap_and_recovers_on_its_carrier() {
+fn engine_rejects_overlap_and_recovers_on_its_thread() {
     PARKED.store(false, Ordering::Release);
     RELEASE.store(false, Ordering::Release);
 
-    let (carrier_ready_tx, carrier_ready_rx) = mpsc::channel::<()>();
-    let carrier = std::thread::Builder::new()
+    let (engine_ready_tx, engine_ready_rx) = mpsc::channel::<()>();
+    let engine_thread = std::thread::Builder::new()
         .name("ripht-php-engine-state".to_owned())
         .spawn(move || {
             assert_eq!(
@@ -141,10 +141,10 @@ fn engine_rejects_overlap_and_recovers_on_its_carrier() {
                 .build(php_script_path("hello.php"))
                 .expect("failed to build WebRequest");
             let result = Engine::execute(exec)
-                .expect("first carrier request should succeed");
+                .expect("first engine-thread request should succeed");
             assert!(result.text().contains("Hello"));
 
-            carrier_ready_tx
+            engine_ready_tx
                 .send(())
                 .expect("main thread should be waiting");
 
@@ -206,11 +206,11 @@ fn engine_rejects_overlap_and_recovers_on_its_carrier() {
 
             Engine::shutdown();
         })
-        .expect("failed to spawn the engine carrier");
+        .expect("failed to spawn the engine thread");
 
-    carrier_ready_rx
+    engine_ready_rx
         .recv()
-        .expect("carrier should initialize the engine");
+        .expect("the engine thread should initialize the engine");
 
     let deadline = Instant::now() + Duration::from_secs(10);
     while !PARKED.load(Ordering::Acquire) && Instant::now() < deadline {
@@ -218,18 +218,18 @@ fn engine_rejects_overlap_and_recovers_on_its_carrier() {
     }
     assert!(
         PARKED.load(Ordering::Acquire),
-        "carrier should have parked inside the engine"
+        "the engine thread should have parked inside the engine"
     );
 
     let foreign_start = Engine::start().err();
     assert!(
         matches!(foreign_start, Some(SapiError::WrongThread)),
-        "start while the carrier is inside the engine should fail with \
+        "start while the engine thread is inside the engine should fail with \
          WrongThread, got {foreign_start:?}"
     );
 
     RELEASE.store(true, Ordering::Release);
-    carrier
+    engine_thread
         .join()
-        .expect("engine carrier should recover and shut down cleanly");
+        .expect("engine thread should recover and shut down cleanly");
 }

@@ -391,7 +391,7 @@ pub fn configure(
 /// is on, which is the default. The iterator yields them regardless of that
 /// flag.
 ///
-/// This lists only what Ripht registers. PHP's and Swoole's names are not
+/// This lists only what Ripht registers. PHP's and extensions' names are not
 /// known before startup, so a collision with them is caught by the startup
 /// check described on [`configure`] instead.
 pub fn builtin_function_names() -> impl Iterator<Item = &'static CStr> + Clone {
@@ -628,9 +628,9 @@ const fn type_mask(native_type: NativeType) -> u32 {
 /// first). Borrowed views ([`ZvalRef`]) live only as long as the call
 /// frame — nothing PHP owns escapes the callback.
 ///
-/// `Call` is intentionally neither `Send` nor `Sync`: a serialized host may
-/// move PHP execution between carrier threads, but the authority granted to
-/// one native callback cannot leave that callback or cross a thread boundary.
+/// `Call` is intentionally neither `Send` nor `Sync`: it belongs to the thread
+/// PHP called it on, and the authority granted to one native callback cannot
+/// leave that callback or cross a thread boundary.
 ///
 /// ```compile_fail
 /// use ripht_php_sapi::native::Call;

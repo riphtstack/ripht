@@ -212,7 +212,8 @@ fn record_original_flags(fd: RawFd) -> Result<(), String> {
 }
 
 /// Suppresses `SIGPIPE` for writes to a SOCKET `fd` so a closed peer can never kill
-/// the process (Swoole may reinstall the default disposition). On macOS this sets
+/// the process (PHP code can restore the default disposition with
+/// `pcntl_signal(SIGPIPE, SIG_DFL)`). On macOS this sets
 /// `SO_NOSIGPIPE` — nix exposes no wrapper for it, so it goes through `libc`
 /// directly. On Linux the same guarantee comes from `MSG_NOSIGNAL` on each `send`,
 /// so this is a deliberate no-op there. A non-socket std-stream handle

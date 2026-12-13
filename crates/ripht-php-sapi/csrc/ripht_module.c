@@ -38,8 +38,6 @@
 void ripht_cli_register_request_constants(void);
 void ripht_sapi_publish_php_binary(void);
 
-int ripht_sapi_register_stdio_cleanup_resource(int module_number);
-
 /* Classes the host configured before startup (`native::configure_classes`).
  * Internal classes may only be registered while modules start, so MINIT is the
  * window. The layout matches `RawClass` in `src/sapi/native/class.rs`, and the
@@ -212,10 +210,8 @@ static int ripht_minit_calls = 0;
 
 static PHP_MINIT_FUNCTION(ripht) {
     (void) type;
+    (void) module_number;
     ripht_minit_calls += 1;
-    if (ripht_sapi_register_stdio_cleanup_resource(module_number) == FAILURE) {
-        return FAILURE;
-    }
     ripht_sapi_publish_php_binary();
     /* The only window in which `zend_observer_fcall_register` is legal. Whether
      * it actually registers depends on a capability the host set before

@@ -151,15 +151,14 @@ pub fn validate_ini_directive(
 pub struct SapiConfig {
     /// Value PHP reports from `php_sapi_name()`. Default: `"embed"`.
     ///
-    /// A compatibility contract, not a branding surface. Extensions branch on
-    /// it — Swoole compares against `cli`, `phpdbg`, `embed` and `micro`, and
-    /// disables its whole runtime for anything else — so a novel name silently
-    /// removes capabilities from the PHP that runs on top. Ripht is the embed
-    /// SAPI. Branding belongs in [`pretty_name`](Self::pretty_name) and
-    /// [`server_software`](Self::server_software), not here.
-    ///
-    /// The default is `"embed"`, which activates the extension capabilities
-    /// expected from an embedded PHP runtime.
+    /// A compatibility contract, not a branding surface. PHP itself branches on
+    /// it: `php://stdin`, `stdout` and `stderr` wrap the process descriptors
+    /// under `cli` and `micro` and duplicate them under any other name;
+    /// `opcache.enable_cli` governs `cli`, `micro` and `phpdbg`;
+    /// `display_errors=stderr` reaches stderr only under `cli`, `cgi`, `phpdbg` and `micro`;
+    /// PHP looks for `php-<name>.ini`; and scripts read it as `PHP_SAPI`. Ripht
+    /// is the embed SAPI. Branding belongs in [`pretty_name`](Self::pretty_name)
+    /// and [`server_software`](Self::server_software), not here.
     pub sapi_name: String,
     /// Human-readable engine name (shows in `phpinfo()`).
     pub pretty_name: String,
@@ -813,11 +812,6 @@ mod tests {
         let sapi_name = SapiConfig::default().sapi_name;
 
         assert_eq!(sapi_name, "embed");
-        assert!(
-            matches!(sapi_name.as_str(), "cli" | "phpdbg" | "embed" | "micro"),
-            "extensions branch on this name; Swoole disables its runtime for \
-             anything outside cli/phpdbg/embed/micro"
-        );
     }
 
     #[test]

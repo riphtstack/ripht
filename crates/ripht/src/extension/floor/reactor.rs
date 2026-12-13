@@ -12,9 +12,9 @@
 //! A [`Reactor`] is a `Mutex<Option<Handles>>` the floor owns and its natives share
 //! through an `Arc`. Every field is `Send` (`Poller`, [`sys::Owned`], plain
 //! collections), so no `unsafe impl` is needed. It is shared rather than
-//! thread-local because PHP runs on several OS threads under the engine's occupancy
-//! state machine (a Swoole coroutine runs its PHP on its own thread), and a handle
-//! minted on one of them must stay valid on the next.
+//! thread-local because `reset` and `reset_before` wake a parked poll from off the
+//! PHP thread at shutdown, and successive requests may run on different threads,
+//! where a handle minted on one must stay valid on the next.
 //!
 //! The lock is held for exactly one native call's reactor operation. Occupancy
 //! guarantees PHP never runs on two threads at once, so two natives never contend
@@ -460,7 +460,7 @@ impl Reactor {
     /// `ripht_process_run` fork+exec cannot inherit them.
     pub fn duplex_pair(&self) -> Result<(u64, DuplexSocket), String> {
         // The php_end is non-blocking so the single-owner loop's one-step write
-        // parks-and-resumes on a full socket instead of blocking the carrier thread
+        // parks-and-resumes on a full socket instead of blocking the PHP thread
         // mid-frame (the no-HOL guarantee). The handler picks the endpoint end's mode
         // when it converts the socket, so only the php_end is set here.
         let (php_end, endpoint_end) = sys::pair("duplex_socketpair", true)?;
@@ -478,7 +478,7 @@ impl Reactor {
     /// `ripht_fd_*` surface every other handle uses. No process this child spawns in
     /// turn inherits it: on Unix the end is made `CLOEXEC` here, and on Windows the
     /// child's socket check already made it non-inheritable. Called once, on the
-    /// carrier thread, after the child consumed its preamble.
+    /// PHP thread, after the child consumed its preamble.
     ///
     /// # Errors
     ///
@@ -681,7 +681,7 @@ mod tests {
     /// Proven directly on the handle `duplex_pair` returns: the php_end
     /// carries `FD_CLOEXEC` (so `ripht_process_run`'s re-exec cannot inherit it) and
     /// is non-blocking (so the single-owner loop's one-step write never stalls the
-    /// carrier on a full socket), and the endpoint_end carries `FD_CLOEXEC` too.
+    /// PHP thread on a full socket), and the endpoint_end carries `FD_CLOEXEC` too.
     #[cfg(unix)]
     #[test]
     fn duplex_pair_php_end_is_cloexec_and_nonblocking() {

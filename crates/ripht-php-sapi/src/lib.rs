@@ -36,17 +36,17 @@
 //! The embedded PHP is non-ZTS: request state lives in process globals, so
 //! engine calls must never overlap and one request runs at a time.
 //!
-//! What that requires is mutual exclusion, not thread affinity. A host may
-//! carry one execution across threads — a coroutine runtime does exactly
-//! that, running each unit of work on its own thread — and the engine admits
-//! those hand-offs. What it refuses is two threads inside at once.
+//! Executions may use different threads one after another. Within one, every
+//! entry comes from the thread that started it, including the callbacks PHP
+//! makes while its script runs. What the engine refuses is two threads inside
+//! at once, or a callback arriving from a thread other than the one running PHP.
 //!
 //! | Rule | What enforces it |
 //! |---|---|
 //! | One thread inside the engine at a time | [`SapiError::WrongThread`] / [`ExecutionError::WrongThread`] |
 //! | A second execution cannot start while one is in flight | outer entries require an idle engine; from a request hook or native, [`SapiError::ReentrantCall`] / [`ExecutionError::ReentrantCall`], and while PHP runs (a flush hook, a streaming callback, a sink), [`SapiError::WrongThread`] |
 //! | Settings cannot change under a running script | INI and trace setters claim the engine like an execution |
-//! | PHP's own callbacks may arrive on any thread | the execution hand-off around script execution |
+//! | PHP's callbacks arrive on the thread running it | the hand-off around script execution records that thread |
 //! | An idle engine accepts any thread | non-ZTS globals are process-wide, not thread-affine |
 //! | Shutdown is permanent for the process | [`Engine::shutdown`], then [`SapiError::ShutDown`] |
 //!
@@ -58,8 +58,8 @@
 //!
 //! > **A host must never execute PHP on two threads at the same time.**
 //!
-//! A single-threaded host satisfies this trivially. A coroutine host such as
-//! Swoole satisfies it by serializing its scheduler. A host that genuinely
+//! A single-threaded host satisfies this trivially, and so does a host that
+//! hands one request at a time to a pool of threads. A host that genuinely
 //! runs PHP in parallel cannot use a non-ZTS build at all, with or without
 //! this crate.
 //!
@@ -139,7 +139,8 @@
 //! Automatic execute sessions reserve at most 4,096 nodes by default; hosts can
 //! change that startup bound with [`SapiConfig::automatic_trace_node_limit`].
 //!
-//! A persistent interpreter host owns request boundaries itself. Configure
+//! A host that serves several requests inside one long-lived PHP execution,
+//! such as a Fiber event loop, owns request boundaries itself. Configure
 //! [`SapiConfig::automatic_trace_sessions`] as `false`, then start and finish
 //! an opaque session token inside that host's request callback. Child Fibers
 //! inherit the active token; sibling root Fibers start unbound. Manual hosts
@@ -208,7 +209,7 @@ mod php_version {
 }
 
 #[cfg(test)]
-mod php_carrier_tests;
+mod php_case_tests;
 
 pub use adapters::{
     AdapterError, CliCommand, CliLineAction, CliRequest, CliRequestError,

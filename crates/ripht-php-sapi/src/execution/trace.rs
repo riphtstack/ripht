@@ -50,8 +50,8 @@ const TRACE_PATTERN_SEGMENT_CAPACITY: usize = 160;
 
 /// Restores the default name-table ceiling when dropped.
 ///
-/// The ceiling is process-global even when serialized PHP work changes carrier
-/// threads, so a lowered value that outlives its exclusive test scope silently
+/// The ceiling is process-global, whichever thread runs the next execution, so
+/// a lowered value that outlives its exclusive test scope silently
 /// truncates later traces. Restoring on drop means a failing assertion cannot
 /// leak it.
 #[doc(hidden)]
@@ -97,8 +97,8 @@ pub struct TraceNode {
     pub depth: u32,
     /// Logical Zend Fiber that entered this call.
     ///
-    /// A persistent host can correlate it with a runtime-specific coroutine
-    /// identifier at the spawn point. It is intentionally an opaque process-
+    /// A host running several requests on Fibers can correlate it with its own
+    /// task identifier at the Fiber's spawn point. It is intentionally an opaque process-
     /// local number rather than a Zend pointer.
     pub fiber: u32,
 }
@@ -441,7 +441,7 @@ impl<'frame> Call<'frame> {
     /// Copies and releases a trace session that has reached its host boundary.
     ///
     /// Finishing detaches every Fiber that inherited the token before the C-owned
-    /// storage is released, so a late coroutine cannot append to a freed or a
+    /// storage is released, so a late Fiber cannot append to a freed or a
     /// different request's trace.
     ///
     /// # Errors
@@ -486,8 +486,8 @@ impl<'frame> Call<'frame> {
 
     /// Reports the trace context attached to the active Zend Fiber.
     ///
-    /// Persistent hosts use this only to bind their own coroutine identifier to a
-    /// trace session. It never starts the engine or creates observer state.
+    /// Hosts running requests on Fibers use this only to bind their own task
+    /// identifier to a trace session. It never starts the engine or creates observer state.
     pub fn current_trace_context(
         &self,
     ) -> Result<Option<TraceContext>, TraceError> {

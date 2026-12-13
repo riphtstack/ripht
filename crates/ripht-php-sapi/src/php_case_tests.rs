@@ -44,33 +44,22 @@ static CASES: &[Case] = &[
 ];
 
 #[test]
-fn php_cases_run_on_one_carrier() {
+fn php_cases_run_in_order() {
     assert_eq!(CASES.len(), 9, "the PHP unit-case table is incomplete");
 
-    let carrier = std::thread::Builder::new()
-        .name("ripht-php-unit-cases".to_owned())
-        .spawn(|| {
-            let outcome = catch_unwind(AssertUnwindSafe(|| {
-                Engine::configure(SapiConfig::new().sapi_name("embed")).expect(
-                    "carrier configuration must precede engine initialization",
-                );
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        Engine::configure(SapiConfig::new().sapi_name("embed"))
+            .expect("configuration must precede engine initialization");
 
-                for &(name, case) in CASES {
-                    eprintln!("[php-unit] {name}");
-                    case();
-                }
-            }));
+        for &(name, case) in CASES {
+            eprintln!("[php-unit] {name}");
+            case();
+        }
+    }));
 
-            Engine::shutdown();
+    Engine::shutdown();
 
-            if let Err(payload) = outcome {
-                resume_unwind(payload);
-            }
-        })
-        .expect("failed to spawn the PHP unit-test carrier")
-        .join();
-
-    if let Err(payload) = carrier {
+    if let Err(payload) = outcome {
         resume_unwind(payload);
     }
 }

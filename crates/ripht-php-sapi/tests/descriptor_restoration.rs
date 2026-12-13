@@ -9,10 +9,8 @@
 //! correct there: under the `cli` SAPI name the wrapper hands back
 //! `STDIN_FILENO`/`STDOUT_FILENO`/`STDERR_FILENO` themselves, so closing the
 //! stream would close the process's own standard streams. Under every other
-//! name — ours is `embed`, the SAPI Ripht is, and one of the four a Swoole
-//! build requires — the
-//! wrapper returns a `dup`, and that flag would keep the duplicate from ever
-//! being released.
+//! name — ours is `embed`, the SAPI Ripht is — the wrapper returns a `dup`,
+//! and that flag would keep the duplicate from ever being released.
 //!
 //! A leak here is invisible in a process that runs one script and exits. In a
 //! worker it is fatal: three per request, linear, no plateau, a 245,760-entry
@@ -281,7 +279,7 @@ fn a_scripts_own_file_is_usable_for_the_whole_request() {
     );
 }
 
-static CARRIER_CASES: &[support::Case] = &[
+static ENGINE_CASES: &[support::Case] = &[
     (
         "two_hundred_requests_leave_the_table_where_they_found_it",
         two_hundred_requests_leave_the_table_where_they_found_it,
@@ -306,14 +304,14 @@ static CARRIER_CASES: &[support::Case] = &[
 
 fn configure_engine() {
     Engine::configure(SapiConfig::new().sapi_name("embed"))
-        .expect("carrier configuration must precede engine initialization");
+        .expect("configuration must precede engine initialization");
 }
 
 #[test]
-fn descriptor_restoration_cases_run_on_one_carrier() {
-    support::run_on_carrier(
+fn descriptor_restoration_cases_run_in_order() {
+    support::run_cases(
         "descriptor-restoration",
-        CARRIER_CASES,
+        ENGINE_CASES,
         5,
         configure_engine,
     );

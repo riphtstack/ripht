@@ -250,7 +250,7 @@ impl ExecutionOptions {
     /// already back between requests.
     ///
     /// `T` must be `Send + Sync`: the host builds the state on one thread and
-    /// the engine's carrier thread reads it.
+    /// the thread running the execution reads it.
     ///
     /// ```compile_fail
     /// use std::rc::Rc;

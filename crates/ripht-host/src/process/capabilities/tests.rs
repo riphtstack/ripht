@@ -92,32 +92,32 @@ fn malformed_wrong_kind_and_parent_claim_preserve_receiver() {
 }
 
 #[test]
-fn foreign_callback_carrier_uses_senders_but_cannot_claim_or_initialize() {
+fn another_thread_uses_senders_but_cannot_claim_or_initialize() {
     let runtime = CapabilityRuntime::default();
     let _scope = runtime.enter().unwrap();
     let (sender, receiver) = runtime.create_channel().unwrap();
-    let carrier = runtime.clone();
+    let other_thread = runtime.clone();
     std::thread::spawn(move || {
-        assert!(carrier.notify(&sender).is_ok());
-        let duplicate = carrier.clone_sender(&sender).unwrap();
-        assert!(carrier.notify(&duplicate).is_ok());
-        carrier.close(&duplicate).unwrap();
+        assert!(other_thread.notify(&sender).is_ok());
+        let duplicate = other_thread.clone_sender(&sender).unwrap();
+        assert!(other_thread.notify(&duplicate).is_ok());
+        other_thread.close(&duplicate).unwrap();
         assert_eq!(
-            carrier
+            other_thread
                 .after_fork(&receiver, ProcessEventOptions::default())
                 .unwrap_err()
                 .reason(),
             "wrong_thread"
         );
         assert_eq!(
-            carrier.close(&receiver).unwrap_err().reason(),
+            other_thread.close(&receiver).unwrap_err().reason(),
             "wrong_thread"
         );
         assert_eq!(
-            carrier.create_channel().unwrap_err().reason(),
+            other_thread.create_channel().unwrap_err().reason(),
             "wrong_thread"
         );
-        assert_eq!(carrier.enter().err().unwrap().reason(), "scope_active");
+        assert_eq!(other_thread.enter().err().unwrap().reason(), "scope_active");
     })
     .join()
     .unwrap();
@@ -340,24 +340,27 @@ fn representational_deadline_overflow_has_a_typed_error() {
 }
 
 #[test]
-fn carrier_abandonment_and_panic_are_cleaned_by_execution_scope() {
+fn abandonment_and_panic_on_another_thread_are_cleaned_by_execution_scope() {
     let runtime = CapabilityRuntime::default();
     let escaped;
     {
         let _scope = runtime.enter().unwrap();
         let (sender, _) = runtime.create_recoverable_channel().unwrap();
-        let carrier = runtime.clone();
+        let other_thread = runtime.clone();
         escaped = std::thread::spawn(move || {
-            let duplicate = carrier.clone_sender(&sender).unwrap();
-            let guarded = carrier.clone();
+            let duplicate = other_thread.clone_sender(&sender).unwrap();
+            let guarded = other_thread.clone();
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let mut delivery = DeliveryGuard::new(&guarded);
                 delivery.protect(&duplicate);
-                panic!("carrier delivery fixture");
+                panic!("another-thread delivery fixture");
             }));
             assert!(result.is_err());
-            assert_eq!(carrier.notify(&duplicate).unwrap_err().reason(), "closed");
-            carrier.clone_sender(&sender).unwrap()
+            assert_eq!(
+                other_thread.notify(&duplicate).unwrap_err().reason(),
+                "closed"
+            );
+            other_thread.clone_sender(&sender).unwrap()
         })
         .join()
         .unwrap();

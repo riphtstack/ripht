@@ -234,10 +234,11 @@ void ripht_tracer_set_enabled(int enabled) {
 /* ---- trace sessions ------------------------------------------------------
  *
  * A normal Ripht execution maps PHP's one request onto one trace session. A
- * persistent Swoole runtime does not: several request coroutines can be alive
- * inside its one PHP request. The observer therefore never owns a process-wide
- * tree. A host starts a session on a root Fiber, and a newly-created child Fiber
- * inherits that session from the Fiber that created it.
+ * host that serves several requests inside one PHP execution, each on its own
+ * Fiber, does not: several request trees are alive at once. The observer
+ * therefore never owns a process-wide tree. A host starts a session on a root
+ * Fiber, and a newly-created child Fiber inherits that session from the Fiber
+ * that created it.
  *
  * Fiber depth storage is allocated when a Fiber binds to a live session, never
  * from a function observer callback. An inactive Fiber therefore carries
@@ -258,9 +259,9 @@ static uint32_t rt_name_limit = RT_NAME_SLOTS;
 
 typedef struct rt_trace_session rt_trace_session;
 
-/* A Fiber owns the frames it entered. A Swoole coroutine can suspend while
- * another coroutine runs, so one process-global stack would make the second
- * coroutine a child of the first one's suspended call. A Fiber belongs to at
+/* A Fiber owns the frames it entered. A Fiber can suspend mid-call while
+ * another runs, so one process-global stack would make the second Fiber's
+ * calls children of the first one's suspended frame. A Fiber belongs to at
  * most one live trace session; sibling request Fibers stay unbound until their
  * own host callback starts one.
  *
@@ -473,7 +474,7 @@ static void rt_fiber_init(zend_fiber_context *initializing) {
 
     /* Zend notifies while the creating Fiber is still active, making this the
      * only point at which a child can inherit the request session without any
-     * Swoole-specific knowledge. A sibling created from the unbound main Fiber
+     * host-specific knowledge. A sibling created from the unbound main Fiber
      * deliberately receives NULL. */
     if (state != NULL && rt_active_fiber != NULL
         && rt_active_fiber->session != NULL) {
