@@ -1,8 +1,23 @@
 # Changelog
 
-## [0.4.0-beta.2] - Unreleased
+## [0.4.0-beta.3] - Unreleased
 
 ### Added
+- `App::trace(TracePatterns)` traces the PHP functions it selects in the app's
+  requests: `send()` and `output()` results carry the call tree, and a served
+  app publishes `HostFact::RequestTrace`. It replaces `[serve.trace]` and
+  works beside `App::function`. `ripht::execution` re-exports `TracePatterns`
+  and `TraceError`, and `Error::Trace` (code `trace.failed`) reports a refused
+  selection or an engine started without the tracer.
+- `App::extensions(build)` serves an app with extensions: Rust routes mounted
+  beside PHP and, with `native-functions`, offload jobs, duplex endpoints and
+  extension native functions in the linked workers. The parent and every worker
+  call `build` for their own set, and a worker whose set differs is refused at
+  its handshake. `send()` and `output()` on such an app return
+  `AppRequestError::ExtensionsNeedServe`; a bundled worker source refuses it
+  with `ServeErrorKind::Extensions`.
+- `ripht::worker::dispatch_with` is available with `serve`, without
+  `native-functions`.
 - First release: the public facade for embedded PHP execution and serving.
 - `extension_dir` defaults to `lib/php/extensions` under the install root for
   a PHP command on Unix (the directory above the executable's `bin`) and under

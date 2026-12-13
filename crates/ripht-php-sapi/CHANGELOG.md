@@ -1,11 +1,18 @@
 # Changelog
 
-## [0.4.0-beta.2] - Unreleased
+## [0.4.0-beta.3] - Unreleased
 
+- `ExecutionContext::trace_patterns` traces functions for one request on
+  buffered, streaming and response-sink execution; the engine's own selection
+  and armed state are back after the request, and a request carrying patterns
+  records a trace even with automatic trace sessions off. A malformed selection
+  refuses the request with `ExecutionError::Trace` and changes nothing.
+  `Engine::set_trace_patterns`, `clear_trace_patterns` and `set_trace_enabled`
+  called during such a request take effect when it ends.
 - `NativeType::Void` declares a void return type. `ArgInfo::default_null` declares a nullable parameter with a null default.
 - `OwnedFunction::throwing_parsed` applies PHP's scalar argument and arity rules before calling Rust.
 
-## [0.4.0-beta.2] - Unreleased
+## [0.4.0-beta.3] - Unreleased
 
 Changes since `0.1.0-rc.9`.
 
