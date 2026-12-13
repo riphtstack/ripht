@@ -17,10 +17,20 @@ fn main() -> Result<(), Box<dyn Error>> {
     let root = project.path().join("app");
     fs::create_dir_all(root.join("public"))?;
     fs::write(root.join("composer.json"), "{}")?;
-    fs::write(project.path().join("php.ini"), "variables_order=EGPCS\n")?;
+    let error_log = project.path().join("php-errors.log");
+    fs::write(
+        project.path().join("php.ini"),
+        format!(
+            "variables_order=EGPCS\ndisplay_errors=0\nlog_errors=1\nerror_log={}\n",
+            error_log.display()
+        ),
+    )?;
     fs::write(
         root.join("public/index.php"),
         r#"<?php
+        if (isset($_GET['fatal'])) {
+            undefined_function_here();
+        }
         if (isset($_GET['drain'])) {
             $root = dirname(__DIR__);
             touch($root . '/request-started');
@@ -101,6 +111,18 @@ fn main() -> Result<(), Box<dyn Error>> {
     let address = unused_address()?;
     let mut child = spawn(project.path(), address, "async")?;
     assert!(response(address, &mut child.0)?.ends_with(expected));
+    let mut fatal = String::new();
+    request(address, &mut child.0, "/?fatal=1")?.read_to_string(&mut fatal)?;
+    assert!(
+        fatal.starts_with("HTTP/1.1 500") || fatal.starts_with("HTTP/1.0 500"),
+        "{fatal}"
+    );
+    assert!(
+        !fatal.contains("undefined_function_here"),
+        "php.ini display_errors=0 was overridden: {fatal}"
+    );
+    let logged = fs::read_to_string(&error_log)?;
+    assert!(logged.contains("undefined_function_here"), "{logged}");
     assert_eq!(
         unsafe { libc::kill(child.0.id() as libc::pid_t, libc::SIGTERM) },
         0

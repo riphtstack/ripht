@@ -340,7 +340,7 @@ pub fn run_application_worker_with(
             php_extensions,
         )?;
         // Explicit: a Swoole build gates its runtime on this SAPI name, so a new default must not reach it.
-        let config = ripht_php_sapi::SapiConfig::new()
+        let config = serving_sapi_config()
             .sapi_name("embed")
             .function_tracing(settings.function_tracing)
             .server_environment(settings.app_server)
@@ -443,7 +443,7 @@ pub fn run_application_worker_in_with_php_binary(
         )?;
 
         // Explicit: a Swoole build gates its runtime on this SAPI name, so a new default must not reach it.
-        let mut config = ripht_php_sapi::SapiConfig::new()
+        let mut config = serving_sapi_config()
             .sapi_name("embed")
             .function_tracing(settings.function_tracing)
             .server_environment(settings.app_server)
@@ -698,7 +698,11 @@ pub fn run_development_worker_in(
         base.ini_entries.retain(|(key, _)| {
             !matches!(
                 key.as_str(),
-                "html_errors" | "output_buffering" | "implicit_flush"
+                "html_errors"
+                    | "output_buffering"
+                    | "implicit_flush"
+                    | "display_errors"
+                    | "log_errors"
             )
         });
         let config = init
@@ -730,6 +734,19 @@ pub fn run_development_worker_in(
     };
 
     worker.serve().map_err(ApplicationWorkerError::worker)
+}
+
+/// The engine settings a served app's workers start from: `display_errors` and
+/// `log_errors` sit below php.ini, so the app's php.ini decides them, as it
+/// does under PHP-FPM.
+pub(crate) fn serving_sapi_config() -> ripht_php_sapi::SapiConfig {
+    let mut config = ripht_php_sapi::SapiConfig::new();
+    config
+        .ini_entries
+        .retain(|(key, _)| !matches!(key.as_str(), "display_errors" | "log_errors"));
+    config
+        .ini_default("display_errors", "1")
+        .ini_default("log_errors", "1")
 }
 
 const APP_SERVER_WORKER_ENV: &str = "RIPHT_APP_SERVER_WORKER";

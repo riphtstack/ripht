@@ -2,7 +2,14 @@
 
 ## [0.4.0-beta.3] - Unreleased
 
+### Fixed
+- A served app's `php.ini` decides `display_errors` and `log_errors`, as under
+  PHP-FPM. Without one, both stay on.
+
 ### Added
+- The README and the guides under `docs/`: calling PHP, Rust functions,
+  serving, migrating from nginx and PHP-FPM, observing, extending, shipping,
+  Ripht as `php`, reading source, configuration, how it works and limits.
 - `App::trace(TracePatterns)` traces the PHP functions it selects in the app's
   requests: `send()` and `output()` results carry the call tree, and a served
   app publishes `HostFact::RequestTrace`. It replaces `[serve.trace]` and

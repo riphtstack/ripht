@@ -492,7 +492,7 @@ fn dispatch_linked(app: Option<&App>) -> Result<bool> {
     let functions = app.map_or(&[][..], |app| &app.functions);
     let worker = PhpWorker::new(move |init: LinkedWorkerInit| {
         init.apply()?;
-        let config = ripht_php_sapi::SapiConfig::new()
+        let config = super::serving_sapi_config()
             .sapi_name("embed")
             .function_tracing(settings.function_tracing)
             .server_environment(true);
@@ -528,7 +528,7 @@ fn extension_worker(
     let engine = &process;
     let worker = PhpWorker::new(move |init: LinkedWorkerInit| {
         init.apply()?;
-        let config = ripht_php_sapi::SapiConfig::new()
+        let config = super::serving_sapi_config()
             .sapi_name("embed")
             .function_tracing(settings.function_tracing)
             .server_environment(true);

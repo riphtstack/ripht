@@ -111,6 +111,10 @@ pub fn execution_context(frame: &PhpRequestFrame) -> Result<ExecutionContext, Re
     }
 
     let mut context = request.build(script).map_err(RequestMapError::Sapi)?;
+    // The app's php.ini decides error display and logging, as under PHP-FPM.
+    context
+        .ini_overrides
+        .retain(|(name, _)| !matches!(name.as_str(), "display_errors" | "log_errors"));
     if development.is_some() {
         // php's development server names the path info in `PHP_SELF`, and
         // sets `QUERY_STRING` only for a request that has one.
