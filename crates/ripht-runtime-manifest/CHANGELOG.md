@@ -1,6 +1,6 @@
 # Changelog
 
-## [0.4.0-beta.3] - Unreleased
+## [0.4.0-beta.3] - 2026-12-13
 
 ### Added
 - First release: PHP runtime identity, the static-link plan contract, and the PHP security floor.

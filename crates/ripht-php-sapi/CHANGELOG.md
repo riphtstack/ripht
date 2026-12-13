@@ -1,6 +1,6 @@
 # Changelog
 
-## [0.4.0-beta.3] - Unreleased
+## [0.4.0-beta.3] - 2026-12-13
 
 Changes since `0.1.0-rc.9`.
 

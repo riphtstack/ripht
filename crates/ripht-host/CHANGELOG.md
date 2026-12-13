@@ -1,6 +1,6 @@
 # Changelog
 
-## [0.4.0-beta.3] - Unreleased
+## [0.4.0-beta.3] - 2026-12-13
 
 First release of `ripht-host`, the PHP-first HTTP host and worker-pool
 runtime.
