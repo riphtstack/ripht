@@ -137,8 +137,13 @@ $config = Get-Content -LiteralPath (Join-Path $includeOut 'main\php_config.h')
 if (-not ($config | Where-Object { ($_ -split '\s+' | Where-Object { $_ }) -join ' ' -eq '#define HAVE_JIT 1' })) {
     $problems.Add('main\php_config.h does not declare #define HAVE_JIT 1')
 }
-if ($config | Where-Object { $_ -match '^\s*#\s*define\s+SW_STDEXT\b' }) {
-    $problems.Add('main\php_config.h defines SW_STDEXT')
+$lib = Join-Path $vsPath "VC\Tools\MSVC\$vcVersion\bin\Hostx64\x64\lib.exe"
+$members = & $lib /NOLOGO /LIST (Join-Path $libOut 'php8embed.lib')
+if ($LASTEXITCODE -ne 0) {
+    throw "stage-prefix: lib /LIST php8embed.lib exited $LASTEXITCODE"
+}
+if (-not ($members | Where-Object { $_ -match '(^|[\\/])zend_jit\.obj$' })) {
+    $problems.Add('lib\php8embed.lib has no zend_jit.obj member')
 }
 
 if ($problems.Count -gt 0) {

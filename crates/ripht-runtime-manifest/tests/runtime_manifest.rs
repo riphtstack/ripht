@@ -6,16 +6,16 @@ use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
 use ripht_runtime_manifest::{
-    GenerateError, LINK_OWNER_ENV, LINK_PLAN, LINUX_REQUIRED_LINK_DIRECTIVES, LinkPlanInput,
-    MACOS_REQUIRED_LINK_DIRECTIVES, PHP_CONFIG, PHP_PREFIX_ENV, PHP_VERSION_ENV,
-    PHP_VERSION_SELECTORS, PhpConfigQueryError, PhpRelease, PhpVersionSelectionError,
-    PrefixCandidates, PrefixSelectionError, PrefixValidationError, REQUIRED_PHP_HEADERS,
-    StaticPhpLinkOwner, archive_name, cargo_plan, cargo_plan_from_bytes,
-    complete_generated_platform_directives, docs_rs_enabled, fallback_prefixes,
-    generate_link_plan as generate, inspect_link_plan, invalid_prefix_message,
-    libphp_archives_cli_sapi, link_plan_input, missing_prefix_message, php_version_id,
-    prefix_candidates, propagating_directive, query_libs, sapi_shim_defines, select_php_prefix,
-    selected_prefix_message, validate_runtime_prefix, validate_static_runtime_contract,
+    GenerateError, LINK_OWNER_ENV, LINK_PLAN, LINK_PLAN_SCHEMA_VERSION,
+    LINUX_REQUIRED_LINK_DIRECTIVES, LinkPlanInput, LinkPlanSchema, MACOS_REQUIRED_LINK_DIRECTIVES,
+    PHP_CONFIG, PHP_PREFIX_ENV, PHP_VERSION_ENV, PHP_VERSION_SELECTORS, PhpConfigQueryError,
+    PhpRelease, PhpVersionSelectionError, PrefixCandidates, PrefixSelectionError,
+    PrefixValidationError, REQUIRED_PHP_HEADERS, StaticPhpLinkOwner, archive_name, cargo_plan,
+    cargo_plan_from_bytes, complete_generated_platform_directives, docs_rs_enabled,
+    fallback_prefixes, generate_link_plan as generate, inspect_link_plan, invalid_prefix_message,
+    libphp_archives_cli_sapi, link_plan_input, link_plan_schema, missing_prefix_message,
+    php_version_id, prefix_candidates, propagating_directive, query_libs, sapi_shim_defines,
+    select_php_prefix, selected_prefix_message, validate_runtime_prefix,
 };
 use ripht_runtime_manifest::{
     WINDOWS_EMBED_LIBRARY, WINDOWS_REQUIRED_LINK_DIRECTIVES, WINDOWS_REQUIRED_PHP_HEADERS,
@@ -246,7 +246,7 @@ fn prefix_messages_name_the_fallbacks_and_the_prefix_contract() {
     // The message names what a prefix must carry, not who built it.
     assert!(
         message.contains(&format!(
-            "- bin/php-config, or a staged schema-5 lib/{LINK_PLAN}"
+            "- bin/php-config, or a staged schema-{LINK_PLAN_SCHEMA_VERSION} lib/{LINK_PLAN}"
         )),
         "{message}"
     );
@@ -306,7 +306,7 @@ fn schema_five_plan_rejects_host_linker_paths() {
     let mut directives = vec!["rustc-link-arg=/private/toolchain/libphp.a".to_string()];
     directives.extend(MACOS_REQUIRED_LINK_DIRECTIVES.map(str::to_string));
     let plan = serde_json::json!({
-        "schema_version": 5,
+        "schema_version": LINK_PLAN_SCHEMA_VERSION,
         "target": {"os": "macos", "arch": "aarch64", "env": ""},
         "archives": [{"path": "lib/libphp.a", "sha256": archive_hash(&prefix)}],
         "directives": directives,
@@ -336,6 +336,95 @@ fn schema_five_plan_rejects_undeclared_or_escaped_prefix_archives() {
 }
 
 #[cfg(unix)]
+/// Rewrites a staged plan as an older Ripht wrote it: under schema 5, with the
+/// coroutine-context source field that schema carried.
+fn write_older_plan(prefix: &Path) -> PathBuf {
+    let path = write_source_plan(
+        prefix,
+        serde_json::json!({
+            "php_version": "8.5.13",
+            "php_tarball": "php-8.5.13.tar.xz",
+            "php_tarball_hash": "2e30a7fe5679de1acb776915247bc4bfdf79ef0b",
+            "patched_files_sha256": hash(b"patched sources"),
+            "swoole_coroutine_context": "boost asm",
+        }),
+    );
+    set_plan_schema(&path, 5);
+    path
+}
+
+fn set_plan_schema(path: &Path, schema: u32) {
+    let mut plan: serde_json::Value =
+        serde_json::from_slice(&fs::read(path).expect("plan bytes")).expect("plan json");
+    plan["schema_version"] = schema.into();
+    fs::write(path, serde_json::to_vec(&plan).expect("json")).expect("plan");
+}
+
+#[test]
+fn an_older_plan_is_named_by_its_schema_before_its_fields() {
+    let (_prefix_dir, prefix) = prefix("older-schema");
+    let plan = write_older_plan(&prefix);
+
+    assert_eq!(
+        link_plan_schema(&fs::read(&plan).expect("plan bytes")),
+        Ok(LinkPlanSchema::Older(5))
+    );
+    let error = cargo_plan("macos", "aarch64", "", &prefix, &plan).expect_err("schema 5 plan");
+    assert!(error.contains("RIPHT_LINK_PLAN_OUTDATED"), "{error}");
+    assert!(!error.contains("unknown field"), "{error}");
+}
+
+#[test]
+fn a_newer_plan_is_named_as_newer() {
+    let (_prefix_dir, prefix) = prefix("newer-schema");
+    let plan = write_plan(&prefix, "macos", "aarch64", None);
+    set_plan_schema(&plan, LINK_PLAN_SCHEMA_VERSION + 1);
+
+    assert_eq!(
+        link_plan_schema(&fs::read(&plan).expect("plan bytes")),
+        Ok(LinkPlanSchema::Newer(LINK_PLAN_SCHEMA_VERSION + 1))
+    );
+    let error = cargo_plan("macos", "aarch64", "", &prefix, &plan).expect_err("newer plan");
+    assert!(error.contains("RIPHT_LINK_PLAN_NEWER"), "{error}");
+}
+
+#[test]
+fn a_current_plan_refuses_the_coroutine_context_field() {
+    let (_prefix_dir, prefix) = prefix("current-schema-context");
+    let plan = write_older_plan(&prefix);
+    set_plan_schema(&plan, LINK_PLAN_SCHEMA_VERSION);
+
+    let error = cargo_plan("macos", "aarch64", "", &prefix, &plan).expect_err("unknown field");
+    assert!(error.contains("swoole_coroutine_context"), "{error}");
+}
+
+#[test]
+fn prefix_selection_names_an_older_staged_plan() {
+    let (_prefix_dir, prefix) = prefix("selection-older-schema");
+    let plan = write_older_plan(&prefix);
+
+    let error = select_php_prefix(
+        "macos",
+        "aarch64",
+        "",
+        &PrefixCandidates::Explicit(prefix.clone()),
+        never_queried,
+    )
+    .expect_err("an older staged plan is refused");
+    let PrefixSelectionError::ExplicitInvalid { cause, .. } = &error else {
+        panic!("{error:?}");
+    };
+    assert_eq!(
+        cause,
+        &PrefixValidationError::UnsupportedLinkPlanSchema {
+            path: plan,
+            found: 5
+        }
+    );
+    let message = cause.to_string();
+    assert!(message.contains("RIPHT_LINK_PLAN_OUTDATED"), "{message}");
+}
+
 #[test]
 fn prefix_validation_requires_complete_static_php_prefix() {
     let (_prefix_dir, prefix) = prefix("validation");
@@ -373,52 +462,6 @@ fn a_libphp_that_archives_php_clis_own_sapi_object_is_recognized() {
 }
 
 #[test]
-fn static_runtime_contract_requires_compiled_jit() {
-    let (_prefix_dir, prefix) = prefix("static-runtime");
-
-    validate_static_runtime_contract(&prefix, true).expect("static runtime contract");
-    write_gnu_static_archive(&prefix, &["zend_jit.o", "swoole_stdext.o"]);
-    validate_static_runtime_contract(&prefix, true).expect("GNU long-name static runtime contract");
-
-    fs::write(
-        prefix.join("include/php/main/php_config.h"),
-        b"#undef HAVE_JIT\n",
-    )
-    .expect("replace php_config.h");
-    let error =
-        validate_static_runtime_contract(&prefix, true).expect_err("HAVE_JIT must be declared");
-    assert!(error.contains("HAVE_JIT 1"), "{error}");
-
-    write_php_config_header(&prefix);
-    write_static_archive(&prefix, &["swoole_stdext.o"]);
-    let error = validate_static_runtime_contract(&prefix, true)
-        .expect_err("the JIT object must be present");
-    assert!(error.contains("zend_jit.o"), "{error}");
-
-    write_static_archive(&prefix, &["zend_jit.o"]);
-    validate_static_runtime_contract(&prefix, true)
-        .expect("Swoole 6.3 and later ship no stdext object");
-}
-
-#[test]
-fn static_runtime_contract_is_opt_in_for_swoole_free_builds() {
-    let (_prefix_dir, prefix) = prefix("static-runtime-swoole-free");
-
-    // A runtime without the JIT object.
-    write_static_archive(&prefix, &["swoole_stdext.o"]);
-
-    // Not required (generic build / prefix consumption): accepted despite the
-    // missing member — the SAPI has no Swoole dependence.
-    validate_static_runtime_contract(&prefix, false)
-        .expect("a Swoole-free prefix is valid when the contract is not required");
-
-    // Required (a Swoole-bundling runtime): the missing member is still refused.
-    let error = validate_static_runtime_contract(&prefix, true)
-        .expect_err("the Swoole runtime contract still enforces when required");
-    assert!(error.contains("zend_jit.o"), "{error}");
-}
-
-#[test]
 fn php_version_id_reads_the_prefix_version_header() {
     let (_prefix_dir, prefix) = prefix("php-version-id");
     fs::remove_file(prefix.join("include/php/main/php_version.h")).expect("remove header");
@@ -439,63 +482,24 @@ fn php_version_id_reads_the_prefix_version_header() {
 }
 
 #[test]
-fn php_8_5_static_runtime_contract_accepts_swoole_with_or_without_stdext() {
-    let (_prefix_dir, prefix) = prefix("static-runtime-8-5");
-    write_php_version_header(&prefix, "8.5.13");
-    write_php_config_contents(&prefix, b"#define HAVE_JIT 1\n#define SW_STDEXT 1\n");
-
-    validate_static_runtime_contract(&prefix, true)
-        .expect("an 8.5 runtime with stdext compiled in");
-    validate_static_runtime_contract(&prefix, false)
-        .expect("an 8.5 prefix defining SW_STDEXT stays selectable");
-
-    write_static_archive(&prefix, &["zend_jit.o"]);
-    write_php_config_contents(&prefix, b"#define HAVE_JIT 1\n");
-    validate_static_runtime_contract(&prefix, true)
-        .expect("an 8.5 Swoole runtime without stdext, as Swoole 6.3 builds it");
-}
-
-#[test]
-fn php_8_6_static_runtime_contract_refuses_swoole_stdext() {
-    let (_prefix_dir, prefix) = prefix("static-runtime-8-6");
-    write_php_version_header(&prefix, "8.6.0");
-    write_php_config_contents(&prefix, b"#define HAVE_JIT 1\n/* #undef SW_STDEXT */\n");
-
-    // The object is archived whether or not stdext is configured, so it is
-    // neither required nor refused.
-    validate_static_runtime_contract(&prefix, true)
-        .expect("a commented-out SW_STDEXT is not configured");
-    write_static_archive(&prefix, &["zend_jit.o"]);
-    validate_static_runtime_contract(&prefix, true)
-        .expect("an 8.6 runtime does not require the stdext object");
-
-    write_static_archive(&prefix, &["swoole_stdext.o"]);
-    let error = validate_static_runtime_contract(&prefix, true)
-        .expect_err("an 8.6 runtime still requires the JIT object");
-    assert!(error.contains("zend_jit.o"), "{error}");
-
-    write_static_archive(&prefix, &["zend_jit.o", "swoole_stdext.o"]);
-    write_php_config_contents(&prefix, b"#define HAVE_JIT 1\n#define SW_STDEXT 1\n");
-    for require_swoole_runtime in [true, false] {
-        let error = validate_static_runtime_contract(&prefix, require_swoole_runtime)
-            .expect_err("an 8.6 prefix defining SW_STDEXT is refused");
-        assert!(error.contains("RIPHT_STATIC_PHP_STDEXT_ENABLED"), "{error}");
-        assert!(error.contains("SW_STDEXT"), "{error}");
-    }
-}
-
-#[test]
-fn prefix_selection_refuses_php_8_6_with_swoole_stdext() {
+fn an_8_6_prefix_defining_sw_stdext_is_selectable() {
     let (_prefix_dir, prefix) = prefix("selection-8-6-stdext");
     write_php_version_header(&prefix, "8.6.0");
-    write_php_config_contents(&prefix, b"#define HAVE_JIT 1\n/* #undef SW_STDEXT */\n");
-    validate_runtime_prefix(&prefix, "macos", "aarch64", "", query_libs)
-        .expect("an 8.6 prefix without stdext is selectable");
-
     write_php_config_contents(&prefix, b"#define HAVE_JIT 1\n#define SW_STDEXT 1\n");
-    let error = validate_runtime_prefix(&prefix, "macos", "aarch64", "", query_libs)
-        .expect_err("an 8.6 prefix defining SW_STDEXT is not selectable");
-    assert!(error.contains("RIPHT_STATIC_PHP_STDEXT_ENABLED"), "{error}");
+
+    validate_runtime_prefix(&prefix, "macos", "aarch64", "", query_libs)
+        .expect("a prefix's extensions are its builder's business");
+}
+
+#[test]
+fn a_prefix_without_compiled_jit_is_selectable() {
+    let (_prefix_dir, prefix) = prefix("selection-no-jit");
+    write_php_config_contents(&prefix, b"#undef HAVE_JIT\n");
+    write_static_archive(&prefix, &["main.o"]);
+    write_plan(&prefix, "macos", "aarch64", None);
+
+    validate_runtime_prefix(&prefix, "macos", "aarch64", "", query_libs)
+        .expect("compiled JIT is checked on Ripht's shipped runtimes, not on a user's prefix");
 }
 
 #[test]
@@ -617,14 +621,14 @@ fn the_missing_prefix_message_names_the_security_floor() {
 }
 
 #[test]
-fn static_runtime_contract_refuses_truncated_archive_members() {
-    let (_prefix_dir, prefix) = prefix("static-runtime-truncated");
+fn cli_sapi_detection_refuses_truncated_archive_members() {
+    let (_prefix_dir, prefix) = prefix("cli-sapi-truncated");
     let mut bytes = b"!<arch>\n".to_vec();
-    append_archive_member_header(&mut bytes, "zend_jit.o/", 1_000_000);
+    append_archive_member_header(&mut bytes, "php_cli.o/", 1_000_000);
     fs::write(prefix.join("lib/libphp.a"), bytes).expect("truncated archive");
 
-    let error = validate_static_runtime_contract(&prefix, true)
-        .expect_err("a truncated archive member must be refused");
+    let error =
+        libphp_archives_cli_sapi(&prefix).expect_err("a truncated archive member must be refused");
     assert!(error.contains("truncated member body"), "{error}");
 }
 
@@ -812,21 +816,18 @@ fn prefix_validation_requires_usable_headers() {
         query_libs,
     )
     .expect_err("a malformed explicit plan must preserve its cause");
-    assert!(matches!(
-        &error,
-        PrefixSelectionError::ExplicitInvalid {
-            cause: PrefixValidationError::InvalidLinkPlan {
-                detail,
-                ..
-            },
-            ..
-        } if detail.contains("schema 3")
-    ));
     let PrefixSelectionError::ExplicitInvalid { cause, .. } = error else {
-        unreachable!("the malformed explicit prefix was classified above")
+        panic!("{error:?}")
     };
     assert!(
-        cause.to_string().starts_with("RIPHT_LINK_PLAN_INVALID:"),
+        matches!(
+            cause,
+            PrefixValidationError::UnsupportedLinkPlanSchema { found: 3, .. }
+        ),
+        "{cause:?}"
+    );
+    assert!(
+        cause.to_string().starts_with("RIPHT_LINK_PLAN_OUTDATED:"),
         "the build diagnostic marker must remain reachable: {cause}"
     );
 
@@ -1399,7 +1400,7 @@ fn write_source_plan(prefix: &Path, source_inputs: serde_json::Value) -> PathBuf
     ];
     directives.extend(MACOS_REQUIRED_LINK_DIRECTIVES.map(str::to_string));
     let plan = serde_json::json!({
-        "schema_version": 5,
+        "schema_version": LINK_PLAN_SCHEMA_VERSION,
         "target": {"os": "macos", "arch": "aarch64", "env": ""},
         "archives": [{"path": "lib/libphp.a", "sha256": archive_hash(prefix)}],
         "directives": directives,
@@ -1542,7 +1543,7 @@ fn a_selected_prefix_that_fails_validation_fails_naming_that_prefix() {
     assert!(message.contains(PHP_PREFIX_ENV), "{message}");
     assert!(
         message.contains(&format!(
-            "bin/php-config or a valid schema-5 lib/{LINK_PLAN}"
+            "bin/php-config or a valid schema-{LINK_PLAN_SCHEMA_VERSION} lib/{LINK_PLAN}"
         )),
         "{message}"
     );
@@ -1556,7 +1557,7 @@ fn prefix(name: &str) -> (TempDir, PathBuf) {
         .expect("prefix directory");
     let prefix = root.path().to_path_buf();
     fs::create_dir_all(prefix.join("lib")).expect("lib");
-    write_static_archive(&prefix, &["zend_jit.o", "swoole_stdext.o"]);
+    write_static_archive(&prefix, &["zend_jit.o"]);
     // Sourced from the contract, never restated, so a fixture prefix carries
     // exactly the headers the contract requires.
     for header in REQUIRED_PHP_HEADERS {
@@ -1683,7 +1684,7 @@ fn write_plan(prefix: &Path, os: &str, arch: &str, identity: Option<String>) -> 
     }
     let directive_hash = identity.unwrap_or_else(|| hash(format!("{}\n", directives.join("\n"))));
     let plan = serde_json::json!({
-        "schema_version": 5,
+        "schema_version": LINK_PLAN_SCHEMA_VERSION,
         "target": {"os": os, "arch": arch, "env": if os == "linux" { "musl" } else { "" }},
         "archives": [{"path": "lib/libphp.a", "sha256": archive_hash(prefix)}],
         "directives": directives,
@@ -1717,7 +1718,7 @@ fn write_directive_plan(prefix: &Path, directive: &str) -> PathBuf {
 
 fn write_macos_directives_plan(prefix: &Path, directives: Vec<String>) -> PathBuf {
     let plan = serde_json::json!({
-        "schema_version": 5,
+        "schema_version": LINK_PLAN_SCHEMA_VERSION,
         "target": {"os": "macos", "arch": "aarch64", "env": ""},
         "archives": [{"path": "lib/libphp.a", "sha256": archive_hash(prefix)}],
         "directives": directives,
@@ -1947,23 +1948,22 @@ fn windows_prefix_refuses_php_below_the_security_floor() {
 }
 
 #[test]
-fn windows_prefix_requires_compiled_jit() {
+fn a_windows_prefix_without_compiled_jit_is_selectable() {
     let (_prefix_dir, prefix) = windows_prefix("no-jit");
     write_php_config_contents(&prefix, b"#define HAVE_OPCACHE 1\n");
 
-    let error = validate_runtime_prefix(&prefix, "windows", "x86_64", "msvc", never_queried)
-        .expect_err("a Windows prefix without HAVE_JIT must be refused");
-    assert!(error.contains("HAVE_JIT"), "{error}");
+    validate_runtime_prefix(&prefix, "windows", "x86_64", "msvc", never_queried)
+        .expect("compiled JIT is checked on Ripht's shipped runtimes, not on a user's prefix");
 }
 
 #[test]
-fn windows_prefix_refuses_swoole_stdext() {
-    let (_prefix_dir, prefix) = windows_prefix("stdext");
-    write_php_config_contents(&prefix, b"#define HAVE_JIT 1\n#define SW_STDEXT 1\n");
+fn a_windows_prefix_without_a_configuration_header_is_refused() {
+    let (_prefix_dir, prefix) = windows_prefix("no-config");
+    fs::remove_file(prefix.join("include/php/main/php_config.h")).expect("remove php_config.h");
 
     let error = validate_runtime_prefix(&prefix, "windows", "x86_64", "msvc", never_queried)
-        .expect_err("a Windows prefix defining SW_STDEXT must be refused");
-    assert!(error.contains("RIPHT_STATIC_PHP_STDEXT_ENABLED"), "{error}");
+        .expect_err("thread safety is read from the configuration header");
+    assert!(error.contains("main/config.w32.h"), "{error}");
 }
 
 #[test]
@@ -1976,9 +1976,6 @@ fn windows_prefix_falls_back_to_the_generated_windows_config_header() {
     )
     .expect("config.w32.h");
     assert!(validate_runtime_prefix(&prefix, "windows", "x86_64", "msvc", never_queried).is_ok());
-
-    fs::write(prefix.join("include/php/main/config.w32.h"), b"\n").expect("config.w32.h");
-    assert!(validate_runtime_prefix(&prefix, "windows", "x86_64", "msvc", never_queried).is_err());
 }
 
 #[test]
@@ -2129,7 +2126,7 @@ fn write_windows_plan(prefix: &Path, env: &str, directives: Vec<String>) -> Path
         })
         .collect::<Vec<_>>();
     let plan = serde_json::json!({
-        "schema_version": 5,
+        "schema_version": LINK_PLAN_SCHEMA_VERSION,
         "target": {"os": "windows", "arch": "x86_64", "env": env},
         "archives": archives,
         "directives": directives,

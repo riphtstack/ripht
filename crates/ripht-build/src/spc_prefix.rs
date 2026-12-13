@@ -23,7 +23,7 @@ use cap_std::fs::{
 use object::read::archive::ArchiveFile;
 use processkit::{Command, JobRunner, OutputBufferPolicy, ProcessRunner};
 use ripht_runtime_manifest::{
-    LINK_PLAN, PHP_CONFIG, inspect_link_plan_from_bytes, validate_static_runtime_contract,
+    LINK_PLAN, LINK_PLAN_SCHEMA_VERSION, PHP_CONFIG, inspect_link_plan_from_bytes,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -294,7 +294,7 @@ impl StaticPhpCliPrefix {
         &self.php_sha256
     }
 
-    /// Returns the complete schema-5 link-plan digest.
+    /// Returns the complete link-plan digest.
     pub fn link_plan_sha256(&self) -> &str {
         &self.link_plan_sha256
     }
@@ -359,7 +359,7 @@ impl StaticPhpCliPrefixIdentity {
         &self.php_sha256
     }
 
-    /// Returns the complete schema-5 link-plan digest.
+    /// Returns the complete link-plan digest.
     pub fn link_plan_sha256(&self) -> &str {
         &self.link_plan_sha256
     }
@@ -443,8 +443,6 @@ fn open_static_php_cli_prefix(
         });
     }
 
-    validate_static_runtime_contract(path, recipe_requires_swoole(recipe))
-        .map_err(StaticPhpCliPrefixError::InvalidRuntimeContract)?;
     let php_version = installed_php_version(path)?;
     if php_version != recipe.php_version() {
         return Err(StaticPhpCliPrefixError::PhpVersionMismatch {
@@ -600,10 +598,9 @@ pub fn materialize_static_php_cli_prefix_with_execution(
     let archives = link_plan_archives(prefix)?;
     let build_lock_sha256 = build_lock.sha256()?;
     let recipe_sha256 = recipe.sha256()?;
-    let swoole_coroutine_context = swoole_coroutine_context(recipe, prefix)?;
     let (compiler_sha256, sdk_sha256) = platform_identity(platform);
     let plan = serde_json::to_vec_pretty(&json!({
-        "schema_version": 5,
+        "schema_version": LINK_PLAN_SCHEMA_VERSION,
         "target": {
             "os": recipe.target().os().unwrap_or_default(),
             "arch": recipe.target().arch(),
@@ -623,7 +620,6 @@ pub fn materialize_static_php_cli_prefix_with_execution(
             "patched_files_sha256": patched_files_sha256,
             "build_lock_sha256": build_lock_sha256,
             "staticphp_builder_sha256": build_lock.provider().executable_sha256(),
-            "swoole_coroutine_context": swoole_coroutine_context,
         },
     }))?;
     let plan_path = prefix.join("lib").join(LINK_PLAN);
@@ -650,8 +646,6 @@ pub fn materialize_static_php_cli_prefix_with_execution(
             "new static PHP prefix provenance does not match its build lock".to_string(),
         ));
     }
-    validate_static_runtime_contract(prefix, recipe_requires_swoole(recipe))
-        .map_err(StaticPhpCliPrefixError::InvalidRuntimeContract)?;
     let php_sha256 = sha256_file(&prefix.join("bin/php"))?;
     let link_plan_sha256 = inspected.sha256().to_string();
 
@@ -3364,41 +3358,6 @@ fn copy_verified_executable(
     Ok(format!("{:x}", digest.finalize()))
 }
 
-/// Whether a build's own resolved extension set includes Swoole.
-///
-/// The static-runtime contract (`zend_jit.o` / `HAVE_JIT`)
-/// is a product-runtime concern, so a build enforces it only when it is
-/// actually building Swoole in. A recipe that declares `swoole` keeps the
-/// contract; a lean recipe that omits it is validated Swoole-free.
-fn recipe_requires_swoole(recipe: &RuntimeRecipe) -> bool {
-    recipe
-        .extensions()
-        .iter()
-        .any(|extension| extension.name() == "swoole")
-}
-
-fn swoole_coroutine_context(
-    recipe: &RuntimeRecipe,
-    prefix: &Path,
-) -> Result<Option<&'static str>, StaticPhpCliPrefixError> {
-    if !recipe_requires_swoole(recipe) {
-        return Ok(None);
-    }
-    let config = String::from_utf8(read_verified(
-        &prefix.join("include/php/main/php_config.h"),
-    )?)
-    .map_err(|source| StaticPhpCliPrefixError::InvalidRuntimeContract(source.to_string()))?;
-    if !config
-        .lines()
-        .any(|line| line.trim() == "#define SW_USE_ASM_CONTEXT 1")
-    {
-        return Err(StaticPhpCliPrefixError::InvalidRuntimeContract(
-            "Swoole is not configured with boost asm coroutine context".to_string(),
-        ));
-    }
-    Ok(Some("boost asm"))
-}
-
 fn patched_files_sha256(source_root: &Path) -> Result<String, StaticPhpCliPrefixError> {
     let mut digest_input = Vec::new();
     for relative in PATCHED_PHP_SOURCES {
@@ -3842,12 +3801,9 @@ pub enum StaticPhpCliPrefixError {
     /// The lock omits the PHP source artifact.
     #[error("runtime build lock does not contain php-src")]
     MissingPhpSource,
-    /// Generated schema-5 plan validation failed.
+    /// Generated plan validation failed.
     #[error("generated static PHP link plan is invalid: {0}")]
     InvalidLinkPlan(String),
-    /// The installed runtime violates the static prefix contract.
-    #[error("materialized static PHP prefix is invalid: {0}")]
-    InvalidRuntimeContract(String),
     /// Runtime-probe bounds are zero or cannot be represented by the process runner.
     #[error(
         "invalid runtime-probe execution policy: timeout={timeout:?}, shutdown_grace={shutdown_grace:?}, output_limit_bytes={output_limit_bytes}"

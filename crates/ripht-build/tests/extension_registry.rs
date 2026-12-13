@@ -653,10 +653,7 @@ impl PrefixFixture {
         for header in REQUIRED_PHP_HEADERS {
             fs::write(buildroot.join("include/php").join(header), b"header").unwrap();
         }
-        write_archive(
-            &buildroot.join("lib/libphp.a"),
-            &["zend_jit.o", "swoole_stdext.o"],
-        );
+        write_archive(&buildroot.join("lib/libphp.a"), &["zend_jit.o"]);
         write_archive(&buildroot.join("lib/libz.a"), &["z.o"]);
         fs::write(
             buildroot.join("lib/pkgconfig/php.pc"),

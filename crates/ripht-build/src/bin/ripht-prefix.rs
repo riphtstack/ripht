@@ -2,7 +2,7 @@
 //!
 //! `craft` renders the Static PHP CLI manifest for a recipe; Static PHP CLI then
 //! runs from its source tree on a patched PHP; `stage` turns that run's
-//! workspace into a validated prefix carrying a schema-5 link plan.
+//! workspace into a validated prefix carrying a link plan.
 
 use std::collections::BTreeMap;
 use std::error::Error;

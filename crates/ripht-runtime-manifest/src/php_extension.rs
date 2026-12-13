@@ -85,7 +85,7 @@ impl AsRef<str> for PhpExtensionName {
 }
 
 /// Lets an ordered collection of names answer a lookup by `&str`, for example
-/// `BTreeSet<PhpExtensionName>::contains("swoole")`.
+/// `BTreeSet<PhpExtensionName>::contains("igbinary")`.
 ///
 /// `Eq` and `Ord` compare the inner string, so they agree with `str`'s, which is
 /// what [`Borrow`] requires. The type implements no `Hash`, so this serves
@@ -268,7 +268,7 @@ impl BuiltExtension {
     /// CLI reader in `ripht-build` assigns the PHP version to every package the
     /// provider output gives no artifact, inferring from that missing artifact
     /// that the package is compiled from the PHP source tree; the inference is
-    /// unconfirmed for `swoole` and other PECL packages. Sources are sorted and
+    /// unconfirmed for `igbinary` and other PECL packages. Sources are sorted and
     /// de-duplicated.
     pub fn builtin(
         name: PhpExtensionName,

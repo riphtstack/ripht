@@ -93,8 +93,9 @@ pub fn windows_crt_static_required(target_features: &str) -> Result<(), String> 
 }
 /// The link plan Ripht writes and prefers to read.
 pub const LINK_PLAN: &str = "ripht-link-plan.json";
-const LINK_PLAN_SCHEMA: u32 = 5;
-/// The verified macOS floor, including the static-Swoole platform inputs.
+/// The link plan schema this Ripht writes and reads.
+pub const LINK_PLAN_SCHEMA_VERSION: u32 = 6;
+/// The verified macOS floor of platform link inputs.
 pub const MACOS_REQUIRED_LINK_DIRECTIVES: [&str; 4] = [
     "rustc-link-lib=dylib=c++",
     "rustc-link-lib=framework=CoreFoundation",
@@ -183,12 +184,11 @@ const PHP_CONFIG_HEADER: &str = "main/php_config.h";
 pub const PHP_VERSION_HEADER: &str = "main/php_version.h";
 /// The first `PHP_VERSION_ID` carrying the PHP 8.5 layouts.
 pub const PHP_8_5_VERSION_ID: u32 = 80_500;
-/// The first `PHP_VERSION_ID` carrying the PHP 8.6 layouts and runtime contract.
+/// The first `PHP_VERSION_ID` carrying the PHP 8.6 layouts.
 pub const PHP_8_6_VERSION_ID: u32 = 80_600;
 const PHP_ARCHIVE_MAGIC: &[u8; 8] = b"!<arch>\n";
 const ARCHIVE_HEADER_LEN: u64 = 60;
 const MAX_ARCHIVE_MEMBER_NAME_LEN: usize = 4_096;
-const JIT_ARCHIVE_MEMBER: &str = "zend_jit.o";
 
 /// php-cli's own SAPI object. Some static builds archive it into `libphp.a`,
 /// and the embed shim then must not define its symbols again.
@@ -206,6 +206,7 @@ pub fn libphp_archives_cli_sapi(prefix: &Path) -> Result<bool, String> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LinkPlan {
+    #[expect(dead_code, reason = "link_plan_schema checks it before this parse")]
     schema_version: u32,
     target: LinkPlanTarget,
     archives: Vec<LinkPlanArchive>,
@@ -243,12 +244,9 @@ pub struct LinkPlanSourceInputs {
     /// Digest of the provider executable, when the producer records it.
     #[serde(default)]
     staticphp_builder_sha256: Option<String>,
-    /// Swoole coroutine context implementation recorded by the producer.
-    #[serde(default)]
-    swoole_coroutine_context: Option<String>,
 }
 
-/// Cargo target recorded by a validated schema-5 link plan.
+/// Cargo target recorded by a validated link plan.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 pub struct LinkPlanTarget {
     os: String,
@@ -256,21 +254,21 @@ pub struct LinkPlanTarget {
     env: String,
 }
 
-/// One final-prefix archive recorded by a validated schema-5 link plan.
+/// One final-prefix archive recorded by a validated link plan.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 pub struct LinkPlanArchive {
     path: String,
     sha256: String,
 }
 
-/// Platform toolchain identity recorded by a validated schema-5 link plan.
+/// Platform toolchain identity recorded by a validated link plan.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 pub struct LinkPlanPlatformInputs {
     compiler_sha256: String,
     sdk_sha256: String,
 }
 
-/// Validated identity and provenance from one schema-5 static PHP link plan.
+/// Validated identity and provenance from one static PHP link plan.
 #[derive(Debug, Eq, PartialEq)]
 pub struct ValidatedLinkPlan {
     sha256: String,
@@ -352,11 +350,6 @@ impl LinkPlanSourceInputs {
     /// Returns the optional Static PHP CLI executable digest.
     pub fn staticphp_builder_sha256(&self) -> Option<&str> {
         self.staticphp_builder_sha256.as_deref()
-    }
-
-    /// Returns the optional Swoole coroutine context implementation.
-    pub fn swoole_coroutine_context(&self) -> Option<&str> {
-        self.swoole_coroutine_context.as_deref()
     }
 }
 
@@ -504,9 +497,6 @@ pub enum PrefixValidationError {
     MissingHeaders,
     /// Headers from [`WINDOWS_REQUIRED_PHP_HEADERS`] are absent.
     MissingWindowsHeaders(Vec<&'static str>),
-    /// The compiled JIT or Swoole stdext contract for the prefix's PHP version
-    /// is invalid.
-    StaticRuntimeContract(String),
     /// The prefix's PHP is unsupported, unpatched, or thread-safe.
     PhpRelease(PrefixReleaseError),
     /// A [`PHP_VERSION_ENV`] selector named a prefix holding another branch.
@@ -523,6 +513,13 @@ pub enum PrefixValidationError {
     PhpConfigUnavailable(String),
     /// A plan derived from `php-config` failed schema validation.
     InvalidDerivedLinkPlan(String),
+    /// A staged plan was written under another link plan schema.
+    UnsupportedLinkPlanSchema {
+        /// Path to the staged plan.
+        path: PathBuf,
+        /// The schema it was written under.
+        found: u32,
+    },
     /// A staged plan failed schema validation.
     InvalidLinkPlan {
         /// Path to the invalid staged plan.
@@ -545,7 +542,6 @@ impl std::fmt::Display for PrefixValidationError {
                 "RIPHT_STATIC_PHP_HEADERS_MISSING: the Windows prefix is missing include/php/{}",
                 headers.join(", include/php/")
             ),
-            Self::StaticRuntimeContract(detail) => formatter.write_str(detail),
             Self::PhpRelease(error) => error.fmt(formatter),
             Self::BranchMismatch { selected, found } => write!(
                 formatter,
@@ -559,6 +555,9 @@ impl std::fmt::Display for PrefixValidationError {
             Self::InvalidDerivedLinkPlan(detail) => {
                 write!(formatter, "RIPHT_LINK_PLAN_INVALID: derived plan {detail}")
             }
+            Self::UnsupportedLinkPlanSchema { path, found } => {
+                formatter.write_str(&schema_message(&path.display().to_string(), *found))
+            }
             Self::InvalidLinkPlan { path, detail } => write!(
                 formatter,
                 "RIPHT_LINK_PLAN_INVALID: {}: {detail}",
@@ -568,7 +567,7 @@ impl std::fmt::Display for PrefixValidationError {
     }
 }
 
-/// One staged schema-5 plan selected from a prefix.
+/// One staged plan selected from a prefix.
 #[derive(Debug, Eq, PartialEq)]
 pub struct StagedLinkPlan {
     path: PathBuf,
@@ -586,7 +585,7 @@ impl StagedLinkPlan {
 pub enum LinkPlanInput {
     /// Linker inputs derived from the macOS prefix's `php-config`.
     Derived,
-    /// Linker inputs read from the canonical staged schema-5 plan.
+    /// Linker inputs read from the canonical staged plan.
     Staged(StagedLinkPlan),
 }
 
@@ -745,13 +744,6 @@ fn validate_php_prefix_result(
         }
         check_prefix_release(prefix, &[PHP_CONFIG_HEADER])
             .map_err(PrefixValidationError::PhpRelease)?;
-        // Prefix consumption/selection carries no recipe, and the SAPI does not
-        // depend on Swoole/stdext/JIT — a usable prefix needs only libphp.a, the
-        // headers, and a link plan. The Swoole runtime requirements are enforced
-        // at build time, keyed on the recipe; only the version-keyed refusal of
-        // stdext on PHP 8.6 applies here.
-        validate_static_runtime_contract(prefix, false)
-            .map_err(PrefixValidationError::StaticRuntimeContract)?;
     }
 
     let input =
@@ -761,6 +753,15 @@ fn validate_php_prefix_result(
             derive_link_plan(prefix, target_os, target_arch, target_env, &mut *query_libs)?
         }
         LinkPlanInput::Staged(plan) => {
+            if let Ok(bytes) = fs::read(plan.path())
+                && let Ok(LinkPlanSchema::Older(found) | LinkPlanSchema::Newer(found)) =
+                    link_plan_schema(&bytes)
+            {
+                return Err(PrefixValidationError::UnsupportedLinkPlanSchema {
+                    path: plan.path().to_path_buf(),
+                    found,
+                });
+            }
             cargo_plan(target_os, target_arch, target_env, prefix, plan.path()).map_err(
                 |detail| PrefixValidationError::InvalidLinkPlan {
                     path: plan.path().to_path_buf(),
@@ -834,11 +835,7 @@ pub fn derive_link_plan(
 }
 
 /// The Windows prefix contract: `php8embed.lib`, the complete header tree, and
-/// compiled JIT without Swoole stdext.
-///
-/// The JIT capability is read from the configuration header only. The Unix
-/// archive-member check cannot apply: an MSVC `.lib` is not an `ar` archive
-/// this contract parses, so it is never opened here.
+/// a configuration header, which is where thread safety is read.
 fn validate_windows_prefix(prefix: &Path) -> Result<(), PrefixValidationError> {
     if !regular_file(&prefix.join(WINDOWS_EMBED_LIBRARY)) {
         return Err(PrefixValidationError::MissingWindowsEmbedLibrary);
@@ -851,43 +848,13 @@ fn validate_windows_prefix(prefix: &Path) -> Result<(), PrefixValidationError> {
     if !missing.is_empty() {
         return Err(PrefixValidationError::MissingWindowsHeaders(missing));
     }
-
-    let Some(config_path) = WINDOWS_CONFIG_HEADERS
+    if !WINDOWS_CONFIG_HEADERS
         .into_iter()
-        .map(|header| include_dir.join(header))
-        .find(|path| regular_file(path))
-    else {
-        return Err(PrefixValidationError::StaticRuntimeContract(format!(
-            "RIPHT_STATIC_PHP_JIT_HEADER_MISSING: {} has neither include/php/{}",
-            prefix.display(),
-            WINDOWS_CONFIG_HEADERS.join(" nor include/php/")
-        )));
-    };
-    let config = fs::read_to_string(&config_path).map_err(|error| {
-        PrefixValidationError::StaticRuntimeContract(format!(
-            "RIPHT_STATIC_PHP_JIT_HEADER_MISSING: {}: {error}",
-            config_path.display()
-        ))
-    })?;
-
-    if config
-        .lines()
-        .any(|line| line.split_whitespace().take(2).eq(["#define", "SW_STDEXT"]))
+        .any(|header| regular_file(&include_dir.join(header)))
     {
-        return Err(PrefixValidationError::StaticRuntimeContract(format!(
-            "RIPHT_STATIC_PHP_STDEXT_ENABLED: {} defines SW_STDEXT; the Windows runtime \
-             carries no Swoole",
-            config_path.display()
-        )));
-    }
-    if !config
-        .lines()
-        .any(|line| line.split_whitespace().eq(["#define", "HAVE_JIT", "1"]))
-    {
-        return Err(PrefixValidationError::StaticRuntimeContract(format!(
-            "RIPHT_STATIC_PHP_JIT_HEADER_MISMATCH: {} must declare #define HAVE_JIT 1",
-            config_path.display()
-        )));
+        return Err(PrefixValidationError::MissingWindowsHeaders(
+            WINDOWS_CONFIG_HEADERS.to_vec(),
+        ));
     }
 
     Ok(())
@@ -908,13 +875,13 @@ pub fn link_plan_input(prefix: &Path, target_os: &str) -> Result<LinkPlanInput, 
 
     if target_os == "linux" {
         return Err(format!(
-            "RIPHT_LINK_PLAN_REQUIRED: Linux requires a staged schema-5 \
+            "RIPHT_LINK_PLAN_REQUIRED: Linux requires a staged schema-{LINK_PLAN_SCHEMA_VERSION} \
              lib/{LINK_PLAN}; {PHP_CONFIG} derivation is unavailable"
         ));
     }
     if target_os == "windows" {
         return Err(format!(
-            "RIPHT_LINK_PLAN_REQUIRED: Windows requires a staged schema-5 lib/{LINK_PLAN}"
+            "RIPHT_LINK_PLAN_REQUIRED: Windows requires a staged schema-{LINK_PLAN_SCHEMA_VERSION} lib/{LINK_PLAN}"
         ));
     }
 
@@ -924,7 +891,7 @@ pub fn link_plan_input(prefix: &Path, target_os: &str) -> Result<LinkPlanInput, 
 
     Err(format!(
         "RIPHT_LINK_PLAN_REQUIRED: macOS requires {PHP_CONFIG} when no \
-         schema-5 lib/{LINK_PLAN} is staged"
+         schema-{LINK_PLAN_SCHEMA_VERSION} lib/{LINK_PLAN} is staged"
     ))
 }
 
@@ -1017,7 +984,7 @@ const WINDOWS_PREFIX_REQUIREMENTS: &str = "\
 - lib/php8embed.lib (the embed SAPI, core and extensions as one static /MT library)
 - lib/*.lib (the static libraries PHP was linked against)
 - include/php/ (the complete header tree, including win32/ and ext/standard/)
-- a staged schema-5 lib/ripht-link-plan.json (no derivation on Windows)
+- a staged lib/ripht-link-plan.json written by this Ripht (no derivation on Windows)
 The windows-php-prefix CI workflow artifact is such a prefix. The Cargo target
 must be x86_64-pc-windows-msvc with -C target-feature=+crt-static.";
 
@@ -1042,9 +1009,9 @@ pub fn missing_prefix_message(target_os: &str) -> String {
 
     let directive_source = match target_os {
         "macos" => {
-            format!("- {PHP_CONFIG}, or a staged schema-5 lib/{LINK_PLAN}")
+            format!("- {PHP_CONFIG}, or a staged schema-{LINK_PLAN_SCHEMA_VERSION} lib/{LINK_PLAN}")
         }
-        "linux" => format!("- staged schema-5 lib/{LINK_PLAN}"),
+        "linux" => format!("- staged schema-{LINK_PLAN_SCHEMA_VERSION} lib/{LINK_PLAN}"),
         _ => "- a supported macos or linux Cargo target".to_string(),
     };
 
@@ -1064,7 +1031,7 @@ pub fn missing_prefix_message(target_os: &str) -> String {
          {floor}\n\
          \n\
          macOS may derive linker directives from {PHP_CONFIG}. Linux requires\n\
-         the staged current-name schema-5 plan.\n\
+         the staged current-name schema-{LINK_PLAN_SCHEMA_VERSION} plan.\n\
          \n\
          See README.md \"Getting a PHP prefix\"."
     )
@@ -1094,9 +1061,9 @@ pub fn invalid_prefix_message(prefix: &Path, target_os: &str) -> String {
 
     let directive_source = match target_os {
         "macos" => {
-            format!("{PHP_CONFIG} or a valid schema-5 lib/{LINK_PLAN}")
+            format!("{PHP_CONFIG} or a valid schema-{LINK_PLAN_SCHEMA_VERSION} lib/{LINK_PLAN}")
         }
-        "linux" => format!("a valid schema-5 lib/{LINK_PLAN}"),
+        "linux" => format!("a valid schema-{LINK_PLAN_SCHEMA_VERSION} lib/{LINK_PLAN}"),
         _ => "a supported macos or linux Cargo target".to_string(),
     };
 
@@ -1125,9 +1092,9 @@ pub fn selected_prefix_message(version: &str, prefix: &Path, target_os: &str) ->
 
     let directive_source = match target_os {
         "macos" => {
-            format!("{PHP_CONFIG} or a valid schema-5 lib/{LINK_PLAN}")
+            format!("{PHP_CONFIG} or a valid schema-{LINK_PLAN_SCHEMA_VERSION} lib/{LINK_PLAN}")
         }
-        "linux" => format!("a valid schema-5 lib/{LINK_PLAN}"),
+        "linux" => format!("a valid schema-{LINK_PLAN_SCHEMA_VERSION} lib/{LINK_PLAN}"),
         _ => "a supported macos or linux Cargo target".to_string(),
     };
 
@@ -1142,7 +1109,7 @@ pub fn selected_prefix_message(version: &str, prefix: &Path, target_os: &str) ->
     )
 }
 
-/// Validates and resolves a schema-5 link plan read from disk.
+/// Validates and resolves a link plan read from disk.
 pub fn cargo_plan(
     target_os: &str,
     target_arch: &str,
@@ -1154,7 +1121,7 @@ pub fn cargo_plan(
         .map(ValidatedLinkPlan::into_output)
 }
 
-/// Validates and resolves a schema-5 link plan already in memory.
+/// Validates and resolves a link plan already in memory.
 ///
 /// The same validation whatever produced the plan — a file staged by a build
 /// tool, or one Ripht derived from the prefix itself. A generated plan that
@@ -1174,7 +1141,7 @@ pub fn cargo_plan_from_bytes(
         .map(ValidatedLinkPlan::into_output)
 }
 
-/// Validates and inspects a schema-5 link plan read from disk.
+/// Validates and inspects a link plan read from disk.
 pub fn inspect_link_plan(
     target_os: &str,
     target_arch: &str,
@@ -1195,7 +1162,7 @@ pub fn inspect_link_plan(
     )
 }
 
-/// Validates and inspects a schema-5 link plan already in memory.
+/// Validates and inspects a link plan already in memory.
 ///
 /// The returned identity contains only plan-owned values: relative archive
 /// paths, target values, digests, and optional PHP source identity. Expanded
@@ -1219,15 +1186,14 @@ pub fn inspect_link_plan_from_bytes(
         ));
     }
 
+    match link_plan_schema(bytes).map_err(|error| format!("parse {label}: {error}"))? {
+        LinkPlanSchema::Current => {}
+        LinkPlanSchema::Older(found) | LinkPlanSchema::Newer(found) => {
+            return Err(schema_message(label, found));
+        }
+    }
     let plan: LinkPlan =
         serde_json::from_slice(bytes).map_err(|error| format!("parse {label}: {error}"))?;
-
-    if plan.schema_version != LINK_PLAN_SCHEMA {
-        return Err(format!(
-            "link plan schema {} is unsupported",
-            plan.schema_version
-        ));
-    }
 
     if plan.target.os != target_os
         || plan.target.arch != target_arch
@@ -1265,11 +1231,7 @@ pub fn inspect_link_plan_from_bytes(
             || source
                 .staticphp_builder_sha256
                 .as_deref()
-                .is_some_and(|digest| !is_sha256(digest))
-            || source
-                .swoole_coroutine_context
-                .as_deref()
-                .is_some_and(|context| context != "boost asm"))
+                .is_some_and(|digest| !is_sha256(digest)))
     {
         return Err("link plan declares invalid source identity".to_string());
     }
@@ -1318,6 +1280,55 @@ pub fn inspect_link_plan_from_bytes(
             archives: paths.into_iter().map(PathBuf::from).collect(),
         },
     })
+}
+
+/// How a link plan's schema relates to [`LINK_PLAN_SCHEMA_VERSION`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LinkPlanSchema {
+    /// Written under the schema this Ripht reads.
+    Current,
+    /// Written by an older Ripht under the given schema.
+    Older(u32),
+    /// Written by a newer Ripht under the given schema.
+    Newer(u32),
+}
+
+/// Reads only a link plan's `schema_version`, so a plan written under another
+/// schema is named as such before its fields are judged.
+///
+/// # Errors
+///
+/// Returns the JSON error when the bytes hold no readable schema version.
+pub fn link_plan_schema(bytes: &[u8]) -> Result<LinkPlanSchema, String> {
+    #[derive(Deserialize)]
+    struct Envelope {
+        schema_version: u32,
+    }
+
+    let found = serde_json::from_slice::<Envelope>(bytes)
+        .map_err(|error| error.to_string())?
+        .schema_version;
+    Ok(match found.cmp(&LINK_PLAN_SCHEMA_VERSION) {
+        std::cmp::Ordering::Equal => LinkPlanSchema::Current,
+        std::cmp::Ordering::Less => LinkPlanSchema::Older(found),
+        std::cmp::Ordering::Greater => LinkPlanSchema::Newer(found),
+    })
+}
+
+fn schema_message(label: &str, found: u32) -> String {
+    if found < LINK_PLAN_SCHEMA_VERSION {
+        format!(
+            "RIPHT_LINK_PLAN_OUTDATED: {label} was staged by an older Ripht (link plan schema \
+             {found}; this Ripht reads schema {LINK_PLAN_SCHEMA_VERSION}); stage the prefix again \
+             with this Ripht"
+        )
+    } else {
+        format!(
+            "RIPHT_LINK_PLAN_NEWER: {label} was staged by a newer Ripht (link plan schema \
+             {found}; this Ripht reads schema {LINK_PLAN_SCHEMA_VERSION}); use that Ripht or \
+             stage the prefix again with this one"
+        )
+    }
 }
 
 fn validate_platform_directives(
@@ -1411,7 +1422,7 @@ pub fn validate_runtime_prefix(
 ///
 /// `None` when the prefix has no complete include directory, no version header,
 /// or no parsable `#define PHP_VERSION_ID` line. Prefix selection refuses such a
-/// prefix; [`validate_static_runtime_contract`] alone treats `None` as pre-8.6.
+/// prefix.
 pub fn php_version_id(prefix: &Path) -> Option<u32> {
     let header = php_include_dir(prefix)?.join(PHP_VERSION_HEADER);
     let text = fs::read_to_string(header).ok()?;
@@ -1423,100 +1434,6 @@ pub fn php_version_id(prefix: &Path) -> Option<u32> {
             _ => None,
         }
     })
-}
-
-/// Validates the compiled JIT and Swoole stdext relationship promised by the
-/// installed runtime. Whether JIT is enabled is an engine-state assertion and
-/// is intentionally verified by executing PHP rather than by reading ini.
-///
-/// The rules are keyed on the prefix's `PHP_VERSION_ID` (see [`php_version_id`]):
-///
-/// | PHP version | Required with `require_swoole_runtime` | Refused for every caller |
-/// |---|---|---|
-/// | below 8.6, or no version header | `HAVE_JIT 1`, `zend_jit.o` | nothing |
-/// | 8.6 and later | `HAVE_JIT 1`, `zend_jit.o` | a `#define SW_STDEXT` line |
-///
-/// Swoole 6.3 removed stdext, so no runtime requires it. With stdext compiled
-/// in, PHP 8.6 crashes entering a Swoole coroutine, so an 8.6 prefix defining
-/// `SW_STDEXT` is refused even when the Swoole runtime is not required. Stdext
-/// is detected by its configured macro, not its object: `swoole_stdext.o` is
-/// archived whether or not `SW_STDEXT` is defined.
-///
-/// The remaining requirements are opt-in via `require_swoole_runtime`.
-/// `ripht-php-sapi` has no runtime dependence on Swoole, stdext, or JIT — those
-/// objects are only whole-archive-linked, never called — so a generic
-/// Swoole-free prefix is valid. The requirement belongs to a Swoole-bundling
-/// product runtime, so a build keys it on whether its own resolved extension
-/// set includes `swoole`; a caller with no such set (prefix
-/// consumption/selection) passes `false`.
-///
-/// Every caller passing `true` builds a Unix prefix: the member check parses
-/// `lib/libphp.a` as an `ar` archive. A Windows prefix is validated by prefix
-/// selection instead, which reads the configuration header and never opens the
-/// MSVC library.
-pub fn validate_static_runtime_contract(
-    prefix: &Path,
-    require_swoole_runtime: bool,
-) -> Result<(), String> {
-    let php_8_6 = php_version_id(prefix).filter(|id| *id >= PHP_8_6_VERSION_ID);
-
-    if !require_swoole_runtime && php_8_6.is_none() {
-        return Ok(());
-    }
-
-    let include_dir = php_include_dir(prefix).ok_or_else(|| {
-        "RIPHT_STATIC_PHP_HEADERS_MISSING: required PHP headers are missing".to_string()
-    })?;
-    let config_path = include_dir.join(PHP_CONFIG_HEADER);
-    let config = match fs::read_to_string(&config_path) {
-        Ok(config) => config,
-        Err(_) if !require_swoole_runtime => return Ok(()),
-        Err(error) => {
-            return Err(format!(
-                "RIPHT_STATIC_PHP_JIT_HEADER_MISSING: {}: {error}",
-                config_path.display()
-            ));
-        }
-    };
-
-    if let Some(version_id) = php_8_6 {
-        let stdext = config
-            .lines()
-            .any(|line| line.split_whitespace().take(2).eq(["#define", "SW_STDEXT"]));
-
-        if stdext {
-            return Err(format!(
-                "RIPHT_STATIC_PHP_STDEXT_ENABLED: {} defines SW_STDEXT; PHP_VERSION_ID {version_id} \
-                 (8.6 or later) requires Swoole built without stdext",
-                config_path.display(),
-            ));
-        }
-    }
-
-    if !require_swoole_runtime {
-        return Ok(());
-    }
-
-    let have_jit = config
-        .lines()
-        .any(|line| line.split_whitespace().eq(["#define", "HAVE_JIT", "1"]));
-
-    if !have_jit {
-        return Err(format!(
-            "RIPHT_STATIC_PHP_JIT_HEADER_MISMATCH: {} must declare #define HAVE_JIT 1",
-            config_path.display()
-        ));
-    }
-
-    let archive_path = prefix.join("lib/libphp.a");
-    if !archive_members(&archive_path)?.contains(JIT_ARCHIVE_MEMBER) {
-        return Err(format!(
-            "RIPHT_STATIC_PHP_ARCHIVE_MEMBER_MISSING: {} must contain {JIT_ARCHIVE_MEMBER}",
-            archive_path.display()
-        ));
-    }
-
-    Ok(())
 }
 
 fn archive_members(path: &Path) -> Result<BTreeSet<String>, String> {

@@ -14,8 +14,9 @@ use std::path::Path;
 use std::path::PathBuf;
 
 use ripht_runtime_manifest::{
-    GenerateError, LINK_PLAN as CURRENT_LINK_PLAN, WINDOWS_REQUIRED_LINK_DIRECTIVES,
-    cargo_plan_from_bytes as validate_plan, generate_link_plan, generate_windows_link_plan,
+    GenerateError, LINK_PLAN as CURRENT_LINK_PLAN, LINK_PLAN_SCHEMA_VERSION,
+    WINDOWS_REQUIRED_LINK_DIRECTIVES, cargo_plan_from_bytes as validate_plan, generate_link_plan,
+    generate_windows_link_plan,
 };
 
 #[cfg(target_os = "macos")]
@@ -199,7 +200,7 @@ fn windows_generation_maps_spc_config_libs_onto_a_valid_plan() {
         .expect("generation succeeds over the fixture");
     let plan = plan_json(&bytes);
 
-    assert_eq!(plan["schema_version"], 5);
+    assert_eq!(plan["schema_version"], LINK_PLAN_SCHEMA_VERSION);
     assert_eq!(
         plan["target"],
         serde_json::json!({"os": "windows", "arch": "x86_64", "env": "msvc"})

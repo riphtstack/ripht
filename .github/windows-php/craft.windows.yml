@@ -12,7 +12,7 @@
 # - msgpack: ext-msgpack.yml declares `depends: [ext-session]`, and session
 #   stays off (PHP's Windows configure runs --disable-all, so an unlisted
 #   extension is not built).
-# - pcntl, posix, swoole: static-php-cli limits them to Linux and Darwin.
+# - pcntl, posix: static-php-cli limits them to Linux and Darwin.
 # Zend OPcache is compiled into PHP 8.5 itself and is not listed.
 php-version: "8.5.13"
 

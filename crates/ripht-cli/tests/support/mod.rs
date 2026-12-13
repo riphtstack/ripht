@@ -336,23 +336,22 @@ pub fn directives_sha256(directives: &[String]) -> String {
 pub fn static_php_archive() -> Vec<u8> {
     let mut archive = b"!<arch>\n".to_vec();
 
-    for name in ["zend_jit.o/", "swoole_stdext.o/"] {
-        let body = b"fixture";
-        let header = format!(
-            "{name:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n",
-            0,
-            0,
-            0,
-            "100644",
-            body.len()
-        );
-        assert_eq!(header.len(), 60);
-        archive.extend_from_slice(header.as_bytes());
-        archive.extend_from_slice(body);
+    let body = b"fixture";
+    let header = format!(
+        "{:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n",
+        "zend_jit.o/",
+        0,
+        0,
+        0,
+        "100644",
+        body.len()
+    );
+    assert_eq!(header.len(), 60);
+    archive.extend_from_slice(header.as_bytes());
+    archive.extend_from_slice(body);
 
-        if !body.len().is_multiple_of(2) {
-            archive.push(b'\n');
-        }
+    if !body.len().is_multiple_of(2) {
+        archive.push(b'\n');
     }
 
     archive
@@ -508,9 +507,6 @@ fn write_bundle_files(
         .unwrap()
     }))
     .unwrap();
-    // The builder records the boost asm coroutine context exactly when the
-    // generation includes the swoole extension.
-    let swoole_coroutine_context = baseline.contains(&"swoole").then_some("boost asm");
     let build_lock = RuntimeBuildLock::new_with_resolved_extensions(
         &recipe,
         provider.clone(),
@@ -532,7 +528,7 @@ fn write_bundle_files(
     fs::write(
         &link_plan_path,
         serde_json::json!({
-            "schema_version": 5,
+            "schema_version": ripht_runtime_manifest::LINK_PLAN_SCHEMA_VERSION,
             "target": {
                 "os": runtime_target.os().unwrap(),
                 "arch": runtime_target.arch(),
@@ -551,8 +547,7 @@ fn write_bundle_files(
                 "php_tarball_hash": "fixture-upstream-digest",
                 "patched_files_sha256": "3".repeat(64),
                 "build_lock_sha256": &build_lock_sha256,
-                "staticphp_builder_sha256": provider.executable_sha256(),
-                "swoole_coroutine_context": swoole_coroutine_context
+                "staticphp_builder_sha256": provider.executable_sha256()
             }
         })
         .to_string(),

@@ -72,6 +72,9 @@ foreach ($module in @($build.extensions) + 'Zend OPcache') {
 }
 Assert-That (-not ($loaded -contains 'session')) 'run -m does not list session' $null
 
+$jit = Invoke-Ripht @('run', '-d', 'opcache.enable_cli=1', '-r', '$status = opcache_get_status(false); echo isset($status[''jit'']) ? (int) $status[''jit''][''enabled''] : ''none'';')
+Assert-That ($jit.Code -eq 0 -and $jit.Stdout -ceq '0') "run -r reports compiled JIT that is off (got '$($jit.Stdout)')" $jit
+
 $binary = Invoke-Ripht @('run', '-r', 'echo chr(97), chr(10), chr(98), chr(10);')
 $hex = ($binary.Bytes | ForEach-Object { $_.ToString('x2') }) -join ' '
 Assert-That ($binary.Code -eq 0 -and $hex -eq '61 0a 62 0a') "run -r writes stdout bytes 61 0a 62 0a (got '$hex')" $binary

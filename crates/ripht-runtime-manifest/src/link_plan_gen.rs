@@ -1,4 +1,4 @@
-//! Derives a schema-5 link plan from a PHP prefix, without a build tool.
+//! Derives a link plan from a PHP prefix, without a build tool.
 //!
 //! A prefix carries everything the plan describes: `bin/php-config` reports the
 //! libraries PHP was linked against, `lib/` holds the archives, and the target
@@ -116,7 +116,7 @@ impl std::fmt::Display for GenerateError {
             Self::UnsupportedTarget { os } => write!(
                 f,
                 "link-plan generation is verified on macOS only; target OS is {os}. \
-                 Supply a schema-5 plan in the prefix instead"
+                 Supply a staged plan in the prefix instead"
             ),
             Self::NoLibs(prefix) => write!(
                 f,
@@ -157,7 +157,7 @@ impl std::fmt::Display for GenerateError {
 }
 
 /// Derives a plan for `prefix` from its `php-config --libs` output, returning
-/// it as schema-5 JSON.
+/// it as link plan JSON.
 ///
 /// Pure over its inputs: it reads the prefix's `lib/` listing and archive bytes
 /// and runs nothing; [`query_libs`](crate::query_libs) captures the output. The
@@ -180,7 +180,7 @@ pub fn generate(
     let archives = archives(prefix)?;
 
     let plan = json!({
-        "schema_version": 5,
+        "schema_version": crate::LINK_PLAN_SCHEMA_VERSION,
         "target": { "os": target_os, "arch": target_arch, "env": target_env },
         "archives": archives,
         "directives": directives,
@@ -342,7 +342,7 @@ fn directives_digest(directives: &[String]) -> String {
 }
 
 /// Derives a Windows MSVC plan for `prefix` from `spc spc-config --libs`
-/// output, returning it as schema-5 JSON.
+/// output, returning it as link plan JSON.
 ///
 /// Pure over its inputs: it reads the prefix's `lib/` listing and archive bytes
 /// and runs nothing. The bytes are validated by `cargo_plan_from_bytes` like
@@ -407,7 +407,7 @@ pub fn generate_windows(
         .map(|name| archive_record(prefix, name))
         .collect::<Result<Vec<_>, _>>()?;
     let plan = json!({
-        "schema_version": 5,
+        "schema_version": crate::LINK_PLAN_SCHEMA_VERSION,
         "target": { "os": "windows", "arch": target_arch, "env": target_env },
         "archives": archives,
         "directives": directives,

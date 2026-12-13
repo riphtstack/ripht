@@ -482,21 +482,21 @@ pub mod advanced {
 
         #[cfg(any(feature = "build-contract", feature = "runtime-bundle"))]
         pub use ripht_runtime_manifest::{
-            GenerateError, LINK_OWNER_ENV, LINK_PLAN, LINUX_REQUIRED_LINK_DIRECTIVES,
-            LinkPlanArchive, LinkPlanInput, LinkPlanOutput, LinkPlanPlatformInputs,
-            LinkPlanSourceInputs, LinkPlanTarget, MACOS_REQUIRED_LINK_DIRECTIVES, PHP_CONFIG,
-            PHP_MIN_VERSION_ID, PHP_PREFIX_ENV, PHP_SECURITY_FLOOR, PHP_VERSION_ENV,
-            PHP_VERSION_ID_CEILING, PHP_VERSION_SELECTORS, PhpConfigQueryError, PhpPrefix,
-            PhpRelease, PhpReleaseError, PhpVersionSelectionError, PrefixCandidates,
-            PrefixReleaseError, PrefixSelectionError, PrefixValidationError, REQUIRED_PHP_HEADERS,
-            StagedLinkPlan, StaticPhpLinkOwner, ValidatedLinkPlan, cargo_plan,
-            cargo_plan_from_bytes, check_php_release, check_prefix_release,
+            GenerateError, LINK_OWNER_ENV, LINK_PLAN, LINK_PLAN_SCHEMA_VERSION,
+            LINUX_REQUIRED_LINK_DIRECTIVES, LinkPlanArchive, LinkPlanInput, LinkPlanOutput,
+            LinkPlanPlatformInputs, LinkPlanSchema, LinkPlanSourceInputs, LinkPlanTarget,
+            MACOS_REQUIRED_LINK_DIRECTIVES, PHP_CONFIG, PHP_MIN_VERSION_ID, PHP_PREFIX_ENV,
+            PHP_SECURITY_FLOOR, PHP_VERSION_ENV, PHP_VERSION_ID_CEILING, PHP_VERSION_SELECTORS,
+            PhpConfigQueryError, PhpPrefix, PhpRelease, PhpReleaseError, PhpVersionSelectionError,
+            PrefixCandidates, PrefixReleaseError, PrefixSelectionError, PrefixValidationError,
+            REQUIRED_PHP_HEADERS, StagedLinkPlan, StaticPhpLinkOwner, ValidatedLinkPlan,
+            cargo_plan, cargo_plan_from_bytes, check_php_release, check_prefix_release,
             complete_generated_platform_directives, derive_link_plan, docs_rs_enabled,
             fallback_prefixes, generate_link_plan, inspect_link_plan, inspect_link_plan_from_bytes,
-            invalid_prefix_message, link_plan_input, missing_prefix_message, php_include_dir,
-            php_version, prefix_candidates, propagating_directive, query_libs, sapi_shim_defines,
-            security_floor, select_php_prefix, selected_prefix_message, staged_link_plan,
-            staged_link_plan_entry, validate_runtime_prefix, validate_static_runtime_contract,
+            invalid_prefix_message, link_plan_input, link_plan_schema, missing_prefix_message,
+            php_include_dir, php_version, prefix_candidates, propagating_directive, query_libs,
+            sapi_shim_defines, security_floor, select_php_prefix, selected_prefix_message,
+            staged_link_plan, staged_link_plan_entry, validate_runtime_prefix,
         };
     }
 

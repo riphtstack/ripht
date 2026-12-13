@@ -17,9 +17,9 @@ use ripht_build::{
     RuntimeActivationMode, RuntimeBuildLock, RuntimeRecipe,
 };
 use ripht_runtime_manifest::{
-    BuiltExtension, BuiltExtensions, ExtensionInputs, ProviderPin, RuntimeArtifactDigests,
-    RuntimeArtifacts, RuntimeLicenseEntry, RuntimeLicenseManifest, RuntimeProfileMetadata,
-    RuntimeProvenance, RuntimeSapi, RuntimeTargetTriple, ThreadModel,
+    BuiltExtension, BuiltExtensions, ExtensionInputs, LINK_PLAN_SCHEMA_VERSION, ProviderPin,
+    RuntimeArtifactDigests, RuntimeArtifacts, RuntimeLicenseEntry, RuntimeLicenseManifest,
+    RuntimeProfileMetadata, RuntimeProvenance, RuntimeSapi, RuntimeTargetTriple, ThreadModel,
 };
 use sha2::{Digest, Sha256};
 
@@ -207,48 +207,32 @@ pub fn directives_sha256(directives: &[String]) -> String {
 pub fn static_php_archive() -> Vec<u8> {
     let mut archive = b"!<arch>\n".to_vec();
 
-    for name in ["zend_jit.o/", "swoole_stdext.o/"] {
-        let body = b"fixture";
-        let header = format!(
-            "{name:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n",
-            0,
-            0,
-            0,
-            "100644",
-            body.len()
-        );
-        assert_eq!(header.len(), 60);
-        archive.extend_from_slice(header.as_bytes());
-        archive.extend_from_slice(body);
+    let body = b"fixture";
+    let header = format!(
+        "{:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n",
+        "zend_jit.o/",
+        0,
+        0,
+        0,
+        "100644",
+        body.len()
+    );
+    assert_eq!(header.len(), 60);
+    archive.extend_from_slice(header.as_bytes());
+    archive.extend_from_slice(body);
 
-        if !body.len().is_multiple_of(2) {
-            archive.push(b'\n');
-        }
+    if !body.len().is_multiple_of(2) {
+        archive.push(b'\n');
     }
 
     archive
 }
 
-/// A generation built with the swoole extension, whose link plan records the
-/// boost asm coroutine context.
 pub fn write_bundle(root: &Path) {
-    write_bundle_with_baseline(root, &["swoole"]);
+    write_bundle_for_target(root, compatible_runtime_target_triple());
 }
 
-/// A generation built without the swoole extension, whose link plan records no
-/// coroutine context.
-pub fn write_swoole_free_bundle(root: &Path) {
-    write_bundle_with_baseline(root, &[]);
-}
-
-/// A generation built with `baseline` as its requested extensions. The link
-/// plan records the boost asm coroutine context exactly when `baseline` names
-/// swoole, as the static runtime builder does.
-pub fn write_bundle_with_baseline(root: &Path, baseline: &[&str]) {
-    write_bundle_for_target(root, baseline, compatible_runtime_target_triple());
-}
-
-pub fn write_bundle_for_target(root: &Path, baseline: &[&str], target: &str) {
+pub fn write_bundle_for_target(root: &Path, target: &str) {
     fs::create_dir_all(root.join("prefix/include/php/main")).unwrap();
     fs::create_dir_all(root.join("prefix/include/php/Zend")).unwrap();
     fs::create_dir_all(root.join("prefix/lib")).unwrap();
@@ -272,12 +256,7 @@ pub fn write_bundle_for_target(root: &Path, baseline: &[&str], target: &str) {
     let archive = static_php_archive();
     fs::write(root.join("prefix/lib/libphp.a"), &archive).unwrap();
     let archive_digest = format!("{:x}", Sha256::digest(&archive));
-    let extensions = ExtensionInputs {
-        baseline: baseline.iter().map(|name| name.to_string()).collect(),
-        ..ExtensionInputs::new()
-    }
-    .resolve()
-    .unwrap();
+    let extensions = ExtensionInputs::new().resolve().unwrap();
     let runtime_target = RuntimeTargetTriple::new(target).unwrap();
     let recipe = RuntimeRecipe::builder("8.5.13", runtime_target.clone(), extensions)
         .sapi(BuildSapi::Embed)
@@ -300,7 +279,6 @@ pub fn write_bundle_for_target(root: &Path, baseline: &[&str], target: &str) {
         .unwrap()
     }))
     .unwrap();
-    let swoole_coroutine_context = baseline.contains(&"swoole").then_some("boost asm");
     let build_lock = RuntimeBuildLock::new_with_resolved_extensions(
         &recipe,
         provider.clone(),
@@ -322,7 +300,7 @@ pub fn write_bundle_for_target(root: &Path, baseline: &[&str], target: &str) {
     fs::write(
         &link_plan_path,
         serde_json::json!({
-            "schema_version": 5,
+            "schema_version": LINK_PLAN_SCHEMA_VERSION,
             "target": {
                 "os": runtime_target.os().unwrap(),
                 "arch": runtime_target.arch(),
@@ -341,8 +319,7 @@ pub fn write_bundle_for_target(root: &Path, baseline: &[&str], target: &str) {
                 "php_tarball_hash": "fixture-upstream-digest",
                 "patched_files_sha256": "3".repeat(64),
                 "build_lock_sha256": &build_lock_sha256,
-                "staticphp_builder_sha256": provider.executable_sha256(),
-                "swoole_coroutine_context": swoole_coroutine_context
+                "staticphp_builder_sha256": provider.executable_sha256()
             }
         })
         .to_string(),

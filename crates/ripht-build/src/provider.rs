@@ -2888,9 +2888,9 @@ mod tests {
     #[test]
     fn replay_compares_extension_identity_not_staged_artifact_details() {
         let digest = "a".repeat(64);
-        let swoole = |location: &str, version: Option<&str>| {
+        let igbinary = |location: &str, version: Option<&str>| {
             BuiltExtensions::new([BuiltExtension::third_party(
-                PhpExtensionName::new("swoole").unwrap(),
+                PhpExtensionName::new("igbinary").unwrap(),
                 [ExtensionSource::Explicit],
                 version.map(str::to_string),
                 ExtensionArtifact::new(&digest, location).unwrap(),
@@ -2898,22 +2898,22 @@ mod tests {
             .unwrap()])
             .unwrap()
         };
-        let original = swoole("https://example.com/swoole.tgz", Some("6.0.2"));
+        let original = igbinary("https://example.com/igbinary.tgz", Some("3.2.16"));
 
         assert!(replay_extensions_match(
             &original,
-            &swoole("file:///stage/swoole.tgz", None)
+            &igbinary("file:///stage/igbinary.tgz", None)
         ));
 
         let bundled = BuiltExtensions::new([BuiltExtension::builtin(
-            PhpExtensionName::new("swoole").unwrap(),
+            PhpExtensionName::new("igbinary").unwrap(),
             [ExtensionSource::Explicit],
             None,
         )
         .unwrap()])
         .unwrap();
         let dependency = BuiltExtensions::new([BuiltExtension::builtin(
-            PhpExtensionName::new("swoole").unwrap(),
+            PhpExtensionName::new("igbinary").unwrap(),
             [ExtensionSource::Dependency],
             None,
         )

@@ -9,8 +9,8 @@ use ripht_build::{
     StaticPhpCliPrefixError, activate_static_php_cli_prefix, materialize_static_php_cli_prefix,
 };
 use ripht_runtime_manifest::{
-    BuiltExtension, BuiltExtensions, ExtensionInputs, ProviderPin, REQUIRED_PHP_HEADERS,
-    RuntimeTargetTriple, inspect_link_plan_from_bytes,
+    BuiltExtension, BuiltExtensions, ExtensionInputs, LINK_PLAN_SCHEMA_VERSION, ProviderPin,
+    REQUIRED_PHP_HEADERS, RuntimeTargetTriple, inspect_link_plan_from_bytes,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -161,10 +161,7 @@ impl Fixture {
         for header in REQUIRED_PHP_HEADERS {
             fs::write(buildroot.join("include/php").join(header), b"header").unwrap();
         }
-        write_archive(
-            &buildroot.join("lib/libphp.a"),
-            &["zend_jit.o", "swoole_stdext.o"],
-        );
+        write_archive(&buildroot.join("lib/libphp.a"), &["zend_jit.o"]);
         write_archive(&buildroot.join("lib/libz.a"), &["z.o"]);
         fs::write(
             buildroot.join("lib/pkgconfig/php.pc"),
@@ -332,6 +329,12 @@ fn materializes_macos_prefix_with_relocatable_config_and_source_identity() {
     assert!(installed_config.contains("${prefix}/lib"));
     assert!(!installed_config.contains(fixture.workspace.to_str().unwrap()));
     let plan = plan(&destination, "aarch64-apple-darwin");
+    assert_eq!(plan["schema_version"], LINK_PLAN_SCHEMA_VERSION);
+    assert_eq!(
+        plan["source_inputs"].as_object().unwrap().len(),
+        6,
+        "{plan:#}"
+    );
     assert_eq!(
         plan["source_inputs"]["build_lock_sha256"],
         lock.sha256().unwrap()

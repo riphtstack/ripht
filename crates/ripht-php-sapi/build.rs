@@ -335,6 +335,7 @@ fn find_php_prefix(
                 &cause,
                 PrefixValidationError::InvalidDerivedLinkPlan(_)
                     | PrefixValidationError::InvalidLinkPlan { .. }
+                    | PrefixValidationError::UnsupportedLinkPlanSchema { .. }
             ) {
                 panic!("{cause}");
             }

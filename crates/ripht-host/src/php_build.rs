@@ -24,9 +24,10 @@ use ripht_build::{
 };
 use ripht_php_protocol::{WORKER_ENV, WORKER_TOKEN};
 use ripht_runtime_manifest::{
-    LicenseBundleError, LicenseManifestJsonError, PHP_CONFIG,
-    REQUIRED_PHP_HEADERS as REQUIRED_PREFIX_FILES, RuntimeLicenseManifest, ValidatedLinkPlan,
-    inspect_link_plan_from_bytes, query_libs, validate_runtime_prefix,
+    LINK_PLAN_SCHEMA_VERSION, LicenseBundleError, LicenseManifestJsonError, LinkPlanSchema,
+    PHP_CONFIG, REQUIRED_PHP_HEADERS as REQUIRED_PREFIX_FILES, RuntimeLicenseManifest,
+    ValidatedLinkPlan, inspect_link_plan_from_bytes, link_plan_schema, query_libs,
+    validate_runtime_prefix,
 };
 use sha2::{Digest, Sha256};
 
@@ -336,6 +337,14 @@ impl PhpBuild {
                     &link_plan.bytes,
                     expected_link_plan,
                 )?;
+                if let Ok(LinkPlanSchema::Older(found) | LinkPlanSchema::Newer(found)) =
+                    link_plan_schema(&link_plan.bytes)
+                {
+                    return Err(PhpBuildError::UnsupportedLinkPlanSchema {
+                        path: link_plan_path,
+                        found,
+                    });
+                }
                 let target = self.metadata.target();
                 let validated = inspect_link_plan_from_bytes(
                     target.os().expect("the supported runtime target has an OS"),
@@ -434,38 +443,7 @@ fn validate_link_plan_source(
         "staticphp_builder_sha256",
         source.and_then(|source| source.staticphp_builder_sha256()),
         build_lock.provider().executable_sha256(),
-    )?;
-    validate_swoole_coroutine_context(
-        source.and_then(|source| source.swoole_coroutine_context()),
-        metadata,
     )
-}
-
-/// A generation whose extension closure includes swoole requires the boost asm
-/// coroutine context; a generation built without swoole carries no coroutine
-/// context at all. The closure is the one the build lock already matched
-/// against the runtime profile.
-fn validate_swoole_coroutine_context(
-    actual: Option<&str>,
-    metadata: &RuntimeProfileMetadata,
-) -> Result<(), PhpBuildError> {
-    const FIELD: &str = "swoole_coroutine_context";
-
-    let includes_swoole = metadata
-        .extensions()
-        .iter()
-        .any(|extension| extension.name() == "swoole");
-    if includes_swoole {
-        return validate_link_plan_source_field(FIELD, actual, "boost asm");
-    }
-
-    match actual {
-        None => Ok(()),
-        Some(actual) => Err(PhpBuildError::UnexpectedLinkPlanSource {
-            field: FIELD,
-            actual: actual.to_string(),
-        }),
-    }
 }
 
 fn validate_link_plan_source_field(
@@ -850,13 +828,13 @@ pub enum PhpBuildError {
         /// Value declared by the link plan, if any.
         actual: Option<String>,
     },
-    /// A staged link plan declares a source field the runtime generation does
-    /// not have.
-    UnexpectedLinkPlanSource {
-        /// Link-plan source field that must be absent.
-        field: &'static str,
-        /// Value declared by the link plan.
-        actual: String,
+    /// The generation's link plan was staged by another Ripht, under another
+    /// link plan schema.
+    UnsupportedLinkPlanSchema {
+        /// Link-plan path.
+        path: PathBuf,
+        /// The schema it was staged under.
+        found: u32,
     },
     /// A required artifact is not a regular file.
     NotFile {
@@ -951,6 +929,8 @@ impl PhpBuildError {
         "runtime_identity_mismatch",
         "runtime_licenses_invalid",
         "runtime_link_plan_invalid",
+        "runtime_built_by_older_ripht",
+        "runtime_built_by_newer_ripht",
         "runtime_artifact_invalid",
         "runtime_lease_failed",
         "runtime_changed",
@@ -973,8 +953,11 @@ impl PhpBuildError {
                 "runtime_identity_mismatch"
             }
             Self::LicenseBundle(_) => "runtime_licenses_invalid",
+            Self::UnsupportedLinkPlanSchema { found, .. } if *found < LINK_PLAN_SCHEMA_VERSION => {
+                "runtime_built_by_older_ripht"
+            }
+            Self::UnsupportedLinkPlanSchema { .. } => "runtime_built_by_newer_ripht",
             Self::LinkPlanSourceMismatch { .. }
-            | Self::UnexpectedLinkPlanSource { .. }
             | Self::MissingLinkPlanDigest
             | Self::UnexpectedLinkPlanDigest
             | Self::IncompletePrefix(_)
@@ -1031,9 +1014,16 @@ impl fmt::Display for PhpBuildError {
                 formatter,
                 "link plan source {field} must be {expected:?}, found {actual:?}"
             ),
-            Self::UnexpectedLinkPlanSource { field, actual } => write!(
+            Self::UnsupportedLinkPlanSchema { path, found } => write!(
                 formatter,
-                "link plan source {field} must be absent, found {actual:?}"
+                "runtime link plan at {} was staged by {} Ripht (link plan schema {found}; this \
+                 Ripht reads schema {LINK_PLAN_SCHEMA_VERSION})",
+                path.display(),
+                if *found < LINK_PLAN_SCHEMA_VERSION {
+                    "an older"
+                } else {
+                    "a newer"
+                }
             ),
             Self::NotFile { label, path } => write!(
                 formatter,

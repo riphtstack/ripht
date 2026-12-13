@@ -459,7 +459,7 @@ fn write_buildroot(workspace: &Path, php: &str) {
     write_executable(&buildroot.join("bin/php-config"), php_config.as_bytes());
     fs::write(
         buildroot.join("include/php/main/php_config.h"),
-        b"#define HAVE_JIT 1\n#define SW_USE_ASM_CONTEXT 1\n",
+        b"#define HAVE_JIT 1\n",
     )
     .unwrap();
     fs::write(
@@ -475,10 +475,7 @@ fn write_buildroot(workspace: &Path, php: &str) {
         fs::write(path, b"fixture header\n").unwrap();
     }
 
-    write_archive(
-        &buildroot.join("lib/libphp.a"),
-        &["zend_jit.o", "swoole_stdext.o"],
-    );
+    write_archive(&buildroot.join("lib/libphp.a"), &["zend_jit.o"]);
     fs::write(workspace.join("source/php-src/main/main.c"), b"patched\n").unwrap();
 }
 

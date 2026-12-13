@@ -1,5 +1,6 @@
 //! Refuses a PHP prefix artifact that carries GNU libiconv instead of linking the system iconv,
-//! or whose macOS `libphp.a` requires a newer macOS than `MACOSX_DEPLOYMENT_TARGET`.
+//! whose macOS `libphp.a` requires a newer macOS than `MACOSX_DEPLOYMENT_TARGET`, that lacks
+//! compiled JIT, or whose link plan is not this Ripht's schema.
 
 use std::collections::BTreeMap;
 use std::env;
@@ -9,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use clap::Args;
+use ripht_runtime_manifest::LINK_PLAN_SCHEMA_VERSION;
 use serde_json::Value;
 
 use crate::DynResult;
@@ -20,8 +22,12 @@ const GNU_ICONV_SYMBOLS: [&str; 2] = ["libiconv_open", "_libiconv_open"];
 const SCANNED_ARCHIVES: [&str; 2] = ["libphp.a", "libxml2.a"];
 const SYSTEM_ICONV_DIRECTIVE: &str = "rustc-link-lib=dylib=iconv";
 const LINK_PLAN: &str = "php/lib/ripht-link-plan.json";
+const PHP_CONFIG_HEADER: &str = "php/include/php/main/php_config.h";
+/// How `nm -A` names a symbol of the JIT object archived into `libphp.a`.
+const JIT_OBJECT_SYMBOL: &str = "libphp.a:zend_jit.o:";
 
-/// Refuse a PHP prefix holding GNU libiconv or code for a newer macOS than its target.
+/// Refuse a PHP prefix holding GNU libiconv, code for a newer macOS than its target, no compiled
+/// JIT, or a link plan of another schema.
 #[derive(Debug, Args)]
 pub(crate) struct CheckPrefix {
     /// Artifact directory holding php/, licenses/ and stage.json.
@@ -50,7 +56,8 @@ pub(crate) fn run(args: CheckPrefix) -> DynResult<()> {
 
     if problems.is_empty() {
         println!(
-            "{} links the system iconv and meets the macOS deployment target",
+            "{} links the system iconv, meets the macOS deployment target, has compiled JIT and a \
+             current link plan",
             args.artifact.display()
         );
         return Ok(());
@@ -91,6 +98,30 @@ fn problems(artifact: &Path, tools: &ToolOutput) -> DynResult<Vec<String>> {
         if name != "php-src" && license.contains("LGPL") {
             problems.push(format!("licenses/SUMMARY.json: {name} is {license}"));
         }
+    }
+
+    let config = fs::read_to_string(artifact.join(PHP_CONFIG_HEADER)).unwrap_or_default();
+    if !config
+        .lines()
+        .any(|line| line.split_whitespace().eq(["#define", "HAVE_JIT", "1"]))
+    {
+        problems.push(format!(
+            "{PHP_CONFIG_HEADER} does not declare #define HAVE_JIT 1; Ripht's PHP builds ship \
+             compiled JIT"
+        ));
+    }
+    if !tools
+        .symbols
+        .lines()
+        .any(|line| line.contains(JIT_OBJECT_SYMBOL))
+    {
+        problems.push("php/lib/libphp.a has no zend_jit.o member".to_string());
+    }
+    if plan["schema_version"] != LINK_PLAN_SCHEMA_VERSION {
+        problems.push(format!(
+            "{LINK_PLAN}: link plan schema {} is not this Ripht's schema {LINK_PLAN_SCHEMA_VERSION}",
+            plan["schema_version"]
+        ));
     }
 
     for archive in GNU_ICONV_ARCHIVES {
@@ -286,11 +317,18 @@ mod tests {
         fn new(os: &str, directives: &[&str], libs: &str) -> Self {
             let root = tempfile::tempdir().unwrap();
             fs::create_dir_all(root.path().join("php/lib")).unwrap();
+            fs::create_dir_all(root.path().join("php/include/php/main")).unwrap();
             fs::create_dir_all(root.path().join("licenses")).unwrap();
+            fs::write(
+                root.path().join(PHP_CONFIG_HEADER),
+                "#define HAVE_OPCACHE 1\n#define HAVE_JIT 1\n",
+            )
+            .unwrap();
             let fixture = Self {
                 root,
                 tools: ToolOutput {
-                    symbols: "php/lib/libphp.a:iconv.o: 0000000000000000 U _iconv_open\n"
+                    symbols: "php/lib/libphp.a:iconv.o: 0000000000000000 U _iconv_open\n\
+                              php/lib/libphp.a:zend_jit.o: 0000000000000000 T _zend_jit_startup\n"
                         .to_string(),
                     libs: libs.to_string(),
                     load_commands: (os == "macos")
@@ -308,7 +346,11 @@ mod tests {
             );
             fixture.write(
                 "php/lib/ripht-link-plan.json",
-                &json!({"target": {"os": os}, "directives": directives}),
+                &json!({
+                    "schema_version": LINK_PLAN_SCHEMA_VERSION,
+                    "target": {"os": os},
+                    "directives": directives,
+                }),
             );
             fixture
         }
@@ -368,6 +410,38 @@ mod tests {
     fn system_iconv_artifacts_pass() {
         assert_eq!(Fixture::macos().problems(), Vec::<String>::new());
         assert_eq!(Fixture::linux().problems(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn refuses_a_prefix_whose_header_does_not_declare_compiled_jit() {
+        let fixture = Fixture::linux();
+        fs::write(
+            fixture.root.path().join(PHP_CONFIG_HEADER),
+            "#define HAVE_OPCACHE 1\n/* #undef HAVE_JIT */\n",
+        )
+        .unwrap();
+
+        assert_refused(&fixture, "HAVE_JIT");
+    }
+
+    #[test]
+    fn refuses_a_libphp_without_the_jit_object() {
+        let mut fixture = Fixture::macos();
+        fixture.tools.symbols =
+            "php/lib/libphp.a:iconv.o: 0000000000000000 U _iconv_open\n".to_string();
+
+        assert_refused(&fixture, "zend_jit.o");
+    }
+
+    #[test]
+    fn refuses_a_link_plan_of_another_schema() {
+        let fixture = Fixture::linux();
+        fixture.write(
+            "php/lib/ripht-link-plan.json",
+            &json!({"schema_version": 5, "target": {"os": "linux"}, "directives": LINUX_DIRECTIVES}),
+        );
+
+        assert_refused(&fixture, "schema 5");
     }
 
     #[test]
@@ -431,8 +505,10 @@ mod tests {
     #[test]
     fn ignores_symbols_that_only_contain_the_gnu_name() {
         let mut fixture = Fixture::linux();
-        fixture.tools.symbols =
-            "php/lib/libphp.a:x.o: 0000 T _xml_libiconv_open_wrapper\n".to_string();
+        fixture
+            .tools
+            .symbols
+            .push_str("php/lib/libphp.a:x.o: 0000 T _xml_libiconv_open_wrapper\n");
 
         assert_eq!(fixture.problems(), Vec::<String>::new());
     }

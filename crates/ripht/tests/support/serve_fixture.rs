@@ -180,7 +180,7 @@ pub fn write_runtime_bundle(root: &Path, worker_source: &Path) -> Result<String,
     fs::write(
         &link_plan_path,
         serde_json::to_vec(&serde_json::json!({
-            "schema_version": 5,
+            "schema_version": ripht::advanced::build::LINK_PLAN_SCHEMA_VERSION,
             "target": {
                 "os": runtime_target.os().expect("runtime operating system"),
                 "arch": runtime_target.arch(),
@@ -199,8 +199,7 @@ pub fn write_runtime_bundle(root: &Path, worker_source: &Path) -> Result<String,
                 "php_tarball_hash": "fixture-upstream-digest",
                 "patched_files_sha256": "3".repeat(64),
                 "build_lock_sha256": build_lock_sha256,
-                "staticphp_builder_sha256": provider.executable_sha256(),
-                "swoole_coroutine_context": null
+                "staticphp_builder_sha256": provider.executable_sha256()
             }
         }))?,
     )?;
@@ -309,22 +308,21 @@ fn directives_sha256(directives: &[String]) -> String {
 
 fn static_php_archive() -> Vec<u8> {
     let mut archive = b"!<arch>\n".to_vec();
-    for name in ["zend_jit.o/", "swoole_stdext.o/"] {
-        let body = b"fixture";
-        let header = format!(
-            "{name:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n",
-            0,
-            0,
-            0,
-            "100644",
-            body.len()
-        );
-        assert_eq!(header.len(), 60);
-        archive.extend_from_slice(header.as_bytes());
-        archive.extend_from_slice(body);
-        if !body.len().is_multiple_of(2) {
-            archive.push(b'\n');
-        }
+    let body = b"fixture";
+    let header = format!(
+        "{:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n",
+        "zend_jit.o/",
+        0,
+        0,
+        0,
+        "100644",
+        body.len()
+    );
+    assert_eq!(header.len(), 60);
+    archive.extend_from_slice(header.as_bytes());
+    archive.extend_from_slice(body);
+    if !body.len().is_multiple_of(2) {
+        archive.push(b'\n');
     }
     archive
 }

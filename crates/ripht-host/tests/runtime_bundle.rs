@@ -12,9 +12,7 @@ use sha2::{Digest, Sha256};
 
 mod support;
 
-use support::{
-    install_generation, tempdir, write_bundle, write_swoole_free_bundle, write_variant_bundle,
-};
+use support::{install_generation, tempdir, write_bundle, write_variant_bundle};
 
 fn replace_runtime_metadata(root: &Path, metadata: serde_json::Value) {
     let metadata = serde_json::to_string_pretty(&metadata).unwrap();
@@ -88,7 +86,7 @@ fn a_gnu_host_accepts_a_musl_runtime_generation() {
 fn a_gnu_host_accepts_a_glibc_runtime_generation() {
     let temp = tempdir().unwrap();
     let target = support::provider_execution_target_triple();
-    support::write_bundle_for_target(temp.path(), &["swoole"], target);
+    support::write_bundle_for_target(temp.path(), target);
 
     let bundle = PhpBuild::open(temp.path()).unwrap();
 
@@ -181,51 +179,42 @@ fn rejects_a_link_plan_from_another_provider_executable() {
 }
 
 #[test]
-fn rejects_a_link_plan_without_boost_asm_swoole_context() {
+fn refuses_a_generation_staged_under_an_older_link_plan_schema() {
     let temp = tempdir().unwrap();
     write_bundle(temp.path());
     let path = temp.path().join("prefix/lib/ripht-link-plan.json");
     let mut link_plan: serde_json::Value =
         serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
-    link_plan["source_inputs"]["swoole_coroutine_context"] = serde_json::Value::Null;
+    link_plan["schema_version"] = 5.into();
+    link_plan["source_inputs"]["swoole_coroutine_context"] = "boost asm".into();
     replace_link_plan(temp.path(), link_plan);
 
-    assert!(matches!(
-        PhpBuild::open(temp.path()),
-        Err(PhpBuildError::LinkPlanSourceMismatch {
-            field: "swoole_coroutine_context",
-            ..
-        })
-    ));
+    let error = PhpBuild::open(temp.path()).unwrap_err();
+
+    assert!(
+        matches!(
+            error,
+            PhpBuildError::UnsupportedLinkPlanSchema { found: 5, .. }
+        ),
+        "{error:?}"
+    );
+    assert_eq!(error.code(), "runtime_built_by_older_ripht");
 }
 
 #[test]
-fn loads_a_generation_without_swoole_and_without_a_coroutine_context() {
+fn refuses_a_generation_staged_under_a_newer_link_plan_schema() {
     let temp = tempdir().unwrap();
-    write_swoole_free_bundle(temp.path());
-
-    let bundle = PhpBuild::open(temp.path()).unwrap();
-
-    assert!(bundle.metadata().extensions().is_empty());
-}
-
-#[test]
-fn rejects_a_coroutine_context_on_a_generation_without_swoole() {
-    let temp = tempdir().unwrap();
-    write_swoole_free_bundle(temp.path());
+    write_bundle(temp.path());
     let path = temp.path().join("prefix/lib/ripht-link-plan.json");
     let mut link_plan: serde_json::Value =
         serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
-    link_plan["source_inputs"]["swoole_coroutine_context"] = serde_json::json!("boost asm");
+    link_plan["schema_version"] = 99.into();
     replace_link_plan(temp.path(), link_plan);
 
-    assert!(matches!(
-        PhpBuild::open(temp.path()),
-        Err(PhpBuildError::UnexpectedLinkPlanSource {
-            field: "swoole_coroutine_context",
-            ..
-        })
-    ));
+    assert_eq!(
+        PhpBuild::open(temp.path()).unwrap_err().code(),
+        "runtime_built_by_newer_ripht"
+    );
 }
 
 #[cfg(unix)]
