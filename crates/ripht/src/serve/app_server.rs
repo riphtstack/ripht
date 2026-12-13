@@ -639,6 +639,14 @@ mod start_error_tests {
     }
 
     #[test]
+    fn a_worker_gone_before_its_init_frame_is_not_ready() {
+        let error = linked_start_error(ripht_host::ServeError::Runtime(RuntimeError::Io(
+            std::io::Error::from(std::io::ErrorKind::BrokenPipe),
+        )));
+        assert_eq!(error.kind(), ServeErrorKind::WorkerNotReady);
+    }
+
+    #[test]
     fn a_worker_exit_with_failed_cleanup_stays_a_cleanup_error() {
         let error = linked_start_error(ripht_host::ServeError::Runtime(
             RuntimeError::StartupCleanup {

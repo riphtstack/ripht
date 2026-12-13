@@ -1240,7 +1240,12 @@ fn runtime_startup_failure(error: &RuntimeError) -> bool {
         RuntimeError::Protocol(_) | RuntimeError::StartupTimeout | RuntimeError::UnexpectedEof => {
             true
         }
-        RuntimeError::Io(error) => error.kind() == std::io::ErrorKind::UnexpectedEof,
+        // A worker that exits before its init frame breaks the pipe instead of
+        // closing it, depending on which side moves first.
+        RuntimeError::Io(error) => matches!(
+            error.kind(),
+            std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::BrokenPipe
+        ),
         RuntimeError::StartupCleanup { startup, .. } => runtime_startup_failure(startup),
         RuntimeError::Cleanup { operation, .. } => runtime_startup_failure(operation),
         _ => false,
