@@ -4,7 +4,19 @@ declare(strict_types=1);
 
 header('Content-Type: application/json');
 
-echo json_encode(
-    ['hello' => $_GET['name'] ?? 'world', 'engine' => 'ripht'] + (getenv('APP_ENV') ? ['mode' => getenv('APP_ENV')] : []) + (isset($_GET['title']) ? ['slug' => greeter_slug($_GET['title'])] : []),
-    JSON_THROW_ON_ERROR,
-), "\n";
+$environment = getenv('APP_ENV');
+if ($environment !== false) {
+    header("X-App-Env: {$environment}");
+}
+
+function greet(string $name): string
+{
+    return json_encode(['hello' => $name], JSON_THROW_ON_ERROR);
+}
+
+$name = $_GET['name'] ?? 'world';
+if (isset($_GET['title'])) {
+    $name = slugify($_GET['title']);
+}
+
+echo greet($name), "\n";

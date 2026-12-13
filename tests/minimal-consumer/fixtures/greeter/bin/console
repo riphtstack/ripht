@@ -2,11 +2,10 @@
 
 declare(strict_types=1);
 
-[, $command, $flag] = $argv + [null, null, null];
-$name = trim((string) (file_get_contents('php://input') ?: stream_get_contents(STDIN)));
-if ($command !== 'greet' || $name === '') {
-    fwrite(STDERR, "usage: console greet [--loud] < name\n");
-    exit(3);
+$input = file_get_contents('php://input');
+if ($input === false) {
+    exit(1);
 }
-$line = sprintf('Hello, %s (%s)', $name, getenv('APP_ENV') ?: 'unset');
-echo ($flag === '--loud' ? strtoupper($line) : $line), "\n";
+
+$greeting = 'Hello, ' . trim($input);
+echo in_array('--loud', $argv, true) ? strtoupper($greeting) : $greeting, "\n";
