@@ -14,4 +14,4 @@ Ripht is new. These are the things it doesn't do yet, and what to use meanwhile.
 | The client's address and scheme behind a proxy | `REMOTE_ADDR` is the proxy's address and `HTTPS` is off; use your framework's trusted-proxy setting ([On a public server](migrating-from-nginx-fpm.md#on-a-public-server)) |
 | Type checking or lint output from the source index | run PHPStan or Mago; the index reports parse errors only |
 
-Swoole is in the PHP 8.5 build, and Ripht's tests don't yet run a Swoole server; treat serving Swoole coroutines as untested.
+Ripht's PHP builds don't include Swoole. A [custom build](shipping.md#php-with-your-own-extensions) that adds it still compiles, but it isn't supported: every request leaks its STDOUT and STDERR handles, and Ripht refuses PHP calls made from Swoole's coroutines.
