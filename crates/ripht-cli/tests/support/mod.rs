@@ -629,6 +629,34 @@ exit "${RIPHT_TEST_PHP_EXIT:-0}"
     fs::write(root.join("notices").join(notice_name), notice).unwrap();
 }
 
+/// Rewrites a bundle's link plan as another Ripht staged it, under link plan
+/// schema `schema`.
+pub fn stage_under_schema(root: &Path, schema: u32) {
+    let plan_path = root.join("prefix/lib/ripht-link-plan.json");
+    let mut plan: serde_json::Value =
+        serde_json::from_slice(&fs::read(&plan_path).unwrap()).unwrap();
+    plan["schema_version"] = schema.into();
+    let plan = serde_json::to_vec(&plan).unwrap();
+    fs::write(&plan_path, &plan).unwrap();
+
+    let metadata_path = root.join("ripht-runtime.json");
+    let mut metadata: serde_json::Value =
+        serde_json::from_slice(&fs::read(&metadata_path).unwrap()).unwrap();
+    metadata["provenance"]["link_plan_digest"] = format!("{:x}", Sha256::digest(&plan)).into();
+    let runtime = RuntimeProfileMetadata::from_json(&metadata.to_string()).unwrap();
+    let licenses_path = root.join("ripht-licenses.json");
+    let licenses =
+        RuntimeLicenseManifest::from_json(&fs::read_to_string(&licenses_path).unwrap()).unwrap();
+    let licenses = RuntimeLicenseManifest::new(
+        &runtime,
+        licenses.provider().clone(),
+        licenses.artifacts().to_vec(),
+    )
+    .unwrap();
+    fs::write(metadata_path, runtime.to_json().unwrap()).unwrap();
+    fs::write(licenses_path, licenses.to_json().unwrap()).unwrap();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

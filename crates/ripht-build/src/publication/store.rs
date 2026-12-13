@@ -827,6 +827,13 @@ where
         &self.root
     }
 
+    /// Returns the directory that holds generation `id`, whether or not it exists.
+    pub fn generation_path(&self, id: &BuildId) -> PathBuf {
+        self.root
+            .join(super::GENERATIONS_DIRECTORY)
+            .join(id.as_str())
+    }
+
     /// Lists every generation without changing the store.
     pub fn list(
         &self,
@@ -995,6 +1002,25 @@ where
         #[cfg(not(unix))]
         {
             let _ = (name, generation);
+            Err(unsupported())
+        }
+    }
+
+    /// Points `name` at `replacement` if it still names `expected`. A default
+    /// that selected `expected` through `name` follows it; returns whether it did.
+    pub fn replace_name(
+        &self,
+        name: &BuildName,
+        expected: &BuildId,
+        replacement: &BuildId,
+    ) -> Result<bool, BuildStoreError<E>> {
+        #[cfg(unix)]
+        {
+            named::replace(&self.root, name, expected, replacement)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (name, expected, replacement);
             Err(unsupported())
         }
     }

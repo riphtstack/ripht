@@ -12,7 +12,8 @@ use serde::Serialize;
 use ripht::PhpBuildError;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use ripht::advanced::build::{
-    BuildStoreError, RuntimeAssemblyError, RuntimeBuildError, RuntimePublicationStoreError,
+    BuildStoreError, PhpRelease, RuntimeAssemblyError, RuntimeBuildError,
+    RuntimePublicationStoreError,
 };
 use ripht::config::{ConfigError, ConfigKey};
 
@@ -56,6 +57,8 @@ fn catalog_message(code: &str) -> Option<&'static str> {
         "runtime_link_plan_invalid" | "prefix_invalid" => {
             "The files needed to link PHP are missing or invalid."
         }
+        "runtime_built_by_older_ripht" => "This PHP build was made by an older Ripht.",
+        "runtime_built_by_newer_ripht" => "This PHP build was made by a newer Ripht.",
         "runtime_artifact_invalid" => "The PHP build contains a file Ripht can't use.",
         "runtime_lease_failed" => "Ripht couldn't keep the PHP build open.",
         "runtime_changed" | "build_changed" => "The PHP build changed while Ripht was opening it.",
@@ -356,10 +359,48 @@ impl Problem {
                 PhpBuildError::Lease(source) => {
                     problem = Self::store(source).with_code(code);
                 }
+                PhpBuildError::UnsupportedLinkPlanSchema { .. } => {
+                    problem = Self::other_ripht_build(bundle, &[])?;
+                }
                 _ => {}
             }
         }
         Some(problem)
+    }
+
+    /// A PHP build another Ripht staged, or `None` for any other error. One an
+    /// older Ripht made names the `ripht use` command, with `extra` arguments,
+    /// that replaces it; one a newer Ripht made asks for that Ripht.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn other_ripht_build(error: &PhpBuildError, extra: &[&str]) -> Option<Self> {
+        let PhpBuildError::UnsupportedLinkPlanSchema { php_version, .. } = error else {
+            return None;
+        };
+        let code = error.code();
+        if code == "runtime_built_by_newer_ripht" {
+            return Some(
+                Self::reported(
+                    code,
+                    format!("PHP {php_version} was made by a newer Ripht. Update Ripht to use it."),
+                )
+                .debug(error)
+                .next(["ripht", "builds"]),
+            );
+        }
+        let branch = PhpRelease::parse(php_version)
+            .map_or_else(|| php_version.clone(), |release| release.branch());
+        Some(
+            Self::reported(
+                code,
+                format!("PHP {php_version} was made by an older Ripht."),
+            )
+            .debug(error)
+            .next(
+                ["ripht", "use", branch.as_str()]
+                    .into_iter()
+                    .chain(extra.iter().copied()),
+            ),
+        )
     }
 
     pub(crate) fn debug(mut self, error: impl fmt::Display) -> Self {

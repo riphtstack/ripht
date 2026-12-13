@@ -35,14 +35,23 @@ pub(super) fn install(source: &Path, bin: Option<&Path>, json: bool) -> Result<(
     let validator: Validator = load_bundle;
     let store = BuildStore::open(home.join("builds"), validator).map_err(store_error)?;
     let name = BuildName::parse(PHP_VERSION).expect("PHP version is a valid build name");
-    let lease = match store.lease_named_worker(&name) {
-        Ok(lease) => lease,
+    let (lease, replaced) = match store.lease_named_worker(&name) {
+        Ok(older) if super::made_by_older_ripht(older.path()).is_some() => {
+            let held = older.build_id().clone();
+            drop(older);
+            let outcome = store.install(&runtime, None).map_err(store_error)?;
+            store
+                .replace_name(&name, &held, &outcome.build_id)
+                .map_err(store_error)?;
+            (store.lease_named_worker(&name).map_err(store_error)?, true)
+        }
+        Ok(lease) => (lease, false),
         Err(StoreError::BuildNotFound { .. }) => {
             match store.install_named(&runtime, &name) {
                 Ok(_) | Err(StoreError::BuildNameTaken { .. }) => {}
                 Err(error) => return Err(store_error(error)),
             }
-            store.lease_named_worker(&name).map_err(store_error)?
+            (store.lease_named_worker(&name).map_err(store_error)?, false)
         }
         Err(error) => return Err(store_error(error)),
     };
@@ -67,11 +76,18 @@ pub(super) fn install(source: &Path, bin: Option<&Path>, json: bool) -> Result<(
                 php,
                 managed_php,
                 selected,
+                replaced,
             }),
             None,
         )?;
     } else {
         println!("Ripht is installed at '{}'.", destination.display());
+        if replaced {
+            println!(
+                "PHP {name} made by an older Ripht was replaced with the one that came with this \
+                 Ripht."
+            );
+        }
         if !managed_php {
             println!(
                 "'{}' already runs another PHP. Use 'ripht run' for PHP managed by Ripht.",
@@ -88,6 +104,7 @@ struct Installation {
     php: PathBuf,
     managed_php: bool,
     selected: bool,
+    replaced: bool,
 }
 
 fn stage_launcher(

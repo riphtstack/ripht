@@ -6,6 +6,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use clap::Parser;
+use ripht::PhpBuild;
 use ripht::advanced::build::{BuildLease, BuildStore, BuildStoreError};
 use ripht::build::{BuildId, BuildName};
 use ripht::config::{ConfigOverrides, PhpSelection};
@@ -88,6 +89,11 @@ pub(crate) fn enter(arguments: &[OsString]) -> Result<Option<Worker>, Box<Proble
             .map_err(|error| invalid_php_config(error.as_ref()))?
     };
     let selection = select_php(&config)?;
+    let replace_with: &[&str] = match &selection {
+        PhpSelection::GlobalDefault(_) => &["--global"],
+        _ => &[],
+    };
+    let environment = matches!(selection, PhpSelection::Environment(_));
     let lease = match selection {
         PhpSelection::Builtin { explicit: false } if app.is_some() => {
             let Some(lease) = crate::bundled::install(&executable, &config, announce)? else {
@@ -100,6 +106,15 @@ pub(crate) fn enter(arguments: &[OsString]) -> Result<Option<Worker>, Box<Proble
         | PhpSelection::Project { build: lease, .. }
         | PhpSelection::GlobalDefault(lease) => lease,
     };
+
+    if let Err(error) = PhpBuild::check_link_plan_schema(lease.path()) {
+        let problem = match Problem::other_ripht_build(&error, replace_with) {
+            Some(problem) if environment => problem.next(["ripht", "builds"]),
+            Some(problem) => problem,
+            None => crate::host_commands::bundle_problem(&error),
+        };
+        return Err(Box::new(problem));
+    }
 
     let descriptor = lease.descriptor_for_exec().map_err(|error| {
         Problem::from_os(

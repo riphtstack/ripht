@@ -250,6 +250,31 @@ fn a_php_branch_resolves_by_release_and_refuses_a_stale_probe() {
 }
 
 #[test]
+fn replacing_a_name_moves_it_and_the_default_that_selected_it() {
+    let fixture = TestDirectory::new("replaced-names");
+    let store = store(&fixture.path().join("builds"));
+    let older = install_unselected(&store, &source(&fixture, "older"));
+    let newer = install_unselected(&store, &source(&fixture, "newer"));
+    let stable = BuildName::parse("stable").unwrap();
+    let spare = BuildName::parse("spare").unwrap();
+    store.name_build(&stable, &older).unwrap();
+    store.name_build(&spare, &older).unwrap();
+    store.select_named(&stable, &older).unwrap();
+
+    assert!(matches!(
+        store.replace_name(&stable, &newer, &older),
+        Err(StoreError::BuildChanged { name }) if name == stable
+    ));
+    assert!(store.replace_name(&stable, &older, &newer).unwrap());
+    assert!(!store.replace_name(&spare, &older, &newer).unwrap());
+
+    assert_eq!(store.named_builds().unwrap().get(&stable), Some(&newer));
+    assert_eq!(store.named_builds().unwrap().get(&spare), Some(&newer));
+    let default = store.default_build().unwrap().unwrap();
+    assert_eq!((default.name, default.build_id), (stable, newer));
+}
+
+#[test]
 fn removing_a_name_and_collecting_respect_live_leases_and_the_default() {
     let fixture = TestDirectory::new("named-build-leases");
     let store = store(&fixture.path().join("builds"));

@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use ripht::PhpBuild;
 use ripht::RiphtConfig;
-use ripht::advanced::build::{BuildLease, BuildStore};
+use ripht::advanced::build::{BuildLease, BuildStore, BuildStoreError};
 use ripht::build::BuildName;
 use sha2::{Digest, Sha256};
 
@@ -50,9 +50,14 @@ pub(crate) fn install(
     let lease = store
         .lease_worker(&outcome.build_id)
         .map_err(|error| failure(&error))?;
-    store
-        .name_build(&name, lease.build_id())
-        .map_err(|error| failure(&error))?;
+    match store.name_build(&name, lease.build_id()) {
+        Ok(()) => {}
+        Err(BuildStoreError::BuildNameTaken { .. }) => {
+            crate::runtime::replace_older_build(&store, &name, lease.build_id())
+                .map_err(|error| failure(&error))?;
+        }
+        Err(error) => return Err(failure(&error)),
+    }
     if store
         .select_named_if_unset(&name, lease.build_id())
         .map_err(|error| failure(&error))?

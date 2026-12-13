@@ -11,7 +11,7 @@ use ripht::build::BuildName;
 use ripht::build::BuildTree;
 use tempfile::TempDir;
 
-use super::Session;
+use super::{Session, StoreError};
 use crate::host_commands::bundle_problem;
 use crate::problem::Problem;
 
@@ -86,9 +86,14 @@ impl Session {
             .store
             .install(source, None)
             .map_err(|error| self.fail(&error))?;
-        self.store
-            .name_build(&name, &outcome.build_id)
-            .map_err(|error| self.fail(&error))?;
+        match self.store.name_build(&name, &outcome.build_id) {
+            Ok(()) => {}
+            Err(StoreError::BuildNameTaken { .. }) => {
+                super::replace_older_build(&self.store, &name, &outcome.build_id)
+                    .map_err(|error| self.fail(&error))?;
+            }
+            Err(error) => return Err(self.fail(&error)),
+        }
         Ok((outcome, name))
     }
 }

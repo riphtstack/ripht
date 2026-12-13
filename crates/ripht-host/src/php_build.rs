@@ -118,6 +118,7 @@ impl PhpBuild {
             RUNTIME_METADATA_FILE,
         )?)
         .map_err(PhpBuildError::Metadata)?;
+        check_link_plan_schema(&root, &directory, &metadata)?;
 
         let build_lock = validate_generation_manifests(&root, &directory, &metadata)?;
 
@@ -128,6 +129,27 @@ impl PhpBuild {
         };
         bundle.validate_artifacts(&directory, &build_lock)?;
         Ok(bundle)
+    }
+
+    /// Refuses a generation whose link plan another Ripht staged, reading only
+    /// its runtime profile and the plan's schema version.
+    ///
+    /// Cheaper than [`PhpBuild::open`], which runs the same check before
+    /// validating anything else. A generation that stages no plan passes.
+    pub fn check_link_plan_schema(path: impl AsRef<Path>) -> Result<(), PhpBuildError> {
+        let requested_root = path.as_ref().to_path_buf();
+        let root = fs::canonicalize(&requested_root).map_err(|source| PhpBuildError::Io {
+            path: requested_root,
+            source,
+        })?;
+        let directory = open_capability_directory(&root)?;
+        let metadata = RuntimeProfileMetadata::from_json(&read_manifest(
+            &root,
+            &directory,
+            RUNTIME_METADATA_FILE,
+        )?)
+        .map_err(PhpBuildError::Metadata)?;
+        check_link_plan_schema(&root, &directory, &metadata)
     }
 
     /// Loads the build from the store's legacy `current` link.
@@ -337,14 +359,6 @@ impl PhpBuild {
                     &link_plan.bytes,
                     expected_link_plan,
                 )?;
-                if let Ok(LinkPlanSchema::Older(found) | LinkPlanSchema::Newer(found)) =
-                    link_plan_schema(&link_plan.bytes)
-                {
-                    return Err(PhpBuildError::UnsupportedLinkPlanSchema {
-                        path: link_plan_path,
-                        found,
-                    });
-                }
                 let target = self.metadata.target();
                 let validated = inspect_link_plan_from_bytes(
                     target.os().expect("the supported runtime target has an OS"),
@@ -421,6 +435,32 @@ fn validate_generation_manifests(
         .map_err(PhpBuildError::LicenseBundle)?;
 
     Ok(build_lock)
+}
+
+fn check_link_plan_schema(
+    root: &Path,
+    directory: &Dir,
+    metadata: &RuntimeProfileMetadata,
+) -> Result<(), PhpBuildError> {
+    let relative =
+        Path::new(metadata.artifacts().prefix().as_str()).join("lib/ripht-link-plan.json");
+    let Some(plan) = read_optional_verified_file(root, directory, &relative, "link plan")? else {
+        return Ok(());
+    };
+    let Some(expected) = metadata.provenance().link_plan_digest() else {
+        return Err(PhpBuildError::MissingLinkPlanDigest);
+    };
+    validate_digest_bytes("link plan", &root.join(&relative), &plan.bytes, expected)?;
+    match link_plan_schema(&plan.bytes) {
+        Ok(LinkPlanSchema::Older(found) | LinkPlanSchema::Newer(found)) => {
+            Err(PhpBuildError::UnsupportedLinkPlanSchema {
+                path: root.join(relative),
+                php_version: metadata.php_version().to_string(),
+                found,
+            })
+        }
+        Ok(LinkPlanSchema::Current) | Err(_) => Ok(()),
+    }
 }
 
 fn validate_link_plan_source(
@@ -833,6 +873,8 @@ pub enum PhpBuildError {
     UnsupportedLinkPlanSchema {
         /// Link-plan path.
         path: PathBuf,
+        /// The generation's PHP version.
+        php_version: String,
         /// The schema it was staged under.
         found: u32,
     },
@@ -1014,9 +1056,13 @@ impl fmt::Display for PhpBuildError {
                 formatter,
                 "link plan source {field} must be {expected:?}, found {actual:?}"
             ),
-            Self::UnsupportedLinkPlanSchema { path, found } => write!(
+            Self::UnsupportedLinkPlanSchema {
+                path,
+                php_version,
+                found,
+            } => write!(
                 formatter,
-                "runtime link plan at {} was staged by {} Ripht (link plan schema {found}; this \
+                "PHP {php_version} at {} was staged by {} Ripht (link plan schema {found}; this \
                  Ripht reads schema {LINK_PLAN_SCHEMA_VERSION})",
                 path.display(),
                 if *found < LINK_PLAN_SCHEMA_VERSION {

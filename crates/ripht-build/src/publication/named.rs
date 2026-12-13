@@ -96,6 +96,42 @@ pub(super) fn register<E>(
     Ok(())
 }
 
+pub(super) fn replace<E>(
+    root: &Path,
+    name: &BuildName,
+    expected: &BuildId,
+    replacement: &BuildId,
+) -> Result<bool, BuildStoreError<E>> {
+    require_concrete_name(name)?;
+    let Some(writer) = RecordWriter::open(root)? else {
+        return Err(build_not_found(name));
+    };
+    let mut names = read_names(root, &writer.directory)?;
+    match names.get(name) {
+        Some(id) if id == expected => {}
+        Some(_) => return Err(BuildStoreError::BuildChanged { name: name.clone() }),
+        None => return Err(build_not_found(name)),
+    }
+    require_ready(root, &writer.directory, replacement)?;
+    let prefix = root
+        .join(GENERATIONS_DIRECTORY)
+        .join(replacement.as_str())
+        .join("prefix");
+    require_name_version(name, &prefix)?;
+    names.insert(name.clone(), replacement.clone());
+    writer.write_names(&names)?;
+
+    let selected = read_selection(root, &writer.directory)?;
+    if selected.is_none_or(|selection| &selection.name != name || &selection.build_id != expected) {
+        return Ok(false);
+    }
+    let mut doc = DocumentMut::new();
+    doc["name"] = value(name.as_str());
+    doc["generation"] = value(replacement.as_str());
+    writer.replace(SELECTION_FILE, &doc.to_string(), || Ok(()))?;
+    Ok(true)
+}
+
 pub(super) fn require_concrete_name<E>(name: &BuildName) -> Result<(), BuildStoreError<E>> {
     if PhpRelease::parse(&format!("{name}.0")).is_some() {
         return Err(BuildStoreError::BuildNameReserved { name: name.clone() });

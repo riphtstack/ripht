@@ -8,8 +8,8 @@ use std::process::ExitCode;
 
 use ripht::RiphtConfig;
 use ripht::advanced::build::{
-    BuildStore, BuildStoreError, RuntimeGcOptions, RuntimePublicationDisposition,
-    RuntimePublicationOutcome, RuntimeVerification,
+    BuildStore, BuildStoreError, LINK_PLAN_SCHEMA_VERSION, PhpRelease, RuntimeGcOptions,
+    RuntimePublicationDisposition, RuntimePublicationOutcome, RuntimeVerification,
 };
 use ripht::build::{
     BuildEntry, BuildId, BuildName, BuildSelection, BuildStoreListing, BuildVerification,
@@ -36,6 +36,33 @@ pub(crate) use build::build;
 
 type StoreError = BuildStoreError<PhpBuildError>;
 type Validator = fn(&Path) -> Result<(), PhpBuildError>;
+
+/// Whether the generation at `build` was staged by an older Ripht, whose link
+/// plan this Ripht refuses.
+pub(crate) fn made_by_older_ripht(build: &Path) -> Option<PhpBuildError> {
+    PhpBuild::check_link_plan_schema(build).err().filter(|error| {
+        matches!(error, PhpBuildError::UnsupportedLinkPlanSchema { found, .. } if *found < LINK_PLAN_SCHEMA_VERSION)
+    })
+}
+
+/// Points `name` at `replacement` when the build holding it was made by an older
+/// Ripht, returning whether the default followed. Any other holder keeps the name.
+pub(crate) fn replace_older_build<V, E>(
+    store: &BuildStore<V>,
+    name: &BuildName,
+    replacement: &BuildId,
+) -> Result<bool, BuildStoreError<E>>
+where
+    V: Fn(&Path) -> Result<(), E>,
+    E: std::fmt::Display,
+{
+    match store.named_builds()?.get(name) {
+        Some(held) if made_by_older_ripht(&store.generation_path(held)).is_some() => {
+            store.replace_name(name, held, replacement)
+        }
+        _ => Err(BuildStoreError::BuildNameTaken { name: name.clone() }),
+    }
+}
 
 /// The structural check every generation must pass: it loads as a runtime bundle.
 fn load_bundle(path: &Path) -> Result<(), PhpBuildError> {
@@ -285,29 +312,45 @@ impl Session {
             .store
             .default_build()
             .map_err(|error| self.fail(&error))?;
+        let older = names
+            .iter()
+            .filter_map(|(name, id)| {
+                made_by_older_ripht(&self.store.generation_path(id)).map(|error| (name, error))
+            })
+            .collect::<std::collections::BTreeMap<_, _>>();
         let mut text = if names.is_empty() {
             "No PHP builds installed.".to_owned()
         } else {
             names
                 .keys()
                 .map(|name| {
-                    if default
+                    let default = default
                         .as_ref()
-                        .is_some_and(|default| &default.name == name)
-                    {
-                        format!("{name} (default)")
-                    } else {
-                        name.to_string()
+                        .is_some_and(|default| &default.name == name);
+                    match (default, older.contains_key(name)) {
+                        (true, true) => format!("{name} (default, made by an older Ripht)"),
+                        (true, false) => format!("{name} (default)"),
+                        (false, true) => format!("{name} (made by an older Ripht)"),
+                        (false, false) => name.to_string(),
                     }
                 })
                 .collect::<Vec<_>>()
                 .join("\n")
         };
+        if let Some(PhpBuildError::UnsupportedLinkPlanSchema { php_version, .. }) =
+            older.values().next()
+        {
+            let version = PhpRelease::parse(php_version)
+                .map_or_else(|| php_version.clone(), |release| release.branch());
+            text.push_str(&format!(
+                "\nReplace a build made by an older Ripht with 'ripht use {version}'."
+            ));
+        }
         if verify {
             text.push_str(&format!("\n{}", list_text(&listing)));
         }
         self.render(
-            &ListData::new(&listing, &names, default.as_ref()),
+            &ListData::new(&listing, &names, &older, default.as_ref()),
             &text,
             failure,
         )
@@ -444,7 +487,7 @@ impl<'a> GenerationView<'a> {
 #[derive(Serialize)]
 struct ListData<'a> {
     current: PointerView<'a>,
-    builds: Vec<InstalledBuild<'a>>,
+    builds: Vec<ListedBuild<'a>>,
     default: Option<&'a str>,
     generations: Vec<GenerationView<'a>>,
     unrecognized: &'a [String],
@@ -455,15 +498,17 @@ impl<'a> ListData<'a> {
     fn new(
         listing: &'a BuildStoreListing,
         names: &'a BTreeMap<BuildName, BuildId>,
+        older: &std::collections::BTreeMap<&BuildName, PhpBuildError>,
         default: Option<&'a BuildSelection>,
     ) -> Self {
         Self {
             current: PointerView::new(&listing.current),
             builds: names
                 .iter()
-                .map(|(name, id)| InstalledBuild {
+                .map(|(name, id)| ListedBuild {
                     name: name.as_str(),
                     generation: id.as_str(),
+                    made_by_older_ripht: older.contains_key(name),
                 })
                 .collect(),
             default: default.map(|selection| selection.name.as_str()),
@@ -478,6 +523,13 @@ impl<'a> ListData<'a> {
 struct InstalledBuild<'a> {
     name: &'a str,
     generation: &'a str,
+}
+
+#[derive(Serialize)]
+struct ListedBuild<'a> {
+    name: &'a str,
+    generation: &'a str,
+    made_by_older_ripht: bool,
 }
 
 #[derive(Serialize)]

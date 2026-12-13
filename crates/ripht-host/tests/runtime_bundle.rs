@@ -201,6 +201,59 @@ fn refuses_a_generation_staged_under_an_older_link_plan_schema() {
     assert_eq!(error.code(), "runtime_built_by_older_ripht");
 }
 
+fn stage_under_schema_5(root: &Path) {
+    let path = root.join("prefix/lib/ripht-link-plan.json");
+    let mut link_plan: serde_json::Value =
+        serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    link_plan["schema_version"] = 5.into();
+    link_plan["source_inputs"]["swoole_coroutine_context"] = "boost asm".into();
+    replace_link_plan(root, link_plan);
+}
+
+#[test]
+fn an_older_generation_is_named_without_validating_the_rest() {
+    let temp = tempdir().unwrap();
+    write_bundle(temp.path());
+    PhpBuild::check_link_plan_schema(temp.path()).unwrap();
+    stage_under_schema_5(temp.path());
+    fs::write(temp.path().join("worker"), b"replaced").unwrap();
+
+    for error in [
+        PhpBuild::check_link_plan_schema(temp.path()).unwrap_err(),
+        PhpBuild::open(temp.path()).unwrap_err(),
+    ] {
+        assert!(
+            matches!(
+                &error,
+                PhpBuildError::UnsupportedLinkPlanSchema { php_version, found: 5, .. }
+                    if php_version == "8.5.13"
+            ),
+            "{error:?}"
+        );
+    }
+}
+
+#[test]
+fn an_older_plan_without_a_recorded_digest_is_not_named_older() {
+    let temp = tempdir().unwrap();
+    write_bundle(temp.path());
+    stage_under_schema_5(temp.path());
+    let metadata_path = temp.path().join("ripht-runtime.json");
+    let mut metadata: serde_json::Value =
+        serde_json::from_slice(&fs::read(&metadata_path).unwrap()).unwrap();
+    metadata["provenance"]["link_plan_digest"] = serde_json::Value::Null;
+    replace_runtime_metadata(temp.path(), metadata);
+
+    assert!(matches!(
+        PhpBuild::check_link_plan_schema(temp.path()),
+        Err(PhpBuildError::MissingLinkPlanDigest)
+    ));
+    assert!(matches!(
+        PhpBuild::open(temp.path()),
+        Err(PhpBuildError::MissingLinkPlanDigest)
+    ));
+}
+
 #[test]
 fn refuses_a_generation_staged_under_a_newer_link_plan_schema() {
     let temp = tempdir().unwrap();
