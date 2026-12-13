@@ -123,10 +123,7 @@ impl AppServer {
     /// Call from ordinary `main`, before starting a Tokio runtime.
     pub fn run(self) -> Result<()> {
         if is_linked_worker() {
-            #[cfg(feature = "native-functions")]
             return dispatch_with(&self.app).map(|_| ());
-            #[cfg(not(feature = "native-functions"))]
-            return dispatch().map(|_| ());
         }
         require_parent()?;
         if tokio::runtime::Handle::try_current().is_ok() {
@@ -185,13 +182,14 @@ impl AppServer {
     /// Starts the listener and the PHP worker pool in the parent process.
     ///
     /// Call [`crate::worker::dispatch`] in synchronous `main` before creating
-    /// the runtime when the current program supplies the worker. When
-    /// registering native functions, use `ripht::worker::dispatch_with(&app)`.
+    /// the runtime when the current program supplies the worker. When the app
+    /// registers native functions or extensions, use
+    /// `ripht::worker::dispatch_with(&app)`.
     pub async fn start(mut self) -> Result<RunningServer> {
         if is_linked_worker() {
             return Err(ServeError::without_source(
                 ServeErrorKind::WorkerNotReady,
-                "Call ripht::worker::dispatch in main before starting Tokio.",
+                "Call ripht::worker::dispatch_with(&app) (or dispatch() for an app without functions or extensions) in main before starting Tokio.",
             )
             .into());
         }
@@ -244,10 +242,13 @@ impl AppServer {
                     root: self.app.root().to_owned(),
                     environment: env_vars,
                 };
-                #[cfg(feature = "native-functions")]
-                let fingerprint = crate::native_function::fingerprint(&self.app.functions);
-                #[cfg(not(feature = "native-functions"))]
-                let fingerprint = String::new();
+                let registered = match &self.app.extensions {
+                    Some(extensions) => {
+                        Some(extensions.build().map_err(ServeError::extension_build)?)
+                    }
+                    None => None,
+                };
+                let fingerprint = linked_fingerprint(&self.app, registered.as_ref());
                 let worker = linked_command(trace_selection.is_some(), &fingerprint)?;
                 let commands = vec![worker; super::worker_count(pool.workers())?];
                 let mut server = ripht_host::ServerBuilder::new(
@@ -265,16 +266,13 @@ impl AppServer {
                 if let Some(selection) = trace_selection {
                     server = server.trace_selection(selection);
                 }
-                let server = server.start().await.map_err(|error| {
-                    if observed_protocol_failure(&error) {
-                        return ServeError::with_source(
-                            ServeErrorKind::WorkerNotReady,
-                            "PHP worker was not ready. Output written to stdout before worker startup can interrupt the handshake.",
-                            error,
-                        );
-                    }
-                    ServeError::host(error)
-                })?;
+                for mount in registered
+                    .iter()
+                    .flat_map(|registered| registered.host_mounts())
+                {
+                    server = server.mount(mount);
+                }
+                let server = server.start().await.map_err(linked_start_error)?;
                 Ok(RunningServer::new(server))
             }
             WorkerSource::Build(build) => {
@@ -449,31 +447,49 @@ fn is_linked_worker() -> bool {
 /// Call before creating any threads or a Tokio runtime. Returns `true` when
 /// this process has served its worker requests and `main` should return.
 pub fn dispatch() -> Result<bool> {
-    dispatch_linked(
-        #[cfg(feature = "native-functions")]
-        &[],
-    )
+    dispatch_linked(None)
 }
 
-/// Dispatches a linked worker with the functions registered on `app`.
+/// Dispatches a linked worker with the functions and extensions registered on
+/// `app`.
 ///
 /// Call in synchronous `main` before creating any threads or a Tokio runtime.
-#[cfg(feature = "native-functions")]
 pub fn dispatch_with(app: &App) -> Result<bool> {
-    dispatch_linked(&app.functions)
+    dispatch_linked(Some(app))
 }
 
-fn dispatch_linked(
-    #[cfg(feature = "native-functions")] functions: &[crate::NativeFunction],
-) -> Result<bool> {
+fn dispatch_linked(app: Option<&App>) -> Result<bool> {
     if !is_linked_worker() {
         return Ok(false);
     }
     let settings = take_worker_markers()?;
     crate::process_env::remove_while_single_threaded(&[LINKED_WORKER_ENV])
         .map_err(ApplicationWorkerError::environment)?;
+    let registered = match app.and_then(|app| app.extensions.as_ref()) {
+        Some(extensions) => Some(
+            extensions
+                .build()
+                .map_err(ApplicationWorkerError::configure)?,
+        ),
+        None => None,
+    };
+    let fingerprint = match app {
+        Some(app) => linked_fingerprint(app, registered.as_ref()),
+        None => String::new(),
+    };
+    if let Some(registered) = registered
+        && !registered.linked_natives().is_empty()
+    {
+        #[cfg(feature = "native-functions")]
+        return extension_worker(app, registered, settings, fingerprint).map(|()| true);
+        #[cfg(not(feature = "native-functions"))]
+        return Err(ApplicationWorkerError::configure(io::Error::other(
+            "extensions that run in the worker need the native-functions feature",
+        ))
+        .into());
+    }
     #[cfg(feature = "native-functions")]
-    let fingerprint = crate::native_function::fingerprint(functions);
+    let functions = app.map_or(&[][..], |app| &app.functions);
     let worker = PhpWorker::new(move |init: LinkedWorkerInit| {
         init.apply()?;
         let config = ripht_php_sapi::SapiConfig::new()
@@ -489,9 +505,148 @@ fn dispatch_linked(
         ripht_php_sapi::Engine::start()?;
         Ok::<_, ApplicationWorkerBootstrapError>(WorkerEngine::new(linked_runtime()?))
     })
-    .drain_on_signal(true);
-    #[cfg(feature = "native-functions")]
-    let worker = worker.extension_fingerprint(fingerprint);
+    .drain_on_signal(true)
+    .extension_fingerprint(fingerprint);
     worker.serve().map_err(ApplicationWorkerError::worker)?;
     Ok(true)
+}
+
+/// A linked worker whose extensions run in it: the runtime floor, duplex
+/// endpoints, offload jobs or extension native functions.
+#[cfg(feature = "native-functions")]
+fn extension_worker(
+    app: Option<&App>,
+    registered: crate::extension::RegisteredExtensions,
+    settings: super::WorkerSettings,
+    fingerprint: String,
+) -> Result<()> {
+    let process = crate::extension::floor::EngineProcess::enter_linked_worker(registered)
+        .map_err(ApplicationWorkerError::configure)?;
+    let functions = app.map_or(&[][..], |app| &app.functions);
+    let typed = crate::native_function::register_all(functions)
+        .map_err(ApplicationWorkerError::configure)?;
+    let engine = &process;
+    let worker = PhpWorker::new(move |init: LinkedWorkerInit| {
+        init.apply()?;
+        let config = ripht_php_sapi::SapiConfig::new()
+            .sapi_name("embed")
+            .function_tracing(settings.function_tracing)
+            .server_environment(true);
+        engine.start_with(config, typed)?;
+        Ok::<_, ApplicationWorkerBootstrapError>(WorkerEngine::new(linked_runtime()?))
+    })
+    .drain_on_signal(true)
+    .extension_fingerprint(fingerprint);
+    let capabilities = process.capability_runtime();
+    let worker = worker.request_scope(move || capabilities.enter());
+    let worker = match process.floor() {
+        Some(floor) => worker.after_request(floor.request_reset()),
+        None => worker,
+    };
+    worker.serve().map_err(ApplicationWorkerError::worker)?;
+    Ok(())
+}
+
+/// The caller-facing error for a linked server that failed to start.
+fn linked_start_error(error: ripht_host::ServeError) -> ServeError {
+    if let ripht_host::ServeError::Runtime(ripht_host::RuntimeError::ExtensionMismatch { .. }) =
+        &error
+    {
+        return ServeError::with_source(
+            ServeErrorKind::Host,
+            format!(
+                "{error}. Register the same App::function and App::extensions in every process before run() or dispatch_with(&app)."
+            ),
+            error,
+        );
+    }
+    let cleanup_failed = matches!(
+        &error,
+        ripht_host::ServeError::Cleanup { .. }
+            | ripht_host::ServeError::Runtime(
+                ripht_host::RuntimeError::StartupCleanup { .. }
+                    | ripht_host::RuntimeError::Cleanup { .. }
+            )
+    );
+    if !cleanup_failed && observed_protocol_failure(&error) {
+        return ServeError::with_source(
+            ServeErrorKind::WorkerNotReady,
+            "PHP worker was not ready: it exited, timed out or wrote to stdout before its handshake. Check the worker's stderr for details.",
+            error,
+        );
+    }
+    ServeError::host(error)
+}
+
+/// The fingerprint a linked worker announces and the parent expects: the
+/// app's typed native functions, then the extensions that run in the worker.
+fn linked_fingerprint(
+    app: &App,
+    registered: Option<&crate::extension::RegisteredExtensions>,
+) -> String {
+    #[cfg(feature = "native-functions")]
+    let typed = crate::native_function::fingerprint(&app.functions);
+    #[cfg(not(feature = "native-functions"))]
+    let typed = {
+        let _ = app;
+        String::new()
+    };
+    let extensions = registered
+        .map(crate::extension::fingerprint::worker_fingerprint)
+        .unwrap_or_default();
+    match (typed.is_empty(), extensions.is_empty()) {
+        (_, true) => typed,
+        (true, false) => extensions,
+        (false, false) => format!("{typed}|{extensions}"),
+    }
+}
+
+#[cfg(test)]
+mod start_error_tests {
+    use ripht_host::RuntimeError;
+
+    use super::{ServeErrorKind, linked_start_error};
+
+    fn mismatch() -> RuntimeError {
+        RuntimeError::ExtensionMismatch {
+            expected: "echo@1.0.0;jobs@1.0.0".to_owned(),
+            actual: "echo@1.0.0".to_owned(),
+        }
+    }
+
+    #[test]
+    fn a_mismatch_names_both_registrations_and_the_fix() {
+        let error = linked_start_error(ripht_host::ServeError::Runtime(mismatch()));
+        let text = error.to_string();
+        assert_eq!(error.kind(), ServeErrorKind::Host);
+        assert!(text.contains("echo@1.0.0;jobs@1.0.0"), "{text}");
+        assert!(text.contains("reported \"echo@1.0.0\""), "{text}");
+        assert!(
+            text.contains("Register the same App::function and App::extensions"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_mismatch_with_failed_cleanup_stays_a_cleanup_error() {
+        let error = linked_start_error(ripht_host::ServeError::Runtime(
+            RuntimeError::StartupCleanup {
+                startup: Box::new(mismatch()),
+                cleanup: Box::new(RuntimeError::UnexpectedEof),
+            },
+        ));
+        assert_eq!(error.kind(), ServeErrorKind::WorkerCleanup);
+    }
+
+    #[test]
+    fn a_worker_exit_with_failed_cleanup_stays_a_cleanup_error() {
+        let error = linked_start_error(ripht_host::ServeError::Runtime(
+            RuntimeError::StartupCleanup {
+                startup: Box::new(RuntimeError::UnexpectedEof),
+                cleanup: Box::new(RuntimeError::UnexpectedEof),
+            },
+        ));
+        assert_eq!(error.kind(), ServeErrorKind::WorkerCleanup);
+        assert!(error.to_string().contains("cleanup"), "{error}");
+    }
 }

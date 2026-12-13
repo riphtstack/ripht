@@ -105,7 +105,25 @@ impl EngineProcess {
     /// # Errors
     ///
     /// Returns [`EngineProcessError::AlreadyEntered`] on a second call.
-    pub fn enter(mut registered: RegisteredExtensions) -> Result<Self, EngineProcessError> {
+    pub fn enter(registered: RegisteredExtensions) -> Result<Self, EngineProcessError> {
+        Self::enter_with(registered, true)
+    }
+
+    /// Enters a linked application worker: the same once-per-process guard and
+    /// floor installation as [`enter`](Self::enter), with no fork-child boot and
+    /// the fork entry left unwired, so `ripht_process_run` refuses
+    /// `fork_entry_unwired`.
+    #[cfg(feature = "serve")]
+    pub(crate) fn enter_linked_worker(
+        registered: RegisteredExtensions,
+    ) -> Result<Self, EngineProcessError> {
+        Self::enter_with(registered, false)
+    }
+
+    fn enter_with(
+        mut registered: RegisteredExtensions,
+        wire_fork: bool,
+    ) -> Result<Self, EngineProcessError> {
         let floor = registered.take_floor();
         let facts = floor
             .as_ref()
@@ -116,7 +134,7 @@ impl EngineProcess {
             .take_signal_subscribers()
             .unwrap_or_else(|| Arc::new(SignalSubscribers::default()));
 
-        if fork::is_fork_child() {
+        if wire_fork && fork::is_fork_child() {
             fork::run_child(registered, floor, &facts);
         }
 
@@ -128,7 +146,9 @@ impl EngineProcess {
             floor.install(&registered);
         }
 
-        fork::wire_entry(&facts.fork);
+        if wire_fork {
+            fork::wire_entry(&facts.fork);
+        }
 
         Ok(Self {
             registered,
@@ -207,13 +227,24 @@ impl EngineProcess {
     /// Returns [`EngineProcessError::Engine`] when the engine is already configured
     /// or does not start.
     pub fn start(&self, config: SapiConfig) -> Result<(), EngineProcessError> {
+        self.start_with(config, Vec::new())
+    }
+
+    /// [`start`](Self::start), with `owned` registered beside the set's native
+    /// functions in the same configuration call.
+    pub(crate) fn start_with(
+        &self,
+        config: SapiConfig,
+        owned: Vec<ripht_php_sapi::native::OwnedFunction>,
+    ) -> Result<(), EngineProcessError> {
         let inherited = config.clone();
 
         if fork::boot_is_set(&self.facts.fork) && !fork::InheritedIni::of(&inherited).fits() {
             return Err(EngineProcessError::ForkIniBound);
         }
 
-        configure_engine(config, &self.registered).map_err(EngineProcessError::Engine)?;
+        configure_engine_with(config, &self.registered, owned)
+            .map_err(EngineProcessError::Engine)?;
         fork::set_ini(&self.facts.fork, &inherited);
         Engine::start().map_err(EngineProcessError::Engine)?;
         #[cfg(unix)]
@@ -568,14 +599,24 @@ pub(crate) fn configure_engine(
     config: SapiConfig,
     registered: &RegisteredExtensions,
 ) -> Result<(), SapiError> {
+    configure_engine_with(config, registered, Vec::new())
+}
+
+/// [`configure_engine`], with `extra` appended to the set's owned functions.
+fn configure_engine_with(
+    config: SapiConfig,
+    registered: &RegisteredExtensions,
+    extra: Vec<ripht_php_sapi::native::OwnedFunction>,
+) -> Result<(), SapiError> {
     let functions = registered.native_functions();
-    let owned = registered.owned_native_functions();
+    let mut owned = registered.owned_native_functions().to_vec();
+    owned.extend(extra);
 
     if functions.is_empty() && owned.is_empty() {
         return Engine::configure(config);
     }
 
-    ripht_php_sapi::native::configure_owned(config, functions, owned.to_vec())
+    ripht_php_sapi::native::configure_owned(config, functions, owned)
 }
 
 /// Ignores `SIGPIPE` process-wide, so a closed reader of a std-stream handle never

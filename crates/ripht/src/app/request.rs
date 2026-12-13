@@ -71,6 +71,10 @@ impl App {
 
     /// Runs one request with the application's Rust functions and trace selection.
     fn execute(&self, mut context: ExecutionContext) -> crate::Result<ExecutionResult> {
+        #[cfg(feature = "serve")]
+        if self.extensions.is_some() {
+            return Err(AppRequestError::ExtensionsNeedServe.into());
+        }
         match &self.trace {
             Some(patterns) => {
                 self.start_tracing()?;
@@ -331,6 +335,9 @@ pub enum AppRequestError {
     Web(crate::execution::WebRequestError),
     /// The CLI request could not be built.
     Cli(crate::execution::CliRequestError),
+    /// The application has extensions, which apply to `App::serve` only.
+    #[cfg(feature = "serve")]
+    ExtensionsNeedServe,
 }
 
 impl fmt::Display for AppRequestError {
@@ -346,6 +353,10 @@ impl fmt::Display for AppRequestError {
             Self::EnvVarValue(key) => write!(f, "PHP requires a UTF-8 value for {key}"),
             Self::Web(error) => error.fmt(f),
             Self::Cli(error) => error.fmt(f),
+            #[cfg(feature = "serve")]
+            Self::ExtensionsNeedServe => f.write_str(
+                "App::extensions applies to App::serve; call send() or output() on an App without extensions",
+            ),
         }
     }
 }
@@ -357,6 +368,8 @@ impl Error for AppRequestError {
             Self::Web(error) => Some(error),
             Self::Cli(error) => Some(error),
             Self::MissingConsole(_) | Self::EnvVarKey(_) | Self::EnvVarValue(_) => None,
+            #[cfg(feature = "serve")]
+            Self::ExtensionsNeedServe => None,
         }
     }
 }

@@ -216,6 +216,12 @@ harness = false
 required-features = ["app", "run"]
 
 [[test]]
+name = "app_extensions_serve"
+path = "tests/app_extensions_serve.rs"
+harness = false
+required-features = ["serve"]
+
+[[test]]
 name = "linked_server"
 path = "tests/linked_server.rs"
 harness = false

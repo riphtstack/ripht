@@ -36,6 +36,36 @@ pub struct App {
     pub(crate) trace: Option<crate::execution::TracePatterns>,
     #[cfg(feature = "native-functions")]
     pub(crate) functions: Vec<crate::NativeFunction>,
+    #[cfg(feature = "serve")]
+    pub(crate) extensions: Option<Extensions>,
+}
+
+/// The function that builds an application's extension set, once in the
+/// parent and once in each worker.
+#[cfg(feature = "serve")]
+#[derive(Clone)]
+pub(crate) struct Extensions(
+    std::sync::Arc<
+        dyn Fn() -> Result<crate::extension::RegisteredExtensions, crate::extension::ExtensionError>
+            + Send
+            + Sync,
+    >,
+);
+
+#[cfg(feature = "serve")]
+impl Extensions {
+    pub(crate) fn build(
+        &self,
+    ) -> Result<crate::extension::RegisteredExtensions, crate::extension::ExtensionError> {
+        (self.0)()
+    }
+}
+
+#[cfg(feature = "serve")]
+impl std::fmt::Debug for Extensions {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Extensions(..)")
+    }
 }
 
 impl App {
@@ -52,6 +82,8 @@ impl App {
             trace: None,
             #[cfg(feature = "native-functions")]
             functions: Vec::new(),
+            #[cfg(feature = "serve")]
+            extensions: None,
         })
     }
 
@@ -126,6 +158,42 @@ impl App {
         self
     }
 
+    /// Registers the extensions this application serves with: Rust routes
+    /// mounted beside PHP, and, with `native-functions`, the native functions,
+    /// offload jobs and duplex endpoints its workers run.
+    ///
+    /// `build` runs once in the parent, which reads the routes and the worker
+    /// fingerprint, and once in every worker, which keeps its own set. In a
+    /// worker it runs after the worker recognizes its linked markers and clears
+    /// them, and before the app's environment variables are applied and the
+    /// worker handshake happens. It runs synchronously, before Tokio, while the
+    /// process is still single-threaded, so it must start no threads and write
+    /// nothing to stdout (use stderr for diagnostics). It must build the same
+    /// worker-side registrations from the same inputs each time: at the
+    /// handshake the parent compares the names and versions of the extensions
+    /// that run in the worker, plus the typed functions' signatures, and refuses
+    /// a worker whose set differs. Two different callbacks behind the same
+    /// descriptor compare equal. A second call replaces the first.
+    ///
+    /// The extensions apply to [`App::serve`]: `send()` and `output()` on an
+    /// app with extensions return [`AppRequestError::ExtensionsNeedServe`],
+    /// and a bundled worker source refuses them with
+    /// [`ServeErrorKind::Extensions`](crate::ServeErrorKind::Extensions).
+    /// `run()` dispatches workers itself. With Tokio, build the same `App` in
+    /// synchronous `main` and return when `ripht::worker::dispatch_with(&app)?`
+    /// is `true`, before creating the runtime and calling `start()`.
+    #[cfg(feature = "serve")]
+    pub fn extensions<F>(mut self, build: F) -> Self
+    where
+        F: Fn() -> Result<crate::extension::RegisteredExtensions, crate::extension::ExtensionError>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.extensions = Some(Extensions(std::sync::Arc::new(build)));
+        self
+    }
+
     pub(crate) fn into_plan(
         self,
         env_vars: EnvVars,
@@ -134,6 +202,10 @@ impl App {
         #[cfg(feature = "native-functions")]
         if !self.functions.is_empty() {
             return Err(crate::NativeFunctionError::LinkedWorkerRequired.into());
+        }
+        #[cfg(feature = "serve")]
+        if self.extensions.is_some() {
+            return Err(crate::serve::ServeError::extensions_need_linked_workers().into());
         }
         let plan = self.project.into_plan(env_vars, runtime);
         match self.config {

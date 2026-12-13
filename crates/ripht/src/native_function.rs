@@ -277,6 +277,19 @@ pub(crate) fn configure(
     Ok(())
 }
 
+/// Converts typed functions into owned registrations for one configuration
+/// call beside other native functions.
+#[cfg(feature = "serve")]
+pub(crate) fn register_all(
+    functions: &[NativeFunction],
+) -> Result<Vec<native::OwnedFunction>, NativeFunctionError> {
+    functions
+        .iter()
+        .map(NativeFunction::register)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(NativeFunctionError::from)
+}
+
 #[cfg(feature = "serve")]
 pub(crate) fn fingerprint(functions: &[NativeFunction]) -> String {
     if functions.is_empty() {

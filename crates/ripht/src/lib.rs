@@ -120,9 +120,7 @@ pub use serve::{
 /// Linked worker dispatch for applications with an async entrypoint.
 #[cfg(feature = "serve")]
 pub mod worker {
-    pub use crate::serve::dispatch;
-    #[cfg(feature = "native-functions")]
-    pub use crate::serve::dispatch_with;
+    pub use crate::serve::{dispatch, dispatch_with};
 }
 
 #[cfg(feature = "serve")]

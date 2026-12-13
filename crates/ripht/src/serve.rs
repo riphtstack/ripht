@@ -21,7 +21,6 @@ use crate::extension::fingerprint::{self, LinkedNatives};
 
 mod app_server;
 
-#[cfg(feature = "native-functions")]
 pub use app_server::dispatch_with;
 pub use app_server::{AppServer, ListenAddress, WorkerSource, dispatch};
 
@@ -736,7 +735,7 @@ pub fn run_development_worker_in(
 const APP_SERVER_WORKER_ENV: &str = "RIPHT_APP_SERVER_WORKER";
 const DRAIN_WORKER_ON_SIGNAL_ENV: &str = "RIPHT_WORKER_DRAIN_ON_SIGNAL";
 
-struct WorkerSettings {
+pub(super) struct WorkerSettings {
     function_tracing: bool,
     app_server: bool,
     drain_on_signal: bool,
@@ -1330,6 +1329,23 @@ impl ServeError {
         )
     }
 
+    /// An application's extension builder refused to build.
+    pub(crate) fn extension_build(error: crate::extension::ExtensionError) -> Self {
+        Self::with_source(
+            ServeErrorKind::Extensions,
+            format!("building the application's extensions: {error}"),
+            error,
+        )
+    }
+
+    /// `App::extensions` on a bundled worker source.
+    pub(crate) fn extensions_need_linked_workers() -> Self {
+        Self::without_source(
+            ServeErrorKind::Extensions,
+            "App::extensions needs linked workers; serve the app with its own binary as the worker",
+        )
+    }
+
     fn host(error: ripht_host::ServeError) -> Self {
         let kind = match error {
             ripht_host::ServeError::RouteMount(_) => ServeErrorKind::Extensions,
@@ -1406,8 +1422,10 @@ pub enum ServeErrorKind {
     WorkerCleanup,
     /// The generic host startup or lifecycle transaction failed.
     Host,
-    /// Registered extension routes were refused: they overlap each other or the
-    /// host status path, or axum cannot nest a mounted router.
+    /// The application's extensions were refused: the `App::extensions`
+    /// builder returned an error, registered routes overlap each other or the
+    /// host status path, axum cannot nest a mounted router, or the app's
+    /// extensions were given a bundled worker source.
     Extensions,
 }
 
