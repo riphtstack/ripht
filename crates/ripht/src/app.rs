@@ -32,6 +32,8 @@ pub struct App {
     pub(crate) config: Option<RiphtConfig>,
     #[cfg(feature = "run")]
     pub(crate) env_vars: Option<EnvVars>,
+    #[cfg(feature = "run")]
+    pub(crate) trace: Option<crate::execution::TracePatterns>,
     #[cfg(feature = "native-functions")]
     pub(crate) functions: Vec<crate::NativeFunction>,
 }
@@ -46,6 +48,8 @@ impl App {
             config: None,
             #[cfg(feature = "run")]
             env_vars: None,
+            #[cfg(feature = "run")]
+            trace: None,
             #[cfg(feature = "native-functions")]
             functions: Vec::new(),
         })
@@ -96,6 +100,29 @@ impl App {
     #[cfg(feature = "run")]
     pub fn env_vars(mut self, env_vars: EnvVars) -> Self {
         self.env_vars = Some(env_vars);
+        self
+    }
+
+    /// Traces the PHP functions `patterns` select in this application's requests.
+    ///
+    /// Each `send()` and `output()` result carries the call tree in
+    /// `trace()`, and a served application publishes it as
+    /// `HostFact::RequestTrace`. Patterns select PHP's internal functions too,
+    /// such as `json_encode` or `PDO::query`. These patterns replace the
+    /// application's `[serve.trace]` configuration, even when empty, which
+    /// selects nothing. They apply to this application's requests only: a
+    /// selection set through
+    /// [`Engine::set_trace_patterns`](crate::Engine::set_trace_patterns) is in
+    /// place again after each one. A malformed pattern fails the request or
+    /// server that uses it with [`Error::Trace`](crate::Error::Trace).
+    ///
+    /// The tracer registers when PHP first starts in the process, so trace
+    /// before anything else runs PHP: `send()` and `output()` on an engine
+    /// already started without it return
+    /// `Error::Trace(TraceError::NotRegistered)`.
+    #[cfg(feature = "run")]
+    pub fn trace(mut self, patterns: crate::execution::TracePatterns) -> Self {
+        self.trace = Some(patterns);
         self
     }
 

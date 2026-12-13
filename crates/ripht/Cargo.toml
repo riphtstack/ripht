@@ -204,6 +204,18 @@ targets = ["aarch64-apple-darwin"]
 features = ["full"]
 
 [[test]]
+name = "app_trace"
+path = "tests/app_trace.rs"
+harness = false
+required-features = ["app", "run"]
+
+[[test]]
+name = "app_trace_cold"
+path = "tests/app_trace_cold.rs"
+harness = false
+required-features = ["app", "run"]
+
+[[test]]
 name = "linked_server"
 path = "tests/linked_server.rs"
 harness = false

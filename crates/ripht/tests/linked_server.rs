@@ -107,6 +107,35 @@ fn main() -> Result<(), Box<dyn Error>> {
     );
     wait_for_exit(&mut child.0)?;
 
+    for configured in [false, true] {
+        if configured {
+            fs::write(
+                root.join("ripht.toml"),
+                "[serve.trace]\ninclude = [\"getmypid\"]\n",
+            )?;
+        }
+        let address = unused_address()?;
+        let mut child = spawn(project.path(), address, "trace")?;
+        let traced = root.join("traced-names");
+        let deadline = Instant::now() + Duration::from_secs(8);
+        // The child subscribes just after it starts listening, so an early
+        // request can finish before the subscription exists.
+        while !traced.is_file() && Instant::now() < deadline {
+            assert!(response(address, &mut child.0)?.ends_with(expected));
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(fs::read_to_string(&traced)?, "implode");
+        assert_eq!(
+            unsafe { libc::kill(child.0.id() as libc::pid_t, libc::SIGTERM) },
+            0
+        );
+        wait_for_exit(&mut child.0)?;
+        fs::remove_file(&traced)?;
+        if configured {
+            fs::remove_file(root.join("ripht.toml"))?;
+        }
+    }
+
     let output = command(project.path(), unused_address()?, "worker")
         .env(ripht_php_worker::WORKER_ENV, ripht_php_worker::WORKER_TOKEN)
         .output()?;
@@ -146,6 +175,13 @@ fn child_main(args: &[String]) -> Result<(), Box<dyn Error>> {
         .values("ini", [("PHPRC", ini)])
         .build()?;
     let app = ripht::App::discover("app")?.env_vars(env_vars);
+    let app = if args[4] == "trace" {
+        app.load_config()?
+            .trace(ripht::execution::TracePatterns::new().include("implode"))
+    } else {
+        app
+    };
+    let serves_async = matches!(args[4].as_str(), "async" | "trace");
     #[cfg(feature = "native-functions")]
     let app = {
         let parameter = if args[4] == "mismatch" && ripht::advanced::serve::is_worker_process() {
@@ -159,7 +195,7 @@ fn child_main(args: &[String]) -> Result<(), Box<dyn Error>> {
             |mode: &str| mode.to_uppercase(),
         )?)?
     };
-    if args[4] == "async" {
+    if serves_async {
         #[cfg(feature = "native-functions")]
         let dispatched = ripht::worker::dispatch_with(&app)?;
         #[cfg(not(feature = "native-functions"))]
@@ -169,7 +205,7 @@ fn child_main(args: &[String]) -> Result<(), Box<dyn Error>> {
         }
     }
     let builder = app.serve(args[2].as_str()).workers(1).max_requests(1);
-    if args[4] == "async" {
+    if serves_async {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
@@ -177,6 +213,17 @@ fn child_main(args: &[String]) -> Result<(), Box<dyn Error>> {
             let mut terminate =
                 tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
             let server = builder.start().await?;
+            if args[4] == "trace" {
+                let mut facts = server.control().subscribe_facts();
+                tokio::spawn(async move {
+                    while let Ok(fact) = facts.receive().await {
+                        if let ripht::host::HostFact::RequestTrace(request) = fact {
+                            let _ = fs::write("app/traced-names", request.trace.names.join(","));
+                            break;
+                        }
+                    }
+                });
+            }
             terminate.recv().await;
             server
                 .shutdown(ripht::ShutdownRequest::graceful().build()?)

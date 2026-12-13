@@ -49,6 +49,16 @@ pub struct ExecutionContext {
     /// A router script that runs first, as php's development server runs
     /// its router (`php -S ADDR ROUTER`).
     pub router: Option<ScriptRouter>,
+    /// Functions to trace for this request only. The engine's own selection
+    /// and its armed state are back in place when the request ends, and the
+    /// request records a trace even when automatic trace sessions are off. A
+    /// trace setting made through [`Engine`](crate::Engine) while the request
+    /// runs takes effect when it ends.
+    /// A malformed selection refuses the request with
+    /// [`ExecutionError::Trace`] and leaves the engine's selection alone. The
+    /// engine must have started with
+    /// [`SapiConfig::function_tracing`](crate::SapiConfig::function_tracing).
+    pub trace_patterns: Option<crate::TracePatterns>,
 }
 
 /// php's development-server router for one request.
@@ -87,6 +97,7 @@ impl ExecutionContext {
             ini_overrides: Vec::new(),
             log_to_stderr: false,
             router: None,
+            trace_patterns: None,
         }
     }
 

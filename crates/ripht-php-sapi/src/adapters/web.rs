@@ -569,6 +569,7 @@ impl WebRequest {
             ini_overrides: self.ini_overrides,
             log_to_stderr: false,
             router: None,
+            trace_patterns: None,
         })
     }
 }

@@ -1,5 +1,5 @@
 #[cfg(feature = "run")]
-use ripht_php_sapi::{ExecutionError as SapiExecutionError, SapiError};
+use ripht_php_sapi::{ExecutionError as SapiExecutionError, SapiError, TraceError};
 
 #[cfg(feature = "run")]
 use crate::command::CommandExecutionError;
@@ -74,6 +74,10 @@ pub enum Error {
     #[cfg(feature = "run")]
     #[error("{0}")]
     Command(#[source] CommandExecutionError),
+    /// A trace selection was refused, or PHP started without function tracing.
+    #[cfg(feature = "run")]
+    #[error("{0}")]
+    Trace(#[source] TraceError),
 }
 
 impl Error {
@@ -120,6 +124,8 @@ impl Error {
             Self::Initialization(_) => "execution.initialization_failed",
             #[cfg(feature = "run")]
             Self::Command(_) => "execution.command_failed",
+            #[cfg(feature = "run")]
+            Self::Trace(_) => "trace.failed",
         }
     }
 }
@@ -134,6 +140,7 @@ impl From<SapiExecutionError> for Error {
             SapiExecutionError::ReentrantCall
             | SapiExecutionError::Initialization(SapiError::ReentrantCall) => Self::Reentrant,
             SapiExecutionError::Initialization(error) => Self::Initialization(error),
+            SapiExecutionError::Trace(error) => error.into(),
             error => Self::Execution(error),
         }
     }
@@ -147,6 +154,16 @@ impl From<SapiError> for Error {
             SapiError::EngineRetired => Self::Retired,
             SapiError::ReentrantCall => Self::Reentrant,
             error => Self::Initialization(error),
+        }
+    }
+}
+
+#[cfg(feature = "run")]
+impl From<TraceError> for Error {
+    fn from(error: TraceError) -> Self {
+        match error {
+            TraceError::Engine(error) => error.into(),
+            error => Self::Trace(error),
         }
     }
 }
@@ -171,6 +188,18 @@ impl From<CommandExecutionError> for Error {
 #[cfg(all(test, feature = "run"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_trace_error_keeps_engine_codes() {
+        let refused = Error::from(SapiExecutionError::Trace(TraceError::InvalidPattern(
+            "A".to_owned(),
+        )));
+        assert_eq!(refused.code(), "trace.failed");
+        let busy = Error::from(SapiExecutionError::Trace(TraceError::Engine(
+            SapiError::WrongThread,
+        )));
+        assert_eq!(busy.code(), "execution.concurrent_entry");
+    }
 
     #[test]
     fn a_reentrant_call_has_its_own_code() {

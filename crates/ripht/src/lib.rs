@@ -83,8 +83,8 @@ pub mod execution {
     pub use ripht_php_sapi::{
         AbortReason, CliCommand, CliLineAction, CliRequest, CliRequestError, ExecutionContext,
         ExecutionError, ExecutionMessage, ExecutionReport, ExecutionResult, FunctionTrace,
-        InvalidMethod, Method, PHP_VERSION, ResponseHeader, SyslogLevel, TraceContext, TraceNode,
-        WebRequest, WebRequestError, from_http_parts, from_http_request,
+        InvalidMethod, Method, PHP_VERSION, ResponseHeader, SyslogLevel, TraceContext, TraceError,
+        TraceNode, TracePatterns, WebRequest, WebRequestError, from_http_parts, from_http_request,
     };
 }
 

@@ -4,8 +4,12 @@ use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use crate::Engine;
+use crate::advanced::execution::SapiConfig;
 use crate::app::App;
-use crate::execution::{CliRequest, ExecutionResult, Method, WebRequest};
+use crate::execution::{
+    CliRequest, ExecutionContext, ExecutionResult, Method, TraceError, WebRequest,
+};
 use crate::run;
 
 impl App {
@@ -63,6 +67,48 @@ impl App {
         }
 
         Ok(())
+    }
+
+    /// Runs one request with the application's Rust functions and trace selection.
+    fn execute(&self, mut context: ExecutionContext) -> crate::Result<ExecutionResult> {
+        match &self.trace {
+            Some(patterns) => {
+                self.start_tracing()?;
+                context.trace_patterns = Some(patterns.clone());
+            }
+            #[cfg(feature = "native-functions")]
+            None => crate::native_function::configure(&self.functions, None)?,
+            #[cfg(not(feature = "native-functions"))]
+            None => {}
+        }
+        run(context)
+    }
+
+    /// Starts PHP with the tracer registered, together with this
+    /// application's Rust functions when it has any.
+    fn start_tracing(&self) -> crate::Result<()> {
+        let tracing = SapiConfig::new().function_tracing(true);
+        #[cfg(feature = "native-functions")]
+        let tracing = if self.functions.is_empty() {
+            crate::native_function::configure(&[], None)?;
+            Some(tracing)
+        } else {
+            crate::native_function::configure(&self.functions, Some(tracing))?;
+            None
+        };
+        #[cfg(not(feature = "native-functions"))]
+        let tracing = Some(tracing);
+        if let Some(tracing) = tracing {
+            // An engine configured or started earlier keeps its configuration;
+            // the capability check below decides whether it can trace.
+            let _ = Engine::configure(tracing);
+        }
+        Engine::start()?;
+        if Engine::trace_capability() {
+            Ok(())
+        } else {
+            Err(TraceError::NotRegistered.into())
+        }
     }
 
     fn resolve_entrypoint(
@@ -209,9 +255,7 @@ impl AppWebRequest<'_> {
             .build(script)
             .map_err(AppRequestError::Web)?;
         self.app.request_env_vars(&mut context.env_vars)?;
-        #[cfg(feature = "native-functions")]
-        crate::native_function::configure(&self.app.functions, None)?;
-        run(context)
+        self.app.execute(context)
     }
 }
 
@@ -262,9 +306,7 @@ impl AppCommand<'_> {
             .resolve_entrypoint(console.script().declared(), false)?;
         let mut context = self.request.build(script).map_err(AppRequestError::Cli)?;
         self.app.request_env_vars(&mut context.env_vars)?;
-        #[cfg(feature = "native-functions")]
-        crate::native_function::configure(&self.app.functions, None)?;
-        run(context)
+        self.app.execute(context)
     }
 }
 

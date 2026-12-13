@@ -10,7 +10,7 @@
 use std::path::PathBuf;
 
 use ripht_php_sapi::{
-    Engine, ExecutionError, SapiConfig, SapiError, WebRequest,
+    Engine, ExecutionError, SapiConfig, SapiError, TracePatterns, WebRequest,
 };
 
 fn php_script_path(name: &str) -> PathBuf {
@@ -41,7 +41,8 @@ fn a_failed_request_startup_retires_the_engine() {
         .ini_entry("memory_limit", "2M")
         .ini_entry("post_max_size", "64M")
         .ini_entry("max_input_vars", "1000000")
-        .ini_entry("max_input_nesting_level", "64");
+        .ini_entry("max_input_nesting_level", "64")
+        .function_tracing(true);
     Engine::configure(config).expect("configure precedes the first start()");
     Engine::start().expect("the engine starts");
 
@@ -55,14 +56,16 @@ fn a_failed_request_startup_retires_the_engine() {
     assert_eq!(before.status(), 200);
     assert!(!Engine::is_retired());
 
+    // The request carries its own trace selection, so its restoration runs
+    // during the failed startup's teardown and must not hide the failure.
     let (content_type, body) = oversized_multipart();
-    let failed = Engine::execute(
-        WebRequest::post()
-            .content_type(content_type)
-            .body(body)
-            .build(&hello)
-            .unwrap(),
-    );
+    let mut failing = WebRequest::post()
+        .content_type(content_type)
+        .body(body)
+        .build(&hello)
+        .unwrap();
+    failing.trace_patterns = Some(TracePatterns::new().include("strlen"));
+    let failed = Engine::execute(failing);
     assert!(
         matches!(failed, Err(ExecutionError::StartupFailed)),
         "an out-of-memory body parse fails request startup: {failed:?}"

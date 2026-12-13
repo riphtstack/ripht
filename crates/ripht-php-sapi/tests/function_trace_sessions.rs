@@ -233,6 +233,31 @@ fn child_fiber_records_when_storage_is_available() {
     );
 }
 
+/// A request that brings its own selection gets a trace even though this host
+/// manages sessions itself.
+fn a_request_selection_records_without_automatic_sessions() {
+    let _guard = begin_case("SessionTrace\\*");
+
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/php_scripts/trace_target.php");
+    let mut context = CliRequest::new()
+        .build(script)
+        .expect("trace fixture must build");
+    context.trace_patterns =
+        Some(TracePatterns::new().include("Traced\\Outer::*"));
+    let mut result = Engine::execute(context).expect("trace fixture failed");
+
+    let trace = result
+        .take_trace()
+        .expect("a scoped request records");
+    let names: Vec<&str> = trace
+        .nodes()
+        .iter()
+        .map(|node| &*node.name)
+        .collect();
+    assert_eq!(names, ["Traced\\Outer::handle"]);
+}
+
 static CARRIER_CASES: &[support::Case] = &[
     (
         "inactive_fibers_need_no_trace_session",
@@ -246,6 +271,10 @@ static CARRIER_CASES: &[support::Case] = &[
         "child_fiber_records_when_storage_is_available",
         child_fiber_records_when_storage_is_available,
     ),
+    (
+        "a_request_selection_records_without_automatic_sessions",
+        a_request_selection_records_without_automatic_sessions,
+    ),
 ];
 
 #[test]
@@ -253,7 +282,7 @@ fn function_trace_sessions_cases_run_on_one_carrier() {
     support::run_on_carrier(
         "function_trace_sessions",
         CARRIER_CASES,
-        3,
+        4,
         configure_engine,
     );
 }

@@ -142,6 +142,153 @@ enum Occupancy {
 /// Which caller is inside the engine; mirrors PHP's one non-ZTS engine per process.
 static OCCUPANCY: Mutex<Occupancy> = Mutex::new(Occupancy::Idle);
 
+/// What the tracer's pattern table holds between requests, kept because the C
+/// table has no read-back and a request's own selection must put it back.
+struct TraceTable {
+    patterns: Option<crate::TracePatterns>,
+    enabled: bool,
+    /// A request carrying its own selection is running; direct settings wait
+    /// for it to end.
+    scoped: bool,
+}
+
+impl TraceTable {
+    const EMPTY: Self = Self {
+        patterns: None,
+        enabled: false,
+        scoped: false,
+    };
+}
+
+/// The tracer's pattern table between requests; mirrors the C table PHP's one engine keeps.
+static TRACE_TABLE: Mutex<TraceTable> = Mutex::new(TraceTable::EMPTY);
+
+fn trace_table() -> std::sync::MutexGuard<'static, TraceTable> {
+    TRACE_TABLE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Replaces the tracer's pattern table. On `Err` the table is left empty, so a
+/// partial selection never takes effect.
+///
+/// # Safety
+///
+/// The caller holds the engine for this thread.
+unsafe fn write_trace_table(
+    patterns: &crate::TracePatterns,
+) -> Result<(), crate::TraceError> {
+    let validation = patterns.validate();
+    // SAFETY: the caller holds the engine.
+    unsafe { ffi::ripht_tracer_clear_patterns() };
+    validation?;
+
+    // SAFETY: each `CString` outlives its call; the shim parses into its own
+    // storage and retains no pointer.
+    unsafe {
+        for (kind, list) in [(0, patterns.includes()), (1, patterns.excludes())]
+        {
+            for pattern in list {
+                let Ok(text) = CString::new(pattern.as_str()) else {
+                    ffi::ripht_tracer_clear_patterns();
+                    return Err(crate::TraceError::InvalidPattern(
+                        pattern.clone(),
+                    ));
+                };
+                match ffi::ripht_tracer_add_pattern(kind, text.as_ptr()) {
+                    ffi::RIPHT_TRACE_PATTERN_ADDED => {}
+                    ffi::RIPHT_TRACE_PATTERN_FULL => {
+                        ffi::ripht_tracer_clear_patterns();
+                        return Err(crate::TraceError::TooManyPatterns {
+                            max: crate::MAX_TRACE_PATTERNS,
+                        });
+                    }
+                    // Malformed, or an outcome the two sides disagree about —
+                    // the same failure to the caller either way.
+                    _ => {
+                        ffi::ripht_tracer_clear_patterns();
+                        return Err(crate::TraceError::InvalidPattern(
+                            pattern.clone(),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// One request's own trace selection
+/// ([`ExecutionContext::trace_patterns`](crate::ExecutionContext::trace_patterns)).
+///
+/// Created under the request's engine entry and before its request guard, so
+/// it drops after request teardown and before the entry is released, putting
+/// the engine's selection and armed state back.
+pub(crate) struct TraceScope {
+    applied: bool,
+}
+
+impl TraceScope {
+    /// Applies `patterns` for the request about to run. `None` changes nothing.
+    ///
+    /// # Safety
+    ///
+    /// The caller holds the engine for this thread until the scope drops.
+    pub(crate) unsafe fn apply(
+        patterns: Option<crate::TracePatterns>,
+    ) -> Result<Self, ExecutionError> {
+        let Some(patterns) = patterns else {
+            return Ok(Self { applied: false });
+        };
+        if !Engine::trace_capability() {
+            return Err(ExecutionError::Trace(
+                crate::TraceError::NotRegistered,
+            ));
+        }
+        patterns
+            .validate()
+            .map_err(ExecutionError::Trace)?;
+        // SAFETY: the caller holds the engine.
+        if let Err(error) = unsafe { write_trace_table(&patterns) } {
+            Self::restore();
+            return Err(ExecutionError::Trace(error));
+        }
+        // SAFETY: as above.
+        unsafe { ffi::ripht_tracer_set_enabled(1) };
+        trace_table().scoped = true;
+        Ok(Self { applied: true })
+    }
+
+    /// Whether this request brought its own selection.
+    pub(crate) fn is_applied(&self) -> bool {
+        self.applied
+    }
+
+    fn restore() {
+        let mut table = trace_table();
+        table.scoped = false;
+        // SAFETY: only reached while the scope's request holds the engine. The
+        // recorded patterns were accepted when they were set.
+        unsafe {
+            match &table.patterns {
+                Some(patterns) => {
+                    let _ = write_trace_table(patterns);
+                }
+                None => ffi::ripht_tracer_clear_patterns(),
+            }
+            ffi::ripht_tracer_set_enabled(c_int::from(table.enabled));
+        }
+    }
+}
+
+impl Drop for TraceScope {
+    fn drop(&mut self) {
+        if self.applied {
+            Self::restore();
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) static ENGINE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
@@ -1312,6 +1459,10 @@ impl Engine {
     ///
     /// Requires a started engine ([`start`](Self::start)); it does not start one
     /// on demand and errors before the engine is up.
+    ///
+    /// Called from a hook or native function of a request that carries its own
+    /// [`ExecutionContext::trace_patterns`](crate::ExecutionContext::trace_patterns),
+    /// this and the other trace settings take effect when that request ends.
     pub fn set_trace_patterns(
         patterns: &crate::TracePatterns,
     ) -> Result<(), crate::TraceError> {
@@ -1320,45 +1471,23 @@ impl Engine {
             return Err(crate::TraceError::NotRegistered);
         }
 
-        let validation = patterns.validate();
-        // SAFETY: engine-thread-only process-global state, checked above.
-        unsafe { ffi::ripht_tracer_clear_patterns() };
-        validation?;
-
-        // SAFETY: each `CString` outlives its call; the shim parses into its
-        // own storage and retains no pointer.
-        unsafe {
-            for (kind, list) in
-                [(0, patterns.includes()), (1, patterns.excludes())]
-            {
-                for pattern in list {
-                    let Ok(text) = CString::new(pattern.as_str()) else {
-                        ffi::ripht_tracer_clear_patterns();
-                        return Err(crate::TraceError::InvalidPattern(
-                            pattern.clone(),
-                        ));
-                    };
-                    match ffi::ripht_tracer_add_pattern(kind, text.as_ptr()) {
-                        ffi::RIPHT_TRACE_PATTERN_ADDED => {}
-                        ffi::RIPHT_TRACE_PATTERN_FULL => {
-                            ffi::ripht_tracer_clear_patterns();
-                            return Err(crate::TraceError::TooManyPatterns {
-                                max: crate::MAX_TRACE_PATTERNS,
-                            });
-                        }
-                        // Malformed, or an outcome the two sides disagree
-                        // about — the same failure to the caller either way.
-                        _ => {
-                            ffi::ripht_tracer_clear_patterns();
-                            return Err(crate::TraceError::InvalidPattern(
-                                pattern.clone(),
-                            ));
-                        }
-                    }
-                }
-            }
-            ffi::ripht_tracer_set_enabled(1);
+        let mut table = trace_table();
+        let written = if table.scoped {
+            patterns.validate()
+        } else {
+            // SAFETY: the settings entry holds the engine for this thread.
+            unsafe { write_trace_table(patterns) }
+        };
+        if let Err(error) = written {
+            table.patterns = None;
+            return Err(error);
         }
+        if !table.scoped {
+            // SAFETY: as above.
+            unsafe { ffi::ripht_tracer_set_enabled(1) };
+        }
+        table.patterns = Some(patterns.clone());
+        table.enabled = true;
         Ok(())
     }
 
@@ -1370,11 +1499,16 @@ impl Engine {
         if !Self::trace_capability() {
             return Err(crate::TraceError::NotRegistered);
         }
-        // SAFETY: as above.
-        unsafe {
-            ffi::ripht_tracer_clear_patterns();
-            ffi::ripht_tracer_set_enabled(0);
+        let mut table = trace_table();
+        if !table.scoped {
+            // SAFETY: as above.
+            unsafe {
+                ffi::ripht_tracer_clear_patterns();
+                ffi::ripht_tracer_set_enabled(0);
+            }
         }
+        table.patterns = None;
+        table.enabled = false;
         Ok(())
     }
 
@@ -1389,8 +1523,12 @@ impl Engine {
         if !Self::trace_capability() {
             return Err(crate::TraceError::NotRegistered);
         }
-        // SAFETY: as above.
-        unsafe { ffi::ripht_tracer_set_enabled(c_int::from(enabled)) };
+        let mut table = trace_table();
+        if !table.scoped {
+            // SAFETY: as above.
+            unsafe { ffi::ripht_tracer_set_enabled(c_int::from(enabled)) };
+        }
+        table.enabled = enabled;
         Ok(())
     }
 

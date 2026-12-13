@@ -204,16 +204,25 @@ impl AppServer {
                 error,
             )
         })?;
-        let trace_selection = self.app.config.as_ref().and_then(|config| {
-            if config.trace_includes().is_empty() && config.trace_excludes().is_empty() {
-                None
-            } else {
+        let trace_selection = match &self.app.trace {
+            Some(patterns) => {
+                patterns.validate()?;
                 Some(TraceSelection::new(
-                    config.trace_includes().to_vec(),
-                    config.trace_excludes().to_vec(),
+                    patterns.includes().to_vec(),
+                    patterns.excludes().to_vec(),
                 ))
             }
-        });
+            None => self.app.config.as_ref().and_then(|config| {
+                if config.trace_includes().is_empty() && config.trace_excludes().is_empty() {
+                    None
+                } else {
+                    Some(TraceSelection::new(
+                        config.trace_includes().to_vec(),
+                        config.trace_excludes().to_vec(),
+                    ))
+                }
+            }),
+        };
 
         match self.source {
             WorkerSource::Linked => {

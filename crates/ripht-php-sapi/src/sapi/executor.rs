@@ -28,6 +28,11 @@ use crate::execution::{
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum ExecutionError {
+    /// The request's own trace selection was refused, or the engine started
+    /// without function tracing.
+    #[error(transparent)]
+    Trace(crate::TraceError),
+
     /// The script path contains a null byte or is otherwise unusable.
     #[error("Invalid path: {0}")]
     InvalidPath(String),
@@ -395,6 +400,9 @@ impl Executor {
         // call back in on whatever thread the host is using.
         let _entry = super::Engine::enter_engine_scope()
             .map_err(ExecutionError::from)?;
+        // SAFETY: `_entry` holds the engine until after the scope drops.
+        let trace_scope =
+            unsafe { super::TraceScope::apply(ctx.trace_patterns.take())? };
 
         if !ctx.script_path.exists() {
             return Err(ExecutionError::ScriptNotFound(ctx.script_path));
@@ -414,6 +422,7 @@ impl Executor {
             ffi::sapi_globals.server_context = ctx_ptr as *mut std::ffi::c_void;
             Self::setup_globals(&*ctx_ptr);
             let mut guard = RequestGuard::new(ctx_ptr);
+            guard.trace_request(&trace_scope);
 
             if ffi::php_request_startup() == ffi::FAILURE {
                 return Err(guard.fail_startup());
@@ -469,6 +478,9 @@ impl Executor {
         // call back in on whatever thread the host is using.
         let _entry = super::Engine::enter_engine_scope()
             .map_err(ExecutionError::from)?;
+        // SAFETY: `_entry` holds the engine until after the scope drops.
+        let trace_scope =
+            unsafe { super::TraceScope::apply(ctx.trace_patterns.take())? };
 
         if !ctx.script_path.exists() {
             return Err(ExecutionError::ScriptNotFound(ctx.script_path));
@@ -495,6 +507,7 @@ impl Executor {
             ffi::sapi_globals.server_context = ctx_ptr as *mut std::ffi::c_void;
             Self::setup_globals(&*ctx_ptr);
             let mut guard = RequestGuard::new(ctx_ptr);
+            guard.trace_request(&trace_scope);
 
             #[cfg(feature = "tracing")]
             trace!("Starting PHP request");
@@ -547,6 +560,9 @@ impl Executor {
         // call back in on whatever thread the host is using.
         let _entry = super::Engine::enter_engine_scope()
             .map_err(ExecutionError::from)?;
+        // SAFETY: `_entry` holds the engine until after the scope drops.
+        let trace_scope =
+            unsafe { super::TraceScope::apply(ctx.trace_patterns.take())? };
 
         if !ctx.script_path.exists() {
             return Err(ExecutionError::ScriptNotFound(ctx.script_path));
@@ -578,6 +594,7 @@ impl Executor {
             ffi::sapi_globals.server_context = ctx_ptr as *mut std::ffi::c_void;
             Self::setup_globals(&*ctx_ptr);
             let mut guard = RequestGuard::new(ctx_ptr);
+            guard.trace_request(&trace_scope);
 
             hooks
                 .borrow_mut()
@@ -972,6 +989,28 @@ impl RequestGuard {
                     .then_some(automatic_trace_node_limit),
                 started: false,
             }
+        }
+    }
+
+    /// Gives a request that brought its own selection a trace session, even
+    /// when automatic sessions are off.
+    fn trace_request(&mut self, scope: &super::TraceScope) {
+        // SAFETY: reads a C static int.
+        let registered = unsafe { ffi::ripht_tracer_registered() } != 0;
+        if scope.is_applied()
+            && registered
+            && self
+                .automatic_trace_node_limit
+                .is_none()
+        {
+            self.automatic_trace_node_limit = Some(
+                super::RESOLVED_CONFIG
+                    .get()
+                    .map_or(
+                        super::config::DEFAULT_AUTOMATIC_TRACE_NODE_LIMIT,
+                        |config| config.automatic_trace_node_limit,
+                    ),
+            );
         }
     }
 

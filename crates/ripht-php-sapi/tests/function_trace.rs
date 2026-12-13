@@ -8,12 +8,13 @@
 
 mod support;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
 use ripht_php_sapi::{
-    CliRequest, Engine, ExecutionContext, FunctionTrace, MAX_TRACE_PATTERNS,
-    SapiConfig, TraceError, TracePatterns,
+    AbortReason, CliRequest, Engine, ExecutionContext, ExecutionError,
+    ExecutionHooks, FunctionTrace, MAX_TRACE_PATTERNS, ResponseHeader,
+    ResponseSink, SapiConfig, SinkResult, TraceError, TracePatterns,
 };
 
 fn php_script_path(name: &str) -> PathBuf {
@@ -618,6 +619,253 @@ fn a_malformed_pattern_still_names_itself() {
     );
 }
 
+/// Builds the tracer fixture's request carrying its own selection.
+fn scoped_fixture(patterns: TracePatterns) -> ExecutionContext {
+    let mut context = CliRequest::new()
+        .build(php_script_path("trace_target.php"))
+        .expect("failed to build CLI request");
+    context.trace_patterns = Some(patterns);
+    context
+}
+
+fn names(trace: &FunctionTrace) -> Vec<&str> {
+    trace
+        .nodes()
+        .iter()
+        .map(|node| &*node.name)
+        .collect()
+}
+
+/// A request's own selection records that request, and the engine's selection
+/// is back in place for the next one.
+fn a_request_selection_applies_to_its_request_only() {
+    let _engine = engine();
+
+    Engine::set_trace_patterns(&TracePatterns::new().include("Other\\*"))
+        .expect("patterns");
+    let mut scoped = Engine::execute(scoped_fixture(
+        TracePatterns::new().include("Traced\\Outer::*"),
+    ))
+    .expect("scoped request");
+    let scoped = scoped
+        .take_trace()
+        .expect("trace");
+    assert_eq!(names(&scoped), ["Traced\\Outer::handle"]);
+
+    assert_eq!(names(&trace_fixture()), ["Other\\untraced_helper"]);
+}
+
+/// Streaming execution honors a request's selection the same way.
+fn a_streamed_request_honors_its_selection() {
+    let _engine = engine();
+
+    Engine::set_trace_patterns(&TracePatterns::new().include("Other\\*"))
+        .expect("patterns");
+    let mut streamed = Engine::execute_streaming(
+        scoped_fixture(TracePatterns::new().include("Traced\\Outer::*")),
+        |_| {},
+    )
+    .expect("streamed request");
+    let streamed = streamed
+        .take_trace()
+        .expect("trace");
+    assert_eq!(names(&streamed), ["Traced\\Outer::handle"]);
+
+    assert_eq!(names(&trace_fixture()), ["Other\\untraced_helper"]);
+}
+
+/// A disarmed engine stays disarmed after a request that brought its own
+/// selection, and that request still records.
+fn a_request_selection_records_on_a_disarmed_engine() {
+    let _engine = engine();
+
+    Engine::set_trace_patterns(&TracePatterns::new().include("Other\\*"))
+        .expect("patterns");
+    Engine::set_trace_enabled(false).expect("disarm");
+    let mut scoped = Engine::execute(scoped_fixture(
+        TracePatterns::new().include("Traced\\Outer::*"),
+    ))
+    .expect("scoped request");
+    assert_eq!(
+        names(
+            &scoped
+                .take_trace()
+                .expect("trace")
+        ),
+        ["Traced\\Outer::handle"]
+    );
+
+    assert!(
+        trace_fixture()
+            .nodes()
+            .is_empty(),
+        "the engine was re-armed"
+    );
+    Engine::set_trace_enabled(true).expect("arm");
+}
+
+/// A malformed request selection is refused before the engine's table is
+/// touched.
+fn a_malformed_request_selection_changes_nothing() {
+    let _engine = engine();
+
+    Engine::set_trace_patterns(&TracePatterns::new().include("Other\\*"))
+        .expect("patterns");
+    let refused = Engine::execute(scoped_fixture(
+        TracePatterns::new()
+            .include("Traced\\*")
+            .include("A".repeat(400)),
+    ));
+    assert!(matches!(
+        refused,
+        Err(ExecutionError::Trace(TraceError::InvalidPattern(_)))
+    ));
+
+    assert_eq!(names(&trace_fixture()), ["Other\\untraced_helper"]);
+}
+
+/// The table a refused direct selection left empty is what comes back.
+fn a_refused_direct_selection_stays_empty_after_a_request() {
+    let _engine = engine();
+
+    let _ = Engine::set_trace_patterns(
+        &TracePatterns::new().include("A".repeat(400)),
+    );
+    let mut scoped = Engine::execute(scoped_fixture(
+        TracePatterns::new().include("Traced\\*"),
+    ))
+    .expect("scoped request");
+    assert!(
+        !scoped
+            .take_trace()
+            .expect("trace")
+            .nodes()
+            .is_empty()
+    );
+
+    assert!(
+        trace_fixture()
+            .nodes()
+            .is_empty(),
+        "an earlier selection came back"
+    );
+}
+
+/// The selection comes back after a request that ends in an uncaught throw.
+fn a_request_selection_is_restored_after_a_php_error() {
+    let _engine = engine();
+
+    Engine::set_trace_patterns(&TracePatterns::new().include("Other\\*"))
+        .expect("patterns");
+    let mut context = CliRequest::new()
+        .build(php_script_path("trace_scope_throw.php"))
+        .expect("failed to build CLI request");
+    context.trace_patterns = Some(TracePatterns::new().include("Traced\\*"));
+    let mut failed = Engine::execute(context).expect("request ran");
+    assert!(failed.has_errors());
+    assert_eq!(
+        names(
+            &failed
+                .take_trace()
+                .expect("trace")
+        ),
+        ["Traced\\fail"]
+    );
+
+    assert_eq!(names(&trace_fixture()), ["Other\\untraced_helper"]);
+}
+
+/// A response sink that keeps nothing.
+#[derive(Default)]
+struct DiscardingSink {
+    finished: bool,
+}
+
+impl ResponseSink for DiscardingSink {
+    fn send_headers(
+        &mut self,
+        _status: u16,
+        _headers: &[ResponseHeader],
+    ) -> SinkResult {
+        SinkResult::Continue
+    }
+
+    fn write(&mut self, _bytes: &[u8]) -> SinkResult {
+        SinkResult::Continue
+    }
+
+    fn flush(&mut self) -> SinkResult {
+        SinkResult::Continue
+    }
+
+    fn finish(&mut self) -> SinkResult {
+        self.finished = true;
+        SinkResult::Continue
+    }
+
+    fn abort(&mut self, _reason: AbortReason) {}
+
+    fn is_finished(&self) -> bool {
+        self.finished
+    }
+}
+
+/// Response-sink execution honors a request's selection too.
+fn a_sink_request_honors_its_selection() {
+    let _engine = engine();
+
+    Engine::set_trace_patterns(&TracePatterns::new().include("Other\\*"))
+        .expect("patterns");
+    let mut report = Engine::execute_with_sink(
+        scoped_fixture(TracePatterns::new().include("Traced\\Outer::*")),
+        DiscardingSink::default(),
+    )
+    .expect("sink request");
+    let trace = report
+        .trace
+        .take()
+        .expect("trace");
+    assert_eq!(names(&trace), ["Traced\\Outer::handle"]);
+
+    assert_eq!(names(&trace_fixture()), ["Other\\untraced_helper"]);
+}
+
+/// Selects `Traced\Inner::*` through the engine from inside the request.
+struct SelectsInner;
+
+impl ExecutionHooks for SelectsInner {
+    fn on_script_executing(&mut self, _script_path: &Path) {
+        Engine::set_trace_patterns(
+            &TracePatterns::new().include("Traced\\Inner::*"),
+        )
+        .expect("a setting from inside a request is accepted");
+    }
+}
+
+/// A setting made while a request carries its own selection leaves that
+/// request's selection in force and applies to the requests after it.
+fn a_setting_made_during_a_scoped_request_waits_for_it() {
+    let _engine = engine();
+
+    Engine::set_trace_patterns(&TracePatterns::new().include("Other\\*"))
+        .expect("patterns");
+    let mut scoped = Engine::execute_with_hooks(
+        scoped_fixture(TracePatterns::new().include("Traced\\Outer::*")),
+        SelectsInner,
+    )
+    .expect("scoped request");
+    assert_eq!(
+        names(
+            &scoped
+                .take_trace()
+                .expect("trace")
+        ),
+        ["Traced\\Outer::handle"]
+    );
+
+    assert_eq!(names(&trace_fixture()), ["Traced\\Inner::leaf"; 4]);
+}
+
 static CARRIER_CASES: &[support::Case] = &[
     (
         "engine_boots_with_function_tracing_requested",
@@ -669,12 +917,44 @@ static CARRIER_CASES: &[support::Case] = &[
         "a_malformed_pattern_still_names_itself",
         a_malformed_pattern_still_names_itself,
     ),
+    (
+        "a_request_selection_applies_to_its_request_only",
+        a_request_selection_applies_to_its_request_only,
+    ),
+    (
+        "a_streamed_request_honors_its_selection",
+        a_streamed_request_honors_its_selection,
+    ),
+    (
+        "a_request_selection_records_on_a_disarmed_engine",
+        a_request_selection_records_on_a_disarmed_engine,
+    ),
+    (
+        "a_malformed_request_selection_changes_nothing",
+        a_malformed_request_selection_changes_nothing,
+    ),
+    (
+        "a_refused_direct_selection_stays_empty_after_a_request",
+        a_refused_direct_selection_stays_empty_after_a_request,
+    ),
+    (
+        "a_request_selection_is_restored_after_a_php_error",
+        a_request_selection_is_restored_after_a_php_error,
+    ),
+    (
+        "a_sink_request_honors_its_selection",
+        a_sink_request_honors_its_selection,
+    ),
+    (
+        "a_setting_made_during_a_scoped_request_waits_for_it",
+        a_setting_made_during_a_scoped_request_waits_for_it,
+    ),
 ];
 
 #[cfg(feature = "tracer-test-hooks")]
-const EXPECTED_CARRIER_CASES: usize = 13;
+const EXPECTED_CARRIER_CASES: usize = 21;
 #[cfg(not(feature = "tracer-test-hooks"))]
-const EXPECTED_CARRIER_CASES: usize = 12;
+const EXPECTED_CARRIER_CASES: usize = 20;
 
 #[test]
 fn function_trace_cases_run_on_one_carrier() {

@@ -395,6 +395,7 @@ impl CliRequest {
                 ini_overrides: self.ini_overrides,
                 log_to_stderr: true,
                 router: None,
+                trace_patterns: None,
             },
             mode,
         }
@@ -425,6 +426,7 @@ impl CliRequest {
                 ini_overrides: self.ini_overrides,
                 log_to_stderr: true,
                 router: None,
+                trace_patterns: None,
             },
             mode,
         }
@@ -474,6 +476,7 @@ impl CliRequest {
             ini_overrides: self.ini_overrides,
             log_to_stderr: true,
             router: None,
+            trace_patterns: None,
         })
     }
 
@@ -515,6 +518,7 @@ impl CliRequest {
             ini_overrides: self.ini_overrides,
             log_to_stderr: true,
             router: None,
+            trace_patterns: None,
         })
     }
 }
