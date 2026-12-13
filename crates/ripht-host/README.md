@@ -46,16 +46,16 @@ only during `pre_exec`, and closed on every successful or failed spawn path.
 
 ## Use the CLI
 
-The CLI inspects and serves a runtime bundle; it does not produce one. Building
-a bundle is the job of whatever tool composes the PHP prefix, and `ripht`
-accepts any bundle that satisfies the contract below rather than recognizing a
-particular producer.
+The CLI assembles, inspects and serves a runtime bundle: `ripht build` composes
+one, and `ripht add STAGED_ARTIFACT --ripht WORKER` adds a staged PHP artifact
+with its worker. `ripht` accepts any bundle that satisfies the contract below,
+whichever tool produced it.
 
 ```bash
-cargo run --locked -p ripht-cli --bin ripht -- runtime --json --runtime-store .ripht/runtime/default
+cargo run --locked -p ripht-cli --bin ripht -- builds --json --runtime-store .ripht/runtime/default
 ```
 
-`--json` and `--runtime-store` apply to runtime inspection.
+`builds` lists the PHP builds in the store; `--json` gives machine-readable output.
 
 ```bash
 cargo run --locked -p ripht-cli --bin ripht -- doctor --runtime-store .ripht/runtime/default

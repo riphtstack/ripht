@@ -21,3 +21,4 @@ target/
 !CHANGELOG.md
 !/SECURITY.md
 !/crates/ripht-php-sapi/CONTRIBUTING.md
+!/docs/*.md

@@ -3,6 +3,9 @@
 declare(strict_types=1);
 
 $input = file_get_contents('php://input');
+if ($input === '') {
+    $input = stream_get_contents(STDIN);
+}
 if ($input === false) {
     exit(1);
 }

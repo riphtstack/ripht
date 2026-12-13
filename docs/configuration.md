@@ -1,0 +1,59 @@
+# Configuration
+
+Two kinds of settings meet in a Ripht app. `ripht.toml` is Ripht's own: where the app's public files are, which PHP build to link, how to serve. Environment variables are what your PHP reads with `getenv()`. Both can say where each value came from.
+
+## `ripht.toml`
+
+| Key | Default | What it sets |
+|---|---|---|
+| `[app] public` | `public` | the directory requests are served from |
+| `[app] front_controller` | `public/index.php` | the script that answers requests for paths that aren't files |
+| `[php] build` | none | the PHP build `ripht use` selected |
+| `[runtime] store` | `.ripht/runtime/default` | where the project keeps PHP builds |
+| `[serve] address` | `127.0.0.1:8080` | the address `ripht serve` listens on |
+| `[serve] workers` | 1 | the worker count when the program doesn't set one |
+| `[serve.trace] include`, `exclude` | none | trace patterns for a served app |
+
+Each key has a `RIPHT_*` override: `RIPHT_APP_PUBLIC`, `RIPHT_APP_FRONT_CONTROLLER`, `RIPHT_RUNTIME_STORE`, `RIPHT_SERVE_ADDRESS`, `RIPHT_SERVE_WORKERS`, and `RIPHT_SERVE_TRACE_INCLUDE` and `RIPHT_SERVE_TRACE_EXCLUDE`, which take JSON arrays. `RIPHT_PHP_BUILD` overrides `[php] build` when the `ripht` command picks a PHP build. An unknown key in `ripht.toml` is an error.
+
+The `ripht serve` command reads all of this. A Rust program reads it only when it calls `App::load_config()`; the app server then uses the public directory, the front controller, `[serve] workers` when `.workers()` isn't called, and `[serve.trace]` when `App::trace` isn't. The address stays whatever the program passes to `serve()`.
+
+## Where a value came from
+
+When a setting has the wrong value, Ripht can tell you which layer set it:
+
+```rust,no_run
+use ripht::config::ConfigKey;
+use ripht::{App, EnvVars};
+
+fn main() -> ripht::Result<()> {
+    let app = App::discover("hello")?.load_config()?;
+    let config = app.config().expect("loaded above");
+    let origin = config.origin(ConfigKey::PublicRoot).winner();
+    println!("public dir {} from {origin}", config.public_root().display());
+
+    let env_vars = EnvVars::builder()
+        .values("defaults", [("APP_ENV", "local")])
+        .values("deploy", [("APP_ENV", "production")])
+        .build()?;
+    println!("APP_ENV from {}", env_vars.get("APP_ENV").expect("set above").source().name());
+
+    let app = app.env_vars(env_vars);
+    let deployed = app.get("/hello").send()?;
+    let preview = app.get("/hello").env("APP_ENV", "preview").send()?;
+    println!("X-App-Env: {}", deployed.header("X-App-Env").unwrap_or("none"));
+    println!("X-App-Env: {}", preview.header("X-App-Env").unwrap_or("none"));
+    Ok(())
+}
+```
+
+```text
+public dir public from default
+APP_ENV from deploy
+X-App-Env: production
+X-App-Env: preview
+```
+
+`origin(key).winner()` names the layer that set a value: default, the file, the environment, the command line, or your code. `EnvVars` stacks named sources, and later ones win; each value keeps its source and history, and `.dotenv()` reads a `.env` file into a layer. `.env(name, value)` on a request overrides one variable for that request only. The `hello` app reports `APP_ENV` in its `X-App-Env` header, which is how the output shows the difference.
+
+Give a served app its variables with `App::env_vars` before `serve()`, and every worker starts with them.

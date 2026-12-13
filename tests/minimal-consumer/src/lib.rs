@@ -4,6 +4,58 @@
 #[doc = include_str!("../../../README.md")]
 mod facade_readme {}
 
+#[cfg(all(doctest, feature = "full"))]
+#[doc = include_str!("../../../docs/tutorial.md")]
+mod docs_tutorial {}
+
+#[cfg(all(doctest, feature = "full"))]
+#[doc = include_str!("../../../docs/calling-php.md")]
+mod docs_calling_php {}
+
+#[cfg(all(doctest, feature = "full"))]
+#[doc = include_str!("../../../docs/rust-functions.md")]
+mod docs_rust_functions {}
+
+#[cfg(all(doctest, feature = "full"))]
+#[doc = include_str!("../../../docs/serving.md")]
+mod docs_serving {}
+
+#[cfg(all(doctest, feature = "full"))]
+#[doc = include_str!("../../../docs/migrating-from-nginx-fpm.md")]
+mod docs_migrating_from_nginx_fpm {}
+
+#[cfg(all(doctest, feature = "full"))]
+#[doc = include_str!("../../../docs/observing.md")]
+mod docs_observing {}
+
+#[cfg(all(doctest, feature = "full"))]
+#[doc = include_str!("../../../docs/extending.md")]
+mod docs_extending {}
+
+#[cfg(all(doctest, feature = "full"))]
+#[doc = include_str!("../../../docs/shipping.md")]
+mod docs_shipping {}
+
+#[cfg(all(doctest, feature = "full"))]
+#[doc = include_str!("../../../docs/php-command.md")]
+mod docs_php_command {}
+
+#[cfg(all(doctest, feature = "full"))]
+#[doc = include_str!("../../../docs/reading-source.md")]
+mod docs_reading_source {}
+
+#[cfg(all(doctest, feature = "full"))]
+#[doc = include_str!("../../../docs/configuration.md")]
+mod docs_configuration {}
+
+#[cfg(all(doctest, feature = "full"))]
+#[doc = include_str!("../../../docs/how-it-works.md")]
+mod docs_how_it_works {}
+
+#[cfg(all(doctest, feature = "full"))]
+#[doc = include_str!("../../../docs/limits.md")]
+mod docs_limits {}
+
 #[cfg(feature = "app")]
 /// Accepts a discovered PHP application without naming its implementation crate.
 pub fn accepts_app(_: &ripht::App) {}

@@ -1,0 +1,74 @@
+# Ripht as your php
+
+The `ripht` CLI carries PHP, so it can be your `php` command too: scripts, `php -r`, the development server and your app's console. Inside a project, it runs the PHP build `ripht use` selected for it.
+
+## Put it on your PATH
+
+The installer already ran `ripht setup`, which links `php` to `ripht` in `~/.ripht/bin` (or `$RIPHT_HOME/bin`) and leaves a `php` that's already there alone. Its `export` line puts that directory first on your `PATH`. Check which `php` your shell finds:
+
+```sh
+command -v php
+php -r 'echo PHP_SAPI, " ", PHP_VERSION, "\n";'
+```
+
+```text
+/Users/you/.ripht/bin/php
+cli 8.5.13
+```
+
+## Use it like php
+
+Scripts, one-liners and the development server take the arguments you already know:
+
+```sh
+echo Rust | php hello/bin/console --loud
+php -S 127.0.0.1:8000 -t hello/public
+```
+
+```text
+HELLO, RUST
+[Sun Dec 13 04:27:34 2026] PHP 8.5.13 Development Server (http://127.0.0.1:8000) started
+```
+
+`php -S` resolves files, runs a router script and logs the way PHP's built-in server does; Ripht's tests compare it against stock PHP. `PHP_SAPI` reports `cli` under it, not `cli-server`.
+
+`ripht run` takes the same arguments as `php`, so `ripht run -r …` works when `php` isn't linked. `php` and `ripht run` pick their PHP build from `RIPHT_PHP_BUILD`, then the project's `ripht use` selection, then your global default; a server executable you built keeps the PHP it was built with.
+
+## Trace a script
+
+Trace options go before the script:
+
+```sh
+ripht run --trace=greet --trace='json_*' hello/public/index.php
+```
+
+```text
+{"hello":"world"}
+
+--- Function trace (2 selected calls) ---
+#0 [fiber 1, root] greet (26958 ns)
+  #1 [fiber 1, parent #0] json_encode (17542 ns)
+```
+
+`--trace-exclude` removes functions from the selection. The patterns are the ones [Seeing what PHP did](observing.md) describes.
+
+## Parse php's command line from Rust
+
+A Rust tool can accept php's arguments and act on them. `ripht::command::Command::parse` reads arguments the way php's CLI does, for the modes Ripht's tests cover: `-r`, `-d`, `-n`, `-c`, `-S`, `-B`/`-R`/`-F`/`-E` and the reflection flags. To run a script or `-r` code from your own Rust tool, parse, then `prepare()` the command and execute it. `-S` parses but doesn't prepare; the development server is `ripht::advanced::serve::DevelopmentServer`.
+
+## Common commands
+
+| To | Run |
+|---|---|
+| Run a PHP script | `ripht run hello/public/index.php` |
+| Serve a Composer app | `ripht serve hello`, after `composer --working-dir=hello update` writes its lock file |
+| Choose PHP for this project | `ripht use 8.5` |
+| List, add or remove PHP builds | `ripht builds` · `ripht add PATH` · `ripht remove NAME` · `ripht clean` |
+| Build PHP with your extensions | `ripht build craft.yml --spc DIR --use` |
+| Add a `php` command | `ripht setup` |
+| Check the app against the PHP build | `ripht doctor hello` · `ripht ext check --app hello`, after the same lock file exists |
+| Pack or unpack an app bundle | `ripht app pack --output FILE APP` · `ripht app unpack --cache DIR FILE` |
+| List the PHP extensions in the selected build | `ripht ext list` |
+| Run an installed static-php-cli 3.x | `ripht spc …` |
+
+Every command takes `--help`, and most take `--json` for scripts. `php -S` and `ripht serve` run on macOS and Linux.
