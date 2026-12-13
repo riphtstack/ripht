@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.4.0-beta.4] - Unreleased
+
+### Added
+- `BuildStore::replace_name` moves a name from one ready generation to another,
+  and moves the default with it when the default was that name and generation.
+- `BuildStore::generation_path` returns the directory of a generation.
+
+### Changed
+- **Breaking:** staged prefixes carry a schema-6 link plan with no coroutine
+  context.
+
+### Removed
+- **Breaking:** `StaticPhpCliPrefixError::InvalidRuntimeContract`. A recipe's
+  extensions no longer change what its prefix must contain.
+
 ## [0.4.0-beta.3] - 2026-12-13
 
 ### Added

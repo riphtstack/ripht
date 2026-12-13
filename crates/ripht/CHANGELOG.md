@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.0-beta.4] - Unreleased
+
+### Changed
+- **Breaking:** `advanced::build` re-exports `LINK_PLAN_SCHEMA_VERSION`,
+  `LinkPlanSchema` and `link_plan_schema`, and no longer re-exports
+  `validate_static_runtime_contract`.
+
 ## [0.4.0-beta.3] - 2026-12-13
 
 ### Fixed

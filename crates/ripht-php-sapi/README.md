@@ -38,8 +38,8 @@ The linker-input source is target-specific:
 
 | Target | Required source |
 | --- | --- |
-| macOS | `bin/php-config`, or staged schema-5 `lib/ripht-link-plan.json` |
-| Linux | staged schema-5 `lib/ripht-link-plan.json` |
+| macOS | `bin/php-config`, or staged schema-6 `lib/ripht-link-plan.json` |
+| Linux | staged schema-6 `lib/ripht-link-plan.json` |
 
 On macOS, the build derives a plan from `bin/php-config` when none is staged.
 A raw `make install` does not install compiler-rt, so a manual
@@ -47,7 +47,7 @@ A raw `make install` does not install compiler-rt, so a manual
 the single archive reported by `clang -print-file-name=libclang_rt.osx.a`,
 copied into `<prefix>/lib/`. Ripht's static-PHP prefix producer performs that
 step during construction. Linux derivation is unavailable; its prefix producer
-must stage the current-name schema-5 plan.
+must stage the current-name schema-6 plan.
 
 A staged plan is validated and used. On macOS, it is also compared against a
 derived plan when derivation succeeds, so a disagreement is visible rather
@@ -324,7 +324,7 @@ applies, since the transformed script is what gets cached), and overriding
 ## Development notes
 
 - The build script requires a usable PHP prefix with `lib/libphp.a` and the
-  schema-5 link plan — see [Getting a PHP prefix](#getting-a-php-prefix).
+  schema-6 link plan — see [Getting a PHP prefix](#getting-a-php-prefix).
 - Tests run serially (`cargo test -- --test-threads=1`) because the target
   PHP build is non-ZTS.
 - Example debug/run helpers and bench configuration are in `.cargo/config.toml.example`.

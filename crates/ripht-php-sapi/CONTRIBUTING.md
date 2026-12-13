@@ -8,7 +8,7 @@ Thank you for your interest in contributing! This document covers development se
 
 The build statically links a PHP prefix containing `lib/libphp.a`, the required
 static archives, and `include/php/`. macOS additionally requires
-`bin/php-config` or a staged schema-5 `lib/ripht-link-plan.json`; Linux requires
+`bin/php-config` or a staged schema-6 `lib/ripht-link-plan.json`; Linux requires
 the staged current-name plan because derivation is unavailable there. A staged
 macOS plan is used and cross-checked when derivation succeeds.
 
@@ -22,7 +22,7 @@ Use the complete-prefix producer or manual setup described in
 [Getting a PHP prefix](README.md#getting-a-php-prefix). A raw `make install`
 does not install compiler-rt; supplement a manual macOS prefix with exactly one
 `lib/libclang_rt*.a` archive before selecting it. A Linux producer must also
-stage the canonical schema-5 `lib/ripht-link-plan.json` plan.
+stage the canonical schema-6 `lib/ripht-link-plan.json` plan.
 
 ### Building the Crate
 

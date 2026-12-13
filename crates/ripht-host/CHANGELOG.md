@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.4.0-beta.4] - Unreleased
+
+### Added
+- `PhpBuild::check_link_plan_schema` reads only a build's metadata and link
+  plan, and reports a build another Ripht staged.
+- `PhpBuildError::UnsupportedLinkPlanSchema { path, php_version, found }`, with
+  codes `runtime_built_by_older_ripht` and `runtime_built_by_newer_ripht`.
+  `PhpBuild::open` reports it before validating the rest of the build.
+
+### Removed
+- **Breaking:** `PhpBuildError::UnexpectedLinkPlanSource`. A build is no longer
+  checked for a coroutine context, whatever its extensions.
+
 ## [0.4.0-beta.3] - 2026-12-13
 
 First release of `ripht-host`, the PHP-first HTTP host and worker-pool

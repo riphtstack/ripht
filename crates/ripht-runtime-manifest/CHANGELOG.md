@@ -1,5 +1,28 @@
 # Changelog
 
+## [0.4.0-beta.4] - Unreleased
+
+### Added
+- `LINK_PLAN_SCHEMA_VERSION` (6), `LinkPlanSchema` and `link_plan_schema`, which
+  reads a link plan's `schema_version` before its fields.
+- `PrefixValidationError::UnsupportedLinkPlanSchema { path, found }`: a staged
+  plan of another schema is refused with `RIPHT_LINK_PLAN_OUTDATED` (rebuild or
+  download the prefix with this Ripht) or `RIPHT_LINK_PLAN_NEWER`.
+- `PrefixValidationError::MissingWindowsConfigHeader`: a Windows prefix with
+  neither `main/php_config.h` nor `main/config.w32.h`.
+
+### Changed
+- **Breaking:** link plans are schema 6. `source_inputs` has no
+  `swoole_coroutine_context`, and a schema-5 plan is refused.
+- A prefix no longer needs compiled JIT or a `swoole_stdext.o` member to be
+  selected, and a Windows prefix is no longer checked for `SW_STDEXT` or
+  `HAVE_JIT`.
+
+### Removed
+- **Breaking:** `validate_static_runtime_contract`,
+  `PrefixValidationError::StaticRuntimeContract` and
+  `LinkPlanSourceInputs::swoole_coroutine_context`.
+
 ## [0.4.0-beta.3] - 2026-12-13
 
 ### Added

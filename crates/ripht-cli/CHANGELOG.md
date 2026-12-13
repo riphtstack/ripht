@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.4.0-beta.4] - Unreleased
+
+### Changed
+- **Breaking:** the PHP 8.5 build that comes with Ripht no longer includes
+  Swoole; no PHP build Ripht ships does. A recipe that adds `swoole` still
+  builds but is unsupported: it leaks the request's STDOUT and STDERR copies on
+  every request, and Swoole's coroutine callbacks are refused.
+- A PHP build made by an older Ripht is refused when selected, with the
+  `ripht use` command that replaces it. `ripht setup`, `ripht use` and
+  `ripht add` replace a build of the same name made by an older Ripht, and the
+  default moves with it; `ripht setup --json` reports `replaced`.
+- `ripht builds` marks builds made by an older Ripht (`made_by_older_ripht` in
+  JSON). A build made by a newer Ripht is refused and never replaced.
+
 ## [0.4.0-beta.3] - 2026-12-13
 
 ### Added

@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.4.0-beta.4] - Unreleased
+
+### Changed
+- **Breaking:** while PHP runs, a native callback from a thread other than the
+  one running it is refused with `SapiError::WrongThread`. Executions may still
+  use different threads one after another.
+- Request shutdown no longer clears `PHP_STREAM_FLAG_NO_CLOSE` on the request's
+  STDOUT and STDERR copies. An extension that sets it in its RSHUTDOWN leaks
+  those copies.
+
 ## [0.4.0-beta.3] - 2026-12-13
 
 Changes since `0.1.0-rc.9`.
