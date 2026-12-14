@@ -118,16 +118,20 @@ pub(super) fn replace<E>(
         .join(replacement.as_str())
         .join("prefix");
     require_name_version(name, &prefix)?;
-    let selected = read_selection(root, &writer.directory)?;
-    let follows = selected
-        .is_some_and(|selection| &selection.name == name && &selection.build_id == expected);
-    if follows {
-        // The default reads the generation directly. The old name can still be retried.
-        let mut doc = DocumentMut::new();
-        doc["name"] = value(name.as_str());
-        doc["generation"] = value(replacement.as_str());
-        writer.replace(SELECTION_FILE, &doc.to_string(), || Ok(()))?;
-    }
+    let selected =
+        read_selection(root, &writer.directory)?.filter(|selection| &selection.name == name);
+    let follows = match selected.as_ref().map(|selection| &selection.build_id) {
+        Some(build) if build == replacement => true,
+        Some(build) if build == expected => {
+            // The default can read the replacement before the name is published.
+            let mut doc = DocumentMut::new();
+            doc["name"] = value(name.as_str());
+            doc["generation"] = value(replacement.as_str());
+            writer.replace(SELECTION_FILE, &doc.to_string(), || Ok(()))?;
+            true
+        }
+        _ => false,
+    };
     names.insert(name.clone(), replacement.clone());
     writer.write_names(&names)?;
     Ok(follows)

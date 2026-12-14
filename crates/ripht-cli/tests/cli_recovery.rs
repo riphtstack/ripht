@@ -18,7 +18,7 @@ use support::{
 const LAUNCHER: &str = env!("CARGO_BIN_EXE_ripht");
 
 #[test]
-fn global_selection_writes_only_the_home_store() {
+fn global_selection_uses_home_or_the_environment_store() {
     let root = tempdir().unwrap();
     let home = root.path().join("home");
     let store = home.join("builds");
@@ -59,6 +59,56 @@ fn global_selection_writes_only_the_home_store() {
             .unwrap()
             .is_none()
     );
+    let overridden = ripht_command(&project)
+        .env("RIPHT_HOME", &home)
+        .env("RIPHT_RUNTIME_STORE", &project_store)
+        .args(["use", "cedar", "--global", "--json"])
+        .output()
+        .unwrap();
+    json_report(&overridden, "use", true);
+    assert_eq!(
+        open_store(&project_store)
+            .unwrap()
+            .default_build()
+            .unwrap()
+            .unwrap()
+            .name,
+        name
+    );
+    assert_eq!(
+        fs::read_to_string(project.join("ripht.toml")).unwrap(),
+        "[runtime]\nstore = \"php-builds\"\n"
+    );
+    let removal = ripht_command(&project)
+        .args(["remove", "cedar", "--json"])
+        .output()
+        .unwrap();
+    let report = json_report(&removal, "remove", false);
+    assert_eq!(report["error"]["code"], "build_is_default");
+    let next = report["error"]["next"].as_array().unwrap();
+    assert_eq!(next[0], "env");
+    let store = next[1]
+        .as_str()
+        .unwrap()
+        .strip_prefix("RIPHT_RUNTIME_STORE=")
+        .unwrap();
+    assert_eq!(
+        fs::canonicalize(store).unwrap(),
+        fs::canonicalize(&project_store).unwrap()
+    );
+    assert_eq!(&next[2..], &["ripht", "use", "<name>", "--global"]);
+
+    let relative = ripht_command(&project)
+        .env("RIPHT_RUNTIME_STORE", "php-builds")
+        .args(["use", "cedar", "--global", "--json"])
+        .output()
+        .unwrap();
+    let report = json_report(&relative, "use", false);
+    assert_eq!(
+        report["error"]["message"],
+        "RIPHT_RUNTIME_STORE must be an absolute path."
+    );
+
     let conflicting = ripht_command(&project)
         .env("RIPHT_HOME", &home)
         .args(["use", "cedar", "--global", "--runtime-store"])

@@ -21,7 +21,8 @@ use ripht::{PhpBuild, PhpBuildError};
 use serde::Serialize;
 
 use crate::host_commands::{
-    home_problem, resolve_php_config, ripht_home, runtime_store_path, settings_problem,
+    global_runtime_store_path, home_problem, resolve_php_config, ripht_home, runtime_store_path,
+    settings_problem,
 };
 use crate::problem::{JsonProblem, Problem};
 use crate::runtime_args::{BuildOptions, SetupArgs, UseArgs};
@@ -105,7 +106,7 @@ pub(crate) fn select(
             Some("config"),
             Problem::reported(
                 "global_runtime_store_conflict",
-                "Remove --runtime-store when using --global. Set RIPHT_HOME to an absolute directory to change where Ripht keeps its global builds.",
+                "Remove --runtime-store when using --global. Set RIPHT_RUNTIME_STORE or RIPHT_HOME to an absolute directory to change where Ripht keeps its global builds.",
             ),
         ));
     }
@@ -247,12 +248,12 @@ impl Session {
     ) -> Result<Self, Box<dyn Error>> {
         let failed = |problem| render_problem(json, label, Some("config"), problem);
         let (config, store_path) = if global {
-            let home = ripht_home()
-                .and_then(|home| {
-                    home.ok_or_else(|| io::Error::other("Cannot find your home directory."))
+            let store_path = global_runtime_store_path()
+                .and_then(|store| {
+                    store.ok_or_else(|| io::Error::other("Cannot find your home directory."))
                 })
                 .map_err(|error| failed(home_problem(&error)))?;
-            (None, home.join("builds"))
+            (None, store_path)
         } else {
             let mut overrides = ConfigOverrides::default();
             overrides.runtime_store = runtime_store;

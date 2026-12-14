@@ -14,6 +14,7 @@
   fix a missing or unusable prefix.
 
 ### Changed
+- **Breaking:** `RIPHT_HOME` and `RIPHT_RUNTIME_STORE` require absolute paths.
 - **Breaking:** `ripht serve` listens on `127.0.0.1:8747` by default instead
   of `127.0.0.1:8080`. `[serve] address` in `ripht.toml` overrides it.
 - **Breaking:** a PHP build made by an earlier Ripht cannot serve: its worker
@@ -32,8 +33,9 @@
   JSON). A build made by a newer Ripht is refused and never replaced.
 
 ### Fixed
-- `ripht use --global` leaves the project's Cargo pin alone. `ripht setup`
-  refreshes an outdated release worker and preserves custom builds unless
+- `ripht use --global` changes the default in `RIPHT_RUNTIME_STORE` when set
+  and leaves the project's Cargo pin alone. `ripht setup --from` refreshes the
+  worker from a previous setup install and preserves custom builds unless
   `--replace-existing` is passed.
 - `ripht ext list` works outside a project and gives a recovery command when
   the selected build is unusable.

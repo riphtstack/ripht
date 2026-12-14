@@ -220,17 +220,26 @@ pub(crate) fn runtime_store_path(config: &RiphtConfig) -> io::Result<PathBuf> {
 }
 
 pub(crate) fn runtime_store_path_if_available(config: &RiphtConfig) -> io::Result<Option<PathBuf>> {
-    let source = config.origin(ConfigKey::BuildStore).winner().source;
-    if source == ConfigSource::Environment {
-        use ripht_runtime_manifest::cargo_selection::{STORE_ENV, absolute_path};
-        if let Some(value) = std::env::var_os(STORE_ENV) {
-            return absolute_path(STORE_ENV, value.into()).map(Some);
-        }
+    if uses_global_runtime_store(config) {
+        global_runtime_store_path()
+    } else {
+        Ok(Some(config.runtime_store_path().to_path_buf()))
     }
-    if source != ConfigSource::Default {
-        return Ok(Some(config.runtime_store_path().to_path_buf()));
-    }
+}
 
+pub(crate) fn uses_global_runtime_store(config: &RiphtConfig) -> bool {
+    matches!(
+        config.origin(ConfigKey::BuildStore).winner().source,
+        ConfigSource::Default | ConfigSource::Environment
+    )
+}
+
+pub(crate) fn global_runtime_store_path() -> io::Result<Option<PathBuf>> {
+    use ripht_runtime_manifest::cargo_selection::{STORE_ENV, absolute_path};
+
+    if let Some(value) = std::env::var_os(STORE_ENV) {
+        return absolute_path(STORE_ENV, value.into()).map(Some);
+    }
     Ok(ripht_home()?.map(|home| home.join("builds")))
 }
 

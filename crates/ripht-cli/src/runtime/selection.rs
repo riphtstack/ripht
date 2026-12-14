@@ -15,7 +15,7 @@ use tempfile::NamedTempFile;
 use toml_edit::{DocumentMut, Item, Table, value};
 
 use super::{InstalledBuild, Session, StoreError};
-use crate::host_commands::bundle_problem;
+use crate::host_commands::{bundle_problem, uses_global_runtime_store};
 use crate::problem::{Problem, Source};
 
 mod cargo_project;
@@ -175,7 +175,23 @@ impl Session {
             Ok(directory)
         }).transpose()?;
         let id = self.store.remove_name(&name).map_err(|error| match error {
-            StoreError::BuildIsDefault { .. } => self.error(error.code(), None, format!("PHP build {name} is your default. Select another one with `ripht use <name> --global`.")),
+            StoreError::BuildIsDefault { .. } => {
+                let mut command = Vec::new();
+                if self.config.as_ref().is_some_and(|config| !uses_global_runtime_store(config)) {
+                    command.extend([
+                        "env".to_owned(),
+                        format!("RIPHT_RUNTIME_STORE={}", self.store.root().display()),
+                    ]);
+                }
+                command.extend(["ripht", "use", "<name>", "--global"].map(str::to_owned));
+                self.problem(
+                    None,
+                    Problem::reported(
+                        error.code(),
+                        format!("PHP build {name} is the default in this store. Select another build before removing it."),
+                    ).next(command),
+                )
+            }
             _ => self.fail(&error),
         })?;
         drop(project);

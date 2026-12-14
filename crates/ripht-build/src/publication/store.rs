@@ -1007,7 +1007,9 @@ where
     }
 
     /// Points `name` at `replacement` if it still names `expected`. A default
-    /// that selected `expected` through `name` follows it; returns whether it did.
+    /// that selected `expected` through `name` follows it. Returns whether that
+    /// default points at `replacement`, including when a retry completes the
+    /// name update after the default has moved.
     pub fn replace_name(
         &self,
         name: &BuildName,

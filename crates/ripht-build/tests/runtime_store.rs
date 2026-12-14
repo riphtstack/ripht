@@ -265,6 +265,18 @@ fn replacing_a_name_moves_it_and_the_default_that_selected_it() {
         store.replace_name(&stable, &newer, &older),
         Err(StoreError::BuildChanged { name }) if name == stable
     ));
+    let staged_names = store.root().join(".names.toml.tmp");
+    fs::create_dir(&staged_names).unwrap();
+    assert!(store.replace_name(&stable, &older, &newer).is_err());
+    assert_eq!(store.named_builds().unwrap().get(&stable), Some(&older));
+    assert_eq!(
+        store.default_build().unwrap(),
+        Some(BuildSelection {
+            name: stable.clone(),
+            build_id: newer.clone(),
+        })
+    );
+    fs::remove_dir(&staged_names).unwrap();
     assert!(store.replace_name(&stable, &older, &newer).unwrap());
     assert!(!store.replace_name(&spare, &older, &newer).unwrap());
 

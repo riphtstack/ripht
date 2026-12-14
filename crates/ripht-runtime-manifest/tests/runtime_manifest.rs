@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
+use ripht_runtime_manifest::cargo_selection::{CargoPrefixOrigin, prefix_diagnostic};
 use ripht_runtime_manifest::{
     GenerateError, LINK_OWNER_ENV, LINK_PLAN, LINK_PLAN_SCHEMA_VERSION,
     LINUX_REQUIRED_LINK_DIRECTIVES, LinkPlanInput, LinkPlanSchema, MACOS_REQUIRED_LINK_DIRECTIVES,
@@ -33,6 +34,33 @@ fn never_queried(path: &Path) -> Result<String, PhpConfigQueryError> {
 /// The fixture's `php-config --libs`, captured as the build does.
 fn php_config_libs(prefix: &Path) -> String {
     query_libs(&prefix.join(PHP_CONFIG)).expect("php-config --libs")
+}
+
+#[test]
+fn cargo_recovery_uses_the_rejected_php_branch_when_known() {
+    let directory = TempDir::new().unwrap();
+    let prefix = directory.path();
+    let include = prefix.join("include/php");
+    for header in REQUIRED_PHP_HEADERS {
+        let file = include.join(header);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, "").unwrap();
+    }
+    fs::write(
+        include.join("main/php_version.h"),
+        "#define PHP_VERSION \"8.6.0\"\n",
+    )
+    .unwrap();
+    let error = PrefixSelectionError::ExplicitInvalid {
+        prefix: prefix.to_path_buf(),
+        cause: PrefixValidationError::MissingStaticLibrary,
+    };
+    let managed = prefix_diagnostic(&error, CargoPrefixOrigin::Managed, "linux", None);
+    assert!(managed.contains("`ripht use 8.6`"));
+
+    let error = PrefixSelectionError::NoUsableFallback { rejected: vec![] };
+    let fallback = prefix_diagnostic(&error, CargoPrefixOrigin::Fallback, "linux", None);
+    assert!(fallback.contains("`ripht use <version> --global`"));
 }
 
 #[test]

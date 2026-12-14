@@ -11,7 +11,9 @@ use ripht::advanced::build::{BuildLease, BuildStore, BuildStoreError};
 use ripht::build::{BuildId, BuildName};
 use ripht::config::{ConfigOverrides, PhpSelection};
 
-use crate::host_commands::{resolve_config, resolve_php_config, runtime_store_path_if_available};
+use crate::host_commands::{
+    resolve_config, resolve_php_config, runtime_store_path_if_available, uses_global_runtime_store,
+};
 use crate::{Cli, CommandKind, Problem, run};
 
 const LEASE_ENV: &str = "RIPHT_LEASE_FD";
@@ -90,7 +92,7 @@ pub(crate) fn enter(arguments: &[OsString]) -> Result<Option<Worker>, Box<Proble
     };
     let selection = select_php(&config)?;
     let replace_with: &[&str] = match &selection {
-        PhpSelection::GlobalDefault(_) => &["--global"],
+        PhpSelection::GlobalDefault(_) if uses_global_runtime_store(&config) => &["--global"],
         _ => &[],
     };
     let environment = matches!(selection, PhpSelection::Environment(_));

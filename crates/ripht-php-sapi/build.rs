@@ -333,12 +333,6 @@ fn find_php_prefix(
     let candidates = prefix_candidates(home.as_deref(), version.as_deref(), explicit.as_deref())
         .map_err(|error| format!("{error}\nCorrect {PHP_VERSION_ENV} or set {PHP_PREFIX_ENV} to a supported static PHP prefix."))?;
 
-    let branch = version
-        .as_deref()
-        .filter(|version| {
-            ripht_runtime_manifest::PHP_VERSION_SELECTORS.contains(version)
-        })
-        .unwrap_or("8.5");
     select_php_prefix(
         target_os,
         target_arch,
@@ -346,7 +340,9 @@ fn find_php_prefix(
         &candidates,
         query_libs,
     )
-    .map_err(|error| prefix_diagnostic(&error, origin, target_os, branch))
+    .map_err(|error| {
+        prefix_diagnostic(&error, origin, target_os, version.as_deref())
+    })
 }
 
 /// Resolves the link plan and emits it to Cargo.

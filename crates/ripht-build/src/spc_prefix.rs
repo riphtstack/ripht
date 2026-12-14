@@ -2999,6 +2999,7 @@ fn run_private_executable(
                     .map_err(|source| StaticPhpCliPrefixError::RuntimeProbeIo { source })?;
                 runtime.block_on(async {
                     let command = Command::new(executable.execution_path()?)
+                        .current_dir(executable.directory_path())
                         .env_clear()
                         .envs(environment.iter().copied())
                         .args(arguments)

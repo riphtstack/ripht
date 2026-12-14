@@ -115,7 +115,7 @@ impl DoctorBuilds {
             serve_id.as_ref(),
             serve_source,
         );
-        let cargo = cargo_choice(None, Some(bundle));
+        let cargo = cargo_choice(config.app_root(), None, Some(bundle));
         let agreement = if [(&run, &serve), (&cargo, &serve)]
             .into_iter()
             .any(|(left, right)| differs(left, right))
@@ -237,7 +237,7 @@ pub(super) fn cargo_doctor(
             ),
         )
     })?;
-    let cargo = cargo_choice(manifest_path, None);
+    let cargo = cargo_choice(&directory, manifest_path, None);
     let target = host_target();
     let problem = cargo.php_version.is_none().then(|| {
         if cargo.inconclusive {
@@ -275,11 +275,11 @@ pub(super) fn cargo_doctor(
     Ok(())
 }
 
-fn cargo_choice(manifest_path: Option<&Path>, bundle: Option<&PhpBuild>) -> BuildChoice {
-    let directory = match std::env::current_dir() {
-        Ok(directory) => directory,
-        Err(error) => return inconclusive(&error),
-    };
+fn cargo_choice(
+    directory: &Path,
+    manifest_path: Option<&Path>,
+    bundle: Option<&PhpBuild>,
+) -> BuildChoice {
     let manifest = match manifest_path {
         Some(path) => Some(directory.join(path)),
         None => directory
@@ -303,11 +303,11 @@ fn cargo_choice(manifest_path: Option<&Path>, bundle: Option<&PhpBuild>) -> Buil
     } else {
         return BuildChoice::unavailable("no Cargo project here", None);
     }
-    let settings = match cargo_settings(&directory) {
+    let settings = match cargo_settings(directory) {
         Ok(settings) => settings,
         Err(error) => return inconclusive(&error),
     };
-    match configured_cargo_choice(&directory, bundle, &settings) {
+    match configured_cargo_choice(directory, bundle, &settings) {
         Ok(choice) => choice,
         Err(error) => BuildChoice::unavailable("Cargo PHP unavailable", Some(error.to_string())),
     }
@@ -420,13 +420,14 @@ fn configured_cargo_choice(
         query_libs,
     )
     .map_err(|error| {
-        let branch = version
-            .as_deref()
-            .filter(|version| ripht_runtime_manifest::PHP_VERSION_SELECTORS.contains(version))
-            .unwrap_or("8.5");
         io::Error::other(format!(
             "{origin}\n{}",
-            prefix_diagnostic(&error, prefix_origin, std::env::consts::OS, branch)
+            prefix_diagnostic(
+                &error,
+                prefix_origin,
+                std::env::consts::OS,
+                version.as_deref()
+            )
         ))
     })?;
     let version = php_version(prefix.path())

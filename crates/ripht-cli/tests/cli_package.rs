@@ -307,7 +307,7 @@ fn doctor_reports_cargo_config_and_checks_exact_php_builds() {
     .unwrap();
 
     let doctor = || {
-        ripht_command(&app)
+        ripht_command(temp.path())
             .env_remove("RIPHT_PHP_SAPI_PREFIX")
             .env_remove("RIPHT_PHP_PROJECT")
             .args(["doctor", "--json"])

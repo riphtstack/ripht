@@ -530,9 +530,11 @@ fn add_reports_a_worker_version_mismatch_and_the_rebuild_command() {
     let fixture = Fixture::new();
     let root = fixture.root.path();
     let worker = root.join("worker");
+    fs::write(root.join("probe-cwd-marker"), "").unwrap();
     fs::write(
         &worker,
         r#"#!/bin/sh
+test ! -e probe-cwd-marker || exit 1
 test "$RIPHT_PHP_BUILD" = builtin || exit 1
 printf '%s\n' '{"php_version":"0.0.0","sapi":"cli","zts":false,"extensions":[],"zend_extensions":[],"functions":{"mb_ereg":true}}'
 "#,

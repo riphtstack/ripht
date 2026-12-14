@@ -6,9 +6,9 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use crate::{
-    BuildId, BuildName, NAMES_FILE, PHP_PREFIX_ENV, PHP_VERSION_ENV, PrefixSelectionError,
-    RECORD_BYTE_LIMIT, SELECTION_FILE, parse_build_names, parse_build_selection,
-    resolve_build_name,
+    BuildId, BuildName, NAMES_FILE, PHP_PREFIX_ENV, PHP_VERSION_ENV, PHP_VERSION_SELECTORS,
+    PhpRelease, PrefixSelectionError, RECORD_BYTE_LIMIT, SELECTION_FILE, parse_build_names,
+    parse_build_selection, php_version, resolve_build_name,
 };
 use toml_edit::{DocumentMut, Item};
 
@@ -57,8 +57,21 @@ pub fn prefix_diagnostic(
     error: &PrefixSelectionError,
     origin: CargoPrefixOrigin,
     target_os: &str,
-    branch: &str,
+    requested_version: Option<&str>,
 ) -> String {
+    let managed_branch = match (origin, error) {
+        (CargoPrefixOrigin::Managed, PrefixSelectionError::ExplicitInvalid { prefix, .. }) => {
+            php_version(prefix)
+                .and_then(|version| PhpRelease::parse(&version))
+                .map(|release| release.branch())
+        }
+        _ => None,
+    };
+    let branch = managed_branch
+        .as_deref()
+        .or(requested_version)
+        .filter(|version| PHP_VERSION_SELECTORS.contains(version))
+        .unwrap_or("<version>");
     let detail = match error {
         PrefixSelectionError::ExplicitInvalid { prefix, cause }
         | PrefixSelectionError::SelectedInvalid { prefix, cause, .. }
