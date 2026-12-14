@@ -14,7 +14,8 @@ A typical PHP deployment is two programs, their configs and a socket: nginx for 
 | `pm.max_requests = 500` | `.max_requests(500)`, the default |
 | `request_terminate_timeout = 30s` | `.request_timeout(Duration::from_secs(30))`, the default ([what the client gets](serving.md#what-each-setting-does)) |
 | `listen.backlog` | `.queue(n)`, default 64; a full queue answers `503` |
-| `php.ini`, `php_admin_value` | a `php.ini` that `PHPRC` points at, set through the app's environment variables ([Your php.ini](serving.md#your-phpini)) |
+| `php.ini` | a `php.ini` that `PHPRC` points at, set through the app's environment variables ([Your php.ini](serving.md#your-phpini)) |
+| `php_admin_value` | `[php.ini]` in `ripht.toml`, or `App::php_ini`; both win over the `php.ini` file ([Configuration](configuration.md)) |
 | `env[APP_ENV] = production` | `App::env_vars` with layered `EnvVars` ([Configuration](configuration.md)) |
 | `systemctl reload php-fpm` | restart the executable; `SIGTERM` drains requests in flight |
 | `pm.status_path`, slowlog | the server's event stream and call traces ([Seeing what PHP did](observing.md)) |

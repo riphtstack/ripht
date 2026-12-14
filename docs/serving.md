@@ -47,7 +47,7 @@ error_log = /var/log/hello/php.log
 PHPRC=/srv/hello/php.ini ./hello-host
 ```
 
-`display_errors` decides whether errors reach the response, and `log_errors` with `error_log` decides where they're written. With this file, a fatal error answers `500` if PHP hasn't sent headers and the status is still `200`, as under PHP-FPM; once PHP has sent headers, or the script set another status, that status stays. Either way the message goes to the log, not the response. `memory_limit`, `upload_max_filesize` and other directives come from the same file.
+`display_errors` decides whether errors reach the response, and `log_errors` with `error_log` decides where they're written. With this file, a fatal error answers `500` if PHP hasn't sent headers and the status is still `200`, as under PHP-FPM; once PHP has sent headers, or the script set another status, that status stays. Either way the message goes to the log, not the response. `memory_limit`, `upload_max_filesize` and other directives come from the same file. To pin a few directives with the app instead of a file on the server, put them under `[php.ini]` in `ripht.toml` or set them with `App::php_ini`; those win over the `php.ini` file ([Configuration](configuration.md)).
 
 Workers inherit the server's environment, `PHPRC` included. An app that passes its own `EnvVars` replaces that inherited environment, so add `PHPRC` to its set.
 

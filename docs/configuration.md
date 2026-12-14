@@ -13,8 +13,11 @@ Two kinds of settings meet in a Ripht app. `ripht.toml` is Ripht's own: where th
 | `[serve] address` | `127.0.0.1:8747` | the address `ripht serve` listens on |
 | `[serve] workers` | 1 | the worker count when the program doesn't set one |
 | `[serve.trace] include`, `exclude` | none | trace patterns for a served app |
+| `[php.ini]` | none | INI directives PHP starts with, such as `memory_limit = "512M"` |
 
 Each key has a `RIPHT_*` override: `RIPHT_APP_PUBLIC`, `RIPHT_APP_FRONT_CONTROLLER`, `RIPHT_RUNTIME_STORE`, `RIPHT_SERVE_ADDRESS`, `RIPHT_SERVE_WORKERS`, and `RIPHT_SERVE_TRACE_INCLUDE` and `RIPHT_SERVE_TRACE_EXCLUDE`, which take JSON arrays. `RIPHT_PHP_BUILD` overrides `[php] build` when the `ripht` command picks a PHP build. An unknown key in `ripht.toml` is an error.
+
+`[php.ini]` values are strings, so write `memory_limit = "512M"`, not a bare number; a dotted directive works unquoted, as in `opcache.enable = "1"`. The entries apply before PHP starts, so `opcache.*`, `disable_functions` and other startup-only directives take effect, and they win over any `php.ini`, `PHPRC` or `PHP_INI_SCAN_DIR`. `ripht serve -d NAME=VALUE` sets one over `[php.ini]`, and in a Rust program `App::php_ini(name, value)` does the same. A directive PHP doesn't know stops startup with an error that names it. `ripht run` and `php` never read `[php.ini]`, so they keep behaving exactly like PHP's own command.
 
 The `ripht serve` command reads all of this. A Rust program reads it only when it calls `App::load_config()`; the app server then uses the public directory, the front controller, `[serve] workers` when `.workers()` isn't called, and `[serve.trace]` when `App::trace` isn't. The address stays whatever the program passes to `serve()`.
 
