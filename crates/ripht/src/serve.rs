@@ -1679,7 +1679,7 @@ enum ApplicationWorkerBootstrapError {
     RuntimeIdentity(ripht_php_worker::WorkerRuntimeIdentityError),
     Configure(ripht_php_sapi::SapiError),
     #[cfg(feature = "native-functions")]
-    TypedRegistration(crate::NativeFunctionError),
+    TypedRegistration(crate::PhpFunctionError),
     EngineStartup(ripht_php_sapi::SapiError),
     EngineConfig(crate::command::CommandConfigError),
     PhpIni(crate::app::AppRequestError),

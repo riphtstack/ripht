@@ -259,7 +259,7 @@ impl AppServer {
                                 .map(|extension| (function, extension))
                         })
                 {
-                    return Err(crate::NativeFunctionError::ExtensionDuplicate {
+                    return Err(crate::PhpFunctionError::ExtensionDuplicate {
                         function: function.name().to_owned(),
                         extension: extension.to_string(),
                     }
@@ -530,7 +530,7 @@ fn dispatch_linked(app: Option<&App>) -> Result<bool> {
         init.apply()?;
         let config = linked_worker_config(settings.function_tracing, &php_ini);
         #[cfg(feature = "native-functions")]
-        crate::native_function::configure(functions, Some(config))
+        crate::php_function::configure(functions, Some(config))
             .map_err(ApplicationWorkerBootstrapError::TypedRegistration)?;
         #[cfg(not(feature = "native-functions"))]
         configure_worker_engine(config, &Default::default())
@@ -557,8 +557,8 @@ fn extension_worker(
     let process = crate::extension::floor::EngineProcess::enter_linked_worker(registered)
         .map_err(ApplicationWorkerError::configure)?;
     let functions = app.map_or(&[][..], |app| &app.functions);
-    let typed = crate::native_function::register_all(functions)
-        .map_err(ApplicationWorkerError::configure)?;
+    let typed =
+        crate::php_function::register_all(functions).map_err(ApplicationWorkerError::configure)?;
     let engine = &process;
     let worker = PhpWorker::new(move |mut init: LinkedWorkerInit| {
         let php_ini = std::mem::take(&mut init.php_ini);
@@ -625,7 +625,7 @@ fn linked_fingerprint(
     registered: Option<&crate::extension::RegisteredExtensions>,
 ) -> String {
     #[cfg(feature = "native-functions")]
-    let typed = crate::native_function::fingerprint(&app.functions);
+    let typed = crate::php_function::fingerprint(&app.functions);
     #[cfg(not(feature = "native-functions"))]
     let typed = {
         let _ = app;

@@ -2,7 +2,7 @@
 
 use std::fs;
 
-use ripht::{App, NativeFunction, PhpException, PhpValue};
+use ripht::{App, PhpException, PhpFunction, PhpValue};
 
 #[test]
 fn typed_functions_reflect_and_execute_their_rust_signatures()
@@ -77,7 +77,7 @@ fn typed_functions_reflect_and_execute_their_rust_signatures()
             'messages' => $messages,
         ]);"#,
     )?;
-    let format = NativeFunction::new(
+    let format = PhpFunction::new(
         "greeter_format",
         ["label", "count", "loud", "weight"],
         |label: &str,
@@ -101,9 +101,9 @@ fn typed_functions_reflect_and_execute_their_rust_signatures()
     .default_null(["weight"])?;
     let app = App::discover(project.path())?
         .function(format.clone())?
-        .function(NativeFunction::new("greeter_count", [], || 4_i64)?)?
-        .function(NativeFunction::new("greeter_finish", [], || ())?)?
-        .function(NativeFunction::new(
+        .function(PhpFunction::new("greeter_count", [], || 4_i64)?)?
+        .function(PhpFunction::new("greeter_finish", [], || ())?)?
+        .function(PhpFunction::new(
             "greeter_mixed",
             ["value"],
             |value: PhpValue| value,
@@ -112,7 +112,7 @@ fn typed_functions_reflect_and_execute_their_rust_signatures()
     assert!(
         App::discover(project.path())?
             .function(format)?
-            .function(NativeFunction::new("GREETER_FORMAT", [], || ())?)
+            .function(PhpFunction::new("GREETER_FORMAT", [], || ())?)
             .is_err()
     );
 
@@ -176,7 +176,7 @@ fn typed_functions_reflect_and_execute_their_rust_signatures()
     assert!(matches!(
         ripht::advanced::app::plan(app, ripht::EnvVars::default(), runtime),
         Err(ripht::Error::Native(
-            ripht::NativeFunctionError::LinkedWorkerRequired
+            ripht::PhpFunctionError::LinkedWorkerRequired
         ))
     ));
     assert!(App::discover(project.path())?.get("/").send().is_err());

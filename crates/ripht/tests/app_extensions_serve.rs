@@ -358,8 +358,8 @@ fn child(kind: &str, address: &str) -> Result<(), Box<dyn Error>> {
     let app = App::discover("app")?.extensions(move || extensions_for(&owned_kind));
     #[cfg(feature = "native-functions")]
     let app = if matches!(kind, "floor" | "collision") {
-        let text = ripht::NativeNamespace::new("Acme\\Text")?;
-        let slugify = text.function("slugify", ["text"], |text: &str| {
+        let php = ripht::PhpNamespace::new("Acme\\Text")?;
+        let slugify = php.function("slugify", ["text"], |text: &str| {
             text.split_whitespace()
                 .collect::<Vec<_>>()
                 .join("-")

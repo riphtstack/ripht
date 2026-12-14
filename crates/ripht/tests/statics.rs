@@ -60,7 +60,7 @@ const KEPT: [(&str, &str, &str); 39] = [
         MIRRORS,
     ),
     ("ripht/src/extension/floor/process.rs", "ENTERED", MIRRORS),
-    ("ripht/src/native_function.rs", "APP_REGISTRATION", MIRRORS),
+    ("ripht/src/php_function.rs", "APP_REGISTRATION", MIRRORS),
     ("ripht/src/app/request.rs", "ENGINE_INI", MIRRORS),
     // The operating system: one signal disposition, child table, descriptor table, console,
     // terminal, and heap per process.

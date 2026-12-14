@@ -43,7 +43,7 @@ pub enum Error {
     /// An application native function could not be registered.
     #[cfg(all(feature = "app", feature = "native-functions"))]
     #[error("{0}")]
-    Native(#[from] crate::NativeFunctionError),
+    Native(#[from] crate::PhpFunctionError),
     /// PHP source could not be indexed.
     #[cfg(feature = "ast")]
     #[error("{0}")]

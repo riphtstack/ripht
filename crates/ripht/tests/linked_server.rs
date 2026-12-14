@@ -211,7 +211,7 @@ fn child_main(args: &[String]) -> Result<(), Box<dyn Error>> {
         } else {
             "mode"
         };
-        app.function(ripht::NativeFunction::new(
+        app.function(ripht::PhpFunction::new(
             "Greeter\\mode",
             [parameter],
             |mode: &str| mode.to_uppercase(),

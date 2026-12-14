@@ -2,7 +2,7 @@
 
 use std::fs;
 
-use ripht::{App, NativeFunction};
+use ripht::{App, PhpFunction};
 use ripht_php_sapi::SapiError;
 
 #[test]
@@ -15,7 +15,7 @@ fn a_native_named_like_a_namespaced_builtin_fails_startup() -> Result<(), Box<dy
         project.path().join("public/index.php"),
         "<?php echo 'started';",
     )?;
-    let imported = NativeFunction::new("Dom\\import_simplexml", [], || ())?;
+    let imported = PhpFunction::new("Dom\\import_simplexml", [], || ())?;
     let sent = App::discover(project.path())?
         .function(imported)?
         .get("/")

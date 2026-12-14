@@ -2,7 +2,7 @@
 
 use std::fs;
 
-use ripht::{App, NativeFunction};
+use ripht::{App, PhpFunction};
 
 #[test]
 fn a_user_function_with_a_namespaced_natives_name_is_refused()
@@ -31,7 +31,7 @@ fn a_user_function_with_a_namespaced_natives_name_is_refused()
         }
         echo slugify('Cedar Cable');"#,
     )?;
-    let slugify = NativeFunction::new("Acme\\Text\\slugify", ["text"], |text: &str| {
+    let slugify = PhpFunction::new("Acme\\Text\\slugify", ["text"], |text: &str| {
         text.to_lowercase().replace(' ', "-")
     })?;
     let app = App::discover(project.path())?.function(slugify)?;

@@ -115,10 +115,10 @@ fn main() -> ripht::Result<()> {
 Ever wanted to call a Rust function from PHP? With the `native-functions` feature, register a closure and PHP gets a function with its signature:
 
 ```rust,no_run
-use ripht::{App, NativeFunction};
+use ripht::{App, PhpFunction};
 
 fn main() -> ripht::Result<()> {
-    let slugify = NativeFunction::new("slugify", ["text"], |text: &str| {
+    let slugify = PhpFunction::new("slugify", ["text"], |text: &str| {
         text.split_whitespace().collect::<Vec<_>>().join("-").to_lowercase()
     })?;
     let app = App::discover("hello")?.function(slugify)?;
@@ -140,10 +140,10 @@ Give the same app trace patterns and the response carries the selected calls, wi
 
 ```rust,no_run
 use ripht::execution::TracePatterns;
-use ripht::{App, NativeFunction};
+use ripht::{App, PhpFunction};
 
 fn main() -> ripht::Result<()> {
-    let slugify = NativeFunction::new("slugify", ["text"], |text: &str| {
+    let slugify = PhpFunction::new("slugify", ["text"], |text: &str| {
         text.split_whitespace().collect::<Vec<_>>().join("-").to_lowercase()
     })?;
     let app = App::discover("hello")?
@@ -172,10 +172,10 @@ greet 21 µs
 With the `serve` feature, the same app serves HTTP. This is step 2's app, with its request replaced by `serve`:
 
 ```rust,no_run
-use ripht::{App, NativeFunction};
+use ripht::{App, PhpFunction};
 
 fn main() -> ripht::Result<()> {
-    let slugify = NativeFunction::new("slugify", ["text"], |text: &str| {
+    let slugify = PhpFunction::new("slugify", ["text"], |text: &str| {
         text.split_whitespace().collect::<Vec<_>>().join("-").to_lowercase()
     })?;
     let app = App::discover("hello")?.function(slugify)?;

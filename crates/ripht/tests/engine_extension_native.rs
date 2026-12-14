@@ -852,12 +852,12 @@ fn a_failed_typed_registration_leaves_plain_apps_usable() -> Result<(), Box<dyn 
 
     let typed = app
         .clone()
-        .function(ripht::NativeFunction::new("greeter_status", [], || {
+        .function(ripht::PhpFunction::new("greeter_status", [], || {
             "ready".to_owned()
         })?)?;
     assert!(matches!(
         typed.get("/").send(),
-        Err(ripht::Error::Native(ripht::NativeFunctionError::Engine(_)))
+        Err(ripht::Error::Native(ripht::PhpFunctionError::Engine(_)))
     ));
     assert_eq!(app.get("/").send()?.body(), b"ready");
     Ok(())

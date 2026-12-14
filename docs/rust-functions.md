@@ -7,10 +7,10 @@ Giving PHP a function written in Rust usually means building a PHP extension. Wi
 Here PHP gets a `slugify` function written in Rust:
 
 ```rust,no_run
-use ripht::{App, NativeFunction, PhpException};
+use ripht::{App, PhpFunction, PhpException};
 
 fn main() -> ripht::Result<()> {
-    let slugify = NativeFunction::new("slugify", ["text"], |text: &str| {
+    let slugify = PhpFunction::new("slugify", ["text"], |text: &str| {
         if text.trim().is_empty() {
             return Err(PhpException::argument_value(1, "must not be empty"));
         }
@@ -29,7 +29,7 @@ fn main() -> ripht::Result<()> {
 PHP Fatal error:  Uncaught ValueError: slugify(): Argument #1 ($text) must not be empty in …
 ```
 
-`NativeFunction::new` takes the PHP name, the parameter names, and the closure. The closure's parameter and return types become the PHP signature: here `slugify(string $text): string`.
+`PhpFunction::new` takes the PHP name, the parameter names, and the closure. The closure's parameter and return types become the PHP signature: here `slugify(string $text): string`.
 
 ## Types
 
@@ -40,7 +40,7 @@ PHP Fatal error:  Uncaught ValueError: slugify(): Argument #1 ($text) must not b
 | `Option<T>` | a nullable `T` |
 | `PhpValue` | `mixed` |
 
-A closure returns `bool`, `i64`, `f64`, `String`, `PhpValue` or `()`, or a `Result` of one of them with `PhpException`. `PhpValue::assoc` builds an associative array and `PhpValue::List` a list. `NativeFunction::default_null` gives a nullable parameter a `null` default.
+A closure returns `bool`, `i64`, `f64`, `String`, `PhpValue` or `()`, or a `Result` of one of them with `PhpException`. `PhpValue::assoc` builds an associative array and `PhpValue::List` a list. `PhpFunction::default_null` gives a nullable parameter a `null` default.
 
 PHP checks arguments under the calling file's `strict_types`: in the `hello` app, which declares it, passing an array to `slugify` is a `TypeError` before your closure runs.
 

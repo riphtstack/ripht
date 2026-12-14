@@ -110,7 +110,7 @@ impl App {
         match &self.trace {
             Some(_) => self.start_tracing(configuring)?,
             #[cfg(feature = "native-functions")]
-            None => crate::native_function::configure(
+            None => crate::php_function::configure(
                 &self.functions,
                 (!configuring.is_empty()).then(|| php_ini::apply(SapiConfig::new(), configuring)),
             )?,
@@ -135,10 +135,10 @@ impl App {
         let tracing = php_ini::apply(SapiConfig::new().function_tracing(true), ini);
         #[cfg(feature = "native-functions")]
         let tracing = if self.functions.is_empty() {
-            crate::native_function::configure(&[], None)?;
+            crate::php_function::configure(&[], None)?;
             Some(tracing)
         } else {
-            crate::native_function::configure(&self.functions, Some(tracing))?;
+            crate::php_function::configure(&self.functions, Some(tracing))?;
             None
         };
         #[cfg(not(feature = "native-functions"))]
