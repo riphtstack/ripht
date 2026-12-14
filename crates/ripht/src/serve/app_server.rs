@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use tokio::signal::unix::{SignalKind, signal};
 
 use crate::app::RuntimeIdentity;
+use crate::app::php_ini::{self, PhpIniEntry};
 use crate::{App, Result, ShutdownRequest};
 
 use super::{
@@ -241,6 +242,7 @@ impl AppServer {
                 let init = LinkedWorkerInit {
                     root: self.app.root().to_owned(),
                     environment: env_vars,
+                    php_ini: php_ini::entries(self.app.config.as_ref(), &self.app.php_ini),
                 };
                 let registered = match &self.app.extensions {
                     Some(extensions) => {
@@ -296,9 +298,12 @@ impl AppServer {
                     build.metadata().runtime_fingerprint(),
                 )?;
                 let env_vars = self.app.env_vars.take().unwrap_or_default();
+                let php_ini = php_ini::entries(self.app.config.as_ref(), &self.app.php_ini);
+                self.app.php_ini.clear();
                 let plan = self.app.into_plan(env_vars, runtime)?;
                 let mut server = super::serve(plan, *build).pool(pool).bind(address);
                 server.app_server = true;
+                server.php_ini = php_ini;
                 if let Some(selection) = trace_selection {
                     server = server.function_tracing(true).trace_selection(selection);
                 }
@@ -369,6 +374,21 @@ fn check_shutdown(outcome: crate::ShutdownOutcome) -> Result<()> {
 struct LinkedWorkerInit {
     root: PathBuf,
     environment: Option<Vec<(OsString, OsString)>>,
+    php_ini: Vec<PhpIniEntry>,
+}
+
+/// The engine configuration a linked worker starts with.
+fn linked_worker_config(
+    function_tracing: bool,
+    php_ini: &[PhpIniEntry],
+) -> ripht_php_sapi::SapiConfig {
+    php_ini::apply(
+        super::serving_sapi_config()
+            .sapi_name("embed")
+            .function_tracing(function_tracing)
+            .server_environment(true),
+        php_ini,
+    )
 }
 
 impl LinkedWorkerInit {
@@ -505,12 +525,10 @@ fn dispatch_linked(app: Option<&App>) -> Result<bool> {
     }
     #[cfg(feature = "native-functions")]
     let functions = app.map_or(&[][..], |app| &app.functions);
-    let worker = PhpWorker::new(move |init: LinkedWorkerInit| {
+    let worker = PhpWorker::new(move |mut init: LinkedWorkerInit| {
+        let php_ini = std::mem::take(&mut init.php_ini);
         init.apply()?;
-        let config = super::serving_sapi_config()
-            .sapi_name("embed")
-            .function_tracing(settings.function_tracing)
-            .server_environment(true);
+        let config = linked_worker_config(settings.function_tracing, &php_ini);
         #[cfg(feature = "native-functions")]
         crate::native_function::configure(functions, Some(config))
             .map_err(ApplicationWorkerBootstrapError::TypedRegistration)?;
@@ -518,6 +536,7 @@ fn dispatch_linked(app: Option<&App>) -> Result<bool> {
         configure_worker_engine(config, &Default::default())
             .map_err(ApplicationWorkerBootstrapError::Configure)?;
         ripht_php_sapi::Engine::start()?;
+        php_ini::check_known(&php_ini)?;
         Ok::<_, ApplicationWorkerBootstrapError>(WorkerEngine::new(linked_runtime()?))
     })
     .drain_on_signal(true)
@@ -541,13 +560,14 @@ fn extension_worker(
     let typed = crate::native_function::register_all(functions)
         .map_err(ApplicationWorkerError::configure)?;
     let engine = &process;
-    let worker = PhpWorker::new(move |init: LinkedWorkerInit| {
+    let worker = PhpWorker::new(move |mut init: LinkedWorkerInit| {
+        let php_ini = std::mem::take(&mut init.php_ini);
         init.apply()?;
-        let config = super::serving_sapi_config()
-            .sapi_name("embed")
-            .function_tracing(settings.function_tracing)
-            .server_environment(true);
-        engine.start_with(config, typed)?;
+        engine.start_with(
+            linked_worker_config(settings.function_tracing, &php_ini),
+            typed,
+        )?;
+        php_ini::check_known(&php_ini)?;
         Ok::<_, ApplicationWorkerBootstrapError>(WorkerEngine::new(linked_runtime()?))
     })
     .drain_on_signal(true)
@@ -574,6 +594,11 @@ fn linked_start_error(error: ripht_host::ServeError) -> ServeError {
             ),
             error,
         );
+    }
+    if let ripht_host::ServeError::Runtime(ripht_host::RuntimeError::WorkerStartupFailed(_)) =
+        &error
+    {
+        return ServeError::with_source(ServeErrorKind::WorkerNotReady, error.to_string(), error);
     }
     let cleanup_failed = matches!(
         &error,

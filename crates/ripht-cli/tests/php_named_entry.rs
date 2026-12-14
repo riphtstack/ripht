@@ -392,3 +392,26 @@ fn setup_preserves_an_unmanaged_dangling_link() {
     assert!(!output.status.success());
     assert_eq!(std::fs::read_link(php).unwrap(), existing);
 }
+
+/// An application's `[php.ini]` applies to its served and in-process requests,
+/// never to `php` or `ripht run` in the same directory.
+#[test]
+fn php_and_ripht_run_ignore_an_applications_php_ini() {
+    let directory = tempfile::tempdir().expect("directory");
+    std::fs::write(
+        directory.path().join("ripht.toml"),
+        "[php.ini]\nmemory_limit = \"64M\"\n",
+    )
+    .expect("ripht.toml");
+    let php = link(directory.path(), "php");
+    let code = "echo ini_get('memory_limit');";
+
+    assert_eq!(
+        stdout(&run(&php, &["-n", "-r", code], directory.path())),
+        "128M"
+    );
+    assert_eq!(
+        stdout(&run(&ripht(), &["run", "-n", "-r", code], directory.path())),
+        "128M"
+    );
+}

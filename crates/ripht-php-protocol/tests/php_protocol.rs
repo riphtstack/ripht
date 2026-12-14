@@ -71,7 +71,7 @@ fn request_schema_is_versioned_and_validated() {
     .expect("valid request frame");
 
     assert_eq!(frame.version(), PHP_REQUEST_FRAME_VERSION);
-    assert_eq!(PROTOCOL_VERSION, 8);
+    assert_eq!(PROTOCOL_VERSION, 9);
     assert!(frame.validate().is_ok());
 }
 

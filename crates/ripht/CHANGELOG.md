@@ -10,6 +10,19 @@
   (`function slugify(string $text): string {}`).
 - `NativeFunctionError::ExtensionDuplicate`: `App::serve` refuses an app
   function whose PHP name an extension of the app also registers.
+- `App::php_ini(name, value) -> App` and the application's `[php.ini]` table:
+  INI entries PHP starts with, in-process and in every served worker, over
+  php.ini, `PHPRC` and `PHP_INI_SCAN_DIR`, so `PHP_INI_SYSTEM` directives
+  apply. `App::php_ini` wins over `[php.ini]` whichever is set first. A
+  directive PHP does not know fails the request or the server's startup with
+  `AppRequestError::UnknownIniDirective`, naming it and where it was set.
+- `ServeBuilder::php_ini` starts a `serve_directory` server's workers with a
+  configuration's INI entries; `serve` takes them from the plan's configuration.
+  `ServeBuilder::fork_ini_fits` says whether a worker whose PHP forks can hand
+  them to its children.
+- `AppRequestError::PhpIniConflict { directive }`: an in-process request of an
+  app whose INI entries differ from those PHP in the process was configured
+  with.
 
 ### Changed
 - **Breaking:** `advanced::build` re-exports `LINK_PLAN_SCHEMA_VERSION`,
@@ -20,6 +33,12 @@
   rules for names a script could declare: a keyword short name, a first segment
   `namespace` and the parameter name `$this` are refused, and identifiers may
   use bytes `0x80`-`0xff`.
+- **Breaking:** `ApplicationWorkerInit` carries the worker's INI entries, and
+  the worker protocol is version 9: a worker built by an earlier Ripht refuses
+  this Ripht's init frame. A served app's worker that fails to start sends its
+  error to the host, and the startup error names it with
+  `ServeErrorKind::WorkerNotReady`, as it does for a bundle's worker that ends
+  before its handshake.
 
 ## [0.4.0-beta.3] - 2026-12-13
 

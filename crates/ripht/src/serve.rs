@@ -15,6 +15,7 @@ use ripht_host::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::app::php_ini::{self, PhpIniEntry};
 use crate::command::extension_dir;
 use crate::extension::RegisteredExtensions;
 use crate::extension::fingerprint::{self, LinkedNatives};
@@ -76,12 +77,17 @@ pub struct ServeBuilder {
     function_tracing: bool,
     mounts: Vec<RouteMount>,
     linked_natives: LinkedNatives,
+    php_ini: Vec<PhpIniEntry>,
     app_server: bool,
     drain_workers_on_signal: bool,
 }
 
 impl ServeBuilder {
     fn new(application: ServeApplication, runtime: PhpBuild) -> Self {
+        let php_ini = match &application {
+            ServeApplication::Plan(plan) => php_ini::entries(plan.config(), &[]),
+            ServeApplication::Directory(_) => Vec::new(),
+        };
         Self {
             application,
             runtime,
@@ -97,9 +103,47 @@ impl ServeBuilder {
             function_tracing: true,
             mounts: Vec::new(),
             linked_natives: LinkedNatives::new(),
+            php_ini,
             app_server: false,
             drain_workers_on_signal: false,
         }
+    }
+
+    /// Starts every worker's engine with `config`'s INI entries
+    /// ([`RiphtConfig::php_ini`]), replacing the entries of the application
+    /// plan's configuration.
+    ///
+    /// A worker refuses to start when PHP does not know one of the directives,
+    /// and the startup error names it and the setting it came from.
+    #[must_use]
+    pub fn php_ini(mut self, config: &RiphtConfig) -> Self {
+        self.php_ini = php_ini::entries(Some(config), &[]);
+        self
+    }
+
+    /// Whether a standard worker whose PHP forks children through
+    /// `ripht_process_run` can hand them its INI entries: with the worker's own
+    /// engine settings and `php_binary` as `PHP_BINARY`, they must encode to at
+    /// most 2,048 bytes, or the worker refuses to start.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServeErrorKind::RuntimePathNotUtf8`] when the bundle's
+    /// `lib/php/extensions` or `php_binary` is not UTF-8.
+    #[cfg(all(
+        feature = "native-functions",
+        any(target_os = "linux", target_os = "macos")
+    ))]
+    pub fn fork_ini_fits(&self, php_binary: Option<&Path>) -> Result<bool, ServeError> {
+        let settings = WorkerSettings {
+            function_tracing: false,
+            app_server: false,
+            drain_on_signal: false,
+        };
+        let config =
+            bundled_worker_config(self.runtime.root(), &settings, php_binary, &self.php_ini)
+                .map_err(|_| ServeError::runtime_path_not_utf8())?;
+        Ok(crate::extension::floor::fork_ini_fits(&config))
     }
 
     /// Lets standard PHP workers finish requests when they receive SIGINT or SIGTERM.
@@ -126,6 +170,10 @@ impl ServeBuilder {
     }
 
     /// Supplies an advanced worker's initialization record.
+    ///
+    /// The record replaces the standard [`ApplicationWorkerInit`], so the INI
+    /// entries from the plan's configuration or [`php_ini`](Self::php_ini) do
+    /// not reach these workers.
     #[must_use]
     pub fn worker<I>(self, init: I) -> ConfiguredServeBuilder<I>
     where
@@ -234,13 +282,14 @@ impl ServeBuilder {
         self,
         cancellation: Option<tokio::sync::watch::Receiver<bool>>,
     ) -> Result<RunningServer, ServeError> {
-        let init = ApplicationWorkerInit::new(self.runtime.root())?;
+        let init = ApplicationWorkerInit::new(self.runtime.root(), self.php_ini.clone())?;
         self.worker(init).start_inner(cancellation).await
     }
 }
 
 /// The initialization payload the standard host sends and the standard worker
-/// reads: the runtime generation the worker validates itself against.
+/// reads: the runtime generation the worker validates itself against, and the
+/// INI entries its engine starts with.
 ///
 /// [`ServeBuilder::start`] sends it inside the worker protocol's init frame, and
 /// [`run_application_worker`], [`run_application_worker_with`], and
@@ -250,15 +299,19 @@ impl ServeBuilder {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ApplicationWorkerInit {
     runtime_root: String,
+    php_ini: Vec<PhpIniEntry>,
 }
 
 impl ApplicationWorkerInit {
-    fn new(runtime_root: &Path) -> Result<Self, ServeError> {
+    fn new(runtime_root: &Path, php_ini: Vec<PhpIniEntry>) -> Result<Self, ServeError> {
         let runtime_root = runtime_root
             .to_str()
             .ok_or_else(ServeError::runtime_path_not_utf8)?
             .to_string();
-        Ok(Self { runtime_root })
+        Ok(Self {
+            runtime_root,
+            php_ini,
+        })
     }
 
     /// Returns the runtime generation root the worker loads its bundle from.
@@ -339,16 +392,13 @@ pub fn run_application_worker_with(
             metadata.php_version(),
             php_extensions,
         )?;
-        // Explicit: served requests rely on embed's stdio duplicates and `opcache.enable`; a changed default must not reach serving.
-        let config = serving_sapi_config()
-            .sapi_name("embed")
-            .function_tracing(settings.function_tracing)
-            .server_environment(settings.app_server)
-            .ini_default("extension_dir", extension_dir(bundle.root())?);
-
-        configure_worker_engine(config, extensions)
-            .map_err(ApplicationWorkerBootstrapError::Configure)?;
+        configure_worker_engine(
+            bundled_worker_config(bundle.root(), &settings, None, &init.php_ini)?,
+            extensions,
+        )
+        .map_err(ApplicationWorkerBootstrapError::Configure)?;
         ripht_php_sapi::Engine::start()?;
+        php_ini::check_known(&init.php_ini)?;
 
         Ok(ripht_php_worker::WorkerEngine::new(runtime))
     })
@@ -415,6 +465,7 @@ pub fn run_application_worker_in_with_php_binary(
     php_binary: Option<&Path>,
 ) -> Result<(), ApplicationWorkerError> {
     let settings = take_worker_markers()?;
+    let drain_on_signal = settings.app_server || settings.drain_on_signal;
 
     let worker = ripht_php_worker::PhpWorker::new(move |init: ApplicationWorkerInit| {
         let bundle = PhpBuild::open(init.runtime_root())?;
@@ -442,26 +493,17 @@ pub fn run_application_worker_in_with_php_binary(
             php_extensions,
         )?;
 
-        // Explicit: served requests rely on embed's stdio duplicates and `opcache.enable`; a changed default must not reach serving.
-        let mut config = serving_sapi_config()
-            .sapi_name("embed")
-            .function_tracing(settings.function_tracing)
-            .server_environment(settings.app_server)
-            .ini_default("extension_dir", extension_dir(bundle.root())?);
-        if let Some(php_binary) = php_binary {
-            let path = php_binary.to_str().ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "PHP executable path must be UTF-8",
-                )
-            })?;
-            config = config.executable_location(path);
-        }
-        process.start(config)?;
+        process.start(bundled_worker_config(
+            bundle.root(),
+            &settings,
+            php_binary,
+            &init.php_ini,
+        )?)?;
+        php_ini::check_known(&init.php_ini)?;
 
         Ok(ripht_php_worker::WorkerEngine::new(runtime))
     })
-    .drain_on_signal(settings.app_server || settings.drain_on_signal)
+    .drain_on_signal(drain_on_signal)
     .extension_fingerprint(fingerprint::worker_fingerprint(process.registered()));
     let capabilities = process.capability_runtime();
     let worker = worker.request_scope(move || capabilities.enter());
@@ -471,6 +513,31 @@ pub fn run_application_worker_in_with_php_binary(
     };
 
     worker.serve().map_err(ApplicationWorkerError::worker)
+}
+
+/// The engine configuration a bundled worker starts with, its INI entries last.
+fn bundled_worker_config(
+    bundle_root: &Path,
+    settings: &WorkerSettings,
+    php_binary: Option<&Path>,
+    php_ini: &[PhpIniEntry],
+) -> Result<ripht_php_sapi::SapiConfig, ApplicationWorkerBootstrapError> {
+    // Explicit: served requests rely on embed's stdio duplicates and `opcache.enable`; a changed default must not reach serving.
+    let mut config = serving_sapi_config()
+        .sapi_name("embed")
+        .function_tracing(settings.function_tracing)
+        .server_environment(settings.app_server)
+        .ini_default("extension_dir", extension_dir(bundle_root)?);
+    if let Some(php_binary) = php_binary {
+        let path = php_binary.to_str().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "PHP executable path must be UTF-8",
+            )
+        })?;
+        config = config.executable_location(path);
+    }
+    Ok(php_ini::apply(config, php_ini))
 }
 
 /// Marks a worker of [`DevelopmentServer`]; [`run_development_worker_in`]
@@ -842,6 +909,7 @@ where
             function_tracing,
             mounts,
             linked_natives,
+            php_ini: _,
             app_server,
             drain_workers_on_signal,
         } = self.builder;
@@ -902,7 +970,7 @@ where
             None => server.start().await,
         }
         .map(RunningServer::new)
-        .map_err(ServeError::host)
+        .map_err(ServeError::bundled_host)
     }
 }
 
@@ -1384,6 +1452,27 @@ impl ServeError {
         Self::with_source(kind, error.to_string(), error)
     }
 
+    /// [`host`](Self::host) for a bundle's workers: one that ends before its
+    /// handshake may be a worker made by an earlier Ripht.
+    fn bundled_host(error: ripht_host::ServeError) -> Self {
+        if let ripht_host::ServeError::Runtime(RuntimeError::WorkerStartupFailed(_)) = &error {
+            return Self::with_source(ServeErrorKind::WorkerNotReady, error.to_string(), error);
+        }
+        let ended_early = observed_protocol_failure(&error);
+        let serve = Self::host(error);
+        if serve.kind != ServeErrorKind::Host || !ended_early {
+            return serve;
+        }
+        Self {
+            kind: ServeErrorKind::WorkerNotReady,
+            message: format!(
+                "{}: the PHP worker ended before its handshake. A runtime bundle made by an earlier Ripht has a worker that cannot read this Ripht's init frame; replace or rebuild the bundle with this Ripht",
+                serve.message
+            ),
+            source: serve.source,
+        }
+    }
+
     fn host_runtime(error: RuntimeError) -> Self {
         Self::with_source(
             ServeErrorKind::Host,
@@ -1593,6 +1682,7 @@ enum ApplicationWorkerBootstrapError {
     TypedRegistration(crate::NativeFunctionError),
     EngineStartup(ripht_php_sapi::SapiError),
     EngineConfig(crate::command::CommandConfigError),
+    PhpIni(crate::app::AppRequestError),
     #[cfg(all(
         feature = "native-functions",
         any(target_os = "linux", target_os = "macos")
@@ -1621,6 +1711,7 @@ impl fmt::Display for ApplicationWorkerBootstrapError {
             Self::TypedRegistration(error) => error.fmt(formatter),
             Self::EngineStartup(error) => write!(formatter, "starting the PHP engine: {error}"),
             Self::EngineConfig(error) => write!(formatter, "configuring the PHP engine: {error}"),
+            Self::PhpIni(error) => error.fmt(formatter),
             #[cfg(all(
                 feature = "native-functions",
                 any(target_os = "linux", target_os = "macos")
@@ -1649,6 +1740,7 @@ impl Error for ApplicationWorkerBootstrapError {
             Self::TypedRegistration(error) => Some(error),
             Self::EngineStartup(error) => Some(error),
             Self::EngineConfig(error) => Some(error),
+            Self::PhpIni(error) => Some(error),
             #[cfg(all(
                 feature = "native-functions",
                 any(target_os = "linux", target_os = "macos")
@@ -1656,6 +1748,12 @@ impl Error for ApplicationWorkerBootstrapError {
             Self::EngineProcess(error) => Some(error),
             Self::ExecutableMismatch { .. } => None,
         }
+    }
+}
+
+impl From<crate::app::AppRequestError> for ApplicationWorkerBootstrapError {
+    fn from(error: crate::app::AppRequestError) -> Self {
+        Self::PhpIni(error)
     }
 }
 
@@ -1881,7 +1979,7 @@ mod tests {
             SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)),
             pool,
             commands,
-            ApplicationWorkerInit::new(Path::new("runtime")).expect("worker init"),
+            ApplicationWorkerInit::new(Path::new("runtime"), Vec::new()).expect("worker init"),
             resolver,
             StandardPhpAdapter::default,
             HostRouterConfig::new(NonZeroUsize::MIN),

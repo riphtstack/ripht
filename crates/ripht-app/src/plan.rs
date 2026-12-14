@@ -243,6 +243,10 @@ pub enum PlanError {
     /// The project has no discovered PHP web front controller.
     #[error("project has no discovered PHP web entrypoint")]
     MissingWebEntrypoint,
+    /// Engine-start INI entries were given for a plan without configuration,
+    /// which is what carries them.
+    #[error("engine-start INI entries need the application's configuration loaded into the plan")]
+    PhpIniWithoutConfig,
 }
 
 fn valid_php_version(version: &str) -> bool {

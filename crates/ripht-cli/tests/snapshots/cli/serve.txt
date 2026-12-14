@@ -13,6 +13,7 @@ Options:
       --workers <WORKERS>        Number of PHP worker processes
       --trace <PATTERN>          Function pattern to include in request traces; repeat for more patterns
       --trace-exclude <PATTERN>  Function pattern to exclude from request traces; repeat for more patterns
+  -d, --define <NAME[=VALUE]>    PHP INI entry the workers start with, over [php.ini]; repeat for more
       --dev                      Include Composer require-dev platform requirements
       --composer-bin <PATH>      Composer executable or PHAR used for the application platform check
       --log-format <LOG_FORMAT>  Log output format; auto uses compact output on a TTY and JSON otherwise [default: auto] [possible values: auto, compact, json]

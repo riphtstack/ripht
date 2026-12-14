@@ -8,6 +8,9 @@
 - `PhpBuildError::UnsupportedLinkPlanSchema { path, php_version, found }`, with
   codes `runtime_built_by_older_ripht` and `runtime_built_by_newer_ripht`.
   `PhpBuild::open` reports it before validating the rest of the build.
+- `RuntimeError::WorkerStartupFailed`: the startup error a worker sent in place
+  of its handshake, after the host checks its protocol and identity. Its
+  message prints at most 1,024 characters of the error.
 
 ### Removed
 - **Breaking:** `PhpBuildError::UnexpectedLinkPlanSource`. A build is no longer

@@ -5,10 +5,19 @@
 ### Added
 - Release builds, the installer and `ripht use` downloads for macOS x86_64
   and Linux glibc arm64.
+- `[php.ini]` in `ripht.toml` sets the INI entries `ripht serve` and
+  `ripht doctor` start PHP with, and `ripht serve -d NAME[=VALUE]` sets one
+  over it. `ripht run` and `php` ignore `[php.ini]`. For an application with a
+  Composer autoload, entries too long to hand the processes a worker forks are
+  refused before any worker starts.
 
 ### Changed
 - **Breaking:** `ripht serve` listens on `127.0.0.1:8747` by default instead
   of `127.0.0.1:8080`. `[serve] address` in `ripht.toml` overrides it.
+- **Breaking:** a PHP build made by an earlier Ripht cannot serve: its worker
+  cannot read this Ripht's init frame. `ripht serve` reports the worker ended
+  before it was ready, with `ripht use` and `ripht build` to replace or rebuild
+  the build. A worker that fails to start reports why.
 - **Breaking:** the PHP 8.5 build that comes with Ripht no longer includes
   Swoole; no PHP build Ripht ships does. A recipe that adds `swoole` still
   builds but is unsupported: it leaks the request's STDOUT and STDERR copies on

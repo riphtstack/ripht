@@ -3,14 +3,20 @@ use std::ffi::OsString;
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
 use crate::Engine;
 use crate::advanced::execution::SapiConfig;
 use crate::app::App;
+use crate::app::php_ini::{self, PhpIniEntry};
 use crate::execution::{
     CliRequest, ExecutionContext, ExecutionResult, Method, TraceError, WebRequest,
 };
 use crate::run;
+
+/// The process has one PHP engine; this mirrors the INI entries it was
+/// configured with at an app's first request, which every later one needs.
+static ENGINE_INI: Mutex<Option<Vec<PhpIniEntry>>> = Mutex::new(None);
 
 impl App {
     /// Builds a GET request to the application's front controller.
@@ -69,29 +75,64 @@ impl App {
         Ok(())
     }
 
-    /// Runs one request with the application's Rust functions and trace selection.
+    /// Runs one request with the application's INI entries, Rust functions
+    /// and trace selection.
     fn execute(&self, mut context: ExecutionContext) -> crate::Result<ExecutionResult> {
         #[cfg(feature = "serve")]
         if self.extensions.is_some() {
             return Err(AppRequestError::ExtensionsNeedServe.into());
         }
-        match &self.trace {
-            Some(patterns) => {
-                self.start_tracing()?;
-                context.trace_patterns = Some(patterns.clone());
-            }
-            #[cfg(feature = "native-functions")]
-            None => crate::native_function::configure(&self.functions, None)?,
-            #[cfg(not(feature = "native-functions"))]
-            None => {}
+        self.configure_engine()?;
+        if let Some(patterns) = &self.trace {
+            context.trace_patterns = Some(patterns.clone());
         }
         run(context)
     }
 
-    /// Starts PHP with the tracer registered, together with this
+    /// Configures PHP with this application's INI entries, Rust functions and
+    /// tracer at its first request in the process; at a later one, requires
+    /// the INI entries PHP was configured with.
+    fn configure_engine(&self) -> crate::Result<()> {
+        let ini = php_ini::entries(self.config.as_ref(), &self.php_ini);
+        let mut applied = ENGINE_INI.lock().unwrap_or_else(PoisonError::into_inner);
+        let configuring: &[PhpIniEntry] = match applied.as_deref() {
+            None => &ini,
+            Some(applied) => match php_ini::first_difference(&ini, applied) {
+                None => &[],
+                Some(directive) => {
+                    return Err(AppRequestError::PhpIniConflict {
+                        directive: directive.to_owned(),
+                    }
+                    .into());
+                }
+            },
+        };
+        match &self.trace {
+            Some(_) => self.start_tracing(configuring)?,
+            #[cfg(feature = "native-functions")]
+            None => crate::native_function::configure(
+                &self.functions,
+                (!configuring.is_empty()).then(|| php_ini::apply(SapiConfig::new(), configuring)),
+            )?,
+            #[cfg(not(feature = "native-functions"))]
+            None if !configuring.is_empty() => {
+                Engine::configure(php_ini::apply(SapiConfig::new(), configuring))?
+            }
+            #[cfg(not(feature = "native-functions"))]
+            None => {}
+        }
+        let ini = applied.insert(ini);
+        if !ini.is_empty() {
+            Engine::start()?;
+            php_ini::check_known(ini)?;
+        }
+        Ok(())
+    }
+
+    /// Starts PHP with the tracer registered, together with `ini` and this
     /// application's Rust functions when it has any.
-    fn start_tracing(&self) -> crate::Result<()> {
-        let tracing = SapiConfig::new().function_tracing(true);
+    fn start_tracing(&self, ini: &[PhpIniEntry]) -> crate::Result<()> {
+        let tracing = php_ini::apply(SapiConfig::new().function_tracing(true), ini);
         #[cfg(feature = "native-functions")]
         let tracing = if self.functions.is_empty() {
             crate::native_function::configure(&[], None)?;
@@ -104,8 +145,12 @@ impl App {
         let tracing = Some(tracing);
         if let Some(tracing) = tracing {
             // An engine configured or started earlier keeps its configuration;
-            // the capability check below decides whether it can trace.
-            let _ = Engine::configure(tracing);
+            // the capability check below decides whether it can trace. The
+            // app's INI entries cannot apply to it.
+            match Engine::configure(tracing) {
+                Err(error) if !ini.is_empty() => return Err(error.into()),
+                _ => {}
+            }
         }
         Engine::start()?;
         if Engine::trace_capability() {
@@ -338,6 +383,19 @@ pub enum AppRequestError {
     /// The application has extensions, which apply to `App::serve` only.
     #[cfg(feature = "serve")]
     ExtensionsNeedServe,
+    /// PHP does not know an engine-start INI directive.
+    UnknownIniDirective {
+        /// The directive.
+        directive: String,
+        /// The setting that named it, such as `ripht.toml line 4` or `Rust override`.
+        origin: String,
+    },
+    /// PHP in this process was configured at an earlier app request with other
+    /// engine-start INI entries.
+    PhpIniConflict {
+        /// The first directive whose entry differs.
+        directive: String,
+    },
 }
 
 impl fmt::Display for AppRequestError {
@@ -357,6 +415,13 @@ impl fmt::Display for AppRequestError {
             Self::ExtensionsNeedServe => f.write_str(
                 "App::extensions applies to App::serve; call send() or output() on an App without extensions",
             ),
+            Self::UnknownIniDirective { directive, origin } => {
+                write!(f, "PHP does not know the INI directive {directive:?} from {origin}")
+            }
+            Self::PhpIniConflict { directive } => write!(
+                f,
+                "PHP in this process was configured with other INI entries than this app's [php.ini] and App::php_ini, starting at {directive:?}; run apps with different entries in separate processes",
+            ),
         }
     }
 }
@@ -367,7 +432,11 @@ impl Error for AppRequestError {
             Self::Entrypoint { source, .. } => Some(source),
             Self::Web(error) => Some(error),
             Self::Cli(error) => Some(error),
-            Self::MissingConsole(_) | Self::EnvVarKey(_) | Self::EnvVarValue(_) => None,
+            Self::MissingConsole(_)
+            | Self::EnvVarKey(_)
+            | Self::EnvVarValue(_)
+            | Self::UnknownIniDirective { .. }
+            | Self::PhpIniConflict { .. } => None,
             #[cfg(feature = "serve")]
             Self::ExtensionsNeedServe => None,
         }

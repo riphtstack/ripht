@@ -46,6 +46,7 @@ fn catalog_message(code: &str) -> Option<&'static str> {
         }
         "config_scripts_conflict" => "Choose one PHP entry script.",
         "config_path_not_portable" => "Use a relative UTF-8 path in the project settings.",
+        "config_php_ini_not_string" => "Each [php.ini] value in the project settings is a string.",
         "runtime_file_unavailable" => "A file needed by the PHP build is missing or unreadable.",
         "runtime_manifest_invalid" => "The PHP build information is missing or invalid.",
         "runtime_identity_mismatch" | "runtime_tree_invalid" => {
@@ -562,12 +563,26 @@ impl fmt::Display for Problem {
 impl Error for Problem {}
 
 fn config_problem(error: &ConfigError, mut problem: Problem) -> Problem {
-    use ConfigError::{InvalidSection, InvalidValue, MalformedFile, ReadFile, UnknownKey};
+    use ConfigError::{
+        InvalidSection, InvalidValue, MalformedFile, PhpIniNotString, ReadFile, UnknownKey,
+    };
     match error {
         ReadFile { file, reason } => {
             problem.what = format!("Ripht couldn't read '{}'.", file.display()).into();
             problem.source = Source::Os;
             problem.detail = Some(reason.to_string());
+        }
+        PhpIniNotString {
+            file,
+            location,
+            quoted,
+            ..
+        } => {
+            problem.what = format!("Write the [php.ini] value as a string: {quoted}").into();
+            problem.why = Some(location.map_or_else(
+                || format!("Check '{}'.", file.display()),
+                |position| format!("Check '{}' at line {}.", file.display(), position.line),
+            ));
         }
         MalformedFile { file, location }
         | UnknownKey { file, location }

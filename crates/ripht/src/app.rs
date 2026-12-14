@@ -12,6 +12,8 @@ pub use ripht_app::{
 };
 
 #[cfg(feature = "run")]
+pub(crate) mod php_ini;
+#[cfg(feature = "run")]
 mod request;
 
 #[cfg(feature = "run")]
@@ -34,6 +36,7 @@ pub struct App {
     pub(crate) env_vars: Option<EnvVars>,
     #[cfg(feature = "run")]
     pub(crate) trace: Option<crate::execution::TracePatterns>,
+    pub(crate) php_ini: Vec<(String, String)>,
     #[cfg(feature = "native-functions")]
     pub(crate) functions: Vec<crate::NativeFunction>,
     #[cfg(feature = "serve")]
@@ -80,6 +83,7 @@ impl App {
             env_vars: None,
             #[cfg(feature = "run")]
             trace: None,
+            php_ini: Vec::new(),
             #[cfg(feature = "native-functions")]
             functions: Vec::new(),
             #[cfg(feature = "serve")]
@@ -126,6 +130,27 @@ impl App {
     /// Returns the configuration loaded by [`App::load_config`].
     pub fn config(&self) -> Option<&RiphtConfig> {
         self.config.as_ref()
+    }
+
+    /// Sets a PHP INI entry the engine starts with, in-process and in every
+    /// served worker, replacing an entry for the same directive; a later call
+    /// wins.
+    ///
+    /// Entries apply before PHP starts, so `PHP_INI_SYSTEM` directives such as
+    /// `opcache.*` or `disable_functions` take effect. They win over php.ini,
+    /// `PHPRC`, `PHP_INI_SCAN_DIR` and the `[php.ini]` of the configuration
+    /// [`load_config`](Self::load_config) loads, before or after this call. A
+    /// directive PHP does not know fails the request or the server's startup
+    /// with an error naming it and `App::php_ini`. An application plan carries
+    /// them in its configuration, so building one needs `load_config`.
+    #[must_use]
+    pub fn php_ini(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        let (name, value) = (name.into(), value.into());
+        match self.php_ini.iter_mut().find(|(known, _)| *known == name) {
+            Some((_, known)) => *known = value,
+            None => self.php_ini.push((name, value)),
+        }
+        self
     }
 
     /// Sets environment variables for the application's PHP requests.
@@ -209,7 +234,16 @@ impl App {
         }
         let plan = self.project.into_plan(env_vars, runtime);
         match self.config {
-            Some(config) => Ok(plan.with_config(config)?),
+            Some(config) => {
+                let config = self
+                    .php_ini
+                    .into_iter()
+                    .fold(config, |config, (name, value)| {
+                        config.with_php_ini(name, value)
+                    });
+                Ok(plan.with_config(config)?)
+            }
+            None if !self.php_ini.is_empty() => Err(PlanError::PhpIniWithoutConfig.into()),
             None => Ok(plan),
         }
     }

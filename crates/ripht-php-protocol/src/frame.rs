@@ -26,6 +26,7 @@
 //! ```text
 //! host → worker   WorkerInit { protocol, slot_id, generation, payload }   (stdin)
 //! worker → host   WorkerReady { protocol, identity, runtime, extensions } (private response fd)
+//!                 or WorkerStartupFailed { protocol, identity, startup_failure }, then exit
 //! host → worker   WorkerInputFrame::Configure { generation, identity,
 //!                                               include, exclude }*
 //! host → worker   WorkerInputFrame::Request { request_id, identity,
@@ -100,7 +101,7 @@ use serde::{Deserialize, Serialize};
 use crate::host_request::{HostDecision, HostRequestKind};
 
 /// Current framed worker protocol version.
-pub const PROTOCOL_VERSION: u32 = 8;
+pub const PROTOCOL_VERSION: u32 = 9;
 /// Maximum encoded frame size accepted by the transport.
 pub const DEFAULT_FRAME_LIMIT: usize = 128 * 1024 * 1024;
 /// Maximum encoded host-to-worker trace configuration.
@@ -113,7 +114,7 @@ pub const DEFAULT_RESPONSE_BUFFER_LIMIT: usize = DEFAULT_FRAME_LIMIT;
 /// Environment variable naming a process as a Ripht worker.
 pub const WORKER_ENV: &str = "RIPHT_WORKER";
 /// Versioned value carried by [`WORKER_ENV`].
-pub const WORKER_TOKEN: &str = "worker-v8";
+pub const WORKER_TOKEN: &str = "worker-v9";
 /// Private environment switch requesting worker trace-observer registration.
 pub const WORKER_TRACE_ENV: &str = "RIPHT_WORKER_FUNCTION_TRACING";
 /// Exact value carried by [`WORKER_TRACE_ENV`] when tracing is armed.
@@ -492,6 +493,51 @@ pub struct WorkerReady {
     /// [`ProtocolError::Version`] instead of failing earlier as malformed JSON.
     #[serde(default)]
     pub extensions: String,
+}
+
+/// A worker's refusal to start, sent in place of [`WorkerReady`] before it
+/// exits, so the host can report why.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct WorkerStartupFailed {
+    /// Framed protocol version implemented by the worker.
+    pub protocol: u32,
+    /// Identity observed and reported by the worker.
+    pub identity: WorkerIdentity,
+    /// The worker's startup error, as text.
+    pub startup_failure: String,
+}
+
+impl WorkerStartupFailed {
+    /// Validates protocol, slot, generation, and spawned process identifier,
+    /// as [`WorkerReady::validate`] does.
+    ///
+    /// # Errors
+    ///
+    /// [`ProtocolError::Version`] or [`ProtocolError::WorkerIdentity`].
+    pub fn validate(
+        &self,
+        slot_id: u32,
+        generation: NonZeroU64,
+        spawned_pid: NonZeroU32,
+    ) -> Result<WorkerIdentity, ProtocolError> {
+        if self.protocol != PROTOCOL_VERSION {
+            return Err(ProtocolError::Version {
+                expected: PROTOCOL_VERSION,
+                actual: self.protocol,
+            });
+        }
+
+        let expected = WorkerIdentity::new(slot_id, generation, spawned_pid);
+
+        if self.identity != expected {
+            return Err(ProtocolError::WorkerIdentity {
+                expected,
+                actual: self.identity,
+            });
+        }
+
+        Ok(self.identity)
+    }
 }
 
 impl WorkerReady {
@@ -1530,8 +1576,8 @@ mod tests {
 
     #[test]
     fn the_version_and_the_worker_token_move_together() {
-        assert_eq!(PROTOCOL_VERSION, 8);
-        assert_eq!(WORKER_TOKEN, "worker-v8");
+        assert_eq!(PROTOCOL_VERSION, 9);
+        assert_eq!(WORKER_TOKEN, "worker-v9");
         assert_eq!(WORKER_TOKEN, format!("worker-v{PROTOCOL_VERSION}"));
     }
 
@@ -1540,7 +1586,7 @@ mod tests {
         assert!(matches!(
             validate_ready(&ready(6, "")),
             Err(ProtocolError::Version {
-                expected: 8,
+                expected: 9,
                 actual: 6,
             })
         ));
@@ -1568,7 +1614,7 @@ mod tests {
         assert!(matches!(
             validate_ready(&decoded),
             Err(ProtocolError::Version {
-                expected: 8,
+                expected: 9,
                 actual: 6,
             })
         ));
@@ -1652,7 +1698,7 @@ mod tests {
         assert_eq!(
             serde_json::to_value(ready(PROTOCOL_VERSION, "a@1")).expect("encode ready"),
             serde_json::json!({
-                "protocol": 8,
+                "protocol": 9,
                 "identity": {"slot_id": 1, "generation": 3, "pid": 42},
                 "runtime": {
                     "fingerprint": "sha256:test",

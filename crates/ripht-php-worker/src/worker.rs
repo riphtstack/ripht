@@ -50,7 +50,7 @@ use crate::{
 use ripht_php_protocol::PhpRequestFrame;
 use ripht_php_protocol::{
     PROTOCOL_VERSION, ShutdownRelay, WorkerExecutionReport, WorkerIdentity, WorkerInit,
-    WorkerReady, WorkerRuntimeIdentity, read_frame, write_frame,
+    WorkerReady, WorkerRuntimeIdentity, WorkerStartupFailed, read_frame, write_frame,
 };
 
 /// Environment variable naming a process as a Ripht worker.
@@ -344,8 +344,22 @@ where
         // Everything that can fail happens before the ready frame. A worker
         // that announces readiness and then fails to start has already told the
         // pool it can serve, and the pool has already counted the slot.
-        let engine = (self.bootstrap)(init.payload)
-            .map_err(|error| WorkerError::Bootstrap(Box::new(error)))?;
+        let engine = match (self.bootstrap)(init.payload) {
+            Ok(engine) => engine,
+            Err(error) => {
+                // The worker exits on the bootstrap error either way; the frame
+                // only lets the host name it.
+                let _ = write_frame(
+                    &mut output,
+                    &WorkerStartupFailed {
+                        protocol: PROTOCOL_VERSION,
+                        identity,
+                        startup_failure: error.to_string(),
+                    },
+                );
+                return Err(WorkerError::Bootstrap(Box::new(error)));
+            }
+        };
         let input = WorkerInput::<PhpRequestFrame>::spawn(requests, identity)
             .map_err(WorkerError::Input)?;
 
