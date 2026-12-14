@@ -17,6 +17,22 @@
 - Native functions, owned functions and native classes share one name rule.
   Configuration refuses a native function name a PHP script could not
   declare, and a class short-named `readonly`.
+- **Breaking:** a web request whose client disconnects stops at its next
+  output attempt unless `ignore_user_abort` is set, as php-fpm's does. A write
+  or flush the sink refuses as `SinkResult::Closed`, or any write or flush
+  after `ExecutionControl::mark_client_closed`, calls
+  `php_handle_aborted_connection`: `connection_aborted()` reports 1, and
+  shutdown functions and destructors run. The exit status is unchanged.
+  `SinkResult::Abort`, and a close once the response has finished, still
+  leave the script running. Three cases differ from php-fpm:
+  - php-fpm notices a gone client only when it writes out its 8 KiB FastCGI
+    buffer or on `flush()`, so a `fastcgi_finish_request()` that drains a few
+    buffered bytes stops the script here and not under php-fpm.
+  - With the client gone before `fastcgi_finish_request()`, a call that
+    doesn't stop the script returns false; php-fpm's returns true.
+  - Once `fastcgi_finish_request()` has returned true, later output is
+    discarded and never stops the script; php-fpm can stop it with
+    `connection_aborted()` 1.
 
 ## [0.4.0-beta.3] - 2026-12-13
 

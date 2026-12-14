@@ -130,6 +130,12 @@ harness = false
 required-features = ["http"]
 
 [[test]]
+name = "php_client_disconnect"
+path = "tests/php_client_disconnect.rs"
+harness = false
+required-features = ["http"]
+
+[[test]]
 name = "runtime_bundle"
 path = "tests/runtime_bundle.rs"
 required-features = ["runtime-bundle"]

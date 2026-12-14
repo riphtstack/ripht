@@ -1325,7 +1325,8 @@ unsafe fn set_value(
 /// is returned.
 ///
 /// A fatal error PHP raises under the call, from the output handlers
-/// [`Call::finish_current_request`] runs, ends the script: once `respond` and
+/// [`Call::finish_current_request`] runs, ends the script, as does a write
+/// those output buffers make after a web client has gone: once `respond` and
 /// every guard have dropped, `invoke` re-raises it with `zend_bailout`, a
 /// `longjmp` that never returns here.
 ///

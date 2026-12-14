@@ -67,6 +67,29 @@ fn buffer_policy() -> &'static BufferPolicy {
 
 type FlushCallback = Box<dyn FnMut()>;
 
+/// Why delivery stopped.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RefusalCause {
+    /// The sink returned [`SinkResult::Closed`] or the host marked the
+    /// request's control closed.
+    ClientClosed,
+    /// The sink returned [`SinkResult::Abort`].
+    SinkFailed,
+}
+
+/// How PHP reacts to a refused write or flush; the values
+/// `ripht_sapi_take_delivery_refusal` returns to `csrc/ripht_bailout.c`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(i32)]
+pub(crate) enum DeliveryRefusal {
+    /// A CLI request's output was refused, for any cause: php-cli's failed
+    /// stdout write.
+    Cli = 1,
+    /// A web request's client closed before its response finished: php-fpm's
+    /// failed write to the web server.
+    ClientClosed = 2,
+}
+
 enum ResponseTarget {
     Buffered(BufferedResponseSink),
     Host(Box<dyn ResponseSink>),
@@ -196,9 +219,8 @@ pub struct ServerContext {
     pub router: Option<crate::ScriptRouter>,
     pub router_declined: bool,
     callback_panics: Vec<&'static str>,
-    /// Delivery stopped (a sink call refused, or the host reported its reader
-    /// gone) and PHP has not been told.
-    delivery_refused: bool,
+    /// Delivery stopped in a way PHP reacts to, and PHP has not been told.
+    delivery_refusal: Option<DeliveryRefusal>,
 }
 
 impl Default for ServerContext {
@@ -261,7 +283,7 @@ impl ServerContext {
             router: None,
             router_declined: false,
             callback_panics: Vec::new(),
-            delivery_refused: false,
+            delivery_refusal: None,
         }
     }
 
@@ -374,12 +396,24 @@ impl ServerContext {
         data.len()
     }
 
-    /// Whether a CLI request's delivery stopped since the last call, by the
-    /// sink refusing a call or the host reporting its reader gone: php-cli then
-    /// stops the script as a failed stdout write does. Clears the refusal
-    /// either way.
-    pub fn take_cli_delivery_refusal(&mut self) -> bool {
-        std::mem::take(&mut self.delivery_refused) && self.is_cli()
+    /// How PHP reacts to the delivery refused since the last call, if at all.
+    /// Clears the refusal.
+    pub(crate) fn take_delivery_refusal(&mut self) -> Option<DeliveryRefusal> {
+        self.delivery_refusal.take()
+    }
+
+    /// Records a refusal PHP reacts to. A web request reacts only to its
+    /// client closing while the response is still open: once it finished or
+    /// was aborted, a late close changes nothing PHP sees.
+    fn refuse_delivery(&mut self, cause: RefusalCause) {
+        if self.is_cli() {
+            self.delivery_refusal = Some(DeliveryRefusal::Cli);
+        } else if cause == RefusalCause::ClientClosed
+            && !self.response.is_finished()
+            && !self.response.aborted()
+        {
+            self.delivery_refusal = Some(DeliveryRefusal::ClientClosed);
+        }
     }
 
     /// `SG(request_info).argc` and `argv` for this request; none for a web
@@ -655,7 +689,7 @@ impl ServerContext {
             .control
             .is_client_closed()
         {
-            self.delivery_refused = true;
+            self.refuse_delivery(RefusalCause::ClientClosed);
             self.mark_client_closed();
             return true;
         }
@@ -667,12 +701,12 @@ impl ServerContext {
         match result {
             SinkResult::Continue => true,
             SinkResult::Closed => {
-                self.delivery_refused = true;
+                self.refuse_delivery(RefusalCause::ClientClosed);
                 self.mark_client_closed();
                 false
             }
             SinkResult::Abort => {
-                self.delivery_refused = true;
+                self.refuse_delivery(RefusalCause::SinkFailed);
                 self.abort_response(AbortReason::SinkFailure);
                 false
             }

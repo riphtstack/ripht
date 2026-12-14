@@ -3,7 +3,8 @@
 //! php-cli answers a failed stdout write with exit status 255 and
 //! `php_handle_aborted_connection`: the script ends unless it called
 //! `ignore_user_abort(true)`, and its later output is discarded. A web request
-//! whose client closed keeps running, as under php-fpm.
+//! whose client closed stops the same way with its exit status unchanged
+//! (`client_disconnect.rs`).
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -184,7 +185,7 @@ fn a_refused_flush_stops_a_cli_script() {
 }
 
 #[test]
-fn a_closed_web_client_leaves_the_script_running() {
+fn a_closed_web_client_stops_the_script_without_255() {
     Engine::start().unwrap();
     let scratch = Scratch::new("web");
     let seen = Rc::new(RefCell::new(Vec::new()));
@@ -198,7 +199,8 @@ fn a_closed_web_client_leaves_the_script_running() {
     .unwrap();
 
     assert_eq!(result.exit_status(), 0);
-    assert!(scratch.reached().is_some(), "the web script stopped");
+    assert_eq!(scratch.reached(), None, "the web script ran on");
+    assert_eq!(&*seen.borrow(), b"first");
 }
 
 /// Takes every chunk and refuses the headers.

@@ -23,6 +23,12 @@ A typical PHP deployment is two programs, their configs and a socket: nginx for 
 
 Each request starts with fresh PHP state, as under FPM: statics, globals and constants don't carry over, and OPcache keeps compiled scripts cached in each worker. Session cookies, multipart uploads in `$_FILES`, `header()` and `fastcgi_finish_request()` work through PHP's own handling. Your `php.ini` decides whether errors show in responses and where they're logged ([Your php.ini](serving.md#your-phpini)).
 
+When the client of a streamed response (`Content-Type: text/event-stream`) disconnects, the script stops at its next output that leaves PHP's output buffer or its next `flush()`, as under FPM: `connection_aborted()` reports 1, shutdown functions and destructors run, and with `ignore_user_abort(true)` the script runs to its end with its output discarded. Any other response is sent whole when the script ends or calls `fastcgi_finish_request()`, so the script runs to its end. Three cases differ from FPM:
+
+- FPM notices a gone client only when it writes out its 8 KiB FastCGI buffer or on `flush()`, so a `fastcgi_finish_request()` that drains a few buffered bytes stops the script under Ripht and not under FPM.
+- With the client gone before `fastcgi_finish_request()`, a call that doesn't stop the script (nothing left to send, or `ignore_user_abort(true)`) returns false; FPM's returns true.
+- Once `fastcgi_finish_request()` has returned true, later output is discarded and never stops the script. Under FPM, output after it stops the script once it fills the 8 KiB buffer or calls `flush()`, whether or not the client is still there, because FPM has closed its connection to nginx; `ignore_user_abort(true)` prevents that.
+
 ## What changes
 
 - **The workers are copies of your binary.** The server starts them by running your executable again, so code before `run()` runs in every worker, and stdout belongs to the server. Log to stderr.

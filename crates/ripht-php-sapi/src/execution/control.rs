@@ -62,7 +62,8 @@ impl ExecutionControl {
     }
 
     /// Records that the client is gone; delivery stops at the next output
-    /// edge and the report sets `client_closed`.
+    /// edge and the report sets `client_closed`. A script whose response is
+    /// still open stops there too, unless it set `ignore_user_abort`.
     pub fn mark_client_closed(&self) {
         self.client_closed
             .store(true, Ordering::SeqCst);
