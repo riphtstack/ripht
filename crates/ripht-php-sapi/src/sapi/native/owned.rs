@@ -114,7 +114,8 @@ impl OwnedFunction {
     ///
     /// # Errors
     ///
-    /// [`SapiError::InvalidNativeFunction`] for an empty name, an `arg_info`
+    /// [`SapiError::InvalidNativeFunction`] for a name a PHP script could not declare
+    /// (see [`php_name_problem`](super::php_name_problem)), an `arg_info`
     /// without its return-type row, or a `num_args` larger than the parameter
     /// rows `arg_info` holds.
     pub unsafe fn new(
@@ -218,8 +219,8 @@ impl OwnedFunction {
             reason,
         };
 
-        if name.is_empty() {
-            return Err(invalid("the name is empty"));
+        if let Some(reason) = super::php_name_problem(name.to_bytes()) {
+            return Err(invalid(reason));
         }
 
         let Some(parameter_rows) = arg_info.len().checked_sub(1) else {

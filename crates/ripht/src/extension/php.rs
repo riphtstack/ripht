@@ -6,7 +6,7 @@ use std::sync::OnceLock;
 use ripht_php_sapi::SapiError;
 use ripht_php_sapi::native::{
     ArgInfo, Call, Function, NativeResult, OwnedFunction, PhpResult, PhpValue,
-    builtin_function_names,
+    builtin_function_names, php_name_problem,
 };
 
 use super::descriptor::{Capability, ExtensionName};
@@ -48,8 +48,9 @@ impl PhpRegistry<'_> {
     ///
     /// # Errors
     ///
-    /// Returns [`ExtensionError::InvalidRegistration`] for an unnamed or empty
-    /// name, a name Ripht registers itself (see
+    /// Returns [`ExtensionError::InvalidRegistration`] for an unnamed entry, a
+    /// name a PHP script could not declare (see [`php_name_problem`]), a name Ripht
+    /// registers itself (see
     /// [`builtin_function_names`]; refused even when the SAPI's
     /// `fastcgi_finish_request_compatibility` flag is off), or a name repeated
     /// within `functions`, and
@@ -187,8 +188,8 @@ impl PhpRegistry<'_> {
             return Err(self.invalid("a function has no name"));
         };
 
-        if name.to_bytes().is_empty() {
-            return Err(self.invalid("a function name is empty"));
+        if let Some(reason) = php_name_problem(name.to_bytes()) {
+            return Err(self.invalid(reason));
         }
 
         if builtin_function_names()
@@ -269,6 +270,14 @@ impl RegisteredExtensions {
     /// Returns every registered closure native in registration order.
     pub(crate) fn owned_native_functions(&self) -> &[OwnedFunction] {
         &self.php_registrations().owned
+    }
+
+    /// The extension that registered a native function PHP keys as `name`.
+    #[cfg(all(feature = "serve", feature = "native-functions"))]
+    pub(crate) fn php_function_owner(&self, name: &str) -> Option<&ExtensionName> {
+        self.php_registrations()
+            .owners
+            .get(&name.as_bytes().to_ascii_lowercase())
     }
 }
 

@@ -248,6 +248,21 @@ impl AppServer {
                     }
                     None => None,
                 };
+                #[cfg(feature = "native-functions")]
+                if let Some(registered) = &registered
+                    && let Some((function, extension)) =
+                        self.app.functions.iter().find_map(|function| {
+                            registered
+                                .php_function_owner(function.name())
+                                .map(|extension| (function, extension))
+                        })
+                {
+                    return Err(crate::NativeFunctionError::ExtensionDuplicate {
+                        function: function.name().to_owned(),
+                        extension: extension.to_string(),
+                    }
+                    .into());
+                }
                 let fingerprint = linked_fingerprint(&self.app, registered.as_ref());
                 let worker = linked_command(trace_selection.is_some(), &fingerprint)?;
                 let commands = vec![worker; super::worker_count(pool.workers())?];

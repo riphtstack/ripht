@@ -2,6 +2,11 @@
 
 ## [0.4.0-beta.4] - Unreleased
 
+### Added
+- `native::php_name_problem` says why a PHP script could not declare a function
+  or class of a given name, and `native::is_php_identifier` checks one
+  identifier.
+
 ### Changed
 - **Breaking:** while PHP runs, a native callback from a thread other than the
   one running it is refused with `SapiError::WrongThread`. Executions may still
@@ -9,6 +14,9 @@
 - Request shutdown no longer clears `PHP_STREAM_FLAG_NO_CLOSE` on the request's
   STDOUT and STDERR copies. An extension that sets it in its RSHUTDOWN leaks
   those copies.
+- Native functions, owned functions and native classes share one name rule.
+  Configuration refuses a native function name a PHP script could not
+  declare, and a class short-named `readonly`.
 
 ## [0.4.0-beta.3] - 2026-12-13
 
