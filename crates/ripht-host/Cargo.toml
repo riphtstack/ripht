@@ -118,6 +118,12 @@ path = "tests/process_capabilities.rs"
 harness = false
 
 [[test]]
+name = "request_end_resources"
+path = "tests/request_end_resources.rs"
+harness = false
+required-features = ["http"]
+
+[[test]]
 name = "php_host_trace"
 path = "tests/php_host_trace.rs"
 harness = false

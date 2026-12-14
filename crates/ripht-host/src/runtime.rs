@@ -33,6 +33,8 @@ use tokio::sync::{Mutex, mpsc, oneshot, watch};
 use crate::TimeoutPhase;
 use crate::host::HostRequestPort;
 use crate::http::AcceptedSocketFacts;
+#[cfg(unix)]
+use crate::process::inheritance::ChildDescriptors;
 use crate::process::{ProcessSignal, ProcessTopology};
 use crate::worker::ResponseSequence;
 use crate::{AdmissionError, ControlError, PoolBuildError, PoolError};
@@ -117,13 +119,19 @@ impl WorkerApplicationStdout {
 
     fn spawn(self, command: &mut Command) -> Result<Child, std::io::Error> {
         let source = self.descriptor.as_raw_fd();
+        let mut descriptors = ChildDescriptors::prepare();
 
         debug_assert_ne!(source, WORKER_APPLICATION_STDOUT_FD);
 
-        // SAFETY: the callback runs after fork and before exec. It captures only
-        // integer descriptors and calls the async-signal-safe dup2/close pair.
+        // SAFETY: the callback runs after fork and before exec. It captures
+        // integer descriptors and a buffer allocated before fork, and makes only
+        // system calls that do not allocate.
         unsafe {
-            command.pre_exec(move || install_worker_application_stdout(source));
+            command.pre_exec(move || {
+                install_worker_application_stdout(source)?;
+                descriptors.close_on_exec_above(WORKER_APPLICATION_STDOUT_FD);
+                Ok(())
+            });
         }
 
         command.spawn()
@@ -2485,6 +2493,26 @@ mod tests {
 
         assert_eq!(protocol, b"frame");
         assert_eq!(application_bytes, b"application");
+    }
+
+    #[tokio::test]
+    async fn a_worker_inherits_only_its_stdio_and_application_stdout() {
+        let (peer, stray) = crate::process::inheritance::test_support::stray_descriptor();
+        let output = tempfile::tempfile().expect("application stdout file");
+        let prepared =
+            WorkerApplicationStdout::duplicate(output.as_fd()).expect("stdout duplicate");
+        let mut command = Command::new("/bin/sleep");
+        command
+            .arg("5")
+            .kill_on_drop(true)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+
+        let _child = prepared.spawn(&mut command).expect("worker process");
+        drop(stray);
+
+        crate::process::inheritance::test_support::assert_stray_released(peer);
     }
 
     #[test]

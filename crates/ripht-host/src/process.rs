@@ -18,6 +18,8 @@ pub mod events;
 #[cfg(unix)]
 pub mod failure_conduit;
 #[cfg(unix)]
+pub(crate) mod inheritance;
+#[cfg(unix)]
 mod registry;
 mod topology;
 
