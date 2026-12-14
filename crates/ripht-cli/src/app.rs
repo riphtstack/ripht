@@ -3,7 +3,7 @@ use std::path::PathBuf;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::{
     fs::{self, File},
-    io::{self, BufReader, BufWriter, Seek},
+    io::{self, BufReader, BufWriter, Seek, Write},
     path::{self, Path},
 };
 
@@ -144,7 +144,15 @@ fn pack(args: PackArgs) -> Result<(), Box<Problem>> {
     staged
         .persist_noclobber(&args.output)
         .map_err(|error| open_problem("save", &args.output, &error.error))?;
-    println!("packed: {} ({})", args.output.display(), bundle.id());
+    crate::write_stdout(|stdout| {
+        writeln!(
+            stdout,
+            "packed: {} ({})",
+            args.output.display(),
+            bundle.id()
+        )
+    })
+    .map_err(|error| stdout_problem(&error))?;
     Ok(())
 }
 
@@ -171,9 +179,21 @@ fn unpack(args: UnpackArgs) -> Result<(), Box<Problem>> {
         })?;
     }
 
-    println!("root: {}", application.root().display());
-    println!("entrypoint: {}", manifest.entrypoint());
+    crate::write_stdout(|stdout| {
+        writeln!(stdout, "root: {}", application.root().display())?;
+        writeln!(stdout, "entrypoint: {}", manifest.entrypoint())
+    })
+    .map_err(|error| stdout_problem(&error))?;
     Ok(())
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn stdout_problem(error: &io::Error) -> Box<Problem> {
+    Box::new(Problem::io(
+        "app_failed",
+        "Ripht couldn't write the application report.",
+        error,
+    ))
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]

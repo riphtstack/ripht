@@ -68,17 +68,17 @@ use std::env;
 use std::path::{Path, PathBuf};
 
 use ripht_runtime_manifest::cargo_selection::{
-    self as selection, managed_php_prefix,
+    self as selection, CargoPrefixOrigin, managed_php_prefix,
+    prefix_diagnostic, selection_diagnostic,
 };
 use ripht_runtime_manifest::{
     LINK_OWNER_ENV, LINK_PLAN, LinkPlanInput, PHP_8_5_VERSION_ID,
     PHP_8_6_VERSION_ID, PHP_CONFIG, PHP_PREFIX_ENV, PHP_VERSION_ENV,
-    PHP_VERSION_HEADER, PhpPrefix, PrefixSelectionError, PrefixValidationError,
-    StaticPhpLinkOwner, check_prefix_release, derive_link_plan,
-    docs_rs_enabled, invalid_prefix_message, libphp_archives_cli_sapi,
-    missing_prefix_message, php_include_dir, php_static_library,
+    PHP_VERSION_HEADER, PhpPrefix, PrefixValidationError, StaticPhpLinkOwner,
+    check_prefix_release, derive_link_plan, docs_rs_enabled,
+    libphp_archives_cli_sapi, php_include_dir, php_static_library,
     php_version_id, prefix_candidates, query_libs, sapi_shim_defines,
-    select_php_prefix, selected_prefix_message, windows_crt_static_required,
+    select_php_prefix, windows_crt_static_required,
 };
 
 /// The most nodes one request's trace can hold.
@@ -173,10 +173,19 @@ fn main() {
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
     let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
-    if target_os == "windows" {
-        require_windows_msvc_static_crt(&target_env);
+    if target_os == "windows"
+        && let Err(error) = require_windows_msvc_static_crt(&target_env)
+    {
+        cargo_error(&error);
+        return;
     }
-    let prefix = find_php_prefix(&target_os, &target_arch, &target_env);
+    let prefix = match find_php_prefix(&target_os, &target_arch, &target_env) {
+        Ok(prefix) => prefix,
+        Err(error) => {
+            cargo_error(&error);
+            return;
+        }
+    };
 
     println!("Using PHP prefix: {}", prefix.path().display());
 
@@ -219,16 +228,19 @@ fn main() {
 
 /// Refuses a Windows target other than MSVC with the static CRT, before any
 /// prefix is read.
-fn require_windows_msvc_static_crt(target_env: &str) {
+fn require_windows_msvc_static_crt(target_env: &str) -> Result<(), String> {
     if target_env != "msvc" {
-        panic!(
-            "RIPHT_STATIC_PHP_TARGET_UNSUPPORTED: static PHP linking on Windows \
-             supports the msvc target environment only, not windows-{target_env}"
-        );
+        return Err(format!(
+            "RIPHT_STATIC_PHP_TARGET_UNSUPPORTED: static PHP linking on Windows supports MSVC. Cargo selected windows-{target_env}."
+        ));
     }
     let features = env::var("CARGO_CFG_TARGET_FEATURE").unwrap_or_default();
-    if let Err(error) = windows_crt_static_required(&features) {
-        panic!("{error}");
+    windows_crt_static_required(&features)
+}
+
+fn cargo_error(message: &str) {
+    for line in message.lines() {
+        println!("cargo::error={line}");
     }
 }
 
@@ -290,8 +302,7 @@ fn find_php_prefix(
     target_os: &str,
     target_arch: &str,
     target_env: &str,
-) -> PhpPrefix {
-    let explicit = env::var_os(PHP_PREFIX_ENV).map(PathBuf::from);
+) -> Result<PhpPrefix, String> {
     let home = env::var("HOME")
         .ok()
         .or_else(|| {
@@ -299,89 +310,43 @@ fn find_php_prefix(
                 .then(|| env::var("USERPROFILE").ok())
                 .flatten()
         });
-    let explicit = explicit.or_else(|| {
-        managed_php_prefix(
+    let (explicit, origin) = if let Some(prefix) = env::var_os(PHP_PREFIX_ENV) {
+        (Some(PathBuf::from(prefix)), CargoPrefixOrigin::Explicit)
+    } else {
+        let managed = managed_php_prefix(
             home.as_deref().map(Path::new),
             |name| env::var_os(name),
-            |path| {
-                println!("cargo:rerun-if-changed={}", path.display());
-            },
+            |path| println!("cargo:rerun-if-changed={}", path.display()),
         )
-        .unwrap_or_else(|error| panic!("{error}"))
-        .map(|selection| selection.prefix)
-    });
-    let version = env::var_os(PHP_VERSION_ENV).map(|value| {
-        value
-            .to_string_lossy()
-            .into_owned()
-    });
-    let candidates = prefix_candidates(
-        home.as_deref(),
-        version.as_deref(),
-        explicit.as_deref(),
-    )
-    .unwrap_or_else(|error| panic!("{error}"));
+        .map_err(|error| selection_diagnostic(&error, target_os))?;
+        match managed {
+            Some(selection) => {
+                (Some(selection.prefix), CargoPrefixOrigin::Managed)
+            }
+            None => (None, CargoPrefixOrigin::Fallback),
+        }
+    };
+    let version = env::var_os(PHP_VERSION_ENV);
+    let version = version
+        .as_deref()
+        .map(std::ffi::OsStr::to_string_lossy);
+    let candidates = prefix_candidates(home.as_deref(), version.as_deref(), explicit.as_deref())
+        .map_err(|error| format!("{error}\nCorrect {PHP_VERSION_ENV} or set {PHP_PREFIX_ENV} to a supported static PHP prefix."))?;
 
-    match select_php_prefix(
+    let branch = version
+        .as_deref()
+        .filter(|version| {
+            ripht_runtime_manifest::PHP_VERSION_SELECTORS.contains(version)
+        })
+        .unwrap_or("8.5");
+    select_php_prefix(
         target_os,
         target_arch,
         target_env,
         &candidates,
         query_libs,
-    ) {
-        Ok(prefix) => prefix,
-        Err(PrefixSelectionError::ExplicitInvalid { prefix, cause }) => {
-            if matches!(
-                &cause,
-                PrefixValidationError::InvalidDerivedLinkPlan(_)
-                    | PrefixValidationError::InvalidLinkPlan { .. }
-                    | PrefixValidationError::UnsupportedLinkPlanSchema { .. }
-            ) {
-                panic!("{cause}");
-            }
-            panic!(
-                "{}\nCause: {cause}",
-                invalid_prefix_message(&prefix, target_os)
-            );
-        }
-        Err(PrefixSelectionError::SelectedInvalid {
-            version,
-            prefix,
-            cause,
-        }) => {
-            panic!(
-                "{}\nCause: {cause}",
-                selected_prefix_message(version, &prefix, target_os)
-            );
-        }
-        Err(PrefixSelectionError::FallbackUnverified { prefix, cause }) => {
-            panic!(
-                "Fallback PHP prefix {} could not be verified, so no later \
-                 fallback is tried in its place. Set {PHP_PREFIX_ENV} to choose \
-                 a prefix.\nCause: {cause}",
-                prefix.display()
-            );
-        }
-        Err(PrefixSelectionError::NoUsableFallback { rejected }) => {
-            let rejected = rejected
-                .iter()
-                .map(|(prefix, cause)| {
-                    format!("\n- {}: {cause}", prefix.display())
-                })
-                .collect::<String>();
-            panic!(
-                "{}\n\nRejected:{rejected}",
-                missing_prefix_message(target_os)
-            );
-        }
-        Err(PrefixSelectionError::UnsupportedTarget(target)) => {
-            panic!(
-                "RIPHT_STATIC_PHP_TARGET_UNSUPPORTED: static PHP linking is \
-                 supported on macos, linux and windows (msvc only), not {target}"
-            );
-        }
-        Err(error) => panic!("{error:?}"),
-    }
+    )
+    .map_err(|error| prefix_diagnostic(&error, origin, target_os, branch))
 }
 
 /// Resolves the link plan and emits it to Cargo.

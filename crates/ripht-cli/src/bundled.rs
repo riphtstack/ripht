@@ -87,11 +87,29 @@ pub(crate) fn locate(executable: &Path) -> Result<Option<PathBuf>, Box<Problem>>
     if !present(&runtime)? {
         return Ok(None);
     }
+    if !present(&runtime.join("ripht-runtime.json"))? && runtime.join("default").is_dir() {
+        return Ok(None);
+    }
     Ok(Some(runtime))
 }
 
-pub(crate) fn verify(executable: &Path, runtime: &Path) -> Result<String, Box<Problem>> {
-    let bundle = PhpBuild::open(runtime).map_err(|error| failure(&error))?;
+pub(crate) fn verify(
+    executable: &Path,
+    runtime: &Path,
+) -> Result<(String, PhpBuild), Box<Problem>> {
+    let reinstall = "Reinstall Ripht from https://github.com/riphtstack/ripht/releases.";
+    let bundle = PhpBuild::open(runtime).map_err(|error| {
+        Box::new(
+            Problem::reported(
+                "bundled_php_failed",
+                format!(
+                    "Ripht couldn't verify the PHP build at '{}'. {reinstall}",
+                    runtime.display()
+                ),
+            )
+            .debug(error),
+        )
+    })?;
     let metadata = bundle.metadata();
     let digest = executable_digest(executable).map_err(|error| failure(&error))?;
     if metadata.php_version() != ripht::execution::PHP_VERSION
@@ -99,11 +117,14 @@ pub(crate) fn verify(executable: &Path, runtime: &Path) -> Result<String, Box<Pr
     {
         return Err(Box::new(Problem::reported(
             "bundled_php_mismatch",
-            "The PHP build beside Ripht belongs to a different executable.",
+            format!(
+                "The PHP build at '{}' belongs to a different executable. {reinstall}",
+                runtime.display()
+            ),
         )));
     }
 
-    Ok(digest)
+    Ok((digest, bundle))
 }
 
 pub(crate) fn executable_digest(executable: &Path) -> io::Result<String> {

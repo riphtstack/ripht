@@ -152,11 +152,11 @@ enum CommandKind {
         )
     )]
     Ext(ExtArgs),
-    /// Check that this app's PHP build meets its Composer requirements.
+    /// Check the PHP build for Cargo or an application.
     #[cfg_attr(
         not(any(target_os = "macos", target_os = "linux")),
         command(
-            about = "Check that this app's PHP build meets its Composer requirements (not available on this platform)"
+            about = "Check the PHP build for Cargo or an application (not available on this platform)"
         )
     )]
     Doctor(DoctorArgs),
@@ -298,6 +298,12 @@ enum ExtCommand {
     )
 )]
 struct DoctorArgs {
+    /// Check the native PHP build Cargo will link from this directory.
+    #[arg(long, conflicts_with_all = ["app", "document_root", "entry_script", "probe_path", "runtime_store", "dev", "composer_bin"])]
+    cargo: bool,
+    /// Cargo manifest to check. Cargo configuration is read from the working directory.
+    #[arg(long, requires = "cargo", value_name = "PATH")]
+    manifest_path: Option<PathBuf>,
     /// Application root containing `composer.json`.
     #[arg(value_name = "APP", default_value = ".")]
     app: PathBuf,
@@ -359,6 +365,20 @@ impl Error for JsonAlreadyRendered {}
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn main() -> ExitCode {
     let arguments: Vec<_> = std::env::args_os().collect();
+    if !ripht::advanced::serve::is_worker_process()
+        && std::env::var_os("RIPHT_FORK_CHILD").is_none_or(|value| value != "1")
+        && arguments
+            .first()
+            .is_some_and(|argv0| !run::named_php(argv0))
+        && arguments.iter().any(|argument| argument == "--cargo")
+        && let Ok(Cli {
+            command: CommandKind::Doctor(args),
+            ..
+        }) = Cli::try_parse_from(&arguments)
+        && args.cargo
+    {
+        return exit_code(host_commands::cargo_doctor(args).map(|()| ExitCode::SUCCESS));
+    }
     let worker = match handoff::enter(&arguments) {
         Ok(worker) => worker,
         Err(problem) => {
@@ -560,7 +580,10 @@ fn dispatch(
                     | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
             ) =>
         {
-            error.print()?;
+            match error.print() {
+                Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {}
+                result => result?,
+            }
             Ok(ExitCode::from(error.exit_code() as u8))
         }
         Err(error) => {
@@ -637,9 +660,7 @@ fn run(cli: Cli, context: CommandContext<'_>) -> Result<ExitCode, Box<dyn Error>
         CommandKind::Serve(args) => {
             host_commands::serve(args, config_file, extensions, context.worker)
         }
-        CommandKind::Use(args) => runtime::execute("use", args.options, config_file, |session| {
-            session.use_build(args.name.as_deref(), args.global)
-        }),
+        CommandKind::Use(args) => runtime::select(args, config_file),
         CommandKind::Builds(args) => {
             runtime::execute("builds", args.options, config_file, |session| {
                 session.list(args.verify)
@@ -744,10 +765,21 @@ fn emit_json_response<T: Serialize>(
         data,
         error,
     };
-    let mut stdout = io::stdout().lock();
-    serde_json::to_writer_pretty(&mut stdout, &response)?;
-    writeln!(stdout)?;
+    write_stdout(|stdout| {
+        serde_json::to_writer_pretty(&mut *stdout, &response).map_err(|error| {
+            io::Error::new(error.io_error_kind().unwrap_or(io::ErrorKind::Other), error)
+        })?;
+        writeln!(stdout)
+    })?;
     Ok(())
+}
+
+fn write_stdout(write: impl FnOnce(&mut io::StdoutLock<'_>) -> io::Result<()>) -> io::Result<()> {
+    let mut stdout = io::stdout().lock();
+    match write(&mut stdout).and_then(|()| stdout.flush()) {
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        result => result,
+    }
 }
 
 fn command_error(

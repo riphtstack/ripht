@@ -6,7 +6,7 @@ use std::fmt::Display;
 use std::io::{self, IsTerminal, Write};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::num::{NonZeroU32, NonZeroUsize};
-use std::path::{self, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
@@ -220,7 +220,14 @@ pub(crate) fn runtime_store_path(config: &RiphtConfig) -> io::Result<PathBuf> {
 }
 
 pub(crate) fn runtime_store_path_if_available(config: &RiphtConfig) -> io::Result<Option<PathBuf>> {
-    if config.origin(ConfigKey::BuildStore).winner().source != ConfigSource::Default {
+    let source = config.origin(ConfigKey::BuildStore).winner().source;
+    if source == ConfigSource::Environment {
+        use ripht_runtime_manifest::cargo_selection::{STORE_ENV, absolute_path};
+        if let Some(value) = std::env::var_os(STORE_ENV) {
+            return absolute_path(STORE_ENV, value.into()).map(Some);
+        }
+    }
+    if source != ConfigSource::Default {
         return Ok(Some(config.runtime_store_path().to_path_buf()));
     }
 
@@ -228,12 +235,12 @@ pub(crate) fn runtime_store_path_if_available(config: &RiphtConfig) -> io::Resul
 }
 
 pub(crate) fn ripht_home() -> io::Result<Option<PathBuf>> {
-    std::env::var_os("RIPHT_HOME")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::home_dir().map(|home| home.join(".ripht")))
-        .map(path::absolute)
-        .transpose()
+    use ripht_runtime_manifest::cargo_selection::{HOME_ENV, absolute_path};
+
+    match std::env::var_os(HOME_ENV).filter(|value| !value.is_empty()) {
+        Some(value) => absolute_path(HOME_ENV, value.into()).map(Some),
+        None => Ok(std::env::home_dir().map(|home| home.join(".ripht"))),
+    }
 }
 
 fn init_observability(
@@ -308,22 +315,26 @@ pub(crate) fn run_ext(args: ExtArgs, config_file: Option<&Path>) -> Result<(), B
                     None,
                 )?;
             } else {
-                for extension in bundle.metadata().extensions() {
-                    let sources = extension
-                        .sources()
-                        .iter()
-                        .map(ToString::to_string)
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    let version = extension
-                        .version()
-                        .map_or_else(String::new, |version| format!(" {version}"));
-                    println!(
-                        "{} ({sources}) {}{version}",
-                        extension.name(),
-                        extension.origin()
-                    );
-                }
+                crate::write_stdout(|stdout| {
+                    for extension in bundle.metadata().extensions() {
+                        let sources = extension
+                            .sources()
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        let version = extension
+                            .version()
+                            .map_or_else(String::new, |version| format!(" {version}"));
+                        writeln!(
+                            stdout,
+                            "{} ({sources}) {}{version}",
+                            extension.name(),
+                            extension.origin()
+                        )?;
+                    }
+                    Ok(())
+                })?;
             }
             Ok(())
         }
@@ -372,11 +383,13 @@ fn application_problem(path: &Path, error: &io::Error) -> Problem {
 }
 
 pub(crate) fn home_problem(error: &io::Error) -> Problem {
-    Problem::reported(
-        "php_home_unavailable",
-        "Ripht couldn't find your PHP builds. Set RIPHT_HOME to a directory you can use.",
-    )
-    .debug(error)
+    let message = if error.kind() == io::ErrorKind::InvalidInput {
+        error.to_string()
+    } else {
+        "Ripht couldn't find your PHP builds. Set RIPHT_HOME to an absolute directory you can use."
+            .to_owned()
+    };
+    Problem::reported("php_home_unavailable", message).debug(error)
 }
 
 pub(crate) fn bundle_problem(error: &PhpBuildError) -> Problem {
@@ -502,6 +515,10 @@ fn validate_probe_path(path: &str) -> Result<(), Box<Problem>> {
     Ok(())
 }
 
+pub(crate) fn cargo_doctor(args: DoctorArgs) -> Result<(), Box<dyn Error>> {
+    doctor_builds::cargo_doctor(args.manifest_path.as_deref(), args.json)
+}
+
 pub(crate) fn run_doctor(
     args: DoctorArgs,
     config_file: Option<&Path>,
@@ -624,18 +641,24 @@ pub(crate) fn run_doctor(
         let _ = writeln!(io::stderr().lock(), "{}", builds.text());
         return Err(Box::new(problem));
     } else {
-        println!("{}", builds.text());
-        println!("OK. PHP started and the application answered the test request.");
-        if let Ok(ProbeOutcome {
-            cleanup: cleanup @ ProbeCleanup::Delayed(_),
-            ..
-        }) = probe
-        {
-            println!("Warning: {}", cleanup_delay_notice(cleanup));
-        }
-        if enabled("RIPHT_DEBUG") {
-            print_profile(bundle.metadata());
-        }
+        crate::write_stdout(|stdout| {
+            writeln!(stdout, "{}", builds.text())?;
+            writeln!(
+                stdout,
+                "OK. PHP started and the application answered the test request."
+            )?;
+            if let Ok(ProbeOutcome {
+                cleanup: cleanup @ ProbeCleanup::Delayed(_),
+                ..
+            }) = probe
+            {
+                writeln!(stdout, "Warning: {}", cleanup_delay_notice(cleanup))?;
+            }
+            if enabled("RIPHT_DEBUG") {
+                writeln!(stdout, "{}", profile_message(bundle.metadata()))?;
+            }
+            Ok(())
+        })?;
     }
     Ok(())
 }
@@ -1360,10 +1383,6 @@ struct ProbeOutcome {
     cleanup: ProbeCleanup,
 }
 
-fn print_profile(profile: &RuntimeProfileMetadata) {
-    println!("{}", profile_message(profile));
-}
-
 pub(crate) fn profile_message(profile: &RuntimeProfileMetadata) -> String {
     [
         format!(
@@ -1409,7 +1428,9 @@ fn render_composer_check(
     } else if let Some(problem) = problem {
         return Err(Box::new(problem));
     } else {
-        println!("Composer requirements {}", report.summary());
+        crate::write_stdout(|stdout| {
+            writeln!(stdout, "Composer requirements {}", report.summary())
+        })?;
     }
     Ok(())
 }

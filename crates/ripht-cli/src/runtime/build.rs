@@ -45,6 +45,7 @@ pub(crate) fn build(args: BuildArgs, config: Option<&Path>) -> Result<(), Box<dy
         args.options.json,
         args.options.runtime_store.clone(),
         config,
+        false,
     )?;
     session.build_php(args)
 }
@@ -128,7 +129,8 @@ impl Session {
                 Err(problem) => return Err(inputs(*problem)),
             },
         };
-        let selected = crate::handoff::select_php(&self.config).map_err(|error| inputs(*error))?;
+        let selected = crate::handoff::select_php(self.config.as_ref().expect("project session"))
+            .map_err(|error| inputs(*error))?;
         let launcher = env::current_exe().map_err(|error| {
             inputs(Problem::io(
                 "php_executable_missing",

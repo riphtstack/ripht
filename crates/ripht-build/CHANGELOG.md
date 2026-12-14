@@ -13,6 +13,8 @@
 
 ### Fixed
 - The staged PHP worker check uses the PHP linked into the worker binary.
+- `BuildStore::replace_name` can be retried if writing the replacement name
+  fails after the default moves.
 
 ### Removed
 - **Breaking:** `StaticPhpCliPrefixError::InvalidRuntimeContract`. A recipe's

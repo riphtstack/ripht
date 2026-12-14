@@ -94,6 +94,9 @@ pub(crate) struct SetupArgs {
     /// Install Ripht and PHP from an unpacked release.
     #[arg(long, value_name = "DIR")]
     pub(crate) from: Option<PathBuf>,
+    /// Replace the installed build with the same PHP version.
+    #[arg(long, requires = "from")]
+    pub(crate) replace_existing: bool,
     /// Directory that should receive the php command (defaults to ~/.ripht/bin).
     #[arg(long, value_name = "DIR")]
     pub(crate) bin: Option<PathBuf>,

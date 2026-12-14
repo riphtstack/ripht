@@ -234,7 +234,8 @@ fn doctor_json_executes_the_application_probe() {
     fs::create_dir_all(app.join("public")).unwrap();
     fs::write(app.join("public/index.php"), "<?php echo 'ok';").unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_ripht"))
+    let output = support::ripht_command(temp.path())
+        .env_remove("RIPHT_PHP_SAPI_PREFIX")
         .args([
             "doctor",
             "--json",
@@ -306,7 +307,7 @@ fn doctor_reports_cargo_config_and_checks_exact_php_builds() {
     .unwrap();
 
     let doctor = || {
-        ripht_command(temp.path())
+        ripht_command(&app)
             .env_remove("RIPHT_PHP_SAPI_PREFIX")
             .env_remove("RIPHT_PHP_PROJECT")
             .args(["doctor", "--json"])
@@ -461,7 +462,8 @@ fn doctor_uses_custom_document_root_entry_and_accepts_application_error_status()
     fs::create_dir_all(app.join("web")).unwrap();
     fs::write(app.join("web/app.php"), "<?php http_response_code(500);").unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_ripht"))
+    let output = support::ripht_command(temp.path())
+        .env_remove("RIPHT_PHP_SAPI_PREFIX")
         .args([
             "doctor",
             "--json",

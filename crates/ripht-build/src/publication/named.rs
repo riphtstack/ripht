@@ -118,18 +118,19 @@ pub(super) fn replace<E>(
         .join(replacement.as_str())
         .join("prefix");
     require_name_version(name, &prefix)?;
+    let selected = read_selection(root, &writer.directory)?;
+    let follows = selected
+        .is_some_and(|selection| &selection.name == name && &selection.build_id == expected);
+    if follows {
+        // The default reads the generation directly. The old name can still be retried.
+        let mut doc = DocumentMut::new();
+        doc["name"] = value(name.as_str());
+        doc["generation"] = value(replacement.as_str());
+        writer.replace(SELECTION_FILE, &doc.to_string(), || Ok(()))?;
+    }
     names.insert(name.clone(), replacement.clone());
     writer.write_names(&names)?;
-
-    let selected = read_selection(root, &writer.directory)?;
-    if selected.is_none_or(|selection| &selection.name != name || &selection.build_id != expected) {
-        return Ok(false);
-    }
-    let mut doc = DocumentMut::new();
-    doc["name"] = value(name.as_str());
-    doc["generation"] = value(replacement.as_str());
-    writer.replace(SELECTION_FILE, &doc.to_string(), || Ok(()))?;
-    Ok(true)
+    Ok(follows)
 }
 
 pub(super) fn require_concrete_name<E>(name: &BuildName) -> Result<(), BuildStoreError<E>> {

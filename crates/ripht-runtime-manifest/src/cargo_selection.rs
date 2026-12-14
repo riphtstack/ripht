@@ -6,8 +6,9 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use crate::{
-    BuildId, BuildName, NAMES_FILE, RECORD_BYTE_LIMIT, SELECTION_FILE, parse_build_names,
-    parse_build_selection, resolve_build_name,
+    BuildId, BuildName, NAMES_FILE, PHP_PREFIX_ENV, PHP_VERSION_ENV, PrefixSelectionError,
+    RECORD_BYTE_LIMIT, SELECTION_FILE, parse_build_names, parse_build_selection,
+    resolve_build_name,
 };
 use toml_edit::{DocumentMut, Item};
 
@@ -38,6 +39,77 @@ pub struct ManagedPhpPrefix {
     pub build_id: BuildId,
     /// The origin of this choice.
     pub source: CargoPhpSource,
+}
+
+/// Origin of the native PHP prefix checked by Cargo.
+#[derive(Clone, Copy)]
+pub enum CargoPrefixOrigin {
+    /// A prefix provided directly in the environment.
+    Explicit,
+    /// An installed PHP build in a managed store.
+    Managed,
+    /// A legacy PHP version selector or the system fallback paths.
+    Fallback,
+}
+
+/// Explains a native PHP prefix rejection and gives the next step for Cargo users.
+pub fn prefix_diagnostic(
+    error: &PrefixSelectionError,
+    origin: CargoPrefixOrigin,
+    target_os: &str,
+    branch: &str,
+) -> String {
+    let detail = match error {
+        PrefixSelectionError::ExplicitInvalid { prefix, cause }
+        | PrefixSelectionError::SelectedInvalid { prefix, cause, .. }
+        | PrefixSelectionError::FallbackUnverified { prefix, cause } => {
+            format!(
+                "Cargo can't link the PHP build at '{}'.\n{cause}",
+                prefix.display()
+            )
+        }
+        PrefixSelectionError::NoUsableFallback { rejected } => {
+            let mut detail =
+                String::from("Cargo couldn't locate a static PHP build to link against.");
+            for (prefix, cause) in rejected {
+                use std::fmt::Write as _;
+                let _ = write!(detail, "\n- {}: {cause}", prefix.display());
+            }
+            detail
+        }
+        PrefixSelectionError::UnsupportedTarget(target) => {
+            return format!(
+                "RIPHT_STATIC_PHP_TARGET_UNSUPPORTED: static PHP linking supports macOS, Linux, and Windows (MSVC). Cargo selected {target}."
+            );
+        }
+    };
+    let recovery = match (origin, target_os) {
+        (_, "windows") => format!(
+            "Set {PHP_PREFIX_ENV} to a staged Windows PHP prefix for the x86_64-pc-windows-msvc target, then retry Cargo."
+        ),
+        (CargoPrefixOrigin::Explicit, _) => format!(
+            "Correct {PHP_PREFIX_ENV} to point to a supported static PHP prefix, or remove that override to use a build installed by Ripht. Run `ripht doctor --cargo` to check the effective Cargo configuration."
+        ),
+        (CargoPrefixOrigin::Managed, _) => format!(
+            "Run `ripht builds --verify` to check installed builds. Run `ripht use {branch}` to select a supported build for this project. If {BUILD_ENV} selects a build, update that setting as well."
+        ),
+        (CargoPrefixOrigin::Fallback, _) => format!(
+            "Install Ripht from https://github.com/riphtstack/ripht/releases, then retry Cargo. With Ripht installed, run `ripht use {branch} --global` to select PHP and `ripht doctor --cargo` to check it. Clear {PHP_VERSION_ENV} if it still names a legacy prefix."
+        ),
+    };
+    format!("{detail}\n{recovery}")
+}
+
+/// Explains why Cargo couldn't read a managed PHP selection.
+pub fn selection_diagnostic(error: &io::Error, target_os: &str) -> String {
+    if target_os == "windows" {
+        return format!(
+            "{error}\nCheck {BUILD_ENV}, {PROJECT_ENV} and {STORE_ENV}, or set {PHP_PREFIX_ENV} to a staged Windows PHP prefix."
+        );
+    }
+    format!(
+        "{error}\nRun `ripht builds` to list installed PHP builds and `ripht use <version>` to select one. Check {BUILD_ENV}, {PROJECT_ENV} and {STORE_ENV} with `ripht doctor --cargo`."
+    )
 }
 
 /// Reads the managed PHP choice and reports each file it consults.
@@ -185,13 +257,18 @@ fn store_path(
     Ok(root.map(|root| root.join("builds")))
 }
 
-fn absolute_path(variable: &str, path: PathBuf) -> io::Result<PathBuf> {
+/// Checks an environment-supplied path before resolving PHP builds.
+///
+/// # Errors
+/// Returns an error if the path is relative.
+pub fn absolute_path(variable: &str, path: PathBuf) -> io::Result<PathBuf> {
     if path.is_absolute() {
         Ok(path)
     } else {
-        Err(invalid(format!(
-            "{variable} must be an absolute path for Cargo."
-        )))
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{variable} must be an absolute path."),
+        ))
     }
 }
 

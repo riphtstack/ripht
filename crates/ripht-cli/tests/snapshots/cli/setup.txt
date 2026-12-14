@@ -3,8 +3,9 @@ Set up the php command
 Usage: ripht setup [OPTIONS]
 
 Options:
-      --config <PATH>  Configuration file; otherwise discover ripht.toml for this command
-      --from <DIR>     Install Ripht and PHP from an unpacked release
-      --bin <DIR>      Directory that should receive the php command (defaults to ~/.ripht/bin)
-      --json           Emit machine-readable output
-  -h, --help           Print help
+      --config <PATH>     Configuration file; otherwise discover ripht.toml for this command
+      --from <DIR>        Install Ripht and PHP from an unpacked release
+      --replace-existing  Replace the installed build with the same PHP version
+      --bin <DIR>         Directory that should receive the php command (defaults to ~/.ripht/bin)
+      --json              Emit machine-readable output
+  -h, --help              Print help

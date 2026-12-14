@@ -31,7 +31,7 @@ struct SelectedPhp<'a> {
 
 impl Session {
     pub(super) fn check_project_selection(&self) -> Result<(), Box<dyn Error>> {
-        if let Some(file) = project_file(&self.config) {
+        if let Some(file) = self.config.as_ref().and_then(project_file) {
             cargo_project::workspace(&file).map_err(|error| {
                 self.problem(
                     Some("config"),
@@ -110,7 +110,7 @@ impl Session {
         let project = if global {
             None
         } else {
-            project_file(&self.config)
+            self.config.as_ref().and_then(project_file)
         };
         let default = if let Some(file) = project.as_deref() {
             let default = self.read_default()?;
@@ -163,7 +163,7 @@ impl Session {
 
     pub(crate) fn remove(&self, requested: &str) -> Result<(), Box<dyn Error>> {
         let name = self.parse_name(requested)?;
-        let project = project_file(&self.config).map(|file| {
+        let project = self.config.as_ref().and_then(project_file).map(|file| {
             let target = project_target(&file).map_err(|error| self.project_error(&file, error))?;
             let directory = lock_project(&target, false).map_err(|error| self.project_error(&file, error))?;
             let (document, _) = project_document(&target).map_err(|error| self.project_error(&file, error))?;
@@ -227,8 +227,8 @@ impl Session {
 
     fn show_build(&self) -> Result<(), Box<dyn Error>> {
         let default = self.read_default()?;
-        let selected =
-            crate::handoff::select_php(&self.config).map_err(|error| self.problem(None, *error))?;
+        let selected = crate::handoff::select_php(self.config.as_ref().expect("project session"))
+            .map_err(|error| self.problem(None, *error))?;
         let (lease, file, source) = match &selected {
             PhpSelection::Builtin { explicit } => (
                 None,

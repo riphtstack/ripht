@@ -139,13 +139,7 @@ pub(crate) fn select_php(
         return Ok(PhpSelection::Builtin { explicit: true });
     }
     let store = runtime_store_path_if_available(config)
-        .map_err(|error| {
-            Problem::from_os(
-                "php_home_unavailable",
-                "Ripht couldn't open your PHP builds.",
-                &error,
-            )
-        })?
+        .map_err(|error| Box::new(crate::host_commands::home_problem(&error)))?
         .map(open_store)
         .transpose()?;
     PhpSelection::resolve(
@@ -232,7 +226,7 @@ fn application(arguments: &[OsString]) -> Option<Startup> {
             };
             (Some(args.app), overrides, announce)
         }
-        CommandKind::Doctor(args) => {
+        CommandKind::Doctor(args) if !args.cargo => {
             let overrides = args.config_overrides();
             (Some(args.app), overrides, !args.json)
         }

@@ -1,25 +1,27 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use ripht::PhpBuild;
 use ripht::RiphtConfig;
 use ripht::config::{ConfigOverrides, PhpSelection};
 use ripht_runtime_manifest::cargo_selection::{
-    BUILD_ENV, CargoPhpSource, HOME_ENV, PROJECT_ENV, STORE_ENV, managed_php_prefix,
+    BUILD_ENV, CargoPhpSource, CargoPrefixOrigin, HOME_ENV, PROJECT_ENV, STORE_ENV,
+    managed_php_prefix, prefix_diagnostic, selection_diagnostic,
 };
 use ripht_runtime_manifest::{
     BuildId, PHP_PREFIX_ENV, PHP_VERSION_ENV, php_version, prefix_candidates, query_libs,
     select_php_prefix,
 };
 use serde::Serialize;
-use toml_edit::{DocumentMut, Item};
+use toml_edit::DocumentMut;
 
 use super::{resolve_php_config, settings_problem};
 use crate::handoff::{self, Worker};
-use crate::problem::enabled;
+use crate::problem::Problem;
+use crate::{JsonAlreadyRendered, emit_json_response, write_stdout};
 
 #[derive(Debug, Serialize)]
 pub(super) struct DoctorBuilds {
@@ -35,6 +37,10 @@ struct BuildChoice {
     generation: Option<String>,
     source: String,
     error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prefix: Option<PathBuf>,
+    #[serde(skip)]
+    inconclusive: bool,
 }
 
 impl BuildChoice {
@@ -44,6 +50,8 @@ impl BuildChoice {
             generation: id.map(|id| id.as_str().to_owned()),
             source: source.into(),
             error: None,
+            prefix: None,
+            inconclusive: false,
         }
     }
 
@@ -53,12 +61,19 @@ impl BuildChoice {
             generation: None,
             source: source.to_owned(),
             error,
+            prefix: None,
+            inconclusive: false,
         }
     }
 
     fn report(&self) -> String {
         if let Some(version) = &self.php_version {
-            format!("PHP {version} ({})", self.source)
+            match self.prefix.as_deref() {
+                Some(prefix) => {
+                    format!("PHP {version} at '{}' ({})", prefix.display(), self.source)
+                }
+                None => format!("PHP {version} ({})", self.source),
+            }
         } else if let Some(error) = &self.error {
             format!("{} ({error})", self.source)
         } else {
@@ -100,7 +115,7 @@ impl DoctorBuilds {
             serve_id.as_ref(),
             serve_source,
         );
-        let cargo = cargo_choice(config.app_root(), bundle);
+        let cargo = cargo_choice(None, Some(bundle));
         let agreement = if [(&run, &serve), (&cargo, &serve)]
             .into_iter()
             .any(|(left, right)| differs(left, right))
@@ -199,31 +214,130 @@ fn described(
     }
 }
 
-fn cargo_choice(project: &Path, bundle: &PhpBuild) -> BuildChoice {
-    if !project
-        .ancestors()
-        .any(|path| path.join("Cargo.toml").is_file())
-    {
+#[derive(Serialize)]
+struct CargoReport<'a> {
+    invocation_dir: &'a Path,
+    target: &'a str,
+    cargo: BuildChoice,
+}
+
+pub(super) fn cargo_doctor(
+    manifest_path: Option<&Path>,
+    json: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let directory = std::env::current_dir().map_err(|error| {
+        crate::render_problem(
+            json,
+            "doctor",
+            Some("cargo"),
+            Problem::io(
+                "cargo_check_unavailable",
+                "Ripht couldn't read the working directory.",
+                &error,
+            ),
+        )
+    })?;
+    let cargo = cargo_choice(manifest_path, None);
+    let target = host_target();
+    let problem = cargo.php_version.is_none().then(|| {
+        if cargo.inconclusive {
+            let mut command = vec!["cargo".to_owned(), "check".to_owned()];
+            if let Some(path) = manifest_path {
+                command.extend([
+                    "--manifest-path".to_owned(),
+                    path.to_string_lossy().into_owned(),
+                ]);
+            }
+            Problem::reported("cargo_check_inconclusive", cargo.report()).next(command)
+        } else {
+            Problem::reported("cargo_php_unavailable", cargo.report())
+        }
+    });
+    if json {
+        emit_json_response(
+            "doctor",
+            problem.is_none(),
+            Some(CargoReport {
+                invocation_dir: &directory,
+                target: &target,
+                cargo,
+            }),
+            problem.as_ref().map(Problem::json),
+        )?;
+        if problem.is_some() {
+            return Err(Box::new(JsonAlreadyRendered));
+        }
+    } else if let Some(problem) = problem {
+        return Err(Box::new(problem));
+    } else {
+        write_stdout(|stdout| writeln!(stdout, "Cargo ({target}): {}", cargo.report()))?;
+    }
+    Ok(())
+}
+
+fn cargo_choice(manifest_path: Option<&Path>, bundle: Option<&PhpBuild>) -> BuildChoice {
+    let directory = match std::env::current_dir() {
+        Ok(directory) => directory,
+        Err(error) => return inconclusive(&error),
+    };
+    let manifest = match manifest_path {
+        Some(path) => Some(directory.join(path)),
+        None => directory
+            .ancestors()
+            .map(|path| path.join("Cargo.toml"))
+            .find(|path| path.is_file()),
+    };
+    if let Some(path) = manifest {
+        if let Err(error) = fs::File::open(&path).and_then(|file| {
+            if file.metadata()?.is_file() {
+                Ok(())
+            } else {
+                Err(io::Error::other("expected a Cargo manifest file"))
+            }
+        }) {
+            return BuildChoice::unavailable(
+                "Cargo manifest unavailable",
+                Some(format!("{}: {error}", path.display())),
+            );
+        }
+    } else {
         return BuildChoice::unavailable("no Cargo project here", None);
     }
-    match configured_cargo_choice(project, bundle) {
+    let settings = match cargo_settings(&directory) {
+        Ok(settings) => settings,
+        Err(error) => return inconclusive(&error),
+    };
+    match configured_cargo_choice(&directory, bundle, &settings) {
         Ok(choice) => choice,
-        Err(error) => BuildChoice::unavailable(
-            "unavailable",
-            Some(if enabled("RIPHT_DEBUG") {
-                format!("Ripht couldn't determine Cargo's PHP build. {error}")
-            } else {
-                "Ripht couldn't determine Cargo's PHP build. Check the project settings or run cargo check.".to_owned()
-            }),
-        ),
+        Err(error) => BuildChoice::unavailable("Cargo PHP unavailable", Some(error.to_string())),
+    }
+}
+
+fn inconclusive(error: &io::Error) -> BuildChoice {
+    let mut choice = BuildChoice::unavailable("Cargo check inconclusive", Some(error.to_string()));
+    choice.inconclusive = true;
+    choice
+}
+
+fn host_target() -> String {
+    let arch = std::env::consts::ARCH;
+    if cfg!(target_os = "macos") {
+        format!("{arch}-apple-darwin")
+    } else {
+        let environment = if cfg!(target_env = "musl") {
+            "musl"
+        } else {
+            "gnu"
+        };
+        format!("{arch}-unknown-linux-{environment}")
     }
 }
 
 fn configured_cargo_choice(
     project: &Path,
-    bundle: &PhpBuild,
+    bundle: Option<&PhpBuild>,
+    settings: &CargoSettings,
 ) -> Result<BuildChoice, Box<dyn std::error::Error>> {
-    let settings = cargo_settings(project)?;
     let env = |key: &str| {
         settings
             .get(key)
@@ -240,10 +354,16 @@ fn configured_cargo_choice(
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let explicit = env(PHP_PREFIX_ENV).map(PathBuf::from);
     let mut generation = None;
-    let (selected, origin) = if explicit.is_some() {
-        (explicit, source(PHP_PREFIX_ENV))
+    let (selected, origin, prefix_origin) = if explicit.is_some() {
+        (
+            explicit,
+            source(PHP_PREFIX_ENV),
+            CargoPrefixOrigin::Explicit,
+        )
     } else {
-        match managed_php_prefix(home.as_deref(), env, |_| {})? {
+        match managed_php_prefix(home.as_deref(), env, |_| {})
+            .map_err(|error| io::Error::other(selection_diagnostic(&error, std::env::consts::OS)))?
+        {
             Some(selected) => {
                 generation = Some(selected.build_id);
                 let origin = match selected.source {
@@ -260,7 +380,7 @@ fn configured_cargo_choice(
                     }
                     CargoPhpSource::Default => "from your default".into(),
                 };
-                (Some(selected.prefix), origin)
+                (Some(selected.prefix), origin, CargoPrefixOrigin::Managed)
             }
             None => (
                 None,
@@ -269,13 +389,20 @@ fn configured_cargo_choice(
                 } else {
                     "from the system PHP search".into()
                 },
+                CargoPrefixOrigin::Fallback,
             ),
         }
     };
+    if selected.as_deref().is_some_and(Path::is_relative) {
+        return Ok(inconclusive(&io::Error::other(format!(
+            "Set {PHP_PREFIX_ENV} to an absolute path or use Cargo's relative = true setting so Ripht can resolve it."
+        ))));
+    }
     let version = env(PHP_VERSION_ENV);
+    let version = version.as_deref().map(std::ffi::OsStr::to_string_lossy);
     let candidates = prefix_candidates(
         home.as_deref().and_then(Path::to_str),
-        version.as_deref().and_then(|value| value.to_str()),
+        version.as_deref(),
         selected.as_deref(),
     )?;
     let environment = if cfg!(target_env = "gnu") {
@@ -292,11 +419,26 @@ fn configured_cargo_choice(
         &candidates,
         query_libs,
     )
-    .map_err(|error| io::Error::other(format!("{error:?}")))?;
+    .map_err(|error| {
+        let branch = version
+            .as_deref()
+            .filter(|version| ripht_runtime_manifest::PHP_VERSION_SELECTORS.contains(version))
+            .unwrap_or("8.5");
+        io::Error::other(format!(
+            "{origin}\n{}",
+            prefix_diagnostic(&error, prefix_origin, std::env::consts::OS, branch)
+        ))
+    })?;
     let version = php_version(prefix.path())
         .ok_or_else(|| io::Error::other("Cargo's PHP build has no readable version"))?;
     if generation.is_none()
-        && prefix.path().canonicalize()? == bundle.root().join("prefix").canonicalize()?
+        && let Some(bundle) = bundle
+        && let Ok(path) = prefix.path().canonicalize()
+        && bundle
+            .root()
+            .join("prefix")
+            .canonicalize()
+            .is_ok_and(|bundle_prefix| path == bundle_prefix)
     {
         generation = bundle
             .root()
@@ -304,20 +446,31 @@ fn configured_cargo_choice(
             .and_then(|name| name.to_str())
             .and_then(|id| BuildId::parse(id).ok());
     }
-    Ok(BuildChoice::selected(&version, generation.as_ref(), origin))
+    let mut choice = BuildChoice::selected(&version, generation.as_ref(), origin);
+    choice.prefix = Some(prefix.path().to_path_buf());
+    Ok(choice)
 }
 
 type CargoSettings = BTreeMap<&'static str, (OsString, Option<PathBuf>)>;
 
+#[derive(Default)]
+struct CargoEnvSetting {
+    value: Option<(String, PathBuf)>,
+    force: Option<bool>,
+    relative: Option<bool>,
+    table: Option<bool>,
+}
+
 fn cargo_settings(project: &Path) -> io::Result<CargoSettings> {
     let cargo_home = std::env::var_os("CARGO_HOME")
-        .map(PathBuf::from)
+        .map(|path| project.join(path))
         .or_else(|| std::env::home_dir().map(|home| home.join(".cargo")));
     let directories = project
         .ancestors()
         .map(|path| path.join(".cargo"))
         .chain(cargo_home);
-    let mut settings = BTreeMap::new();
+    let mut settings = BTreeMap::<&str, CargoEnvSetting>::new();
+    let mut target = None;
     for directory in directories {
         let legacy = directory.join("config");
         let file = if legacy.try_exists()? {
@@ -330,10 +483,28 @@ fn cargo_settings(project: &Path) -> io::Result<CargoSettings> {
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error),
         };
-        let content: DocumentMut = contents.parse().map_err(io::Error::other)?;
-        let Some(env) = content.get("env").and_then(Item::as_table_like) else {
+        let content: DocumentMut = contents
+            .parse()
+            .map_err(|error| io::Error::other(format!("{}: {error}", file.display())))?;
+        if content.contains_key("include") {
+            return Err(io::Error::other(format!(
+                "{} includes other Cargo configuration files. Run `cargo check` to check that configuration.",
+                file.display()
+            )));
+        }
+        if let Some(value) = content.get("build").and_then(|build| build.get("target")) {
+            let value = value.as_str().ok_or_else(|| io::Error::other("Cargo's build.target uses a target list. Run `cargo check` with the intended target."))?;
+            target.get_or_insert_with(|| value.to_owned());
+        }
+        let Some(env) = content.get("env") else {
             continue;
         };
+        let env = env.as_table_like().ok_or_else(|| {
+            io::Error::other(format!(
+                "Cargo's env setting must be a table in {}.",
+                file.display()
+            ))
+        })?;
         for key in [
             PHP_PREFIX_ENV,
             BUILD_ENV,
@@ -342,42 +513,73 @@ fn cargo_settings(project: &Path) -> io::Result<CargoSettings> {
             STORE_ENV,
             HOME_ENV,
         ] {
-            if settings.contains_key(key) {
-                continue;
-            }
-            let Some(value) = env.get(key) else { continue };
-            if let Some(value) = value.as_str() {
-                let selected = match std::env::var_os(key) {
-                    Some(value) => (value, None),
-                    None => (value.into(), Some(file.clone())),
-                };
-                settings.insert(key, selected);
-                continue;
-            }
-            let table = value.as_table_like().ok_or_else(|| {
-                io::Error::other(format!("Cargo setting {key} has the wrong format"))
-            })?;
-            let force = table.get("force").and_then(Item::as_bool) == Some(true);
-            if let Some(value) = std::env::var_os(key).filter(|_| !force) {
-                settings.insert(key, (value, None));
-                continue;
-            }
-            let value = table
-                .get("value")
-                .and_then(Item::as_str)
-                .ok_or_else(|| io::Error::other(format!("Cargo setting {key} needs a value")))?;
-            let relative = table.get("relative").and_then(Item::as_bool) == Some(true);
-            let value = if relative {
-                directory
-                    .parent()
-                    .unwrap_or(Path::new("."))
-                    .join(value)
-                    .into_os_string()
-            } else {
-                value.into()
+            let Some(item) = env.get(key) else { continue };
+            let setting = settings.entry(key).or_default();
+            let is_table = item.as_table_like().is_some();
+            let invalid = || {
+                io::Error::other(format!(
+                    "Cargo setting {key} has an unsupported format in {}.",
+                    file.display()
+                ))
             };
-            settings.insert(key, (value, Some(file.clone())));
+            if setting.table.is_some_and(|table| table != is_table) {
+                return Err(invalid());
+            }
+            setting.table = Some(is_table);
+            if let Some(table) = item.as_table_like() {
+                if let Some(value) = table.get("value") {
+                    let value = value.as_str().ok_or_else(invalid)?;
+                    setting
+                        .value
+                        .get_or_insert_with(|| (value.to_owned(), file.clone()));
+                }
+                if let Some(force) = table.get("force") {
+                    setting
+                        .force
+                        .get_or_insert(force.as_bool().ok_or_else(invalid)?);
+                }
+                if let Some(relative) = table.get("relative") {
+                    setting
+                        .relative
+                        .get_or_insert(relative.as_bool().ok_or_else(invalid)?);
+                }
+            } else {
+                let value = item.as_str().ok_or_else(invalid)?;
+                setting
+                    .value
+                    .get_or_insert_with(|| (value.to_owned(), file.clone()));
+            }
         }
     }
-    Ok(settings)
+    let target = std::env::var("CARGO_BUILD_TARGET").ok().or(target);
+    if let Some(target) = target
+        && target != host_target()
+    {
+        return Err(io::Error::other(format!(
+            "Cargo is configured for {target}. Run `cargo check` to check that target."
+        )));
+    }
+    settings
+        .into_iter()
+        .map(|(key, setting)| {
+            let (value, file) = setting
+                .value
+                .ok_or_else(|| io::Error::other(format!("Cargo setting {key} needs a value.")))?;
+            let effective = if let Some(value) =
+                std::env::var_os(key).filter(|_| setting.force != Some(true))
+            {
+                (value, None)
+            } else if setting.relative == Some(true) {
+                let value = file
+                    .parent()
+                    .and_then(Path::parent)
+                    .unwrap_or(project)
+                    .join(value);
+                (value.into_os_string(), Some(file))
+            } else {
+                (value.into(), Some(file))
+            };
+            Ok((key, effective))
+        })
+        .collect()
 }

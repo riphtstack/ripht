@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::error::Error;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -23,8 +24,8 @@ use crate::host_commands::{
     home_problem, resolve_php_config, ripht_home, runtime_store_path, settings_problem,
 };
 use crate::problem::{JsonProblem, Problem};
-use crate::runtime_args::{BuildOptions, SetupArgs};
-use crate::{JsonAlreadyRendered, command_error, emit_json_response, render_problem};
+use crate::runtime_args::{BuildOptions, SetupArgs, UseArgs};
+use crate::{JsonAlreadyRendered, command_error, emit_json_response, render_problem, write_stdout};
 
 mod add;
 mod build;
@@ -73,7 +74,7 @@ fn load_bundle(path: &Path) -> Result<(), PhpBuildError> {
 pub(crate) struct Session {
     label: &'static str,
     json: bool,
-    config: RiphtConfig,
+    config: Option<RiphtConfig>,
     store: BuildStore<Validator>,
 }
 
@@ -88,13 +89,45 @@ pub(crate) fn execute(
         options.json,
         options.runtime_store,
         config_file,
+        false,
     )?)?;
+    Ok(ExitCode::SUCCESS)
+}
+
+pub(crate) fn select(
+    args: UseArgs,
+    config_file: Option<&Path>,
+) -> Result<ExitCode, Box<dyn Error>> {
+    if args.global && args.options.runtime_store.is_some() {
+        return Err(render_problem(
+            args.options.json,
+            "use",
+            Some("config"),
+            Problem::reported(
+                "global_runtime_store_conflict",
+                "Remove --runtime-store when using --global. Set RIPHT_HOME to an absolute directory to change where Ripht keeps its global builds.",
+            ),
+        ));
+    }
+    Session::open(
+        "use",
+        args.options.json,
+        args.options.runtime_store,
+        config_file,
+        args.global,
+    )?
+    .use_build(args.name.as_deref(), args.global)?;
     Ok(ExitCode::SUCCESS)
 }
 
 pub(crate) fn setup(args: SetupArgs) -> Result<(), Box<dyn Error>> {
     if let Some(source) = args.from.as_deref() {
-        return setup::install(source, args.bin.as_deref(), args.json);
+        return setup::install(
+            source,
+            args.bin.as_deref(),
+            args.json,
+            args.replace_existing,
+        );
     }
     let directory = match args.bin {
         Some(path) => path,
@@ -198,7 +231,7 @@ fn link_php(json: bool, label: &'static str, directory: &Path) -> Result<(), Box
             None,
         )?;
     } else {
-        println!("{text}");
+        write_stdout(|stdout| writeln!(stdout, "{text}"))?;
     }
     Ok(())
 }
@@ -210,14 +243,25 @@ impl Session {
         json: bool,
         runtime_store: Option<PathBuf>,
         config_file: Option<&Path>,
+        global: bool,
     ) -> Result<Self, Box<dyn Error>> {
         let failed = |problem| render_problem(json, label, Some("config"), problem);
-        let mut overrides = ConfigOverrides::default();
-        overrides.runtime_store = runtime_store;
-        let config = resolve_php_config(Path::new("."), config_file, overrides)
-            .map_err(|error| failed(settings_problem(error.as_ref())))?;
-        let store_path =
-            runtime_store_path(&config).map_err(|error| failed(home_problem(&error)))?;
+        let (config, store_path) = if global {
+            let home = ripht_home()
+                .and_then(|home| {
+                    home.ok_or_else(|| io::Error::other("Cannot find your home directory."))
+                })
+                .map_err(|error| failed(home_problem(&error)))?;
+            (None, home.join("builds"))
+        } else {
+            let mut overrides = ConfigOverrides::default();
+            overrides.runtime_store = runtime_store;
+            let config = resolve_php_config(Path::new("."), config_file, overrides)
+                .map_err(|error| failed(settings_problem(error.as_ref())))?;
+            let store_path =
+                runtime_store_path(&config).map_err(|error| failed(home_problem(&error)))?;
+            (Some(config), store_path)
+        };
         let validator: Validator = load_bundle;
         let store = BuildStore::open(&store_path, validator)
             .map_err(|error| store_failure(json, label, &error))?;
@@ -279,7 +323,7 @@ impl Session {
             };
         }
 
-        println!("{text}");
+        write_stdout(|stdout| writeln!(stdout, "{text}"))?;
 
         match failure {
             Some(message) => Err(Box::new(Problem::reported("verification_failed", message))),

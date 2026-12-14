@@ -10,6 +10,8 @@
   over it. `ripht run` and `php` ignore `[php.ini]`. For an application with a
   Composer autoload, entries too long to hand the processes a worker forks are
   refused before any worker starts.
+- `ripht doctor --cargo` reports the PHP prefix Cargo will link and how to
+  fix a missing or unusable prefix.
 
 ### Changed
 - **Breaking:** `ripht serve` listens on `127.0.0.1:8747` by default instead
@@ -28,6 +30,13 @@
   default moves with it; `ripht setup --json` reports `replaced`.
 - `ripht builds` marks builds made by an older Ripht (`made_by_older_ripht` in
   JSON). A build made by a newer Ripht is refused and never replaced.
+
+### Fixed
+- `ripht use --global` leaves the project's Cargo pin alone. `ripht setup`
+  refreshes an outdated release worker and preserves custom builds unless
+  `--replace-existing` is passed.
+- `ripht ext list` works outside a project and gives a recovery command when
+  the selected build is unusable.
 
 ## [0.4.0-beta.3] - 2026-12-13
 
