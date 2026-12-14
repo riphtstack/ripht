@@ -681,7 +681,9 @@ fn platform(prefix: &Path) -> DynResult<&'static str> {
         target["env"].as_str(),
     ) {
         (Some("macos"), Some("aarch64"), _) => Ok("macos-arm64"),
+        (Some("macos"), Some("x86_64"), _) => Ok("macos-x86_64"),
         (Some("linux"), Some("x86_64"), Some("gnu")) => Ok("linux-glibc-x86_64"),
+        (Some("linux"), Some("aarch64"), Some("gnu")) => Ok("linux-glibc-arm64"),
         _ => Err(io::Error::other(format!(
             "no release platform for the link-plan target {target}"
         ))
@@ -1295,8 +1297,16 @@ mod tests {
                 Some("macos-arm64"),
             ),
             (
+                serde_json::json!({"os": "macos", "arch": "x86_64", "env": ""}),
+                Some("macos-x86_64"),
+            ),
+            (
                 serde_json::json!({"os": "linux", "arch": "x86_64", "env": "gnu"}),
                 Some("linux-glibc-x86_64"),
+            ),
+            (
+                serde_json::json!({"os": "linux", "arch": "aarch64", "env": "gnu"}),
+                Some("linux-glibc-arm64"),
             ),
             (
                 serde_json::json!({"os": "linux", "arch": "x86_64", "env": "musl"}),

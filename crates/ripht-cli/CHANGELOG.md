@@ -2,6 +2,10 @@
 
 ## [0.4.0-beta.4] - Unreleased
 
+### Added
+- Release builds, the installer and `ripht use` downloads for macOS x86_64
+  and Linux glibc arm64.
+
 ### Changed
 - **Breaking:** `ripht serve` listens on `127.0.0.1:8747` by default instead
   of `127.0.0.1:8080`. `[serve] address` in `ripht.toml` overrides it.

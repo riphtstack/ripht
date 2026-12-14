@@ -30,7 +30,7 @@ mkdir deploy && cp target/release/hello-host deploy/ && cp -R hello deploy/
 
 Run the executable from the directory that holds the app, since `App::discover("hello")` resolves against the working directory. The app's source isn't inside the executable; ship them together.
 
-Release builds of Ripht target macOS on Apple Silicon and Linux on x86_64 with glibc. Build the Linux executable on Linux, in CI or a container: a Mac build runs only on macOS.
+Release builds of Ripht target macOS and Linux with glibc, each on arm64 and x86_64. Build each executable on the system and architecture it runs on, in CI or a container: a Mac build runs only on macOS, and an arm64 build only on arm64.
 
 ## Security updates
 

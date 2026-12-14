@@ -138,11 +138,13 @@ impl Session {
         }
         let platform = match (std::env::consts::OS, std::env::consts::ARCH) {
             ("macos", "aarch64") => "macos-arm64",
+            ("macos", "x86_64") => "macos-x86_64",
             ("linux", "x86_64") if cfg!(target_env = "gnu") => "linux-glibc-x86_64",
+            ("linux", "aarch64") if cfg!(target_env = "gnu") => "linux-glibc-arm64",
             _ => return Err(self.error(
                 "unsupported_platform",
                 Some("download"),
-                "Ripht's PHP downloads are available for macOS arm64 and Linux x86_64 with glibc."
+                "Ripht's PHP downloads are available for macOS and for Linux with glibc, on arm64 and x86_64."
                     .to_owned(),
             )),
         };

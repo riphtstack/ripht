@@ -250,7 +250,7 @@ The program is in [Reading PHP source](https://github.com/riphtstack/ripht/blob/
 
 ## Get started
 
-Ripht's release builds run on Apple Silicon macOS and x86_64 Linux with glibc, and building with Ripht needs Rust 1.96 or later.
+Ripht's release builds run on macOS and on Linux with glibc, on arm64 and x86_64, and building with Ripht needs Rust 1.96 or later.
 
 1. Install the `ripht` CLI. Set `tag` to the newest tag on the [releases page](https://github.com/riphtstack/ripht/releases), `v` included, and keep this shell open for step 4. The script downloads PHP 8.5, checks it against `SHA256SUMS`, installs `ripht` and a `php` link in `~/.ripht/bin`, and prints `export PATH=~/.ripht/bin:$PATH`; run that line, and add it to your shell profile to keep it.
 
@@ -312,7 +312,7 @@ The rest, the worker bridge and the build tooling, are in [How Ripht works](http
 
 ## Platform, limits and status
 
-- Release builds: macOS arm64 and Linux x86_64 with glibc. Windows awaits native release verification.
+- Release builds: macOS and Linux with glibc, each on arm64 and x86_64. Windows awaits native release verification.
 - PHP: non-thread-safe builds at or above 8.4.28, 8.5.13 or 8.6.0 on their branch.
 - Not yet: WebSockets, TLS or HTTP/2 on the built-in listener, and reloading Rust code or `php.ini` without a restart. [Limits](https://github.com/riphtstack/ripht/blob/main/docs/limits.md) lists each with what to use instead.
 

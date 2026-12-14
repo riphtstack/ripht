@@ -1,9 +1,7 @@
 #![cfg(all(
     feature = "test-support",
-    any(
-        all(target_os = "macos", target_arch = "aarch64"),
-        all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")
-    )
+    any(target_os = "macos", all(target_os = "linux", target_env = "gnu")),
+    any(target_arch = "aarch64", target_arch = "x86_64")
 ))]
 
 use std::collections::BTreeMap;
@@ -28,10 +26,11 @@ use support::{
 const TAG: &str = concat!("v", env!("CARGO_PKG_VERSION"));
 const EXISTING: &str = "8.4.28";
 const DOWNLOAD: &str = "8.5.13";
-const PLATFORM: &str = if cfg!(target_os = "macos") {
-    "macos-arm64"
-} else {
-    "linux-glibc-x86_64"
+const PLATFORM: &str = match (cfg!(target_os = "macos"), cfg!(target_arch = "aarch64")) {
+    (true, true) => "macos-arm64",
+    (true, false) => "macos-x86_64",
+    (false, true) => "linux-glibc-arm64",
+    (false, false) => "linux-glibc-x86_64",
 };
 
 struct Project {

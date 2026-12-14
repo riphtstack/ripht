@@ -27,14 +27,14 @@ permissions:
 jobs:
   prefix:
     name: ${{ matrix.platform }} PHP ${{ matrix.branch }}
-    runs-on: ${{ matrix.platform == 'macos-arm64' && 'macos-15' || 'ubuntu-22.04' }}
+    runs-on: ${{ fromJSON('{"macos-arm64":"macos-15","macos-x86_64":"macos-15-intel","linux-glibc-x86_64":"ubuntu-22.04","linux-glibc-arm64":"ubuntu-22.04-arm"}')[matrix.platform] }}
     timeout-minutes: 240
     strategy:
       fail-fast: false
       matrix:
         branch: ["8.4", "8.5", "8.6"]
         # macOS minutes count tenfold on a private repository; its prefixes are built locally then.
-        platform: ${{ fromJSON(github.event.repository.private && '["linux-glibc-x86_64"]' || '["macos-arm64", "linux-glibc-x86_64"]') }}
+        platform: ${{ fromJSON(github.event.repository.private && '["linux-glibc-x86_64"]' || '["macos-arm64", "macos-x86_64", "linux-glibc-x86_64", "linux-glibc-arm64"]') }}
     env:
       RECIPE: .github/php-prefix/recipe.${{ matrix.platform }}-${{ matrix.branch }}.json
     steps:

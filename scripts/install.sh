@@ -15,13 +15,18 @@ esac
 
 case "$(uname -s):$(uname -m)" in
     Darwin:arm64) platform=macos-arm64 ;;
-    Linux:x86_64)
+    Darwin:x86_64) platform=macos-x86_64 ;;
+    Linux:x86_64) platform=linux-glibc-x86_64 ;;
+    Linux:aarch64) platform=linux-glibc-arm64 ;;
+    *) fail "The Ripht installer supports macOS, and Linux with glibc, on arm64 and x86_64." ;;
+esac
+case "$platform" in
+    linux-*)
         case "$(getconf GNU_LIBC_VERSION 2>/dev/null || true)" in
-            glibc\ *) platform=linux-glibc-x86_64 ;;
-            *) fail "On Linux, Ripht requires x86_64 and glibc." ;;
+            glibc\ *) ;;
+            *) fail "On Linux, Ripht requires glibc." ;;
         esac
         ;;
-    *) fail "The Ripht installer supports Apple Silicon Macs and x86_64 Linux with glibc." ;;
 esac
 command -v curl >/dev/null 2>&1 || fail "Install curl and run this installer again."
 
