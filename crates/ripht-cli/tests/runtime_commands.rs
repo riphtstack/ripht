@@ -513,12 +513,74 @@ fn builds_reports_an_unreadable_working_directory_as_json() {
     );
 }
 
-#[test]
-fn killing_add_during_its_worker_probe_leaves_installed_builds_unchanged() {
-    let Some(artifact) = std::env::var_os("RIPHT_PHP_SAPI_PREFIX")
+fn staged_prefix_artifact() -> Option<PathBuf> {
+    std::env::var_os("RIPHT_PHP_SAPI_PREFIX")
         .and_then(|prefix| Path::new(&prefix).parent().map(Path::to_path_buf))
         .filter(|artifact| artifact.join("stage.json").is_file())
-    else {
+}
+
+#[test]
+fn add_reports_a_worker_version_mismatch_and_the_rebuild_command() {
+    let Some(artifact) = staged_prefix_artifact() else {
+        println!(
+            "set RIPHT_PHP_SAPI_PREFIX to an artifact's php directory to run the staged worker probe test"
+        );
+        return;
+    };
+    let fixture = Fixture::new();
+    let root = fixture.root.path();
+    let worker = root.join("worker");
+    fs::write(
+        &worker,
+        r#"#!/bin/sh
+test "$RIPHT_PHP_BUILD" = builtin || exit 1
+printf '%s\n' '{"php_version":"0.0.0","sapi":"cli","zts":false,"extensions":[],"zend_extensions":[],"functions":{"mb_ereg":true}}'
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&worker, fs::Permissions::from_mode(0o700)).unwrap();
+    let output = fixture
+        .command(root)
+        .args(["add", "--json"])
+        .arg(&artifact)
+        .arg("--ripht")
+        .arg(worker)
+        .env_remove("RIPHT_DEBUG")
+        .output()
+        .unwrap();
+    let report = json_report(&output, "add", false);
+    let error = &report["error"];
+    assert_eq!(error["code"], "worker_invalid");
+    assert_eq!(error["phase"], "inputs");
+    assert!(
+        error["detail"]
+            .as_str()
+            .unwrap()
+            .contains("found PHP 0.0.0 cli zts=false"),
+        "{error}"
+    );
+    let prefix = std::path::absolute(artifact.join("php")).unwrap();
+    assert_eq!(
+        error["next"],
+        serde_json::json!([
+            "env",
+            format!("RIPHT_PHP_SAPI_PREFIX={}", prefix.display()),
+            "cargo",
+            "build",
+            "--locked",
+            "--release",
+            "-p",
+            "ripht-cli",
+            "--bin",
+            "ripht",
+        ])
+    );
+    assert!(!fixture.store().exists());
+}
+
+#[test]
+fn killing_add_during_its_worker_probe_leaves_installed_builds_unchanged() {
+    let Some(artifact) = staged_prefix_artifact() else {
         println!(
             "set RIPHT_PHP_SAPI_PREFIX to an artifact's php directory to run the staged worker probe test"
         );

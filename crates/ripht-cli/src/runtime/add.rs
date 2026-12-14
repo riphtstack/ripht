@@ -2,28 +2,25 @@ use std::collections::BTreeSet;
 use std::error::Error;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read};
-use std::path::{Component, Path, PathBuf};
+use std::path::{self, Component, Path, PathBuf};
 
 use flate2::read::MultiGzDecoder;
 use ripht::PhpBuild;
-use ripht::advanced::build::RuntimePublicationOutcome;
+use ripht::advanced::build::{RuntimeAssemblyError, RuntimePublicationOutcome};
 use ripht::build::BuildName;
 use ripht::build::BuildTree;
 use tempfile::TempDir;
 
 use super::{Session, StoreError};
 use crate::host_commands::bundle_problem;
-use crate::problem::Problem;
+use crate::problem::{Problem, Source};
 
 impl Session {
     pub(crate) fn add(&self, source: &Path, worker: Option<&Path>) -> Result<(), Box<dyn Error>> {
         if let Some(worker) = worker {
             let tree = BuildTree::from_prefix_artifact(source, worker, &std::env::temp_dir())
                 .map_err(|error| {
-                    self.problem(
-                        Some("inputs"),
-                        Problem::from_library(&error).expect("registered PHP build error"),
-                    )
+                    self.problem(Some("inputs"), staged_build_problem(source, &error))
                 })?;
             let (outcome, name) = self.publish(tree.path(), None)?;
             return self.render_publication(&outcome, &name);
@@ -96,6 +93,35 @@ impl Session {
         }
         Ok((outcome, name))
     }
+}
+
+fn staged_build_problem(artifact: &Path, error: &RuntimeAssemblyError) -> Problem {
+    let RuntimeAssemblyError::WorkerProbe { source, .. } = error else {
+        return Problem::from_library(error).expect("registered PHP build error");
+    };
+    let problem = Problem::reported(
+        error.code(),
+        "The Ripht executable failed the staged PHP check. From the Ripht source checkout, build against the staged PHP prefix and retry with --ripht pointing to the new executable.",
+    )
+    .external(Source::Ripht, source);
+    let Ok(prefix) = path::absolute(artifact.join("php")) else {
+        return problem;
+    };
+    let Some(prefix) = prefix.to_str() else {
+        return problem;
+    };
+    problem.next([
+        "env",
+        &format!("RIPHT_PHP_SAPI_PREFIX={prefix}"),
+        "cargo",
+        "build",
+        "--locked",
+        "--release",
+        "-p",
+        "ripht-cli",
+        "--bin",
+        "ripht",
+    ])
 }
 
 fn runtime_directory(root: &Path) -> PathBuf {

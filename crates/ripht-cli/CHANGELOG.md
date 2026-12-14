@@ -37,6 +37,8 @@
   `--replace-existing` is passed.
 - `ripht ext list` works outside a project and gives a recovery command when
   the selected build is unusable.
+- `ripht add` reports why staged PHP verification failed and, when available,
+  the command to rebuild the worker against the staged prefix.
 
 ## [0.4.0-beta.3] - 2026-12-13
 
