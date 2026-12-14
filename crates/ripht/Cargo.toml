@@ -198,6 +198,18 @@ required-features = ["serve"]
 name = "native_php_function"
 required-features = ["native-functions"]
 
+[[example]]
+name = "php_functions"
+required-features = ["app", "native-functions"]
+
+[[example]]
+name = "engine_ini"
+required-features = ["app", "run"]
+
+[[example]]
+name = "serve_functions"
+required-features = ["serve", "native-functions"]
+
 [package.metadata.docs.rs]
 default-target = "x86_64-unknown-linux-gnu"
 targets = ["aarch64-apple-darwin"]
