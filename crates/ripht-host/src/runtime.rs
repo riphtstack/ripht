@@ -42,7 +42,7 @@ use ripht_php_protocol::{
     DEFAULT_FRAME_LIMIT, HOST_REPLY_FRAME_LIMIT, HOST_REQUEST_FRAME_LIMIT, HostDecision,
     HostRefusal, ProtocolError, TRACE_CONFIGURATION_FRAME_LIMIT, TraceSelectionRefusal,
     WorkerControlAction, WorkerIdentity, WorkerInit, WorkerInputFrame, WorkerReady,
-    WorkerResponseFrame, WorkerRuntimeIdentity, encode_frame_with_limit,
+    WorkerResponseFrame, WorkerRuntimeIdentity, WorkerStartupFailed, encode_frame_with_limit,
 };
 
 /// Concrete command used to spawn an application worker.
@@ -1258,7 +1258,7 @@ impl ChildWorker {
             let mut stdout = child.stdout.take().ok_or(RuntimeError::MissingStdout)?;
 
             write_frame_async(&mut stdin, &WorkerInit::new(slot_id, generation, payload)).await?;
-            let ready: WorkerReady = read_required(&mut stdout).await?;
+            let ready = read_handshake(&mut stdout, identity).await?;
             let identity = ready
                 .validate(slot_id, generation, identity.pid())
                 .map_err(RuntimeError::from_wire_protocol)?;
@@ -1791,6 +1791,9 @@ pub enum RuntimeError {
         /// Fingerprint the worker reported.
         actual: String,
     },
+    /// The worker refused to start and sent its startup error in place of its
+    /// handshake.
+    WorkerStartupFailed(String),
     /// Request exchange exceeded its deadline.
     RequestTimeout,
     /// Request execution was cancelled by its caller or host shutdown.
@@ -1925,6 +1928,11 @@ impl std::fmt::Display for RuntimeError {
                 "worker extension mismatch: expected {:?}, reported {:?}",
                 shortened(expected),
                 shortened(actual)
+            ),
+            Self::WorkerStartupFailed(error) => write!(
+                formatter,
+                "PHP worker failed to start: {}",
+                cut(error, STARTUP_FAILURE_DISPLAY_LEN)
             ),
             Self::RequestTimeout => formatter.write_str("worker request timed out"),
             Self::RequestCancelled => formatter.write_str("worker request was cancelled"),
@@ -2188,9 +2196,17 @@ const FINGERPRINT_DISPLAY_LEN: usize = 128;
 /// A worker chooses the fingerprint it reports, so the message bounds what it
 /// prints. The error still holds the whole string.
 fn shortened(fingerprint: &str) -> std::borrow::Cow<'_, str> {
-    match fingerprint.char_indices().nth(FINGERPRINT_DISPLAY_LEN) {
-        Some((end, _)) => std::borrow::Cow::Owned(format!("{}...", &fingerprint[..end])),
-        None => std::borrow::Cow::Borrowed(fingerprint),
+    cut(fingerprint, FINGERPRINT_DISPLAY_LEN)
+}
+
+/// The most of a worker's startup failure an error prints, in characters.
+const STARTUP_FAILURE_DISPLAY_LEN: usize = 1024;
+
+/// Cuts `text` to `length` characters and marks the cut.
+fn cut(text: &str, length: usize) -> std::borrow::Cow<'_, str> {
+    match text.char_indices().nth(length) {
+        Some((end, _)) => std::borrow::Cow::Owned(format!("{}...", &text[..end])),
+        None => std::borrow::Cow::Borrowed(text),
     }
 }
 
@@ -2251,14 +2267,6 @@ async fn write_encoded_frame<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
-async fn read_required<R: AsyncRead + Unpin, T: DeserializeOwned>(
-    reader: &mut R,
-) -> Result<T, RuntimeError> {
-    let bytes = read_frame_bytes(reader).await?;
-
-    decode_frame(&bytes)
-}
-
 /// Reads one worker response frame and applies the bound a host request has.
 ///
 /// Every frame is bounded by [`DEFAULT_FRAME_LIMIT`] while it is read, before
@@ -2311,6 +2319,23 @@ async fn read_frame_bytes<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Vec<u8
     Ok(bytes)
 }
 
+/// Reads a worker's handshake, or the startup failure the `expected` worker
+/// sent in its place.
+async fn read_handshake<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    expected: WorkerIdentity,
+) -> Result<WorkerReady, RuntimeError> {
+    let bytes = read_frame_bytes(reader).await?;
+    if let Ok(failed) = serde_json::from_slice::<WorkerStartupFailed>(&bytes) {
+        failed
+            .validate(expected.slot_id(), expected.generation(), expected.pid())
+            .map_err(RuntimeError::from_wire_protocol)?;
+        return Err(RuntimeError::WorkerStartupFailed(failed.startup_failure));
+    }
+
+    decode_frame(&bytes)
+}
+
 fn decode_frame<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, RuntimeError> {
     serde_json::from_slice(bytes)
         .map_err(ProtocolError::from)
@@ -2320,6 +2345,12 @@ fn decode_frame<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, RuntimeError> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    async fn read_required<R: AsyncRead + Unpin, T: DeserializeOwned>(
+        reader: &mut R,
+    ) -> Result<T, RuntimeError> {
+        decode_frame(&read_frame_bytes(reader).await?)
+    }
 
     const FD_CLOEXEC: std::ffi::c_int = 1;
     const F_GETFD: std::ffi::c_int = 1;
@@ -3401,6 +3432,79 @@ mod tests {
             !worker.is_descendant_read_due(),
             "a dead worker is never worth another census"
         );
+    }
+
+    fn startup_failure(pid: u32, startup_failure: String) -> Vec<u8> {
+        let mut frame = Vec::new();
+        ripht_php_protocol::write_frame(
+            &mut frame,
+            &WorkerStartupFailed {
+                protocol: ripht_php_protocol::PROTOCOL_VERSION,
+                identity: WorkerIdentity::new(
+                    0,
+                    NonZeroU64::MIN,
+                    NonZeroU32::new(pid).expect("pid"),
+                ),
+                startup_failure,
+            },
+        )
+        .expect("startup failure frame");
+        frame
+    }
+
+    #[tokio::test]
+    async fn a_startup_failure_sent_for_the_handshake_names_the_worker_error() {
+        let expected = WorkerIdentity::new(0, NonZeroU64::MIN, NonZeroU32::new(42).expect("pid"));
+        let frame = startup_failure(
+            42,
+            "PHP does not know the INI directive \"memory_limt\"".into(),
+        );
+
+        let error = read_handshake(&mut frame.as_slice(), expected)
+            .await
+            .expect_err("a startup failure is not a handshake");
+
+        assert!(
+            matches!(&error, RuntimeError::WorkerStartupFailed(text) if text.contains("memory_limt")),
+            "{error:?}"
+        );
+        assert_eq!(
+            error.to_string(),
+            "PHP worker failed to start: PHP does not know the INI directive \"memory_limt\""
+        );
+    }
+
+    #[tokio::test]
+    async fn a_startup_failure_from_another_process_is_a_protocol_error() {
+        let expected = WorkerIdentity::new(0, NonZeroU64::MIN, NonZeroU32::new(42).expect("pid"));
+        let frame = startup_failure(7, "refused".into());
+
+        let error = read_handshake(&mut frame.as_slice(), expected)
+            .await
+            .expect_err("another process's failure");
+
+        assert!(
+            matches!(
+                error,
+                RuntimeError::Protocol(ProtocolError::WorkerIdentity { .. })
+            ),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn a_long_startup_failure_prints_bounded_and_keeps_the_whole_text() {
+        let text = "x".repeat(STARTUP_FAILURE_DISPLAY_LEN + 10);
+        let error = RuntimeError::WorkerStartupFailed(text.clone());
+
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "PHP worker failed to start: {}...",
+                "x".repeat(STARTUP_FAILURE_DISPLAY_LEN)
+            )
+        );
+        assert!(matches!(&error, RuntimeError::WorkerStartupFailed(kept) if *kept == text));
     }
 
     #[test]

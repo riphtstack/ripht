@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.4.0-beta.4] - Unreleased
+
+### Changed
+- **Breaking:** worker protocol version 9. A bootstrap that fails sends
+  `WorkerStartupFailed` with its error before `PhpWorker::serve` returns it.
+
 ## [0.4.0-beta.3] - 2026-12-13
 
 Initial release of `ripht-php-worker`, the private bridge between a host and

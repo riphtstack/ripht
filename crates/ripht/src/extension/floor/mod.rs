@@ -72,6 +72,13 @@ use duplex::DuplexEndpoints;
 use offload::OffloadPool;
 use reactor::Reactor;
 
+/// Whether `config`'s INI entries and identity strings fit what a fork child
+/// is handed.
+#[cfg(all(feature = "serve", any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn fork_ini_fits(config: &ripht_php_sapi::SapiConfig) -> bool {
+    fork::InheritedIni::of(config).fits()
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct ProcessFacts {
     fork: fork::ForkState,

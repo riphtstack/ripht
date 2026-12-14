@@ -9,7 +9,7 @@ use std::num::NonZeroU32;
 use std::path::{Component, Path, PathBuf};
 
 use thiserror::Error;
-use toml_edit::{Document, Item, Table, Value};
+use toml_edit::{Document, Item, Key, Table, TableLike, Value};
 
 mod selection;
 
@@ -197,6 +197,8 @@ pub struct ConfigOverrides {
     pub trace_include: Option<Vec<String>>,
     /// Ordered function patterns excluded from request traces.
     pub trace_exclude: Option<Vec<String>>,
+    /// Engine-start INI entries, each replacing an entry for the same directive.
+    pub php_ini: Vec<(String, String)>,
 }
 
 impl fmt::Debug for ConfigOverrides {
@@ -211,6 +213,7 @@ impl fmt::Debug for ConfigOverrides {
             .field("workers", &self.workers.is_some())
             .field("trace_include", &self.trace_include.is_some())
             .field("trace_exclude", &self.trace_exclude.is_some())
+            .field("php_ini", &!self.php_ini.is_empty())
             .finish()
     }
 }
@@ -282,6 +285,20 @@ pub enum ConfigError {
     /// Both script representations were set in one explicit layer.
     #[error("front controller and entry script cannot be set in the same layer")]
     ConflictingScripts,
+    /// A `[php.ini]` value is not a TOML string.
+    #[error(
+        "configuration file {file:?}: [php.ini] {directive} must be a string at {location:?}; write {quoted}"
+    )]
+    PhpIniNotString {
+        /// Configuration file being parsed.
+        file: PathBuf,
+        /// Position of the value.
+        location: Option<SourceLocation>,
+        /// The INI directive.
+        directive: String,
+        /// The entry written with its value quoted.
+        quoted: String,
+    },
     /// An absolute or non-UTF-8 runtime path cannot be serialized portably.
     #[error("configuration setting {key:?} cannot be serialized portably")]
     NotPortable {
@@ -303,6 +320,7 @@ impl ConfigError {
         "config_front_controller_outside_public",
         "config_scripts_conflict",
         "config_path_not_portable",
+        "config_php_ini_not_string",
     ];
 
     /// Returns the stable code used by Ripht diagnostics.
@@ -318,6 +336,7 @@ impl ConfigError {
             Self::FrontControllerOutsidePublic { .. } => "config_front_controller_outside_public",
             Self::ConflictingScripts => "config_scripts_conflict",
             Self::NotPortable { .. } => "config_path_not_portable",
+            Self::PhpIniNotString { .. } => "config_php_ini_not_string",
         }
     }
 }
@@ -345,6 +364,7 @@ pub struct RiphtConfig {
     workers: Setting<NonZeroU32>,
     trace_include: Setting<Vec<String>>,
     trace_exclude: Setting<Vec<String>>,
+    php_ini: Vec<(String, Setting<String>)>,
 }
 
 impl fmt::Debug for RiphtConfig {
@@ -359,6 +379,14 @@ impl fmt::Debug for RiphtConfig {
             .field("workers", &self.workers.origin)
             .field("trace_include", &self.trace_include.origin)
             .field("trace_exclude", &self.trace_exclude.origin)
+            .field(
+                "php_ini",
+                &self
+                    .php_ini
+                    .iter()
+                    .map(|(name, setting)| (name, &setting.origin))
+                    .collect::<Vec<_>>(),
+            )
             .finish()
     }
 }
@@ -422,6 +450,36 @@ impl RiphtConfig {
         &self.trace_exclude.value
     }
 
+    /// Returns the engine-start INI entries as directive, value and origin, in
+    /// the order each directive was first set.
+    ///
+    /// PHP reads them before it starts, after `php.ini`, `PHPRC` and
+    /// `PHP_INI_SCAN_DIR`, so they win over all three. A directive set in
+    /// `[php.ini]` is replaced by a Rust entry ([`ConfigBuilder::overrides`] or
+    /// [`with_php_ini`](Self::with_php_ini)), and both by a command-line entry
+    /// ([`ConfigBuilder::cli`]).
+    pub fn php_ini(&self) -> impl Iterator<Item = (&str, &str, &ConfigOrigin)> {
+        self.php_ini
+            .iter()
+            .map(|(name, setting)| (name.as_str(), setting.value.as_str(), &setting.origin))
+    }
+
+    /// Sets an engine-start INI entry as a Rust override: it replaces a
+    /// `[php.ini]` or earlier Rust entry for the same directive, and a
+    /// command-line entry keeps winning over it.
+    #[must_use]
+    pub fn with_php_ini(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        let name = name.into();
+        let site = ConfigSourceSite::new(ConfigSource::Builder);
+        match self.php_ini.iter_mut().find(|(known, _)| *known == name) {
+            Some((_, setting)) if setting.origin.winner.source == ConfigSource::Cli => {
+                setting.origin.overridden.push(site);
+            }
+            _ => set_php_ini(&mut self.php_ini, name, value.into(), site),
+        }
+        self
+    }
+
     /// Returns the winning source and overridden-source history for one setting.
     pub fn origin(&self, key: ConfigKey) -> &ConfigOrigin {
         match key {
@@ -460,6 +518,16 @@ impl RiphtConfig {
                 "\n[php]\nbuild = {}\n",
                 Value::from(build.as_str())
             ));
+        }
+        if !self.php_ini.is_empty() {
+            config.push_str("\n[php.ini]\n");
+            for (name, setting) in &self.php_ini {
+                config.push_str(&format!(
+                    "{} = {}\n",
+                    Key::new(name.as_str()),
+                    Value::from(setting.value.as_str())
+                ));
+            }
         }
         Ok(config)
     }
@@ -540,7 +608,7 @@ impl ConfigBuilder {
         self.build_config(true)
     }
 
-    fn build_config(self, php_selection_only: bool) -> Result<RiphtConfig, ConfigError> {
+    fn build_config(mut self, php_selection_only: bool) -> Result<RiphtConfig, ConfigError> {
         let invocation_dir = resolve_directory(&self.invocation_dir, ConfigDirectory::Invocation)?;
         let app_path = resolve_from(&invocation_dir, &self.app_root);
         let app_root = if app_path == invocation_dir {
@@ -565,8 +633,11 @@ impl ConfigBuilder {
         }
 
         settings.apply_environment(self.environment)?;
+        let cli_php_ini = std::mem::take(&mut self.cli.php_ini);
         settings.apply_overrides(self.cli, ConfigSource::Cli)?;
         settings.apply_overrides(self.builder, ConfigSource::Builder)?;
+        // `-d` wins over Rust entries, as php-cli puts it over php.ini.
+        settings.apply_php_ini(cli_php_ini, ConfigSource::Cli);
         settings.validate_paths()?;
 
         let runtime_store_path = if settings.runtime_store.value.is_absolute() {
@@ -595,6 +666,7 @@ impl ConfigBuilder {
             workers: settings.workers,
             trace_include: settings.trace_include,
             trace_exclude: settings.trace_exclude,
+            php_ini: settings.php_ini,
         })
     }
 }
@@ -608,6 +680,7 @@ struct Settings {
     workers: Setting<NonZeroU32>,
     trace_include: Setting<Vec<String>>,
     trace_exclude: Setting<Vec<String>>,
+    php_ini: Vec<(String, Setting<String>)>,
 }
 
 impl Default for Settings {
@@ -621,6 +694,7 @@ impl Default for Settings {
             workers: Setting::new(NonZeroU32::MIN),
             trace_include: Setting::new(Vec::new()),
             trace_exclude: Setting::new(Vec::new()),
+            php_ini: Vec::new(),
         }
     }
 }
@@ -638,6 +712,9 @@ impl Settings {
                 FileValue::Workers(value) => self.set_workers(value, site)?,
                 FileValue::TraceInclude(value) => self.set_trace_include(value, site)?,
                 FileValue::TraceExclude(value) => self.set_trace_exclude(value, site)?,
+                FileValue::PhpIni { name, value } => {
+                    set_php_ini(&mut self.php_ini, name, value, site)
+                }
             }
         }
 
@@ -725,8 +802,20 @@ impl Settings {
         if let Some(value) = overrides.trace_exclude {
             self.set_trace_exclude(value, site)?;
         }
+        self.apply_php_ini(overrides.php_ini, source);
 
         Ok(())
+    }
+
+    fn apply_php_ini(&mut self, entries: Vec<(String, String)>, source: ConfigSource) {
+        for (name, value) in entries {
+            set_php_ini(
+                &mut self.php_ini,
+                name,
+                value,
+                ConfigSourceSite::new(source),
+            );
+        }
     }
 
     fn set_public(&mut self, value: PathBuf, site: ConfigSourceSite) -> Result<(), ConfigError> {
@@ -839,6 +928,28 @@ enum FileValue {
     Workers(u32),
     TraceInclude(Vec<String>),
     TraceExclude(Vec<String>),
+    PhpIni { name: String, value: String },
+}
+
+fn set_php_ini(
+    entries: &mut Vec<(String, Setting<String>)>,
+    name: String,
+    value: String,
+    site: ConfigSourceSite,
+) {
+    match entries.iter_mut().find(|(known, _)| *known == name) {
+        Some((_, setting)) => setting.replace(value, site),
+        None => entries.push((
+            name,
+            Setting {
+                value,
+                origin: ConfigOrigin {
+                    winner: site,
+                    overridden: Vec::new(),
+                },
+            },
+        )),
+    }
 }
 
 fn parse_file(
@@ -866,7 +977,14 @@ fn parse_file(
             file: path.to_path_buf(),
             location: item.span().map(|span| locate(contents, span.start)),
         })?;
-        parse_section(section, table, contents, path, &mut settings)?;
+        parse_section(
+            section,
+            table,
+            contents,
+            path,
+            php_selection_only,
+            &mut settings,
+        )?;
     }
 
     Ok(settings)
@@ -877,6 +995,7 @@ fn parse_section(
     table: &Table,
     contents: &str,
     path: &Path,
+    php_selection_only: bool,
     settings: &mut Vec<FileSetting>,
 ) -> Result<(), ConfigError> {
     for (name, item) in table.iter() {
@@ -890,6 +1009,18 @@ fn parse_section(
                 location,
             })?;
             parse_trace_section(trace, contents, path, settings)?;
+            continue;
+        }
+        if section == "php" && name == "ini" {
+            let ini = item
+                .as_table_like()
+                .ok_or_else(|| ConfigError::InvalidSection {
+                    file: path.to_path_buf(),
+                    location,
+                })?;
+            if !php_selection_only {
+                parse_php_ini_table(ini, &[], contents, path, settings)?;
+            }
             continue;
         }
 
@@ -969,6 +1100,55 @@ fn parse_trace_section(
             _ => unreachable!("trace table accepts only trace pattern keys"),
         };
         settings.push(FileSetting { value, location });
+    }
+
+    Ok(())
+}
+
+/// Reads `[php.ini]`, naming a nested table's entries by their dotted path, as
+/// `opcache.enable = "1"` nests `enable` under `opcache` in TOML.
+fn parse_php_ini_table(
+    table: &dyn TableLike,
+    parents: &[&str],
+    contents: &str,
+    path: &Path,
+    settings: &mut Vec<FileSetting>,
+) -> Result<(), ConfigError> {
+    for (name, item) in table.iter() {
+        let segments = [parents, &[name]].concat();
+        if let Some(nested) = item.as_table_like() {
+            parse_php_ini_table(nested, &segments, contents, path, settings)?;
+            continue;
+        }
+        let location = item
+            .span()
+            .or_else(|| table.get_key_value(name).and_then(|(key, _)| key.span()))
+            .map(|span| locate(contents, span.start));
+        let directive = segments.join(".");
+        let Some(value) = item.as_str() else {
+            let written = item.as_value().map_or_else(
+                || item.to_string(),
+                |value| value.clone().decorated("", "").to_string(),
+            );
+            let key = segments
+                .iter()
+                .map(|segment| Key::new(*segment).to_string())
+                .collect::<Vec<_>>()
+                .join(".");
+            return Err(ConfigError::PhpIniNotString {
+                file: path.to_path_buf(),
+                location,
+                directive,
+                quoted: format!("{key} = {}", Value::from(written.trim())),
+            });
+        };
+        settings.push(FileSetting {
+            value: FileValue::PhpIni {
+                name: directive,
+                value: value.to_owned(),
+            },
+            location,
+        });
     }
 
     Ok(())

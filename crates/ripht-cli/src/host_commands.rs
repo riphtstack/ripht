@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use ripht::advanced::build::BuildStoreError;
 use ripht::advanced::extension::SignalStop;
+use ripht::advanced::runtime::RuntimeError;
 use ripht::advanced::serve::ServeBuilder;
 use ripht::advanced::serve::{
     HostRouterConfig, PoolConfig, ResolverConfig, RestartPolicy, ServePlan, ServeRequest,
@@ -170,6 +171,7 @@ impl ServeArgs {
         overrides.trace_include = (!self.trace.is_empty()).then(|| self.trace.clone());
         overrides.trace_exclude =
             (!self.trace_exclude.is_empty()).then(|| self.trace_exclude.clone());
+        overrides.php_ini = self.define.clone();
         overrides
     }
 }
@@ -538,6 +540,8 @@ pub(crate) fn run_doctor(
     let probe = probe_application(
         &app,
         &bundle,
+        worker,
+        &config,
         &resolver_config,
         extensions,
         args.probe_path.as_str(),
@@ -704,6 +708,7 @@ fn run_serve(
     let mut server = application_server(
         &app,
         &bundle,
+        &config,
         resolver_config,
         host_pool_config(workers).map_err(|error| {
             Problem::with_debug(
@@ -716,6 +721,7 @@ fn run_serve(
     )
     .bind(address)
     .drain_workers_on_signal();
+    check_fork_ini(&app, &server, worker, bundle.metadata().php_version())?;
     let traced = !config.trace_includes().is_empty() || !config.trace_excludes().is_empty();
     server = server.function_tracing(traced);
     if traced {
@@ -863,7 +869,8 @@ fn run_serve(
 }
 
 /// The server `ripht serve` runs and `ripht doctor` probes: the application
-/// directory with its own resolver, served by the runtime bundle's worker.
+/// directory with its own resolver and INI entries, served by the runtime
+/// bundle's worker.
 ///
 /// The worker must link exactly `extensions`, the set this binary entered its
 /// engine process with, so a bundle whose worker is this binary is the one that
@@ -872,17 +879,40 @@ fn run_serve(
 fn application_server(
     app: &Path,
     bundle: &PhpBuild,
+    config: &RiphtConfig,
     resolver: ResolverConfig,
     pool: PoolConfig,
     extensions: &RegisteredExtensions,
 ) -> ServeBuilder {
     serve_directory(app, bundle.clone())
+        .php_ini(config)
         .pool(pool)
         .extensions(extensions)
         .resolver(resolver)
         .router(HostRouterConfig::new(
             NonZeroUsize::new(REQUEST_BODY_LIMIT).expect("nonzero body limit"),
         ))
+}
+
+/// Refuses INI entries the worker could not hand the children its PHP forks,
+/// for an application whose Composer autoload boots them.
+fn check_fork_ini(
+    app: &Path,
+    server: &ServeBuilder,
+    worker: Option<&Worker>,
+    selected: &str,
+) -> Result<(), Box<Problem>> {
+    if crate::run::directory_fork_boot(app).is_none() {
+        return Ok(());
+    }
+    match server.fork_ini_fits(worker.map(Worker::php)) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(Box::new(Problem::reported(
+            "serve_php_ini_too_long",
+            "The [php.ini] entries are too long: a PHP worker hands them to the processes it forks, and with its own settings they must fit in 2,048 bytes.",
+        ))),
+        Err(error) => Err(Box::new(serve_problem(&error, selected))),
+    }
 }
 
 fn host_pool_config(workers: NonZeroU32) -> Result<PoolConfig, Box<dyn Error>> {
@@ -898,6 +928,8 @@ fn host_pool_config(workers: NonZeroU32) -> Result<PoolConfig, Box<dyn Error>> {
 fn probe_application(
     app: &Path,
     bundle: &PhpBuild,
+    worker: Option<&Worker>,
+    app_config: &RiphtConfig,
     resolver_config: &ResolverConfig,
     extensions: &RegisteredExtensions,
     probe_path: &str,
@@ -927,8 +959,17 @@ fn probe_application(
         )
         .debug(error)
     })?;
-    let server = application_server(app, bundle, resolver_config.clone(), config, extensions)
-        .bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)));
+    let server = application_server(
+        app,
+        bundle,
+        app_config,
+        resolver_config.clone(),
+        config,
+        extensions,
+    )
+    .bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)));
+    check_fork_ini(app, &server, worker, bundle.metadata().php_version())
+        .map_err(|problem| ProbeFailure::new(ProbePhase::WorkerCommand, problem.to_string()))?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -999,6 +1040,27 @@ fn serve_problem(error: &ServeError, selected: &str) -> Problem {
             "Ripht couldn't start or keep the web server running."
         };
         return Problem::io("serve_start_failed", message, source).debug(error);
+    }
+    if let Some(startup) =
+        std::iter::successors(error.source(), |error| (*error).source()).find(|error| {
+            matches!(
+                error.downcast_ref::<RuntimeError>(),
+                Some(RuntimeError::WorkerStartupFailed(_))
+            )
+        })
+    {
+        return Problem::reported("serve_worker_failed", format!("{startup}.")).debug(error);
+    }
+    if error.kind() == ServeErrorKind::WorkerNotReady {
+        let branch = ripht_runtime_manifest::PhpRelease::parse(selected)
+            .map_or_else(|| selected.to_owned(), |release| release.branch());
+        return Problem::reported(
+            "serve_worker_not_ready",
+            format!(
+                "A PHP worker ended before it was ready. If its PHP build was made by an earlier Ripht, replace it with `ripht use {branch}` or rebuild it with `ripht build`."
+            ),
+        )
+        .debug(error);
     }
     let (code, message) = match error.kind() {
         ServeErrorKind::Application => (

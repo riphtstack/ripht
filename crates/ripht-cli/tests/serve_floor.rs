@@ -29,7 +29,8 @@ use std::time::{Duration, Instant};
 use ripht::advanced::build::PHP_SECURITY_FLOOR;
 use ripht::execution::PHP_VERSION;
 use ripht_php_protocol::{
-    WORKER_APPLICATION_STDOUT_FD, WORKER_ENV, WORKER_TOKEN, WorkerInit, write_frame,
+    WORKER_APPLICATION_STDOUT_FD, WORKER_ENV, WORKER_TOKEN, WorkerInit, WorkerStartupFailed,
+    read_frame, write_frame,
 };
 use serde_json::Value;
 
@@ -71,6 +72,12 @@ if (($_GET['case'] ?? '') === 'fork') {
 
 if (($_GET['case'] ?? '') === 'child') {
     require __DIR__ . '/child_report.php';
+
+    return;
+}
+
+if (($_GET['case'] ?? '') === 'ini') {
+    echo ini_get('memory_limit'), '|', ini_get('max_input_vars');
 
     return;
 }
@@ -783,6 +790,104 @@ fn serve_request_children_are_not_workers() {
     server.stop();
 }
 
+/// The application's `[php.ini]` reaches the worker's engine, and a `-d` on the
+/// command line wins over it.
+#[test]
+fn serve_starts_workers_with_php_ini_and_defines_win() {
+    let fixture = Fixture::new();
+
+    fs::write(
+        fixture.app.join("ripht.toml"),
+        "[php.ini]\nmemory_limit = \"64M\"\nmax_input_vars = \"3000\"\n",
+    )
+    .expect("write ripht.toml");
+
+    let server = Server::start(&fixture);
+    assert_eq!(server.get("/?case=ini"), (200, b"64M|3000".to_vec()));
+    server.stop();
+
+    let server = Server::start_with(&fixture, &["--dev", "-d", "memory_limit=96M"]);
+    assert_eq!(server.get("/?case=ini"), (200, b"96M|3000".to_vec()));
+    server.stop();
+
+    let output = finish_bounded(
+        fixture
+            .ripht(
+                "serve",
+                &[
+                    "--log-format",
+                    "json",
+                    "--addr",
+                    "127.0.0.1:0",
+                    "-d",
+                    "memory_limt=1G",
+                ],
+            )
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("ripht serve starts"),
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert!(!output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains(r#"PHP does not know the INI directive \"memory_limt\" from command line"#),
+        "{stderr}"
+    );
+}
+
+/// An application with a Composer autoload has workers whose PHP forks children
+/// through `ripht_process_run`, and those are handed the INI entries: entries
+/// too long for that are refused before any worker starts, by `ripht serve`
+/// and by `ripht doctor`.
+#[test]
+fn serve_and_doctor_refuse_php_ini_too_long_for_a_forking_worker() {
+    let fixture = Fixture::new();
+
+    fs::write(
+        fixture.app.join("ripht.toml"),
+        format!(
+            "[php.ini]\nerror_prepend_string = \"{}\"\n",
+            "x".repeat(2100)
+        ),
+    )
+    .expect("write ripht.toml");
+
+    for (command, flags) in [
+        (
+            "serve",
+            vec!["--log-format", "json", "--addr", "127.0.0.1:0"],
+        ),
+        ("doctor", vec!["--json"]),
+    ] {
+        let started = Instant::now();
+        let output = finish_bounded(
+            fixture
+                .ripht(command, &flags)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("ripht starts"),
+        );
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        assert!(!output.status.success(), "{command}: {text}");
+        assert!(
+            text.contains("[php.ini]") && text.contains("2,048 bytes"),
+            "{command}: {text}"
+        );
+        assert!(
+            started.elapsed() < WORKER_STARTUP_TIMEOUT,
+            "{command} waited out a worker start"
+        );
+    }
+}
+
 /// `ripht doctor` starts the same `ripht` worker and its application probe passes.
 #[test]
 fn doctor_probes_a_ripht_worker() {
@@ -878,7 +983,8 @@ fn doctor_refuses_a_bundle_recording_another_php() {
 }
 
 /// A `ripht` worker started from a runtime bundle that records another PHP
-/// release refuses it before announcing readiness, naming both releases.
+/// release refuses it before announcing readiness, naming both releases on
+/// stderr and in the startup failure it sends the host.
 #[test]
 fn a_worker_refuses_a_bundle_recording_another_php() {
     let recorded = another_php();
@@ -919,7 +1025,7 @@ fn a_worker_refuses_a_bundle_recording_another_php() {
         &WorkerInit::new(
             0,
             NonZeroU64::MIN,
-            serde_json::json!({ "runtime_root": generation }),
+            serde_json::json!({ "runtime_root": generation, "php_ini": [] }),
         ),
     )
     .expect("send the init frame");
@@ -932,9 +1038,18 @@ fn a_worker_refuses_a_bundle_recording_another_php() {
         !output.status.success(),
         "the worker served; stderr:\n{stderr}"
     );
-    assert!(output.stdout.is_empty(), "the worker announced readiness");
     assert!(
         stderr.contains(recorded) && stderr.contains(PHP_VERSION),
         "stderr:\n{stderr}"
+    );
+
+    let failed: WorkerStartupFailed = read_frame(&mut output.stdout.as_slice())
+        .expect("a startup failure, not a ready frame")
+        .expect("one frame");
+
+    assert!(
+        failed.startup_failure.contains(recorded) && failed.startup_failure.contains(PHP_VERSION),
+        "{}",
+        failed.startup_failure
     );
 }

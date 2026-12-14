@@ -472,7 +472,8 @@ async fn reports_an_occupied_port_as_a_host_failure(
 }
 
 /// A worker whose extension registers a native named `strlen` fails its
-/// bootstrap, and the host reports that as a startup failure.
+/// bootstrap, and the host reports that as a startup failure carrying the
+/// worker's error.
 ///
 /// The worker binary is this executable, and the application environment
 /// selects the colliding extension set. PHP refuses the additional-function
@@ -517,7 +518,11 @@ async fn fails_startup_when_a_worker_native_collides_with_a_php_function(
 
     println!("engine_extension_serve: colliding worker start failed after {elapsed:?}: {error}");
 
-    assert_eq!(error.kind(), ServeErrorKind::Host, "{error}");
+    assert_eq!(error.kind(), ServeErrorKind::WorkerNotReady, "{error}");
+    assert!(
+        error.to_string().contains(r#"native function "strlen""#),
+        "{error}"
+    );
     assert!(source_of::<RouteMountError>(&error).is_none());
 
     let worker_said = within(

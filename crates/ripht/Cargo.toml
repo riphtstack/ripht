@@ -222,6 +222,12 @@ harness = false
 required-features = ["serve"]
 
 [[test]]
+name = "app_php_ini"
+path = "tests/app_php_ini.rs"
+harness = false
+required-features = ["serve", "native-functions"]
+
+[[test]]
 name = "linked_server"
 path = "tests/linked_server.rs"
 harness = false

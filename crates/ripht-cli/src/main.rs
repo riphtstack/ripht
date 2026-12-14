@@ -198,6 +198,9 @@ struct ServeArgs {
     /// Function pattern to exclude from request traces; repeat for more patterns.
     #[arg(long = "trace-exclude", value_name = "PATTERN")]
     trace_exclude: Vec<String>,
+    /// PHP INI entry the workers start with, over [php.ini]; repeat for more.
+    #[arg(short = 'd', long = "define", value_name = "NAME[=VALUE]", value_parser = php_ini_define)]
+    define: Vec<(String, String)>,
     /// Include Composer require-dev platform requirements.
     #[arg(long)]
     dev: bool,
@@ -210,6 +213,15 @@ struct ServeArgs {
     /// Tracing filter directive, overriding `RUST_LOG` when provided.
     #[arg(long, value_name = "DIRECTIVE")]
     log_level: Option<String>,
+}
+
+/// One `-d NAME[=VALUE]`, read as php-cli reads it: no value means `1`.
+fn php_ini_define(define: &str) -> Result<(String, String), String> {
+    let (name, value) = define.split_once('=').unwrap_or((define, "1"));
+    if name.is_empty() {
+        return Err("name the INI directive: -d NAME=VALUE".to_owned());
+    }
+    Ok((name.to_owned(), value.to_owned()))
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
