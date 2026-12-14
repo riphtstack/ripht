@@ -2,10 +2,24 @@
 
 ## [0.4.0-beta.4] - Unreleased
 
+### Added
+- `NativeNamespace` builds typed functions under one validated PHP namespace,
+  and `App::functions` registers several at once.
+- `NativeFunction::name`, `NativeFunction::namespace` and
+  `NativeFunction::php_declaration`, which prints the PHP stub declaration
+  (`function slugify(string $text): string {}`).
+- `NativeFunctionError::ExtensionDuplicate`: `App::serve` refuses an app
+  function whose PHP name an extension of the app also registers.
+
 ### Changed
 - **Breaking:** `advanced::build` re-exports `LINK_PLAN_SCHEMA_VERSION`,
   `LinkPlanSchema` and `link_plan_schema`, and no longer re-exports
   `validate_static_runtime_contract`.
+- A typed function's name may be namespaced (`Acme\Text\slugify`); one leading
+  `\` is dropped. Function, extension native and parameter names follow PHP's
+  rules for names a script could declare: a keyword short name, a first segment
+  `namespace` and the parameter name `$this` are refused, and identifiers may
+  use bytes `0x80`-`0xff`.
 
 ## [0.4.0-beta.3] - 2026-12-13
 

@@ -144,12 +144,17 @@ mod worker_extensions {
         // SAFETY: the name and arginfo point to immutable static data, and the
         // handler uses PHP's native function calling convention.
         unsafe {
-            Function::new_unchecked(c"slugify".as_ptr(), zif_slugify, ARGINFO.as_ptr().cast(), 0)
+            Function::new_unchecked(
+                c"ACME\\TEXT\\SLUGIFY".as_ptr(),
+                zif_slugify,
+                ARGINFO.as_ptr().cast(),
+                0,
+            )
         },
     ];
 
-    /// Registers a native named `slugify`, the name the app's typed function
-    /// also uses.
+    /// Registers a native named `ACME\TEXT\SLUGIFY`, the app's typed function
+    /// name in upper case.
     pub struct Colliding;
 
     impl EngineExtension for Colliding {
@@ -249,7 +254,7 @@ fn worker_scenarios(project: &Path) -> Result<(), Box<dyn Error>> {
     while !traced.is_file() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(20));
     }
-    assert_eq!(fs::read_to_string(&traced)?, "slugify");
+    assert_eq!(fs::read_to_string(&traced)?, "Acme\\Text\\slugify");
     server.stop()?;
 
     let released = unused_address()?;
@@ -278,7 +283,10 @@ fn worker_scenarios(project: &Path) -> Result<(), Box<dyn Error>> {
     assert_released("collision", &released)?;
     let stderr = String::from_utf8_lossy(&collided.stderr);
     assert!(!collided.status.success(), "{stderr}");
-    assert!(stderr.contains("NativeFunctionCollision"), "{stderr}");
+    assert!(
+        stderr.contains(r"PHP function `Acme\Text\slugify` is also registered by extension `"),
+        "{stderr}"
+    );
 
     Ok(())
 }
@@ -350,14 +358,15 @@ fn child(kind: &str, address: &str) -> Result<(), Box<dyn Error>> {
     let app = App::discover("app")?.extensions(move || extensions_for(&owned_kind));
     #[cfg(feature = "native-functions")]
     let app = if matches!(kind, "floor" | "collision") {
-        let slugify = ripht::NativeFunction::new("slugify", ["text"], |text: &str| {
+        let text = ripht::NativeNamespace::new("Acme\\Text")?;
+        let slugify = text.function("slugify", ["text"], |text: &str| {
             text.split_whitespace()
                 .collect::<Vec<_>>()
                 .join("-")
                 .to_lowercase()
         })?;
-        app.function(slugify)?
-            .trace(ripht::execution::TracePatterns::new().include("slugify"))
+        app.functions([slugify])?
+            .trace(ripht::execution::TracePatterns::new().include("Acme\\Text\\slugify"))
     } else {
         app
     };
@@ -468,7 +477,7 @@ function read_reply(int $handle): string
 $path = parse_url($_SERVER['REQUEST_URI'], PHP_URL_PATH);
 
 if ($path === '/slug') {
-    echo slugify($_GET['title'] ?? '');
+    echo \Acme\Text\slugify($_GET['title'] ?? '');
     exit;
 }
 

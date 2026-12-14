@@ -21,12 +21,14 @@ use thiserror::Error;
 
 mod class;
 mod exception;
+mod name;
 mod owned;
 mod startup;
 
 pub(super) use class::refused_class;
 pub use class::{Class, configure_classes};
 pub use exception::{PhpException, PhpResult};
+pub use name::{is_php_identifier, php_name_problem};
 pub(super) use owned::require_slot as require_owned_slot;
 pub use owned::{OwnedFunction, configure_owned};
 pub use startup::{class_declared, configure_startup};

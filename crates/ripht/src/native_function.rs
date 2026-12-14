@@ -50,6 +50,9 @@ impl fmt::Debug for NativeFunction {
 impl NativeFunction {
     /// Creates a PHP function with positional argument names and a Rust closure.
     ///
+    /// `name` may be namespaced, as in `Acme\Text\slugify`; one leading `\` is
+    /// dropped.
+    ///
     /// String arguments may borrow PHP bytes as UTF-8 for the duration of the
     /// call. The closure returns an owned value, `()`, or a `Result` with
     /// [`PhpException`] as its error.
@@ -67,8 +70,11 @@ impl NativeFunction {
         names: [&str; N],
         function: impl Handler<S>,
     ) -> Result<Self, NativeFunctionError> {
-        let name = name.into();
-        if !name.split('\\').all(identifier) {
+        let mut name = name.into();
+        if name.starts_with('\\') {
+            name.remove(0);
+        }
+        if native::php_name_problem(name.as_bytes()).is_some() {
             return Err(NativeFunctionError::Name(name));
         }
         let arguments = function.arguments();
@@ -81,7 +87,7 @@ impl NativeFunction {
         let mut seen = BTreeSet::new();
         let mut parameters = Vec::with_capacity(N);
         for (name, ty) in names.into_iter().zip(arguments) {
-            if !identifier(name) || !seen.insert(name) {
+            if !native::is_php_identifier(name.as_bytes()) || name == "this" || !seen.insert(name) {
                 return Err(NativeFunctionError::Parameter(name.to_owned()));
             }
             parameters.push(Parameter {
@@ -118,6 +124,54 @@ impl NativeFunction {
             return Err(NativeFunctionError::DefaultOrder);
         }
         Ok(self)
+    }
+
+    /// The fully qualified PHP name, without a leading `\`.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The namespace part of [`name`](Self::name), or `None` for a global
+    /// function.
+    pub fn namespace(&self) -> Option<&str> {
+        self.name.rsplit_once('\\').map(|(namespace, _)| namespace)
+    }
+
+    /// The PHP stub declaration, such as
+    /// `function slugify(string $text): string {}`, with the short name.
+    pub fn php_declaration(&self) -> String {
+        let short = self
+            .name
+            .rsplit_once('\\')
+            .map_or(self.name.as_str(), |(_, short)| short);
+        let parameters = self
+            .parameters
+            .iter()
+            .map(|parameter| {
+                let ty = parameter.ty;
+                // PHP refuses `?mixed`; `mixed` already takes null.
+                let nullable = if ty.nullable && ty.native != NativeType::Mixed {
+                    "?"
+                } else {
+                    ""
+                };
+                let default = if parameter.default_null {
+                    " = null"
+                } else {
+                    ""
+                };
+                format!(
+                    "{nullable}{} ${}{default}",
+                    php_type(ty.native),
+                    parameter.name
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "function {short}({parameters}): {} {{}}",
+            php_type(self.returns)
+        )
     }
 
     fn required(&self) -> usize {
@@ -159,12 +213,55 @@ fn process_name(name: &str) -> &'static std::ffi::CStr {
     )
 }
 
-fn identifier(name: &str) -> bool {
-    let mut bytes = name.bytes();
-    bytes
-        .next()
-        .is_some_and(|first| first == b'_' || first.is_ascii_alphabetic())
-        && bytes.all(|byte| byte == b'_' || byte.is_ascii_alphanumeric())
+fn php_type(native: NativeType) -> &'static str {
+    match native {
+        NativeType::Mixed => "mixed",
+        NativeType::Null => "null",
+        NativeType::Bool => "bool",
+        NativeType::Int => "int",
+        NativeType::Float => "float",
+        NativeType::String => "string",
+        NativeType::Array => "array",
+        NativeType::Object => "object",
+        NativeType::Void => "void",
+        NativeType::Never => "never",
+    }
+}
+
+/// A PHP namespace whose functions are built with one validated prefix.
+#[derive(Clone, Debug)]
+pub struct NativeNamespace {
+    name: String,
+}
+
+impl NativeNamespace {
+    /// Validates a namespace such as `Acme\Text\Native`; one leading `\` is
+    /// dropped.
+    pub fn new(name: impl Into<String>) -> Result<Self, NativeFunctionError> {
+        let mut name = name.into();
+        if name.starts_with('\\') {
+            name.remove(0);
+        }
+        // `_` stands in for a short name, so a keyword may end the namespace.
+        if native::php_name_problem(format!("{name}\\_").as_bytes()).is_some() {
+            return Err(NativeFunctionError::Namespace(name));
+        }
+        Ok(Self { name })
+    }
+
+    /// Creates the function `name` in this namespace, as
+    /// [`NativeFunction::new`] does; `name` may not contain `\`.
+    pub fn function<S, const N: usize>(
+        &self,
+        name: &str,
+        names: [&str; N],
+        function: impl Handler<S>,
+    ) -> Result<NativeFunction, NativeFunctionError> {
+        if name.contains('\\') {
+            return Err(NativeFunctionError::Name(name.to_owned()));
+        }
+        NativeFunction::new(format!("{}\\{name}", self.name), names, function)
+    }
 }
 
 impl App {
@@ -184,6 +281,15 @@ impl App {
         app.functions.push(function);
         Ok(app)
     }
+
+    /// Registers each function as [`function`](Self::function) does, stopping
+    /// at the first refusal.
+    pub fn functions(
+        self,
+        functions: impl IntoIterator<Item = NativeFunction>,
+    ) -> Result<Self, NativeFunctionError> {
+        functions.into_iter().try_fold(self, Self::function)
+    }
 }
 
 /// A typed PHP function could not be built or registered.
@@ -193,6 +299,9 @@ pub enum NativeFunctionError {
     /// The PHP function name is invalid.
     #[error("invalid PHP function name {0:?}")]
     Name(String),
+    /// The PHP namespace is invalid.
+    #[error("invalid PHP namespace {0:?}")]
+    Namespace(String),
     /// A parameter name is invalid or repeated.
     #[error("invalid or repeated PHP parameter {0:?}")]
     Parameter(String),
@@ -211,8 +320,17 @@ pub enum NativeFunctionError {
     #[error("keep the PHP parameters with defaults after the required parameters")]
     DefaultOrder,
     /// The app already has a function with this case-insensitive PHP name.
-    #[error("PHP function {0:?} is registered twice")]
+    #[error("PHP function `{0}` is registered twice")]
     Duplicate(String),
+    /// An extension of the app registers a native function with this
+    /// case-insensitive PHP name.
+    #[error("PHP function `{function}` is also registered by extension `{extension}`")]
+    ExtensionDuplicate {
+        /// The app function's PHP name.
+        function: String,
+        /// The extension that registers the same name.
+        extension: String,
+    },
     /// The process already configured a different set of application functions.
     #[error("PHP already has a different application function registration in this process")]
     DifferentRegistration,

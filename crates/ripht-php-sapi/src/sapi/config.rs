@@ -16,7 +16,7 @@ use thiserror::Error;
 use super::SapiError;
 use super::ffi::zend_function_entry;
 use super::native::Function as NativeFunction;
-use super::native::OwnedFunction;
+use super::native::{OwnedFunction, php_name_problem};
 use super::native_functions;
 
 const DEFAULT_SAPI_NAME: &str = "embed";
@@ -598,7 +598,7 @@ impl SapiConfig {
                 .iter()
                 .map(|owned| owned.function().entry()),
         );
-        reject_duplicate_native_names(&native_entries)?;
+        reject_invalid_native_names(&native_entries)?;
         native_entries.push(zend_function_entry::end());
 
         let sapi_name = leak_null_terminated(self.sapi_name);
@@ -657,7 +657,8 @@ impl SapiConfig {
     }
 }
 
-/// Refuses two entries that PHP would key under the same function name.
+/// Refuses a name a PHP script could not declare, and two entries that PHP would key
+/// under the same function name.
 ///
 /// PHP lowercases ASCII when it keys `CG(function_table)`, so `Foo` and `foo`
 /// collide. `zend_register_functions` answers a collision by unregistering
@@ -666,7 +667,7 @@ impl SapiConfig {
 /// loss from ever reaching the engine. Collisions with names PHP or another
 /// extension registers cannot be known until startup, where
 /// [`super::Engine`] verifies the table instead.
-fn reject_duplicate_native_names(
+fn reject_invalid_native_names(
     entries: &[zend_function_entry],
 ) -> Result<(), SapiError> {
     let mut seen = HashSet::with_capacity(entries.len());
@@ -679,6 +680,15 @@ fn reject_duplicate_native_names(
         // built from a `&'static CStr`. The C tables are copied up to their
         // first null name, so `fname` is non-null.
         let name = unsafe { CStr::from_ptr(entry.fname) };
+
+        if let Some(reason) = php_name_problem(name.to_bytes()) {
+            return Err(SapiError::InvalidNativeFunction {
+                name: name
+                    .to_string_lossy()
+                    .into_owned(),
+                reason,
+            });
+        }
 
         if !seen.insert(
             name.to_bytes()
@@ -1271,6 +1281,20 @@ mod tests {
         );
 
         assert_eq!(name, "ripht_twice");
+    }
+
+    #[test]
+    fn resolve_rejects_a_name_php_could_not_declare() {
+        let table = table_named!(c"ripht_first", c"Acme\\");
+
+        let result = SapiConfig::new()
+            .with_native_functions(table)
+            .resolve();
+
+        assert!(matches!(
+            result,
+            Err(SapiError::InvalidNativeFunction { name, .. }) if name == "Acme\\"
+        ));
     }
 
     #[test]

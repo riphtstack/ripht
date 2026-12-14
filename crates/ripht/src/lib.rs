@@ -100,7 +100,7 @@ mod error;
 mod native_function;
 
 #[cfg(all(feature = "app", feature = "native-functions"))]
-pub use native_function::{NativeFunction, NativeFunctionError};
+pub use native_function::{NativeFunction, NativeFunctionError, NativeNamespace};
 
 #[cfg(feature = "native-functions")]
 pub use ripht_php_sapi::native::{PhpException, PhpValue};

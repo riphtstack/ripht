@@ -43,6 +43,8 @@ static MIXED_CASE: [Function; 1] = [function(c"EXT_Base")];
 static RESERVED: [Function; 1] = [function(c"fastcgi_finish_request")];
 static MIXED_CASE_RESERVED: [Function; 1] = [function(c"FastCGI_Finish_Request")];
 static EMPTY: [Function; 1] = [function(c"")];
+static OPEN_NAMESPACE: [Function; 1] = [function(c"Foo\\")];
+static NAMESPACED: [Function; 1] = [function(c"Cedar\\Cable\\measure")];
 static REPEATED: [Function; 2] = [function(c"ext_twice"), function(c"EXT_TWICE")];
 static NOT_UTF8: [Function; 2] = [function(NOT_UTF8_ONE), function(NOT_UTF8_TWO)];
 static NOT_UTF8_SINGLE: [Function; 1] = [function(NOT_UTF8_ONE)];
@@ -241,8 +243,29 @@ fn refuses_an_empty_name() {
     assert!(matches!(
         &error,
         ExtensionError::InvalidRegistration { capability, reason, .. }
-            if *capability == Capability::PhpNative && *reason == "a function name is empty"
+            if *capability == Capability::PhpNative && *reason == "the name is empty"
     ));
+}
+
+#[test]
+fn refuses_a_name_php_could_not_declare() {
+    let error = refusal(Natives::new(declaring("base"), &OPEN_NAMESPACE));
+
+    assert!(matches!(
+        &error,
+        ExtensionError::InvalidRegistration { reason, .. }
+            if *reason == "a namespace segment is empty (a leading, trailing, or doubled \\)"
+    ));
+}
+
+#[test]
+fn registers_a_namespaced_name() {
+    let registered = ExtensionSet::default()
+        .extension(Natives::new(declaring("base"), &NAMESPACED))
+        .build()
+        .expect("the natives register");
+
+    assert_eq!(function_names(&registered), ["Cedar\\Cable\\measure"]);
 }
 
 #[test]
@@ -360,7 +383,7 @@ fn every_native_error_displays_its_text() {
         (
             refusal(Natives::new(declaring("base"), &EMPTY)),
             "extension.invalid_registration",
-            "extension base made an invalid php_native registration: a function name is empty",
+            "extension base made an invalid php_native registration: the name is empty",
         ),
     ];
 
@@ -453,7 +476,7 @@ fn a_closure_native_refuses_reserved_and_empty_names() {
             c"FastCGI_Finish_Request",
             "a function name is reserved by Ripht",
         ),
-        (c"", "a function name is empty"),
+        (c"", "the name is empty"),
     ] {
         let error = refusal_of(set_of([Owned::new(declaring("owned"), function)]));
 

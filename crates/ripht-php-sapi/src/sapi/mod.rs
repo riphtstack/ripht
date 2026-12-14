@@ -605,8 +605,9 @@ pub enum SapiError {
         name: String,
     },
 
-    /// An [`OwnedFunction`](crate::native::OwnedFunction) was built with a
-    /// malformed name or arginfo; `reason` says how.
+    /// A native function has a name a PHP script could not declare, or an
+    /// [`OwnedFunction`](crate::native::OwnedFunction) was built with
+    /// malformed arginfo; `reason` says how.
     #[error("native function {name:?} is invalid: {reason}")]
     InvalidNativeFunction {
         /// The function name, lossily decoded.

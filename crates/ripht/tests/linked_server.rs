@@ -41,7 +41,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             }
         }
         $mode = getenv('APP_ENV');
-        $reported = function_exists('greeter_mode') ? greeter_mode($mode) : $mode;
+        $reported = function_exists('Greeter\mode') ? \Greeter\mode($mode) : $mode;
         echo implode(':', [getmypid(), $reported, $_ENV['APP_ENV'] ?? '',
             $_SERVER['APP_ENV'] ?? '', getenv('CALLER_ONLY') === false ? 'missing' : 'present',
             basename(getcwd())]);"#,
@@ -212,7 +212,7 @@ fn child_main(args: &[String]) -> Result<(), Box<dyn Error>> {
             "mode"
         };
         app.function(ripht::NativeFunction::new(
-            "greeter_mode",
+            "Greeter\\mode",
             [parameter],
             |mode: &str| mode.to_uppercase(),
         )?)?

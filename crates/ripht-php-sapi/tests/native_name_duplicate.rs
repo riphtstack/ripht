@@ -65,7 +65,7 @@ fn two_natives_differing_only_in_case_are_refused_at_resolve() {
 
     let refused = Engine::start().err();
 
-    // `reject_duplicate_native_names` reports the entry that repeats a name
+    // `reject_invalid_native_names` reports the entry that repeats a name
     // already seen, which is the second spelling.
     match refused {
         Some(SapiError::NativeFunctionCollision { name }) => {

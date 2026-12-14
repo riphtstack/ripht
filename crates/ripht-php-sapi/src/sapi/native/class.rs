@@ -16,7 +16,7 @@ use std::ffi::CStr;
 use std::os::raw::{c_char, c_void};
 use std::sync::OnceLock;
 
-use super::{Function, ffi, zend_function_entry};
+use super::{Function, ffi, php_name_problem, zend_function_entry};
 use crate::SapiError;
 
 /// `zend_function_entry::flags`, widened to `uint64_t` in PHP 8.6.
@@ -99,11 +99,11 @@ static PENDING_CLASSES: OnceLock<RawClasses> = OnceLock::new();
 ///
 /// # Errors
 ///
-/// - [`SapiError::InvalidNativeClass`] for a name that is not a valid PHP
-///   class name (a segment that is empty or not an identifier, or a reserved
-///   short name such as `int` or `self`), a name repeated in `classes` (ASCII
-///   case-insensitively, as PHP keys classes), a method table without its
-///   [`Function::end`] terminator, a method not built with
+/// - [`SapiError::InvalidNativeClass`] for a name a PHP script could not declare (see
+///   [`php_name_problem`](super::php_name_problem)) or whose short name is a
+///   reserved type or scope name such as `int` or `self`, a name repeated in
+///   `classes` (ASCII case-insensitively, as PHP keys classes), a method table
+///   without its [`Function::end`] terminator, a method not built with
 ///   [`Function::static_method_unchecked`], or two methods sharing a name.
 /// - [`SapiError::AlreadyInitialized`] once engine startup has begun,
 ///   including from inside a [`configure_startup`](super::configure_startup)
@@ -151,7 +151,8 @@ fn validate(classes: &[Class]) -> Result<(), SapiError> {
                     .to_bytes()
                     .eq_ignore_ascii_case(name)
             });
-        let problem = name_problem(name)
+        let problem = php_name_problem(name)
+            .or_else(|| reserved_class_problem(name))
             .or(repeated.then_some("the name appears twice in the table"))
             .or_else(|| methods_problem(class.methods));
 
@@ -169,43 +170,17 @@ fn validate(classes: &[Class]) -> Result<(), SapiError> {
     Ok(())
 }
 
-/// Names PHP reserves for types and scopes; none may name a class.
-const RESERVED_CLASS_NAMES: [&str; 17] = [
+/// Short names a class cannot take: PHP's type and scope names, and `readonly`,
+/// which the class-name grammar refuses although a function may use it.
+const RESERVED_CLASS_NAMES: [&str; 18] = [
     "array", "bool", "callable", "false", "float", "int", "iterable", "mixed",
-    "never", "null", "object", "parent", "self", "static", "string", "true",
-    "void",
+    "never", "null", "object", "parent", "readonly", "self", "static",
+    "string", "true", "void",
 ];
 
-/// Why `name` cannot name a PHP class: each `\`-separated segment must be an
-/// identifier (`[A-Za-z_\x80-\xff][A-Za-z0-9_\x80-\xff]*`), which also rules
-/// out a leading, trailing, or doubled separator, and the short name must not
-/// be a reserved type or scope name.
-fn name_problem(name: &[u8]) -> Option<&'static str> {
-    if name.is_empty() {
-        return Some("the name is empty");
-    }
-
-    let identifier_start = |byte: &u8| {
-        byte.is_ascii_alphabetic() || *byte == b'_' || *byte >= 0x80
-    };
-    let identifier_rest =
-        |byte: &u8| identifier_start(byte) || byte.is_ascii_digit();
-
-    for segment in name.split(|byte| *byte == b'\\') {
-        let Some((first, rest)) = segment.split_first() else {
-            return Some(
-                "a namespace segment is empty (a leading, trailing, or doubled \\)",
-            );
-        };
-        if !identifier_start(first)
-            || !rest
-                .iter()
-                .all(identifier_rest)
-        {
-            return Some("a namespace segment is not a PHP identifier");
-        }
-    }
-
+/// Why `name`, which passes the shared name rule, still cannot name a PHP
+/// class: its short name is one of [`RESERVED_CLASS_NAMES`].
+fn reserved_class_problem(name: &[u8]) -> Option<&'static str> {
     let short = name
         .rsplit(|byte| *byte == b'\\')
         .next()
@@ -410,7 +385,14 @@ mod tests {
                 "{name:?}"
             );
         }
-        for name in [c"Host\\Int", c"self", c"Host\\never"] {
+        for name in [c"Host\\List", c"namespace\\Registry"] {
+            assert_eq!(
+                reason(&[class(name, &STATIC_METHODS)]),
+                php_name_problem(name.to_bytes()).unwrap(),
+                "{name:?}"
+            );
+        }
+        for name in [c"Host\\Int", c"self", c"Host\\never", c"Host\\Readonly"] {
             assert_eq!(
                 reason(&[class(name, &STATIC_METHODS)]),
                 "the class name is reserved by PHP",
