@@ -2913,7 +2913,14 @@ fn validate_runtime_probe(
         ProbeKind::StockPhp => &["-n", "-r", RUNTIME_PROBE],
         ProbeKind::RiphtWorker => &["run", "-n", "-r", RUNTIME_PROBE],
     };
-    let output = run_private_executable(executable, arguments, execution)?;
+    let environment: &[(&str, &str)] = match kind {
+        ProbeKind::StockPhp => &[],
+        ProbeKind::RiphtWorker => &[(
+            ripht_runtime_manifest::cargo_selection::BUILD_ENV,
+            "builtin",
+        )],
+    };
+    let output = run_private_executable(executable, arguments, environment, execution)?;
     let probe: RuntimeProbe = serde_json::from_slice(&output).map_err(|source| {
         StaticPhpCliPrefixError::InvalidRuntimeProbe {
             detail: source.to_string(),
@@ -2979,6 +2986,7 @@ fn validate_runtime_probe(
 fn run_private_executable(
     executable: &PrivateExecutable,
     arguments: &[&str],
+    environment: &[(&str, &str)],
     execution: &StaticPhpCliProbeExecution,
 ) -> Result<Vec<u8>, StaticPhpCliPrefixError> {
     executable.validate()?;
@@ -2992,6 +3000,7 @@ fn run_private_executable(
                 runtime.block_on(async {
                     let command = Command::new(executable.execution_path()?)
                         .env_clear()
+                        .envs(environment.iter().copied())
                         .args(arguments)
                         .timeout(execution.timeout)
                         .timeout_grace(execution.shutdown_grace)
@@ -4012,7 +4021,7 @@ mod activation_tests {
         let started = std::time::Instant::now();
 
         assert!(matches!(
-            run_private_executable(&sleeper, &[], &bounded),
+            run_private_executable(&sleeper, &[], &[], &bounded),
             Err(StaticPhpCliPrefixError::InvalidRuntimeProbe { .. })
         ));
         assert!(started.elapsed() < Duration::from_secs(2));
@@ -4030,7 +4039,7 @@ mod activation_tests {
             StaticPhpCliProbeExecution::new(Duration::from_secs(2), Duration::from_millis(50), 64)
                 .unwrap();
 
-        let result = run_private_executable(&noisy, &[], &output_bounded);
+        let result = run_private_executable(&noisy, &[], &[], &output_bounded);
         assert!(
             matches!(
                 result,

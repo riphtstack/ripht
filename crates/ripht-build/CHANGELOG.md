@@ -11,6 +11,9 @@
 - **Breaking:** staged prefixes carry a schema-6 link plan with no coroutine
   context.
 
+### Fixed
+- The staged PHP worker check uses the PHP linked into the worker binary.
+
 ### Removed
 - **Breaking:** `StaticPhpCliPrefixError::InvalidRuntimeContract`. A recipe's
   extensions no longer change what its prefix must contain.
