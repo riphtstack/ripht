@@ -14,7 +14,10 @@
 #include <main/php_network.h>
 #include <main/php_streams.h>
 #include <main/php_variables.h>
+/* Windows has no build-defs.h; main/config.w32.h defines PHP_CONFIG_FILE_PATH. */
+#ifndef PHP_WIN32
 #include <main/build-defs.h>
+#endif
 #include <ext/standard/info.h>
 #include <Zend/zend_call_stack.h>
 #include <Zend/zend_execute.h>

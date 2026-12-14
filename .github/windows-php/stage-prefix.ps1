@@ -8,10 +8,10 @@ Stages a Ripht Windows PHP prefix from a finished static-php-cli craft.
 
 static-php-cli's header install (src/Package/Target/php/windows.php, installPhpHeadersForWindows)
 copies only main, Zend, TSRM, sapi\embed and the enabled extensions' top-level headers, so
-main\streams, win32 and ext\standard\... are missing. The php-src tree fills them; spc's copy
-is laid over it because spc patches some headers (zend_atomic.h) while installing them. The
-two configuration headers are copied last, exactly as spc does, so neither overlay can leave
-a stale one.
+main\streams, win32, sapi\cli and ext\standard\... are missing. The php-src tree fills them;
+spc's copy is laid over it because spc patches some headers (zend_atomic.h) while installing
+them. The two configuration headers are copied last, exactly as spc does, so neither overlay
+can leave a stale one.
 
 The self-check reads the header lists from build_contract.rs, so the prefix is refused here
 for the same header the Rust build would refuse it for.
@@ -72,7 +72,7 @@ function Copy-Headers([string] $From, [string] $To) {
     }
 }
 
-foreach ($directory in 'main', 'Zend', 'TSRM', 'win32', 'sapi\embed') {
+foreach ($directory in 'main', 'Zend', 'TSRM', 'win32', 'sapi\embed', 'sapi\cli') {
     Copy-Headers (Join-Path $phpSource $directory) (Join-Path $includeOut $directory)
 }
 Get-ChildItem -LiteralPath (Join-Path $phpSource 'ext') -Directory | ForEach-Object {
