@@ -3,6 +3,8 @@
 ## [0.4.0-beta.4] - Unreleased
 
 ### Changed
+- **Breaking:** `ripht serve` listens on `127.0.0.1:8747` by default instead
+  of `127.0.0.1:8080`. `[serve] address` in `ripht.toml` overrides it.
 - **Breaking:** the PHP 8.5 build that comes with Ripht no longer includes
   Swoole; no PHP build Ripht ships does. A recipe that adds `swoole` still
   builds but is unsupported: it leaks the request's STDOUT and STDERR copies on

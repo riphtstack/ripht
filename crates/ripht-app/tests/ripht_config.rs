@@ -35,7 +35,7 @@ fn defaults_and_file_discovery_keep_path_bases_distinct() {
             .expect("invocation")
             .join(".ripht/runtime/default")
     );
-    assert_eq!(defaults.address(), "127.0.0.1:8080");
+    assert_eq!(defaults.address(), "127.0.0.1:8747");
     assert_eq!(defaults.workers().get(), 1);
     assert!(defaults.trace_includes().is_empty());
     assert!(defaults.trace_excludes().is_empty());

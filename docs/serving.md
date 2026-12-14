@@ -7,7 +7,7 @@ use std::time::Duration;
 
 fn main() -> ripht::Result<()> {
     ripht::App::discover("hello")?
-        .serve("127.0.0.1:8080")
+        .serve("127.0.0.1:8747")
         .workers(4)
         .queue(64)
         .max_requests(500)
@@ -60,7 +60,7 @@ Requests for files under `public/` are answered by Ripht without starting PHP, f
 A PHP response with `Content-Type: text/event-stream` streams: each `flush()` sends what PHP has written so far. If your code wraps output in `ob_start()`, call `ob_flush()` before `flush()`.
 
 ```sh
-curl -N http://127.0.0.1:8080/clock.php
+curl -N http://127.0.0.1:8747/clock.php
 ```
 
 ```text
@@ -99,7 +99,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         return Ok(());
     }
     tokio::runtime::Runtime::new()?.block_on(async {
-        let server = app.serve("127.0.0.1:8080").workers(2).start().await?;
+        let server = app.serve("127.0.0.1:8747").workers(2).start().await?;
         tokio::signal::ctrl_c().await?;
         server.shutdown(ShutdownRequest::graceful().build()?).await?;
         Ok(())

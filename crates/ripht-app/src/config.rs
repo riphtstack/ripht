@@ -617,7 +617,7 @@ impl Default for Settings {
             front_controller: Setting::new(PathBuf::from("public/index.php")),
             runtime_store: Setting::new(PathBuf::from(".ripht/runtime/default")),
             php_build: Setting::new(None),
-            address: Setting::new(String::from("127.0.0.1:8080")),
+            address: Setting::new(String::from("127.0.0.1:8747")),
             workers: Setting::new(NonZeroU32::MIN),
             trace_include: Setting::new(Vec::new()),
             trace_exclude: Setting::new(Vec::new()),

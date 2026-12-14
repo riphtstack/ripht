@@ -179,15 +179,15 @@ fn main() -> ripht::Result<()> {
         text.split_whitespace().collect::<Vec<_>>().join("-").to_lowercase()
     })?;
     let app = App::discover("hello")?.function(slugify)?;
-    app.serve("127.0.0.1:8080").workers(4).run()
+    app.serve("127.0.0.1:8747").workers(4).run()
 }
 ```
 
 Run it with `cargo run`, then from a second terminal:
 
 ```sh
-curl 'http://127.0.0.1:8080/hello?title=Hello+Rust'
-curl -N http://127.0.0.1:8080/clock.php
+curl 'http://127.0.0.1:8747/hello?title=Hello+Rust'
+curl -N http://127.0.0.1:8747/clock.php
 ```
 
 ```text
@@ -197,7 +197,7 @@ data: 13:10:49
 data: 13:10:50
 ```
 
-The clock's lines arrive one second apart, as PHP flushes them. This binary serves the app by itself: it listens on port 8080, starts four PHP workers by running copies of itself, and replaces a worker that crashes. Ctrl-C starts a graceful drain: requests in flight get five seconds to finish before the server stops. In production a TLS proxy goes in front. If you run nginx and PHP-FPM today, [Migrating from nginx and PHP-FPM](https://github.com/riphtstack/ripht/blob/main/docs/migrating-from-nginx-fpm.md) maps each piece to what replaces it, and [Serving](https://github.com/riphtstack/ripht/blob/main/docs/serving.md) covers the worker settings.
+The clock's lines arrive one second apart, as PHP flushes them. This binary serves the app by itself: it listens on port 8747, starts four PHP workers by running copies of itself, and replaces a worker that crashes. Ctrl-C starts a graceful drain: requests in flight get five seconds to finish before the server stops. In production a TLS proxy goes in front. If you run nginx and PHP-FPM today, [Migrating from nginx and PHP-FPM](https://github.com/riphtstack/ripht/blob/main/docs/migrating-from-nginx-fpm.md) maps each piece to what replaces it, and [Serving](https://github.com/riphtstack/ripht/blob/main/docs/serving.md) covers the worker settings.
 
 ## Ship PHP with your server
 
@@ -210,7 +210,7 @@ mkdir deploy && cp target/release/hello-host deploy/ && cp -R hello deploy/
 cd deploy && ./hello-host
 ```
 
-`curl 'http://127.0.0.1:8080/hello?name=Rust'` answers `{"hello":"Rust"}` again. That executable is 83 MB on Apple Silicon, linked only against system libraries, and `deploy/` is everything the server needs; an app with Composer packages carries its `vendor/` inside `hello/`. What could you take out of your server setup? More in [Shipping](https://github.com/riphtstack/ripht/blob/main/docs/shipping.md).
+`curl 'http://127.0.0.1:8747/hello?name=Rust'` answers `{"hello":"Rust"}` again. That executable is 83 MB on Apple Silicon, linked only against system libraries, and `deploy/` is everything the server needs; an app with Composer packages carries its `vendor/` inside `hello/`. What could you take out of your server setup? More in [Shipping](https://github.com/riphtstack/ripht/blob/main/docs/shipping.md).
 
 ## Make it your php
 
@@ -231,9 +231,9 @@ Inside the project, `php` follows the PHP version `ripht use` selected, so `php 
 **Rust routes beside PHP.** An extension mounts Rust handlers on the same listener as your PHP app. With one that mounts `/healthz`, Rust answers there and PHP answers everything else:
 
 ```text
-$ curl http://127.0.0.1:8080/healthz
+$ curl http://127.0.0.1:8747/healthz
 ok
-$ curl 'http://127.0.0.1:8080/hello?name=Rust'
+$ curl 'http://127.0.0.1:8747/hello?name=Rust'
 {"hello":"Rust"}
 ```
 
@@ -266,14 +266,14 @@ Ripht's release builds run on Apple Silicon macOS and x86_64 Linux with glibc, a
    ripht use 8.5
    ```
 
-3. Serve it, no Rust needed. Composer writes the lock file Ripht checks, and `ripht serve` listens on port 8080:
+3. Serve it, no Rust needed. Composer writes the lock file Ripht checks, and `ripht serve` listens on port 8747:
 
    ```sh
    composer --working-dir=hello update
    ripht serve hello
    ```
 
-   From a second terminal, `curl 'http://127.0.0.1:8080/hello?name=Rust'` answers `{"hello":"Rust"}`. Stop the server with Ctrl-C.
+   From a second terminal, `curl 'http://127.0.0.1:8747/hello?name=Rust'` answers `{"hello":"Rust"}`. Stop the server with Ctrl-C.
 
 4. Now from Rust. Make the same directory a Cargo project, add Ripht with the features the examples use, and select PHP 8.5 for it:
 

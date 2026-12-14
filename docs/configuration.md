@@ -10,7 +10,7 @@ Two kinds of settings meet in a Ripht app. `ripht.toml` is Ripht's own: where th
 | `[app] front_controller` | `public/index.php` | the script that answers requests for paths that aren't files |
 | `[php] build` | none | the PHP build `ripht use` selected |
 | `[runtime] store` | `.ripht/runtime/default` | where the project keeps PHP builds |
-| `[serve] address` | `127.0.0.1:8080` | the address `ripht serve` listens on |
+| `[serve] address` | `127.0.0.1:8747` | the address `ripht serve` listens on |
 | `[serve] workers` | 1 | the worker count when the program doesn't set one |
 | `[serve.trace] include`, `exclude` | none | trace patterns for a served app |
 

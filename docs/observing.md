@@ -48,7 +48,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         return Ok(());
     }
     tokio::runtime::Runtime::new()?.block_on(async {
-        let server = app.serve("127.0.0.1:8080").workers(2).start().await?;
+        let server = app.serve("127.0.0.1:8747").workers(2).start().await?;
         let mut facts = server.control().subscribe_facts();
         tokio::spawn(async move {
             loop {

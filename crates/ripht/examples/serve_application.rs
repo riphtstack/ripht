@@ -50,7 +50,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
         .deadline(Duration::from_secs(10))
         .build()?;
     let server = ripht::advanced::serve::serve(application, bundle)
-        .bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 8080)))
+        .bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 8747)))
         .start()
         .await?;
     let control = server.control();

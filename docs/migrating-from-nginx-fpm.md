@@ -6,7 +6,7 @@ A typical PHP deployment is two programs, their configs and a socket: nginx for 
 
 | nginx / PHP-FPM | Ripht |
 |---|---|
-| `listen 8080;` | `app.serve("127.0.0.1:8080")` |
+| `listen 8747;` | `app.serve("127.0.0.1:8747")` |
 | `root /srv/app/public;` with `try_files $uri /index.php?$query_string;` | the app's `public/` directory and `public/index.php`, discovered from `composer.json`; `[app] public` and `front_controller` in `ripht.toml` change them, read by `ripht serve` or by `App::load_config()` |
 | `location ~ \.php$ { fastcgi_pass … }` | any `.php` file under `public/` runs as PHP; keep uploads outside `public/` |
 | `gzip_static on;` and friends | `.br`, `.gz` and `.zst` siblings of static files are sent when the client accepts them |
@@ -34,13 +34,13 @@ Each request starts with fresh PHP state, as under FPM: statics, globals and con
 Ripht's listener speaks HTTP/1.1 without TLS. In production, keep a TLS-terminating proxy in front of it, such as Caddy, nginx or your load balancer, for HTTPS and HTTP/2. PHP then sees the proxy as the client: `REMOTE_ADDR` is the proxy's address and `HTTPS` is off, so take the original client and scheme from `X-Forwarded-For` and `X-Forwarded-Proto` through your framework's trusted-proxy setting. Have the proxy set those headers itself, replacing any the client sent, and let only the proxy reach Ripht's port:
 
 ```text
-browser -> HTTPS -> proxy (TLS, HTTP/2) -> HTTP -> hello-host :8080 -> 4 PHP workers
+browser -> HTTPS -> proxy (TLS, HTTP/2) -> HTTP -> hello-host :8747 -> 4 PHP workers
 ```
 
 On your own machine, the executable alone is the whole stack:
 
 ```text
-curl -> HTTP -> hello-host :8080 -> 4 PHP workers
+curl -> HTTP -> hello-host :8747 -> 4 PHP workers
 ```
 
 ## After migrating, you no longer run

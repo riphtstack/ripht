@@ -30,15 +30,15 @@ impl EngineExtension for Health {
 
 fn main() -> ripht::Result<()> {
     let app = App::discover("hello")?.extensions(|| ExtensionSet::default().extension(Health).build());
-    app.serve("127.0.0.1:8080").workers(4).run()
+    app.serve("127.0.0.1:8747").workers(4).run()
 }
 ```
 
 With it running:
 
 ```sh
-curl http://127.0.0.1:8080/healthz
-curl 'http://127.0.0.1:8080/hello?name=Rust'
+curl http://127.0.0.1:8747/healthz
+curl 'http://127.0.0.1:8747/hello?name=Rust'
 ```
 
 ```text
@@ -93,7 +93,7 @@ fn main() -> ripht::Result<()> {
     let app = App::discover("hello")?.extensions(|| {
         ExtensionSet::default().extension(RuntimeFloorExtension).extension(Tools).build()
     });
-    app.serve("127.0.0.1:8080").workers(4).run()
+    app.serve("127.0.0.1:8747").workers(4).run()
 }
 ```
 
@@ -135,7 +135,7 @@ ripht_fd_close($channel['handle']);
 ```
 
 ```sh
-curl http://127.0.0.1:8080/tools.php
+curl http://127.0.0.1:8747/tools.php
 ```
 
 ```text

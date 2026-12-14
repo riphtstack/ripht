@@ -53,8 +53,8 @@ exit status 0
 Use the server from the README's [Put it online](../README.md#put-it-online) as `src/main.rs`, run `cargo run`, and from a second terminal:
 
 ```sh
-curl 'http://127.0.0.1:8080/hello?name=Rust'
-curl -N http://127.0.0.1:8080/clock.php
+curl 'http://127.0.0.1:8747/hello?name=Rust'
+curl -N http://127.0.0.1:8747/clock.php
 ```
 
 ```text
@@ -77,7 +77,7 @@ mkdir deploy && cp target/release/hello-host deploy/ && cp -R hello deploy/
 cd deploy && ./hello-host
 ```
 
-Then `curl 'http://127.0.0.1:8080/hello?name=Rust'` answers `{"hello":"Rust"}` again. The `deploy/` directory runs on another machine of the same platform with no PHP installed there. [Shipping](shipping.md) covers what changes for a real server and how to build PHP with your own extensions.
+Then `curl 'http://127.0.0.1:8747/hello?name=Rust'` answers `{"hello":"Rust"}` again. The `deploy/` directory runs on another machine of the same platform with no PHP installed there. [Shipping](shipping.md) covers what changes for a real server and how to build PHP with your own extensions.
 
 ## Where next
 
