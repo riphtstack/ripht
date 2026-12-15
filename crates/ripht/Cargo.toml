@@ -210,6 +210,14 @@ required-features = ["app", "run"]
 name = "serve_functions"
 required-features = ["serve", "native-functions"]
 
+[[example]]
+name = "stream_disconnect"
+required-features = ["serve"]
+
+[[example]]
+name = "request_ends"
+required-features = ["run"]
+
 [package.metadata.docs.rs]
 default-target = "x86_64-unknown-linux-gnu"
 targets = ["aarch64-apple-darwin"]
