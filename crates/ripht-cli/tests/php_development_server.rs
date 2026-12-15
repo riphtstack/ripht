@@ -4,6 +4,8 @@
 
 #![cfg(any(target_os = "macos", target_os = "linux"))]
 
+mod support;
+
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::process::ExitStatusExt;
@@ -12,6 +14,8 @@ use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
+
+use support::isolated_command;
 
 /// The bound on every wait: a server's banner, a response, an exit.
 const DEADLINE: Duration = Duration::from_secs(30);
@@ -53,7 +57,7 @@ impl Server {
     /// port, then `router`, and waits for its banner.
     fn start(program: PathBuf, prefix: &[&str], router: Option<&str>, cwd: &Path) -> Self {
         let port = free_port();
-        let mut child = Command::new(program)
+        let mut child = isolated_command(program, &cwd.join(".ripht-test-home"))
             .args(prefix)
             .arg("-S")
             .arg(format!("127.0.0.1:{port}"))
@@ -450,12 +454,12 @@ fn a_bad_document_root_or_address_is_refused_as_php_refuses_it() {
         vec!["-S".to_string(), "[::1]8080".to_string()],
     ] {
         let stock = output_within_deadline(
-            Command::new(stock_php())
+            isolated_command(stock_php(), &directory.path().join(".ripht-test-home"))
                 .args(&args)
                 .current_dir(directory.path()),
         );
         let ripht = output_within_deadline(
-            Command::new(ripht())
+            isolated_command(ripht(), &directory.path().join(".ripht-test-home"))
                 .arg("run")
                 .args(&args)
                 .current_dir(directory.path()),

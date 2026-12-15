@@ -493,7 +493,7 @@ fn builds_reports_an_unreadable_working_directory_as_json() {
     let fixture = Fixture::new();
     let working = fixture.root.path().join("removed");
     fs::create_dir(&working).unwrap();
-    let output = Command::new("/bin/sh")
+    let output = support::isolated_command("/bin/sh", &fixture.root.path().join("home"))
         .args([
             "-c",
             "rmdir \"$PWD\" && exec \"$@\"",
@@ -502,7 +502,6 @@ fn builds_reports_an_unreadable_working_directory_as_json() {
             "builds",
             "--json",
         ])
-        .env("RIPHT_HOME", fixture.root.path().join("home"))
         .current_dir(working)
         .output()
         .unwrap();

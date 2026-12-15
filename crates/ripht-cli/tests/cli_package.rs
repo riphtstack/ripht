@@ -73,7 +73,7 @@ fn extension_list_json_uses_a_leaf_local_flag() {
     let store = temp.path().join("runtime/default");
     install_current_generation(&store, write_bundle);
 
-    let output = Command::new(env!("CARGO_BIN_EXE_ripht"))
+    let output = support::ripht_command(temp.path())
         .args([
             "ext",
             "list",
@@ -100,7 +100,7 @@ fn extension_list_renders_the_typed_records() {
     });
     let store = store.to_str().unwrap();
 
-    let text = Command::new(env!("CARGO_BIN_EXE_ripht"))
+    let text = support::ripht_command(temp.path())
         .args(["ext", "list", "--runtime-store", store])
         .output()
         .unwrap();
@@ -112,7 +112,7 @@ fn extension_list_renders_the_typed_records() {
         )
     );
 
-    let json = Command::new(env!("CARGO_BIN_EXE_ripht"))
+    let json = support::ripht_command(temp.path())
         .args(["ext", "list", "--json", "--runtime-store", store])
         .output()
         .unwrap();
@@ -178,7 +178,7 @@ fn doctor_json_reports_a_missing_lock_file() {
     fs::create_dir(&app).unwrap();
     fs::write(app.join("composer.json"), r#"{"require":{"ext-curl":"*"}}"#).unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_ripht"))
+    let output = support::ripht_command(temp.path())
         .args([
             "doctor",
             "--json",
@@ -205,7 +205,7 @@ fn doctor_human_failures_use_stderr_without_profile_stdout() {
     fs::create_dir(&app).unwrap();
     fs::write(app.join("composer.json"), r#"{"require":{"ext-curl":"*"}}"#).unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_ripht"))
+    let output = support::ripht_command(temp.path())
         .args([
             "doctor",
             "--runtime-store",
@@ -357,18 +357,15 @@ fn doctor_uses_project_config_then_environment_then_one_run_flag() {
     .unwrap();
 
     let probe = |environment_entry: Option<&str>, flag_entry: Option<&str>, success: bool| {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_ripht"));
+        let mut command = support::ripht_command(temp.path());
         command
             .env("HOME", temp.path())
-            .current_dir(temp.path())
             .args(["doctor", "--json", "--probe-path", "/missing"])
             .arg(&app)
             .env("RIPHT_SMOKE_RUNTIME_FINGERPRINT", "sha256:runtime")
             .env("RIPHT_SMOKE_RUNTIME_PHP_VERSION", PHP_VERSION)
             .env_remove("RIPHT_APP_PUBLIC")
             .env_remove("RIPHT_APP_FRONT_CONTROLLER")
-            .env_remove("RIPHT_PHP_BUILD")
-            .env_remove("RIPHT_RUNTIME_STORE")
             .env_remove("RIPHT_SERVE_ADDRESS")
             .env_remove("RIPHT_SERVE_WORKERS");
         if let Some(entry) = environment_entry {
@@ -412,7 +409,7 @@ fn unknown_config_key_fails_before_runtime_loading_without_echoing_its_value() {
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_ripht"))
+    let output = support::ripht_command(temp.path())
         .args(["builds", "--json", "--config"])
         .arg(&config)
         .output()
@@ -432,7 +429,7 @@ fn doctor_json_reports_preflight_failures_as_json() {
     let app = temp.path().join("app");
     fs::create_dir_all(&app).unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_ripht"))
+    let output = support::ripht_command(temp.path())
         .args([
             "doctor",
             "--json",
@@ -503,7 +500,7 @@ fn doctor_rejects_a_php_status_projection_mismatch() {
     fs::create_dir_all(app.join("public")).unwrap();
     fs::write(app.join("public/index.php"), "<?php echo 'ok';").unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_ripht"))
+    let output = support::ripht_command(temp.path())
         .args([
             "doctor",
             "--json",
@@ -547,7 +544,7 @@ fn ext_check_runs_composer_through_the_runtime_php_artifact() {
     .unwrap();
     let php_args = temp.path().join("php-args.log");
 
-    let output = Command::new(env!("CARGO_BIN_EXE_ripht"))
+    let output = support::ripht_command(temp.path())
         .args([
             "ext",
             "check",
@@ -581,7 +578,7 @@ fn ext_check_runs_composer_through_the_runtime_php_artifact() {
     assert!(args.contains("--format=json"));
     assert!(args.contains("--no-dev"));
 
-    let dev_output = Command::new(env!("CARGO_BIN_EXE_ripht"))
+    let dev_output = support::ripht_command(temp.path())
         .args([
             "ext",
             "check",
@@ -612,7 +609,7 @@ fn ext_check_without_composer_metadata_is_not_applicable() {
     let app = temp.path().join("app");
     fs::create_dir(&app).unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_ripht"))
+    let output = support::ripht_command(temp.path())
         .args([
             "ext",
             "check",
@@ -642,7 +639,7 @@ fn ext_check_json_reports_a_missing_lock() {
     fs::create_dir(&app).unwrap();
     fs::write(app.join("composer.json"), r#"{"require":{"ext-curl":"*"}}"#).unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_ripht"))
+    let output = support::ripht_command(temp.path())
         .args([
             "ext",
             "check",
@@ -685,7 +682,7 @@ fn serve_json_redacts_external_composer_diagnostics() {
     permissions.set_mode(0o755);
     fs::set_permissions(&composer, permissions).unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_ripht"))
+    let output = support::ripht_command(temp.path())
         .args([
             "serve",
             "--log-format",
@@ -714,7 +711,7 @@ fn serve_json_redacts_external_composer_diagnostics() {
             .unwrap()
             .contains("did not pass the Composer requirements check")
     );
-    let checked = Command::new(env!("CARGO_BIN_EXE_ripht"))
+    let checked = support::ripht_command(temp.path())
         .args([
             "ext",
             "check",
@@ -757,7 +754,7 @@ fn serve_rejects_a_missing_lock_before_binding() {
     fs::create_dir(&app).unwrap();
     fs::write(app.join("composer.json"), r#"{"require":{"php":"^8.5"}}"#).unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_ripht"))
+    let output = support::ripht_command(temp.path())
         .args([
             "serve",
             "--runtime-store",
@@ -774,7 +771,7 @@ fn serve_rejects_a_missing_lock_before_binding() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("Generate composer.lock"));
     assert!(!String::from_utf8_lossy(&output.stderr).contains("listening"));
 
-    let json_output = Command::new(env!("CARGO_BIN_EXE_ripht"))
+    let json_output = support::ripht_command(temp.path())
         .args([
             "serve",
             "--log-format",
@@ -817,7 +814,7 @@ fn serve_binds_before_starting_workers() {
 
     let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = occupied.local_addr().unwrap().to_string();
-    let output = Command::new(env!("CARGO_BIN_EXE_ripht"))
+    let output = support::ripht_command(temp.path())
         .args([
             "serve",
             "--runtime-store",
@@ -853,7 +850,7 @@ fn serve_trace_flags_override_config_and_reach_an_armed_worker_in_order() {
     )
     .unwrap();
 
-    let child = Command::new(env!("CARGO_BIN_EXE_ripht"))
+    let child = support::ripht_command(temp.path())
         .args([
             "serve",
             "--trace",
@@ -946,7 +943,7 @@ fn serve_uses_project_config_and_handles_sigterm_with_graceful_worker_shutdown()
     )
     .unwrap();
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_ripht"))
+    let mut child = support::ripht_command(temp.path())
         .arg("serve")
         .arg(&app)
         .stderr(Stdio::piped())
@@ -992,7 +989,7 @@ fn serve_starts_shutdown_before_an_active_request_finishes() {
     fs::create_dir_all(app.join("public")).unwrap();
     fs::write(app.join("public/index.php"), "<?php echo 'ok';").unwrap();
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_ripht"))
+    let mut child = support::ripht_command(temp.path())
         .args([
             "serve",
             "--runtime-store",

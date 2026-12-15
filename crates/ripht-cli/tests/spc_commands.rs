@@ -1,5 +1,7 @@
 #![cfg(any(target_os = "macos", target_os = "linux"))]
 
+mod support;
+
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::os::unix::ffi::OsStringExt;
@@ -12,14 +14,14 @@ use std::time::{Duration, Instant};
 
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
+use support::isolated_command;
 
 fn ripht(root: &Path) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_ripht"));
+    let mut command = isolated_command(env!("CARGO_BIN_EXE_ripht"), &root.join("home"));
     command
         .current_dir(root)
         .env_remove("RIPHT_SPC")
         .env_remove("RIPHT_DEBUG")
-        .env("RIPHT_HOME", root.join("home"))
         .env("PATH", root.join("bin"));
     command
 }

@@ -2,6 +2,8 @@
 
 #![cfg(unix)]
 
+mod support;
+
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -10,6 +12,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
+
+use support::isolated_command;
 
 const CASE_DEADLINE: Duration = Duration::from_secs(10);
 
@@ -92,7 +96,9 @@ fn run_bounded(
     input: Option<&[u8]>,
     cwd: Option<&Path>,
 ) -> Output {
-    let mut command = Command::new(binary);
+    // Stock php gets the same variables, so its `$_SERVER` keys match `ripht`'s.
+    let home = tempfile::tempdir().expect("temporary home");
+    let mut command = isolated_command(binary, home.path());
     command
         .args(args)
         .stdin(if input.is_some() {
@@ -394,7 +400,8 @@ $second->resume();
 
 #[test]
 fn command_trace_stderr_failure_keeps_php_exit_status() {
-    let mut child = Command::new(ripht())
+    let home = tempfile::tempdir().expect("temporary home");
+    let mut child = isolated_command(ripht(), home.path())
         .args([
             "run",
             "--trace=selected",
@@ -854,6 +861,7 @@ fn display_errors_directive_and_php_ini_win_over_run_defaults() {
 #[test]
 fn runtime_behavior_matches_stock_php() {
     let directory = tempfile::tempdir().expect("directory with a php.ini");
+    let home = directory.path().join(".ripht-test-home");
     // php-cli never loads a php.ini from the working directory.
     fs::write(
         directory.path().join("php.ini"),
@@ -890,14 +898,14 @@ fn runtime_behavior_matches_stock_php() {
             args.push("-r".into());
             args.push(code.into());
             let stock = {
-                let mut command = Command::new(stock_php());
+                let mut command = isolated_command(stock_php(), &home);
                 command
                     .env("RIPHT_PARITY", "probe")
                     .env("PWD", "/elsewhere");
                 run_command(command, &args, directory.path())
             };
             let ripht = {
-                let mut command = Command::new(ripht());
+                let mut command = isolated_command(ripht(), &home);
                 command
                     .env("RIPHT_PARITY", "probe")
                     .env("PWD", "/elsewhere")
@@ -912,6 +920,7 @@ fn runtime_behavior_matches_stock_php() {
 #[test]
 fn cli_functions_match_stock_php() {
     let directory = tempfile::tempdir().expect("working directory");
+    let home = directory.path().join(".ripht-test-home");
     let preload = directory.path().join("preload.php");
     fs::write(
         &preload,
@@ -962,10 +971,10 @@ fn cli_functions_match_stock_php() {
         ],
     ] {
         let args = args.iter().map(OsString::from).collect::<Vec<_>>();
-        let mut command = Command::new(stock_php());
+        let mut command = isolated_command(stock_php(), &home);
         command.env("RIPHT_PARITY", "probe");
         let stock = run_command(command, &args, directory.path());
-        let mut command = Command::new(ripht());
+        let mut command = isolated_command(ripht(), &home);
         command.env("RIPHT_PARITY", "probe").arg("run");
         let ripht = run_command(command, &args, directory.path());
         assert_same_streams(&stock, &ripht);
@@ -1114,7 +1123,7 @@ fn interactive_shell_is_phps_readline_shell() {
             1,
         ),
     ] {
-        let mut command = Command::new(ripht());
+        let mut command = isolated_command(ripht(), &home.join(".ripht"));
         command
             .arg("run")
             .args(args)

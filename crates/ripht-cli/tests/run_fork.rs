@@ -9,6 +9,8 @@
 
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
+mod support;
+
 use std::fs;
 use std::io::{self, Read, pipe};
 use std::os::fd::AsRawFd;
@@ -18,6 +20,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
+use support::isolated_command;
 use tempfile::TempDir;
 
 const CASE_DEADLINE: Duration = Duration::from_secs(30);
@@ -69,7 +72,10 @@ fn application(script: &str, composer: bool) -> TempDir {
 }
 
 fn ripht_run(application: &Path) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_ripht"));
+    let mut command = isolated_command(
+        env!("CARGO_BIN_EXE_ripht"),
+        &application.join(".ripht-test-home"),
+    );
 
     command
         .arg("run")

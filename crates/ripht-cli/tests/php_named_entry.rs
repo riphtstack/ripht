@@ -8,20 +8,18 @@
 mod support;
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Output, Stdio};
 
-use support::external_tool;
+use support::{external_tool, isolated_command};
 
 fn ripht() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_ripht"))
 }
 
 fn run(binary: &Path, args: &[&str], cwd: &Path) -> Output {
-    Command::new(binary)
+    isolated_command(binary, &cwd.join(".ripht-test-home"))
         .args(args)
         .current_dir(cwd)
-        .env("RIPHT_HOME", cwd.join(".ripht-test-home"))
-        .env_remove("RIPHT_PHP_BUILD")
         .stdin(Stdio::null())
         .output()
         .expect("the command runs")
@@ -157,7 +155,7 @@ fn composer_runs_php_scripts_on_ripht() {
     )
     .expect("composer.json");
 
-    let output = Command::new(&php)
+    let output = isolated_command(&php, &directory.path().join(".ripht-test-home"))
         .arg(&composer)
         .args(["run-script", "probe", "--no-interaction"])
         .env("COMPOSER_HOME", directory.path().join("composer-home"))
@@ -185,7 +183,7 @@ fn phpunit_runs_separate_process_tests_on_ripht() {
     )
     .expect("test file");
 
-    let output = Command::new(&php)
+    let output = isolated_command(&php, &directory.path().join(".ripht-test-home"))
         .arg(&phpunit)
         .args([
             "--no-configuration",
@@ -334,7 +332,7 @@ fn a_bare_php_name_is_found_on_path_past_a_file_that_does_not_run() {
     let path = std::env::join_paths([shadow.as_path(), bin.as_path()]).expect("PATH");
 
     let bare = |args: &[&str]| {
-        Command::new("php8.5")
+        isolated_command("php8.5", &directory.path().join(".ripht-test-home"))
             .args(args)
             .env("PATH", &path)
             .current_dir(directory.path())

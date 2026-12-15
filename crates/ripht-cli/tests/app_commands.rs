@@ -1,12 +1,18 @@
 #![cfg(any(target_os = "macos", target_os = "linux"))]
 
+mod support;
+
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::Output;
+
+use support::isolated_command;
 
 fn ripht(root: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_ripht"))
+    let home = tempfile::tempdir().expect("temporary home");
+
+    isolated_command(env!("CARGO_BIN_EXE_ripht"), home.path())
         .current_dir(root)
         .args(args)
         .output()

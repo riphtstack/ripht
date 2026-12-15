@@ -3,10 +3,15 @@
 
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
+mod support;
+
 use std::io::{BufRead, BufReader, Read, pipe};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
+
+use support::isolated_command;
 
 const DEADLINE: Duration = Duration::from_secs(30);
 
@@ -18,19 +23,29 @@ fn run_until_the_reader_closes(script: &str) -> (String, Option<i32>, String) {
     std::fs::write(&path, script).expect("write main.php");
 
     let (reader, writer) = pipe().expect("stdout pipe");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_ripht"))
-        .arg("run")
-        .arg(&path)
-        .stdin(Stdio::null())
-        .stdout(writer)
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("ripht run starts");
-    let mut first_line = String::new();
-    BufReader::new(reader)
-        .read_line(&mut first_line)
-        .expect("read the first line");
-    // The reader is dropped here: every later write fails with EPIPE.
+    let mut child = isolated_command(
+        env!("CARGO_BIN_EXE_ripht"),
+        &root.path().join(".ripht-test-home"),
+    )
+    .arg("run")
+    .arg(&path)
+    .stdin(Stdio::null())
+    .stdout(writer)
+    .stderr(Stdio::piped())
+    .spawn()
+    .expect("ripht run starts");
+    let (sender, first) = mpsc::channel();
+    thread::spawn(move || {
+        let mut line = String::new();
+        // The reader is dropped here: every later write fails with EPIPE.
+        let _ = BufReader::new(reader).read_line(&mut line);
+        let _ = sender.send(line);
+    });
+    let Ok(first_line) = first.recv_timeout(DEADLINE) else {
+        child.kill().expect("stop the silent script");
+        child.wait().expect("reap the silent script");
+        panic!("ripht run wrote no line within {DEADLINE:?}");
+    };
     let mut stderr_pipe = child.stderr.take().expect("stderr pipe");
     let stderr = thread::spawn(move || {
         let mut bytes = Vec::new();

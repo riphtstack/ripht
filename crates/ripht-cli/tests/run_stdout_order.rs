@@ -7,13 +7,16 @@
 
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
+mod support;
+
 use std::fs;
 use std::io::{Read, pipe};
 use std::path::Path;
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Child, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use support::isolated_command;
 use tempfile::TempDir;
 
 const CASE_DEADLINE: Duration = Duration::from_secs(60);
@@ -38,14 +41,17 @@ fn application(script: &str) -> TempDir {
 /// Runs `main.php` with stdout on a pipe drained by `read_stdout`.
 fn run(application: &Path, read_stdout: fn(&mut dyn Read) -> Vec<u8>) -> Output {
     let (mut reader, writer) = pipe().expect("stdout pipe");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_ripht"))
-        .arg("run")
-        .arg(application.join("main.php"))
-        .stdin(Stdio::null())
-        .stdout(writer)
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("ripht run starts");
+    let mut child = isolated_command(
+        env!("CARGO_BIN_EXE_ripht"),
+        &application.join(".ripht-test-home"),
+    )
+    .arg("run")
+    .arg(application.join("main.php"))
+    .stdin(Stdio::null())
+    .stdout(writer)
+    .stderr(Stdio::piped())
+    .spawn()
+    .expect("ripht run starts");
     let mut stderr_pipe = child.stderr.take().expect("stderr pipe");
     let stdout = thread::spawn(move || read_stdout(&mut reader));
     let stderr = thread::spawn(move || {

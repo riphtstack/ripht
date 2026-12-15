@@ -3,11 +3,17 @@
 
 #![cfg(any(target_os = "macos", target_os = "linux"))]
 
+mod support;
+
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
+use support::isolated_command;
+
 fn run(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_ripht"))
+    let home = tempfile::tempdir().expect("temporary home");
+
+    isolated_command(env!("CARGO_BIN_EXE_ripht"), home.path())
         .arg("run")
         .args(args)
         .stdin(Stdio::null())

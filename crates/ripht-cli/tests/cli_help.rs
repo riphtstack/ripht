@@ -3,10 +3,13 @@
 
 #![cfg(any(target_os = "macos", target_os = "linux"))]
 
-use std::process::Command;
+mod support;
+
+use support::isolated_command;
 
 fn assert_help(args: &[&str], expected: &str) {
-    let output = Command::new(env!("CARGO_BIN_EXE_ripht"))
+    let home = tempfile::tempdir().unwrap();
+    let output = isolated_command(env!("CARGO_BIN_EXE_ripht"), home.path())
         .args(args)
         .output()
         .unwrap();
@@ -49,7 +52,8 @@ fn runtime_store_flag_is_in_long_help_only() {
         &["builds"][..],
     ] {
         for (flag, visible) in [("-h", false), ("--help", true)] {
-            let output = Command::new(env!("CARGO_BIN_EXE_ripht"))
+            let home = tempfile::tempdir().unwrap();
+            let output = isolated_command(env!("CARGO_BIN_EXE_ripht"), home.path())
                 .args(command)
                 .arg(flag)
                 .output()
@@ -74,7 +78,8 @@ fn bare_command_groups_show_the_commands_they_accept() {
         (&["app"][..], "pack    Package a PHP application directory"),
         (&["ext"][..], "check"),
     ] {
-        let output = Command::new(env!("CARGO_BIN_EXE_ripht"))
+        let home = tempfile::tempdir().unwrap();
+        let output = isolated_command(env!("CARGO_BIN_EXE_ripht"), home.path())
             .args(args)
             .output()
             .unwrap();
@@ -104,7 +109,8 @@ fn usage_explains_typos_and_bad_values_without_debug() {
             &["'xml'", "expected one of: auto, compact, json"][..],
         ),
     ] {
-        let output = Command::new(env!("CARGO_BIN_EXE_ripht"))
+        let home = tempfile::tempdir().unwrap();
+        let output = isolated_command(env!("CARGO_BIN_EXE_ripht"), home.path())
             .args(args)
             .env_remove("RIPHT_DEBUG")
             .output()
@@ -120,7 +126,8 @@ fn usage_explains_typos_and_bad_values_without_debug() {
 
 #[test]
 fn a_usage_error_in_json_mode_uses_the_problem_contract() {
-    let output = Command::new(env!("CARGO_BIN_EXE_ripht"))
+    let home = tempfile::tempdir().unwrap();
+    let output = isolated_command(env!("CARGO_BIN_EXE_ripht"), home.path())
         .args(["add", "--json"])
         .env_remove("RIPHT_DEBUG")
         .output()
@@ -145,7 +152,8 @@ fn a_usage_error_in_json_mode_uses_the_problem_contract() {
 
 #[test]
 fn a_usage_error_explains_the_problem_and_shows_the_next_command() {
-    let output = Command::new(env!("CARGO_BIN_EXE_ripht"))
+    let home = tempfile::tempdir().unwrap();
+    let output = isolated_command(env!("CARGO_BIN_EXE_ripht"), home.path())
         .arg("no-such-command")
         .env_remove("RIPHT_DEBUG")
         .output()
@@ -161,7 +169,8 @@ fn a_usage_error_explains_the_problem_and_shows_the_next_command() {
 
 #[test]
 fn version_surface_is_stable() {
-    let output = Command::new(env!("CARGO_BIN_EXE_ripht"))
+    let home = tempfile::tempdir().unwrap();
+    let output = isolated_command(env!("CARGO_BIN_EXE_ripht"), home.path())
         .arg("--version")
         .output()
         .unwrap();
@@ -177,7 +186,8 @@ fn version_surface_is_stable() {
 #[test]
 fn add_exposes_the_worker_flag_only_in_long_help() {
     for (flag, visible) in [("-h", false), ("--help", true)] {
-        let output = Command::new(env!("CARGO_BIN_EXE_ripht"))
+        let home = tempfile::tempdir().unwrap();
+        let output = isolated_command(env!("CARGO_BIN_EXE_ripht"), home.path())
             .args(["add", flag])
             .output()
             .unwrap();

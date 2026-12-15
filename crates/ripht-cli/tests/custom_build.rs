@@ -1,15 +1,18 @@
 #![cfg(any(target_os = "macos", target_os = "linux"))]
 
+mod support;
+
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
 
+use support::isolated_command;
+
 fn ripht(root: &Path) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_ripht"));
+    let mut command = isolated_command(env!("CARGO_BIN_EXE_ripht"), &root.join("home"));
     command
         .current_dir(root)
-        .env("RIPHT_HOME", root.join("home"))
         .env("RIPHT_PHP_BUILD", "builtin")
         .env("RIPHT_STRICT_ERRORS", "1")
         .env("PATH", root.join("bin"));

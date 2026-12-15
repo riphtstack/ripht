@@ -7,10 +7,13 @@
     any(target_os = "linux", target_os = "macos")
 ))]
 
+mod support;
+
 use std::fs;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use serde_json::Value;
+use support::isolated_command;
 
 #[test]
 fn ripht_without_the_console_feature_has_no_console_endpoint() {
@@ -22,12 +25,15 @@ fn ripht_without_the_console_feature_has_no_console_endpoint() {
     )
     .expect("write main.php");
 
-    let output = Command::new(env!("CARGO_BIN_EXE_ripht"))
-        .arg("run")
-        .arg(&script)
-        .stdin(Stdio::null())
-        .output()
-        .expect("ripht run starts");
+    let output = isolated_command(
+        env!("CARGO_BIN_EXE_ripht"),
+        &app.path().join(".ripht-test-home"),
+    )
+    .arg("run")
+    .arg(&script)
+    .stdin(Stdio::null())
+    .output()
+    .expect("ripht run starts");
 
     assert!(output.status.success(), "ripht run failed: {output:?}");
     let open: Value = serde_json::from_slice(&output.stdout).expect("stdout is JSON");

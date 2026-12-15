@@ -74,11 +74,22 @@ pub fn tempdir() -> io::Result<TempDirectory> {
     tempfile::tempdir().map(|directory| TempDirectory(directory.keep()))
 }
 
+/// `ripht` run from `directory`, with a home of its own inside it.
 pub fn ripht_command(directory: &Path) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_ripht"));
+    let mut command = isolated_command(
+        env!("CARGO_BIN_EXE_ripht"),
+        &directory.join(".ripht-test-home"),
+    );
+    command.current_dir(directory);
     command
-        .current_dir(directory)
-        .env("RIPHT_HOME", directory.join(".ripht-test-home"))
+}
+
+/// `program` with `home`, an absolute path, as its Ripht home and build store root, so no
+/// machine-wide `ripht use` selection, store, build choice or lease reaches it.
+pub fn isolated_command(program: impl AsRef<OsStr>, home: &Path) -> Command {
+    let mut command = Command::new(program);
+    command
+        .env("RIPHT_HOME", home)
         .env_remove("RIPHT_PHP_BUILD")
         .env_remove("RIPHT_RUNTIME_STORE")
         .env_remove("RIPHT_LEASE_FD");

@@ -11,6 +11,8 @@
 
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
+mod support;
+
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, pipe};
 use std::os::fd::{AsRawFd, OwnedFd};
@@ -22,6 +24,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use nix::pty::openpty;
+use support::isolated_command;
 use tempfile::TempDir;
 
 const CASE_DEADLINE: Duration = Duration::from_secs(30);
@@ -51,7 +54,10 @@ fn application(script: &str) -> TempDir {
 }
 
 fn ripht_run(application: &Path) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_ripht"));
+    let mut command = isolated_command(
+        env!("CARGO_BIN_EXE_ripht"),
+        &application.join(".ripht-test-home"),
+    );
 
     command.arg("run").arg(application.join("main.php"));
 
@@ -335,9 +341,21 @@ fn a_full_unread_stderr_cannot_extend_the_forced_exit_deadline() {
         .spawn()
         .expect("ripht run starts");
     let mut stdout = BufReader::new(child.stdout.take().expect("stdout pipe"));
-    let mut ready = String::new();
+    let (sender, readied) = mpsc::channel();
 
-    stdout.read_line(&mut ready).expect("read READY");
+    thread::spawn(move || {
+        let mut ready = String::new();
+        let _ = stdout.read_line(&mut ready);
+        let _ = sender.send((ready, stdout));
+    });
+
+    let Ok((ready, _stdout)) = readied.recv_timeout(READY_DEADLINE) else {
+        let _ = child.kill();
+        let _ = child.wait();
+
+        panic!("ripht run did not print READY within {READY_DEADLINE:?}");
+    };
+
     assert_eq!(ready, "READY\n");
 
     send(&child, libc::SIGTERM);
@@ -1123,7 +1141,8 @@ fn a_php_time_limit_ends_an_indefinite_wait_by_exit_124() {
 fn an_inherited_ignored_sigint_stays_ignored() {
     use std::os::unix::process::CommandExt;
 
-    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_ripht"));
+    let home = tempfile::tempdir().expect("temporary home");
+    let mut command = isolated_command(env!("CARGO_BIN_EXE_ripht"), home.path());
     command
         .args(["run", "-n", "-r", "usleep(600000); echo 'survived';"])
         .stdout(std::process::Stdio::piped())

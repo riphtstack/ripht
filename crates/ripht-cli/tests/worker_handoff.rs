@@ -11,7 +11,7 @@ use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -19,7 +19,8 @@ use ripht::advanced::build::{BuildStore, RuntimeGcOptions};
 use ripht::build::RuntimeGcKeepReason;
 use ripht::execution::PHP_VERSION;
 use support::{
-    install_unselected_generation, ripht_command, tempdir, write_bundle_with_worker_binary,
+    install_unselected_generation, isolated_command, ripht_command, tempdir,
+    write_bundle_with_worker_binary,
 };
 
 #[test]
@@ -118,7 +119,7 @@ fn a_worker_ignores_a_lease_descriptor_for_another_directory_or_file() {
     ] {
         let source = opened.as_raw_fd();
         const INHERITED: libc::c_int = 177;
-        let mut command = Command::new(&worker);
+        let mut command = isolated_command(&worker, &root.path().join(".ripht-test-home"));
         command.current_dir(root.path()).env("RIPHT_LEASE_FD", INHERITED.to_string()).args([
             "run", "-n", "-r",
             "echo json_encode([PHP_VERSION, getenv('RIPHT_LEASE_FD'), file_exists('/dev/fd/177')]);",
@@ -163,12 +164,9 @@ fn php_selection_ignores_serve_settings_and_uses_the_explicit_run_config() {
     fs::write(&site, "[php]\nbuild = 'pinned'\n[serve]\nunknown = true\n").unwrap();
     let alias = root.path().join("php");
     symlink(env!("CARGO_BIN_EXE_ripht"), &alias).unwrap();
-    let output = Command::new(alias)
+    let output = isolated_command(alias, &home)
         .current_dir(root.path())
         .env("HOME", root.path())
-        .env("RIPHT_HOME", &home)
-        .env_remove("RIPHT_PHP_BUILD")
-        .env_remove("RIPHT_RUNTIME_STORE")
         .env("RIPHT_SERVE_WORKERS", "abc")
         .args(["-n", "-r", "echo PHP_BINARY;"])
         .output()

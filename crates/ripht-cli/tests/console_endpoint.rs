@@ -50,7 +50,12 @@ fn application(script: &str, fork_child: bool) -> TempDir {
 
 /// Runs `ripht run main.php` with no terminal on any descriptor and returns its parsed stdout.
 fn ripht_run(application: &Path) -> Value {
+    // The `support` module is macOS and Linux only, so this file isolates the home itself.
     let mut child = Command::new(env!("CARGO_BIN_EXE_ripht"))
+        .env("RIPHT_HOME", application.join(".ripht-test-home"))
+        .env_remove("RIPHT_PHP_BUILD")
+        .env_remove("RIPHT_RUNTIME_STORE")
+        .env_remove("RIPHT_LEASE_FD")
         .arg("run")
         .arg(application.join("main.php"))
         .stdin(Stdio::null())

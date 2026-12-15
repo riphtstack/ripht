@@ -76,7 +76,9 @@ fn build_probe(directory: &Path) {
 }
 
 fn ripht_run(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_ripht"))
+    let home = tempfile::tempdir().expect("temporary home");
+
+    support::isolated_command(env!("CARGO_BIN_EXE_ripht"), home.path())
         .arg("run")
         .args(args)
         .output()
@@ -132,7 +134,7 @@ fn a_symlinked_binary_takes_the_extension_dir_of_its_target() {
     let link = directory.path().join("bin/ripht");
     std::fs::create_dir(directory.path().join("bin")).expect("bin directory");
     std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_ripht"), &link).expect("symlink");
-    let output = Command::new(&link)
+    let output = support::isolated_command(&link, &directory.path().join(".ripht-test-home"))
         .args(["run", "-n", "-r", r#"echo ini_get("extension_dir");"#])
         .output()
         .expect("the symlink runs");
@@ -166,14 +168,17 @@ fn the_development_server_takes_the_same_extension_dir() {
         .port();
     let address = format!("127.0.0.1:{port}");
     let _server = KillOnDrop(
-        Command::new(env!("CARGO_BIN_EXE_ripht"))
-            .args(["run", "-n", "-S", &address, "-t"])
-            .arg(root.path())
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("ripht run -S starts"),
+        support::isolated_command(
+            env!("CARGO_BIN_EXE_ripht"),
+            &root.path().join(".ripht-test-home"),
+        )
+        .args(["run", "-n", "-S", &address, "-t"])
+        .arg(root.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("ripht run -S starts"),
     );
 
     let deadline = Instant::now() + Duration::from_secs(20);

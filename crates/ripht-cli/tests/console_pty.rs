@@ -6,18 +6,21 @@
 
 #![cfg(all(feature = "console", any(target_os = "linux", target_os = "macos")))]
 
+mod support;
+
 use std::fs;
 use std::fs::File;
 use std::io::Read;
 use std::os::fd::OwnedFd;
 use std::os::unix::process::CommandExt;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use nix::pty::{OpenptyResult, Winsize, openpty};
 use serde_json::Value;
+use support::isolated_command;
 
 const DEADLINE: Duration = Duration::from_secs(30);
 
@@ -39,7 +42,10 @@ fn position(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 /// controlling terminal; returns everything written to the terminal and the child's exit status.
 fn run_on_pty(application: &std::path::Path, slave: &OwnedFd, master: OwnedFd) -> (Vec<u8>, bool) {
     let stdio = || Stdio::from(slave.try_clone().expect("duplicate the pty slave"));
-    let mut command = Command::new(env!("CARGO_BIN_EXE_ripht"));
+    let mut command = isolated_command(
+        env!("CARGO_BIN_EXE_ripht"),
+        &application.join(".ripht-test-home"),
+    );
     command
         .arg("run")
         .arg(application.join("main.php"))

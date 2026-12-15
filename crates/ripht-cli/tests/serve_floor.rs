@@ -171,7 +171,7 @@ impl Fixture {
             store.join("current/worker"),
             composer.clone(),
         ] {
-            let status = Command::new(&program)
+            let status = support::isolated_command(&program, &temp.path().join(".ripht-test-home"))
                 .arg("--version")
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -655,7 +655,7 @@ fn serve_runs_an_unpacked_bundle_after_the_source_is_removed() {
     )
     .expect("write bundle entrypoint");
 
-    let built = Command::new(env!("CARGO_BIN_EXE_ripht"))
+    let built = support::ripht_command(fixture.temp.path())
         .args(["app", "pack"])
         .arg(&fixture.app)
         .args(["--entrypoint", "web/start.php", "--output"])
@@ -669,7 +669,7 @@ fn serve_runs_an_unpacked_bundle_after_the_source_is_removed() {
     );
     fs::remove_dir_all(&fixture.app).expect("remove application source");
 
-    let unpacked = Command::new(env!("CARGO_BIN_EXE_ripht"))
+    let unpacked = support::ripht_command(fixture.temp.path())
         .args(["app", "unpack"])
         .arg(&archive)
         .arg("--cache")
@@ -756,7 +756,8 @@ fn serve_runs_floor_natives_in_a_ripht_worker() {
 /// waiting for an init frame.
 #[test]
 fn serve_request_children_are_not_workers() {
-    let expected = Command::new(env!("CARGO_BIN_EXE_ripht"))
+    let home = tempdir().expect("temporary home");
+    let expected = support::isolated_command(env!("CARGO_BIN_EXE_ripht"), home.path())
         .arg("--version")
         .stdin(Stdio::null())
         .output()

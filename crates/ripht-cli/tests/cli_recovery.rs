@@ -3,7 +3,7 @@
     any(target_os = "macos", target_os = "linux")
 ))]
 
-use std::{fs, io::pipe, path::Path, process::Command};
+use std::{fs, io::pipe, path::Path};
 
 use ripht::build::BuildName;
 use ripht::execution::PHP_VERSION;
@@ -11,8 +11,8 @@ use serde_json::json;
 
 mod support;
 use support::{
-    install_unselected_generation, json_report, open_store, ripht_command, tempdir,
-    write_bundle_with_worker_binary,
+    install_unselected_generation, isolated_command, json_report, open_store, ripht_command,
+    tempdir, write_bundle_with_worker_binary,
 };
 
 const LAUNCHER: &str = env!("CARGO_BIN_EXE_ripht");
@@ -177,11 +177,8 @@ fn ext_list_offers_recovery_beside_a_legacy_runtime_directory() {
     let launcher = bin.join("ripht");
     fs::copy(LAUNCHER, &launcher).unwrap();
     let ext_list = || {
-        Command::new(&launcher)
+        isolated_command(&launcher, &home)
             .current_dir(root.path())
-            .env("RIPHT_HOME", &home)
-            .env_remove("RIPHT_PHP_BUILD")
-            .env_remove("RIPHT_RUNTIME_STORE")
             .args(["ext", "list", "--json"])
             .output()
             .unwrap()
@@ -291,9 +288,8 @@ fn a_same_schema_release_upgrade_refreshes_the_installed_worker() {
     fs::copy(LAUNCHER, &launcher).unwrap();
     write_bundle_with_worker_binary(&release.join("runtime"), &launcher, PHP_VERSION);
 
-    let output = Command::new(&launcher)
+    let output = isolated_command(&launcher, &home)
         .current_dir(root.path())
-        .env("RIPHT_HOME", &home)
         .args(["setup", "--from"])
         .arg(&release)
         .arg("--json")
@@ -335,9 +331,8 @@ fn setup_keeps_a_custom_build_until_replacement_is_requested() {
     write_bundle_with_worker_binary(&release.join("runtime"), &launcher, PHP_VERSION);
 
     let setup = |flags: &[&str]| {
-        Command::new(&launcher)
+        isolated_command(&launcher, &home)
             .current_dir(root.path())
-            .env("RIPHT_HOME", &home)
             .args(["setup", "--from"])
             .arg(&release)
             .arg("--json")
