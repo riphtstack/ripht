@@ -218,6 +218,10 @@ required-features = ["serve"]
 name = "request_ends"
 required-features = ["run"]
 
+[[example]]
+name = "worker_churn"
+required-features = ["serve"]
+
 [package.metadata.docs.rs]
 default-target = "x86_64-unknown-linux-gnu"
 targets = ["aarch64-apple-darwin"]
