@@ -227,15 +227,16 @@ impl EngineProcess {
     /// Returns [`EngineProcessError::Engine`] when the engine is already configured
     /// or does not start.
     pub fn start(&self, config: SapiConfig) -> Result<(), EngineProcessError> {
-        self.start_with(config, Vec::new())
+        self.start_with(config, Vec::new(), Vec::new())
     }
 
-    /// [`start`](Self::start), with `owned` registered beside the set's native
-    /// functions in the same configuration call.
+    /// [`start`](Self::start), with `owned` and `classes` registered beside the
+    /// set's native functions in the same configuration call.
     pub(crate) fn start_with(
         &self,
         config: SapiConfig,
         owned: Vec<ripht_php_sapi::native::OwnedFunction>,
+        classes: Vec<ripht_php_sapi::native::OwnedClass>,
     ) -> Result<(), EngineProcessError> {
         let inherited = config.clone();
 
@@ -243,7 +244,7 @@ impl EngineProcess {
             return Err(EngineProcessError::ForkIniBound);
         }
 
-        configure_engine_with(config, &self.registered, owned)
+        configure_engine_with(config, &self.registered, owned, classes)
             .map_err(EngineProcessError::Engine)?;
         fork::set_ini(&self.facts.fork, &inherited);
         Engine::start().map_err(EngineProcessError::Engine)?;
@@ -600,7 +601,7 @@ pub(crate) fn configure_engine(
     config: SapiConfig,
     registered: &RegisteredExtensions,
 ) -> Result<(), SapiError> {
-    configure_engine_with(config, registered, Vec::new())
+    configure_engine_with(config, registered, Vec::new(), Vec::new())
 }
 
 /// [`configure_engine`], with `extra` appended to the set's owned functions.
@@ -608,16 +609,17 @@ fn configure_engine_with(
     config: SapiConfig,
     registered: &RegisteredExtensions,
     extra: Vec<ripht_php_sapi::native::OwnedFunction>,
+    classes: Vec<ripht_php_sapi::native::OwnedClass>,
 ) -> Result<(), SapiError> {
     let functions = registered.native_functions();
     let mut owned = registered.owned_native_functions().to_vec();
     owned.extend(extra);
 
-    if functions.is_empty() && owned.is_empty() {
+    if functions.is_empty() && owned.is_empty() && classes.is_empty() {
         return Engine::configure(config);
     }
 
-    ripht_php_sapi::native::configure_owned(config, functions, owned)
+    ripht_php_sapi::native::configure_owned_classes(config, functions, owned, classes)
 }
 
 /// Ignores `SIGPIPE` process-wide, so a closed reader of a std-stream handle never

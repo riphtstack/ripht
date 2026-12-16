@@ -109,7 +109,7 @@ jobs:
       - name: Run the examples
         if: matrix.battery == 'full'
         run: |
-          for example in php_functions engine_ini serve_functions stream_disconnect request_ends worker_churn; do
+          for example in php_functions php_classes engine_ini serve_functions stream_disconnect request_ends worker_churn; do
             cargo run --locked -p ripht --features full --example "$example"
           done
 
@@ -202,7 +202,7 @@ jobs:
       - name: Run the examples
         if: matrix.battery == 'full'
         run: |
-          for example in php_functions engine_ini serve_functions stream_disconnect request_ends worker_churn; do
+          for example in php_functions php_classes engine_ini serve_functions stream_disconnect request_ends worker_churn; do
             cargo run --locked -p ripht --features full --example "$example"
           done
 

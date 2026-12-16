@@ -203,6 +203,10 @@ name = "php_functions"
 required-features = ["app", "native-functions"]
 
 [[example]]
+name = "php_classes"
+required-features = ["app", "native-functions"]
+
+[[example]]
 name = "engine_ini"
 required-features = ["app", "run"]
 

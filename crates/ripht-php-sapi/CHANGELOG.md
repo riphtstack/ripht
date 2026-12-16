@@ -6,6 +6,12 @@
 - `native::php_name_problem` says why a PHP script could not declare a function
   or class of a given name, and `native::is_php_identifier` checks one
   identifier.
+- `native::OwnedClass` and `native::configure_owned_classes` register final
+  classes whose methods are owned closures. A class with a `__construct` method
+  is instantiable: `Call::construct_this` stores the object's Rust value,
+  `Call::this_state` borrows it, and PHP's `free_obj` drops it. Its objects
+  refuse `clone`. `ArgInfo::constructor` builds a constructor's untyped return
+  row, and `native::class_name_problem` gives the class name rule.
 
 ### Changed
 - **Breaking:** while PHP runs, a native callback from a thread other than the

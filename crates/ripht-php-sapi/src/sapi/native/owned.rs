@@ -20,8 +20,8 @@ use std::panic::catch_unwind;
 use std::sync::Arc;
 
 use super::{
-    ArgInfo, Call, Function, NativeResult, PhpException, PhpResult, PhpValue,
-    ReturnValue, ffi, invoke_throwing_latching, invoke_with_fallback,
+    ArgInfo, Call, Function, NativeResult, OwnedClass, PhpException, PhpResult,
+    PhpValue, ReturnValue, ffi, invoke_throwing_latching, invoke_with_fallback,
 };
 use crate::SapiError;
 use crate::sapi::forget_panic_or_else;
@@ -75,6 +75,7 @@ enum Closure {
 pub struct OwnedFunction {
     name: &'static CStr,
     function: Function,
+    arg_info: &'static [ArgInfo],
     closure: Arc<Closure>,
 }
 
@@ -252,6 +253,7 @@ impl OwnedFunction {
         Ok(Self {
             name,
             function,
+            arg_info,
             closure: Arc::new(closure),
         })
     }
@@ -263,6 +265,23 @@ impl OwnedFunction {
 
     pub(crate) fn function(&self) -> Function {
         self.function
+    }
+
+    /// This function as a method with `flags` (`ZEND_ACC_*`).
+    pub(super) fn with_flags(
+        mut self,
+        flags: super::class::EntryFlags,
+    ) -> Self {
+        self.function.entry.flags = flags;
+        self
+    }
+
+    /// Whether row 0 of the arginfo declares a return type.
+    pub(super) fn declares_return_type(&self) -> bool {
+        self.arg_info[0]
+            .type_info
+            .type_mask
+            != 0
     }
 
     /// The address the trampoline reads back from the reserved slot. Valid
@@ -290,24 +309,48 @@ pub fn configure_owned(
     functions: &'static [Function],
     owned: Vec<OwnedFunction>,
 ) -> Result<(), SapiError> {
+    configure_owned_classes(config, functions, owned, Vec::new())
+}
+
+/// [`configure_owned`] with owned classes, which MINIT registers after the
+/// classes of [`configure_classes`](super::configure_classes).
+///
+/// Their methods share the reserved function slot with the owned functions,
+/// so any owned class or function takes it. A class name PHP or an extension
+/// already declared fails startup with
+/// [`SapiError::NativeClassCollision`].
+///
+/// # Errors
+///
+/// As [`configure`](super::configure).
+pub fn configure_owned_classes(
+    config: crate::SapiConfig,
+    functions: &'static [Function],
+    owned: Vec<OwnedFunction>,
+    classes: Vec<OwnedClass>,
+) -> Result<(), SapiError> {
     crate::Engine::configure(
         config
             .with_native_functions(functions)
-            .with_owned_functions(owned),
+            .with_owned_functions(owned)
+            .with_owned_classes(classes),
     )
 }
 
-/// Refuses startup when owned functions are configured but MINIT found no
-/// reserved slot for them.
+/// Refuses startup when owned functions or classes are configured but MINIT
+/// found no reserved slot for them.
 ///
 /// # Safety
 ///
 /// PHP module startup must have returned.
 pub(crate) unsafe fn require_slot(
     owned: &[OwnedFunction],
+    classes: &[OwnedClass],
 ) -> Result<(), SapiError> {
+    let wanted = !owned.is_empty() || !classes.is_empty();
+
     // SAFETY: reads a C static MINIT wrote; module startup has returned.
-    if !owned.is_empty() && unsafe { ffi::ripht_native_slot_index() } < 0 {
+    if wanted && unsafe { ffi::ripht_native_slot_index() } < 0 {
         return Err(SapiError::NativeSlotUnavailable);
     }
 
@@ -345,15 +388,35 @@ fn bind_owned_natives() {
         return;
     };
 
-    for function in resolved.owned_functions {
-        let name = function.name();
+    let functions = resolved
+        .owned_functions
+        .iter()
+        .map(|function| (None, function));
+    let methods = resolved
+        .owned_classes
+        .iter()
+        .flat_map(|class| {
+            class
+                .methods()
+                .iter()
+                .map(|method| (Some(class.name()), method))
+        });
 
-        // SAFETY: the name is valid for its length; module startup holds the
-        // function table on this thread; the resolved configuration lives in a
-        // process static, so every written pointer outlives the calls that
-        // read it.
+    for (class, function) in functions.chain(methods) {
+        let name = function.name();
+        let (class_name, class_len) = class
+            .map_or((std::ptr::null(), 0), |class| {
+                (class.as_ptr(), class.to_bytes().len())
+            });
+
+        // SAFETY: each name is valid for its length; module startup holds the
+        // function and class tables on this thread; the resolved
+        // configuration lives in a process static, so every written pointer
+        // outlives the calls that read it.
         unsafe {
             ffi::ripht_bind_owned_function(
+                class_name,
+                class_len,
                 name.as_ptr(),
                 name.to_bytes().len(),
                 function.closure_ptr(),

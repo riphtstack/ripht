@@ -29,6 +29,8 @@
  * `module_number` and `type` back through it.
  */
 
+#include <stddef.h>
+
 #include <main/php.h>
 #include <Zend/zend_extensions.h>
 
@@ -38,14 +40,17 @@
 void ripht_cli_register_request_constants(void);
 void ripht_sapi_publish_php_binary(void);
 
-/* Classes the host configured before startup (`native::configure_classes`).
- * Internal classes may only be registered while modules start, so MINIT is the
- * window. The layout matches `RawClass` in `src/sapi/native/class.rs`, and the
- * table and every pointer in it have process lifetime. */
+/* Classes the host configured before startup (`native::configure_classes`
+ * and owned classes). Internal classes may only be registered while modules
+ * start, so MINIT is the window. The layout matches `RawClass` in
+ * `src/sapi/native/class.rs`, and the table and every pointer in it have
+ * process lifetime. `instantiable` is set for an owned class with a
+ * constructor. */
 typedef struct {
     const char *name;
     size_t name_len;
     const zend_function_entry *methods;
+    int instantiable;
 } ripht_class_def;
 
 const ripht_class_def *ripht_pending_classes(size_t *count);
@@ -59,10 +64,74 @@ ripht_startup_hook_fn ripht_startup_hook(void);
  * `SapiError::NativeClassCollision`. */
 static size_t ripht_class_refused = 0;
 
-/* Registers the configured classes as internal classes holding only static
- * methods: final and abstract, so `new` fails while static calls work (the
- * pairing is legal for internal classes), with no dynamic properties and no
- * serialization.
+/* Objects of an instantiable class: the Rust value its constructor stored,
+ * then the engine's header. `state` is NULL until the constructor stores it,
+ * and Rust drops it in `free_obj`. */
+typedef struct {
+    void *state;
+    zend_object std;
+} ripht_native_object;
+
+static zend_object_handlers ripht_native_object_handlers;
+
+/* Rust's destructor for a stored value (`src/sapi/native/class.rs`). */
+void ripht_native_state_drop(void *state);
+
+static ripht_native_object *ripht_native_object_from(zend_object *object) {
+    return (ripht_native_object *) ((char *) object - offsetof(ripht_native_object, std));
+}
+
+static zend_object *ripht_native_object_create(zend_class_entry *ce) {
+    ripht_native_object *object = zend_object_alloc(sizeof(ripht_native_object), ce);
+
+    zend_object_std_init(&object->std, ce);
+    object_properties_init(&object->std, ce);
+    object->std.handlers = &ripht_native_object_handlers;
+
+    return &object->std;
+}
+
+/* The engine calls this once per object (`IS_OBJ_FREE_CALLED`), at refcount
+ * zero or when request shutdown frees what is left. */
+static void ripht_native_object_free(zend_object *std) {
+    ripht_native_object *object = ripht_native_object_from(std);
+    void *state = object->state;
+
+    object->state = NULL;
+    if (state != NULL) {
+        ripht_native_state_drop(state);
+    }
+    zend_object_std_dtor(std);
+}
+
+/* The state slot of `$this` in the active call when it is a native object, or
+ * NULL. */
+void **ripht_native_this_state(zend_execute_data *execute_data) {
+    if (Z_TYPE(execute_data->This) != IS_OBJECT
+        || Z_OBJ(execute_data->This)->handlers != &ripht_native_object_handlers) {
+        return NULL;
+    }
+
+    return &ripht_native_object_from(Z_OBJ(execute_data->This))->state;
+}
+
+/* The name of the class declaring the active method, or NULL for a function. */
+const char *ripht_call_scope_name(zend_execute_data *execute_data, size_t *len) {
+    zend_class_entry *scope = execute_data->func->common.scope;
+
+    if (scope == NULL) {
+        return NULL;
+    }
+    *len = ZSTR_LEN(scope->name);
+
+    return ZSTR_VAL(scope->name);
+}
+
+/* Registers the configured classes as final internal classes with no dynamic
+ * properties and no serialization. An instantiable class creates
+ * `ripht_native_object`s, which refuse `clone` (no `clone_obj`). Any other
+ * class holds only static methods: it is also abstract, so `new` fails while
+ * static calls work (the pairing is legal for internal classes).
  *
  * A name already in the class table stops registration:
  * `zend_register_internal_class_ex` (Zend/zend_API.c
@@ -77,6 +146,11 @@ static void ripht_register_pending_classes(void) {
     size_t count = 0;
     const ripht_class_def *defs = ripht_pending_classes(&count);
 
+    memcpy(&ripht_native_object_handlers, zend_get_std_object_handlers(), sizeof(zend_object_handlers));
+    ripht_native_object_handlers.offset = offsetof(ripht_native_object, std);
+    ripht_native_object_handlers.free_obj = ripht_native_object_free;
+    ripht_native_object_handlers.clone_obj = NULL;
+
     for (size_t i = 0; i < count; i++) {
         if (zend_hash_str_find_ptr_lc(CG(class_table), defs[i].name, defs[i].name_len) != NULL) {
             ripht_class_refused = i + 1;
@@ -87,9 +161,13 @@ static void ripht_register_pending_classes(void) {
         INIT_CLASS_ENTRY_EX(ce, defs[i].name, defs[i].name_len, defs[i].methods);
         zend_class_entry *registered = zend_register_internal_class_ex(&ce, NULL);
         registered->ce_flags |= ZEND_ACC_FINAL
-            | ZEND_ACC_EXPLICIT_ABSTRACT_CLASS
             | ZEND_ACC_NO_DYNAMIC_PROPERTIES
             | ZEND_ACC_NOT_SERIALIZABLE;
+        if (defs[i].instantiable) {
+            registered->create_object = ripht_native_object_create;
+        } else {
+            registered->ce_flags |= ZEND_ACC_EXPLICIT_ABSTRACT_CLASS;
+        }
     }
 }
 
@@ -142,9 +220,11 @@ zif_handler ripht_owned_trampoline_handler(void) {
 }
 
 /* Writes `closure` into the slot of the function named `name` (`len` bytes,
- * ASCII case-insensitive). Returns 1 when written, 0 when PHP has no such
- * function (`disable_functions` removed it), and -1 when no slot was taken or
- * the name belongs to a function that is not an owned native.
+ * ASCII case-insensitive), a method of the class `class_name` when that is not
+ * NULL. Returns 1 when written, 0 when PHP has no such function or class
+ * (`disable_functions` removed it, or the class was refused), and -1 when no
+ * slot was taken or the name belongs to a function that is not an owned
+ * native.
  *
  * Called from `ripht_post_startup` below. It cannot run in MINIT:
  * `sapi_module.additional_functions` register after module MINITs
@@ -153,12 +233,25 @@ zif_handler ripht_owned_trampoline_handler(void) {
  * (Zend/zend_API.c). `CG(function_table)` holds pointers to the persistent
  * `zend_internal_function`s themselves, and no later startup step copies
  * them. */
-int ripht_bind_owned_function(const char *name, size_t len, void *closure) {
+int ripht_bind_owned_function(
+    const char *class_name, size_t class_len, const char *name, size_t len, void *closure
+) {
     if (ripht_native_slot < 0) {
         return -1;
     }
 
-    zend_function *function = zend_hash_str_find_ptr_lc(CG(function_table), name, len);
+    HashTable *functions = CG(function_table);
+
+    if (class_name != NULL) {
+        zend_class_entry *ce = zend_hash_str_find_ptr_lc(CG(class_table), class_name, class_len);
+
+        if (ce == NULL) {
+            return 0;
+        }
+        functions = &ce->function_table;
+    }
+
+    zend_function *function = zend_hash_str_find_ptr_lc(functions, name, len);
 
     if (function == NULL) {
         return 0;

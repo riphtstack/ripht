@@ -274,7 +274,7 @@ fn worker_scenarios(project: &Path) -> Result<(), Box<dyn Error>> {
         "{stderr}"
     );
     assert!(
-        stderr.contains("Register the same App::function and App::extensions"),
+        stderr.contains("Register the same App::function, App::class and App::extensions"),
         "{stderr}"
     );
 

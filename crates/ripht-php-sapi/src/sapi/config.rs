@@ -16,7 +16,7 @@ use thiserror::Error;
 use super::SapiError;
 use super::ffi::zend_function_entry;
 use super::native::Function as NativeFunction;
-use super::native::{OwnedFunction, php_name_problem};
+use super::native::{OwnedClass, OwnedFunction, php_name_problem};
 use super::native_functions;
 
 const DEFAULT_SAPI_NAME: &str = "embed";
@@ -241,6 +241,7 @@ pub struct SapiConfig {
     pub extended_info: bool,
     native_functions: Vec<zend_function_entry>,
     owned_functions: Vec<OwnedFunction>,
+    owned_classes: Vec<OwnedClass>,
 }
 
 impl Default for SapiConfig {
@@ -272,6 +273,7 @@ impl Default for SapiConfig {
             extended_info: false,
             native_functions: Vec::new(),
             owned_functions: Vec::new(),
+            owned_classes: Vec::new(),
         }
     }
 }
@@ -482,6 +484,14 @@ impl SapiConfig {
         self
     }
 
+    pub(crate) fn with_owned_classes(
+        mut self,
+        classes: Vec<OwnedClass>,
+    ) -> Self {
+        self.owned_classes = classes;
+        self
+    }
+
     /// Validate the configuration and leak its strings to `'static`.
     ///
     /// PHP holds the SAPI module's `name`, `pretty_name`, `ini_entries`,
@@ -632,6 +642,10 @@ impl SapiConfig {
             self.owned_functions
                 .into_boxed_slice(),
         );
+        let owned_classes = Box::leak(
+            self.owned_classes
+                .into_boxed_slice(),
+        );
 
         Ok(ResolvedConfig {
             sapi_name,
@@ -653,6 +667,7 @@ impl SapiConfig {
             automatic_trace_node_limit: self.automatic_trace_node_limit,
             native_functions,
             owned_functions,
+            owned_classes,
         })
     }
 }
@@ -727,6 +742,7 @@ pub(crate) struct ResolvedConfig {
     pub automatic_trace_node_limit: NonZeroU32,
     pub native_functions: &'static [zend_function_entry],
     pub owned_functions: &'static [OwnedFunction],
+    pub owned_classes: &'static [OwnedClass],
 }
 
 #[cfg(test)]

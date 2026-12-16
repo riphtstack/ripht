@@ -947,9 +947,8 @@ impl Engine {
                 // The reserved function slot is taken in MINIT too, and only
                 // when owned natives need it.
                 ffi::ripht_native_slot_request(c_int::from(
-                    !resolved
-                        .owned_functions
-                        .is_empty(),
+                    !resolved.owned_functions.is_empty()
+                        || !resolved.owned_classes.is_empty(),
                 ));
 
                 #[cfg(feature = "tracing")]
@@ -1058,7 +1057,10 @@ impl Engine {
                 } else if let Err(error) =
                     // SAFETY: module startup returned. The closures were bound
                     // inside it, from the post-startup callback MINIT chained.
-                    native::require_owned_slot(resolved.owned_functions)
+                    native::require_owned_slot(
+                        resolved.owned_functions,
+                        resolved.owned_classes,
+                    )
                 {
                     // Module startup succeeded, so teardown runs MSHUTDOWN as
                     // above.

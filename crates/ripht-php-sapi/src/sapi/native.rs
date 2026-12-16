@@ -26,11 +26,11 @@ mod owned;
 mod startup;
 
 pub(super) use class::refused_class;
-pub use class::{Class, configure_classes};
+pub use class::{Class, OwnedClass, class_name_problem, configure_classes};
 pub use exception::{PhpException, PhpResult};
 pub use name::{is_php_identifier, php_name_problem};
 pub(super) use owned::require_slot as require_owned_slot;
-pub use owned::{OwnedFunction, configure_owned};
+pub use owned::{OwnedFunction, configure_owned, configure_owned_classes};
 pub use startup::{class_declared, configure_startup};
 
 /// Raw C signature PHP calls for a native function.
@@ -564,6 +564,21 @@ impl ArgInfo {
             // declared.
             name: ptr::without_provenance(required_num_args as usize),
             type_info: type_info(native_type, allow_null),
+            default_value: ptr::null(),
+        }
+    }
+
+    /// Generates the return-type row of a constructor's arginfo table, which
+    /// declares no return type. See [`Self::return_type`] for what
+    /// `required_num_args` means.
+    pub const fn constructor(required_num_args: u32) -> Self {
+        Self {
+            name: ptr::without_provenance(required_num_args as usize),
+            type_info: ZendType {
+                ptr: ptr::null(),
+                type_mask: 0,
+                _padding: 0,
+            },
             default_value: ptr::null(),
         }
     }
