@@ -62,7 +62,8 @@ impl RollOutcome {
         self.retired
     }
 
-    /// Worker slots the restart policy left stopped.
+    /// Worker slots left stopped without being retired: those the restart
+    /// policy did not restart, and any already stopped when the roll began.
     #[must_use]
     pub fn stopped_by_policy(&self) -> u32 {
         self.stopped_by_policy
@@ -87,7 +88,9 @@ pub enum RollError {
     ReplacementFailed {
         /// The slot whose replacement failed; `None` when no single slot did.
         slot: Option<u32>,
-        /// The startup failure.
+        /// The startup failure. When several callers wait on one roll, the
+        /// most recent caller gets this error as it happened, and the others
+        /// get its message as [`RuntimeError::WorkerStartupFailed`].
         source: RuntimeError,
     },
     /// The supervisor could not take the request.
