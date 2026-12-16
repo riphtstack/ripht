@@ -615,6 +615,30 @@ impl WorkerCommand {
         self
     }
 
+    /// Refuses a pinned executable that was replaced since the command pinned
+    /// it.
+    pub(crate) fn check_executable(&self) -> Result<(), RuntimeError> {
+        #[cfg(target_os = "macos")]
+        if let Some(expected) = self.executable_identity {
+            use std::os::unix::fs::MetadataExt;
+            if !self
+                .program
+                .metadata()
+                .is_ok_and(|metadata| (metadata.dev(), metadata.ino()) == expected)
+            {
+                return Err(RuntimeError::WorkerExecutableChanged(self.program.clone()));
+            }
+        }
+
+        Ok(())
+    }
+
+    /// The template this command's workers fork from, if any.
+    #[cfg(unix)]
+    pub(crate) fn template(&self) -> Option<&Arc<WorkerTemplate>> {
+        self.template.as_ref()
+    }
+
     /// Reports whether both commands start the same process, so their workers
     /// can fork from one template.
     #[cfg(unix)]
@@ -1330,20 +1354,10 @@ impl ChildWorker {
                 error: RuntimeError::DeadlineOverflow(TimeoutPhase::Startup),
                 retained: None,
             })?;
-        #[cfg(target_os = "macos")]
-        if let Some(expected) = command.executable_identity {
-            use std::os::unix::fs::MetadataExt;
-            if !command
-                .program
-                .metadata()
-                .is_ok_and(|metadata| (metadata.dev(), metadata.ino()) == expected)
-            {
-                return Err(SpawnFailure {
-                    error: RuntimeError::WorkerExecutableChanged(command.program.clone()),
-                    retained: None,
-                });
-            }
-        }
+        command.check_executable().map_err(|error| SpawnFailure {
+            error,
+            retained: None,
+        })?;
         #[cfg(unix)]
         if let Some(template) = command.template.as_ref() {
             let forked = tokio::select! {
@@ -1514,6 +1528,16 @@ impl ChildWorker {
     /// Returns the exact live child identity.
     pub(crate) fn identity(&self) -> WorkerIdentity {
         self.identity
+    }
+
+    /// Roll epoch of the template this worker was forked from; `None` for an
+    /// executed worker.
+    pub(crate) fn template_epoch(&self) -> Option<u64> {
+        match &self.child {
+            WorkerProcess::Exec(_) => None,
+            #[cfg(unix)]
+            WorkerProcess::Forked(worker) => Some(worker.epoch()),
+        }
     }
 
     pub(crate) fn trace_configurator(&self) -> WorkerTraceConfigurator {
@@ -2059,6 +2083,9 @@ pub enum RuntimeError {
     WorkerUnavailable,
     /// Worker stream ended before the required frame.
     UnexpectedEof,
+    /// A worker template ended while its workers served, and they ended with
+    /// it.
+    WorkerTemplateLost,
     /// Axum server failed.
     Serve(std::io::Error),
     /// Worker pool construction policy failed.
@@ -2201,6 +2228,9 @@ impl std::fmt::Display for RuntimeError {
             Self::SupervisorClosed => formatter.write_str("worker supervisor is unavailable"),
             Self::WorkerUnavailable => formatter.write_str("no worker is available"),
             Self::UnexpectedEof => formatter.write_str("worker stream ended before completion"),
+            Self::WorkerTemplateLost => {
+                formatter.write_str("the worker template exited, and the workers it forked with it")
+            }
             Self::Serve(error) => write!(formatter, "HTTP server failed: {error}"),
             Self::PoolBuild(error) => write!(formatter, "worker pool construction failed: {error}"),
             Self::Pool(error) => write!(formatter, "worker pool transition failed: {error}"),

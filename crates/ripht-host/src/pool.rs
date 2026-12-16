@@ -82,6 +82,28 @@ struct WorkerSlot {
     host_recycle_pending: bool,
     memory_recycle_streak: u8,
     memory_recycle_triggered: bool,
+    /// Roll epoch the current generation was started in.
+    epoch: u64,
+    /// Set on a leased stale slot by a roll; consumed when its request completes.
+    roll_pending: bool,
+    /// The slot is dead because the memory circuit breaker retired it.
+    retired: bool,
+}
+
+/// How a roll left every slot once none is stale.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RollTally {
+    pub(crate) replaced: u32,
+    pub(crate) retired: u32,
+    pub(crate) stopped_by_policy: u32,
+}
+
+/// The generation every slot must reach, and while a roll runs, how many
+/// slots it may hold out of service.
+#[derive(Default)]
+struct Roll {
+    epoch: u64,
+    max_unavailable: Option<NonZeroU32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -263,6 +285,7 @@ pub struct WorkerPool<T> {
     slots: Vec<WorkerSlot>,
     control: HostControl,
     trace_demoted: u64,
+    roll: Roll,
 }
 
 impl<T> WorkerPool<T> {
@@ -315,6 +338,9 @@ impl<T> WorkerPool<T> {
                 host_recycle_pending: false,
                 memory_recycle_streak: 0,
                 memory_recycle_triggered: false,
+                epoch: 0,
+                roll_pending: false,
+                retired: false,
             })
             .collect();
 
@@ -324,6 +350,7 @@ impl<T> WorkerPool<T> {
             slots,
             control: HostControl::running(0),
             trace_demoted: 0,
+            roll: Roll::default(),
         }
     }
 
@@ -389,6 +416,16 @@ impl<T> WorkerPool<T> {
     /// - [`PoolError::InvalidWorkerIdentity`] — the generation does not match
     ///   the slot, or the slot is not starting.
     pub fn mark_ready(&mut self, identity: WorkerIdentity) -> Result<(), PoolError> {
+        self.mark_ready_from(identity, self.roll.epoch)
+    }
+
+    /// Records a handshake for a generation started in roll `epoch`: forked
+    /// from a template of that epoch, or executed while it was current.
+    pub(crate) fn mark_ready_from(
+        &mut self,
+        identity: WorkerIdentity,
+        epoch: u64,
+    ) -> Result<(), PoolError> {
         let slot = self.slot_mut(identity.slot_id())?;
 
         if slot.status.generation != identity.generation()
@@ -403,6 +440,7 @@ impl<T> WorkerPool<T> {
         slot.configuration_recycle_pending = false;
         slot.host_recycle_pending = false;
         slot.memory_recycle_triggered = false;
+        slot.epoch = epoch;
 
         Ok(())
     }
@@ -459,10 +497,12 @@ impl<T> WorkerPool<T> {
         let draining = !self.control.snapshot().admits_work();
         let queue_empty = self.queue.is_empty();
         let max_requests = self.config.max_requests().get();
+        let roll_room = self.roll_has_room_besides(worker.slot_id());
         let slot = self.slot_mut(worker.slot_id())?;
 
         validate_owned_lease(slot, worker, request_id)?;
 
+        let roll_pending = std::mem::take(&mut slot.roll_pending);
         slot.active_request = None;
         slot.status.request_count = slot.status.request_count.saturating_add(1);
         slot.requests_in_generation = slot.requests_in_generation.saturating_add(1);
@@ -481,6 +521,9 @@ impl<T> WorkerPool<T> {
             }
         } else if slot.host_recycle_pending {
             slot.host_recycle_pending = false;
+            slot.status.state = WorkerState::Stopping;
+            CompletionAction::Recycle
+        } else if roll_pending && roll_room {
             slot.status.state = WorkerState::Stopping;
             CompletionAction::Recycle
         } else if draining && queue_empty {
@@ -561,6 +604,7 @@ impl<T> WorkerPool<T> {
 
         validate_owned_lease(slot, worker, request_id)?;
         slot.active_request = None;
+        slot.roll_pending = false;
         slot.status.state = WorkerState::Stopping;
 
         Ok(())
@@ -673,6 +717,7 @@ impl<T> WorkerPool<T> {
         slot.memory_recycle_pending = None;
         slot.configuration_recycle_pending = false;
         slot.host_recycle_pending = false;
+        slot.roll_pending = false;
         let preserve_memory_streak = slot.memory_recycle_triggered
             && matches!(exit, WorkerExit::Recycle | WorkerExit::Retired);
         slot.memory_recycle_triggered = false;
@@ -700,12 +745,14 @@ impl<T> WorkerPool<T> {
             )
             .ok_or(PoolError::GenerationExhausted)?;
             slot.status.state = WorkerState::Starting;
+            slot.retired = false;
 
             Ok(ExitAction::Restart {
                 generation: slot.status.generation,
             })
         } else {
             slot.status.state = WorkerState::Dead;
+            slot.retired = exit == WorkerExit::Retired;
 
             Ok(ExitAction::Stop)
         }
@@ -888,6 +935,133 @@ impl<T> WorkerPool<T> {
         }
 
         Ok(())
+    }
+
+    /// Starts a roll, or extends the one running: every slot whose generation
+    /// started before the returned epoch is stale until replaced. Rolls that
+    /// overlap share the smaller `max_unavailable`.
+    pub(crate) fn begin_roll(&mut self, max_unavailable: NonZeroU32) -> Result<u64, PoolError> {
+        self.roll.epoch = self
+            .roll
+            .epoch
+            .checked_add(1)
+            .ok_or(PoolError::GenerationExhausted)?;
+        self.roll.max_unavailable = Some(
+            self.roll
+                .max_unavailable
+                .map_or(max_unavailable, |current| current.min(max_unavailable)),
+        );
+
+        Ok(self.roll.epoch)
+    }
+
+    pub(crate) fn roll_epoch(&self) -> u64 {
+        self.roll.epoch
+    }
+
+    /// Stops selecting stale slots and clears every completion mark.
+    pub(crate) fn end_roll(&mut self) {
+        self.roll.max_unavailable = None;
+        for slot in &mut self.slots {
+            slot.roll_pending = false;
+        }
+    }
+
+    /// Takes stale slots out of service while the roll's budget has room:
+    /// idle ones first, returned to be stopped now, then leased ones, marked
+    /// to stop when their request completes.
+    pub(crate) fn roll_stops(&mut self) -> Vec<WorkerIdentity> {
+        let Some(limit) = self.roll_limit() else {
+            return Vec::new();
+        };
+        let mut out_of_service = self.out_of_service(None);
+        let epoch = self.roll.epoch;
+        let mut stops = Vec::new();
+
+        for state in [WorkerState::Idle, WorkerState::Leased] {
+            for slot in &mut self.slots {
+                if out_of_service >= limit {
+                    return stops;
+                }
+                if slot.status.state != state || slot.epoch >= epoch || slot.roll_pending {
+                    continue;
+                }
+                let Some(pid) = slot.status.pid.and_then(NonZeroU32::new) else {
+                    continue;
+                };
+                if state == WorkerState::Idle {
+                    slot.status.state = WorkerState::Stopping;
+                    stops.push(WorkerIdentity::new(
+                        slot.status.slot_id,
+                        slot.status.generation,
+                        pid,
+                    ));
+                } else {
+                    slot.roll_pending = true;
+                }
+                out_of_service += 1;
+            }
+        }
+
+        stops
+    }
+
+    /// Returns how the roll left the pool once every slot serves a generation
+    /// of the current epoch or is dead.
+    pub(crate) fn roll_progress(&self) -> Option<RollTally> {
+        let mut tally = RollTally::default();
+
+        for slot in &self.slots {
+            match slot.status.state {
+                WorkerState::Dead if slot.retired => tally.retired += 1,
+                WorkerState::Dead => tally.stopped_by_policy += 1,
+                WorkerState::Idle | WorkerState::Leased
+                    if slot.epoch >= self.roll.epoch && !slot.roll_pending =>
+                {
+                    tally.replaced += 1;
+                }
+                _ => return None,
+            }
+        }
+
+        Some(tally)
+    }
+
+    /// How many slots a roll may hold out of service: its budget, less one
+    /// while two or more slots can serve, so one worker always answers.
+    fn roll_limit(&self) -> Option<usize> {
+        let budget = self.roll.max_unavailable?.get() as usize;
+        let serving = self
+            .slots
+            .iter()
+            .filter(|slot| {
+                !matches!(
+                    slot.status.state,
+                    WorkerState::Dead | WorkerState::Unavailable
+                )
+            })
+            .count();
+
+        Some(budget.min(serving.saturating_sub(1).max(1)))
+    }
+
+    fn out_of_service(&self, besides: Option<u32>) -> usize {
+        self.slots
+            .iter()
+            .filter(|slot| Some(slot.status.slot_id) != besides)
+            .filter(|slot| {
+                slot.roll_pending
+                    || matches!(
+                        slot.status.state,
+                        WorkerState::Starting | WorkerState::Stopping
+                    )
+            })
+            .count()
+    }
+
+    fn roll_has_room_besides(&self, slot_id: u32) -> bool {
+        self.roll_limit()
+            .is_some_and(|limit| self.out_of_service(Some(slot_id)) < limit)
     }
 
     /// Advances soft and hard shutdown deadlines.
@@ -1854,5 +2028,233 @@ mod tests {
             .expect("recycle mark");
 
         assert_eq!(pool.complete(identity, 7), Ok(CompletionAction::Retire));
+    }
+
+    fn roll_pool(
+        workers: u32,
+        restart: RestartPolicy,
+    ) -> (WorkerPool<&'static str>, Vec<WorkerIdentity>) {
+        let config = PoolConfig::builder(WorkerCount::Fixed(
+            NonZeroU32::new(workers).expect("workers"),
+        ))
+        .queue(NonZeroU32::new(16).expect("queue"))
+        .max_requests(NonZeroU32::new(100).expect("max requests"))
+        .request_timeout(Duration::from_secs(1))
+        .startup_timeout(Duration::from_secs(2))
+        .shutdown_grace(Duration::from_secs(1))
+        .restart(restart)
+        .build()
+        .expect("pool config");
+        let mut pool = WorkerPool::from_fixed(config).expect("fixed pool");
+        let workers = (0..workers)
+            .map(|slot_id| {
+                let pid = NonZeroU32::new(100 + slot_id).expect("pid");
+                let identity = WorkerIdentity::new(slot_id, NonZeroU64::MIN, pid);
+                pool.mark_ready(identity).expect("ready");
+                identity
+            })
+            .collect();
+
+        (pool, workers)
+    }
+
+    fn lease_slot(pool: &mut WorkerPool<&'static str>, slot_id: u32, request_id: u64) {
+        pool.admit(Job {
+            request_id,
+            payload: "job",
+        })
+        .expect("job");
+        pool.lease_next(slot_id).expect("lease").expect("job");
+    }
+
+    /// Exits `worker` for recycling and readies its replacement, forked or
+    /// executed in `epoch`.
+    fn replace(
+        pool: &mut WorkerPool<&'static str>,
+        worker: WorkerIdentity,
+        epoch: u64,
+    ) -> WorkerIdentity {
+        let ExitAction::Restart { generation } = pool
+            .worker_exited(worker, WorkerExit::Recycle)
+            .expect("recycle exit")
+        else {
+            panic!("a recycle restarts");
+        };
+        let pid = NonZeroU32::new(worker.pid().get() + 1_000).expect("pid");
+        let replacement = WorkerIdentity::new(worker.slot_id(), generation, pid);
+        pool.mark_ready_from(replacement, epoch)
+            .expect("replacement ready");
+
+        replacement
+    }
+
+    fn state(pool: &WorkerPool<&'static str>, slot_id: u32) -> WorkerState {
+        pool.status()
+            .find(|status| status.slot_id == slot_id)
+            .expect("slot")
+            .state
+    }
+
+    #[test]
+    fn a_roll_replaces_idle_workers_one_at_a_time() {
+        let (mut pool, workers) = roll_pool(3, RestartPolicy::OnCrash);
+        let epoch = pool.begin_roll(NonZeroU32::MIN).expect("roll");
+
+        assert_eq!(pool.roll_stops(), vec![workers[0]]);
+        assert!(
+            pool.roll_stops().is_empty(),
+            "the stopping worker fills the budget"
+        );
+        assert_eq!(
+            pool.worker_exited(workers[0], WorkerExit::Recycle),
+            Ok(ExitAction::Restart {
+                generation: NonZeroU64::new(2).expect("generation")
+            })
+        );
+        assert!(
+            pool.roll_stops().is_empty(),
+            "the starting replacement fills the budget"
+        );
+
+        let replacement = WorkerIdentity::new(
+            0,
+            NonZeroU64::new(2).expect("generation"),
+            NonZeroU32::new(1_100).expect("pid"),
+        );
+        pool.mark_ready_from(replacement, epoch)
+            .expect("replacement ready");
+        assert_eq!(pool.roll_stops(), vec![workers[1]]);
+        replace(&mut pool, workers[1], epoch);
+        assert_eq!(pool.roll_progress(), None);
+        assert_eq!(pool.roll_stops(), vec![workers[2]]);
+        replace(&mut pool, workers[2], epoch);
+
+        assert_eq!(
+            pool.roll_progress(),
+            Some(RollTally {
+                replaced: 3,
+                retired: 0,
+                stopped_by_policy: 0,
+            })
+        );
+    }
+
+    #[test]
+    fn a_leased_stale_worker_is_replaced_after_its_request() {
+        let (mut pool, workers) = roll_pool(1, RestartPolicy::OnCrash);
+        lease_slot(&mut pool, 0, 7);
+        pool.begin_roll(NonZeroU32::MIN).expect("roll");
+
+        assert!(
+            pool.roll_stops().is_empty(),
+            "a leased worker is marked, not stopped"
+        );
+        assert_eq!(state(&pool, 0), WorkerState::Leased);
+        assert_eq!(pool.complete(workers[0], 7), Ok(CompletionAction::Recycle));
+        assert_eq!(state(&pool, 0), WorkerState::Stopping);
+    }
+
+    #[test]
+    fn stale_requests_ending_together_take_out_no_more_than_the_budget() {
+        let (mut pool, workers) = roll_pool(4, RestartPolicy::OnCrash);
+        for slot_id in 0..4 {
+            lease_slot(&mut pool, slot_id, 10 + u64::from(slot_id));
+        }
+        pool.begin_roll(NonZeroU32::new(4).expect("budget"))
+            .expect("roll");
+        assert!(pool.roll_stops().is_empty());
+        pool.begin_roll(NonZeroU32::MIN).expect("narrower roll");
+
+        let recycled = workers
+            .iter()
+            .zip(10..)
+            .map(|(worker, request_id)| pool.complete(*worker, request_id))
+            .filter(|action| *action == Ok(CompletionAction::Recycle))
+            .count();
+
+        assert_eq!(recycled, 1, "three marked requests end, one worker stops");
+        assert_eq!(
+            pool.roll_stops(),
+            Vec::<WorkerIdentity>::new(),
+            "the stopping worker still fills the budget"
+        );
+    }
+
+    #[test]
+    fn a_second_roll_marks_slots_the_first_replaced() {
+        let (mut pool, workers) = roll_pool(2, RestartPolicy::OnCrash);
+        let first = pool.begin_roll(NonZeroU32::MIN).expect("roll");
+        assert_eq!(pool.roll_stops(), vec![workers[0]]);
+        let replacement = replace(&mut pool, workers[0], first);
+
+        let second = pool.begin_roll(NonZeroU32::MIN).expect("second roll");
+
+        assert!(second > first);
+        assert_eq!(pool.roll_stops(), vec![replacement]);
+    }
+
+    #[test]
+    fn a_worker_forked_from_the_previous_template_is_not_a_replacement() {
+        let (mut pool, workers) = roll_pool(1, RestartPolicy::OnCrash);
+        let previous = pool.roll_epoch();
+        let epoch = pool.begin_roll(NonZeroU32::MIN).expect("roll");
+        assert_eq!(pool.roll_stops(), vec![workers[0]]);
+
+        let late = replace(&mut pool, workers[0], previous);
+
+        assert_eq!(pool.roll_progress(), None);
+        assert_eq!(pool.roll_stops(), vec![late]);
+        replace(&mut pool, late, epoch);
+        assert_eq!(pool.roll_progress().map(|tally| tally.replaced), Some(1));
+    }
+
+    #[test]
+    fn retired_and_policy_stopped_slots_complete_a_roll() {
+        let (mut pool, workers) = roll_pool(3, RestartPolicy::Never);
+        assert_eq!(
+            pool.worker_exited(workers[1], WorkerExit::Crash),
+            Ok(ExitAction::Stop)
+        );
+        assert_eq!(
+            pool.worker_exited(workers[2], WorkerExit::Retired),
+            Ok(ExitAction::Stop)
+        );
+        let epoch = pool.begin_roll(NonZeroU32::MIN).expect("roll");
+
+        assert_eq!(pool.roll_stops(), vec![workers[0]]);
+        replace(&mut pool, workers[0], epoch);
+        assert_eq!(
+            pool.roll_progress(),
+            Some(RollTally {
+                replaced: 1,
+                retired: 1,
+                stopped_by_policy: 1,
+            })
+        );
+    }
+
+    #[test]
+    fn a_whole_pool_roll_keeps_one_worker_serving_until_a_replacement_is_ready() {
+        let (mut pool, workers) = roll_pool(3, RestartPolicy::OnCrash);
+        let epoch = pool
+            .begin_roll(NonZeroU32::new(3).expect("budget"))
+            .expect("roll");
+
+        assert_eq!(pool.roll_stops(), workers[..2].to_vec());
+        replace(&mut pool, workers[0], epoch);
+        assert_eq!(pool.roll_stops(), vec![workers[2]]);
+    }
+
+    #[test]
+    fn an_ended_roll_leaves_no_mark_behind() {
+        let (mut pool, workers) = roll_pool(1, RestartPolicy::OnCrash);
+        lease_slot(&mut pool, 0, 7);
+        pool.begin_roll(NonZeroU32::MIN).expect("roll");
+        assert!(pool.roll_stops().is_empty());
+
+        pool.end_roll();
+
+        assert_eq!(pool.complete(workers[0], 7), Ok(CompletionAction::Reuse));
+        assert!(pool.roll_stops().is_empty());
     }
 }

@@ -128,6 +128,8 @@ mod request;
 #[cfg(feature = "http")]
 mod resolver;
 #[cfg(feature = "http")]
+mod roll;
+#[cfg(feature = "http")]
 mod runtime;
 #[cfg(feature = "http")]
 mod server;
@@ -222,6 +224,8 @@ pub use ripht_runtime_manifest::{
     RuntimeArtifactDigests, RuntimeArtifacts, RuntimeProfileError, RuntimeProfileJsonError,
     RuntimeProfileMetadata, RuntimeProvenance, RuntimeSapi, RuntimeTargetTriple, ThreadModel,
 };
+#[cfg(feature = "http")]
+pub use roll::{RollError, RollOutcome, RollRequest};
 #[cfg(feature = "http")]
 pub use runtime::{RuntimeError, WorkerCommand, WorkerRequestControl, serve_router};
 #[cfg(feature = "http")]

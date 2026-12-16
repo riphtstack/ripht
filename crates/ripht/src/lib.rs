@@ -117,7 +117,9 @@ mod serve;
 mod process_env;
 
 #[cfg(feature = "serve")]
-pub use ripht_host::{Acceptor, Connection, PhpPool, ProcessModel, TraceSample};
+pub use ripht_host::{
+    Acceptor, Connection, PhpPool, ProcessModel, RollError, RollOutcome, RollRequest, TraceSample,
+};
 #[cfg(feature = "serve")]
 pub use serve::{
     AppPool, AppServer, ApplicationWorkerError, ApplicationWorkerErrorKind, ListenAddress,

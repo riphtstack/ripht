@@ -36,7 +36,8 @@ use super::{
     TraceConfiguration, TraceSelection, Work, startup_cancelled,
 };
 use crate::access::AccessObserver;
-use crate::pool::{ConfigurationFailureAction, FailedSpawnOwnership};
+use crate::pool::{ConfigurationFailureAction, FailedSpawnOwnership, RollTally};
+use crate::roll::{RollError, RollOutcome, RollRequest};
 use crate::runtime::{
     ChildWorker, FailedSpawnChild, RuntimeError, WorkerCommand, WorkerTraceConfigurator,
 };
@@ -49,6 +50,8 @@ use crate::worker_memory::{
     MemorySamplerShutdown, SystemWorkerMemoryProbe, WorkerMemoryObservation,
     WorkerMemoryUnavailableReason,
 };
+#[cfg(unix)]
+use crate::worker_template::WorkerTemplate;
 use crate::{
     CompletionAction, ControlSnapshot, ExitAction, FactPublisher, HostFact, HostSnapshot,
     HostSnapshotCursor, HostSnapshotUnavailable, Job, Lease, PoolConfig, PoolError, ShutdownPhase,
@@ -120,6 +123,12 @@ pub(super) enum ControlCommand {
         request_id: u64,
         identity: WorkerIdentity,
         result: oneshot::Sender<HostDecision>,
+    },
+    /// Replaces every worker generation; answered when the roll completes or
+    /// fails.
+    RollWorkers {
+        request: RollRequest,
+        result: oneshot::Sender<Result<RollOutcome, RollError>>,
     },
 }
 
@@ -284,6 +293,178 @@ pub(super) struct SpawnIntent {
     pub(super) slot_id: u32,
     pub(super) generation: NonZeroU64,
     pub(super) dispatched: bool,
+    /// Roll epoch when the spawn was sent; an executed worker belongs to it.
+    pub(super) epoch: u64,
+}
+
+type RollResult = oneshot::Sender<Result<RollOutcome, RollError>>;
+
+/// One template per distinct worker command, with the command that starts it.
+#[cfg(unix)]
+type Templates = Vec<(WorkerCommand, Arc<WorkerTemplate>)>;
+
+/// Templates a roll started and has not yet published.
+#[cfg(unix)]
+type PreparedTemplates = Vec<crate::worker_template::PreparedTemplate>;
+#[cfg(not(unix))]
+type PreparedTemplates = Vec<std::convert::Infallible>;
+
+/// Rolls in progress, the templates they renew, and the one preparation of
+/// new templates in flight.
+pub(super) struct Rolls {
+    #[cfg(unix)]
+    templates: Templates,
+    active: Option<ActiveRoll>,
+    /// The epoch being prepared and the task starting its templates.
+    preparing: Option<(u64, tokio::task::AbortHandle)>,
+    prepared_tx: mpsc::UnboundedSender<Prepared>,
+    prepared_rx: mpsc::UnboundedReceiver<Prepared>,
+}
+
+struct ActiveRoll {
+    waiters: Vec<(tokio::time::Instant, RollResult)>,
+    /// Template losses counted before the roll began.
+    losses: u64,
+    /// New templates for the latest epoch are not yet published, so no
+    /// worker is replaced.
+    renewing: bool,
+}
+
+/// How a roll ended, for every caller waiting on it.
+enum RollEnd {
+    Complete(RollTally),
+    NotRunning,
+    Failed {
+        slot: Option<u32>,
+        source: RuntimeError,
+    },
+}
+
+/// New templates for one epoch, every one started and ready, or the first
+/// failure.
+struct Prepared {
+    epoch: u64,
+    result: Result<PreparedTemplates, RuntimeError>,
+}
+
+impl Rolls {
+    pub(super) fn new(commands: &BTreeMap<u32, WorkerCommand>) -> Self {
+        let (prepared_tx, prepared_rx) = mpsc::unbounded_channel();
+        #[cfg(unix)]
+        let mut templates: Templates = Vec::new();
+        #[cfg(unix)]
+        for command in commands.values() {
+            if let Some(template) = command.template()
+                && !templates
+                    .iter()
+                    .any(|(_, known)| Arc::ptr_eq(known, template))
+            {
+                templates.push((command.clone(), Arc::clone(template)));
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = commands;
+
+        Self {
+            #[cfg(unix)]
+            templates,
+            active: None,
+            preparing: None,
+            prepared_tx,
+            prepared_rx,
+        }
+    }
+
+    fn template_losses(&self) -> u64 {
+        #[cfg(unix)]
+        return self
+            .templates
+            .iter()
+            .map(|(_, template)| template.losses())
+            .sum();
+        #[cfg(not(unix))]
+        0
+    }
+
+    /// Starts a new template for every command in a task of its own, in
+    /// place of any preparation still in flight. Returns `false` when workers
+    /// start without templates.
+    fn prepare<I>(&mut self, init: &Arc<I>, timeout: Duration, epoch: u64) -> bool
+    where
+        I: Serialize + Send + Sync + 'static,
+    {
+        self.cancel();
+        #[cfg(unix)]
+        {
+            if self.templates.is_empty() {
+                return false;
+            }
+            let templates = self.templates.clone();
+            let init = Arc::clone(init);
+            let prepared = self.prepared_tx.clone();
+            let task = tokio::spawn(async move {
+                let result = prepare_templates(&templates, init.as_ref(), timeout, epoch).await;
+                let _ = prepared.send(Prepared { epoch, result });
+            });
+            self.preparing = Some((epoch, task.abort_handle()));
+            true
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (init, timeout, epoch);
+            false
+        }
+    }
+
+    /// Stops the preparation in flight; templates it started end with it.
+    fn cancel(&mut self) {
+        if let Some((_, task)) = self.preparing.take() {
+            task.abort();
+        }
+    }
+
+    /// Reports whether `prepared` answers the preparation in flight, and
+    /// clears it if so. A cancelled or superseded one does not.
+    fn answer(&mut self, prepared: &Prepared) -> bool {
+        let current = self
+            .preparing
+            .as_ref()
+            .is_some_and(|(epoch, _)| *epoch == prepared.epoch);
+        if current {
+            self.preparing = None;
+        }
+
+        current
+    }
+
+    fn publish(&self, prepared: PreparedTemplates) {
+        #[cfg(unix)]
+        for ((_, template), started) in self.templates.iter().zip(prepared) {
+            template.renew(started);
+        }
+        #[cfg(not(unix))]
+        let _ = prepared;
+    }
+}
+
+/// Starts every template and waits for each to report ready; a failure drops,
+/// and so ends, the ones already started.
+#[cfg(unix)]
+async fn prepare_templates<I: Serialize>(
+    templates: &Templates,
+    init: &I,
+    timeout: Duration,
+    epoch: u64,
+) -> Result<PreparedTemplates, RuntimeError> {
+    let mut prepared = Vec::with_capacity(templates.len());
+    for (command, template) in templates {
+        let started = tokio::time::timeout(timeout, template.prepare(command, init, epoch))
+            .await
+            .map_err(|_| RuntimeError::StartupTimeout)??;
+        prepared.push(started);
+    }
+
+    Ok(prepared)
 }
 
 pub(super) struct Supervisor<I, P> {
@@ -311,7 +492,8 @@ struct BootstrapFailure {
 struct SupervisorRuntime<I, P> {
     config: PoolConfig,
     pool: WorkerPool<Work<P>>,
-    _init: std::marker::PhantomData<I>,
+    init: Arc<I>,
+    rolls: Rolls,
     admission_rx: mpsc::UnboundedReceiver<AdmissionCommand<P>>,
     maintenance_rx: mpsc::Receiver<()>,
     control_rx: mpsc::Receiver<ControlCommand>,
@@ -512,10 +694,12 @@ where
             .map(|slot_id| (*slot_id, tokio::time::Instant::now()))
             .collect::<BTreeMap<_, _>>();
         let traced_slots = TracedSlots::new(&self.commands);
+        let rolls = Rolls::new(&self.commands);
         let mut runtime = SupervisorRuntime {
             config: self.config,
             pool: self.pool,
-            _init: std::marker::PhantomData::<I>,
+            init: self.init,
+            rolls,
             admission_rx: self.admission_rx,
             maintenance_rx: self.maintenance_rx,
             control_rx: self.control_rx,
@@ -610,6 +794,7 @@ where
         tokio::select! {
             biased;
             command = self.control_rx.recv(), if self.control_open => self.handle_control(command).await,
+            Some(prepared) = self.rolls.prepared_rx.recv() => self.handle_prepared(prepared),
             event = self.event_rx.recv(), if self.event_open => self.handle_event_message(event).await,
             joined = self.slot_tasks.join_next_with_id(), if !self.slot_tasks.is_empty() => {
                 self.handle_joined_slot(joined).await;
@@ -726,7 +911,130 @@ where
                 let decision = self.recycle_own_worker(identity, request_id);
                 let _ = result.send(decision);
             }
+            Some(ControlCommand::RollWorkers { request, result }) => {
+                self.begin_roll(request, result);
+            }
             None => self.control_open = false,
+        }
+    }
+
+    /// Starts a roll, or joins the one running and widens it to a new epoch:
+    /// workers it already replaced may predate whatever prompted this call.
+    fn begin_roll(&mut self, request: RollRequest, result: RollResult) {
+        if self.pool.control_snapshot().phase != ShutdownPhase::Running {
+            let _ = result.send(Err(RollError::NotRunning));
+            return;
+        }
+        let epoch = match self.pool.begin_roll(request.unavailable()) {
+            Ok(epoch) => epoch,
+            Err(error) => {
+                let _ = result.send(Err(RollError::Runtime(error.into())));
+                return;
+            }
+        };
+        let renewing = self
+            .rolls
+            .prepare(&self.init, self.config.startup_timeout(), epoch);
+        let losses = self.rolls.template_losses();
+        let roll = self.rolls.active.get_or_insert_with(|| ActiveRoll {
+            waiters: Vec::new(),
+            losses,
+            renewing,
+        });
+        roll.renewing = renewing;
+        roll.waiters.push((tokio::time::Instant::now(), result));
+    }
+
+    /// Publishes the templates prepared for the latest epoch while its roll
+    /// runs and the host is running; otherwise drops them, which ends them.
+    fn handle_prepared(&mut self, prepared: Prepared) {
+        if !self.rolls.answer(&prepared)
+            || self.rolls.active.is_none()
+            || self.pool.control_snapshot().phase != ShutdownPhase::Running
+        {
+            return;
+        }
+        match prepared.result {
+            Ok(templates) => {
+                self.rolls.publish(templates);
+                if let Some(roll) = self.rolls.active.as_mut() {
+                    roll.renewing = false;
+                }
+            }
+            Err(source) => self.end_roll(RollEnd::Failed { slot: None, source }),
+        }
+    }
+
+    /// Stops the next stale workers the budget allows, and answers every
+    /// caller once no slot is stale.
+    async fn advance_roll(&mut self) {
+        let Some(roll) = self.rolls.active.as_ref() else {
+            return;
+        };
+        let losses = self.rolls.template_losses() - roll.losses;
+        if losses >= 2 || (losses == 1 && self.config.restart() == crate::RestartPolicy::Never) {
+            self.end_roll(RollEnd::Failed {
+                slot: None,
+                source: RuntimeError::WorkerTemplateLost,
+            });
+            return;
+        }
+        if roll.renewing {
+            return;
+        }
+        if let Some(tally) = self.pool.roll_progress() {
+            self.end_roll(RollEnd::Complete(tally));
+            return;
+        }
+        for identity in self.pool.roll_stops() {
+            self.idle_since.remove(&identity.slot_id());
+            let Some(operation) = self.operations.next() else {
+                let _ = self.pool.stop_failed(identity);
+                self.enforce_operation_capacity();
+                return;
+            };
+            let intent = StopIntent {
+                operation,
+                expected: identity,
+                grace: Duration::ZERO,
+                exit: WorkerExit::Recycle,
+            };
+            if let Err(error) = send_stop(intent, &self.slots, &mut self.stopping).await {
+                let _ = self.pool.stop_failed(identity);
+                error.record(intent, &mut self.stop_failures);
+            }
+        }
+    }
+
+    /// Answers every caller of the roll. A failure's typed source goes to the
+    /// latest caller; earlier callers get its message.
+    fn end_roll(&mut self, end: RollEnd) {
+        let Some(roll) = self.rolls.active.take() else {
+            return;
+        };
+        self.rolls.cancel();
+        self.pool.end_roll();
+        let mut waiters = roll.waiters;
+        let latest = waiters.pop();
+        for (started, waiter) in waiters {
+            let answer = match &end {
+                RollEnd::Complete(tally) => Ok(roll_outcome(*tally, started)),
+                RollEnd::NotRunning => Err(RollError::NotRunning),
+                RollEnd::Failed { slot, source } => Err(RollError::ReplacementFailed {
+                    slot: *slot,
+                    source: RuntimeError::WorkerStartupFailed(source.to_string()),
+                }),
+            };
+            let _ = waiter.send(answer);
+        }
+        if let Some((started, waiter)) = latest {
+            let _ = waiter.send(match end {
+                RollEnd::Complete(tally) => Ok(roll_outcome(tally, started)),
+                RollEnd::NotRunning => Err(RollError::NotRunning),
+                RollEnd::Failed { slot, source } => {
+                    Err(RollError::ReplacementFailed { slot, source })
+                }
+            });
         }
     }
 
@@ -956,6 +1264,7 @@ where
             &self.traced_slots,
         )
         .await;
+        self.advance_roll().await;
         recycle_expired_idle(
             &mut self.pool,
             &self.slots,
@@ -991,6 +1300,7 @@ where
         if snapshot.phase != ShutdownPhase::Running {
             self.idle_since.clear();
             self.next_memory_sample = None;
+            self.end_roll(RollEnd::NotRunning);
         }
 
         Ok(snapshot)
@@ -1391,7 +1701,7 @@ where
                     SlotEvent::Spawned { operation, .. } => *operation,
                     _ => unreachable!("spawn sync applies only to spawned events"),
                 };
-                handle_spawn_failed(
+                let failed = handle_spawn_failed(
                     SpawnFailedEvent {
                         operation: spawn_operation,
                         slot_id: identity.slot_id(),
@@ -1404,6 +1714,12 @@ where
                     &mut self.pending_spawns,
                     &mut self.stop_failures,
                 );
+                if let Some(source) = failed {
+                    self.end_roll(RollEnd::Failed {
+                        slot: Some(identity.slot_id()),
+                        source,
+                    });
+                }
                 if let Some(operation) = self.operations.next() {
                     let intent = StopIntent {
                         operation,
@@ -1488,7 +1804,7 @@ where
         };
         let mut accepted_spawn = None;
         let mut directive = SupervisorDirective::None;
-        apply_slot_event(
+        let failed_spawn = apply_slot_event(
             event,
             SlotEventContext {
                 pool: &mut self.pool,
@@ -1504,6 +1820,12 @@ where
             &mut directive,
         )
         .await;
+        if let Some((slot, source)) = failed_spawn {
+            self.end_roll(RollEnd::Failed {
+                slot: Some(slot),
+                source,
+            });
+        }
         if let Some((identity, exit)) = observed_exit
             && !pool_has_identity(&self.pool, identity)
         {
@@ -1679,6 +2001,15 @@ where
     }
 }
 
+fn roll_outcome(tally: RollTally, started: tokio::time::Instant) -> RollOutcome {
+    RollOutcome {
+        replaced: tally.replaced,
+        retired: tally.retired,
+        stopped_by_policy: tally.stopped_by_policy,
+        elapsed: started.elapsed(),
+    }
+}
+
 fn pool_has_identity<P>(pool: &WorkerPool<P>, identity: WorkerIdentity) -> bool {
     pool.status().any(|worker| {
         worker.slot_id == identity.slot_id()
@@ -1745,11 +2076,13 @@ struct SlotEventContext<'a, P> {
     accepted_spawn: Option<&'a mut Option<WorkerIdentity>>,
 }
 
+/// Applies one slot event; returns the slot and error of a spawn the
+/// supervisor was waiting on that failed.
 async fn apply_slot_event<P: Serialize + Send + Sync + 'static>(
     event: SlotEvent<P>,
     context: SlotEventContext<'_, P>,
     directive: &mut SupervisorDirective,
-) {
+) -> Option<(u32, RuntimeError)> {
     let SlotEventContext {
         pool,
         slots,
@@ -1790,7 +2123,7 @@ async fn apply_slot_event<P: Serialize + Send + Sync + 'static>(
                     operations,
                 },
             )
-            .await
+            .await;
         }
         SlotEvent::RunRejected {
             expected,
@@ -1811,12 +2144,14 @@ async fn apply_slot_event<P: Serialize + Send + Sync + 'static>(
         SlotEvent::Spawned {
             operation,
             identity,
+            template_epoch,
             trace_generation: _,
             trace_configurator: _,
         } => {
             if handle_spawned(
                 operation,
                 identity,
+                template_epoch,
                 pool,
                 idle_since,
                 pending_spawns,
@@ -1833,19 +2168,22 @@ async fn apply_slot_event<P: Serialize + Send + Sync + 'static>(
             error,
             child_retained,
             retained,
-        } => handle_spawn_failed(
-            SpawnFailedEvent {
-                operation,
-                slot_id,
-                generation,
-                error,
-                child_retained,
-                retained,
-            },
-            pool,
-            pending_spawns,
-            stop_failures,
-        ),
+        } => {
+            return handle_spawn_failed(
+                SpawnFailedEvent {
+                    operation,
+                    slot_id,
+                    generation,
+                    error,
+                    child_retained,
+                    retained,
+                },
+                pool,
+                pending_spawns,
+                stop_failures,
+            )
+            .map(|error| (slot_id, error));
+        }
         SlotEvent::SpawnRejected {
             operation,
             slot_id,
@@ -1869,7 +2207,7 @@ async fn apply_slot_event<P: Serialize + Send + Sync + 'static>(
                     directive,
                 },
             )
-            .await
+            .await;
         }
         SlotEvent::Stopped {
             operation,
@@ -1896,7 +2234,7 @@ async fn apply_slot_event<P: Serialize + Send + Sync + 'static>(
                     operations,
                 },
             )
-            .await
+            .await;
         }
         SlotEvent::Exited { identity, exit } => handle_exited(
             identity,
@@ -1931,6 +2269,8 @@ async fn apply_slot_event<P: Serialize + Send + Sync + 'static>(
             stop_failures,
         ),
     }
+
+    None
 }
 
 #[cfg(test)]
@@ -1966,20 +2306,26 @@ fn handle_run_rejected<P>(
         .send(Err(RuntimeError::WorkerUnavailable));
 }
 
+/// Readies a spawn the supervisor was waiting on. A forked worker belongs to
+/// its template's roll epoch, an executed one to the epoch it was sent in.
 fn handle_spawned<P>(
     operation: OperationId,
     identity: WorkerIdentity,
+    template_epoch: Option<u64>,
     pool: &mut WorkerPool<Work<P>>,
     idle_since: &mut BTreeMap<u32, tokio::time::Instant>,
     pending_spawns: &mut BTreeMap<u32, SpawnIntent>,
     stop_failures: &mut FailureLedger,
 ) -> bool {
-    let matches = pending_spawns
+    let epoch = pending_spawns
         .get(&identity.slot_id())
-        .is_some_and(|intent| {
+        .filter(|intent| {
             intent.operation == operation && intent.generation == identity.generation()
-        });
-    if matches && pool.mark_ready(identity).is_ok() {
+        })
+        .map(|intent| template_epoch.unwrap_or(intent.epoch));
+    if let Some(epoch) = epoch
+        && pool.mark_ready_from(identity, epoch).is_ok()
+    {
         pending_spawns.remove(&identity.slot_id());
         stop_failures.resolve_failed_spawn(identity.slot_id());
         idle_since.insert(identity.slot_id(), tokio::time::Instant::now());
@@ -1997,12 +2343,14 @@ struct SpawnFailedEvent {
     retained: Option<WorkerIdentity>,
 }
 
+/// Records a failed spawn; returns its error when the supervisor was waiting
+/// on it.
 fn handle_spawn_failed<P>(
     event: SpawnFailedEvent,
     pool: &mut WorkerPool<Work<P>>,
     pending_spawns: &mut BTreeMap<u32, SpawnIntent>,
     stop_failures: &mut FailureLedger,
-) {
+) -> Option<RuntimeError> {
     let matches = pending_spawns.get(&event.slot_id).is_some_and(|intent| {
         intent.operation == event.operation && intent.generation == event.generation
     });
@@ -2022,6 +2370,7 @@ fn handle_spawn_failed<P>(
             },
             event.error.to_string(),
         );
+        Some(event.error)
     } else {
         stop_failures.record(
             event.operation,
@@ -2031,6 +2380,7 @@ fn handle_spawn_failed<P>(
             },
             format!("stale worker spawn failed: {}", event.error),
         );
+        None
     }
 }
 
@@ -2446,6 +2796,7 @@ fn apply_exit(
                 slot_id,
                 generation,
                 dispatched: false,
+                epoch: 0,
             },
         );
     }
@@ -2471,7 +2822,8 @@ fn flush_pending_spawns<P>(
     traced_slots: &TracedSlots,
 ) {
     let attempts = pending.values().copied().collect::<Vec<_>>();
-    for intent in attempts {
+    for mut intent in attempts {
+        intent.epoch = pool.roll_epoch();
         let slot_id = intent.slot_id;
         if intent.dispatched || stopping.keys().any(|identity| identity.slot_id == slot_id) {
             continue;
@@ -2492,6 +2844,7 @@ fn flush_pending_spawns<P>(
                     && pending.operation == intent.operation
                 {
                     pending.dispatched = true;
+                    pending.epoch = intent.epoch;
                 }
             }
             Err(mpsc::error::TrySendError::Full(_)) => {}

@@ -76,6 +76,24 @@ if (($_GET['case'] ?? '') === 'child') {
     return;
 }
 
+if (($_GET['case'] ?? '') === 'pid') {
+    echo getmypid();
+
+    return;
+}
+
+if (($_GET['case'] ?? '') === 'hold') {
+    $root = dirname(__DIR__);
+    touch($root . '/hold-started');
+    while (!is_file($root . '/hold-release')) {
+        usleep(10000);
+        clearstatcache();
+    }
+    echo getmypid();
+
+    return;
+}
+
 if (($_GET['case'] ?? '') === 'ini') {
     echo ini_get('memory_limit'), '|', ini_get('max_input_vars');
 
@@ -503,6 +521,48 @@ fn serve_drains_an_in_flight_request_on_group_signals() {
         fs::remove_file(&started).expect("reset started marker");
         fs::remove_file(&release).expect("reset release marker");
     }
+}
+
+/// SIGHUP replaces every worker while `ripht serve` keeps serving, and a
+/// SIGTERM during a roll still drains.
+#[test]
+fn serve_rolls_its_workers_on_sighup_and_drains_on_sigterm_mid_roll() {
+    let fixture = Fixture::new();
+    let mut server = Server::start_with(&fixture, &["--workers", "2"]);
+    let pid = |server: &Server| {
+        let (status, body) = server.get("/?case=pid");
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+        body
+    };
+    let old = (0..10).map(|_| pid(&server)).collect::<Vec<_>>();
+
+    assert_eq!(server.signal(false, libc::SIGHUP), 0);
+    let deadline = Instant::now() + READY_BOUND;
+    let mut fresh = 0;
+    while fresh < 10 {
+        assert!(Instant::now() < deadline, "SIGHUP replaced no worker");
+        fresh = if old.contains(&pid(&server)) {
+            0
+        } else {
+            fresh + 1
+        };
+    }
+
+    let started = fixture.app.join("hold-started");
+    let held = server.request("/?case=hold");
+    wait_for_marker(&started);
+    assert_eq!(server.signal(false, libc::SIGHUP), 0);
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(server.signal(false, libc::SIGTERM), 0);
+    server.wait_for_listener_to_close(Instant::now() + Duration::from_secs(4));
+    fs::write(fixture.app.join("hold-release"), "").expect("release PHP");
+
+    assert_eq!(Server::read_response(held).0, 200);
+    assert!(
+        wait_bounded(&mut server.child)
+            .expect("ripht serve exits")
+            .success()
+    );
 }
 
 #[test]

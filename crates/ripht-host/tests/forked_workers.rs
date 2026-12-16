@@ -3,23 +3,25 @@
 //!
 //! This binary is its own PHP worker. `--worker <0|1>` starts PHP with
 //! `opcache.validate_timestamps` set to the argument; `--threaded-worker`
-//! leaves a second thread running after PHP starts.
+//! leaves a second thread running after PHP starts. A worker whose command
+//! sets `FAIL_WHILE_ENV` refuses to start while that file exists; one that sets
+//! `SLOW_WHILE_ENV` writes its pid beside that file and waits while it exists.
 
 #![cfg(unix)]
 
 use std::collections::BTreeSet;
 use std::error::Error;
 use std::num::{NonZeroU32, NonZeroUsize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use ripht_host::{
     DynamicRequest, HostRouterConfig, HostRuntime, PhpRequestPayload, PhpResponseEvent, PoolConfig,
-    ProcessModel, ResolverConfig, RestartPolicy, RuntimeAdapter, RuntimeError, ServeResolver,
-    ShutdownRequest, WorkerCommand, WorkerCount, WorkerState, host_router, project_request,
-    serve_router,
+    ProcessModel, ResolverConfig, RestartPolicy, RollError, RollRequest, RuntimeAdapter,
+    RuntimeError, ServeResolver, ShutdownRequest, WorkerCommand, WorkerCount, WorkerState,
+    WorkerStatus, host_router, project_request, serve_router,
 };
 use ripht_php_sapi::{Engine, SapiConfig};
 use ripht_php_worker::{
@@ -31,6 +33,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::oneshot;
 
 type Outcome<T = ()> = Result<T, Box<dyn Error>>;
+
+const FAIL_WHILE_ENV: &str = "FORKED_WORKERS_FAIL_WHILE";
+const SLOW_WHILE_ENV: &str = "FORKED_WORKERS_SLOW_WHILE";
 
 const WARM: &str = r#"<?php
 $version = require __DIR__ . '/lib.php';
@@ -102,6 +107,13 @@ struct Pool {
     request_timeout: Duration,
     process_model: ProcessModel,
     worker: &'static [&'static str],
+    /// The last slot runs a command of its own, so the pool forks from two
+    /// templates.
+    two_templates: bool,
+    /// The last slot's command refuses to start while this file exists.
+    fail_while: Option<PathBuf>,
+    /// The last slot's command waits to start while this file exists.
+    slow_while: Option<PathBuf>,
 }
 
 impl Pool {
@@ -112,6 +124,9 @@ impl Pool {
             request_timeout: Duration::from_secs(10),
             process_model: ProcessModel::Fork,
             worker: &["--worker", "1"],
+            two_templates: false,
+            fail_while: None,
+            slow_while: None,
         }
     }
 
@@ -120,6 +135,24 @@ impl Pool {
         let command = self.worker[1..]
             .iter()
             .fold(command, |command, arg| command.arg(arg));
+        let last = if self.two_templates {
+            command.clone().arg("--second-template")
+        } else {
+            command.clone()
+        };
+        let last = match &self.fail_while {
+            Some(path) => last.env(FAIL_WHILE_ENV, path),
+            None => last,
+        };
+        let last = match &self.slow_while {
+            Some(path) => last.env(SLOW_WHILE_ENV, path),
+            None => last,
+        };
+        let first = if self.two_templates {
+            command
+        } else {
+            last.clone()
+        };
         let config = PoolConfig::builder(WorkerCount::Fixed(
             NonZeroU32::new(self.workers).ok_or("no workers")?,
         ))
@@ -131,7 +164,8 @@ impl Pool {
         .process_model(self.process_model)
         .build()?;
         let resolver = ServeResolver::new(root, &ResolverConfig::default())?;
-        let commands = vec![command; self.workers as usize];
+        let mut commands = vec![first; self.workers as usize - 1];
+        commands.push(last);
         let runtime = Arc::new(HostRuntime::start(config, commands, TestInit, resolver).await?);
         let router = host_router(
             Arc::clone(&runtime),
@@ -250,8 +284,19 @@ fn worker(validate_timestamps: bool) -> Outcome {
             ),
     )?;
     PhpWorker::new(|_init: TestInit| {
+        if std::env::var_os(FAIL_WHILE_ENV).is_some_and(|path| Path::new(&path).exists()) {
+            return Err(std::io::Error::other("refused while the marker exists"));
+        }
+        if let Some(path) = std::env::var_os(SLOW_WHILE_ENV).map(PathBuf::from)
+            && path.exists()
+        {
+            std::fs::write(path.with_extension("pid"), std::process::id().to_string())?;
+            while path.exists() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
         Engine::start().expect("engine starts");
-        identity()
+        identity().map_err(std::io::Error::other)
     })
     .serve()?;
 
@@ -306,6 +351,12 @@ async fn prove_forked_workers() -> Outcome {
     a_lost_template_takes_its_workers_and_a_new_one_serves_new_code(root.path()).await?;
     workers_killed_while_compiling_leave_the_cache_whole(root.path()).await?;
     a_template_with_a_second_thread_refuses_to_fork(root.path()).await?;
+    a_roll_forks_every_worker_from_a_new_template_and_the_old_one_exits(root.path()).await?;
+    a_template_that_fails_to_start_fails_the_roll_before_any_worker_stops(root.path()).await?;
+    no_template_is_published_when_the_second_fails_to_start(root.path()).await?;
+    a_second_template_lost_mid_roll_ends_the_roll(root.path()).await?;
+    a_template_still_starting_at_shutdown_is_stopped_unpublished(root.path()).await?;
+    an_older_preparation_never_publishes_after_a_newer_roll_fails(root.path()).await?;
 
     eprintln!("forked_workers: passed");
     Ok(())
@@ -601,6 +652,347 @@ async fn a_template_with_a_second_thread_refuses_to_fork(root: &Path) -> Outcome
             Err("a template with two threads forked a worker".into())
         }
     }
+}
+
+impl Served {
+    fn workers(&self) -> Outcome<Vec<WorkerStatus>> {
+        Ok(self.runtime.snapshot()?.workers().to_vec())
+    }
+
+    async fn wait_for_workers(
+        &self,
+        what: &str,
+        done: impl Fn(&[WorkerStatus]) -> bool,
+    ) -> Outcome<Vec<WorkerStatus>> {
+        let until = Instant::now() + Duration::from_secs(20);
+        loop {
+            let workers = self.workers()?;
+            if done(&workers) {
+                return Ok(workers);
+            }
+            if Instant::now() > until {
+                return Err(format!("timed out waiting for {what}: {workers:?}").into());
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    fn roll(&self) -> tokio::task::JoinHandle<Result<ripht_host::RollOutcome, RollError>> {
+        let control = self.runtime.control();
+        tokio::spawn(async move { control.roll_workers(RollRequest::default()).await })
+    }
+}
+
+/// Runs `during` while one worker holds `hold.php`, then releases it.
+async fn while_holding<T>(
+    served: &Served,
+    root: &Path,
+    during: impl std::future::Future<Output = Outcome<T>>,
+) -> Outcome<(u32, T)> {
+    let public = root.join("public");
+    let _ = std::fs::remove_file(public.join("release"));
+    let _ = std::fs::remove_file(public.join("holding"));
+    let hold = served.get("/hold.php");
+    let during = async {
+        wait_for(|| public.join("holding").exists(), "the hold to start").await?;
+        let result = during.await;
+        std::fs::write(public.join("release"), "")?;
+        result
+    };
+    let (held, during) = tokio::join!(hold, during);
+    let (status, pid) = held?;
+    assert_eq!(status, 200, "{pid}");
+
+    Ok((pid.parse()?, during?))
+}
+
+fn pids(workers: &[WorkerStatus]) -> BTreeSet<u32> {
+    workers.iter().filter_map(|worker| worker.pid).collect()
+}
+
+async fn a_roll_forks_every_worker_from_a_new_template_and_the_old_one_exits(
+    root: &Path,
+) -> Outcome {
+    let served = Pool::forked(2).start(root).await?;
+    let before = served.idle_pids(&BTreeSet::new()).await?;
+    let old_template = parent(*before.first().ok_or("no worker")?)?;
+    let roll = served.roll();
+
+    let (held, new_template) = while_holding(&served, root, async {
+        let workers = served
+            .wait_for_workers("the idle worker's replacement", |workers| {
+                workers.iter().any(|worker| {
+                    worker.state == WorkerState::Idle
+                        && worker.pid.is_some_and(|pid| !before.contains(&pid))
+                })
+            })
+            .await?;
+        let replacement = pids(&workers)
+            .difference(&before)
+            .copied()
+            .next()
+            .ok_or("no replacement")?;
+        let new_template = parent(replacement)?;
+
+        assert_ne!(new_template, old_template);
+        assert!(alive(old_template), "the busy worker keeps its template");
+        assert!(!roll.is_finished(), "the roll waits for the busy worker");
+        Ok(new_template)
+    })
+    .await?;
+    let outcome = roll.await??;
+    let after = served.idle_pids(&before).await?;
+
+    assert!(
+        before.contains(&held),
+        "the held request ran on an old worker"
+    );
+    assert_eq!(outcome.replaced(), 2);
+    for pid in &after {
+        assert_eq!(
+            parent(*pid)?,
+            new_template,
+            "{pid} forked from the new template"
+        );
+    }
+    wait_for(|| !alive(old_template), "the old template to exit").await?;
+
+    served.stop().await?;
+    wait_for(
+        || !alive(new_template),
+        "the new template to exit with the pool",
+    )
+    .await
+}
+
+async fn a_template_that_fails_to_start_fails_the_roll_before_any_worker_stops(
+    root: &Path,
+) -> Outcome {
+    let refuse = root.join("refuse");
+    let served = Pool {
+        fail_while: Some(refuse.clone()),
+        ..Pool::forked(2)
+    }
+    .start(root)
+    .await?;
+    let before = served.workers()?;
+    let template = parent(*pids(&before).first().ok_or("no worker")?)?;
+    std::fs::write(&refuse, "")?;
+
+    let refused = served.roll().await?;
+
+    assert!(
+        matches!(
+            &refused,
+            Err(RollError::ReplacementFailed {
+                slot: None,
+                source: RuntimeError::WorkerStartupFailed(message),
+            }) if message.contains("refused while the marker exists")
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(served.workers()?, before, "no worker stopped");
+    assert_eq!(
+        served.get("/index.php").await?.0,
+        200,
+        "the old workers serve"
+    );
+    assert_eq!(
+        parent(*pids(&served.workers()?).first().ok_or("no worker")?)?,
+        template
+    );
+
+    std::fs::remove_file(&refuse)?;
+    assert_eq!(
+        served.roll().await??.replaced(),
+        2,
+        "a roll after the fix succeeds"
+    );
+
+    served.stop().await
+}
+
+async fn no_template_is_published_when_the_second_fails_to_start(root: &Path) -> Outcome {
+    let refuse = root.join("refuse");
+    let served = Pool {
+        two_templates: true,
+        fail_while: Some(refuse.clone()),
+        ..Pool::forked(2)
+    }
+    .start(root)
+    .await?;
+    let before = served.idle_pids(&BTreeSet::new()).await?;
+    let workers = served.workers()?;
+    let first = workers[0].pid.ok_or("slot 0 has no worker")?;
+    let templates = (
+        parent(first)?,
+        parent(workers[1].pid.ok_or("slot 1 has no worker")?)?,
+    );
+    assert_ne!(
+        templates.0, templates.1,
+        "two commands fork from two templates"
+    );
+    std::fs::write(&refuse, "")?;
+
+    let refused = served.roll().await?;
+
+    assert!(
+        matches!(
+            refused,
+            Err(RollError::ReplacementFailed { slot: None, .. })
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(pids(&served.workers()?), before, "no worker stopped");
+    signal(first, libc::SIGKILL);
+    let workers = served
+        .wait_for_workers("slot 0's replacement", |workers| {
+            workers[0].state == WorkerState::Idle && workers[0].pid.is_some_and(|pid| pid != first)
+        })
+        .await?;
+    assert_eq!(
+        parent(workers[0].pid.ok_or("slot 0 has no worker")?)?,
+        templates.0,
+        "the first command's new template was never published"
+    );
+
+    std::fs::remove_file(&refuse)?;
+    served.stop().await
+}
+
+async fn a_second_template_lost_mid_roll_ends_the_roll(root: &Path) -> Outcome {
+    let served = Pool::forked(2).start(root).await?;
+    let before = served.idle_pids(&BTreeSet::new()).await?;
+    let roll = served.roll();
+
+    let (_, ended) = while_holding(&served, root, async {
+        let mut seen = before.clone();
+        for loss in 1..=2 {
+            let workers = served
+                .wait_for_workers("a worker from a new template", |workers| {
+                    workers.iter().any(|worker| {
+                        worker.state == WorkerState::Idle
+                            && worker.pid.is_some_and(|pid| !seen.contains(&pid))
+                    })
+                })
+                .await?;
+            let fresh = pids(&workers)
+                .difference(&seen)
+                .copied()
+                .next()
+                .ok_or("no new worker")?;
+            seen.insert(fresh);
+            let template = parent(fresh)?;
+            signal(template, libc::SIGKILL);
+            wait_for(|| !alive(template), "the killed template to be reaped").await?;
+            if loss == 1 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                assert!(
+                    !roll.is_finished(),
+                    "one lost template leaves the roll running"
+                );
+            }
+        }
+        Ok(tokio::time::timeout(Duration::from_secs(10), roll).await??)
+    })
+    .await?;
+
+    assert!(
+        matches!(
+            ended,
+            Err(RollError::ReplacementFailed {
+                slot: None,
+                source: RuntimeError::WorkerTemplateLost,
+            })
+        ),
+        "{ended:?}"
+    );
+    served.stop().await
+}
+
+/// Waits for the template held by `slow` to report its pid.
+async fn starting_template(slow: &Path) -> Outcome<u32> {
+    let pid = slow.with_extension("pid");
+    wait_for(|| pid.exists(), "the new template to start").await?;
+    let template = std::fs::read_to_string(&pid)?.parse()?;
+    std::fs::remove_file(&pid)?;
+
+    Ok(template)
+}
+
+async fn a_template_still_starting_at_shutdown_is_stopped_unpublished(root: &Path) -> Outcome {
+    let slow = root.join("slow");
+    let served = Pool {
+        slow_while: Some(slow.clone()),
+        ..Pool::forked(2)
+    }
+    .start(root)
+    .await?;
+    std::fs::write(&slow, "")?;
+    let roll = served.roll();
+    let starting = starting_template(&slow).await?;
+
+    served
+        .runtime
+        .request_shutdown(ShutdownRequest::forced(Some("test".to_string())))
+        .await?;
+    let ended = roll.await?;
+
+    assert!(matches!(ended, Err(RollError::NotRunning)), "{ended:?}");
+    wait_for(|| !alive(starting), "the starting template to be stopped").await?;
+    std::fs::remove_file(&slow)?;
+    served.stop().await
+}
+
+async fn an_older_preparation_never_publishes_after_a_newer_roll_fails(root: &Path) -> Outcome {
+    let (slow, refuse) = (root.join("slow"), root.join("refuse"));
+    let served = Pool {
+        slow_while: Some(slow.clone()),
+        fail_while: Some(refuse.clone()),
+        ..Pool::forked(2)
+    }
+    .start(root)
+    .await?;
+    let before = served.workers()?;
+    let template = parent(*pids(&before).first().ok_or("no worker")?)?;
+    std::fs::write(&slow, "")?;
+    let older = served.roll();
+    let starting = starting_template(&slow).await?;
+
+    std::fs::write(&refuse, "")?;
+    let newer = served.roll().await?;
+    std::fs::remove_file(&refuse)?;
+    std::fs::remove_file(&slow)?;
+    let older = older.await?;
+
+    assert!(
+        matches!(newer, Err(RollError::ReplacementFailed { slot: None, .. })),
+        "{newer:?}"
+    );
+    assert!(
+        matches!(older, Err(RollError::ReplacementFailed { slot: None, .. })),
+        "{older:?}"
+    );
+    wait_for(
+        || !alive(starting),
+        "the older preparation's template to end",
+    )
+    .await?;
+    assert_eq!(served.workers()?, before, "no worker stopped");
+    let first = before[0].pid.ok_or("slot 0 has no worker")?;
+    signal(first, libc::SIGKILL);
+    let workers = served
+        .wait_for_workers("slot 0's replacement", |workers| {
+            workers[0].state == WorkerState::Idle && workers[0].pid.is_some_and(|pid| pid != first)
+        })
+        .await?;
+    assert_eq!(
+        parent(workers[0].pid.ok_or("slot 0 has no worker")?)?,
+        template,
+        "the old template still serves"
+    );
+
+    served.stop().await
 }
 
 /// Whether OPcache ran for the request. PHP 8.4's OPcache refuses the `embed`

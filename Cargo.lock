@@ -2098,6 +2098,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tower",
+ "tracing",
  "windows-sys 0.61.2",
 ]
 

@@ -12,6 +12,10 @@
   refused before any worker starts.
 - `ripht doctor --cargo` reports the PHP prefix Cargo will link and how to
   fix a missing or unusable prefix.
+- `ripht serve` replaces every PHP worker on SIGHUP, one at a time, without
+  closing its listener, so a deploy can pick up a new release, php.ini or
+  OPcache state with `kill -HUP`. A SIGINT or SIGTERM during the roll still
+  drains.
 
 ### Changed
 - **Breaking:** `RIPHT_HOME` and `RIPHT_RUNTIME_STORE` require absolute paths.

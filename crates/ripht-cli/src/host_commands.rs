@@ -24,7 +24,7 @@ use ripht::host::{FactReceiveError, FactSubscriber, HostFact, RequestCompletion}
 use ripht::process::ObservedSignal;
 use ripht::runtime::{BuiltExtensions, RuntimeProfileMetadata};
 use ripht::{PhpBuild, PhpBuildError};
-use ripht::{RiphtConfig, ShutdownOutcome, ShutdownRequest, TraceSelection};
+use ripht::{RiphtConfig, RollRequest, ShutdownOutcome, ShutdownRequest, TraceSelection};
 use ripht::{ServeError, ServeErrorKind, ServerControl};
 use serde::Serialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -783,6 +783,7 @@ fn run_serve(
         };
         let mut interrupt = signal(SignalKind::interrupt()).map_err(signal_error)?;
         let mut terminate = signal(SignalKind::terminate()).map_err(signal_error)?;
+        let mut hangup = signal(SignalKind::hangup()).map_err(signal_error)?;
 
         // Marks the start of worker startup: on macOS a worker binary new to the
         // machine is assessed on its first run, so the gap to `server.ready` can
@@ -835,11 +836,14 @@ fn run_serve(
         let completion = server.wait();
         tokio::pin!(completion);
         let outcome = 'serve: {
-            tokio::select! {
-                biased;
-                result = &mut completion => break 'serve result,
-                _ = interrupt.recv() => {}
-                _ = terminate.recv() => {}
+            loop {
+                tokio::select! {
+                    biased;
+                    result = &mut completion => break 'serve result,
+                    _ = interrupt.recv() => break,
+                    _ = terminate.recv() => break,
+                    _ = hangup.recv() => roll_workers_in_background(&control),
+                }
             }
 
             let stop_error = |error: ServeError| {
@@ -898,6 +902,32 @@ fn run_serve(
         }
         Ok(None)
     })
+}
+
+/// Replaces every worker one at a time in a task of its own, so a SIGINT or
+/// SIGTERM during the roll still drains.
+fn roll_workers_in_background(control: &ServerControl) {
+    let control = control.clone();
+    tokio::spawn(async move {
+        match control.roll_workers(RollRequest::default()).await {
+            Ok(outcome) => tracing::info!(
+                target: "ripht::server",
+                event = "server.workers_rolled",
+                replaced = outcome.replaced(),
+                retired = outcome.retired(),
+                stopped_by_policy = outcome.stopped_by_policy(),
+                elapsed_ms = u64::try_from(outcome.elapsed().as_millis()).unwrap_or(u64::MAX),
+                "ripht replaced {} worker(s)",
+                outcome.replaced()
+            ),
+            Err(error) => tracing::warn!(
+                target: "ripht::server",
+                event = "server.roll_failed",
+                error = %error,
+                "ripht couldn't replace its workers: {error}"
+            ),
+        }
+    });
 }
 
 /// The server `ripht serve` runs and `ripht doctor` probes: the application

@@ -25,7 +25,7 @@ process = ["dep:ripht-host"]
 terminal = ["dep:ripht-terminal"]
 watch = ["dep:ripht-host", "ripht-host/watch"]
 extension = []
-serve = ["app", "run", "runtime", "process", "runtime-bundle", "extension", "ripht-host/http", "dep:axum", "dep:tokio", "tokio/rt-multi-thread", "tokio/signal", "tokio/macros", "dep:ripht-php-worker", "dep:serde"]
+serve = ["app", "run", "runtime", "process", "runtime-bundle", "extension", "ripht-host/http", "dep:axum", "dep:tokio", "tokio/rt-multi-thread", "tokio/signal", "tokio/macros", "dep:ripht-php-worker", "dep:serde", "dep:tracing"]
 runtime-bundle = ["runtime", "dep:ripht-host", "ripht-host/runtime-bundle"]
 build-contract = ["runtime"]
 native-functions = ["run", "extension", "process", "ripht-php-sapi/serde", "dep:getrandom", "dep:hex", "dep:hmac", "dep:libc", "dep:nix", "dep:polling", "dep:sha2", "dep:socket2", "dep:tokio", "dep:windows-sys", "dep:dunce"]
@@ -43,6 +43,7 @@ ripht-php-sapi = { workspace = true, optional = true }
 ripht-php-worker = { workspace = true, optional = true }
 ripht-runtime-manifest = { workspace = true, optional = true }
 serde = { workspace = true, features = ["derive"], optional = true }
+tracing = { workspace = true, optional = true }
 getrandom = { workspace = true, optional = true }
 hex = { workspace = true, optional = true }
 hmac = { workspace = true, optional = true }
@@ -258,6 +259,12 @@ name = "app_php_ini"
 path = "tests/app_php_ini.rs"
 harness = false
 required-features = ["serve", "native-functions"]
+
+[[test]]
+name = "app_worker_roll"
+path = "tests/app_worker_roll.rs"
+harness = false
+required-features = ["serve", "watch"]
 
 [[test]]
 name = "linked_server"

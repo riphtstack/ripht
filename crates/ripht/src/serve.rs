@@ -1110,6 +1110,26 @@ impl ServerControl {
         self.inner.snapshot_after(cursor)
     }
 
+    /// Replaces every PHP worker with a new generation while the listener
+    /// keeps accepting, and returns once every worker is replaced.
+    ///
+    /// A busy worker finishes its request first. Forked workers fork from a
+    /// new template process, which starts PHP again and reads `PHPRC`, the
+    /// php.ini scan directory and preload afresh with an empty OPcache. INI
+    /// entries from `App::php_ini` and `[php.ini]` stay as the server started
+    /// with them, and so does the worker executable.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::RollError`] when the server is shutting down or a
+    /// replacement fails to start; the remaining workers keep serving.
+    pub async fn roll_workers(
+        &self,
+        request: crate::RollRequest,
+    ) -> Result<crate::RollOutcome, crate::RollError> {
+        self.inner.roll_workers(request).await
+    }
+
     /// Applies a trace selection to every worker's next request.
     ///
     /// # Errors
@@ -1587,6 +1607,8 @@ pub enum ServeErrorKind {
     /// host status path, axum cannot nest a mounted router, or the app's
     /// extensions were given a bundled worker source.
     Extensions,
+    /// A path given to `AppServer::reload_on_change` could not be watched.
+    Watch,
 }
 
 impl ServeErrorKind {
@@ -1611,7 +1633,8 @@ impl ServeErrorKind {
             | Self::AvailableParallelism
             | Self::WorkerCleanup
             | Self::Host
-            | Self::Extensions => false,
+            | Self::Extensions
+            | Self::Watch => false,
         }
     }
 }

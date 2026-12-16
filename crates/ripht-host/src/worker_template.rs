@@ -7,13 +7,15 @@
 //! template reports each exit and kills on request, and only a worker it has
 //! not yet reaped, so a PID the system reused is never signaled. When the
 //! template is lost, every worker it forked ends with it, and the next fork
-//! starts a new template.
+//! starts a new template. A roll starts a new template and publishes it; the
+//! one it replaces lives until the last worker forked from it exits.
 
 use std::collections::HashMap;
 use std::num::{NonZeroU32, NonZeroU64};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::process::ExitStatusExt;
 use std::process::{ExitStatus, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use serde::Serialize;
@@ -35,8 +37,24 @@ use ripht_php_protocol::{
 /// The template one worker command's slots fork from, started on first use.
 #[derive(Default)]
 pub(crate) struct WorkerTemplate {
-    current: tokio::sync::Mutex<Option<Arc<TemplateProcess>>>,
+    current: Mutex<Current>,
+    /// Held while a fork starts a template, so concurrent forks start one.
+    starting: tokio::sync::Mutex<()>,
+    /// Templates that ended while workers or forks still depended on them.
+    losses: Arc<AtomicU64>,
 }
+
+#[derive(Default)]
+struct Current {
+    process: Option<Arc<TemplateProcess>>,
+    /// Roll epoch of the last published template, which a template started
+    /// after a loss inherits.
+    epoch: u64,
+}
+
+/// A template that started and reported ready but is not yet published.
+/// Dropping it ends the template.
+pub(crate) struct PreparedTemplate(Arc<TemplateProcess>);
 
 /// A forked worker's process handle and the host ends of its streams.
 pub(crate) struct ForkedLaunch {
@@ -57,16 +75,77 @@ impl WorkerTemplate {
         generation: NonZeroU64,
         payload: &T,
     ) -> Result<ForkedLaunch, RuntimeError> {
-        let mut current = self.current.lock().await;
-        let template = match current.as_ref().filter(|template| !template.is_lost()) {
-            Some(template) => Arc::clone(template),
-            None => current
-                .insert(TemplateProcess::start(command, payload).await?)
-                .clone(),
+        let template = match self.running() {
+            Some(template) => template,
+            None => {
+                let _starting = self.starting.lock().await;
+                match self.running() {
+                    Some(template) => template,
+                    None => self.start_lost(command, payload).await?,
+                }
+            }
         };
-        drop(current);
 
         template.fork(slot_id, generation).await
+    }
+
+    fn running(&self) -> Option<Arc<TemplateProcess>> {
+        lock(&self.current)
+            .process
+            .as_ref()
+            .filter(|template| !template.is_lost())
+            .cloned()
+    }
+
+    /// Starts a template in place of a lost one, in the epoch of the last
+    /// published template. A roll that publishes meanwhile wins.
+    async fn start_lost<T: Serialize>(
+        &self,
+        command: &WorkerCommand,
+        payload: &T,
+    ) -> Result<Arc<TemplateProcess>, RuntimeError> {
+        let epoch = lock(&self.current).epoch;
+        let started = TemplateProcess::start(command, payload, epoch, &self.losses).await?;
+        let mut current = lock(&self.current);
+        if current.epoch == epoch {
+            current.process = Some(Arc::clone(&started));
+            return Ok(started);
+        }
+
+        current
+            .process
+            .clone()
+            .ok_or(RuntimeError::WorkerTemplateLost)
+    }
+
+    /// Starts a template for roll `epoch` and waits for it to report ready,
+    /// without publishing it.
+    pub(crate) async fn prepare<T: Serialize>(
+        &self,
+        command: &WorkerCommand,
+        payload: &T,
+        epoch: u64,
+    ) -> Result<PreparedTemplate, RuntimeError> {
+        command.check_executable()?;
+        TemplateProcess::start(command, payload, epoch, &self.losses)
+            .await
+            .map(PreparedTemplate)
+    }
+
+    /// Publishes `prepared`, so later forks start from it, unless a template
+    /// of the same or a later epoch is already published.
+    pub(crate) fn renew(&self, prepared: PreparedTemplate) {
+        let mut current = lock(&self.current);
+        if prepared.0.epoch > current.epoch {
+            current.epoch = prepared.0.epoch;
+            current.process = Some(prepared.0);
+        }
+    }
+
+    /// How many of this command's templates ended while workers or forks
+    /// still depended on them.
+    pub(crate) fn losses(&self) -> u64 {
+        self.losses.load(Ordering::SeqCst)
     }
 }
 
@@ -76,6 +155,8 @@ type ForkReply = Result<(NonZeroU32, watch::Receiver<Option<ExitStatus>>), Runti
 struct TemplateProcess {
     commands: mpsc::UnboundedSender<Outgoing>,
     state: Arc<Mutex<TemplateState>>,
+    /// Roll epoch every worker forked from this template belongs to.
+    epoch: u64,
 }
 
 #[derive(Default)]
@@ -93,6 +174,8 @@ impl TemplateProcess {
     async fn start<T: Serialize>(
         command: &WorkerCommand,
         payload: &T,
+        epoch: u64,
+        losses: &Arc<AtomicU64>,
     ) -> Result<Arc<Self>, RuntimeError> {
         let (host, template) = std::os::unix::net::UnixStream::pair()?;
         let mut process = command.process();
@@ -138,9 +221,18 @@ impl TemplateProcess {
         let state = Arc::new(Mutex::new(TemplateState::default()));
 
         tokio::spawn(write_commands(writer, outgoing));
-        tokio::spawn(read_events(events, child, Arc::clone(&state)));
+        tokio::spawn(read_events(
+            events,
+            child,
+            Arc::clone(&state),
+            Arc::clone(losses),
+        ));
 
-        Ok(Arc::new(Self { commands, state }))
+        Ok(Arc::new(Self {
+            commands,
+            state,
+            epoch,
+        }))
     }
 
     fn is_lost(&self) -> bool {
@@ -209,6 +301,11 @@ impl ForkedWorker {
         self.pid.get()
     }
 
+    /// Roll epoch of the template this worker was forked from.
+    pub(crate) fn epoch(&self) -> u64 {
+        self.template.epoch
+    }
+
     pub(crate) fn try_wait(&self) -> Option<ExitStatus> {
         *self.exit.borrow()
     }
@@ -250,7 +347,7 @@ fn unexpected_event() -> RuntimeError {
     })
 }
 
-fn lock(state: &Mutex<TemplateState>) -> std::sync::MutexGuard<'_, TemplateState> {
+fn lock<T>(state: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     state.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -357,6 +454,7 @@ async fn read_events(
     mut events: OwnedReadHalf,
     mut child: Child,
     state: Arc<Mutex<TemplateState>>,
+    losses: Arc<AtomicU64>,
 ) {
     let mut exits: HashMap<NonZeroU32, watch::Sender<Option<ExitStatus>>> = HashMap::new();
 
@@ -403,6 +501,7 @@ async fn read_events(
         std::mem::take(&mut state.pending)
     };
     if !exits.is_empty() || !pending.is_empty() {
+        losses.fetch_add(1, Ordering::SeqCst);
         tracing::warn!(
             target: "ripht::worker",
             event = "worker.template_lost",

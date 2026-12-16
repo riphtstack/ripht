@@ -1252,6 +1252,48 @@ impl ServerControl {
         response.await.map_err(|_| RuntimeError::SupervisorClosed)?
     }
 
+    /// Replaces every worker with a new generation while the listener keeps
+    /// accepting, and returns once every slot serves one.
+    ///
+    /// Idle workers stop first; a busy worker finishes its request, then
+    /// stops. Requests that find no idle worker queue as they otherwise would.
+    /// Under [`ProcessModel::Fork`](crate::ProcessModel) a new template starts
+    /// for every distinct worker command and reports ready before any worker
+    /// stops, so replacements start with PHP's startup files, OPcache and
+    /// preload read afresh. The worker command, its environment and the init
+    /// payload stay as the host started them.
+    ///
+    /// A roll requested while another runs replaces the workers the first one
+    /// already replaced as well, and both calls return when it completes.
+    ///
+    /// # Errors
+    ///
+    /// - [`RollError::NotRunning`](crate::RollError::NotRunning) — the host
+    ///   is draining or stopped, or begins to during the roll.
+    /// - [`RollError::ReplacementFailed`](crate::RollError::ReplacementFailed)
+    ///   — a new template or replacement failed to start, or templates were
+    ///   lost during the roll. No further worker stops.
+    /// - [`RollError::Runtime`](crate::RollError::Runtime) — the supervisor is
+    ///   gone.
+    pub async fn roll_workers(
+        &self,
+        request: crate::RollRequest,
+    ) -> Result<crate::RollOutcome, crate::RollError> {
+        let closed = crate::RollError::Runtime(RuntimeError::SupervisorClosed);
+        let (result, response) = oneshot::channel();
+
+        if self
+            .control
+            .send(ControlCommand::RollWorkers { request, result })
+            .await
+            .is_err()
+        {
+            return Err(closed);
+        }
+
+        response.await.unwrap_or(Err(closed))
+    }
+
     /// Returns the latest complete immutable snapshot without waiting on work.
     ///
     /// # Errors

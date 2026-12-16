@@ -48,6 +48,23 @@
 - `TraceSelection::capture_types` asks traced workers for each function's
   argument and return types, delivered in `PhpTrace::types`;
   `TraceFunctionTypes`, `TraceTypeSet` and `TraceValueKind` are re-exported.
+- `ServerControl::roll_workers(RollRequest)` replaces every worker with a
+  new generation while the listener keeps accepting, and returns a
+  `RollOutcome` once every slot is replaced, retired for memory or stopped by
+  the restart policy. Idle workers stop first; a busy worker finishes its
+  request, then stops. `RollRequest::max_unavailable` (default 1) caps how
+  many workers are out of service at once, and while two or more workers can
+  serve, one always does. Under `ProcessModel::Fork` a new template starts
+  for every distinct worker command and reports ready before any worker
+  stops, so replacements read `PHPRC`, the php.ini scan directory and preload
+  afresh with an empty OPcache; the template it replaces exits after its last
+  worker. A roll requested during another replaces the first one's workers
+  too, and both return when it completes. `RollError` reports a host that is
+  not running, a replacement or template that failed to start (no further
+  worker stops), templates lost twice during the roll, and a closed
+  supervisor.
+- `RuntimeError::WorkerTemplateLost`: a worker template exited while its
+  workers served.
 
 ### Changed
 - Plain TCP listeners accept HTTP/2 with prior knowledge as well as HTTP/1.1.

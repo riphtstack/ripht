@@ -8,10 +8,10 @@ use tokio::task::JoinSet;
 
 use super::{
     ControlCommand, FailureLedger, FailureSubject, OperationAllocator, OperationId,
-    RETAINED_RETRY_DELAY, ShutdownScope, SlotEventContext, SpawnIntent, StopIntent, StopRecord,
-    Supervisor, SupervisorRuntime, cleanup_bootstrap_children, finalize_shutdown_lifecycle,
-    flush_pending_spawns, handle_slot_event, host_status, publish_status_if_changed,
-    publish_terminal_shutdown, send_stop, test_snapshot_origin,
+    RETAINED_RETRY_DELAY, Rolls, ShutdownScope, SlotEventContext, SpawnIntent, StopIntent,
+    StopRecord, Supervisor, SupervisorRuntime, cleanup_bootstrap_children,
+    finalize_shutdown_lifecycle, flush_pending_spawns, handle_slot_event, host_status,
+    publish_status_if_changed, publish_terminal_shutdown, send_stop, test_snapshot_origin,
 };
 use crate::access::ObserverLease;
 use crate::host::slot::{OwnedChild, SlotCommand, SlotEvent, run_slot};
@@ -208,6 +208,7 @@ async fn failed_final_trace_sync_removes_a_starting_worker_from_service() {
             slot_id: 0,
             generation: NonZeroU64::MIN,
             dispatched: true,
+            epoch: 0,
         },
     );
     runtime.trace_configuration = Some(
@@ -225,6 +226,7 @@ async fn failed_final_trace_sync_removes_a_starting_worker_from_service() {
         .handle_slot_event(SlotEvent::Spawned {
             operation,
             identity,
+            template_epoch: None,
             trace_generation: Some(1),
             trace_configurator,
         })
@@ -294,7 +296,8 @@ fn deadline_runtime(
     let runtime = SupervisorRuntime {
         config,
         pool,
-        _init: std::marker::PhantomData,
+        init: Arc::new(()),
+        rolls: Rolls::new(&BTreeMap::new()),
         admission_rx,
         maintenance_rx,
         control_rx,
@@ -780,7 +783,8 @@ fn runtime_with_real_children(
     let runtime = SupervisorRuntime {
         config,
         pool,
-        _init: std::marker::PhantomData,
+        init: Arc::new(()),
+        rolls: Rolls::new(&BTreeMap::new()),
         admission_rx,
         maintenance_rx,
         control_rx,
@@ -1595,6 +1599,7 @@ async fn stale_spawn_rejection_never_mutates_replacement() {
         slot_id: 0,
         generation,
         dispatched: true,
+        epoch: 0,
     };
     let mut pending_spawns = BTreeMap::from([(0, pending)]);
     let mut stopping = BTreeMap::new();
@@ -1660,6 +1665,7 @@ async fn matching_spawn_rejection_preserves_and_reconciles_actual_child() {
         slot_id: 0,
         generation,
         dispatched: true,
+        epoch: 0,
     };
     let mut pending_spawns = BTreeMap::from([(0, intent)]);
     let (slot, mut commands) = mpsc::channel(1);
@@ -1728,6 +1734,7 @@ async fn matching_spawn_rejection_reconciles_different_live_generation() {
         slot_id: 0,
         generation,
         dispatched: true,
+        epoch: 0,
     };
     let pending_spawns = BTreeMap::from([(0, intent)]);
     let (slot, mut commands) = mpsc::channel(1);
@@ -1749,7 +1756,8 @@ async fn matching_spawn_rejection_reconciles_different_live_generation() {
     let mut runtime = SupervisorRuntime::<(), ()> {
         config,
         pool,
-        _init: std::marker::PhantomData,
+        init: Arc::new(()),
+        rolls: Rolls::new(&BTreeMap::new()),
         admission_rx,
         maintenance_rx,
         control_rx,
@@ -2185,6 +2193,7 @@ async fn full_spawn_channel_remains_pending_until_capacity_returns() {
         slot_id: 0,
         generation,
         dispatched: false,
+        epoch: 0,
     };
     let mut pending = BTreeMap::from([(0, intent)]);
 

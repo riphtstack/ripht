@@ -15,7 +15,7 @@ use tokio::signal::unix::{SignalKind, signal};
 
 use crate::app::RuntimeIdentity;
 use crate::app::php_ini::{self, PhpIniEntry};
-use crate::{App, Result, ShutdownRequest};
+use crate::{App, Result, RollRequest, ShutdownRequest};
 
 use super::{
     APP_SERVER_WORKER_ENV, ApplicationWorkerBootstrapError, ApplicationWorkerError,
@@ -86,6 +86,8 @@ pub struct AppServer {
     settings: PoolSettings,
     router_transform: Option<RouterTransform>,
     acceptor: Option<TransportAcceptor>,
+    #[cfg(feature = "watch")]
+    reload_paths: Vec<PathBuf>,
 }
 
 /// Settings for an application's worker pool on a caller-owned server.
@@ -116,6 +118,8 @@ impl App {
             settings: PoolSettings::default(),
             router_transform: None,
             acceptor: None,
+            #[cfg(feature = "watch")]
+            reload_paths: Vec::new(),
         }
     }
 
@@ -202,7 +206,31 @@ impl AppServer {
         self
     }
 
-    /// Runs the worker or serves until shutdown, draining on SIGINT and SIGTERM.
+    /// Replaces every PHP worker when a file under one of `paths` changes;
+    /// a relative path is taken from the application root.
+    ///
+    /// Changes are gathered until 150 ms pass without one, or for at most 1 s,
+    /// then every worker is replaced at once, except that one old worker keeps
+    /// serving until a replacement is ready. A failed roll is logged through
+    /// `tracing`, and watching continues until the server stops. Which files
+    /// warrant a roll is the caller's choice: every change under `paths`
+    /// counts.
+    #[cfg(feature = "watch")]
+    pub fn reload_on_change<P: Into<PathBuf>>(
+        mut self,
+        paths: impl IntoIterator<Item = P>,
+    ) -> Self {
+        self.reload_paths = paths.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Runs the worker or serves until shutdown, draining on SIGINT and
+    /// SIGTERM and replacing every worker on SIGHUP.
+    ///
+    /// SIGHUP rolls one worker at a time, as
+    /// [`ServerControl::roll_workers`](crate::ServerControl::roll_workers)
+    /// with the default [`RollRequest`] does, and logs the outcome through
+    /// `tracing`; a SIGINT or SIGTERM during the roll still drains.
     ///
     /// Call from ordinary `main`, before starting a Tokio runtime.
     pub fn run(self) -> Result<()> {
@@ -225,18 +253,22 @@ impl AppServer {
         runtime.block_on(async move {
             let mut interrupt = signal(SignalKind::interrupt()).map_err(ServeError::io)?;
             let mut terminate = signal(SignalKind::terminate()).map_err(ServeError::io)?;
+            let mut hangup = signal(SignalKind::hangup()).map_err(ServeError::io)?;
             let server = self.start().await?;
             let control = server.control();
             let finished = server.wait();
             tokio::pin!(finished);
 
-            tokio::select! {
-                outcome = &mut finished => {
-                    check_shutdown(outcome?)?;
-                    return Ok(());
+            loop {
+                tokio::select! {
+                    outcome = &mut finished => {
+                        check_shutdown(outcome?)?;
+                        return Ok(());
+                    }
+                    _ = interrupt.recv() => break,
+                    _ = terminate.recv() => break,
+                    _ = hangup.recv() => roll_in_background(&control),
                 }
-                _ = interrupt.recv() => {}
-                _ = terminate.recv() => {}
             }
             let shutdown = ShutdownRequest::graceful()
                 .reason("server signal")
@@ -272,6 +304,12 @@ impl AppServer {
     pub async fn start(mut self) -> Result<RunningServer> {
         require_linked_parent()?;
         let pool = self.settings.pool(&self.app)?;
+        #[cfg(feature = "watch")]
+        let reload = reload::Watch::start(
+            std::mem::take(&mut self.reload_paths),
+            self.app.root(),
+            pool.workers(),
+        )?;
         let listener = self.address.0.map_err(|error| {
             ServeError::with_source(
                 ServeErrorKind::Address,
@@ -291,8 +329,10 @@ impl AppServer {
                 if let Some(acceptor) = self.acceptor {
                     server = server.acceptor(acceptor);
                 }
-                let server = server.start().await.map_err(linked_start_error)?;
-                Ok(RunningServer::new(server))
+                let server = RunningServer::new(server.start().await.map_err(linked_start_error)?);
+                #[cfg(feature = "watch")]
+                reload.roll_on_change(server.control());
+                Ok(server)
             }
             WorkerSource::Build(build) => {
                 if self.settings.traced_workers.is_some() || self.settings.trace_sample.is_some() {
@@ -318,7 +358,10 @@ impl AppServer {
                 if let Some(selection) = trace_selection {
                     server = server.function_tracing(true).trace_selection(selection);
                 }
-                Ok(server.start().await?)
+                let server = server.start().await?;
+                #[cfg(feature = "watch")]
+                reload.roll_on_change(server.control());
+                Ok(server)
             }
         }
     }
@@ -386,6 +429,32 @@ impl AppPool {
                 .map_err(linked_start_error)?,
         )
     }
+}
+
+/// Replaces every worker one at a time in a task of its own, so the caller
+/// keeps answering signals, and logs how the roll ended.
+fn roll_in_background(control: &super::ServerControl) {
+    let control = control.clone();
+    tokio::spawn(async move {
+        match control.roll_workers(RollRequest::default()).await {
+            Ok(outcome) => tracing::info!(
+                target: "ripht::server",
+                event = "server.workers_rolled",
+                replaced = outcome.replaced(),
+                retired = outcome.retired(),
+                stopped_by_policy = outcome.stopped_by_policy(),
+                elapsed_ms = u64::try_from(outcome.elapsed().as_millis()).unwrap_or(u64::MAX),
+                "replaced {} PHP workers",
+                outcome.replaced()
+            ),
+            Err(error) => tracing::warn!(
+                target: "ripht::server",
+                event = "server.roll_failed",
+                error = %error,
+                "PHP workers were not replaced: {error}"
+            ),
+        }
+    });
 }
 
 fn require_linked_parent() -> Result<()> {
@@ -916,5 +985,202 @@ mod start_error_tests {
         ));
         assert_eq!(error.kind(), ServeErrorKind::WorkerCleanup);
         assert!(error.to_string().contains("cleanup"), "{error}");
+    }
+}
+
+/// Rolling workers when watched files change.
+#[cfg(feature = "watch")]
+mod reload {
+    use std::path::{Path, PathBuf};
+    use std::sync::mpsc as std_mpsc;
+    use std::time::{Duration, Instant};
+
+    use ripht_host::watch::{
+        FilesystemEvent, FilesystemKind, FilesystemWatcher, WatchBatcher, WatchChangeKind,
+        WatchError, WatchMode,
+    };
+    use tokio::sync::mpsc;
+
+    use super::super::{ServeError, ServeErrorKind, ServerControl, WorkerCount};
+    use crate::{Result, RollRequest};
+
+    const QUIET_WINDOW: Duration = Duration::from_millis(150);
+    const LONGEST_BATCH: Duration = Duration::from_secs(1);
+
+    type Event = std::result::Result<FilesystemEvent, WatchError>;
+
+    /// A watcher registered on every path, waiting for the server it rolls.
+    pub(super) struct Watch {
+        running: Option<Running>,
+    }
+
+    struct Running {
+        events: mpsc::UnboundedReceiver<Event>,
+        /// Dropping it ends the thread that owns the watcher.
+        watcher: std_mpsc::Sender<()>,
+        request: RollRequest,
+    }
+
+    impl Watch {
+        /// Registers `paths` before any worker starts, so a missing directory
+        /// fails startup.
+        pub(super) fn start(
+            paths: Vec<PathBuf>,
+            root: &Path,
+            workers: WorkerCount,
+        ) -> Result<Self> {
+            if paths.is_empty() {
+                return Ok(Self { running: None });
+            }
+            let paths = paths.into_iter().map(|path| root.join(path)).collect();
+            let (events_tx, events) = mpsc::unbounded_channel();
+            let (watcher, stop) = std_mpsc::channel();
+            let (registered_tx, registered) = std_mpsc::channel();
+            std::thread::Builder::new()
+                .name("ripht-reload-watch".to_owned())
+                .spawn(move || own_watcher(paths, events_tx, &registered_tx, &stop))
+                .map_err(ServeError::io)?;
+            registered
+                .recv()
+                .map_err(|_| watch_error("the file watcher stopped before it started"))?
+                .map_err(|error| watch_error(error.to_string()))?;
+            let request = match workers {
+                WorkerCount::Fixed(workers) => RollRequest::default().max_unavailable(workers),
+                _ => RollRequest::default(),
+            };
+
+            Ok(Self {
+                running: Some(Running {
+                    events,
+                    watcher,
+                    request,
+                }),
+            })
+        }
+
+        /// Rolls the server's workers after each batch of changes until it
+        /// stops.
+        pub(super) fn roll_on_change(self, control: ServerControl) {
+            if let Some(running) = self.running {
+                tokio::spawn(running.roll_on_change(control));
+            }
+        }
+    }
+
+    impl Running {
+        async fn roll_on_change(mut self, control: ServerControl) {
+            let mut batcher = WatchBatcher::with_windows(QUIET_WINDOW, LONGEST_BATCH);
+            let stopped = control.wait_stopped();
+            tokio::pin!(stopped);
+
+            loop {
+                let due = batcher.next_deadline();
+                tokio::select! {
+                    _ = &mut stopped => break,
+                    event = self.events.recv() => match event {
+                        Some(Ok(event)) => record(&mut batcher, event),
+                        Some(Err(error)) => tracing::warn!(
+                            target: "ripht::server",
+                            event = "server.reload_watch_failed",
+                            error = %error,
+                            "the file watcher reported an error: {error}"
+                        ),
+                        None => break,
+                    },
+                    () = sleep_until(due), if due.is_some() => {
+                        batcher.finish();
+                        if let Err(error) = control.roll_workers(self.request).await {
+                            tracing::warn!(
+                                target: "ripht::server",
+                                event = "server.roll_failed",
+                                error = %error,
+                                "PHP workers were not replaced: {error}"
+                            );
+                        }
+                    }
+                }
+            }
+            drop(self.watcher);
+        }
+    }
+
+    fn record(batcher: &mut WatchBatcher, event: FilesystemEvent) {
+        let now = Instant::now();
+        if event.rescan {
+            batcher.request_rescan(now);
+        }
+        // Linux reports every open, including a request reading a watched file.
+        if event.kind == FilesystemKind::Accessed {
+            return;
+        }
+        for path in event.paths {
+            batcher.record(path, WatchChangeKind::Changed, now);
+        }
+    }
+
+    async fn sleep_until(deadline: Option<Instant>) {
+        if let Some(deadline) = deadline {
+            tokio::time::sleep_until(deadline.into()).await;
+        }
+    }
+
+    /// Owns the watcher, which may not leave its thread, until `stop` closes.
+    fn own_watcher(
+        paths: Vec<PathBuf>,
+        events: mpsc::UnboundedSender<Event>,
+        registered: &std_mpsc::Sender<std::result::Result<(), WatchError>>,
+        stop: &std_mpsc::Receiver<()>,
+    ) {
+        let watcher = FilesystemWatcher::recommended(move |event| {
+            let _ = events.send(event);
+        })
+        .and_then(|mut watcher| {
+            for path in &paths {
+                watcher.watch(path, WatchMode::Recursive)?;
+            }
+            Ok(watcher)
+        });
+        match watcher {
+            Ok(watcher) => {
+                let _ = registered.send(Ok(()));
+                let _ = stop.recv();
+                drop(watcher);
+            }
+            Err(error) => {
+                let _ = registered.send(Err(error));
+            }
+        }
+    }
+
+    fn watch_error(message: impl Into<String>) -> crate::Error {
+        ServeError::without_source(ServeErrorKind::Watch, message).into()
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn a_read_is_not_a_change_and_a_write_is() {
+            let mut batcher = WatchBatcher::with_windows(QUIET_WINDOW, LONGEST_BATCH);
+
+            record(
+                &mut batcher,
+                FilesystemEvent::new(
+                    FilesystemKind::Accessed,
+                    vec![PathBuf::from("routes/web.php")],
+                ),
+            );
+            assert!(batcher.is_empty());
+
+            record(
+                &mut batcher,
+                FilesystemEvent::new(
+                    FilesystemKind::WriteClosed,
+                    vec![PathBuf::from("routes/web.php")],
+                ),
+            );
+            assert!(!batcher.is_empty());
+        }
     }
 }

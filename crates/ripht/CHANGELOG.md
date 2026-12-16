@@ -30,6 +30,18 @@
   argument and return types: `ripht::execution::{FunctionTypes, TypeSet,
   ValueKind}` in process, and `ripht::host::{TraceFunctionTypes, TraceTypeSet,
   TraceValueKind}` in served traces.
+- `ServerControl::roll_workers` replaces every PHP worker without closing
+  the listener; `PhpPool::control` rolls a pool behind a caller-owned server
+  the same way. `RollRequest`, `RollOutcome` and `RollError` are in the crate
+  root. A roll reads PHP's startup files and OPcache afresh; `App::php_ini`,
+  `[php.ini]` and the worker executable stay as the server started.
+- `AppServer::run` replaces every worker on SIGHUP, one at a time, and logs
+  the outcome through `tracing`; a SIGINT or SIGTERM during the roll still
+  drains.
+- `AppServer::reload_on_change(paths)`, with the `watch` feature, replaces
+  every worker after files under `paths` change, keeping one old worker
+  serving until a replacement is ready. `ServeErrorKind::Watch` reports a
+  path that could not be watched.
 - `AppServer::process_model` and `ProcessModel`. Served workers fork from one
   process that started PHP once, by default on macOS and Linux, and share its
   OPcache: a worker that replaces another serves its first request from the

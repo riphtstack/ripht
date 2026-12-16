@@ -69,6 +69,8 @@ pub(super) enum SlotEvent<P> {
     Spawned {
         operation: OperationId,
         identity: WorkerIdentity,
+        /// Roll epoch of the template the worker was forked from.
+        template_epoch: Option<u64>,
         trace_generation: Option<u64>,
         trace_configurator: WorkerTraceConfigurator,
     },
@@ -485,10 +487,12 @@ where
                 }
 
                 let trace_configurator = spawned.trace_configurator();
+                let template_epoch = spawned.template_epoch();
                 *child = Some(OwnedChild::Ready(spawned));
                 self.send(SlotEvent::Spawned {
                     operation: intent.operation,
                     identity,
+                    template_epoch,
                     trace_generation,
                     trace_configurator,
                 })
