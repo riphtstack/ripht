@@ -677,9 +677,10 @@ where
     /// worker slot: its length **must equal** the pool's fixed worker
     /// count, or startup fails with
     /// [`RuntimeError::WorkerCommandCount`](crate::RuntimeError) before
-    /// anything spawns. Each worker must complete the
-    /// `WorkerInit`/`WorkerReady` handshake within the pool's startup
-    /// timeout.
+    /// anything spawns. Each worker must complete its handshake within the
+    /// pool's startup timeout; under [`ProcessModel::Fork`](crate::ProcessModel)
+    /// the first worker's timeout also covers starting the template it forks
+    /// from.
     ///
     /// # Errors
     ///
@@ -740,6 +741,11 @@ where
                 });
             }
             WorkerCount::Auto => WorkerPool::from_auto(config.clone(), || count)?,
+        };
+        #[cfg(unix)]
+        let commands = match config.process_model() {
+            crate::ProcessModel::Fork => crate::worker_template::fork_from_templates(commands),
+            crate::ProcessModel::Exec => commands,
         };
         let commands = commands
             .into_iter()

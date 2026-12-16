@@ -116,6 +116,8 @@ mod serve;
 mod process_env;
 
 #[cfg(feature = "serve")]
+pub use ripht_host::ProcessModel;
+#[cfg(feature = "serve")]
 pub use serve::{
     AppServer, ApplicationWorkerError, ApplicationWorkerErrorKind, ListenAddress, RunningServer,
     ServeError, ServeErrorKind, ServerControl, WorkerSource,

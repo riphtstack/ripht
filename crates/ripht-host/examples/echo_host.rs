@@ -15,9 +15,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ripht_host::{
-    DynamicRequest, HostRouterConfig, HostRuntime, PhpResponseEvent, PoolConfig, ResolverConfig,
-    RestartPolicy, RuntimeAdapter, RuntimeError, ServeResolver, ShutdownRequest, WorkerCommand,
-    WorkerCount, host_router, serve_router,
+    DynamicRequest, HostRouterConfig, HostRuntime, PhpResponseEvent, PoolConfig, ProcessModel,
+    ResolverConfig, RestartPolicy, RuntimeAdapter, RuntimeError, ServeResolver, ShutdownRequest,
+    WorkerCommand, WorkerCount, host_router, serve_router,
 };
 use serde::{Deserialize, Serialize};
 
@@ -90,7 +90,10 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     // is what tells the child which of the two it is.
     let command = WorkerCommand::new(std::env::current_exe()?)?
         .env(ripht_php_worker::WORKER_ENV, ripht_php_worker::WORKER_TOKEN);
+    // The echo worker answers an executed worker's handshake on its own stdin
+    // and stdout.
     let config = PoolConfig::builder(WorkerCount::Fixed(NonZeroU32::MIN))
+        .process_model(ProcessModel::Exec)
         .queue(NonZeroU32::new(64).expect("queue"))
         .request_timeout(Duration::from_secs(10))
         .startup_timeout(Duration::from_secs(5))

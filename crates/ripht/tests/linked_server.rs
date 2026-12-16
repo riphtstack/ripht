@@ -249,7 +249,12 @@ fn child_main(args: &[String]) -> Result<(), Box<dyn Error>> {
             return Ok(());
         }
     }
-    let builder = app.serve(args[2].as_str()).workers(1).max_requests(1);
+    let mut builder = app.serve(args[2].as_str()).workers(1).max_requests(1);
+    if args[4] == "stdout" {
+        // Only an executed worker's protocol stream is the stdout `main`
+        // writes to; a forked worker's is a pipe the host hands it later.
+        builder = builder.process_model(ripht::ProcessModel::Exec);
+    }
     if serves_async {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()

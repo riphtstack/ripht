@@ -143,6 +143,7 @@ pub struct PoolConfig {
     startup_timeout: Duration,
     shutdown_grace: Duration,
     restart: RestartPolicy,
+    process_model: ProcessModel,
 }
 
 impl PoolConfig {
@@ -227,6 +228,11 @@ impl PoolConfig {
     pub fn restart(&self) -> RestartPolicy {
         self.restart
     }
+
+    /// Returns how worker processes start.
+    pub fn process_model(&self) -> ProcessModel {
+        self.process_model
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -236,7 +242,8 @@ impl PoolConfig {
 /// starts from an explicit default: queue capacity 64, 500 requests per
 /// worker generation, no idle recycling, no worker-memory supervision, a
 /// 30-second request timeout, a 10-second startup timeout, a 10-second
-/// shutdown grace period, and [`RestartPolicy::OnCrash`].
+/// shutdown grace period, [`RestartPolicy::OnCrash`], and
+/// [`ProcessModel::default`].
 pub struct PoolConfigBuilder {
     workers: WorkerCount,
     queue: NonZeroU32,
@@ -247,6 +254,7 @@ pub struct PoolConfigBuilder {
     startup_timeout: Duration,
     shutdown_grace: Duration,
     restart: RestartPolicy,
+    process_model: ProcessModel,
 }
 
 impl PoolConfigBuilder {
@@ -261,6 +269,7 @@ impl PoolConfigBuilder {
             startup_timeout: Duration::from_secs(10),
             shutdown_grace: Duration::from_secs(10),
             restart: RestartPolicy::OnCrash,
+            process_model: ProcessModel::default(),
         }
     }
 
@@ -312,6 +321,12 @@ impl PoolConfigBuilder {
         self
     }
 
+    /// Sets how worker processes start.
+    pub fn process_model(mut self, process_model: ProcessModel) -> Self {
+        self.process_model = process_model;
+        self
+    }
+
     /// Validates the accumulated policy and produces a [`PoolConfig`].
     ///
     /// # Errors
@@ -319,6 +334,7 @@ impl PoolConfigBuilder {
     /// - [`PoolConfigError::RequestTimeoutRequired`] — the request timeout is zero.
     /// - [`PoolConfigError::StartupTimeoutRequired`] — the startup timeout is zero.
     /// - [`PoolConfigError::InvalidIdleTimeout`] — an idle timeout was set to zero.
+    /// - [`PoolConfigError::ForkUnsupported`] — [`ProcessModel::Fork`] off Unix.
     pub fn build(self) -> Result<PoolConfig, PoolConfigError> {
         if self.request_timeout.is_zero() {
             return Err(PoolConfigError::RequestTimeoutRequired);
@@ -332,6 +348,10 @@ impl PoolConfigBuilder {
             return Err(PoolConfigError::InvalidIdleTimeout);
         }
 
+        if cfg!(not(unix)) && self.process_model == ProcessModel::Fork {
+            return Err(PoolConfigError::ForkUnsupported);
+        }
+
         Ok(PoolConfig {
             workers: self.workers,
             queue: self.queue,
@@ -342,6 +362,7 @@ impl PoolConfigBuilder {
             startup_timeout: self.startup_timeout,
             shutdown_grace: self.shutdown_grace,
             restart: self.restart,
+            process_model: self.process_model,
         })
     }
 }
@@ -356,6 +377,8 @@ pub enum PoolConfigError {
     RequestTimeoutRequired,
     /// The worker startup timeout is zero.
     StartupTimeoutRequired,
+    /// [`ProcessModel::Fork`] was requested where processes cannot fork.
+    ForkUnsupported,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -422,6 +445,7 @@ impl std::fmt::Display for PoolConfigError {
             Self::InvalidIdleTimeout => "idle timeout must be greater than zero",
             Self::RequestTimeoutRequired => "request timeout must be greater than zero",
             Self::StartupTimeoutRequired => "startup timeout must be greater than zero",
+            Self::ForkUnsupported => "forked workers need Unix; use ProcessModel::Exec",
         };
 
         formatter.write_str(message)
@@ -437,6 +461,24 @@ pub enum WorkerCount {
     Auto,
     /// Run exactly the specified nonzero number of workers.
     Fixed(NonZeroU32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// How a pool starts its worker processes.
+pub enum ProcessModel {
+    /// One template process per worker command starts PHP once and forks
+    /// every worker from it. Workers share OPcache's shared memory and what PHP
+    /// built at startup, so a replacement worker starts warm. Unix only.
+    Fork,
+    /// Every worker is a new process that starts PHP itself.
+    Exec,
+}
+
+/// [`ProcessModel::Fork`] on Unix, [`ProcessModel::Exec`] elsewhere.
+impl Default for ProcessModel {
+    fn default() -> Self {
+        if cfg!(unix) { Self::Fork } else { Self::Exec }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -468,6 +510,14 @@ mod tests {
         assert_eq!(config.request_timeout(), Duration::from_secs(30));
         assert_eq!(config.startup_timeout(), Duration::from_secs(10));
         assert_eq!(config.shutdown_grace(), Duration::from_secs(10));
+        assert_eq!(
+            config.process_model(),
+            if cfg!(unix) {
+                ProcessModel::Fork
+            } else {
+                ProcessModel::Exec
+            }
+        );
         assert_eq!(config.restart(), RestartPolicy::OnCrash);
     }
 

@@ -2,8 +2,18 @@
 
 ## [0.4.0-beta.4] - Unreleased
 
+### Added
+- `PhpWorker::serve` runs as its pool's template when the host starts it as
+  one: it starts PHP once through the bootstrap, then forks a worker for each
+  fork the host sends, and refuses a fork while the process runs a second
+  thread. A forked worker keeps descriptors 0 to 2, its two streams, what PHP
+  opened while it started and the read end of the template's lifeline, and
+  ends itself when the template exits.
+- `WorkerError::Template`: the template could not read the host's commands or
+  report to it.
+
 ### Changed
-- **Breaking:** worker protocol version 9. A bootstrap that fails sends
+- **Breaking:** worker protocol version 10. A bootstrap that fails sends
   `WorkerStartupFailed` with its error before `PhpWorker::serve` returns it.
 
 ## [0.4.0-beta.3] - 2026-12-13

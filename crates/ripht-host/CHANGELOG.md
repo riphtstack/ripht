@@ -11,6 +11,20 @@
 - `RuntimeError::WorkerStartupFailed`: the startup error a worker sent in place
   of its handshake, after the host checks its protocol and identity. Its
   message prints at most 1,024 characters of the error.
+- `ProcessModel` and `PoolConfigBuilder::process_model`. `ProcessModel::Fork`
+  starts one template process per distinct worker command; it starts PHP once
+  and every worker forks from it, sharing its OPcache, so a replacement worker
+  starts with every cached script. The template kills only a worker it forked
+  and has not reaped. If the template exits, its workers end with it, are
+  replaced as crashed workers, and the next fork starts a new template.
+  `ProcessModel::Exec` starts each worker as its own process.
+  `PoolConfigError::ForkUnsupported` refuses `Fork` off Unix.
+
+### Changed
+- **Breaking:** `PoolConfig` defaults to `ProcessModel::Fork` on Unix and
+  `ProcessModel::Exec` on Windows. A worker that implements the protocol
+  itself, rather than through `ripht_php_worker::PhpWorker`, needs `Exec` or
+  the template frames.
 
 ### Removed
 - **Breaking:** `PhpBuildError::UnexpectedLinkPlanSource`. A build is no longer

@@ -433,6 +433,8 @@ fn serve_reaps_the_worker_when_startup_is_interrupted() {
         &worker,
         r#"#!/bin/sh
 if [ "$1" = --version ]; then exit 0; fi
+# INT and TERM are left to the host, as a worker does.
+trap '' INT TERM
 printf '%s\n' "$$" > worker-pid
 /bin/mv worker-pid worker-started
 exec /bin/sleep 30

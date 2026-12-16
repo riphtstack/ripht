@@ -948,13 +948,20 @@ fn check_fork_ini(
 }
 
 fn host_pool_config(workers: NonZeroU32) -> Result<PoolConfig, Box<dyn Error>> {
-    Ok(PoolConfig::builder(WorkerCount::Fixed(workers))
+    let builder = PoolConfig::builder(WorkerCount::Fixed(workers))
         .queue(NonZeroU32::new(128).expect("nonzero queue"))
         .max_requests(NonZeroU32::new(1_000_000).expect("nonzero request limit"))
         .request_timeout(Duration::from_secs(30))
         .shutdown_grace(Duration::from_secs(5))
-        .restart(RestartPolicy::OnCrash)
-        .build()?)
+        .restart(RestartPolicy::OnCrash);
+    // The CLI test worker answers only an executed worker's handshake.
+    #[cfg(feature = "test-support")]
+    let builder = if std::env::var_os("RIPHT_TEST_EXEC_WORKERS").is_some() {
+        builder.process_model(ripht::ProcessModel::Exec)
+    } else {
+        builder
+    };
+    Ok(builder.build()?)
 }
 
 fn probe_application(

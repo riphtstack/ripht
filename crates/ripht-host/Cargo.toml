@@ -200,3 +200,9 @@ required-features = ["http"]
 default-target = "x86_64-unknown-linux-gnu"
 targets = ["aarch64-apple-darwin"]
 features = ["http", "runtime-bundle", "watch"]
+
+[[test]]
+name = "forked_workers"
+path = "tests/forked_workers.rs"
+harness = false
+required-features = ["http"]

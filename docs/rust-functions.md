@@ -107,7 +107,7 @@ Rust drops the value when PHP frees the object, at the end of the request at the
 
 ## Registration and workers
 
-Register every function and class before PHP first runs in the process: before the first `send()`, `output()` or `run()`. On a served app, `run()` registers them in every worker, because each worker runs the same `main` and builds the same `App`. With Tokio and `start()`, call `ripht::worker::dispatch_with(&app)` in synchronous `main` first, as [Serving](serving.md#inside-a-tokio-program) shows.
+Register every function and class before PHP first runs in the process: before the first `send()`, `output()` or `run()`. On a served app, `run()` registers them in every worker, because the workers start from another run of the same `main`, which builds the same `App`. With Tokio and `start()`, call `ripht::worker::dispatch_with(&app)` in synchronous `main` first, as [Serving](serving.md#inside-a-tokio-program) shows.
 
 ## Lower level
 

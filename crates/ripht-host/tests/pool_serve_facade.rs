@@ -9,9 +9,9 @@ use axum::http::{Request, StatusCode};
 use axum::routing::get;
 use ripht_host::{
     DynamicRequest, HostFact, HostRouterConfig, MountPrefix, PhpResponseEvent, PoolConfig,
-    ResolverConfig, RestartPolicy, RouteMount, RouteMountError, RuntimeAdapter, RuntimeError,
-    ServeError, ServeResolver, ServerBuilder, ShutdownPhase, ShutdownRequest, TraceSelection,
-    WorkerCommand, WorkerCount, WorkerState,
+    ProcessModel, ResolverConfig, RestartPolicy, RouteMount, RouteMountError, RuntimeAdapter,
+    RuntimeError, ServeError, ServeResolver, ServerBuilder, ShutdownPhase, ShutdownRequest,
+    TraceSelection, WorkerCommand, WorkerCount, WorkerState,
 };
 use ripht_php_worker::HostDecision;
 use serde::Serialize;
@@ -75,6 +75,7 @@ fn drain_config() -> PoolConfig {
         .startup_timeout(Duration::from_secs(5))
         .shutdown_grace(Duration::from_secs(5))
         .restart(RestartPolicy::OnCrash)
+        .process_model(ProcessModel::Exec)
         .build()
         .expect("pool config")
 }
@@ -88,6 +89,7 @@ fn zero_grace_config() -> PoolConfig {
         .startup_timeout(Duration::from_secs(5))
         .shutdown_grace(Duration::ZERO)
         .restart(RestartPolicy::OnCrash)
+        .process_model(ProcessModel::Exec)
         .build()
         .expect("pool config")
 }
@@ -106,6 +108,7 @@ fn flood_config() -> PoolConfig {
         .startup_timeout(Duration::from_secs(5))
         .shutdown_grace(Duration::from_millis(50))
         .restart(RestartPolicy::OnCrash)
+        .process_model(ProcessModel::Exec)
         .build()
         .expect("pool config")
 }
@@ -118,6 +121,7 @@ fn config() -> PoolConfig {
         .startup_timeout(Duration::from_secs(1))
         .shutdown_grace(Duration::from_millis(50))
         .restart(RestartPolicy::OnCrash)
+        .process_model(ProcessModel::Exec)
         .build()
         .expect("pool config")
 }

@@ -1,3 +1,7 @@
+//! A scripted worker for host tests. It answers the executed worker's
+//! handshake on its own stdin and stdout, so pools that run it use
+//! `ProcessModel::Exec`.
+
 use std::io::Write;
 use std::num::NonZeroU32;
 

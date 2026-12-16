@@ -8,14 +8,17 @@
 //! frame loop, the descriptor arrangement that keeps PHP output out of the
 //! protocol stream, and the request lifecycle around each execution.
 //!
-//! It owns no socket and no host policy: a worker is spawned by a host, reads
-//! frames on the descriptors it inherits, and never decides routing, admission,
+//! It owns no listener and no host policy: a worker is spawned by a host or
+//! forked from the host's template, reads frames on the descriptors it is
+//! given, and never decides routing, admission,
 //! or what a response means. What it does decide is everything a correct worker
 //! must do identically no matter who wrote it — which is why the loop lives
 //! here rather than being rewritten by each consumer.
 
 mod host_mailbox;
 mod host_port;
+#[cfg(unix)]
+mod template;
 mod worker;
 mod worker_input;
 mod worker_response;

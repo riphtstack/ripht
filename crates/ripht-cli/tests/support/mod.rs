@@ -84,6 +84,15 @@ pub fn ripht_command(directory: &Path) -> Command {
     command
 }
 
+/// [`ripht_command`] for a command that starts the CLI test worker
+/// [`write_bundle`] installs, which answers only an executed worker's
+/// handshake.
+pub fn test_worker_command(directory: &Path) -> Command {
+    let mut command = ripht_command(directory);
+    command.env("RIPHT_TEST_EXEC_WORKERS", "1");
+    command
+}
+
 /// `program` with `home`, an absolute path, as its Ripht home and build store root, so no
 /// machine-wide `ripht use` selection, store, build choice or lease reaches it.
 pub fn isolated_command(program: impl AsRef<OsStr>, home: &Path) -> Command {

@@ -24,6 +24,7 @@ fn main() -> ripht::Result<()> {
 | `.queue(n)` | 64 | Requests wait here when every worker is busy. A full queue answers `503` |
 | `.max_requests(n)` | 500 | A worker that has served `n` requests is replaced with a fresh one |
 | `.request_timeout(d)` | 30 s | A request still running after `d` is stopped and its worker replaced. Ripht answers `504` if it hasn't sent a response yet, and cuts a [stream](#server-sent-events) that's already open |
+| `.process_model(m)` | `Fork` on macOS and Linux, `Exec` on Windows | `Fork`: workers fork from one process that started PHP once and share its OPcache. `Exec`: each worker starts PHP itself ([How it works](how-it-works.md#how-the-server-starts-its-workers)) |
 
 A worker that crashes, from a segfault in PHP or a C extension, is replaced while the others keep serving. Ctrl-C or `SIGTERM` starts a graceful drain: the server stops taking requests, gives the ones in flight 5 seconds to finish, then stops the workers still busy, and exits within 10 seconds. A second signal stops at once.
 
@@ -31,7 +32,7 @@ A served response is buffered and sent when PHP finishes, except for the streams
 
 ## Each request starts clean
 
-Within one worker, every request starts with fresh PHP state, as under PHP-FPM: statics, globals and `define()`d constants from the last request are gone. With the release PHP builds, OPcache is on, so a script's compiled code stays cached in the worker between requests. (A script edited less than `opcache.file_update_protection` seconds before a request, 2 by default, isn't cached yet.) Session cookies and multipart file uploads work through PHP's own handling; session upload progress is off by default.
+Within one worker, every request starts with fresh PHP state, as under PHP-FPM: statics, globals and `define()`d constants from the last request are gone. With the release PHP builds, OPcache is on, so a script's compiled code stays cached between requests, in one cache every worker shares (one per worker under `ProcessModel::Exec`). (A script edited less than `opcache.file_update_protection` seconds before a request, 2 by default, isn't cached yet.) Session cookies and multipart file uploads work through PHP's own handling; session upload progress is off by default.
 
 ## Your php.ini
 
@@ -71,9 +72,9 @@ data: 13:10:50
 
 An open stream holds one worker for as long as it's open, and the request timeout still applies to it: with the default 30 seconds, the stream is cut at 30 seconds, and browsers' `EventSource` reconnects on its own. For longer streams, raise `request_timeout` and add workers to cover the open connections.
 
-## Code before `run()` runs in every worker
+## Code before `run()` runs again
 
-Workers start by running your `main` again, so anything before `run()` runs in each of them, and each worker builds the same `App`, with its Rust functions and extensions. Two things follow:
+Workers start from another run of your `main`: once, in the process they fork from, or once per worker under `ProcessModel::Exec`. Anything before `run()` runs there too and builds the same `App`, with its Rust functions and extensions. Two things follow:
 
 - Write logs to stderr. A worker's stdout carries its messages to the server.
 - Keep startup work before `run()` cheap. To run something in the server process only, use the Tokio form below and put it after `dispatch_with`.

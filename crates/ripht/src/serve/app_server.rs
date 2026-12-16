@@ -4,7 +4,7 @@ use std::net::{AddrParseError, SocketAddr};
 use std::path::PathBuf;
 use std::time::Duration;
 
-use ripht_host::{HostRouterConfig, PhpBuild, ServeResolver, WorkerCommand};
+use ripht_host::{HostRouterConfig, PhpBuild, ProcessModel, ServeResolver, WorkerCommand};
 use ripht_php_worker::{PhpWorker, WorkerEngine, WorkerRuntimeIdentity};
 use serde::{Deserialize, Serialize};
 use tokio::signal::unix::{SignalKind, signal};
@@ -71,6 +71,7 @@ pub struct AppServer {
     queue: Option<u32>,
     max_requests: Option<u32>,
     request_timeout: Option<Duration>,
+    process_model: ProcessModel,
 }
 
 impl App {
@@ -84,6 +85,7 @@ impl App {
             queue: None,
             max_requests: None,
             request_timeout: None,
+            process_model: ProcessModel::default(),
         }
     }
 }
@@ -116,6 +118,13 @@ impl AppServer {
     /// Sets the deadline for a PHP request.
     pub fn request_timeout(mut self, timeout: Duration) -> Self {
         self.request_timeout = Some(timeout);
+        self
+    }
+
+    /// Sets how worker processes start: forked from one process that started
+    /// PHP once, the default on macOS and Linux, or each started on its own.
+    pub fn process_model(mut self, process_model: ProcessModel) -> Self {
+        self.process_model = process_model;
         self
     }
 
@@ -322,7 +331,8 @@ impl AppServer {
                     .map(|config| config.workers().get())
             })
             .unwrap_or(1);
-        let mut builder = PoolConfig::builder(WorkerCount::Fixed(nonzero("workers", workers)?));
+        let mut builder = PoolConfig::builder(WorkerCount::Fixed(nonzero("workers", workers)?))
+            .process_model(self.process_model);
         if let Some(queue) = self.queue {
             builder = builder.queue(nonzero("queue", queue)?);
         }

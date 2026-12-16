@@ -22,7 +22,7 @@ A typical PHP deployment is two programs, their configs and a socket: nginx for 
 
 ## What stays the same
 
-Each request starts with fresh PHP state, as under FPM: statics, globals and constants don't carry over, and OPcache keeps compiled scripts cached in each worker. Session cookies, multipart uploads in `$_FILES`, `header()` and `fastcgi_finish_request()` work through PHP's own handling. Your `php.ini` decides whether errors show in responses and where they're logged ([Your php.ini](serving.md#your-phpini)).
+Each request starts with fresh PHP state, as under FPM: statics, globals and constants don't carry over, and OPcache keeps compiled scripts cached in one cache the workers share (one per worker under `ProcessModel::Exec`). Session cookies, multipart uploads in `$_FILES`, `header()` and `fastcgi_finish_request()` work through PHP's own handling. Your `php.ini` decides whether errors show in responses and where they're logged ([Your php.ini](serving.md#your-phpini)).
 
 When the client of a streamed response (`Content-Type: text/event-stream`) disconnects, the script stops at its next output that leaves PHP's output buffer or its next `flush()`, as under FPM: `connection_aborted()` reports 1, shutdown functions and destructors run, and with `ignore_user_abort(true)` the script runs to its end with its output discarded. Any other response is sent whole when the script ends or calls `fastcgi_finish_request()`, so the script runs to its end. Three cases differ from FPM:
 
@@ -32,7 +32,7 @@ When the client of a streamed response (`Content-Type: text/event-stream`) disco
 
 ## What changes
 
-- **The workers are copies of your binary.** The server starts them by running your executable again, so code before `run()` runs in every worker, and stdout belongs to the server. Log to stderr.
+- **The workers are copies of your binary.** The server runs your executable again and forks the workers from it, so code before `run()` runs there too, and stdout belongs to the server. Log to stderr.
 - **Your Rust is in the request path when you want it.** Rust functions PHP calls and Rust routes beside PHP live in the same binary ([Rust functions in PHP](rust-functions.md), [Extending the server](extending.md)).
 - **PHP comes with the executable.** The server machine doesn't need PHP installed; the build you selected with `ripht use` is linked in ([Shipping](shipping.md)).
 

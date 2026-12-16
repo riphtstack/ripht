@@ -3,6 +3,13 @@
 ## [0.4.0-beta.4] - Unreleased
 
 ### Added
+- `AppServer::process_model` and `ProcessModel`. Served workers fork from one
+  process that started PHP once, by default on macOS and Linux, and share its
+  OPcache: a worker that replaces another serves its first request from the
+  shared cache. `ProcessModel::Exec`, the default on Windows, starts each
+  worker as its own run of the executable. Under `Fork`, output a program
+  writes to stdout before dispatching no longer reaches a worker's protocol
+  stream.
 - `PhpNamespace` builds typed functions under one validated PHP namespace
   (`let php = PhpNamespace::new("Acme\\Text")?; php.function("slugify", ..)`),
   and `App::functions` registers several at once.

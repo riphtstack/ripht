@@ -12,9 +12,9 @@ use std::time::Duration;
 
 use ripht_host::{
     DynamicRequest, HostFact, HostRouterConfig, HostRuntime, PhpRequestPayload, PhpResponseEvent,
-    PoolConfig, RequestCompletion, RequestTrace, ResolverConfig, RestartPolicy, RuntimeAdapter,
-    RuntimeError, ServeResolver, ShutdownRequest, TraceSelection, WorkerCommand, WorkerCount,
-    host_router, project_request, serve_router,
+    PoolConfig, ProcessModel, RequestCompletion, RequestTrace, ResolverConfig, RestartPolicy,
+    RuntimeAdapter, RuntimeError, ServeResolver, ShutdownRequest, TraceSelection, WorkerCommand,
+    WorkerCount, host_router, project_request, serve_router,
 };
 use ripht_php_worker::{
     HostDecision, HostPhase, HostStatusFacts, HostWorkerCounts, PhpRequestFrame, ProtocolError,
@@ -544,6 +544,7 @@ fn config(workers: u32, queue: u32, timeout: Duration) -> PoolConfig {
     .startup_timeout(Duration::from_secs(5))
     .shutdown_grace(Duration::from_millis(50))
     .restart(RestartPolicy::OnCrash)
+    .process_model(ProcessModel::Exec)
     .build()
     .expect("config")
 }
@@ -2341,6 +2342,7 @@ fn never_restart_config(workers: u32, queue: u32, timeout: Duration) -> PoolConf
     .startup_timeout(Duration::from_secs(5))
     .shutdown_grace(Duration::from_millis(50))
     .restart(RestartPolicy::Never)
+    .process_model(ProcessModel::Exec)
     .build()
     .expect("config")
 }

@@ -25,7 +25,7 @@ use serde::de::DeserializeOwned;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::net::TcpStream;
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::process::{Child, Command};
 #[cfg(test)]
 use tokio::sync::Semaphore;
 use tokio::sync::{Mutex, mpsc, oneshot, watch};
@@ -37,6 +37,8 @@ use crate::http::AcceptedSocketFacts;
 use crate::process::inheritance::ChildDescriptors;
 use crate::process::{ProcessSignal, ProcessTopology};
 use crate::worker::ResponseSequence;
+#[cfg(unix)]
+use crate::worker_template::{ForkedWorker, WorkerTemplate};
 use crate::{AdmissionError, ControlError, PoolBuildError, PoolError};
 #[cfg(unix)]
 use ripht_php_protocol::WORKER_APPLICATION_STDOUT_FD;
@@ -73,6 +75,9 @@ pub struct WorkerCommand {
     runtime: Option<WorkerRuntimeIdentity>,
     /// Engine-extension fingerprint the worker must report; empty for none.
     extension_fingerprint: String,
+    /// The template this command's workers fork from; none executes each one.
+    #[cfg(unix)]
+    template: Option<Arc<WorkerTemplate>>,
     process_faults: ProcessFaults,
 }
 
@@ -217,6 +222,63 @@ impl ProcessBlock {
     }
 }
 
+/// A worker's process: a child the host executed, or one its template forked.
+enum WorkerProcess {
+    Exec(Child),
+    #[cfg(unix)]
+    Forked(ForkedWorker),
+}
+
+impl WorkerProcess {
+    fn id(&self) -> Option<u32> {
+        match self {
+            Self::Exec(child) => child.id(),
+            #[cfg(unix)]
+            Self::Forked(worker) => Some(worker.id()),
+        }
+    }
+
+    fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
+        match self {
+            Self::Exec(child) => child.try_wait(),
+            #[cfg(unix)]
+            Self::Forked(worker) => Ok(worker.try_wait()),
+        }
+    }
+
+    async fn kill(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Exec(child) => child.kill().await,
+            #[cfg(unix)]
+            Self::Forked(worker) => {
+                worker.kill().await;
+                Ok(())
+            }
+        }
+    }
+
+    async fn wait(&mut self) -> std::io::Result<ExitStatus> {
+        match self {
+            Self::Exec(child) => child.wait().await,
+            #[cfg(unix)]
+            Self::Forked(worker) => Ok(worker.wait().await),
+        }
+    }
+}
+
+/// A worker's response stream: an executed child's stdout, or the pipe a
+/// forked worker writes.
+type WorkerStdout = Box<dyn AsyncRead + Send + Unpin>;
+
+/// A started worker process and its streams, before its handshake.
+struct Launch<T> {
+    child: WorkerProcess,
+    stdin: Box<dyn AsyncWrite + Send + Unpin>,
+    stdout: WorkerStdout,
+    /// The init frame's payload; a forked worker takes none.
+    init: Option<T>,
+}
+
 impl ProcessFaults {
     #[cfg(test)]
     fn consume(counter: &AtomicUsize) -> bool {
@@ -231,7 +293,7 @@ impl ProcessFaults {
             .is_ok()
     }
 
-    fn try_wait(&self, child: &mut Child) -> std::io::Result<Option<ExitStatus>> {
+    fn try_wait(&self, child: &mut WorkerProcess) -> std::io::Result<Option<ExitStatus>> {
         #[cfg(test)]
         if Self::consume(&self.try_wait) {
             return Err(injected_process_error("try_wait"));
@@ -239,7 +301,7 @@ impl ProcessFaults {
         child.try_wait()
     }
 
-    async fn kill(&self, child: &mut Child) -> std::io::Result<()> {
+    async fn kill(&self, child: &mut WorkerProcess) -> std::io::Result<()> {
         #[cfg(test)]
         self.kill_block.enter_if_enabled().await;
         #[cfg(test)]
@@ -249,7 +311,7 @@ impl ProcessFaults {
         child.kill().await
     }
 
-    async fn wait(&self, child: &mut Child) -> std::io::Result<ExitStatus> {
+    async fn wait(&self, child: &mut WorkerProcess) -> std::io::Result<ExitStatus> {
         #[cfg(test)]
         self.wait_attempts.fetch_add(1, Ordering::SeqCst);
         #[cfg(test)]
@@ -371,6 +433,8 @@ impl WorkerCommand {
             current_dir: None,
             runtime: None,
             extension_fingerprint: String::new(),
+            #[cfg(unix)]
+            template: None,
             process_faults: ProcessFaults::default(),
         })
     }
@@ -535,6 +599,46 @@ impl WorkerCommand {
         self.process_faults.kill.store(kill, Ordering::SeqCst);
         self.process_faults.wait.store(wait, Ordering::SeqCst);
         self
+    }
+
+    /// Forks this command's workers from `template`.
+    #[cfg(unix)]
+    pub(crate) fn fork_from(mut self, template: Arc<WorkerTemplate>) -> Self {
+        self.template = Some(template);
+        self
+    }
+
+    /// Reports whether both commands start the same process, so their workers
+    /// can fork from one template.
+    #[cfg(unix)]
+    pub(crate) fn starts_like(&self, other: &Self) -> bool {
+        self.program == other.program
+            && self.args == other.args
+            && self.arg0 == other.arg0
+            && self.env == other.env
+            && self.current_dir == other.current_dir
+    }
+
+    /// The process this command starts, before its standard streams are set.
+    pub(crate) fn process(&self) -> Command {
+        let mut process = Command::new(&self.program);
+        process
+            .args(&self.args)
+            .env_clear()
+            .envs(&self.env)
+            .kill_on_drop(true)
+            .stderr(Stdio::inherit());
+
+        #[cfg(unix)]
+        if let Some(arg0) = &self.arg0 {
+            process.arg0(arg0);
+        }
+
+        if let Some(current_dir) = self.current_dir.as_ref() {
+            process.current_dir(current_dir);
+        }
+
+        process
     }
 
     #[cfg(test)]
@@ -723,10 +827,10 @@ const PHP_HARD_MEMORY_LIMIT_EXIT: i32 = 137;
 /// Exact supervised child process and framed transport.
 pub(crate) struct ChildWorker {
     identity: WorkerIdentity,
-    child: Child,
+    child: WorkerProcess,
     input: WorkerInputWriter,
     input_owner: Option<tokio::task::JoinHandle<()>>,
-    stdout: ChildStdout,
+    stdout: WorkerStdout,
     live: bool,
     process_faults: ProcessFaults,
     descendants: WorkerDescendants,
@@ -794,7 +898,9 @@ impl WorkerTraceConfigurator {
 const WORKER_INPUT_CAPACITY: usize = 8;
 
 impl WorkerInputWriter {
-    fn spawn(stdin: ChildStdin) -> (Self, tokio::task::JoinHandle<()>) {
+    fn spawn<W: AsyncWrite + Unpin + Send + 'static>(
+        stdin: W,
+    ) -> (Self, tokio::task::JoinHandle<()>) {
         let (commands, receiver) = mpsc::channel(WORKER_INPUT_CAPACITY);
         let owner = tokio::spawn(run_worker_input(stdin, receiver));
 
@@ -970,7 +1076,10 @@ enum WorkerInputCommand {
     },
 }
 
-async fn run_worker_input(mut stdin: ChildStdin, mut commands: mpsc::Receiver<WorkerInputCommand>) {
+async fn run_worker_input<W: AsyncWrite + Unpin>(
+    mut stdin: W,
+    mut commands: mpsc::Receiver<WorkerInputCommand>,
+) {
     let mut active = None;
 
     while let Some(command) = commands.recv().await {
@@ -1107,7 +1216,7 @@ impl SpawnFailure {
 
 pub(crate) struct FailedSpawnChild {
     identity: Option<WorkerIdentity>,
-    child: Child,
+    child: WorkerProcess,
     live: bool,
     process_faults: ProcessFaults,
     descendants: WorkerDescendants,
@@ -1162,10 +1271,10 @@ impl ChildWorker {
 
         Ok(Self {
             identity: WorkerIdentity::new(slot_id, generation, pid),
-            child,
+            child: WorkerProcess::Exec(child),
             input,
             input_owner: Some(input_owner),
-            stdout,
+            stdout: Box::new(stdout),
             live: true,
             process_faults: command.process_faults.clone(),
             descendants,
@@ -1228,24 +1337,34 @@ impl ChildWorker {
                 });
             }
         }
-        let mut process = Command::new(&command.program);
-        process
-            .args(&command.args)
-            .env_clear()
-            .envs(&command.env)
-            .kill_on_drop(true)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit());
-
         #[cfg(unix)]
-        if let Some(arg0) = &command.arg0 {
-            process.arg0(arg0);
+        if let Some(template) = command.template.as_ref() {
+            let forked = tokio::select! {
+                biased;
+                () = &mut cancelled => Err(RuntimeError::StartupInterrupted),
+                result = tokio::time::timeout_at(
+                    deadline,
+                    template.fork(command, slot_id, generation, &payload),
+                ) => result.map_err(|_| RuntimeError::StartupTimeout).and_then(|result| result),
+            };
+            let launch = forked.map_err(|error| SpawnFailure {
+                error,
+                retained: None,
+            })?;
+
+            let launch = Launch::<T> {
+                child: WorkerProcess::Forked(launch.process),
+                stdin: Box::new(launch.stdin),
+                stdout: Box::new(launch.stdout),
+                init: None,
+            };
+
+            return Self::handshake(command, slot_id, generation, launch, deadline, cancelled)
+                .await;
         }
 
-        if let Some(current_dir) = command.current_dir.as_ref() {
-            process.current_dir(current_dir);
-        }
+        let mut process = command.process();
+        process.stdin(Stdio::piped()).stdout(Stdio::piped());
 
         let worker_stdout = WorkerApplicationStdout::current().map_err(|error| SpawnFailure {
             error: RuntimeError::WorkerApplicationStdout(error),
@@ -1256,16 +1375,63 @@ impl ChildWorker {
             error: RuntimeError::from(error),
             retained: None,
         })?;
+        let (stdin, stdout) = match (child.stdin.take(), child.stdout.take()) {
+            (Some(stdin), Some(stdout)) => (stdin, stdout),
+            (stdin, _) => {
+                return Err(SpawnFailure {
+                    error: if stdin.is_none() {
+                        RuntimeError::MissingStdin
+                    } else {
+                        RuntimeError::MissingStdout
+                    },
+                    retained: Some(FailedSpawnChild {
+                        identity: None,
+                        child: WorkerProcess::Exec(child),
+                        live: true,
+                        process_faults: command.process_faults.clone(),
+                        descendants: WorkerDescendants::default(),
+                    }),
+                });
+            }
+        };
+
+        let launch = Launch {
+            child: WorkerProcess::Exec(child),
+            stdin: Box::new(stdin),
+            stdout: Box::new(stdout),
+            init: Some(payload),
+        };
+
+        Self::handshake(command, slot_id, generation, launch, deadline, cancelled).await
+    }
+
+    /// Reads a started worker's handshake, writing its init frame first when
+    /// it takes one.
+    async fn handshake<T: Serialize>(
+        command: &WorkerCommand,
+        slot_id: u32,
+        generation: NonZeroU64,
+        launch: Launch<T>,
+        deadline: tokio::time::Instant,
+        mut cancelled: std::pin::Pin<&mut impl std::future::Future<Output = ()>>,
+    ) -> Result<Self, SpawnFailure> {
+        let Launch {
+            child,
+            mut stdin,
+            mut stdout,
+            init,
+        } = launch;
         let expected_identity = child
             .id()
             .and_then(NonZeroU32::new)
             .map(|pid| WorkerIdentity::new(slot_id, generation, pid));
         let setup = async {
             let identity = expected_identity.ok_or(RuntimeError::MissingPid)?;
-            let mut stdin = child.stdin.take().ok_or(RuntimeError::MissingStdin)?;
-            let mut stdout = child.stdout.take().ok_or(RuntimeError::MissingStdout)?;
 
-            write_frame_async(&mut stdin, &WorkerInit::new(slot_id, generation, payload)).await?;
+            if let Some(payload) = init {
+                write_frame_async(&mut stdin, &WorkerInit::new(slot_id, generation, payload))
+                    .await?;
+            }
             let ready = read_handshake(&mut stdout, identity).await?;
             let identity = ready
                 .validate(slot_id, generation, identity.pid())
@@ -2022,7 +2188,7 @@ impl std::fmt::Display for RuntimeError {
 }
 
 async fn reap_failed_spawn(
-    child: &mut Child,
+    child: &mut WorkerProcess,
     process_faults: &ProcessFaults,
 ) -> Result<(), RuntimeError> {
     let mut failures = Vec::new();
@@ -2218,7 +2384,7 @@ fn cut(text: &str, length: usize) -> std::borrow::Cow<'_, str> {
     }
 }
 
-async fn write_frame_async<W: AsyncWrite + Unpin, T: Serialize>(
+pub(crate) async fn write_frame_async<W: AsyncWrite + Unpin, T: Serialize>(
     writer: &mut W,
     value: &T,
 ) -> Result<(), RuntimeError> {
@@ -2227,7 +2393,7 @@ async fn write_frame_async<W: AsyncWrite + Unpin, T: Serialize>(
     write_encoded_frame(writer, &bytes).await
 }
 
-fn encode_frame<T: Serialize>(value: &T) -> Result<Vec<u8>, RuntimeError> {
+pub(crate) fn encode_frame<T: Serialize>(value: &T) -> Result<Vec<u8>, RuntimeError> {
     encode_frame_with_limit(value, DEFAULT_FRAME_LIMIT).map_err(RuntimeError::from_wire_protocol)
 }
 
@@ -2301,13 +2467,19 @@ async fn read_response_frame<R: AsyncRead + Unpin>(
     Ok(frame)
 }
 
-async fn read_frame_bytes<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Vec<u8>, RuntimeError> {
+pub(crate) async fn read_frame_bytes<R: AsyncRead + Unpin>(
+    reader: &mut R,
+) -> Result<Vec<u8>, RuntimeError> {
     let mut length = [0_u8; 4];
     reader
         .read_exact(&mut length)
         .await
         .map_err(|error| match error.kind() {
-            std::io::ErrorKind::UnexpectedEof => RuntimeError::UnexpectedEof,
+            // Linux ends a Unix socket whose peer closed with input unread
+            // with a reset, once the frames the peer sent have been read.
+            std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset => {
+                RuntimeError::UnexpectedEof
+            }
             _ => RuntimeError::Io(error),
         })?;
     let length = u32::from_be_bytes(length) as usize;
@@ -2344,7 +2516,7 @@ async fn read_handshake<R: AsyncRead + Unpin>(
     decode_frame(&bytes)
 }
 
-fn decode_frame<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, RuntimeError> {
+pub(crate) fn decode_frame<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, RuntimeError> {
     serde_json::from_slice(bytes)
         .map_err(ProtocolError::from)
         .map_err(RuntimeError::from_wire_protocol)
@@ -2663,7 +2835,7 @@ mod tests {
         delayed_read: bool,
     ) -> (
         Child,
-        ChildStdout,
+        tokio::process::ChildStdout,
         WorkerInputWriter,
         tokio::task::JoinHandle<()>,
     ) {
@@ -2893,6 +3065,27 @@ mod tests {
                 length,
                 limit: HOST_REQUEST_FRAME_LIMIT,
             })) if length == HOST_REQUEST_FRAME_LIMIT + 1
+        ));
+    }
+
+    /// Linux resets the socket of a peer that exits with input unread, which
+    /// is how a template that fails before reading its init frame ends.
+    #[tokio::test]
+    async fn a_peer_that_exits_with_input_unread_ends_the_stream_after_its_frames() {
+        let (host, peer) = std::os::unix::net::UnixStream::pair().expect("socket pair");
+        std::io::Write::write_all(&mut &host, &framed(b"init")).expect("host frame");
+        std::io::Write::write_all(&mut &peer, &framed(b"failed")).expect("peer frame");
+        drop(peer);
+        host.set_nonblocking(true).expect("nonblocking socket");
+        let mut host = tokio::net::UnixStream::from_std(host).expect("tokio socket");
+
+        assert_eq!(
+            read_frame_bytes(&mut host).await.expect("the peer's frame"),
+            b"failed"
+        );
+        assert!(matches!(
+            read_frame_bytes(&mut host).await,
+            Err(RuntimeError::UnexpectedEof)
         ));
     }
 
@@ -3185,7 +3378,7 @@ mod tests {
                 .id()
                 .and_then(NonZeroU32::new)
                 .map(|pid| WorkerIdentity::new(0, NonZeroU64::MIN, pid)),
-            child,
+            child: WorkerProcess::Exec(child),
             live: true,
             process_faults: command.process_faults.clone(),
             descendants: WorkerDescendants::default(),
@@ -3226,10 +3419,10 @@ mod tests {
         (
             ChildWorker {
                 identity: WorkerIdentity::new(0, NonZeroU64::MIN, pid),
-                child,
+                child: WorkerProcess::Exec(child),
                 input,
                 input_owner: Some(input_owner),
-                stdout,
+                stdout: Box::new(stdout),
                 live: true,
                 process_faults: faults.0.clone(),
                 descendants: WorkerDescendants::default(),
@@ -3308,10 +3501,10 @@ mod tests {
 
         ChildWorker {
             identity: WorkerIdentity::new(0, NonZeroU64::MIN, pid),
-            child,
+            child: WorkerProcess::Exec(child),
             input,
             input_owner: Some(input_owner),
-            stdout,
+            stdout: Box::new(stdout),
             live: true,
             process_faults: ProcessFaults::default(),
             descendants: WorkerDescendants::default(),
@@ -3431,7 +3624,10 @@ mod tests {
 
         // Nothing asks this worker to stop, so no teardown read runs and the
         // reap has only what was read while the worker was serving.
-        worker.child.start_kill().expect("crash the worker");
+        let WorkerProcess::Exec(child) = &mut worker.child else {
+            unreachable!("the forking shell is executed");
+        };
+        child.start_kill().expect("crash the worker");
         worker.wait().await.expect("observe the worker exit");
         drop(worker);
 

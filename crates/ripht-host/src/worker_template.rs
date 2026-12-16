@@ -1,0 +1,445 @@
+//! Forked workers: one template process per worker command starts PHP once
+//! and forks every worker from it.
+//!
+//! The template is the worker command run with `WORKER_TEMPLATE_ENV` set and
+//! one end of a Unix socket on its stdin. A forked worker is the template's
+//! child, not the host's, so the host neither waits for nor signals it: the
+//! template reports each exit and kills on request, and only a worker it has
+//! not yet reaped, so a PID the system reused is never signaled. When the
+//! template is lost, every worker it forked ends with it, and the next fork
+//! starts a new template.
+
+use std::collections::HashMap;
+use std::num::{NonZeroU32, NonZeroU64};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::os::unix::process::ExitStatusExt;
+use std::process::{ExitStatus, Stdio};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use serde::Serialize;
+use tokio::io::{AsyncWriteExt, Interest};
+use tokio::net::unix::pipe;
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::process::Child;
+use tokio::sync::{mpsc, oneshot, watch};
+
+use crate::process::inheritance::ChildDescriptors;
+use crate::runtime::{
+    RuntimeError, WorkerCommand, decode_frame, encode_frame, read_frame_bytes, write_frame_async,
+};
+use ripht_php_protocol::{
+    FORK_DESCRIPTORS, PROTOCOL_VERSION, ProtocolError, TemplateCommand, TemplateEvent,
+    TemplateInit, WORKER_TEMPLATE_ENV,
+};
+
+/// The template one worker command's slots fork from, started on first use.
+#[derive(Default)]
+pub(crate) struct WorkerTemplate {
+    current: tokio::sync::Mutex<Option<Arc<TemplateProcess>>>,
+}
+
+/// A forked worker's process handle and the host ends of its streams.
+pub(crate) struct ForkedLaunch {
+    pub(crate) process: ForkedWorker,
+    pub(crate) stdin: pipe::Sender,
+    pub(crate) stdout: pipe::Receiver,
+}
+
+impl WorkerTemplate {
+    /// Forks one worker, first starting the template when none is running.
+    ///
+    /// The template starts from the payload of the fork that starts it; a pool
+    /// hands every worker the same payload.
+    pub(crate) async fn fork<T: Serialize>(
+        &self,
+        command: &WorkerCommand,
+        slot_id: u32,
+        generation: NonZeroU64,
+        payload: &T,
+    ) -> Result<ForkedLaunch, RuntimeError> {
+        let mut current = self.current.lock().await;
+        let template = match current.as_ref().filter(|template| !template.is_lost()) {
+            Some(template) => Arc::clone(template),
+            None => current
+                .insert(TemplateProcess::start(command, payload).await?)
+                .clone(),
+        };
+        drop(current);
+
+        template.fork(slot_id, generation).await
+    }
+}
+
+/// Outcome of one fork, delivered by the event reader.
+type ForkReply = Result<(NonZeroU32, watch::Receiver<Option<ExitStatus>>), RuntimeError>;
+
+struct TemplateProcess {
+    commands: mpsc::UnboundedSender<Outgoing>,
+    state: Arc<Mutex<TemplateState>>,
+}
+
+#[derive(Default)]
+struct TemplateState {
+    pending: HashMap<(u32, NonZeroU64), oneshot::Sender<ForkReply>>,
+    lost: bool,
+}
+
+struct Outgoing {
+    command: TemplateCommand,
+    descriptors: Vec<OwnedFd>,
+}
+
+impl TemplateProcess {
+    async fn start<T: Serialize>(
+        command: &WorkerCommand,
+        payload: &T,
+    ) -> Result<Arc<Self>, RuntimeError> {
+        let (host, template) = std::os::unix::net::UnixStream::pair()?;
+        let mut process = command.process();
+        let mut descriptors = ChildDescriptors::prepare();
+
+        process
+            .env(WORKER_TEMPLATE_ENV, "1")
+            .stdin(Stdio::from(OwnedFd::from(template)))
+            .stdout(Stdio::inherit());
+        // SAFETY: the callback runs after fork and before exec, using a buffer
+        // allocated before fork and only system calls that do not allocate.
+        unsafe {
+            process.pre_exec(move || {
+                descriptors.close_on_exec_above(2);
+                Ok(())
+            });
+        }
+        let mut child = process.spawn()?;
+        drop(process);
+
+        host.set_nonblocking(true)?;
+        let (mut events, mut writer) = tokio::net::UnixStream::from_std(host)?.into_split();
+
+        write_frame_async(&mut writer, &TemplateInit::new(payload)).await?;
+        match decode_frame(&read_frame_bytes(&mut events).await?)? {
+            TemplateEvent::Ready { protocol, .. } if protocol == PROTOCOL_VERSION => {}
+            TemplateEvent::Ready { protocol, .. } => {
+                return Err(RuntimeError::from_wire_protocol(ProtocolError::Version {
+                    expected: PROTOCOL_VERSION,
+                    actual: protocol,
+                }));
+            }
+            TemplateEvent::StartupFailed {
+                startup_failure, ..
+            } => {
+                let _ = child.wait().await;
+                return Err(RuntimeError::WorkerStartupFailed(startup_failure));
+            }
+            _ => return Err(unexpected_event()),
+        }
+
+        let (commands, outgoing) = mpsc::unbounded_channel();
+        let state = Arc::new(Mutex::new(TemplateState::default()));
+
+        tokio::spawn(write_commands(writer, outgoing));
+        tokio::spawn(read_events(events, child, Arc::clone(&state)));
+
+        Ok(Arc::new(Self { commands, state }))
+    }
+
+    fn is_lost(&self) -> bool {
+        lock(&self.state).lost
+    }
+
+    async fn fork(
+        self: &Arc<Self>,
+        slot_id: u32,
+        generation: NonZeroU64,
+    ) -> Result<ForkedLaunch, RuntimeError> {
+        let (request_read, request_write) = std::io::pipe()?;
+        let (response_read, response_write) = std::io::pipe()?;
+        let stdin = pipe::Sender::from_owned_fd(request_write.into())?;
+        let stdout = pipe::Receiver::from_owned_fd(response_read.into())?;
+        let (reply, forked) = oneshot::channel();
+
+        {
+            let mut state = lock(&self.state);
+            if state.lost {
+                return Err(RuntimeError::UnexpectedEof);
+            }
+            state.pending.insert((slot_id, generation), reply);
+        }
+        self.commands
+            .send(Outgoing {
+                command: TemplateCommand::Fork {
+                    slot_id,
+                    generation,
+                },
+                descriptors: vec![request_read.into(), response_write.into()],
+            })
+            .map_err(|_| RuntimeError::UnexpectedEof)?;
+        let (pid, exit) = forked.await.map_err(|_| RuntimeError::UnexpectedEof)??;
+
+        Ok(ForkedLaunch {
+            process: ForkedWorker {
+                pid,
+                exit,
+                template: Arc::clone(self),
+            },
+            stdin,
+            stdout,
+        })
+    }
+
+    /// Asks the template to kill `pid`. A template that is gone has already
+    /// taken its workers with it, so a refused send needs no answer.
+    fn kill(&self, pid: NonZeroU32) {
+        let _ = self.commands.send(Outgoing {
+            command: TemplateCommand::Kill { pid },
+            descriptors: Vec::new(),
+        });
+    }
+}
+
+/// A worker the template forked.
+pub(crate) struct ForkedWorker {
+    pid: NonZeroU32,
+    exit: watch::Receiver<Option<ExitStatus>>,
+    template: Arc<TemplateProcess>,
+}
+
+impl ForkedWorker {
+    pub(crate) fn id(&self) -> u32 {
+        self.pid.get()
+    }
+
+    pub(crate) fn try_wait(&self) -> Option<ExitStatus> {
+        *self.exit.borrow()
+    }
+
+    pub(crate) async fn wait(&mut self) -> ExitStatus {
+        match self.exit.wait_for(Option::is_some).await {
+            Ok(status) => status.expect("waited for a status"),
+            // The event reader is gone, and the template with it.
+            Err(_) => template_lost_status(),
+        }
+    }
+
+    pub(crate) async fn kill(&mut self) {
+        if self.try_wait().is_none() {
+            self.template.kill(self.pid);
+        }
+        self.wait().await;
+    }
+}
+
+/// Widens `kill_on_drop` to a forked worker.
+impl Drop for ForkedWorker {
+    fn drop(&mut self) {
+        if self.try_wait().is_none() {
+            self.template.kill(self.pid);
+        }
+    }
+}
+
+/// What a worker reports once its template is gone: it ends itself with
+/// SIGKILL as soon as its template exits.
+fn template_lost_status() -> ExitStatus {
+    ExitStatus::from_raw(libc::SIGKILL)
+}
+
+fn unexpected_event() -> RuntimeError {
+    RuntimeError::from_wire_protocol(ProtocolError::UnsupportedFrame {
+        kind: "template_event",
+    })
+}
+
+fn lock(state: &Mutex<TemplateState>) -> std::sync::MutexGuard<'_, TemplateState> {
+    state.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Writes commands in order until every sender is gone, then closes the
+/// socket, which ends the template.
+async fn write_commands(
+    mut writer: OwnedWriteHalf,
+    mut outgoing: mpsc::UnboundedReceiver<Outgoing>,
+) {
+    while let Some(Outgoing {
+        command,
+        descriptors,
+    }) = outgoing.recv().await
+    {
+        if send_command(&mut writer, &command, &descriptors)
+            .await
+            .is_err()
+        {
+            return;
+        }
+    }
+}
+
+async fn send_command(
+    writer: &mut OwnedWriteHalf,
+    command: &TemplateCommand,
+    descriptors: &[OwnedFd],
+) -> Result<(), RuntimeError> {
+    let body = encode_frame(command)?;
+    let mut frame = (body.len() as u32).to_be_bytes().to_vec();
+    frame.extend_from_slice(&body);
+
+    let mut sent = 0;
+    if !descriptors.is_empty() {
+        let raw: Vec<RawFd> = descriptors.iter().map(AsRawFd::as_raw_fd).collect();
+        let socket = writer.as_ref();
+        sent = socket
+            .async_io(Interest::WRITABLE, || {
+                send_with_descriptors(socket.as_raw_fd(), &frame, &raw)
+            })
+            .await?;
+    }
+    writer.write_all(&frame[sent..]).await?;
+
+    Ok(())
+}
+
+/// Sends the first bytes of `frame` with `descriptors` attached, returning how
+/// many bytes went.
+fn send_with_descriptors(
+    socket: RawFd,
+    frame: &[u8],
+    descriptors: &[RawFd],
+) -> std::io::Result<usize> {
+    debug_assert!(descriptors.len() <= FORK_DESCRIPTORS);
+    let data_length = std::mem::size_of_val(descriptors);
+    // Room for the descriptors a fork carries, aligned for `cmsghdr`.
+    let mut space = [0_u64; 8];
+    // SAFETY: `CMSG_SPACE` is a size computation.
+    let control_length = unsafe { libc::CMSG_SPACE(data_length as u32) } as usize;
+    assert!(control_length <= std::mem::size_of_val(&space));
+
+    let mut iov = libc::iovec {
+        iov_base: frame.as_ptr().cast_mut().cast(),
+        iov_len: frame.len(),
+    };
+    // SAFETY: `msghdr` is plain data; zero is a valid empty value.
+    let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
+    message.msg_iov = &raw mut iov;
+    message.msg_iovlen = 1;
+    message.msg_control = space.as_mut_ptr().cast();
+    message.msg_controllen = control_length as _;
+
+    // SAFETY: `message` names `space`, which holds `control_length` bytes, so
+    // the first header and its data lie inside it; `sendmsg` only reads
+    // `frame` through `iov`.
+    let sent = unsafe {
+        let header = libc::CMSG_FIRSTHDR(&raw const message);
+        (*header).cmsg_level = libc::SOL_SOCKET;
+        (*header).cmsg_type = libc::SCM_RIGHTS;
+        (*header).cmsg_len = libc::CMSG_LEN(data_length as u32) as _;
+        std::ptr::copy_nonoverlapping(
+            descriptors.as_ptr(),
+            libc::CMSG_DATA(header).cast::<RawFd>(),
+            descriptors.len(),
+        );
+        libc::sendmsg(socket, &raw const message, SEND)
+    };
+
+    usize::try_from(sent).map_err(|_| std::io::Error::last_os_error())
+}
+
+#[cfg(target_os = "linux")]
+const SEND: libc::c_int = libc::MSG_NOSIGNAL;
+
+/// A Rust binary ignores SIGPIPE from startup, which covers this socket the
+/// way it covers every worker pipe.
+#[cfg(not(target_os = "linux"))]
+const SEND: libc::c_int = 0;
+
+/// Delivers fork outcomes and exits until the template is gone, then ends
+/// every fork still waiting and every worker it forked.
+async fn read_events(
+    mut events: OwnedReadHalf,
+    mut child: Child,
+    state: Arc<Mutex<TemplateState>>,
+) {
+    let mut exits: HashMap<NonZeroU32, watch::Sender<Option<ExitStatus>>> = HashMap::new();
+
+    while let Ok(bytes) = read_frame_bytes(&mut events).await {
+        let Ok(event) = decode_frame::<TemplateEvent>(&bytes) else {
+            break;
+        };
+
+        match event {
+            TemplateEvent::Forked {
+                slot_id,
+                generation,
+                pid,
+            } => {
+                let (status, exit) = watch::channel(None);
+                let reply = lock(&state).pending.remove(&(slot_id, generation));
+
+                // A fork whose caller gave up finds its streams closed and exits.
+                if reply.is_some_and(|reply| reply.send(Ok((pid, exit))).is_ok()) {
+                    exits.insert(pid, status);
+                }
+            }
+            TemplateEvent::ForkFailed {
+                slot_id,
+                generation,
+                error,
+            } => {
+                if let Some(reply) = lock(&state).pending.remove(&(slot_id, generation)) {
+                    let _ = reply.send(Err(RuntimeError::WorkerStartupFailed(error)));
+                }
+            }
+            TemplateEvent::Exited { pid, status } => {
+                if let Some(exit) = exits.remove(&pid) {
+                    exit.send_replace(Some(ExitStatus::from_raw(status)));
+                }
+            }
+            TemplateEvent::Ready { .. } | TemplateEvent::StartupFailed { .. } => break,
+        }
+    }
+
+    let pending = {
+        let mut state = lock(&state);
+        state.lost = true;
+        std::mem::take(&mut state.pending)
+    };
+    if !exits.is_empty() || !pending.is_empty() {
+        tracing::warn!(
+            target: "ripht::worker",
+            event = "worker.template_lost",
+            pid = child.id(),
+            workers = exits.len(),
+            "the worker template exited; its workers end with it and are replaced",
+        );
+    }
+    for reply in pending.into_values() {
+        let _ = reply.send(Err(RuntimeError::UnexpectedEof));
+    }
+    for exit in exits.into_values() {
+        exit.send_replace(Some(template_lost_status()));
+    }
+
+    let _ = child.start_kill();
+    let _ = child.wait().await;
+}
+
+/// Gives every command a template, one per distinct process the commands start.
+pub(crate) fn fork_from_templates(commands: Vec<WorkerCommand>) -> Vec<WorkerCommand> {
+    let mut templates: Vec<(WorkerCommand, Arc<WorkerTemplate>)> = Vec::new();
+
+    commands
+        .into_iter()
+        .map(|command| {
+            let shared = templates
+                .iter()
+                .find(|(started, _)| started.starts_like(&command))
+                .map(|(_, template)| Arc::clone(template));
+            let template = shared.unwrap_or_else(|| {
+                let template = Arc::new(WorkerTemplate::default());
+                templates.push((command.clone(), Arc::clone(&template)));
+                template
+            });
+
+            command.fork_from(template)
+        })
+        .collect()
+}

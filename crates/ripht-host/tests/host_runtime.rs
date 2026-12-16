@@ -5,9 +5,9 @@ use std::time::Duration;
 
 use ripht_host::{
     AdmissionError, HostFact, HostRuntime, HostSnapshotChange, PhpResponseEvent, PoolConfig,
-    ResolverConfig, RestartPolicy, RuntimeAdapter, RuntimeError, ServeResolver, ShutdownPhase,
-    ShutdownRequest, WorkerCommand, WorkerControlAction, WorkerCount, WorkerMemoryPolicy,
-    WorkerRequestControl, WorkerRuntimeIdentity, WorkerState,
+    ProcessModel, ResolverConfig, RestartPolicy, RuntimeAdapter, RuntimeError, ServeResolver,
+    ShutdownPhase, ShutdownRequest, WorkerCommand, WorkerControlAction, WorkerCount,
+    WorkerMemoryPolicy, WorkerRequestControl, WorkerRuntimeIdentity, WorkerState,
 };
 use serde::Serialize;
 use sysinfo::{Pid as SystemPid, ProcessesToUpdate, System};
@@ -148,6 +148,7 @@ fn config(
     .startup_timeout(startup_timeout)
     .shutdown_grace(Duration::from_millis(50))
     .restart(RestartPolicy::OnCrash)
+    .process_model(ProcessModel::Exec)
     .build()
     .expect("pool config")
 }
@@ -504,6 +505,7 @@ async fn forced_shutdown_ignores_configured_long_worker_grace() {
         .startup_timeout(Duration::from_secs(1))
         .shutdown_grace(Duration::from_secs(30))
         .restart(RestartPolicy::OnCrash)
+        .process_model(ProcessModel::Exec)
         .build()
         .expect("pool config");
     let runtime = HostRuntime::<TestInit, TestRequest>::start(
@@ -806,6 +808,7 @@ async fn repeated_worker_rss_breaches_retire_the_slot() {
         .shutdown_grace(Duration::from_millis(50))
         .restart(RestartPolicy::Always)
         .worker_memory(memory)
+        .process_model(ProcessModel::Exec)
         .build()
         .expect("pool config");
     let runtime = HostRuntime::<TestInit, TestRequest>::start(
@@ -842,6 +845,7 @@ async fn active_worker_rss_breach_waits_for_request_done() {
         .shutdown_grace(Duration::from_millis(50))
         .restart(RestartPolicy::Always)
         .worker_memory(memory)
+        .process_model(ProcessModel::Exec)
         .build()
         .expect("pool config");
     let runtime = Arc::new(

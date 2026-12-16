@@ -147,6 +147,10 @@ pub enum WorkerError {
     /// The request channel could not be taken off descriptor 0.
     #[error("reserving stdin for request frames: {0}")]
     RequestStream(#[source] io::Error),
+    /// The worker template could not read its host's commands or report to it.
+    #[cfg(unix)]
+    #[error("running the worker template: {0}")]
+    Template(#[source] ripht_php_protocol::ProtocolError),
     /// The consumer's bootstrap failed.
     #[error("worker bootstrap failed: {0}")]
     Bootstrap(#[source] Box<dyn std::error::Error + Send + Sync>),
@@ -197,12 +201,17 @@ pub struct PhpWorker<I, B> {
     bootstrap: B,
     #[cfg(unix)]
     drain_on_signal: bool,
+    requests: RequestLoop,
+    payload: PhantomData<fn() -> I>,
+}
+
+/// What every request a started worker serves runs with.
+struct RequestLoop {
     buffer_limit: usize,
     extensions: String,
     relay: Option<RelaySource>,
     request_scope: Option<RequestScopeFactory>,
     after_request: Option<AfterRequest>,
-    payload: PhantomData<fn() -> I>,
 }
 
 type RelaySource = Arc<dyn Fn() -> io::Result<Option<ShutdownRelay>> + Send + Sync>;
@@ -226,11 +235,13 @@ where
             bootstrap,
             #[cfg(unix)]
             drain_on_signal: false,
-            buffer_limit: DEFAULT_RESPONSE_BUFFER_LIMIT,
-            extensions: String::new(),
-            relay: None,
-            request_scope: None,
-            after_request: None,
+            requests: RequestLoop {
+                buffer_limit: DEFAULT_RESPONSE_BUFFER_LIMIT,
+                extensions: String::new(),
+                relay: None,
+                request_scope: None,
+                after_request: None,
+            },
             payload: PhantomData,
         }
     }
@@ -251,7 +262,7 @@ where
     /// configuration disagreement.
     #[must_use]
     pub fn response_buffer_limit(mut self, bytes: usize) -> Self {
-        self.buffer_limit = bytes;
+        self.requests.buffer_limit = bytes;
         self
     }
 
@@ -263,7 +274,7 @@ where
     /// no extensions.
     #[must_use]
     pub fn extension_fingerprint(mut self, fingerprint: impl Into<String>) -> Self {
-        self.extensions = fingerprint.into();
+        self.requests.extensions = fingerprint.into();
         self
     }
 
@@ -276,7 +287,7 @@ where
     /// that panics ends the worker with [`WorkerError::AfterRequest`].
     #[must_use]
     pub fn after_request(mut self, hook: impl Fn() + Send + Sync + 'static) -> Self {
-        self.after_request = Some(Box::new(hook));
+        self.requests.after_request = Some(Box::new(hook));
         self
     }
 
@@ -292,7 +303,7 @@ where
         S: 'static,
         ScopeError: StdError + Send + Sync + 'static,
     {
-        self.request_scope = Some(Box::new(move || {
+        self.requests.request_scope = Some(Box::new(move || {
             factory()
                 .map(|scope| Box::new(scope) as RequestScope)
                 .map_err(|error| Box::new(error) as Box<dyn StdError + Send + Sync>)
@@ -309,11 +320,16 @@ where
         mut self,
         source: impl Fn() -> io::Result<Option<ShutdownRelay>> + Send + Sync + 'static,
     ) -> Self {
-        self.relay = Some(Arc::new(source));
+        self.requests.relay = Some(Arc::new(source));
         self
     }
 
     /// Runs until the parent closes the request stream.
+    ///
+    /// A process the host started as its pool's template starts PHP once
+    /// through the bootstrap and forks a worker for each fork it is sent; each
+    /// worker serves its requests from here, and the template returns once the
+    /// host closes its socket.
     ///
     /// # Errors
     ///
@@ -324,6 +340,18 @@ where
         #[cfg(unix)]
         if self.drain_on_signal {
             defer_shutdown_to_host().map_err(WorkerError::ShutdownSignals)?;
+        }
+        #[cfg(unix)]
+        if crate::template::requested()? {
+            return match crate::template::serve(self.bootstrap)? {
+                Some(forked) => self.requests.run(
+                    forked.requests,
+                    SharedOutput::new(forked.responses),
+                    forked.identity,
+                    forked.runtime,
+                ),
+                None => Ok(()),
+            };
         }
         let mut requests = request_stream().map_err(WorkerError::RequestStream)?;
         let init: WorkerInit<I> = read_frame(&mut requests)
@@ -360,6 +388,21 @@ where
                 return Err(WorkerError::Bootstrap(Box::new(error)));
             }
         };
+        self.requests
+            .run(requests, output, identity, engine.runtime)
+    }
+}
+
+impl RequestLoop {
+    /// Announces readiness, then serves requests until the host closes the
+    /// request stream.
+    fn run(
+        self,
+        requests: std::fs::File,
+        mut output: SharedOutput,
+        identity: WorkerIdentity,
+        runtime: WorkerRuntimeIdentity,
+    ) -> Result<(), WorkerError> {
         let input = WorkerInput::<PhpRequestFrame>::spawn(requests, identity)
             .map_err(WorkerError::Input)?;
 
@@ -368,7 +411,7 @@ where
             &WorkerReady {
                 protocol: PROTOCOL_VERSION,
                 identity,
-                runtime: engine.runtime,
+                runtime,
                 extensions: self.extensions,
             },
         )
@@ -630,7 +673,7 @@ fn request_stream() -> io::Result<std::fs::File> {
 }
 
 #[cfg(unix)]
-fn request_stream() -> io::Result<std::fs::File> {
+pub(crate) fn request_stream() -> io::Result<std::fs::File> {
     use std::os::fd::AsFd;
 
     let stdin = io::stdin();
@@ -804,10 +847,11 @@ mod tests {
     /// is carried verbatim: the worker does not interpret it.
     #[test]
     fn the_extension_fingerprint_defaults_to_empty_and_is_kept_verbatim() {
-        assert_eq!(unstarted_worker().extensions, "");
+        assert_eq!(unstarted_worker().requests.extensions, "");
         assert_eq!(
             unstarted_worker()
                 .extension_fingerprint("host-control@1;metrics@0.3.1")
+                .requests
                 .extensions,
             "host-control@1;metrics@0.3.1"
         );
@@ -822,10 +866,11 @@ mod tests {
     /// A worker runs no hook until one is set, and runs the one it is given.
     #[test]
     fn the_after_request_hook_defaults_to_none_and_is_kept() {
-        assert!(unstarted_worker().after_request.is_none());
+        assert!(unstarted_worker().requests.after_request.is_none());
 
         let hook = unstarted_worker()
             .after_request(after_request_hook)
+            .requests
             .after_request
             .expect("the hook is kept");
         let before = HOOK_CALLS.load(std::sync::atomic::Ordering::SeqCst);
@@ -856,7 +901,7 @@ mod tests {
             factory_live.store(true, Ordering::SeqCst);
             Ok(Guard(Arc::clone(&factory_live)))
         });
-        let scope = open_request_scope(worker.request_scope.as_deref())
+        let scope = open_request_scope(worker.requests.request_scope.as_deref())
             .expect("open request scope")
             .expect("scope configured");
 
@@ -872,14 +917,14 @@ mod tests {
         let failed = unstarted_worker()
             .request_scope(|| Err::<(), io::Error>(io::Error::other("scope refused")));
         assert!(matches!(
-            open_request_scope(failed.request_scope.as_deref()),
+            open_request_scope(failed.requests.request_scope.as_deref()),
             Err(WorkerError::RequestScope(error)) if error.to_string() == "scope refused"
         ));
 
         let panicked = unstarted_worker()
             .request_scope(|| -> Result<(), io::Error> { panic!("scope panicked") });
         assert!(matches!(
-            open_request_scope(panicked.request_scope.as_deref()),
+            open_request_scope(panicked.requests.request_scope.as_deref()),
             Err(WorkerError::RequestScopePanic(message)) if message == "scope panicked"
         ));
     }

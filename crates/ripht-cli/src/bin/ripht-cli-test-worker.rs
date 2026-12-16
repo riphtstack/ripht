@@ -7,6 +7,9 @@
 //! that sends any other payload, names a generation that does not load, or
 //! expects another extension set fails this worker's startup exactly as it
 //! would fail the real one.
+//!
+//! It runs only as an executed worker, so commands that start it run with
+//! `RIPHT_TEST_EXEC_WORKERS` set.
 
 #[cfg(all(feature = "console", any(target_os = "linux", target_os = "macos")))]
 #[path = "../console.rs"]
@@ -23,15 +26,18 @@ use std::time::Duration;
 use ripht::PhpBuild;
 use ripht::advanced::serve::ApplicationWorkerInit;
 use ripht_php_protocol::{
-    PROTOCOL_VERSION, PhpRequestFrame, WorkerExecutionReport, WorkerIdentity, WorkerInit,
-    WorkerInputFrame, WorkerReady, WorkerResponseFrame, WorkerRuntimeIdentity, read_frame,
-    write_frame,
+    PROTOCOL_VERSION, PhpRequestFrame, WORKER_TEMPLATE_ENV, WorkerExecutionReport, WorkerIdentity,
+    WorkerInit, WorkerInputFrame, WorkerReady, WorkerResponseFrame, WorkerRuntimeIdentity,
+    read_frame, write_frame,
 };
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     if args.next().as_deref() != Some("--worker") {
         return Err("CLI test worker runs only in --worker mode".into());
+    }
+    if std::env::var_os(WORKER_TEMPLATE_ENV).is_some() {
+        return Err("CLI test worker runs only as an executed worker".into());
     }
 
     let mut input = std::io::stdin().lock();

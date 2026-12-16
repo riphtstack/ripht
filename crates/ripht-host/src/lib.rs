@@ -135,12 +135,14 @@ pub mod watch;
 mod worker;
 #[cfg(feature = "http")]
 mod worker_memory;
+#[cfg(all(feature = "http", unix))]
+mod worker_template;
 
 #[cfg(feature = "http")]
 pub use config::{
     HiddenFiles, PoolConfig, PoolConfigBuilder, PoolConfigError, PrecompressedEncoding,
-    ResolverConfig, RestartPolicy, ServeMode, SymlinkPolicy, WorkerCount, WorkerMemoryPolicy,
-    WorkerMemoryPolicyError,
+    ProcessModel, ResolverConfig, RestartPolicy, ServeMode, SymlinkPolicy, WorkerCount,
+    WorkerMemoryPolicy, WorkerMemoryPolicyError,
 };
 #[cfg(feature = "http")]
 pub use control::{

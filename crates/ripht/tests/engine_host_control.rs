@@ -202,8 +202,8 @@ impl Fixture {
     }
 }
 
-/// A directory of empty files, one per worker process that ever started, named
-/// by process id.
+/// A directory of empty files, one per process that ever started PHP, named by
+/// process id: each executed worker, or the template forked workers come from.
 struct PidDirectory(TempDir);
 
 impl PidDirectory {
@@ -513,6 +513,14 @@ async fn drains_the_host_and_leaves_no_worker(fixture: &Fixture) -> Result<(), B
         .extensions(&extensions);
     let server = within(START_BOUND, "start for the drain scenario", builder.start()).await??;
     let address = server.local_address();
+    let template = pids.pids()?;
+
+    expect(template.len() == 1, "one process started PHP")?;
+
+    let workers = children(template[0])?;
+
+    expect(workers.len() == 2, "two workers forked from it")?;
+
     let reply = get_json(address, "/?case=drain").await?;
     let drained = Instant::now();
 
@@ -542,10 +550,7 @@ async fn drains_the_host_and_leaves_no_worker(fixture: &Fixture) -> Result<(), B
         "the drained server reached Stopped",
     )?;
 
-    let workers = pids.pids()?;
-
-    expect(workers.len() == 2, "two workers started")?;
-
+    let workers = [template, workers].concat();
     let gone_after = all_gone(&workers, REAP_BOUND).await?;
 
     println!(
@@ -685,6 +690,19 @@ async fn all_gone(pids: &[u32], bound: Duration) -> Result<Duration, Box<dyn Err
 
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
+}
+
+/// The process ids whose parent is `pid`.
+fn children(pid: u32) -> Result<Vec<u32>, Box<dyn Error>> {
+    let output = Command::new("pgrep")
+        .arg("-P")
+        .arg(pid.to_string())
+        .output()?;
+
+    Ok(String::from_utf8(output.stdout)?
+        .lines()
+        .map(str::parse)
+        .collect::<Result<_, _>>()?)
 }
 
 /// Probes `pid` with signal 0, which delivers nothing.

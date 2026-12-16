@@ -10,7 +10,9 @@ Ripht's PHP is built without thread safety (non-ZTS). That skips the per-thread 
 
 ## How the server starts its workers
 
-There's one executable, and it plays two roles. `run()` on the app server binds the listener, then starts each worker by running your executable again with a marker in its environment. In a worker, `run()` (or `dispatch_with` in a Tokio program) sees the marker, configures PHP with the app's Rust functions and extensions, and serves requests from the server over the worker's stdin and stdout. Code before `run()` therefore runs in every worker. At startup the server compares each worker's Rust functions and extensions with its own, and refuses a worker that differs.
+There's one executable, and it plays two roles. `run()` on the app server binds the listener, then runs your executable again with a marker in its environment. There `run()` (or `dispatch_with` in a Tokio program) sees the marker, configures PHP with the app's Rust functions and extensions and starts it, and that process forks every worker the server asks for, the way PHP-FPM's master forks its children. The workers share the OPcache that process created, so a worker that replaces another starts with every script already compiled. Each worker serves requests from the server over two pipes. Code before `run()` therefore runs once more, in that process. At startup the server compares each worker's Rust functions and extensions with its own, and refuses a worker that differs.
+
+On Windows, or with `.process_model(ProcessModel::Exec)`, each worker is a separate run of your executable that starts PHP itself and keeps an OPcache of its own.
 
 ## What happens when something fails
 

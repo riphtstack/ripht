@@ -234,7 +234,7 @@ fn doctor_json_executes_the_application_probe() {
     fs::create_dir_all(app.join("public")).unwrap();
     fs::write(app.join("public/index.php"), "<?php echo 'ok';").unwrap();
 
-    let output = support::ripht_command(temp.path())
+    let output = support::test_worker_command(temp.path())
         .env_remove("RIPHT_PHP_SAPI_PREFIX")
         .args([
             "doctor",
@@ -357,7 +357,7 @@ fn doctor_uses_project_config_then_environment_then_one_run_flag() {
     .unwrap();
 
     let probe = |environment_entry: Option<&str>, flag_entry: Option<&str>, success: bool| {
-        let mut command = support::ripht_command(temp.path());
+        let mut command = support::test_worker_command(temp.path());
         command
             .env("HOME", temp.path())
             .args(["doctor", "--json", "--probe-path", "/missing"])
@@ -459,7 +459,7 @@ fn doctor_uses_custom_document_root_entry_and_accepts_application_error_status()
     fs::create_dir_all(app.join("web")).unwrap();
     fs::write(app.join("web/app.php"), "<?php http_response_code(500);").unwrap();
 
-    let output = support::ripht_command(temp.path())
+    let output = support::test_worker_command(temp.path())
         .env_remove("RIPHT_PHP_SAPI_PREFIX")
         .args([
             "doctor",
@@ -500,7 +500,7 @@ fn doctor_rejects_a_php_status_projection_mismatch() {
     fs::create_dir_all(app.join("public")).unwrap();
     fs::write(app.join("public/index.php"), "<?php echo 'ok';").unwrap();
 
-    let output = support::ripht_command(temp.path())
+    let output = support::test_worker_command(temp.path())
         .args([
             "doctor",
             "--json",
@@ -850,7 +850,7 @@ fn serve_trace_flags_override_config_and_reach_an_armed_worker_in_order() {
     )
     .unwrap();
 
-    let child = support::ripht_command(temp.path())
+    let child = support::test_worker_command(temp.path())
         .args([
             "serve",
             "--trace",
@@ -943,7 +943,7 @@ fn serve_uses_project_config_and_handles_sigterm_with_graceful_worker_shutdown()
     )
     .unwrap();
 
-    let mut child = support::ripht_command(temp.path())
+    let mut child = support::test_worker_command(temp.path())
         .arg("serve")
         .arg(&app)
         .stderr(Stdio::piped())
@@ -989,7 +989,7 @@ fn serve_starts_shutdown_before_an_active_request_finishes() {
     fs::create_dir_all(app.join("public")).unwrap();
     fs::write(app.join("public/index.php"), "<?php echo 'ok';").unwrap();
 
-    let mut child = support::ripht_command(temp.path())
+    let mut child = support::test_worker_command(temp.path())
         .args([
             "serve",
             "--runtime-store",

@@ -82,6 +82,33 @@
 //! A peer that does not implement a frame kind refuses it with
 //! [`ProtocolError::UnsupportedFrame`].
 //!
+//! # Worker templates
+//!
+//! A host may start one template process per worker command instead of one
+//! process per worker. The template is the same executable with
+//! [`WORKER_TEMPLATE_ENV`] set; its stdin is a Unix socket that carries both
+//! directions. It starts PHP once and forks every worker from that state, so
+//! the workers share what PHP built at startup, OPcache's shared memory first
+//! among it.
+//!
+//! ```text
+//! host → template   TemplateInit { protocol, payload }
+//! template → host   TemplateEvent::Ready { protocol, pid }
+//!                   or TemplateEvent::StartupFailed { protocol, startup_failure }, then exit
+//! host → template   TemplateCommand::Fork { slot_id, generation }   (+ FORK_DESCRIPTORS by SCM_RIGHTS)
+//! template → host   TemplateEvent::Forked { slot_id, generation, pid }
+//!                   or TemplateEvent::ForkFailed { slot_id, generation, error }
+//! worker → host     WorkerReady { protocol, identity, runtime, extensions } (response descriptor)
+//! host → template   TemplateCommand::Kill { pid }
+//! template → host   TemplateEvent::Exited { pid, status }                 (each forked worker, once)
+//! ```
+//!
+//! A forked worker reads no `WorkerInit`: the fork names its slot and
+//! generation, and its request flow is the one above. The template kills only
+//! a worker it forked and has not reaped, so a recycled PID is never signaled.
+//! It exits when its socket closes, and a worker exits as soon as its template
+//! does.
+//!
 //! # Shutdown
 //!
 //! Graceful stop is **stdin close**: the host closes the worker's stdin
@@ -101,7 +128,7 @@ use serde::{Deserialize, Serialize};
 use crate::host_request::{HostDecision, HostRequestKind};
 
 /// Current framed worker protocol version.
-pub const PROTOCOL_VERSION: u32 = 9;
+pub const PROTOCOL_VERSION: u32 = 10;
 /// Maximum encoded frame size accepted by the transport.
 pub const DEFAULT_FRAME_LIMIT: usize = 128 * 1024 * 1024;
 /// Maximum encoded host-to-worker trace configuration.
@@ -114,13 +141,19 @@ pub const DEFAULT_RESPONSE_BUFFER_LIMIT: usize = DEFAULT_FRAME_LIMIT;
 /// Environment variable naming a process as a Ripht worker.
 pub const WORKER_ENV: &str = "RIPHT_WORKER";
 /// Versioned value carried by [`WORKER_ENV`].
-pub const WORKER_TOKEN: &str = "worker-v9";
+pub const WORKER_TOKEN: &str = "worker-v10";
 /// Private environment switch requesting worker trace-observer registration.
 pub const WORKER_TRACE_ENV: &str = "RIPHT_WORKER_FUNCTION_TRACING";
 /// Exact value carried by [`WORKER_TRACE_ENV`] when tracing is armed.
 pub const WORKER_TRACE_TOKEN: &str = "enabled";
 /// Private descriptor carrying application stdout into a worker.
 pub const WORKER_APPLICATION_STDOUT_FD: i32 = 3;
+/// Private environment switch that starts a worker process as its pool's
+/// template; carries `1`.
+pub const WORKER_TEMPLATE_ENV: &str = "RIPHT_WORKER_TEMPLATE";
+/// Descriptors a [`TemplateCommand::Fork`] carries: the worker's request
+/// stream read end, then its response stream write end.
+pub const FORK_DESCRIPTORS: usize = 2;
 
 struct EncodedLength(usize);
 
@@ -583,6 +616,91 @@ impl WorkerReady {
 
         Ok(self.identity)
     }
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+/// First host-to-template frame, carrying the payload every worker starts from.
+pub struct TemplateInit<T> {
+    /// Framed protocol version.
+    pub protocol: u32,
+    /// Host-defined worker initialization payload.
+    pub payload: T,
+}
+
+impl<T> TemplateInit<T> {
+    /// Creates a template initialization frame for the current protocol.
+    pub fn new(payload: T) -> Self {
+        Self {
+            protocol: PROTOCOL_VERSION,
+            payload,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+/// Host-to-template command.
+pub enum TemplateCommand {
+    /// Forks one worker generation.
+    ///
+    /// The frame's bytes carry [`FORK_DESCRIPTORS`] descriptors by
+    /// `SCM_RIGHTS`, which become the worker's request and response streams.
+    Fork {
+        /// Slot the worker serves.
+        slot_id: u32,
+        /// Generation the worker reports.
+        generation: NonZeroU64,
+    },
+    /// Sends SIGKILL to a worker the template forked and has not reaped.
+    Kill {
+        /// The worker's process id.
+        pid: NonZeroU32,
+    },
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+/// Template-to-host event.
+pub enum TemplateEvent {
+    /// PHP started and the template accepts forks.
+    Ready {
+        /// Framed protocol version implemented by the template.
+        protocol: u32,
+        /// The template's process id.
+        pid: NonZeroU32,
+    },
+    /// The template refused to start; it exits after sending this.
+    StartupFailed {
+        /// Framed protocol version implemented by the template.
+        protocol: u32,
+        /// The startup error, as text.
+        startup_failure: String,
+    },
+    /// A worker was forked; its handshake follows on its response stream.
+    Forked {
+        /// Slot named by the fork.
+        slot_id: u32,
+        /// Generation named by the fork.
+        generation: NonZeroU64,
+        /// The worker's process id.
+        pid: NonZeroU32,
+    },
+    /// The worker could not be forked.
+    ForkFailed {
+        /// Slot named by the fork.
+        slot_id: u32,
+        /// Generation named by the fork.
+        generation: NonZeroU64,
+        /// Why, as text.
+        error: String,
+    },
+    /// A forked worker exited and was reaped.
+    Exited {
+        /// The worker's process id.
+        pid: NonZeroU32,
+        /// The raw `waitpid` status.
+        status: i32,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -1575,9 +1693,30 @@ mod tests {
     }
 
     #[test]
+    fn template_frames_are_tagged_by_kind() {
+        let fork = TemplateCommand::Fork {
+            slot_id: 2,
+            generation: NonZeroU64::new(5).expect("generation"),
+        };
+        let exited = TemplateEvent::Exited {
+            pid: NonZeroU32::new(77).expect("pid"),
+            status: 9,
+        };
+
+        assert_eq!(
+            serde_json::to_value(fork).expect("encode fork"),
+            serde_json::json!({"kind": "fork", "slot_id": 2, "generation": 5})
+        );
+        assert_eq!(
+            serde_json::to_value(&exited).expect("encode exit"),
+            serde_json::json!({"kind": "exited", "pid": 77, "status": 9})
+        );
+    }
+
+    #[test]
     fn the_version_and_the_worker_token_move_together() {
-        assert_eq!(PROTOCOL_VERSION, 9);
-        assert_eq!(WORKER_TOKEN, "worker-v9");
+        assert_eq!(PROTOCOL_VERSION, 10);
+        assert_eq!(WORKER_TOKEN, "worker-v10");
         assert_eq!(WORKER_TOKEN, format!("worker-v{PROTOCOL_VERSION}"));
     }
 
@@ -1586,7 +1725,7 @@ mod tests {
         assert!(matches!(
             validate_ready(&ready(6, "")),
             Err(ProtocolError::Version {
-                expected: 9,
+                expected: 10,
                 actual: 6,
             })
         ));
@@ -1614,7 +1753,7 @@ mod tests {
         assert!(matches!(
             validate_ready(&decoded),
             Err(ProtocolError::Version {
-                expected: 9,
+                expected: 10,
                 actual: 6,
             })
         ));
@@ -1698,7 +1837,7 @@ mod tests {
         assert_eq!(
             serde_json::to_value(ready(PROTOCOL_VERSION, "a@1")).expect("encode ready"),
             serde_json::json!({
-                "protocol": 9,
+                "protocol": 10,
                 "identity": {"slot_id": 1, "generation": 3, "pid": 42},
                 "runtime": {
                     "fingerprint": "sha256:test",

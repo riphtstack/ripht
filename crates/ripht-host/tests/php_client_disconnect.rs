@@ -7,7 +7,8 @@
 //! The worker is this binary in `--worker` mode. It relays the host's input
 //! frames to PHP through a pipe on its stdin and notes each `client_closed`
 //! control frame once the worker has read it from the pipe, so the test lets
-//! the script write again only after the close reached the worker.
+//! the script write again only after the close reached the worker. The relay
+//! needs the worker's own stdin, so the worker is executed, not forked.
 
 #![cfg(unix)]
 
@@ -21,8 +22,8 @@ use std::time::Duration;
 
 use ripht_host::{
     DynamicRequest, HostRouterConfig, HostRuntime, PhpRequestPayload, PhpResponseEvent, PoolConfig,
-    ResolverConfig, RestartPolicy, RuntimeAdapter, RuntimeError, ServeResolver, ShutdownRequest,
-    WorkerCommand, WorkerCount, host_router, project_request, serve_router,
+    ProcessModel, ResolverConfig, RestartPolicy, RuntimeAdapter, RuntimeError, ServeResolver,
+    ShutdownRequest, WorkerCommand, WorkerCount, host_router, project_request, serve_router,
 };
 use ripht_php_protocol::{WorkerControlAction, WorkerInputFrame};
 use ripht_php_sapi::Engine;
@@ -424,6 +425,7 @@ async fn runtime(
         .startup_timeout(Duration::from_secs(5))
         .shutdown_grace(Duration::from_millis(50))
         .restart(RestartPolicy::OnCrash)
+        .process_model(ProcessModel::Exec)
         .build()?;
     let resolver = ServeResolver::new(root, &ResolverConfig::default())?;
 
