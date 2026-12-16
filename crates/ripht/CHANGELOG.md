@@ -3,13 +3,22 @@
 ## [0.4.0-beta.4] - Unreleased
 
 ### Added
-- `NativeNamespace` builds typed functions under one validated PHP namespace,
+- `PhpNamespace` builds typed functions under one validated PHP namespace
+  (`let php = PhpNamespace::new("Acme\\Text")?; php.function("slugify", ..)`),
   and `App::functions` registers several at once.
-- `NativeFunction::name`, `NativeFunction::namespace` and
-  `NativeFunction::php_declaration`, which prints the PHP stub declaration
+- `PhpFunction::name`, `PhpFunction::namespace` and
+  `PhpFunction::php_declaration`, which prints the PHP stub declaration
   (`function slugify(string $text): string {}`).
-- `NativeFunctionError::ExtensionDuplicate`: `App::serve` refuses an app
+- `PhpFunctionError::ExtensionDuplicate`: `App::serve` refuses an app
   function whose PHP name an extension of the app also registers.
+- `PhpClass<T>`: a final PHP class built from closures, whose objects each
+  hold one Rust `T` that Rust drops when PHP frees the object
+  (`php.class::<Quote>("Quote")?.constructor(..)?.method(..)?.static_method(..)?`).
+  `App::class` and `App::classes` register it in-process and in served linked
+  workers, and `PhpClass::php_declaration` prints its PHP stub. PHP refuses to
+  clone, serialize or extend it. New `PhpFunctionError` variants: `Class`,
+  `Method`, `DuplicateMethod`, `MissingConstructor` and `DuplicateClass`.
+- A typed function or method can return `&'static str`.
 - `App::php_ini(name, value) -> App` and the application's `[php.ini]` table:
   INI entries PHP starts with, in-process and in every served worker, over
   php.ini, `PHPRC` and `PHP_INI_SCAN_DIR`, so `PHP_INI_SYSTEM` directives
@@ -25,6 +34,8 @@
   with.
 
 ### Changed
+- **Breaking:** `NativeFunction` is `PhpFunction` and `NativeFunctionError` is
+  `PhpFunctionError`.
 - **Breaking:** `advanced::build` re-exports `LINK_PLAN_SCHEMA_VERSION`,
   `LinkPlanSchema` and `link_plan_schema`, and no longer re-exports
   `validate_static_runtime_contract`.

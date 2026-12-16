@@ -6,6 +6,12 @@
 - `native::php_name_problem` says why a PHP script could not declare a function
   or class of a given name, and `native::is_php_identifier` checks one
   identifier.
+- `native::OwnedClass` and `native::configure_owned_classes` register final
+  classes whose methods are owned closures. A class with a `__construct` method
+  is instantiable: `Call::construct_this` stores the object's Rust value,
+  `Call::this_state` borrows it, and PHP's `free_obj` drops it. Its objects
+  refuse `clone`. `ArgInfo::constructor` builds a constructor's untyped return
+  row, and `native::class_name_problem` gives the class name rule.
 
 ### Changed
 - **Breaking:** while PHP runs, a native callback from a thread other than the
@@ -17,6 +23,22 @@
 - Native functions, owned functions and native classes share one name rule.
   Configuration refuses a native function name a PHP script could not
   declare, and a class short-named `readonly`.
+- **Breaking:** a web request whose client disconnects stops at its next
+  output attempt unless `ignore_user_abort` is set, as php-fpm's does. A write
+  or flush the sink refuses as `SinkResult::Closed`, or any write or flush
+  after `ExecutionControl::mark_client_closed`, calls
+  `php_handle_aborted_connection`: `connection_aborted()` reports 1, and
+  shutdown functions and destructors run. The exit status is unchanged.
+  `SinkResult::Abort`, and a close once the response has finished, still
+  leave the script running. Three cases differ from php-fpm:
+  - php-fpm notices a gone client only when it writes out its 8 KiB FastCGI
+    buffer or on `flush()`, so a `fastcgi_finish_request()` that drains a few
+    buffered bytes stops the script here and not under php-fpm.
+  - With the client gone before `fastcgi_finish_request()`, a call that
+    doesn't stop the script returns false; php-fpm's returns true.
+  - Once `fastcgi_finish_request()` has returned true, later output is
+    discarded and never stops the script; php-fpm can stop it with
+    `connection_aborted()` 1.
 
 ## [0.4.0-beta.3] - 2026-12-13
 

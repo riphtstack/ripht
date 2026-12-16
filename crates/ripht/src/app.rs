@@ -38,7 +38,9 @@ pub struct App {
     pub(crate) trace: Option<crate::execution::TracePatterns>,
     pub(crate) php_ini: Vec<(String, String)>,
     #[cfg(feature = "native-functions")]
-    pub(crate) functions: Vec<crate::NativeFunction>,
+    pub(crate) functions: Vec<crate::PhpFunction>,
+    #[cfg(feature = "native-functions")]
+    pub(crate) classes: Vec<crate::php_class::NativeClass>,
     #[cfg(feature = "serve")]
     pub(crate) extensions: Option<Extensions>,
 }
@@ -86,6 +88,8 @@ impl App {
             php_ini: Vec::new(),
             #[cfg(feature = "native-functions")]
             functions: Vec::new(),
+            #[cfg(feature = "native-functions")]
+            classes: Vec::new(),
             #[cfg(feature = "serve")]
             extensions: None,
         })
@@ -196,7 +200,7 @@ impl App {
     /// nothing to stdout (use stderr for diagnostics). It must build the same
     /// worker-side registrations from the same inputs each time: at the
     /// handshake the parent compares the names and versions of the extensions
-    /// that run in the worker, plus the typed functions' signatures, and refuses
+    /// that run in the worker, plus the typed functions' and classes' signatures, and refuses
     /// a worker whose set differs. Two different callbacks behind the same
     /// descriptor compare equal. A second call replaces the first.
     ///
@@ -225,8 +229,8 @@ impl App {
         runtime: RuntimeIdentity,
     ) -> crate::Result<ApplicationPlan> {
         #[cfg(feature = "native-functions")]
-        if !self.functions.is_empty() {
-            return Err(crate::NativeFunctionError::LinkedWorkerRequired.into());
+        if !self.functions.is_empty() || !self.classes.is_empty() {
+            return Err(crate::PhpFunctionError::LinkedWorkerRequired.into());
         }
         #[cfg(feature = "serve")]
         if self.extensions.is_some() {

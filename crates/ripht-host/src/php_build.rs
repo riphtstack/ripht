@@ -13,6 +13,7 @@ use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::ambient_authority;
 use cap_std::fs::{Dir, Metadata as CapMetadata, MetadataExt, OpenOptions, PermissionsExt};
 
+use crate::process::inheritance::ChildDescriptors;
 use crate::{
     RuntimeError, RuntimeProfileJsonError, RuntimeProfileMetadata, RuntimeSapi, ThreadModel,
     WorkerCommand,
@@ -229,13 +230,26 @@ impl PhpBuild {
     }
 
     /// Creates a PHP command after revalidating this runtime generation.
+    ///
+    /// The child inherits only its standard input, output and error.
     pub fn php_command(&self) -> Result<tokio::process::Command, PhpBuildError> {
         let current = self.revalidate()?;
         let php = current
             .root
             .join(current.metadata.artifacts().php().as_str());
 
-        Ok(tokio::process::Command::new(php))
+        let mut command = tokio::process::Command::new(php);
+        let mut descriptors = ChildDescriptors::prepare();
+        // SAFETY: the callback runs after fork and before exec, and
+        // `close_on_exec_above` does not allocate.
+        unsafe {
+            command.pre_exec(move || {
+                descriptors.close_on_exec_above(libc::STDERR_FILENO);
+                Ok(())
+            });
+        }
+
+        Ok(command)
     }
 
     /// Creates a worker command bound to this profile and application directory.

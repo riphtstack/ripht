@@ -1,0 +1,74 @@
+<?php
+
+declare(strict_types=1);
+
+function exhaust_memory(): never
+{
+    ini_set('memory_limit', '32M');
+    $hoard = [];
+
+    while (true) {
+        $hoard[] = str_repeat('x', 1 << 20);
+    }
+}
+
+function redeclare_builtin(): void
+{
+    function strlen(): int
+    {
+        return 0;
+    }
+}
+
+function wait_for(string $path): void
+{
+    $until = microtime(true) + 30;
+
+    while (!file_exists($path) && microtime(true) < $until) {
+        usleep(1_000);
+        clearstatcache();
+    }
+}
+
+$dir = $_GET['dir'];
+$end = $_GET['end'];
+
+$ledger = new PDO("sqlite:{$dir}/cedar.sqlite", options: [PDO::ATTR_TIMEOUT => 0]);
+$ledger->exec('CREATE TABLE IF NOT EXISTS ledger (vendor TEXT)');
+$ledger->exec('BEGIN IMMEDIATE');
+$ledger->exec("INSERT INTO ledger VALUES ('Cedar Cable')");
+
+$persistent = new PDO("sqlite:{$dir}/pine.sqlite", options: [PDO::ATTR_PERSISTENT => true]);
+$persistent->exec('CREATE TABLE IF NOT EXISTS ledger (vendor TEXT)');
+$persistent->beginTransaction();
+$persistent->exec("INSERT INTO ledger VALUES ('Pine Pumps')");
+
+$lock = fopen("{$dir}/ledger.lock", 'c');
+if (!flock($lock, LOCK_EX | LOCK_NB)) {
+    throw new RuntimeException('Another request holds the ledger lock');
+}
+$socket = stream_socket_client("tcp://127.0.0.1:{$_GET['port']}");
+
+register_shutdown_function(static fn () => file_put_contents("{$dir}/shutdown", $end));
+$guard = new class ("{$dir}/destructor", $end) {
+    public function __construct(private string $marker, private string $end) {}
+
+    public function __destruct()
+    {
+        file_put_contents($this->marker, $this->end);
+    }
+};
+
+ob_start();
+ob_start();
+echo 'held';
+file_put_contents("{$dir}/ready", (string) getmypid());
+
+match ($end) {
+    'normal' => null,
+    'exit' => exit(),
+    'exception' => throw new RuntimeException('Pine Pumps ledger is unavailable'),
+    'redeclare' => redeclare_builtin(),
+    'memory' => exhaust_memory(),
+    'cancel' => wait_for("{$dir}/release"),
+};

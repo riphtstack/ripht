@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::{oneshot, watch};
 
 use crate::child_output;
+use crate::process::inheritance::ChildDescriptors;
 
 use super::topology::signal_exact;
 use super::{
@@ -471,10 +472,11 @@ impl OwnedProcessRegistry {
             command.current_dir(directory);
         }
 
+        let mut descriptors = ChildDescriptors::prepare();
         // SAFETY: this runs after fork and before exec using async-signal-safe
-        // libc calls only.
+        // libc calls and `close_on_exec_above`, which does not allocate.
         unsafe {
-            command.pre_exec(|| {
+            command.pre_exec(move || {
                 if libc::setsid() == -1 {
                     return Err(io::Error::last_os_error());
                 }
@@ -484,6 +486,7 @@ impl OwnedProcessRegistry {
                 for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP, libc::SIGPIPE] {
                     libc::signal(signal, libc::SIG_DFL);
                 }
+                descriptors.close_on_exec_above(libc::STDERR_FILENO);
                 Ok(())
             });
         }
@@ -1663,6 +1666,26 @@ mod tests {
             Some(&OsString::from("one"))
         );
         assert!(!format!("{specification:?}").contains(secret));
+    }
+
+    #[test]
+    fn a_launched_service_inherits_only_its_stdio() {
+        let (peer, stray) = crate::process::inheritance::test_support::stray_descriptor();
+        let registry = OwnedProcessRegistry::default();
+        let launched = registry
+            .launch(ProcessLaunchSpec::new("/bin/sleep").arguments(["5"]))
+            .expect("launch service fixture");
+        drop(stray);
+
+        let released = std::panic::catch_unwind(|| {
+            crate::process::inheritance::test_support::assert_stray_released(peer);
+        });
+        registry
+            .signal(launched.identity(), ProcessSignal::Kill)
+            .expect("stop service fixture");
+        if let Err(panic) = released {
+            std::panic::resume_unwind(panic);
+        }
     }
 
     fn wait_for_exit(registry: &OwnedProcessRegistry, identity: ProcessIdentity) -> ProcessWait {

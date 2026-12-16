@@ -42,13 +42,19 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         $mode = getenv('APP_ENV');
         $reported = function_exists('Greeter\mode') ? \Greeter\mode($mode) : $mode;
+        if (class_exists('Greeter\Visits')) {
+            $visits = new \Greeter\Visits($reported);
+            $visits->add();
+            $visits->add();
+            $reported = $visits->label();
+        }
         echo implode(':', [getmypid(), $reported, $_ENV['APP_ENV'] ?? '',
             $_SERVER['APP_ENV'] ?? '', getenv('CALLER_ONLY') === false ? 'missing' : 'present',
             basename(getcwd())]);"#,
     )?;
 
     let expected = if cfg!(feature = "native-functions") {
-        ":PRODUCTION:production:production:missing:app"
+        ":PRODUCTION x2:production:production:missing:app"
     } else {
         ":production:production:production:missing:app"
     };
@@ -182,6 +188,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+#[cfg(feature = "native-functions")]
+struct Visits {
+    mode: String,
+    count: i64,
+}
+
 fn child_main(args: &[String]) -> Result<(), Box<dyn Error>> {
     assert_eq!(args[3], "relative root");
     assert_eq!(std::env::var("APP_ENV")?, "local");
@@ -211,11 +223,22 @@ fn child_main(args: &[String]) -> Result<(), Box<dyn Error>> {
         } else {
             "mode"
         };
-        app.function(ripht::NativeFunction::new(
+        let visits = ripht::PhpNamespace::new("Greeter")?
+            .class::<Visits>("Visits")?
+            .constructor(["mode"], |mode: &str| Visits {
+                mode: mode.to_owned(),
+                count: 0,
+            })?
+            .method("add", [], |visits: &mut Visits| visits.count += 1)?
+            .method("label", [], |visits: &Visits| {
+                format!("{} x{}", visits.mode, visits.count)
+            })?;
+        app.function(ripht::PhpFunction::new(
             "Greeter\\mode",
             [parameter],
             |mode: &str| mode.to_uppercase(),
         )?)?
+        .class(visits)?
     };
     if serves_async {
         #[cfg(feature = "native-functions")]

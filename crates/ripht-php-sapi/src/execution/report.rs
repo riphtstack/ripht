@@ -40,8 +40,9 @@ pub struct ExecutionReport {
     /// [`abort_reason`](Self::abort_reason) says why.
     pub aborted: bool,
     /// The client is gone — reported by the sink or by
-    /// [`ExecutionControl::mark_client_closed`](crate::ExecutionControl::mark_client_closed);
-    /// the script kept running with delivery suppressed.
+    /// [`ExecutionControl::mark_client_closed`](crate::ExecutionControl::mark_client_closed).
+    /// Delivery stopped; a script whose response was still open stopped at
+    /// its next output unless it set `ignore_user_abort`.
     pub client_closed: bool,
     /// The request deadline passed. Deadlines are cooperative — the script
     /// was not interrupted, but delivery stopped at the next output edge.

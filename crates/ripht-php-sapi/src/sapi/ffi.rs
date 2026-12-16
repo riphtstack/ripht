@@ -756,16 +756,33 @@ unsafe extern "C" {
     pub fn ripht_owned_trampoline_handler() -> zif_handler;
 
     /// Writes `closure` into the reserved slot of the owned native named
-    /// `name` (`len` bytes, ASCII case-insensitive). Returns 1 when written,
-    /// 0 when no function has that name, and -1 when no slot was taken or the
-    /// name belongs to a function with another handler. Valid once
-    /// `additional_functions` are registered: Ripht calls it from the
-    /// post-startup callback its MINIT chains.
+    /// `name` (`len` bytes, ASCII case-insensitive), a method of the class
+    /// `class_name` (`class_len` bytes) when that is not null. Returns 1 when
+    /// written, 0 when no function or class has that name, and -1 when no
+    /// slot was taken or the name belongs to a function with another handler.
+    /// Valid once `additional_functions` are registered: Ripht calls it from
+    /// the post-startup callback its MINIT chains.
     pub fn ripht_bind_owned_function(
+        class_name: *const c_char,
+        class_len: usize,
         name: *const c_char,
         len: usize,
         closure: *const c_void,
     ) -> c_int;
+
+    /// The state slot of `$this` in the call `execute_data`, or null when
+    /// `$this` is not an object of an instantiable owned class. The slot lives
+    /// as long as the object, which the call frame holds.
+    pub fn ripht_native_this_state(
+        execute_data: *mut c_void,
+    ) -> *mut *mut c_void;
+
+    /// The name of the class declaring the active method (`len` bytes), or
+    /// null for a function. Must run inside the call `execute_data`.
+    pub fn ripht_call_scope_name(
+        execute_data: *mut c_void,
+        len: *mut usize,
+    ) -> *const c_char;
 
     /// What remains of the timeout timer PHP armed for `max_execution_time`.
     ///

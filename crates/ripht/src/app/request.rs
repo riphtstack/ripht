@@ -75,8 +75,8 @@ impl App {
         Ok(())
     }
 
-    /// Runs one request with the application's INI entries, Rust functions
-    /// and trace selection.
+    /// Runs one request with the application's INI entries, Rust functions and
+    /// classes, and trace selection.
     fn execute(&self, mut context: ExecutionContext) -> crate::Result<ExecutionResult> {
         #[cfg(feature = "serve")]
         if self.extensions.is_some() {
@@ -90,7 +90,7 @@ impl App {
     }
 
     /// Configures PHP with this application's INI entries, Rust functions and
-    /// tracer at its first request in the process; at a later one, requires
+    /// classes, and tracer at its first request in the process; at a later one, requires
     /// the INI entries PHP was configured with.
     fn configure_engine(&self) -> crate::Result<()> {
         let ini = php_ini::entries(self.config.as_ref(), &self.php_ini);
@@ -110,8 +110,9 @@ impl App {
         match &self.trace {
             Some(_) => self.start_tracing(configuring)?,
             #[cfg(feature = "native-functions")]
-            None => crate::native_function::configure(
+            None => crate::php_function::configure(
                 &self.functions,
+                &self.classes,
                 (!configuring.is_empty()).then(|| php_ini::apply(SapiConfig::new(), configuring)),
             )?,
             #[cfg(not(feature = "native-functions"))]
@@ -130,15 +131,15 @@ impl App {
     }
 
     /// Starts PHP with the tracer registered, together with `ini` and this
-    /// application's Rust functions when it has any.
+    /// application's Rust functions and classes when it has any.
     fn start_tracing(&self, ini: &[PhpIniEntry]) -> crate::Result<()> {
         let tracing = php_ini::apply(SapiConfig::new().function_tracing(true), ini);
         #[cfg(feature = "native-functions")]
-        let tracing = if self.functions.is_empty() {
-            crate::native_function::configure(&[], None)?;
+        let tracing = if self.functions.is_empty() && self.classes.is_empty() {
+            crate::php_function::configure(&[], &[], None)?;
             Some(tracing)
         } else {
-            crate::native_function::configure(&self.functions, Some(tracing))?;
+            crate::php_function::configure(&self.functions, &self.classes, Some(tracing))?;
             None
         };
         #[cfg(not(feature = "native-functions"))]

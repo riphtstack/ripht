@@ -43,20 +43,46 @@ size_t ripht_cli_shell_write(const char *str, size_t str_length);
 void ripht_sapi_flush(void *server_context);
 void ripht_sapi_register_server_variables(zval *track_vars_array);
 int ripht_sapi_finish_request_begin(void);
-int ripht_sapi_take_cli_delivery_refusal(void);
+int ripht_sapi_take_delivery_refusal(void);
 int ripht_sapi_finish_request_end(void);
 
-/* A CLI request whose output was refused ends as php-cli's does when stdout
- * fails (sapi/cli/php_cli.c): `php_handle_aborted_connection`, which disables
- * output and bails out unless the script set `ignore_user_abort`. A failed
- * write sets exit status 255 first (`sapi_cli_ub_write`); a failed flush
- * leaves it (`sapi_cli_flush`). */
-static void ripht_sapi_abort_refused_cli_output(bool write_failed) {
-    if (ripht_sapi_take_cli_delivery_refusal()) {
+/* `ripht_sapi_take_delivery_refusal`'s answers (`DeliveryRefusal`,
+ * src/sapi/server_context.rs). */
+enum {
+    RIPHT_REFUSAL_NONE = 0,
+    RIPHT_REFUSAL_CLI = 1,
+    RIPHT_REFUSAL_CLIENT_CLOSED = 2,
+};
+
+/* A request whose output was refused ends as its PHP SAPI's does:
+ * `php_handle_aborted_connection`, which sets `connection_aborted()`, disables
+ * output and bails out unless the script set `ignore_user_abort`.
+ * - CLI, any refusal: php-cli's failed stdout (sapi/cli/php_cli.c). A failed
+ *   write sets exit status 255 first (`sapi_cli_ub_write`); a failed flush
+ *   leaves it (`sapi_cli_flush`).
+ * - Web, client closed before the response finished: php-fpm's failed write
+ *   to the web server (`sapi_cgibin_ub_write`, `sapi_cgibin_flush`). Before
+ *   the script starts, a startup diagnostic's write records the abort without
+ *   bailing out: a bailout there fails request startup, which retires the
+ *   engine. */
+static void ripht_sapi_abort_refused_output(bool write_failed) {
+    switch (ripht_sapi_take_delivery_refusal()) {
+    case RIPHT_REFUSAL_CLI:
         if (write_failed) {
             EG(exit_status) = 255;
         }
         php_handle_aborted_connection();
+        break;
+    case RIPHT_REFUSAL_CLIENT_CLOSED:
+        if (PG(during_request_startup)) {
+            PG(connection_status) = PHP_CONNECTION_ABORTED;
+            php_output_set_status(PHP_OUTPUT_DISABLED);
+        } else {
+            php_handle_aborted_connection();
+        }
+        break;
+    default:
+        break;
     }
 }
 
@@ -74,7 +100,7 @@ size_t ripht_sapi_ub_write_entry(const char *str, size_t str_length) {
         return hooked;
     }
     size_t written = ripht_sapi_ub_write(str, str_length);
-    ripht_sapi_abort_refused_cli_output(true);
+    ripht_sapi_abort_refused_output(true);
     return written;
 }
 
@@ -83,7 +109,7 @@ void ripht_sapi_flush_entry(void *server_context) {
         sapi_send_headers();
     }
     ripht_sapi_flush(server_context);
-    ripht_sapi_abort_refused_cli_output(false);
+    ripht_sapi_abort_refused_output(false);
 }
 
 /* Registers one variable for Rust; nothing once a bailout is latched. */
@@ -137,7 +163,11 @@ bool ripht_sapi_finish_output(void) {
 
 /* `fastcgi_finish_request()`, as php-fpm defines it (sapi/fpm/fpm/fpm_main.c):
  * end the output buffers, send the headers, then finish the response while the
- * script keeps running. True once, false after. */
+ * script keeps running. True once, false after.
+ *
+ * Ending the buffers writes through `ub_write`, so a client gone by then stops
+ * the script there as any write does. The finish itself returns false when
+ * delivery fails and never stops the script. */
 ZEND_NAMED_FUNCTION(ripht_fastcgi_finish_request) {
     ZEND_PARSE_PARAMETERS_NONE();
 

@@ -97,10 +97,14 @@ pub mod command;
 mod error;
 
 #[cfg(all(feature = "app", feature = "native-functions"))]
-mod native_function;
+mod php_class;
+#[cfg(all(feature = "app", feature = "native-functions"))]
+mod php_function;
 
 #[cfg(all(feature = "app", feature = "native-functions"))]
-pub use native_function::{NativeFunction, NativeFunctionError, NativeNamespace};
+pub use php_class::PhpClass;
+#[cfg(all(feature = "app", feature = "native-functions"))]
+pub use php_function::{PhpFunction, PhpFunctionError, PhpNamespace};
 
 #[cfg(feature = "native-functions")]
 pub use ripht_php_sapi::native::{PhpException, PhpValue};
@@ -333,9 +337,10 @@ pub mod advanced {
         pub mod native {
             pub use ripht_php_sapi::native::{
                 ArgInfo, Call, Class, Function, Handler, NativeError, NativeResult, NativeType,
-                OwnedFunction, PhpKey, PhpResult, ReturnValue, ZendType, ZvalRef,
-                builtin_function_names, class_declared, configure, configure_classes,
-                configure_owned, configure_startup, invoke, invoke_throwing, zend_string,
+                OwnedClass, OwnedFunction, PhpKey, PhpResult, ReturnValue, ZendType, ZvalRef,
+                builtin_function_names, class_declared, class_name_problem, configure,
+                configure_classes, configure_owned, configure_owned_classes, configure_startup,
+                invoke, invoke_throwing, zend_string,
             };
         }
     }

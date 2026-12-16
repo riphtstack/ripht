@@ -192,17 +192,18 @@ pub unsafe extern "C" fn ripht_sapi_ub_write(
     }
 }
 
-/// Whether a CLI request's sink refused the write or flush that just ran, for
-/// the C entries to stop the script as php-cli does.
+/// How PHP reacts to the write or flush that just ran: 0 for no reaction,
+/// else a [`DeliveryRefusal`](super::server_context::DeliveryRefusal) value,
+/// for the C entries to stop the script.
 #[unsafe(no_mangle)]
-pub extern "C" fn ripht_sapi_take_cli_delivery_refusal() -> c_int {
+pub extern "C" fn ripht_sapi_take_delivery_refusal() -> c_int {
     // SAFETY: called only from the `ub_write` and `flush` entries, inside the
     // active request whose context this is.
     unsafe {
-        contain_panic("ripht_sapi_take_cli_delivery_refusal", 0, || {
-            get_context().map_or(0, |ctx_ptr| {
-                c_int::from((*ctx_ptr).take_cli_delivery_refusal())
-            })
+        contain_panic("ripht_sapi_take_delivery_refusal", 0, || {
+            get_context()
+                .and_then(|ctx_ptr| (*ctx_ptr).take_delivery_refusal())
+                .map_or(0, |refusal| refusal as c_int)
         })
     }
 }

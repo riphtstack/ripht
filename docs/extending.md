@@ -150,7 +150,7 @@ These are the runtime floor's own functions, the layer a PHP library builds frie
 Each worker needs the same extensions the server mounted. `App::extensions` takes a function, not a finished set. The server calls it once for itself and each worker calls it once, because each worker runs your `main` again. At startup the server compares the names and versions of the extensions each worker runs with its own, and refuses a worker whose set differs:
 
 ```text
-PHP host runtime failed: worker extension mismatch: expected "ripht-runtime-floor@1.1.0;tools@1.0.0", reported "ripht-runtime-floor@1.1.0". Register the same App::function and App::extensions in every process before run() or dispatch_with(&app).
+PHP host runtime failed: worker extension mismatch: expected "ripht-runtime-floor@1.1.0;tools@1.0.0", reported "ripht-runtime-floor@1.1.0". Register the same App::function, App::class and App::extensions in every process before run() or dispatch_with(&app).
 ```
 
 The function runs in each worker before Tokio, before the app's `env_vars` apply and before the worker talks to the server, so it must start no threads, write nothing to stdout, and not depend on the app's environment variables.

@@ -12,15 +12,18 @@ use ripht_php_sapi::{SapiConfig, SapiError};
 use sha2::{Digest, Sha256};
 
 use crate::App;
+use crate::php_class::NativeClass;
 
-type Callback = dyn for<'frame> Fn(&'frame Call<'frame>) -> PhpResult<PhpValue> + Send + Sync;
+pub(crate) type Callback =
+    dyn for<'frame> Fn(&'frame Call<'frame>) -> PhpResult<PhpValue> + Send + Sync;
 
 /// A PHP function backed by an owned Rust closure.
 #[derive(Clone)]
-pub struct NativeFunction {
+pub struct PhpFunction {
     name: String,
     parameters: Vec<Parameter>,
-    returns: NativeType,
+    /// `None` for a constructor, which declares no return type.
+    returns: Option<NativeType>,
     callback: Arc<Callback>,
 }
 
@@ -37,9 +40,9 @@ pub struct ArgumentType {
     nullable: bool,
 }
 
-impl fmt::Debug for NativeFunction {
+impl fmt::Debug for PhpFunction {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("NativeFunction")
+        f.debug_struct("PhpFunction")
             .field("name", &self.name)
             .field("parameters", &self.parameters)
             .field("returns", &self.returns)
@@ -47,7 +50,7 @@ impl fmt::Debug for NativeFunction {
     }
 }
 
-impl NativeFunction {
+impl PhpFunction {
     /// Creates a PHP function with positional argument names and a Rust closure.
     ///
     /// `name` may be namespaced, as in `Acme\Text\slugify`; one leading `\` is
@@ -59,9 +62,9 @@ impl NativeFunction {
     ///
     /// ```compile_fail
     /// use std::sync::Mutex;
-    /// use ripht::NativeFunction;
+    /// use ripht::PhpFunction;
     /// static SAVED: Mutex<Option<&'static str>> = Mutex::new(None);
-    /// let function = NativeFunction::new("borrowed", ["name"], |name: &str| {
+    /// let function = PhpFunction::new("borrowed", ["name"], |name: &str| {
     ///     *SAVED.lock().unwrap() = Some(name);
     /// });
     /// ```
@@ -69,17 +72,35 @@ impl NativeFunction {
         name: impl Into<String>,
         names: [&str; N],
         function: impl Handler<S>,
-    ) -> Result<Self, NativeFunctionError> {
+    ) -> Result<Self, PhpFunctionError> {
         let mut name = name.into();
         if name.starts_with('\\') {
             name.remove(0);
         }
         if native::php_name_problem(name.as_bytes()).is_some() {
-            return Err(NativeFunctionError::Name(name));
+            return Err(PhpFunctionError::Name(name));
         }
         let arguments = function.arguments();
+        let returns = Some(function.returns());
+        Self::build(
+            name,
+            names,
+            arguments,
+            returns,
+            Arc::new(move |call| function.invoke(call)),
+        )
+    }
+
+    /// Builds a function or method whose name is already validated.
+    pub(crate) fn build<const N: usize>(
+        name: String,
+        names: [&str; N],
+        arguments: Vec<ArgumentType>,
+        returns: Option<NativeType>,
+        callback: Arc<Callback>,
+    ) -> Result<Self, PhpFunctionError> {
         if names.len() != arguments.len() {
-            return Err(NativeFunctionError::Arity {
+            return Err(PhpFunctionError::Arity {
                 names: names.len(),
                 arguments: arguments.len(),
             });
@@ -88,7 +109,7 @@ impl NativeFunction {
         let mut parameters = Vec::with_capacity(N);
         for (name, ty) in names.into_iter().zip(arguments) {
             if !native::is_php_identifier(name.as_bytes()) || name == "this" || !seen.insert(name) {
-                return Err(NativeFunctionError::Parameter(name.to_owned()));
+                return Err(PhpFunctionError::Parameter(name.to_owned()));
             }
             parameters.push(Parameter {
                 name: name.to_owned(),
@@ -99,8 +120,8 @@ impl NativeFunction {
         Ok(Self {
             name,
             parameters,
-            returns: function.returns(),
-            callback: Arc::new(move |call| function.invoke(call)),
+            returns,
+            callback,
         })
     }
 
@@ -108,20 +129,20 @@ impl NativeFunction {
     pub fn default_null<const N: usize>(
         mut self,
         names: [&str; N],
-    ) -> Result<Self, NativeFunctionError> {
+    ) -> Result<Self, PhpFunctionError> {
         for name in names {
             let parameter = self
                 .parameters
                 .iter_mut()
                 .find(|parameter| parameter.name == name && parameter.ty.nullable)
-                .ok_or_else(|| NativeFunctionError::DefaultNull(name.to_owned()))?;
+                .ok_or_else(|| PhpFunctionError::DefaultNull(name.to_owned()))?;
             parameter.default_null = true;
         }
         if self.parameters[self.required()..]
             .iter()
             .any(|parameter| !parameter.default_null)
         {
-            return Err(NativeFunctionError::DefaultOrder);
+            return Err(PhpFunctionError::DefaultOrder);
         }
         Ok(self)
     }
@@ -140,6 +161,11 @@ impl NativeFunction {
     /// The PHP stub declaration, such as
     /// `function slugify(string $text): string {}`, with the short name.
     pub fn php_declaration(&self) -> String {
+        format!("function {} {{}}", self.signature())
+    }
+
+    /// The name, parameters and return type, as in `slugify(string $text): string`.
+    pub(crate) fn signature(&self) -> String {
         let short = self
             .name
             .rsplit_once('\\')
@@ -168,10 +194,18 @@ impl NativeFunction {
             })
             .collect::<Vec<_>>()
             .join(", ");
-        format!(
-            "function {short}({parameters}): {} {{}}",
-            php_type(self.returns)
-        )
+        match self.returns {
+            Some(returns) => format!("{short}({parameters}): {}", php_type(returns)),
+            None => format!("{short}({parameters})"),
+        }
+    }
+
+    /// Whether `other` is this function: the same name, required parameters
+    /// and closure.
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.callback, &other.callback)
+            && self.name == other.name
+            && self.required() == other.required()
     }
 
     fn required(&self) -> usize {
@@ -181,12 +215,15 @@ impl NativeFunction {
             .count()
     }
 
-    fn register(&self) -> Result<OwnedFunction, SapiError> {
+    pub(crate) fn register(&self) -> Result<OwnedFunction, SapiError> {
         let name = process_name(&self.name);
         let required = self.required() as u32;
         let count = self.parameters.len() as u32;
         let mut info = Vec::with_capacity(count as usize + 1);
-        info.push(ArgInfo::return_type(self.returns, required));
+        info.push(match self.returns {
+            Some(returns) => ArgInfo::return_type(returns, required),
+            None => ArgInfo::constructor(required),
+        });
         for parameter in &self.parameters {
             let name = process_name(&parameter.name).as_ptr();
             let row = if parameter.default_null {
@@ -205,7 +242,7 @@ impl NativeFunction {
     }
 }
 
-fn process_name(name: &str) -> &'static std::ffi::CStr {
+pub(crate) fn process_name(name: &str) -> &'static std::ffi::CStr {
     Box::leak(
         CString::new(name)
             .expect("validated native identifier")
@@ -230,37 +267,42 @@ fn php_type(native: NativeType) -> &'static str {
 
 /// A PHP namespace whose functions are built with one validated prefix.
 #[derive(Clone, Debug)]
-pub struct NativeNamespace {
+pub struct PhpNamespace {
     name: String,
 }
 
-impl NativeNamespace {
+impl PhpNamespace {
     /// Validates a namespace such as `Acme\Text\Native`; one leading `\` is
     /// dropped.
-    pub fn new(name: impl Into<String>) -> Result<Self, NativeFunctionError> {
+    pub fn new(name: impl Into<String>) -> Result<Self, PhpFunctionError> {
         let mut name = name.into();
         if name.starts_with('\\') {
             name.remove(0);
         }
         // `_` stands in for a short name, so a keyword may end the namespace.
         if native::php_name_problem(format!("{name}\\_").as_bytes()).is_some() {
-            return Err(NativeFunctionError::Namespace(name));
+            return Err(PhpFunctionError::Namespace(name));
         }
         Ok(Self { name })
     }
 
+    /// The fully qualified name of `name` in this namespace.
+    pub(crate) fn qualify(&self, name: &str) -> String {
+        format!("{}\\{name}", self.name)
+    }
+
     /// Creates the function `name` in this namespace, as
-    /// [`NativeFunction::new`] does; `name` may not contain `\`.
+    /// [`PhpFunction::new`] does; `name` may not contain `\`.
     pub fn function<S, const N: usize>(
         &self,
         name: &str,
         names: [&str; N],
         function: impl Handler<S>,
-    ) -> Result<NativeFunction, NativeFunctionError> {
+    ) -> Result<PhpFunction, PhpFunctionError> {
         if name.contains('\\') {
-            return Err(NativeFunctionError::Name(name.to_owned()));
+            return Err(PhpFunctionError::Name(name.to_owned()));
         }
-        NativeFunction::new(format!("{}\\{name}", self.name), names, function)
+        PhpFunction::new(self.qualify(name), names, function)
     }
 }
 
@@ -269,14 +311,14 @@ impl App {
     ///
     /// PHP retains the first function registration for the process. Clones of
     /// the application share the original closures.
-    pub fn function(self, function: NativeFunction) -> Result<Self, NativeFunctionError> {
+    pub fn function(self, function: PhpFunction) -> Result<Self, PhpFunctionError> {
         let mut app = self;
         if app
             .functions
             .iter()
             .any(|existing| existing.name.eq_ignore_ascii_case(&function.name))
         {
-            return Err(NativeFunctionError::Duplicate(function.name));
+            return Err(PhpFunctionError::Duplicate(function.name));
         }
         app.functions.push(function);
         Ok(app)
@@ -286,8 +328,8 @@ impl App {
     /// at the first refusal.
     pub fn functions(
         self,
-        functions: impl IntoIterator<Item = NativeFunction>,
-    ) -> Result<Self, NativeFunctionError> {
+        functions: impl IntoIterator<Item = PhpFunction>,
+    ) -> Result<Self, PhpFunctionError> {
         functions.into_iter().try_fold(self, Self::function)
     }
 }
@@ -295,7 +337,7 @@ impl App {
 /// A typed PHP function could not be built or registered.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
-pub enum NativeFunctionError {
+pub enum PhpFunctionError {
     /// The PHP function name is invalid.
     #[error("invalid PHP function name {0:?}")]
     Name(String),
@@ -331,11 +373,36 @@ pub enum NativeFunctionError {
         /// The extension that registers the same name.
         extension: String,
     },
-    /// The process already configured a different set of application functions.
+    /// The PHP class name is invalid.
+    #[error("invalid PHP class name {0:?}")]
+    Class(String),
+    /// The PHP method name is invalid or starts with `__`, which PHP reserves
+    /// for magic methods, or `default_null` names a method the class lacks.
+    #[error("invalid PHP method name {0:?}")]
+    Method(String),
+    /// The class already has a method, or a constructor, with this
+    /// case-insensitive name.
+    #[error("PHP method `{class}::{method}` is declared twice")]
+    DuplicateMethod {
+        /// The class's PHP name.
+        class: String,
+        /// The repeated method name.
+        method: String,
+    },
+    /// The class has instance methods but no constructor to create the Rust
+    /// value they use.
+    #[error("PHP class `{0}` has instance methods but no constructor")]
+    MissingConstructor(String),
+    /// The app already has a class with this case-insensitive PHP name.
+    #[error("PHP class `{0}` is registered twice")]
+    DuplicateClass(String),
+    /// The process already configured a different set of application functions
+    /// and classes.
     #[error("PHP already has a different application function registration in this process")]
     DifferentRegistration,
-    /// The selected host cannot run this application's Rust functions.
-    #[error("serve this app with a linked worker to run its Rust PHP functions")]
+    /// The selected host cannot run this application's Rust functions and
+    /// classes.
+    #[error("serve this app with a linked worker to run its Rust PHP functions and classes")]
     LinkedWorkerRequired,
     /// Creating the process-wide PHP registration failed.
     #[error("PHP could not register the application functions: {0}")]
@@ -343,7 +410,7 @@ pub enum NativeFunctionError {
 }
 
 enum Registration {
-    Installed(Vec<NativeFunction>),
+    Installed(Vec<PhpFunction>, Vec<NativeClass>),
     Unavailable,
 }
 
@@ -351,35 +418,31 @@ enum Registration {
 static APP_REGISTRATION: Mutex<Option<Registration>> = Mutex::new(None);
 
 pub(crate) fn configure(
-    functions: &[NativeFunction],
+    functions: &[PhpFunction],
+    classes: &[NativeClass],
     worker_config: Option<SapiConfig>,
-) -> Result<(), NativeFunctionError> {
+) -> Result<(), PhpFunctionError> {
+    let natives = functions.is_empty() && classes.is_empty();
     let mut installed = APP_REGISTRATION
         .lock()
-        .map_err(|_| NativeFunctionError::DifferentRegistration)?;
+        .map_err(|_| PhpFunctionError::DifferentRegistration)?;
     if let Some(registration) = installed.as_ref() {
-        let Registration::Installed(previous) = registration else {
-            if functions.is_empty() && worker_config.is_none() {
+        let Registration::Installed(previous, previous_classes) = registration else {
+            if natives && worker_config.is_none() {
                 return Ok(());
             }
-            return Err(NativeFunctionError::DifferentRegistration);
+            return Err(PhpFunctionError::DifferentRegistration);
         };
-        if previous.len() == functions.len()
-            && functions.iter().all(|function| {
-                previous.iter().any(|item| {
-                    Arc::ptr_eq(&item.callback, &function.callback)
-                        && item.name == function.name
-                        && item.required() == function.required()
-                })
-            })
+        if same_set(previous, functions, PhpFunction::same)
+            && same_set(previous_classes, classes, NativeClass::same)
         {
             return Ok(());
         }
-        return Err(NativeFunctionError::DifferentRegistration);
+        return Err(PhpFunctionError::DifferentRegistration);
     }
 
-    if functions.is_empty() && worker_config.is_none() {
-        *installed = Some(Registration::Installed(Vec::new()));
+    if natives && worker_config.is_none() {
+        *installed = Some(Registration::Installed(Vec::new(), Vec::new()));
         return Ok(());
     }
 
@@ -388,38 +451,83 @@ pub(crate) fn configure(
     *installed = Some(Registration::Unavailable);
     let owned = functions
         .iter()
-        .map(NativeFunction::register)
+        .map(PhpFunction::register)
         .collect::<Result<Vec<_>, _>>()?;
-    native::configure_owned(worker_config.unwrap_or_default(), &[], owned)?;
-    *installed = Some(Registration::Installed(functions.to_vec()));
+    let owned_classes = register_classes(classes)?;
+    native::configure_owned_classes(worker_config.unwrap_or_default(), &[], owned, owned_classes)?;
+    *installed = Some(Registration::Installed(
+        functions.to_vec(),
+        classes.to_vec(),
+    ));
     Ok(())
+}
+
+fn same_set<T>(previous: &[T], current: &[T], same: impl Fn(&T, &T) -> bool) -> bool {
+    previous.len() == current.len()
+        && current
+            .iter()
+            .all(|item| previous.iter().any(|earlier| same(earlier, item)))
 }
 
 /// Converts typed functions into owned registrations for one configuration
 /// call beside other native functions.
 #[cfg(feature = "serve")]
 pub(crate) fn register_all(
-    functions: &[NativeFunction],
-) -> Result<Vec<native::OwnedFunction>, NativeFunctionError> {
+    functions: &[PhpFunction],
+) -> Result<Vec<native::OwnedFunction>, PhpFunctionError> {
     functions
         .iter()
-        .map(NativeFunction::register)
+        .map(PhpFunction::register)
         .collect::<Result<Vec<_>, _>>()
-        .map_err(NativeFunctionError::from)
+        .map_err(PhpFunctionError::from)
+}
+
+/// Converts typed classes into owned registrations, as [`register_all`] does
+/// for functions.
+pub(crate) fn register_classes(
+    classes: &[NativeClass],
+) -> Result<Vec<native::OwnedClass>, PhpFunctionError> {
+    classes
+        .iter()
+        .map(NativeClass::register)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(PhpFunctionError::from)
 }
 
 #[cfg(feature = "serve")]
-pub(crate) fn fingerprint(functions: &[NativeFunction]) -> String {
-    if functions.is_empty() {
+pub(crate) fn fingerprint(functions: &[PhpFunction], classes: &[NativeClass]) -> String {
+    if functions.is_empty() && classes.is_empty() {
         return String::new();
     }
     let mut functions = functions.iter().collect::<Vec<_>>();
     functions.sort_by_key(|function| function.name.to_ascii_lowercase());
+    let mut classes = classes.iter().collect::<Vec<_>>();
+    classes.sort_by_key(|class| class.name().to_ascii_lowercase());
     let mut hash = Sha256::new();
     for function in functions {
-        hash.update(function.name.to_ascii_lowercase().as_bytes());
-        hash.update([0, function.returns as u8, function.parameters.len() as u8]);
-        for parameter in &function.parameters {
+        function.hash(&mut hash);
+    }
+    for class in classes {
+        hash.update([1]);
+        hash.update(class.name().to_ascii_lowercase().as_bytes());
+        for (kind, method) in class.methods() {
+            hash.update([0, kind as u8]);
+            method.hash(&mut hash);
+        }
+    }
+    format!("typed:{:x}", hash.finalize())
+}
+
+#[cfg(feature = "serve")]
+impl PhpFunction {
+    fn hash(&self, hash: &mut Sha256) {
+        hash.update(self.name.to_ascii_lowercase().as_bytes());
+        hash.update([
+            0,
+            self.returns.map_or(0, |returns| returns as u8),
+            self.parameters.len() as u8,
+        ]);
+        for parameter in &self.parameters {
             hash.update(parameter.name.as_bytes());
             hash.update([
                 0,
@@ -429,7 +537,6 @@ pub(crate) fn fingerprint(functions: &[NativeFunction]) -> String {
             ]);
         }
     }
-    format!("typed:{:x}", hash.finalize())
 }
 
 // The signature marker makes Rust infer A from Fn(A); the higher-ranked call
@@ -471,7 +578,7 @@ handler!(A 1, B 2);
 handler!(A 1, B 2, C 3);
 handler!(A 1, B 2, C 3, D 4);
 
-trait Argument {
+pub(crate) trait Argument {
     type Value<'frame>;
     const TYPE: ArgumentType;
 
@@ -552,7 +659,7 @@ impl<A: Argument> Argument for Option<A> {
     }
 }
 
-trait Return {
+pub(crate) trait Return {
     const TYPE: NativeType;
     fn into_result(self) -> PhpResult<PhpValue>;
 }
@@ -573,6 +680,7 @@ returned!(bool, Bool, PhpValue::Bool);
 returned!(i64, Int, PhpValue::Int);
 returned!(f64, Float, PhpValue::Float);
 returned!(String, String, PhpValue::string);
+returned!(&'static str, String, PhpValue::from);
 returned!(PhpValue, Mixed, core::convert::identity);
 returned!((), Void, |()| PhpValue::Null);
 

@@ -2,7 +2,7 @@
 
 use std::fs;
 
-use ripht::{App, NativeFunction};
+use ripht::{App, PhpFunction};
 
 #[test]
 fn a_namespaced_native_answers_from_global_and_namespaced_code()
@@ -49,7 +49,7 @@ fn a_namespaced_native_answers_from_global_and_namespaced_code()
             'internal' => $reflected->isInternal(),
         ]);"#,
     )?;
-    let slugify = NativeFunction::new("Acme\\Text\\slugify", ["text"], |text: &str| {
+    let slugify = PhpFunction::new("Acme\\Text\\slugify", ["text"], |text: &str| {
         text.to_lowercase().replace(' ', "-")
     })?;
     let response = App::discover(project.path())?

@@ -184,13 +184,13 @@ impl AppServer {
     ///
     /// Call [`crate::worker::dispatch`] in synchronous `main` before creating
     /// the runtime when the current program supplies the worker. When the app
-    /// registers native functions or extensions, use
+    /// registers native functions, classes or extensions, use
     /// `ripht::worker::dispatch_with(&app)`.
     pub async fn start(mut self) -> Result<RunningServer> {
         if is_linked_worker() {
             return Err(ServeError::without_source(
                 ServeErrorKind::WorkerNotReady,
-                "Call ripht::worker::dispatch_with(&app) (or dispatch() for an app without functions or extensions) in main before starting Tokio.",
+                "Call ripht::worker::dispatch_with(&app) (or dispatch() for an app without functions, classes or extensions) in main before starting Tokio.",
             )
             .into());
         }
@@ -259,7 +259,7 @@ impl AppServer {
                                 .map(|extension| (function, extension))
                         })
                 {
-                    return Err(crate::NativeFunctionError::ExtensionDuplicate {
+                    return Err(crate::PhpFunctionError::ExtensionDuplicate {
                         function: function.name().to_owned(),
                         extension: extension.to_string(),
                     }
@@ -485,8 +485,8 @@ pub fn dispatch() -> Result<bool> {
     dispatch_linked(None)
 }
 
-/// Dispatches a linked worker with the functions and extensions registered on
-/// `app`.
+/// Dispatches a linked worker with the functions, classes and extensions
+/// registered on `app`.
 ///
 /// Call in synchronous `main` before creating any threads or a Tokio runtime.
 pub fn dispatch_with(app: &App) -> Result<bool> {
@@ -525,12 +525,14 @@ fn dispatch_linked(app: Option<&App>) -> Result<bool> {
     }
     #[cfg(feature = "native-functions")]
     let functions = app.map_or(&[][..], |app| &app.functions);
+    #[cfg(feature = "native-functions")]
+    let classes = app.map_or(&[][..], |app| &app.classes);
     let worker = PhpWorker::new(move |mut init: LinkedWorkerInit| {
         let php_ini = std::mem::take(&mut init.php_ini);
         init.apply()?;
         let config = linked_worker_config(settings.function_tracing, &php_ini);
         #[cfg(feature = "native-functions")]
-        crate::native_function::configure(functions, Some(config))
+        crate::php_function::configure(functions, classes, Some(config))
             .map_err(ApplicationWorkerBootstrapError::TypedRegistration)?;
         #[cfg(not(feature = "native-functions"))]
         configure_worker_engine(config, &Default::default())
@@ -557,7 +559,9 @@ fn extension_worker(
     let process = crate::extension::floor::EngineProcess::enter_linked_worker(registered)
         .map_err(ApplicationWorkerError::configure)?;
     let functions = app.map_or(&[][..], |app| &app.functions);
-    let typed = crate::native_function::register_all(functions)
+    let typed =
+        crate::php_function::register_all(functions).map_err(ApplicationWorkerError::configure)?;
+    let classes = crate::php_function::register_classes(app.map_or(&[][..], |app| &app.classes))
         .map_err(ApplicationWorkerError::configure)?;
     let engine = &process;
     let worker = PhpWorker::new(move |mut init: LinkedWorkerInit| {
@@ -566,6 +570,7 @@ fn extension_worker(
         engine.start_with(
             linked_worker_config(settings.function_tracing, &php_ini),
             typed,
+            classes,
         )?;
         php_ini::check_known(&php_ini)?;
         Ok::<_, ApplicationWorkerBootstrapError>(WorkerEngine::new(linked_runtime()?))
@@ -590,7 +595,7 @@ fn linked_start_error(error: ripht_host::ServeError) -> ServeError {
         return ServeError::with_source(
             ServeErrorKind::Host,
             format!(
-                "{error}. Register the same App::function and App::extensions in every process before run() or dispatch_with(&app)."
+                "{error}. Register the same App::function, App::class and App::extensions in every process before run() or dispatch_with(&app)."
             ),
             error,
         );
@@ -625,7 +630,7 @@ fn linked_fingerprint(
     registered: Option<&crate::extension::RegisteredExtensions>,
 ) -> String {
     #[cfg(feature = "native-functions")]
-    let typed = crate::native_function::fingerprint(&app.functions);
+    let typed = crate::php_function::fingerprint(&app.functions, &app.classes);
     #[cfg(not(feature = "native-functions"))]
     let typed = {
         let _ = app;
@@ -662,7 +667,7 @@ mod start_error_tests {
         assert!(text.contains("echo@1.0.0;jobs@1.0.0"), "{text}");
         assert!(text.contains("reported \"echo@1.0.0\""), "{text}");
         assert!(
-            text.contains("Register the same App::function and App::extensions"),
+            text.contains("Register the same App::function, App::class and App::extensions"),
             "{text}"
         );
     }

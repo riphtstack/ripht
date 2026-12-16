@@ -108,7 +108,6 @@ impl ResponseLifecycle {
         self.abort_reason
     }
 
-    #[cfg(test)]
     pub(crate) fn is_finished(&self) -> bool {
         self.response_finished
     }

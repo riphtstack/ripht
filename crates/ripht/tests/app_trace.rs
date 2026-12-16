@@ -14,7 +14,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     write_app(project.path())?;
     let app = App::discover(project.path())?;
     #[cfg(feature = "native-functions")]
-    let app = app.function(ripht::NativeFunction::new(
+    let app = app.function(ripht::PhpFunction::new(
         "slugify",
         ["text"],
         |text: &str| {
@@ -74,7 +74,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             matches!(
                 without_functions,
                 Err(ripht::Error::Native(
-                    ripht::NativeFunctionError::DifferentRegistration
+                    ripht::PhpFunctionError::DifferentRegistration
                 ))
             ),
             "{without_functions:?}"

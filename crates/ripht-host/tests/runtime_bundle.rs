@@ -857,3 +857,51 @@ fn php_command_rejects_a_replaced_php_after_load() {
         Err(PhpBuildError::DigestMismatch { label: "php", .. })
     ));
 }
+
+#[test]
+fn the_php_command_child_inherits_only_its_stdio() {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixStream;
+    use std::time::Duration;
+
+    let temp = tempdir().unwrap();
+    write_bundle(temp.path());
+    let php = b"#!/bin/sh\nexec sleep 5\n";
+    let php_path = temp.path().join("php");
+    fs::write(&php_path, php).unwrap();
+    fs::set_permissions(&php_path, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut metadata: serde_json::Value =
+        serde_json::from_slice(&fs::read(temp.path().join("ripht-runtime.json")).unwrap()).unwrap();
+    metadata["artifact_digests"]["php"] = serde_json::json!(format!("{:x}", Sha256::digest(php)));
+    replace_runtime_metadata(temp.path(), metadata);
+    let (mut peer, stray) = UnixStream::pair().unwrap();
+    peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    // SAFETY: F_SETFD with 0 clears the flags of the live descriptor `stray` owns.
+    assert_eq!(
+        unsafe { libc::fcntl(stray.as_raw_fd(), libc::F_SETFD, 0) },
+        0
+    );
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _guard = runtime.enter();
+    let _child = PhpBuild::open(temp.path())
+        .unwrap()
+        .php_command()
+        .unwrap()
+        .kill_on_drop(true)
+        .stdin(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    drop(stray);
+
+    assert_eq!(
+        peer.read(&mut [0_u8; 1])
+            .expect("the PHP child holds a copy of the stray descriptor"),
+        0
+    );
+}
