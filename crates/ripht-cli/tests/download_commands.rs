@@ -256,6 +256,9 @@ impl Server {
                     }
                     Err(error) => panic!("{error}"),
                 };
+                // macOS hands the accepted socket the listener's non-blocking mode,
+                // which would ignore the timeouts and drop half-received requests.
+                stream.set_nonblocking(false).unwrap();
                 stream
                     .set_read_timeout(Some(Duration::from_secs(3)))
                     .unwrap();
