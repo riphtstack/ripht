@@ -40,6 +40,10 @@
     discarded and never stops the script; php-fpm can stop it with
     `connection_aborted()` 1.
 
+### Fixed
+
+- OPcache starts under the embed SAPI on PHP 8.4, whose OPcache accepts only listed SAPI names. `PHP_SAPI` stays `embed`.
+
 ## [0.4.0-beta.3] - 2026-12-13
 
 Changes since `0.1.0-rc.9`.

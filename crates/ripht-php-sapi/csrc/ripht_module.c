@@ -3,8 +3,8 @@
  * This owns process-lifetime Zend registrations: the function observer, the
  * private resource destructor that restores invocation-owned stdio before
  * resource shutdown, the internal classes the host configured, the host's
- * startup hook, and the reserved function slot owned natives read their
- * closures from.
+ * startup hook, the reserved function slot owned natives read their closures
+ * from, and, before PHP 8.5, the SAPI name OPcache's startup reads.
  * `zend_observer_fcall_register()` may only be called from a module MINIT,
  * resource types belong to a module number, and internal classes are
  * registered only while modules start. In php-src
@@ -32,6 +32,7 @@
 #include <stddef.h>
 
 #include <main/php.h>
+#include <main/SAPI.h>
 #include <Zend/zend_extensions.h>
 
 #include "ripht_bailout.h"
@@ -296,6 +297,44 @@ static zend_result ripht_post_startup(void) {
     return ripht_bind_owned_natives() ? SUCCESS : FAILURE;
 }
 
+#if PHP_VERSION_ID < 80500
+/* OPcache before 8.5 starts only under SAPI names on a fixed list, which
+ * `embed` is not on (`accel_find_sapi`, ext/opcache/ZendAccelerator.c). Its
+ * startup runs under "fastcgi", a listed name that, like `embed`, leaves
+ * `opcache.huge_code_pages` off there. `PHP_SAPI` and the `php-embed.ini`
+ * lookup are settled before Zend extensions start, and every other reader
+ * runs after the name is restored (`main/main.c`). */
+static startup_func_t ripht_opcache_startup = NULL;
+
+static int ripht_opcache_startup_as_listed_sapi(zend_extension *extension) {
+    char *name = sapi_module.name;
+
+    sapi_module.name = (char *) "fastcgi";
+    int result = ripht_opcache_startup(extension);
+    sapi_module.name = name;
+
+    return result;
+}
+
+/* Zend extensions are registered before module MINITs and start after them
+ * (`zend_startup_extensions`). Other SAPI names keep OPcache's own rules. */
+static void ripht_wrap_opcache_startup(void) {
+    if (strcmp(sapi_module.name, "embed") != 0) {
+        return;
+    }
+
+    for (zend_llist_element *element = zend_extensions.head; element != NULL; element = element->next) {
+        zend_extension *extension = (zend_extension *) element->data;
+
+        if (strcmp(extension->name, "Zend OPcache") == 0 && extension->startup != NULL) {
+            ripht_opcache_startup = extension->startup;
+            extension->startup = ripht_opcache_startup_as_listed_sapi;
+            return;
+        }
+    }
+}
+#endif
+
 /* Proof that MINIT ran. Rust asserts on this after `php_module_startup`
  * returns, which converts "the module was silently never registered" -- the
  * failure mode with no symptom -- into a loud one. */
@@ -306,6 +345,9 @@ static PHP_MINIT_FUNCTION(ripht) {
     (void) module_number;
     ripht_minit_calls += 1;
     ripht_sapi_publish_php_binary();
+#if PHP_VERSION_ID < 80500
+    ripht_wrap_opcache_startup();
+#endif
     /* The only window in which `zend_observer_fcall_register` is legal. Whether
      * it actually registers depends on a capability the host set before
      * `php_module_startup`; declining is silent here and reported to Rust
