@@ -262,16 +262,34 @@ async fn prove_request_ends() -> Outcome {
         };
         let served = Served::start(root.path(), u32::MAX, timeout).await?;
         let dir = tempfile::tempdir()?;
-        let mut descriptors = None;
+        let mut worker_descriptors = None;
+        let mut host_fewest: Option<Vec<String>> = None;
 
         for cycle in 0..CYCLES {
             cycle_once(&served, end, dir.path(), &listener, true).await?;
-            let open = (served.idle_worker_descriptors().await?, host_descriptors()?);
+            let worker = served.idle_worker_descriptors().await?;
             assert_eq!(
-                *descriptors.get_or_insert(open),
-                open,
-                "{end} cycle {cycle}: (worker, host) descriptors"
+                *worker_descriptors.get_or_insert(worker),
+                worker,
+                "{end} cycle {cycle}: worker descriptors"
             );
+            let host = settled_host_descriptors(host_fewest.as_deref()).await?;
+            if let Some(fewest) = &host_fewest {
+                let extra: Vec<&String> = host
+                    .iter()
+                    .filter(|open| !fewest.iter().any(|before| same_descriptor(before, open)))
+                    .collect();
+                assert!(
+                    host.len() <= fewest.len(),
+                    "{end} cycle {cycle}: the host holds descriptors no earlier cycle left open: {extra:?}"
+                );
+            }
+            if host_fewest
+                .as_ref()
+                .is_none_or(|fewest| host.len() < fewest.len())
+            {
+                host_fewest = Some(host);
+            }
         }
 
         served.stop().await?;
@@ -372,8 +390,40 @@ fn assert_hold_ended(end: &str, status: u16, body: &[u8]) {
     assert!(body.contains(expected_body), "{end} hold: {body}");
 }
 
-fn host_descriptors() -> Outcome<usize> {
-    Ok(std::fs::read_dir("/dev/fd")?.count())
+/// The host's open descriptors as `fd=target`, read once they stop
+/// changing and are no more than `fewest`, or after 2 s. A connection the host
+/// answered can still be open for a moment after its client reads the end of
+/// the response.
+async fn settled_host_descriptors(fewest: Option<&[String]>) -> Outcome<Vec<String>> {
+    let until = Instant::now() + Duration::from_secs(2);
+    let mut previous = host_descriptors()?;
+    loop {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let current = host_descriptors()?;
+        let steady = current.len() == previous.len();
+        let within = fewest.is_none_or(|fewest| current.len() <= fewest.len());
+        if (steady && within) || Instant::now() > until {
+            return Ok(current);
+        }
+        previous = current;
+    }
+}
+
+fn host_descriptors() -> Outcome<Vec<String>> {
+    let mut open = Vec::new();
+    for entry in std::fs::read_dir("/dev/fd")? {
+        let entry = entry?;
+        let target = std::fs::read_link(entry.path())
+            .map(|target| target.display().to_string())
+            .unwrap_or_default();
+        open.push(format!("{}={target}", entry.file_name().to_string_lossy()));
+    }
+    Ok(open)
+}
+
+/// Whether two `fd=target` entries name one descriptor number.
+fn same_descriptor(left: &str, right: &str) -> bool {
+    left.split('=').next() == right.split('=').next()
 }
 
 async fn assert_socket_closed(listener: &TcpListener) -> Outcome {

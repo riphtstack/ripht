@@ -1,8 +1,9 @@
 name: CI
 
 # The battery on the static PHP prefixes the PHP prefix workflow built: the full
-# gate set on the primary branch, the PHP-linked suites on the others, and a
-# binary outside the workspace linked with both GNU ld and lld.
+# gate set on one PHP version, the PHP-linked suites on the others, the test
+# suites and examples on arm64 Linux, and a binary outside the workspace linked
+# with both GNU ld and lld.
 
 on:
   push:
@@ -34,8 +35,8 @@ env:
 
 jobs:
   linux:
-    name: linux-glibc-x86_64 PHP ${{ matrix.php }}
-    runs-on: ubuntu-22.04
+    name: ${{ matrix.platform }} PHP ${{ matrix.php }}
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
     strategy:
       fail-fast: false
@@ -43,10 +44,20 @@ jobs:
         include:
           - php: "8.5.13"
             battery: full
+            platform: linux-glibc-x86_64
+            runner: ubuntu-22.04
           - php: "8.4.28"
             battery: branch
+            platform: linux-glibc-x86_64
+            runner: ubuntu-22.04
           - php: "8.6.0"
             battery: branch
+            platform: linux-glibc-x86_64
+            runner: ubuntu-22.04
+          - php: "8.5.13"
+            battery: arm64
+            platform: linux-glibc-arm64
+            runner: ubuntu-22.04-arm
     steps:
       - name: Check out source
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -69,7 +80,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PHP_PIN: ${{ matrix.php }}
-        run: .github/scripts/prefix-artifact.sh linux-glibc-x86_64 "$PHP_PIN"
+          PLATFORM: ${{ matrix.platform }}
+        run: .github/scripts/prefix-artifact.sh "$PLATFORM" "$PHP_PIN"
 
       - name: Check the PHP prefix
         run: cargo xtask check-prefix "$RUNNER_TEMP/artifact"
@@ -99,15 +111,15 @@ jobs:
         run: cargo doc --locked --workspace --no-deps --all-features
 
       - name: Test the workspace
-        if: matrix.battery == 'full'
+        if: matrix.battery != 'branch'
         run: cargo test --locked --workspace --no-fail-fast -- --test-threads=1
 
       - name: Test behind test features
-        if: matrix.battery == 'full'
+        if: matrix.battery != 'branch'
         run: cargo test --locked -p ripht -p ripht-cli -p ripht-php-sapi --features ripht/full,ripht/private-process-events,ripht-cli/test-support,ripht-php-sapi/tracer-test-hooks,ripht-php-sapi/engine-test-hooks --no-fail-fast -- --test-threads=1
 
       - name: Run the examples
-        if: matrix.battery == 'full'
+        if: matrix.battery != 'branch'
         run: |
           for example in php_functions php_classes engine_ini serve_functions stream_disconnect request_ends worker_churn; do
             cargo run --locked -p ripht --features full --example "$example"
