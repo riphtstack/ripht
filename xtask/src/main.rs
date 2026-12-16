@@ -778,6 +778,9 @@ fn assert_minimal_consumer_closure(
         .args(["tree", "--locked", "--offline", "--manifest-path"])
         .arg(manifest)
         .args(features)
+        // A consumer resolves its library's normal and build dependencies; the
+        // consumer test crate's own dev-dependencies never reach it.
+        .args(["--edges", "normal,build"])
         .args(["--prefix", "none", "--format", "{p}"])
         .env("DOCS_RS", "1")
         .output()?;
