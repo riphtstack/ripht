@@ -270,9 +270,8 @@ fn run_onboarding(ripht: &Path, runtime: &Path, home: &Path, pin: &str) -> DynRe
         &entry,
         r#"<?php
 $opcache = opcache_get_status(false);
-$served = isset($_SERVER['REQUEST_METHOD']);
-$jit_compiled = $opcache === false ? $served : isset($opcache['jit']);
-$jit_off = $opcache === false ? $served : ($opcache['jit']['enabled'] ?? null) === false;
+$jit_compiled = $opcache !== false && isset($opcache['jit']);
+$jit_off = $opcache !== false && ($opcache['jit']['enabled'] ?? null) === false;
 echo 'ripht-ready|', PHP_VERSION, '|', (int) $jit_compiled, '|', (int) $jit_off;
 "#,
     )?;
