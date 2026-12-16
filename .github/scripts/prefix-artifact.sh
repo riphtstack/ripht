@@ -7,9 +7,9 @@
 # extracts it into $RUNNER_TEMP/artifact.
 #
 # A commit in .github/prefix-staging-reviewed holds staging-input changes a
-# reviewer found to leave every prefix as the run built it: the staging inputs
-# are compared from that commit instead of the run's. Empty the file when
-# pinning a newer run.
+# reviewer found to change nothing a staged prefix holds, so the run's artifacts
+# still fit: the staging inputs are compared from that commit instead of the
+# run's. Empty the file when pinning a newer run.
 set -euo pipefail
 
 platform=$1
