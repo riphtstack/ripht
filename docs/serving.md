@@ -25,6 +25,8 @@ fn main() -> ripht::Result<()> {
 | `.max_requests(n)` | 500 | A worker that has served `n` requests is replaced with a fresh one |
 | `.request_timeout(d)` | 30 s | A request still running after `d` is stopped and its worker replaced. Ripht answers `504` if it hasn't sent a response yet, and cuts a [stream](#server-sent-events) that's already open |
 | `.process_model(m)` | `Fork` on macOS and Linux, `Exec` on Windows | `Fork`: workers fork from one process that started PHP once and share its OPcache. `Exec`: each worker starts PHP itself ([How it works](how-it-works.md#how-the-server-starts-its-workers)) |
+| `.traced_workers(n)` | every worker, when the app traces | Only `n` workers start with the tracer ([Trace part of the pool](observing.md#trace-part-of-the-pool)) |
+| `.trace_sample(s)` | every request | Which requests traced workers record (same section) |
 
 A worker that crashes, from a segfault in PHP or a C extension, is replaced while the others keep serving. Ctrl-C or `SIGTERM` starts a graceful drain: the server stops taking requests, gives the ones in flight 5 seconds to finish, then stops the workers still busy, and exits within 10 seconds. A second signal stops at once.
 
@@ -70,7 +72,81 @@ data: 13:10:49
 data: 13:10:50
 ```
 
-An open stream holds one worker for as long as it's open, and the request timeout still applies to it: with the default 30 seconds, the stream is cut at 30 seconds, and browsers' `EventSource` reconnects on its own. For longer streams, raise `request_timeout` and add workers to cover the open connections.
+An open stream holds one worker for as long as it's open, and the request timeout still applies to it: with the default 30 seconds, the stream is cut at 30 seconds and its worker replaced, and browsers' `EventSource` reconnects on its own. For many long-lived streams, hold them in the server instead.
+
+## Held streams
+
+A held stream frees the worker as soon as PHP has decided who may listen. PHP checks the client, names a channel and ends; the server keeps the connection open and writes every message published on that channel, from PHP in any later request or from Rust. Holds are off until you turn them on:
+
+```rust,no_run
+use ripht::{App, HeldStreams};
+
+fn main() -> ripht::Result<()> {
+    let app = App::discover("hello")?;
+    app.serve("127.0.0.1:8747").workers(2).held_streams(HeldStreams::default()).run()
+}
+```
+
+Save these two scripts under `hello/public/`. `updates.php` grants the stream with a `Ripht-Stream` header; anything it echoes first is sent first:
+
+```php
+<?php
+
+header('Content-Type: text/event-stream');
+header('Ripht-Stream: updates');
+echo "retry: 3000\n\n";
+```
+
+`post.php` publishes to it:
+
+```php
+<?php
+
+use function Ripht\Stream\Native\publish;
+
+$receivers = publish('updates', $_GET['text'] ?? 'hello', event: 'note');
+echo "sent to {$receivers}\n";
+```
+
+In one terminal, `curl -N http://127.0.0.1:8747/updates.php` stays open; in another, `curl 'http://127.0.0.1:8747/post.php?text=paid'` prints `sent to 1`, and the first terminal shows:
+
+```text
+retry: 3000
+
+event: note
+data: paid
+```
+
+`Ripht\Stream\Native\publish(string $channel, string $data, ?string $event = null, ?string $id = null): int` returns how many streams received the message; a PHP library wraps it, and errors throw as [host calls](extending.md#host-calls) do. From Rust, `server.streams()` on a running server, or `pool.streams()` on an `App::pool`, publishes and closes channels:
+
+```rust,no_run
+use ripht::{RunningServer, StreamError, StreamMessage};
+
+fn paid(server: &RunningServer) -> Result<usize, StreamError> {
+    server.streams().publish("updates", StreamMessage::new("paid").event("note"))
+}
+```
+
+What holds and what doesn't:
+
+- The grant counts only on a `200` response with `Content-Type: text/event-stream` and no compression. The server always removes the `Ripht-Stream` header, so the client never sees it.
+- A channel name is 1 to 164 bytes of letters, digits and `_ - = @ , . ;`. A grant naming any other channel, or a response with two `Ripht-Stream` headers, holds nothing, and the server logs a warning; the client gets an ordinary stream. A `HEAD` request holds nothing either. Publishing to an invalid name throws `handler_failed`.
+- Without `held_streams(..)` on the server, the header is removed and nothing is held: the client gets an ordinary stream that ends with the script, PHP has no `publish` function, and a publish from Rust reaches nobody and returns `0`.
+- The server keeps no history. A message published while nobody holds the channel is gone, and a client that reconnects with `Last-Event-ID` gets no replay.
+- A message published while PHP is still writing its grant waits until PHP's body is sent, as long as the server had already seen the response's headers. With output buffered in PHP, the headers reach the server only when PHP flushes or ends.
+- A message's data may span lines; CRLF, CR and LF each start a new `data:` line.
+- A client too slow to keep up, more than the queue behind, loses its stream and reconnects, and the messages in between are lost.
+- When the server starts draining, it ends every held stream.
+- Workers built from a runtime bundle hold streams too, but only Rust can publish to them.
+
+| `HeldStreams` limit | Default | Past it |
+|---|---|---|
+| `max_streams` | 10,000 | The grant is answered `503` with `Retry-After: 5` instead of PHP's response, and counted in the snapshot's `held_stream_refused` |
+| `queue` | 64 messages per stream, rounded up to a power of two, at most 65,536 | That stream ends |
+| `max_message_bytes` | 64 KiB | The publish is refused (`StreamError::InvalidMessage`) |
+| `max_buffered_bytes` | 256 MiB for the whole server | The publish is refused (`StreamError::Full`) and delivers nothing |
+
+Every 15 seconds the server writes an SSE comment on each held stream, so proxies don't close an idle connection. The snapshot's `held_streams` counts the open ones.
 
 ## Code before `run()` runs again
 
@@ -108,7 +184,112 @@ fn main() -> Result<(), Box<dyn Error>> {
 }
 ```
 
-`dispatch_with(&app)` returns `true` in a worker, after it has served its requests. It needs the same `App`, with the same Rust functions and extensions, that the server uses. [Seeing what PHP did](observing.md) adds a subscriber for the server's events to this program.
+`dispatch_with(&app)` returns `true` in a worker, after it has served its requests. It needs the same `App`, with the same Rust functions and extensions, that the server uses. [Seeing what PHP did](observing.md) adds a subscriber for the server's events to this program. When your own axum server should own the listener instead, see [PHP inside another server](extending.md#php-inside-another-server).
+
+## Your own listener
+
+`serve` also takes a TCP listener you bound yourself: one on port 0 for tests, or a socket a supervisor such as systemd hands your process. Workers start by running `main` again, so bind it after `dispatch_with`:
+
+```rust,no_run
+use std::error::Error;
+
+use ripht::App;
+
+fn main() -> Result<(), Box<dyn Error>> {
+    let app = App::discover("hello")?;
+    if ripht::worker::dispatch_with(&app)? {
+        return Ok(());
+    }
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    println!("listening on {}", listener.local_addr()?);
+    app.serve(listener).workers(2).run()?;
+    Ok(())
+}
+```
+
+Ripht keeps the socket out of the PHP processes it starts. On any listener, a client that opens with HTTP/2, as a load balancer can toward its backends, gets HTTP/2; every other client gets HTTP/1.1.
+
+For HTTPS without a proxy, give the server an `Acceptor`. It receives each accepted TCP connection and returns the stream HTTP runs on, so a TLS library does the handshake and Ripht never holds a certificate. With [tokio-rustls](https://docs.rs/tokio-rustls):
+
+```sh
+cargo add tokio-rustls
+```
+
+```rust,no_run
+use std::io;
+use std::sync::Arc;
+
+use ripht::{Acceptor, App};
+use tokio::net::TcpStream;
+use tokio_rustls::TlsAcceptor;
+use tokio_rustls::rustls::ServerConfig;
+use tokio_rustls::server::TlsStream;
+
+struct Tls(TlsAcceptor);
+
+impl Acceptor for Tls {
+    type Io = TlsStream<TcpStream>;
+
+    async fn accept(&self, stream: TcpStream) -> io::Result<Self::Io> {
+        self.0.accept(stream).await
+    }
+
+    fn terminates_tls(&self) -> bool {
+        true
+    }
+}
+
+fn serve_https(config: Arc<ServerConfig>) -> ripht::Result<()> {
+    let app = App::discover("hello")?;
+    app.serve("0.0.0.0:8443").acceptor(Tls(TlsAcceptor::from(config))).run()
+}
+```
+
+Put `h2` and `http/1.1` in the `ServerConfig`'s ALPN protocols to offer HTTP/2 over TLS. Because `terminates_tls` returns `true`, PHP sees `HTTPS` set to `on`. Up to 1,024 handshakes run at once, and one that hasn't finished after 10 seconds closes its connection without holding up the others.
+
+## Reloading workers
+
+A roll replaces every worker with a fresh one, without dropping a connection or stopping the listener. Send the server `SIGHUP`, from a deploy script or `kill -HUP`, and it rolls one worker at a time: a replacement is ready before the next old worker stops, so while two or more workers can serve, one always does. A single-worker server has none while its replacement starts; requests wait in the queue, and a full queue answers `503`. `SIGINT` or `SIGTERM` during a roll still drains as usual. `ripht serve` rolls on `SIGHUP` too.
+
+A roll picks up what PHP reads when it starts:
+
+| Picked up | Not picked up; restart the server |
+|---|---|
+| `php.ini` found through `PHPRC` and the scan directory | `App::php_ini` and the `[php.ini]` table in `ripht.toml` |
+| a fresh OPcache, preloading included | Rust code: the server keeps running the executable it started with |
+| the realpath cache, so a release symlink swapped into place is seen | |
+
+With PHP's default `opcache.validate_timestamps=1`, an edited `.php` file shows up within about 2 seconds without a roll; set it to `0` in production and roll on deploy. Under `ProcessModel::Fork`, the roll first starts a new process to fork from and waits until it's ready; if that fails, no worker stops and the roll returns the error.
+
+In a Tokio program, `roll_workers` on the server's control rolls and returns what happened:
+
+```rust,no_run
+use std::num::NonZeroU32;
+
+use ripht::{RollError, RollRequest, RunningServer};
+
+async fn deploy(server: &RunningServer) -> Result<(), RollError> {
+    let two = NonZeroU32::new(2).expect("two is not zero");
+    let outcome = server.control().roll_workers(RollRequest::default().max_unavailable(two)).await?;
+    println!("{} workers replaced in {:?}", outcome.replaced(), outcome.elapsed());
+    Ok(())
+}
+```
+
+`max_unavailable` lets more workers be replaced at once; the default is one. `App::pool` rolls the same way through `pool.control()`.
+
+During development, `reload_on_change` rolls whenever something under the paths you name changes. Paths are relative to the app root, and it needs the `watch` feature:
+
+```rust,no_run
+use ripht::App;
+
+fn main() -> ripht::Result<()> {
+    let app = App::discover("hello")?;
+    app.serve("127.0.0.1:8747").workers(2).reload_on_change(["public"]).run()
+}
+```
+
+It waits for 150 ms without a further change, or at most a second, and then replaces every worker at once, keeping one old worker serving until a replacement is ready. Any change counts, a metadata change such as `touch` included; reading a file doesn't.
 
 ## Worker memory
 

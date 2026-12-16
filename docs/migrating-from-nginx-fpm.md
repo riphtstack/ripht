@@ -17,7 +17,7 @@ A typical PHP deployment is two programs, their configs and a socket: nginx for 
 | `php.ini` | a `php.ini` that `PHPRC` points at, set through the app's environment variables ([Your php.ini](serving.md#your-phpini)) |
 | `php_admin_value` | `[php.ini]` in `ripht.toml`, or `App::php_ini`; both win over the `php.ini` file ([Configuration](configuration.md)) |
 | `env[APP_ENV] = production` | `App::env_vars` with layered `EnvVars` ([Configuration](configuration.md)) |
-| `systemctl reload php-fpm` | restart the executable; `SIGTERM` drains requests in flight |
+| `systemctl reload php-fpm` | `kill -HUP` the executable: workers are replaced one at a time with fresh PHP ([Reloading workers](serving.md#reloading-workers)) |
 | `pm.status_path`, slowlog | the server's event stream and call traces ([Seeing what PHP did](observing.md)) |
 
 ## What stays the same
@@ -38,7 +38,7 @@ When the client of a streamed response (`Content-Type: text/event-stream`) disco
 
 ## On a public server
 
-Ripht's listener speaks HTTP/1.1 without TLS. In production, keep a TLS-terminating proxy in front of it, such as Caddy, nginx or your load balancer, for HTTPS and HTTP/2. PHP then sees the proxy as the client: `REMOTE_ADDR` is the proxy's address and `HTTPS` is off, so take the original client and scheme from `X-Forwarded-For` and `X-Forwarded-Proto` through your framework's trusted-proxy setting. Have the proxy set those headers itself, replacing any the client sent, and let only the proxy reach Ripht's port:
+Ripht's listener speaks HTTP/1.1, and HTTP/2 to a client that opens with it, without TLS. In production, keep a TLS-terminating proxy in front of it, such as Caddy, nginx or your load balancer, or give the server an `Acceptor` that terminates TLS itself ([Your own listener](serving.md#your-own-listener)). Behind a proxy, PHP sees the proxy as the client: `REMOTE_ADDR` is the proxy's address and `HTTPS` is off, so take the original client and scheme from `X-Forwarded-For` and `X-Forwarded-Proto` through your framework's trusted-proxy setting. Have the proxy set those headers itself, replacing any the client sent, and let only the proxy reach Ripht's port:
 
 ```text
 browser -> HTTPS -> proxy (TLS, HTTP/2) -> HTTP -> hello-host :8747 -> 4 PHP workers

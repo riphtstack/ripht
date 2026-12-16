@@ -11,12 +11,12 @@ Every guide uses the `hello` app from the [README](../README.md#ripht). Pick the
 
 - [Calling PHP from Rust](calling-php.md): requests, responses, PHP errors as values, console scripts, streaming output.
 - [Rust functions in PHP](rust-functions.md): the argument and return types, throwing PHP exceptions, panics.
-- [Seeing what PHP did](observing.md): call trees with timings, server events, access logs.
+- [Seeing what PHP did](observing.md): call trees with timings, tracing a sample on part of the pool, argument and return types, server events, access logs.
 
 ## Run a server
 
-- [Serving](serving.md): workers, the queue, timeouts, recycling, static files, server-sent events, shutdown.
-- [Extending the server](extending.md): Rust routes beside PHP, Rust jobs PHP calls, byte channels between PHP and Rust.
+- [Serving](serving.md): workers, the queue, timeouts, recycling, static files, server-sent events, your own listener and TLS, reloading workers, shutdown.
+- [Extending the server](extending.md): Rust routes beside and in front of PHP, PHP inside another server, Rust jobs PHP calls, byte channels, host calls.
 - [Configuration](configuration.md): `ripht.toml`, `RIPHT_*` variables and the environment PHP sees.
 - [Shipping](shipping.md): the release binary, what to deploy, PHP versions and custom PHP builds.
 

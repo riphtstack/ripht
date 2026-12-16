@@ -160,9 +160,9 @@ fn main() -> ripht::Result<()> {
 Sample output:
 
 ```text
-slugify 8 µs
-greet 21 µs
-  json_encode 10 µs
+slugify 7 µs
+greet 3 µs
+  json_encode 2 µs
 ```
 
 `slugify` ran in Rust, and it sits in PHP's call tree beside `greet`, with `json_encode` under the function that called it. Patterns select PHP's built-in functions too, so `PDO::*`, `PDOStatement::*` or `curl_*` show your app's database and HTTP calls the same way. More in [Seeing what PHP did](https://github.com/riphtstack/ripht/blob/main/docs/observing.md).
@@ -197,7 +197,7 @@ data: 13:10:49
 data: 13:10:50
 ```
 
-The clock's lines arrive one second apart, as PHP flushes them. This binary serves the app by itself: it listens on port 8747, starts four PHP workers by running copies of itself, and replaces a worker that crashes. Ctrl-C starts a graceful drain: requests in flight get five seconds to finish before the server stops. In production a TLS proxy goes in front. If you run nginx and PHP-FPM today, [Migrating from nginx and PHP-FPM](https://github.com/riphtstack/ripht/blob/main/docs/migrating-from-nginx-fpm.md) maps each piece to what replaces it, and [Serving](https://github.com/riphtstack/ripht/blob/main/docs/serving.md) covers the worker settings.
+The clock's lines arrive one second apart, as PHP flushes them. This binary serves the app by itself: it listens on port 8747, runs one copy of itself that starts PHP and forks four workers from it, and replaces a worker that crashes. Ctrl-C starts a graceful drain: requests in flight get five seconds to finish before the server stops. In production a TLS proxy goes in front. If you run nginx and PHP-FPM today, [Migrating from nginx and PHP-FPM](https://github.com/riphtstack/ripht/blob/main/docs/migrating-from-nginx-fpm.md) maps each piece to what replaces it, and [Serving](https://github.com/riphtstack/ripht/blob/main/docs/serving.md) covers the worker settings.
 
 ## Ship PHP with your server
 
@@ -210,7 +210,7 @@ mkdir deploy && cp target/release/hello-host deploy/ && cp -R hello deploy/
 cd deploy && ./hello-host
 ```
 
-`curl 'http://127.0.0.1:8747/hello?name=Rust'` answers `{"hello":"Rust"}` again. That executable is 83 MB on Apple Silicon, linked only against system libraries, and `deploy/` is everything the server needs; an app with Composer packages carries its `vendor/` inside `hello/`. What could you take out of your server setup? More in [Shipping](https://github.com/riphtstack/ripht/blob/main/docs/shipping.md).
+`curl 'http://127.0.0.1:8747/hello?name=Rust'` answers `{"hello":"Rust"}` again. That executable is linked only against system libraries ([its size](https://github.com/riphtstack/ripht/blob/main/docs/shipping.md)), and `deploy/` is everything the server needs; an app with Composer packages carries its `vendor/` inside `hello/`. What could you take out of your server setup? More in [Shipping](https://github.com/riphtstack/ripht/blob/main/docs/shipping.md).
 
 ## Make it your php
 
@@ -238,6 +238,16 @@ $ curl 'http://127.0.0.1:8747/hello?name=Rust'
 ```
 
 **Rust jobs PHP can call.** An offload job is a Rust function your PHP calls by name; it runs on a thread pool beside the worker, and PHP reads the reply when it's ready. **Byte channels between PHP and Rust** go through duplex sockets. The `/healthz` server is in [Rust routes beside PHP](https://github.com/riphtstack/ripht/blob/main/docs/extending.md#rust-routes-beside-php), and jobs and channels follow it in [Extending the server](https://github.com/riphtstack/ripht/blob/main/docs/extending.md).
+
+**PHP inside your Rust server.** `App::pool()` starts the workers without a listener and hands your axum router a Tower service: Rust answers the routes it has, and PHP answers the rest, including a method a Rust path doesn't take. With [`AppServer::router`](https://github.com/riphtstack/ripht/blob/main/docs/extending.md#rust-in-front-of-php), Ripht keeps the listener and you add routes and layers in front of PHP. The pool is in [PHP inside another server](https://github.com/riphtstack/ripht/blob/main/docs/extending.md#php-inside-another-server).
+
+**State every worker shares.** A host call runs a Rust handler once, in the server process, for PHP in any worker: a connection pool, a cache, or a key PHP never sees. PHP gets the bytes back or an exception naming why not ([Host calls](https://github.com/riphtstack/ripht/blob/main/docs/extending.md#host-calls)).
+
+**Live updates without a worker per client.** PHP checks who may listen, names a channel and ends; the server holds the event stream open and writes what PHP or Rust publishes to it ([Held streams](https://github.com/riphtstack/ripht/blob/main/docs/serving.md#held-streams)).
+
+**Deploys without a restart.** `kill -HUP` replaces the workers one at a time with fresh PHP while every request still gets an answer ([Reloading workers](https://github.com/riphtstack/ripht/blob/main/docs/serving.md#reloading-workers)). HTTPS and HTTP/2 run without a proxy when you give the server a TLS acceptor ([Your own listener](https://github.com/riphtstack/ripht/blob/main/docs/serving.md#your-own-listener)).
+
+**Traces from production traffic.** One traced worker among untraced ones records a sample of requests, with each call's start time and the kinds of value it took and returned; the untraced workers pay nothing for it ([Trace part of the pool](https://github.com/riphtstack/ripht/blob/main/docs/observing.md#trace-part-of-the-pool)).
 
 **Read a PHP project without running it.** The source index parses your app's PHP with no PHP build at all, and reports what it declares and where names are used:
 
@@ -314,7 +324,7 @@ The rest, the worker bridge and the build tooling, are in [How Ripht works](http
 
 - Release builds: macOS and Linux with glibc, each on arm64 and x86_64. Windows awaits native release verification.
 - PHP: non-thread-safe builds at or above 8.4.28, 8.5.13 or 8.6.0 on their branch.
-- Not yet: WebSockets, TLS or HTTP/2 on the built-in listener, and reloading Rust code or `php.ini` without a restart. [Limits](https://github.com/riphtstack/ripht/blob/main/docs/limits.md) lists each with what to use instead.
+- Not yet: WebSockets, certificate management, and reloading Rust code without a restart. [Limits](https://github.com/riphtstack/ripht/blob/main/docs/limits.md) lists each with what to use instead.
 
 Ripht is new and in beta, and pre-1.0 releases can change the public API. The [releases page](https://github.com/riphtstack/ripht/releases) carries the CLI and the PHP builds for each release.
 

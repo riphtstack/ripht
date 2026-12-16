@@ -31,6 +31,74 @@ include = ["greet", "json_*"]
 
 `ServerControl::set_trace_selection` changes the patterns for future requests, with no restart, on workers that started with tracing. To start a server with tracing on and nothing selected yet, use `App::trace(TracePatterns::new())`.
 
+## Trace part of the pool
+
+A worker that starts with the tracer runs every PHP call about 2 ns slower, selected or not, because PHP decides at startup whether calls are observed. To keep most workers free of that, start only some of them with it and choose which requests they record:
+
+```rust,no_run
+use std::num::NonZeroU32;
+
+use ripht::execution::TracePatterns;
+use ripht::{App, TraceSample};
+
+fn main() -> ripht::Result<()> {
+    let app = App::discover("hello")?.trace(TracePatterns::new().include("greet").include("json_*"));
+    let one_in_ten = NonZeroU32::new(10).expect("ten is not zero");
+    app.serve("127.0.0.1:8747")
+        .workers(4)
+        .traced_workers(1)
+        .trace_sample(TraceSample::one_in(one_in_ten))
+        .run()
+}
+```
+
+One of the four workers starts with the tracer, and one request in ten is sampled. A sampled request goes to the traced worker when it's free and every other request to an untraced one; neither waits for its kind. A sampled request that finds the traced worker busy runs untraced and records nothing, and the server's snapshot counts it: when `control().snapshot()?.trace_demoted()` keeps rising, start more traced workers. Without `trace_sample`, every request a traced worker runs is recorded.
+
+`TraceSample::from_request` lets the request decide, for example a W3C `traceparent` header whose sampled flag is set:
+
+```rust,no_run
+use ripht::TraceSample;
+
+fn upstream_sampled(request: &axum::http::request::Parts) -> bool {
+    request
+        .headers
+        .get("traceparent")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.ends_with("-01"))
+}
+
+let sample = TraceSample::from_request(upstream_sampled);
+```
+
+## When each call ran
+
+Each node of a served trace carries `started_ns`, its start as an offset from the trace's start, and the trace's `started_unix_ns` is the Unix time that start was read at. A call began at their sum, and the time between two sibling calls shows up as the gap between one's end and the next one's start, which is what a span exporter needs. In your process, `FunctionTrace::started_ns(index)` and `started_unix_ns()` give the same.
+
+## Argument and return types
+
+`capture_types(true)` on the patterns also records what each selected function was called with and returned, once per function rather than per call:
+
+```rust,no_run
+use ripht::App;
+use ripht::execution::TracePatterns;
+
+fn main() -> ripht::Result<()> {
+    let app = App::discover("hello")?.trace(TracePatterns::new().include("greet").capture_types(true));
+    let response = app.get("/hello?name=Rust").send()?;
+    for function in response.trace().into_iter().flat_map(|trace| trace.types()) {
+        let arguments: Vec<_> = function.arguments.iter().map(|set| set.kinds()).collect();
+        println!("{} {arguments:?} -> {:?}", function.name, function.returns.kinds());
+    }
+    Ok(())
+}
+```
+
+```text
+greet [[String]] -> [String]
+```
+
+Each position lists the kinds of value seen there and up to four object classes. The first eight argument positions are kept, and later arguments count toward the eighth. A function whose every call threw has empty returns. A served app with these patterns gets the same in each trace's `types`, naming each function by its index in `names`. Recording adds about 1 ns to each call, 2 ns when it passes an object.
+
 ## The server's event stream
 
 A running server can tell your Rust code what it's doing. `subscribe_facts()` on a running server's control handle subscribes to what the server does from then on: request completions, worker changes and shutdown steps. Ripht calls each of these a fact. This program, which needs the Tokio setup from [Inside a Tokio program](serving.md#inside-a-tokio-program), logs the completions and traces it receives:
@@ -77,9 +145,9 @@ Sample output, after two requests:
 
 ```text
   calls: greet, json_encode
-GET /hello 200 6111 µs
+GET /hello 200 1247 µs
   calls: greet, json_encode
-GET /hello 200 6279 µs
+GET /hello 200 532 µs
 ```
 
 A served trace stores each function name once, in `trace.names`, and its nodes point at them by index; an in-process trace's nodes carry the name directly. The stream starts at the moment you subscribe and holds a bounded number of facts: a subscriber that falls behind gets `Lagged` with how many it missed, and the loop keeps going.

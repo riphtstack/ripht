@@ -4,10 +4,10 @@ Ripht is new. These are the things it doesn't do yet, and what to use meanwhile.
 
 | Not yet | Use meanwhile |
 |---|---|
-| WebSockets: the server doesn't pass a PHP response's connection upgrade through | [server-sent events](serving.md#server-sent-events) for server-to-browser updates; a duplex channel for PHP-to-Rust traffic inside a worker ([Extending the server](extending.md)) |
-| TLS and HTTP/2 on the built-in listener | a TLS-terminating proxy in front ([Migrating from nginx and PHP-FPM](migrating-from-nginx-fpm.md#on-a-public-server)) |
+| WebSockets: the server doesn't pass a PHP response's connection upgrade through | [server-sent events](serving.md#server-sent-events) for server-to-browser updates, [held](serving.md#held-streams) so many open connections cost no workers; a duplex channel for PHP-to-Rust traffic inside a worker ([Extending the server](extending.md)) |
+| Certificates managed for you: loading, ACME renewal and reload | your own TLS `Acceptor` over a TLS library ([Your own listener](serving.md#your-own-listener)), or a TLS-terminating proxy in front ([Migrating from nginx and PHP-FPM](migrating-from-nginx-fpm.md#on-a-public-server)) |
 | A worker pool that grows and shrinks with load | a fixed `.workers(n)` sized for your peak; `max_requests` recycles workers |
-| Reloading Rust code, `php.ini` or `ripht.toml` into running workers | restart the server; `SIGTERM` drains requests in flight first. PHP file edits follow OPcache's timestamp settings ([`opcache.validate_timestamps`](https://www.php.net/manual/en/opcache.configuration.php#ini.opcache.validate-timestamps)); a restart applies them for certain |
+| Reloading Rust code, `App::php_ini` or `ripht.toml`'s `[php.ini]` into running workers | restart the server; `SIGTERM` drains requests in flight first. a worker roll on `SIGHUP` re-reads what PHP reads when it starts ([Reloading workers](serving.md#reloading-workers)) |
 | App source inside the executable | ship the executable plus the app directory or an app bundle ([Shipping](shipping.md#app-bundles)) |
 | Deadlines that interrupt PHP mid-computation in your process | a server's request timeout stops and replaces the worker; in-process deadlines are checked when PHP writes output |
 | Windows | release builds target macOS and Linux; Windows awaits native release verification |
