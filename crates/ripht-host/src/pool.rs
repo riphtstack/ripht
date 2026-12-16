@@ -461,13 +461,15 @@ impl<T> WorkerPool<T> {
         let max_requests = self.config.max_requests().get();
         let slot = self.slot_mut(worker.slot_id())?;
 
-        validate_lease(slot, worker, request_id)?;
+        validate_owned_lease(slot, worker, request_id)?;
 
         slot.active_request = None;
         slot.status.request_count = slot.status.request_count.saturating_add(1);
         slot.requests_in_generation = slot.requests_in_generation.saturating_add(1);
 
-        let action = if slot.configuration_recycle_pending {
+        let action = if slot.status.state == WorkerState::Stopping {
+            CompletionAction::Stop
+        } else if slot.configuration_recycle_pending {
             slot.configuration_recycle_pending = false;
             slot.status.state = WorkerState::Stopping;
             CompletionAction::Recycle
@@ -557,7 +559,7 @@ impl<T> WorkerPool<T> {
     ) -> Result<(), PoolError> {
         let slot = self.slot_mut(worker.slot_id())?;
 
-        validate_lease(slot, worker, request_id)?;
+        validate_owned_lease(slot, worker, request_id)?;
         slot.active_request = None;
         slot.status.state = WorkerState::Stopping;
 
@@ -1069,6 +1071,25 @@ fn validate_lease(
     Ok(())
 }
 
+/// Like [`validate_lease`], but also accepts a lease that a cancelling or
+/// forced shutdown marked `Stopping` while its request was still running.
+fn validate_owned_lease(
+    slot: &WorkerSlot,
+    worker: WorkerIdentity,
+    request_id: u64,
+) -> Result<(), PoolError> {
+    if slot.status.state == WorkerState::Stopping && slot.active_request == Some(request_id) {
+        if slot.status.generation != worker.generation()
+            || slot.status.pid != Some(worker.pid().get())
+        {
+            return Err(PoolError::InvalidWorkerIdentity);
+        }
+        return Ok(());
+    }
+
+    validate_lease(slot, worker, request_id)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1507,6 +1528,56 @@ mod tests {
             pool.advance_shutdown(Duration::ZERO).phase,
             ShutdownPhase::Stopped
         );
+    }
+
+    #[test]
+    fn a_lease_completing_after_forced_shutdown_marked_it_stopping_releases_its_request() {
+        let mut pool = WorkerPool::from_fixed(config(10)).expect("fixed pool");
+        let identity = ready(&mut pool);
+
+        pool.admit(Job {
+            request_id: 7,
+            payload: "job",
+        })
+        .expect("job");
+        pool.lease_next(0).expect("lease").expect("job");
+        pool.request_shutdown(ShutdownRequest::forced(None))
+            .expect("shutdown");
+        assert_eq!(
+            pool.advance_shutdown(Duration::ZERO).phase,
+            ShutdownPhase::Forced
+        );
+
+        assert_eq!(pool.complete(identity, 7), Ok(CompletionAction::Stop));
+        assert!(!pool.has_active_leases());
+        assert_eq!(
+            pool.status().next().expect("slot").state,
+            WorkerState::Stopping
+        );
+        assert_eq!(
+            pool.complete(identity, 7),
+            Err(PoolError::InvalidRequest),
+            "a second completion is refused"
+        );
+    }
+
+    #[test]
+    fn cleanup_after_forced_shutdown_marked_a_lease_stopping_releases_its_request() {
+        let mut pool = WorkerPool::from_fixed(config(10)).expect("fixed pool");
+        let identity = ready(&mut pool);
+
+        pool.admit(Job {
+            request_id: 7,
+            payload: "job",
+        })
+        .expect("job");
+        pool.lease_next(0).expect("lease").expect("job");
+        pool.request_shutdown(ShutdownRequest::forced(None))
+            .expect("shutdown");
+        pool.advance_shutdown(Duration::ZERO);
+
+        assert_eq!(pool.cleanup_pending(identity, 7), Ok(()));
+        assert!(!pool.has_active_leases());
     }
 
     #[test]

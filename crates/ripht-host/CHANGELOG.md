@@ -58,6 +58,11 @@
 - **Breaking:** `PhpBuildError::UnexpectedLinkPlanSource`. A build is no longer
   checked for a coroutine context, whatever its extensions.
 
+### Fixed
+- A forced or cancelling shutdown no longer hangs when a request finishes
+  at the moment shutdown starts. The pool now accepts that request's
+  completion and stops its worker.
+
 ## [0.4.0-beta.3] - 2026-12-13
 
 First release of `ripht-host`, the PHP-first HTTP host and worker-pool

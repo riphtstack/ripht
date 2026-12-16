@@ -140,6 +140,20 @@ async fn verify(root: &Path) -> Result<(), Box<dyn Error>> {
             .ends_with(&format!("php:GET:127.0.0.1:{}", address.port()))
     );
     server.shutdown(ShutdownRequest::forced(None)).await?;
+
+    for _ in 0..20 {
+        let pool = App::discover(root)?.pool().workers(1).start().await?;
+        let response = pool
+            .service()
+            .oneshot(Request::get("/").body(Body::empty())?)
+            .await?;
+        axum::body::to_bytes(response.into_body(), usize::MAX).await?;
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            pool.shutdown(ShutdownRequest::forced(None)),
+        )
+        .await??;
+    }
     Ok(())
 }
 
