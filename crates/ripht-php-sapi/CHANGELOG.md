@@ -3,6 +3,17 @@
 ## [0.4.0-beta.4] - Unreleased
 
 ### Added
+- `FunctionTrace::started_unix_ns`: the Unix time a trace started, read with
+  the start its node offsets (`started_ns`) count from.
+- `ExecutionOptions::trace_session(false)` runs a request without the
+  engine's automatic trace session, for a host that samples its requests.
+- `TracePatterns::capture_types(true)` records what each selected function is
+  called with and returns: `FunctionTrace::types` gives one `FunctionTypes`
+  per function, with a `TypeSet` per argument position (the first eight;
+  extra arguments count toward the eighth) and one for the return, each
+  listing the `ValueKind`s seen and up to four object classes. A return set is
+  empty when every call threw. Capture adds about 1 ns per call, 2 ns when an
+  object is passed; off, it adds nothing.
 - `native::php_name_problem` says why a PHP script could not declare a function
   or class of a given name, and `native::is_php_identifier` checks one
   identifier.

@@ -225,10 +225,10 @@ pub use sapi::{
 pub use execution::{
     AbortReason, ExecutionContext, ExecutionControl, ExecutionHooks,
     ExecutionMessage, ExecutionOptions, ExecutionReport, ExecutionResult,
-    FunctionTrace, MAX_TRACE_NODES, MAX_TRACE_PATTERNS, NoOpHooks,
-    OutputAction, ResponseHeader, ResponseSink, ScriptRouter, SinkResult,
-    StreamingCallback, SyslogLevel, TraceContext, TraceError, TraceNode,
-    TracePatterns,
+    FunctionTrace, FunctionTypes, MAX_TRACE_NODES, MAX_TRACE_PATTERNS,
+    NoOpHooks, OutputAction, ResponseHeader, ResponseSink, ScriptRouter,
+    SinkResult, StreamingCallback, SyslogLevel, TraceContext, TraceError,
+    TraceNode, TracePatterns, TypeSet, ValueKind,
 };
 
 /// The `PHP_VERSION_ID` of the PHP this crate links (`main/php_version.h` of the

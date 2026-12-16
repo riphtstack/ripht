@@ -156,6 +156,7 @@ pub struct HostSnapshot {
     workers: Box<[WorkerStatus]>,
     queued: usize,
     background_failures: u64,
+    trace_demoted: u64,
 }
 
 impl HostSnapshot {
@@ -172,7 +173,13 @@ impl HostSnapshot {
             workers: workers.into_boxed_slice(),
             queued,
             background_failures,
+            trace_demoted: 0,
         }
+    }
+
+    pub(crate) fn with_trace_demoted(mut self, trace_demoted: u64) -> Self {
+        self.trace_demoted = trace_demoted;
+        self
     }
 
     /// Returns this snapshot's opaque host cursor.
@@ -217,11 +224,20 @@ impl HostSnapshot {
         self.background_failures
     }
 
+    /// Returns how many requests the host's sampling picked for a trace that
+    /// ran on a worker started without tracing, and so recorded none. Only a
+    /// pool with both kinds of worker demotes a request.
+    #[must_use]
+    pub const fn trace_demoted(&self) -> u64 {
+        self.trace_demoted
+    }
+
     pub(crate) fn same_facts(&self, other: &Self) -> bool {
         self.state == other.state
             && self.workers == other.workers
             && self.queued == other.queued
             && self.background_failures == other.background_failures
+            && self.trace_demoted == other.trace_demoted
     }
 }
 

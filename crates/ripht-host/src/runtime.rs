@@ -526,6 +526,12 @@ impl WorkerCommand {
         self
     }
 
+    /// Whether the worker starts PHP with the function observer.
+    pub(crate) fn traces(&self) -> bool {
+        self.env
+            .contains_key(std::ffi::OsStr::new(ripht_php_protocol::WORKER_TRACE_ENV))
+    }
+
     /// Replaces the complete explicit worker environment.
     pub fn replace_envs<I, K, V>(mut self, values: I) -> Self
     where
@@ -1566,6 +1572,7 @@ impl ChildWorker {
         &mut self,
         request_id: u64,
         payload: &T,
+        trace: bool,
         deadline: tokio::time::Instant,
         mut cancelled: watch::Receiver<bool>,
         sinks: RequestSinks<'_>,
@@ -1578,6 +1585,7 @@ impl ChildWorker {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         let request =
             WorkerInputFrame::request(request_id, self.identity, Some(remaining), payload);
+        let request = if trace { request } else { request.untraced() };
         let exchange = async {
             let expected_trace_generation = {
                 let mut pending = self.trace_state.lock().await;
@@ -2431,6 +2439,7 @@ pub(crate) fn encode_trace_configuration(
     identity: WorkerIdentity,
     include: &[String],
     exclude: &[String],
+    capture_types: bool,
 ) -> Result<Vec<u8>, RuntimeError> {
     encode_frame_with_limit(
         &WorkerInputFrame::<()>::Configure {
@@ -2438,6 +2447,7 @@ pub(crate) fn encode_trace_configuration(
             identity,
             include: include.to_vec(),
             exclude: exclude.to_vec(),
+            capture_types,
         },
         TRACE_CONFIGURATION_FRAME_LIMIT,
     )
@@ -3193,6 +3203,7 @@ mod tests {
             .execute(
                 request_id,
                 &(),
+                true,
                 tokio::time::Instant::now() + Duration::from_secs(5),
                 cancelled,
                 RequestSinks {

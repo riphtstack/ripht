@@ -632,16 +632,12 @@ mod tests {
         observer.set_route(RequestRoute::FrontController);
         observer.set_status(200);
         observer.observe_php_event(&PhpResponseEvent::Trace {
-            trace: PhpTrace {
-                names: vec!["App\\run".to_string()],
-                nodes: vec![PhpTraceNode {
-                    parent: None,
-                    name: 0,
-                    elapsed_ns: 10,
-                    depth: 0,
-                }],
-                dropped: 0,
-            },
+            trace: PhpTrace::new(
+                vec!["App\\run".to_string()],
+                vec![PhpTraceNode::new(None, 0, 0, 0, 10)],
+                0,
+                0,
+            ),
         });
         observer.observe_php_event(&PhpResponseEvent::RequestDone {
             report: PhpExecutionReport {

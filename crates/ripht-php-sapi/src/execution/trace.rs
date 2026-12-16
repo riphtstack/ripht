@@ -117,6 +117,8 @@ pub struct TraceContext {
 pub struct FunctionTrace {
     nodes: Vec<TraceNode>,
     started_ns: Vec<u64>,
+    started_unix_ns: u64,
+    types: Vec<FunctionTypes>,
     calls: u64,
     dropped: u64,
     unbalanced: u64,
@@ -135,6 +137,21 @@ impl FunctionTrace {
         self.started_ns
             .get(node_index)
             .copied()
+    }
+
+    /// Unix time in nanoseconds when the trace started, read with the same
+    /// start the node offsets count from; zero when the wall clock was
+    /// unavailable.
+    #[must_use]
+    pub fn started_unix_ns(&self) -> u64 {
+        self.started_unix_ns
+    }
+
+    /// What each recorded function was called with and returned, when the
+    /// selection set [`TracePatterns::capture_types`]; empty otherwise.
+    #[must_use]
+    pub fn types(&self) -> &[FunctionTypes] {
+        &self.types
     }
 
     /// Selected calls the request made, including any the tracer could not
@@ -198,6 +215,8 @@ impl FunctionTrace {
             let calls = ffi::ripht_tracer_session_calls(session);
             let dropped = ffi::ripht_tracer_session_dropped(session);
             let unbalanced = ffi::ripht_tracer_session_unbalanced(session);
+            let started_unix_ns =
+                ffi::ripht_tracer_session_started_unix_ns(session);
 
             let mut node_ptr = std::ptr::null();
             let count = ffi::ripht_tracer_session_nodes(session, &mut node_ptr);
@@ -205,6 +224,8 @@ impl FunctionTrace {
                 return Self {
                     nodes: Vec::new(),
                     started_ns: Vec::new(),
+                    started_unix_ns,
+                    types: Vec::new(),
                     calls,
                     dropped,
                     unbalanced,
@@ -267,9 +288,13 @@ impl FunctionTrace {
                 })
                 .collect();
 
+            let types = drain_types(session, &names);
+
             Self {
                 nodes,
                 started_ns,
+                started_unix_ns,
+                types,
                 calls,
                 dropped,
                 unbalanced,
@@ -540,6 +565,7 @@ fn validate_trace_node_limit(max_nodes: NonZeroU32) -> Result<(), TraceError> {
 pub struct TracePatterns {
     include: Vec<String>,
     exclude: Vec<String>,
+    capture_types: bool,
 }
 
 impl TracePatterns {
@@ -564,6 +590,21 @@ impl TracePatterns {
         self.exclude
             .push(pattern.into());
         self
+    }
+
+    /// Records the kinds of value each selected function is called with and
+    /// returns, in [`FunctionTrace::types`]. Off by default; on, a call costs
+    /// about one more nanosecond, two when it passes an object.
+    #[must_use]
+    pub fn capture_types(mut self, capture: bool) -> Self {
+        self.capture_types = capture;
+        self
+    }
+
+    /// Whether this selection records argument and return types.
+    #[must_use]
+    pub fn captures_types(&self) -> bool {
+        self.capture_types
     }
 
     /// The include patterns, in the order they were added.
@@ -680,6 +721,208 @@ pub enum TraceError {
     /// The engine refused the call — wrong thread, or not yet started.
     #[error(transparent)]
     Engine(#[from] crate::SapiError),
+}
+
+/// A kind of PHP value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ValueKind {
+    /// `null`.
+    Null,
+    /// `true` or `false`.
+    Bool,
+    /// An integer.
+    Int,
+    /// A float.
+    Float,
+    /// A string.
+    String,
+    /// An array.
+    Array,
+    /// An object; [`TypeSet::classes`] names its classes.
+    Object,
+    /// A resource.
+    Resource,
+}
+
+impl ValueKind {
+    /// Kinds by the zval type bit each is recorded under.
+    const BY_ZVAL_TYPE: [(u16, ValueKind); 9] = [
+        (1 << 1, ValueKind::Null),
+        (1 << 2, ValueKind::Bool),
+        (1 << 3, ValueKind::Bool),
+        (1 << 4, ValueKind::Int),
+        (1 << 5, ValueKind::Float),
+        (1 << 6, ValueKind::String),
+        (1 << 7, ValueKind::Array),
+        (1 << 8, ValueKind::Object),
+        (1 << 9, ValueKind::Resource),
+    ];
+}
+
+/// The kinds of value seen at one argument position or as a return value.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TypeSet {
+    kinds: Vec<ValueKind>,
+    classes: Vec<Arc<str>>,
+    overflowed: bool,
+}
+
+impl TypeSet {
+    /// The kinds seen, each once, in [`ValueKind`] order.
+    #[must_use]
+    pub fn kinds(&self) -> &[ValueKind] {
+        &self.kinds
+    }
+
+    /// The classes of the objects seen, in the order first seen.
+    #[must_use]
+    pub fn classes(&self) -> &[Arc<str>] {
+        &self.classes
+    }
+
+    /// Whether more classes were seen than a position keeps.
+    #[must_use]
+    pub fn overflowed(&self) -> bool {
+        self.overflowed
+    }
+
+    /// Whether nothing was seen: no call passed this position, or for a
+    /// return, every call threw.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.kinds.is_empty()
+    }
+
+    fn from_mask(
+        mask: u16,
+        class_slots: &[u16],
+        class_names: &[Arc<str>],
+    ) -> Self {
+        let mut kinds = Vec::new();
+        for (bit, kind) in ValueKind::BY_ZVAL_TYPE {
+            if mask & bit != 0 && !kinds.contains(&kind) {
+                kinds.push(kind);
+            }
+        }
+        let classes = class_slots
+            .iter()
+            .filter_map(|slot| slot.checked_sub(1))
+            .filter_map(|index| {
+                class_names
+                    .get(usize::from(index))
+                    .cloned()
+            })
+            .collect();
+
+        Self {
+            kinds,
+            classes,
+            overflowed: mask & ffi::RIPHT_TRACE_TYPE_OVERFLOWED != 0,
+        }
+    }
+}
+
+/// What one function was called with and returned across a trace.
+///
+/// Aggregated per function, not per call. The first eight argument
+/// positions are kept, and arguments past them count toward the eighth.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FunctionTypes {
+    /// `Class::method`, or the bare name for a plain function.
+    pub name: Arc<str>,
+    /// One set per argument position, up to the last position any call passed.
+    pub arguments: Vec<TypeSet>,
+    /// What the function returned. Empty when every call threw.
+    pub returns: TypeSet,
+}
+
+/// Copies a finished session's type profile.
+///
+/// # Safety
+///
+/// The caller holds the engine and `session` is finished and unreleased.
+unsafe fn drain_types(session: u64, names: &[Arc<str>]) -> Vec<FunctionTypes> {
+    const SLOTS: usize = ffi::RIPHT_TRACE_TYPE_ARGUMENTS + 1;
+    const CLASSES: usize = ffi::RIPHT_TRACE_TYPE_CLASSES;
+
+    // SAFETY: the caller's contract; the borrowed arrays live until release.
+    unsafe {
+        let mut kinds_ptr = std::ptr::null();
+        let mut classes_ptr = std::ptr::null();
+        let count = ffi::ripht_tracer_session_types(
+            session,
+            &mut kinds_ptr,
+            &mut classes_ptr,
+        );
+        let Ok(count) = usize::try_from(count) else {
+            return Vec::new();
+        };
+        if count == 0 || kinds_ptr.is_null() || classes_ptr.is_null() {
+            return Vec::new();
+        }
+        let kinds = std::slice::from_raw_parts(kinds_ptr, count * SLOTS);
+        let classes =
+            std::slice::from_raw_parts(classes_ptr, count * SLOTS * CLASSES);
+
+        let mut arena_ptr = std::ptr::null();
+        let mut table_ptr = std::ptr::null();
+        let class_count = ffi::ripht_tracer_session_classes(
+            session,
+            &mut arena_ptr,
+            &mut table_ptr,
+        );
+        let class_names: Vec<Arc<str>> = if class_count > 0
+            && !arena_ptr.is_null()
+            && !table_ptr.is_null()
+        {
+            let table =
+                std::slice::from_raw_parts(table_ptr, class_count as usize);
+            let arena = std::slice::from_raw_parts(
+                arena_ptr.cast::<u8>(),
+                arena_len(table_ptr, class_count),
+            );
+            table
+                .iter()
+                .map(|entry| {
+                    let start = entry.offset as usize;
+                    arena
+                        .get(start..start + entry.len as usize)
+                        .map_or_else(
+                            || Arc::from(""),
+                            |bytes| {
+                                Arc::from(
+                                    String::from_utf8_lossy(bytes).as_ref(),
+                                )
+                            },
+                        )
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        (0..count)
+            .filter_map(|name| {
+                let set = |at: usize| {
+                    let entry = name * SLOTS + at;
+                    TypeSet::from_mask(
+                        kinds[entry],
+                        &classes[entry * CLASSES..(entry + 1) * CLASSES],
+                        &class_names,
+                    )
+                };
+                let passed = (0..SLOTS - 1)
+                    .rposition(|at| kinds[name * SLOTS + at] != 0)
+                    .map_or(0, |last| last + 1);
+                Some(FunctionTypes {
+                    name: Arc::clone(names.get(name)?),
+                    arguments: (0..passed).map(set).collect(),
+                    returns: set(SLOTS - 1),
+                })
+            })
+            .collect()
+    }
 }
 
 #[cfg(test)]

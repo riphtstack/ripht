@@ -22,6 +22,7 @@ use crate::host::{
 use crate::pool::FailedSpawnOwnership;
 use crate::runtime::{ChildWorker, RuntimeError, WorkerCommand};
 use crate::status::HostSnapshotPublication;
+use crate::traced_slots::TracedSlots;
 use crate::{
     ExitAction, FactPublisher, HostSnapshot, HostSnapshotCursor, HostSnapshotUnavailable, Job,
     Lease, PoolConfig, RestartPolicy, ShutdownPhase, ShutdownRequest, WorkerCount, WorkerExit,
@@ -326,6 +327,7 @@ fn deadline_runtime(
         completed_shutdown: None,
         abandoned_request_ids: Vec::new(),
         trace_configuration: None,
+        traced_slots: TracedSlots::new(&BTreeMap::new()),
         admission_open: true,
         maintenance_open: true,
         control_open: true,
@@ -367,6 +369,8 @@ fn deadline_work(deadline: tokio::time::Instant) -> Work<()> {
         observer: ObserverLease::new(None),
         _permit: capacity.try_acquire().expect("admission permit"),
         deadline,
+        sampled: true,
+        trace: true,
     }
 }
 
@@ -811,6 +815,7 @@ fn runtime_with_real_children(
         completed_shutdown: None,
         abandoned_request_ids: Vec::new(),
         trace_configuration: None,
+        traced_slots: TracedSlots::new(&BTreeMap::new()),
         admission_open: true,
         maintenance_open: true,
         control_open: true,
@@ -1517,6 +1522,8 @@ async fn stale_run_rejection_never_mutates_replacement() {
                 observer: ObserverLease::new(None),
                 _permit: permit,
                 deadline: tokio::time::Instant::now() + Duration::from_secs(1),
+                sampled: true,
+                trace: true,
             },
         },
     };
@@ -1775,6 +1782,7 @@ async fn matching_spawn_rejection_reconciles_different_live_generation() {
         completed_shutdown: None,
         abandoned_request_ids: Vec::new(),
         trace_configuration: None,
+        traced_slots: TracedSlots::new(&BTreeMap::new()),
         admission_open: true,
         maintenance_open: true,
         control_open: true,
@@ -2179,10 +2187,24 @@ async fn full_spawn_channel_remains_pending_until_capacity_returns() {
     };
     let mut pending = BTreeMap::from([(0, intent)]);
 
-    flush_pending_spawns(&mut pool, &slots, &BTreeMap::new(), &mut pending, None);
+    flush_pending_spawns(
+        &mut pool,
+        &slots,
+        &BTreeMap::new(),
+        &mut pending,
+        None,
+        &TracedSlots::new(&BTreeMap::new()),
+    );
     assert!(!pending.get(&0).expect("pending spawn").dispatched);
     receiver.recv().await.expect("filled command");
-    flush_pending_spawns(&mut pool, &slots, &BTreeMap::new(), &mut pending, None);
+    flush_pending_spawns(
+        &mut pool,
+        &slots,
+        &BTreeMap::new(),
+        &mut pending,
+        None,
+        &TracedSlots::new(&BTreeMap::new()),
+    );
 
     assert!(pending.get(&0).expect("in-flight spawn").dispatched);
     assert!(matches!(

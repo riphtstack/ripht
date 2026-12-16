@@ -29,7 +29,7 @@ use crate::runtime::serve_with_acceptor;
 use crate::{
     DynamicRequest, FactSubscriber, HostRouterConfig, HostRuntime, RouteMount, RouteMountError,
     RuntimeAdapter, RuntimeError, ServeResolver, ServerControl, ShutdownOutcome, ShutdownRequest,
-    TraceSelection, WorkerCommand, host_router, serve_router,
+    TraceSample, TraceSelection, WorkerCommand, host_router, serve_router,
 };
 use crate::{ListenerSource, TransportAcceptor};
 
@@ -128,6 +128,7 @@ pub struct ServerBuilder<I, F, A> {
     adapter_factory: F,
     router: HostRouterConfig,
     trace_selection: Option<TraceSelection>,
+    trace_sample: TraceSample,
     mounts: Vec<RouteMount>,
     router_transform: Option<RouterTransform>,
     _adapter: PhantomData<fn() -> A>,
@@ -173,6 +174,7 @@ where
             adapter_factory,
             router,
             trace_selection: None,
+            trace_sample: TraceSample::default(),
             mounts: Vec::new(),
             router_transform: None,
             _adapter: PhantomData,
@@ -199,6 +201,14 @@ where
     /// Selects function traces before the listener accepts traffic.
     pub fn trace_selection(mut self, selection: TraceSelection) -> Self {
         self.trace_selection = Some(selection);
+
+        self
+    }
+
+    /// Selects which requests traced workers record; every request unless
+    /// set. A request that isn't sampled runs untraced on any worker.
+    pub fn trace_sample(mut self, sample: TraceSample) -> Self {
+        self.trace_sample = sample;
 
         self
     }
@@ -399,7 +409,7 @@ where
         prepared: Option<(Router, LatePhp)>,
         mut cancellation: Option<watch::Receiver<bool>>,
     ) -> Result<StartedRouter<I, A::Payload>, ServeError> {
-        let (runtime, startup_facts) = HostRuntime::start_with_facts_inner(
+        let (mut runtime, startup_facts) = HostRuntime::start_with_facts_inner(
             self.pool,
             self.commands,
             self.init,
@@ -408,6 +418,7 @@ where
         )
         .await
         .map_err(ServeError::Runtime)?;
+        runtime.set_trace_sample(self.trace_sample);
         let runtime = Arc::new(runtime);
         let control = runtime.control();
 

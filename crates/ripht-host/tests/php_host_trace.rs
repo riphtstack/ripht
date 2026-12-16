@@ -8,8 +8,8 @@ use std::time::Duration;
 use ripht_host::{
     DynamicRequest, FactSubscriber, HostFact, HostRouterConfig, HostRuntime, PhpRequestPayload,
     PhpResponseEvent, PoolConfig, RequestTrace, ResolverConfig, RestartPolicy, RuntimeAdapter,
-    RuntimeError, ServeResolver, ShutdownRequest, TraceSelection, WorkerCommand, WorkerCount,
-    host_router, project_request, serve_router,
+    RuntimeError, ServeResolver, ShutdownRequest, TraceSelection, TraceValueKind, WorkerCommand,
+    WorkerCount, host_router, project_request, serve_router,
 };
 use ripht_php_sapi::{Engine, SapiConfig};
 use ripht_php_worker::{
@@ -136,7 +136,8 @@ async fn prove_real_php_trace(events: TraceEvents) -> Result<(), Box<dyn std::er
     std::fs::create_dir(&public)?;
     std::fs::write(
         public.join("index.php"),
-        "<?php namespace RealTrace; function selected(): string { return 'real-php'; } echo selected();",
+        "<?php namespace RealTrace; function leaf(): void { usleep(2000); } \
+         function selected(): string { leaf(); usleep(3000); leaf(); return 'real-php'; } echo selected();",
     )?;
 
     prove_armed_worker(root.path()).await?;
@@ -150,22 +151,70 @@ async fn prove_armed_worker(root: &std::path::Path) -> Result<(), Box<dyn std::e
     let (runtime, mut facts) = runtime(true, root).await?;
     runtime
         .set_trace_selection(TraceSelection::new(
-            vec!["RealTrace\\selected".to_string()],
+            vec!["RealTrace\\*".to_string()],
             Vec::new(),
         ))
         .await?;
     let (address, shutdown, server) = server(Arc::clone(&runtime)).await?;
+    let before = unix_ns();
+    assert_eq!(request(address).await?, b"real-php");
+    let after = unix_ns();
+    let trace = receive_request_facts(&mut facts)
+        .await?
+        .ok_or("selected request did not publish a trace")?
+        .trace;
+    let names: Vec<&str> = trace
+        .nodes
+        .iter()
+        .map(|node| trace.names[node.name as usize].as_str())
+        .collect();
+    assert_eq!(
+        names,
+        ["RealTrace\\selected", "RealTrace\\leaf", "RealTrace\\leaf"]
+    );
+    assert!(
+        (before..=after).contains(&trace.started_unix_ns),
+        "{trace:?}"
+    );
+    let [selected, first, second] = [&trace.nodes[0], &trace.nodes[1], &trace.nodes[2]];
+    for leaf in [first, second] {
+        assert!(leaf.started_ns >= selected.started_ns, "{trace:?}");
+        assert!(
+            leaf.started_ns + leaf.elapsed_ns <= selected.started_ns + selected.elapsed_ns,
+            "{trace:?}"
+        );
+    }
+    assert!(
+        second.started_ns >= first.started_ns + first.elapsed_ns + 3_000_000,
+        "the 3 ms between the two calls shows as a gap: {trace:?}"
+    );
+    assert!(
+        trace.types.is_empty(),
+        "types are captured only when selected"
+    );
+
+    runtime
+        .set_trace_selection(
+            TraceSelection::new(vec!["RealTrace\\*".to_string()], Vec::new()).capture_types(true),
+        )
+        .await?;
     assert_eq!(request(address).await?, b"real-php");
     let trace = receive_request_facts(&mut facts)
         .await?
-        .ok_or("selected request did not publish a trace")?;
-    assert!(
+        .ok_or("the typed request did not publish a trace")?
+        .trace;
+    let returns = |name: &str| {
         trace
-            .trace
-            .names
+            .types
             .iter()
-            .any(|name| name == "RealTrace\\selected")
+            .find(|function| trace.names[function.name as usize] == name)
+            .map(|function| function.returns.kinds.clone())
+    };
+    assert_eq!(
+        returns("RealTrace\\selected"),
+        Some(vec![TraceValueKind::String])
     );
+    assert_eq!(returns("RealTrace\\leaf"), Some(vec![TraceValueKind::Null]));
 
     runtime
         .set_trace_selection(TraceSelection::new(vec![String::new()], Vec::new()))
@@ -309,6 +358,13 @@ async fn request(address: std::net::SocketAddr) -> Result<Vec<u8>, Box<dyn std::
         .ok_or("HTTP response has no body separator")?;
 
     Ok(body)
+}
+
+fn unix_ns() -> u64 {
+    let since = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("the clock is past 1970");
+    u64::try_from(since.as_nanos()).expect("nanoseconds fit u64")
 }
 
 fn refusal_count(events: &TraceEvents) -> usize {

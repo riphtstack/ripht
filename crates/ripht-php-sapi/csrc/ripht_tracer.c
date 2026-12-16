@@ -36,7 +36,7 @@
 #define RT_SEGMENT_CAP RIPHT_TRACE_SEGMENT_CAPACITY
 #define RT_NAME_SLOTS 8192
 /* Bytes reserved per interned name. A realistic one --
- * `Illuminate\Database\Query\Builder::where` -- is around 40, so a smaller
+ * `App\Persistence\Query\Builder::where` -- is around 40, so a smaller
  * budget would make the arena fill before the slot table and cap names at a
  * number nobody declared. Sized so slots are the binding constraint. */
 #define RT_NAME_BYTES 64
@@ -48,6 +48,11 @@
 #error "RT_MAX_NODES must be defined by the build script"
 #endif
 #define RT_MAX_DEPTH 512
+#define RT_TYPE_SLOTS RIPHT_TRACE_TYPE_SLOTS
+#define RT_TYPE_CLASSES RIPHT_TRACE_TYPE_CLASSES
+/* Distinct classes one session names, and the bytes reserved per name. */
+#define RT_CLASS_SLOTS 1024
+#define RT_CLASS_BYTES 64
 
 /* ---- capability ---------------------------------------------------------- */
 
@@ -86,6 +91,17 @@ static uint64_t rt_now_ns(void) {
 }
 #endif
 
+/* Wall clock, read once per session beside its monotonic start so a consumer
+ * can place the session's offsets in real time. */
+static uint64_t rt_unix_now_ns(void) {
+    struct timespec ts = {0};
+
+    if (timespec_get(&ts, TIME_UTC) != TIME_UTC) {
+        return 0;
+    }
+    return (uint64_t) ts.tv_sec * 1000000000ULL + (uint64_t) ts.tv_nsec;
+}
+
 /* ---- patterns ------------------------------------------------------------ */
 
 typedef struct {
@@ -103,6 +119,7 @@ static rt_pattern rt_exclude[RT_MAX_PATTERNS];
 static int rt_include_count = 0;
 static int rt_exclude_count = 0;
 static int rt_enabled = 0;
+static int rt_capture_types = 0;
 
 /* Consumes a single trailing `*`. Returns 0 if the segment does not fit, so an
  * over-long pattern is refused rather than truncated into something broader. */
@@ -225,6 +242,11 @@ int ripht_tracer_add_pattern(int kind, const char *text) {
 void ripht_tracer_clear_patterns(void) {
     rt_include_count = 0;
     rt_exclude_count = 0;
+    rt_capture_types = 0;
+}
+
+void ripht_tracer_set_capture_types(int enabled) {
+    rt_capture_types = (enabled != 0);
 }
 
 void ripht_tracer_set_enabled(int enabled) {
@@ -250,6 +272,15 @@ typedef struct {
     const void *key;
     uint32_t name; /* index into rt_name_table */
 } rt_name_slot;
+
+/* A class the session's type profile names, keyed by its name: a class entry's
+ * address can be reused once its class is freed, and a session can outlive
+ * one. `used` marks a filled slot; the name is compared byte for byte. */
+typedef struct {
+    zend_ulong hash;
+    uint16_t index;
+    uint8_t used;
+} rt_class_slot;
 
 #ifdef RIPHT_TRACER_TEST_HOOKS
 /* Test builds can lower the name ceiling to reach exhaustion without declaring
@@ -287,6 +318,7 @@ typedef struct rt_fiber_state {
 struct rt_trace_session {
     uint64_t id;
     uint64_t started_ns;
+    uint64_t started_unix_ns;
     int finished;
     rt_name_slot *names;
     ripht_trace_name *name_table;
@@ -302,6 +334,14 @@ struct rt_trace_session {
     uint64_t calls;
     uint64_t dropped;
     uint64_t unbalanced;
+    /* Type capture, allocated only when armed at session begin. */
+    uint16_t *type_kinds;
+    uint16_t *type_classes;
+    rt_class_slot *class_slots;
+    ripht_trace_name *class_table;
+    char *class_arena;
+    uint32_t class_count;
+    uint32_t class_arena_used;
     struct rt_trace_session *next;
 };
 
@@ -522,6 +562,11 @@ static void rt_session_free(rt_trace_session *session) {
     free(session->name_table);
     free(session->name_arena);
     free(session->nodes);
+    free(session->type_kinds);
+    free(session->type_classes);
+    free(session->class_slots);
+    free(session->class_table);
+    free(session->class_arena);
     free(session);
 }
 
@@ -679,12 +724,146 @@ static void rt_end(zend_execute_data *execute_data, zval *retval) {
     }
 }
 
+/* ---- type capture --------------------------------------------------------
+ *
+ * Its own handler pair, chosen in `rt_init` only when capture is armed, so a
+ * trace without it runs exactly the code above. Types are kept for recorded
+ * calls: a call past the node or name capacity has no name index to key them
+ * by. */
+
+static int32_t rt_class_intern(rt_trace_session *session, const zend_class_entry *ce) {
+    zend_ulong hash = zend_string_hash_val(ce->name);
+    size_t index = hash % RT_CLASS_SLOTS;
+    size_t probe;
+
+    for (probe = 0; probe < RT_CLASS_SLOTS; probe++) {
+        rt_class_slot *slot = &session->class_slots[(index + probe) % RT_CLASS_SLOTS];
+
+        if (slot->used && slot->hash == hash) {
+            const ripht_trace_name *known = &session->class_table[slot->index];
+
+            if (known->len == ZSTR_LEN(ce->name)
+                && memcmp(session->class_arena + known->offset, ZSTR_VAL(ce->name), known->len)
+                       == 0) {
+                return slot->index;
+            }
+            continue;
+        }
+        if (!slot->used) {
+            size_t need = ZSTR_LEN(ce->name);
+
+            if (session->class_count >= RT_CLASS_SLOTS
+                || session->class_arena_used + need > RT_CLASS_SLOTS * RT_CLASS_BYTES) {
+                return -1;
+            }
+            memcpy(session->class_arena + session->class_arena_used, ZSTR_VAL(ce->name), need);
+            session->class_table[session->class_count].offset = session->class_arena_used;
+            session->class_table[session->class_count].len = (uint32_t) need;
+            session->class_arena_used += (uint32_t) need;
+            slot->hash = hash;
+            slot->used = 1;
+            slot->index = (uint16_t) session->class_count;
+            return (int32_t) session->class_count++;
+        }
+    }
+    return -1;
+}
+
+static void rt_type_note(rt_trace_session *session, uint32_t name, uint32_t at, zval *value) {
+    size_t entry = (size_t) name * RT_TYPE_SLOTS + at;
+    uint16_t *classes;
+    uint16_t key;
+    int32_t class_index;
+    int k;
+
+    ZVAL_DEREF(value);
+    if (Z_TYPE_P(value) == IS_UNDEF) {
+        return;
+    }
+    session->type_kinds[entry] |= (uint16_t) (1u << Z_TYPE_P(value));
+    if (Z_TYPE_P(value) != IS_OBJECT) {
+        return;
+    }
+    class_index = rt_class_intern(session, Z_OBJCE_P(value));
+    if (class_index < 0) {
+        session->type_kinds[entry] |= RIPHT_TRACE_TYPE_OVERFLOWED;
+        return;
+    }
+    key = (uint16_t) (class_index + 1);
+    classes = &session->type_classes[entry * RT_TYPE_CLASSES];
+    for (k = 0; k < RT_TYPE_CLASSES; k++) {
+        if (classes[k] == key) {
+            return;
+        }
+        if (classes[k] == 0) {
+            classes[k] = key;
+            return;
+        }
+    }
+    session->type_kinds[entry] |= RIPHT_TRACE_TYPE_OVERFLOWED;
+}
+
+/* Argument `i` of a call, counted from zero. A user function keeps the
+ * arguments past its declared parameters after its compiled variables and
+ * temporaries, as `func_get_args` reads them. */
+static zval *rt_arg(zend_execute_data *execute_data, uint32_t i) {
+    const zend_function *func = execute_data->func;
+
+    if (ZEND_USER_CODE(func->type) && i >= func->op_array.num_args) {
+        return ZEND_CALL_VAR_NUM(execute_data, func->op_array.last_var + func->op_array.T
+                                                   + (i - func->op_array.num_args));
+    }
+    return ZEND_CALL_ARG(execute_data, i + 1);
+}
+
+/* The node index of the frame on top of the active Fiber's stack, or -1. */
+static int32_t rt_top_recorded(rt_fiber_state *fiber) {
+    if (fiber == NULL || fiber->session == NULL || fiber->session->type_kinds == NULL
+        || fiber->stack == NULL || fiber->overflow > 0 || fiber->top < 0) {
+        return -1;
+    }
+    return fiber->stack[fiber->top];
+}
+
+static void rt_begin_typed(zend_execute_data *execute_data) {
+    rt_fiber_state *fiber = rt_active_fiber;
+    int32_t index;
+    uint32_t name;
+    uint32_t count;
+    uint32_t i;
+
+    rt_begin(execute_data);
+    index = rt_top_recorded(fiber);
+    if (index < 0) {
+        return;
+    }
+    name = (uint32_t) fiber->session->nodes[index].name;
+    count = ZEND_CALL_NUM_ARGS(execute_data);
+    for (i = 0; i < count; i++) {
+        uint32_t at = i < RIPHT_TRACE_TYPE_ARGUMENTS ? i : RIPHT_TRACE_TYPE_ARGUMENTS - 1;
+        rt_type_note(fiber->session, name, at, rt_arg(execute_data, i));
+    }
+}
+
+static void rt_end_typed(zend_execute_data *execute_data, zval *retval) {
+    rt_fiber_state *fiber = rt_active_fiber;
+    int32_t index = rt_top_recorded(fiber);
+
+    /* A call that throws ends with no return value, and records none. */
+    if (index >= 0 && retval != NULL && EG(exception) == NULL) {
+        rt_type_note(fiber->session, (uint32_t) fiber->session->nodes[index].name,
+                     RIPHT_TRACE_TYPE_ARGUMENTS, retval);
+    }
+    rt_end(execute_data, retval);
+}
+
 /* Runs once per distinct function per request, which is why the match happens
  * here: a selected function pays the pattern scan once, and an unselected one
  * pays it once and is then free for the rest of the request. */
 static zend_observer_fcall_handlers rt_init(zend_execute_data *execute_data) {
     zend_observer_fcall_handlers declined = {NULL, NULL};
     zend_observer_fcall_handlers observed = {rt_begin, rt_end};
+    zend_observer_fcall_handlers typed = {rt_begin_typed, rt_end_typed};
     const zend_function *func;
     const zend_string *scope;
     const zend_string *method;
@@ -704,7 +883,7 @@ static zend_observer_fcall_handlers rt_init(zend_execute_data *execute_data) {
                               ZSTR_LEN(method))) {
         return declined;
     }
-    return observed;
+    return rt_capture_types ? typed : observed;
 }
 
 /* ---- lifecycle ----------------------------------------------------------- */
@@ -784,6 +963,7 @@ uint64_t ripht_tracer_session_begin_limited(uint32_t max_nodes) {
     session->name_slots = session->name_capacity;
     session->arena_capacity = session->name_capacity * RT_NAME_BYTES;
     session->started_ns = rt_now_ns();
+    session->started_unix_ns = rt_unix_now_ns();
     session->names = calloc(session->name_slots, sizeof(*session->names));
     session->name_table = calloc(session->name_capacity, sizeof(*session->name_table));
     session->name_arena = calloc(session->arena_capacity, 1);
@@ -792,6 +972,22 @@ uint64_t ripht_tracer_session_begin_limited(uint32_t max_nodes) {
         || session->name_arena == NULL || session->nodes == NULL) {
         rt_session_free(session);
         return 0;
+    }
+    if (rt_capture_types) {
+        session->type_kinds = calloc((size_t) session->name_capacity * RT_TYPE_SLOTS,
+                                     sizeof(*session->type_kinds));
+        session->type_classes = calloc(
+            (size_t) session->name_capacity * RT_TYPE_SLOTS * RT_TYPE_CLASSES,
+            sizeof(*session->type_classes));
+        session->class_slots = calloc(RT_CLASS_SLOTS, sizeof(*session->class_slots));
+        session->class_table = calloc(RT_CLASS_SLOTS, sizeof(*session->class_table));
+        session->class_arena = calloc((size_t) RT_CLASS_SLOTS * RT_CLASS_BYTES, 1);
+        if (session->type_kinds == NULL || session->type_classes == NULL
+            || session->class_slots == NULL || session->class_table == NULL
+            || session->class_arena == NULL) {
+            rt_session_free(session);
+            return 0;
+        }
     }
 
     if (!rt_fiber_bind(fiber, session)) {
@@ -882,6 +1078,39 @@ uint64_t ripht_tracer_session_dropped(uint64_t id) {
 uint64_t ripht_tracer_session_calls(uint64_t id) {
     rt_trace_session *session = rt_session_find(id);
     return session != NULL && session->finished ? session->calls : 0;
+}
+
+int32_t ripht_tracer_session_types(uint64_t id, const uint16_t **kinds,
+                                   const uint16_t **classes) {
+    rt_trace_session *session = rt_session_find(id);
+
+    *kinds = NULL;
+    *classes = NULL;
+    if (session == NULL || !session->finished || session->type_kinds == NULL) {
+        return 0;
+    }
+    *kinds = session->type_kinds;
+    *classes = session->type_classes;
+    return (int32_t) session->name_count;
+}
+
+int32_t ripht_tracer_session_classes(uint64_t id, const char **arena,
+                                     const ripht_trace_name **table) {
+    rt_trace_session *session = rt_session_find(id);
+
+    *arena = NULL;
+    *table = NULL;
+    if (session == NULL || !session->finished || session->class_table == NULL) {
+        return 0;
+    }
+    *arena = session->class_arena;
+    *table = session->class_table;
+    return (int32_t) session->class_count;
+}
+
+uint64_t ripht_tracer_session_started_unix_ns(uint64_t id) {
+    rt_trace_session *session = rt_session_find(id);
+    return session != NULL && session->finished ? session->started_unix_ns : 0;
 }
 
 uint64_t ripht_tracer_session_unbalanced(uint64_t id) {

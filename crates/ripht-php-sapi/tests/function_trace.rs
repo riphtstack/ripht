@@ -14,7 +14,7 @@ use std::sync::{Mutex, MutexGuard};
 use ripht_php_sapi::{
     AbortReason, CliRequest, Engine, ExecutionContext, ExecutionError,
     ExecutionHooks, FunctionTrace, MAX_TRACE_PATTERNS, ResponseHeader,
-    ResponseSink, SapiConfig, SinkResult, TraceError, TracePatterns,
+    ResponseSink, SapiConfig, SinkResult, TraceError, TracePatterns, ValueKind,
 };
 
 fn php_script_path(name: &str) -> PathBuf {
@@ -619,6 +619,67 @@ fn a_malformed_pattern_still_names_itself() {
     );
 }
 
+/// Type capture records each function's argument and return kinds once per
+/// function, folds variadic extras into the last kept position, names object
+/// classes, and leaves the returns of a function that always threw empty.
+fn captured_types_describe_each_selected_function() {
+    let _engine = engine();
+
+    let mut context = CliRequest::new()
+        .build(php_script_path("trace_types.php"))
+        .expect("failed to build CLI request");
+    context.trace_patterns = Some(
+        TracePatterns::new()
+            .include("Typed\\*")
+            .capture_types(true),
+    );
+    let mut result = Engine::execute(context).expect("typed request");
+    let trace = result
+        .take_trace()
+        .expect("trace");
+    let types = |name: &str| {
+        trace
+            .types()
+            .iter()
+            .find(|function| &*function.name == name)
+            .unwrap_or_else(|| {
+                panic!("{name} has a type profile: {:?}", trace.types())
+            })
+    };
+
+    let greet = types("Typed\\greet");
+    assert_eq!(greet.arguments.len(), 1);
+    assert_eq!(greet.arguments[0].kinds(), [ValueKind::String]);
+    assert_eq!(greet.returns.kinds(), [ValueKind::String]);
+
+    let total = types("Typed\\total");
+    assert_eq!(total.arguments.len(), 4);
+    assert_eq!(total.arguments[0].kinds(), [ValueKind::Object]);
+    assert_eq!(
+        total.arguments[0]
+            .classes()
+            .iter()
+            .map(|class| &**class)
+            .collect::<Vec<_>>(),
+        ["Typed\\Invoice"]
+    );
+    assert_eq!(total.arguments[1].kinds(), [ValueKind::Float]);
+    assert_eq!(total.arguments[2].kinds(), [ValueKind::Int]);
+    assert_eq!(total.arguments[3].kinds(), [ValueKind::Int]);
+    assert_eq!(total.returns.kinds(), [ValueKind::Int]);
+
+    let refuse = types("Typed\\refuse");
+    assert!(refuse.arguments.is_empty());
+    assert!(refuse.returns.is_empty(), "{:?}", refuse.returns);
+
+    assert!(
+        trace_fixture()
+            .types()
+            .is_empty(),
+        "capture is off again"
+    );
+}
+
 /// Builds the tracer fixture's request carrying its own selection.
 fn scoped_fixture(patterns: TracePatterns) -> ExecutionContext {
     let mut context = CliRequest::new()
@@ -949,12 +1010,16 @@ static ENGINE_CASES: &[support::Case] = &[
         "a_setting_made_during_a_scoped_request_waits_for_it",
         a_setting_made_during_a_scoped_request_waits_for_it,
     ),
+    (
+        "captured_types_describe_each_selected_function",
+        captured_types_describe_each_selected_function,
+    ),
 ];
 
 #[cfg(feature = "tracer-test-hooks")]
-const EXPECTED_ENGINE_CASES: usize = 21;
+const EXPECTED_ENGINE_CASES: usize = 22;
 #[cfg(not(feature = "tracer-test-hooks"))]
-const EXPECTED_ENGINE_CASES: usize = 20;
+const EXPECTED_ENGINE_CASES: usize = 21;
 
 #[test]
 fn function_trace_cases_run_in_order() {

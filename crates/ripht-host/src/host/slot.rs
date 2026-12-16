@@ -349,6 +349,8 @@ where
             observer,
             _permit: permit,
             deadline,
+            sampled,
+            trace,
         } = lease.job.payload;
         let Some(OwnedChild::Ready(current)) = child.as_mut() else {
             return self
@@ -370,6 +372,8 @@ where
                                 observer,
                                 _permit: permit,
                                 deadline,
+                                sampled,
+                                trace,
                             },
                         },
                     },
@@ -380,6 +384,7 @@ where
             .execute(
                 request_id,
                 &payload,
+                trace,
                 deadline,
                 cancelled,
                 RequestSinks {

@@ -11,9 +11,14 @@
   ends itself when the template exits.
 - `WorkerError::Template`: the template could not read the host's commands or
   report to it.
+- A request the host left out of its trace sample runs without a trace
+  session, and a traced request's `Trace` frame carries each call's start
+  offset and the trace's Unix start time.
+- A selection that captures types arms type capture, and the `Trace` frame
+  carries the profile.
 
 ### Changed
-- **Breaking:** worker protocol version 10. A bootstrap that fails sends
+- **Breaking:** worker protocol version 11. A bootstrap that fails sends
   `WorkerStartupFailed` with its error before `PhpWorker::serve` returns it.
 
 ## [0.4.0-beta.3] - 2026-12-13

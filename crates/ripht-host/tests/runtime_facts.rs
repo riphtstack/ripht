@@ -69,16 +69,12 @@ fn completed_request_is_owned_and_round_trips_without_authority() {
 fn request_trace_reuses_the_owned_php_trace() {
     let trace = RequestTrace::new(
         RequestId::new(9).expect("request id"),
-        PhpTrace {
-            names: vec!["App\\Controller::index".to_string()],
-            nodes: vec![PhpTraceNode {
-                parent: None,
-                name: 0,
-                elapsed_ns: 31,
-                depth: 0,
-            }],
-            dropped: 0,
-        },
+        PhpTrace::new(
+            vec!["App\\Controller::index".to_string()],
+            vec![PhpTraceNode::new(None, 0, 0, 4, 31)],
+            0,
+            1_765_000_000_000_000_000,
+        ),
     );
 
     let encoded = serde_json::to_vec(&trace).expect("serialize trace");

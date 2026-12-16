@@ -592,8 +592,11 @@ mod tests {
                 name: 0,
                 elapsed_ns: 1_000,
                 depth: 0,
+                started_ns: 0,
             }],
             dropped: 0,
+            started_unix_ns: 0,
+            types: Vec::new(),
         }
     }
 

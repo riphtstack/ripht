@@ -147,6 +147,32 @@ int32_t ripht_tracer_session_names(uint64_t id, const char **arena,
 uint64_t ripht_tracer_session_dropped(uint64_t id);
 uint64_t ripht_tracer_session_calls(uint64_t id);
 uint64_t ripht_tracer_session_unbalanced(uint64_t id);
+/* Unix time in nanoseconds when the session started, or zero when unknown. */
+uint64_t ripht_tracer_session_started_unix_ns(uint64_t id);
+
+/* Type capture: per interned function, one kind mask per argument position
+ * and one for the return, and up to RIPHT_TRACE_TYPE_CLASSES class names per
+ * position. A mask sets bit `1 << Z_TYPE` for each kind seen; positions past
+ * the last argument slot fold into it. */
+#define RIPHT_TRACE_TYPE_ARGUMENTS 8
+#define RIPHT_TRACE_TYPE_SLOTS (RIPHT_TRACE_TYPE_ARGUMENTS + 1)
+#define RIPHT_TRACE_TYPE_CLASSES 4
+/* Set on a position that saw more classes than it keeps. */
+#define RIPHT_TRACE_TYPE_OVERFLOWED 0x8000
+
+/* Arms type capture for sessions that begin after it, with the selection. */
+void ripht_tracer_set_capture_types(int enabled);
+
+/* Borrows a finished session's type profile, RIPHT_TRACE_TYPE_SLOTS entries
+ * per name in name-table order: kinds, and per entry RIPHT_TRACE_TYPE_CLASSES
+ * class-table indexes plus one, zero when unused. Returns the name count, or
+ * zero with null outputs when the session captured no types. */
+int32_t ripht_tracer_session_types(uint64_t id, const uint16_t **kinds,
+                                   const uint16_t **classes);
+
+/* Borrows a finished session's class names, as the name table does. */
+int32_t ripht_tracer_session_classes(uint64_t id, const char **arena,
+                                     const ripht_trace_name **table);
 
 /* The active session and logical Fiber are host correlation points. Both are
  * zero outside an active trace, so a host can bind its own request or task

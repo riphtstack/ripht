@@ -11,6 +11,14 @@
   the crate root and `ripht::tower`.
 - `AppServer::router` and `ServeBuilder::router_transform` add Rust routes
   and middleware before Ripht binds the listener and starts PHP workers.
+- `AppServer::traced_workers(n)` and `AppPool::traced_workers(n)` start only
+  `n` workers with the function tracer, and `trace_sample(TraceSample)`
+  chooses which requests they record (every request by default, one in `n`,
+  or a function of the request). Sampled requests prefer a traced worker and
+  the others an untraced one, and neither waits for its kind. Served traces
+  carry each call's start offset and the trace's Unix start time, and
+  `TracePatterns::capture_types(true)` on `App::trace` adds each function's
+  argument and return types.
 - `AppServer::process_model` and `ProcessModel`. Served workers fork from one
   process that started PHP once, by default on macOS and Linux, and share its
   OPcache: a worker that replaces another serves its first request from the

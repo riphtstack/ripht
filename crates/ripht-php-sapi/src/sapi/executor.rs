@@ -489,6 +489,7 @@ impl Executor {
         let script_cstr = ctx.path_as_cstring()?;
         let strings = ctx.take_request_strings()?;
 
+        let traces = options.traces();
         let Some((control, request_state)) = options.into_parts() else {
             return Err(ExecutionError::ControlAlreadyUsed);
         };
@@ -508,6 +509,9 @@ impl Executor {
             Self::setup_globals(&*ctx_ptr);
             let mut guard = RequestGuard::new(ctx_ptr);
             guard.trace_request(&trace_scope);
+            if !traces {
+                guard.skip_trace_session();
+            }
 
             #[cfg(feature = "tracing")]
             trace!("Starting PHP request");
@@ -1012,6 +1016,11 @@ impl RequestGuard {
                     ),
             );
         }
+    }
+
+    /// Leaves this request without a trace session.
+    fn skip_trace_session(&mut self) {
+        self.automatic_trace_node_limit = None;
     }
 
     /// Records that `php_request_startup` succeeded and begins the automatic

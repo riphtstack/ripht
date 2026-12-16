@@ -7,7 +7,7 @@ use std::time::Duration;
 use axum::Router;
 use ripht_host::{
     Acceptor, HostRouterConfig, ListenerSource, PhpBuild, PhpPool, ProcessModel, ServeResolver,
-    TransportAcceptor, WorkerCommand,
+    TraceSample, TransportAcceptor, WorkerCommand,
 };
 use ripht_php_worker::{PhpWorker, WorkerEngine, WorkerRuntimeIdentity};
 use serde::{Deserialize, Serialize};
@@ -102,6 +102,8 @@ struct PoolSettings {
     max_requests: Option<u32>,
     request_timeout: Option<Duration>,
     process_model: ProcessModel,
+    traced_workers: Option<u32>,
+    trace_sample: Option<TraceSample>,
 }
 
 impl App {
@@ -164,6 +166,25 @@ impl AppServer {
     /// PHP once, the default on macOS and Linux, or each started on its own.
     pub fn process_model(mut self, process_model: ProcessModel) -> Self {
         self.settings.process_model = process_model;
+        self
+    }
+
+    /// Starts only `count` of the workers with the function tracer, so the
+    /// rest pay nothing for it. Sampled requests prefer a traced worker and
+    /// the others an untraced one; neither waits for its kind. Needs a trace
+    /// selection ([`App::trace`] or `[serve.trace]` in `ripht.toml`) and a
+    /// count from one to the number of workers.
+    pub fn traced_workers(mut self, count: u32) -> Self {
+        self.settings.traced_workers = Some(count);
+        self
+    }
+
+    /// Chooses which requests traced workers record; every request unless
+    /// set. A sampled request that finds every traced worker busy runs
+    /// untraced rather than wait, and the server's snapshot counts it as
+    /// `trace_demoted`.
+    pub fn trace_sample(mut self, sample: TraceSample) -> Self {
+        self.settings.trace_sample = Some(sample);
         self
     }
 
@@ -262,8 +283,8 @@ impl AppServer {
 
         match self.source {
             WorkerSource::Linked => {
-                let mut server =
-                    linked_builder(&self.app, pool, trace_selection)?.listener(listener);
+                let mut server = linked_builder(&self.app, pool, trace_selection, &self.settings)?
+                    .listener(listener);
                 if let Some(transform) = self.router_transform {
                     server = server.router_transform(transform);
                 }
@@ -274,6 +295,13 @@ impl AppServer {
                 Ok(RunningServer::new(server))
             }
             WorkerSource::Build(build) => {
+                if self.settings.traced_workers.is_some() || self.settings.trace_sample.is_some() {
+                    return Err(ServeError::without_source(
+                        ServeErrorKind::Pool,
+                        "traced_workers and trace_sample apply to linked workers; a runtime bundle's workers all start traced.",
+                    )
+                    .into());
+                }
                 let runtime = RuntimeIdentity::new(
                     build.metadata().php_version(),
                     build.metadata().runtime_fingerprint(),
@@ -327,15 +355,36 @@ impl AppPool {
         self
     }
 
+    /// Starts only `count` of the workers with the function tracer, so the
+    /// rest pay nothing for it. Sampled requests prefer a traced worker and
+    /// the others an untraced one; neither waits for its kind. Needs a trace
+    /// selection ([`App::trace`] or `[serve.trace]` in `ripht.toml`) and a
+    /// count from one to the number of workers.
+    pub fn traced_workers(mut self, count: u32) -> Self {
+        self.settings.traced_workers = Some(count);
+        self
+    }
+
+    /// Chooses which requests traced workers record; every request unless
+    /// set. A sampled request that finds every traced worker busy runs
+    /// untraced rather than wait, and the server's snapshot counts it as
+    /// `trace_demoted`.
+    pub fn trace_sample(mut self, sample: TraceSample) -> Self {
+        self.settings.trace_sample = Some(sample);
+        self
+    }
+
     /// Starts PHP workers without binding a socket.
     pub async fn start(self) -> Result<PhpPool> {
         require_linked_parent()?;
         let pool = self.settings.pool(&self.app)?;
         let trace_selection = trace_selection(&self.app)?;
-        Ok(linked_builder(&self.app, pool, trace_selection)?
-            .start_pool()
-            .await
-            .map_err(linked_start_error)?)
+        Ok(
+            linked_builder(&self.app, pool, trace_selection, &self.settings)?
+                .start_pool()
+                .await
+                .map_err(linked_start_error)?,
+        )
     }
 }
 
@@ -352,10 +401,10 @@ fn trace_selection(app: &App) -> Result<Option<TraceSelection>> {
     Ok(match &app.trace {
         Some(patterns) => {
             patterns.validate()?;
-            Some(TraceSelection::new(
-                patterns.includes().to_vec(),
-                patterns.excludes().to_vec(),
-            ))
+            Some(
+                TraceSelection::new(patterns.includes().to_vec(), patterns.excludes().to_vec())
+                    .capture_types(patterns.captures_types()),
+            )
         }
         None => app.config.as_ref().and_then(|config| {
             if config.trace_includes().is_empty() && config.trace_excludes().is_empty() {
@@ -377,6 +426,7 @@ fn linked_builder(
     app: &App,
     pool: PoolConfig,
     trace_selection: Option<TraceSelection>,
+    settings: &PoolSettings,
 ) -> Result<LinkedBuilder> {
     let config = project_resolver_config(app.config.as_ref(), app.web())?;
     let resolver = ServeResolver::new(app.root(), &config).map_err(ServeError::resolver)?;
@@ -415,8 +465,16 @@ fn linked_builder(
         .into());
     }
     let fingerprint = linked_fingerprint(app, registered.as_ref());
-    let worker = linked_command(trace_selection.is_some(), &fingerprint)?;
-    let commands = vec![worker; super::worker_count(pool.workers())?];
+    let count = super::worker_count(pool.workers())?;
+    let commands = match settings.traced_workers {
+        None => vec![linked_command(trace_selection.is_some(), &fingerprint)?; count],
+        Some(traced) => {
+            let traced = traced_worker_count(traced, count, trace_selection.is_some())?;
+            let mut commands = vec![linked_command(false, &fingerprint)?; count - traced];
+            commands.extend(vec![linked_command(true, &fingerprint)?; traced]);
+            commands
+        }
+    };
     let mut server: LinkedBuilder = ripht_host::ServerBuilder::unbound(
         pool,
         commands,
@@ -428,6 +486,12 @@ fn linked_builder(
                 .expect("default body limit is nonzero"),
         ),
     );
+    if let Some(sample) = settings.trace_sample.clone() {
+        if trace_selection.is_none() {
+            return Err(no_trace_selection("trace_sample"));
+        }
+        server = server.trace_sample(sample);
+    }
     if let Some(selection) = trace_selection {
         server = server.trace_selection(selection);
     }
@@ -461,6 +525,32 @@ impl PoolSettings {
             ServeError::with_source(ServeErrorKind::Pool, error.to_string(), error).into()
         })
     }
+}
+
+/// How many of `workers` start traced, checked against the pool and the
+/// app's trace selection.
+fn traced_worker_count(traced: u32, workers: usize, selected: bool) -> Result<usize> {
+    if !selected {
+        return Err(no_trace_selection("traced_workers"));
+    }
+    match usize::try_from(traced) {
+        Ok(traced) if (1..=workers).contains(&traced) => Ok(traced),
+        _ => Err(ServeError::without_source(
+            ServeErrorKind::Pool,
+            format!("traced_workers must be from 1 to the worker count ({workers}), not {traced}"),
+        )
+        .into()),
+    }
+}
+
+fn no_trace_selection(setting: &str) -> crate::Error {
+    ServeError::without_source(
+        ServeErrorKind::Pool,
+        format!(
+            "{setting} needs a trace selection: call App::trace, or set [serve.trace] in ripht.toml"
+        ),
+    )
+    .into()
 }
 
 fn nonzero(name: &str, value: u32) -> Result<super::NonZeroU32> {

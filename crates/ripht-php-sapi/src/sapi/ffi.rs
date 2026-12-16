@@ -656,6 +656,12 @@ pub unsafe fn zend_string_init_rust(s: &[u8]) -> *mut zend_string {
 /// different fixes: one names a pattern the author must correct, the other
 /// names a ceiling the author must work within. The pattern was accepted.
 pub const RIPHT_TRACE_PATTERN_ADDED: c_int = 1;
+/// Mirrors `RIPHT_TRACE_TYPE_ARGUMENTS` in `ripht_tracer.h`.
+pub const RIPHT_TRACE_TYPE_ARGUMENTS: usize = 8;
+/// Mirrors `RIPHT_TRACE_TYPE_CLASSES` in `ripht_tracer.h`.
+pub const RIPHT_TRACE_TYPE_CLASSES: usize = 4;
+/// Mirrors `RIPHT_TRACE_TYPE_OVERFLOWED` in `ripht_tracer.h`.
+pub const RIPHT_TRACE_TYPE_OVERFLOWED: u16 = 0x8000;
 /// The list already holds [`crate::MAX_TRACE_PATTERNS`].
 pub const RIPHT_TRACE_PATTERN_FULL: c_int = 2;
 
@@ -911,6 +917,18 @@ unsafe extern "C" {
     pub fn ripht_tracer_session_dropped(id: u64) -> u64;
     pub fn ripht_tracer_session_calls(id: u64) -> u64;
     pub fn ripht_tracer_session_unbalanced(id: u64) -> u64;
+    pub fn ripht_tracer_session_started_unix_ns(id: u64) -> u64;
+    pub fn ripht_tracer_set_capture_types(enabled: c_int);
+    pub fn ripht_tracer_session_types(
+        id: u64,
+        kinds: *mut *const u16,
+        classes: *mut *const u16,
+    ) -> i32;
+    pub fn ripht_tracer_session_classes(
+        id: u64,
+        arena: *mut *const c_char,
+        table: *mut *const ripht_trace_name,
+    ) -> i32;
 
     pub fn ripht_tracer_active_session() -> u64;
     pub fn ripht_tracer_active_fiber() -> u32;

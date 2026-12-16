@@ -31,6 +31,6 @@ pub(crate) use report::ExecutionReportParts;
 pub use result::ExecutionResult;
 pub use sink::{AbortReason, ResponseSink, SinkResult};
 pub use trace::{
-    FunctionTrace, MAX_TRACE_NODES, MAX_TRACE_PATTERNS, TraceContext,
-    TraceError, TraceNode, TracePatterns,
+    FunctionTrace, FunctionTypes, MAX_TRACE_NODES, MAX_TRACE_PATTERNS,
+    TraceContext, TraceError, TraceNode, TracePatterns, TypeSet, ValueKind,
 };

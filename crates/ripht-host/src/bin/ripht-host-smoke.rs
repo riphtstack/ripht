@@ -475,8 +475,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         name: 0,
                         elapsed_ns: 4_200,
                         depth: 0,
+                        started_ns: 0,
                     }],
                     dropped: 0,
+                    started_unix_ns: 0,
+                    types: Vec::new(),
                 },
             )?;
             write_frame(

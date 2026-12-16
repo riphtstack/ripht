@@ -582,7 +582,7 @@ fn apply_trace_selection(selection: TraceSelection) -> Result<(), ripht_php_sapi
         return Engine::clear_trace_patterns();
     }
 
-    let mut patterns = TracePatterns::new();
+    let mut patterns = TracePatterns::new().capture_types(selection.capture_types);
     for pattern in selection.include {
         patterns = patterns.include(pattern);
     }

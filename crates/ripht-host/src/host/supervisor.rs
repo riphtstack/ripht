@@ -41,6 +41,7 @@ use crate::runtime::{
     ChildWorker, FailedSpawnChild, RuntimeError, WorkerCommand, WorkerTraceConfigurator,
 };
 use crate::status::{HostSnapshotOrigin, HostSnapshotPublication};
+use crate::traced_slots::TracedSlots;
 #[cfg(test)]
 use crate::worker_memory::WorkerMemoryProbe;
 use crate::worker_memory::{
@@ -345,6 +346,7 @@ struct SupervisorRuntime<I, P> {
     completed_shutdown: Option<ShutdownCompletion>,
     abandoned_request_ids: Vec<u64>,
     trace_configuration: Option<TraceConfiguration>,
+    traced_slots: TracedSlots,
     admission_open: bool,
     maintenance_open: bool,
     control_open: bool,
@@ -509,6 +511,7 @@ where
             .keys()
             .map(|slot_id| (*slot_id, tokio::time::Instant::now()))
             .collect::<BTreeMap<_, _>>();
+        let traced_slots = TracedSlots::new(&self.commands);
         let mut runtime = SupervisorRuntime {
             config: self.config,
             pool: self.pool,
@@ -547,6 +550,7 @@ where
             completed_shutdown: None,
             abandoned_request_ids: Vec::new(),
             trace_configuration: None,
+            traced_slots,
             admission_open: true,
             maintenance_open: true,
             control_open: true,
@@ -777,6 +781,7 @@ where
                     WorkerState::Idle | WorkerState::Leased | WorkerState::Draining
                 )
             })
+            .filter(|status| self.traced_slots.receives_selection(status.slot_id))
             .filter_map(|status| {
                 NonZeroU32::new(status.pid?).map(|pid| {
                     (
@@ -940,6 +945,7 @@ where
             &self.stopping,
             &mut self.pending_spawns,
             self.trace_configuration.as_ref(),
+            &self.traced_slots,
         );
         self.observe_worker_memory().await;
         schedule(
@@ -947,6 +953,7 @@ where
             &self.slots,
             &mut self.active_cancellations,
             &mut self.idle_since,
+            &self.traced_slots,
         )
         .await;
         recycle_expired_idle(
@@ -1353,6 +1360,7 @@ where
         } = &event
             && let Some(configuration) = self.trace_configuration.as_ref()
             && *trace_generation != Some(configuration.generation)
+            && self.traced_slots.receives_selection(identity.slot_id())
         {
             let synchronized = async {
                 let bytes = configuration.encoded_for(*identity)?;
@@ -2460,6 +2468,7 @@ fn flush_pending_spawns<P>(
     stopping: &Stopping,
     pending: &mut BTreeMap<u32, SpawnIntent>,
     trace_configuration: Option<&TraceConfiguration>,
+    traced_slots: &TracedSlots,
 ) {
     let attempts = pending.values().copied().collect::<Vec<_>>();
     for intent in attempts {
@@ -2474,7 +2483,9 @@ fn flush_pending_spawns<P>(
         };
         match slot.try_send(SlotCommand::Spawn {
             intent,
-            trace_configuration: trace_configuration.cloned(),
+            trace_configuration: trace_configuration
+                .filter(|_| traced_slots.receives_selection(slot_id))
+                .cloned(),
         }) {
             Ok(()) => {
                 if let Some(pending) = pending.get_mut(&slot_id)
@@ -2520,12 +2531,21 @@ async fn schedule<P: Serialize + Send + Sync + 'static>(
     slots: &BTreeMap<u32, mpsc::Sender<SlotCommand<P>>>,
     active_cancellations: &mut BTreeMap<u32, watch::Sender<bool>>,
     idle_since: &mut BTreeMap<u32, tokio::time::Instant>,
+    traced_slots: &TracedSlots,
 ) {
-    let idle_slots = pool.idle_slots().collect::<Vec<_>>();
-    for slot_id in idle_slots {
-        let Ok(Some(lease)) = pool.lease_next(slot_id) else {
+    let mut idle_slots = traced_slots.idle(pool.idle_slots());
+    while let Some(sampled) = pool.queued_front().map(|job| job.payload.sampled) {
+        let Some(slot_id) = idle_slots.take(sampled) else {
             break;
         };
+        let Ok(Some(mut lease)) = pool.lease_next(slot_id) else {
+            break;
+        };
+        let demoted = traced_slots.demotes(slot_id, sampled);
+        if demoted {
+            pool.count_trace_demoted();
+        }
+        lease.job.payload.trace = sampled && !demoted;
         let cancellation = lease.job.payload.cancel_tx.clone();
 
         active_cancellations.insert(slot_id, cancellation);
@@ -2834,6 +2854,7 @@ fn host_snapshot<P>(
         pool.queued(),
         background_failures,
     )
+    .with_trace_demoted(pool.trace_demoted())
 }
 
 #[cfg(test)]

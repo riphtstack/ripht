@@ -40,7 +40,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::io::ReaderStream;
 
 use crate::access::{AccessObserver, ObservedBody};
-use crate::host::OwnedDispatch;
+use crate::host::{DispatchOrigin, OwnedDispatch};
 use crate::runtime::NoDelayTcpListener;
 use crate::{
     AdmissionError, HostSnapshot, PhpPlan, RequestRoute, RouterDecline, RuntimeAdapter,
@@ -574,6 +574,7 @@ where
                     headers: parts.headers.clone(),
                     request_uri: plan.request_uri.clone(),
                 });
+            let sampled = state.runtime.samples(&parts);
             let dynamic = DynamicRequest {
                 plan,
                 method,
@@ -594,8 +595,10 @@ where
                     reservation,
                     dynamic,
                     (state.adapter_factory)(),
-                    true,
-                    Some(observer.clone()),
+                    DispatchOrigin::Http {
+                        observer: observer.clone(),
+                        sampled,
+                    },
                 )
                 .await
                 .map_err(|error| {

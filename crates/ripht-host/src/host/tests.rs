@@ -13,6 +13,7 @@ use super::{
     reserve_admission,
 };
 use crate::status::{HostSnapshotOrigin, HostSnapshotPublication};
+use crate::traced_slots::TraceSample;
 use crate::{
     HostSnapshot, ResolverConfig, RuntimeError, ServeResolver, ShutdownPhase, ShutdownRequest,
     WorkerState, WorkerStatus, fact_channel,
@@ -247,6 +248,7 @@ async fn encoded_request_size_is_rejected_before_queue_or_worker_use() {
         background_failures,
         maintenance,
         request_ids: AtomicU64::new(0),
+        trace_sample: TraceSample::default(),
         _init: Arc::new(()),
     };
 

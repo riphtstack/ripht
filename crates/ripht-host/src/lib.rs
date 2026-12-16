@@ -133,6 +133,8 @@ mod server;
 pub mod service_endpoint;
 #[cfg(feature = "http")]
 mod status;
+#[cfg(feature = "http")]
+mod traced_slots;
 #[cfg(feature = "watch")]
 pub mod watch;
 #[cfg(feature = "http")]
@@ -206,6 +208,8 @@ pub use ripht_php_protocol::{
     WorkerRuntimeIdentity, WorkerRuntimeIdentityError,
 };
 #[cfg(feature = "http")]
+pub use ripht_php_protocol::{TraceFunctionTypes, TraceTypeSet, TraceValueKind};
+#[cfg(feature = "http")]
 pub use ripht_runtime_manifest::{
     ArtifactReference, ArtifactReferenceError, BuiltExtension, BuiltExtensions, ExtensionArtifact,
     ExtensionInputs, ExtensionNameError, ExtensionOrigin, ExtensionPreset,
@@ -223,6 +227,8 @@ pub use status::{
     HostSnapshot, HostSnapshotChange, HostSnapshotCursor, HostSnapshotState,
     HostSnapshotUnavailable,
 };
+#[cfg(feature = "http")]
+pub use traced_slots::TraceSample;
 
 /// Compiles every README code block as a doctest so the published
 /// quick-start can never drift from the real API. `no_run` blocks

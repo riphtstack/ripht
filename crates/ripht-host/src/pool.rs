@@ -262,6 +262,7 @@ pub struct WorkerPool<T> {
     queue: VecDeque<Job<T>>,
     slots: Vec<WorkerSlot>,
     control: HostControl,
+    trace_demoted: u64,
 }
 
 impl<T> WorkerPool<T> {
@@ -322,6 +323,7 @@ impl<T> WorkerPool<T> {
             queue: VecDeque::new(),
             slots,
             control: HostControl::running(0),
+            trace_demoted: 0,
         }
     }
 
@@ -936,6 +938,21 @@ impl<T> WorkerPool<T> {
     /// Returns the current number of admitted, unleased jobs.
     pub fn queued(&self) -> usize {
         self.queue.len()
+    }
+
+    /// The oldest admitted job, which the next lease takes.
+    pub(crate) fn queued_front(&self) -> Option<&Job<T>> {
+        self.queue.front()
+    }
+
+    /// Counts a sampled request that ran on an untraced worker.
+    pub(crate) fn count_trace_demoted(&mut self) {
+        self.trace_demoted = self.trace_demoted.saturating_add(1);
+    }
+
+    /// Sampled requests that ran on an untraced worker.
+    pub(crate) fn trace_demoted(&self) -> u64 {
+        self.trace_demoted
     }
 
     pub(crate) fn idle_slots(&self) -> impl Iterator<Item = u32> + '_ {

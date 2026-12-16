@@ -57,6 +57,8 @@ pub struct TraceSelection {
     pub include: Vec<String>,
     /// Patterns overriding `include`.
     pub exclude: Vec<String>,
+    /// Whether traces record argument and return types.
+    pub capture_types: bool,
 }
 
 #[derive(Debug)]
@@ -68,6 +70,7 @@ pub struct WorkerExecution<T> {
     control: Arc<ExecutionControl>,
     mailbox: Arc<Mailbox>,
     host_port: Option<HostPort>,
+    trace: bool,
 }
 
 /// Proof that one exact worker request completed synchronous PHP cleanup.
@@ -133,7 +136,9 @@ impl<T> WorkerExecution<T> {
     /// When a host writer was attached, the options carry the request's
     /// [`HostPort`] as request state, and the request releases it when it ends.
     pub fn into_payload_and_options(self) -> (T, ExecutionOptions) {
-        let options = ExecutionOptions::default().control(self.control);
+        let options = ExecutionOptions::default()
+            .control(self.control)
+            .trace_session(self.trace);
         let options = match self.host_port {
             Some(port) => options.request_state(Arc::new(port)),
             None => options,
@@ -303,6 +308,7 @@ fn apply_frame<T>(
             request_id,
             identity,
             deadline_remaining_ns,
+            trace,
             payload,
         } => {
             let control = request_control(deadline_remaining_ns)?;
@@ -332,6 +338,7 @@ fn apply_frame<T>(
                     control,
                     mailbox,
                     host_port: None,
+                    trace,
                 }))
                 .map_err(|_| WorkerInputError::ExecutionReceiverClosed)
         }
@@ -339,6 +346,7 @@ fn apply_frame<T>(
             generation,
             include,
             exclude,
+            capture_types,
             ..
         } => {
             let mut registry = lock_registry(registry)?;
@@ -356,6 +364,7 @@ fn apply_frame<T>(
                     generation,
                     include,
                     exclude,
+                    capture_types,
                 });
             }
             Ok(())
@@ -890,6 +899,7 @@ mod tests {
             identity: worker,
             include: vec![include.to_string()],
             exclude: Vec::new(),
+            capture_types: false,
         };
         let barrier = |writer: &mut UnixStream, request_id: u64| {
             write_frame(

@@ -175,6 +175,12 @@ unsafe fn write_trace_table(
     // SAFETY: the caller holds the engine.
     unsafe { ffi::ripht_tracer_clear_patterns() };
     validation?;
+    // SAFETY: as above.
+    unsafe {
+        ffi::ripht_tracer_set_capture_types(c_int::from(
+            patterns.captures_types(),
+        ));
+    }
 
     // SAFETY: each `CString` outlives its call; the shim parses into its own
     // storage and retains no pointer.

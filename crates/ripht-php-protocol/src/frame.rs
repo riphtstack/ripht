@@ -128,7 +128,7 @@ use serde::{Deserialize, Serialize};
 use crate::host_request::{HostDecision, HostRequestKind};
 
 /// Current framed worker protocol version.
-pub const PROTOCOL_VERSION: u32 = 10;
+pub const PROTOCOL_VERSION: u32 = 11;
 /// Maximum encoded frame size accepted by the transport.
 pub const DEFAULT_FRAME_LIMIT: usize = 128 * 1024 * 1024;
 /// Maximum encoded host-to-worker trace configuration.
@@ -141,7 +141,7 @@ pub const DEFAULT_RESPONSE_BUFFER_LIMIT: usize = DEFAULT_FRAME_LIMIT;
 /// Environment variable naming a process as a Ripht worker.
 pub const WORKER_ENV: &str = "RIPHT_WORKER";
 /// Versioned value carried by [`WORKER_ENV`].
-pub const WORKER_TOKEN: &str = "worker-v10";
+pub const WORKER_TOKEN: &str = "worker-v11";
 /// Private environment switch requesting worker trace-observer registration.
 pub const WORKER_TRACE_ENV: &str = "RIPHT_WORKER_FUNCTION_TRACING";
 /// Exact value carried by [`WORKER_TRACE_ENV`] when tracing is armed.
@@ -727,6 +727,9 @@ pub enum WorkerInputFrame<T> {
         identity: WorkerIdentity,
         /// Remaining host deadline reconstructed on the worker clock.
         deadline_remaining_ns: Option<u64>,
+        /// Whether a worker that traces records this request. False for a
+        /// request the host's sampling left out.
+        trace: bool,
         /// Host-defined execution payload.
         payload: T,
     },
@@ -745,6 +748,8 @@ pub enum WorkerInputFrame<T> {
         include: Vec<String>,
         /// Patterns overriding `include`.
         exclude: Vec<String>,
+        /// Whether traces record argument and return types.
+        capture_types: bool,
     },
     /// Applies an out-of-band action to the active request.
     Control {
@@ -788,8 +793,18 @@ impl<T> WorkerInputFrame<T> {
             request_id,
             identity,
             deadline_remaining_ns,
+            trace: true,
             payload,
         }
+    }
+
+    /// Marks a request frame as one the worker records no trace for.
+    #[must_use]
+    pub fn untraced(mut self) -> Self {
+        if let Self::Request { trace, .. } = &mut self {
+            *trace = false;
+        }
+        self
     }
 
     /// Creates a control frame for one active request.
@@ -1009,6 +1024,53 @@ pub struct WireTraceNode {
     pub elapsed_ns: u64,
     /// Distance from a root, counting only recorded frames.
     pub depth: u32,
+    /// Offset of the call's start from the trace's start.
+    pub started_ns: u64,
+}
+
+/// What one traced function was called with and returned.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct TraceFunctionTypes {
+    /// Index into the frame's `names`.
+    pub name: u32,
+    /// One set per argument position, up to the last position any call passed.
+    pub arguments: Vec<TraceTypeSet>,
+    /// What the function returned; empty when every call threw.
+    pub returns: TraceTypeSet,
+}
+
+/// The kinds of value seen at one argument position or as a return value.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+pub struct TraceTypeSet {
+    /// Kinds seen, each once.
+    pub kinds: Vec<TraceValueKind>,
+    /// Classes of the objects seen, in the order first seen.
+    pub classes: Vec<String>,
+    /// Whether more classes were seen than a position keeps.
+    pub overflowed: bool,
+}
+
+/// A kind of PHP value.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum TraceValueKind {
+    /// `null`.
+    Null,
+    /// `true` or `false`.
+    Bool,
+    /// An integer.
+    Int,
+    /// A float.
+    Float,
+    /// A string.
+    String,
+    /// An array.
+    Array,
+    /// An object.
+    Object,
+    /// A resource.
+    Resource,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -1069,6 +1131,12 @@ pub enum WorkerResponseFrame {
         /// Calls the tracer could not record, plus any trimmed to fit
         /// the worker's trace-node bound. Zero means the tree is complete.
         dropped: u64,
+        /// Unix time in nanoseconds the nodes' `started_ns` count from; zero
+        /// when the worker's wall clock was unavailable.
+        started_unix_ns: u64,
+        /// Argument and return types per function, when the selection
+        /// captures them.
+        types: Vec<TraceFunctionTypes>,
     },
     /// Starts an HTTP response.
     Head {
@@ -1466,6 +1534,8 @@ mod trace_frame_tests {
             names,
             nodes,
             dropped,
+            started_unix_ns: 1_765_000_000_000_000_000,
+            types: Vec::new(),
         }
     }
 
@@ -1479,18 +1549,21 @@ mod trace_frame_tests {
                     name: 0,
                     elapsed_ns: 900,
                     depth: 0,
+                    started_ns: 0,
                 },
                 WireTraceNode {
                     parent: Some(0),
                     name: 1,
                     elapsed_ns: 400,
                     depth: 1,
+                    started_ns: 100,
                 },
                 WireTraceNode {
                     parent: Some(0),
                     name: 1,
                     elapsed_ns: 100,
                     depth: 1,
+                    started_ns: 600,
                 },
             ],
             vec![
@@ -1511,6 +1584,7 @@ mod trace_frame_tests {
             names,
             nodes,
             dropped,
+            started_unix_ns,
             ..
         } = decoded
         else {
@@ -1528,13 +1602,66 @@ mod trace_frame_tests {
             "siblings share one name entry"
         );
         assert_eq!(nodes[1].parent, Some(0));
+        assert_eq!(
+            nodes.iter().map(|node| node.started_ns).collect::<Vec<_>>(),
+            [0, 100, 600]
+        );
+        assert_eq!(started_unix_ns, 1_765_000_000_000_000_000);
+    }
+
+    #[test]
+    fn a_type_profile_round_trips_with_its_trace() {
+        let WorkerResponseFrame::Trace {
+            names,
+            nodes,
+            dropped,
+            ..
+        } = frame(Vec::new(), vec!["App\\total".to_string()], 0)
+        else {
+            unreachable!("frame builds a trace");
+        };
+        let types = vec![TraceFunctionTypes {
+            name: 0,
+            arguments: vec![TraceTypeSet {
+                kinds: vec![TraceValueKind::Object],
+                classes: vec!["App\\Invoice".to_string()],
+                overflowed: false,
+            }],
+            returns: TraceTypeSet {
+                kinds: vec![TraceValueKind::Int, TraceValueKind::Null],
+                ..TraceTypeSet::default()
+            },
+        }];
+        let original = WorkerResponseFrame::Trace {
+            request_id: 9,
+            identity: identity(),
+            names,
+            nodes,
+            dropped,
+            started_unix_ns: 0,
+            types: types.clone(),
+        };
+
+        let encoded = serde_json::to_vec(&original).expect("encode");
+        let WorkerResponseFrame::Trace { types: decoded, .. } =
+            serde_json::from_slice(&encoded).expect("decode")
+        else {
+            panic!("decoded to the wrong variant");
+        };
+
+        assert_eq!(decoded, types);
+        assert!(
+            String::from_utf8(encoded)
+                .expect("utf8")
+                .contains(r#""kinds":["int","null"]"#)
+        );
     }
 
     /// Deduplication is the point: a repeated name costs one table entry, not
     /// one copy per node.
     #[test]
     fn the_name_table_is_shared_across_nodes() {
-        const NAME: &str = "Illuminate\\Database\\Query\\Builder::where";
+        const NAME: &str = "App\\Persistence\\Query\\Builder::where";
 
         let shared = frame(
             (0..1_000)
@@ -1543,6 +1670,7 @@ mod trace_frame_tests {
                     name: 0,
                     elapsed_ns: 1,
                     depth: 1,
+                    started_ns: 0,
                 })
                 .collect(),
             vec![NAME.to_string()],
@@ -1569,6 +1697,7 @@ mod trace_frame_tests {
                     name: index,
                     elapsed_ns: 1,
                     depth: 1,
+                    started_ns: 0,
                 })
                 .collect(),
             (0..1_000).map(|_| NAME.to_string()).collect(),
@@ -1592,6 +1721,7 @@ mod trace_frame_tests {
             identity: identity(),
             include: vec!["App\\*".to_string()],
             exclude: Vec::new(),
+            capture_types: false,
         };
 
         assert_eq!(configure.request_id(), None);
@@ -1715,8 +1845,8 @@ mod tests {
 
     #[test]
     fn the_version_and_the_worker_token_move_together() {
-        assert_eq!(PROTOCOL_VERSION, 10);
-        assert_eq!(WORKER_TOKEN, "worker-v10");
+        assert_eq!(PROTOCOL_VERSION, 11);
+        assert_eq!(WORKER_TOKEN, "worker-v11");
         assert_eq!(WORKER_TOKEN, format!("worker-v{PROTOCOL_VERSION}"));
     }
 
@@ -1725,7 +1855,7 @@ mod tests {
         assert!(matches!(
             validate_ready(&ready(6, "")),
             Err(ProtocolError::Version {
-                expected: 10,
+                expected: PROTOCOL_VERSION,
                 actual: 6,
             })
         ));
@@ -1753,7 +1883,7 @@ mod tests {
         assert!(matches!(
             validate_ready(&decoded),
             Err(ProtocolError::Version {
-                expected: 10,
+                expected: PROTOCOL_VERSION,
                 actual: 6,
             })
         ));
@@ -1837,7 +1967,7 @@ mod tests {
         assert_eq!(
             serde_json::to_value(ready(PROTOCOL_VERSION, "a@1")).expect("encode ready"),
             serde_json::json!({
-                "protocol": 10,
+                "protocol": 11,
                 "identity": {"slot_id": 1, "generation": 3, "pid": 42},
                 "runtime": {
                     "fingerprint": "sha256:test",
@@ -1939,6 +2069,7 @@ mod tests {
                 identity,
                 include: Vec::new(),
                 exclude: Vec::new(),
+                capture_types: false,
             },
             WorkerInputFrame::control(9, identity, WorkerControlAction::HostAbort),
             WorkerInputFrame::host_reply(9, identity, 1, HostDecision::Accepted),

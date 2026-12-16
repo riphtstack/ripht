@@ -220,6 +220,7 @@ pub struct ExecutionOptions {
     deadline: Option<Instant>,
     control: Option<Arc<ExecutionControl>>,
     state: RequestState,
+    untraced: bool,
 }
 
 impl ExecutionOptions {
@@ -266,6 +267,19 @@ impl ExecutionOptions {
     ) -> Self {
         self.state.insert(state);
         self
+    }
+
+    /// Whether this request starts the engine's automatic trace session; on
+    /// by default. A host that samples its requests passes `false` for one it
+    /// leaves out, so the engine records nothing for it even when tracing is
+    /// on.
+    pub fn trace_session(mut self, trace: bool) -> Self {
+        self.untraced = !trace;
+        self
+    }
+
+    pub(crate) fn traces(&self) -> bool {
+        !self.untraced
     }
 
     pub(crate) fn into_parts(

@@ -276,3 +276,9 @@ name = "app_acceptor"
 path = "tests/app_acceptor.rs"
 harness = false
 required-features = ["serve"]
+
+[[test]]
+name = "traced_pool"
+path = "tests/traced_pool.rs"
+harness = false
+required-features = ["serve"]

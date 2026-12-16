@@ -3,10 +3,10 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use ripht_php_protocol::{
     DEFAULT_FRAME_LIMIT, HOST_REQUEST_FRAME_LIMIT, HostRequestKind, ProtocolError, ShutdownRelay,
-    WireTraceNode, WorkerAbortReason, WorkerExecutionMessage, WorkerExecutionReport,
-    WorkerIdentity, WorkerMessageLevel, WorkerResponseFrame, encode_frame_with_limit,
-    validate_worker_body_frame_size_with_limit, worker_body_frame_chunk_capacity_with_limit,
-    write_frame,
+    TraceFunctionTypes, TraceTypeSet, TraceValueKind, WireTraceNode, WorkerAbortReason,
+    WorkerExecutionMessage, WorkerExecutionReport, WorkerIdentity, WorkerMessageLevel,
+    WorkerResponseFrame, encode_frame_with_limit, validate_worker_body_frame_size_with_limit,
+    worker_body_frame_chunk_capacity_with_limit, write_frame,
 };
 use ripht_php_sapi::{
     AbortReason, ExecutionMessage, ExecutionReport, ResponseHeader, ResponseSink, SinkResult,
@@ -190,7 +190,10 @@ where
 
         // Ordered before `RequestDone`, so a host that renders the tree has
         // already finished with the response itself.
-        if let Some((names, nodes, dropped)) = trace.as_ref().and_then(worker_trace) {
+        if let Some(trace) = trace.as_ref()
+            && let Some((mut names, nodes)) = worker_trace(trace)
+        {
+            let types = worker_types(trace, &mut names);
             emit(
                 &self.shared,
                 &WorkerResponseFrame::Trace {
@@ -198,7 +201,9 @@ where
                     identity: self.shared.identity,
                     names,
                     nodes,
-                    dropped,
+                    dropped: trace.dropped(),
+                    started_unix_ns: trace.started_unix_ns(),
+                    types,
                 },
             )?;
         }
@@ -706,7 +711,7 @@ fn worker_report(report: ExecutionReport) -> Result<WorkerExecutionReport, Worke
 /// complete in-process and truncated on the wire.
 pub(crate) fn worker_trace(
     trace: &ripht_php_sapi::FunctionTrace,
-) -> Option<(Vec<String>, Vec<WireTraceNode>, u64)> {
+) -> Option<(Vec<String>, Vec<WireTraceNode>)> {
     if trace.nodes().is_empty() {
         return None;
     }
@@ -717,7 +722,8 @@ pub(crate) fn worker_trace(
         .nodes()
         .iter()
         .zip(&indices)
-        .map(|(node, name)| {
+        .enumerate()
+        .map(|(index, (node, name))| {
             // A parent always precedes its child, so every parent index fits
             // in `u32` given the engine's own node cap. Asserted rather than
             // filtered: a filter here would silently turn a node into a root,
@@ -732,6 +738,7 @@ pub(crate) fn worker_trace(
                 name: *name,
                 elapsed_ns: node.elapsed_ns,
                 depth: node.depth,
+                started_ns: trace.started_ns(index).unwrap_or_default(),
             }
         })
         .collect();
@@ -739,8 +746,59 @@ pub(crate) fn worker_trace(
     Some((
         names.into_iter().map(|name| name.to_string()).collect(),
         nodes,
-        trace.dropped(),
     ))
+}
+
+/// Projects a trace's type profile, naming each function by its index in
+/// `names` and adding the names no recorded node used.
+fn worker_types(
+    trace: &ripht_php_sapi::FunctionTrace,
+    names: &mut Vec<String>,
+) -> Vec<TraceFunctionTypes> {
+    let mut indexes: std::collections::HashMap<String, usize> = names
+        .iter()
+        .enumerate()
+        .map(|(index, name)| (name.clone(), index))
+        .collect();
+    trace
+        .types()
+        .iter()
+        .map(|function| {
+            let name = *indexes.entry(function.name.to_string()).or_insert_with(|| {
+                names.push(function.name.to_string());
+                names.len() - 1
+            });
+            TraceFunctionTypes {
+                name: u32::try_from(name).unwrap_or(u32::MAX),
+                arguments: function.arguments.iter().map(wire_type_set).collect(),
+                returns: wire_type_set(&function.returns),
+            }
+        })
+        .collect()
+}
+
+fn wire_type_set(set: &ripht_php_sapi::TypeSet) -> TraceTypeSet {
+    use ripht_php_sapi::ValueKind;
+
+    TraceTypeSet {
+        kinds: set
+            .kinds()
+            .iter()
+            .filter_map(|kind| match kind {
+                ValueKind::Null => Some(TraceValueKind::Null),
+                ValueKind::Bool => Some(TraceValueKind::Bool),
+                ValueKind::Int => Some(TraceValueKind::Int),
+                ValueKind::Float => Some(TraceValueKind::Float),
+                ValueKind::String => Some(TraceValueKind::String),
+                ValueKind::Array => Some(TraceValueKind::Array),
+                ValueKind::Object => Some(TraceValueKind::Object),
+                ValueKind::Resource => Some(TraceValueKind::Resource),
+                _ => None,
+            })
+            .collect(),
+        classes: set.classes().iter().map(ToString::to_string).collect(),
+        overflowed: set.overflowed(),
+    }
 }
 
 fn duration_ns(duration: std::time::Duration) -> u64 {
@@ -1386,14 +1444,17 @@ mod tests {
                 name: 0,
                 elapsed_ns: u64::MAX,
                 depth: 1,
+                started_ns: u64::MAX,
             })
             .collect();
         let frame = WorkerResponseFrame::Trace {
             request_id: 9,
             identity: identity(),
-            names: vec!["Illuminate\\Database\\Query\\Builder::where".to_string()],
+            names: vec!["App\\Query\\Builder::where".to_string()],
             nodes,
             dropped: u64::MAX,
+            started_unix_ns: u64::MAX,
+            types: Vec::new(),
         };
         let length = serde_json::to_vec(&frame)
             .expect("encoded trace frame")

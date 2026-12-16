@@ -19,6 +19,7 @@ use crate::runtime::{
     RuntimeError, WorkerCommand, WorkerRequestControl, encode_trace_configuration,
 };
 use crate::status::{HostSnapshotOrigin, HostSnapshotPublication, latest_snapshot, snapshot_after};
+use crate::traced_slots::TraceSample;
 use crate::{
     ControlSnapshot, FactPublisher, FactSubscriber, HOST_FACT_CAPACITY, HostSnapshot,
     HostSnapshotChange, HostSnapshotCursor, HostSnapshotUnavailable, PoolConfig, RequestId,
@@ -26,7 +27,7 @@ use crate::{
     fact_channel,
 };
 use ripht_php_protocol::{
-    DEFAULT_FRAME_LIMIT, ProtocolError, WorkerIdentity, WorkerResponseFrame,
+    DEFAULT_FRAME_LIMIT, ProtocolError, TraceFunctionTypes, WorkerIdentity, WorkerResponseFrame,
     validate_worker_request_size_with_limit,
 };
 
@@ -94,6 +95,7 @@ pub struct PhpExecutionMessage {
 
 /// One observed call in a request's function-call tree.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
 pub struct PhpTraceNode {
     /// Index of the nearest recorded ancestor, or `None` at a root.
     pub parent: Option<u32>,
@@ -103,6 +105,29 @@ pub struct PhpTraceNode {
     pub elapsed_ns: u64,
     /// Distance from a root, counting only recorded frames.
     pub depth: u32,
+    /// Offset of the call's start from [`PhpTrace::started_unix_ns`].
+    pub started_ns: u64,
+}
+
+impl PhpTraceNode {
+    /// A call starting `started_ns` after its trace began and lasting
+    /// `elapsed_ns`, under `parent`.
+    #[must_use]
+    pub fn new(
+        parent: Option<u32>,
+        name: u32,
+        depth: u32,
+        started_ns: u64,
+        elapsed_ns: u64,
+    ) -> Self {
+        Self {
+            parent,
+            name,
+            elapsed_ns,
+            depth,
+            started_ns,
+        }
+    }
 }
 
 /// A request's function-call tree, as the worker recorded it.
@@ -111,6 +136,7 @@ pub struct PhpTraceNode {
 /// request can produce tens of thousands of calls across a few hundred distinct
 /// functions.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
 pub struct PhpTrace {
     /// Distinct function names.
     pub names: Vec<String>,
@@ -118,6 +144,12 @@ pub struct PhpTrace {
     pub nodes: Vec<PhpTraceNode>,
     /// Calls the worker could not record or had to trim. Zero means complete.
     pub dropped: u64,
+    /// Unix time in nanoseconds the nodes' `started_ns` count from; zero when
+    /// the worker's wall clock was unavailable.
+    pub started_unix_ns: u64,
+    /// Argument and return types per function, when the selection captured
+    /// them (`TraceSelection::capture_types`).
+    pub types: Vec<TraceFunctionTypes>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -128,12 +160,31 @@ pub struct PhpTrace {
 pub struct TraceSelection {
     include: Vec<String>,
     exclude: Vec<String>,
+    capture_types: bool,
 }
 
 impl TraceSelection {
     /// Creates a selection from ordered include and exclude patterns.
     pub fn new(include: Vec<String>, exclude: Vec<String>) -> Self {
-        Self { include, exclude }
+        Self {
+            include,
+            exclude,
+            capture_types: false,
+        }
+    }
+
+    /// Records argument and return types in each trace, in
+    /// [`PhpTrace::types`].
+    #[must_use]
+    pub fn capture_types(mut self, capture: bool) -> Self {
+        self.capture_types = capture;
+        self
+    }
+
+    /// Whether traces record argument and return types.
+    #[must_use]
+    pub fn captures_types(&self) -> bool {
+        self.capture_types
     }
 
     /// Patterns selecting functions to observe.
@@ -185,11 +236,37 @@ impl TraceConfiguration {
             identity,
             self.selection.includes(),
             self.selection.excludes(),
+            self.selection.captures_types(),
         )
     }
 }
 
 impl PhpTrace {
+    /// A trace that began at `started_unix_ns`, with `dropped` calls it could
+    /// not record.
+    #[must_use]
+    pub fn new(
+        names: Vec<String>,
+        nodes: Vec<PhpTraceNode>,
+        dropped: u64,
+        started_unix_ns: u64,
+    ) -> Self {
+        Self {
+            names,
+            nodes,
+            dropped,
+            started_unix_ns,
+            types: Vec::new(),
+        }
+    }
+
+    /// The trace with its functions' argument and return types.
+    #[must_use]
+    pub fn with_types(mut self, types: Vec<TraceFunctionTypes>) -> Self {
+        self.types = types;
+        self
+    }
+
     /// The name of a node, or `"<unknown>"` if its index is out of range.
     #[must_use]
     pub fn name_of(&self, node: &PhpTraceNode) -> &str {
@@ -313,20 +390,27 @@ impl PhpResponseEvent {
                 names,
                 nodes,
                 dropped,
+                started_unix_ns,
+                types,
                 ..
             } => Self::Trace {
                 trace: PhpTrace {
                     names: names.clone(),
                     nodes: nodes
                         .iter()
-                        .map(|node| PhpTraceNode {
-                            parent: node.parent,
-                            name: node.name,
-                            elapsed_ns: node.elapsed_ns,
-                            depth: node.depth,
+                        .map(|node| {
+                            PhpTraceNode::new(
+                                node.parent,
+                                node.name,
+                                node.depth,
+                                node.started_ns,
+                                node.elapsed_ns,
+                            )
                         })
                         .collect(),
                     dropped: *dropped,
+                    started_unix_ns: *started_unix_ns,
+                    types: types.clone(),
                 },
             },
             WorkerResponseFrame::RequestDone {
@@ -501,6 +585,7 @@ pub struct HostRuntime<I, P> {
     background_failures: BackgroundFailures,
     maintenance: MaintenanceWake,
     request_ids: AtomicU64,
+    trace_sample: TraceSample,
     _init: Arc<I>,
 }
 
@@ -814,6 +899,7 @@ where
                 background_failures,
                 maintenance,
                 request_ids: AtomicU64::new(0),
+                trace_sample: TraceSample::default(),
                 _init: init,
             },
             startup_facts,
@@ -882,6 +968,15 @@ where
         self.server_control.set_trace_selection(selection).await
     }
 
+    /// Replaces which requests traced workers record; every request until set.
+    pub(crate) fn set_trace_sample(&mut self, sample: TraceSample) {
+        self.trace_sample = sample;
+    }
+
+    pub(crate) fn samples(&self, request: &http::request::Parts) -> bool {
+        self.trace_sample.samples(request)
+    }
+
     pub(crate) fn next_request_id(&self) -> Result<RequestId, RuntimeError> {
         next_request_id(&self.request_ids)
     }
@@ -915,7 +1010,13 @@ where
         Adapter: RuntimeAdapter<Request, Payload = P> + Send,
     {
         let mut dispatch = self
-            .begin_dispatch_reserved(request_id, reservation, request, adapter, false, None)
+            .begin_dispatch_reserved(
+                request_id,
+                reservation,
+                request,
+                adapter,
+                DispatchOrigin::Direct,
+            )
             .await?;
         while let Some(frame) = dispatch.next_frame().await {
             if let Err(operation) = dispatch.emit(&frame) {
@@ -932,12 +1033,15 @@ where
         reservation: AdmissionReservation,
         request: Request,
         mut adapter: Adapter,
-        require_control: bool,
-        observer: Option<AccessObserver>,
+        origin: DispatchOrigin,
     ) -> Result<OwnedDispatch<Request, Adapter>, RuntimeError>
     where
         Adapter: RuntimeAdapter<Request, Payload = P> + Send,
     {
+        let (require_control, observer, sampled) = match origin {
+            DispatchOrigin::Direct => (false, None, true),
+            DispatchOrigin::Http { observer, sampled } => (true, Some(observer), sampled),
+        };
         let payload = adapter.project(request)?;
         validate_payload_size(&payload, self.frame_limit)?;
         let (frames_tx, frames_rx) = mpsc::channel(1);
@@ -964,6 +1068,8 @@ where
                 observer: ObserverLease::new(observer.clone()),
                 _permit: reservation.permit,
                 deadline: reservation.deadline,
+                sampled,
+                trace: sampled,
             },
             admitted: admitted_tx,
         };
@@ -1462,6 +1568,24 @@ struct Work<P> {
     observer: ObserverLease,
     _permit: AdmissionPermit,
     deadline: tokio::time::Instant,
+    /// Whether the host's sampling picked this request for a trace.
+    sampled: bool,
+    /// Whether the worker records this request's trace; set when the
+    /// request is leased, from `sampled` and the slot's kind.
+    trace: bool,
+}
+
+/// Where a dispatched request came from.
+pub(crate) enum DispatchOrigin {
+    /// A direct [`HostRuntime::dispatch`]: worker control only when the
+    /// adapter asks for it, no access record, and always sampled.
+    Direct,
+    /// The HTTP layer: worker control, its access record, and its sampling
+    /// decision.
+    Http {
+        observer: AccessObserver,
+        sampled: bool,
+    },
 }
 
 struct AdmissionCommand<P> {

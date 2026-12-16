@@ -27,11 +27,28 @@
   replaced as crashed workers, and the next fork starts a new template.
   `ProcessModel::Exec` starts each worker as its own process.
   `PoolConfigError::ForkUnsupported` refuses `Fork` off Unix.
+- `PhpTraceNode::started_ns` and `PhpTrace::started_unix_ns` place a served
+  trace's calls in time: each node's start is an offset from the trace's
+  start, and `started_unix_ns` is the Unix time that start was read at.
+  `PhpTrace::new` and `PhpTraceNode::new` build them.
+- `TraceSample` and `ServerBuilder::trace_sample` choose which requests a
+  traced worker records: every request (the default), one in `n`, or those a
+  function of the request picks, such as a sampled `traceparent`. In a pool
+  where some worker commands trace and some don't, a sampled request prefers a
+  traced worker and an unsampled one an untraced worker, and either takes the
+  other kind rather than wait; the trace selection goes only to traced
+  workers. `HostSnapshot::trace_demoted` counts sampled requests that ran on an
+  untraced worker and so recorded no trace.
+- `TraceSelection::capture_types` asks traced workers for each function's
+  argument and return types, delivered in `PhpTrace::types`;
+  `TraceFunctionTypes`, `TraceTypeSet` and `TraceValueKind` are re-exported.
 
 ### Changed
 - Plain TCP listeners accept HTTP/2 with prior knowledge as well as HTTP/1.1.
 - `ServerBuilder::router_transform` runs before bind and worker startup. Its
   PHP fallback becomes available when the worker pool starts.
+- **Breaking:** `PhpTrace` and `PhpTraceNode` are `#[non_exhaustive]`; build
+  them with `PhpTrace::new` and `PhpTraceNode::new`.
 - **Breaking:** `PoolConfig` defaults to `ProcessModel::Fork` on Unix and
   `ProcessModel::Exec` on Windows. A worker that implements the protocol
   itself, rather than through `ripht_php_worker::PhpWorker`, needs `Exec` or
