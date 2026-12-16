@@ -5,6 +5,11 @@
 # .github/prefix-run-id names, once that run is shown to have built this
 # checkout's staging inputs with the dependencies this checkout resolves, and
 # extracts it into $RUNNER_TEMP/artifact.
+#
+# A commit in .github/prefix-staging-reviewed holds staging-input changes a
+# reviewer found to leave every prefix as the run built it: the staging inputs
+# are compared from that commit instead of the run's. Empty the file when
+# pinning a newer run.
 set -euo pipefail
 
 platform=$1
@@ -31,8 +36,18 @@ staging_inputs=(
   "crates/ripht-runtime-manifest/src/**"
   "crates/ripht-runtime-manifest/Cargo.toml"
 )
-if ! git diff --quiet "$head_sha" HEAD -- "${staging_inputs[@]}"; then
-  echo "PHP prefix run $run_id built $head_sha; its staging inputs have changed since. Name a newer run in .github/prefix-run-id."
+since=$head_sha
+reviewed=$(tr -d '[:space:]' < .github/prefix-staging-reviewed)
+if [ -n "$reviewed" ]; then
+  if ! git merge-base --is-ancestor "$head_sha" "$reviewed" 2> /dev/null ||
+    ! git merge-base --is-ancestor "$reviewed" HEAD 2> /dev/null; then
+    echo ".github/prefix-staging-reviewed names $reviewed, which is not a commit between PHP prefix run $run_id's $head_sha and this checkout. Empty it, or name a commit on this branch."
+    exit 1
+  fi
+  since=$reviewed
+fi
+if ! git diff --quiet "$since" HEAD -- "${staging_inputs[@]}"; then
+  echo "PHP prefix run $run_id built $head_sha; its staging inputs have changed since ${reviewed:-then}. Name a newer run in .github/prefix-run-id."
   exit 1
 fi
 
