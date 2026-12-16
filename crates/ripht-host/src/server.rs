@@ -1,20 +1,31 @@
 //! Generic HTTP listener and worker-pool composition.
 
+use std::convert::Infallible;
 use std::error::Error;
 use std::fmt;
 use std::future::Future;
 use std::marker::PhantomData;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::{Arc, OnceLock};
+use std::task::{Context, Poll};
 
-use axum::Router;
+use axum::{
+    Router,
+    extract::Request,
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    routing::get_service,
+};
 use serde::Serialize;
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{AbortHandle, JoinError, JoinHandle};
+use tower::Service;
 
 use crate::host::{ListenerStopReason, startup_cancelled};
-use crate::mount::validate_mounts;
+use crate::mount::{panic_message, validate_mounts};
+use crate::php_service::{PhpPool, drop_shutdown};
 use crate::{
     DynamicRequest, FactSubscriber, HostRouterConfig, HostRuntime, RouteMount, RouteMountError,
     RuntimeAdapter, RuntimeError, ServeResolver, ServerControl, ShutdownOutcome, ShutdownRequest,
@@ -22,6 +33,41 @@ use crate::{
 };
 
 type RouterTransform = Box<dyn FnOnce(Router) -> Router + Send + 'static>;
+
+#[derive(Clone, Default)]
+struct LatePhp(Arc<OnceLock<Router>>);
+
+impl Service<Request> for LatePhp {
+    type Response = Response;
+    type Error = Infallible;
+    type Future = <Router as Service<Request>>::Future;
+
+    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, request: Request) -> Self::Future {
+        match self.0.get() {
+            Some(router) => router.clone().call(request),
+            None => Router::new()
+                .fallback(|| async { StatusCode::SERVICE_UNAVAILABLE.into_response() })
+                .call(request),
+        }
+    }
+}
+
+struct StartedRouter<I, P> {
+    runtime: Arc<HostRuntime<I, P>>,
+    router: Router,
+    startup_facts: FactSubscriber,
+}
+
+fn nest_mounts(router: Router, mounts: Vec<RouteMount>) -> Router {
+    mounts.into_iter().fold(router, |router, mount| {
+        let (prefix, mounted) = mount.into_parts();
+        router.nest(prefix.as_str(), mounted)
+    })
+}
 
 #[derive(Clone)]
 struct ListenerAuthority {
@@ -72,7 +118,7 @@ where
 /// Complete generic configuration for one PHP HTTP server.
 #[must_use]
 pub struct ServerBuilder<I, F, A> {
-    address: SocketAddr,
+    address: Option<SocketAddr>,
     pool: crate::PoolConfig,
     commands: Vec<WorkerCommand>,
     init: I,
@@ -103,8 +149,20 @@ where
         adapter_factory: F,
         router: HostRouterConfig,
     ) -> Self {
+        Self::unbound(pool, commands, init, resolver, adapter_factory, router).bind(address)
+    }
+
+    /// Creates a builder for a PHP pool that the caller's HTTP server drives.
+    pub fn unbound(
+        pool: crate::PoolConfig,
+        commands: Vec<WorkerCommand>,
+        init: I,
+        resolver: ServeResolver,
+        adapter_factory: F,
+        router: HostRouterConfig,
+    ) -> Self {
         Self {
-            address,
+            address: None,
             pool,
             commands,
             init,
@@ -116,6 +174,12 @@ where
             router_transform: None,
             _adapter: PhantomData,
         }
+    }
+
+    /// Sets the address the server binds before starting workers.
+    pub fn bind(mut self, address: SocketAddr) -> Self {
+        self.address = Some(address);
+        self
     }
 
     /// Selects function traces before the listener accepts traffic.
@@ -144,10 +208,9 @@ where
     /// Applies an advanced Axum router transformation before serving.
     ///
     /// Only one transformation is kept; a later call replaces an earlier one.
-    /// It runs after the host router is built and every [`mount`](Self::mount)
-    /// is applied, and after workers start, so a panic inside it is not
-    /// converted into a typed error and does not reap those workers. Prefer
-    /// [`mount`](Self::mount) to add routes.
+    /// It receives the PHP fallback, configured status route, and mounted
+    /// routes before the listener binds or workers start. A panic returns
+    /// [`ServeError::RouterTransform`] when unwinding is enabled.
     pub fn router_transform<R>(mut self, transform: R) -> Self
     where
         R: FnOnce(Router) -> Router + Send + 'static,
@@ -196,72 +259,23 @@ where
     }
 
     async fn start_inner(
-        self,
-        mut cancellation: Option<watch::Receiver<bool>>,
+        mut self,
+        cancellation: Option<watch::Receiver<bool>>,
     ) -> Result<RunningServer, ServeError> {
-        validate_mounts(&self.mounts, self.router.status_path()).map_err(ServeError::RouteMount)?;
-
-        let listener =
-            TcpListener::bind(self.address)
-                .await
-                .map_err(|source| ServeError::Bind {
-                    address: self.address,
-                    source,
-                })?;
-        let local_address = listener.local_addr().map_err(|source| ServeError::Bind {
-            address: self.address,
-            source,
-        })?;
-        let (runtime, startup_facts) = HostRuntime::start_with_facts_inner(
-            self.pool,
-            self.commands,
-            self.init,
-            self.resolver,
-            cancellation.clone(),
-        )
-        .await
-        .map_err(ServeError::Runtime)?;
-        let runtime = Arc::new(runtime);
+        let prepared = self.prepare_router()?;
+        let address = self.address.ok_or(ServeError::AddressRequired)?;
+        let listener = TcpListener::bind(address)
+            .await
+            .map_err(|source| ServeError::Bind { address, source })?;
+        let local_address = listener
+            .local_addr()
+            .map_err(|source| ServeError::Bind { address, source })?;
+        let StartedRouter {
+            runtime,
+            router,
+            startup_facts,
+        } = self.start_router(prepared, cancellation).await?;
         let control = runtime.control();
-
-        let configured = tokio::select! {
-            biased;
-            () = startup_cancelled(cancellation.as_mut()) => Err(RuntimeError::StartupInterrupted),
-            result = async {
-                if let Some(selection) = self.trace_selection {
-                    control.set_trace_selection(selection).await?;
-                }
-                Ok(())
-            } => result,
-        };
-        if let Err(operation) = configured {
-            let reason = match operation {
-                RuntimeError::StartupInterrupted => "server startup interrupted",
-                _ => "trace selection failed during startup",
-            };
-            let cleanup = control
-                .shutdown(ShutdownRequest::forced(Some(reason.to_owned())))
-                .await;
-
-            return match cleanup {
-                Ok(_) => Err(ServeError::Runtime(operation)),
-                Err(cleanup) => Err(ServeError::Cleanup {
-                    operation: Box::new(ServeError::Runtime(operation)),
-                    cleanup,
-                }),
-            };
-        }
-
-        let router = host_router(Arc::clone(&runtime), self.adapter_factory, self.router);
-        let router = self.mounts.into_iter().fold(router, |router, mount| {
-            let (prefix, mounted) = mount.into_parts();
-
-            router.nest(prefix.as_str(), mounted)
-        });
-        let router = match self.router_transform {
-            Some(transform) => transform(router),
-            None => router,
-        };
         let (listener_stop, listener_stopped) = oneshot::channel();
         let (supervisor_stop, supervisor_stopped) = oneshot::channel();
         control.attach_listener_stop(listener_stop, supervisor_stop);
@@ -272,17 +286,10 @@ where
             })
             .await
         });
-        let (drop_cleanup, mut drop_cleanup_requested) = mpsc::unbounded_channel();
-        let drop_cleanup_control = control.clone();
-        tokio::spawn(async move {
-            if drop_cleanup_requested.recv().await.is_some() {
-                let _ = drop_cleanup_control
-                    .shutdown(ShutdownRequest::forced(Some(
-                        "running server dropped after lifecycle task failure".to_string(),
-                    )))
-                    .await;
-            }
-        });
+        let drop_cleanup = drop_shutdown(
+            &control,
+            "running server dropped after lifecycle task failure",
+        );
         let task_listener_authority = listener_authority.clone();
         let task = tokio::spawn(async move {
             let mut listener_task = listener_task;
@@ -333,6 +340,105 @@ where
             listener_authority,
             drop_cleanup: Some(drop_cleanup),
             task: Some(task),
+        })
+    }
+    /// Starts a PHP worker pool without binding an HTTP listener.
+    ///
+    /// The caller owns HTTP acceptance and requests pool shutdown when it
+    /// stops accepting requests.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed route, worker startup, or trace-delivery failure.
+    pub async fn start_pool(mut self) -> Result<PhpPool, ServeError> {
+        let prepared = self.prepare_router()?;
+        let StartedRouter {
+            runtime,
+            router,
+            startup_facts,
+        } = self.start_router(prepared, None).await?;
+        Ok(PhpPool::new(runtime.control(), router, startup_facts))
+    }
+
+    fn prepare_router(&mut self) -> Result<Option<(Router, LatePhp)>, ServeError> {
+        validate_mounts(&self.mounts, self.router.status_path()).map_err(ServeError::RouteMount)?;
+
+        let Some(transform) = self.router_transform.take() else {
+            return Ok(None);
+        };
+        let late = LatePhp::default();
+        let mut router = Router::new().fallback_service(late.clone());
+        if let Some(path) = self.router.status_path() {
+            router = router.route(path, get_service(late.clone()));
+        }
+        let router = nest_mounts(router, std::mem::take(&mut self.mounts));
+        let transformed =
+            catch_unwind(AssertUnwindSafe(|| transform(router))).map_err(|panic| {
+                ServeError::RouterTransform {
+                    message: panic_message(panic),
+                }
+            })?;
+        Ok(Some((transformed, late)))
+    }
+
+    async fn start_router(
+        self,
+        prepared: Option<(Router, LatePhp)>,
+        mut cancellation: Option<watch::Receiver<bool>>,
+    ) -> Result<StartedRouter<I, A::Payload>, ServeError> {
+        let (runtime, startup_facts) = HostRuntime::start_with_facts_inner(
+            self.pool,
+            self.commands,
+            self.init,
+            self.resolver,
+            cancellation.clone(),
+        )
+        .await
+        .map_err(ServeError::Runtime)?;
+        let runtime = Arc::new(runtime);
+        let control = runtime.control();
+
+        let configured = tokio::select! {
+            biased;
+            () = startup_cancelled(cancellation.as_mut()) => Err(RuntimeError::StartupInterrupted),
+            result = async {
+                if let Some(selection) = self.trace_selection {
+                    control.set_trace_selection(selection).await?;
+                }
+                Ok(())
+            } => result,
+        };
+        if let Err(operation) = configured {
+            let reason = match operation {
+                RuntimeError::StartupInterrupted => "server startup interrupted",
+                _ => "trace selection failed during startup",
+            };
+            let cleanup = control
+                .shutdown(ShutdownRequest::forced(Some(reason.to_owned())))
+                .await;
+
+            return match cleanup {
+                Ok(_) => Err(ServeError::Runtime(operation)),
+                Err(cleanup) => Err(ServeError::Cleanup {
+                    operation: Box::new(ServeError::Runtime(operation)),
+                    cleanup,
+                }),
+            };
+        }
+
+        let router = host_router(Arc::clone(&runtime), self.adapter_factory, self.router);
+        let router = match prepared {
+            Some((outer, late)) => {
+                let initialized = late.0.set(router);
+                debug_assert!(initialized.is_ok(), "PHP fallback initialized twice");
+                outer
+            }
+            None => nest_mounts(router, self.mounts),
+        };
+        Ok(StartedRouter {
+            runtime,
+            router,
+            startup_facts,
         })
     }
 }
@@ -494,6 +600,13 @@ async fn finish_stopped_host(
 pub enum ServeError {
     /// The route mounts were refused before anything was bound or started.
     RouteMount(RouteMountError),
+    /// The axum router transformation panicked before the listener bound.
+    RouterTransform {
+        /// Panic text.
+        message: String,
+    },
+    /// The unbound builder was started as a server instead of a pool.
+    AddressRequired,
     /// The listener address could not be bound or inspected.
     Bind {
         /// Requested listener address.
@@ -522,6 +635,12 @@ impl fmt::Display for ServeError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::RouteMount(error) => write!(formatter, "route mounts refused: {error}"),
+            Self::RouterTransform { message } => {
+                write!(formatter, "router transform failed: {message}")
+            }
+            Self::AddressRequired => formatter.write_str(
+                "a server needs a listener address; use start_pool for a caller-owned listener",
+            ),
             Self::Bind { address, source } => {
                 write!(formatter, "binding listener {address}: {source}")
             }
@@ -544,7 +663,7 @@ impl Error for ServeError {
             Self::Runtime(error) | Self::Listener(error) => Some(error),
             Self::Cleanup { operation, .. } => Some(operation),
             Self::ListenerTask(error) => Some(error),
-            Self::ListenerStopped => None,
+            Self::AddressRequired | Self::RouterTransform { .. } | Self::ListenerStopped => None,
         }
     }
 }

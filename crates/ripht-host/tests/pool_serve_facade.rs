@@ -170,6 +170,32 @@ async fn binding_failure_does_not_start_workers() {
 }
 
 #[tokio::test]
+async fn router_transform_panics_before_binding_or_starting_workers() {
+    let temp = TempDir::new().expect("tempdir");
+    let marker = temp.path().join("pids");
+    let occupied = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("occupied listener");
+    let result = ServerBuilder::new(
+        occupied.local_addr().expect("occupied address"),
+        config(),
+        vec![command(&marker)],
+        init(),
+        resolver(&temp),
+        || TestAdapter,
+        router(),
+    )
+    .router_transform(|router| router.merge(Router::new().fallback(|| async { "other" })))
+    .start()
+    .await;
+    assert!(
+        matches!(result, Err(ServeError::RouterTransform { ref message })
+        if message.contains("fallback"))
+    );
+    assert!(marker_pids(&marker).is_empty());
+}
+
+#[tokio::test]
 async fn cancelled_startup_reaps_ready_and_booting_workers_before_returning() {
     let temp = TempDir::new().expect("tempdir");
     let marker = temp.path().join("pids");
@@ -680,12 +706,20 @@ async fn mounted_routes_are_served_and_visible_to_the_router_transform() {
         init(),
         resolver(&temp),
         || TestAdapter,
-        router(),
+        router().status_route("/status").expect("status path"),
     )
     .router_transform(move |router| {
         *observed_in_transform.lock().expect("observed router") = Some(router.clone());
 
-        router
+        router.layer(axum::middleware::from_fn(
+            |request, next: axum::middleware::Next| async move {
+                let mut response = next.run(request).await;
+                response
+                    .headers_mut()
+                    .insert("x-transformed", "true".parse().unwrap());
+                response
+            },
+        ))
     })
     .mount(mount("/alpha", "from alpha"))
     .mount(mount("/beta", "from beta"))
@@ -708,6 +742,24 @@ async fn mounted_routes_are_served_and_visible_to_the_router_transform() {
         .expect("observed router")
         .take()
         .expect("the transform ran");
+    for (method, expected) in [
+        ("GET", StatusCode::OK),
+        ("HEAD", StatusCode::OK),
+        ("POST", StatusCode::METHOD_NOT_ALLOWED),
+    ] {
+        let response = transformed
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri("/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected);
+    }
     let response = transformed
         .oneshot(
             Request::builder()
@@ -722,6 +774,15 @@ async fn mounted_routes_are_served_and_visible_to_the_router_transform() {
         .expect("response body");
 
     assert_eq!(body.as_ref(), b"from alpha");
+
+    let mut php = tokio::net::TcpStream::connect(address).await.unwrap();
+    php.write_all(b"GET /application HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut response = String::new();
+    php.read_to_string(&mut response).await.unwrap();
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert!(response.contains("x-transformed: true"), "{response}");
 
     let outcome = server
         .shutdown(ShutdownRequest::forced(Some("test".to_string())))

@@ -23,7 +23,9 @@ use crate::extension::fingerprint::{self, LinkedNatives};
 mod app_server;
 
 pub use app_server::dispatch_with;
-pub use app_server::{AppServer, ListenAddress, WorkerSource, dispatch};
+pub use app_server::{AppPool, AppServer, ListenAddress, WorkerSource, dispatch};
+
+type RouterTransform = Box<dyn FnOnce(axum::Router) -> axum::Router + Send + 'static>;
 
 const DEFAULT_BODY_LIMIT: usize = 128 * 1024 * 1024;
 
@@ -73,6 +75,7 @@ pub struct ServeBuilder {
     pool: PoolConfig,
     resolver: Option<ResolverConfig>,
     router: HostRouterConfig,
+    router_transform: Option<RouterTransform>,
     trace_selection: Option<TraceSelection>,
     function_tracing: bool,
     mounts: Vec<RouteMount>,
@@ -99,6 +102,7 @@ impl ServeBuilder {
             router: HostRouterConfig::new(
                 NonZeroUsize::new(DEFAULT_BODY_LIMIT).expect("default body limit is nonzero"),
             ),
+            router_transform: None,
             trace_selection: None,
             function_tracing: true,
             mounts: Vec::new(),
@@ -166,6 +170,18 @@ impl ServeBuilder {
     #[must_use]
     pub fn router(mut self, router: HostRouterConfig) -> Self {
         self.router = router;
+        self
+    }
+
+    /// Applies a transformation to the HTTP router before binding.
+    ///
+    /// Only the last transformation is used.
+    #[must_use]
+    pub fn router_transform(
+        mut self,
+        transform: impl FnOnce(axum::Router) -> axum::Router + Send + 'static,
+    ) -> Self {
+        self.router_transform = Some(Box::new(transform));
         self
     }
 
@@ -905,6 +921,7 @@ where
             pool,
             resolver,
             router,
+            router_transform,
             trace_selection,
             function_tracing,
             mounts,
@@ -963,6 +980,9 @@ where
 
         for mount in mounts {
             server = server.mount(mount);
+        }
+        if let Some(transform) = router_transform {
+            server = server.router_transform(transform);
         }
 
         match cancellation {

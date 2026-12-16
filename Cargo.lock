@@ -1848,6 +1848,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "tower",
  "windows-sys 0.61.2",
 ]
 

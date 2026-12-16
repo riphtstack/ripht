@@ -423,7 +423,7 @@ fn check_nesting(mounts: &[RouteMount]) -> Result<(), RouteMountError> {
     Ok(())
 }
 
-fn panic_message(payload: Box<dyn Any + Send>) -> String {
+pub(crate) fn panic_message(payload: Box<dyn Any + Send>) -> String {
     let payload = match payload.downcast::<String>() {
         Ok(message) => return *message,
         Err(payload) => payload,

@@ -3,6 +3,12 @@
 ## [0.4.0-beta.4] - Unreleased
 
 ### Added
+- `ServerBuilder::unbound`, `bind`, and `start_pool` configure workers for a
+  caller-owned listener. `PhpPool` provides lifecycle control and
+  `PhpService::fallback_for` handles unmatched HTTP paths and methods.
+- `Connection` carries TCP peer and local addresses and TLS through Axum
+  connect info. `ServeError::AddressRequired` reports a missing listener and
+  `ServeError::RouterTransform` reports a failure composing routes.
 - `PhpBuild::check_link_plan_schema` reads only a build's metadata and link
   plan, and reports a build another Ripht staged.
 - `PhpBuildError::UnsupportedLinkPlanSchema { path, php_version, found }`, with
@@ -21,6 +27,8 @@
   `PoolConfigError::ForkUnsupported` refuses `Fork` off Unix.
 
 ### Changed
+- `ServerBuilder::router_transform` runs before bind and worker startup. Its
+  PHP fallback becomes available when the worker pool starts.
 - **Breaking:** `PoolConfig` defaults to `ProcessModel::Fork` on Unix and
   `ProcessModel::Exec` on Windows. A worker that implements the protocol
   itself, rather than through `ripht_php_worker::PhpWorker`, needs `Exec` or

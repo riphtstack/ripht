@@ -84,6 +84,7 @@ libc.workspace = true
 ripht-build.workspace = true
 
 [dev-dependencies]
+tower.workspace = true
 sha2.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
@@ -258,5 +259,11 @@ required-features = ["serve", "native-functions"]
 [[test]]
 name = "linked_server"
 path = "tests/linked_server.rs"
+harness = false
+required-features = ["serve"]
+
+[[test]]
+name = "app_pool"
+path = "tests/app_pool.rs"
 harness = false
 required-features = ["serve"]

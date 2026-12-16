@@ -3,6 +3,12 @@
 ## [0.4.0-beta.4] - Unreleased
 
 ### Added
+- `App::pool` starts linked PHP workers for a caller-owned Tower server and
+  returns a `PhpPool`. `ripht::tower::PhpService::fallback_for` offers PHP
+  requests with unmatched routes or methods. `Connection` is available in
+  the crate root and `ripht::tower`.
+- `AppServer::router` and `ServeBuilder::router_transform` add Rust routes
+  and middleware before Ripht binds the listener and starts PHP workers.
 - `AppServer::process_model` and `ProcessModel`. Served workers fork from one
   process that started PHP once, by default on macOS and Linux, and share its
   OPcache: a worker that replaces another serves its first request from the

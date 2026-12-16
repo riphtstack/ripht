@@ -453,7 +453,7 @@ where
     let target_scheme = parts.uri.scheme().cloned();
     let connection = parts
         .extensions
-        .get::<ConnectInfo<AcceptedSocketFacts>>()
+        .get::<ConnectInfo<Connection>>()
         .and_then(|facts| facts.0.metadata());
     let uri = parts
         .uri
@@ -1326,25 +1326,68 @@ fn runtime_io_error(error: RuntimeError) -> io::Error {
     io::Error::other(error)
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct AcceptedSocketFacts {
+/// Address and transport facts for one accepted HTTP connection.
+#[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
+pub struct Connection {
     remote_addr: SocketAddr,
     local_addr: Option<SocketAddr>,
+    tls: bool,
 }
 
-impl AcceptedSocketFacts {
-    fn metadata(self) -> Option<crate::ConnectionMetadata> {
+impl Connection {
+    /// Describes the transport after accepting a connection.
+    #[must_use]
+    pub fn new(remote_addr: SocketAddr, local_addr: SocketAddr, tls: bool) -> Self {
+        Self::from_socket(remote_addr, Some(local_addr), tls)
+    }
+
+    pub(crate) fn from_socket(
+        remote_addr: SocketAddr,
+        local_addr: Option<SocketAddr>,
+        tls: bool,
+    ) -> Self {
+        Self {
+            remote_addr,
+            local_addr,
+            tls,
+        }
+    }
+
+    /// Returns the address of the TCP peer.
+    #[must_use]
+    pub fn remote_addr(self) -> SocketAddr {
+        self.remote_addr
+    }
+
+    /// Returns the local address when it is available.
+    #[must_use]
+    pub fn local_addr(self) -> Option<SocketAddr> {
         self.local_addr
-            .map(|local_addr| crate::ConnectionMetadata::new(self.remote_addr, local_addr, false))
+    }
+
+    /// Reports whether the connection received HTTP over TLS.
+    #[must_use]
+    pub fn tls(self) -> bool {
+        self.tls
+    }
+
+    fn metadata(self) -> Option<crate::ConnectionMetadata> {
+        self.local_addr.map(|local_addr| {
+            crate::ConnectionMetadata::new(self.remote_addr, local_addr, self.tls)
+        })
     }
 }
 
-impl Connected<IncomingStream<'_, NoDelayTcpListener>> for AcceptedSocketFacts {
+impl Connected<IncomingStream<'_, tokio::net::TcpListener>> for Connection {
+    fn connect_info(stream: IncomingStream<'_, tokio::net::TcpListener>) -> Self {
+        Self::from_socket(*stream.remote_addr(), stream.io().local_addr().ok(), false)
+    }
+}
+
+impl Connected<IncomingStream<'_, NoDelayTcpListener>> for Connection {
     fn connect_info(stream: IncomingStream<'_, NoDelayTcpListener>) -> Self {
-        Self {
-            remote_addr: *stream.remote_addr(),
-            local_addr: stream.io().local_addr().ok(),
-        }
+        Self::from_socket(*stream.remote_addr(), stream.io().local_addr().ok(), false)
     }
 }
 

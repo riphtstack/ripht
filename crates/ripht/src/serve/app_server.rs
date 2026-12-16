@@ -4,7 +4,8 @@ use std::net::{AddrParseError, SocketAddr};
 use std::path::PathBuf;
 use std::time::Duration;
 
-use ripht_host::{HostRouterConfig, PhpBuild, ProcessModel, ServeResolver, WorkerCommand};
+use axum::Router;
+use ripht_host::{HostRouterConfig, PhpBuild, PhpPool, ProcessModel, ServeResolver, WorkerCommand};
 use ripht_php_worker::{PhpWorker, WorkerEngine, WorkerRuntimeIdentity};
 use serde::{Deserialize, Serialize};
 use tokio::signal::unix::{SignalKind, signal};
@@ -15,8 +16,8 @@ use crate::{App, Result, ShutdownRequest};
 
 use super::{
     APP_SERVER_WORKER_ENV, ApplicationWorkerBootstrapError, ApplicationWorkerError,
-    DRAIN_WORKER_ON_SIGNAL_ENV, PoolConfig, RunningServer, ServeError, ServeErrorKind,
-    StandardPhpAdapter, TraceSelection, WorkerCount, observed_protocol_failure,
+    DRAIN_WORKER_ON_SIGNAL_ENV, PoolConfig, RouterTransform, RunningServer, ServeError,
+    ServeErrorKind, StandardPhpAdapter, TraceSelection, WorkerCount, observed_protocol_failure,
     project_resolver_config, take_worker_markers,
 };
 
@@ -67,6 +68,19 @@ pub struct AppServer {
     app: App,
     address: ListenAddress,
     source: WorkerSource,
+    settings: PoolSettings,
+    router_transform: Option<RouterTransform>,
+}
+
+/// Settings for an application's worker pool on a caller-owned server.
+#[must_use]
+pub struct AppPool {
+    app: App,
+    settings: PoolSettings,
+}
+
+#[derive(Default)]
+struct PoolSettings {
     workers: Option<u32>,
     queue: Option<u32>,
     max_requests: Option<u32>,
@@ -81,11 +95,19 @@ impl App {
             app: self,
             address: address.into(),
             source: WorkerSource::Linked,
-            workers: None,
-            queue: None,
-            max_requests: None,
-            request_timeout: None,
-            process_model: ProcessModel::default(),
+            settings: PoolSettings::default(),
+            router_transform: None,
+        }
+    }
+
+    /// Configures linked PHP workers for a caller-owned HTTP server.
+    ///
+    /// In synchronous `main`, dispatch linked workers before starting Tokio
+    /// with [`crate::worker::dispatch_with`].
+    pub fn pool(self) -> AppPool {
+        AppPool {
+            app: self,
+            settings: PoolSettings::default(),
         }
     }
 }
@@ -99,32 +121,40 @@ impl AppServer {
 
     /// Sets how many PHP workers the server runs.
     pub fn workers(mut self, workers: u32) -> Self {
-        self.workers = Some(workers);
+        self.settings.workers = Some(workers);
         self
     }
 
     /// Sets how many requests can wait for a PHP worker.
     pub fn queue(mut self, queue: u32) -> Self {
-        self.queue = Some(queue);
+        self.settings.queue = Some(queue);
         self
     }
 
     /// Sets how many requests each worker serves before it is replaced.
     pub fn max_requests(mut self, max_requests: u32) -> Self {
-        self.max_requests = Some(max_requests);
+        self.settings.max_requests = Some(max_requests);
         self
     }
 
     /// Sets the deadline for a PHP request.
     pub fn request_timeout(mut self, timeout: Duration) -> Self {
-        self.request_timeout = Some(timeout);
+        self.settings.request_timeout = Some(timeout);
         self
     }
 
     /// Sets how worker processes start: forked from one process that started
     /// PHP once, the default on macOS and Linux, or each started on its own.
     pub fn process_model(mut self, process_model: ProcessModel) -> Self {
-        self.process_model = process_model;
+        self.settings.process_model = process_model;
+        self
+    }
+
+    /// Adds Rust routes or layers around the PHP router before binding.
+    ///
+    /// Only the last transformation is used.
+    pub fn router(mut self, transform: impl FnOnce(Router) -> Router + Send + 'static) -> Self {
+        self.router_transform = Some(Box::new(transform));
         self
     }
 
@@ -196,15 +226,8 @@ impl AppServer {
     /// registers native functions, classes or extensions, use
     /// `ripht::worker::dispatch_with(&app)`.
     pub async fn start(mut self) -> Result<RunningServer> {
-        if is_linked_worker() {
-            return Err(ServeError::without_source(
-                ServeErrorKind::WorkerNotReady,
-                "Call ripht::worker::dispatch_with(&app) (or dispatch() for an app without functions, classes or extensions) in main before starting Tokio.",
-            )
-            .into());
-        }
-        require_parent()?;
-        let pool = self.pool()?;
+        require_linked_parent()?;
+        let pool = self.settings.pool(&self.app)?;
         let address = self.address.0.map_err(|error| {
             ServeError::with_source(
                 ServeErrorKind::Address,
@@ -212,91 +235,13 @@ impl AppServer {
                 error,
             )
         })?;
-        let trace_selection = match &self.app.trace {
-            Some(patterns) => {
-                patterns.validate()?;
-                Some(TraceSelection::new(
-                    patterns.includes().to_vec(),
-                    patterns.excludes().to_vec(),
-                ))
-            }
-            None => self.app.config.as_ref().and_then(|config| {
-                if config.trace_includes().is_empty() && config.trace_excludes().is_empty() {
-                    None
-                } else {
-                    Some(TraceSelection::new(
-                        config.trace_includes().to_vec(),
-                        config.trace_excludes().to_vec(),
-                    ))
-                }
-            }),
-        };
+        let trace_selection = trace_selection(&self.app)?;
 
         match self.source {
             WorkerSource::Linked => {
-                let config = project_resolver_config(self.app.config.as_ref(), self.app.web())?;
-                let resolver =
-                    ServeResolver::new(self.app.root(), &config).map_err(ServeError::resolver)?;
-                let env_vars = self.app.env_vars.as_ref().map(|env_vars| {
-                    env_vars
-                        .entries()
-                        .map(|entry| {
-                            (
-                                entry.key().as_os_str().to_owned(),
-                                entry.value().as_os_str().to_owned(),
-                            )
-                        })
-                        .collect()
-                });
-                let init = LinkedWorkerInit {
-                    root: self.app.root().to_owned(),
-                    environment: env_vars,
-                    php_ini: php_ini::entries(self.app.config.as_ref(), &self.app.php_ini),
-                };
-                let registered = match &self.app.extensions {
-                    Some(extensions) => {
-                        Some(extensions.build().map_err(ServeError::extension_build)?)
-                    }
-                    None => None,
-                };
-                #[cfg(feature = "native-functions")]
-                if let Some(registered) = &registered
-                    && let Some((function, extension)) =
-                        self.app.functions.iter().find_map(|function| {
-                            registered
-                                .php_function_owner(function.name())
-                                .map(|extension| (function, extension))
-                        })
-                {
-                    return Err(crate::PhpFunctionError::ExtensionDuplicate {
-                        function: function.name().to_owned(),
-                        extension: extension.to_string(),
-                    }
-                    .into());
-                }
-                let fingerprint = linked_fingerprint(&self.app, registered.as_ref());
-                let worker = linked_command(trace_selection.is_some(), &fingerprint)?;
-                let commands = vec![worker; super::worker_count(pool.workers())?];
-                let mut server = ripht_host::ServerBuilder::new(
-                    address,
-                    pool,
-                    commands,
-                    init,
-                    resolver,
-                    StandardPhpAdapter::default,
-                    HostRouterConfig::new(
-                        super::NonZeroUsize::new(super::DEFAULT_BODY_LIMIT)
-                            .expect("default body limit is nonzero"),
-                    ),
-                );
-                if let Some(selection) = trace_selection {
-                    server = server.trace_selection(selection);
-                }
-                for mount in registered
-                    .iter()
-                    .flat_map(|registered| registered.host_mounts())
-                {
-                    server = server.mount(mount);
+                let mut server = linked_builder(&self.app, pool, trace_selection)?.bind(address);
+                if let Some(transform) = self.router_transform {
+                    server = server.router_transform(transform);
                 }
                 let server = server.start().await.map_err(linked_start_error)?;
                 Ok(RunningServer::new(server))
@@ -311,6 +256,7 @@ impl AppServer {
                 self.app.php_ini.clear();
                 let plan = self.app.into_plan(env_vars, runtime)?;
                 let mut server = super::serve(plan, *build).pool(pool).bind(address);
+                server.router_transform = self.router_transform;
                 server.app_server = true;
                 server.php_ini = php_ini;
                 if let Some(selection) = trace_selection {
@@ -320,16 +266,157 @@ impl AppServer {
             }
         }
     }
+}
 
-    fn pool(&self) -> Result<PoolConfig> {
+impl AppPool {
+    /// Sets the number of PHP workers.
+    pub fn workers(mut self, workers: u32) -> Self {
+        self.settings.workers = Some(workers);
+        self
+    }
+
+    /// Sets how many requests can wait for PHP.
+    pub fn queue(mut self, queue: u32) -> Self {
+        self.settings.queue = Some(queue);
+        self
+    }
+
+    /// Sets how many requests each worker serves before replacement.
+    pub fn max_requests(mut self, max_requests: u32) -> Self {
+        self.settings.max_requests = Some(max_requests);
+        self
+    }
+
+    /// Sets the deadline for a PHP request.
+    pub fn request_timeout(mut self, timeout: Duration) -> Self {
+        self.settings.request_timeout = Some(timeout);
+        self
+    }
+
+    /// Chooses how PHP workers start.
+    pub fn process_model(mut self, process_model: ProcessModel) -> Self {
+        self.settings.process_model = process_model;
+        self
+    }
+
+    /// Starts PHP workers without binding a socket.
+    pub async fn start(self) -> Result<PhpPool> {
+        require_linked_parent()?;
+        let pool = self.settings.pool(&self.app)?;
+        let trace_selection = trace_selection(&self.app)?;
+        Ok(linked_builder(&self.app, pool, trace_selection)?
+            .start_pool()
+            .await
+            .map_err(linked_start_error)?)
+    }
+}
+
+fn require_linked_parent() -> Result<()> {
+    if is_linked_worker() {
+        let message = "Call ripht::worker::dispatch_with(&app) (or dispatch() for an app \
+            without functions, classes or extensions) in main before starting Tokio.";
+        return Err(ServeError::without_source(ServeErrorKind::WorkerNotReady, message).into());
+    }
+    require_parent()
+}
+
+fn trace_selection(app: &App) -> Result<Option<TraceSelection>> {
+    Ok(match &app.trace {
+        Some(patterns) => {
+            patterns.validate()?;
+            Some(TraceSelection::new(
+                patterns.includes().to_vec(),
+                patterns.excludes().to_vec(),
+            ))
+        }
+        None => app.config.as_ref().and_then(|config| {
+            if config.trace_includes().is_empty() && config.trace_excludes().is_empty() {
+                None
+            } else {
+                Some(TraceSelection::new(
+                    config.trace_includes().to_vec(),
+                    config.trace_excludes().to_vec(),
+                ))
+            }
+        }),
+    })
+}
+
+type LinkedBuilder =
+    ripht_host::ServerBuilder<LinkedWorkerInit, fn() -> StandardPhpAdapter, StandardPhpAdapter>;
+
+fn linked_builder(
+    app: &App,
+    pool: PoolConfig,
+    trace_selection: Option<TraceSelection>,
+) -> Result<LinkedBuilder> {
+    let config = project_resolver_config(app.config.as_ref(), app.web())?;
+    let resolver = ServeResolver::new(app.root(), &config).map_err(ServeError::resolver)?;
+    let env_vars = app.env_vars.as_ref().map(|env_vars| {
+        env_vars
+            .entries()
+            .map(|entry| {
+                (
+                    entry.key().as_os_str().to_owned(),
+                    entry.value().as_os_str().to_owned(),
+                )
+            })
+            .collect()
+    });
+    let init = LinkedWorkerInit {
+        root: app.root().to_owned(),
+        environment: env_vars,
+        php_ini: php_ini::entries(app.config.as_ref(), &app.php_ini),
+    };
+    let registered = match &app.extensions {
+        Some(extensions) => Some(extensions.build().map_err(ServeError::extension_build)?),
+        None => None,
+    };
+    #[cfg(feature = "native-functions")]
+    if let Some(registered) = &registered
+        && let Some((function, extension)) = app.functions.iter().find_map(|function| {
+            registered
+                .php_function_owner(function.name())
+                .map(|extension| (function, extension))
+        })
+    {
+        return Err(crate::PhpFunctionError::ExtensionDuplicate {
+            function: function.name().to_owned(),
+            extension: extension.to_string(),
+        }
+        .into());
+    }
+    let fingerprint = linked_fingerprint(app, registered.as_ref());
+    let worker = linked_command(trace_selection.is_some(), &fingerprint)?;
+    let commands = vec![worker; super::worker_count(pool.workers())?];
+    let mut server: LinkedBuilder = ripht_host::ServerBuilder::unbound(
+        pool,
+        commands,
+        init,
+        resolver,
+        StandardPhpAdapter::default,
+        HostRouterConfig::new(
+            super::NonZeroUsize::new(super::DEFAULT_BODY_LIMIT)
+                .expect("default body limit is nonzero"),
+        ),
+    );
+    if let Some(selection) = trace_selection {
+        server = server.trace_selection(selection);
+    }
+    for mount in registered
+        .iter()
+        .flat_map(|registered| registered.host_mounts())
+    {
+        server = server.mount(mount);
+    }
+    Ok(server)
+}
+
+impl PoolSettings {
+    fn pool(&self, app: &App) -> Result<PoolConfig> {
         let workers = self
             .workers
-            .or_else(|| {
-                self.app
-                    .config
-                    .as_ref()
-                    .map(|config| config.workers().get())
-            })
+            .or_else(|| app.config.as_ref().map(|config| config.workers().get()))
             .unwrap_or(1);
         let mut builder = PoolConfig::builder(WorkerCount::Fixed(nonzero("workers", workers)?))
             .process_model(self.process_model);

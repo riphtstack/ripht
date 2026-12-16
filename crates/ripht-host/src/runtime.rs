@@ -32,7 +32,7 @@ use tokio::sync::{Mutex, mpsc, oneshot, watch};
 
 use crate::TimeoutPhase;
 use crate::host::HostRequestPort;
-use crate::http::AcceptedSocketFacts;
+use crate::http::Connection;
 #[cfg(unix)]
 use crate::process::inheritance::ChildDescriptors;
 use crate::process::{ProcessSignal, ProcessTopology};
@@ -1875,7 +1875,7 @@ pub async fn serve_router(
     router: Router,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<(), RuntimeError> {
-    let service = router.into_make_service_with_connect_info::<AcceptedSocketFacts>();
+    let service = router.into_make_service_with_connect_info::<Connection>();
 
     axum::serve(NoDelayTcpListener(listener), service)
         .with_graceful_shutdown(shutdown)

@@ -115,6 +115,8 @@ mod php_build;
 #[cfg(feature = "http")]
 mod php_mime;
 #[cfg(feature = "http")]
+mod php_service;
+#[cfg(feature = "http")]
 mod pool;
 pub mod process;
 #[cfg(feature = "http")]
@@ -166,8 +168,8 @@ pub use host::{
 };
 #[cfg(feature = "http")]
 pub use http::{
-    DynamicRequest, HostRouterConfig, HostRouterConfigError, StaticFileError, StatusBody,
-    host_router, php_log_time, static_response,
+    Connection, DynamicRequest, HostRouterConfig, HostRouterConfigError, StaticFileError,
+    StatusBody, host_router, php_log_time, static_response,
 };
 #[cfg(feature = "http")]
 pub use lifecycle::{DeadlineError, PhaseDeadline, TimeoutPhase};
@@ -178,6 +180,8 @@ pub use mount::{MountPrefix, MountPrefixError, RouteMount, RouteMountError};
     any(target_os = "macos", target_os = "linux")
 ))]
 pub use php_build::{PhpBuild, PhpBuildError};
+#[cfg(feature = "http")]
+pub use php_service::{PhpPool, PhpService};
 #[cfg(feature = "http")]
 pub use pool::{
     AdmissionError, CompletionAction, ExitAction, Job, Lease, PoolBuildError, PoolError,

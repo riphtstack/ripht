@@ -116,12 +116,18 @@ mod serve;
 mod process_env;
 
 #[cfg(feature = "serve")]
-pub use ripht_host::ProcessModel;
+pub use ripht_host::{Connection, PhpPool, ProcessModel};
 #[cfg(feature = "serve")]
 pub use serve::{
-    AppServer, ApplicationWorkerError, ApplicationWorkerErrorKind, ListenAddress, RunningServer,
-    ServeError, ServeErrorKind, ServerControl, WorkerSource,
+    AppPool, AppServer, ApplicationWorkerError, ApplicationWorkerErrorKind, ListenAddress,
+    RunningServer, ServeError, ServeErrorKind, ServerControl, WorkerSource,
 };
+
+/// PHP routing on a caller-owned Tower server.
+#[cfg(feature = "serve")]
+pub mod tower {
+    pub use ripht_host::{Connection, PhpService};
+}
 
 /// Linked worker dispatch for applications with an async entrypoint.
 #[cfg(feature = "serve")]
