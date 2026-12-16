@@ -14,6 +14,15 @@
   `ServeBuilder::extensions` run the handlers, and a worker without the
   extension is refused at its handshake. `ripht::advanced::extension` exports
   `HostCallRegistry`, `HostCall`, `HostCalls`, `Bytes` and `host_calls`.
+- Held streams: `AppServer::held_streams`, `AppPool::held_streams` and
+  `ServeBuilder::held_streams` let PHP hand a server-sent event stream to the
+  host with a `Ripht-Stream: <channel>` header, so the worker is free while
+  the client stays connected. `RunningServer::streams` and `PhpPool::streams`
+  publish from Rust, and linked workers register
+  `Ripht\Stream\Native\publish(string $channel, string $data, ?string $event = null, ?string $id = null): int`.
+  The crate root exports `HeldStreams`, `HeldStreamsError`, `StreamHub`,
+  `StreamMessage` and `StreamError`, and `ripht::advanced::extension` exports
+  `HeldStreamsExtension` for processes Ripht doesn't start.
 - `App::pool` starts linked PHP workers for a caller-owned Tower server and
   returns a `PhpPool`. `ripht::tower::PhpService::fallback_for` offers PHP
   requests with unmatched routes or methods. `Connection` is available in

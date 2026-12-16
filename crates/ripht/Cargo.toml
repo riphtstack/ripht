@@ -295,3 +295,9 @@ name = "app_host_calls"
 path = "tests/app_host_calls.rs"
 harness = false
 required-features = ["serve", "native-functions"]
+
+[[test]]
+name = "app_held_streams"
+path = "tests/app_held_streams.rs"
+harness = false
+required-features = ["serve", "native-functions"]

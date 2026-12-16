@@ -11,6 +11,15 @@
   handler runs on its own task until the call's wait or the request deadline;
   the host keeps reading the worker meanwhile and drops the handler as soon as
   PHP stops waiting.
+- Held streams: with `HostRouterConfig::held_streams(HeldStreams)`, a `200`
+  `text/event-stream` response with one `Ripht-Stream: <channel>` header frees
+  its worker when the script ends and keeps the client connected. `StreamHub`
+  (from `HostRuntime::streams`, `RunningServer::streams` and
+  `PhpPool::streams`) publishes a `StreamMessage` to every stream on a channel
+  and closes channels. `HeldStreams` limits streams, each stream's queue,
+  message size and the hub's buffered bytes; a grant past `max_streams` is
+  answered `503` with `Retry-After`. Shutdown ends every held stream, and
+  `HostSnapshot` counts `held_streams` and `held_stream_refused`.
 - `ServerBuilder::unbound`, `bind`, and `start_pool` configure workers for a
   caller-owned listener. `PhpPool` provides lifecycle control and
   `PhpService::fallback_for` handles unmatched HTTP paths and methods.

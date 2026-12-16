@@ -42,6 +42,8 @@ pub(crate) mod duplex;
 pub(crate) mod fingerprint;
 #[cfg(feature = "native-functions")]
 pub(crate) mod floor;
+#[cfg(all(feature = "serve", feature = "native-functions"))]
+pub(crate) mod held_streams;
 #[cfg(feature = "serve")]
 pub(crate) mod host;
 #[cfg(feature = "serve")]

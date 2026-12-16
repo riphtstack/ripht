@@ -134,7 +134,7 @@ pub fn host_calls(registered: &RegisteredExtensions) -> HostCalls {
 }
 
 #[cfg(feature = "native-functions")]
-pub(super) use native_call::NATIVES;
+pub(super) use native_call::{NATIVES, failure};
 
 /// `Ripht\Host\Native\call`, the worker side of a host call.
 #[cfg(feature = "native-functions")]
@@ -243,7 +243,7 @@ mod native_call {
 
     /// The `RuntimeException` PHP sees: the reason starts the message and its
     /// number is the code.
-    fn failure(reason: HostCallFailure, message: &str) -> PhpException {
+    pub(in crate::extension) fn failure(reason: HostCallFailure, message: &str) -> PhpException {
         PhpException::of_class("RuntimeException", format!("{}: {message}", reason.code()))
             .with_code(reason.number())
     }

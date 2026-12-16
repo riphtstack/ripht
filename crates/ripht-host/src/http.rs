@@ -23,7 +23,8 @@ use axum::extract::{ConnectInfo, State};
 use axum::http::header::{
     ACCEPT_ENCODING, ACCEPT_RANGES, ALLOW, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE,
     CONTENT_TYPE, DATE, ETAG, IF_MATCH, IF_MODIFIED_SINCE, IF_NONE_MATCH, IF_RANGE,
-    IF_UNMODIFIED_SINCE, LAST_MODIFIED, LOCATION, RANGE, TRAILER, TRANSFER_ENCODING, VARY,
+    IF_UNMODIFIED_SINCE, LAST_MODIFIED, LOCATION, RANGE, RETRY_AFTER, TRAILER, TRANSFER_ENCODING,
+    VARY,
 };
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode, Uri, Version};
 use axum::response::Response;
@@ -42,6 +43,7 @@ use tokio_util::io::ReaderStream;
 use crate::access::{AccessObserver, ObservedBody};
 use crate::host::{DispatchOrigin, OwnedDispatch};
 use crate::runtime::NoDelayTcpListener;
+use crate::stream::{HeldStreams, Hold, HoldAttempt, HoldPermit, StreamHub, is_channel};
 use crate::{
     AdmissionError, HostSnapshot, PhpPlan, RequestRoute, RouterDecline, RuntimeAdapter,
     RuntimeError, ServePlan, ServeRequest, SharedHostRuntime, StaticPlan, SymlinkPolicy,
@@ -49,6 +51,8 @@ use crate::{
 use ripht_php_protocol::{DEFAULT_RESPONSE_BUFFER_LIMIT, WorkerControlAction, WorkerResponseFrame};
 
 const STREAM_CHUNK_SIZE: usize = 64 * 1024;
+/// The response header that grants a held stream.
+const RIPHT_STREAM: &str = "ripht-stream";
 /// The router's default retained-response ceiling.
 ///
 /// Taken from the worker crate rather than restated. The two must agree — a
@@ -70,6 +74,7 @@ pub struct HostRouterConfig {
     response_buffer_budget: Option<NonZeroUsize>,
     status_path: Option<String>,
     status_body: Option<StatusBody>,
+    held_streams: Option<HeldStreams>,
 }
 
 impl std::fmt::Debug for HostRouterConfig {
@@ -81,6 +86,7 @@ impl std::fmt::Debug for HostRouterConfig {
             .field("response_buffer_budget", &self.response_buffer_budget)
             .field("status_path", &self.status_path)
             .field("status_body", &self.status_body.as_ref().map(|_| "custom"))
+            .field("held_streams", &self.held_streams)
             .finish()
     }
 }
@@ -96,6 +102,7 @@ impl HostRouterConfig {
             response_buffer_budget: None,
             status_path: None,
             status_body: None,
+            held_streams: None,
         }
     }
 
@@ -114,6 +121,37 @@ impl HostRouterConfig {
     /// retained ordinary response bodies.
     pub fn response_buffer_budget(mut self, budget: NonZeroUsize) -> Self {
         self.response_buffer_budget = Some(budget);
+        self
+    }
+
+    /// Holds server-sent event streams that PHP grants, within `limits`.
+    ///
+    /// PHP grants a hold by answering `200` with `Content-Type:
+    /// text/event-stream` and one `Ripht-Stream: <channel>` header. The host
+    /// sends PHP's body, frees the worker when the script ends, and keeps the
+    /// connection, writing every message published on the channel through the
+    /// runtime's [`StreamHub`]. Messages published after the host subscribes,
+    /// which it does when the response head arrives, are written after PHP's
+    /// body in publish order; one published before PHP's head left the worker
+    /// isn't.
+    ///
+    /// The header never reaches the client. A response holds nothing when it
+    /// carries two of them, a channel outside the channel rule, or a
+    /// `Content-Encoding` other than none or a single `identity`, since plain
+    /// SSE appended to encoded bytes can't be decoded; the host logs each at
+    /// `warn`. Any other status or content type, and `HEAD`, hold nothing
+    /// either. A held stream ends when its client leaves, when it falls `queue`
+    /// messages behind, on [`StreamHub::close`], and when the host starts
+    /// shutting down. A grant past `max_streams` is answered `503` with
+    /// `Retry-After` in place of PHP's response, and counted in
+    /// [`HostSnapshot::held_stream_refused`].
+    ///
+    /// Without this the header is stripped and nothing is held. A runtime has
+    /// one hub: the first router built with this setting sets its limits.
+    #[must_use]
+    pub fn held_streams(mut self, limits: HeldStreams) -> Self {
+        self.held_streams = Some(limits);
+
         self
     }
 
@@ -226,6 +264,7 @@ struct HostRouterState<I, P, F> {
     response_buffer_limit: NonZeroUsize,
     response_buffer_budget: Arc<ResponseBufferBudget>,
     status_body: Option<StatusBody>,
+    streams: Option<StreamHub>,
 }
 
 impl<I, P, F: Clone> Clone for HostRouterState<I, P, F> {
@@ -237,6 +276,7 @@ impl<I, P, F: Clone> Clone for HostRouterState<I, P, F> {
             response_buffer_limit: self.response_buffer_limit,
             response_buffer_budget: self.response_buffer_budget.clone(),
             status_body: self.status_body.clone(),
+            streams: self.streams.clone(),
         }
     }
 }
@@ -342,6 +382,12 @@ where
     let response_buffer_budget = config
         .response_buffer_budget
         .unwrap_or(response_buffer_limit);
+    let streams = config.held_streams.map(|limits| {
+        let streams = runtime.streams();
+
+        streams.enable(limits);
+        streams
+    });
     let state = HostRouterState {
         runtime,
         adapter_factory,
@@ -349,6 +395,7 @@ where
         response_buffer_limit,
         response_buffer_budget: Arc::new(ResponseBufferBudget::new(response_buffer_budget.get())),
         status_body: config.status_body.clone(),
+        streams,
     };
     let mut router =
         Router::<HostRouterState<I, P, F>>::new().fallback(route_host_request::<I, P, F, A>);
@@ -614,6 +661,7 @@ where
                         state.response_buffer_limit.get(),
                         state.response_buffer_budget.clone(),
                         decline,
+                        state.streams.as_ref(),
                     )
                     .await
                 }
@@ -741,6 +789,8 @@ struct ProjectedHead {
     headers: HeaderMap,
     content_length: Option<usize>,
     streaming: bool,
+    /// Every `Ripht-Stream` value, lifted out of `headers`.
+    grants: Vec<HeaderValue>,
 }
 
 enum BufferedResponseError {
@@ -754,6 +804,7 @@ async fn prepare_dynamic_response<A>(
     response_buffer_limit: usize,
     response_buffer_budget: Arc<ResponseBufferBudget>,
     decline: Option<DeclinedRequest>,
+    streams: Option<&StreamHub>,
 ) -> Response
 where
     A: RuntimeAdapter<DynamicRequest> + Send + 'static,
@@ -805,7 +856,17 @@ where
     {
         head.headers.remove(CONTENT_LENGTH);
         head.content_length = None;
-        return start_streaming_response(dispatch, head);
+        let channel = streams.zip(granted_channel(&head, is_head));
+        let hold = match channel.map(|(streams, channel)| streams.hold(&channel)) {
+            Some(HoldAttempt::Held(hold, permit)) => Some((hold, permit)),
+            Some(HoldAttempt::Refused) => {
+                send_control(dispatch.control(), WorkerControlAction::ClientClosed).await;
+                tokio::spawn(complete_background_dispatch(dispatch, None));
+                return held_stream_refused_response();
+            }
+            Some(HoldAttempt::Closed) | None => None,
+        };
+        return start_streaming_response(dispatch, head, hold);
     }
     prepare_buffered_response(
         dispatch,
@@ -974,24 +1035,97 @@ fn set_buffered_content_length(head: &mut ProjectedHead, body_length: usize) {
     }
 }
 
+/// The channel `head` grants a hold on, or `None` when it grants none.
+///
+/// Logs a grant it refuses for its headers; a status or method that can't hold
+/// is refused silently.
+fn granted_channel(head: &ProjectedHead, is_head: bool) -> Option<String> {
+    let refused = |reason: &str| {
+        tracing::warn!(
+            target: "ripht::stream",
+            event = "stream.grant_refused",
+            reason,
+            "Ripht-Stream grant refused; nothing is held",
+        );
+    };
+    let [grant] = head.grants.as_slice() else {
+        if head.grants.len() > 1 {
+            refused("the response carries more than one Ripht-Stream header");
+        }
+        return None;
+    };
+    if is_head || head.status != StatusCode::OK || !head.streaming {
+        return None;
+    }
+    let mut encodings = head.headers.get_all(CONTENT_ENCODING).iter();
+    let plain = match (encodings.next(), encodings.next()) {
+        (None, _) => true,
+        (Some(encoding), None) => encoding
+            .to_str()
+            .is_ok_and(|encoding| encoding.trim().eq_ignore_ascii_case("identity")),
+        (Some(_), Some(_)) => false,
+    };
+    if !plain {
+        refused("the response has a Content-Encoding other than identity");
+        return None;
+    }
+    let channel = grant.to_str().ok().filter(|channel| is_channel(channel));
+    if channel.is_none() {
+        refused("the channel is not 1 to 164 bytes of letters, digits and _ - = @ , . ;");
+    }
+
+    channel.map(str::to_owned)
+}
+
+/// The answer to a grant past `max_streams`, in place of PHP's response.
+fn held_stream_refused_response() -> Response {
+    let mut response = text_response(StatusCode::SERVICE_UNAVAILABLE, "too many held streams\n");
+
+    response
+        .headers_mut()
+        .insert(RETRY_AFTER, HeaderValue::from_static("5"));
+    response
+}
+
 fn start_streaming_response<A>(
     dispatch: OwnedDispatch<DynamicRequest, A>,
     head: ProjectedHead,
+    hold: Option<(Hold, HoldPermit)>,
 ) -> Response
 where
     A: RuntimeAdapter<DynamicRequest> + Send + 'static,
     A::Response: Send + 'static,
 {
     let (body_tx, body_rx) = tokio::sync::mpsc::channel(1);
-    tokio::spawn(pump_streaming_response(dispatch, body_tx));
-    let body = Body::from_stream(ReceiverStream::new(body_rx));
+    let (hold, permit) = hold.unzip();
+    tokio::spawn(pump_streaming_response(dispatch, body_tx, hold));
+    let body = Body::from_stream(StreamingBody {
+        frames: ReceiverStream::new(body_rx),
+        _permit: permit,
+    });
 
     response_from_head(head, body)
+}
+
+/// A streaming response's frames, and the held-stream permit that lives as
+/// long as the body.
+struct StreamingBody {
+    frames: ReceiverStream<Result<Bytes, io::Error>>,
+    _permit: Option<HoldPermit>,
+}
+
+impl tokio_stream::Stream for StreamingBody {
+    type Item = Result<Bytes, io::Error>;
+
+    fn poll_next(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        Pin::new(&mut self.frames).poll_next(context)
+    }
 }
 
 async fn pump_streaming_response<A>(
     mut dispatch: OwnedDispatch<DynamicRequest, A>,
     body_tx: tokio::sync::mpsc::Sender<Result<Bytes, io::Error>>,
+    mut hold: Option<Hold>,
 ) where
     A: RuntimeAdapter<DynamicRequest> + Send + 'static,
     A::Response: Send + 'static,
@@ -1008,6 +1142,7 @@ async fn pump_streaming_response<A>(
                 frame = dispatch.next_frame() => frame,
                 () = body_tx.closed() => {
                     client_closed = true;
+                    hold = None;
                     send_control(dispatch.control(), WorkerControlAction::ClientClosed).await;
                     continue;
                 }
@@ -1039,19 +1174,23 @@ async fn pump_streaming_response<A>(
             WorkerResponseFrame::Body { bytes, .. } if !client_closed => {
                 if body_tx.send(Ok(Bytes::from(bytes))).await.is_err() {
                     client_closed = true;
+                    hold = None;
                     send_control(dispatch.control(), WorkerControlAction::ClientClosed).await;
                 }
             }
             WorkerResponseFrame::Flush { .. } if !client_closed => {
                 if body_tx.send(Ok(Bytes::new())).await.is_err() {
                     client_closed = true;
+                    hold = None;
                     send_control(dispatch.control(), WorkerControlAction::ClientClosed).await;
                 }
             }
             WorkerResponseFrame::Body { .. } | WorkerResponseFrame::Flush { .. } => {}
             WorkerResponseFrame::ResponseEnd { .. } => {
                 response_ended = true;
-                drop(body_tx);
+                if let Some(hold) = hold.take() {
+                    tokio::spawn(hold.serve(body_tx));
+                }
                 break;
             }
             WorkerResponseFrame::ResponseAbort { .. } => {
@@ -1105,9 +1244,17 @@ fn project_response_head(
     let mut headers = HeaderMap::new();
     let mut content_length = None;
     let mut content_type_seen = false;
+    let mut grants = Vec::new();
     for (name, value) in fields {
         let name = HeaderName::from_bytes(name.as_bytes())
             .map_err(|_| projection_error("worker response header name is invalid"))?;
+        if name == RIPHT_STREAM {
+            grants.push(
+                HeaderValue::from_str(&value)
+                    .map_err(|_| projection_error("worker response header value is invalid"))?,
+            );
+            continue;
+        }
         if is_forbidden_response_header(&name) {
             return Err(projection_error(
                 "worker response contains connection metadata",
@@ -1165,6 +1312,7 @@ fn project_response_head(
         headers,
         content_length,
         streaming,
+        grants,
     })
 }
 
@@ -2283,6 +2431,92 @@ mod tests {
             project_response_head(304, vec![("content-length".to_string(), "42".to_string())],)
                 .is_ok()
         );
+    }
+
+    fn granted(
+        status: u16,
+        extra: &[(&str, &str)],
+        is_head: bool,
+    ) -> (ProjectedHead, Option<String>) {
+        let mut fields = vec![("content-type".to_string(), "text/event-stream".to_string())];
+
+        fields.extend(
+            extra
+                .iter()
+                .map(|(name, value)| (name.to_string(), value.to_string())),
+        );
+
+        let head = project_response_head(status, fields).expect("a valid head");
+        let channel = granted_channel(&head, is_head);
+
+        (head, channel)
+    }
+
+    #[test]
+    fn a_grant_is_lifted_out_of_the_head_and_held_only_where_it_can_be() {
+        let (head, channel) = granted(200, &[("Ripht-Stream", "orders.7")], false);
+
+        assert_eq!(channel.as_deref(), Some("orders.7"));
+        assert!(!head.headers.contains_key(RIPHT_STREAM));
+
+        for (status, extra, is_head) in [
+            (
+                200,
+                &[("ripht-stream", "a"), ("ripht-stream", "b")][..],
+                false,
+            ),
+            (200, &[("ripht-stream", "has space")][..], false),
+            (404, &[("ripht-stream", "orders")][..], false),
+            (500, &[("ripht-stream", "orders")][..], false),
+            (200, &[("ripht-stream", "orders")][..], true),
+        ] {
+            let (head, channel) = granted(status, extra, is_head);
+
+            assert_eq!(channel, None, "{status} {extra:?} {is_head}");
+            assert!(!head.headers.contains_key(RIPHT_STREAM));
+        }
+
+        let html = project_response_head(
+            200,
+            vec![
+                ("content-type".to_string(), "text/html".to_string()),
+                ("ripht-stream".to_string(), "orders".to_string()),
+            ],
+        )
+        .expect("a valid head");
+
+        assert_eq!(granted_channel(&html, false), None);
+        assert!(!html.headers.contains_key(RIPHT_STREAM));
+    }
+
+    /// Plain SSE appended to encoded bytes can't be decoded.
+    #[test]
+    fn only_an_unencoded_or_identity_response_holds() {
+        let grant = ("ripht-stream", "orders");
+
+        for (encodings, holds) in [
+            (&[][..], true),
+            (&[("content-encoding", "identity")][..], true),
+            (&[("content-encoding", "Identity ")][..], true),
+            (&[("content-encoding", "gzip")][..], false),
+            (&[("content-encoding", "identity, gzip")][..], false),
+            (
+                &[
+                    ("content-encoding", "identity"),
+                    ("content-encoding", "identity"),
+                ][..],
+                false,
+            ),
+        ] {
+            let mut extra = encodings.to_vec();
+
+            extra.push(grant);
+
+            let (head, channel) = granted(200, &extra, false);
+
+            assert_eq!(channel.is_some(), holds, "{encodings:?}");
+            assert!(!head.headers.contains_key(RIPHT_STREAM));
+        }
     }
 
     #[test]

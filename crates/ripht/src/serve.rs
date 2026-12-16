@@ -9,9 +9,9 @@ use std::sync::Arc;
 
 use ripht_app::{ApplicationPlan, PlanError, RiphtConfig, WebEntrypoint};
 use ripht_host::{
-    DynamicRequest, HostCalls, HostRouterConfig, PhpBuild, PhpBuildError, PhpRequestPayload,
-    PhpResponseEvent, PoolConfig, ResolverConfig, RouteMount, RuntimeAdapter, RuntimeError,
-    ServeResolver, TraceSelection, WorkerCount, project_request,
+    DynamicRequest, HeldStreams, HostCalls, HostRouterConfig, PhpBuild, PhpBuildError,
+    PhpRequestPayload, PhpResponseEvent, PoolConfig, ResolverConfig, RouteMount, RuntimeAdapter,
+    RuntimeError, ServeResolver, TraceSelection, WorkerCount, project_request,
 };
 use serde::{Deserialize, Serialize};
 
@@ -176,6 +176,17 @@ impl ServeBuilder {
     #[must_use]
     pub fn router(mut self, router: HostRouterConfig) -> Self {
         self.router = router;
+        self
+    }
+
+    /// Holds the server-sent event streams PHP grants, within `limits`, as
+    /// [`HostRouterConfig::held_streams`] describes; a later
+    /// [`router`](Self::router) call replaces the setting. A bundle's workers
+    /// hold streams without registering `Ripht\Stream\Native\publish`;
+    /// publish from Rust through [`RunningServer::streams`].
+    #[must_use]
+    pub fn held_streams(mut self, limits: HeldStreams) -> Self {
+        self.router = self.router.held_streams(limits);
         self
     }
 
@@ -1045,6 +1056,16 @@ impl RunningServer {
         ServerControl {
             inner: self.inner.control(),
         }
+    }
+
+    /// Returns the hub that publishes to this server's held streams.
+    ///
+    /// Clones share the hub and may publish from any task. Until the server
+    /// holds streams (`held_streams` on the builder that started it), every
+    /// publish returns `0`.
+    #[must_use]
+    pub fn streams(&self) -> crate::StreamHub {
+        self.inner.streams()
     }
 
     /// Takes the subscriber that observed worker startup facts.

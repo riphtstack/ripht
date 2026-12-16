@@ -115,6 +115,16 @@ impl PhpPool {
         self.control.clone()
     }
 
+    /// Returns the hub that publishes to the pool's held streams.
+    ///
+    /// Requesting shutdown through [`control`](Self::control) ends every held
+    /// stream, so a server waiting for its connections to close isn't held
+    /// open by them.
+    #[must_use]
+    pub fn streams(&self) -> crate::StreamHub {
+        self.control.streams()
+    }
+
     /// Takes the subscriber that observed worker startup.
     pub fn take_startup_facts(&mut self) -> Option<FactSubscriber> {
         self.startup_facts.take()

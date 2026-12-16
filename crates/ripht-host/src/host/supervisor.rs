@@ -42,6 +42,7 @@ use crate::runtime::{
     ChildWorker, FailedSpawnChild, RuntimeError, WorkerCommand, WorkerTraceConfigurator,
 };
 use crate::status::{HostSnapshotOrigin, HostSnapshotPublication};
+use crate::stream::StreamHub;
 use crate::traced_slots::TracedSlots;
 #[cfg(test)]
 use crate::worker_memory::WorkerMemoryProbe;
@@ -481,6 +482,7 @@ pub(super) struct Supervisor<I, P> {
     pub(super) facts: FactPublisher,
     pub(super) background_failures: BackgroundFailures,
     pub(super) snapshot_origin: HostSnapshotOrigin,
+    pub(super) streams: StreamHub,
 }
 
 struct BootstrapFailure {
@@ -507,6 +509,7 @@ struct SupervisorRuntime<I, P> {
     facts: FactPublisher,
     background_failures: BackgroundFailures,
     snapshot_origin: HostSnapshotOrigin,
+    streams: StreamHub,
     capacity: Arc<AdmissionCapacity>,
     slots: BTreeMap<u32, mpsc::Sender<SlotCommand<P>>>,
     trace_configurators: BTreeMap<IdentityKey, WorkerTraceConfigurator>,
@@ -686,6 +689,7 @@ where
             &self.pool,
             &self.background_failures,
             &self.snapshot_origin,
+            &self.streams,
         );
         let ready_dropped = self.ready_tx.send(Ok(())).is_err();
 
@@ -713,6 +717,7 @@ where
             facts: self.facts,
             background_failures: self.background_failures,
             snapshot_origin: self.snapshot_origin,
+            streams: self.streams,
             capacity: self.capacity,
             slots,
             trace_configurators,
@@ -763,6 +768,7 @@ where
                 &self.pool,
                 &self.background_failures,
                 &self.snapshot_origin,
+                &self.streams,
             );
             if self.can_exit() {
                 break;
@@ -892,6 +898,7 @@ where
                         &self.pool,
                         &self.background_failures,
                         &self.snapshot_origin,
+                        &self.streams,
                     );
                 }
                 let _ = result.send(snapshot);
@@ -1298,6 +1305,7 @@ where
             .request_shutdown_at(request, started.into_std())
             .map_err(RuntimeError::from)?;
         if snapshot.phase != ShutdownPhase::Running {
+            self.streams.shut();
             self.idle_since.clear();
             self.next_memory_sample = None;
             self.end_roll(RollEnd::NotRunning);
@@ -1642,6 +1650,7 @@ where
             &self.pool,
             &self.background_failures,
             &self.snapshot_origin,
+            &self.streams,
         );
         publish_terminal_shutdown(
             snapshot,
@@ -1752,6 +1761,7 @@ where
                     &self.pool,
                     &self.background_failures,
                     &self.snapshot_origin,
+                    &self.streams,
                 );
                 return;
             }
@@ -3146,6 +3156,7 @@ fn publish_status_if_changed<P>(
     pool: &WorkerPool<P>,
     background_failures: &BackgroundFailures,
     origin: &HostSnapshotOrigin,
+    streams: &StreamHub,
 ) {
     let previous = status.borrow().clone();
     if matches!(
@@ -3158,7 +3169,7 @@ fn publish_status_if_changed<P>(
         .cursor()
         .cloned()
         .unwrap_or_else(|| origin.initial_cursor());
-    let candidate = host_snapshot(pool, background_failures.count(), current_cursor);
+    let candidate = host_snapshot(pool, background_failures.count(), streams, current_cursor);
     if matches!(
         &previous,
         HostSnapshotPublication::Snapshot(snapshot) if snapshot.same_facts(&candidate)
@@ -3183,7 +3194,12 @@ fn publish_status_if_changed<P>(
         }) => return,
         HostSnapshotPublication::Unavailable(_) => origin.initial_cursor(),
     };
-    let next = Arc::new(host_snapshot(pool, background_failures.count(), cursor));
+    let next = Arc::new(host_snapshot(
+        pool,
+        background_failures.count(),
+        streams,
+        cursor,
+    ));
     publish_status_facts(
         match &previous {
             HostSnapshotPublication::Snapshot(snapshot) => Some(snapshot.as_ref()),
@@ -3198,6 +3214,7 @@ fn publish_status_if_changed<P>(
 fn host_snapshot<P>(
     pool: &WorkerPool<P>,
     background_failures: u64,
+    streams: &StreamHub,
     cursor: HostSnapshotCursor,
 ) -> HostSnapshot {
     HostSnapshot::new(
@@ -3208,6 +3225,7 @@ fn host_snapshot<P>(
         background_failures,
     )
     .with_trace_demoted(pool.trace_demoted())
+    .with_held_streams(streams.held(), streams.refused())
 }
 
 #[cfg(test)]
@@ -3215,6 +3233,7 @@ pub(super) fn host_status<P>(pool: &WorkerPool<P>) -> HostSnapshotPublication {
     HostSnapshotPublication::Snapshot(Arc::new(host_snapshot(
         pool,
         0,
+        &StreamHub::new(super::MaintenanceWake::channel().0),
         test_snapshot_origin().initial_cursor(),
     )))
 }

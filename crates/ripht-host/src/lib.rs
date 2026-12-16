@@ -138,6 +138,8 @@ pub mod service_endpoint;
 #[cfg(feature = "http")]
 mod status;
 #[cfg(feature = "http")]
+mod stream;
+#[cfg(feature = "http")]
 mod traced_slots;
 #[cfg(feature = "watch")]
 pub mod watch;
@@ -235,6 +237,11 @@ pub use status::{
     HostSnapshot, HostSnapshotChange, HostSnapshotCursor, HostSnapshotState,
     HostSnapshotUnavailable,
 };
+#[cfg(feature = "http")]
+pub use stream::{HeldStreams, HeldStreamsError, StreamError, StreamHub, StreamMessage};
+#[cfg(feature = "http")]
+#[doc(hidden)]
+pub use stream::{PUBLISH_CALL as STREAM_PUBLISH_CALL, encode_publish};
 #[cfg(feature = "http")]
 pub use traced_slots::TraceSample;
 

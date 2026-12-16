@@ -727,6 +727,68 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             continue;
         }
 
+        // `/held/<channel>` grants a hold and ends; `/held-wait/<channel>`
+        // waits for the `release` signal after its first event.
+        if let Some((wait, channel)) = path
+            .strip_prefix("/held/")
+            .map(|channel| (false, channel))
+            .or_else(|| {
+                path.strip_prefix("/held-wait/")
+                    .map(|channel| (true, channel))
+            })
+        {
+            write_frame(
+                &mut output,
+                &WorkerResponseFrame::Head {
+                    request_id,
+                    identity,
+                    status: 200,
+                    headers: vec![
+                        ("content-type".to_string(), "text/event-stream".to_string()),
+                        ("ripht-stream".to_string(), channel.to_string()),
+                    ],
+                    shutdown: None,
+                },
+            )?;
+            write_frame(
+                &mut output,
+                &WorkerResponseFrame::Body {
+                    request_id,
+                    identity,
+                    bytes: b"retry: 3000\n\n".to_vec(),
+                },
+            )?;
+            write_frame(
+                &mut output,
+                &WorkerResponseFrame::Flush {
+                    request_id,
+                    identity,
+                },
+            )?;
+            if wait {
+                marker_event(marker.as_ref(), "held_head")?;
+                wait_for_signal(marker.as_ref(), "release")?;
+            }
+            write_frame(
+                &mut output,
+                &WorkerResponseFrame::ResponseEnd {
+                    request_id,
+                    identity,
+                    shutdown: None,
+                },
+            )?;
+            write_frame(
+                &mut output,
+                &WorkerResponseFrame::RequestDone {
+                    request_id,
+                    identity,
+                    report: WorkerExecutionReport::success(200),
+                    shutdown: None,
+                },
+            )?;
+            continue;
+        }
+
         if path == "/ordinary-flush" {
             write_frame(
                 &mut output,

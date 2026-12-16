@@ -118,7 +118,8 @@ mod process_env;
 
 #[cfg(feature = "serve")]
 pub use ripht_host::{
-    Acceptor, Connection, PhpPool, ProcessModel, RollError, RollOutcome, RollRequest, TraceSample,
+    Acceptor, Connection, HeldStreams, HeldStreamsError, PhpPool, ProcessModel, RollError,
+    RollOutcome, RollRequest, StreamError, StreamHub, StreamMessage, TraceSample,
 };
 #[cfg(feature = "serve")]
 pub use serve::{
@@ -368,7 +369,8 @@ pub mod advanced {
     /// consumer that owns its worker or its `ServerBuilder` what the
     /// registrations produced (`native_functions`, `owned_native_functions`,
     /// `route_mounts`, `host_calls`, `worker_fingerprint`), and the
-    /// opt-in `HostControlExtension`, which gives PHP typed host controls.
+    /// opt-in `HostControlExtension`, which gives PHP typed host controls, and
+    /// `HeldStreamsExtension`, which registers `Ripht\Stream\Native\publish`.
     #[cfg(feature = "extension")]
     pub mod extension {
         #[cfg(feature = "serve")]
@@ -389,6 +391,10 @@ pub mod advanced {
         // worker crate's host port, so it stays off the stable `extension` module.
         #[cfg(all(feature = "serve", feature = "native-functions"))]
         pub use crate::extension::host_control::HostControlExtension;
+
+        /// The extension that registers `Ripht\Stream\Native\publish`.
+        #[cfg(all(feature = "serve", feature = "native-functions"))]
+        pub use crate::extension::held_streams::HeldStreamsExtension;
 
         /// The duplex endpoint registry handle.
         #[cfg(feature = "native-functions")]

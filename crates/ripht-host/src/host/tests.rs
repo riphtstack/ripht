@@ -162,6 +162,7 @@ async fn cancelled_shutdown_caller_cannot_cancel_delivery() {
         status,
         facts,
         listener_stop: Arc::new(std::sync::Mutex::new(None)),
+        streams: crate::stream::StreamHub::new(super::MaintenanceWake::channel().0),
     };
     let (listener_stop, listener_stopped) = tokio::sync::oneshot::channel();
     let (supervisor_stop, supervisor_stopped) = tokio::sync::oneshot::channel();
@@ -236,6 +237,7 @@ async fn encoded_request_size_is_rejected_before_queue_or_worker_use() {
         status,
         facts,
         listener_stop: Arc::new(std::sync::Mutex::new(None)),
+        streams: crate::stream::StreamHub::new(super::MaintenanceWake::channel().0),
     };
     let host_port = server_control.host_request_port(Duration::from_secs(1), HostCalls::default());
     let runtime = HostRuntime {

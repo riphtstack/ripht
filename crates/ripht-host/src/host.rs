@@ -20,6 +20,7 @@ use crate::runtime::{
     RuntimeError, WorkerCommand, WorkerRequestControl, encode_trace_configuration,
 };
 use crate::status::{HostSnapshotOrigin, HostSnapshotPublication, latest_snapshot, snapshot_after};
+use crate::stream::StreamHub;
 use crate::traced_slots::TraceSample;
 use crate::{
     ControlSnapshot, FactPublisher, FactSubscriber, HOST_FACT_CAPACITY, HostSnapshot,
@@ -603,6 +604,7 @@ pub struct ServerControl {
     status: watch::Receiver<HostSnapshotPublication>,
     facts: FactPublisher,
     listener_stop: Arc<Mutex<Option<ListenerStop>>>,
+    streams: StreamHub,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -665,7 +667,7 @@ pub(crate) struct MaintenanceWake {
 }
 
 impl MaintenanceWake {
-    fn channel() -> (Self, mpsc::Receiver<()>) {
+    pub(crate) fn channel() -> (Self, mpsc::Receiver<()>) {
         let (sender, receiver) = mpsc::channel(1);
 
         (Self { sender }, receiver)
@@ -814,7 +816,7 @@ where
         commands: Vec<WorkerCommand>,
         init: I,
         resolver: ServeResolver,
-        host_calls: HostCalls,
+        mut host_calls: HostCalls,
         startup_cancel: Option<watch::Receiver<bool>>,
     ) -> Result<(Self, FactSubscriber), RuntimeError> {
         let command_count =
@@ -860,6 +862,7 @@ where
         let (admission, admission_rx) = mpsc::unbounded_channel();
         let (maintenance, maintenance_rx) = MaintenanceWake::channel();
         let background_failures = BackgroundFailures::new(maintenance.clone());
+        let streams = StreamHub::new(maintenance.clone());
         let (control, control_rx) = mpsc::channel(8);
         let (ready_tx, ready_rx) = oneshot::channel();
 
@@ -878,6 +881,7 @@ where
                 facts: facts.clone(),
                 background_failures: background_failures.clone(),
                 snapshot_origin,
+                streams: streams.clone(),
             },
             startup_cancel,
         ));
@@ -889,7 +893,9 @@ where
             status,
             facts: facts.clone(),
             listener_stop: Arc::new(Mutex::new(None)),
+            streams,
         };
+        server_control.streams.serve_publish_call(&mut host_calls);
         let host_port = server_control.host_request_port(shutdown_grace, host_calls);
 
         Ok((
@@ -925,6 +931,16 @@ where
     #[must_use]
     pub fn control(&self) -> ServerControl {
         self.server_control.clone()
+    }
+
+    /// Returns the hub that publishes to this host's held streams.
+    ///
+    /// Streams are held only by routers built with
+    /// [`HostRouterConfig::held_streams`](crate::HostRouterConfig::held_streams);
+    /// until one is, every publish returns `0`.
+    #[must_use]
+    pub fn streams(&self) -> StreamHub {
+        self.server_control.streams()
     }
 
     /// Resolves a request without executing PHP or reading a static body.
@@ -1206,6 +1222,10 @@ impl ServerControl {
 
     pub(crate) fn stop_listener(&self, reason: ListenerStopReason) {
         stop_listener(&self.listener_stop, reason);
+    }
+
+    pub(crate) fn streams(&self) -> StreamHub {
+        self.streams.clone()
     }
 
     /// Builds the port that answers this host's worker-initiated requests.

@@ -157,6 +157,8 @@ pub struct HostSnapshot {
     queued: usize,
     background_failures: u64,
     trace_demoted: u64,
+    held_streams: usize,
+    held_stream_refused: u64,
 }
 
 impl HostSnapshot {
@@ -174,11 +176,19 @@ impl HostSnapshot {
             queued,
             background_failures,
             trace_demoted: 0,
+            held_streams: 0,
+            held_stream_refused: 0,
         }
     }
 
     pub(crate) fn with_trace_demoted(mut self, trace_demoted: u64) -> Self {
         self.trace_demoted = trace_demoted;
+        self
+    }
+
+    pub(crate) fn with_held_streams(mut self, held: usize, refused: u64) -> Self {
+        self.held_streams = held;
+        self.held_stream_refused = refused;
         self
     }
 
@@ -232,12 +242,28 @@ impl HostSnapshot {
         self.trace_demoted
     }
 
+    /// Returns how many granted server-sent event streams are open, counting
+    /// those whose PHP is still writing.
+    #[must_use]
+    pub const fn held_streams(&self) -> usize {
+        self.held_streams
+    }
+
+    /// Returns how many stream grants the host answered `503` because it
+    /// already held `max_streams` streams.
+    #[must_use]
+    pub const fn held_stream_refused(&self) -> u64 {
+        self.held_stream_refused
+    }
+
     pub(crate) fn same_facts(&self, other: &Self) -> bool {
         self.state == other.state
             && self.workers == other.workers
             && self.queued == other.queued
             && self.background_failures == other.background_failures
             && self.trace_demoted == other.trace_demoted
+            && self.held_streams == other.held_streams
+            && self.held_stream_refused == other.held_stream_refused
     }
 }
 

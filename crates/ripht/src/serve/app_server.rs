@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use axum::Router;
 use ripht_host::{
-    Acceptor, HostRouterConfig, ListenerSource, PhpBuild, PhpPool, ProcessModel, ServeResolver,
-    TraceSample, TransportAcceptor, WorkerCommand,
+    Acceptor, HeldStreams, HostRouterConfig, ListenerSource, PhpBuild, PhpPool, ProcessModel,
+    ServeResolver, TraceSample, TransportAcceptor, WorkerCommand,
 };
 use ripht_php_worker::{PhpWorker, WorkerEngine, WorkerRuntimeIdentity};
 use serde::{Deserialize, Serialize};
@@ -28,6 +28,10 @@ use super::{
 use super::configure_worker_engine;
 
 const LINKED_WORKER_ENV: &str = "RIPHT_LINKED_WORKER";
+
+/// Marks a linked worker whose server holds streams, so it registers
+/// `Ripht\Stream\Native\publish`.
+const HELD_STREAMS_WORKER_ENV: &str = "RIPHT_WORKER_HELD_STREAMS";
 
 /// A numeric IP address or a TCP socket the caller has bound.
 pub struct ListenAddress(std::result::Result<ListenerSource, AddrParseError>);
@@ -106,6 +110,7 @@ struct PoolSettings {
     process_model: ProcessModel,
     traced_workers: Option<u32>,
     trace_sample: Option<TraceSample>,
+    held_streams: Option<HeldStreams>,
 }
 
 impl App {
@@ -189,6 +194,23 @@ impl AppServer {
     /// `trace_demoted`.
     pub fn trace_sample(mut self, sample: TraceSample) -> Self {
         self.settings.trace_sample = Some(sample);
+        self
+    }
+
+    /// Holds the server-sent event streams PHP grants, within `limits`.
+    ///
+    /// A `200` `text/event-stream` response with one `Ripht-Stream: <channel>`
+    /// header frees its worker when the script ends and keeps the client
+    /// connected; the host writes what is published on the channel, from Rust
+    /// through `streams()` or from PHP through
+    /// `Ripht\Stream\Native\publish(string $channel, string $data, ?string $event = null, ?string $id = null): int`,
+    /// which returns how many streams the message reached and throws
+    /// `RuntimeException` as a host call does. With the `native-functions`
+    /// feature, linked workers register that function; a runtime bundle's
+    /// workers hold streams without it. See
+    /// [`HostRouterConfig::held_streams`] for which responses hold.
+    pub fn held_streams(mut self, limits: HeldStreams) -> Self {
+        self.settings.held_streams = Some(limits);
         self
     }
 
@@ -358,6 +380,9 @@ impl AppServer {
                 if let Some(selection) = trace_selection {
                     server = server.function_tracing(true).trace_selection(selection);
                 }
+                if let Some(limits) = self.settings.held_streams {
+                    server = server.held_streams(limits);
+                }
                 let server = server.start().await?;
                 #[cfg(feature = "watch")]
                 reload.roll_on_change(server.control());
@@ -414,6 +439,23 @@ impl AppPool {
     /// `trace_demoted`.
     pub fn trace_sample(mut self, sample: TraceSample) -> Self {
         self.settings.trace_sample = Some(sample);
+        self
+    }
+
+    /// Holds the server-sent event streams PHP grants, within `limits`.
+    ///
+    /// A `200` `text/event-stream` response with one `Ripht-Stream: <channel>`
+    /// header frees its worker when the script ends and keeps the client
+    /// connected; the host writes what is published on the channel, from Rust
+    /// through `streams()` or from PHP through
+    /// `Ripht\Stream\Native\publish(string $channel, string $data, ?string $event = null, ?string $id = null): int`,
+    /// which returns how many streams the message reached and throws
+    /// `RuntimeException` as a host call does. With the `native-functions`
+    /// feature, linked workers register that function; a runtime bundle's
+    /// workers hold streams without it. See
+    /// [`HostRouterConfig::held_streams`] for which responses hold.
+    pub fn held_streams(mut self, limits: HeldStreams) -> Self {
+        self.settings.held_streams = Some(limits);
         self
     }
 
@@ -520,6 +562,11 @@ fn linked_builder(
         None => None,
     };
     #[cfg(feature = "native-functions")]
+    let registered = match settings.held_streams {
+        Some(_) => Some(with_held_streams(registered).map_err(ServeError::extension_build)?),
+        None => registered,
+    };
+    #[cfg(feature = "native-functions")]
     if let Some(registered) = &registered
         && let Some((function, extension)) = app.functions.iter().find_map(|function| {
             registered
@@ -533,7 +580,7 @@ fn linked_builder(
         }
         .into());
     }
-    let fingerprint = linked_fingerprint(app, registered.as_ref());
+    let fingerprint = linked_fingerprint(Some(app), registered.as_ref());
     let count = super::worker_count(pool.workers())?;
     let commands = match settings.traced_workers {
         None => vec![linked_command(trace_selection.is_some(), &fingerprint)?; count],
@@ -544,16 +591,27 @@ fn linked_builder(
             commands
         }
     };
+    #[cfg(feature = "native-functions")]
+    let commands = match settings.held_streams {
+        Some(_) => commands
+            .into_iter()
+            .map(|command| command.env(HELD_STREAMS_WORKER_ENV, "1"))
+            .collect(),
+        None => commands,
+    };
+    let mut router = HostRouterConfig::new(
+        super::NonZeroUsize::new(super::DEFAULT_BODY_LIMIT).expect("default body limit is nonzero"),
+    );
+    if let Some(limits) = settings.held_streams {
+        router = router.held_streams(limits);
+    }
     let mut server: LinkedBuilder = ripht_host::ServerBuilder::unbound(
         pool,
         commands,
         init,
         resolver,
         StandardPhpAdapter::default,
-        HostRouterConfig::new(
-            super::NonZeroUsize::new(super::DEFAULT_BODY_LIMIT)
-                .expect("default body limit is nonzero"),
-        ),
+        router,
     );
     if let Some(sample) = settings.trace_sample.clone() {
         if trace_selection.is_none() {
@@ -707,6 +765,7 @@ impl LinkedWorkerInit {
                     APP_SERVER_WORKER_ENV,
                     DRAIN_WORKER_ON_SIGNAL_ENV,
                     LINKED_WORKER_ENV,
+                    HELD_STREAMS_WORKER_ENV,
                 ]
                 .iter()
                 .any(|reserved| key == *reserved)
@@ -782,7 +841,9 @@ fn dispatch_linked(app: Option<&App>) -> Result<bool> {
         return Ok(false);
     }
     let settings = take_worker_markers()?;
-    crate::process_env::remove_while_single_threaded(&[LINKED_WORKER_ENV])
+    #[cfg(feature = "native-functions")]
+    let held_streams = std::env::var_os(HELD_STREAMS_WORKER_ENV).is_some_and(|value| value == "1");
+    crate::process_env::remove_while_single_threaded(&[LINKED_WORKER_ENV, HELD_STREAMS_WORKER_ENV])
         .map_err(ApplicationWorkerError::environment)?;
     let registered = match app.and_then(|app| app.extensions.as_ref()) {
         Some(extensions) => Some(
@@ -792,10 +853,13 @@ fn dispatch_linked(app: Option<&App>) -> Result<bool> {
         ),
         None => None,
     };
-    let fingerprint = match app {
-        Some(app) => linked_fingerprint(app, registered.as_ref()),
-        None => String::new(),
+    #[cfg(feature = "native-functions")]
+    let registered = match held_streams {
+        true => Some(with_held_streams(registered).map_err(ApplicationWorkerError::configure)?),
+        false => registered,
     };
+
+    let fingerprint = linked_fingerprint(app, registered.as_ref());
     if let Some(registered) = registered
         && !registered.linked_natives().is_empty()
     {
@@ -871,6 +935,17 @@ fn extension_worker(
     Ok(())
 }
 
+/// The app's extensions with the built-in one that registers
+/// `Ripht\Stream\Native\publish`.
+#[cfg(feature = "native-functions")]
+fn with_held_streams(
+    registered: Option<crate::extension::RegisteredExtensions>,
+) -> std::result::Result<crate::extension::RegisteredExtensions, crate::extension::ExtensionError> {
+    registered
+        .unwrap_or_default()
+        .with_builtin(crate::extension::held_streams::HeldStreamsExtension)
+}
+
 /// The caller-facing error for a linked server that failed to start.
 fn linked_start_error(error: ripht_host::ServeError) -> ServeError {
     if let ripht_host::ServeError::Runtime(ripht_host::RuntimeError::ExtensionMismatch { .. }) =
@@ -910,11 +985,13 @@ fn linked_start_error(error: ripht_host::ServeError) -> ServeError {
 /// The fingerprint a linked worker announces and the parent expects: the
 /// app's typed native functions, then the extensions that run in the worker.
 fn linked_fingerprint(
-    app: &App,
+    app: Option<&App>,
     registered: Option<&crate::extension::RegisteredExtensions>,
 ) -> String {
     #[cfg(feature = "native-functions")]
-    let typed = crate::php_function::fingerprint(&app.functions, &app.classes);
+    let typed = app.map_or_else(String::new, |app| {
+        crate::php_function::fingerprint(&app.functions, &app.classes)
+    });
     #[cfg(not(feature = "native-functions"))]
     let typed = {
         let _ = app;

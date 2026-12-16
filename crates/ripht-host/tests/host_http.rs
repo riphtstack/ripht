@@ -3420,3 +3420,151 @@ async fn production_router_maps_unavailable_worker_to_service_unavailable() {
         .await
         .expect("runtime shutdown");
 }
+
+fn held_config(limits: ripht_host::HeldStreams) -> HostRouterConfig {
+    HostRouterConfig::new(NonZeroUsize::new(1024 * 1024).expect("body limit")).held_streams(limits)
+}
+
+async fn held_runtime(marker: &Path, temp: &TempDir) -> Arc<HostRuntime<TestInit, TestPayload>> {
+    Arc::new(
+        start_runtime(
+            config(1, 1, Duration::from_secs(5)),
+            vec![command(marker)],
+            TestInit {
+                application: "http",
+            },
+            resolver(temp),
+        )
+        .await
+        .expect("runtime"),
+    )
+}
+
+async fn open_held(address: std::net::SocketAddr, path: &str) -> tokio::net::TcpStream {
+    let mut stream = tokio::net::TcpStream::connect(address)
+        .await
+        .expect("connect");
+
+    stream
+        .write_all(format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes())
+        .await
+        .expect("request");
+
+    stream
+}
+
+async fn wait_for_held<I, P>(runtime: &HostRuntime<I, P>, held: usize)
+where
+    I: Clone + Serialize + Send + Sync + 'static,
+    P: Serialize + Send + Sync + 'static,
+{
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while runtime.snapshot().expect("host snapshot").held_streams() != held {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("held stream count");
+}
+
+/// The worker is idle and serves again while the client stays connected, the
+/// grant never reaches the client, and closing the channel ends the response.
+#[tokio::test]
+async fn a_held_stream_frees_its_worker_and_carries_published_events() {
+    let temp = TempDir::new().expect("tempdir");
+    let marker = temp.path().join("pids");
+    let runtime = held_runtime(&marker, &temp).await;
+    let limits = ripht_host::HeldStreams::default()
+        .queue(NonZeroU32::new(3).expect("three"))
+        .expect("a queue of three");
+    let (address, shutdown, task) =
+        server_with_config(Arc::clone(&runtime), held_config(limits)).await;
+    let pid = runtime.snapshot().expect("host snapshot").workers()[0].pid;
+    let mut stream = open_held(address, "/held/orders-7").await;
+    let head = read_until(&mut stream, b"retry: 3000\n\n").await;
+
+    assert!(String::from_utf8_lossy(&head).starts_with("HTTP/1.1 200"));
+    assert!(
+        !String::from_utf8_lossy(&head)
+            .to_ascii_lowercase()
+            .contains("ripht-stream")
+    );
+    wait_for_worker_idle(runtime.as_ref()).await;
+    wait_for_held(runtime.as_ref(), 1).await;
+    assert!(
+        request(address, "/follow-up")
+            .await
+            .starts_with("HTTP/1.1 200")
+    );
+    assert_eq!(
+        runtime.snapshot().expect("host snapshot").workers()[0].pid,
+        pid
+    );
+
+    let message = ripht_host::StreamMessage::new("19.99").event("paid");
+
+    assert_eq!(runtime.streams().publish("orders-7", message), Ok(1));
+    read_until(&mut stream, b"event: paid\ndata: 19.99\n\n").await;
+
+    runtime.streams().close("orders-7");
+    read_until(&mut stream, b"0\r\n\r\n").await;
+    wait_for_held(runtime.as_ref(), 0).await;
+
+    shutdown.send(()).expect("server shutdown");
+    task.await.expect("server task").expect("server");
+    runtime
+        .shutdown(ShutdownRequest::forced(Some("test".to_string())))
+        .await
+        .expect("runtime shutdown");
+}
+
+/// Shutdown is acknowledged with hub admission already closed, so a head that
+/// arrives right after holds nothing and ends after PHP's body.
+#[tokio::test]
+async fn a_head_after_shutdown_is_requested_holds_nothing() {
+    let temp = TempDir::new().expect("tempdir");
+    let marker = temp.path().join("pids");
+    let runtime = held_runtime(&marker, &temp).await;
+    let (address, shutdown, task) = server_with_config(
+        Arc::clone(&runtime),
+        held_config(ripht_host::HeldStreams::default()),
+    )
+    .await;
+    let mut held = open_held(address, "/held/early").await;
+
+    read_until(&mut held, b"retry: 3000\n\n").await;
+    wait_for_held(runtime.as_ref(), 1).await;
+
+    let late = tokio::spawn(request(address, "/held-wait/late"));
+
+    wait_for_marker(&marker, "held_head").await;
+    runtime
+        .request_shutdown(
+            ShutdownRequest::graceful()
+                .drain(Duration::from_secs(5))
+                .deadline(Duration::from_secs(10))
+                .build()
+                .expect("graceful request"),
+        )
+        .await
+        .expect("shutdown requested");
+    read_until(&mut held, b"0\r\n\r\n").await;
+    signal_marker(&marker, "release");
+
+    let late = tokio::time::timeout(Duration::from_secs(5), late)
+        .await
+        .expect("the late response ends after PHP's body")
+        .expect("request task");
+
+    assert!(late.contains("retry: 3000"), "{late}");
+    assert_eq!(
+        runtime
+            .streams()
+            .publish("late", ripht_host::StreamMessage::new("x")),
+        Ok(0)
+    );
+
+    shutdown.send(()).expect("server shutdown");
+    task.await.expect("server task").expect("server");
+    runtime.wait_stopped().await.expect("drained");
+}

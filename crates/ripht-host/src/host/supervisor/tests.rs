@@ -23,6 +23,7 @@ use crate::host_call::HostCalls;
 use crate::pool::FailedSpawnOwnership;
 use crate::runtime::{ChildWorker, RuntimeError, WorkerCommand};
 use crate::status::HostSnapshotPublication;
+use crate::stream::StreamHub;
 use crate::traced_slots::TracedSlots;
 use crate::{
     ExitAction, FactPublisher, HostSnapshot, HostSnapshotCursor, HostSnapshotUnavailable, Job,
@@ -42,6 +43,10 @@ fn test_fact_publisher() -> FactPublisher {
 fn test_background_failures() -> BackgroundFailures {
     let (maintenance, _receiver) = MaintenanceWake::channel();
     BackgroundFailures::new(maintenance)
+}
+
+fn test_streams() -> StreamHub {
+    StreamHub::new(MaintenanceWake::channel().0)
 }
 
 fn published_phase(status: &watch::Receiver<HostSnapshotPublication>) -> Option<ShutdownPhase> {
@@ -310,6 +315,7 @@ fn deadline_runtime(
         facts: test_fact_publisher(),
         background_failures,
         snapshot_origin: test_snapshot_origin(),
+        streams: test_streams(),
         capacity: AdmissionCapacity::new(1),
         slots: BTreeMap::new(),
         trace_configurators: BTreeMap::new(),
@@ -400,6 +406,7 @@ fn unchanged_status_is_not_published() {
         &pool,
         &test_background_failures(),
         &test_snapshot_origin(),
+        &test_streams(),
     );
 
     assert!(!status.has_changed().expect("status channel"));
@@ -418,6 +425,7 @@ fn first_complete_status_uses_initial_revision() {
         &pool,
         &test_background_failures(),
         &test_snapshot_origin(),
+        &test_streams(),
     );
 
     let HostSnapshotPublication::Snapshot(snapshot) = &*status.borrow() else {
@@ -441,6 +449,7 @@ fn background_failure_commits_in_the_next_snapshot_revision() {
         &pool,
         &failures,
         &test_snapshot_origin(),
+        &test_streams(),
     );
 
     let HostSnapshotPublication::Snapshot(snapshot) = &*status.borrow() else {
@@ -493,6 +502,7 @@ fn revision_exhaustion_replaces_the_cached_snapshot_with_a_typed_failure() {
         &pool,
         &test_background_failures(),
         &test_snapshot_origin(),
+        &test_streams(),
     );
 
     assert_eq!(
@@ -518,6 +528,7 @@ fn changed_worker_and_shutdown_facts_follow_supervisor_order() {
         &pool,
         &test_background_failures(),
         &test_snapshot_origin(),
+        &test_streams(),
     );
     let worker = match subscriber.try_receive().expect("worker fact") {
         crate::HostFact::WorkerChanged(worker) => worker,
@@ -537,6 +548,7 @@ fn changed_worker_and_shutdown_facts_follow_supervisor_order() {
         &pool,
         &test_background_failures(),
         &test_snapshot_origin(),
+        &test_streams(),
     );
 
     assert!(matches!(
@@ -589,6 +601,7 @@ async fn startup_error_is_prompt_while_supervisor_retains_cleanup_ownership() {
         facts: test_fact_publisher(),
         background_failures: test_background_failures(),
         snapshot_origin: test_snapshot_origin(),
+        streams: test_streams(),
     };
     let task = tokio::spawn(supervisor.launch(None));
 
@@ -664,6 +677,7 @@ async fn dropped_ready_receiver_uses_runtime_transition_and_reaps_with_channels_
         facts: test_fact_publisher(),
         background_failures: test_background_failures(),
         snapshot_origin: test_snapshot_origin(),
+        streams: test_streams(),
     };
     let task = tokio::spawn(supervisor.launch_slot_runtime(BTreeMap::from([(0, child)])));
 
@@ -797,6 +811,7 @@ fn runtime_with_real_children(
         facts: test_fact_publisher(),
         background_failures: test_background_failures(),
         snapshot_origin: test_snapshot_origin(),
+        streams: test_streams(),
         capacity: AdmissionCapacity::new(count.get() as usize + 1),
         slots,
         trace_configurators: BTreeMap::new(),
@@ -1770,6 +1785,7 @@ async fn matching_spawn_rejection_reconciles_different_live_generation() {
         facts: test_fact_publisher(),
         background_failures: test_background_failures(),
         snapshot_origin: test_snapshot_origin(),
+        streams: test_streams(),
         capacity: AdmissionCapacity::new(1),
         slots,
         trace_configurators: BTreeMap::new(),
@@ -1923,6 +1939,7 @@ async fn exact_worker_exit_fact_precedes_the_resulting_status_fact() {
         &runtime.pool,
         &runtime.background_failures,
         &runtime.snapshot_origin,
+        &test_streams(),
     );
 
     assert_eq!(
@@ -1956,6 +1973,7 @@ fn cleanup_worker_exit_fact_precedes_the_resulting_status_fact() {
         &runtime.pool,
         &runtime.background_failures,
         &runtime.snapshot_origin,
+        &test_streams(),
     );
 
     assert_eq!(
@@ -2384,6 +2402,7 @@ async fn terminal_snapshot_seals_the_background_failure_aggregate() {
         &runtime.pool,
         &runtime.background_failures,
         &runtime.snapshot_origin,
+        &test_streams(),
     );
     let HostSnapshotPublication::Snapshot(snapshot) = &*status.borrow() else {
         panic!("terminal snapshot was not preserved");

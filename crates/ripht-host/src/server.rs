@@ -505,6 +505,15 @@ impl RunningServer {
         self.control.clone()
     }
 
+    /// Returns the hub that publishes to this server's held streams.
+    ///
+    /// Streams are held only when the router configuration enables them with
+    /// [`HostRouterConfig::held_streams`]; until then every publish returns `0`.
+    #[must_use]
+    pub fn streams(&self) -> crate::StreamHub {
+        self.control.streams()
+    }
+
     /// Takes the subscriber that observed worker startup facts.
     ///
     /// Later subscriptions begin at their subscription point and cannot replay

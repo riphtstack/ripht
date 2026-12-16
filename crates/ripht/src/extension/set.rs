@@ -543,31 +543,69 @@ fn register_in_order(
 
     ranked.sort_by_key(|(index, _)| rank[*index]);
 
-    let mut registrations = Registrations::default();
-    let mut descriptors = Vec::with_capacity(ranked.len());
-    #[cfg(all(feature = "serve", feature = "native-functions"))]
-    let mut host_call_native = false;
+    let mut registered = RegisteredExtensions {
+        descriptors: Vec::with_capacity(ranked.len()),
+        registrations: Registrations::default(),
+    };
 
     for (_, entry) in ranked {
+        registered.register(entry)?;
+    }
+
+    Ok(registered)
+}
+
+impl RegisteredExtensions {
+    /// Registers `extension` after the extensions already here, as a set
+    /// whose last extension it was would have.
+    #[cfg(all(feature = "serve", feature = "native-functions"))]
+    pub(crate) fn with_builtin(
+        mut self,
+        extension: impl EngineExtension,
+    ) -> Result<Self, ExtensionError> {
+        let descriptor = extension.descriptor();
+
+        if self
+            .descriptors
+            .iter()
+            .any(|registered| registered.name() == descriptor.name())
+        {
+            return Err(ExtensionError::DuplicateName {
+                extension: descriptor.name().clone(),
+            });
+        }
+
+        check_descriptor(&descriptor)?;
+        self.register(Entry {
+            descriptor,
+            extension: Box::new(extension),
+        })?;
+
+        Ok(self)
+    }
+
+    fn register(&mut self, entry: Entry) -> Result<(), ExtensionError> {
         let mut registry = ExtensionRegistry {
             extension: entry.descriptor.name(),
             declared: entry.descriptor.capabilities(),
-            registrations: &mut registrations,
+            registrations: &mut self.registrations,
         };
 
         // The first extension that declares host calls brings the one native
         // they all share, before it registers anything of its own.
         #[cfg(all(feature = "serve", feature = "native-functions"))]
-        if !host_call_native
-            && entry
-                .descriptor
-                .capabilities()
-                .contains(Capability::HostCall)
+        if entry
+            .descriptor
+            .capabilities()
+            .contains(Capability::HostCall)
+            && !self
+                .descriptors
+                .iter()
+                .any(|registered| registered.capabilities().contains(Capability::HostCall))
         {
             registry
                 .ripht_natives(&super::host_call::NATIVES)
                 .map_err(|error| error.attributed_to(entry.descriptor.name()))?;
-            host_call_native = true;
         }
 
         entry
@@ -575,11 +613,8 @@ fn register_in_order(
             .register(&mut registry)
             .map_err(|error| error.attributed_to(entry.descriptor.name()))?;
 
-        descriptors.push(entry.descriptor);
-    }
+        self.descriptors.push(entry.descriptor);
 
-    Ok(RegisteredExtensions {
-        descriptors,
-        registrations,
-    })
+        Ok(())
+    }
 }
