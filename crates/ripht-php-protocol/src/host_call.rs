@@ -22,7 +22,10 @@ pub const HOST_CALL_MESSAGE_LIMIT: usize = 1024;
 /// Largest encoded host call or host call reply frame.
 ///
 /// Bytes travel as a JSON array of integers, at most four characters each, so a
-/// frame holds four times [`HOST_CALL_PAYLOAD_LIMIT`] plus its fixed fields.
+/// frame holds four times [`HOST_CALL_PAYLOAD_LIMIT`] plus its fixed fields. The
+/// host reads a frame under [`DEFAULT_FRAME_LIMIT`](crate::DEFAULT_FRAME_LIMIT)
+/// and refuses a decoded host call frame larger than this before handling it, so
+/// this bounds what is handled, not what is read.
 pub const HOST_CALL_FRAME_LIMIT: usize = 4 * HOST_CALL_PAYLOAD_LIMIT + 16 * 1024;
 
 /// Why a host call ended without a payload.
