@@ -18,7 +18,9 @@
   the others an untraced one, and neither waits for its kind. Served traces
   carry each call's start offset and the trace's Unix start time, and
   `TracePatterns::capture_types(true)` on `App::trace` adds each function's
-  argument and return types.
+  argument and return types: `ripht::execution::{FunctionTypes, TypeSet,
+  ValueKind}` in process, and `ripht::host::{TraceFunctionTypes, TraceTypeSet,
+  TraceValueKind}` in served traces.
 - `AppServer::process_model` and `ProcessModel`. Served workers fork from one
   process that started PHP once, by default on macOS and Linux, and share its
   OPcache: a worker that replaces another serves its first request from the

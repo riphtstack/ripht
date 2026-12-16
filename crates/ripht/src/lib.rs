@@ -83,8 +83,9 @@ pub mod execution {
     pub use ripht_php_sapi::{
         AbortReason, CliCommand, CliLineAction, CliRequest, CliRequestError, ExecutionContext,
         ExecutionError, ExecutionMessage, ExecutionReport, ExecutionResult, FunctionTrace,
-        InvalidMethod, Method, PHP_VERSION, ResponseHeader, SyslogLevel, TraceContext, TraceError,
-        TraceNode, TracePatterns, WebRequest, WebRequestError, from_http_parts, from_http_request,
+        FunctionTypes, InvalidMethod, Method, PHP_VERSION, ResponseHeader, SyslogLevel,
+        TraceContext, TraceError, TraceNode, TracePatterns, TypeSet, ValueKind, WebRequest,
+        WebRequestError, from_http_parts, from_http_request,
     };
 }
 
@@ -262,7 +263,8 @@ pub mod host {
         HostSnapshotChange, HostSnapshotCursor, HostSnapshotState, HostSnapshotUnavailable,
         PhpAbortReason, PhpExecutionMessage, PhpExecutionReport, PhpMessageLevel, PhpShutdownState,
         PhpTrace, PhpTraceNode, RequestCompletion, RequestId, RequestOutcome, RequestRoute,
-        RequestTrace, WorkerExit, WorkerIdentity, WorkerState, WorkerStatus,
+        RequestTrace, TraceFunctionTypes, TraceTypeSet, TraceValueKind, WorkerExit, WorkerIdentity,
+        WorkerState, WorkerStatus,
     };
 
     #[cfg(unix)]
