@@ -27,9 +27,9 @@ use crate::mount::{panic_message, validate_mounts};
 use crate::php_service::{PhpPool, drop_shutdown};
 use crate::runtime::serve_with_acceptor;
 use crate::{
-    DynamicRequest, FactSubscriber, HostRouterConfig, HostRuntime, RouteMount, RouteMountError,
-    RuntimeAdapter, RuntimeError, ServeResolver, ServerControl, ShutdownOutcome, ShutdownRequest,
-    TraceSample, TraceSelection, WorkerCommand, host_router, serve_router,
+    DynamicRequest, FactSubscriber, HostCalls, HostRouterConfig, HostRuntime, RouteMount,
+    RouteMountError, RuntimeAdapter, RuntimeError, ServeResolver, ServerControl, ShutdownOutcome,
+    ShutdownRequest, TraceSample, TraceSelection, WorkerCommand, host_router, serve_router,
 };
 use crate::{ListenerSource, TransportAcceptor};
 
@@ -130,6 +130,7 @@ pub struct ServerBuilder<I, F, A> {
     trace_selection: Option<TraceSelection>,
     trace_sample: TraceSample,
     mounts: Vec<RouteMount>,
+    host_calls: HostCalls,
     router_transform: Option<RouterTransform>,
     _adapter: PhantomData<fn() -> A>,
 }
@@ -176,6 +177,7 @@ where
             trace_selection: None,
             trace_sample: TraceSample::default(),
             mounts: Vec::new(),
+            host_calls: HostCalls::default(),
             router_transform: None,
             _adapter: PhantomData,
         }
@@ -225,6 +227,18 @@ where
     /// every mounted route.
     pub fn mount(mut self, mount: RouteMount) -> Self {
         self.mounts.push(mount);
+
+        self
+    }
+
+    /// Runs `calls` for the host calls the workers' PHP makes.
+    ///
+    /// May be called any number of times; a name a later call registers
+    /// replaces the handler an earlier one did. Without a call every host call
+    /// is answered `unknown_call`. See [`HostCalls`] for what a handler is
+    /// promised.
+    pub fn host_calls(mut self, calls: HostCalls) -> Self {
+        self.host_calls.extend(calls);
 
         self
     }
@@ -414,6 +428,7 @@ where
             self.commands,
             self.init,
             self.resolver,
+            self.host_calls,
             cancellation.clone(),
         )
         .await

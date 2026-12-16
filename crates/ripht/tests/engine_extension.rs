@@ -18,13 +18,14 @@ use support::{inner_code, inspect, name, refusal_of, set_of};
 const ONE: ExtensionVersion = ExtensionVersion::new(1, 0, 0);
 
 /// Every capability, in declaration order.
-const IN_ORDER: [Capability; 6] = [
+const IN_ORDER: [Capability; 7] = [
     Capability::Host,
     Capability::PhpNative,
     Capability::Commands,
     Capability::Build,
     Capability::Duplex,
     Capability::Offload,
+    Capability::HostCall,
 ];
 
 #[derive(Clone, Copy)]
@@ -529,6 +530,19 @@ fn refuses_offload_when_it_is_not_compiled() {
     ));
 }
 
+/// `HostCall` needs `serve`, where the host runs its handlers.
+#[cfg(not(feature = "serve"))]
+#[test]
+fn refuses_host_calls_when_serve_is_not_compiled() {
+    let error = refusal([descriptor("alpha", 1).declares(Capability::HostCall)]);
+
+    assert!(matches!(
+        &error,
+        ExtensionError::CapabilityNotCompiled { extension, capability, .. }
+            if *extension == name("alpha") && *capability == Capability::HostCall
+    ));
+}
+
 #[test]
 fn a_valid_extension_registers_when_the_set_is_valid() {
     let (outcome, registrations) = build_beside_a_valid_extension([descriptor("alpha", 1)]);
@@ -903,6 +917,7 @@ fn capabilities_have_stable_lowercase_names() {
         (Capability::Build, "build"),
         (Capability::Duplex, "duplex"),
         (Capability::Offload, "offload"),
+        (Capability::HostCall, "host_call"),
     ];
 
     for (capability, expected) in table {

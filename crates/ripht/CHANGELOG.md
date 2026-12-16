@@ -5,6 +5,15 @@
 ### Added
 - `App::serve` accepts an already bound TCP listener. `AppServer::acceptor`
   and `ServeBuilder::acceptor` support caller-provided TLS and ALPN.
+- `Capability::HostCall` and `ExtensionRegistry::host_calls`:
+  `registry.host_calls()?.handler(name, |call: HostCall| async move { .. })`
+  registers an async handler in the host that PHP calls with
+  `Ripht\Host\Native\call(string $name, string $payload = '', ?float $timeout = null): string`.
+  A failure throws `RuntimeException` whose message starts with the reason and
+  whose code is its number. `App::serve`, `App::pool` and
+  `ServeBuilder::extensions` run the handlers, and a worker without the
+  extension is refused at its handshake. `ripht::advanced::extension` exports
+  `HostCallRegistry`, `HostCall`, `HostCalls`, `Bytes` and `host_calls`.
 - `App::pool` starts linked PHP workers for a caller-owned Tower server and
   returns a `PhpPool`. `ripht::tower::PhpService::fallback_for` offers PHP
   requests with unmatched routes or methods. `Connection` is available in

@@ -922,13 +922,14 @@ where
             WorkerResponseFrame::ResponseAbort { .. } => {
                 return Err(BufferedResponseError::Aborted);
             }
-            // The worker transport answers a `HostRequest` and never forwards
+            // The worker transport answers a `HostRequest` or a `HostCall` and never forwards
             // it, and `emit` above refuses one that arrives anyway; the arm
             // keeps the match exhaustive and fails the response like any other
             // out-of-sequence frame.
             WorkerResponseFrame::Head { .. }
             | WorkerResponseFrame::RouterDeclined { .. }
             | WorkerResponseFrame::HostRequest { .. }
+            | WorkerResponseFrame::HostCall { .. }
             | WorkerResponseFrame::RequestDone { .. } => {
                 return Err(BufferedResponseError::Projection(projection_error(
                     "worker response sequence is invalid",
@@ -1066,6 +1067,7 @@ async fn pump_streaming_response<A>(
             WorkerResponseFrame::Head { .. }
             | WorkerResponseFrame::RouterDeclined { .. }
             | WorkerResponseFrame::HostRequest { .. }
+            | WorkerResponseFrame::HostCall { .. }
             | WorkerResponseFrame::RequestDone { .. } => {
                 send_control(dispatch.control(), WorkerControlAction::HostAbort).await;
                 host_abort_sent = true;

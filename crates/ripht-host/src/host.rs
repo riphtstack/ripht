@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::access::{AccessObserver, ObserverLease, next_request_id};
+use crate::host_call::HostCalls;
 use crate::runtime::{
     RuntimeError, WorkerCommand, WorkerRequestControl, encode_trace_configuration,
 };
@@ -353,8 +354,8 @@ pub enum PhpResponseEvent {
 impl PhpResponseEvent {
     /// Projects one validated worker frame onto the adapter's event type.
     ///
-    /// A host request has no event: the worker transport answers it and never
-    /// forwards it, so no frame that reaches an adapter is one. The arm returns
+    /// A host request or host call has no event: the worker transport answers
+    /// it and never forwards it, so no frame that reaches an adapter is one. The arm returns
     /// a typed error rather than panicking, so a frame that arrived here anyway
     /// fails the request instead of the process.
     fn from_frame(frame: &WorkerResponseFrame) -> Result<Self, ProtocolError> {
@@ -362,7 +363,7 @@ impl PhpResponseEvent {
             WorkerResponseFrame::TraceSelectionRefused { .. } => {
                 unreachable!("trace-selection refusals are consumed by the worker transport")
             }
-            WorkerResponseFrame::HostRequest { .. } => {
+            WorkerResponseFrame::HostRequest { .. } | WorkerResponseFrame::HostCall { .. } => {
                 return Err(ProtocolError::UnsupportedFrame { kind: frame.kind() });
             }
             WorkerResponseFrame::Head {
@@ -802,14 +803,18 @@ where
         init: I,
         resolver: ServeResolver,
     ) -> Result<(Self, FactSubscriber), RuntimeError> {
-        Self::start_with_facts_inner(config, commands, init, resolver, None).await
+        Self::start_with_facts_inner(config, commands, init, resolver, HostCalls::default(), None)
+            .await
     }
 
+    /// Starts as [`start_with_facts`](Self::start_with_facts) does, with the
+    /// handlers the host runs for its workers' host calls.
     pub(crate) async fn start_with_facts_inner(
         config: PoolConfig,
         commands: Vec<WorkerCommand>,
         init: I,
         resolver: ServeResolver,
+        host_calls: HostCalls,
         startup_cancel: Option<watch::Receiver<bool>>,
     ) -> Result<(Self, FactSubscriber), RuntimeError> {
         let command_count =
@@ -885,7 +890,7 @@ where
             facts: facts.clone(),
             listener_stop: Arc::new(Mutex::new(None)),
         };
-        let host_port = server_control.host_request_port(shutdown_grace);
+        let host_port = server_control.host_request_port(shutdown_grace, host_calls);
 
         Ok((
             Self {
@@ -1213,12 +1218,14 @@ impl ServerControl {
     ///
     /// `grace` is the pool's shutdown grace; a drain requested through the
     /// port uses it as the soft deadline and twice it as the hard deadline.
-    pub(crate) fn host_request_port(&self, grace: Duration) -> HostRequestPort {
+    /// `calls` are the handlers the port runs for host calls.
+    pub(crate) fn host_request_port(&self, grace: Duration, calls: HostCalls) -> HostRequestPort {
         HostRequestPort::new(
             &self.control,
             &self.listener_stop,
             self.status.clone(),
             grace,
+            calls,
         )
     }
 

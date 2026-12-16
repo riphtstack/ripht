@@ -142,7 +142,7 @@ impl fmt::Display for ExtensionVersion {
 /// declaring either is refused with [`ExtensionError::UnsupportedCapability`].
 ///
 /// Capabilities order by declaration: `Host`, `PhpNative`, `Commands`, `Build`,
-/// `Duplex`, `Offload`.
+/// `Duplex`, `Offload`, `HostCall`.
 /// [`CapabilitySet::iter`] yields them in that order, and a new capability is
 /// appended after the last one, so an existing order never changes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -163,6 +163,10 @@ pub enum Capability {
     /// Registers named offload jobs the worker's PHP can call (requires the
     /// `native-functions` feature).
     Offload,
+    /// Registers named async handlers in the host that the worker's PHP calls
+    /// with `Ripht\Host\Native\call` (requires the `serve` feature, and
+    /// `native-functions` in the worker).
+    HostCall,
 }
 
 impl Capability {
@@ -176,6 +180,7 @@ impl Capability {
             Self::Build => "build",
             Self::Duplex => "duplex",
             Self::Offload => "offload",
+            Self::HostCall => "host_call",
         }
     }
 }

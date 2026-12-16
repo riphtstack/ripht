@@ -2,10 +2,10 @@ use std::io::{self, Write};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use ripht_php_protocol::{
-    DEFAULT_FRAME_LIMIT, HOST_REQUEST_FRAME_LIMIT, HostRequestKind, ProtocolError, ShutdownRelay,
-    TraceFunctionTypes, TraceTypeSet, TraceValueKind, WireTraceNode, WorkerAbortReason,
-    WorkerExecutionMessage, WorkerExecutionReport, WorkerIdentity, WorkerMessageLevel,
-    WorkerResponseFrame, encode_frame_with_limit, validate_worker_body_frame_size_with_limit,
+    DEFAULT_FRAME_LIMIT, ProtocolError, ShutdownRelay, TraceFunctionTypes, TraceTypeSet,
+    TraceValueKind, WireTraceNode, WorkerAbortReason, WorkerExecutionMessage,
+    WorkerExecutionReport, WorkerIdentity, WorkerMessageLevel, WorkerResponseFrame,
+    encode_frame_with_limit, validate_worker_body_frame_size_with_limit,
     worker_body_frame_chunk_capacity_with_limit, write_frame,
 };
 use ripht_php_sapi::{
@@ -227,7 +227,7 @@ where
     W: Write + Send + 'static,
 {
     /// Returns the handle a request's [`HostPort`](crate::HostPort) writes
-    /// host requests through.
+    /// host requests and host calls through.
     ///
     /// It shares this session's writer and its lock, so a host request falls
     /// between two response frames and never inside one. Attach it to the
@@ -246,23 +246,13 @@ impl<W> HostFrameWriter for Shared<W>
 where
     W: Write + Send + 'static,
 {
-    fn write_host_request(
+    fn write_host_frame(
         &self,
-        request_id: u64,
-        identity: WorkerIdentity,
-        call_id: u64,
-        request: HostRequestKind,
+        frame: &WorkerResponseFrame,
+        limit: usize,
         still_active: &dyn Fn() -> bool,
     ) -> Result<HostFrameWrite, WorkerResponseError> {
-        let body = encode_frame_with_limit(
-            &WorkerResponseFrame::HostRequest {
-                request_id,
-                identity,
-                call_id,
-                request,
-            },
-            HOST_REQUEST_FRAME_LIMIT,
-        )?;
+        let body = encode_frame_with_limit(frame, limit)?;
 
         // `write_frame` is a prefix write, a body write, and a flush. Sending
         // the prefix and the body as one buffer is what keeps the frame whole
@@ -271,7 +261,7 @@ where
         // a response frame.
         let mut frame = Vec::with_capacity(body.len() + 4);
 
-        // The body is at most `HOST_REQUEST_FRAME_LIMIT` bytes, so it fits `u32`.
+        // The body is at most a host frame limit, far below `u32::MAX`.
         frame.extend_from_slice(&(body.len() as u32).to_be_bytes());
         frame.extend_from_slice(&body);
 
@@ -877,7 +867,10 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
-    use ripht_php_protocol::{WorkerResponseFrame, read_frame};
+    use ripht_php_protocol::{
+        HOST_CALL_FRAME_LIMIT, HOST_CALL_PAYLOAD_LIMIT, HOST_REQUEST_FRAME_LIMIT, HostRequestKind,
+        WorkerResponseFrame, read_frame,
+    };
 
     use super::*;
 
@@ -1504,6 +1497,48 @@ mod tests {
         true
     }
 
+    fn host_request(
+        request_id: u64,
+        identity: WorkerIdentity,
+        call_id: u64,
+        request: HostRequestKind,
+    ) -> WorkerResponseFrame {
+        WorkerResponseFrame::HostRequest {
+            request_id,
+            identity,
+            call_id,
+            request,
+        }
+    }
+
+    /// The largest host call leaves in one write and arrives whole.
+    #[test]
+    fn a_one_mebibyte_host_call_is_one_write_within_its_frame_limit() {
+        let recorder = ChunkRecorder::default();
+        let session = WorkerResponseSession::new(recorder.clone(), 7, identity());
+        let payload = vec![u8::MAX; HOST_CALL_PAYLOAD_LIMIT];
+        let frame = WorkerResponseFrame::HostCall {
+            request_id: 7,
+            identity: identity(),
+            call_id: 1,
+            name: "thumbnail".to_string(),
+            payload: payload.clone(),
+            wait_ms: 5_000,
+        };
+
+        let written = session
+            .shared
+            .write_host_frame(&frame, HOST_CALL_FRAME_LIMIT, &active)
+            .expect("write host call");
+
+        assert!(matches!(written, HostFrameWrite::Written));
+        assert_eq!(recorder.chunks().len(), 1);
+        assert!(matches!(
+            recorder.frames().as_slice(),
+            [WorkerResponseFrame::HostCall { payload: decoded, .. }] if *decoded == payload
+        ));
+    }
+
     #[test]
     fn a_host_request_is_one_write_and_decodes_to_the_frame() {
         let recorder = ChunkRecorder::default();
@@ -1511,7 +1546,11 @@ mod tests {
 
         let written = session
             .shared
-            .write_host_request(7, identity(), 41, HostRequestKind::Drain, &active)
+            .write_host_frame(
+                &host_request(7, identity(), 41, HostRequestKind::Drain),
+                HOST_REQUEST_FRAME_LIMIT,
+                &active,
+            )
             .expect("write host request");
 
         assert!(matches!(written, HostFrameWrite::Written));
@@ -1544,11 +1583,14 @@ mod tests {
         ] {
             let written = session
                 .shared
-                .write_host_request(
-                    u64::MAX,
-                    widest,
-                    ripht_php_protocol::MAX_HOST_CALL_ID,
-                    request,
+                .write_host_frame(
+                    &host_request(
+                        u64::MAX,
+                        widest,
+                        ripht_php_protocol::MAX_HOST_CALL_ID,
+                        request,
+                    ),
+                    HOST_REQUEST_FRAME_LIMIT,
                     &active,
                 )
                 .expect("widest host request");
@@ -1566,7 +1608,11 @@ mod tests {
 
         let written = session
             .shared
-            .write_host_request(7, identity(), 1, HostRequestKind::Status, &|| false)
+            .write_host_frame(
+                &host_request(7, identity(), 1, HostRequestKind::Status),
+                HOST_REQUEST_FRAME_LIMIT,
+                &|| false,
+            )
             .expect("check before write");
 
         assert!(matches!(written, HostFrameWrite::RequestEnded));
@@ -1585,9 +1631,11 @@ mod tests {
         );
 
         assert!(matches!(
-            session
-                .shared
-                .write_host_request(7, identity(), 1, HostRequestKind::Status, &active),
+            session.shared.write_host_frame(
+                &host_request(7, identity(), 1, HostRequestKind::Status),
+                HOST_REQUEST_FRAME_LIMIT,
+                &active
+            ),
             Err(WorkerResponseError::Io(_))
         ));
     }
@@ -1606,11 +1654,9 @@ mod tests {
             let mut sink = session.take_sink().expect("response sink");
 
             assert!(matches!(
-                session.shared.write_host_request(
-                    7,
-                    identity(),
-                    1,
-                    HostRequestKind::Status,
+                session.shared.write_host_frame(
+                    &host_request(7, identity(), 1, HostRequestKind::Status),
+                    HOST_REQUEST_FRAME_LIMIT,
                     &active
                 ),
                 Err(WorkerResponseError::Io(_))
@@ -1625,11 +1671,9 @@ mod tests {
             let written = writer.bytes.lock().expect("writer bytes").len();
 
             assert!(matches!(
-                session.shared.write_host_request(
-                    7,
-                    identity(),
-                    2,
-                    HostRequestKind::Status,
+                session.shared.write_host_frame(
+                    &host_request(7, identity(), 2, HostRequestKind::Status),
+                    HOST_REQUEST_FRAME_LIMIT,
                     &active
                 ),
                 Err(WorkerResponseError::SessionFailed)
@@ -1682,11 +1726,9 @@ mod tests {
 
                 for index in 0..FRAMES {
                     shared
-                        .write_host_request(
-                            7,
-                            identity(),
-                            index as u64 + 1,
-                            HostRequestKind::Status,
+                        .write_host_frame(
+                            &host_request(7, identity(), index as u64 + 1, HostRequestKind::Status),
+                            HOST_REQUEST_FRAME_LIMIT,
                             &active,
                         )
                         .expect("host request");

@@ -33,7 +33,7 @@ use ripht_php_protocol::{
 use serde::de::DeserializeOwned;
 
 use crate::WorkerEngine;
-use crate::worker::{WorkerError, request_stream};
+use crate::worker::{WorkerError, check_protocol, request_stream};
 
 /// A worker this template forked, with what its request loop needs.
 pub(crate) struct ForkedWorker {
@@ -74,12 +74,7 @@ where
         .map_err(WorkerError::Init)?
         .ok_or(WorkerError::MissingInit)?;
 
-    if init.protocol != PROTOCOL_VERSION {
-        return Err(WorkerError::ProtocolVersion {
-            expected: PROTOCOL_VERSION,
-            actual: init.protocol,
-        });
-    }
+    check_protocol(init.protocol)?;
 
     let engine = match bootstrap(init.payload) {
         Ok(engine) => engine,

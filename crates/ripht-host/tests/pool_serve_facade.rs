@@ -5,15 +5,16 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::body::Body;
+use axum::body::Bytes;
 use axum::http::{Request, StatusCode};
 use axum::routing::get;
 use ripht_host::{
-    DynamicRequest, HostFact, HostRouterConfig, MountPrefix, PhpResponseEvent, PoolConfig,
-    ProcessModel, ResolverConfig, RestartPolicy, RouteMount, RouteMountError, RuntimeAdapter,
-    RuntimeError, ServeError, ServeResolver, ServerBuilder, ShutdownPhase, ShutdownRequest,
-    TraceSelection, WorkerCommand, WorkerCount, WorkerState,
+    DynamicRequest, HostCall, HostCalls, HostFact, HostRouterConfig, MountPrefix, PhpResponseEvent,
+    PoolConfig, ProcessModel, ResolverConfig, RestartPolicy, RouteMount, RouteMountError,
+    RuntimeAdapter, RuntimeError, ServeError, ServeResolver, ServerBuilder, ShutdownPhase,
+    ShutdownRequest, TraceSelection, WorkerCommand, WorkerCount, WorkerState,
 };
-use ripht_php_worker::HostDecision;
+use ripht_php_worker::{HostCallResult, HostDecision};
 use serde::Serialize;
 use sysinfo::{Pid as SystemPid, ProcessesToUpdate, System};
 use tempfile::TempDir;
@@ -62,6 +63,14 @@ fn host_request_command(marker: &Path) -> WorkerCommand {
         .expect("absolute smoke command")
         .arg("--worker")
         .arg("host-request")
+        .arg(marker.as_os_str())
+}
+
+fn host_call_command(marker: &Path) -> WorkerCommand {
+    WorkerCommand::new(PathBuf::from(env!("CARGO_BIN_EXE_ripht-host-smoke")))
+        .expect("absolute smoke command")
+        .arg("--worker")
+        .arg("host-call")
         .arg(marker.as_os_str())
 }
 
@@ -477,6 +486,185 @@ async fn a_worker_flooding_host_requests_is_bounded_by_the_request_deadline() {
     let (status, _) = http_get(address, "/host-request/status").await;
 
     assert_eq!(status, StatusCode::OK, "the pool serves after the flood");
+
+    control
+        .request_shutdown(ShutdownRequest::forced(Some("test".to_string())))
+        .await
+        .expect("shutdown request");
+    server.wait().await.expect("server shutdown");
+    assert_all_reaped(&marker);
+}
+
+/// Sets its flag when the handler's future is dropped, finished or not.
+struct DropFlag(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for DropFlag {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// One worker serves three host calls in turn. The first handler answers while
+/// the host's read of the worker's next frame is half done, and the read
+/// finishes intact. The second call's client leaves mid-call: the worker learns
+/// it from the host, stops waiting, and its next frame makes the host drop the
+/// handler. The third call still runs on the same worker.
+#[tokio::test]
+async fn a_host_call_survives_a_split_read_and_a_client_close_on_one_worker() {
+    let temp = TempDir::new().expect("tempdir");
+    let marker = temp.path().join("pids");
+    let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let held = Arc::clone(&dropped);
+    let mut calls = HostCalls::default();
+
+    calls.handler("after-split", |_| async {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        Ok(Bytes::from_static(b"after split"))
+    });
+    calls.handler("hold", move |_| {
+        let flag = DropFlag(Arc::clone(&held));
+
+        async move {
+            let _flag = flag;
+
+            tokio::time::sleep(Duration::from_secs(3_600)).await;
+
+            Ok(Bytes::new())
+        }
+    });
+    calls.handler("echo", |call: HostCall| async move {
+        Ok(call
+            .payload()
+            .iter()
+            .rev()
+            .copied()
+            .collect::<Vec<u8>>()
+            .into())
+    });
+
+    let server = ServerBuilder::new(
+        "127.0.0.1:0".parse().expect("listener address"),
+        drain_config(),
+        vec![host_call_command(&marker)],
+        init(),
+        resolver(&temp),
+        || TestAdapter,
+        router(),
+    )
+    .host_calls(calls)
+    .start()
+    .await
+    .expect("running server");
+    let address = server.local_address();
+    let control = server.control();
+
+    let (status, body) = http_get(address, "/host-call/split").await;
+
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_str::<HostCallResult>(&body).expect("split result"),
+        HostCallResult::Ok {
+            payload: b"after split".to_vec()
+        }
+    );
+
+    let mut stream = tokio::net::TcpStream::connect(address)
+        .await
+        .expect("client connection");
+
+    stream
+        .write_all(b"GET /host-call/until-closed HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await
+        .expect("request write");
+
+    let mut opened = Vec::new();
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut chunk = [0_u8; 512];
+
+        while !opened.windows(10).any(|window| window == b"data: open") {
+            let read = stream.read(&mut chunk).await.expect("event read");
+
+            assert_ne!(read, 0, "the stream ended before its first event");
+            opened.extend_from_slice(&chunk[..read]);
+        }
+    })
+    .await
+    .expect("first event deadline");
+    drop(stream);
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !dropped.load(std::sync::atomic::Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the handler is dropped once the client leaves");
+
+    let (status, body) = http_get(address, "/host-call/echo").await;
+
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_str::<HostCallResult>(&body).expect("echo result"),
+        HostCallResult::Ok {
+            payload: (0..=u8::MAX).rev().collect()
+        }
+    );
+    assert_eq!(
+        marker_pids(&marker).len(),
+        1,
+        "the same worker served every call"
+    );
+
+    control
+        .request_shutdown(ShutdownRequest::forced(Some("test".to_string())))
+        .await
+        .expect("shutdown request");
+    server.wait().await.expect("server shutdown");
+    assert_all_reaped(&marker);
+}
+
+/// Frames that do not show PHP left its wait are queued while a handler runs,
+/// and a request may carry only two of them. A third ends the request as a
+/// protocol error instead of growing the queue.
+#[tokio::test]
+async fn a_third_trace_during_a_host_call_ends_the_request() {
+    let temp = TempDir::new().expect("tempdir");
+    let marker = temp.path().join("pids");
+    let mut calls = HostCalls::default();
+
+    calls.handler("hold", |_| async {
+        tokio::time::sleep(Duration::from_secs(3_600)).await;
+
+        Ok(Bytes::new())
+    });
+
+    let server = ServerBuilder::new(
+        "127.0.0.1:0".parse().expect("listener address"),
+        drain_config(),
+        vec![host_call_command(&marker)],
+        init(),
+        resolver(&temp),
+        || TestAdapter,
+        router(),
+    )
+    .host_calls(calls)
+    .start()
+    .await
+    .expect("running server");
+    let control = server.control();
+    let started = std::time::Instant::now();
+    let response = http_get_raw(server.local_address(), "/host-call/traces").await;
+
+    assert!(
+        response.starts_with("HTTP/1.1 502 "),
+        "the request ended as a protocol failure: {response}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "the request did not wait out its deadline"
+    );
 
     control
         .request_shutdown(ShutdownRequest::forced(Some("test".to_string())))

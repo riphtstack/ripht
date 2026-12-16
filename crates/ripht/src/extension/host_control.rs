@@ -229,26 +229,27 @@ fn ask(call: &Call<'_>, kind: HostRequestKind) -> PhpValue {
 /// honors the timeout it is given and does not clamp it, so the bound comes from
 /// here.
 fn ask_with(port: &HostPort, remaining: Option<Duration>, kind: HostRequestKind) -> PhpValue {
-    let Some(timeout) = call_timeout(remaining) else {
+    let Some(timeout) = call_timeout(DEFAULT_HOST_CALL_TIMEOUT, remaining) else {
         return unavailable(EXECUTION_TIME);
     };
 
     answer(kind, port.request(kind, timeout))
 }
 
-/// Returns how long a call may wait, or `None` when it must not be sent.
+/// Returns how long a call that asks to wait `wait` may wait, or `None` when it
+/// must not be sent.
 ///
 /// `remaining` is what PHP still allows the request: `None` means no limit. A
 /// limit at or under the margin leaves nothing to wait with.
-fn call_timeout(remaining: Option<Duration>) -> Option<Duration> {
+pub(super) fn call_timeout(wait: Duration, remaining: Option<Duration>) -> Option<Duration> {
     let Some(remaining) = remaining else {
-        return Some(DEFAULT_HOST_CALL_TIMEOUT);
+        return Some(wait);
     };
 
     remaining
         .checked_sub(EXECUTION_TIME_MARGIN)
         .filter(|left| !left.is_zero())
-        .map(|left| left.min(DEFAULT_HOST_CALL_TIMEOUT))
+        .map(|left| left.min(wait))
 }
 
 /// Projects how one call ended onto what PHP sees.
@@ -387,7 +388,10 @@ mod tests {
 
     #[test]
     fn a_limitless_request_waits_the_default_call_timeout() {
-        assert_eq!(call_timeout(None), Some(DEFAULT_HOST_CALL_TIMEOUT));
+        assert_eq!(
+            call_timeout(DEFAULT_HOST_CALL_TIMEOUT, None),
+            Some(DEFAULT_HOST_CALL_TIMEOUT)
+        );
     }
 
     #[test]
@@ -400,7 +404,7 @@ mod tests {
             (Duration::from_millis(51), Duration::from_millis(1)),
         ] {
             assert_eq!(
-                call_timeout(Some(remaining)),
+                call_timeout(DEFAULT_HOST_CALL_TIMEOUT, Some(remaining)),
                 Some(expected),
                 "{remaining:?}"
             );
@@ -415,7 +419,11 @@ mod tests {
             Duration::from_micros(1),
             Duration::ZERO,
         ] {
-            assert_eq!(call_timeout(Some(remaining)), None, "{remaining:?}");
+            assert_eq!(
+                call_timeout(DEFAULT_HOST_CALL_TIMEOUT, Some(remaining)),
+                None,
+                "{remaining:?}"
+            );
         }
     }
 

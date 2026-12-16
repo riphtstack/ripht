@@ -261,6 +261,25 @@ impl ExtensionRegistry<'_> {
     }
 }
 
+#[cfg(feature = "serve")]
+impl ExtensionRegistry<'_> {
+    /// Registers natives a capability brings with it, owned by the extension
+    /// that is registering, whether or not it declared
+    /// [`Capability::PhpNative`].
+    pub(super) fn ripht_natives(
+        &mut self,
+        functions: &'static [Function],
+    ) -> Result<(), ExtensionError> {
+        let (extension, registrations) = self.php_parts();
+
+        PhpRegistry {
+            extension,
+            registrations,
+        }
+        .functions(functions)
+    }
+}
+
 impl RegisteredExtensions {
     /// Returns every registered native function in registration order.
     pub(crate) fn native_functions(&self) -> &'static [Function] {

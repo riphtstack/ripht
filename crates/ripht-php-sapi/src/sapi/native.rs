@@ -620,6 +620,23 @@ impl ArgInfo {
             ..Self::nullable(name, native_type, true)
         }
     }
+
+    /// Generates an optional argument row, with `null` not allowed, whose
+    /// default is the PHP constant expression `default`, such as `''` or `0`.
+    ///
+    /// PHP evaluates `default` when a call skips the argument by name, and
+    /// reflection reports it. `name` must point to a process-lifetime
+    /// nul-terminated string.
+    pub const fn optional(
+        name: *const c_char,
+        native_type: NativeType,
+        default: &'static CStr,
+    ) -> Self {
+        Self {
+            default_value: default.as_ptr(),
+            ..Self::nullable(name, native_type, false)
+        }
+    }
 }
 
 const fn type_info(native_type: NativeType, allow_null: bool) -> ZendType {

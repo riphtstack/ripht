@@ -13,6 +13,8 @@ use super::floor::Floor;
 use super::floor::SignalSubscribers;
 #[cfg(feature = "serve")]
 use super::host::HostRegistrations;
+#[cfg(feature = "serve")]
+use super::host_call::HostCallRegistrations;
 #[cfg(feature = "native-functions")]
 use super::offload::OffloadRegistrations;
 #[cfg(feature = "native-functions")]
@@ -101,6 +103,8 @@ impl ExtensionRegistry<'_> {
 pub(super) struct Registrations {
     #[cfg(feature = "serve")]
     host: HostRegistrations,
+    #[cfg(feature = "serve")]
+    host_calls: HostCallRegistrations,
     #[cfg(feature = "native-functions")]
     php: PhpRegistrations,
     #[cfg(feature = "native-functions")]
@@ -126,6 +130,17 @@ impl ExtensionRegistry<'_> {
 impl RegisteredExtensions {
     pub(super) fn host_registrations(&self) -> &HostRegistrations {
         &self.registrations.host
+    }
+
+    pub(super) fn host_call_registrations(&self) -> &HostCallRegistrations {
+        &self.registrations.host_calls
+    }
+}
+
+#[cfg(feature = "serve")]
+impl ExtensionRegistry<'_> {
+    pub(super) fn host_call_parts(&mut self) -> (&ExtensionName, &mut HostCallRegistrations) {
+        (self.extension, &mut self.registrations.host_calls)
     }
 }
 
@@ -356,6 +371,7 @@ fn check_capability(
         Capability::PhpNative => cfg!(feature = "native-functions"),
         Capability::Duplex => cfg!(feature = "native-functions"),
         Capability::Offload => cfg!(feature = "native-functions"),
+        Capability::HostCall => cfg!(feature = "serve"),
         Capability::Commands | Capability::Build => {
             return Err(ExtensionError::UnsupportedCapability {
                 extension: extension.clone(),
@@ -529,6 +545,8 @@ fn register_in_order(
 
     let mut registrations = Registrations::default();
     let mut descriptors = Vec::with_capacity(ranked.len());
+    #[cfg(all(feature = "serve", feature = "native-functions"))]
+    let mut host_call_native = false;
 
     for (_, entry) in ranked {
         let mut registry = ExtensionRegistry {
@@ -536,6 +554,21 @@ fn register_in_order(
             declared: entry.descriptor.capabilities(),
             registrations: &mut registrations,
         };
+
+        // The first extension that declares host calls brings the one native
+        // they all share, before it registers anything of its own.
+        #[cfg(all(feature = "serve", feature = "native-functions"))]
+        if !host_call_native
+            && entry
+                .descriptor
+                .capabilities()
+                .contains(Capability::HostCall)
+        {
+            registry
+                .ripht_natives(&super::host_call::NATIVES)
+                .map_err(|error| error.attributed_to(entry.descriptor.name()))?;
+            host_call_native = true;
+        }
 
         entry
             .extension

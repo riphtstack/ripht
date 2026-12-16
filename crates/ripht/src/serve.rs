@@ -9,9 +9,9 @@ use std::sync::Arc;
 
 use ripht_app::{ApplicationPlan, PlanError, RiphtConfig, WebEntrypoint};
 use ripht_host::{
-    DynamicRequest, HostRouterConfig, PhpBuild, PhpBuildError, PhpRequestPayload, PhpResponseEvent,
-    PoolConfig, ResolverConfig, RouteMount, RuntimeAdapter, RuntimeError, ServeResolver,
-    TraceSelection, WorkerCount, project_request,
+    DynamicRequest, HostCalls, HostRouterConfig, PhpBuild, PhpBuildError, PhpRequestPayload,
+    PhpResponseEvent, PoolConfig, ResolverConfig, RouteMount, RuntimeAdapter, RuntimeError,
+    ServeResolver, TraceSelection, WorkerCount, project_request,
 };
 use serde::{Deserialize, Serialize};
 
@@ -82,6 +82,7 @@ pub struct ServeBuilder {
     trace_selection: Option<TraceSelection>,
     function_tracing: bool,
     mounts: Vec<RouteMount>,
+    host_calls: HostCalls,
     linked_natives: LinkedNatives,
     php_ini: Vec<PhpIniEntry>,
     app_server: bool,
@@ -110,6 +111,7 @@ impl ServeBuilder {
             trace_selection: None,
             function_tracing: true,
             mounts: Vec::new(),
+            host_calls: HostCalls::default(),
             linked_natives: LinkedNatives::new(),
             php_ini,
             app_server: false,
@@ -249,13 +251,14 @@ impl ServeBuilder {
         self
     }
 
-    /// Serves the routes that registered extensions mounted, and requires the
-    /// worker to link their native functions.
+    /// Serves the routes that registered extensions mounted, runs their host
+    /// calls, and requires the worker to link their native functions.
     ///
-    /// The host capability adds routes. Native PHP functions register in the
+    /// The host capability adds routes, and the host call capability adds the
+    /// handlers the workers' PHP calls. Native PHP functions register in the
     /// worker process; pass the same registrations to
-    /// [`run_application_worker_with`]. Calling this again adds routes and adds
-    /// to the native-function extensions the workers must link.
+    /// [`run_application_worker_with`]. Calling this again adds routes and host
+    /// calls and adds to the native-function extensions the workers must link.
     ///
     /// The generic host validates the mounts when `start` runs, before it binds
     /// the listener or spawns a worker. `start` fails with
@@ -277,6 +280,8 @@ impl ServeBuilder {
     #[must_use]
     pub fn extensions(mut self, registered: &RegisteredExtensions) -> Self {
         self.mounts.extend(registered.host_mounts());
+        self.host_calls
+            .extend(crate::extension::host_call::host_calls(registered));
         self.linked_natives.extend(registered.linked_natives());
 
         self
@@ -943,6 +948,7 @@ where
             trace_selection,
             function_tracing,
             mounts,
+            host_calls,
             linked_natives,
             php_ini: _,
             app_server,
@@ -999,6 +1005,7 @@ where
         for mount in mounts {
             server = server.mount(mount);
         }
+        server = server.host_calls(host_calls);
         if let Some(transform) = router_transform {
             server = server.router_transform(transform);
         }

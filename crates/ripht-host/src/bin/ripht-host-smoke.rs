@@ -2,14 +2,14 @@
 //! handshake on its own stdin and stdout, so pools that run it use
 //! `ProcessModel::Exec`.
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::num::NonZeroU32;
 
 use ripht_php_protocol::{
-    HostRequestKind, PROTOCOL_VERSION, PhpRequestFrame, TraceSelectionRefusal, WireTraceNode,
-    WorkerAbortReason, WorkerControlAction, WorkerExecutionReport, WorkerIdentity, WorkerInit,
-    WorkerInputFrame, WorkerReady, WorkerResponseFrame, WorkerRuntimeIdentity, read_frame,
-    write_frame,
+    HostCallResult, HostRequestKind, PROTOCOL_VERSION, PhpRequestFrame, TraceSelectionRefusal,
+    WireTraceNode, WorkerAbortReason, WorkerControlAction, WorkerExecutionReport, WorkerIdentity,
+    WorkerInit, WorkerInputFrame, WorkerReady, WorkerResponseFrame, WorkerRuntimeIdentity,
+    read_frame, write_frame,
 };
 use serde::{Deserialize, Serialize};
 
@@ -56,6 +56,165 @@ struct SmokeRequest {
 enum SmokePayload {
     Path(SmokeRequest),
     Php(Box<PhpRequestFrame>),
+}
+
+/// The worker side of a native function that calls a host handler: one call,
+/// the reply read before anything else, and a response that reports it.
+///
+/// - `echo` calls `echo` with the bytes `0..=255` and answers with the result.
+/// - `split` calls `after-split` and writes the first half of its next frame
+///   before reading the reply, so the host's read of that frame is in flight
+///   when the handler answers; the rest follows the reply.
+/// - `until-closed` streams a first event, calls `hold`, and waits for the
+///   host's `client_closed` control instead of a reply, as a native whose
+///   client left does; then it finishes the response.
+/// - `traces` calls `hold` and then writes three traces, one more than a
+///   request may carry, and waits for the host to end it.
+fn host_call(
+    script: &str,
+    request_id: u64,
+    identity: WorkerIdentity,
+    input: &mut impl Read,
+    output: &mut impl Write,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let call = |name: &str, payload: Vec<u8>| WorkerResponseFrame::HostCall {
+        request_id,
+        identity,
+        call_id: 1,
+        name: name.to_string(),
+        payload,
+        wait_ms: 10_000,
+    };
+    let head = |content_type: &str| WorkerResponseFrame::Head {
+        request_id,
+        identity,
+        status: 200,
+        headers: vec![("content-type".to_string(), content_type.to_string())],
+        shutdown: None,
+    };
+    let body = |bytes: Vec<u8>| WorkerResponseFrame::Body {
+        request_id,
+        identity,
+        bytes,
+    };
+    let result = match script {
+        "echo" => {
+            write_frame(output, &call("echo", (0..=u8::MAX).collect()))?;
+            let result = host_call_reply(input, request_id, identity)?;
+
+            write_frame(output, &head("application/json"))?;
+
+            result
+        }
+        "split" => {
+            let head = serde_json::to_vec(&head("application/json"))?;
+            let mut framed = (head.len() as u32).to_be_bytes().to_vec();
+
+            framed.extend_from_slice(&head);
+
+            let (first, rest) = framed.split_at(framed.len() / 2);
+
+            write_frame(output, &call("after-split", b"split".to_vec()))?;
+            output.write_all(first)?;
+            output.flush()?;
+
+            let result = host_call_reply(input, request_id, identity)?;
+
+            output.write_all(rest)?;
+            output.flush()?;
+
+            result
+        }
+        "until-closed" => {
+            write_frame(output, &head("text/event-stream"))?;
+            write_frame(output, &body(b"data: open\n\n".to_vec()))?;
+            write_frame(
+                output,
+                &WorkerResponseFrame::Flush {
+                    request_id,
+                    identity,
+                },
+            )?;
+            write_frame(output, &call("hold", Vec::new()))?;
+
+            match read_frame::<WorkerInputFrame<SmokePayload>>(input)?
+                .ok_or("missing client close")?
+            {
+                WorkerInputFrame::Control {
+                    action: WorkerControlAction::ClientClosed,
+                    ..
+                } => {}
+                other => {
+                    return Err(format!("expected client_closed, read {}", other.kind()).into());
+                }
+            }
+
+            HostCallResult::Ok {
+                payload: b"closed".to_vec(),
+            }
+        }
+        "traces" => {
+            write_frame(output, &call("hold", Vec::new()))?;
+
+            for _ in 0..3 {
+                write_frame(
+                    output,
+                    &WorkerResponseFrame::Trace {
+                        request_id,
+                        identity,
+                        names: Vec::new(),
+                        nodes: Vec::new(),
+                        dropped: 0,
+                        started_unix_ns: 0,
+                        types: Vec::new(),
+                    },
+                )?;
+            }
+
+            std::thread::sleep(std::time::Duration::from_secs(60));
+
+            return Err("the host did not end a request with three traces".into());
+        }
+        other => return Err(format!("unknown host call script: {other}").into()),
+    };
+
+    write_frame(output, &body(serde_json::to_vec(&result)?))?;
+    write_frame(
+        output,
+        &WorkerResponseFrame::ResponseEnd {
+            request_id,
+            identity,
+            shutdown: None,
+        },
+    )?;
+    write_frame(
+        output,
+        &WorkerResponseFrame::RequestDone {
+            request_id,
+            identity,
+            report: WorkerExecutionReport::success(200),
+            shutdown: None,
+        },
+    )?;
+
+    Ok(())
+}
+
+/// Reads the reply to call 1 of the request, which must be the next frame.
+fn host_call_reply(
+    input: &mut impl Read,
+    request_id: u64,
+    identity: WorkerIdentity,
+) -> Result<HostCallResult, Box<dyn std::error::Error>> {
+    match read_frame::<WorkerInputFrame<SmokePayload>>(input)?.ok_or("missing host call reply")? {
+        WorkerInputFrame::HostCallReply {
+            request_id: reply_request,
+            identity: reply_identity,
+            call_id: 1,
+            result,
+        } if reply_request == request_id && reply_identity == identity => Ok(result),
+        other => Err(format!("expected the host call reply, read {}", other.kind()).into()),
+    }
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -168,7 +327,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 payload,
                 ..
             } => (request_id, payload),
-            WorkerInputFrame::Control { .. } | WorkerInputFrame::HostReply { .. } => continue,
+            WorkerInputFrame::Control { .. }
+            | WorkerInputFrame::HostReply { .. }
+            | WorkerInputFrame::HostCallReply { .. } => continue,
         };
 
         request_count += 1;
@@ -251,6 +412,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // The worker side of a native function that asks the host something: one
         // request per step, each answered by a reply the worker waits for. The
         // decisions come back as the response body, in the order they were asked.
+        if mode == "host-call"
+            && let Some(script) = path.strip_prefix("/host-call/")
+        {
+            host_call(script, request_id, identity, &mut input, &mut output)?;
+
+            continue;
+        }
+
         if mode == "host-request"
             && let Some(script) = path.strip_prefix("/host-request/")
         {

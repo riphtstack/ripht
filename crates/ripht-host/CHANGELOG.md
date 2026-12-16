@@ -5,6 +5,12 @@
 ### Added
 - A server can adopt a standard or Tokio TCP listener and run an `Acceptor`
   before HTTP. Acceptors can terminate TLS and supply HTTP/2 through ALPN.
+- Host calls: `HostCalls` maps names to async handlers that receive a
+  `HostCall` (the request id and the payload) and return bytes or an error
+  message, and `ServerBuilder::host_calls` runs them for the workers' PHP. A
+  handler runs on its own task until the call's wait or the request deadline;
+  the host keeps reading the worker meanwhile and drops the handler as soon as
+  PHP stops waiting.
 - `ServerBuilder::unbound`, `bind`, and `start_pool` configure workers for a
   caller-owned listener. `PhpPool` provides lifecycle control and
   `PhpService::fallback_for` handles unmatched HTTP paths and methods.

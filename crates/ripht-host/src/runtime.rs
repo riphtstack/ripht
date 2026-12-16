@@ -4,7 +4,7 @@
 //! transport to child workers, [`serve_router`] for the HTTP listener, and
 //! the crate-wide [`RuntimeError`] taxonomy.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsString;
 use std::num::{NonZeroU32, NonZeroU64};
 use std::path::PathBuf;
@@ -43,10 +43,11 @@ use crate::{AdmissionError, ControlError, PoolBuildError, PoolError};
 #[cfg(unix)]
 use ripht_php_protocol::WORKER_APPLICATION_STDOUT_FD;
 use ripht_php_protocol::{
-    DEFAULT_FRAME_LIMIT, HOST_REPLY_FRAME_LIMIT, HOST_REQUEST_FRAME_LIMIT, HostDecision,
-    HostRefusal, ProtocolError, TRACE_CONFIGURATION_FRAME_LIMIT, TraceSelectionRefusal,
-    WorkerControlAction, WorkerIdentity, WorkerInit, WorkerInputFrame, WorkerReady,
-    WorkerResponseFrame, WorkerRuntimeIdentity, WorkerStartupFailed, encode_frame_with_limit,
+    DEFAULT_FRAME_LIMIT, HOST_CALL_FRAME_LIMIT, HOST_REPLY_FRAME_LIMIT, HOST_REQUEST_FRAME_LIMIT,
+    HostCallFailure, HostCallResult, HostDecision, HostRefusal, ProtocolError,
+    TRACE_CONFIGURATION_FRAME_LIMIT, TraceSelectionRefusal, WorkerControlAction, WorkerIdentity,
+    WorkerInit, WorkerInputFrame, WorkerReady, WorkerResponseFrame, WorkerRuntimeIdentity,
+    WorkerStartupFailed, encode_frame_with_limit,
 };
 
 /// Concrete command used to spawn an application worker.
@@ -959,18 +960,18 @@ impl WorkerInputWriter {
             .map_err(|_| RuntimeError::InputWriterClosed)?
     }
 
-    /// Writes one host reply to the worker that owns the active request.
+    /// Writes one encoded host reply or host call reply to the worker that owns
+    /// the active request.
     ///
-    /// The frame is encoded into a single buffer here and written whole by the
-    /// input owner, so it cannot interleave with a control or request frame.
+    /// The frame is encoded into a single buffer by the caller and written
+    /// whole by the input owner, so it cannot interleave with a control or
+    /// request frame.
     async fn host_reply(
         &self,
         request_id: u64,
         identity: WorkerIdentity,
-        call_id: u64,
-        decision: HostDecision,
+        bytes: Vec<u8>,
     ) -> Result<(), RuntimeError> {
-        let bytes = encode_host_reply(request_id, identity, call_id, decision)?;
         let (result, response) = oneshot::channel();
 
         self.send(WorkerInputCommand::HostReply {
@@ -1566,8 +1567,10 @@ impl ChildWorker {
     /// A worker-initiated host request is not forwarded. It is answered on the
     /// spot, through `sinks.host_port` when the request has one and with
     /// [`HostRefusal::NotSupported`] otherwise, and the worker's next frame is
-    /// read only after the reply is written. Reading stays in this loop, so
-    /// the wait is inside the request deadline and the cancellation select.
+    /// read only after the reply is written. A host call is not forwarded
+    /// either: its handler runs while the worker's output is still read (see
+    /// [`host_call_exchange`]). Reading stays in this loop, so every wait is
+    /// inside the request deadline and the cancellation select.
     pub(crate) async fn execute<T: Serialize + Sync + ?Sized>(
         &mut self,
         request_id: u64,
@@ -1604,20 +1607,24 @@ impl ChildWorker {
                     .map_err(|_| RuntimeError::ControlReceiverClosed)?;
             }
             let mut sequence = ResponseSequence::new(request_id, self.identity);
+            let mut read_during_call = VecDeque::new();
             while !sequence.is_reusable() {
-                let frame = read_response_frame(&mut self.stdout).await?;
+                let frame = match read_during_call.pop_front() {
+                    Some(frame) => frame,
+                    None => read_response_frame(&mut self.stdout).await?,
+                };
                 sequence
                     .accept(&frame)
                     .map_err(RuntimeError::from_wire_protocol)?;
 
+                // `accept` has matched a host request's or host call's request
+                // and worker identity against this lease, so the port receives
+                // the lease's own values and nothing the worker chose except
+                // `call_id`, which is only echoed back, and what it asks for.
                 if let WorkerResponseFrame::HostRequest {
                     call_id, request, ..
                 } = &frame
                 {
-                    // `accept` has matched the frame's request and worker
-                    // identity against this lease, so the port receives the
-                    // lease's own values and nothing the worker chose except
-                    // `call_id`, which is only echoed back.
                     let decision = match host_port {
                         Some(port) => {
                             port.answer(request_id, self.identity, *request, deadline)
@@ -1627,10 +1634,48 @@ impl ChildWorker {
                             reason: HostRefusal::NotSupported,
                         },
                     };
+                    let reply = encode_host_reply(request_id, self.identity, *call_id, decision)?;
 
                     self.input
-                        .host_reply(request_id, self.identity, *call_id, decision)
+                        .host_reply(request_id, self.identity, reply)
                         .await?;
+
+                    continue;
+                }
+
+                if let WorkerResponseFrame::HostCall {
+                    call_id,
+                    name,
+                    payload,
+                    wait_ms,
+                    ..
+                } = frame
+                {
+                    let call = async {
+                        match host_port {
+                            Some(port) => {
+                                let wait = Duration::from_millis(wait_ms);
+
+                                port.call(request_id, &name, payload, wait, deadline).await
+                            }
+                            None => HostCallResult::failed(
+                                HostCallFailure::UnknownCall,
+                                "this host runs no host calls",
+                            ),
+                        }
+                    };
+
+                    read_during_call = host_call_exchange(
+                        call,
+                        &mut self.stdout,
+                        &self.input,
+                        HostCallReplyTo {
+                            request_id,
+                            identity: self.identity,
+                            call_id,
+                        },
+                    )
+                    .await?;
 
                     continue;
                 }
@@ -2421,6 +2466,102 @@ pub(crate) fn encode_frame<T: Serialize>(value: &T) -> Result<Vec<u8>, RuntimeEr
     encode_frame_with_limit(value, DEFAULT_FRAME_LIMIT).map_err(RuntimeError::from_wire_protocol)
 }
 
+/// Frames a worker may write while its native waits on a host call: one
+/// trace-selection refusal and one trace, the most a request carries.
+const MAX_FRAMES_DURING_CALL: usize = 2;
+
+/// Where a host call's reply goes.
+struct HostCallReplyTo {
+    request_id: u64,
+    identity: WorkerIdentity,
+    call_id: u64,
+}
+
+/// Runs one host call while the worker's output is still read, and returns the
+/// frames read meanwhile, in order, for the frame loop to handle.
+///
+/// The worker's native is parked on the reply, so a frame of its request that
+/// arrives means PHP stopped waiting (its client closed, its wait or deadline
+/// ran out). That frame ends the exchange and drops `call`, which aborts the
+/// handler. A trace or trace-selection refusal is not that proof, so the read
+/// continues past one; a request carries at most one of each
+/// ([`ResponseSequence`]), so a third such frame ends the request as a protocol
+/// error instead of growing the queue. When the handler answers first, the
+/// reply is written and the read already in flight is finished, never
+/// restarted: a read cut short after its length prefix would split a frame.
+async fn host_call_exchange(
+    call: impl Future<Output = HostCallResult>,
+    stdout: &mut WorkerStdout,
+    input: &WorkerInputWriter,
+    reply_to: HostCallReplyTo,
+) -> Result<VecDeque<WorkerResponseFrame>, RuntimeError> {
+    let HostCallReplyTo {
+        request_id,
+        identity,
+        call_id,
+    } = reply_to;
+    let mut read = VecDeque::new();
+
+    tokio::pin!(call);
+
+    loop {
+        let next = read_response_frame(stdout);
+
+        tokio::pin!(next);
+
+        tokio::select! {
+            biased;
+            result = &mut call => {
+                let reply = encode_host_call_reply(request_id, identity, call_id, result)?;
+
+                input.host_reply(request_id, identity, reply).await?;
+                read.push_back(next.await?);
+
+                return Ok(read);
+            }
+            frame = &mut next => {
+                let frame = frame?;
+                let still_waiting = frame.request_id() == request_id
+                    && frame.identity() == identity
+                    && matches!(
+                        frame,
+                        WorkerResponseFrame::Trace { .. }
+                            | WorkerResponseFrame::TraceSelectionRefused { .. }
+                    );
+
+                if !still_waiting {
+                    read.push_back(frame);
+
+                    return Ok(read);
+                }
+
+                if read.len() == MAX_FRAMES_DURING_CALL {
+                    return Err(RuntimeError::from_wire_protocol(ProtocolError::FrameOrder {
+                        expected: "host_call_reply",
+                        actual: frame.kind(),
+                    }));
+                }
+
+                read.push_back(frame);
+            }
+        }
+    }
+}
+
+/// Encodes a host call reply, refusing one past [`HOST_CALL_FRAME_LIMIT`].
+fn encode_host_call_reply(
+    request_id: u64,
+    identity: WorkerIdentity,
+    call_id: u64,
+    result: HostCallResult,
+) -> Result<Vec<u8>, RuntimeError> {
+    encode_frame_with_limit(
+        &WorkerInputFrame::<()>::host_call_reply(request_id, identity, call_id, result),
+        HOST_CALL_FRAME_LIMIT,
+    )
+    .map_err(RuntimeError::from_wire_protocol)
+}
+
 fn encode_host_reply(
     request_id: u64,
     identity: WorkerIdentity,
@@ -2467,25 +2608,30 @@ async fn write_encoded_frame<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
-/// Reads one worker response frame and applies the bound a host request has.
+/// Reads one worker response frame and applies the bound a host request or a
+/// host call has.
 ///
 /// Every frame is bounded by [`DEFAULT_FRAME_LIMIT`] while it is read, before
 /// its kind is known. A host request carries only fixed-width fields, so one
 /// longer than [`HOST_REQUEST_FRAME_LIMIT`] is refused with a typed
-/// frame-too-large error before [`ResponseSequence::accept`] sees it.
+/// frame-too-large error before [`ResponseSequence::accept`] sees it, and a
+/// host call longer than [`HOST_CALL_FRAME_LIMIT`] the same way.
 async fn read_response_frame<R: AsyncRead + Unpin>(
     reader: &mut R,
 ) -> Result<WorkerResponseFrame, RuntimeError> {
     let bytes = read_frame_bytes(reader).await?;
     let frame: WorkerResponseFrame = decode_frame(&bytes)?;
+    let limit = match frame {
+        WorkerResponseFrame::HostRequest { .. } => HOST_REQUEST_FRAME_LIMIT,
+        WorkerResponseFrame::HostCall { .. } => HOST_CALL_FRAME_LIMIT,
+        _ => DEFAULT_FRAME_LIMIT,
+    };
 
-    if matches!(frame, WorkerResponseFrame::HostRequest { .. })
-        && bytes.len() > HOST_REQUEST_FRAME_LIMIT
-    {
+    if bytes.len() > limit {
         return Err(RuntimeError::from_wire_protocol(
             ProtocolError::FrameTooLarge {
                 length: bytes.len(),
-                limit: HOST_REQUEST_FRAME_LIMIT,
+                limit,
             },
         ));
     }
@@ -3299,7 +3445,11 @@ mod tests {
         let _: WorkerInputFrame<Vec<u8>> = read_required(&mut stdout).await.expect("request frame");
 
         input
-            .host_reply(7, identity, 3, HostDecision::Accepted)
+            .host_reply(
+                7,
+                identity,
+                encode_host_reply(7, identity, 3, HostDecision::Accepted).expect("encoded reply"),
+            )
             .await
             .expect("reply to the active request");
 
@@ -3320,12 +3470,23 @@ mod tests {
 
         assert!(matches!(
             input
-                .host_reply(8, identity, 4, HostDecision::Accepted)
+                .host_reply(
+                    8,
+                    identity,
+                    encode_host_reply(8, identity, 4, HostDecision::Accepted)
+                        .expect("encoded reply")
+                )
                 .await,
             Err(RuntimeError::RequestControlInactive)
         ));
         assert!(matches!(
-            input.host_reply(7, stale, 4, HostDecision::Accepted).await,
+            input
+                .host_reply(
+                    7,
+                    stale,
+                    encode_host_reply(7, stale, 4, HostDecision::Accepted).expect("encoded reply")
+                )
+                .await,
             Err(RuntimeError::RequestControlInactive)
         ));
 
@@ -3336,7 +3497,12 @@ mod tests {
 
         assert!(matches!(
             input
-                .host_reply(7, identity, 4, HostDecision::Accepted)
+                .host_reply(
+                    7,
+                    identity,
+                    encode_host_reply(7, identity, 4, HostDecision::Accepted)
+                        .expect("encoded reply")
+                )
                 .await,
             Err(RuntimeError::RequestControlInactive)
         ));

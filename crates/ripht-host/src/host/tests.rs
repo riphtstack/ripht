@@ -12,6 +12,7 @@ use super::{
     AdmissionCapacity, HostRuntime, PhpResponseEvent, RuntimeAdapter, ServerControl, Work,
     reserve_admission,
 };
+use crate::host_call::HostCalls;
 use crate::status::{HostSnapshotOrigin, HostSnapshotPublication};
 use crate::traced_slots::TraceSample;
 use crate::{
@@ -236,7 +237,7 @@ async fn encoded_request_size_is_rejected_before_queue_or_worker_use() {
         facts,
         listener_stop: Arc::new(std::sync::Mutex::new(None)),
     };
-    let host_port = server_control.host_request_port(Duration::from_secs(1));
+    let host_port = server_control.host_request_port(Duration::from_secs(1), HostCalls::default());
     let runtime = HostRuntime {
         resolver,
         admission,

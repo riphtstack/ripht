@@ -3,6 +3,14 @@
 ## [0.4.0-beta.4] - Unreleased
 
 ### Added
+- Host calls: `WorkerResponseFrame::HostCall { request_id, identity, call_id,
+  name, payload, wait_ms }` and `WorkerInputFrame::HostCallReply { request_id,
+  identity, call_id, result }`, with `HostCallResult` (`ok` with a payload, or
+  `failed` with a reason and message) and `HostCallFailure`, whose thirteen
+  reasons keep fixed names and numbers 1 to 13 (`code`, `number`).
+  `HOST_CALL_PAYLOAD_LIMIT` (1 MiB), `HOST_CALL_FRAME_LIMIT`,
+  `HOST_CALL_MESSAGE_LIMIT`, `validate_host_call_payload`, and
+  `ProtocolError::PayloadTooLarge`.
 - Worker templates: `TemplateInit`, `TemplateCommand` (`fork`, `kill`) and
   `TemplateEvent` (`ready`, `startup_failed`, `forked`, `fork_failed`,
   `exited`), `WORKER_TEMPLATE_ENV` and `FORK_DESCRIPTORS`. A template is a
@@ -19,8 +27,9 @@
   `TraceValueKind`s and class names.
 
 ### Changed
-- **Breaking:** `PROTOCOL_VERSION` is 11 and `WORKER_TOKEN` is `worker-v11`. A
-  worker may send `WorkerStartupFailed` in place of `WorkerReady`, then exit;
+- **Breaking:** `PROTOCOL_VERSION` is 11 and `WORKER_TOKEN` is `worker-v11`;
+  a worker or template from protocol 10 is refused at its handshake. A worker
+  may send `WorkerStartupFailed` in place of `WorkerReady`, then exit;
   `WorkerStartupFailed::validate` checks it as `WorkerReady::validate` does.
 
 ## [0.4.0-beta.3] - 2026-12-13

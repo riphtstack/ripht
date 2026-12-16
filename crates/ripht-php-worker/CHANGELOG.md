@@ -3,6 +3,12 @@
 ## [0.4.0-beta.4] - Unreleased
 
 ### Added
+- `HostPort::call` runs a named host handler on a payload and blocks until the
+  host answers with a `HostCallResult`, under the bounds `HostPort::request`
+  has. It shares the request's one outstanding call and its call ids; a reply
+  completes the waiting call only when its request, worker generation, call id
+  and kind all match. `HostCallOutcome` takes the answer type as a parameter,
+  `HostDecision` by default.
 - `PhpWorker::serve` runs as its pool's template when the host starts it as
   one: it starts PHP once through the bootstrap, then forks a worker for each
   fork the host sends, and refuses a fork while the process runs a second

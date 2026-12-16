@@ -100,6 +100,8 @@ mod forwarded;
 #[cfg(feature = "http")]
 mod host;
 #[cfg(feature = "http")]
+mod host_call;
+#[cfg(feature = "http")]
 mod http;
 #[cfg(feature = "http")]
 mod lifecycle;
@@ -170,6 +172,8 @@ pub use host::{
     PhpResponseEvent, PhpShutdownState, PhpTrace, PhpTraceNode, RuntimeAdapter, ServerControl,
     SharedHostRuntime, ShutdownOutcome, TraceSelection,
 };
+#[cfg(feature = "http")]
+pub use host_call::{HostCall, HostCalls};
 #[cfg(feature = "http")]
 pub use http::{
     Connection, DynamicRequest, HostRouterConfig, HostRouterConfigError, StaticFileError,

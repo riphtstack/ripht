@@ -358,18 +358,28 @@ pub mod advanced {
     /// Capability registries handed to extensions while they register.
     ///
     /// Holds the registry handles (`HostRegistry`, `PhpRegistry`,
-    /// `OffloadRegistry` with its `OffloadJob`, and `DuplexRegistry` with the
-    /// `DuplexSocket` a handler receives), the
-    /// types extension routes and functions are written with (`MountPrefix`,
-    /// `Router`, `routing`), the functions that give a consumer that owns its
-    /// worker or its `ServerBuilder` what the registrations produced
-    /// (`native_functions`, `owned_native_functions`, `route_mounts`,
-    /// `worker_fingerprint`), and the
+    /// `OffloadRegistry` with its `OffloadJob`, `DuplexRegistry` with the
+    /// `DuplexSocket` a handler receives, and `HostCallRegistry` with the
+    /// `HostCall` a handler receives), the
+    /// types extension routes, functions and host calls are written with
+    /// (`MountPrefix`, `Router`, `routing`, `Bytes`), the functions that give a
+    /// consumer that owns its worker or its `ServerBuilder` what the
+    /// registrations produced (`native_functions`, `owned_native_functions`,
+    /// `route_mounts`, `host_calls`, `worker_fingerprint`), and the
     /// opt-in `HostControlExtension`, which gives PHP typed host controls.
     #[cfg(feature = "extension")]
     pub mod extension {
         #[cfg(feature = "serve")]
         pub use crate::extension::host::{HostRegistry, route_mounts};
+
+        /// The host call registry handle, the call a handler receives, the
+        /// handlers it collects, and the bytes a handler answers with.
+        #[cfg(feature = "serve")]
+        pub use crate::extension::host_call::{HostCallRegistry, host_calls};
+        #[cfg(feature = "serve")]
+        pub use axum::body::Bytes;
+        #[cfg(feature = "serve")]
+        pub use ripht_host::{HostCall, HostCalls};
 
         pub use crate::extension::fingerprint::worker_fingerprint;
 

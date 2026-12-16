@@ -8,10 +8,13 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ripht_php_protocol::{HostDecision, HostRequestKind, WorkerIdentity};
+use ripht_php_protocol::{
+    HOST_CALL_FRAME_LIMIT, HOST_REQUEST_FRAME_LIMIT, HostCallFailure, HostCallResult, HostDecision,
+    HostRequestKind, WorkerIdentity, WorkerResponseFrame, validate_host_call_payload,
+};
 use ripht_php_sapi::ExecutionControl;
 
-use crate::host_mailbox::Mailbox;
+use crate::host_mailbox::{Answer, Mailbox};
 use crate::worker_response::WorkerResponseError;
 
 /// Timeout a native uses for a host request when the caller names none.
@@ -25,16 +28,16 @@ pub const DEFAULT_HOST_CALL_TIMEOUT: Duration = Duration::from_secs(5);
 /// this.
 pub const MAX_HOST_CALL_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// How one [`HostPort::request`] ended.
+/// How one [`HostPort::request`] ended; `R` is the answer the host sent.
 ///
 /// The set is exhaustive on purpose: a caller that maps outcomes to what PHP
 /// sees should fail to compile when an outcome is added, not fall into a
 /// catch-all arm. The crate is a private workspace dependency, so nothing
 /// downstream needs the room `#[non_exhaustive]` would leave.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum HostCallOutcome {
+pub enum HostCallOutcome<R = HostDecision> {
     /// The host answered.
-    Reply(HostDecision),
+    Reply(R),
     /// No reply arrived within the call's timeout.
     TimedOut,
     /// The host canceled the request while the call was blocked.
@@ -60,10 +63,10 @@ pub enum HostCallOutcome {
     Unavailable,
 }
 
-impl HostCallOutcome {
+impl<R> HostCallOutcome<R> {
     /// Returns the stable name a native reports to PHP.
     #[must_use]
-    pub const fn code(self) -> &'static str {
+    pub const fn code(&self) -> &'static str {
         match self {
             Self::Reply(_) => "reply",
             Self::TimedOut => "timeout",
@@ -78,7 +81,7 @@ impl HostCallOutcome {
     }
 }
 
-/// What writing one host request frame did.
+/// What writing one host frame did.
 pub(crate) enum HostFrameWrite {
     /// The whole frame is on the response transport.
     Written,
@@ -86,25 +89,24 @@ pub(crate) enum HostFrameWrite {
     RequestEnded,
 }
 
-/// A response transport that accepts host request frames.
+/// A response transport that accepts host request and host call frames.
 ///
 /// Implemented by the response session's shared state, which is generic over
 /// its writer. The trait exists so [`HostPort`] can hold that state without
 /// being generic itself: a native looks the port up by concrete type.
 pub(crate) trait HostFrameWriter: Send + Sync {
-    /// Writes one host request as a single buffer under the response writer's
-    /// lock, unless `still_active` reports the request over.
+    /// Encodes `frame` within `limit` and writes it as a single buffer under
+    /// the response writer's lock, unless `still_active` reports the request
+    /// over.
     ///
     /// `still_active` is evaluated while the lock is held. The request's
     /// `RequestDone` frame is written under the same lock after the request
-    /// ends, so a request frame that passes the check is on the wire before
+    /// ends, so a frame that passes the check is on the wire before
     /// `RequestDone` and never after it.
-    fn write_host_request(
+    fn write_host_frame(
         &self,
-        request_id: u64,
-        identity: WorkerIdentity,
-        call_id: u64,
-        request: HostRequestKind,
+        frame: &WorkerResponseFrame,
+        limit: usize,
         still_active: &dyn Fn() -> bool,
     ) -> Result<HostFrameWrite, WorkerResponseError>;
 }
@@ -187,6 +189,9 @@ struct PortInner {
 /// It does not retry, and it cannot tell whether the host acted on a request
 /// whose wait ended without a reply: a timed-out `Drain` may still have been
 /// taken.
+///
+/// [`call`](Self::call) runs a named host handler the same way, under the same
+/// guarantees, and shares the request's one outstanding call and its call ids.
 #[derive(Clone)]
 pub struct HostPort {
     inner: Arc<PortInner>,
@@ -238,8 +243,74 @@ impl HostPort {
     /// plus `hard_timeout`, and the port does not clamp. See [`HostPort`].
     pub fn request(&self, kind: HostRequestKind, timeout: Duration) -> HostCallOutcome {
         let inner = &*self.inner;
+
+        self.exchange(timeout, HOST_REQUEST_FRAME_LIMIT, |call_id| {
+            WorkerResponseFrame::HostRequest {
+                request_id: inner.request_id,
+                identity: inner.identity,
+                call_id,
+                request: kind,
+            }
+        })
+    }
+
+    /// Runs the host handler registered under `name` on `payload` and blocks
+    /// until the call is over.
+    ///
+    /// The wait ends as a [`request`](Self::request) does, and `timeout` rides
+    /// the frame so the host stops the handler when the worker stops waiting.
+    /// A call that ends without the host's answer is a
+    /// [`HostCallResult::Failed`] naming why: `timeout`, `host_abort`,
+    /// `client_closed`, `deadline_exceeded`, `busy`, or `shutting_down` (the
+    /// host's stream ended, the frame could not be written, or the request has
+    /// ended). A payload longer than
+    /// [`HOST_CALL_PAYLOAD_LIMIT`](crate::HOST_CALL_PAYLOAD_LIMIT) fails
+    /// `payload_too_large` without writing anything, and so does a reply whose
+    /// payload is.
+    ///
+    /// The port does not check `name`; the host answers a name it has no
+    /// handler for with `unknown_call`. It does not clamp to
+    /// `max_execution_time` either, as [`request`](Self::request) does not.
+    pub fn call(&self, name: &str, payload: &[u8], timeout: Duration) -> HostCallResult {
+        if validate_host_call_payload(payload).is_err() {
+            return payload_too_large("the call", payload.len());
+        }
+
+        let inner = &*self.inner;
+        let timeout = timeout.min(MAX_HOST_CALL_TIMEOUT);
+        let wait_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
+        let outcome = self.exchange(timeout, HOST_CALL_FRAME_LIMIT, |call_id| {
+            WorkerResponseFrame::HostCall {
+                request_id: inner.request_id,
+                identity: inner.identity,
+                call_id,
+                name: name.to_owned(),
+                payload: payload.to_vec(),
+                wait_ms,
+            }
+        });
+
+        match outcome {
+            HostCallOutcome::Reply(HostCallResult::Ok { payload })
+                if validate_host_call_payload(&payload).is_err() =>
+            {
+                payload_too_large("the reply", payload.len())
+            }
+            outcome => call_result(outcome),
+        }
+    }
+
+    /// Registers a call, writes the frame `frame` builds for its id, and waits
+    /// for the answer.
+    fn exchange<T: Answer>(
+        &self,
+        timeout: Duration,
+        frame_limit: usize,
+        frame: impl FnOnce(u64) -> WorkerResponseFrame,
+    ) -> HostCallOutcome<T> {
+        let inner = &*self.inner;
         let limit = call_limit(Instant::now(), timeout);
-        let call = match inner.mailbox.begin_call() {
+        let call = match inner.mailbox.begin_call::<T>() {
             Ok(call) => call,
             Err(outcome) => return outcome,
         };
@@ -248,13 +319,13 @@ impl HostPort {
             return outcome;
         }
 
-        let written = inner.writer.transport.write_host_request(
-            inner.request_id,
-            inner.identity,
-            call.call_id(),
-            kind,
-            &|| !inner.mailbox.is_ended(),
-        );
+        let written =
+            inner
+                .writer
+                .transport
+                .write_host_frame(&frame(call.call_id()), frame_limit, &|| {
+                    !inner.mailbox.is_ended()
+                });
 
         match written {
             Ok(HostFrameWrite::Written) => call.wait(limit, &inner.control),
@@ -262,6 +333,51 @@ impl HostPort {
             Err(_) => HostCallOutcome::WriteFailed,
         }
     }
+}
+
+fn payload_too_large(whose: &str, length: usize) -> HostCallResult {
+    HostCallResult::failed(
+        HostCallFailure::PayloadTooLarge,
+        format!(
+            "{whose} carries {length} bytes; the limit is {}",
+            ripht_php_protocol::HOST_CALL_PAYLOAD_LIMIT
+        ),
+    )
+}
+
+/// The host's answer, or the failure a call that ended without one reports.
+fn call_result(outcome: HostCallOutcome<HostCallResult>) -> HostCallResult {
+    let (reason, message) = match outcome {
+        HostCallOutcome::Reply(result) => return result,
+        HostCallOutcome::TimedOut => (
+            HostCallFailure::Timeout,
+            "the host did not answer within the call's wait",
+        ),
+        HostCallOutcome::HostAbort => (HostCallFailure::HostAbort, "the host aborted the request"),
+        HostCallOutcome::ClientClosed => (
+            HostCallFailure::ClientClosed,
+            "the client closed the connection",
+        ),
+        HostCallOutcome::DeadlineExceeded => (
+            HostCallFailure::DeadlineExceeded,
+            "the request's deadline passed",
+        ),
+        HostCallOutcome::Shutdown => (
+            HostCallFailure::ShuttingDown,
+            "the host's stream to this worker closed",
+        ),
+        HostCallOutcome::WriteFailed => (
+            HostCallFailure::ShuttingDown,
+            "the call could not be sent to the host",
+        ),
+        HostCallOutcome::Busy => (
+            HostCallFailure::Busy,
+            "another host call on this request is still waiting",
+        ),
+        HostCallOutcome::Unavailable => (HostCallFailure::ShuttingDown, "the request has ended"),
+    };
+
+    HostCallResult::failed(reason, message)
 }
 
 impl fmt::Debug for HostPort {
@@ -1050,6 +1166,189 @@ mod tests {
                 .complete_without_execution(WorkerExecutionReport::success(200), completed),
             Err(WorkerResponseError::Io(_))
         ));
+    }
+
+    /// Reads the next frame, which must be a host call.
+    fn next_host_call(wire: &Wire) -> (u64, String, Vec<u8>, u64) {
+        match wire.next_frame() {
+            WorkerResponseFrame::HostCall {
+                call_id,
+                name,
+                payload,
+                wait_ms,
+                ..
+            } => (call_id, name, payload, wait_ms),
+            other => panic!("expected a host call, read {}", other.kind()),
+        }
+    }
+
+    fn call_reply(wire: &Wire, request_id: u64, call_id: u64, result: HostCallResult) {
+        write_frame(
+            &mut &wire.to_worker,
+            &WorkerInputFrame::<String>::host_call_reply(request_id, worker(), call_id, result),
+        )
+        .expect("call reply frame");
+    }
+
+    fn call_in_background_with(
+        port: &HostPort,
+        payload: Vec<u8>,
+        timeout: Duration,
+    ) -> JoinHandle<HostCallResult> {
+        let port = port.clone();
+
+        thread::spawn(move || port.call("thumbnail", &payload, timeout))
+    }
+
+    #[test]
+    fn a_call_carries_its_name_bytes_and_wait_and_returns_the_hosts_bytes() {
+        let wire = Wire::new();
+        let active = wire.start(11, None);
+        let bytes: Vec<u8> = (0..=u8::MAX).collect();
+        let call = call_in_background_with(&active.port, bytes.clone(), Duration::from_secs(2));
+        let (call_id, name, payload, wait_ms) = next_host_call(&wire);
+
+        assert_eq!((call_id, name.as_str(), wait_ms), (1, "thumbnail", 2_000));
+        assert_eq!(payload, bytes);
+
+        let reversed: Vec<u8> = bytes.iter().rev().copied().collect();
+
+        call_reply(
+            &wire,
+            11,
+            call_id,
+            HostCallResult::Ok {
+                payload: reversed.clone(),
+            },
+        );
+
+        assert_eq!(
+            call.join().expect("call"),
+            HostCallResult::Ok { payload: reversed }
+        );
+
+        wire.finish(active);
+    }
+
+    #[test]
+    fn a_payload_over_the_limit_fails_without_writing() {
+        let wire = Wire::new();
+        let active = wire.start(11, None);
+        let payload = vec![0; ripht_php_protocol::HOST_CALL_PAYLOAD_LIMIT + 1];
+
+        assert!(matches!(
+            active.port.call("thumbnail", &payload, NEVER),
+            HostCallResult::Failed {
+                reason: HostCallFailure::PayloadTooLarge,
+                ..
+            }
+        ));
+
+        wire.assert_nothing_written();
+        wire.finish(active);
+    }
+
+    #[test]
+    fn a_call_that_ends_without_a_reply_names_why() {
+        let wire = Wire::new();
+        let active = wire.start(11, None);
+
+        assert!(matches!(
+            active.port.call("thumbnail", b"", Duration::ZERO),
+            HostCallResult::Failed {
+                reason: HostCallFailure::Timeout,
+                ..
+            }
+        ));
+
+        let call = call_in_background_with(&active.port, Vec::new(), NEVER);
+
+        next_host_call(&wire);
+        wire.control(11, WorkerControlAction::ClientClosed);
+
+        assert!(matches!(
+            call.join().expect("call"),
+            HostCallResult::Failed {
+                reason: HostCallFailure::ClientClosed,
+                ..
+            }
+        ));
+
+        wire.finish(active);
+    }
+
+    /// After a call times out, its delayed reply reaches the mailbox while a
+    /// host request waits on the next call id, and the inverse. Neither
+    /// completes the waiting call; only the reply of the right kind does.
+    #[test]
+    fn a_late_reply_of_one_kind_does_not_complete_a_call_of_the_other() {
+        let wire = Wire::new();
+        let active = wire.start(11, None);
+
+        assert!(matches!(
+            active
+                .port
+                .call("thumbnail", b"jpeg", Duration::from_millis(20)),
+            HostCallResult::Failed {
+                reason: HostCallFailure::Timeout,
+                ..
+            }
+        ));
+        assert_eq!(next_host_call(&wire).0, 1);
+
+        let request = call_in_background(&active.port, HostRequestKind::Status, NEVER);
+
+        assert_eq!(wire.next_host_request().1, 2);
+
+        for call_id in [1, 2] {
+            call_reply(
+                &wire,
+                11,
+                call_id,
+                HostCallResult::Ok {
+                    payload: b"late".to_vec(),
+                },
+            );
+        }
+        wire.reply(11, worker(), 2, HostDecision::Accepted);
+
+        assert_eq!(
+            request.join().expect("request").0,
+            HostCallOutcome::Reply(HostDecision::Accepted)
+        );
+
+        assert_eq!(
+            active
+                .port
+                .request(HostRequestKind::Status, Duration::from_millis(20)),
+            HostCallOutcome::TimedOut
+        );
+        assert_eq!(wire.next_host_request().1, 3);
+
+        let call = call_in_background_with(&active.port, Vec::new(), NEVER);
+
+        assert_eq!(next_host_call(&wire).0, 4);
+
+        for call_id in [3, 4] {
+            wire.reply(11, worker(), call_id, HostDecision::Accepted);
+        }
+        call_reply(
+            &wire,
+            11,
+            4,
+            HostCallResult::Ok {
+                payload: b"fresh".to_vec(),
+            },
+        );
+
+        assert_eq!(
+            call.join().expect("call"),
+            HostCallResult::Ok {
+                payload: b"fresh".to_vec()
+            }
+        );
+
+        wire.finish(active);
     }
 
     #[test]

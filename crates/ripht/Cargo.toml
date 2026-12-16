@@ -282,3 +282,9 @@ name = "traced_pool"
 path = "tests/traced_pool.rs"
 harness = false
 required-features = ["serve"]
+
+[[test]]
+name = "app_host_calls"
+path = "tests/app_host_calls.rs"
+harness = false
+required-features = ["serve", "native-functions"]

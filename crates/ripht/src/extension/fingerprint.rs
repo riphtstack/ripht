@@ -14,11 +14,13 @@ pub(crate) type LinkedNatives = BTreeSet<(ExtensionName, ExtensionVersion)>;
 
 impl RegisteredExtensions {
     /// Collects the extensions that declare [`Capability::PhpNative`],
-    /// [`Capability::Duplex`], or [`Capability::Offload`].
+    /// [`Capability::Duplex`], [`Capability::Offload`], or
+    /// [`Capability::HostCall`].
     ///
     /// Only those must be linked into a worker: native functions run on its PHP
     /// threads, duplex endpoint handlers are spawned inside it when its PHP opens
-    /// one, and offload jobs run on its pool threads when its PHP calls one. An
+    /// one, offload jobs run on its pool threads when its PHP calls one, and a
+    /// host call's native, `Ripht\Host\Native\call`, registers in it. An
     /// extension that declares none of them, such as a `Host`-only one, changes
     /// nothing the worker runs.
     pub(crate) fn linked_natives(&self) -> LinkedNatives {
@@ -34,6 +36,7 @@ fn runs_in_the_worker(capabilities: &CapabilitySet) -> bool {
     capabilities.contains(Capability::PhpNative)
         || capabilities.contains(Capability::Duplex)
         || capabilities.contains(Capability::Offload)
+        || capabilities.contains(Capability::HostCall)
 }
 
 /// Renders `natives` as `name@major.minor.patch` entries joined by `;`.
@@ -48,7 +51,8 @@ pub(crate) fn render(natives: &LinkedNatives) -> String {
 /// Returns the fingerprint of the extensions `registered` links into a worker.
 ///
 /// Each extension that declares [`Capability::PhpNative`],
-/// [`Capability::Duplex`], or [`Capability::Offload`] is rendered as
+/// [`Capability::Duplex`], [`Capability::Offload`], or [`Capability::HostCall`]
+/// is rendered as
 /// `name@major.minor.patch`; the entries are sorted by name and joined with `;`.
 /// The string is empty when no extension declares any of them. An extension that declares only
 /// [`Capability::Host`] is not listed, because a worker does not run it.

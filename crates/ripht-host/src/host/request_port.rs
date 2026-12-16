@@ -16,19 +16,31 @@
 //! Every wait on the supervisor is bounded by `min(ANSWER_BOUND, remaining
 //! request time / 2)`, so a busy supervisor turns into a typed deferral the
 //! worker can show to PHP instead of a request that runs out its deadline.
+//!
+//! A [`WorkerResponseFrame::HostCall`](ripht_php_protocol::WorkerResponseFrame)
+//! runs a registered handler instead, through [`HostRequestPort::call`]:
+//!
+//! ```text
+//! call   phase ── handler by name ── spawn ── await until min(wait, deadline)
+//!                                             (future dropped: task aborted)
+//! ```
 
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
+use axum::body::Bytes;
 use ripht_php_protocol::{
-    HostDecision, HostDeferral, HostPhase, HostRefusal, HostRequestKind, HostStatusFacts,
-    HostWorkerCounts, WorkerIdentity,
+    HostCallFailure, HostCallResult, HostDecision, HostDeferral, HostPhase, HostRefusal,
+    HostRequestKind, HostStatusFacts, HostWorkerCounts, WorkerIdentity, validate_host_call_payload,
 };
 use tokio::sync::{OnceCell, mpsc, oneshot, watch};
-use tokio::time::{Instant, timeout};
+use tokio::task::AbortHandle;
+use tokio::time::{Instant, timeout, timeout_at};
 
 use super::supervisor::ControlCommand;
 use super::{ListenerStop, ShutdownScope, begin_shutdown};
+use crate::host_call::{HostCall, HostCalls};
+use crate::mount::panic_message;
 use crate::runtime::RuntimeError;
 use crate::status::{HostSnapshotPublication, HostSnapshotUnavailable, latest_snapshot};
 use crate::{HostSnapshot, ShutdownPhase, ShutdownRequest, WorkerState};
@@ -63,6 +75,7 @@ struct Inner {
     /// empty, so the next request tries again.
     drain: OnceCell<HostDecision>,
     grace: Duration,
+    calls: HostCalls,
 }
 
 impl HostRequestPort {
@@ -77,6 +90,7 @@ impl HostRequestPort {
         listener_stop: &Arc<Mutex<Option<ListenerStop>>>,
         status: watch::Receiver<HostSnapshotPublication>,
         grace: Duration,
+        calls: HostCalls,
     ) -> Self {
         Self {
             inner: Arc::new(Inner {
@@ -85,7 +99,92 @@ impl HostRequestPort {
                 status,
                 drain: OnceCell::new(),
                 grace,
+                calls,
             }),
+        }
+    }
+
+    /// Runs the handler registered under `name` for one host call of the
+    /// request that owns the lease.
+    ///
+    /// The handler runs on its own task and is awaited until `wait` or
+    /// `deadline`, whichever comes first. Dropping the returned future aborts
+    /// the task, which is how a request that stops waiting stops its handler.
+    pub(crate) async fn call(
+        &self,
+        request_id: u64,
+        name: &str,
+        payload: Vec<u8>,
+        wait: Duration,
+        deadline: Instant,
+    ) -> HostCallResult {
+        if self.stopping() {
+            return HostCallResult::failed(HostCallFailure::ShuttingDown, "the host is stopping");
+        }
+
+        let Some(handler) = self.inner.calls.get(name) else {
+            return HostCallResult::failed(
+                HostCallFailure::UnknownCall,
+                format!("no host call is registered as {name:?}"),
+            );
+        };
+
+        if let Err(error) = validate_host_call_payload(&payload) {
+            return HostCallResult::failed(HostCallFailure::PayloadTooLarge, error.to_string());
+        }
+
+        // The request's deadline wins a tie, as it does in the worker's wait.
+        let (bound, expired, why) = match Instant::now().checked_add(wait) {
+            Some(end) if end < deadline => (
+                end,
+                HostCallFailure::Timeout,
+                "the handler did not answer within the call's wait",
+            ),
+            _ => (
+                deadline,
+                HostCallFailure::DeadlineExceeded,
+                "the request's deadline passed before the handler answered",
+            ),
+        };
+        // The handler is called inside the task, so a panic before it returns
+        // its future is a `JoinError` like one while it runs.
+        let handler = Arc::clone(handler);
+        let call = HostCall::new(request_id, Bytes::from(payload));
+        let task = tokio::spawn(async move { handler(call).await });
+        let _abort = AbortOnDrop(task.abort_handle());
+
+        match timeout_at(bound, task).await {
+            Ok(Ok(Ok(reply))) => match validate_host_call_payload(&reply) {
+                Ok(()) => HostCallResult::Ok {
+                    payload: reply.into(),
+                },
+                Err(error) => HostCallResult::failed(
+                    HostCallFailure::PayloadTooLarge,
+                    format!("the handler's reply: {error}"),
+                ),
+            },
+            Ok(Ok(Err(message))) => HostCallResult::failed(HostCallFailure::HandlerFailed, message),
+            Ok(Err(joined)) if joined.is_panic() => HostCallResult::failed(
+                HostCallFailure::HandlerPanicked,
+                panic_message(joined.into_panic()),
+            ),
+            Ok(Err(_)) => HostCallResult::failed(
+                HostCallFailure::ShuttingDown,
+                "the host runtime is stopping",
+            ),
+            Err(_) => HostCallResult::failed(expired, why),
+        }
+    }
+
+    /// Whether the host is cancelling, forced, or stopped. A host whose status
+    /// cannot be read now is not stopping.
+    fn stopping(&self) -> bool {
+        match latest_snapshot(&self.inner.status) {
+            Ok(snapshot) => matches!(
+                snapshot.phase(),
+                ShutdownPhase::Cancelling | ShutdownPhase::Forced | ShutdownPhase::Stopped
+            ),
+            Err(unavailable) => matches!(unavailable, HostSnapshotUnavailable::Closed { .. }),
         }
     }
 
@@ -233,6 +332,15 @@ impl HostRequestPort {
     }
 }
 
+/// Aborts a handler's task when the call that spawned it is dropped.
+struct AbortOnDrop(AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 fn answer_bound(deadline: Instant) -> Duration {
     ANSWER_BOUND.min(deadline.saturating_duration_since(Instant::now()) / 2)
 }
@@ -360,7 +468,13 @@ mod tests {
         let (control, commands) = mpsc::channel(capacity);
         let listener_stop = Arc::new(Mutex::new(None));
         let (status, status_rx) = watch::channel(snapshot(ShutdownPhase::Running, vec![], 0, 0));
-        let port = HostRequestPort::new(&control, &listener_stop, status_rx, grace);
+        let port = HostRequestPort::new(
+            &control,
+            &listener_stop,
+            status_rx,
+            grace,
+            HostCalls::default(),
+        );
 
         Harness {
             port,
@@ -1112,5 +1226,224 @@ mod tests {
                 "no shutdown command was sent in {phase:?}"
             );
         }
+    }
+
+    /// Sets its flag when the handler's future is dropped, finished or not.
+    struct DropFlag(Arc<std::sync::atomic::AtomicBool>);
+
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    fn calls() -> (HostCalls, Arc<std::sync::atomic::AtomicBool>) {
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut calls = HostCalls::default();
+        let held = Arc::clone(&dropped);
+
+        calls.handler("reverse", |call: HostCall| async move {
+            let mut bytes = call.payload().to_vec();
+
+            bytes.reverse();
+            bytes.extend_from_slice(&call.request_id().to_be_bytes());
+
+            Ok(Bytes::from(bytes))
+        });
+        calls.handler("fails", |_| async { Err("bad input".to_string()) });
+        calls.handler("panics", |_| async { panic!("the handler broke") });
+        calls.handler("panics-first", |call: HostCall| {
+            assert_eq!(call.request_id(), 0, "the handler broke before its future");
+
+            async { Ok(Bytes::new()) }
+        });
+        calls.handler("oversized", |_| async {
+            Ok(Bytes::from(vec![
+                0;
+                ripht_php_protocol::HOST_CALL_PAYLOAD_LIMIT
+                    + 1
+            ]))
+        });
+        calls.handler("hold", move |_| {
+            let flag = DropFlag(Arc::clone(&held));
+
+            async move {
+                let _flag = flag;
+
+                tokio::time::sleep(Duration::from_secs(3_600)).await;
+
+                Ok(Bytes::new())
+            }
+        });
+
+        (calls, dropped)
+    }
+
+    /// A port over `calls()` whose host reports `phase`, the flag the `hold`
+    /// handler sets when it is dropped, and the status sender, which must
+    /// outlive the port: a closed status channel is a stopped host.
+    fn call_port(
+        phase: ShutdownPhase,
+    ) -> (
+        HostRequestPort,
+        Arc<std::sync::atomic::AtomicBool>,
+        watch::Sender<HostSnapshotPublication>,
+    ) {
+        let (control, _commands) = mpsc::channel(1);
+        let listener_stop = Arc::new(Mutex::new(None));
+        let (status_tx, status) = watch::channel(snapshot(phase, vec![], 0, 0));
+        let (calls, dropped) = calls();
+
+        (
+            HostRequestPort::new(&control, &listener_stop, status, GRACE, calls),
+            dropped,
+            status_tx,
+        )
+    }
+
+    async fn wait_for(flag: &std::sync::atomic::AtomicBool) {
+        for _ in 0..100 {
+            if flag.load(std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
+
+            tokio::task::yield_now().await;
+        }
+
+        panic!("the handler was not dropped");
+    }
+
+    fn reason(result: &HostCallResult) -> Option<HostCallFailure> {
+        match result {
+            HostCallResult::Failed { reason, .. } => Some(*reason),
+            HostCallResult::Ok { .. } => None,
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_call_runs_the_named_handler_on_the_payload_and_request() {
+        let (port, _, _status) = call_port(ShutdownPhase::Running);
+        let result = port
+            .call(7, "reverse", vec![1, 2, 3], GRACE, far_deadline())
+            .await;
+        let mut expected = vec![3, 2, 1];
+
+        expected.extend_from_slice(&7_u64.to_be_bytes());
+
+        assert_eq!(result, HostCallResult::Ok { payload: expected });
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_error_a_panic_an_unknown_name_and_an_oversized_reply_name_their_reason() {
+        let (port, _, _status) = call_port(ShutdownPhase::Running);
+        let call = |name| port.call(7, name, Vec::new(), GRACE, far_deadline());
+
+        assert_eq!(
+            call("fails").await,
+            HostCallResult::failed(HostCallFailure::HandlerFailed, "bad input")
+        );
+        assert_eq!(
+            call("panics").await,
+            HostCallResult::failed(HostCallFailure::HandlerPanicked, "the handler broke")
+        );
+        assert!(matches!(
+            call("panics-first").await,
+            HostCallResult::Failed {
+                reason: HostCallFailure::HandlerPanicked,
+                message,
+            } if message.contains("the handler broke before its future")
+        ));
+        assert!(matches!(call("reverse").await, HostCallResult::Ok { .. }));
+        assert_eq!(
+            reason(&call("missing").await),
+            Some(HostCallFailure::UnknownCall)
+        );
+        assert_eq!(
+            reason(&call("oversized").await),
+            Some(HostCallFailure::PayloadTooLarge)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_calls_wait_ends_the_handler_as_a_timeout() {
+        let (port, dropped, _status) = call_port(ShutdownPhase::Running);
+        let started = Instant::now();
+        let result = port
+            .call(
+                7,
+                "hold",
+                Vec::new(),
+                Duration::from_millis(500),
+                far_deadline(),
+            )
+            .await;
+
+        assert_eq!(reason(&result), Some(HostCallFailure::Timeout));
+        assert_eq!(started.elapsed(), Duration::from_millis(500));
+        wait_for(&dropped).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_earlier_request_deadline_ends_the_handler_as_deadline_exceeded() {
+        let (port, dropped, _status) = call_port(ShutdownPhase::Running);
+        let deadline = Instant::now() + Duration::from_millis(200);
+        let result = port
+            .call(7, "hold", Vec::new(), Duration::from_secs(5), deadline)
+            .await;
+
+        assert_eq!(reason(&result), Some(HostCallFailure::DeadlineExceeded));
+        wait_for(&dropped).await;
+    }
+
+    /// A request that stops waiting drops the call, and the handler with it.
+    #[tokio::test(start_paused = true)]
+    async fn dropping_the_call_aborts_the_handler() {
+        let (port, dropped, _status) = call_port(ShutdownPhase::Running);
+        let call = port.call(
+            7,
+            "hold",
+            Vec::new(),
+            Duration::from_secs(5),
+            far_deadline(),
+        );
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), call)
+                .await
+                .is_err()
+        );
+        wait_for(&dropped).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stopping_host_refuses_calls_and_a_draining_one_runs_them() {
+        for phase in [
+            ShutdownPhase::Cancelling,
+            ShutdownPhase::Forced,
+            ShutdownPhase::Stopped,
+        ] {
+            let (port, _, _status) = call_port(phase);
+
+            assert_eq!(
+                reason(
+                    &port
+                        .call(7, "reverse", Vec::new(), GRACE, far_deadline())
+                        .await
+                ),
+                Some(HostCallFailure::ShuttingDown),
+                "{phase:?}"
+            );
+        }
+
+        let (port, _, _status) = call_port(ShutdownPhase::Draining);
+
+        assert_eq!(
+            reason(
+                &port
+                    .call(7, "reverse", Vec::new(), GRACE, far_deadline())
+                    .await
+            ),
+            None
+        );
     }
 }

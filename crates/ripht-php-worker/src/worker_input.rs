@@ -11,7 +11,7 @@ use ripht_php_sapi::{ExecutionControl, ExecutionOptions};
 use serde::de::DeserializeOwned;
 use thiserror::Error;
 
-use crate::host_mailbox::Mailbox;
+use crate::host_mailbox::{Mailbox, Reply};
 use crate::host_port::{HostPort, HostRequestWriter};
 
 struct ActiveRequest {
@@ -295,11 +295,14 @@ fn apply_frame<T>(
     registry: &Arc<Mutex<RequestRegistry>>,
     requests: &SyncSender<Result<WorkerExecution<T>, WorkerInputError>>,
 ) -> Result<(), WorkerInputError> {
-    // A host reply is the one frame whose identity is not checked here. A reply
-    // that names another generation is a late answer to a call that already
-    // ended, which the reply arm drops; failing the reader over it would cancel
-    // a healthy request.
-    if !matches!(frame, WorkerInputFrame::HostReply { .. }) {
+    // A host reply is the one kind of frame whose identity is not checked
+    // here. A reply that names another generation is a late answer to a call
+    // that already ended, which the reply arms drop; failing the reader over it
+    // would cancel a healthy request.
+    if !matches!(
+        frame,
+        WorkerInputFrame::HostReply { .. } | WorkerInputFrame::HostCallReply { .. }
+    ) {
         validate_identity(identity, frame.identity())?;
     }
 
@@ -413,27 +416,53 @@ fn apply_frame<T>(
             identity: reply_identity,
             call_id,
             decision,
-        } => {
-            if reply_identity != identity {
-                return Ok(());
-            }
-
-            let mailbox = {
-                let registry = lock_registry(registry)?;
-
-                match registry.active.as_ref() {
-                    Some(current) if current.request_id == request_id => {
-                        Arc::clone(&current.mailbox)
-                    }
-                    _ => return Ok(()),
-                }
-            };
-
-            mailbox.deliver(call_id, decision);
-
-            Ok(())
-        }
+        } => deliver_reply(
+            registry,
+            request_id,
+            reply_identity == identity,
+            call_id,
+            Reply::Decision(decision),
+        ),
+        WorkerInputFrame::HostCallReply {
+            request_id,
+            identity: reply_identity,
+            call_id,
+            result,
+        } => deliver_reply(
+            registry,
+            request_id,
+            reply_identity == identity,
+            call_id,
+            Reply::Call(result),
+        ),
     }
+}
+
+/// Hands a reply to the active request's mailbox when it is addressed to this
+/// worker generation and to that request; drops it otherwise.
+fn deliver_reply(
+    registry: &Mutex<RequestRegistry>,
+    request_id: u64,
+    this_generation: bool,
+    call_id: u64,
+    reply: Reply,
+) -> Result<(), WorkerInputError> {
+    if !this_generation {
+        return Ok(());
+    }
+
+    let mailbox = {
+        let registry = lock_registry(registry)?;
+
+        match registry.active.as_ref() {
+            Some(current) if current.request_id == request_id => Arc::clone(&current.mailbox),
+            _ => return Ok(()),
+        }
+    };
+
+    mailbox.deliver(call_id, reply);
+
+    Ok(())
 }
 
 fn request_control(

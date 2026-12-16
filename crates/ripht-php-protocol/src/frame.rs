@@ -6,9 +6,10 @@
 //! that many bytes of **JSON**, flushed per frame. Frames larger than
 //! [`DEFAULT_FRAME_LIMIT`] are refused on both sides. Enum frames carry a
 //! serde tag: `{"kind": "<snake_case variant>", ...}` — input kinds are
-//! `configure`, `request`, `control`, and `host_reply`; response kinds are
-//! `trace_selection_refused`, `head`, `body`, `flush`, `response_end`,
-//! `response_abort`, `trace`, `host_request`, and `request_done`.
+//! `configure`, `request`, `control`, `host_reply`, and `host_call_reply`;
+//! response kinds are `trace_selection_refused`, `head`, `body`, `flush`,
+//! `response_end`, `router_declined`, `response_abort`, `trace`,
+//! `host_request`, `host_call`, and `request_done`.
 //!
 //! Two encoding facts trip non-Rust implementations:
 //!
@@ -42,6 +43,12 @@
 //!                                                    call_id, request }*      response frames)
 //! host → worker   WorkerInputFrame::HostReply { request_id, identity,        (stdin)
 //!                                               call_id, decision }
+//!
+//! worker → host   WorkerResponseFrame::HostCall { request_id, identity,      (between any two
+//!                                                 call_id, name, payload,     response frames)
+//!                                                 wait_ms }*
+//! host → worker   WorkerInputFrame::HostCallReply { request_id, identity,    (stdin)
+//!                                                   call_id, result }
 //! ```
 //!
 //! `WorkerReady.protocol` must equal [`PROTOCOL_VERSION`] (a worker should
@@ -78,6 +85,18 @@
 //! - [`HOST_REPLY_FRAME_LIMIT`](crate::HOST_REPLY_FRAME_LIMIT): on the write
 //!   side by the host before it writes a reply. The worker's reader applies
 //!   only [`DEFAULT_FRAME_LIMIT`] to a reply.
+//!
+//! A [`WorkerResponseFrame::HostCall`] asks the host to run the handler
+//! registered under `name` on `payload`, and is answered by one
+//! [`WorkerInputFrame::HostCallReply`] carrying a
+//! [`HostCallResult`](crate::HostCallResult). It shares the request's call ids
+//! and its one outstanding call with `HostRequest`, falls between response
+//! frames the same way, and is bounded by
+//! [`HOST_CALL_FRAME_LIMIT`](crate::HOST_CALL_FRAME_LIMIT) on both sides; each
+//! payload is bounded by [`HOST_CALL_PAYLOAD_LIMIT`](crate::HOST_CALL_PAYLOAD_LIMIT)
+//! before it is written and after it is decoded. `wait_ms` is how long the
+//! worker waits for the reply, so the host stops the handler when the worker
+//! stops waiting.
 //!
 //! A peer that does not implement a frame kind refuses it with
 //! [`ProtocolError::UnsupportedFrame`].
@@ -125,6 +144,7 @@ use std::time::Duration;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+use crate::host_call::HostCallResult;
 use crate::host_request::{HostDecision, HostRequestKind};
 
 /// Current framed worker protocol version.
@@ -776,6 +796,20 @@ pub enum WorkerInputFrame<T> {
         /// The host's decision.
         decision: HostDecision,
     },
+    /// Answers one worker-initiated host call.
+    ///
+    /// Addressed like [`HostReply`](Self::HostReply), and echoing the
+    /// `call_id` of the [`WorkerResponseFrame::HostCall`] being answered.
+    HostCallReply {
+        /// Request whose native function called.
+        request_id: u64,
+        /// Worker generation the reply is addressed to.
+        identity: WorkerIdentity,
+        /// The `call_id` of the host call being answered.
+        call_id: u64,
+        /// How the call ended.
+        result: HostCallResult,
+    },
 }
 
 impl<T> WorkerInputFrame<T> {
@@ -831,6 +865,21 @@ impl<T> WorkerInputFrame<T> {
         }
     }
 
+    /// Creates a reply frame answering one host call.
+    pub fn host_call_reply(
+        request_id: u64,
+        identity: WorkerIdentity,
+        call_id: u64,
+        result: HostCallResult,
+    ) -> Self {
+        Self::HostCallReply {
+            request_id,
+            identity,
+            call_id,
+            result,
+        }
+    }
+
     /// Returns the request identifier carried by the frame, when it addresses
     /// one.
     ///
@@ -841,7 +890,8 @@ impl<T> WorkerInputFrame<T> {
         match self {
             Self::Request { request_id, .. }
             | Self::Control { request_id, .. }
-            | Self::HostReply { request_id, .. } => Some(*request_id),
+            | Self::HostReply { request_id, .. }
+            | Self::HostCallReply { request_id, .. } => Some(*request_id),
             Self::Configure { .. } => None,
         }
     }
@@ -852,7 +902,8 @@ impl<T> WorkerInputFrame<T> {
             Self::Request { identity, .. }
             | Self::Control { identity, .. }
             | Self::Configure { identity, .. }
-            | Self::HostReply { identity, .. } => *identity,
+            | Self::HostReply { identity, .. }
+            | Self::HostCallReply { identity, .. } => *identity,
         }
     }
 
@@ -863,6 +914,7 @@ impl<T> WorkerInputFrame<T> {
             Self::Configure { .. } => "configure",
             Self::Control { .. } => "control",
             Self::HostReply { .. } => "host_reply",
+            Self::HostCallReply { .. } => "host_call_reply",
         }
     }
 }
@@ -1217,6 +1269,26 @@ pub enum WorkerResponseFrame {
         /// already occupies that key.
         request: HostRequestKind,
     },
+    /// Asks the host to run the handler registered under `name` on behalf of a
+    /// native function that is blocked inside the request.
+    ///
+    /// Outside the response lifecycle, as [`HostRequest`](Self::HostRequest)
+    /// is. The host answers with one [`WorkerInputFrame::HostCallReply`].
+    HostCall {
+        /// Request whose native function is calling.
+        request_id: u64,
+        /// Worker generation emitting the frame.
+        identity: WorkerIdentity,
+        /// Chosen by the worker and echoed by the reply, from the counter
+        /// [`HostRequest`](Self::HostRequest) uses.
+        call_id: u64,
+        /// The handler's registered name.
+        name: String,
+        /// The bytes the handler receives.
+        payload: Vec<u8>,
+        /// How long the worker waits for the reply, in milliseconds.
+        wait_ms: u64,
+    },
     /// Marks completion of post-response request cleanup.
     RequestDone {
         /// Request owning the response.
@@ -1243,6 +1315,7 @@ impl WorkerResponseFrame {
             | Self::ResponseAbort { request_id, .. }
             | Self::Trace { request_id, .. }
             | Self::HostRequest { request_id, .. }
+            | Self::HostCall { request_id, .. }
             | Self::RequestDone { request_id, .. } => *request_id,
         }
     }
@@ -1259,6 +1332,7 @@ impl WorkerResponseFrame {
             | Self::ResponseAbort { identity, .. }
             | Self::Trace { identity, .. }
             | Self::HostRequest { identity, .. }
+            | Self::HostCall { identity, .. }
             | Self::RequestDone { identity, .. } => *identity,
         }
     }
@@ -1275,6 +1349,7 @@ impl WorkerResponseFrame {
             Self::ResponseAbort { .. } => "response_abort",
             Self::Trace { .. } => "trace",
             Self::HostRequest { .. } => "host_request",
+            Self::HostCall { .. } => "host_call",
             Self::RequestDone { .. } => "request_done",
         }
     }
@@ -1347,6 +1422,14 @@ pub enum ProtocolError {
         /// The call id the frame carried.
         call_id: u64,
     },
+    /// A host call payload is longer than
+    /// [`HOST_CALL_PAYLOAD_LIMIT`](crate::HOST_CALL_PAYLOAD_LIMIT).
+    PayloadTooLarge {
+        /// Payload length, in bytes.
+        length: usize,
+        /// Longest payload accepted, in bytes.
+        limit: usize,
+    },
     /// The peer sent a frame kind this side does not implement.
     ///
     /// Distinct from [`ProtocolError::FrameOrder`]: the frame is well-formed
@@ -1405,6 +1488,10 @@ impl fmt::Display for ProtocolError {
                 formatter,
                 "host request call id {call_id} is outside 1..={}",
                 crate::MAX_HOST_CALL_ID
+            ),
+            Self::PayloadTooLarge { length, limit } => write!(
+                formatter,
+                "host call payload is {length} bytes; the limit is {limit}"
             ),
             Self::UnsupportedFrame { kind } => {
                 write!(formatter, "frame kind {kind} is not supported by this peer")
@@ -1850,15 +1937,19 @@ mod tests {
         assert_eq!(WORKER_TOKEN, format!("worker-v{PROTOCOL_VERSION}"));
     }
 
+    /// A worker built before host calls cannot reach `UnsupportedFrame` in the
+    /// middle of a request: its handshake is refused first.
     #[test]
-    fn a_v6_ready_is_refused_by_version() {
-        assert!(matches!(
-            validate_ready(&ready(6, "")),
-            Err(ProtocolError::Version {
-                expected: PROTOCOL_VERSION,
-                actual: 6,
-            })
-        ));
+    fn a_ready_from_the_previous_protocol_is_refused_by_version() {
+        for protocol in [6, 10] {
+            assert!(matches!(
+                validate_ready(&ready(protocol, "")),
+                Err(ProtocolError::Version {
+                    expected: 11,
+                    actual,
+                }) if actual == protocol
+            ));
+        }
         assert!(validate_ready(&ready(PROTOCOL_VERSION, "")).is_ok());
     }
 
@@ -1883,7 +1974,7 @@ mod tests {
         assert!(matches!(
             validate_ready(&decoded),
             Err(ProtocolError::Version {
-                expected: PROTOCOL_VERSION,
+                expected: 11,
                 actual: 6,
             })
         ));
@@ -2073,6 +2164,14 @@ mod tests {
             },
             WorkerInputFrame::control(9, identity, WorkerControlAction::HostAbort),
             WorkerInputFrame::host_reply(9, identity, 1, HostDecision::Accepted),
+            WorkerInputFrame::host_call_reply(
+                9,
+                identity,
+                1,
+                HostCallResult::Ok {
+                    payload: Vec::new(),
+                },
+            ),
         ];
 
         for frame in frames {

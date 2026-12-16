@@ -358,12 +358,7 @@ where
             .map_err(WorkerError::Init)?
             .ok_or(WorkerError::MissingInit)?;
 
-        if init.protocol != PROTOCOL_VERSION {
-            return Err(WorkerError::ProtocolVersion {
-                expected: PROTOCOL_VERSION,
-                actual: init.protocol,
-            });
-        }
+        check_protocol(init.protocol)?;
 
         let pid = NonZeroU32::new(std::process::id()).ok_or(WorkerError::ProcessIdentity)?;
         let identity = WorkerIdentity::new(init.slot_id, init.generation, pid);
@@ -819,9 +814,36 @@ fn defer_shutdown_to_host() -> io::Result<()> {
     Ok(())
 }
 
+/// Refuses a host whose init frame, to a worker or a template, names another
+/// protocol version.
+pub(crate) fn check_protocol(protocol: u32) -> Result<(), WorkerError> {
+    if protocol != PROTOCOL_VERSION {
+        return Err(WorkerError::ProtocolVersion {
+            expected: PROTOCOL_VERSION,
+            actual: protocol,
+        });
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A worker or a template built before host calls is refused by its init
+    /// frame, so a mixed pair never meets an unknown frame mid-request.
+    #[test]
+    fn an_init_from_the_previous_protocol_is_refused() {
+        assert!(check_protocol(PROTOCOL_VERSION).is_ok());
+        assert!(matches!(
+            check_protocol(PROTOCOL_VERSION - 1),
+            Err(WorkerError::ProtocolVersion {
+                expected: 11,
+                actual: 10
+            })
+        ));
+    }
 
     #[cfg(unix)]
     use std::io::Read;

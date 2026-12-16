@@ -14,6 +14,8 @@
   listing the `ValueKind`s seen and up to four object classes. A return set is
   empty when every call threw. Capture adds about 1 ns per call, 2 ns when an
   object is passed; off, it adds nothing.
+- `ArgInfo::optional` builds an optional argument row whose default is a PHP
+  constant expression, such as `''`.
 - `native::php_name_problem` says why a PHP script could not declare a function
   or class of a given name, and `native::is_php_identifier` checks one
   identifier.

@@ -19,6 +19,7 @@ use crate::host::{
     AdmissionCapacity, AdmissionCommand, BackgroundFailures, HostRequestPort, MaintenanceWake,
     ShutdownCompletion, ShutdownOutcome, TraceConfiguration, TraceSelection, Work,
 };
+use crate::host_call::HostCalls;
 use crate::pool::FailedSpawnOwnership;
 use crate::runtime::{ChildWorker, RuntimeError, WorkerCommand};
 use crate::status::HostSnapshotPublication;
@@ -2625,6 +2626,7 @@ async fn queued_work_holding_a_host_port_does_not_keep_the_control_channel_open(
         &listener_stop,
         status,
         Duration::from_secs(1),
+        HostCalls::default(),
     );
     let mut work = deadline_work(tokio::time::Instant::now() + Duration::from_secs(60));
 

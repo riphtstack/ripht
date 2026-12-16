@@ -495,11 +495,11 @@ fn linked_builder(
     if let Some(selection) = trace_selection {
         server = server.trace_selection(selection);
     }
-    for mount in registered
-        .iter()
-        .flat_map(|registered| registered.host_mounts())
-    {
-        server = server.mount(mount);
+    if let Some(registered) = &registered {
+        for mount in registered.host_mounts() {
+            server = server.mount(mount);
+        }
+        server = server.host_calls(crate::extension::host_call::host_calls(registered));
     }
     Ok(server)
 }

@@ -57,9 +57,10 @@ impl ResponseSequence {
     /// Validates and applies the next response frame, returning the phase it
     /// leaves the sequence in.
     ///
-    /// A trace, a trace-selection refusal, or a host request returns the phase
-    /// unchanged; every other accepted frame advances it. A host request is
-    /// accepted in every phase before `Complete`, any number of times, and
+    /// A trace, a trace-selection refusal, a host request, or a host call
+    /// returns the phase unchanged; every other accepted frame advances it. A
+    /// host request or host call is accepted in every phase before `Complete`,
+    /// any number of times, and
     /// does not use up the single trace or trace-refusal slot.
     ///
     /// # Errors
@@ -91,7 +92,8 @@ impl ResponseSequence {
             });
         }
 
-        if let WorkerResponseFrame::HostRequest { call_id, .. } = frame
+        if let WorkerResponseFrame::HostRequest { call_id, .. }
+        | WorkerResponseFrame::HostCall { call_id, .. } = frame
             && !(1..=MAX_HOST_CALL_ID).contains(call_id)
         {
             return Err(ProtocolError::HostCallId { call_id: *call_id });
@@ -102,11 +104,10 @@ impl ResponseSequence {
             // replies, so a host request is legal anywhere before the request
             // is complete. It neither advances nor rewinds the sequence. After
             // `Complete` it falls through to the order error below.
-            (phase, WorkerResponseFrame::HostRequest { .. })
-                if phase != ResponsePhase::Complete =>
-            {
-                phase
-            }
+            (
+                phase,
+                WorkerResponseFrame::HostRequest { .. } | WorkerResponseFrame::HostCall { .. },
+            ) if phase != ResponsePhase::Complete => phase,
             (ResponsePhase::AwaitingHead, WorkerResponseFrame::TraceSelectionRefused { .. })
                 if !self.trace_refused =>
             {
