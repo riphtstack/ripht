@@ -798,7 +798,7 @@ fn linked_command(function_tracing: bool, fingerprint: &str) -> Result<WorkerCom
     let command = command.pin_executable().map_err(ServeError::host_runtime)?;
     let mut command = command
         .current_dir(std::env::current_dir().map_err(ServeError::io)?)
-        .replace_envs(std::env::vars_os())
+        .replace_envs(std::env::vars_os().filter(|(key, _)| key != HELD_STREAMS_WORKER_ENV))
         .env(ripht_php_worker::WORKER_ENV, ripht_php_worker::WORKER_TOKEN)
         .env(LINKED_WORKER_ENV, "1")
         .env(APP_SERVER_WORKER_ENV, "1")

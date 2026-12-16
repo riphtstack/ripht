@@ -55,6 +55,10 @@ fn main() -> TestResult {
 
     // SAFETY: still single-threaded; the workers inherit the variable.
     unsafe { std::env::set_var(ROOT_ENV, &root) };
+    // A worker marker left in the parent's environment must not turn holds on
+    // for a server started without them.
+    // SAFETY: still single-threaded.
+    unsafe { std::env::set_var("RIPHT_WORKER_HELD_STREAMS", "1") };
 
     tokio::runtime::Runtime::new()?.block_on(async {
         tokio::time::timeout(Duration::from_secs(300), serve_scenarios(&root)).await?
