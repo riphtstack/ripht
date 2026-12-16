@@ -5,7 +5,10 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use axum::Router;
-use ripht_host::{HostRouterConfig, PhpBuild, PhpPool, ProcessModel, ServeResolver, WorkerCommand};
+use ripht_host::{
+    Acceptor, HostRouterConfig, ListenerSource, PhpBuild, PhpPool, ProcessModel, ServeResolver,
+    TransportAcceptor, WorkerCommand,
+};
 use ripht_php_worker::{PhpWorker, WorkerEngine, WorkerRuntimeIdentity};
 use serde::{Deserialize, Serialize};
 use tokio::signal::unix::{SignalKind, signal};
@@ -26,24 +29,36 @@ use super::configure_worker_engine;
 
 const LINKED_WORKER_ENV: &str = "RIPHT_LINKED_WORKER";
 
-/// An IP address and port for an application server.
-pub struct ListenAddress(std::result::Result<SocketAddr, AddrParseError>);
+/// A numeric IP address or a TCP socket the caller has bound.
+pub struct ListenAddress(std::result::Result<ListenerSource, AddrParseError>);
 
 impl From<SocketAddr> for ListenAddress {
     fn from(address: SocketAddr) -> Self {
-        Self(Ok(address))
+        Self(Ok(address.into()))
     }
 }
 
 impl From<&str> for ListenAddress {
     fn from(address: &str) -> Self {
-        Self(address.parse())
+        Self(address.parse::<SocketAddr>().map(ListenerSource::from))
     }
 }
 
 impl From<String> for ListenAddress {
     fn from(address: String) -> Self {
         Self::from(address.as_str())
+    }
+}
+
+impl From<std::net::TcpListener> for ListenAddress {
+    fn from(listener: std::net::TcpListener) -> Self {
+        Self(Ok(listener.into()))
+    }
+}
+
+impl From<tokio::net::TcpListener> for ListenAddress {
+    fn from(listener: tokio::net::TcpListener) -> Self {
+        Self(Ok(listener.into()))
     }
 }
 
@@ -70,6 +85,7 @@ pub struct AppServer {
     source: WorkerSource,
     settings: PoolSettings,
     router_transform: Option<RouterTransform>,
+    acceptor: Option<TransportAcceptor>,
 }
 
 /// Settings for an application's worker pool on a caller-owned server.
@@ -89,7 +105,7 @@ struct PoolSettings {
 }
 
 impl App {
-    /// Serves this application on a numeric IP address and port.
+    /// Serves this application on a numeric IP address or a caller-provided listener.
     pub fn serve(self, address: impl Into<ListenAddress>) -> AppServer {
         AppServer {
             app: self,
@@ -97,6 +113,7 @@ impl App {
             source: WorkerSource::Linked,
             settings: PoolSettings::default(),
             router_transform: None,
+            acceptor: None,
         }
     }
 
@@ -155,6 +172,12 @@ impl AppServer {
     /// Only the last transformation is used.
     pub fn router(mut self, transform: impl FnOnce(Router) -> Router + Send + 'static) -> Self {
         self.router_transform = Some(Box::new(transform));
+        self
+    }
+
+    /// Runs a transport handshake on each accepted TCP connection.
+    pub fn acceptor(mut self, acceptor: impl Acceptor) -> Self {
+        self.acceptor = Some(TransportAcceptor::new(acceptor));
         self
     }
 
@@ -228,7 +251,7 @@ impl AppServer {
     pub async fn start(mut self) -> Result<RunningServer> {
         require_linked_parent()?;
         let pool = self.settings.pool(&self.app)?;
-        let address = self.address.0.map_err(|error| {
+        let listener = self.address.0.map_err(|error| {
             ServeError::with_source(
                 ServeErrorKind::Address,
                 "Use an IP address and port for the Ripht listener.",
@@ -239,9 +262,13 @@ impl AppServer {
 
         match self.source {
             WorkerSource::Linked => {
-                let mut server = linked_builder(&self.app, pool, trace_selection)?.bind(address);
+                let mut server =
+                    linked_builder(&self.app, pool, trace_selection)?.listener(listener);
                 if let Some(transform) = self.router_transform {
                     server = server.router_transform(transform);
+                }
+                if let Some(acceptor) = self.acceptor {
+                    server = server.acceptor(acceptor);
                 }
                 let server = server.start().await.map_err(linked_start_error)?;
                 Ok(RunningServer::new(server))
@@ -255,7 +282,8 @@ impl AppServer {
                 let php_ini = php_ini::entries(self.app.config.as_ref(), &self.app.php_ini);
                 self.app.php_ini.clear();
                 let plan = self.app.into_plan(env_vars, runtime)?;
-                let mut server = super::serve(plan, *build).pool(pool).bind(address);
+                let mut server = super::serve(plan, *build).pool(pool).listener(listener);
+                server.acceptor = self.acceptor;
                 server.router_transform = self.router_transform;
                 server.app_server = true;
                 server.php_ini = php_ini;

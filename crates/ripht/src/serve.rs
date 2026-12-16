@@ -25,6 +25,8 @@ mod app_server;
 pub use app_server::dispatch_with;
 pub use app_server::{AppPool, AppServer, ListenAddress, WorkerSource, dispatch};
 
+use ripht_host::{Acceptor, ListenerSource, TransportAcceptor};
+
 type RouterTransform = Box<dyn FnOnce(axum::Router) -> axum::Router + Send + 'static>;
 
 const DEFAULT_BODY_LIMIT: usize = 128 * 1024 * 1024;
@@ -71,7 +73,8 @@ impl ServeApplication {
 pub struct ServeBuilder {
     application: ServeApplication,
     runtime: PhpBuild,
-    address: Option<SocketAddr>,
+    listener: Option<ListenerSource>,
+    acceptor: Option<TransportAcceptor>,
     pool: PoolConfig,
     resolver: Option<ResolverConfig>,
     router: HostRouterConfig,
@@ -94,7 +97,8 @@ impl ServeBuilder {
         Self {
             application,
             runtime,
-            address: None,
+            listener: None,
+            acceptor: None,
             pool: PoolConfig::builder(WorkerCount::Fixed(NonZeroU32::MIN))
                 .build()
                 .expect("the documented default pool policy is valid"),
@@ -203,8 +207,21 @@ impl ServeBuilder {
 
     /// Selects the TCP address that will be bound before workers start.
     #[must_use]
-    pub fn bind(mut self, address: SocketAddr) -> Self {
-        self.address = Some(address);
+    pub fn bind(self, address: SocketAddr) -> Self {
+        self.listener(address)
+    }
+
+    /// Adopts the caller's bound standard or Tokio TCP listener.
+    #[must_use]
+    pub fn listener(mut self, listener: impl Into<ListenerSource>) -> Self {
+        self.listener = Some(listener.into());
+        self
+    }
+
+    /// Runs a transport handshake before the listener serves HTTP.
+    #[must_use]
+    pub fn acceptor(mut self, acceptor: impl Acceptor) -> Self {
+        self.acceptor = Some(TransportAcceptor::new(acceptor));
         self
     }
 
@@ -917,7 +934,8 @@ where
         let ServeBuilder {
             application,
             runtime,
-            address,
+            listener,
+            acceptor,
             pool,
             resolver,
             router,
@@ -936,7 +954,7 @@ where
         if let ServeApplication::Plan(plan) = &application {
             validate_runtime_identity(plan, &runtime)?;
         }
-        let address = required_address(address)?;
+        let listener = required_listener(listener)?;
         let resolver_config = match (resolver, &application) {
             (Some(config), _) => config,
             (None, ServeApplication::Plan(plan)) => resolver_config(plan)?,
@@ -965,15 +983,15 @@ where
                 .map(|command| command.env(DRAIN_WORKER_ON_SIGNAL_ENV, "1"))
                 .collect();
         }
-        let mut server = ripht_host::ServerBuilder::new(
-            address,
+        let mut server = ripht_host::ServerBuilder::unbound(
             pool,
             commands,
             self.init,
             resolver,
             StandardPhpAdapter::default,
             router,
-        );
+        )
+        .listener(listener);
         if let Some(selection) = trace_selection {
             server = server.trace_selection(selection);
         }
@@ -983,6 +1001,10 @@ where
         }
         if let Some(transform) = router_transform {
             server = server.router_transform(transform);
+        }
+
+        if let Some(acceptor) = acceptor {
+            server = server.acceptor(acceptor);
         }
 
         match cancellation {
@@ -1340,8 +1362,8 @@ fn runtime_startup_failure(error: &RuntimeError) -> bool {
     }
 }
 
-fn required_address(address: Option<SocketAddr>) -> Result<SocketAddr, ServeError> {
-    address.ok_or_else(ServeError::missing_bind_address)
+fn required_listener<T>(listener: Option<T>) -> Result<T, ServeError> {
+    listener.ok_or_else(ServeError::missing_bind_address)
 }
 
 fn worker_count(policy: WorkerCount) -> Result<usize, ServeError> {
@@ -1938,11 +1960,11 @@ mod tests {
     #[test]
     fn missing_bind_address_is_typed() {
         assert!(matches!(
-            required_address(None).map_err(|error| error.kind()),
+            required_listener::<SocketAddr>(None).map_err(|error| error.kind()),
             Err(ServeErrorKind::MissingBindAddress)
         ));
         let address = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
-        assert_eq!(required_address(Some(address)).unwrap(), address);
+        assert_eq!(required_listener(Some(address)).unwrap(), address);
     }
 
     #[test]

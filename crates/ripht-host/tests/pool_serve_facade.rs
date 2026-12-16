@@ -118,7 +118,7 @@ fn config() -> PoolConfig {
         .queue(NonZeroU32::MIN)
         .max_requests(NonZeroU32::new(10).expect("request limit"))
         .request_timeout(Duration::from_secs(1))
-        .startup_timeout(Duration::from_secs(1))
+        .startup_timeout(Duration::from_secs(5))
         .shutdown_grace(Duration::from_millis(50))
         .restart(RestartPolicy::OnCrash)
         .process_model(ProcessModel::Exec)

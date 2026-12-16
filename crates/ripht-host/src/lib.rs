@@ -103,6 +103,8 @@ mod host;
 mod http;
 #[cfg(feature = "http")]
 mod lifecycle;
+#[cfg(feature = "http")]
+mod listener;
 #[cfg(unix)]
 pub mod managed_service;
 #[cfg(feature = "http")]
@@ -173,6 +175,8 @@ pub use http::{
 };
 #[cfg(feature = "http")]
 pub use lifecycle::{DeadlineError, PhaseDeadline, TimeoutPhase};
+#[cfg(feature = "http")]
+pub use listener::{Acceptor, ListenerSource, TransportAcceptor};
 #[cfg(feature = "http")]
 pub use mount::{MountPrefix, MountPrefixError, RouteMount, RouteMountError};
 #[cfg(all(

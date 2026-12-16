@@ -84,6 +84,9 @@ libc.workspace = true
 ripht-build.workspace = true
 
 [dev-dependencies]
+h2 = "0.4"
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
 tower.workspace = true
 sha2.workspace = true
 serde_json.workspace = true
@@ -265,5 +268,11 @@ required-features = ["serve"]
 [[test]]
 name = "app_pool"
 path = "tests/app_pool.rs"
+harness = false
+required-features = ["serve"]
+
+[[test]]
+name = "app_acceptor"
+path = "tests/app_acceptor.rs"
 harness = false
 required-features = ["serve"]

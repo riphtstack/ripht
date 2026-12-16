@@ -3,6 +3,8 @@
 ## [0.4.0-beta.4] - Unreleased
 
 ### Added
+- `App::serve` accepts an already bound TCP listener. `AppServer::acceptor`
+  and `ServeBuilder::acceptor` support caller-provided TLS and ALPN.
 - `App::pool` starts linked PHP workers for a caller-owned Tower server and
   returns a `PhpPool`. `ripht::tower::PhpService::fallback_for` offers PHP
   requests with unmatched routes or methods. `Connection` is available in
@@ -47,6 +49,7 @@
   with.
 
 ### Changed
+- Plain TCP listeners accept HTTP/2 with prior knowledge as well as HTTP/1.1.
 - **Breaking:** `NativeFunction` is `PhpFunction` and `NativeFunctionError` is
   `PhpFunctionError`.
 - **Breaking:** `advanced::build` re-exports `LINK_PLAN_SCHEMA_VERSION`,

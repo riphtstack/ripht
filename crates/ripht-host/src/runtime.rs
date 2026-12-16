@@ -1883,6 +1883,22 @@ pub async fn serve_router(
         .map_err(RuntimeError::Serve)
 }
 
+pub(crate) async fn serve_with_acceptor(
+    listener: TcpListener,
+    router: Router,
+    acceptor: crate::TransportAcceptor,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> Result<(), RuntimeError> {
+    let listener = crate::listener::AcceptingListener::new(NoDelayTcpListener(listener), acceptor);
+    axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<Connection>(),
+    )
+    .with_graceful_shutdown(shutdown)
+    .await
+    .map_err(RuntimeError::Serve)
+}
+
 pub(crate) struct NoDelayTcpListener(TcpListener);
 
 impl Listener for NoDelayTcpListener {

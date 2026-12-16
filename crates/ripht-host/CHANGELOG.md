@@ -3,6 +3,8 @@
 ## [0.4.0-beta.4] - Unreleased
 
 ### Added
+- A server can adopt a standard or Tokio TCP listener and run an `Acceptor`
+  before HTTP. Acceptors can terminate TLS and supply HTTP/2 through ALPN.
 - `ServerBuilder::unbound`, `bind`, and `start_pool` configure workers for a
   caller-owned listener. `PhpPool` provides lifecycle control and
   `PhpService::fallback_for` handles unmatched HTTP paths and methods.
@@ -27,6 +29,7 @@
   `PoolConfigError::ForkUnsupported` refuses `Fork` off Unix.
 
 ### Changed
+- Plain TCP listeners accept HTTP/2 with prior knowledge as well as HTTP/1.1.
 - `ServerBuilder::router_transform` runs before bind and worker startup. Its
   PHP fallback becomes available when the worker pool starts.
 - **Breaking:** `PoolConfig` defaults to `ProcessModel::Fork` on Unix and

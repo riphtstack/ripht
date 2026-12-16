@@ -18,7 +18,6 @@ use axum::{
     routing::get_service,
 };
 use serde::Serialize;
-use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{AbortHandle, JoinError, JoinHandle};
 use tower::Service;
@@ -26,11 +25,13 @@ use tower::Service;
 use crate::host::{ListenerStopReason, startup_cancelled};
 use crate::mount::{panic_message, validate_mounts};
 use crate::php_service::{PhpPool, drop_shutdown};
+use crate::runtime::serve_with_acceptor;
 use crate::{
     DynamicRequest, FactSubscriber, HostRouterConfig, HostRuntime, RouteMount, RouteMountError,
     RuntimeAdapter, RuntimeError, ServeResolver, ServerControl, ShutdownOutcome, ShutdownRequest,
     TraceSelection, WorkerCommand, host_router, serve_router,
 };
+use crate::{ListenerSource, TransportAcceptor};
 
 type RouterTransform = Box<dyn FnOnce(Router) -> Router + Send + 'static>;
 
@@ -118,7 +119,8 @@ where
 /// Complete generic configuration for one PHP HTTP server.
 #[must_use]
 pub struct ServerBuilder<I, F, A> {
-    address: Option<SocketAddr>,
+    listener: Option<ListenerSource>,
+    acceptor: Option<TransportAcceptor>,
     pool: crate::PoolConfig,
     commands: Vec<WorkerCommand>,
     init: I,
@@ -162,7 +164,8 @@ where
         router: HostRouterConfig,
     ) -> Self {
         Self {
-            address: None,
+            listener: None,
+            acceptor: None,
             pool,
             commands,
             init,
@@ -176,9 +179,20 @@ where
         }
     }
 
-    /// Sets the address the server binds before starting workers.
-    pub fn bind(mut self, address: SocketAddr) -> Self {
-        self.address = Some(address);
+    /// Sets the address the server binds before workers start.
+    pub fn bind(self, address: SocketAddr) -> Self {
+        self.listener(address)
+    }
+
+    /// Uses the caller's bound socket or TCP address.
+    pub fn listener(mut self, listener: impl Into<ListenerSource>) -> Self {
+        self.listener = Some(listener.into());
+        self
+    }
+
+    /// Runs the acceptor on TCP connections before serving HTTP.
+    pub fn acceptor(mut self, acceptor: impl Into<TransportAcceptor>) -> Self {
+        self.acceptor = Some(acceptor.into());
         self
     }
 
@@ -263,13 +277,9 @@ where
         cancellation: Option<watch::Receiver<bool>>,
     ) -> Result<RunningServer, ServeError> {
         let prepared = self.prepare_router()?;
-        let address = self.address.ok_or(ServeError::AddressRequired)?;
-        let listener = TcpListener::bind(address)
-            .await
-            .map_err(|source| ServeError::Bind { address, source })?;
-        let local_address = listener
-            .local_addr()
-            .map_err(|source| ServeError::Bind { address, source })?;
+        let listener_source = self.listener.take().ok_or(ServeError::AddressRequired)?;
+        let (listener, local_address) = listener_source.open().await?;
+        let acceptor = self.acceptor.take();
         let StartedRouter {
             runtime,
             router,
@@ -281,10 +291,13 @@ where
         control.attach_listener_stop(listener_stop, supervisor_stop);
         let task_control = control.clone();
         let (listener_task, listener_authority) = spawn_listener(async move {
-            serve_router(listener, router, async move {
+            let shutdown = async move {
                 let _ = listener_stopped.await;
-            })
-            .await
+            };
+            match acceptor {
+                Some(acceptor) => serve_with_acceptor(listener, router, acceptor, shutdown).await,
+                None => serve_router(listener, router, shutdown).await,
+            }
         });
         let drop_cleanup = drop_shutdown(
             &control,
@@ -614,6 +627,8 @@ pub enum ServeError {
         /// Operating-system socket failure.
         source: std::io::Error,
     },
+    /// A caller-provided socket could not be adopted.
+    ProvidedListener(std::io::Error),
     /// Worker startup, control, or shutdown failed.
     Runtime(RuntimeError),
     /// The HTTP listener failed.
@@ -644,6 +659,7 @@ impl fmt::Display for ServeError {
             Self::Bind { address, source } => {
                 write!(formatter, "binding listener {address}: {source}")
             }
+            Self::ProvidedListener(error) => write!(formatter, "adopting caller listener: {error}"),
             Self::Runtime(error) => write!(formatter, "PHP host runtime failed: {error}"),
             Self::Listener(error) => write!(formatter, "HTTP listener failed: {error}"),
             Self::Cleanup { operation, cleanup } => {
@@ -659,7 +675,7 @@ impl Error for ServeError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::RouteMount(error) => Some(error),
-            Self::Bind { source, .. } => Some(source),
+            Self::Bind { source, .. } | Self::ProvidedListener(source) => Some(source),
             Self::Runtime(error) | Self::Listener(error) => Some(error),
             Self::Cleanup { operation, .. } => Some(operation),
             Self::ListenerTask(error) => Some(error),

@@ -116,7 +116,7 @@ mod serve;
 mod process_env;
 
 #[cfg(feature = "serve")]
-pub use ripht_host::{Connection, PhpPool, ProcessModel};
+pub use ripht_host::{Acceptor, Connection, PhpPool, ProcessModel};
 #[cfg(feature = "serve")]
 pub use serve::{
     AppPool, AppServer, ApplicationWorkerError, ApplicationWorkerErrorKind, ListenAddress,
@@ -549,6 +549,7 @@ pub mod advanced {
             run_application_worker_in, run_application_worker_in_with_php_binary,
             run_development_worker_in,
         };
+        pub use ripht_host::ListenerSource;
         pub use ripht_host::{
             AdmissionError, CompletionAction, ConnectionMetadata, ControlError, DeadlineError,
             DynamicRequest, ExitAction, FactChannelError, FactPublishOutcome, FactPublisher,
