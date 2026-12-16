@@ -249,7 +249,7 @@ Put `h2` and `http/1.1` in the `ServerConfig`'s ALPN protocols to offer HTTP/2 o
 
 ## Reloading workers
 
-A roll replaces every worker with a fresh one, without dropping a connection or stopping the listener. Send the server `SIGHUP`, from a deploy script or `kill -HUP`, and it rolls one worker at a time: a replacement is ready before the next old worker stops, so while two or more workers can serve, one always does. A single-worker server has none while its replacement starts; requests wait in the queue, and a full queue answers `503`. `SIGINT` or `SIGTERM` during a roll still drains as usual. `ripht serve` rolls on `SIGHUP` too.
+A roll replaces every worker with a fresh one, without dropping a connection or stopping the listener. Send the server `SIGHUP`, from a deploy script or `kill -HUP`, and it rolls one worker at a time: a replacement is ready before the next old worker stops, and the roll never takes the last serving worker out of service. A crash or a recycle during the roll still takes its worker out, as at any other time. A single-worker server has none while its replacement starts; requests wait in the queue, and a full queue answers `503`. `SIGINT` or `SIGTERM` during a roll still drains as usual. `ripht serve` rolls on `SIGHUP` too.
 
 A roll picks up what PHP reads when it starts:
 
