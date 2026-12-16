@@ -152,7 +152,7 @@ jobs:
         env:
           PHP_PIN: ${{ matrix.php }}
         run: |
-          for linker in lld bfd; do
+          for linker in ${{ matrix.platform == 'linux-glibc-arm64' && 'cc' || 'lld bfd' }}; do
             flags=""
             [ "$linker" = bfd ] && flags="-C linker-features=-lld"
             printed=$(CARGO_TARGET_DIR="target/consumer-$linker" RUSTFLAGS="$flags" cargo run -q --locked --manifest-path tests/minimal-consumer/Cargo.toml --bin ripht-minimal-consumer-run)
