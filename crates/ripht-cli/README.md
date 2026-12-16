@@ -24,7 +24,7 @@ Release builds target macOS and Linux glibc, each on arm64 and x86_64; Windows a
 
 Release tarballs for each of those platforms hold `bin/ripht`, `bin/php -> ripht`, and the notices of everything linked into it.
 
-`cargo install ripht-cli --version =0.4.0-beta.3` builds against a static PHP prefix you provide: set `RIPHT_PHP_SAPI_PREFIX` to it, as the [`ripht-php-sapi`](https://docs.rs/ripht-php-sapi) README describes.
+`cargo install ripht-cli --version =0.4.0-beta.4` builds against a static PHP prefix you provide: set `RIPHT_PHP_SAPI_PREFIX` to it, as the [`ripht-php-sapi`](https://docs.rs/ripht-php-sapi) README describes.
 
 ## Features
 

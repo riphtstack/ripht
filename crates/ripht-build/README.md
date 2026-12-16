@@ -12,7 +12,7 @@ Most applications depend on [`ripht`](https://docs.rs/ripht), which re-exports t
 
 ```toml
 [dependencies]
-ripht-build = "=0.4.0-beta.3"
+ripht-build = "=0.4.0-beta.4"
 ```
 
 API documentation: <https://docs.rs/ripht-build>.
