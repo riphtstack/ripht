@@ -41,6 +41,9 @@ const EXCHANGE: Duration = Duration::from_secs(20);
 /// Every call `count` answered.
 static COUNTED: AtomicUsize = AtomicUsize::new(0);
 
+/// Every `sleep` handler the host started.
+static SLEEPS_STARTED: AtomicUsize = AtomicUsize::new(0);
+
 /// Every `sleep` handler whose future was dropped, finished or not.
 static SLEEPS_DROPPED: AtomicUsize = AtomicUsize::new(0);
 
@@ -85,6 +88,7 @@ impl EngineExtension for Calls {
             Ok(Bytes::from(counted.to_string()))
         })?;
         calls.handler("sleep", |call: HostCall| {
+            SLEEPS_STARTED.fetch_add(1, Ordering::SeqCst);
             let dropped = SleepDropped;
             let seconds = String::from_utf8_lossy(call.payload()).parse::<u64>();
 
@@ -258,6 +262,7 @@ async fn the_wait_aborts_the_handler(address: SocketAddr) -> TestResult {
 /// (f) a streaming request whose client leaves mid-call: PHP sees
 /// `client_closed`, the handler is dropped, and the worker serves on.
 async fn a_client_close_aborts_the_handler_and_keeps_the_worker(address: SocketAddr) -> TestResult {
+    let started = SLEEPS_STARTED.load(Ordering::SeqCst);
     let dropped = SLEEPS_DROPPED.load(Ordering::SeqCst);
     let mut stream = TcpStream::connect(address).await?;
 
@@ -291,6 +296,12 @@ async fn a_client_close_aborts_the_handler_and_keeps_the_worker(address: SocketA
     })
     .await??;
 
+    // The client leaves only once the call reached the host, so the handler
+    // has something to drop.
+    wait_for("the handler of the streaming request starts", || {
+        SLEEPS_STARTED.load(Ordering::SeqCst) > started
+    })
+    .await?;
     drop(stream);
 
     wait_for("the handler of the closed request is dropped", || {
