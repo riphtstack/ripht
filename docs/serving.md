@@ -143,8 +143,8 @@ What holds and what doesn't:
 |---|---|---|
 | `max_streams` | 10,000 | The grant is answered `503` with `Retry-After: 5` instead of PHP's response, and counted in the snapshot's `held_stream_refused` |
 | `queue` | 64 messages per stream, rounded up to a power of two, at most 65,536 | That stream ends |
-| `max_message_bytes` | 64 KiB | The publish is refused (`StreamError::InvalidMessage`) |
-| `max_buffered_bytes` | 256 MiB for the whole server | The publish is refused (`StreamError::Full`) and delivers nothing |
+| `max_message_bytes` | 64 KiB of a message's data, not counting its event or id | The publish is refused (`StreamError::InvalidMessage`) |
+| `max_buffered_bytes` | 256 MiB of queued message bytes for the whole server | The publish is refused (`StreamError::Full`) and delivers nothing |
 
 Every 15 seconds the server writes an SSE comment on each held stream, so proxies don't close an idle connection. The snapshot's `held_streams` counts the open ones.
 
