@@ -142,7 +142,7 @@ What holds and what doesn't:
 | `HeldStreams` limit | Default | Past it |
 |---|---|---|
 | `max_streams` | 10,000 | The grant is answered `503` with `Retry-After: 5` instead of PHP's response, and counted in the snapshot's `held_stream_refused` |
-| `queue` | 64 messages per stream, rounded up to a power of two, at most 65,536 | That stream ends |
+| `queue` | 64 messages per stream, rounded up to a power of two, at most 65,536. Each held channel reserves its whole queue up front, outside `max_buffered_bytes`, so keep it small | That stream ends |
 | `max_message_bytes` | 64 KiB of a message's data, not counting its event or id | The publish is refused (`StreamError::InvalidMessage`) |
 | `max_buffered_bytes` | 256 MiB of queued message bytes for the whole server | The publish is refused (`StreamError::Full`) and delivers nothing |
 
