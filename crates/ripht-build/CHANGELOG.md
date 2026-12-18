@@ -1,6 +1,6 @@
 # Changelog
 
-## [0.4.0-beta.4] - Unreleased
+## [0.4.0-beta.4] - 2026-12-18
 
 ### Added
 - `BuildStore::replace_name` moves a name from one ready generation to another,

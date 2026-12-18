@@ -1,6 +1,6 @@
 # Changelog
 
-## [0.4.0-beta.4] - Unreleased
+## [0.4.0-beta.4] - 2026-12-18
 
 ### Added
 - `LINK_PLAN_SCHEMA_VERSION` (6), `LinkPlanSchema` and `link_plan_schema`, which

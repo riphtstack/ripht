@@ -1,6 +1,6 @@
 # Changelog
 
-## [0.4.0-beta.4] - Unreleased
+## [0.4.0-beta.4] - 2026-12-18
 
 ### Added
 - Release builds, the installer and `ripht use` downloads for macOS x86_64

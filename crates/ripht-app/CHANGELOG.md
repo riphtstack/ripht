@@ -1,6 +1,6 @@
 # Changelog
 
-## [0.4.0-beta.4] - Unreleased
+## [0.4.0-beta.4] - 2026-12-18
 
 ### Added
 - `[php.ini]` in `ripht.toml`: a table of INI directives and string values.

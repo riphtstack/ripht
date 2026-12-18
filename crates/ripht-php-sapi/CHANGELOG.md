@@ -1,6 +1,6 @@
 # Changelog
 
-## [0.4.0-beta.4] - Unreleased
+## [0.4.0-beta.4] - 2026-12-18
 
 ### Added
 - `FunctionTrace::started_unix_ns`: the Unix time a trace started, read with
