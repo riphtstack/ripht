@@ -99,7 +99,7 @@ fn rejects_a_build_lock_from_another_recipe() {
     write_bundle(temp.path());
     let path = temp.path().join("ripht-recipe.json");
     let mut recipe: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    recipe["php_version"] = serde_json::json!("8.5.14");
+    recipe["php_version"] = serde_json::json!("8.5.15");
     fs::write(path, serde_json::to_vec_pretty(&recipe).unwrap()).unwrap();
 
     assert!(matches!(
