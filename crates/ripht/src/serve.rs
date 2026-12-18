@@ -375,8 +375,10 @@ impl ApplicationWorkerInit {
 /// Call this from `main` before argument parsing and before any thread is
 /// spawned, when [`is_worker_process`] is true: it removes the worker markers
 /// from the process environment, so a process a request spawns is not a worker.
-/// The worker validates its own runtime bundle and executable before announcing
-/// readiness to the host.
+/// Before announcing readiness to the host, the worker loads its runtime bundle
+/// with [`PhpBuild::open_in_worker`], which checks the bundle's manifests and
+/// layout but leaves the executable and archive digests to the host, and
+/// checks that it runs the bundle's worker executable and PHP version.
 ///
 /// # Errors
 ///
@@ -417,7 +419,7 @@ pub fn run_application_worker_with(
     let settings = take_worker_markers()?;
 
     ripht_php_worker::PhpWorker::new(|init: ApplicationWorkerInit| {
-        let bundle = PhpBuild::open(init.runtime_root())?;
+        let bundle = PhpBuild::open_in_worker(init.runtime_root())?;
         PhpVersionMismatch::check(bundle.metadata().php_version())?;
         let current = std::env::current_exe()?.canonicalize()?;
         let expected = bundle
@@ -517,7 +519,7 @@ pub fn run_application_worker_in_with_php_binary(
     let drain_on_signal = settings.app_server || settings.drain_on_signal;
 
     let worker = ripht_php_worker::PhpWorker::new(move |init: ApplicationWorkerInit| {
-        let bundle = PhpBuild::open(init.runtime_root())?;
+        let bundle = PhpBuild::open_in_worker(init.runtime_root())?;
         PhpVersionMismatch::check(bundle.metadata().php_version())?;
         let current = std::env::current_exe()?.canonicalize()?;
         let expected = bundle

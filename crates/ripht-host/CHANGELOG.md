@@ -3,6 +3,11 @@
 ## [0.4.0-beta.4] - 2026-12-18
 
 ### Added
+- `PhpBuild::open_in_worker` loads a generation inside a worker its host
+  started, returning a `WorkerBuild` (its root and runtime profile). It checks
+  the manifests, the link plan's digest and the prefix's layout without reading
+  the worker and php executables or the link plan's static archives, which the
+  host hashed when it built the worker command.
 - A server can adopt a standard or Tokio TCP listener and run an `Acceptor`
   before HTTP. Acceptors can terminate TLS and supply HTTP/2 through ALPN.
 - Host calls: `HostCalls` maps names to async handlers that receive a

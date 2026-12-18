@@ -733,6 +733,76 @@ fn non_executable_php_is_rejected() {
     ));
 }
 
+#[test]
+fn a_worker_load_leaves_the_executable_digests_to_the_host() {
+    let temp = tempdir().unwrap();
+    write_bundle(temp.path());
+    fs::write(temp.path().join("php"), b"#!/bin/sh\nexit 1\n").unwrap();
+
+    assert!(matches!(
+        PhpBuild::open(temp.path()),
+        Err(PhpBuildError::DigestMismatch { label: "php", .. })
+    ));
+    assert!(PhpBuild::open_in_worker(temp.path()).is_ok());
+}
+
+#[test]
+fn a_worker_load_leaves_the_link_plan_archives_to_the_host() {
+    let temp = tempdir().unwrap();
+    write_bundle(temp.path());
+    fs::write(
+        temp.path().join("prefix/lib/libphp.a"),
+        b"!<arch>\nreplaced",
+    )
+    .unwrap();
+
+    assert!(matches!(
+        PhpBuild::open(temp.path()),
+        Err(PhpBuildError::InvalidLinkPlan { .. })
+    ));
+    assert!(PhpBuild::open_in_worker(temp.path()).is_ok());
+}
+
+#[test]
+fn a_worker_load_still_validates_the_manifests() {
+    let temp = tempdir().unwrap();
+    write_bundle(temp.path());
+    fs::write(temp.path().join("notices/php_LICENSE.txt"), b"substitute").unwrap();
+
+    assert!(matches!(
+        PhpBuild::open_in_worker(temp.path()),
+        Err(PhpBuildError::LicenseBundle(_))
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_worker_load_refuses_a_non_executable_or_symlinked_php() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let temp = tempdir().unwrap();
+    write_bundle(temp.path());
+    let php = temp.path().join("php");
+    let mut permissions = fs::metadata(&php).unwrap().permissions();
+    permissions.set_mode(0o644);
+    fs::set_permissions(&php, permissions).unwrap();
+    assert!(matches!(
+        PhpBuild::open_in_worker(temp.path()),
+        Err(PhpBuildError::NotExecutable(path)) if path.ends_with("php")
+    ));
+
+    let outside = temp.path().join("outside-php");
+    fs::rename(&php, &outside).unwrap();
+    symlink(&outside, &php).unwrap();
+    assert!(matches!(
+        PhpBuild::open_in_worker(temp.path()),
+        Err(PhpBuildError::SymlinkArtifact {
+            label: "artifact",
+            ..
+        })
+    ));
+}
+
 #[cfg(unix)]
 #[test]
 fn symlinked_php_executable_is_rejected() {

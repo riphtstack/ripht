@@ -146,7 +146,7 @@ pub use ripht_host::{
 };
 
 #[cfg(feature = "runtime-bundle")]
-pub use ripht_host::{PhpBuild, PhpBuildError};
+pub use ripht_host::{PhpBuild, PhpBuildError, WorkerBuild};
 
 /// Execute one PHP request and collect its buffered result.
 ///

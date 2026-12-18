@@ -3,6 +3,9 @@
 ## [0.4.0-beta.4] - 2026-12-18
 
 ### Added
+- `PhpBuild::open_in_worker` and the `WorkerBuild` it returns: a worker's load
+  of the generation its host started it from, without re-reading the
+  executables and archives the host hashed.
 - `App::serve` accepts an already bound TCP listener. `AppServer::acceptor`
   and `ServeBuilder::acceptor` support caller-provided TLS and ALPN.
 - `Capability::HostCall` and `ExtensionRegistry::host_calls`:
@@ -106,6 +109,12 @@
   error to the host, and the startup error names it with
   `ServeErrorKind::WorkerNotReady`, as it does for a bundle's worker that ends
   before its handshake.
+
+### Fixed
+- A served worker no longer reads and hashes its own executable, the php
+  executable and the static PHP archives at startup; the host checks them
+  before it starts the worker. On a slow machine those reads could use up the
+  worker startup deadline.
 
 ## [0.4.0-beta.3] - 2026-12-13
 

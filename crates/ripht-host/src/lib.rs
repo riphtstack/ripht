@@ -193,7 +193,7 @@ pub use mount::{MountPrefix, MountPrefixError, RouteMount, RouteMountError};
     feature = "runtime-bundle",
     any(target_os = "macos", target_os = "linux")
 ))]
-pub use php_build::{PhpBuild, PhpBuildError};
+pub use php_build::{PhpBuild, PhpBuildError, WorkerBuild};
 #[cfg(feature = "http")]
 pub use php_service::{PhpPool, PhpService};
 #[cfg(feature = "http")]

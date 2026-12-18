@@ -93,6 +93,26 @@ pub struct PhpBuild {
     lease: Option<Arc<BuildLease>>,
 }
 
+/// A generation as a worker started from it sees it, from
+/// [`PhpBuild::open_in_worker`].
+#[derive(Clone, Debug)]
+pub struct WorkerBuild {
+    root: PathBuf,
+    metadata: RuntimeProfileMetadata,
+}
+
+impl WorkerBuild {
+    /// Returns the canonical generation directory.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Returns the generation's runtime profile.
+    pub fn metadata(&self) -> &RuntimeProfileMetadata {
+        &self.metadata
+    }
+}
+
 /// The store's validator when only the lease is taken, which never runs it.
 fn no_validation(_generation: &Path) -> Result<(), Infallible> {
     Ok(())
@@ -103,7 +123,25 @@ type BundleStore = BuildStore<fn(&Path) -> Result<(), Infallible>>;
 impl PhpBuild {
     /// Loads and validates a generation directory.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, PhpBuildError> {
-        let requested_root = path.as_ref().to_path_buf();
+        Self::load(path.as_ref(), ArtifactCheck::Full)
+    }
+
+    /// Loads a generation for a worker its host started from it.
+    ///
+    /// The host ran every check of [`open`](Self::open) when it built the
+    /// worker command ([`worker_command`](Self::worker_command)), including
+    /// hashing the worker and php executables and every static archive the
+    /// link plan names. This load checks the manifests, the link plan's digest
+    /// and the prefix's layout, and that both executables are regular, singly
+    /// linked, executable files, without reading an executable or an archive.
+    /// It returns a [`WorkerBuild`], which starts no process.
+    pub fn open_in_worker(path: impl AsRef<Path>) -> Result<WorkerBuild, PhpBuildError> {
+        let Self { root, metadata, .. } = Self::load(path.as_ref(), ArtifactCheck::Layout)?;
+        Ok(WorkerBuild { root, metadata })
+    }
+
+    fn load(path: &Path, artifacts: ArtifactCheck) -> Result<Self, PhpBuildError> {
+        let requested_root = path.to_path_buf();
         let root = fs::canonicalize(&requested_root).map_err(|source| PhpBuildError::Io {
             path: requested_root,
             source,
@@ -128,7 +166,7 @@ impl PhpBuild {
             metadata,
             lease: None,
         };
-        bundle.validate_artifacts(&directory, &build_lock)?;
+        bundle.validate_artifacts(&directory, &build_lock, artifacts)?;
         Ok(bundle)
     }
 
@@ -287,6 +325,7 @@ impl PhpBuild {
         &self,
         directory: &Dir,
         build_lock: &RuntimeBuildLock,
+        artifacts: ArtifactCheck,
     ) -> Result<(), PhpBuildError> {
         if self.metadata.sapi() != RuntimeSapi::Embed {
             return Err(PhpBuildError::UnsupportedSapi);
@@ -302,37 +341,27 @@ impl PhpBuild {
         ensure_beneath(&self.root, &prefix)?;
         ensure_beneath(&self.root, &worker)?;
         ensure_beneath(&self.root, &php_executable)?;
-        let worker_file = read_verified_file(
-            &self.root,
-            directory,
-            self.metadata.artifacts().worker().as_str(),
-            "worker",
-        )?;
-        if !worker_file.executable {
-            return Err(PhpBuildError::NotExecutable(worker));
+        let paths = self.metadata.artifacts();
+        let digests = self.metadata.artifact_digests();
+        for (label, relative, path, digest) in [
+            ("worker", paths.worker().as_str(), &worker, digests.worker()),
+            ("php", paths.php().as_str(), &php_executable, digests.php()),
+        ] {
+            let executable = match artifacts {
+                ArtifactCheck::Full => {
+                    let file = read_verified_file(&self.root, directory, relative, label)?;
+                    validate_digest_bytes(label, path, &file.bytes, digest)?;
+                    file.executable
+                }
+                ArtifactCheck::Layout => {
+                    let entry = artifact_entry(&self.root, directory, relative, label)?;
+                    metadata_is_executable(&entry.metadata)
+                }
+            };
+            if !executable {
+                return Err(PhpBuildError::NotExecutable(path.clone()));
+            }
         }
-        let php_file = read_verified_file(
-            &self.root,
-            directory,
-            self.metadata.artifacts().php().as_str(),
-            "php",
-        )?;
-        if !php_file.executable {
-            return Err(PhpBuildError::NotExecutable(php_executable));
-        }
-
-        validate_digest_bytes(
-            "worker",
-            &worker,
-            &worker_file.bytes,
-            self.metadata.artifact_digests().worker(),
-        )?;
-        validate_digest_bytes(
-            "php",
-            &php_executable,
-            &php_file.bytes,
-            self.metadata.artifact_digests().php(),
-        )?;
 
         let mut include_dir = None;
         for relative in PHP_INCLUDE_DIRS {
@@ -373,6 +402,9 @@ impl PhpBuild {
                     &link_plan.bytes,
                     expected_link_plan,
                 )?;
+                if matches!(artifacts, ArtifactCheck::Layout) {
+                    return Ok(());
+                }
                 let target = self.metadata.target();
                 let validated = inspect_link_plan_from_bytes(
                     target.os().expect("the supported runtime target has an OS"),
@@ -395,6 +427,9 @@ impl PhpBuild {
                 return Err(PhpBuildError::UnexpectedLinkPlanDigest);
             }
             (None, None) => {}
+        }
+        if matches!(artifacts, ArtifactCheck::Layout) {
+            return Ok(());
         }
 
         // Planless macOS admission runs php-config, bounded, through the shared
@@ -576,12 +611,32 @@ fn read_optional_verified_file(
     }
 }
 
-fn read_verified_file(
+/// How much of a generation's artifacts a load reads.
+#[derive(Clone, Copy, Debug)]
+enum ArtifactCheck {
+    /// Hashes the worker and php executables and every static archive the link
+    /// plan names, and validates the prefix against the plan.
+    Full,
+    /// Checks the prefix's layout and the executables' file shape, and reads no
+    /// executable or archive.
+    Layout,
+}
+
+/// An artifact's directory, name and metadata, reached without following a
+/// symlink, once it is known to be a regular, singly linked file.
+struct ArtifactEntry {
+    directory: Dir,
+    name: OsString,
+    path: PathBuf,
+    metadata: CapMetadata,
+}
+
+fn artifact_entry(
     root: &Path,
     root_directory: &Dir,
     relative: impl AsRef<Path>,
     label: &'static str,
-) -> Result<VerifiedFile, PhpBuildError> {
+) -> Result<ArtifactEntry, PhpBuildError> {
     let relative = relative.as_ref();
     let path = root.join(relative);
     let mut components = relative.components().peekable();
@@ -633,6 +688,26 @@ fn read_verified_file(
         return Err(PhpBuildError::UnsafeFileIdentity { label, path });
     }
 
+    Ok(ArtifactEntry {
+        directory,
+        name,
+        path,
+        metadata: before,
+    })
+}
+
+fn read_verified_file(
+    root: &Path,
+    root_directory: &Dir,
+    relative: impl AsRef<Path>,
+    label: &'static str,
+) -> Result<VerifiedFile, PhpBuildError> {
+    let ArtifactEntry {
+        directory,
+        name,
+        path,
+        metadata: before,
+    } = artifact_entry(root, root_directory, relative, label)?;
     let expected = cap_snapshot(&before);
     let mut options = OpenOptions::new();
     options.read(true).follow(FollowSymlinks::No);
