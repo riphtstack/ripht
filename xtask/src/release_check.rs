@@ -27,7 +27,9 @@ const ICONV_ROUND_TRIP: &str =
 const SEPARATE_PROCESS_TEST: &str =
     include_str!("../../crates/ripht-cli/tests/fixtures/phpunit/SeparateTest.php");
 const CLOSED_READER_DEADLINE: Duration = Duration::from_secs(10);
-const FIRST_SERVE_DEADLINE: Duration = Duration::from_secs(60);
+/// A first serve on a macOS x86_64 runner has taken over a minute to log its
+/// first line.
+const FIRST_SERVE_DEADLINE: Duration = Duration::from_secs(180);
 const SERVER_DEADLINE: Duration = Duration::from_secs(20);
 const REQUEST_DEADLINE: Duration = Duration::from_secs(5);
 const MACOS_SYSTEM_ICONV: &str = "/usr/lib/libiconv.2.dylib";
