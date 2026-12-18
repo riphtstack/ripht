@@ -122,11 +122,13 @@ fn decode_hex(hex: &str) -> Result<Vec<u8>, SourceInputError> {
     }
 
     hex.as_bytes()
-        .chunks_exact(2)
-        .map(|chunk| {
-            let high = decode_hex_digit(chunk[0])?;
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&[high, low]| {
+            let high = decode_hex_digit(high)?;
 
-            let low = decode_hex_digit(chunk[1])?;
+            let low = decode_hex_digit(low)?;
 
             Ok((high << 4) | low)
         })

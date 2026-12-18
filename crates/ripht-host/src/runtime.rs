@@ -284,7 +284,7 @@ impl ProcessFaults {
     #[cfg(test)]
     fn consume(counter: &AtomicUsize) -> bool {
         counter
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
                 if remaining == usize::MAX {
                     Some(usize::MAX)
                 } else {
@@ -1320,7 +1320,7 @@ impl ChildWorker {
         generation: NonZeroU64,
         payload: T,
         timeout: Duration,
-    ) -> Result<Self, SpawnFailure> {
+    ) -> Result<Self, Box<SpawnFailure>> {
         Self::spawn_until(
             command,
             slot_id,
@@ -1339,14 +1339,14 @@ impl ChildWorker {
         payload: T,
         timeout: Duration,
         cancelled: impl std::future::Future<Output = ()>,
-    ) -> Result<Self, SpawnFailure> {
+    ) -> Result<Self, Box<SpawnFailure>> {
         tokio::pin!(cancelled);
         tokio::select! {
             biased;
-            () = &mut cancelled => return Err(SpawnFailure {
+            () = &mut cancelled => return Err(Box::new(SpawnFailure {
                 error: RuntimeError::StartupInterrupted,
                 retained: None,
-            }),
+            })),
             () = std::future::ready(()) => {}
         }
         let deadline = crate::lifecycle::tokio_deadline_after(tokio::time::Instant::now(), timeout)
@@ -1399,7 +1399,7 @@ impl ChildWorker {
         let (stdin, stdout) = match (child.stdin.take(), child.stdout.take()) {
             (Some(stdin), Some(stdout)) => (stdin, stdout),
             (stdin, _) => {
-                return Err(SpawnFailure {
+                return Err(Box::new(SpawnFailure {
                     error: if stdin.is_none() {
                         RuntimeError::MissingStdin
                     } else {
@@ -1412,7 +1412,7 @@ impl ChildWorker {
                         process_faults: command.process_faults.clone(),
                         descendants: WorkerDescendants::default(),
                     }),
-                });
+                }));
             }
         };
 
@@ -1435,7 +1435,7 @@ impl ChildWorker {
         launch: Launch<T>,
         deadline: tokio::time::Instant,
         mut cancelled: std::pin::Pin<&mut impl std::future::Future<Output = ()>>,
-    ) -> Result<Self, SpawnFailure> {
+    ) -> Result<Self, Box<SpawnFailure>> {
         let Launch {
             child,
             mut stdin,
@@ -1489,7 +1489,7 @@ impl ChildWorker {
                     read_descendants(&mut descendants, expected.pid()).await;
                 }
 
-                return Err(SpawnFailure {
+                return Err(Box::new(SpawnFailure {
                     error,
                     retained: Some(FailedSpawnChild {
                         identity: expected_identity,
@@ -1498,7 +1498,7 @@ impl ChildWorker {
                         process_faults: command.process_faults.clone(),
                         descendants,
                     }),
-                });
+                }));
             }
         };
 

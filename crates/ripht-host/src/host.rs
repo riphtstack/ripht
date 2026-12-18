@@ -642,7 +642,7 @@ impl BackgroundFailures {
     pub(crate) fn record(&self) -> bool {
         let recorded = self
             .count
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |state| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |state| {
                 (state & Self::SEALED == 0).then(|| state.saturating_add(1).min(Self::COUNT_MASK))
             })
             .is_ok();

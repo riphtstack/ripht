@@ -298,7 +298,7 @@ impl ResponseBufferBudget {
         bytes == 0
             || self
                 .used
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
                     used.checked_add(bytes)
                         .filter(|reserved| *reserved <= self.limit)
                 })

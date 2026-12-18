@@ -561,7 +561,7 @@ where
                     error,
                     ready,
                     failed,
-                } = failure;
+                } = *failure;
                 let retained = bootstrap_owned_children(ready, failed);
                 if let Some(cancelled) = startup_cancel {
                     cleanup_bootstrap_children(retained).await;
@@ -585,7 +585,7 @@ where
     async fn start_initial_children(
         &mut self,
         startup_cancel: &mut Option<watch::Receiver<bool>>,
-    ) -> Result<BTreeMap<u32, ChildWorker>, BootstrapFailure> {
+    ) -> Result<BTreeMap<u32, ChildWorker>, Box<BootstrapFailure>> {
         let mut children = BTreeMap::new();
         for (slot_id, command) in &self.commands {
             match ChildWorker::spawn_until(
@@ -601,21 +601,21 @@ where
                 Ok(child) => {
                     if let Err(error) = self.pool.mark_ready(child.identity()) {
                         children.insert(*slot_id, child);
-                        return Err(BootstrapFailure {
+                        return Err(Box::new(BootstrapFailure {
                             error: RuntimeError::from(error),
                             ready: children,
                             failed: None,
-                        });
+                        }));
                     }
                     children.insert(*slot_id, child);
                 }
                 Err(failure) => {
                     let (error, retained) = failure.into_parts();
-                    return Err(BootstrapFailure {
+                    return Err(Box::new(BootstrapFailure {
                         error,
                         ready: children,
                         failed: retained.map(|child| (*slot_id, NonZeroU64::MIN, child)),
-                    });
+                    }));
                 }
             }
         }

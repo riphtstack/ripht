@@ -20,7 +20,7 @@ const MAX_LOG_PATH_BYTES: usize = 4096;
 /// Allocates the next nonzero host request identifier.
 pub(crate) fn next_request_id(counter: &AtomicU64) -> Result<RequestId, RuntimeError> {
     counter
-        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
+        .try_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
             current.checked_add(1)
         })
         .map(|current| {
@@ -185,12 +185,12 @@ impl AccessObserver {
 
     pub(crate) fn add_response_bytes(&self, bytes: usize) {
         let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
-        let _ =
-            self.0
-                .response_bytes
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-                    Some(current.saturating_add(bytes))
-                });
+        let _ = self
+            .0
+            .response_bytes
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                Some(current.saturating_add(bytes))
+            });
     }
 
     pub(crate) fn mark_body_complete(&self) {

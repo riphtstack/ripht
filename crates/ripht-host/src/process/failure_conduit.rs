@@ -49,9 +49,9 @@ impl FailureCredentials {
 
         let mut decoded = [0; TOKEN_BYTES];
 
-        for (index, bytes) in token.as_bytes().chunks_exact(2).enumerate() {
-            let high = hex_digit(bytes[0]).ok_or_else(invalid_credentials)?;
-            let low = hex_digit(bytes[1]).ok_or_else(invalid_credentials)?;
+        for (index, &[high, low]) in token.as_bytes().as_chunks::<2>().0.iter().enumerate() {
+            let high = hex_digit(high).ok_or_else(invalid_credentials)?;
+            let low = hex_digit(low).ok_or_else(invalid_credentials)?;
 
             decoded[index] = (high << 4) | low;
         }

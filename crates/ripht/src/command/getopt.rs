@@ -258,8 +258,7 @@ impl<'a> Getopt<'a> {
         }
 
         let mut arg_start;
-        let found;
-        if self.byte(optind, 0) == b'-' && self.byte(optind, 1) == b'-' {
+        let found = if self.byte(optind, 0) == b'-' && self.byte(optind, 1) == b'-' {
             // `--` ends the options when no long name follows it.
             if self.byte(optind, 2) == 0 {
                 self.next += 1;
@@ -289,7 +288,7 @@ impl<'a> Getopt<'a> {
             self.optchr = 0;
             self.dash = false;
             arg_start += self.options[index].name.len();
-            found = index;
+            index
         } else {
             if !self.dash {
                 self.dash = true;
@@ -312,8 +311,8 @@ impl<'a> Getopt<'a> {
                 }
                 return self.error(argument, char, OptionErrorKind::NotFound(wanted));
             };
-            found = index;
-        }
+            index
+        };
 
         let option = &self.options[found];
         let long = self.byte(optind, 0) == b'-' && self.byte(optind, 1) == b'-';

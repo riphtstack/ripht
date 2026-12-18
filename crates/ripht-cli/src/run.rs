@@ -187,7 +187,7 @@ fn lint_each(
                 }
             }
             Err(CommandExecutionError::Execution(ExecutionError::ScriptNotFound(_))) => {
-                could_not_open(path.as_encoded_bytes());
+                let _ = could_not_open(path.as_encoded_bytes());
                 exit_status = 1;
             }
             Err(error) => return Err(error),

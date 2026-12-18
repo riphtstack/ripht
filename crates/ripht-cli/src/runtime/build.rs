@@ -171,9 +171,15 @@ impl Session {
                     &error,
                 ))
             })?;
-        runtime
-            .block_on(require_cargo_version(&cargo))
-            .map_err(inputs)?;
+        if !runtime.block_on(cargo_version_supported(&cargo)) {
+            return Err(inputs(Problem::reported(
+                "cargo_version_unsupported",
+                format!(
+                    "Ripht needs Cargo {} or later.",
+                    env!("CARGO_PKG_RUST_VERSION")
+                ),
+            )));
+        }
         let source = runtime
             .block_on(StaticPhpCliSource::prepare(&spc, scratch.path()))
             .map_err(|error| {
@@ -528,7 +534,7 @@ fn find_program(name: &str) -> Option<PathBuf> {
         .and_then(|path| std::path::absolute(path).ok())
 }
 
-async fn require_cargo_version(cargo: &Path) -> Result<(), Problem> {
+async fn cargo_version_supported(cargo: &Path) -> bool {
     let command = Command::new(cargo)
         .arg("--version")
         .timeout(Duration::from_secs(2))
@@ -539,24 +545,19 @@ async fn require_cargo_version(cargo: &Path) -> Result<(), Problem> {
             >= rust_release(env!("CARGO_PKG_RUST_VERSION"))
                 .expect("Cargo supplies the project MSRV")
     };
-    if let Ok(output) = JobRunner::new().output_bytes(&command).await
-        && output.outcome() == Outcome::Exited(0)
-        && let Ok(stdout) = std::str::from_utf8(output.stdout())
-        && stdout
-            .split_whitespace()
-            .nth(1)
-            .and_then(rust_release)
-            .is_some_and(supported)
-    {
-        return Ok(());
-    }
-    Err(Problem::reported(
-        "cargo_version_unsupported",
-        format!(
-            "Ripht needs Cargo {} or later.",
-            env!("CARGO_PKG_RUST_VERSION")
-        ),
-    ))
+    JobRunner::new()
+        .output_bytes(&command)
+        .await
+        .is_ok_and(|output| {
+            output.outcome() == Outcome::Exited(0)
+                && std::str::from_utf8(output.stdout()).is_ok_and(|stdout| {
+                    stdout
+                        .split_whitespace()
+                        .nth(1)
+                        .and_then(rust_release)
+                        .is_some_and(supported)
+                })
+        })
 }
 
 fn rust_release(version: &str) -> Option<(u32, u32)> {

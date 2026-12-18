@@ -1508,7 +1508,6 @@ fn decode_chunked(mut bytes: &[u8], max_body_size: usize) -> DynResult<Vec<u8>> 
 #[cfg(test)]
 mod tests {
     use std::{
-        io::Write as _,
         num::{NonZeroU32, NonZeroU64},
         sync::{Arc, mpsc},
     };
@@ -1919,7 +1918,7 @@ mod tests {
         let (mut client, mut peer) = connected_streams();
         let writer = thread::spawn(move || {
             let _ = peer.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\na");
-            for byte in [b'b', b'c', b'd'] {
+            for byte in *b"bcd" {
                 thread::sleep(Duration::from_millis(20));
                 if peer.write_all(&[byte]).is_err() {
                     break;

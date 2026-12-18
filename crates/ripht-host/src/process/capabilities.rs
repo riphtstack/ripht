@@ -137,7 +137,7 @@ fn kernel(error: std::io::Error) -> CapabilityError {
 impl Runtime {
     fn next_id(&self) -> Result<u64, CapabilityError> {
         self.next_id
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
                 current.checked_add(1)
             })
             .map_err(|_| {
