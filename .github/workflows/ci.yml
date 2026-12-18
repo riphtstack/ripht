@@ -42,19 +42,19 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - php: "8.5.13"
+          - php: "8.5.14"
             battery: full
             platform: linux-glibc-x86_64
             runner: ubuntu-22.04
-          - php: "8.4.28"
+          - php: "8.4.29"
             battery: branch
             platform: linux-glibc-x86_64
             runner: ubuntu-22.04
-          - php: "8.6.0"
+          - php: "8.6.1"
             battery: branch
             platform: linux-glibc-x86_64
             runner: ubuntu-22.04
-          - php: "8.5.13"
+          - php: "8.5.14"
             battery: arm64
             platform: linux-glibc-arm64
             runner: ubuntu-22.04-arm
@@ -176,11 +176,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - php: "8.5.13"
+          - php: "8.5.14"
             battery: full
-          - php: "8.4.28"
+          - php: "8.4.29"
             battery: branch
-          - php: "8.6.0"
+          - php: "8.6.1"
             battery: branch
     steps:
       - name: Check out source

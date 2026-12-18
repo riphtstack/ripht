@@ -14,7 +14,7 @@
 #   extension is not built).
 # - pcntl, posix: static-php-cli limits them to Linux and Darwin.
 # Zend OPcache is compiled into PHP 8.5 itself and is not listed.
-php-version: "8.5.13"
+php-version: "8.5.14"
 
 extensions:
   - bcmath

@@ -192,7 +192,7 @@ mod tests {
     fn imports_craft_settings_and_adds_the_required_sapi() {
         let craft = import(
             r#"
-php-version: 8.5.13
+php-version: 8.5.14
 extensions: mbstring, curl
 packages: [libwebp]
 sapi: [embed]
@@ -203,7 +203,7 @@ download-options:
 "#,
         )
         .unwrap();
-        assert_eq!(craft.recipe.php_version(), "8.5.13");
+        assert_eq!(craft.recipe.php_version(), "8.5.14");
         assert_eq!(craft.added_sapis, [BuildSapi::Cli]);
         assert_eq!(craft.recipe.sapis(), [BuildSapi::Cli, BuildSapi::Embed]);
         assert_eq!(craft.recipe.packages(), ["libwebp"]);
@@ -234,7 +234,7 @@ download-options:
             ("sapi: [fpm]", "fpm"),
             ("craft-options: {download: false}", "craft-options.download"),
         ] {
-            let error = import(&format!("php-version: 8.5.13\n{setting}")).unwrap_err();
+            let error = import(&format!("php-version: 8.5.14\n{setting}")).unwrap_err();
             assert!(error.to_string().contains(name), "{error}");
         }
         assert!(import("php-version: 8.5.1").is_err());
@@ -242,7 +242,7 @@ download-options:
 
     #[test]
     fn skips_build_options_for_php_defaults() {
-        let imported = import("php-version: 8.5.13\nextensions: [iconv]").unwrap();
+        let imported = import("php-version: 8.5.14\nextensions: [iconv]").unwrap();
         let stage = tempfile::tempdir().unwrap();
         let manifest = crate::render_static_php_cli_craft(
             &imported.recipe,

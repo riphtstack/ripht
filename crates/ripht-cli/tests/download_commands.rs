@@ -24,8 +24,8 @@ use support::{
 };
 
 const TAG: &str = concat!("v", env!("CARGO_PKG_VERSION"));
-const EXISTING: &str = "8.4.28";
-const DOWNLOAD: &str = "8.5.13";
+const EXISTING: &str = "8.4.29";
+const DOWNLOAD: &str = "8.5.14";
 const PLATFORM: &str = match (cfg!(target_os = "macos"), cfg!(target_arch = "aarch64")) {
     (true, true) => "macos-arm64",
     (true, false) => "macos-x86_64",

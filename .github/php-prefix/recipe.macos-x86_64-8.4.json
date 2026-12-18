@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "php_version": "8.4.28",
+  "php_version": "8.4.29",
   "target": {
     "triple": "x86_64-apple-darwin"
   },
@@ -249,8 +249,8 @@
   },
   "source_overrides": {
     "php-src": {
-      "location": "https://www.php.net/distributions/php-8.4.28.tar.gz",
-      "sha256": "deffc88c60fcfb99f683a9f6689e9c91cf41b7cba50bd5f01a232a98c27f2cd4"
+      "location": "https://www.php.net/distributions/php-8.4.29.tar.gz",
+      "sha256": "af98d3953944696a41a2264fbea8551170ebbcc933527dc846d93ff17849097a"
     }
   }
 }

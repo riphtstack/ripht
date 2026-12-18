@@ -263,7 +263,7 @@ f\trefs/tags/php-8.6.0-dev
         let floor = security_floor("8.5").unwrap();
         let pins = vec![
             (PathBuf::from("a.yml"), floor.to_string()),
-            (PathBuf::from("b.yml"), "8.4.28".to_string()),
+            (PathBuf::from("b.yml"), "8.4.29".to_string()),
         ];
         assert!(branch_problems("8.5", floor, &pins).is_empty());
 

@@ -42,7 +42,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        php: ["8.4.28", "8.5.13", "8.6.0"]
+        php: ["8.4.29", "8.5.14", "8.6.1"]
         # macOS prefixes come from the PHP prefix workflow only on a public repository.
         platform: ${{ fromJSON(github.event.repository.private && '["linux-glibc-x86_64"]' || '["macos-arm64", "macos-x86_64", "linux-glibc-x86_64", "linux-glibc-arm64"]') }}
     steps:

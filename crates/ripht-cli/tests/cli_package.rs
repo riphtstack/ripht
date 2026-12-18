@@ -539,7 +539,7 @@ fn ext_check_runs_composer_through_the_runtime_php_artifact() {
     let composer_output = temp.path().join("composer-output.json");
     fs::write(
         &composer_output,
-        r#"[{"name":"php","version":"8.5.13","status":"success"}]"#,
+        r#"[{"name":"php","version":"8.5.14","status":"success"}]"#,
     )
     .unwrap();
     let php_args = temp.path().join("php-args.log");

@@ -117,7 +117,7 @@ fn metadata(
     RuntimeProfileMetadata::new(
         "sha256:runtime",
         build_lock_sha256,
-        "8.5.13",
+        "8.5.14",
         RuntimeSapi::Embed,
         ThreadModel::Nts,
         target,
@@ -245,7 +245,7 @@ pub fn write_bundle_for_target(root: &Path, target: &str) {
     }
     fs::write(
         root.join("prefix/include/php/main/php_version.h"),
-        b"#define PHP_VERSION \"8.5.13\"\n#define PHP_VERSION_ID 80513\n",
+        b"#define PHP_VERSION \"8.5.14\"\n#define PHP_VERSION_ID 80514\n",
     )
     .unwrap();
     fs::write(
@@ -258,7 +258,7 @@ pub fn write_bundle_for_target(root: &Path, target: &str) {
     let archive_digest = format!("{:x}", Sha256::digest(&archive));
     let extensions = ExtensionInputs::new().resolve().unwrap();
     let runtime_target = RuntimeTargetTriple::new(target).unwrap();
-    let recipe = RuntimeRecipe::builder("8.5.13", runtime_target.clone(), extensions)
+    let recipe = RuntimeRecipe::builder("8.5.14", runtime_target.clone(), extensions)
         .sapi(BuildSapi::Embed)
         .package_source_policy(PackageSourcePolicy::PreferBinary)
         .build()
@@ -274,7 +274,7 @@ pub fn write_bundle_for_target(root: &Path, target: &str) {
         BuiltExtension::builtin(
             extension.name().clone(),
             extension.sources().iter().copied(),
-            Some("8.5.13".to_string()),
+            Some("8.5.14".to_string()),
         )
         .unwrap()
     }))
@@ -314,8 +314,8 @@ pub fn write_bundle_for_target(root: &Path, target: &str) {
             "directives_sha256": directives_sha256(&directives),
             "platform_inputs": {"compiler_sha256": "", "sdk_sha256": ""},
             "source_inputs": {
-                "php_version": "8.5.13",
-                "php_tarball": "php-8.5.13.tar.xz",
+                "php_version": "8.5.14",
+                "php_tarball": "php-8.5.14.tar.xz",
                 "php_tarball_hash": "fixture-upstream-digest",
                 "patched_files_sha256": "3".repeat(64),
                 "build_lock_sha256": &build_lock_sha256,

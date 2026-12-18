@@ -10,9 +10,9 @@ Pick the PHP branch your server will carry. `ripht use` picks the PHP build Carg
 ripht use 8.4
 ```
 
-It downloads that build from the release, checks it against `SHA256SUMS`, and writes `ripht.toml` (`[php] build = "8.4.28"`) and `.cargo/config.toml` in your project, so `cargo build` links that PHP. `ripht builds` lists what's installed. To link a PHP build you made yourself, set `RIPHT_PHP_SAPI_PREFIX` to its install prefix; it wins over `ripht use`.
+It downloads that build from the release, checks it against `SHA256SUMS`, and writes `ripht.toml` (`[php] build = "8.4.29"`) and `.cargo/config.toml` in your project, so `cargo build` links that PHP. `ripht builds` lists what's installed. To link a PHP build you made yourself, set `RIPHT_PHP_SAPI_PREFIX` to its install prefix; it wins over `ripht use`.
 
-The release's PHP builds carry the extensions most apps use: `bcmath`, `curl`, `gd`, `intl`, `mbstring`, `pdo_mysql`, `pdo_pgsql`, `pdo_sqlite`, `redis`, `sodium`, `zip` and more; `ripht ext list` prints them all. Ripht requires non-thread-safe PHP at or above its branch's security floor: 8.4.28, 8.5.13 or 8.6.0.
+The release's PHP builds carry the extensions most apps use: `bcmath`, `curl`, `gd`, `intl`, `mbstring`, `pdo_mysql`, `pdo_pgsql`, `pdo_sqlite`, `redis`, `sodium`, `zip` and more; `ripht ext list` prints them all. Ripht requires non-thread-safe PHP at or above its branch's security floor: 8.4.29, 8.5.14 or 8.6.1.
 
 ## Build and stage
 

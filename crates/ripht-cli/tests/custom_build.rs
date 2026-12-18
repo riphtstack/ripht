@@ -25,7 +25,7 @@ fn names_unsupported_craft_settings_before_installing_anything() {
     let root = fixture.path();
     fs::write(
         root.join("craft.yml"),
-        "php-version: 8.5.13\nbuild-options: {enable-zts: true}\n",
+        "php-version: 8.5.14\nbuild-options: {enable-zts: true}\n",
     )
     .unwrap();
     let output = ripht(root)
@@ -52,7 +52,7 @@ fn missing_cargo_is_reported_before_building_or_downloading() {
     let root = fixture.path();
     fs::write(
         root.join("craft.yml"),
-        "php-version: 8.5.13\nextensions: [iconv]\n",
+        "php-version: 8.5.14\nextensions: [iconv]\n",
     )
     .unwrap();
     assert!(
@@ -79,7 +79,7 @@ fn missing_cargo_is_reported_before_building_or_downloading() {
 fn standalone_spc_reports_its_version_and_checkout_setup() {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path();
-    fs::write(root.join("craft.yml"), "php-version: 8.5.13\n").unwrap();
+    fs::write(root.join("craft.yml"), "php-version: 8.5.14\n").unwrap();
     let bin = root.join("bin");
     fs::create_dir(&bin).unwrap();
     let compiler = if cfg!(target_os = "macos") {

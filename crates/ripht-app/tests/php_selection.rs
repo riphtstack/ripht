@@ -23,8 +23,8 @@ fn environment_then_project_then_global_then_builtin() {
 
     let lookup = |name: &str| -> Result<_, Box<dyn std::error::Error>> {
         match name {
-            "8.4" => Ok("8.4.28"),
-            "8.6" => Ok("8.6.0"),
+            "8.4" => Ok("8.4.29"),
+            "8.6" => Ok("8.6.1"),
             _ => Err(io::Error::new(io::ErrorKind::NotFound, "PHP build is not installed").into()),
         }
     };
@@ -35,7 +35,7 @@ fn environment_then_project_then_global_then_builtin() {
 
     assert_eq!(
         PhpSelection::resolve(&pinned, Some(OsStr::new("8.6")), lookup, unused_default).unwrap(),
-        PhpSelection::Environment("8.6.0")
+        PhpSelection::Environment("8.6.1")
     );
     assert_eq!(
         PhpSelection::resolve(
@@ -51,12 +51,12 @@ fn environment_then_project_then_global_then_builtin() {
         PhpSelection::resolve(&pinned, None, lookup, unused_default).unwrap(),
         PhpSelection::Project {
             file: config_file.canonicalize().unwrap(),
-            build: "8.4.28",
+            build: "8.4.29",
         }
     );
     assert_eq!(
-        PhpSelection::resolve(&unpinned, None, lookup, || Ok(Some("8.5.13"))).unwrap(),
-        PhpSelection::GlobalDefault("8.5.13")
+        PhpSelection::resolve(&unpinned, None, lookup, || Ok(Some("8.5.14"))).unwrap(),
+        PhpSelection::GlobalDefault("8.5.14")
     );
     assert_eq!(
         PhpSelection::resolve(&unpinned, None, lookup, || Ok(None)).unwrap(),

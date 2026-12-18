@@ -12,6 +12,8 @@
   neither `main/php_config.h` nor `main/config.w32.h`.
 
 ### Changed
+- `PHP_SECURITY_FLOOR` is 8.4.29, 8.5.14 and 8.6.1, so a prefix, recipe or
+  artifact holding an older release of its branch is refused.
 - **Breaking:** link plans are schema 6. `source_inputs` has no
   `swoole_coroutine_context`, and a schema-5 plan is refused.
 - A prefix no longer needs compiled JIT or a `swoole_stdext.o` member to be

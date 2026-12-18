@@ -42,7 +42,7 @@ fn profile(fingerprint: &str) -> RuntimeProfileMetadata {
     RuntimeProfileMetadata::new(
         fingerprint,
         "4".repeat(64),
-        "8.5.13",
+        "8.5.14",
         RuntimeSapi::Embed,
         ThreadModel::Nts,
         RuntimeTargetTriple::new("aarch64-apple-darwin").unwrap(),

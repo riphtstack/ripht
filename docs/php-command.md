@@ -13,7 +13,7 @@ php -r 'echo PHP_SAPI, " ", PHP_VERSION, "\n";'
 
 ```text
 /Users/you/.ripht/bin/php
-cli 8.5.13
+cli 8.5.14
 ```
 
 ## Use it like php
@@ -27,7 +27,7 @@ php -S 127.0.0.1:8000 -t hello/public
 
 ```text
 HELLO, RUST
-[Sun Dec 13 04:27:34 2026] PHP 8.5.13 Development Server (http://127.0.0.1:8000) started
+[Sun Dec 13 04:27:34 2026] PHP 8.5.14 Development Server (http://127.0.0.1:8000) started
 ```
 
 `php -S` resolves files, runs a router script and logs the way PHP's built-in server does; Ripht's tests compare it against stock PHP. `PHP_SAPI` reports `cli` under it, not `cli-server`.

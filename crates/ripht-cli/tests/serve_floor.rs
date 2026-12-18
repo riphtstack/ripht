@@ -126,7 +126,7 @@ echo json_encode([
 
 /// The stand-in for `composer check-platform-reqs --format=json`.
 const COMPOSER: &str =
-    "#!/bin/sh\nprintf '%s' '[{\"name\":\"php\",\"version\":\"8.5.13\",\"status\":\"success\"}]'\n";
+    "#!/bin/sh\nprintf '%s' '[{\"name\":\"php\",\"version\":\"8.5.14\",\"status\":\"success\"}]'\n";
 
 struct Fixture {
     temp: TempDirectory,

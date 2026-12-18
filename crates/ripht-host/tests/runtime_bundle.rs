@@ -49,7 +49,7 @@ fn loads_and_validates_a_generation() {
 
     let bundle = PhpBuild::open(temp.path()).unwrap();
 
-    assert_eq!(bundle.metadata().php_version(), "8.5.13");
+    assert_eq!(bundle.metadata().php_version(), "8.5.14");
     assert_eq!(bundle.metadata().provenance().provider(), "test-provider");
     assert!(bundle.php_command().is_ok());
 }
@@ -226,7 +226,7 @@ fn an_older_generation_is_named_without_validating_the_rest() {
             matches!(
                 &error,
                 PhpBuildError::UnsupportedLinkPlanSchema { php_version, found: 5, .. }
-                    if php_version == "8.5.13"
+                    if php_version == "8.5.14"
             ),
             "{error:?}"
         );

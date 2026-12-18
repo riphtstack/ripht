@@ -205,11 +205,11 @@ fn a_php_branch_resolves_by_release_and_refuses_a_stale_probe() {
         install_unselected(&store, &tree)
     };
     let older = install_php("8.5.9");
-    let newer = install_php("8.5.13");
-    let latest = install_php("8.5.14");
+    let newer = install_php("8.5.14");
+    let latest = install_php("8.5.15");
     let older_name = BuildName::parse("8.5.9").unwrap();
-    let newer_name = BuildName::parse("8.5.13").unwrap();
-    let latest_name = BuildName::parse("8.5.14").unwrap();
+    let newer_name = BuildName::parse("8.5.14").unwrap();
+    let latest_name = BuildName::parse("8.5.15").unwrap();
     let branch = BuildName::parse("8.5").unwrap();
     assert!(matches!(
         store.name_build(&newer_name, &older),

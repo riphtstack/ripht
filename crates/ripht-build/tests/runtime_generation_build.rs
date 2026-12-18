@@ -31,7 +31,7 @@ mod support;
 
 use support::TestDirectory;
 
-const PHP_VERSION: &str = "8.5.13";
+const PHP_VERSION: &str = "8.5.14";
 const PROVIDER_VERSION: &str = "3.0.0-alpha1+ripht.1";
 const CORE_EXTENSIONS: [&str; 12] = [
     "Core",

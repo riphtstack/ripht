@@ -1023,7 +1023,7 @@ mod tests {
         let sources = tempfile::tempdir().unwrap();
         fs::write(sources.path().join("php-src.tar.gz"), b"php source").unwrap();
 
-        for version in ["8.4.28", "8.5.13", "8.6.0"] {
+        for version in ["8.4.29", "8.5.14", "8.6.1"] {
             let assets = source_assets(sources.path(), version).unwrap();
             assert_eq!(
                 assets,

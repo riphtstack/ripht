@@ -323,7 +323,7 @@ The rest, the worker bridge and the build tooling, are in [How Ripht works](http
 ## Platform, limits and status
 
 - Release builds: macOS and Linux with glibc, each on arm64 and x86_64. Windows awaits native release verification.
-- PHP: non-thread-safe builds at or above 8.4.28, 8.5.13 or 8.6.0 on their branch.
+- PHP: non-thread-safe builds at or above 8.4.29, 8.5.14 or 8.6.1 on their branch.
 - Not yet: WebSockets, certificate management, and reloading Rust code without a restart. [Limits](https://github.com/riphtstack/ripht/blob/main/docs/limits.md) lists each with what to use instead.
 
 Ripht is new and in beta, and pre-1.0 releases can change the public API. The [releases page](https://github.com/riphtstack/ripht/releases) carries the CLI and the PHP builds for each release.
