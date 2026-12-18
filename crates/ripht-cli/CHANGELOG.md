@@ -45,6 +45,10 @@
   the selected build is unusable.
 - `ripht add` reports why staged PHP verification failed and, when available,
   the command to rebuild the worker against the staged prefix.
+- `ripht serve` and `ripht doctor` give a PHP worker 30 seconds to become
+  ready, so a slow first start after a PHP build is installed no longer
+  fails. A worker that still isn't ready in time is reported as a startup
+  timeout (`serve_worker_startup_timeout`) instead of a worker that ended.
 
 ## [0.4.0-beta.3] - 2026-12-13
 

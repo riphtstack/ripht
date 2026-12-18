@@ -48,6 +48,9 @@ use doctor_builds::DoctorBuilds;
 /// return. Naming it keeps a change to one from silently tracking the other.
 const REQUEST_BODY_LIMIT: usize = 128 * 1024 * 1024;
 const APPLICATION_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a worker may take to become ready. The first start after a PHP
+/// build is installed is the slowest.
+const WORKER_STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 /// One watchdog window over the probe host's own teardown.
 const PROBE_CLEANUP_WATCHDOG: Duration = Duration::from_secs(5);
 /// Windows the probe spends on teardown: the first waits on the forced
@@ -982,6 +985,7 @@ fn host_pool_config(workers: NonZeroU32) -> Result<PoolConfig, Box<dyn Error>> {
         .queue(NonZeroU32::new(128).expect("nonzero queue"))
         .max_requests(NonZeroU32::new(1_000_000).expect("nonzero request limit"))
         .request_timeout(Duration::from_secs(30))
+        .startup_timeout(WORKER_STARTUP_TIMEOUT)
         .shutdown_grace(Duration::from_secs(5))
         .restart(RestartPolicy::OnCrash);
     // The CLI test worker answers only an executed worker's handshake.
@@ -1120,6 +1124,16 @@ fn serve_problem(error: &ServeError, selected: &str) -> Problem {
     {
         return Problem::reported("serve_worker_failed", format!("{startup}.")).debug(error);
     }
+    if startup_timed_out(error) {
+        return Problem::reported(
+            "serve_worker_startup_timeout",
+            format!(
+                "A PHP worker wasn't ready within {} seconds. Start the server again: the first start after installing a PHP build can be slow.",
+                WORKER_STARTUP_TIMEOUT.as_secs()
+            ),
+        )
+        .debug(error);
+    }
     if error.kind() == ServeErrorKind::WorkerNotReady {
         let branch = ripht_runtime_manifest::PhpRelease::parse(selected)
             .map_or_else(|| selected.to_owned(), |release| release.branch());
@@ -1167,6 +1181,15 @@ fn serve_problem(error: &ServeError, selected: &str) -> Problem {
     } else {
         problem
     }
+}
+
+fn startup_timed_out(error: &(dyn Error + 'static)) -> bool {
+    std::iter::successors(Some(error), |error| (*error).source()).any(|error| {
+        matches!(
+            error.downcast_ref::<RuntimeError>(),
+            Some(RuntimeError::StartupTimeout)
+        )
+    })
 }
 
 fn probe_startup_failure(error: ServeError, selected: &str) -> ProbeFailure {
@@ -1523,6 +1546,27 @@ fn composer_problem(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Debug)]
+    struct Wrapped(RuntimeError);
+
+    impl Display for Wrapped {
+        fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("worker startup failed")
+        }
+    }
+
+    impl Error for Wrapped {
+        fn source(&self) -> Option<&(dyn Error + 'static)> {
+            Some(&self.0)
+        }
+    }
+
+    #[test]
+    fn only_a_startup_timeout_in_the_chain_is_reported_as_one() {
+        assert!(startup_timed_out(&Wrapped(RuntimeError::StartupTimeout)));
+        assert!(!startup_timed_out(&Wrapped(RuntimeError::UnexpectedEof)));
+    }
 
     #[test]
     fn auto_logging_is_compact_for_terminals_and_json_for_pipes() {
