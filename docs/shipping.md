@@ -25,7 +25,7 @@ mkdir deploy && cp target/release/hello-host deploy/ && cp -R hello deploy/
 
 `deploy/` is what goes to the server:
 
-- the executable (84 MB for the `hello` server with PHP 8.4.28 on Apple Silicon, linked only against system libraries)
+- the executable (87 MB for the `hello` server with PHP 8.4.29 on Apple Silicon, linked only against system libraries)
 - the app directory: `public/`, your source, and `vendor/` after `composer install --no-dev`
 
 Run the executable from the directory that holds the app, since `App::discover("hello")` resolves against the working directory. The app's source isn't inside the executable; ship them together.
