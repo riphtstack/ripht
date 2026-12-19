@@ -1372,28 +1372,23 @@ fn worker_commands_with(
     pool: &PoolConfig,
     extension_fingerprint: &str,
     function_tracing: bool,
-    mut command: impl FnMut() -> Result<ripht_host::WorkerCommand, ServeError>,
+    command: impl FnOnce() -> Result<ripht_host::WorkerCommand, ServeError>,
 ) -> Result<Vec<ripht_host::WorkerCommand>, ServeError> {
     let command_count = worker_count(pool.workers())?;
-    let mut commands = Vec::with_capacity(command_count);
-    for _ in 0..command_count {
-        let mut command = command()?;
-        if let ServeApplication::Plan(plan) = application {
-            for entry in plan.env_vars().entries() {
-                if entry.key().as_os_str() != DRAIN_WORKER_ON_SIGNAL_ENV {
-                    command = command.env(entry.key().as_os_str(), entry.value().as_os_str());
-                }
+    let mut command = command()?;
+    if let ServeApplication::Plan(plan) = application {
+        for entry in plan.env_vars().entries() {
+            if entry.key().as_os_str() != DRAIN_WORKER_ON_SIGNAL_ENV {
+                command = command.env(entry.key().as_os_str(), entry.value().as_os_str());
             }
         }
-        commands.push(
-            command
-                .env(ripht_php_worker::WORKER_ENV, ripht_php_worker::WORKER_TOKEN)
-                .function_tracing(function_tracing)
-                .extension_fingerprint(extension_fingerprint),
-        );
     }
+    let command = command
+        .env(ripht_php_worker::WORKER_ENV, ripht_php_worker::WORKER_TOKEN)
+        .function_tracing(function_tracing)
+        .extension_fingerprint(extension_fingerprint);
 
-    Ok(commands)
+    Ok(std::iter::repeat_n(command, command_count).collect())
 }
 
 fn observed_protocol_failure(error: &ripht_host::ServeError) -> bool {
@@ -2194,15 +2189,20 @@ mod tests {
         .build()
         .expect("pool policy");
         let executable = std::env::current_exe().expect("test executable");
+        let mut built = 0;
         let commands = worker_commands_with(
             &ServeApplication::Plan(Box::new(application)),
             &pool,
             "hello@1.0.0",
             true,
-            || ripht_host::WorkerCommand::new(executable.clone()).map_err(ServeError::host_runtime),
+            || {
+                built += 1;
+                ripht_host::WorkerCommand::new(executable.clone()).map_err(ServeError::host_runtime)
+            },
         )
         .expect("derived commands");
 
+        assert_eq!(built, 1, "one worker command is built for all slots");
         assert_eq!(commands.len(), 2);
         for command in commands {
             assert_eq!(command.expected_extension_fingerprint(), "hello@1.0.0");

@@ -8,6 +8,8 @@
 
 ### Changed
 
+- A bundled PHP server checks the PHP build once while preparing its worker
+  commands, not once per worker.
 - An uncaught fatal error in a web request (`app.get(...).send()` or a
   served request) changes an unsent `200` response to `500` with
   `display_errors` on or off. An explicitly selected non-200 status or
