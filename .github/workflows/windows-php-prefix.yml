@@ -1,15 +1,15 @@
 name: Windows PHP prefix
 
-# `prefix` builds the static PHP embed prefix with static-php-cli and uploads it
-# as the windows-php-prefix artifact the build contract's Windows messages name.
-# `smoke` links ripht.exe against that artifact and proves it runs PHP. A
-# non-empty prefix-run-id skips `prefix` and smokes that earlier run's artifact.
+# `prefix` builds one static PHP embed prefix per PHP branch with static-php-cli
+# and uploads it as the windows-php-prefix-<branch> artifact. `smoke` links
+# ripht.exe against each artifact and proves it runs PHP. A non-empty
+# prefix-run-id skips `prefix` and smokes that earlier run's artifacts.
 
 on:
   workflow_dispatch:
     inputs:
       prefix-run-id:
-        description: Run id whose windows-php-prefix artifact to smoke instead of building one (empty builds a new prefix)
+        description: Run id whose windows-php-prefix-<branch> artifacts to smoke instead of building them (empty builds new prefixes)
         required: false
         default: ""
         type: string
@@ -17,14 +17,19 @@ on:
 permissions:
   contents: read
 
-env:
-  CRAFT_FILE: .github/windows-php/craft.windows.yml
-
 jobs:
   prefix:
+    name: prefix PHP ${{ matrix.php }}
     if: ${{ inputs.prefix-run-id == '' }}
     runs-on: windows-2025
     timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        php: ["8.4", "8.5", "8.6"]
+    env:
+      CRAFT_FILE: .github/windows-php/craft.windows-${{ matrix.php }}.yml
+      RECIPE_FILE: .github/php-prefix/recipe.linux-glibc-x86_64-${{ matrix.php }}.json
     steps:
       - name: Check out source
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -57,12 +62,15 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: spc/downloads
-          key: spc-downloads-windows-${{ env.SPC_SHA }}-${{ hashFiles('.github/windows-php/craft.windows.yml') }}
-          restore-keys: spc-downloads-windows-${{ env.SPC_SHA }}-
+          key: spc-downloads-windows-${{ env.SPC_SHA }}-${{ matrix.php }}-${{ hashFiles(env.CRAFT_FILE) }}
+          restore-keys: spc-downloads-windows-${{ env.SPC_SHA }}-${{ matrix.php }}-
 
       # static-php-cli's setup-runtime fetches an unpatched PHP; it runs on a patched one instead.
       - name: Install PHP for static-php-cli
         uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
+        env:
+          # The runner image's preinstalled 8.5 can lag a security release.
+          update: true
         with:
           php-version: "8.5"
           tools: composer
@@ -72,7 +80,8 @@ jobs:
       - name: Refuse an unpatched PHP for static-php-cli
         shell: pwsh
         run: |
-          $floor = (Get-Content -Raw .github/windows-php/craft.windows.yml | Select-String -Pattern 'php-version: "([^"]+)"').Matches[0].Groups[1].Value
+          # static-php-cli runs on the PHP 8.5 installed above, so the 8.5 floor applies.
+          $floor = (Get-Content -Raw .github/windows-php/craft.windows-8.5.yml | Select-String -Pattern 'php-version: "([^"]+)"').Matches[0].Groups[1].Value
           php -r 'exit(version_compare(PHP_VERSION, $argv[1], ">=") ? 0 : 1);' $floor
           if ($LASTEXITCODE -ne 0) { php -v; throw "PHP $floor or newer is required to run static-php-cli" }
           php -v
@@ -111,6 +120,24 @@ jobs:
         shell: pwsh
         working-directory: spc
         run: .\bin\spc.ps1 craft (Join-Path $env:GITHUB_WORKSPACE $env:CRAFT_FILE) --no-interaction
+
+      # The Unix recipes pin each overridden source's sha256; Windows builds the same bytes.
+      - name: Check the overridden sources
+        shell: pwsh
+        run: |
+          $overrides = (Get-Content -Raw -LiteralPath $env:RECIPE_FILE | ConvertFrom-Json).source_overrides
+          $sources = @(Select-String -LiteralPath $env:CRAFT_FILE -Pattern '^\s+-\s+"([a-z0-9-]+):(https://[^"]+)"')
+          if ($sources.Count -eq 0) { throw "$env:CRAFT_FILE names no custom-url sources" }
+          foreach ($source in $sources) {
+            $name = $source.Matches[0].Groups[1].Value
+            $url = $source.Matches[0].Groups[2].Value
+            $pin = $overrides.$name
+            if (-not $pin -or $pin.location -ne $url) { throw "$name`: $url is not the location $env:RECIPE_FILE pins" }
+            $file = Join-Path 'spc\downloads' ([IO.Path]::GetFileName($url))
+            $sha = (Get-FileHash -Algorithm SHA256 -LiteralPath $file).Hash.ToLowerInvariant()
+            if ($sha -ne $pin.sha256) { throw "$name`: $file has sha256 $sha; $env:RECIPE_FILE pins $($pin.sha256)" }
+            Write-Host "ok: $name $sha"
+          }
 
       - name: Save static-php-cli downloads
         if: ${{ !cancelled() && steps.downloads.outputs.cache-hit != 'true' }}
@@ -164,7 +191,7 @@ jobs:
       - name: Upload the prefix
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: windows-php-prefix
+          name: windows-php-prefix-${{ matrix.php }}
           path: ${{ runner.temp }}\windows-php-prefix
           if-no-files-found: error
 
@@ -172,23 +199,30 @@ jobs:
         if: ${{ failure() }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: windows-php-prefix-logs
+          name: windows-php-prefix-logs-${{ matrix.php }}
           path: |
             spc/log
             ${{ runner.temp }}\spc-config-libs.txt
           if-no-files-found: warn
 
   smoke:
+    name: smoke PHP ${{ matrix.php }}
     needs: prefix
     # Runs after a successful `prefix`, or in its place when prefix-run-id
     # names an earlier run; never after a failed or cancelled `prefix`.
-    if: ${{ !cancelled() && (needs.prefix.result == 'success' || (needs.prefix.result == 'skipped' && inputs.prefix-run-id != '')) }}
+    # A branch whose prefix failed fails at its artifact download; the others still smoke.
+    if: ${{ !cancelled() && (needs.prefix.result != 'skipped' || inputs.prefix-run-id != '') }}
     runs-on: windows-2025
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        php: ["8.4", "8.5", "8.6"]
     permissions:
       contents: read
       actions: read
     env:
+      CRAFT_FILE: .github/windows-php/craft.windows-${{ matrix.php }}.yml
       RUSTC_WRAPPER: sccache
       SCCACHE_GHA_ENABLED: "true"
     steps:
@@ -218,14 +252,14 @@ jobs:
         if: ${{ inputs.prefix-run-id == '' }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: windows-php-prefix
+          name: windows-php-prefix-${{ matrix.php }}
           path: ${{ runner.temp }}\windows-php-prefix
 
       - name: Download the named run's prefix
         if: ${{ inputs.prefix-run-id != '' }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: windows-php-prefix
+          name: windows-php-prefix-${{ matrix.php }}
           path: ${{ runner.temp }}\windows-php-prefix
           run-id: ${{ inputs.prefix-run-id }}
           repository: ${{ github.repository }}
@@ -270,19 +304,19 @@ jobs:
         run: cargo test --locked -p ripht --features native-functions --lib extension::floor -- --test-threads=1
 
       # The Windows terminal matrix runs even when a PHP step failed, so one
-      # dispatch reports both.
+      # dispatch reports both; it doesn't depend on the PHP branch, so it runs once.
       - name: Run native Crossterm console and ConPTY proof
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.php == '8.5' }}
         shell: pwsh
         run: cargo test --locked -p ripht-terminal --test native_windows -- --test-threads=1 --nocapture
 
       - name: Run terminal crate tests
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.php == '8.5' }}
         shell: pwsh
         run: cargo test --locked -p ripht-terminal -- --test-threads=1
 
       - name: Run terminal facade tests
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.php == '8.5' }}
         shell: pwsh
         run: cargo test --locked -p ripht --no-default-features --features terminal -- --test-threads=1
 

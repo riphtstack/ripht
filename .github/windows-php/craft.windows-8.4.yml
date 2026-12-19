@@ -1,4 +1,4 @@
-# The Windows PHP prefix: the embed SAPI, core and every extension below as one
+# The Windows PHP 8.4 prefix: the embed SAPI, core and every extension below as one
 # static /MT php8embed.lib, built by static-php-cli's `craft` command.
 #
 # Every key is one CraftCommand::validateAndParseCraftFile accepts
@@ -13,8 +13,7 @@
 #   stays off (PHP's Windows configure runs --disable-all, so an unlisted
 #   extension is not built).
 # - pcntl, posix: static-php-cli limits them to Linux and Darwin.
-# Zend OPcache is compiled into PHP 8.5 itself and is not listed.
-php-version: "8.5.14"
+php-version: "8.4.29"
 
 extensions:
   - bcmath
@@ -31,6 +30,7 @@ extensions:
   - igbinary
   - mbstring
   - mysqli
+  - opcache
   - openssl
   - pdo_mysql
   - pdo_sqlite
@@ -59,6 +59,9 @@ build-options:
 download-options:
   # Every library is compiled from source with the same /MT toolchain.
   prefer-binary: false
+  # The sources recipe.*-8.4.json names in source_overrides.
+  custom-url:
+    - "php-src:https://www.php.net/distributions/php-8.4.29.tar.gz"
 
 craft-options:
   # The workflow runs `doctor --auto-fix` as its own step first.

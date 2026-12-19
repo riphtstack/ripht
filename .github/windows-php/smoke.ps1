@@ -67,7 +67,8 @@ Assert-That ($argv.Code -eq 3 -and $argv.Stdout -ceq 'alpha|beta') 'run -r recei
 $modules = Invoke-Ripht @('run', '-m')
 $loaded = @($modules.Stdout -split "`r?`n" | ForEach-Object { $_.Trim().ToLowerInvariant() } | Where-Object { $_ })
 Assert-That ($modules.Code -eq 0) 'run -m exits 0' $modules
-foreach ($module in @($build.extensions) + 'Zend OPcache') {
+# PHP 8.4 builds OPcache as the crafted extension `opcache`, which run -m lists as Zend OPcache.
+foreach ($module in @($build.extensions | Where-Object { $_ -ne 'opcache' }) + 'Zend OPcache') {
     Assert-That ($loaded -contains $module.ToLowerInvariant()) "run -m lists $module" $null
 }
 Assert-That (-not ($loaded -contains 'session')) 'run -m does not list session' $null

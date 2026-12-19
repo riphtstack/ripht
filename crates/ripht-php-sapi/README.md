@@ -92,14 +92,14 @@ linker argument forms are rejected rather than passed through unvalidated.
 Windows x86_64 (MSVC) is unproven in this release: proof on native Windows
 hardware is pending.
 
-The Windows prefix is the `windows-php-prefix` artifact of the manually
-dispatched `Windows PHP prefix` workflow
-(`.github/workflows/windows-php-prefix.yml`). It holds `lib/php8embed.lib` (the
-embed SAPI, core and extensions as one static `/MT` library), the other
-`lib/*.lib`, the complete `include/php/` tree and the staged
-`lib/ripht-link-plan.json`; Windows never derives a plan.
+The Windows prefix for PHP branch `<branch>` (8.4, 8.5 or 8.6) is the
+`windows-php-prefix-<branch>` artifact of the manually dispatched `Windows PHP
+prefix` workflow (`.github/workflows/windows-php-prefix.yml`). It holds
+`lib/php8embed.lib` (the embed SAPI, core and extensions as one static `/MT`
+library), the other `lib/*.lib`, the complete `include/php/` tree and the
+staged `lib/ripht-link-plan.json`; Windows never derives a plan.
 
-1. `gh run download <run-id> -n windows-php-prefix -D <dir>`
+1. `gh run download <run-id> -n windows-php-prefix-<branch> -D <dir>`
 2. Set `RIPHT_PHP_SAPI_PREFIX` to `<dir>`, or place the prefix at
    `~/.ripht/php` (`%USERPROFILE%\.ripht\php` when `HOME` is unset).
 3. Build for `x86_64-pc-windows-msvc` with `-C target-feature=+crt-static`.
