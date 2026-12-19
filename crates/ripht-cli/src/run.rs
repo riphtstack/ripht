@@ -548,6 +548,7 @@ async fn stop(
 
 /// php's `php_cli_server_parse_addr`: `host:port` or `[host]:port`, with a
 /// port from 0 to 65535.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn server_address(address: &str) -> Option<(&str, u16)> {
     let (host, port) = match address.strip_prefix('[') {
         Some(rest) => {
@@ -561,6 +562,7 @@ fn server_address(address: &str) -> Option<(&str, u16)> {
 
 /// A port as php reads it with `strtol`: leading whitespace and a sign are
 /// accepted, nothing may follow the digits, and an empty port is 0.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn server_port(port: &str) -> Option<u16> {
     if port.is_empty() {
         return Some(0);
@@ -710,6 +712,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn a_server_address_reads_its_port_as_php_strtol_does() {
         for (address, parsed) in [
             ("127.0.0.1:8080", Some(("127.0.0.1", 8080))),
