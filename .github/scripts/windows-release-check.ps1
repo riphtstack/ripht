@@ -54,11 +54,11 @@ $version = ($name -replace '^ripht-', '') -replace "-php$([regex]::Escape($Php))
 
 $riphtHome = Join-Path $env:RUNNER_TEMP "ripht-home-$Php"
 if ($Php.StartsWith('8.5.')) {
-    $installer = Join-Path $env:RUNNER_TEMP 'install.ps1'
-    (Get-Content -Raw -LiteralPath $Installer).Replace('@RIPHT_RELEASE_TAG@', "v$version") | Set-Content -LiteralPath $installer -Encoding utf8NoBOM
+    $tagged = Join-Path $env:RUNNER_TEMP 'install.ps1'
+    (Get-Content -Raw -LiteralPath $Installer).Replace('@RIPHT_RELEASE_TAG@', "v$version") | Set-Content -LiteralPath $tagged -Encoding utf8NoBOM
     $env:RIPHT_HOME = $riphtHome
     $env:RIPHT_INSTALL_FROM = $Dist
-    & pwsh -NoProfile -File $installer
+    & pwsh -NoProfile -File $tagged
     Assert-That ($LASTEXITCODE -eq 0) 'install.ps1 installs from the release files'
     Remove-Item Env:RIPHT_INSTALL_FROM, Env:RIPHT_HOME
 } else {
@@ -72,26 +72,26 @@ if ($Php.StartsWith('8.5.')) {
 }
 
 $release = Join-Path $riphtHome "releases\$name"
-$php = Join-Path $riphtHome 'bin\php.exe'
-$ripht = Join-Path $riphtHome 'bin\ripht.exe'
+$phpExe = Join-Path $riphtHome 'bin\php.exe'
+$riphtExe = Join-Path $riphtHome 'bin\ripht.exe'
 
-$banner = Invoke-Program $php @('-v')
+$banner = Invoke-Program $phpExe @('-v')
 Assert-That ($banner.Code -eq 0 -and $banner.Text.StartsWith("PHP $Php ")) "php -v names PHP $Php (got '$(($banner.Text -split "`n")[0])')"
-$constant = Invoke-Program $php @('-r', 'echo PHP_VERSION;')
+$constant = Invoke-Program $phpExe @('-r', 'echo PHP_VERSION;')
 Assert-That ($constant.Text -ceq $Php) "PHP_VERSION is $Php (got '$($constant.Text)')"
 
-Assert-That ((& fsutil hardlink list $php | Measure-Object).Count -ge 3) 'php.exe, ripht.exe and the release binary are one file'
+Assert-That ((& fsutil hardlink list $phpExe | Measure-Object).Count -ge 3) 'php.exe, ripht.exe and the release binary are one file'
 
 $script = Join-Path $env:RUNNER_TEMP "argv-$Php.php"
 Set-Content -LiteralPath $script -Value '<?php echo implode(",", array_slice($argv, 1)); exit(3);' -Encoding utf8NoBOM
-$run = Invoke-Program $php @($script, 'alpha', 'beta')
+$run = Invoke-Program $phpExe @($script, 'alpha', 'beta')
 Assert-That ($run.Code -eq 3 -and $run.Text -ceq 'alpha,beta') "a script file sees its arguments and exit(3) exits 3 (exit $($run.Code), '$($run.Text)')"
 
-$binary = (Invoke-Program $php @('-r', 'echo PHP_BINARY;')).Text
+$binary = (Invoke-Program $phpExe @('-r', 'echo PHP_BINARY;')).Text
 $again = Invoke-Program $binary @('-r', 'echo PHP_VERSION;')
 Assert-That ($again.Text -ceq $Php) "PHP_BINARY ($binary) runs PHP $Php"
 
-$riphtRun = Invoke-Program $ripht @('run', '-r', 'echo PHP_VERSION;')
+$riphtRun = Invoke-Program $riphtExe @('run', '-r', 'echo PHP_VERSION;')
 Assert-That ($riphtRun.Text -ceq $Php) 'ripht run -r runs PHP'
 
 $notice = Get-Content -Raw -LiteralPath (Join-Path $release 'NOTICE')
@@ -106,7 +106,7 @@ foreach ($file in 'lib\php8embed.lib', 'lib\ripht-link-plan.json', 'include\php\
 }
 
 $branch = ($Php -split '\.')[0..1] -join '.'
-& (Join-Path $PSScriptRoot '..\windows-php\smoke.ps1') -Ripht $ripht -Prefix $prefix -CraftFile (Join-Path $PSScriptRoot "..\windows-php\craft.windows-$branch.yml")
+& (Join-Path $PSScriptRoot '..\windows-php\smoke.ps1') -Ripht $riphtExe -Prefix $prefix -CraftFile (Join-Path $PSScriptRoot "..\windows-php\craft.windows-$branch.yml")
 Assert-That ($LASTEXITCODE -eq 0) 'smoke.ps1 passes against the installed ripht.exe'
 
 if ($failures.Count -gt 0) { throw "$($failures.Count) Windows release check(s) failed" }
