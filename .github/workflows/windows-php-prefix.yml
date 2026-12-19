@@ -103,8 +103,11 @@ jobs:
         shell: pwsh
         working-directory: spc
         run: |
-          $info = & .\bin\spc.ps1 dev:info libxml2 --json --no-interaction | Out-String | ConvertFrom-Json
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $output = (php bin/spc dev:info libxml2 --json --no-interaction --no-ansi | Out-String)
+          if ($LASTEXITCODE -ne 0) { Write-Host $output; exit $LASTEXITCODE }
+          $start = $output.IndexOf('{')
+          if ($start -lt 0) { Write-Host $output; throw 'static-php-cli dev:info printed no JSON' }
+          $info = $output.Substring($start) | ConvertFrom-Json
           if ($info.registry -ne 'ripht-windows-libxml2' -or @($info.package.'depends@windows') -contains 'libiconv-win') {
             throw 'static-php-cli does not take libxml2 from .github/windows-php/spc-overlay'
           }
