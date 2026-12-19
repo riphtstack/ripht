@@ -1,0 +1,53 @@
+<#
+Downloads the pinned Windows PHP prefix for one PHP version and checks it.
+
+The run named in .github/windows-prefix-run-id must be a successful Windows PHP prefix run
+whose commit is in this checkout's history, with no Windows prefix input changed since, and
+its prefix must hold the PHP version asked for. Prints the prefix directory.
+
+    windows-prefix-artifact.ps1 -Php 8.5.14 -Destination <empty directory>
+#>
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)] [string] $Php,
+    [Parameter(Mandatory)] [string] $Destination
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+$run = (Get-Content -Raw -LiteralPath .github/windows-prefix-run-id).Trim()
+if ($run -notmatch '^[0-9]+$') { throw '.github/windows-prefix-run-id holds no run id' }
+
+$info = gh run view $run --repo $env:GITHUB_REPOSITORY --json workflowName,headSha,conclusion | ConvertFrom-Json
+if ($LASTEXITCODE -ne 0) { throw "gh couldn't read run $run" }
+if ($info.workflowName -ne 'Windows PHP prefix' -or $info.conclusion -ne 'success') {
+    throw "run $run is not a successful Windows PHP prefix run"
+}
+
+git merge-base --is-ancestor $info.headSha HEAD
+if ($LASTEXITCODE -ne 0) { throw "run $run built $($info.headSha), which is not in this checkout's history" }
+
+# Everything the Windows prefix job reads to build and stage a prefix.
+$inputs = @(
+    '.github/windows-php',
+    '.github/windows-sources.json',
+    '.github/workflows/windows-php-prefix.yml',
+    '.github/php-prefix',
+    'crates/ripht-build/src/spc-sha',
+    'crates/ripht-runtime-manifest'
+)
+git diff --quiet $info.headSha HEAD -- @inputs
+if ($LASTEXITCODE -ne 0) {
+    throw "the Windows prefix inputs changed since run $run built $($info.headSha); name a newer run in .github/windows-prefix-run-id"
+}
+
+$branch = ($Php -split '\.')[0..1] -join '.'
+gh run download $run --repo $env:GITHUB_REPOSITORY --name "windows-php-prefix-$branch" --dir $Destination
+if ($LASTEXITCODE -ne 0) { throw "run $run has no windows-php-prefix-$branch artifact" }
+
+$header = Join-Path $Destination 'include/php/main/php_version.h'
+$version = (Select-String -LiteralPath $header -Pattern '^#define PHP_VERSION "([^"]+)"').Matches[0].Groups[1].Value
+if ($version -ne $Php) { throw "run $run's windows-php-prefix-$branch holds PHP $version, not $Php" }
+
+(Resolve-Path -LiteralPath $Destination).Path

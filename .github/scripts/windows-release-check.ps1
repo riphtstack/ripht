@@ -1,0 +1,112 @@
+<#
+Installs a Windows release from its packaged files and checks what it ships.
+
+    -Dist        a package-windows-release output: SHA256SUMS, the two zips, the sources
+    -Php         the PHP version the zips must carry
+    -Installer   scripts/install.ps1, run for PHP 8.5 (the branch it installs)
+
+PHP 8.5 is installed by install.ps1 from -Dist; the other branches are unzipped the same
+way install.ps1 lays them out. Then:
+
+    php -v, PHP_VERSION      the banner and constant name -Php
+    php.exe                  a hard link to the release's ripht.exe
+    a script file            runs with its arguments, and exit(3) exits 3
+    PHP_BINARY               runs PHP again
+    ripht run -r             runs PHP
+    NOTICE                   names ripht.exe and the prefix zip
+    the prefix zip           holds php8embed.lib, the headers and the link plan
+    smoke.ps1                modules, JIT compiled and off, stdout bytes, system DLLs only
+#>
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)] [string] $Dist,
+    [Parameter(Mandatory)] [string] $Php,
+    [Parameter(Mandatory)] [string] $Installer
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+$failures = [Collections.Generic.List[string]]::new()
+function Assert-That([bool] $Condition, [string] $Message) {
+    if ($Condition) { Write-Host "ok: $Message"; return }
+    $failures.Add($Message)
+    Write-Host "::error::$Message"
+}
+
+function Invoke-Program([string] $Path, [string[]] $Arguments) {
+    $output = & $Path @Arguments 2>&1 | ForEach-Object { "$_" }
+    [pscustomobject]@{ Code = $LASTEXITCODE; Text = ($output -join "`n") }
+}
+
+$Dist = (Resolve-Path -LiteralPath $Dist).Path
+foreach ($line in Get-Content -LiteralPath (Join-Path $Dist 'SHA256SUMS')) {
+    $sha, $name = $line -split '  ', 2
+    $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $Dist $name)).Hash.ToLowerInvariant()
+    Assert-That ($actual -eq $sha) "SHA256SUMS matches $name"
+}
+
+$zip = @(Get-ChildItem -LiteralPath $Dist -Filter "ripht-*-php$Php-windows-x86_64.zip")
+$prefixZip = @(Get-ChildItem -LiteralPath $Dist -Filter "ripht-prefix-*-php$Php-windows-x86_64.zip")
+if ($zip.Count -ne 1 -or $prefixZip.Count -ne 1) { throw "$Dist holds no single ripht and ripht-prefix zip for PHP $Php" }
+$name = [IO.Path]::GetFileNameWithoutExtension($zip[0].Name)
+$version = ($name -replace '^ripht-', '') -replace "-php$([regex]::Escape($Php))-windows-x86_64$", ''
+
+$riphtHome = Join-Path $env:RUNNER_TEMP "ripht-home-$Php"
+if ($Php.StartsWith('8.5.')) {
+    $installer = Join-Path $env:RUNNER_TEMP 'install.ps1'
+    (Get-Content -Raw -LiteralPath $Installer).Replace('@RIPHT_RELEASE_TAG@', "v$version") | Set-Content -LiteralPath $installer -Encoding utf8NoBOM
+    $env:RIPHT_HOME = $riphtHome
+    $env:RIPHT_INSTALL_FROM = $Dist
+    & pwsh -NoProfile -File $installer
+    Assert-That ($LASTEXITCODE -eq 0) 'install.ps1 installs from the release files'
+    Remove-Item Env:RIPHT_INSTALL_FROM, Env:RIPHT_HOME
+} else {
+    $releases = Join-Path $riphtHome 'releases'
+    $bin = Join-Path $riphtHome 'bin'
+    New-Item -ItemType Directory -Force -Path $releases, $bin | Out-Null
+    Expand-Archive -LiteralPath $zip[0].FullName -DestinationPath $releases
+    foreach ($command in 'ripht.exe', 'php.exe') {
+        New-Item -ItemType HardLink -Path (Join-Path $bin $command) -Target (Join-Path $releases "$name\bin\ripht.exe") | Out-Null
+    }
+}
+
+$release = Join-Path $riphtHome "releases\$name"
+$php = Join-Path $riphtHome 'bin\php.exe'
+$ripht = Join-Path $riphtHome 'bin\ripht.exe'
+
+$banner = Invoke-Program $php @('-v')
+Assert-That ($banner.Code -eq 0 -and $banner.Text.StartsWith("PHP $Php ")) "php -v names PHP $Php (got '$(($banner.Text -split "`n")[0])')"
+$constant = Invoke-Program $php @('-r', 'echo PHP_VERSION;')
+Assert-That ($constant.Text -ceq $Php) "PHP_VERSION is $Php (got '$($constant.Text)')"
+
+Assert-That ((& fsutil hardlink list $php | Measure-Object).Count -ge 3) 'php.exe, ripht.exe and the release binary are one file'
+
+$script = Join-Path $env:RUNNER_TEMP "argv-$Php.php"
+Set-Content -LiteralPath $script -Value '<?php echo implode(",", array_slice($argv, 1)); exit(3);' -Encoding utf8NoBOM
+$run = Invoke-Program $php @($script, 'alpha', 'beta')
+Assert-That ($run.Code -eq 3 -and $run.Text -ceq 'alpha,beta') "a script file sees its arguments and exit(3) exits 3 (exit $($run.Code), '$($run.Text)')"
+
+$binary = (Invoke-Program $php @('-r', 'echo PHP_BINARY;')).Text
+$again = Invoke-Program $binary @('-r', 'echo PHP_VERSION;')
+Assert-That ($again.Text -ceq $Php) "PHP_BINARY ($binary) runs PHP $Php"
+
+$riphtRun = Invoke-Program $ripht @('run', '-r', 'echo PHP_VERSION;')
+Assert-That ($riphtRun.Text -ceq $Php) 'ripht run -r runs PHP'
+
+$notice = Get-Content -Raw -LiteralPath (Join-Path $release 'NOTICE')
+Assert-That ($notice.Contains("bin/ripht.exe statically links PHP $Php ")) 'NOTICE names bin/ripht.exe and the PHP version'
+Assert-That ($notice.Contains("$([IO.Path]::GetFileNameWithoutExtension($prefixZip[0].Name)).zip carries its static PHP build prefix")) 'NOTICE names the prefix zip'
+
+$prefixes = Join-Path $env:RUNNER_TEMP "ripht-prefix-$Php"
+Expand-Archive -LiteralPath $prefixZip[0].FullName -DestinationPath $prefixes
+$prefix = Join-Path $prefixes ([IO.Path]::GetFileNameWithoutExtension($prefixZip[0].Name))
+foreach ($file in 'lib\php8embed.lib', 'lib\ripht-link-plan.json', 'include\php\main\php_version.h', 'include\php\sapi\cli\cli.h', 'ripht\build.json', 'NOTICE') {
+    Assert-That (Test-Path -LiteralPath (Join-Path $prefix $file) -PathType Leaf) "the prefix zip holds $file"
+}
+
+$branch = ($Php -split '\.')[0..1] -join '.'
+& (Join-Path $PSScriptRoot '..\windows-php\smoke.ps1') -Ripht $ripht -Prefix $prefix -CraftFile (Join-Path $PSScriptRoot "..\windows-php\craft.windows-$branch.yml")
+Assert-That ($LASTEXITCODE -eq 0) 'smoke.ps1 passes against the installed ripht.exe'
+
+if ($failures.Count -gt 0) { throw "$($failures.Count) Windows release check(s) failed" }
