@@ -166,10 +166,36 @@ jobs:
           CARGO_TARGET_DIR: target/consumer-lld
         run: cargo test --locked --manifest-path tests/minimal-consumer/Cargo.toml --features full --doc -- --test-threads=1
 
-  # Windows-only lints and the native console proof; `ripht run` itself is
-  # smoked by windows-php-prefix.yml against a real prefix.
-  windows:
-    uses: ./.github/workflows/terminal-windows.yml
+  # Windows-only lints. No Windows PHP prefix is installed, so DOCS_RS skips
+  # native PHP discovery and linking; windows-php-prefix.yml smokes `ripht run`
+  # against a real prefix.
+  windows-lint:
+    name: windows-x86_64 lint
+    runs-on: windows-2025
+    timeout-minutes: 30
+    env:
+      DOCS_RS: "1"
+    steps:
+      - name: Check out source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Install Rust 1.96
+        shell: pwsh
+        run: rustup toolchain install 1.96.0 --profile minimal --component clippy
+
+      - name: Select Rust 1.96
+        shell: pwsh
+        run: rustup default 1.96.0
+
+      - name: Lint the ripht command
+        shell: pwsh
+        run: cargo clippy --locked -p ripht-cli --all-targets -- -D warnings
+
+      - name: Lint the terminal facade
+        shell: pwsh
+        run: cargo clippy --locked -p ripht --no-default-features --features terminal --all-targets -- -D warnings
 
   macos:
     # macOS prefixes come from the PHP prefix workflow only on a public repository.
