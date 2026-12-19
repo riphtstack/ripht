@@ -83,6 +83,8 @@ enum Task {
     PhpSecurityFloor(php_security_floor::PhpSecurityFloor),
     /// Package a built `ripht` and its PHP prefix as a release tarball.
     PackageRelease(release_package::PackageRelease),
+    /// Package a built Windows `ripht.exe` and its PHP prefix as release zips.
+    PackageWindowsRelease(release_package::PackageWindowsRelease),
     /// Rebuild one reviewed Static PHP CLI provider executable.
     RebuildStaticPhpCliProvider(provider_rebuild::RebuildStaticPhpCliProvider),
     /// Exercise and benchmark the real HTTP response-sink path.
@@ -232,6 +234,7 @@ fn run(cli: Cli) -> DynResult<()> {
         Task::NginxProxy(args) => nginx_proxy::run(args),
         Task::PhpSecurityFloor(args) => php_security_floor::run(args),
         Task::PackageRelease(args) => release_package::run(args),
+        Task::PackageWindowsRelease(args) => release_package::run_windows(args),
         Task::RebuildStaticPhpCliProvider(args) => provider_rebuild::run(args),
         Task::SinkHttpLatency(args) => run_sink_http_latency(args),
     }

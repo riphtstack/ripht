@@ -1,8 +1,9 @@
-//! Deterministic `ripht` release tarballs from a built binary and the PHP
-//! prefix artifact it links.
+//! Deterministic `ripht` release archives from a built binary and the PHP
+//! prefix artifact it links: a gzip tarball for macOS and Linux, zips for
+//! Windows.
 
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -13,6 +14,7 @@ use ripht_build::RuntimeBuildLock;
 use ripht_runtime_manifest::RuntimeProfileMetadata;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use zip::write::SimpleFileOptions;
 
 use super::{DynResult, workspace_root};
 
@@ -103,6 +105,27 @@ pub(crate) struct PackageRelease {
     output: PathBuf,
 }
 
+#[derive(Debug, Args)]
+pub(crate) struct PackageWindowsRelease {
+    /// The `ripht.exe` to package.
+    #[arg(long)]
+    binary: PathBuf,
+
+    /// A downloaded `windows-php-prefix-<branch>` artifact: `lib/`,
+    /// `include/`, `licenses/`, `sources/` and `ripht/build-lock.json`.
+    #[arg(long)]
+    artifact: PathBuf,
+
+    /// The Rust crate notices `cargo about generate` wrote.
+    #[arg(long)]
+    rust_notices: PathBuf,
+
+    /// New or empty directory that receives the two zips, the released
+    /// sources and `SHA256SUMS`.
+    #[arg(long)]
+    output: PathBuf,
+}
+
 /// What a release names: the crate version, the source commit and its time,
 /// the PHP prefix, and Ripht's own licensing.
 struct Release {
@@ -138,8 +161,32 @@ impl Release {
         )
     }
 
+    /// The zip holding the static PHP build prefix a Windows `ripht.exe` links.
+    fn prefix_name(&self) -> String {
+        format!(
+            "ripht-prefix-{}-php{}-{}",
+            self.version, self.php_version, self.platform
+        )
+    }
+
     fn source_archive(&self) -> String {
         format!("ripht-{}-source.tar.gz", self.version)
+    }
+
+    fn windows(&self) -> bool {
+        self.platform == "windows-x86_64"
+    }
+
+    fn archive_kind(&self) -> &'static str {
+        if self.windows() { "zip" } else { "tarball" }
+    }
+
+    fn binary(&self) -> &'static str {
+        if self.windows() {
+            "bin/ripht.exe"
+        } else {
+            "bin/ripht"
+        }
     }
 
     fn branch(&self) -> &str {
@@ -163,7 +210,8 @@ enum Entry {
         bytes: Vec<u8>,
         mode: u32,
     },
-    GenerationFile {
+    /// A file copied from disk as it is read.
+    DiskFile {
         path: String,
         source: PathBuf,
         mode: u32,
@@ -238,41 +286,15 @@ fn entries(
     let stage: Value = serde_json::from_slice(&fs::read(artifact.join("stage.json"))?)?;
     let notice = notice(release, &summary, &stage["build_lock"], &licenses, sources)?;
 
-    let mut entries = vec![Entry::Directory(format!("{root}/"))];
-    for (name, bytes) in &release.licensing.texts {
-        entries.push(Entry::File {
-            path: format!("{root}/{name}"),
-            bytes: bytes.clone(),
-            mode: 0o644,
-        });
-    }
+    let mut entries = notice_entries(
+        release,
+        &root,
+        notice,
+        &stage["build_lock"],
+        licenses,
+        rust_notices,
+    )?;
     entries.extend([
-        Entry::File {
-            path: format!("{root}/NOTICE"),
-            bytes: notice.into_bytes(),
-            mode: 0o644,
-        },
-        Entry::Directory(format!("{root}/THIRD-PARTY/")),
-        Entry::Directory(format!("{root}/THIRD-PARTY/php/")),
-        Entry::File {
-            path: format!("{root}/THIRD-PARTY/php/BUILD-LOCK.json"),
-            bytes: serde_json::to_vec_pretty(&stage["build_lock"])?,
-            mode: 0o644,
-        },
-    ]);
-    for (name, bytes) in licenses {
-        entries.push(Entry::File {
-            path: format!("{root}/THIRD-PARTY/php/{name}"),
-            bytes,
-            mode: 0o644,
-        });
-    }
-    entries.extend([
-        Entry::File {
-            path: format!("{root}/THIRD-PARTY/rust.txt"),
-            bytes: rust_notices.to_vec(),
-            mode: 0o644,
-        },
         Entry::Directory(format!("{root}/bin/")),
         Entry::Symlink {
             path: format!("{root}/bin/php"),
@@ -288,6 +310,199 @@ fn entries(
         Entry::Directory(format!("{root}/lib/php/extensions/")),
     ]);
     Ok(entries)
+}
+
+/// The archive root, Ripht's license texts, NOTICE and `THIRD-PARTY/`: the
+/// PHP build's lock and licenses, and the Rust crate notices.
+fn notice_entries(
+    release: &Release,
+    root: &str,
+    notice: String,
+    lock: &Value,
+    licenses: Vec<(String, Vec<u8>)>,
+    rust_notices: &[u8],
+) -> DynResult<Vec<Entry>> {
+    let file = |path: String, bytes: Vec<u8>| Entry::File {
+        path,
+        bytes,
+        mode: 0o644,
+    };
+    let mut entries = vec![Entry::Directory(format!("{root}/"))];
+    for (name, bytes) in &release.licensing.texts {
+        entries.push(file(format!("{root}/{name}"), bytes.clone()));
+    }
+    entries.extend([
+        file(format!("{root}/NOTICE"), notice.into_bytes()),
+        Entry::Directory(format!("{root}/THIRD-PARTY/")),
+        Entry::Directory(format!("{root}/THIRD-PARTY/php/")),
+        file(
+            format!("{root}/THIRD-PARTY/php/BUILD-LOCK.json"),
+            serde_json::to_vec_pretty(lock)?,
+        ),
+    ]);
+    for (name, bytes) in licenses {
+        entries.push(file(format!("{root}/THIRD-PARTY/php/{name}"), bytes));
+    }
+    entries.push(file(
+        format!("{root}/THIRD-PARTY/rust.txt"),
+        rust_notices.to_vec(),
+    ));
+    Ok(entries)
+}
+
+/// Packages a Windows `ripht.exe` and the PHP prefix it links as two zips:
+/// `ripht-<v>-php<ver>-windows-x86_64.zip` with `bin/ripht.exe`, and
+/// `ripht-prefix-<v>-php<ver>-windows-x86_64.zip` with the prefix's `lib/`,
+/// `include/` and `ripht/`, each beside the same notices.
+pub(crate) fn run_windows(args: PackageWindowsRelease) -> DynResult<()> {
+    let workspace = workspace_root()?;
+    require_clean_tree(&workspace)?;
+    let metadata = cargo_metadata::MetadataCommand::new()
+        .manifest_path(workspace.join("Cargo.toml"))
+        .no_deps()
+        .exec()?;
+    let commit = git_output(&workspace, &["rev-parse", "HEAD"])?;
+    let release = Release {
+        version: cli_version(&metadata)?,
+        timestamp: git_output(&workspace, &["log", "-1", "--format=%ct"])?.parse()?,
+        php_version: php_version(&args.artifact)?,
+        platform: platform(&args.artifact)?,
+        licensing: licensing(&workspace, &commit, &metadata)?,
+        commit,
+    };
+    if !release.windows() {
+        return Err(io::Error::other(format!(
+            "{} is a {} prefix, not a Windows one",
+            args.artifact.display(),
+            release.platform
+        ))
+        .into());
+    }
+    require_empty(&args.output)?;
+
+    let sources = source_assets(&args.artifact.join("sources"), &release.php_version)?;
+    let licenses = regular_files(&args.artifact.join("licenses"))?;
+    let summary: Value =
+        serde_json::from_slice(&fs::read(args.artifact.join("licenses/SUMMARY.json"))?)?;
+    let lock: Value =
+        serde_json::from_slice(&fs::read(args.artifact.join("ripht/build-lock.json"))?)?;
+    let notice = notice(&release, &summary, &lock, &licenses, &sources)?;
+    let rust_notices = fs::read(&args.rust_notices)?;
+
+    let root = release.name();
+    let mut binary = notice_entries(
+        &release,
+        &root,
+        notice.clone(),
+        &lock,
+        licenses.clone(),
+        &rust_notices,
+    )?;
+    binary.extend([
+        Entry::Directory(format!("{root}/bin/")),
+        Entry::File {
+            path: format!("{root}/bin/ripht.exe"),
+            bytes: fs::read(&args.binary)?,
+            mode: 0o755,
+        },
+    ]);
+
+    let prefix_root = release.prefix_name();
+    let mut prefix = notice_entries(
+        &release,
+        &prefix_root,
+        notice,
+        &lock,
+        licenses,
+        &rust_notices,
+    )?;
+    for directory in ["include", "lib", "ripht"] {
+        append_tree(
+            &mut prefix,
+            &args.artifact.join(directory),
+            &format!("{prefix_root}/{directory}"),
+        )?;
+    }
+
+    let mut released = vec![
+        (format!("{root}.zip"), zip(&binary)?),
+        (format!("{prefix_root}.zip"), zip(&prefix)?),
+    ];
+    released.extend(sources);
+    let mut sums = String::new();
+    for (name, bytes) in &released {
+        fs::write(args.output.join(name), bytes)?;
+        sums.push_str(&format!("{:x}  {name}\n", Sha256::digest(bytes)));
+    }
+    fs::write(args.output.join("SHA256SUMS"), &sums)?;
+
+    print!("{sums}");
+    Ok(())
+}
+
+/// Appends `source`'s directories and regular files under `archive_path`, by
+/// name.
+fn append_tree(entries: &mut Vec<Entry>, source: &Path, archive_path: &str) -> DynResult<()> {
+    entries.push(Entry::Directory(format!("{archive_path}/")));
+    let mut members = fs::read_dir(source)?
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<io::Result<Vec<_>>>()?;
+    members.sort_unstable();
+    for member in members {
+        let name = member
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| {
+                io::Error::other(format!("{} has a non-UTF-8 entry", source.display()))
+            })?;
+        let kind = fs::symlink_metadata(&member)?.file_type();
+        if kind.is_dir() {
+            append_tree(entries, &member, &format!("{archive_path}/{name}"))?;
+        } else if kind.is_file() {
+            entries.push(Entry::DiskFile {
+                path: format!("{archive_path}/{name}"),
+                source: member,
+                mode: 0o644,
+            });
+        } else {
+            return Err(
+                io::Error::other(format!("{} is not a regular file", member.display())).into(),
+            );
+        }
+    }
+    Ok(())
+}
+
+/// A deflated zip of `entries` dated 1980-01-01, zip's earliest time, so the
+/// same inputs give the same bytes.
+fn zip(entries: &[Entry]) -> DynResult<Vec<u8>> {
+    let mut writer = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
+    let options = SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated)
+        .last_modified_time(zip::DateTime::default())
+        .large_file(true);
+    for entry in entries {
+        match entry {
+            Entry::Directory(path) => {
+                writer.add_directory(path, options.unix_permissions(0o755))?
+            }
+            Entry::File { path, bytes, mode } => {
+                writer.start_file(path, options.unix_permissions(*mode))?;
+                writer.write_all(bytes)?;
+            }
+            Entry::DiskFile { path, source, mode } => {
+                writer.start_file(path, options.unix_permissions(*mode))?;
+                io::copy(&mut fs::File::open(source)?, &mut writer)?;
+            }
+            Entry::Symlink { path, .. } => {
+                return Err(io::Error::other(format!(
+                    "{path} is a symlink, which a zip does not carry"
+                ))
+                .into());
+            }
+        }
+    }
+    Ok(writer.finish()?.into_inner())
 }
 
 fn validate_generation(
@@ -357,7 +572,7 @@ fn append_generation(
             )?;
         }
     } else {
-        entries.push(Entry::GenerationFile {
+        entries.push(Entry::DiskFile {
             path: archive_path.to_string(),
             source: source.to_path_buf(),
             mode: if mode & 0o111 == 0 { 0o644 } else { 0o755 },
@@ -454,7 +669,7 @@ fn notice(
          {texts} hold those licenses' terms.\n\
          \n\
          Ripht {version}'s source is {archive}, released with this\n\
-         tarball, and {REPOSITORY} at commit {commit}.\n",
+         {kind}, and {REPOSITORY} at commit {commit}.\n",
         crates = crate_licenses(&licensing.crates),
         texts = licensing
             .texts
@@ -464,6 +679,7 @@ fn notice(
             .join(", "),
         version = release.version,
         archive = release.source_archive(),
+        kind = release.archive_kind(),
         commit = release.commit,
     );
     for portion in &licensing.portions {
@@ -476,16 +692,28 @@ fn notice(
         }
     }
     text.push_str(&format!(
-        "\nbin/ripht statically links PHP {php} and the libraries static-php-cli built\n\
+        "\n{binary} statically links PHP {php} and the libraries static-php-cli built\n\
          with it, under the licenses in THIRD-PARTY/php: SUMMARY.json lists each\n\
          library, a <library>+<path> file is the license of code that library\n\
          bundles at <path>, and BUILD-LOCK.json names every exact source. The Rust\n\
          crates and standard library it links are listed with their licenses in\n\
-         THIRD-PARTY/rust.txt. runtime/worker is a copy of bin/ripht. runtime/php\n\
-         and runtime/prefix/ carry PHP and its static build prefix from the same\n\
-         PHP build under the same third-party licenses.\n",
+         THIRD-PARTY/rust.txt.",
+        binary = release.binary(),
         php = release.php_version,
     ));
+    if release.windows() {
+        text.push_str(&format!(
+            "\n{prefix}.zip carries its static PHP build prefix\n\
+             from the same PHP build under the same third-party licenses.\n",
+            prefix = release.prefix_name(),
+        ));
+    } else {
+        text.push_str(
+            " runtime/worker is a copy of bin/ripht. runtime/php\n\
+             and runtime/prefix/ carry PHP and its static build prefix from the same\n\
+             PHP build under the same third-party licenses.\n",
+        );
+    }
     let statements = required_statements(summary);
     if !statements.is_empty() {
         text.push_str("\nThose licenses require these statements:\n");
@@ -501,20 +729,30 @@ fn notice(
         }
     }
     if !lgpl_parts.is_empty() {
-        text.push_str(
-            "\nThese parts of bin/ripht are under the GNU Lesser General Public License;\n\
-             each one's exact source is released with this tarball:\n\n",
-        );
+        text.push_str(&format!(
+            "\nThese parts of {binary} are under the GNU Lesser General Public License;\n\
+             each one's exact source is released with this {kind}:\n\n",
+            binary = release.binary(),
+            kind = release.archive_kind(),
+        ));
         for part in &lgpl_parts {
             text.push_str(&format!("  {part}\n"));
         }
+        let recipe = if release.windows() {
+            format!(".github/windows-php/craft.windows-{}.yml", release.branch())
+        } else {
+            format!(
+                ".github/php-prefix/recipe.{}-{}.json",
+                release.platform,
+                release.branch()
+            )
+        };
         text.push_str(&format!(
-            "\nTo relink bin/ripht against a modified copy, build the PHP prefix from\n\
-             .github/php-prefix/recipe.{platform}-{branch}.json in {archive} with the\n\
+            "\nTo relink {binary} against a modified copy, build the PHP prefix from\n\
+             {recipe} in {archive} with the\n\
              modified source, then run `cargo build --release -p ripht-cli` with\n\
              RIPHT_PHP_SAPI_PREFIX naming that prefix.\n",
-            platform = release.platform,
-            branch = release.branch(),
+            binary = release.binary(),
             archive = release.source_archive(),
         ));
     }
@@ -642,7 +880,7 @@ fn tarball(entries: &[Entry], timestamp: u64) -> io::Result<Vec<u8>> {
                 header.set_size(bytes.len() as u64);
                 builder.append_data(&mut header, path, bytes.as_slice())?;
             }
-            Entry::GenerationFile { path, source, mode } => {
+            Entry::DiskFile { path, source, mode } => {
                 let file = fs::File::open(source)?;
 
                 header.set_entry_type(tar::EntryType::Regular);
@@ -684,6 +922,7 @@ fn platform(prefix: &Path) -> DynResult<&'static str> {
         (Some("macos"), Some("x86_64"), _) => Ok("macos-x86_64"),
         (Some("linux"), Some("x86_64"), Some("gnu")) => Ok("linux-glibc-x86_64"),
         (Some("linux"), Some("aarch64"), Some("gnu")) => Ok("linux-glibc-arm64"),
+        (Some("windows"), Some("x86_64"), Some("msvc")) => Ok("windows-x86_64"),
         _ => Err(io::Error::other(format!(
             "no release platform for the link-plan target {target}"
         ))
@@ -1171,6 +1410,83 @@ mod tests {
     }
 
     #[test]
+    fn a_windows_notice_names_ripht_exe_the_prefix_zip_and_the_craft_file() {
+        let artifact = artifact(true);
+        let summary: Value = serde_json::from_slice(
+            &fs::read(artifact.path().join("licenses/SUMMARY.json")).unwrap(),
+        )
+        .unwrap();
+        let stage: Value =
+            serde_json::from_slice(&fs::read(artifact.path().join("stage.json")).unwrap()).unwrap();
+        let release = Release {
+            platform: "windows-x86_64",
+            ..release()
+        };
+        let text = notice(
+            &release,
+            &summary,
+            &stage["build_lock"],
+            &regular_files(&artifact.path().join("licenses")).unwrap(),
+            &regular_files(&artifact.path().join("sources")).unwrap(),
+        )
+        .unwrap();
+        for expected in [
+            "source.tar.gz, released with this\nzip, and",
+            "\nbin/ripht.exe statically links PHP 8.5.12 ",
+            "THIRD-PARTY/rust.txt.\nripht-prefix-0.3.0-beta.1-php8.5.12-windows-x86_64.zip carries its static PHP build prefix\nfrom",
+            "These parts of bin/ripht.exe are under the GNU Lesser General Public License;\neach one's exact source is released with this zip:",
+            "To relink bin/ripht.exe against a modified copy, build the PHP prefix from\n.github/windows-php/craft.windows-8.5.yml in ripht-0.3.0-beta.1-source.tar.gz",
+        ] {
+            assert!(text.contains(expected), "{expected:?} in {text}");
+        }
+        assert!(!text.contains("runtime/"), "{text}");
+    }
+
+    #[test]
+    fn a_zip_holds_its_entries_and_the_same_inputs_give_the_same_bytes() {
+        let disk = tempfile::tempdir().unwrap();
+        fs::create_dir(disk.path().join("lib")).unwrap();
+        fs::write(disk.path().join("lib/php8embed.lib"), b"archive").unwrap();
+        let mut entries = vec![
+            Entry::Directory("R/".to_string()),
+            Entry::File {
+                path: "R/NOTICE".to_string(),
+                bytes: b"notice".to_vec(),
+                mode: 0o644,
+            },
+        ];
+        append_tree(&mut entries, &disk.path().join("lib"), "R/lib").unwrap();
+        let bytes = zip(&entries).unwrap();
+        assert_eq!(bytes, zip(&entries).unwrap());
+
+        let mut archive = zip::ZipArchive::new(io::Cursor::new(bytes)).unwrap();
+        let names = (0..archive.len())
+            .map(|index| {
+                archive
+                    .by_index(index)
+                    .unwrap()
+                    .name()
+                    .unwrap()
+                    .into_owned()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(names, ["R/", "R/NOTICE", "R/lib/", "R/lib/php8embed.lib"]);
+        let mut library = String::new();
+        io::Read::read_to_string(
+            &mut archive.by_name("R/lib/php8embed.lib").unwrap(),
+            &mut library,
+        )
+        .unwrap();
+        assert_eq!(library, "archive");
+
+        let symlink = [Entry::Symlink {
+            path: "R/bin/php".to_string(),
+            target: "ripht".to_string(),
+        }];
+        assert!(zip(&symlink).is_err());
+    }
+
+    #[test]
     fn crate_licenses_name_mit_once_and_every_other_license_by_crate() {
         assert_eq!(
             crate_licenses(&licensing().crates),
@@ -1307,6 +1623,10 @@ mod tests {
             (
                 serde_json::json!({"os": "linux", "arch": "aarch64", "env": "gnu"}),
                 Some("linux-glibc-arm64"),
+            ),
+            (
+                serde_json::json!({"os": "windows", "arch": "x86_64", "env": "msvc"}),
+                Some("windows-x86_64"),
             ),
             (
                 serde_json::json!({"os": "linux", "arch": "x86_64", "env": "musl"}),
