@@ -742,7 +742,10 @@ fn notice(
             text.push_str(&format!("  {part}\n"));
         }
         let recipe = if release.windows() {
-            format!(".github/windows-php/craft.windows-{}.yml", release.branch())
+            format!(
+                "the prefix job of .github/workflows/windows-php-prefix.yml (PHP {})",
+                release.branch()
+            )
         } else {
             format!(
                 ".github/php-prefix/recipe.{}-{}.json",
@@ -1413,7 +1416,7 @@ mod tests {
     }
 
     #[test]
-    fn a_windows_notice_names_ripht_exe_the_prefix_zip_and_the_craft_file() {
+    fn a_windows_notice_names_ripht_exe_the_prefix_zip_and_the_prefix_job() {
         let artifact = artifact(true);
         let summary: Value = serde_json::from_slice(
             &fs::read(artifact.path().join("licenses/SUMMARY.json")).unwrap(),
@@ -1438,7 +1441,7 @@ mod tests {
             "\nbin/ripht.exe statically links PHP 8.5.12 ",
             "THIRD-PARTY/rust.txt.\nripht-prefix-0.3.0-beta.1-php8.5.12-windows-x86_64.zip carries its static PHP build prefix\nfrom",
             "These parts of bin/ripht.exe are under the GNU Lesser General Public License;\neach one's exact source is released with this zip:",
-            "To relink bin/ripht.exe against a modified copy, build the PHP prefix from\n.github/windows-php/craft.windows-8.5.yml in ripht-0.3.0-beta.1-source.tar.gz",
+            "To relink bin/ripht.exe against a modified copy, build the PHP prefix from\nthe prefix job of .github/workflows/windows-php-prefix.yml (PHP 8.5) in ripht-0.3.0-beta.1-source.tar.gz",
         ] {
             assert!(text.contains(expected), "{expected:?} in {text}");
         }
