@@ -46,7 +46,7 @@ foreach ($line in Get-Content -LiteralPath (Join-Path $Dist 'SHA256SUMS')) {
     Assert-That ($actual -eq $sha) "SHA256SUMS matches $name"
 }
 
-$zip = @(Get-ChildItem -LiteralPath $Dist -Filter "ripht-*-php$Php-windows-x86_64.zip")
+$zip = @(Get-ChildItem -LiteralPath $Dist -Filter "ripht-*-php$Php-windows-x86_64.zip" | Where-Object { -not $_.Name.StartsWith('ripht-prefix-') })
 $prefixZip = @(Get-ChildItem -LiteralPath $Dist -Filter "ripht-prefix-*-php$Php-windows-x86_64.zip")
 if ($zip.Count -ne 1 -or $prefixZip.Count -ne 1) { throw "$Dist holds no single ripht and ripht-prefix zip for PHP $Php" }
 $name = [IO.Path]::GetFileNameWithoutExtension($zip[0].Name)
