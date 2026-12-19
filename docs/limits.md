@@ -10,7 +10,8 @@ Ripht is new. These are the things it doesn't do yet, and what to use meanwhile.
 | Reloading Rust code, `App::php_ini` or `ripht.toml`'s `[php.ini]` into running workers | restart the server; `SIGTERM` drains requests in flight first. a worker roll on `SIGHUP` re-reads what PHP reads when it starts ([Reloading workers](serving.md#reloading-workers)) |
 | App source inside the executable | ship the executable plus the app directory or an app bundle ([Shipping](shipping.md#app-bundles)) |
 | Deadlines that interrupt PHP mid-computation in your process | a server's request timeout stops and replaces the worker; in-process deadlines are checked when PHP writes output |
-| Windows | release builds target macOS and Linux; Windows awaits native release verification |
+| On Windows: serving, `ripht use` and the commands other than `ripht run` | serve from macOS or Linux; a Rust project on Windows links the release's `ripht-prefix-<v>-php<version>-windows-x86_64.zip` ([`ripht-php-sapi`](../crates/ripht-php-sapi/README.md#windows)) |
+| The `zip` extension in the Windows PHP 8.6 build: pecl/zip's Windows build refuses 8.6 | the Windows PHP 8.4 or 8.5 build |
 | The client's address and scheme behind a proxy | `REMOTE_ADDR` is the proxy's address and `HTTPS` is off; use your framework's trusted-proxy setting ([On a public server](migrating-from-nginx-fpm.md#on-a-public-server)) |
 | Type checking or lint output from the source index | run PHPStan or Mago; the index reports parse errors only |
 

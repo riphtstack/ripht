@@ -89,22 +89,29 @@ linker argument forms are rejected rather than passed through unvalidated.
 
 ### Windows
 
-Windows x86_64 (MSVC) is unproven in this release: proof on native Windows
-hardware is pending.
-
-The Windows prefix for PHP branch `<branch>` (8.4, 8.5 or 8.6) is the
-`windows-php-prefix-<branch>` artifact of the manually dispatched `Windows PHP
-prefix` workflow (`.github/workflows/windows-php-prefix.yml`). It holds
+Each release carries a Windows x86_64 (MSVC) prefix per PHP version,
+`ripht-prefix-<v>-php<version>-windows-x86_64.zip`. It holds
 `lib/php8embed.lib` (the embed SAPI, core and extensions as one static `/MT`
 library), the other `lib/*.lib`, the complete `include/php/` tree and the
-staged `lib/ripht-link-plan.json`; Windows never derives a plan.
+staged `lib/ripht-link-plan.json`; Windows never derives a plan. A build of an
+unreleased commit is the `windows-php-prefix-<branch>` artifact of the `Windows
+PHP prefix` workflow (`.github/workflows/windows-php-prefix.yml`).
 
-1. `gh run download <run-id> -n windows-php-prefix-<branch> -D <dir>`
-2. Set `RIPHT_PHP_SAPI_PREFIX` to `<dir>`, or place the prefix at
-   `~/.ripht/php` (`%USERPROFILE%\.ripht\php` when `HOME` is unset).
-3. Build for `x86_64-pc-windows-msvc` with `-C target-feature=+crt-static`.
-   The workspace `.cargo/config.toml` sets it; a `RUSTFLAGS` environment
-   variable replaces that setting, and the build refuses a dynamic-CRT target.
+1. Unzip the prefix and set `RIPHT_PHP_SAPI_PREFIX` to its folder, or place it
+   at `~/.ripht/php` (`%USERPROFILE%\.ripht\php` when `HOME` is unset).
+2. Build for `x86_64-pc-windows-msvc` with `-C target-feature=+crt-static`,
+   for example in your project's `.cargo/config.toml`:
+
+   ```toml
+   [target.x86_64-pc-windows-msvc]
+   rustflags = ["-C", "target-feature=+crt-static"]
+   ```
+
+   A `RUSTFLAGS` environment variable replaces that setting, and the build
+   refuses a dynamic-CRT target.
+
+Windows iconv is win-iconv, which converts through Windows' own functions:
+`ICONV_IMPL` reads `libiconv` and `ICONV_VERSION` reads `0.0`.
 
 ## Function tracing
 

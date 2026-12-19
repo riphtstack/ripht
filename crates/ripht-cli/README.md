@@ -18,11 +18,11 @@ Run under the name `php` (`ripht setup` links one), it takes php-cli's arguments
 
 `ripht run -S ADDR [-t ROOT] [ROUTER]` is php's development server on the Ripht host: it resolves requests as `php -S` does, runs `ROUTER` first when given, honors `PHP_CLI_SERVER_WORKERS`, and logs in php's format. `PHP_SAPI` is `cli`, not `cli-server`, and `-S` runs on macOS and Linux only.
 
-Release builds target macOS and Linux glibc, each on arm64 and x86_64; Windows awaits native release verification. Commands other than `ripht run` refuse other platforms with the `unsupported_platform` error.
+Release builds target macOS and Linux glibc, each on arm64 and x86_64, and Windows x86_64. On Windows, commands other than `ripht run` refuse with the `unsupported_platform` error.
 
 ## Install
 
-Release tarballs for each of those platforms hold `bin/ripht`, `bin/php -> ripht`, and the notices of everything linked into it.
+Release tarballs for macOS and Linux hold `bin/ripht`, `bin/php -> ripht`, and the notices of everything linked into it. The Windows zips hold `bin/ripht.exe` and the notices; `install.ps1` hard-links `php.exe` to it.
 
 `cargo install ripht-cli --version =0.4.0-beta.4` builds against a static PHP prefix you provide: set `RIPHT_PHP_SAPI_PREFIX` to it, as the [`ripht-php-sapi`](https://docs.rs/ripht-php-sapi) README describes.
 
