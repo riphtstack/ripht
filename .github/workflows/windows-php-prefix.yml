@@ -122,20 +122,24 @@ jobs:
         run: .\bin\spc.ps1 craft (Join-Path $env:GITHUB_WORKSPACE $env:CRAFT_FILE) --no-interaction
 
       # The Unix recipes pin each overridden source's sha256; Windows builds the same bytes.
+      # sources.json pins the Windows-only libraries.
       - name: Check the overridden sources
         shell: pwsh
         run: |
           $overrides = (Get-Content -Raw -LiteralPath $env:RECIPE_FILE | ConvertFrom-Json).source_overrides
+          foreach ($pin in (Get-Content -Raw -LiteralPath .github/windows-php/sources.json | ConvertFrom-Json).PSObject.Properties) {
+            $overrides | Add-Member -NotePropertyName $pin.Name -NotePropertyValue $pin.Value
+          }
           $sources = @(Select-String -LiteralPath $env:CRAFT_FILE -Pattern '^\s+-\s+"([a-z0-9-]+):(https://[^"]+)"')
           if ($sources.Count -eq 0) { throw "$env:CRAFT_FILE names no custom-url sources" }
           foreach ($source in $sources) {
             $name = $source.Matches[0].Groups[1].Value
             $url = $source.Matches[0].Groups[2].Value
             $pin = $overrides.$name
-            if (-not $pin -or $pin.location -ne $url) { throw "$name`: $url is not the location $env:RECIPE_FILE pins" }
+            if (-not $pin -or $pin.location -ne $url) { throw "$name`: $url is not the location $env:RECIPE_FILE or sources.json pins" }
             $file = Join-Path 'spc\downloads' ([IO.Path]::GetFileName($url))
             $sha = (Get-FileHash -Algorithm SHA256 -LiteralPath $file).Hash.ToLowerInvariant()
-            if ($sha -ne $pin.sha256) { throw "$name`: $file has sha256 $sha; $env:RECIPE_FILE pins $($pin.sha256)" }
+            if ($sha -ne $pin.sha256) { throw "$name`: $file has sha256 $sha; the pin is $($pin.sha256)" }
             Write-Host "ok: $name $sha"
           }
 

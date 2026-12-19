@@ -64,6 +64,9 @@ download-options:
     - "php-src:https://www.php.net/distributions/php-8.6.1.tar.gz"
     - "ext-igbinary:https://github.com/igbinary/igbinary/archive/2b1f5d62e3037b07c2a46499ac32091cdb41fb40.tar.gz"
     - "ext-redis:https://github.com/phpredis/phpredis/archive/234d1e7cda01f6bc79be36c9b7dabedc26358597.tar.gz"
+    # static-php-cli fetches these from a branch; .github/windows-php/sources.json pins them.
+    - "libffi-win:https://github.com/static-php/libffi-win/archive/de5cdfa07678e4039ffc55cea24be80c9137a96b.tar.gz"
+    - "libiconv-win:https://github.com/static-php/libiconv-win/archive/822b5aaf1ce02cab8d3c4589a22c02d408c9c519.tar.gz"
 
 craft-options:
   # The workflow runs `doctor --auto-fix` as its own step first.

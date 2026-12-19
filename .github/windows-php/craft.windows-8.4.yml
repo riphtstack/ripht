@@ -62,6 +62,9 @@ download-options:
   # The sources recipe.*-8.4.json names in source_overrides.
   custom-url:
     - "php-src:https://www.php.net/distributions/php-8.4.29.tar.gz"
+    # static-php-cli fetches these from a branch; .github/windows-php/sources.json pins them.
+    - "libffi-win:https://github.com/static-php/libffi-win/archive/de5cdfa07678e4039ffc55cea24be80c9137a96b.tar.gz"
+    - "libiconv-win:https://github.com/static-php/libiconv-win/archive/822b5aaf1ce02cab8d3c4589a22c02d408c9c519.tar.gz"
 
 craft-options:
   # The workflow runs `doctor --auto-fix` as its own step first.
