@@ -1,0 +1,14 @@
+# win-iconv, a public-domain iconv over the Win32 conversion functions, under the
+# package name ext-iconv and libxml2 depend on on Windows. static-php-cli's own
+# libiconv-win is GNU libiconv, an LGPL library a release does not link.
+libiconv-win:
+  type: library
+  artifact:
+    source:
+      type: url
+      url: 'https://github.com/win-iconv/win-iconv/archive/70a279dcfe6318bbe63e019e33b3230b55c19762.tar.gz'
+    metadata:
+      license-files: [readme.txt]
+      license: LicenseRef-Public-Domain
+  static-libs@windows:
+    - libiconv_a.lib

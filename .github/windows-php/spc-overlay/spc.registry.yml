@@ -1,6 +1,6 @@
-name: ripht-windows-libxml2
+name: ripht-windows-iconv
 package:
   config:
-    - pkg/libxml2.yml
+    - pkg/libiconv-win.yml
   classes:
-    Ripht\SpcWindowsOverlay\libxml2: src/libxml2.php
+    Ripht\SpcWindowsOverlay\libiconv_win: src/libiconv_win.php

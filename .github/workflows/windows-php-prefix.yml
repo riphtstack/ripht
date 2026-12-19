@@ -99,17 +99,17 @@ jobs:
         run: .\bin\spc.ps1 doctor --auto-fix --no-interaction
 
       # A registry static-php-cli cannot read is only a warning, so the overlaid package is read back.
-      - name: Check that static-php-cli takes libxml2 from the overlay
+      - name: Check that static-php-cli takes libiconv-win from the overlay
         shell: pwsh
         working-directory: spc
         run: |
-          $output = (php bin/spc dev:info libxml2 --json --no-interaction --no-ansi | Out-String)
+          $output = (php bin/spc dev:info libiconv-win --json --no-interaction --no-ansi | Out-String)
           if ($LASTEXITCODE -ne 0) { Write-Host $output; exit $LASTEXITCODE }
           $start = $output.IndexOf('{')
           if ($start -lt 0) { Write-Host $output; throw 'static-php-cli dev:info printed no JSON' }
           $info = $output.Substring($start) | ConvertFrom-Json
-          if ($info.registry -ne 'ripht-windows-libxml2' -or @($info.package.'depends@windows') -contains 'libiconv-win') {
-            throw 'static-php-cli does not take libxml2 from .github/windows-php/spc-overlay'
+          if ($info.registry -ne 'ripht-windows-iconv' -or $info.package.artifact.metadata.license -ne 'LicenseRef-Public-Domain') {
+            throw 'static-php-cli does not take libiconv-win from .github/windows-php/spc-overlay'
           }
 
       - name: Read the crafted extension list
@@ -140,7 +140,7 @@ jobs:
       - name: Refuse GNU libiconv in the build
         shell: pwsh
         run: |
-          if (Test-Path -LiteralPath spc\buildroot\lib\libiconv_a.lib) { throw 'static-php-cli built libiconv-win, an LGPL library' }
+          if (-not (Test-Path -LiteralPath spc\buildroot\include\win_iconv.h)) { throw 'static-php-cli built GNU libiconv as libiconv-win' }
 
       # The Unix recipes pin each overridden source's sha256; Windows builds the same bytes.
       # .github/windows-sources.json pins the Windows-only libraries.

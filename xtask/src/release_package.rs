@@ -23,6 +23,8 @@ const REPOSITORY: &str = "https://github.com/riphtstack/ripht";
 /// Licenses accepted for the PHP prefix's libraries, as static-php-cli names
 /// them. No LGPL library is among them: the LGPL code a release carries is
 /// php-src's own, released with its source.
+/// `LicenseRef-Public-Domain` is win-iconv's, as `.github/windows-php/spc-overlay`
+/// names it.
 const ACCEPTED_LICENSES: &[&str] = &[
     "0BSD",
     "Apache-2.0",
@@ -31,6 +33,7 @@ const ACCEPTED_LICENSES: &[&str] = &[
     "FTL",
     "ICU",
     "IJG",
+    "LicenseRef-Public-Domain",
     "MIT",
     "OpenSSL",
     "PHP-3.01",

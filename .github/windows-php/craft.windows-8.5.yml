@@ -13,8 +13,6 @@
 #   stays off (PHP's Windows configure runs --disable-all, so an unlisted
 #   extension is not built).
 # - pcntl, posix: static-php-cli limits them to Linux and Darwin.
-# - iconv: static-php-cli's Windows iconv is GNU libiconv, an LGPL library;
-#   spc-overlay builds libxml2 without it.
 # Zend OPcache is compiled into PHP 8.5 itself and is not listed.
 php-version: "8.5.14"
 
@@ -29,6 +27,7 @@ extensions:
   - fileinfo
   - filter
   - gd
+  - iconv
   - igbinary
   - mbstring
   - mysqli
@@ -63,8 +62,10 @@ download-options:
   # The sources recipe.*-8.5.json names in source_overrides.
   custom-url:
     - "php-src:https://www.php.net/distributions/php-8.5.14.tar.gz"
-    # static-php-cli fetches libffi-win from a branch; .github/windows-sources.json pins it.
+    # static-php-cli fetches libffi-win from a branch, and spc-overlay replaces libiconv-win
+    # with win-iconv; .github/windows-sources.json pins both.
     - "libffi-win:https://github.com/static-php/libffi-win/archive/de5cdfa07678e4039ffc55cea24be80c9137a96b.tar.gz"
+    - "libiconv-win:https://github.com/win-iconv/win-iconv/archive/70a279dcfe6318bbe63e019e33b3230b55c19762.tar.gz"
 
 craft-options:
   # The workflow runs `doctor --auto-fix` as its own step first.
