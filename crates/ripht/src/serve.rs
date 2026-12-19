@@ -982,6 +982,7 @@ where
         let resolver = ServeResolver::new(application.root(), &resolver_config)
             .map_err(ServeError::resolver)?;
         let fingerprint = fingerprint::render(&linked_natives);
+        let checking = std::time::Instant::now();
         let mut commands = worker_commands(
             &application,
             &runtime,
@@ -989,6 +990,14 @@ where
             &fingerprint,
             function_tracing,
         )?;
+        tracing::info!(
+            target: "ripht::worker",
+            event = "worker.commands_checked",
+            workers = commands.len(),
+            duration_ms = u64::try_from(checking.elapsed().as_millis()).unwrap_or(u64::MAX),
+            "checked the PHP build for {} worker(s)",
+            commands.len()
+        );
 
         if app_server {
             commands = commands

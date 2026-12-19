@@ -1,5 +1,13 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+- The host logs `worker.template_ready` (pid, epoch, `duration_ms`) when a
+  worker template completes its handshake, and `worker.ready` (slot, pid,
+  `duration_ms`) as each initial worker joins the pool. Replacement workers
+  stay quiet.
+
 ## [0.4.0-beta.4] - 2026-12-18
 
 ### Added

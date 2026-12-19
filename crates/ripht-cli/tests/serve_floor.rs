@@ -764,6 +764,90 @@ fn serve_runs_an_unpacked_bundle_after_the_source_is_removed() {
     server.stop();
 }
 
+/// Each startup step logs one line, in order, so a stalled start shows which
+/// step it is in.
+#[test]
+fn serve_logs_each_startup_step_in_order() {
+    let fixture = Fixture::new();
+    let mut server = Server::spawn(&fixture, &["--workers", "2", "--log-level", "info"]);
+    let deadline = Instant::now() + READY_BOUND;
+    let mut steps = Vec::new();
+
+    while steps
+        .last()
+        .is_none_or(|step: &Value| step["event"] != "server.ready")
+    {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let line = server
+            .stderr
+            .recv_timeout(remaining)
+            .unwrap_or_else(|_| panic!("ripht serve reported no listener; steps: {steps:?}"));
+        let event = serde_json::from_str::<Value>(&line).unwrap_or(Value::Null);
+        if event["event"]
+            .as_str()
+            .is_some_and(|name| name.starts_with("server.") || name.starts_with("worker."))
+        {
+            steps.push(event);
+        }
+    }
+    server.address = steps.last().unwrap()["address"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let names = steps
+        .iter()
+        .map(|step| step["event"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        names,
+        [
+            "server.build_checked",
+            "server.composer_checked",
+            "server.starting",
+            "worker.commands_checked",
+            "worker.template_ready",
+            "worker.ready",
+            "worker.ready",
+            "server.ready",
+        ],
+        "{steps:?}"
+    );
+    assert_eq!(steps[0]["php_version"], PHP_VERSION);
+    assert_eq!(steps[1]["status"], "passed");
+    assert_eq!(steps[3]["workers"], 2);
+    assert_eq!(steps[4]["epoch"], 0);
+
+    let elapsed = steps
+        .iter()
+        .filter(|step| step["event"].as_str().unwrap().starts_with("server."))
+        .map(|step| step["elapsed_ms"].as_u64().expect("elapsed_ms"))
+        .collect::<Vec<_>>();
+    assert!(elapsed.is_sorted(), "{elapsed:?}");
+    for step in &steps[3..7] {
+        assert!(step["duration_ms"].is_u64(), "{step}");
+    }
+
+    let workers = &steps[5..7];
+    let slots = workers
+        .iter()
+        .map(|worker| worker["slot"].as_u64().unwrap())
+        .collect::<Vec<_>>();
+    let pids = workers
+        .iter()
+        .map(|worker| worker["pid"].as_u64().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(slots, [0, 1]);
+    let template = steps[4]["pid"].as_u64().expect("template pid");
+    assert!(pids[0] > 0 && pids[1] > 0 && pids[0] != pids[1], "{pids:?}");
+    assert!(
+        template > 0 && !pids.contains(&template),
+        "{template} {pids:?}"
+    );
+
+    server.stop();
+}
+
 /// A request's floor native answers through a `ripht` worker, a repeated std
 /// stream ask returns the request's one handle, the handle it opened is closed
 /// before the next request, which is handed a fresh one, and a request's

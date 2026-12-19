@@ -101,7 +101,8 @@ pub fn isolated_command(program: impl AsRef<OsStr>, home: &Path) -> Command {
         .env("RIPHT_HOME", home)
         .env_remove("RIPHT_PHP_BUILD")
         .env_remove("RIPHT_RUNTIME_STORE")
-        .env_remove("RIPHT_LEASE_FD");
+        .env_remove("RIPHT_LEASE_FD")
+        .env_remove("RIPHT_TEST_EXEC_WORKERS");
     command
 }
 

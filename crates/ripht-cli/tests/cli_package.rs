@@ -701,7 +701,11 @@ fn serve_json_redacts_external_composer_diagnostics() {
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!stderr.contains("secret-composer-value"));
-    let event: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+    let event = stderr
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find(|event| event["event"] == "server.error")
+        .unwrap_or_else(|| panic!("no server.error event: {stderr}"));
     assert_eq!(event["event"], "server.error");
     assert_eq!(event["error_code"], "serve_failed");
     assert_eq!(event["reason_code"], "composer_exit_nonzero");
@@ -786,7 +790,12 @@ fn serve_rejects_a_missing_lock_before_binding() {
         .unwrap();
     assert!(!json_output.status.success());
     assert!(json_output.stdout.is_empty());
-    let event: serde_json::Value = serde_json::from_slice(&json_output.stderr).unwrap();
+    let stderr = String::from_utf8_lossy(&json_output.stderr);
+    let event = stderr
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find(|event| event["event"] == "server.error")
+        .unwrap_or_else(|| panic!("no server.error event: {stderr}"));
     assert_eq!(event["event"], "server.error");
     assert_eq!(event["error_code"], "serve_failed");
     assert_eq!(event["reason_code"], "composer_lock_missing");

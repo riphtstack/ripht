@@ -1,5 +1,13 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+- `ripht serve` logs each startup step as it finishes: `server.build_checked`
+  (with the PHP version) and `server.composer_checked` (with its status), and
+  `server.starting` and `server.ready` now carry `elapsed_ms`, the time since
+  serve began.
+
 ## [0.4.0-beta.4] - 2026-12-18
 
 ### Added

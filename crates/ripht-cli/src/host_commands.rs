@@ -709,6 +709,7 @@ fn run_serve(
     extensions: &RegisteredExtensions,
     worker: Option<&Worker>,
 ) -> Result<Option<SignalStop>, Box<Problem>> {
+    let started = Instant::now();
     let app = args
         .app
         .canonicalize()
@@ -723,10 +724,26 @@ fn run_serve(
             &runtime_store_path(&config).map_err(|error| Box::new(home_problem(&error)))?,
         ),
     }?;
+    tracing::info!(
+        target: "ripht::server",
+        event = "server.build_checked",
+        php_version = bundle.metadata().php_version(),
+        elapsed_ms = elapsed_millis(started.elapsed()),
+        "checked PHP build {}",
+        bundle.metadata().php_version()
+    );
     let composer = composer::check(&app, &bundle, args.composer_bin.as_deref(), args.dev);
     if !composer.is_satisfied() {
         return Err(Box::new(composer_problem(&composer, &app, false)));
     }
+    tracing::info!(
+        target: "ripht::server",
+        event = "server.composer_checked",
+        status = composer.summary(),
+        elapsed_ms = elapsed_millis(started.elapsed()),
+        "Composer check: {}",
+        composer.summary()
+    );
 
     let resolver_config =
         application_resolver_config(config.public_root(), config.front_controller())?;
@@ -795,6 +812,7 @@ fn run_serve(
             target: "ripht::server",
             event = "server.starting",
             workers = workers.get(),
+            elapsed_ms = elapsed_millis(started.elapsed()),
             "ripht starting {} worker(s)",
             workers.get()
         );
@@ -834,6 +852,7 @@ fn run_serve(
             event = "server.ready",
             address = %local_address,
             workers = workers.get(),
+            elapsed_ms = elapsed_millis(started.elapsed()),
             "ripht listening on {local_address}"
         );
         let completion = server.wait();

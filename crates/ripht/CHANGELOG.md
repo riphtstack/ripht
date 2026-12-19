@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+- A bundled PHP server start logs `worker.commands_checked` (workers,
+  `duration_ms`) once it has checked the PHP build for every worker command.
+
 ### Changed
 
 - An uncaught fatal error in a web request (`app.get(...).send()` or a

@@ -193,8 +193,10 @@ impl TemplateProcess {
                 Ok(())
             });
         }
+        let spawned = std::time::Instant::now();
         let mut child = process.spawn()?;
         drop(process);
+        let pid = child.id();
 
         host.set_nonblocking(true)?;
         let (mut events, mut writer) = tokio::net::UnixStream::from_std(host)?.into_split();
@@ -227,6 +229,14 @@ impl TemplateProcess {
             Arc::clone(&state),
             Arc::clone(losses),
         ));
+        tracing::info!(
+            target: "ripht::worker",
+            event = "worker.template_ready",
+            pid,
+            epoch,
+            duration_ms = u64::try_from(spawned.elapsed().as_millis()).unwrap_or(u64::MAX),
+            "worker template ready"
+        );
 
         Ok(Arc::new(Self {
             commands,

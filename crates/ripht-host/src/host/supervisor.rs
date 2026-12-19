@@ -588,6 +588,7 @@ where
     ) -> Result<BTreeMap<u32, ChildWorker>, Box<BootstrapFailure>> {
         let mut children = BTreeMap::new();
         for (slot_id, command) in &self.commands {
+            let spawning = tokio::time::Instant::now();
             match ChildWorker::spawn_until(
                 command,
                 *slot_id,
@@ -607,6 +608,15 @@ where
                             failed: None,
                         }));
                     }
+                    tracing::info!(
+                        target: "ripht::worker",
+                        event = "worker.ready",
+                        slot = slot_id,
+                        pid = child.identity().pid().get(),
+                        duration_ms =
+                            u64::try_from(spawning.elapsed().as_millis()).unwrap_or(u64::MAX),
+                        "worker {slot_id} ready"
+                    );
                     children.insert(*slot_id, child);
                 }
                 Err(failure) => {
