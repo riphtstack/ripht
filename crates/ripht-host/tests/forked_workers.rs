@@ -290,7 +290,10 @@ fn worker(validate_timestamps: bool) -> Outcome {
         if let Some(path) = std::env::var_os(SLOW_WHILE_ENV).map(PathBuf::from)
             && path.exists()
         {
-            std::fs::write(path.with_extension("pid"), std::process::id().to_string())?;
+            // Renamed into place so the test never reads a half-written pid.
+            let partial = path.with_extension("pid.tmp");
+            std::fs::write(&partial, std::process::id().to_string())?;
+            std::fs::rename(&partial, path.with_extension("pid"))?;
             while path.exists() {
                 std::thread::sleep(Duration::from_millis(5));
             }
