@@ -96,9 +96,9 @@ impl End {
     fn expected(self) -> (u16, &'static str, [usize; 3]) {
         match self {
             Self::Normal | Self::Exit => (200, "held", [1, 1, 1]),
-            Self::Exception => (200, "Uncaught RuntimeException", [1, 1, 1]),
-            Self::Redeclare => (200, "Cannot redeclare", [1, 0, 1]),
-            Self::Memory => (200, "Allowed memory size", [1, 0, 1]),
+            Self::Exception => (500, "Uncaught RuntimeException", [1, 1, 1]),
+            Self::Redeclare => (500, "Cannot redeclare", [1, 0, 1]),
+            Self::Memory => (500, "Allowed memory size", [1, 0, 1]),
             Self::Disconnect => (200, "order 1\n\n", [1, 1, 1]),
             Self::Deadline => (504, "", [1, 0, 0]),
         }
