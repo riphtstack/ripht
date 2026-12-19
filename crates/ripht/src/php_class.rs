@@ -226,6 +226,7 @@ fn method_name(name: &str) -> Result<String, PhpFunctionError> {
 }
 
 impl NativeClass {
+    #[cfg(feature = "serve")]
     pub(crate) fn name(&self) -> &str {
         &self.name
     }

@@ -14,6 +14,13 @@ use std::time::{Duration, Instant};
 
 /// The process environment was left unchanged.
 #[derive(Debug)]
+#[cfg_attr(
+    windows,
+    expect(
+        dead_code,
+        reason = "Windows serializes environment access, so it never refuses"
+    )
+)]
 pub(crate) enum OtherThreads {
     /// This many threads ran.
     Running(usize),

@@ -26,15 +26,16 @@ use ripht_php_sapi::native::PhpValue;
 pub const PROTOCOL_VERSION: i64 = 1;
 
 #[derive(Debug)]
+#[cfg_attr(not(unix), derive(Default))]
 pub(crate) struct ProtocolClock {
     #[cfg(unix)]
     base: Instant,
 }
 
+#[cfg(unix)]
 impl Default for ProtocolClock {
     fn default() -> Self {
         Self {
-            #[cfg(unix)]
             base: Instant::now(),
         }
     }
