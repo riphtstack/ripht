@@ -63,7 +63,7 @@ download-options:
   # The sources recipe.*-8.5.json names in source_overrides.
   custom-url:
     - "php-src:https://www.php.net/distributions/php-8.5.14.tar.gz"
-    # static-php-cli fetches libffi-win from a branch; .github/windows-php/sources.json pins it.
+    # static-php-cli fetches libffi-win from a branch; .github/windows-sources.json pins it.
     - "libffi-win:https://github.com/static-php/libffi-win/archive/de5cdfa07678e4039ffc55cea24be80c9137a96b.tar.gz"
 
 craft-options:

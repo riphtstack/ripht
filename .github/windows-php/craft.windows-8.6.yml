@@ -65,7 +65,7 @@ download-options:
     - "php-src:https://www.php.net/distributions/php-8.6.1.tar.gz"
     - "ext-igbinary:https://github.com/igbinary/igbinary/archive/2b1f5d62e3037b07c2a46499ac32091cdb41fb40.tar.gz"
     - "ext-redis:https://github.com/phpredis/phpredis/archive/234d1e7cda01f6bc79be36c9b7dabedc26358597.tar.gz"
-    # static-php-cli fetches libffi-win from a branch; .github/windows-php/sources.json pins it.
+    # static-php-cli fetches libffi-win from a branch; .github/windows-sources.json pins it.
     - "libffi-win:https://github.com/static-php/libffi-win/archive/de5cdfa07678e4039ffc55cea24be80c9137a96b.tar.gz"
 
 craft-options:

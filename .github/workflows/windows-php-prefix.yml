@@ -143,12 +143,12 @@ jobs:
           if (Test-Path -LiteralPath spc\buildroot\lib\libiconv_a.lib) { throw 'static-php-cli built libiconv-win, an LGPL library' }
 
       # The Unix recipes pin each overridden source's sha256; Windows builds the same bytes.
-      # sources.json pins the Windows-only libraries.
+      # .github/windows-sources.json pins the Windows-only libraries.
       - name: Check the overridden sources
         shell: pwsh
         run: |
           $overrides = (Get-Content -Raw -LiteralPath $env:RECIPE_FILE | ConvertFrom-Json).source_overrides
-          foreach ($pin in (Get-Content -Raw -LiteralPath .github/windows-php/sources.json | ConvertFrom-Json).PSObject.Properties) {
+          foreach ($pin in (Get-Content -Raw -LiteralPath .github/windows-sources.json | ConvertFrom-Json).PSObject.Properties) {
             $overrides | Add-Member -NotePropertyName $pin.Name -NotePropertyValue $pin.Value
           }
           $sources = @(Select-String -LiteralPath $env:CRAFT_FILE -Pattern '^\s+-\s+"([a-z0-9-]+):(https://[^"]+)"')
@@ -157,7 +157,7 @@ jobs:
             $name = $source.Matches[0].Groups[1].Value
             $url = $source.Matches[0].Groups[2].Value
             $pin = $overrides.$name
-            if (-not $pin -or $pin.location -ne $url) { throw "$name`: $url is not the location $env:RECIPE_FILE or sources.json pins" }
+            if (-not $pin -or $pin.location -ne $url) { throw "$name`: $url is not the location $env:RECIPE_FILE or windows-sources.json pins" }
             $file = Join-Path 'spc\downloads' ([IO.Path]::GetFileName($url))
             $sha = (Get-FileHash -Algorithm SHA256 -LiteralPath $file).Hash.ToLowerInvariant()
             if ($sha -ne $pin.sha256) { throw "$name`: $file has sha256 $sha; the pin is $($pin.sha256)" }
