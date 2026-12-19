@@ -213,6 +213,41 @@ jobs:
           $packages = @('php', 'php-embed') + ($env:EXTENSIONS -split ',' | ForEach-Object { "ext-$_" })
           .\bin\spc.ps1 dump-license --for-packages ($packages -join ',') --without-suggests --dump-dir (Join-Path $env:RUNNER_TEMP 'windows-php-prefix\licenses') --no-interaction
 
+      # A release NOTICE needs php-src's bundled licenses, the source of every LGPL part and
+      # each source's sha256, which the Unix prefixes carry as licenses/php-src+<path>,
+      # sources/ and the build lock.
+      - name: Stage php-src licenses, sources and the build lock
+        shell: pwsh
+        run: |
+          $prefix = Join-Path $env:RUNNER_TEMP 'windows-php-prefix'
+          $phpSrc = (Get-Item -LiteralPath spc\source\php-src).FullName
+          Get-ChildItem -LiteralPath $phpSrc -Recurse -File |
+            Where-Object { ($_.Name -like 'LICEN[CS]E*' -or $_.Name -like 'COPYING*' -or $_.Name -ceq 'NOTICE') -and $_.FullName -notmatch '\\tests\\' } |
+            Sort-Object FullName |
+            ForEach-Object {
+              $relative = $_.FullName.Substring($phpSrc.Length + 1) -replace '\\', '+'
+              Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $prefix "licenses\php-src+$relative")
+            }
+          $cache = Get-Content -Raw -LiteralPath spc\downloads\.cache.json | ConvertFrom-Json
+          $summary = Get-Content -Raw -LiteralPath (Join-Path $prefix 'licenses\SUMMARY.json') | ConvertFrom-Json
+          $artifacts = foreach ($name in $summary.artifacts.PSObject.Properties.Name) {
+            $source = $cache.$name.source
+            if (-not $source) { throw "static-php-cli recorded no source for $name" }
+            if ($source.filename) {
+              $sha = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path spc\downloads $source.filename)).Hash.ToLowerInvariant()
+              [ordered]@{ name = $name; file = $source.filename; sha256 = $sha }
+            } else {
+              [ordered]@{ name = $name; git = $source.dirname; revision = $source.hash }
+            }
+          }
+          $php = $cache.'php-src'.source.filename
+          if (-not $php) { throw 'static-php-cli recorded no php-src archive' }
+          New-Item -ItemType Directory -Path (Join-Path $prefix 'sources') | Out-Null
+          Copy-Item -LiteralPath (Join-Path spc\downloads $php) -Destination (Join-Path $prefix 'sources')
+          [ordered]@{ artifacts = @($artifacts) } | ConvertTo-Json -Depth 4 |
+            Set-Content -LiteralPath (Join-Path $prefix 'ripht\build-lock.json') -Encoding utf8NoBOM
+          Get-Content -LiteralPath (Join-Path $prefix 'ripht\build-lock.json')
+
       - name: Upload the prefix
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
