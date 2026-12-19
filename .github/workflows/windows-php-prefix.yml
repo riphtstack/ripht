@@ -30,6 +30,8 @@ jobs:
     env:
       CRAFT_FILE: .github/windows-php/craft.windows-${{ matrix.php }}.yml
       RECIPE_FILE: .github/php-prefix/recipe.linux-glibc-x86_64-${{ matrix.php }}.json
+      # static-php-cli reads its registry list at startup.
+      SPC_REGISTRIES: ${{ github.workspace }}\.github\windows-php\spc-overlay\spc.registry.yml
     steps:
       - name: Check out source
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -96,6 +98,17 @@ jobs:
         working-directory: spc
         run: .\bin\spc.ps1 doctor --auto-fix --no-interaction
 
+      # A registry static-php-cli cannot read is only a warning, so the overlaid package is read back.
+      - name: Check that static-php-cli takes libxml2 from the overlay
+        shell: pwsh
+        working-directory: spc
+        run: |
+          $info = & .\bin\spc.ps1 dev:info libxml2 --json --no-interaction | Out-String | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($info.registry -ne 'ripht-windows-libxml2' -or @($info.package.'depends@windows') -contains 'libiconv-win') {
+            throw 'static-php-cli does not take libxml2 from .github/windows-php/spc-overlay'
+          }
+
       - name: Read the crafted extension list
         id: craft
         shell: pwsh
@@ -120,6 +133,11 @@ jobs:
         shell: pwsh
         working-directory: spc
         run: .\bin\spc.ps1 craft (Join-Path $env:GITHUB_WORKSPACE $env:CRAFT_FILE) --no-interaction
+
+      - name: Refuse GNU libiconv in the build
+        shell: pwsh
+        run: |
+          if (Test-Path -LiteralPath spc\buildroot\lib\libiconv_a.lib) { throw 'static-php-cli built libiconv-win, an LGPL library' }
 
       # The Unix recipes pin each overridden source's sha256; Windows builds the same bytes.
       # sources.json pins the Windows-only libraries.

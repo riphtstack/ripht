@@ -1,0 +1,6 @@
+name: ripht-windows-libxml2
+package:
+  config:
+    - pkg/libxml2.yml
+  classes:
+    Ripht\SpcWindowsOverlay\libxml2: src/libxml2.php

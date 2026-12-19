@@ -2,9 +2,5 @@
   "libffi-win": {
     "location": "https://github.com/static-php/libffi-win/archive/de5cdfa07678e4039ffc55cea24be80c9137a96b.tar.gz",
     "sha256": "fc8e343b10ebe1bb2c45ee5ce960d0cef15360270302a7958605aa758e03890e"
-  },
-  "libiconv-win": {
-    "location": "https://github.com/static-php/libiconv-win/archive/822b5aaf1ce02cab8d3c4589a22c02d408c9c519.tar.gz",
-    "sha256": "b805c26ecb85e4b1d828878e656ea385c58eb2db8a1f789f6d3388d6cd4cec69"
   }
 }
