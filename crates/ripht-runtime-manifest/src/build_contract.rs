@@ -144,14 +144,16 @@ pub const WINDOWS_EMBED_LIBRARY: &str = "lib/php8embed.lib";
 
 /// Headers a Windows prefix must ship beyond [`REQUIRED_PHP_HEADERS`].
 ///
-/// The PHP headers themselves include these on `PHP_WIN32`, and an spc install
-/// tree omits some of them, so a prefix missing one is refused here rather
-/// than failing as a C compile error.
-pub const WINDOWS_REQUIRED_PHP_HEADERS: [&str; 4] = [
+/// The PHP headers themselves include these on `PHP_WIN32`, except
+/// `sapi/cli/cli.h`, which `csrc/ripht_cli.c` includes. An spc install tree
+/// omits some of them, so a prefix missing one is refused here rather than
+/// failing as a C compile error.
+pub const WINDOWS_REQUIRED_PHP_HEADERS: [&str; 5] = [
     "main/php_version.h",
     "win32/ioutil.h",
     "main/streams/php_stream_context.h",
     "ext/standard/info.h",
+    "sapi/cli/cli.h",
 ];
 
 /// Configuration headers a Windows prefix may carry, in the order they are read.
