@@ -1,5 +1,14 @@
 # Changelog
 
+## [Unreleased]
+
+### Changed
+
+- An uncaught fatal error in a web request (`app.get(...).send()` or a
+  served request) changes an unsent `200` response to `500` with
+  `display_errors` on or off. An explicitly selected non-200 status or
+  a status already sent stays in place.
+
 ## [0.4.0-beta.4] - 2026-12-18
 
 ### Added

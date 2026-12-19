@@ -878,6 +878,33 @@ void ripht_sapi_register_cli_file_handles(void) {
     ripht_register_stream_constant(stream_err, "STDERR", sizeof("STDERR") - 1);
 }
 
+static bool ripht_web_request;
+static void (*ripht_previous_error_cb)(int, zend_string *, uint32_t, zend_string *);
+
+static void ripht_fatal_response_status(
+    int type, zend_string *filename, uint32_t line, zend_string *message
+) {
+    /* PHP can send the displayed fatal before updating the status itself. */
+    if ((type & E_FATAL_ERRORS) != 0 && ripht_web_request
+        && SG(server_context) != NULL && !SG(headers_sent)
+        && SG(sapi_headers).http_response_code == 200) {
+        sapi_header_op(SAPI_HEADER_SET_STATUS, (void *)(intptr_t)500);
+    }
+
+    ripht_previous_error_cb(type, filename, line, message);
+}
+
+void ripht_install_fatal_response_status(void) {
+    ripht_previous_error_cb = zend_error_cb;
+    zend_error_cb = ripht_fatal_response_status;
+}
+
+void ripht_restore_fatal_response_status(void) {
+    if (zend_error_cb == ripht_fatal_response_status) {
+        zend_error_cb = ripht_previous_error_cb;
+    }
+}
+
 void ripht_cli_shell_writes_for_request(int cli);
 
 /* Sets up how the next request registers `$argv` and `$_SERVER`, before it
@@ -888,6 +915,7 @@ void ripht_cli_shell_writes_for_request(int cli);
  * a SAPI-supplied argv is registered either way. A CLI request's output also
  * passes php-cli's shell write hooks. */
 void ripht_sapi_prepare_request_globals(int cli) {
+    ripht_web_request = cli == 0;
     ripht_cli_shell_writes_for_request(cli);
     zend_auto_global *server = zend_hash_str_find_ptr(CG(auto_globals), "_SERVER", sizeof("_SERVER") - 1);
     if (server != NULL) {

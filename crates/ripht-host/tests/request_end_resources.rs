@@ -377,10 +377,10 @@ async fn cycle_once(
 fn assert_hold_ended(end: &str, status: u16, body: &[u8]) {
     let body = String::from_utf8_lossy(body);
     let (expected_status, expected_body) = match end {
-        "exception" => (200, "Uncaught RuntimeException"),
-        "fatal" => (200, "Call to undefined function"),
-        "redeclare" => (200, "Cannot redeclare function"),
-        "memory" => (200, "Allowed memory size"),
+        "exception" => (500, "Uncaught RuntimeException"),
+        "fatal" => (500, "Call to undefined function"),
+        "redeclare" => (500, "Cannot redeclare function"),
+        "memory" => (500, "Allowed memory size"),
         "deadline" => (504, ""),
         "cancel" => (502, ""),
         _ => (200, "held"),

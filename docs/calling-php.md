@@ -44,11 +44,11 @@ fn main() -> ripht::Result<()> {
 ```
 
 ```text
-status 200, errors true
+status 500, errors true
 PHP Fatal error:  Uncaught TypeError: greet(): Argument #1 ($name) must be of type string, array given, called in …
 ```
 
-`name[]=Rust` makes `$_GET['name']` an array, and `greet()` declares a string. The status stays 200, and the fatal error is in `errors()`. In a test, `response.has_errors()` catches errors, and `response.messages().any(|message| message.is_warning_or_worse())` catches warnings too.
+`name[]=Rust` makes `$_GET['name']` an array, and `greet()` declares a string. The status is `500`, and the fatal error is in `errors()`. An uncaught fatal changes an unsent `200` to `500` with `display_errors` on or off. If PHP has already sent headers, or the script set another status, that status stays. In a test, `response.has_errors()` catches errors, and `response.messages().any(|message| message.is_warning_or_worse())` catches warnings too.
 
 ## Run a console script
 

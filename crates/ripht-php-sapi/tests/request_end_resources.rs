@@ -183,6 +183,9 @@ fn assert_hold_ended(end: &str, report: &ExecutionReport) {
                 .contains(error))),
         "{context}"
     );
+    if error.is_some() {
+        assert_eq!(report.status_code, 500, "{context}");
+    }
     assert_eq!(report.abort_reason, abort_reason, "{context}");
     assert_eq!(report.finalized_early, end == "finish", "{context}");
 }

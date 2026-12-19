@@ -29,6 +29,17 @@ fn main() -> Result<(), Box<dyn Error>> {
         root.join("public/index.php"),
         r#"<?php
         if (isset($_GET['fatal'])) {
+            if ($_GET['fatal'] !== '1') {
+                ini_set('display_errors', '1');
+            }
+            if ($_GET['fatal'] === 'not_found') {
+                http_response_code(404);
+            }
+            if ($_GET['fatal'] === 'sent') {
+                http_response_code(201);
+                echo 'sent';
+                flush();
+            }
             undefined_function_here();
         }
         if (isset($_GET['drain'])) {
@@ -116,17 +127,28 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let address = unused_address()?;
     let mut child = spawn(project.path(), address, "async")?;
-    assert!(response(address, &mut child.0)?.ends_with(expected));
-    let mut fatal = String::new();
-    request(address, &mut child.0, "/?fatal=1")?.read_to_string(&mut fatal)?;
-    assert!(
-        fatal.starts_with("HTTP/1.1 500") || fatal.starts_with("HTTP/1.0 500"),
-        "{fatal}"
-    );
-    assert!(
-        !fatal.contains("undefined_function_here"),
-        "php.ini display_errors=0 was overridden: {fatal}"
-    );
+    let healthy = response(address, &mut child.0)?;
+    assert!(healthy.ends_with(expected));
+    for (case, status, displayed) in [
+        ("1", 500, false),
+        ("display", 500, true),
+        ("not_found", 404, true),
+        ("sent", 201, true),
+    ] {
+        let mut fatal = String::new();
+        request(address, &mut child.0, &format!("/?fatal={case}"))?.read_to_string(&mut fatal)?;
+        assert!(
+            fatal.starts_with(&format!("HTTP/1.1 {status} "))
+                || fatal.starts_with(&format!("HTTP/1.0 {status} ")),
+            "{case}: {fatal}"
+        );
+        assert_eq!(
+            fatal.contains("undefined_function_here"),
+            displayed,
+            "{fatal}"
+        );
+        assert_eq!(response(address, &mut child.0)?, healthy);
+    }
     let logged = fs::read_to_string(&error_log)?;
     assert!(logged.contains("undefined_function_here"), "{logged}");
     assert_eq!(
@@ -249,7 +271,11 @@ fn child_main(args: &[String]) -> Result<(), Box<dyn Error>> {
             return Ok(());
         }
     }
-    let mut builder = app.serve(args[2].as_str()).workers(1).max_requests(1);
+    let max_requests = if args[4] == "async" { 20 } else { 1 };
+    let mut builder = app
+        .serve(args[2].as_str())
+        .workers(1)
+        .max_requests(max_requests);
     if args[4] == "stdout" {
         // Only an executed worker's protocol stream is the stdout `main`
         // writes to; a forked worker's is a pipe the host hands it later.

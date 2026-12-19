@@ -140,3 +140,164 @@ fn a_second_load_config_replaces_the_first() {
     let app = app.load_config().unwrap();
     assert_eq!(app.config().unwrap().public_root(), Path::new("web"));
 }
+
+#[test]
+fn web_fatals_change_only_unsent_200_responses() {
+    let project = tempfile::tempdir().unwrap();
+    fs::write(project.path().join("composer.json"), "{}").unwrap();
+    fs::create_dir(project.path().join("public")).unwrap();
+    fs::create_dir(project.path().join("bin")).unwrap();
+    fs::write(
+        project.path().join("public/index.php"),
+        r#"<?php
+        switch ($_GET['case'] ?? '') {
+            case 'throw':
+                throw new RuntimeException('fatal exception');
+            case 'buffered':
+                ob_start();
+                echo 'buffered';
+                break;
+            case 'explicit_200':
+                header('HTTP/1.1 200 OK');
+                break;
+            case 'not_found':
+                http_response_code(404);
+                break;
+            case 'sent':
+                http_response_code(201);
+                echo 'sent';
+                flush();
+                break;
+            case 'finished':
+                http_response_code(201);
+                echo 'finished';
+                fastcgi_finish_request();
+                break;
+            case 'warning_then_fatal':
+                trigger_error('displayed warning', E_USER_WARNING);
+                break;
+            case 'warning':
+                trigger_error('warning only', E_USER_WARNING);
+                return;
+            case 'handled':
+                set_error_handler(static fn () => true);
+                trigger_error('handled user error', E_USER_ERROR);
+                echo 'ok';
+                return;
+            case 'caught':
+                try {
+                    throw new RuntimeException('caught exception');
+                } catch (RuntimeException) {
+                    echo 'ok';
+                }
+                return;
+            case 'exit':
+                exit(255);
+            case 'ok':
+                echo 'ok';
+                return;
+        }
+        undefined_function_here();
+        "#,
+    )
+    .unwrap();
+    fs::write(
+        project.path().join("public/invalid.php"),
+        "<?php $broken = ;",
+    )
+    .unwrap();
+    fs::write(
+        project.path().join("bin/console"),
+        "<?php http_response_code(200); undefined_function_here();",
+    )
+    .unwrap();
+
+    let app = App::discover(project.path()).unwrap();
+    for (case, status, displayed, message) in [
+        ("throw", 500, true, "fatal exception"),
+        ("throw", 500, false, "fatal exception"),
+        ("buffered", 500, true, "undefined_function_here"),
+        ("explicit_200", 500, true, "undefined_function_here"),
+        ("not_found", 404, true, "undefined_function_here"),
+        ("not_found", 404, false, "undefined_function_here"),
+        ("sent", 201, true, "undefined_function_here"),
+        ("finished", 201, true, "undefined_function_here"),
+        ("warning_then_fatal", 200, true, "undefined_function_here"),
+    ] {
+        let response = app
+            .get(format!("/?case={case}"))
+            .ini("display_errors", if displayed { "1" } else { "0" })
+            .ini("log_errors", "1")
+            .send()
+            .unwrap();
+        assert_eq!(response.status(), status, "{case}: {}", response.text());
+        assert_eq!(response.exit_status(), 255, "{case}");
+        assert_eq!(
+            response.text().contains(message),
+            displayed && case != "finished",
+            "{case}"
+        );
+        if case == "finished" {
+            assert_eq!(response.text(), "finished");
+        }
+        if case == "buffered" {
+            assert!(response.text().starts_with("buffered"));
+        }
+        if case == "warning_then_fatal" {
+            assert!(response.text().contains("displayed warning"));
+        }
+        assert!(
+            response
+                .errors()
+                .any(|error| error.message.contains(message)),
+            "{case}: {:?}",
+            response.errors().collect::<Vec<_>>()
+        );
+    }
+
+    let silent = app
+        .get("/?case=throw")
+        .ini("display_errors", "0")
+        .ini("log_errors", "0")
+        .send()
+        .unwrap();
+    assert_eq!(silent.status(), 500);
+    assert_eq!(silent.exit_status(), 255);
+    assert!(silent.text().is_empty());
+    assert!(!silent.has_errors());
+
+    for (case, exit_status) in [
+        ("warning", 0),
+        ("handled", 0),
+        ("caught", 0),
+        ("exit", 255),
+        ("ok", 0),
+    ] {
+        let response = app.get(format!("/?case={case}")).send().unwrap();
+        assert_eq!(response.status(), 200, "{case}");
+        assert_eq!(response.exit_status(), exit_status, "{case}");
+        assert!(!response.has_errors(), "{case}");
+    }
+    let cli = app.command([] as [&str; 0]).output().unwrap();
+    assert_eq!(cli.status(), 200);
+    assert_eq!(cli.exit_status(), 255);
+    assert!(
+        cli.errors()
+            .any(|error| error.message.contains("undefined_function_here"))
+    );
+    assert_eq!(app.get("/?case=ok").send().unwrap().text(), "ok");
+
+    fs::write(
+        project.path().join("ripht.toml"),
+        "[app]\nfront_controller = 'public/invalid.php'\n",
+    )
+    .unwrap();
+    let invalid = app.load_config().unwrap().get("/").send().unwrap();
+    assert_eq!(invalid.status(), 500);
+    assert_eq!(invalid.exit_status(), 255);
+    assert!(
+        invalid
+            .errors()
+            .any(|error| error.message.contains("syntax error"))
+    );
+}

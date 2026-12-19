@@ -40,6 +40,8 @@
 
 void ripht_cli_register_request_constants(void);
 void ripht_sapi_publish_php_binary(void);
+void ripht_install_fatal_response_status(void);
+void ripht_restore_fatal_response_status(void);
 
 /* Classes the host configured before startup (`native::configure_classes`
  * and owned classes). Internal classes may only be registered while modules
@@ -345,6 +347,7 @@ static PHP_MINIT_FUNCTION(ripht) {
     (void) module_number;
     ripht_minit_calls += 1;
     ripht_sapi_publish_php_binary();
+    ripht_install_fatal_response_status();
 #if PHP_VERSION_ID < 80500
     ripht_wrap_opcache_startup();
 #endif
@@ -394,6 +397,7 @@ static PHP_MSHUTDOWN_FUNCTION(ripht) {
      * error paths: a startup failure after `php_module_startup` succeeds runs
      * `php_module_shutdown`, not a teardown that assumes startup failed. */
     ripht_tracer_mshutdown();
+    ripht_restore_fatal_response_status();
     return SUCCESS;
 }
 
