@@ -30,8 +30,9 @@ jobs:
     env:
       CRAFT_FILE: .github/windows-php/craft.windows-${{ matrix.php }}.yml
       RECIPE_FILE: .github/php-prefix/recipe.linux-glibc-x86_64-${{ matrix.php }}.json
-      # static-php-cli reads its registry list at startup.
-      SPC_REGISTRIES: ${{ github.workspace }}\.github\windows-php\spc-overlay\spc.registry.yml
+      # static-php-cli reads its registry list at startup and splits it on ':', which a
+      # drive letter would break; every spc step runs in spc\, so the path is relative to it.
+      SPC_REGISTRIES: ..\.github\windows-php\spc-overlay\spc.registry.yml
     steps:
       - name: Check out source
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
