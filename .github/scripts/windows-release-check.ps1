@@ -5,8 +5,9 @@ Installs a Windows release from its packaged files and checks what it ships.
     -Php         the PHP version the zips must carry
     -Installer   scripts/install.ps1, run for PHP 8.5 (the branch it installs)
 
-PHP 8.5 is installed by install.ps1 from -Dist; the other branches are unzipped the same
-way install.ps1 lays them out. Then:
+PHP 8.5 is installed by install.ps1 from -Dist twice: with pwsh -File, and the way its
+users run it, `irm | iex` in Windows PowerShell 5.1 with a relative RIPHT_HOME. The other
+branches are unzipped the same way install.ps1 lays them out. Then:
 
     php -v, PHP_VERSION      the banner and constant name -Php
     php.exe                  a hard link to the release's ripht.exe
@@ -15,6 +16,8 @@ way install.ps1 lays them out. Then:
     ripht run -r             runs PHP
     NOTICE                   names ripht.exe and the prefix zip
     the prefix zip           holds php8embed.lib, the headers and the link plan
+    iconv                    UTF-8 to ISO-8859-1 and back, and an ISO-8859-1 document
+                             through DOM (libxml2's iconv)
     smoke.ps1                modules, JIT compiled and off, stdout bytes, system DLLs only
 #>
 [CmdletBinding()]
@@ -40,10 +43,14 @@ function Invoke-Program([string] $Path, [string[]] $Arguments) {
 }
 
 $Dist = (Resolve-Path -LiteralPath $Dist).Path
-foreach ($line in Get-Content -LiteralPath (Join-Path $Dist 'SHA256SUMS')) {
+$summed = foreach ($line in Get-Content -LiteralPath (Join-Path $Dist 'SHA256SUMS')) {
     $sha, $name = $line -split '  ', 2
     $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $Dist $name)).Hash.ToLowerInvariant()
     Assert-That ($actual -eq $sha) "SHA256SUMS matches $name"
+    $name
+}
+foreach ($file in Get-ChildItem -LiteralPath $Dist -File | Where-Object Name -ne 'SHA256SUMS') {
+    Assert-That (@($summed) -contains $file.Name) "SHA256SUMS lists $($file.Name)"
 }
 
 $zip = @(Get-ChildItem -LiteralPath $Dist -Filter "ripht-*-php$Php-windows-x86_64.zip" | Where-Object { -not $_.Name.StartsWith('ripht-prefix-') })
@@ -60,6 +67,13 @@ if ($Php.StartsWith('8.5.')) {
     $env:RIPHT_INSTALL_FROM = $Dist
     & pwsh -NoProfile -File $tagged
     Assert-That ($LASTEXITCODE -eq 0) 'install.ps1 installs from the release files'
+
+    Push-Location -LiteralPath $env:RUNNER_TEMP
+    $env:RIPHT_HOME = "ripht-home-5-$Php"
+    & powershell.exe -NoProfile -Command "Get-Content -Raw -LiteralPath '$tagged' | Invoke-Expression"
+    Assert-That ($LASTEXITCODE -eq 0) 'Windows PowerShell 5.1 installs through Invoke-Expression'
+    Assert-That (Test-Path -LiteralPath (Join-Path $env:RUNNER_TEMP "ripht-home-5-$Php\bin\php.exe") -PathType Leaf) 'a relative RIPHT_HOME installs under the shell location'
+    Pop-Location
     Remove-Item Env:RIPHT_INSTALL_FROM, Env:RIPHT_HOME
 } else {
     $releases = Join-Path $riphtHome 'releases'
@@ -90,6 +104,17 @@ Assert-That ($run.Code -eq 3 -and $run.Text -ceq 'alpha,beta') "a script file se
 $binary = (Invoke-Program $phpExe @('-r', 'echo PHP_BINARY;')).Text
 $again = Invoke-Program $binary @('-r', 'echo PHP_VERSION;')
 Assert-That ($again.Text -ceq $Php) "PHP_BINARY ($binary) runs PHP $Php"
+
+$iconvScript = Join-Path $env:RUNNER_TEMP "iconv-$Php.php"
+Set-Content -LiteralPath $iconvScript -Encoding utf8NoBOM -Value @'
+<?php
+$latin1 = iconv('UTF-8', 'ISO-8859-1', "caf\u{e9}");
+$document = new DOMDocument();
+$document->loadXML("<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?><a>caf\xe9</a>");
+echo bin2hex($latin1), ' ', bin2hex(iconv('ISO-8859-1', 'UTF-8', $latin1)), ' ', bin2hex($document->documentElement->textContent);
+'@
+$iconv = Invoke-Program $phpExe @($iconvScript)
+Assert-That ($iconv.Text -ceq '636166e9 636166c3a9 636166c3a9') "iconv converts UTF-8 and ISO-8859-1 both ways, and DOM reads ISO-8859-1 (got '$($iconv.Text)')"
 
 $riphtRun = Invoke-Program $riphtExe @('run', '-r', 'echo PHP_VERSION;')
 Assert-That ($riphtRun.Text -ceq $Php) 'ripht run -r runs PHP'
