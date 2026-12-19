@@ -2,6 +2,7 @@ name: Native Windows terminal proof
 
 on:
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read

@@ -295,7 +295,10 @@ fn exited_now(child: &mut Child) -> io::Result<bool> {
 /// Kills the query's process group while the unreaped child still holds its
 /// id, then kills and reaps the child. Once `reaped`, the id may name another
 /// group, so the group is left alone.
-fn end(child: &mut Child, reaped: bool) -> io::Result<ExitStatus> {
+fn end(
+    child: &mut Child,
+    #[cfg_attr(not(unix), expect(unused_variables))] reaped: bool,
+) -> io::Result<ExitStatus> {
     #[cfg(unix)]
     if !reaped && let Ok(group) = libc::pid_t::try_from(child.id()) {
         // SAFETY: `killpg` takes the id of the group this query created, which
