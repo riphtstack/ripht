@@ -77,13 +77,10 @@ pub enum ServePlan {
     Forbidden(String),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 /// An opaque, valid-by-construction static representation selection.
 pub struct StaticPlan {
-    path: StrictPath<PublicRoot>,
-    public_dir: Arc<Dir>,
-    relative_path: PathBuf,
-    symlinks: SymlinkPolicy,
+    source: StaticSource,
     mime: String,
     encoding: Option<&'static str>,
     range_enabled: bool,
@@ -91,17 +88,53 @@ pub struct StaticPlan {
     vary_accept_encoding: bool,
 }
 
+/// Where a static plan's file opens from.
+#[derive(Debug, Clone)]
+pub(crate) enum StaticSource {
+    /// Inside the public-root capability, by its path relative to the root.
+    PublicRoot {
+        path: StrictPath<PublicRoot>,
+        public_dir: Arc<Dir>,
+        relative_path: PathBuf,
+        symlinks: SymlinkPolicy,
+    },
+    /// The development server's path under the root, which a link may lead
+    /// out of.
+    Linked(PathBuf),
+}
+
+impl PartialEq for StaticSource {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::PublicRoot {
+                    path,
+                    relative_path,
+                    symlinks,
+                    ..
+                },
+                Self::PublicRoot {
+                    path: other_path,
+                    relative_path: other_relative_path,
+                    symlinks: other_symlinks,
+                    ..
+                },
+            ) => {
+                path == other_path
+                    && relative_path == other_relative_path
+                    && symlinks == other_symlinks
+            }
+            (Self::Linked(path), Self::Linked(other)) => path == other,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for StaticSource {}
+
 impl StaticPlan {
-    pub(crate) fn public_dir(&self) -> Arc<Dir> {
-        Arc::clone(&self.public_dir)
-    }
-
-    pub(crate) fn relative_path(&self) -> &Path {
-        &self.relative_path
-    }
-
-    pub(crate) fn symlinks(&self) -> SymlinkPolicy {
-        self.symlinks
+    pub(crate) fn source(&self) -> &StaticSource {
+        &self.source
     }
 
     pub(crate) fn mime(&self) -> &str {
@@ -125,26 +158,11 @@ impl StaticPlan {
     }
 }
 
-impl PartialEq for StaticPlan {
-    fn eq(&self, other: &Self) -> bool {
-        self.path == other.path
-            && self.relative_path == other.relative_path
-            && self.symlinks == other.symlinks
-            && self.mime == other.mime
-            && self.encoding == other.encoding
-            && self.range_enabled == other.range_enabled
-            && self.conditional_enabled == other.conditional_enabled
-            && self.vary_accept_encoding == other.vary_accept_encoding
-    }
-}
-
-impl Eq for StaticPlan {}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 /// Filesystem and request variables for one PHP execution.
 pub struct PhpPlan {
-    /// Validated script path inside the public root.
-    pub script_filename: StrictPath<PublicRoot>,
+    /// Validated script path.
+    pub script_filename: ScriptPath,
     /// URI-style script name exposed to PHP.
     pub script_name: String,
     /// Trailing path information following the script name.
@@ -166,6 +184,55 @@ pub struct DevelopmentPlan {
     pub router: Option<RouterPlan>,
     /// `SERVER_NAME`, when the server names one.
     pub server_name: Option<String>,
+    /// The script may be reached through a link that leads out of the public
+    /// root: [`SymlinkPolicy::Allow`].
+    pub links_leave_root: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+/// A PHP script's validated path: inside the public root, or for the
+/// development server under [`SymlinkPolicy::Allow`], under the root as
+/// written and reached through any link it holds.
+pub struct ScriptPath(Located);
+
+impl ScriptPath {
+    /// The script's path.
+    pub fn as_path(&self) -> &Path {
+        self.0.as_path()
+    }
+}
+
+impl From<StrictPath<PublicRoot>> for ScriptPath {
+    fn from(path: StrictPath<PublicRoot>) -> Self {
+        Self(Located::PublicRoot(path))
+    }
+}
+
+/// A path the resolver found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Located {
+    /// Boundary-checked inside the public root.
+    PublicRoot(StrictPath<PublicRoot>),
+    /// The public root joined with the request's segments; a link on the way
+    /// may lead out of the root.
+    Linked(PathBuf),
+}
+
+impl Located {
+    fn as_path(&self) -> &Path {
+        match self {
+            Self::PublicRoot(path) => Path::new(path.interop_path()),
+            Self::Linked(path) => path,
+        }
+    }
+
+    fn is_file(&self) -> bool {
+        self.as_path().is_file()
+    }
+
+    fn is_dir(&self) -> bool {
+        self.as_path().is_dir()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -460,11 +527,13 @@ impl ServeResolver {
         // php's server normalizes the path itself and lets the router see
         // every request.
         if let Resolution::DevelopmentServer { router, .. } = &self.resolution {
-            return self.resolve_development(
-                router.as_deref(),
-                &parse_development_uri(&request.uri),
-                request,
-            );
+            let request_path = parse_development_uri(&request.uri);
+            if request_path.decoded_path.contains('\0') {
+                return ServePlan::BadRequest(
+                    "request URI path must not contain a NUL byte".to_string(),
+                );
+            }
+            return self.resolve_development(router.as_deref(), &request_path, request);
         }
         let request_path = match parse_request_uri(&request.uri) {
             Ok(path) => path,
@@ -502,12 +571,7 @@ impl ServeResolver {
         let segments = &request_path.segments;
         let mut target = None;
         for length in (0..=segments.len()).rev() {
-            let mut relative = segments_to_relative(&segments[..length]);
-            if length == 0 {
-                relative.push(".");
-            }
-            // php stats each prefix; one it cannot reach reads as missing.
-            if let Ok(Some(path)) = self.strict_existing(&relative)
+            if let Some(path) = self.development_path(&segments[..length])
                 && (path.is_file() || path.is_dir())
             {
                 target = Some((path, length));
@@ -517,18 +581,19 @@ impl ServeResolver {
 
         let found = target.and_then(|(path, length)| {
             let mut script_segments = segments[..length].to_vec();
-            if path.is_dir() {
-                let (index, path) = ["index.php", "index.html"].into_iter().find_map(|index| {
-                    path.strict_join(index)
-                        .ok()
-                        .filter(|path| path.is_file())
-                        .map(|path| (index, path))
-                })?;
-                script_segments.push(index.to_string());
-                Some((path, script_segments, length))
-            } else {
-                Some((path, script_segments, length))
+            if !path.is_dir() {
+                return Some((path, script_segments, length));
             }
+            for index in ["index.php", "index.html"] {
+                script_segments.push(index.to_string());
+                if let Some(path) = self.development_path(&script_segments)
+                    && path.is_file()
+                {
+                    return Some((path, script_segments, length));
+                }
+                script_segments.pop();
+            }
+            None
         });
 
         let Some((path, script_segments, length)) = found else {
@@ -536,7 +601,7 @@ impl ServeResolver {
                 return ServePlan::NotFound;
             };
             return ServePlan::PhpScriptFile(self.development_php_plan(
-                self.public_root_path(),
+                Located::PublicRoot(self.public_root_path()),
                 format!("/{}", segments.join("/")),
                 String::new(),
                 request_path,
@@ -610,9 +675,32 @@ impl ServeResolver {
             .expect("the public root resolves inside itself")
     }
 
+    /// The development server's candidate for `segments`, as php stats the
+    /// root joined with the path. Under [`SymlinkPolicy::Allow`] a link is
+    /// followed wherever it leads; otherwise the path stays inside the root,
+    /// and [`SymlinkPolicy::Deny`] refuses any link. A segment that is not one
+    /// file name, such as a Windows drive, fails as php's stat of it would.
+    fn development_path(&self, segments: &[String]) -> Option<Located> {
+        if !segments.iter().all(|segment| is_file_name(segment)) {
+            return None;
+        }
+        if self.symlinks == SymlinkPolicy::Allow {
+            let mut path = boundary_path_buf(&self.public_root);
+            path.extend(segments);
+            return Some(Located::Linked(path));
+        }
+        let relative = segments_to_relative(segments);
+        if self.symlinks == SymlinkPolicy::Deny && self.has_symlink_component(&relative) {
+            return None;
+        }
+        strict_public_path(&self.public_root, &relative)
+            .ok()
+            .map(Located::PublicRoot)
+    }
+
     fn development_php_plan(
         &self,
-        script: StrictPath<PublicRoot>,
+        script: Located,
         script_name: String,
         path_info: String,
         request_path: &RequestPath,
@@ -626,18 +714,15 @@ impl ServeResolver {
             development: Some(DevelopmentPlan {
                 router,
                 server_name,
+                links_leave_root: self.symlinks == SymlinkPolicy::Allow,
             }),
-            ..self.php_plan(script, script_name, path_info, request_path)
+            ..self.php_plan(ScriptPath(script), script_name, path_info, request_path)
         }
     }
 
     /// A file served as php's development server serves one: php's MIME
     /// table, `charset=UTF-8` on text, and no ranges, validators or encodings.
-    fn development_static_plan(
-        &self,
-        path: StrictPath<PublicRoot>,
-        segments: &[String],
-    ) -> StaticPlan {
+    fn development_static_plan(&self, path: Located, segments: &[String]) -> StaticPlan {
         let extension = segments
             .last()
             .and_then(|name| Path::new(name).extension())
@@ -650,11 +735,17 @@ impl ServeResolver {
                 mime.to_string()
             }
         });
+        let source = match path {
+            Located::PublicRoot(path) => StaticSource::PublicRoot {
+                path,
+                public_dir: Arc::clone(&self.public_dir),
+                relative_path: segments_to_relative(segments),
+                symlinks: self.symlinks,
+            },
+            Located::Linked(path) => StaticSource::Linked(path),
+        };
         StaticPlan {
-            path,
-            public_dir: Arc::clone(&self.public_dir),
-            relative_path: segments_to_relative(segments),
-            symlinks: self.symlinks,
+            source,
             mime,
             encoding: None,
             range_enabled: false,
@@ -693,7 +784,7 @@ impl ServeResolver {
                 }
                 TryFileCandidate::Entry => {
                     return ServePlan::PhpFrontController(self.php_plan(
-                        entry.script.clone(),
+                        entry.script.clone().into(),
                         entry.script_name.clone(),
                         "",
                         request_path,
@@ -709,7 +800,7 @@ impl ServeResolver {
                         match self.strict_existing(&relative) {
                             Ok(Some(script)) if script.is_file() => {
                                 return ServePlan::PhpFrontController(self.php_plan(
-                                    script,
+                                    script.into(),
                                     format!("/{}", segments.join("/")),
                                     "",
                                     request_path,
@@ -728,7 +819,7 @@ impl ServeResolver {
         }
 
         ServePlan::PhpFrontController(self.php_plan(
-            entry.script.clone(),
+            entry.script.clone().into(),
             entry.script_name.clone(),
             "",
             request_path,
@@ -770,7 +861,7 @@ impl ServeResolver {
             };
 
             return ServePlan::PhpScriptFile(self.php_plan(
-                script,
+                script.into(),
                 format!("/{}", script_segments.join("/")),
                 path_info,
                 request_path,
@@ -871,7 +962,7 @@ impl ServeResolver {
             .is_some_and(|segment| segment.ends_with(".php"))
         {
             return ServePlan::PhpScriptFile(self.php_plan(
-                path,
+                path.into(),
                 format!("/{}", segments.join("/")),
                 "",
                 request_path,
@@ -888,10 +979,12 @@ impl ServeResolver {
         };
 
         ServePlan::StaticFile(StaticPlan {
-            path: selected_path,
-            public_dir: Arc::clone(&self.public_dir),
-            relative_path,
-            symlinks: self.symlinks,
+            source: StaticSource::PublicRoot {
+                path: selected_path,
+                public_dir: Arc::clone(&self.public_dir),
+                relative_path,
+                symlinks: self.symlinks,
+            },
             mime: mime_guess::from_path(segments_to_relative(segments))
                 .first_or_octet_stream()
                 .essence_str()
@@ -973,7 +1066,7 @@ impl ServeResolver {
 
     fn php_plan(
         &self,
-        script: StrictPath<PublicRoot>,
+        script: ScriptPath,
         script_name: String,
         path_info: impl Into<String>,
         request_path: &RequestPath,
@@ -1257,6 +1350,16 @@ fn validate_decoded_path(path: &str) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+/// Whether `segment` is exactly one file name on this platform. Windows drops a
+/// trailing dot or space when it opens a file, so `index.php.` would open
+/// `index.php` as a static file.
+fn is_file_name(segment: &str) -> bool {
+    let mut components = Path::new(segment).components();
+    !(cfg!(windows) && segment.ends_with(['.', ' ']))
+        && matches!(components.next(), Some(Component::Normal(_)))
+        && components.next().is_none()
 }
 
 fn is_windows_drive_segment(segment: &str) -> bool {
@@ -1546,6 +1649,7 @@ mod tests {
                 Some(DevelopmentPlan {
                     router: None,
                     server_name: None,
+                    links_leave_root: false,
                 }),
                 "{uri}"
             );
@@ -1617,6 +1721,184 @@ mod tests {
         assert_eq!(router.declined, RouterDecline::NotFound);
     }
 
+    /// A development server whose root holds no index, with `public/storage`
+    /// linked to `storage/app/public`, `public/secret.txt` linked to a file
+    /// outside the root, and `public/docs/index.php` linked to a script
+    /// outside it.
+    fn linked_development(symlinks: SymlinkPolicy) -> (TempDir, PathBuf, ServeResolver) {
+        let temp = TempDir::new().expect("tempdir");
+        let public = temp.path().join("public");
+        let storage = temp.path().join("storage/app/public");
+        fs::create_dir_all(public.join("docs")).expect("docs");
+        fs::create_dir_all(&storage).expect("storage");
+        fs::write(storage.join("app.css"), "body{}").expect("css");
+        fs::write(storage.join("run.php"), "<?php").expect("script");
+        fs::write(temp.path().join("outside-secret.txt"), "secret").expect("outside");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink("../storage/app/public", public.join("storage")).expect("storage link");
+            symlink("../outside-secret.txt", public.join("secret.txt")).expect("file link");
+            symlink(
+                "../../storage/app/public/run.php",
+                public.join("docs/index.php"),
+            )
+            .expect("index link");
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::{symlink_dir, symlink_file};
+            symlink_dir("../storage/app/public", public.join("storage")).expect("storage link");
+            symlink_file("../outside-secret.txt", public.join("secret.txt")).expect("file link");
+            symlink_file(
+                "../../storage/app/public/run.php",
+                public.join("docs/index.php"),
+            )
+            .expect("index link");
+        }
+
+        let config = ResolverConfig {
+            mode: ServeMode::DevelopmentServer,
+            symlinks,
+            ..ResolverConfig::default()
+        };
+        let resolver = ServeResolver::new(temp.path(), &config).expect("resolver");
+        let public = public.canonicalize().expect("canonical public root");
+        (temp, public, resolver)
+    }
+
+    fn static_path(plan: &StaticPlan) -> PathBuf {
+        match &plan.source {
+            StaticSource::PublicRoot { path, .. } => strict_path_buf(path),
+            StaticSource::Linked(path) => path.clone(),
+        }
+    }
+
+    #[test]
+    fn the_development_server_follows_a_link_out_of_the_root_as_php_s_does() {
+        let (_temp, public, resolver) = linked_development(SymlinkPolicy::Allow);
+
+        for (uri, path) in [
+            ("/storage/app.css", "storage/app.css"),
+            ("/secret.txt", "secret.txt"),
+        ] {
+            let ServePlan::StaticFile(plan) = resolver.resolve(&ServeRequest::get(uri)) else {
+                panic!("expected a static file for {uri}");
+            };
+            assert_eq!(static_path(&plan), public.join(path), "{uri}");
+        }
+
+        for (uri, path, script_name) in [
+            ("/storage/run.php", "storage/run.php", "/storage/run.php"),
+            ("/docs/", "docs/index.php", "/docs/index.php"),
+        ] {
+            let plan = php(resolver.resolve(&ServeRequest::get(uri)));
+            assert_eq!(plan.script_filename.as_path(), public.join(path), "{uri}");
+            assert_eq!(plan.script_name, script_name, "{uri}");
+            assert!(plan.development.unwrap().links_leave_root, "{uri}");
+        }
+
+        // php's `normalize_vpath` keeps `..` inside the root.
+        for uri in [
+            "/../outside-secret.txt",
+            "/%2e%2e/outside-secret.txt",
+            "/storage/../../outside-secret.txt",
+        ] {
+            assert_eq!(
+                resolver.resolve(&ServeRequest::get(uri)),
+                ServePlan::NotFound,
+                "{uri}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_development_server_keeps_links_inside_the_root_unless_links_are_allowed() {
+        for symlinks in [SymlinkPolicy::DenyEscape, SymlinkPolicy::Deny] {
+            let (_temp, _public, resolver) = linked_development(symlinks);
+            for uri in [
+                "/storage/app.css",
+                "/storage/run.php",
+                "/secret.txt",
+                "/docs/",
+            ] {
+                assert_eq!(
+                    resolver.resolve(&ServeRequest::get(uri)),
+                    ServePlan::NotFound,
+                    "{symlinks:?} {uri}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn deny_refuses_a_link_inside_the_root_in_development_mode() {
+        let (temp, _public, resolver) = linked_development(SymlinkPolicy::Deny);
+        fs::write(temp.path().join("public/docs/index.html"), "<h1>docs</h1>").expect("index");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("docs", temp.path().join("public/inside")).expect("link");
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_dir("docs", temp.path().join("public/inside")).expect("link");
+
+        // The linked `index.php` is passed over for the plain `index.html`.
+        let ServePlan::StaticFile(plan) = resolver.resolve(&ServeRequest::get("/docs/")) else {
+            panic!("expected the plain index");
+        };
+        assert!(static_path(&plan).ends_with("docs/index.html"));
+        assert_eq!(
+            resolver.resolve(&ServeRequest::get("/inside/index.html")),
+            ServePlan::NotFound
+        );
+    }
+
+    #[test]
+    fn a_development_path_holding_a_nul_byte_is_a_bad_request() {
+        let (_temp, _public, resolver) = linked_development(SymlinkPolicy::Allow);
+
+        for uri in ["/storage/run.php/%00", "/%00/storage/run.php"] {
+            assert!(
+                matches!(
+                    resolver.resolve(&ServeRequest::get(uri)),
+                    ServePlan::BadRequest(_)
+                ),
+                "{uri}"
+            );
+        }
+    }
+
+    /// Windows drops a trailing dot or space when it opens a file.
+    #[cfg(windows)]
+    #[test]
+    fn a_trailing_dot_or_space_is_not_a_development_path() {
+        let (_temp, _public, resolver) = linked_development(SymlinkPolicy::Allow);
+
+        for uri in ["/storage/run.php.", "/storage/run.php%20"] {
+            assert_eq!(
+                resolver.resolve(&ServeRequest::get(uri)),
+                ServePlan::NotFound,
+                "{uri}"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_drive_segment_is_not_a_development_path() {
+        let (_temp, _public, resolver) = linked_development(SymlinkPolicy::Allow);
+        let current = std::env::current_dir().expect("current directory");
+        let Some(Component::Prefix(drive)) = current.components().next() else {
+            panic!("no drive in {}", current.display());
+        };
+        let drive = drive.as_os_str().to_str().expect("drive");
+        // Joined onto the root, `C:` would start a path relative to the
+        // current directory on that drive, where the crate's manifest is.
+        assert_eq!(
+            resolver.resolve(&ServeRequest::get(format!("/{drive}/Cargo.toml"))),
+            ServePlan::NotFound
+        );
+    }
+
     #[test]
     fn a_missing_development_router_is_refused() {
         let temp = TempDir::new().expect("tempdir");
@@ -1654,7 +1936,7 @@ mod tests {
             panic!("expected static file");
         };
 
-        assert!(strict_path_buf(&plan.path).ends_with("public/assets/app.css"));
+        assert!(static_path(&plan).ends_with("public/assets/app.css"));
         assert_eq!(plan.mime, "text/css");
         assert_eq!(plan.encoding, None);
         assert!(plan.range_enabled);
@@ -1672,7 +1954,7 @@ mod tests {
             panic!("expected static file");
         };
 
-        assert!(strict_path_buf(&plan.path).ends_with("public/assets/app.css.br"));
+        assert!(static_path(&plan).ends_with("public/assets/app.css.br"));
         assert_eq!(plan.mime, "text/css");
         assert_eq!(plan.encoding, Some("br"));
     }
@@ -1688,7 +1970,7 @@ mod tests {
                 panic!("expected {coding} representation");
             };
 
-            assert!(strict_path_buf(&plan.path).ends_with(format!("assets/app.css.{suffix}")));
+            assert!(static_path(&plan).ends_with(format!("assets/app.css.{suffix}")));
             assert_eq!(plan.encoding, Some(coding));
         }
     }
@@ -1796,7 +2078,7 @@ mod tests {
             panic!("expected directory index static file");
         };
 
-        assert!(strict_path_buf(&plan.path).ends_with("public/docs/index.html"));
+        assert!(static_path(&plan).ends_with("public/docs/index.html"));
         assert_eq!(plan.mime, "text/html");
     }
 
@@ -1809,7 +2091,7 @@ mod tests {
             panic!("expected encoded slash directory index");
         };
 
-        assert!(strict_path_buf(&plan.path).ends_with("public/docs/index.html"));
+        assert!(static_path(&plan).ends_with("public/docs/index.html"));
     }
 
     #[test]
@@ -1822,7 +2104,7 @@ mod tests {
             panic!("expected front controller");
         };
 
-        assert!(strict_path_buf(&plan.script_filename).ends_with("public/index.php"));
+        assert!(plan.script_filename.as_path().ends_with("public/index.php"));
         assert_eq!(plan.script_name, "/index.php");
         assert_eq!(plan.path_info, "");
         assert!(boundary_path_buf(&plan.document_root).ends_with("public"));
@@ -1850,7 +2132,7 @@ mod tests {
             panic!("expected custom front controller");
         };
 
-        assert!(strict_path_buf(&plan.script_filename).ends_with("public/front.php"));
+        assert!(plan.script_filename.as_path().ends_with("public/front.php"));
         assert_eq!(plan.script_name, "/front.php");
     }
 
@@ -1880,7 +2162,7 @@ mod tests {
             panic!("expected front controller");
         };
 
-        assert!(strict_path_buf(&plan.script_filename).ends_with("public/index.php"));
+        assert!(plan.script_filename.as_path().ends_with("public/index.php"));
         assert_eq!(plan.request_uri, "/missing?x=1");
         assert_eq!(plan.query_string, "x=1");
     }
@@ -1896,7 +2178,11 @@ mod tests {
             panic!("expected script file");
         };
 
-        assert!(strict_path_buf(&plan.script_filename).ends_with("public/foo/bar.php"));
+        assert!(
+            plan.script_filename
+                .as_path()
+                .ends_with("public/foo/bar.php")
+        );
         assert_eq!(plan.script_name, "/foo/bar.php");
         assert_eq!(plan.path_info, "/updateUser");
         assert_eq!(plan.query_string, "x=1");
@@ -1913,7 +2199,11 @@ mod tests {
             panic!("expected script file");
         };
 
-        assert!(strict_path_buf(&plan.script_filename).ends_with("public/foo/bar.php"));
+        assert!(
+            plan.script_filename
+                .as_path()
+                .ends_with("public/foo/bar.php")
+        );
         assert_eq!(plan.script_name, "/foo/bar.php");
         assert_eq!(plan.path_info, "/updateUser");
         assert_eq!(plan.request_uri, "/foo/bar.php/updateUser?x=1");

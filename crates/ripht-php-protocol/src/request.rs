@@ -88,6 +88,11 @@ pub struct PhpDevelopmentServer {
     /// `SERVER_NAME`, the server's own host, when it names one.
     #[serde(default)]
     pub server_name: Option<String>,
+    /// The script may be reached through a link that leads out of the
+    /// document root, as php's server allows; the worker then requires only
+    /// that the script's path lie under the root as written.
+    #[serde(default)]
+    pub links_leave_root: bool,
 }
 
 /// php's development-server router (`php -S ADDR ROUTER`) for one request.
@@ -414,6 +419,7 @@ mod tests {
                 target_found: false,
             }),
             server_name: Some("localhost".to_string()),
+            links_leave_root: true,
         });
         let encoded = serde_json::to_vec(&frame).expect("encoded request frame");
         let decoded: PhpRequestFrame =
@@ -421,6 +427,14 @@ mod tests {
         assert_eq!(decoded.development_server(), frame.development_server());
 
         let mut value: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
+        value["development_server"]
+            .as_object_mut()
+            .unwrap()
+            .remove("links_leave_root");
+        let decoded: PhpRequestFrame =
+            serde_json::from_value(value.clone()).expect("no links_leave_root field");
+        assert!(!decoded.development_server().unwrap().links_leave_root);
+
         value.as_object_mut().unwrap().remove("development_server");
         let decoded: PhpRequestFrame =
             serde_json::from_value(value).expect("no development_server field");

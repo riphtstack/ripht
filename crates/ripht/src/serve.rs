@@ -698,6 +698,8 @@ impl DevelopmentServer {
         let mut resolver_config = ResolverConfig::default();
         resolver_config.public_root = PathBuf::from(".");
         resolver_config.mode = ripht_host::ServeMode::DevelopmentServer;
+        // php -S follows links wherever they lead.
+        resolver_config.symlinks = ripht_host::SymlinkPolicy::Allow;
         resolver_config.router = self.router;
         resolver_config.server_name = self.server_name;
         let resolver = ServeResolver::new(&self.document_root, &resolver_config)
@@ -2174,6 +2176,23 @@ mod tests {
                 Some(&ripht_php_worker::WORKER_TOKEN.into())
             );
         }
+    }
+
+    /// `ServeBuilder` and `AppServer` resolve through this configuration.
+    #[test]
+    fn an_application_plan_is_never_a_development_server_plan() {
+        let application = application_plan();
+        let resolver = ServeResolver::new(
+            application.root(),
+            &resolver_config(&application).expect("derived resolver"),
+        )
+        .expect("resolver");
+        let ripht_host::ServePlan::PhpFrontController(plan) =
+            resolver.resolve(&ripht_host::ServeRequest::get("/missing"))
+        else {
+            panic!("expected the front controller");
+        };
+        assert_eq!(plan.development, None);
     }
 
     #[test]

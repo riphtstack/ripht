@@ -7,6 +7,8 @@
   GitHub's API, whose hourly limit per IP failed CI runners with HTTP 403.
   They retry a failed DNS lookup, a connection timeout, HTTP 429 or a server
   error up to three times.
+- `ripht run -S` serves through a directory linked into the document root, as
+  `php -S` does.
 
 ## [0.4.0-beta.5] - 2026-12-20
 

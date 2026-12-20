@@ -383,6 +383,79 @@ fn a_router_runs_first_and_declines_to_the_file_or_script() {
     }
 }
 
+/// A document root without an index, with `public/storage` linked to
+/// `storage/app/public` outside it, and a router that declines every request.
+fn linked_fixture() -> tempfile::TempDir {
+    let directory = tempfile::tempdir().expect("directory");
+    let public = directory.path().join("public");
+    let storage = directory.path().join("storage/app/public");
+    std::fs::create_dir_all(&public).expect("public");
+    std::fs::create_dir_all(&storage).expect("storage");
+    std::fs::write(storage.join("app.css"), "body{}").expect("css");
+    std::fs::write(
+        storage.join("run.php"),
+        r#"<?php echo "run:", $_SERVER["SCRIPT_NAME"], "|", $_SERVER["PATH_INFO"] ?? "-";"#,
+    )
+    .expect("run.php");
+    std::fs::write(
+        storage.join("where.php"),
+        r#"<?php echo $_SERVER["SCRIPT_FILENAME"];"#,
+    )
+    .expect("where.php");
+    std::fs::write(directory.path().join("outside-secret.txt"), "secret").expect("outside");
+    std::fs::write(directory.path().join("router.php"), "<?php return false;").expect("router");
+    std::os::unix::fs::symlink("../storage/app/public", public.join("storage"))
+        .expect("storage link");
+    directory
+}
+
+#[test]
+fn a_directory_linked_into_the_document_root_is_served_as_php_serves_it() {
+    let directory = linked_fixture();
+    let public = directory.path().join("public");
+    let resolved = directory
+        .path()
+        .join("storage/app/public/where.php")
+        .canonicalize()
+        .expect("resolved script");
+
+    for router in [None, Some("../router.php")] {
+        let stock = Server::start(stock_php(), &[], router, &public);
+        let ripht = Server::start(ripht(), &["run"], router, &public);
+
+        for target in [
+            "/storage/app.css",
+            "/storage/run.php",
+            "/storage/run.php/a/b",
+            "/../outside-secret.txt",
+            "/%2e%2e/outside-secret.txt",
+            "/storage/../../outside-secret.txt",
+        ] {
+            assert_eq!(
+                ripht.request("GET", target),
+                stock.request("GET", target),
+                "{router:?} GET {target}"
+            );
+        }
+        if router.is_none() {
+            assert!(
+                ripht
+                    .request("GET", "/../outside-secret.txt")
+                    .status
+                    .ends_with(" 404 Not Found"),
+                "the traversal stays inside the root"
+            );
+        }
+
+        // php reports the link's path; Ripht reports where it leads.
+        assert_eq!(
+            ripht.request("GET", "/storage/where.php").body,
+            resolved.to_str().expect("UTF-8 path"),
+            "{router:?}"
+        );
+    }
+}
+
 #[test]
 fn a_signal_ends_the_server_as_it_ends_php() {
     let directory = fixture();

@@ -124,6 +124,7 @@ fn development_server(
     Ok(PhpDevelopmentServer {
         router,
         server_name: plan.server_name,
+        links_leave_root: plan.links_leave_root,
     })
 }
 
@@ -152,10 +153,10 @@ pub fn project_request(
         development,
     } = plan;
     let script_filename = script_filename
-        .unstrict()
-        .into_os_string()
-        .into_string()
-        .map_err(|_| RequestProjectionError::NonUtf8ScriptFilename)?;
+        .as_path()
+        .to_str()
+        .ok_or(RequestProjectionError::NonUtf8ScriptFilename)?
+        .to_string();
     let document_root = document_root
         .into_strictpath()
         .map_err(|_| RequestProjectionError::InvalidDocumentRootBoundary)?
@@ -304,5 +305,54 @@ mod tests {
         assert_eq!(encoded["script_name"], "/index.php");
         assert_eq!(encoded["target_scheme"], "https");
         assert_eq!(encoded["connection"]["tls"], true);
+        assert!(encoded["development_server"].is_null());
+    }
+
+    #[test]
+    fn a_development_frame_lets_links_leave_the_root_only_under_allow() {
+        let directory = tempdir().unwrap();
+        std::fs::create_dir(directory.path().join("public")).unwrap();
+        std::fs::write(directory.path().join("public/index.php"), "<?php").unwrap();
+
+        for (symlinks, links_leave_root) in [
+            (crate::SymlinkPolicy::Allow, true),
+            (crate::SymlinkPolicy::DenyEscape, false),
+            (crate::SymlinkPolicy::Deny, false),
+        ] {
+            let config = ResolverConfig {
+                mode: crate::ServeMode::DevelopmentServer,
+                symlinks,
+                ..ResolverConfig::default()
+            };
+            let resolver = ServeResolver::new(directory.path(), &config).unwrap();
+            let ServePlan::PhpScriptFile(plan) = resolver.resolve(&ServeRequest::get("/")) else {
+                panic!("expected the index script under {symlinks:?}");
+            };
+            let request = DynamicRequest {
+                plan,
+                method: Method::GET,
+                version: Version::HTTP_11,
+                authority: None,
+                target_scheme: None,
+                connection: None,
+                uri: "/".to_string(),
+                path: "/".to_string(),
+                headers: HeaderMap::new(),
+                body: Bytes::new(),
+            };
+
+            let encoded = serde_json::to_value(project_request(request).unwrap()).unwrap();
+            assert_eq!(
+                encoded["development_server"]["links_leave_root"], links_leave_root,
+                "{symlinks:?}"
+            );
+            assert!(
+                encoded["script_filename"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with("index.php"),
+                "{symlinks:?}"
+            );
+        }
     }
 }

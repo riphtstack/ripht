@@ -205,8 +205,8 @@ pub use pool::{
 pub use request::{PhpRequestPayload, RequestProjectionError, project_request};
 #[cfg(feature = "http")]
 pub use resolver::{
-    DevelopmentPlan, PhpPlan, PublicRoot, ResolverBuildError, RouterDecline, RouterPlan, ServePlan,
-    ServeRequest, ServeResolver, StaticPlan,
+    DevelopmentPlan, PhpPlan, PublicRoot, ResolverBuildError, RouterDecline, RouterPlan,
+    ScriptPath, ServePlan, ServeRequest, ServeResolver, StaticPlan,
 };
 // Named by public signatures here; the types belong to the internal `ripht-php-protocol` crate.
 #[cfg(feature = "http")]

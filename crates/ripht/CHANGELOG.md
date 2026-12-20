@@ -1,5 +1,14 @@
 # Changelog
 
+## [Unreleased]
+
+### Changed
+- `DevelopmentServer` serves with `SymlinkPolicy::Allow`, so a directory linked
+  into the document root is served wherever it leads, as `php -S` does.
+  `ScriptPath` is re-exported beside `PhpPlan`.
+- **Breaking:** `PhpPlan::script_filename`, reached through `ripht::advanced`,
+  is a `ScriptPath`; `as_path()` reads it.
+
 ## [0.4.0-beta.5] - 2026-12-20
 
 ### Added

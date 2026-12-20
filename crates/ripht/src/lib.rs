@@ -579,12 +579,12 @@ pub mod advanced {
             PoolBuildError, PoolConfig, PoolConfigBuilder, PoolConfigError, PoolError,
             PrecompressedEncoding, ProxyNetwork, ProxyNetworkError, PublicRoot,
             RequestProjectionError, ResolverBuildError, ResolverConfig, RestartPolicy, RouteMount,
-            RouteMountError, RuntimeAdapter, ServeMode, ServePlan, ServeRequest, ServeResolver,
-            ServerBuilder, SharedHostRuntime, StaticFileError, StaticPlan, StatusBody,
-            SymlinkPolicy, TimeoutPhase, TrustedProxies, WorkerControlAction, WorkerCount,
-            WorkerMemoryPolicy, WorkerMemoryPolicyError, WorkerPool, WorkerProtocolError,
-            WorkerRequestControl, fact_channel, host_router, project_request, serve_router,
-            static_response,
+            RouteMountError, RuntimeAdapter, ScriptPath, ServeMode, ServePlan, ServeRequest,
+            ServeResolver, ServerBuilder, SharedHostRuntime, StaticFileError, StaticPlan,
+            StatusBody, SymlinkPolicy, TimeoutPhase, TrustedProxies, WorkerControlAction,
+            WorkerCount, WorkerMemoryPolicy, WorkerMemoryPolicyError, WorkerPool,
+            WorkerProtocolError, WorkerRequestControl, fact_channel, host_router, project_request,
+            serve_router, static_response,
         };
 
         /// Generic child-service lifecycle.

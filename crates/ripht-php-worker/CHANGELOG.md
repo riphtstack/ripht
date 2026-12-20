@@ -1,5 +1,15 @@
 # Changelog
 
+## [Unreleased]
+
+### Changed
+- `execution_context` accepts a development-server frame with
+  `links_leave_root` when its script path lies under the document root as
+  written, with no `.` or `..` component, and the target is a regular `.php`
+  file; every other frame keeps the canonical containment check.
+  `RequestMapError::ScriptOutsideDocumentRoot::script` then holds the
+  requested path.
+
 ## [0.4.0-beta.5] - 2026-12-20
 
 ### Changed

@@ -42,6 +42,7 @@ use tokio_util::io::ReaderStream;
 
 use crate::access::{AccessObserver, ObservedBody};
 use crate::host::{DispatchOrigin, OwnedDispatch};
+use crate::resolver::StaticSource;
 use crate::runtime::NoDelayTcpListener;
 use crate::stream::{HeldStreams, Hold, HoldAttempt, HoldPermit, StreamHub, is_channel};
 use crate::{
@@ -1645,14 +1646,16 @@ impl StaticFileError {
     }
 }
 
-/// Capability-opens and streams the static representation selected by a [`StaticPlan`].
+/// Opens and streams the static representation selected by a [`StaticPlan`],
+/// through the public-root capability unless the development server follows
+/// a link out of the root.
 ///
 /// # Errors
 ///
-/// - [`StaticFileError::OpenTask`] — the blocking capability-open task did
-///   not complete.
-/// - [`StaticFileError::Open`] — opening the file inside the public-root
-///   capability failed (includes not-found and permission-denied).
+/// - [`StaticFileError::OpenTask`] — the blocking open task did not
+///   complete.
+/// - [`StaticFileError::Open`] — opening the file failed (includes
+///   not-found and permission-denied).
 /// - [`StaticFileError::Metadata`] — metadata could not be read from the
 ///   open file.
 /// - [`StaticFileError::NotAFile`] — the opened path is no longer a regular
@@ -1663,15 +1666,11 @@ pub async fn static_response(
     method: &Method,
     request_headers: &HeaderMap,
 ) -> Result<Response, StaticFileError> {
-    let public_dir = plan.public_dir();
-    let relative_path = plan.relative_path().to_path_buf();
-    let symlinks = plan.symlinks();
-    let std_file = tokio::task::spawn_blocking(move || {
-        open_capability_file(&public_dir, &relative_path, symlinks)
-    })
-    .await
-    .map_err(StaticFileError::OpenTask)?
-    .map_err(StaticFileError::Open)?;
+    let source = plan.source().clone();
+    let std_file = tokio::task::spawn_blocking(move || open_static_file(&source))
+        .await
+        .map_err(StaticFileError::OpenTask)?
+        .map_err(StaticFileError::Open)?;
     let mut file = File::from_std(std_file);
     let metadata = file.metadata().await.map_err(StaticFileError::Metadata)?;
     if !metadata.is_file() {
@@ -1903,15 +1902,20 @@ fn text_response(status: StatusCode, body: impl Into<String>) -> Response {
     response
 }
 
-fn open_capability_file(
-    public_dir: &Dir,
-    relative_path: &Path,
-    symlinks: SymlinkPolicy,
-) -> io::Result<std::fs::File> {
-    let file = if symlinks == SymlinkPolicy::Deny {
-        open_without_symlinks(public_dir, relative_path)?
-    } else {
-        public_dir.open(relative_path)?
+fn open_static_file(source: &StaticSource) -> io::Result<std::fs::File> {
+    let file = match source {
+        StaticSource::PublicRoot {
+            public_dir,
+            relative_path,
+            symlinks: SymlinkPolicy::Deny,
+            ..
+        } => open_without_symlinks(public_dir, relative_path)?,
+        StaticSource::PublicRoot {
+            public_dir,
+            relative_path,
+            ..
+        } => public_dir.open(relative_path)?,
+        StaticSource::Linked(path) => return std::fs::File::open(path),
     };
 
     Ok(file.into_std())

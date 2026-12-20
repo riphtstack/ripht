@@ -878,6 +878,60 @@ async fn a_missing_script_is_a_plain_not_found() {
         .expect("runtime shutdown");
 }
 
+/// A directory linked into the document root from outside it is served only
+/// when the development server allows links.
+#[tokio::test]
+async fn the_development_server_serves_through_a_link_out_of_the_root_only_under_allow() {
+    let temp = TempDir::new().expect("tempdir");
+    let marker = temp.path().join("pids");
+    let public = temp.path().join("public");
+    let storage = temp.path().join("storage");
+    std::fs::create_dir_all(&public).expect("public");
+    std::fs::create_dir_all(&storage).expect("storage");
+    std::fs::write(storage.join("app.css"), "linked-css").expect("css");
+    std::fs::write(storage.join("run.php"), "<?php").expect("script");
+    std::os::unix::fs::symlink("../storage", public.join("storage")).expect("storage link");
+
+    for symlinks in [
+        ripht_host::SymlinkPolicy::Allow,
+        ripht_host::SymlinkPolicy::Deny,
+    ] {
+        let mut resolver_config = ResolverConfig::default();
+        resolver_config.mode = ripht_host::ServeMode::DevelopmentServer;
+        resolver_config.symlinks = symlinks;
+        let runtime = Arc::new(
+            start_runtime(
+                config(1, 1, Duration::from_secs(5)),
+                vec![command(&marker)],
+                TestInit {
+                    application: "http",
+                },
+                ServeResolver::new(temp.path(), &resolver_config).expect("resolver"),
+            )
+            .await
+            .expect("runtime"),
+        );
+        let (address, shutdown, task) = server(Arc::clone(&runtime)).await;
+
+        let css = request(address, "/storage/app.css").await;
+        if symlinks == ripht_host::SymlinkPolicy::Allow {
+            assert!(css.starts_with("HTTP/1.1 200"), "{css}");
+            assert!(css.ends_with("\r\n\r\nlinked-css"), "{css}");
+        } else {
+            assert!(css.starts_with("HTTP/1.1 404"), "{css}");
+            let script = request(address, "/storage/run.php").await;
+            assert!(script.starts_with("HTTP/1.1 404"), "{script}");
+        }
+
+        shutdown.send(()).expect("server shutdown");
+        task.await.expect("server task").expect("server");
+        runtime
+            .shutdown(ShutdownRequest::forced(Some("test".to_string())))
+            .await
+            .expect("runtime shutdown");
+    }
+}
+
 #[tokio::test]
 async fn dynamic_http_projects_buffered_headers_lengths_and_no_body_statuses() {
     let temp = TempDir::new().expect("tempdir");

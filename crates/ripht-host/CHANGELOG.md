@@ -1,5 +1,22 @@
 # Changelog
 
+## [Unreleased]
+
+### Changed
+- **Breaking:** `PhpPlan::script_filename` is a `ScriptPath`: `as_path()`
+  reads it, and `From<StrictPath<PublicRoot>>` builds one. `DevelopmentPlan`
+  has `links_leave_root`.
+- `ServeMode::DevelopmentServer` with `SymlinkPolicy::Allow` follows a link in
+  the document root wherever it leads, out of the root included, as `php -S`
+  does, and `ripht run -S` serves with `Allow`. Other modes and policies keep
+  links inside the root, and `Deny` refuses any link in development mode too.
+- Development-server mode answers 400 for a request path holding a NUL byte,
+  as `php -S` does.
+
+### Fixed
+- Development-server mode with `SymlinkPolicy::Allow` serves through a
+  directory linked into the document root, as `php -S` does.
+
 ## [0.4.0-beta.5] - 2026-12-20
 
 ### Added

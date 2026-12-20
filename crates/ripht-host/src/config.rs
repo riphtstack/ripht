@@ -97,6 +97,11 @@ pub enum ServeMode {
     /// anything else is static, and nothing needs a front controller. A
     /// configured [`router`](ResolverConfig::router) runs first. The hidden-file,
     /// precompressed, range and conditional settings do not apply.
+    ///
+    /// With [`SymlinkPolicy::Allow`], a link inside the public root is
+    /// followed wherever it leads, out of the root included, as `php -S`
+    /// follows it; `..` in a request still never leaves the root. Not for
+    /// production.
     DevelopmentServer,
 }
 
@@ -116,7 +121,8 @@ pub enum SymlinkPolicy {
     Deny,
     /// Permit links that remain inside the public boundary.
     DenyEscape,
-    /// Permit symbolic links accepted by the path boundary.
+    /// Permit symbolic links accepted by the path boundary; under
+    /// [`ServeMode::DevelopmentServer`], links that leave it too.
     Allow,
 }
 

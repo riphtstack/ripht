@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+- `PhpDevelopmentServer::links_leave_root`, false when a frame omits it: the
+  script may be reached through a link that leads out of the document root.
+
 ## [0.4.0-beta.5] - 2026-12-20
 
 ### Changed

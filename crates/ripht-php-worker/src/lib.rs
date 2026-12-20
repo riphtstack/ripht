@@ -23,7 +23,7 @@ mod worker;
 mod worker_input;
 mod worker_response;
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use http::header::{
     AUTHORIZATION, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, HOST, PROXY_AUTHORIZATION, TE,
@@ -78,6 +78,9 @@ pub fn execution_context(frame: &PhpRequestFrame) -> Result<ExecutionContext, Re
                 .canonicalize()
                 .map_err(RequestMapError::Script)?;
             (document_root, named)
+        }
+        _ if development.is_some_and(|development| development.links_leave_root) => {
+            linked_paths(frame.script_filename(), frame.document_root())?
         }
         _ => canonical_paths(
             frame.script_filename(),
@@ -177,6 +180,34 @@ fn canonical_paths(
     }
 
     Ok((root, script))
+}
+
+/// The document root and a development-server script reached as php reaches
+/// it: its path lies under the root as written, and a link on the way may
+/// lead out of the root. php reads the extension from the requested name.
+fn linked_paths(script: &str, document_root: &str) -> Result<(PathBuf, PathBuf), RequestMapError> {
+    let root = canonical_document_root(document_root)?;
+    let requested = Path::new(script);
+    let under_root = requested.starts_with(document_root)
+        && !requested
+            .components()
+            .any(|component| matches!(component, Component::ParentDir | Component::CurDir));
+    if !under_root {
+        return Err(RequestMapError::ScriptOutsideDocumentRoot {
+            script: requested.to_path_buf(),
+            root,
+        });
+    }
+    let php = requested
+        .extension()
+        .and_then(|value| value.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("php"));
+    let target = requested.canonicalize().map_err(RequestMapError::Script)?;
+    if !target.is_file() || !php {
+        return Err(RequestMapError::InvalidScript(target));
+    }
+
+    Ok((root, target))
 }
 
 struct HeaderProjection {
@@ -766,7 +797,8 @@ pub enum RequestMapError {
     /// The resolved script escaped the document root.
     #[error("script `{script}` is outside document root `{root}`")]
     ScriptOutsideDocumentRoot {
-        /// Canonical script path.
+        /// Script path: canonical, or as requested when links may leave the
+        /// document root.
         script: PathBuf,
         /// Canonical document-root path.
         root: PathBuf,
@@ -1084,6 +1116,74 @@ mod tests {
 
         assert!(matches!(
             execution_context(&frame(&root, &script)),
+            Err(RequestMapError::ScriptOutsideDocumentRoot { .. })
+        ));
+    }
+
+    /// `public/storage` links to `storage`, outside the document root.
+    #[cfg(unix)]
+    fn linked_storage() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let temp = tempdir().expect("temporary app");
+        let root = temp.path().join("public");
+        fs::create_dir(&root).expect("public directory");
+        fs::create_dir(temp.path().join("storage")).expect("storage directory");
+        let target = temp.path().join("storage/run.php");
+        fs::write(&target, "<?php").expect("PHP script");
+        std::os::unix::fs::symlink("../storage", root.join("storage")).expect("storage link");
+        let root = root.canonicalize().expect("canonical root");
+        (temp, root, target.canonicalize().expect("canonical script"))
+    }
+
+    #[cfg(unix)]
+    fn development_frame(root: &Path, script: &Path, links_leave_root: bool) -> PhpRequestFrame {
+        let mut value = frame_value(root, script);
+        value["development_server"] = json!({
+            "router": null, "links_leave_root": links_leave_root
+        });
+        serde_json::from_value(value).expect("request frame")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_development_frame_whose_links_leave_the_root_needs_its_path_under_the_root_as_written() {
+        let (temp, root, target) = linked_storage();
+
+        let context = execution_context(&development_frame(
+            &root,
+            &root.join("storage/run.php"),
+            true,
+        ))
+        .expect("a script through a link under the root");
+        assert_eq!(context.script_path, target);
+
+        for script in [
+            root.join("storage/../storage/run.php"),
+            root.join("../storage/run.php"),
+            temp.path().join("storage/run.php"),
+        ] {
+            assert!(
+                matches!(
+                    execution_context(&development_frame(&root, &script, true)),
+                    Err(RequestMapError::ScriptOutsideDocumentRoot { .. })
+                ),
+                "{}",
+                script.display()
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_script_through_a_link_out_of_the_root_is_refused_unless_the_frame_allows_it() {
+        let (_temp, root, _) = linked_storage();
+        let script = root.join("storage/run.php");
+
+        assert!(matches!(
+            execution_context(&frame(&root, &script)),
+            Err(RequestMapError::ScriptOutsideDocumentRoot { .. })
+        ));
+        assert!(matches!(
+            execution_context(&development_frame(&root, &script, false)),
             Err(RequestMapError::ScriptOutsideDocumentRoot { .. })
         ));
     }

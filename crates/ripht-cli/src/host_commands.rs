@@ -1640,6 +1640,23 @@ mod tests {
     }
 
     #[test]
+    fn a_served_application_plan_is_never_a_development_server_plan() {
+        let directory = tempfile::tempdir().expect("application");
+        std::fs::create_dir(directory.path().join("public")).expect("public");
+        std::fs::write(directory.path().join("public/index.php"), "<?php").expect("entry");
+        let config =
+            application_resolver_config(Path::new("public"), Path::new("public/index.php"))
+                .expect("resolver config");
+        let resolver = ServeResolver::new(directory.path(), &config).expect("resolver");
+
+        let ServePlan::PhpFrontController(plan) = resolver.resolve(&ServeRequest::get("/missing"))
+        else {
+            panic!("expected the front controller");
+        };
+        assert_eq!(plan.development, None);
+    }
+
+    #[test]
     fn log_level_rejects_invalid_filter_directives() {
         assert!(parse_log_filter("ripht::access=info").is_ok());
         assert!(parse_log_filter("ripht::access=not-a-level").is_err());
