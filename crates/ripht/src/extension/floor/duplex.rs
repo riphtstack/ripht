@@ -47,6 +47,7 @@ use std::time::Instant;
 use super::endpoint::DuplexSocket;
 use super::protocol::UNKNOWN_ENDPOINT;
 use super::reactor::Reactor;
+use super::sys;
 use crate::extension::duplex::DuplexHandler;
 
 /// The named endpoints an extension set registered, by name.
@@ -160,7 +161,7 @@ impl DuplexEndpoints {
             exits: Arc::clone(&self.exits),
             id,
         };
-        let joiner = thread::Builder::new().spawn(move || {
+        let joiner = sys::spawn_masked(thread::Builder::new(), move || {
             let _signal = signal;
 
             body();

@@ -34,6 +34,33 @@ use super::set::ExtensionRegistry;
 /// the PHP engine. A returned error reaches PHP as a thrown
 /// `Ripht\Offload\JobFailed` carrying the message; a panic is contained on the
 /// pool thread and reaches PHP as a host fault.
+///
+/// On Unix the pool thread blocks every signal except the synchronous faults. A
+/// process the function starts inherits that mask, so `SIGTERM` and Ctrl-C do not
+/// end it and a shell's `wait` can hang. Clear the mask in the child:
+///
+/// ```
+/// # #[cfg(unix)]
+/// # fn main() -> std::io::Result<()> {
+/// use std::os::unix::process::CommandExt;
+///
+/// let mut command = std::process::Command::new("true");
+///
+/// // SAFETY: both calls are async-signal-safe.
+/// unsafe {
+///     command.pre_exec(|| {
+///         let mut none: libc::sigset_t = std::mem::zeroed();
+///         libc::sigemptyset(&raw mut none);
+///         libc::pthread_sigmask(libc::SIG_SETMASK, &raw const none, std::ptr::null_mut());
+///         Ok(())
+///     });
+/// }
+/// # assert!(command.status()?.success());
+/// # Ok(())
+/// # }
+/// # #[cfg(not(unix))]
+/// # fn main() {}
+/// ```
 pub type OffloadJob = fn(&[u8]) -> Result<Vec<u8>, String>;
 
 /// Registers named offload jobs the worker's PHP can call.

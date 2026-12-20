@@ -61,6 +61,33 @@ impl DuplexRegistry<'_> {
     /// the socket with [`DuplexSocket::into_std`] or [`DuplexSocket::into_tokio`].
     /// Dropping the socket closes the endpoint, and PHP reads end-of-file.
     ///
+    /// On Unix the thread blocks every signal except the synchronous faults. A
+    /// process the handler starts inherits that mask, so `SIGTERM` and Ctrl-C do not
+    /// end it and a shell's `wait` can hang. Clear the mask in the child:
+    ///
+    /// ```
+    /// # #[cfg(unix)]
+    /// # fn main() -> std::io::Result<()> {
+    /// use std::os::unix::process::CommandExt;
+    ///
+    /// let mut command = std::process::Command::new("true");
+    ///
+    /// // SAFETY: both calls are async-signal-safe.
+    /// unsafe {
+    ///     command.pre_exec(|| {
+    ///         let mut none: libc::sigset_t = std::mem::zeroed();
+    ///         libc::sigemptyset(&raw mut none);
+    ///         libc::pthread_sigmask(libc::SIG_SETMASK, &raw const none, std::ptr::null_mut());
+    ///         Ok(())
+    ///     });
+    /// }
+    /// # assert!(command.status()?.success());
+    /// # Ok(())
+    /// # }
+    /// # #[cfg(not(unix))]
+    /// # fn main() {}
+    /// ```
+    ///
     /// The handler may own values the host hands it: pass a closure that captures
     /// them. Every endpoint opened under `name` calls that one closure, each on its
     /// own thread, and the registry keeps it, with what it captured, for as long as

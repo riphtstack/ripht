@@ -171,9 +171,10 @@ fn start() -> Result<Sender<Task>, String> {
 
     for index in 0..workers() {
         let tasks = Arc::clone(&tasks);
-        let spawned = thread::Builder::new()
-            .name(format!("ripht-offload-{index}"))
-            .spawn(move || serve(&tasks));
+        let spawned = sys::spawn_masked(
+            thread::Builder::new().name(format!("ripht-offload-{index}")),
+            move || serve(&tasks),
+        );
 
         match spawned {
             Ok(_) => started += 1,
@@ -283,6 +284,19 @@ mod tests {
 
     fn panics(_input: &[u8]) -> Result<Vec<u8>, String> {
         panic!("an offload job panicked");
+    }
+
+    #[cfg(unix)]
+    fn blocks_sigterm(_input: &[u8]) -> Result<Vec<u8>, String> {
+        use nix::sys::signal::{SigSet, Signal};
+
+        let blocked = SigSet::thread_get_mask().map_err(|error| error.to_string())?;
+
+        if blocked.contains(Signal::SIGTERM) {
+            Ok(Vec::new())
+        } else {
+            Err("the pool thread accepts SIGTERM".to_string())
+        }
     }
 
     fn counts_runs(_input: &[u8]) -> Result<Vec<u8>, String> {
@@ -444,6 +458,14 @@ mod tests {
             reply_of(submitted(&pool, fails, b"")),
             b"\x01refused on purpose"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pool_thread_blocks_sigterm() {
+        let reply = reply_of(submitted(&OffloadPool::new(), blocks_sigterm, b""));
+
+        assert_eq!(String::from_utf8_lossy(&reply), "\0");
     }
 
     #[test]

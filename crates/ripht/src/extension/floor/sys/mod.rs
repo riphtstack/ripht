@@ -12,6 +12,7 @@
 //! adopt_std         stdin, stdout, or stderr as a non-blocking handle
 //! std_reset         puts the standard streams back as the process inherited them
 //! std_barrier       Windows: waits until a relay delivered what it accepted
+//! spawn_masked      starts a thread that blocks every signal but the synchronous faults
 //! ```
 //!
 //! A reason string a call returns is the refusal value PHP reads. A Unix pair is an
@@ -38,11 +39,11 @@ pub(super) type Owned = std::os::windows::io::OwnedSocket;
 #[cfg(unix)]
 pub(super) use unix::{
     adopt_std, connect_outcome, connect_tcp, pair, peer_closed, recv, send, shutdown_write,
-    std_reset,
+    spawn_masked, std_reset,
 };
 #[cfg(windows)]
 pub(super) use windows::{
-    connect_outcome, connect_tcp, pair, peer_closed, recv, send, shutdown_write,
+    connect_outcome, connect_tcp, pair, peer_closed, recv, send, shutdown_write, spawn_masked,
 };
 #[cfg(windows)]
 pub(super) use windows_std::{adopt_std, std_barrier, std_reset};

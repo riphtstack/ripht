@@ -222,6 +222,29 @@ duplex: echo: ping
 
 These are the runtime floor's own functions, the layer a PHP library builds friendlier calls on. The I/O calls above return an array: `['ok' => true, …]`, or `['kind' => 'refused', 'reason' => …]` when they can't do what you asked. `ripht_offload_call` queues the job on a thread pool and hands back a handle PHP reads the reply from; the reply starts with one status byte, `0` when the job returned `Ok`, `1` with a message when it returned `Err`, and `2` when it panicked. A handle PHP leaves open is closed at the end of its request.
 
+On Linux and macOS, jobs and duplex handlers run on threads that block every signal except the synchronous faults. A process one of them starts with `std::process::Command` inherits that, so `SIGTERM` and Ctrl-C don't end it and a shell's `wait` can hang. Clear the mask before starting it (`cargo add libc`, and import `std::os::unix::process::CommandExt`):
+
+```rust
+# #[cfg(unix)]
+# fn main() -> std::io::Result<()> {
+# use std::os::unix::process::CommandExt;
+# let mut command = std::process::Command::new("true");
+// SAFETY: both calls are async-signal-safe.
+unsafe {
+    command.pre_exec(|| {
+        let mut none: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&raw mut none);
+        libc::pthread_sigmask(libc::SIG_SETMASK, &raw const none, std::ptr::null_mut());
+        Ok(())
+    });
+}
+# assert!(command.status()?.success());
+# Ok(())
+# }
+# #[cfg(not(unix))]
+# fn main() {}
+```
+
 ## Host calls
 
 A job or a channel runs inside each worker. A host call runs once, in the server process, where state every worker shares can live: a connection pool, a cache, a counter, a credential PHP should never read. PHP names the call and sends bytes, the handler's future runs on the server's Tokio runtime, and PHP gets the bytes it returns. This server counts visits across all four workers:

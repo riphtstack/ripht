@@ -22,6 +22,7 @@ use std::io::{self, Read, Write};
 use std::mem::MaybeUninit;
 use std::net::{Ipv4Addr, Shutdown, SocketAddr};
 use std::os::windows::io::{AsRawSocket, OwnedSocket};
+use std::thread;
 
 use socket2::{Domain, Protocol, SockRef, Socket, Type};
 use windows_sys::Win32::Networking::WinSock::{
@@ -29,6 +30,14 @@ use windows_sys::Win32::Networking::WinSock::{
 };
 
 use super::windows_std;
+
+/// Starts a thread. Windows threads have no signal mask.
+pub(crate) fn spawn_masked(
+    builder: thread::Builder,
+    body: impl FnOnce() + Send + 'static,
+) -> io::Result<thread::JoinHandle<()>> {
+    builder.spawn(body)
+}
 
 /// Mints a connected loopback TCP pair, both ends non-inheritable and
 /// `TCP_NODELAY`. Both ends are blocking, except that `first_nonblocking` makes

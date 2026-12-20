@@ -386,7 +386,8 @@ impl TerminalInput {
     /// A caller that then stops itself raises `SIGTSTP` or `SIGSTOP` on the
     /// calling thread (`raise`), not `kill(getpid(), …)`: a process-directed
     /// stop can land on another thread while this one runs on into
-    /// [`resume`](Self::resume).
+    /// [`resume`](Self::resume). A duplex handler's thread blocks `SIGTSTP`: unblock
+    /// it there before raising it, or raise `SIGSTOP`.
     ///
     /// # Errors
     ///

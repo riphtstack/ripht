@@ -1072,9 +1072,9 @@ fn offload_call(pool: &OffloadPool, reactor: &Reactor, call: &Call<'_>) -> Nativ
 /// `unsafe` scope. The worker never enters the PHP engine, so occupancy is
 /// untouched.
 fn spawn_offload(units: u64, write_fd: Owned) -> std::io::Result<()> {
-    let spawned = thread::Builder::new()
-        .name("ripht-offload-thread".to_string())
-        .spawn(move || {
+    let spawned = sys::spawn_masked(
+        thread::Builder::new().name("ripht-offload-thread".to_string()),
+        move || {
             // `black_box(i)` keeps the loop a loop: without it LLVM replaces the sum
             // with its closed form on x86-64, and the burn returns at once.
             let mut acc = 0_u64;
@@ -1089,7 +1089,8 @@ fn spawn_offload(units: u64, write_fd: Owned) -> std::io::Result<()> {
             // An error is a closed peer (EPIPE) — harmless: dropping `write_fd`
             // below still delivers EOF/readable to the reactor.
             let _ = sent;
-        });
+        },
+    );
 
     spawned.map(drop)
 }

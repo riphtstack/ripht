@@ -1644,6 +1644,7 @@ name = "ripht-minimal-consumer"
 version = "0.0.0"
 dependencies = [
  "axum",
+ "libc",
  "ripht",
  "ripht-console",
  "serde_json",

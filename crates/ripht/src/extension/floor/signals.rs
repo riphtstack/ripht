@@ -24,11 +24,12 @@
 //! executing on the main thread. PHP shutdown functions, destructors, and output
 //! buffers do not run on this path.
 //!
-//! The signal mask is never changed and no signal is ignored, so a process the
-//! script starts with `exec` or `proc_open` receives both signals with their
-//! default action; a caught signal's handler is reset by `execve`. A child the
-//! script forks with `pcntl_fork` shares the handler but not the watcher, so the
-//! handler gives such a child the default action.
+//! The watcher blocks both signals, so one the script blocks on the main thread
+//! stays pending there. The main thread's mask is the script's own and no signal is
+//! ignored, so a process the script starts with `exec` or `proc_open` receives both
+//! signals with their default action; a caught signal's handler is reset by
+//! `execve`. A child the script forks with `pcntl_fork` shares the handler but not
+//! the watcher, so the handler gives such a child the default action.
 //!
 //! A script that installs its own handler with `pcntl_signal` replaces this one
 //! for that signal, and Ripht does not observe it. The `"signals"` endpoint
@@ -717,9 +718,9 @@ fn observe_at(
         )));
     }
 
-    thread::Builder::new()
-        .name("ripht-signals".to_string())
-        .spawn(move || {
+    sys::spawn_masked(
+        thread::Builder::new().name("ripht-signals".to_string()),
+        move || {
             watch(
                 &read,
                 stop_bound,
@@ -728,8 +729,9 @@ fn observe_at(
                 &held,
                 &subscribers,
             )
-        })
-        .map_err(ObserveError::Setup)?;
+        },
+    )
+    .map_err(ObserveError::Setup)?;
     WATCHING.store(true, Ordering::Release);
     OBSERVATION.store(Observation::Observed as u8, Ordering::Release);
     setup.commit();

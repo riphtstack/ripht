@@ -14,12 +14,20 @@
   `ScriptPath` is re-exported beside `PhpPlan`.
 - **Breaking:** `PhpPlan::script_filename`, reached through `ripht::advanced`,
   is a `ScriptPath`; `as_path()` reads it.
+- A process that an offload job or a duplex handler starts with
+  `std::process::Command` starts with every signal except the synchronous
+  faults blocked, so `SIGTERM` and Ctrl-C do not end it and a shell's `wait`
+  can hang. Clear the mask with `pre_exec`, as `OffloadJob`'s documentation
+  shows.
 
 ### Fixed
 - A `ripht_process_run` child whose autoload file is missing or unreadable, or
   doesn't provide `Ripht\Runtime\ForkChild`, exits 98 with a message on
   stderr naming the file and the `ripht/ripht-php` package, instead of a
   fatal error.
+- The threads the runtime floor starts (the signal watcher, offload jobs and
+  duplex handlers) block every signal except the synchronous faults, so PHP
+  receives the signals it blocks on its own thread.
 
 ## [0.4.0-beta.5] - 2026-12-20
 

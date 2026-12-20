@@ -452,6 +452,92 @@ fn a_script_pcntl_handler_owns_sigterm() {
     );
 }
 
+/// Each `SIGTERM` the script sends while it blocks the signal waits for the
+/// script's own thread, so its handler runs only once the script unblocks it.
+#[test]
+fn a_blocked_sigterm_stays_pending_until_the_script_unblocks_it() {
+    let application = application(
+        r#"<?php
+            $handled = 0;
+            $early = 0;
+            pcntl_signal(SIGTERM, function () use (&$handled): void {
+                $handled++;
+            });
+            for ($sent = 1; $sent <= 200; $sent++) {
+                pcntl_sigprocmask(SIG_BLOCK, [SIGTERM]);
+                posix_kill(posix_getpid(), SIGTERM);
+                usleep(500);
+                $before = $handled;
+                pcntl_signal_dispatch();
+                $early += $handled - $before;
+                pcntl_sigprocmask(SIG_UNBLOCK, [SIGTERM]);
+                pcntl_signal_dispatch();
+            }
+            echo "handled=$handled early=$early";
+        "#,
+    );
+    let output = ripht_run(application.path())
+        .stdin(Stdio::null())
+        .output()
+        .expect("ripht run runs");
+
+    assert_eq!(
+        text(&output.stdout),
+        "handled=200 early=0",
+        "{:?}; stderr {}",
+        output.status,
+        text(&output.stderr)
+    );
+}
+
+/// The kernel gives a signal sent to the process to any thread that does not
+/// block it, so every thread but the script's own must block both.
+#[cfg(target_os = "linux")]
+#[test]
+fn only_the_scripts_thread_accepts_sigint_and_sigterm() {
+    let application = application(
+        r#"<?php
+            ripht_duplex_open('signals');
+            ripht_offload_thread(2_000_000_000);
+            foreach (glob('/proc/self/task/*/status') as $status) {
+                $fields = file_get_contents($status);
+                preg_match('/^Name:\s*(.+)$/m', $fields, $name);
+                preg_match('/^Pid:\s*(\d+)$/m', $fields, $tid);
+                preg_match('/^SigBlk:\s*(\w+)$/m', $fields, $blocked);
+                if ((int) $tid[1] !== getmypid()) {
+                    echo "$name[1] $blocked[1]\n";
+                }
+            }
+        "#,
+    );
+    let output = ripht_run(application.path())
+        .stdin(Stdio::null())
+        .output()
+        .expect("ripht run runs");
+    let stdout = text(&output.stdout);
+    let threads: Vec<(&str, u64)> = stdout
+        .lines()
+        .map(|line| {
+            let (name, blocked) = line.rsplit_once(' ').expect("a name and a mask");
+
+            (name, u64::from_str_radix(blocked, 16).expect("a hex mask"))
+        })
+        .collect();
+    let stops = (1 << (libc::SIGINT - 1)) | (1 << (libc::SIGTERM - 1));
+    let accepting: Vec<&str> = threads
+        .iter()
+        .filter(|(_, blocked)| blocked & stops != stops)
+        .map(|(name, _)| *name)
+        .collect();
+
+    assert!(
+        threads.iter().any(|(name, _)| *name == "ripht-signals") && threads.len() == 3,
+        "the watcher, the subscriber and the offload thread run: {stdout}; stderr {}",
+        text(&output.stderr)
+    );
+    assert!(accepting.is_empty(), "{accepting:?} accept a stop signal");
+}
+
 #[test]
 fn an_exec_child_gets_default_sigint() {
     let application = application(

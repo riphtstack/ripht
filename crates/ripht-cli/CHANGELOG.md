@@ -15,6 +15,9 @@
   error up to three times.
 - `ripht run -S` serves through a directory linked into the document root, as
   `php -S` does.
+- On Linux, a script under `ripht run` that blocks SIGINT or SIGTERM and reads
+  them from a signalfd receives every one. Some went to a Ripht thread instead,
+  and the script kept running.
 
 ## [0.4.0-beta.5] - 2026-12-20
 
