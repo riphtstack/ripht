@@ -35,7 +35,9 @@ $inputs = @(
     '.github/workflows/windows-php-prefix.yml',
     '.github/php-prefix',
     'crates/ripht-build/src/spc-sha',
-    'crates/ripht-runtime-manifest'
+    'crates/ripht-runtime-manifest/src',
+    'crates/ripht-runtime-manifest/examples',
+    'crates/ripht-runtime-manifest/Cargo.toml'
 )
 git diff --quiet $info.headSha HEAD -- @inputs
 if ($LASTEXITCODE -ne 0) {

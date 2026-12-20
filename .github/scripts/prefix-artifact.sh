@@ -62,8 +62,11 @@ if [ ! -f "$recorded" ]; then
   echo "PHP prefix run $run_id records no ripht-prefix.deps. Name a newer run in .github/prefix-run-id."
   exit 1
 fi
-resolved=$(.github/scripts/build-php-prefix.sh --staging-deps)
-if ! changed=$(diff "$recorded" - <<< "$resolved"); then
+# A workspace crate's own version label changes with every release and no
+# byte of the built PHP with it; its source is a staging input, checked above.
+unversioned() { sed -E 's/^(ripht-[a-z-]+) v[^ ]+ /\1 /' "$@"; }
+resolved=$(.github/scripts/build-php-prefix.sh --staging-deps | unversioned)
+if ! changed=$(diff <(unversioned "$recorded") - <<< "$resolved"); then
   echo "PHP prefix run $run_id staged with other ripht-prefix dependencies than this checkout resolves (< the run, > this checkout):"
   echo "$changed"
   echo "Run the PHP prefix workflow on this commit and name that run in .github/prefix-run-id."
