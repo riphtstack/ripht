@@ -8,6 +8,11 @@
   `duration_ms`) as each initial worker joins the pool. Replacement workers
   stay quiet.
 
+### Changed
+- A server without `held_streams` logs one `stream.grant_refused` warning
+  ("held streams are off; set held_streams on the server") the first time PHP
+  grants a held stream. The response is unchanged.
+
 ## [0.4.0-beta.4] - 2026-12-18
 
 ### Added

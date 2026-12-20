@@ -12,7 +12,7 @@ use std::num::NonZeroUsize;
 use std::path::{Component, Path};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -264,7 +264,35 @@ struct HostRouterState<I, P, F> {
     response_buffer_limit: NonZeroUsize,
     response_buffer_budget: Arc<ResponseBufferBudget>,
     status_body: Option<StatusBody>,
-    streams: Option<StreamHub>,
+    streams: StreamGrants,
+}
+
+/// What a server does with a `Ripht-Stream` grant: hold it on the hub, or, with
+/// held streams off, drop it and warn the first time.
+#[derive(Clone)]
+enum StreamGrants {
+    Held(StreamHub),
+    Off(Arc<AtomicBool>),
+}
+
+impl StreamGrants {
+    /// Tries to hold `channel`; `None` when this server holds no streams.
+    fn hold(&self, channel: &str) -> Option<HoldAttempt> {
+        match self {
+            Self::Held(streams) => Some(streams.hold(channel)),
+            Self::Off(warned) => {
+                if !warned.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(
+                        target: "ripht::stream",
+                        event = "stream.grant_refused",
+                        reason = "held streams are off; set held_streams on the server",
+                        "Ripht-Stream grant refused; nothing is held",
+                    );
+                }
+                None
+            }
+        }
+    }
 }
 
 impl<I, P, F: Clone> Clone for HostRouterState<I, P, F> {
@@ -382,12 +410,15 @@ where
     let response_buffer_budget = config
         .response_buffer_budget
         .unwrap_or(response_buffer_limit);
-    let streams = config.held_streams.map(|limits| {
-        let streams = runtime.streams();
+    let streams = match config.held_streams {
+        Some(limits) => {
+            let streams = runtime.streams();
 
-        streams.enable(limits);
-        streams
-    });
+            streams.enable(limits);
+            StreamGrants::Held(streams)
+        }
+        None => StreamGrants::Off(Arc::default()),
+    };
     let state = HostRouterState {
         runtime,
         adapter_factory,
@@ -661,7 +692,7 @@ where
                         state.response_buffer_limit.get(),
                         state.response_buffer_budget.clone(),
                         decline,
-                        state.streams.as_ref(),
+                        &state.streams,
                     )
                     .await
                 }
@@ -804,7 +835,7 @@ async fn prepare_dynamic_response<A>(
     response_buffer_limit: usize,
     response_buffer_budget: Arc<ResponseBufferBudget>,
     decline: Option<DeclinedRequest>,
-    streams: Option<&StreamHub>,
+    streams: &StreamGrants,
 ) -> Response
 where
     A: RuntimeAdapter<DynamicRequest> + Send + 'static,
@@ -856,8 +887,8 @@ where
     {
         head.headers.remove(CONTENT_LENGTH);
         head.content_length = None;
-        let channel = streams.zip(granted_channel(&head, is_head));
-        let hold = match channel.map(|(streams, channel)| streams.hold(&channel)) {
+        let hold = match granted_channel(&head, is_head).and_then(|channel| streams.hold(&channel))
+        {
             Some(HoldAttempt::Held(hold, permit)) => Some((hold, permit)),
             Some(HoldAttempt::Refused) => {
                 send_control(dispatch.control(), WorkerControlAction::ClientClosed).await;

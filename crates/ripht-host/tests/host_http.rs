@@ -68,7 +68,7 @@ where
     fn on_event(&self, event: &tracing::Event<'_>, _context: Context<'_, S>) {
         if !matches!(
             event.metadata().target(),
-            "ripht::access" | "ripht::trace" | "ripht::worker"
+            "ripht::access" | "ripht::trace" | "ripht::worker" | "ripht::stream"
         ) {
             return;
         }
@@ -3512,6 +3512,91 @@ async fn a_held_stream_frees_its_worker_and_carries_published_events() {
 
     shutdown.send(()).expect("server shutdown");
     task.await.expect("server task").expect("server");
+    runtime
+        .shutdown(ShutdownRequest::forced(Some("test".to_string())))
+        .await
+        .expect("runtime shutdown");
+}
+
+/// A server without held streams warns once about the first valid grant it
+/// drops, each server for itself; a malformed grant doesn't use up the warning,
+/// and a server with held streams never logs it.
+#[tokio::test]
+async fn a_server_without_held_streams_warns_once_about_a_grant() {
+    let events = access_events();
+    let warnings = || {
+        events
+            .lock()
+            .expect("access capture lock")
+            .iter()
+            .filter(|event| {
+                event.get("event").map(String::as_str) == Some("stream.grant_refused")
+                    && event.get("reason").map(String::as_str)
+                        == Some("held streams are off; set held_streams on the server")
+            })
+            .count()
+    };
+    let temp = TempDir::new().expect("tempdir");
+    let marker = temp.path().join("pids");
+    let runtime = held_runtime(&marker, &temp).await;
+    let off = || HostRouterConfig::new(NonZeroUsize::new(1024 * 1024).expect("body limit"));
+    let before = warnings();
+
+    let (first, first_shutdown, first_task) = server_with_config(Arc::clone(&runtime), off()).await;
+    assert!(
+        request(first, "/held/orders*7")
+            .await
+            .starts_with("HTTP/1.1 200")
+    );
+    assert_eq!(warnings(), before);
+    for _ in 0..2 {
+        let response = request(first, "/held/orders-7").await;
+
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(response.contains("retry: 3000"), "{response}");
+        assert!(
+            !response.to_ascii_lowercase().contains("ripht-stream"),
+            "{response}"
+        );
+    }
+    assert_eq!(warnings(), before + 1);
+    assert_eq!(
+        runtime
+            .streams()
+            .publish("orders-7", ripht_host::StreamMessage::new("19.99")),
+        Ok(0)
+    );
+
+    let (second, second_shutdown, second_task) =
+        server_with_config(Arc::clone(&runtime), off()).await;
+    assert!(
+        request(second, "/held/orders-7")
+            .await
+            .starts_with("HTTP/1.1 200")
+    );
+    assert_eq!(warnings(), before + 2);
+
+    let (held, held_shutdown, held_task) = server_with_config(
+        Arc::clone(&runtime),
+        held_config(ripht_host::HeldStreams::default()),
+    )
+    .await;
+    let mut stream = open_held(held, "/held/orders-8").await;
+    read_until(&mut stream, b"retry: 3000\n\n").await;
+    wait_for_held(runtime.as_ref(), 1).await;
+    runtime.streams().close("orders-8");
+    read_until(&mut stream, b"0\r\n\r\n").await;
+    wait_for_held(runtime.as_ref(), 0).await;
+    assert_eq!(warnings(), before + 2);
+
+    for (shutdown, task) in [
+        (first_shutdown, first_task),
+        (second_shutdown, second_task),
+        (held_shutdown, held_task),
+    ] {
+        shutdown.send(()).expect("server shutdown");
+        task.await.expect("server task").expect("server");
+    }
     runtime
         .shutdown(ShutdownRequest::forced(Some("test".to_string())))
         .await
