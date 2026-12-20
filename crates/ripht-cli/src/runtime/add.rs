@@ -187,7 +187,6 @@ fn unpack(read: impl Read, destination: &Path, archive_kind: ArchiveKind) -> io:
     let mut paths = BTreeSet::new();
     let mut bytes = 0u64;
     let mut archive = tar::Archive::new(read);
-    archive.set_mask(0o7022);
     let mut long_name = None;
     for (index, entry) in archive.entries()?.raw(true).enumerate() {
         let mut entry = entry?;
@@ -263,7 +262,7 @@ fn unpack(read: impl Read, destination: &Path, archive_kind: ArchiveKind) -> io:
                     .parent()
                     .expect("an archive file is below the extraction root"),
             )?;
-            entry.unpack(output)?;
+            write_file(&mut entry, &output)?;
         }
     }
     if long_name.is_some() {
@@ -277,6 +276,120 @@ fn unpack(read: impl Read, destination: &Path, archive_kind: ArchiveKind) -> io:
     Ok(())
 }
 
+/// Writes a regular file entry by hand: `Entry::unpack` reads the raw header
+/// name, which a GNU long name cuts short, and takes a name cut at a `/` for a
+/// directory.
+fn write_file(entry: &mut tar::Entry<impl Read>, output: &Path) -> io::Result<()> {
+    let size = entry.size();
+    let mode = entry.header().mode()?;
+    let mut file = File::create_new(output)?;
+    if io::copy(entry, &mut file)? != size {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "the archive ends inside a file",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(mode & 0o755))?;
+    }
+    #[cfg(windows)]
+    if mode & 0o200 == 0 {
+        let mut permissions = file.metadata()?.permissions();
+        permissions.set_readonly(true);
+        file.set_permissions(permissions)?;
+    }
+    Ok(())
+}
+
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A GNU archive whose long file name, cut to the 100-byte header field,
+    /// ends at a `/`.
+    fn archive_with_a_long_name_cut_at_a_slash(path: &str, contents: &[u8]) -> Vec<u8> {
+        assert_eq!(path.as_bytes()[99], b'/');
+        archive_with_file(path, 0o644, contents)
+    }
+
+    fn archive_with_file(path: &str, mode: u32, contents: &[u8]) -> Vec<u8> {
+        let mut builder = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Regular);
+        header.set_mode(mode);
+        header.set_size(contents.len() as u64);
+        builder
+            .append_data(&mut header, path, contents)
+            .expect("archived file");
+        builder.into_inner().expect("archive")
+    }
+
+    #[test]
+    fn a_long_file_name_cut_at_a_slash_is_still_a_file() {
+        let path = format!("{}/mbfl_string.h", "a".repeat(99));
+        let archive = archive_with_a_long_name_cut_at_a_slash(&path, b"header");
+        let destination = TempDir::new().expect("destination");
+
+        unpack(archive.as_slice(), destination.path(), ArchiveKind::Runtime).expect("unpacked");
+
+        let file = destination.path().join(&path);
+        assert!(file.is_file(), "{} is not a file", file.display());
+        assert_eq!(fs::read(&file).expect("file contents"), b"header");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |path: &Path| fs::metadata(path).expect("metadata").permissions().mode();
+            assert_eq!(mode(&file) & 0o7777, 0o644);
+            assert_eq!(mode(file.parent().expect("parent")) & 0o111, 0o111);
+        }
+    }
+
+    #[test]
+    fn a_file_cut_short_is_refused() {
+        let mut archive = archive_with_file("build/file", 0o644, &[7; 1024]);
+        // Drop the file's second data block and both end blocks.
+        archive.truncate(512 + 512);
+        let destination = TempDir::new().expect("destination");
+
+        let error = unpack(archive.as_slice(), destination.path(), ArchiveKind::Runtime)
+            .expect_err("a short file is refused");
+
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_keeps_only_its_owner_bits_and_read_and_execute_for_others() {
+        use std::os::unix::fs::PermissionsExt;
+        let archive = archive_with_file("build/tool", 0o6777, b"tool");
+        let destination = TempDir::new().expect("destination");
+
+        unpack(archive.as_slice(), destination.path(), ArchiveKind::Runtime).expect("unpacked");
+
+        let mode = fs::metadata(destination.path().join("build/tool"))
+            .expect("metadata")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o7777, 0o755);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_file_without_an_owner_write_bit_is_read_only() {
+        let archive = archive_with_file("build/notice", 0o444, b"notice");
+        let destination = TempDir::new().expect("destination");
+
+        unpack(archive.as_slice(), destination.path(), ArchiveKind::Runtime).expect("unpacked");
+
+        let permissions = fs::metadata(destination.path().join("build/notice"))
+            .expect("metadata")
+            .permissions();
+        assert!(permissions.readonly());
+    }
 }
