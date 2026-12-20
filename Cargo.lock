@@ -2080,7 +2080,7 @@ dependencies = [
 
 [[package]]
 name = "ripht"
-version = "0.4.0-beta.4"
+version = "0.4.0-beta.5"
 dependencies = [
  "axum",
  "dunce",
@@ -2115,7 +2115,7 @@ dependencies = [
 
 [[package]]
 name = "ripht-app"
-version = "0.4.0-beta.4"
+version = "0.4.0-beta.5"
 dependencies = [
  "percent-encoding",
  "serde_json",
@@ -2129,7 +2129,7 @@ dependencies = [
 
 [[package]]
 name = "ripht-build"
-version = "0.4.0-beta.4"
+version = "0.4.0-beta.5"
 dependencies = [
  "ar_archive_writer",
  "cap-fs-ext",
@@ -2153,7 +2153,7 @@ dependencies = [
 
 [[package]]
 name = "ripht-cli"
-version = "0.4.0-beta.4"
+version = "0.4.0-beta.5"
 dependencies = [
  "clap",
  "command-group",
@@ -2181,7 +2181,7 @@ dependencies = [
 
 [[package]]
 name = "ripht-console"
-version = "0.4.0-beta.4"
+version = "0.4.0-beta.5"
 dependencies = [
  "anstream",
  "anstyle",
@@ -2198,7 +2198,7 @@ dependencies = [
 
 [[package]]
 name = "ripht-host"
-version = "0.4.0-beta.4"
+version = "0.4.0-beta.5"
 dependencies = [
  "axum",
  "blake3",
@@ -2241,7 +2241,7 @@ dependencies = [
 
 [[package]]
 name = "ripht-php-ast"
-version = "0.4.0-beta.4"
+version = "0.4.0-beta.5"
 dependencies = [
  "blake3",
  "libc",
@@ -2262,7 +2262,7 @@ dependencies = [
 
 [[package]]
 name = "ripht-php-protocol"
-version = "0.4.0-beta.4"
+version = "0.4.0-beta.5"
 dependencies = [
  "http",
  "serde",
@@ -2271,7 +2271,7 @@ dependencies = [
 
 [[package]]
 name = "ripht-php-sapi"
-version = "0.4.0-beta.4"
+version = "0.4.0-beta.5"
 dependencies = [
  "bindgen",
  "cc",
@@ -2294,7 +2294,7 @@ dependencies = [
 
 [[package]]
 name = "ripht-php-worker"
-version = "0.4.0-beta.4"
+version = "0.4.0-beta.5"
 dependencies = [
  "axum",
  "http",
@@ -2311,7 +2311,7 @@ dependencies = [
 
 [[package]]
 name = "ripht-runtime-manifest"
-version = "0.4.0-beta.4"
+version = "0.4.0-beta.5"
 dependencies = [
  "cap-fs-ext",
  "cap-std",
@@ -2336,7 +2336,7 @@ dependencies = [
 
 [[package]]
 name = "ripht-terminal"
-version = "0.4.0-beta.4"
+version = "0.4.0-beta.5"
 dependencies = [
  "bitflags",
  "clack-crossterm",

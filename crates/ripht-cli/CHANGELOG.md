@@ -17,7 +17,8 @@
 - `ripht use`, `ripht add` and `ripht setup` extract a file whose long name
   the archive's header field cuts at a `/` as that file. They used to make it a
   directory with the file's mode, so the build failed verification for any user
-  but root. This affected the Linux x86_64 PHP 8.6.1 build.
+  but root. This affected the Linux x86_64 PHP 8.6.1 build and the Linux
+  arm64 PHP 8.4 and 8.5 builds.
 
 ## [0.4.0-beta.4] - 2026-12-18
 

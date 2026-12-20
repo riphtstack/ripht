@@ -176,10 +176,10 @@ plan itself; Ripht still builds and links its SAPI shim.
 
 ```toml
 [dependencies]
-ripht-php-sapi = "=0.4.0-beta.4"
+ripht-php-sapi = "=0.4.0-beta.5"
 ```
 
-This is the `0.4.0-beta.4` API; the earlier `0.1.0-rc.9` release predates it.
+This is the `0.4.0-beta.5` API; the earlier `0.1.0-rc.9` release predates it.
 
 For convenience, the crate provides a `prelude` module — import it with `use ripht_php_sapi::prelude::*;` to get commonly used types.
 
