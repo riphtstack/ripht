@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.0-beta.5] - Unreleased
+
+### Changed
+
+- A Windows prefix must ship `sapi/cli/cli.h` (`WINDOWS_REQUIRED_PHP_HEADERS`);
+  one without it is refused before Cargo compiles the C shim that includes it.
+
 ## [0.4.0-beta.4] - 2026-12-18
 
 ### Added

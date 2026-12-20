@@ -1,8 +1,13 @@
 # Changelog
 
-## [Unreleased]
+## [0.4.0-beta.5] - Unreleased
 
 ### Added
+- Windows x86_64 release zips, `ripht-<v>-php<version>-windows-x86_64.zip`
+  for PHP 8.4, 8.5 and 8.6, hold `bin\ripht.exe` and its notices.
+  `install.ps1` installs `ripht.exe` and a `php.exe` hard link from a release.
+  On Windows, commands other than `ripht run` still refuse with
+  `unsupported_platform`.
 - `ripht serve` logs each startup step as it finishes: `server.build_checked`
   (with the PHP version) and `server.composer_checked` (with its status), and
   `server.starting` and `server.ready` now carry `elapsed_ms`, the time since

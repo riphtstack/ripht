@@ -1,6 +1,13 @@
 # Changelog
 
-## [Unreleased]
+## [0.4.0-beta.5] - Unreleased
+
+### Added
+
+- Each release carries the static Windows x86_64 prefix per PHP version,
+  `ripht-prefix-<v>-php<version>-windows-x86_64.zip`; a Windows build links
+  it through `RIPHT_PHP_SAPI_PREFIX` with `-C target-feature=+crt-static`.
+  Its iconv is win-iconv, so `ICONV_VERSION` reads `0.0`.
 
 ### Changed
 
