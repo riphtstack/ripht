@@ -85,6 +85,26 @@ fn main() -> Result<(), Box<dyn Error>> {
             return;
         }
 
+        if (isset($_GET['flood'])) {
+            header('Content-Type: text/event-stream');
+            ignore_user_abort(false);
+            while (ob_get_level() > 0) {
+                ob_end_flush();
+            }
+            $chunk = str_repeat('x', 65536);
+            $until = hrtime(true) + 60_000_000_000;
+            while (hrtime(true) < $until) {
+                echo $chunk;
+                flush();
+            }
+            return;
+        }
+
+        if (isset($_GET['facts'])) {
+            echo implode(':', [$_SERVER['HTTPS'] ?? '-', $_SERVER['SERVER_PORT'], $_SERVER['REMOTE_ADDR'], $_SERVER['REMOTE_PORT']]);
+            return;
+        }
+
         $expected = dirname(__DIR__) . '/listener-fd';
         if (is_file($expected)) {
             $target = file_get_contents($expected);
@@ -142,7 +162,7 @@ async fn verify(root: &Path) -> Result<(), Box<dyn Error>> {
     reset_one_stream(root, TcpStream::connect(address).await?, address, false).await?;
     server.shutdown(ShutdownRequest::forced(None)).await?;
 
-    let (transport, connector) = test_tls()?;
+    let (transport, connector, _) = test_tls()?;
     let started = Arc::clone(&transport.started);
     let provided = TcpListener::bind("127.0.0.1:0").await?;
     let address = provided.local_addr()?;
@@ -181,6 +201,67 @@ async fn verify(root: &Path) -> Result<(), Box<dyn Error>> {
         count, 0,
         "pending handshakes close during graceful shutdown"
     );
+    a_tls_stalled_reader_is_closed(root).await
+}
+
+/// With `[serve] write_timeout` set, a TLS client that stops reading is closed
+/// once the stream's writes stall past it, while a client that reads is served
+/// with its connection's addresses and TLS intact.
+async fn a_tls_stalled_reader_is_closed(root: &Path) -> Result<(), Box<dyn Error>> {
+    let (transport, _, connector) = test_tls()?;
+    let provided = TcpListener::bind("127.0.0.1:0").await?;
+    let address = provided.local_addr()?;
+    let config = root.join("ripht.toml");
+    fs::write(&config, "[serve]\nwrite_timeout = \"1s\"\n")?;
+    let server = App::discover(root)?
+        .load_config()?
+        .serve(provided)
+        .acceptor(transport)
+        .workers(2)
+        .start()
+        .await?;
+    fs::remove_file(config)?;
+    let localhost = ServerName::try_from("localhost")?;
+
+    let reading = TcpStream::connect(address).await?;
+    let peer = reading.local_addr()?;
+    let mut reading = connector.connect(localhost.clone(), reading).await?;
+    reading
+        .write_all(b"GET /?facts HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await?;
+    let mut response = Vec::new();
+    let _ = reading.read_to_end(&mut response).await;
+    let response = String::from_utf8(response)?;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert!(
+        response.ends_with(&format!(
+            "on:{}:{}:{}",
+            address.port(),
+            peer.ip(),
+            peer.port()
+        )),
+        "{response}"
+    );
+
+    let socket = tokio::net::TcpSocket::new_v4()?;
+    socket.set_recv_buffer_size(64 * 1024)?;
+    let mut stalled = connector
+        .connect(localhost, socket.connect(address).await?)
+        .await?;
+    stalled
+        .write_all(b"GET /?flood HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await?;
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let drained = tokio::time::timeout(Duration::from_secs(10), async {
+        let mut chunk = vec![0_u8; 64 * 1024];
+        while let Ok(read) = stalled.read(&mut chunk).await
+            && read > 0
+        {}
+    })
+    .await;
+    assert!(drained.is_ok(), "the stalled TLS connection stayed open");
+
+    server.shutdown(ShutdownRequest::forced(None)).await?;
     Ok(())
 }
 
@@ -240,7 +321,8 @@ async fn reset_one_stream(
     Ok(())
 }
 
-fn test_tls() -> Result<(Tls, TlsConnector), Box<dyn Error>> {
+/// The acceptor, an HTTP/2 client and an HTTP/1.1 client.
+fn test_tls() -> Result<(Tls, TlsConnector, TlsConnector), Box<dyn Error>> {
     let rcgen::CertifiedKey { cert, signing_key } =
         rcgen::generate_simple_self_signed(["localhost".into()])?;
     let certificate = cert.der().clone();
@@ -257,12 +339,15 @@ fn test_tls() -> Result<(Tls, TlsConnector), Box<dyn Error>> {
         .with_safe_default_protocol_versions()?
         .with_root_certificates(roots)
         .with_no_client_auth();
+    let mut http1 = client.clone();
     client.alpn_protocols = vec![b"h2".to_vec()];
+    http1.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok((
         Tls {
             acceptor: TlsAcceptor::from(Arc::new(server)),
             started: Arc::new(tokio::sync::Semaphore::new(0)),
         },
         TlsConnector::from(Arc::new(client)),
+        TlsConnector::from(Arc::new(http1)),
     ))
 }

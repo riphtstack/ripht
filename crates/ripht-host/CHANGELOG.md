@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+### Added
+- `ServerBuilder::write_timeout` closes a connection once a write, flush or
+  shutdown on its transport stays pending that long with none completing; off
+  unless set. Any completed write restarts it, the close is logged at `info`
+  as `connection.write_timeout` with the peer address, and `start` refuses
+  zero or a value past the clock range with `ServeError::WriteTimeout` before
+  it binds. Behind an `Acceptor` the transport is the acceptor's stream. An
+  HTTP/2 stream or connection held up by flow control has no write pending
+  and is not detected.
+
 ### Changed
 - **Breaking:** `PhpPlan::script_filename` is a `ScriptPath`: `as_path()`
   reads it, and `From<StrictPath<PublicRoot>>` builds one. `DevelopmentPlan`

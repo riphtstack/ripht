@@ -6,6 +6,7 @@ use std::net::SocketAddr;
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use ripht_app::{ApplicationPlan, PlanError, RiphtConfig, WebEntrypoint};
 use ripht_host::{
@@ -87,13 +88,17 @@ pub struct ServeBuilder {
     php_ini: Vec<PhpIniEntry>,
     app_server: bool,
     drain_workers_on_signal: bool,
+    write_timeout: Option<Duration>,
 }
 
 impl ServeBuilder {
     fn new(application: ServeApplication, runtime: PhpBuild) -> Self {
-        let php_ini = match &application {
-            ServeApplication::Plan(plan) => php_ini::entries(plan.config(), &[]),
-            ServeApplication::Directory(_) => Vec::new(),
+        let (php_ini, write_timeout) = match &application {
+            ServeApplication::Plan(plan) => (
+                php_ini::entries(plan.config(), &[]),
+                plan.config().and_then(RiphtConfig::write_timeout),
+            ),
+            ServeApplication::Directory(_) => (Vec::new(), None),
         };
         Self {
             application,
@@ -116,6 +121,7 @@ impl ServeBuilder {
             php_ini,
             app_server: false,
             drain_workers_on_signal: false,
+            write_timeout,
         }
     }
 
@@ -235,6 +241,17 @@ impl ServeBuilder {
     #[must_use]
     pub fn acceptor(mut self, acceptor: impl Acceptor) -> Self {
         self.acceptor = Some(TransportAcceptor::new(acceptor));
+        self
+    }
+
+    /// Closes a connection once a write, flush or shutdown on it stays
+    /// pending for `timeout` with none completing, replacing the
+    /// application plan's `[serve] write_timeout`; off unless set. See
+    /// [`AppServer::write_timeout`] for what counts as a completed write and
+    /// the HTTP/2 limit.
+    #[must_use]
+    pub fn write_timeout(mut self, timeout: Duration) -> Self {
+        self.write_timeout = Some(timeout);
         self
     }
 
@@ -705,7 +722,7 @@ impl DevelopmentServer {
         let resolver = ServeResolver::new(&self.document_root, &resolver_config)
             .map_err(ServeError::resolver)?;
         let pool = PoolConfig::builder(WorkerCount::Fixed(self.workers))
-            .request_timeout(std::time::Duration::from_secs(24 * 60 * 60))
+            .request_timeout(Duration::from_secs(24 * 60 * 60))
             .build()
             .map_err(|error| {
                 ServeError::with_source(ServeErrorKind::Host, error.to_string(), error)
@@ -968,6 +985,7 @@ where
             php_ini: _,
             app_server,
             drain_workers_on_signal,
+            write_timeout,
         } = self.builder;
 
         PhpVersionMismatch::check(runtime.metadata().php_version())
@@ -1036,6 +1054,9 @@ where
 
         if let Some(acceptor) = acceptor {
             server = server.acceptor(acceptor);
+        }
+        if let Some(timeout) = write_timeout {
+            server = server.write_timeout(timeout);
         }
 
         match cancellation {

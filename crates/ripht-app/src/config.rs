@@ -7,6 +7,7 @@ use std::fs;
 use std::io;
 use std::num::NonZeroU32;
 use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
 
 use thiserror::Error;
 use toml_edit::{Document, Item, Key, Table, TableLike, Value};
@@ -17,6 +18,7 @@ pub use selection::PhpSelection;
 
 /// One setting accepted by `ripht.toml`.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[non_exhaustive]
 pub enum ConfigKey {
     /// The public directory below the selected application root.
     PublicRoot,
@@ -34,6 +36,8 @@ pub enum ConfigKey {
     TraceInclude,
     /// Ordered function patterns excluded from request traces.
     TraceExclude,
+    /// How long a connection's pending write may go without completing.
+    WriteTimeout,
 }
 
 /// The layer that supplied a configuration setting.
@@ -197,6 +201,8 @@ pub struct ConfigOverrides {
     pub trace_include: Option<Vec<String>>,
     /// Ordered function patterns excluded from request traces.
     pub trace_exclude: Option<Vec<String>>,
+    /// How long a connection's pending write may go without completing.
+    pub write_timeout: Option<Duration>,
     /// Engine-start INI entries, each replacing an entry for the same directive.
     pub php_ini: Vec<(String, String)>,
 }
@@ -213,6 +219,7 @@ impl fmt::Debug for ConfigOverrides {
             .field("workers", &self.workers.is_some())
             .field("trace_include", &self.trace_include.is_some())
             .field("trace_exclude", &self.trace_exclude.is_some())
+            .field("write_timeout", &self.write_timeout.is_some())
             .field("php_ini", &!self.php_ini.is_empty())
             .finish()
     }
@@ -364,6 +371,7 @@ pub struct RiphtConfig {
     workers: Setting<NonZeroU32>,
     trace_include: Setting<Vec<String>>,
     trace_exclude: Setting<Vec<String>>,
+    write_timeout: Setting<Option<Duration>>,
     php_ini: Vec<(String, Setting<String>)>,
 }
 
@@ -379,6 +387,7 @@ impl fmt::Debug for RiphtConfig {
             .field("workers", &self.workers.origin)
             .field("trace_include", &self.trace_include.origin)
             .field("trace_exclude", &self.trace_exclude.origin)
+            .field("write_timeout", &self.write_timeout.origin)
             .field(
                 "php_ini",
                 &self
@@ -450,6 +459,12 @@ impl RiphtConfig {
         &self.trace_exclude.value
     }
 
+    /// Returns how long a connection's pending write may go without
+    /// completing before the server closes it; unset unless configured.
+    pub fn write_timeout(&self) -> Option<Duration> {
+        self.write_timeout.value
+    }
+
     /// Returns the engine-start INI entries as directive, value and origin, in
     /// the order each directive was first set.
     ///
@@ -491,6 +506,7 @@ impl RiphtConfig {
             ConfigKey::Workers => &self.workers.origin,
             ConfigKey::TraceInclude => &self.trace_include.origin,
             ConfigKey::TraceExclude => &self.trace_exclude.origin,
+            ConfigKey::WriteTimeout => &self.write_timeout.origin,
         }
     }
 
@@ -502,14 +518,24 @@ impl RiphtConfig {
         let runtime_store = portable_path(&self.runtime_store.value, ConfigKey::BuildStore)?;
         let trace_include = toml_string_array(&self.trace_include.value);
         let trace_exclude = toml_string_array(&self.trace_exclude.value);
+        let write_timeout = self
+            .write_timeout
+            .value
+            .map_or_else(String::new, |timeout| {
+                format!(
+                    "write_timeout = {}\n",
+                    Value::from(format_duration(timeout))
+                )
+            });
 
         let mut config = format!(
-            "[app]\npublic = {}\nfront_controller = {}\n\n[runtime]\nstore = {}\n\n[serve]\naddress = {}\nworkers = {}\n\n[serve.trace]\ninclude = {}\nexclude = {}\n",
+            "[app]\npublic = {}\nfront_controller = {}\n\n[runtime]\nstore = {}\n\n[serve]\naddress = {}\nworkers = {}\n{}\n[serve.trace]\ninclude = {}\nexclude = {}\n",
             Value::from(public),
             Value::from(front_controller),
             Value::from(runtime_store),
             Value::from(self.address.value.as_str()),
             self.workers.value,
+            write_timeout,
             trace_include,
             trace_exclude,
         );
@@ -666,6 +692,7 @@ impl ConfigBuilder {
             workers: settings.workers,
             trace_include: settings.trace_include,
             trace_exclude: settings.trace_exclude,
+            write_timeout: settings.write_timeout,
             php_ini: settings.php_ini,
         })
     }
@@ -680,6 +707,7 @@ struct Settings {
     workers: Setting<NonZeroU32>,
     trace_include: Setting<Vec<String>>,
     trace_exclude: Setting<Vec<String>>,
+    write_timeout: Setting<Option<Duration>>,
     php_ini: Vec<(String, Setting<String>)>,
 }
 
@@ -694,6 +722,7 @@ impl Default for Settings {
             workers: Setting::new(NonZeroU32::MIN),
             trace_include: Setting::new(Vec::new()),
             trace_exclude: Setting::new(Vec::new()),
+            write_timeout: Setting::new(None),
             php_ini: Vec::new(),
         }
     }
@@ -712,6 +741,7 @@ impl Settings {
                 FileValue::Workers(value) => self.set_workers(value, site)?,
                 FileValue::TraceInclude(value) => self.set_trace_include(value, site)?,
                 FileValue::TraceExclude(value) => self.set_trace_exclude(value, site)?,
+                FileValue::WriteTimeout(value) => self.set_write_timeout(value, site)?,
                 FileValue::PhpIni { name, value } => {
                     set_php_ini(&mut self.php_ini, name, value, site)
                 }
@@ -759,6 +789,11 @@ impl Settings {
                     let patterns = environment_patterns(value, key, &site)?;
                     self.set_trace_exclude(patterns, site)?;
                 }
+                ConfigKey::WriteTimeout => {
+                    let timeout = parse_duration(&os_string(value, key, &site)?)
+                        .ok_or_else(|| invalid(key, &site))?;
+                    self.set_write_timeout(timeout, site)?;
+                }
             }
         }
 
@@ -800,7 +835,10 @@ impl Settings {
             self.set_trace_include(value, site.clone())?;
         }
         if let Some(value) = overrides.trace_exclude {
-            self.set_trace_exclude(value, site)?;
+            self.set_trace_exclude(value, site.clone())?;
+        }
+        if let Some(value) = overrides.write_timeout {
+            self.set_write_timeout(value, site)?;
         }
         self.apply_php_ini(overrides.php_ini, source);
 
@@ -895,6 +933,21 @@ impl Settings {
         Ok(())
     }
 
+    fn set_write_timeout(
+        &mut self,
+        value: Duration,
+        site: ConfigSourceSite,
+    ) -> Result<(), ConfigError> {
+        if value.is_zero()
+            || !value.subsec_nanos().is_multiple_of(1_000_000)
+            || std::time::Instant::now().checked_add(value).is_none()
+        {
+            return Err(invalid(ConfigKey::WriteTimeout, &site));
+        }
+        self.write_timeout.replace(Some(value), site);
+        Ok(())
+    }
+
     fn validate_paths(&self) -> Result<(), ConfigError> {
         let script = if self.public.value == Path::new(".") {
             Some(self.front_controller.value.as_path())
@@ -928,6 +981,7 @@ enum FileValue {
     Workers(u32),
     TraceInclude(Vec<String>),
     TraceExclude(Vec<String>),
+    WriteTimeout(Duration),
     PhpIni { name: String, value: String },
 }
 
@@ -1031,6 +1085,7 @@ fn parse_section(
             ("php", "build") => ConfigKey::PhpBuild,
             ("serve", "address") => ConfigKey::Address,
             ("serve", "workers") => ConfigKey::Workers,
+            ("serve", "write_timeout") => ConfigKey::WriteTimeout,
             _ => {
                 return Err(ConfigError::UnknownKey {
                     file: path.to_path_buf(),
@@ -1061,6 +1116,10 @@ fn parse_section(
                 let number = item.as_integer().ok_or_else(|| invalid(key, &source))?;
                 FileValue::Workers(u32::try_from(number).map_err(|_| invalid(key, &source))?)
             }
+            ConfigKey::WriteTimeout => FileValue::WriteTimeout(
+                parse_duration(string_item(item, key, &source)?)
+                    .ok_or_else(|| invalid(key, &source))?,
+            ),
             ConfigKey::TraceInclude | ConfigKey::TraceExclude => {
                 unreachable!("trace patterns are parsed from the nested trace table")
             }
@@ -1217,6 +1276,7 @@ fn environment_key(name: &OsStr) -> Option<ConfigKey> {
         "RIPHT_SERVE_WORKERS" => Some(ConfigKey::Workers),
         "RIPHT_SERVE_TRACE_INCLUDE" => Some(ConfigKey::TraceInclude),
         "RIPHT_SERVE_TRACE_EXCLUDE" => Some(ConfigKey::TraceExclude),
+        "RIPHT_SERVE_WRITE_TIMEOUT" => Some(ConfigKey::WriteTimeout),
         _ => None,
     }
 }
@@ -1228,6 +1288,35 @@ fn environment_patterns(
 ) -> Result<Vec<String>, ConfigError> {
     let value = os_string(value, key, source)?;
     serde_json::from_str(&value).map_err(|_| invalid(key, source))
+}
+
+/// Reads a `ripht.toml` duration: a whole number of `ms`, `s`, `m` or `h`, as
+/// `30s`.
+pub fn parse_duration(value: &str) -> Option<Duration> {
+    let digits = value.bytes().take_while(u8::is_ascii_digit).count();
+    let (number, unit) = value.split_at(digits);
+    let number: u64 = number.parse().ok()?;
+    match unit {
+        "ms" => Some(Duration::from_millis(number)),
+        "s" => Some(Duration::from_secs(number)),
+        "m" => number.checked_mul(60).map(Duration::from_secs),
+        "h" => number.checked_mul(3600).map(Duration::from_secs),
+        _ => None,
+    }
+}
+
+/// Writes a whole-millisecond duration in the largest unit that holds it exactly.
+fn format_duration(duration: Duration) -> String {
+    let seconds = duration.as_secs();
+    if duration.subsec_millis() != 0 {
+        format!("{}ms", duration.as_millis())
+    } else if seconds.is_multiple_of(3600) {
+        format!("{}h", seconds / 3600)
+    } else if seconds.is_multiple_of(60) {
+        format!("{}m", seconds / 60)
+    } else {
+        format!("{seconds}s")
+    }
 }
 
 fn valid_trace_patterns(patterns: &[String]) -> bool {

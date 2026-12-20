@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 pub use composer::{ComposerAutoload, ComposerProject, Psr0Root, Psr4Root, parse_composer};
 pub use config::{
     ConfigBuilder, ConfigDirectory, ConfigError, ConfigKey, ConfigOrigin, ConfigOverrides,
-    ConfigSource, ConfigSourceSite, PhpSelection, RiphtConfig, SourceLocation,
+    ConfigSource, ConfigSourceSite, PhpSelection, RiphtConfig, SourceLocation, parse_duration,
 };
 pub use descriptor::ProjectDescriptor;
 pub use entrypoint::{

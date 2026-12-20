@@ -39,6 +39,7 @@ use crate::process::{ProcessSignal, ProcessTopology};
 use crate::worker::ResponseSequence;
 #[cfg(unix)]
 use crate::worker_template::{ForkedWorker, WorkerTemplate};
+use crate::write_deadline::WriteDeadlineListener;
 use crate::{AdmissionError, ControlError, PoolBuildError, PoolError};
 #[cfg(unix)]
 use ripht_php_protocol::WORKER_APPLICATION_STDOUT_FD;
@@ -1952,21 +1953,60 @@ pub async fn serve_router(
     router: Router,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<(), RuntimeError> {
-    let service = router.into_make_service_with_connect_info::<Connection>();
+    serve_tcp(listener, router, None, shutdown).await
+}
 
-    axum::serve(NoDelayTcpListener(listener), service)
-        .with_graceful_shutdown(shutdown)
-        .await
-        .map_err(RuntimeError::Serve)
+pub(crate) async fn serve_tcp(
+    listener: TcpListener,
+    router: Router,
+    write_timeout: Option<Duration>,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> Result<(), RuntimeError> {
+    let listener = NoDelayTcpListener(listener);
+    match write_timeout {
+        Some(timeout) => {
+            serve_on(
+                WriteDeadlineListener::new(listener, timeout),
+                router,
+                shutdown,
+            )
+            .await
+        }
+        None => serve_on(listener, router, shutdown).await,
+    }
 }
 
 pub(crate) async fn serve_with_acceptor(
     listener: TcpListener,
     router: Router,
     acceptor: crate::TransportAcceptor,
+    write_timeout: Option<Duration>,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<(), RuntimeError> {
     let listener = crate::listener::AcceptingListener::new(NoDelayTcpListener(listener), acceptor);
+    match write_timeout {
+        Some(timeout) => {
+            serve_on(
+                WriteDeadlineListener::new(listener, timeout),
+                router,
+                shutdown,
+            )
+            .await
+        }
+        None => serve_on(listener, router, shutdown).await,
+    }
+}
+
+async fn serve_on<L>(
+    listener: L,
+    router: Router,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> Result<(), RuntimeError>
+where
+    L: Listener,
+    L::Addr: std::fmt::Debug,
+    for<'a> Connection: axum::extract::connect_info::Connected<axum::serve::IncomingStream<'a, L>>,
+{
     axum::serve(
         listener,
         router.into_make_service_with_connect_info::<Connection>(),

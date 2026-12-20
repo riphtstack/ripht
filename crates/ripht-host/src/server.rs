@@ -9,6 +9,7 @@ use std::net::SocketAddr;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use axum::{
     Router,
@@ -25,11 +26,12 @@ use tower::Service;
 use crate::host::{ListenerStopReason, startup_cancelled};
 use crate::mount::{panic_message, validate_mounts};
 use crate::php_service::{PhpPool, drop_shutdown};
-use crate::runtime::serve_with_acceptor;
+use crate::runtime::{serve_tcp, serve_with_acceptor};
+use crate::write_deadline::validate_write_timeout;
 use crate::{
     DynamicRequest, FactSubscriber, HostCalls, HostRouterConfig, HostRuntime, RouteMount,
     RouteMountError, RuntimeAdapter, RuntimeError, ServeResolver, ServerControl, ShutdownOutcome,
-    ShutdownRequest, TraceSample, TraceSelection, WorkerCommand, host_router, serve_router,
+    ShutdownRequest, TraceSample, TraceSelection, WorkerCommand, host_router,
 };
 use crate::{ListenerSource, TransportAcceptor};
 
@@ -132,6 +134,7 @@ pub struct ServerBuilder<I, F, A> {
     mounts: Vec<RouteMount>,
     host_calls: HostCalls,
     router_transform: Option<RouterTransform>,
+    write_timeout: Option<Duration>,
     _adapter: PhantomData<fn() -> A>,
 }
 
@@ -179,6 +182,7 @@ where
             mounts: Vec::new(),
             host_calls: HostCalls::default(),
             router_transform: None,
+            write_timeout: None,
             _adapter: PhantomData,
         }
     }
@@ -197,6 +201,29 @@ where
     /// Runs the acceptor on TCP connections before serving HTTP.
     pub fn acceptor(mut self, acceptor: impl Into<TransportAcceptor>) -> Self {
         self.acceptor = Some(acceptor.into());
+        self
+    }
+
+    /// Closes a connection once a write, flush or shutdown on its transport
+    /// stays pending for `timeout` with none completing; off unless set.
+    ///
+    /// Any completed write, flush or shutdown restarts the timeout, and no
+    /// timer runs while nothing is pending, so an idle connection, or one
+    /// waiting on a slow response body, is never closed by it. With an
+    /// [`acceptor`](Self::acceptor), the transport is the acceptor's stream:
+    /// a TLS stream that buffers ciphertext counts as written when it accepts
+    /// the bytes, and a TLS flush still sending when `timeout` passes closes
+    /// too. An HTTP/2 connection closes with all of its streams; a stream or
+    /// connection held up by HTTP/2 flow control has no write pending, so it
+    /// is not detected. Writes complete in bursts as the kernel frees buffer
+    /// space, so a client reading slower than about one socket buffer per
+    /// `timeout` is closed as well. The close is logged at `info` with
+    /// `event = "connection.write_timeout"`.
+    ///
+    /// `start` refuses a zero timeout, or one past the monotonic clock range,
+    /// with [`ServeError::WriteTimeout`] before it binds the listener.
+    pub fn write_timeout(mut self, timeout: Duration) -> Self {
+        self.write_timeout = Some(timeout);
         self
     }
 
@@ -302,6 +329,10 @@ where
     ) -> Result<RunningServer, ServeError> {
         let prepared = self.prepare_router()?;
         let listener_source = self.listener.take().ok_or(ServeError::AddressRequired)?;
+        let write_timeout = self.write_timeout;
+        if let Some(timeout) = write_timeout {
+            validate_write_timeout(timeout)?;
+        }
         let (listener, local_address) = listener_source.open().await?;
         let acceptor = self.acceptor.take();
         let StartedRouter {
@@ -319,8 +350,10 @@ where
                 let _ = listener_stopped.await;
             };
             match acceptor {
-                Some(acceptor) => serve_with_acceptor(listener, router, acceptor, shutdown).await,
-                None => serve_router(listener, router, shutdown).await,
+                Some(acceptor) => {
+                    serve_with_acceptor(listener, router, acceptor, write_timeout, shutdown).await
+                }
+                None => serve_tcp(listener, router, write_timeout, shutdown).await,
             }
         });
         let drop_cleanup = drop_shutdown(
@@ -679,6 +712,8 @@ pub enum ServeError {
     ListenerTask(JoinError),
     /// The listener ended before host shutdown was requested.
     ListenerStopped,
+    /// The write timeout is zero or past the monotonic clock range.
+    WriteTimeout(Duration),
 }
 
 impl fmt::Display for ServeError {
@@ -702,6 +737,10 @@ impl fmt::Display for ServeError {
             }
             Self::ListenerTask(error) => write!(formatter, "HTTP listener task stopped: {error}"),
             Self::ListenerStopped => formatter.write_str("HTTP listener stopped unexpectedly"),
+            Self::WriteTimeout(timeout) => write!(
+                formatter,
+                "write timeout {timeout:?} must be above zero and within the monotonic clock range"
+            ),
         }
     }
 }
@@ -714,7 +753,10 @@ impl Error for ServeError {
             Self::Runtime(error) | Self::Listener(error) => Some(error),
             Self::Cleanup { operation, .. } => Some(operation),
             Self::ListenerTask(error) => Some(error),
-            Self::AddressRequired | Self::RouterTransform { .. } | Self::ListenerStopped => None,
+            Self::AddressRequired
+            | Self::RouterTransform { .. }
+            | Self::ListenerStopped
+            | Self::WriteTimeout(_) => None,
         }
     }
 }

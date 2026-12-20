@@ -95,6 +95,7 @@ rustix.workspace = true
 windows-sys = { workspace = true, features = ["Win32_Globalization"], optional = true }
 
 [dev-dependencies]
+h2 = "0.4.20"
 ripht-php-sapi.workspace = true
 ripht-php-worker.workspace = true
 static_assertions.workspace = true

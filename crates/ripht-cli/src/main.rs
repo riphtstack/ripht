@@ -192,6 +192,9 @@ struct ServeArgs {
     /// Number of PHP worker processes.
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
     workers: Option<u32>,
+    /// Close a connection whose writes stay stuck this long, such as 30s.
+    #[arg(long, value_name = "DURATION", value_parser = write_timeout)]
+    write_timeout: Option<std::time::Duration>,
     /// Function pattern to include in request traces; repeat for more patterns.
     #[arg(long = "trace", value_name = "PATTERN")]
     trace: Vec<String>,
@@ -222,6 +225,12 @@ fn php_ini_define(define: &str) -> Result<(String, String), String> {
         return Err("name the INI directive: -d NAME=VALUE".to_owned());
     }
     Ok((name.to_owned(), value.to_owned()))
+}
+
+fn write_timeout(value: &str) -> Result<std::time::Duration, String> {
+    ripht::config::parse_duration(value)
+        .filter(|duration| !duration.is_zero())
+        .ok_or_else(|| "a whole number of ms, s, m or h above zero, such as 30s".to_owned())
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]

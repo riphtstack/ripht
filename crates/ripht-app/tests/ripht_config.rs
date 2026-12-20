@@ -1,6 +1,7 @@
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use ripht_app::{
     App, ConfigBuilder, ConfigError, ConfigKey, ConfigOverrides, ConfigSource, EnvVars, PlanError,
@@ -218,6 +219,131 @@ fn all_five_layers_keep_winning_and_overridden_sources() {
             ConfigSource::Cli,
         ]
     );
+}
+
+#[test]
+fn a_write_timeout_follows_the_serve_order_and_round_trips() {
+    let root = tempfile::tempdir().expect("root");
+    let path = root.path().join("ripht.toml");
+    let unset = ConfigBuilder::new(root.path(), root.path())
+        .build()
+        .expect("defaults");
+
+    assert_eq!(unset.write_timeout(), None);
+    assert!(
+        !unset
+            .to_toml_string()
+            .expect("TOML")
+            .contains("write_timeout")
+    );
+
+    fs::write(&path, "[serve]\nwrite_timeout = \"30s\"\n").expect("config");
+    let file = ConfigBuilder::new(root.path(), root.path())
+        .build()
+        .expect("file");
+    assert_eq!(file.write_timeout(), Some(Duration::from_secs(30)));
+    assert_eq!(
+        file.origin(ConfigKey::WriteTimeout).winner().location,
+        Some(SourceLocation {
+            line: 2,
+            column: 17
+        })
+    );
+
+    let config = ConfigBuilder::new(root.path(), root.path())
+        .environment([pair("RIPHT_SERVE_WRITE_TIMEOUT", "2m")])
+        .cli(overrides(|set| {
+            set.write_timeout = Some(Duration::from_secs(3600))
+        }))
+        .overrides(overrides(|set| {
+            set.write_timeout = Some(Duration::from_millis(1500))
+        }))
+        .build()
+        .expect("precedence");
+    assert_eq!(config.write_timeout(), Some(Duration::from_millis(1500)));
+    assert_eq!(
+        config
+            .origin(ConfigKey::WriteTimeout)
+            .overridden()
+            .iter()
+            .map(|site| site.source)
+            .collect::<Vec<_>>(),
+        [
+            ConfigSource::Default,
+            ConfigSource::File,
+            ConfigSource::Environment,
+            ConfigSource::Cli,
+        ]
+    );
+
+    let serialized = config.to_toml_string().expect("portable TOML");
+    assert!(
+        serialized.contains("write_timeout = \"1500ms\""),
+        "{serialized}"
+    );
+    fs::write(&path, &serialized).expect("round-trip TOML");
+    for (written, expected) in [
+        (serialized.as_str(), Duration::from_millis(1500)),
+        (
+            "[serve]\nwrite_timeout = \"2m\"\n",
+            Duration::from_secs(120),
+        ),
+        (
+            "[serve]\nwrite_timeout = \"1h\"\n",
+            Duration::from_secs(3600),
+        ),
+    ] {
+        fs::write(&path, written).expect("config");
+        let reloaded = ConfigBuilder::new(root.path(), root.path())
+            .build()
+            .expect("valid write timeout");
+        assert_eq!(reloaded.write_timeout(), Some(expected));
+    }
+}
+
+#[test]
+fn an_unusable_write_timeout_is_refused() {
+    let root = tempfile::tempdir().expect("root");
+    let path = root.path().join("ripht.toml");
+    let refused = |error: ConfigError| {
+        matches!(
+            error,
+            ConfigError::InvalidValue {
+                key: ConfigKey::WriteTimeout,
+                ..
+            }
+        )
+    };
+
+    for written in [
+        "\"0s\"",
+        "\"30\"",
+        "\"30 seconds\"",
+        "\"-1s\"",
+        "\"1.5s\"",
+        "\"18446744073709551615s\"",
+        "30",
+    ] {
+        fs::write(&path, format!("[serve]\nwrite_timeout = {written}\n")).expect("config");
+        let error = ConfigBuilder::new(root.path(), root.path())
+            .build()
+            .expect_err(written);
+        assert!(refused(error), "{written}");
+    }
+    fs::remove_file(&path).expect("remove config");
+
+    let error = ConfigBuilder::new(root.path(), root.path())
+        .environment([pair("RIPHT_SERVE_WRITE_TIMEOUT", "0ms")])
+        .build()
+        .expect_err("zero environment timeout");
+    assert!(refused(error));
+    for timeout in [Duration::ZERO, Duration::from_micros(1500)] {
+        let error = ConfigBuilder::new(root.path(), root.path())
+            .overrides(overrides(|set| set.write_timeout = Some(timeout)))
+            .build()
+            .expect_err("unusable builder timeout");
+        assert!(refused(error), "{timeout:?}");
+    }
 }
 
 #[test]

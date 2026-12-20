@@ -90,6 +90,7 @@ pub struct AppServer {
     settings: PoolSettings,
     router_transform: Option<RouterTransform>,
     acceptor: Option<TransportAcceptor>,
+    write_timeout: Option<Duration>,
     #[cfg(feature = "watch")]
     reload_paths: Vec<PathBuf>,
 }
@@ -123,6 +124,7 @@ impl App {
             settings: PoolSettings::default(),
             router_transform: None,
             acceptor: None,
+            write_timeout: None,
             #[cfg(feature = "watch")]
             reload_paths: Vec::new(),
         }
@@ -225,6 +227,23 @@ impl AppServer {
     /// Runs a transport handshake on each accepted TCP connection.
     pub fn acceptor(mut self, acceptor: impl Acceptor) -> Self {
         self.acceptor = Some(TransportAcceptor::new(acceptor));
+        self
+    }
+
+    /// Closes a connection once a write, flush or shutdown on it stays
+    /// pending for `timeout` with none completing; off unless set here or,
+    /// after [`App::load_config`], as `write_timeout` under `[serve]` in
+    /// `ripht.toml`. This setting wins over the file.
+    ///
+    /// Any completed write restarts the timeout, and no timer runs while
+    /// nothing is pending, so an idle connection or a quiet held stream is
+    /// never closed by it. Behind an [`acceptor`](Self::acceptor), a write
+    /// completes when the acceptor's stream takes the bytes. An HTTP/2
+    /// connection closes with all of its streams; a stream or connection held
+    /// up by HTTP/2 flow control has no write pending, so it is not detected.
+    /// `start` refuses a zero timeout before it binds.
+    pub fn write_timeout(mut self, timeout: Duration) -> Self {
+        self.write_timeout = Some(timeout);
         self
     }
 
@@ -340,11 +359,20 @@ impl AppServer {
             )
         })?;
         let trace_selection = trace_selection(&self.app)?;
+        let write_timeout = self.write_timeout.or_else(|| {
+            self.app
+                .config
+                .as_ref()
+                .and_then(ripht_app::RiphtConfig::write_timeout)
+        });
 
         match self.source {
             WorkerSource::Linked => {
                 let mut server = linked_builder(&self.app, pool, trace_selection, &self.settings)?
                     .listener(listener);
+                if let Some(timeout) = write_timeout {
+                    server = server.write_timeout(timeout);
+                }
                 if let Some(transform) = self.router_transform {
                     server = server.router_transform(transform);
                 }
@@ -382,6 +410,9 @@ impl AppServer {
                 }
                 if let Some(limits) = self.settings.held_streams {
                     server = server.held_streams(limits);
+                }
+                if let Some(timeout) = write_timeout {
+                    server = server.write_timeout(timeout);
                 }
                 let server = server.start().await?;
                 #[cfg(feature = "watch")]

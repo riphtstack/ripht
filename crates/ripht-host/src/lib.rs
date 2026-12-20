@@ -149,6 +149,8 @@ mod worker;
 mod worker_memory;
 #[cfg(all(feature = "http", unix))]
 mod worker_template;
+#[cfg(feature = "http")]
+mod write_deadline;
 
 #[cfg(feature = "http")]
 pub use config::{

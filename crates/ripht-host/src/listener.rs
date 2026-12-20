@@ -12,6 +12,7 @@ use tokio::{
     task::JoinSet,
 };
 
+use crate::write_deadline::WriteDeadlineListener;
 use crate::{Connection, ServeError, runtime::NoDelayTcpListener};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -196,6 +197,12 @@ impl Listener for AcceptingListener {
 
 impl Connected<IncomingStream<'_, AcceptingListener>> for Connection {
     fn connect_info(stream: IncomingStream<'_, AcceptingListener>) -> Self {
+        *stream.remote_addr()
+    }
+}
+
+impl Connected<IncomingStream<'_, WriteDeadlineListener<AcceptingListener>>> for Connection {
+    fn connect_info(stream: IncomingStream<'_, WriteDeadlineListener<AcceptingListener>>) -> Self {
         *stream.remote_addr()
     }
 }

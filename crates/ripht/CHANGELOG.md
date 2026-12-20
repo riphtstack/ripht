@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Added
+- `AppServer::write_timeout` and `ServeBuilder::write_timeout` close a
+  connection whose writes stay pending that long with none completing; off
+  unless set. Either wins over `[serve] write_timeout` in the configuration
+  the app or application plan carries.
+
 ### Changed
 - `DevelopmentServer` serves with `SymlinkPolicy::Allow`, so a directory linked
   into the document root is served wherever it leads, as `php -S` does.

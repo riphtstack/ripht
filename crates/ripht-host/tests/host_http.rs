@@ -13,8 +13,8 @@ use std::time::Duration;
 use ripht_host::{
     DynamicRequest, HostFact, HostRouterConfig, HostRuntime, PhpRequestPayload, PhpResponseEvent,
     PoolConfig, ProcessModel, RequestCompletion, RequestTrace, ResolverConfig, RestartPolicy,
-    RuntimeAdapter, RuntimeError, ServeResolver, ShutdownRequest, TraceSelection, WorkerCommand,
-    WorkerCount, host_router, project_request, serve_router,
+    RuntimeAdapter, RuntimeError, ServeResolver, ServerBuilder, ShutdownRequest, TraceSelection,
+    WorkerCommand, WorkerCount, host_router, project_request, serve_router,
 };
 use ripht_php_worker::{
     HostDecision, HostPhase, HostStatusFacts, HostWorkerCounts, PhpRequestFrame, ProtocolError,
@@ -68,7 +68,7 @@ where
     fn on_event(&self, event: &tracing::Event<'_>, _context: Context<'_, S>) {
         if !matches!(
             event.metadata().target(),
-            "ripht::access" | "ripht::trace" | "ripht::worker" | "ripht::stream"
+            "ripht::access" | "ripht::trace" | "ripht::worker" | "ripht::stream" | "ripht::server"
         ) {
             return;
         }
@@ -3706,4 +3706,456 @@ async fn a_head_after_shutdown_is_requested_holds_nothing() {
     shutdown.send(()).expect("server shutdown");
     task.await.expect("server task").expect("server");
     runtime.wait_stopped().await.expect("drained");
+}
+
+/// A server that closes a connection whose writes stall for `timeout`,
+/// sending through a [`HELD_SOCKET_BUFFER`] kernel buffer.
+async fn write_timeout_server<F, A>(
+    temp: &TempDir,
+    application: &'static str,
+    adapter: F,
+    router: HostRouterConfig,
+    timeout: Duration,
+) -> ripht_host::RunningServer
+where
+    F: Fn() -> A + Clone + Send + Sync + 'static,
+    A: RuntimeAdapter<DynamicRequest> + Send + 'static,
+    A::Payload: Serialize + Send + Sync + 'static,
+    A::Response: Send + 'static,
+{
+    let socket = tokio::net::TcpSocket::new_v4().expect("listener socket");
+
+    socket
+        .set_send_buffer_size(HELD_SOCKET_BUFFER)
+        .expect("pin the send buffer");
+    socket
+        .bind(std::net::SocketAddr::from(([127, 0, 0, 1], 0)))
+        .expect("bind the listener");
+
+    ServerBuilder::unbound(
+        config(1, 8, Duration::from_secs(5)),
+        vec![command(&temp.path().join("pids"))],
+        TestInit { application },
+        resolver(temp),
+        adapter,
+        router,
+    )
+    .listener(socket.listen(1024).expect("listen"))
+    .write_timeout(timeout)
+    .start()
+    .await
+    .expect("server")
+}
+
+fn text_adapter() -> TextAdapter {
+    TextAdapter {
+        body: Vec::new(),
+        fail_request_done: false,
+        fail_finish: false,
+    }
+}
+
+/// Held-stream limits that only a write timeout can end: one stream at a
+/// time, and a queue no test publish outgrows.
+fn one_patient_stream() -> HostRouterConfig {
+    held_config(
+        ripht_host::HeldStreams::default()
+            .max_streams(NonZeroUsize::new(1).expect("one"))
+            .queue(NonZeroU32::new(65_536).expect("queue"))
+            .expect("the largest queue"),
+    )
+}
+
+/// Publishes `count` messages of 60 KiB, each reaching one stream.
+fn flood(server: &ripht_host::RunningServer, channel: &str, count: usize) {
+    let message = ripht_host::StreamMessage::new(vec![b'x'; 60 * 1024]);
+
+    for _ in 0..count {
+        assert_eq!(server.streams().publish(channel, message.clone()), Ok(1));
+    }
+}
+
+fn write_timeouts(events: &AccessEvents, peer: std::net::SocketAddr) -> usize {
+    events
+        .lock()
+        .expect("access capture lock")
+        .iter()
+        .filter(|event| {
+            event.get("event").map(String::as_str) == Some("connection.write_timeout")
+                && event.get("peer") == Some(&peer.to_string())
+        })
+        .count()
+}
+
+async fn wait_for_server_held(server: &ripht_host::RunningServer, held: usize) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while server
+            .control()
+            .snapshot()
+            .expect("snapshot")
+            .held_streams()
+            != held
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("held stream count");
+}
+
+/// Sends `path` on a kept-alive connection and returns the response body.
+async fn keep_alive_request(stream: &mut tokio::net::TcpStream, path: &str) -> String {
+    stream
+        .write_all(format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes())
+        .await
+        .expect("request");
+    let head = read_until(stream, b"\r\n\r\n").await;
+    let split = head
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .expect("head end")
+        + 4;
+    let text = String::from_utf8_lossy(&head[..split]).to_ascii_lowercase();
+    assert!(text.starts_with("http/1.1 200"), "{text}");
+    let length: usize = text
+        .lines()
+        .find_map(|line| line.strip_prefix("content-length: "))
+        .expect("content length")
+        .trim()
+        .parse()
+        .expect("numeric content length");
+    let mut body = head[split..].to_vec();
+    body.resize(length, 0);
+    stream
+        .read_exact(&mut body[head.len() - split..])
+        .await
+        .expect("response body");
+
+    String::from_utf8(body).expect("body text")
+}
+
+/// The stalled client holds its stream's permit only until the timeout: the
+/// slot frees and a replacement is granted while the stalled socket is still
+/// unread, and the stalled client then sees the connection end.
+#[tokio::test]
+async fn a_stalled_reader_is_closed_after_the_write_timeout() {
+    let events = access_events();
+    let temp = TempDir::new().expect("tempdir");
+    let server = write_timeout_server(
+        &temp,
+        "http",
+        text_adapter,
+        one_patient_stream(),
+        Duration::from_secs(1),
+    )
+    .await;
+    let address = server.local_address();
+    let mut stalled = held_connection(address).await;
+    let peer = stalled.local_addr().expect("client address");
+
+    stalled
+        .write_all(b"GET /held/stalled HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await
+        .expect("request");
+    read_until(&mut stalled, b"retry: 3000\n\n").await;
+    wait_for_server_held(&server, 1).await;
+    flood(&server, "stalled", 64);
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while write_timeouts(&events, peer) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the stalled connection timed out");
+    wait_for_server_held(&server, 0).await;
+    let mut replacement = open_held(address, "/held/replacement").await;
+    read_until(&mut replacement, b"retry: 3000\n\n").await;
+    wait_for_server_held(&server, 1).await;
+
+    let ended = tokio::time::timeout(Duration::from_secs(10), async {
+        let mut chunk = vec![0_u8; 64 * 1024];
+        loop {
+            match stalled.read(&mut chunk).await {
+                Ok(0) | Err(_) => return,
+                Ok(_) => {}
+            }
+        }
+    })
+    .await;
+    assert!(ended.is_ok(), "the stalled connection stayed open");
+    assert_eq!(write_timeouts(&events, peer), 1);
+
+    server.streams().close("replacement");
+    read_until(&mut replacement, b"0\r\n\r\n").await;
+    server
+        .shutdown(ShutdownRequest::forced(Some("test".to_string())))
+        .await
+        .expect("server shutdown");
+}
+
+/// A client that reads slowly keeps every write completing, so a response
+/// that takes longer than the timeout to deliver is never cut off.
+#[tokio::test]
+async fn a_slow_reader_is_not_closed() {
+    let events = access_events();
+    let temp = TempDir::new().expect("tempdir");
+    let server = write_timeout_server(
+        &temp,
+        "http",
+        text_adapter,
+        one_patient_stream(),
+        Duration::from_secs(5),
+    )
+    .await;
+    let mut slow = held_connection(server.local_address()).await;
+    let peer = slow.local_addr().expect("client address");
+
+    slow.write_all(b"GET /held/slow HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await
+        .expect("request");
+    read_until(&mut slow, b"retry: 3000\n\n").await;
+    wait_for_server_held(&server, 1).await;
+    flood(&server, "slow", 64);
+
+    let started = tokio::time::Instant::now();
+    let mut received = 0;
+    let mut chunk = vec![0_u8; 8 * 1024];
+    while received < 64 * 60 * 1024 {
+        let read = slow.read(&mut chunk).await.expect("slow read");
+        assert_ne!(read, 0, "the slow connection ended after {received} bytes");
+        received += read;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    assert!(started.elapsed() > Duration::from_secs(2));
+    assert_eq!(write_timeouts(&events, peer), 0);
+    assert_eq!(
+        server
+            .control()
+            .snapshot()
+            .expect("snapshot")
+            .held_streams(),
+        1
+    );
+    server.streams().close("slow");
+    read_until(&mut slow, b"0\r\n\r\n").await;
+    server
+        .shutdown(ShutdownRequest::forced(Some("test".to_string())))
+        .await
+        .expect("server shutdown");
+}
+
+/// An idle kept-alive connection outlives the timeout, and the requests on it
+/// carry the connection's addresses through the wrapped transport.
+#[tokio::test]
+async fn an_idle_connection_is_not_closed() {
+    let events = access_events();
+    let temp = TempDir::new().expect("tempdir");
+    let server = write_timeout_server(
+        &temp,
+        "request-map",
+        || RequestFrameAdapter(Vec::new()),
+        HostRouterConfig::new(NonZeroUsize::new(1024 * 1024).expect("body limit")),
+        Duration::from_secs(1),
+    )
+    .await;
+    let address = server.local_address();
+    let mut idle = tokio::net::TcpStream::connect(address)
+        .await
+        .expect("connect");
+    let peer = idle.local_addr().expect("client address");
+
+    for _ in 0..2 {
+        let body = keep_alive_request(&mut idle, "/users").await;
+        let frame: PhpRequestFrame = serde_json::from_str(&body).expect("request frame");
+        let connection = frame.connection().expect("connection metadata");
+
+        assert_eq!(connection.local_addr(), address);
+        assert_eq!(connection.remote_addr(), peer);
+        assert!(!connection.tls());
+        tokio::time::sleep(Duration::from_secs(3)).await;
+    }
+
+    assert_eq!(write_timeouts(&events, peer), 0);
+    server
+        .shutdown(ShutdownRequest::forced(Some("test".to_string())))
+        .await
+        .expect("server shutdown");
+}
+
+/// A client transport whose reads stop while `paused` is set.
+struct PausableRead {
+    stream: tokio::net::TcpStream,
+    paused: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl tokio::io::AsyncRead for PausableRead {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if self.paused.load(Ordering::Relaxed) {
+            return std::task::Poll::Pending;
+        }
+        std::pin::Pin::new(&mut self.stream).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for PausableRead {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.stream).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+}
+
+/// An HTTP/2 client that stops reading its socket is closed with its streams.
+#[tokio::test]
+async fn a_stalled_http2_connection_is_closed() {
+    let events = access_events();
+    let temp = TempDir::new().expect("tempdir");
+    let server = write_timeout_server(
+        &temp,
+        "http",
+        text_adapter,
+        one_patient_stream(),
+        Duration::from_secs(1),
+    )
+    .await;
+    let stream = held_connection(server.local_address()).await;
+    let peer = stream.local_addr().expect("client address");
+    let paused = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (mut client, connection) = h2::client::Builder::new()
+        .initial_window_size(16 * 1024 * 1024)
+        .initial_connection_window_size(16 * 1024 * 1024)
+        .handshake::<_, axum::body::Bytes>(PausableRead {
+            stream,
+            paused: Arc::clone(&paused),
+        })
+        .await
+        .expect("HTTP/2 handshake");
+    let connection = tokio::spawn(connection);
+    let (response, _) = client
+        .send_request(
+            axum::http::Request::get("http://localhost/held/stalled-h2")
+                .body(())
+                .expect("request"),
+            true,
+        )
+        .expect("send request");
+    let response = response.await.expect("response head");
+
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    wait_for_server_held(&server, 1).await;
+    paused.store(true, Ordering::Relaxed);
+    flood(&server, "stalled-h2", 64);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while write_timeouts(&events, peer) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the stalled HTTP/2 connection timed out");
+    wait_for_server_held(&server, 0).await;
+
+    connection.abort();
+    server
+        .shutdown(ShutdownRequest::forced(Some("test".to_string())))
+        .await
+        .expect("server shutdown");
+}
+
+/// One HTTP/2 stream stalled on its own flow-control window leaves the
+/// connection's transport writing for the other streams, so the connection
+/// stays open past the timeout.
+#[tokio::test]
+async fn an_isolated_http2_stream_stall_is_not_closed() {
+    let events = access_events();
+    let temp = TempDir::new().expect("tempdir");
+    let server = write_timeout_server(
+        &temp,
+        "http",
+        text_adapter,
+        one_patient_stream(),
+        Duration::from_secs(1),
+    )
+    .await;
+    let stream = tokio::net::TcpStream::connect(server.local_address())
+        .await
+        .expect("connect");
+    let peer = stream.local_addr().expect("client address");
+    let (mut client, connection) = h2::client::Builder::new()
+        .initial_window_size(16 * 1024)
+        .initial_connection_window_size(16 * 1024 * 1024)
+        .handshake::<_, axum::body::Bytes>(stream)
+        .await
+        .expect("HTTP/2 handshake");
+    let connection = tokio::spawn(connection);
+    let (stalled, _) = client
+        .send_request(
+            axum::http::Request::get("http://localhost/held/isolated")
+                .body(())
+                .expect("request"),
+            true,
+        )
+        .expect("send request");
+    let stalled = stalled.await.expect("held response head");
+
+    assert_eq!(stalled.status(), axum::http::StatusCode::OK);
+    wait_for_server_held(&server, 1).await;
+    flood(&server, "isolated", 16);
+    for _ in 0..3 {
+        let (response, _) = client
+            .send_request(
+                axum::http::Request::get("http://localhost/follow-up")
+                    .body(())
+                    .expect("request"),
+                true,
+            )
+            .expect("send request");
+        let response = response.await.expect("follow-up response");
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let mut body = response.into_body();
+        while let Some(chunk) = body.data().await {
+            let chunk = chunk.expect("follow-up body");
+            body.flow_control()
+                .release_capacity(chunk.len())
+                .expect("release capacity");
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+
+    assert_eq!(write_timeouts(&events, peer), 0);
+    assert_eq!(
+        server
+            .control()
+            .snapshot()
+            .expect("snapshot")
+            .held_streams(),
+        1
+    );
+    drop(stalled);
+    connection.abort();
+    server
+        .shutdown(ShutdownRequest::forced(Some("test".to_string())))
+        .await
+        .expect("server shutdown");
 }

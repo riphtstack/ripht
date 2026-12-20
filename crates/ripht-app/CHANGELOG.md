@@ -1,5 +1,19 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+- `ConfigKey::WriteTimeout`: `[serve] write_timeout` in `ripht.toml`, or
+  `RIPHT_SERVE_WRITE_TIMEOUT`, a whole number of `ms`, `s`, `m` or `h`, read by
+  `parse_duration`. `RiphtConfig::write_timeout` returns it, unset by default,
+  and `ConfigOverrides::write_timeout` sets it from the command line or Rust.
+  Zero, a fraction of a millisecond and a value past the clock range are
+  refused, and `to_toml_string` writes it back.
+
+### Changed
+- **Breaking:** `ConfigKey` is `#[non_exhaustive]`; a match on it outside this
+  crate needs a wildcard arm.
+
 ## [0.4.0-beta.5] - 2026-12-20
 
 ### Changed

@@ -171,6 +171,7 @@ impl ServeArgs {
         overrides.runtime_store = self.runtime_store.clone();
         overrides.address = self.addr.clone();
         overrides.workers = self.workers;
+        overrides.write_timeout = self.write_timeout;
         overrides.trace_include = (!self.trace.is_empty()).then(|| self.trace.clone());
         overrides.trace_exclude =
             (!self.trace_exclude.is_empty()).then(|| self.trace_exclude.clone());
@@ -773,6 +774,9 @@ fn run_serve(
     )
     .bind(address)
     .drain_workers_on_signal();
+    if let Some(timeout) = config.write_timeout() {
+        server = server.write_timeout(timeout);
+    }
     check_fork_ini(&app, &server, worker, bundle.metadata().php_version())?;
     let traced = !config.trace_includes().is_empty() || !config.trace_excludes().is_empty();
     server = server.function_tracing(traced);

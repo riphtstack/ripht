@@ -27,6 +27,7 @@ fn main() -> ripht::Result<()> {
 | `.process_model(m)` | `Fork` on macOS and Linux, `Exec` on Windows | `Fork`: workers fork from one process that started PHP once and share its OPcache. `Exec`: each worker starts PHP itself ([How it works](how-it-works.md#how-the-server-starts-its-workers)) |
 | `.traced_workers(n)` | every worker, when the app traces | Only `n` workers start with the tracer ([Trace part of the pool](observing.md#trace-part-of-the-pool)) |
 | `.trace_sample(s)` | every request | Which requests traced workers record (same section) |
+| `.write_timeout(d)` | off | A connection whose writes stay stuck for `d`, none completing, is closed. Any write that completes starts the clock over, and an idle connection is never touched. `write_timeout = "30s"` under `[serve]` in `ripht.toml` sets it too (`ms`, `s`, `m` or `h`); the method wins |
 
 A worker that crashes, from a segfault in PHP or a C extension, is replaced while the others keep serving. Ctrl-C or `SIGTERM` starts a graceful drain: the server stops taking requests, gives the ones in flight 5 seconds to finish, then stops the workers still busy, and exits within 10 seconds. A second signal stops at once.
 
@@ -136,6 +137,7 @@ What holds and what doesn't:
 - A message published while PHP is still writing its grant waits until PHP's body is sent, as long as the server had already seen the response's headers. With output buffered in PHP, the headers reach the server only when PHP flushes or ends.
 - A message's data may span lines; CRLF, CR and LF each start a new `data:` line.
 - A client too slow to keep up, more than the queue behind, loses its stream and reconnects, and the messages in between are lost.
+- A client that stops reading altogether keeps its socket and its `max_streams` slot for as long as its connection stays open; a full queue drops its backlog but not the slot. Set `.write_timeout(d)` and the connection closes once its writes stay stuck for `d`, freeing the slot. Writes only get stuck once the client's and the kernel's buffers are full, which on a quiet channel with only heartbeats can take a very long time. Writes also complete in bursts as that space frees, so a client reading slower than about one socket buffer per `d` is closed too. Behind an `Acceptor`, a write counts as done when the TLS stream takes the bytes, and a TLS flush still sending after `d` counts as stuck. An HTTP/2 connection closes with all its streams; a stream or connection held up by HTTP/2 flow control has nothing pending to write, so it isn't caught.
 - When the server starts draining, it ends every held stream.
 - Workers built from a runtime bundle hold streams too, but only Rust can publish to them.
 

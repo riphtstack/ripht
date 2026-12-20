@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Added
+- `[serve] write_timeout = "30s"` in `ripht.toml` (or
+  `RIPHT_SERVE_WRITE_TIMEOUT`) makes `ripht serve` close a connection whose
+  writes stay stuck that long, a whole number of `ms`, `s`, `m` or `h`; the
+  `--write-timeout` flag overrides it. Off unless set.
+
 ### Fixed
 - `ripht use <version>` and `ripht build` download release files without
   GitHub's API, whose hourly limit per IP failed CI runners with HTTP 403.

@@ -2205,6 +2205,7 @@ dependencies = [
  "cap-fs-ext",
  "cap-std",
  "getrandom 0.4.3",
+ "h2",
  "http",
  "http-body",
  "http-body-util",

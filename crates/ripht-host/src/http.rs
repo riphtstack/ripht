@@ -45,6 +45,7 @@ use crate::host::{DispatchOrigin, OwnedDispatch};
 use crate::resolver::StaticSource;
 use crate::runtime::NoDelayTcpListener;
 use crate::stream::{HeldStreams, Hold, HoldAttempt, HoldPermit, StreamHub, is_channel};
+use crate::write_deadline::WriteDeadlineListener;
 use crate::{
     AdmissionError, HostSnapshot, PhpPlan, RequestRoute, RouterDecline, RuntimeAdapter,
     RuntimeError, ServePlan, ServeRequest, SharedHostRuntime, StaticPlan, SymlinkPolicy,
@@ -1573,6 +1574,16 @@ impl Connected<IncomingStream<'_, tokio::net::TcpListener>> for Connection {
 impl Connected<IncomingStream<'_, NoDelayTcpListener>> for Connection {
     fn connect_info(stream: IncomingStream<'_, NoDelayTcpListener>) -> Self {
         Self::from_socket(*stream.remote_addr(), stream.io().local_addr().ok(), false)
+    }
+}
+
+impl Connected<IncomingStream<'_, WriteDeadlineListener<NoDelayTcpListener>>> for Connection {
+    fn connect_info(stream: IncomingStream<'_, WriteDeadlineListener<NoDelayTcpListener>>) -> Self {
+        Self::from_socket(
+            *stream.remote_addr(),
+            stream.io().get_ref().local_addr().ok(),
+            false,
+        )
     }
 }
 

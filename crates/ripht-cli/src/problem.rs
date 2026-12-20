@@ -608,6 +608,8 @@ fn config_problem(error: &ConfigError, mut problem: Problem) -> Problem {
                 ConfigKey::Address => "the listening address",
                 ConfigKey::Workers => "the number of PHP workers",
                 ConfigKey::TraceInclude | ConfigKey::TraceExclude => "the trace patterns",
+                ConfigKey::WriteTimeout => "the write timeout, a whole number of ms, s, m or h",
+                _ => "the setting",
             };
             problem.what = format!("Check {setting}.").into();
             if let Some(file) = &site.file {
