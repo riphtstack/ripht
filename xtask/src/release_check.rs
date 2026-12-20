@@ -186,6 +186,17 @@ pub(crate) fn run(args: CheckRelease) -> DynResult<()> {
             .and_then(|_| stdout(Command::new(linked.join("php")).args(["-r", echo_version])))
             .and_then(|printed| expect(printed, pin)),
     );
+    // `ripht use` unpacks a downloaded tarball through the same path, as the
+    // user running it, who on a CI runner is not root.
+    let added = scratch.path().join("added");
+    report.record(
+        "ripht add of the tarball",
+        fs::create_dir(&added)
+            .map_err(Into::into)
+            .and_then(|()| release_tarball(&args.dist))
+            .and_then(|tarball| Ok(fs::canonicalize(tarball)?))
+            .and_then(|tarball| stdout(clean_cli(&ripht, &added).arg("add").arg(tarball))),
+    );
     let versioned = scratch.path().join(format!("php{}", php_branch(pin)));
     report.record(
         "a php<branch> name",
@@ -505,7 +516,8 @@ fn verify_sums(dist: &Path) -> DynResult<String> {
 
 /// Extracts the one `ripht-*.tar.gz` in `dist` into `destination` and returns
 /// the directory it holds.
-fn extract(dist: &Path, destination: &Path) -> DynResult<PathBuf> {
+/// The one `ripht-*.tar.gz` in `dist`.
+fn release_tarball(dist: &Path) -> DynResult<PathBuf> {
     let mut tarballs = fs::read_dir(dist)?
         .map(|entry| entry.map(|entry| entry.path()))
         .collect::<io::Result<Vec<_>>>()?;
@@ -522,8 +534,13 @@ fn extract(dist: &Path, destination: &Path) -> DynResult<PathBuf> {
         ))
         .into());
     };
+    Ok(tarball.clone())
+}
+
+fn extract(dist: &Path, destination: &Path) -> DynResult<PathBuf> {
+    let tarball = release_tarball(dist)?;
     fs::create_dir_all(destination)?;
-    tar::Archive::new(flate2::read::GzDecoder::new(fs::File::open(tarball)?))
+    tar::Archive::new(flate2::read::GzDecoder::new(fs::File::open(&tarball)?))
         .unpack(destination)?;
     let mut roots = fs::read_dir(destination)?
         .map(|entry| entry.map(|entry| entry.path()))
