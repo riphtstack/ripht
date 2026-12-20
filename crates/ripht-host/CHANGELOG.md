@@ -1,6 +1,6 @@
 # Changelog
 
-## [0.4.0-beta.5] - Unreleased
+## [0.4.0-beta.5] - 2026-12-20
 
 ### Added
 - The host logs `worker.template_ready` (pid, epoch, `duration_ms`) when a

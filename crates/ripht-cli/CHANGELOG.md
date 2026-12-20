@@ -1,6 +1,6 @@
 # Changelog
 
-## [0.4.0-beta.5] - Unreleased
+## [0.4.0-beta.5] - 2026-12-20
 
 ### Added
 - Windows x86_64 release zips, `ripht-<v>-php<version>-windows-x86_64.zip`
