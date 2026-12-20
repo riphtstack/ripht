@@ -9,6 +9,12 @@
 - **Breaking:** `PhpPlan::script_filename`, reached through `ripht::advanced`,
   is a `ScriptPath`; `as_path()` reads it.
 
+### Fixed
+- A `ripht_process_run` child whose autoload file is missing or unreadable, or
+  doesn't provide `Ripht\Runtime\ForkChild`, exits 98 with a message on
+  stderr naming the file and the `ripht/ripht-php` package, instead of a
+  fatal error.
+
 ## [0.4.0-beta.5] - 2026-12-20
 
 ### Added

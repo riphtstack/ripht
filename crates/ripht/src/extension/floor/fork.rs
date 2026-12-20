@@ -11,7 +11,8 @@
 //!         -> check the socket, read exactly the preamble (bounded wait)
 //!         -> fill its floor's tables + secret, start the engine, adopt the socket
 //!         -> require ini_get('auto_prepend_file') when it is non-empty
-//!         -> require_once <autoload>; exit(\Ripht\Runtime\ForkChild::main())
+//!         -> include_once <autoload>; exit 98 unless \Ripht\Runtime\ForkChild exists
+//!         -> exit(\Ripht\Runtime\ForkChild::main())
 //! ```
 //!
 //! The pair is an AF_UNIX socketpair on Unix and a verified loopback TCP
@@ -122,7 +123,8 @@ const KNOWN_FLAGS: u8 =
 const PREAMBLE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The child's exit status when it refuses to boot: a bad descriptor, a bad
-/// preamble, or an engine that would not start.
+/// preamble, an engine that would not start, or an autoload that doesn't
+/// provide `\Ripht\Runtime\ForkChild`.
 pub(crate) const BOOT_REFUSED: i32 = 98;
 
 /// The child's exit status when its PHP could not be executed at all.
@@ -727,9 +729,9 @@ fn run_boot_php(autoload: &[u8], handle: u64) -> i32 {
 }
 
 /// `if ((string) ini_get('auto_prepend_file') !== '') { require (string)
-/// ini_get('auto_prepend_file'); } require_once '<autoload>';
-/// exit(\Ripht\Runtime\ForkChild::main());` with the autoload path as a
-/// single-quoted PHP literal.
+/// ini_get('auto_prepend_file'); } include_once '<autoload>';`, then
+/// `exit(\Ripht\Runtime\ForkChild::main());` when that class exists, with the
+/// autoload path as a single-quoted PHP literal.
 ///
 /// PHP runs `auto_prepend_file` only around a primary script, never around inline
 /// code, and a child boots inline. The child therefore asks the engine for the value
@@ -741,15 +743,32 @@ fn run_boot_php(autoload: &[u8], handle: u64) -> i32 {
 /// as for a primary script: the child exits (255 for a fatal error) before
 /// `ForkChild::main`, so the parent's channel reads end-of-file.
 /// `auto_append_file` is not replayed.
+///
+/// Whether `ForkChild` exists is the only test of the autoload: its return value
+/// and whether it was already included don't matter, and a class the prepend
+/// already defined boots even when the autoload is missing. Otherwise a missing or
+/// unreadable file is PHP's warning, then one stderr line naming the file and the
+/// package and exit [`BOOT_REFUSED`]; so is a file that loads without the class. A
+/// parse error or an uncaught throw in the autoload stays PHP's fatal error.
 fn boot_code(autoload: &[u8]) -> Vec<u8> {
-    let mut code = Vec::with_capacity(autoload.len() + 192);
+    let mut code = Vec::with_capacity(2 * autoload.len() + 400);
 
     code.extend_from_slice(
         b"if ((string) ini_get('auto_prepend_file') !== '') { require (string) ini_get('auto_prepend_file'); } ",
     );
-    code.extend_from_slice(b"require_once ");
+    code.extend_from_slice(b"include_once ");
     push_php_literal(&mut code, autoload);
-    code.extend_from_slice(b"; exit(\\Ripht\\Runtime\\ForkChild::main());");
+    code.extend_from_slice(
+        br#"; if (!class_exists(\Ripht\Runtime\ForkChild::class)) { file_put_contents('php://stderr', "ripht: the fork child's autoload file " . "#,
+    );
+    push_php_literal(&mut code, autoload);
+    code.extend_from_slice(
+        format!(
+            r#" . " did not provide Ripht\\Runtime\\ForkChild: it is missing or unreadable, or it doesn't load the ripht/ripht-php Composer package\n"); exit({BOOT_REFUSED}); }} "#
+        )
+        .as_bytes(),
+    );
+    code.extend_from_slice(br"exit(\Ripht\Runtime\ForkChild::main());");
 
     code
 }
@@ -900,11 +919,11 @@ mod tests {
 
     #[test]
     fn the_boot_code_quotes_the_path_as_a_php_literal() {
-        let code = boot_code(br"/a'b\c/autoload.php");
+        let code = String::from_utf8(boot_code(br"/a'b\c/autoload.php")).expect("utf-8");
 
-        assert!(code.ends_with(
-            br"require_once '/a\'b\\c/autoload.php'; exit(\Ripht\Runtime\ForkChild::main());"
-        ));
+        assert!(code.contains(r"include_once '/a\'b\\c/autoload.php';"));
+        assert_eq!(code.matches(r"'/a\'b\\c/autoload.php'").count(), 2);
+        assert!(code.ends_with(r"exit(\Ripht\Runtime\ForkChild::main());"));
     }
 
     #[test]
@@ -912,7 +931,7 @@ mod tests {
         let code = String::from_utf8(boot_code(b"/app/autoload.php")).expect("utf-8");
         let prepend = code.find("require (string)").expect("prepend required");
         let autoload = code
-            .find("require_once '/app/autoload.php'")
+            .find("include_once '/app/autoload.php'")
             .expect("autoload");
 
         assert!(code.starts_with("if ((string) ini_get('auto_prepend_file') !== '')"));

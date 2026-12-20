@@ -170,6 +170,30 @@ const CASES: &[Case] = &[
         "child_with_a_missing_prepend_exits_fatal",
         child_with_a_missing_prepend_exits_fatal,
     ),
+    (
+        "a_child_whose_autoload_lacks_fork_child_reports_it",
+        a_child_whose_autoload_lacks_fork_child_reports_it,
+    ),
+    (
+        "a_child_with_a_missing_autoload_reports_it",
+        a_child_with_a_missing_autoload_reports_it,
+    ),
+    (
+        "an_autoload_returning_false_still_boots",
+        an_autoload_returning_false_still_boots,
+    ),
+    (
+        "an_autoload_the_prepend_included_still_boots",
+        an_autoload_the_prepend_included_still_boots,
+    ),
+    (
+        "a_broken_autoload_stays_fatal",
+        a_broken_autoload_stays_fatal,
+    ),
+    (
+        "a_child_without_fork_child_sends_no_reply",
+        a_child_without_fork_child_sends_no_reply,
+    ),
 ];
 
 /// The one case that must run without `EngineProcess::enter`.
@@ -406,6 +430,12 @@ fn fixture_autoload() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fork_boot/autoload.php")
 }
 
+fn boot_error_fixture(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/fork_boot_errors")
+        .join(name)
+}
+
 fn cli_config() -> SapiConfig {
     SapiConfig::new()
         .sapi_name("cli")
@@ -629,6 +659,43 @@ fn preamble_rejects_bad_version_before_engine_start(_process: EngineProcess) -> 
     }
 
     Ok(())
+}
+
+/// A current-version preamble requiring `autoload`, with no secret, no flags, no
+/// names, `entries` as the INI, and no defaults below php.ini.
+fn crafted_preamble(autoload: &Path, entries: &[(&str, &str)]) -> Result<Vec<u8>, Box<dyn Error>> {
+    let autoload = autoload.as_os_str().as_encoded_bytes();
+    let mut body = Vec::new();
+
+    body.extend_from_slice(b"RPF");
+    body.push(PREAMBLE_VERSION);
+    body.extend_from_slice(&u32::try_from(autoload.len())?.to_be_bytes());
+    body.extend_from_slice(autoload);
+    body.extend_from_slice(&0_u32.to_be_bytes());
+    // Flags, then four empty strings (ini_path, executable_location, pretty_name,
+    // server_software), then the entries.
+    body.push(0);
+
+    for _ in 0..4 {
+        body.extend_from_slice(&0_u32.to_be_bytes());
+    }
+
+    body.extend_from_slice(&u32::try_from(entries.len())?.to_be_bytes());
+
+    for (key, value) in entries {
+        for field in [key, value] {
+            body.extend_from_slice(&u32::try_from(field.len())?.to_be_bytes());
+            body.extend_from_slice(field.as_bytes());
+        }
+    }
+
+    body.extend_from_slice(&0_u32.to_be_bytes());
+
+    let mut frame = u32::try_from(body.len())?.to_be_bytes().to_vec();
+
+    frame.extend_from_slice(&body);
+
+    Ok(frame)
 }
 
 /// Spawns this binary as a fork child over a socketpair carrying `preamble`, then
@@ -1226,6 +1293,114 @@ fn child_with_a_missing_prepend_exits_fatal(process: EngineProcess) -> CaseResul
     })
 }
 
+/// An autoload that loads but declares no `Ripht\Runtime\ForkChild` ends the child
+/// with the boot-refused status and one stderr line naming the file and the package.
+fn a_child_whose_autoload_lacks_fork_child_reports_it(_process: EngineProcess) -> CaseResult {
+    let autoload = boot_error_fixture("no_fork_child.php");
+    let (status, stdout, stderr) = spawn_crafted_child(&crafted_preamble(&autoload, &[])?)?;
+    let stderr = String::from_utf8_lossy(&stderr);
+
+    ensure(status == Some(98), || {
+        format!("expected exit 98, got {status:?}; stderr {stderr}")
+    })?;
+    ensure(stdout.is_empty(), || {
+        format!("stdout was {:?}", String::from_utf8_lossy(&stdout))
+    })?;
+    for needle in [
+        autoload.to_string_lossy().as_ref(),
+        "Ripht\\Runtime\\ForkChild",
+        "ripht/ripht-php",
+    ] {
+        ensure(stderr.contains(needle), || {
+            format!("stderr names no {needle}: {stderr}")
+        })?;
+    }
+
+    Ok(())
+}
+
+/// A missing autoload file ends the child with the boot-refused status and a stderr
+/// line naming the path, not a fatal error.
+fn a_child_with_a_missing_autoload_reports_it(_process: EngineProcess) -> CaseResult {
+    let autoload = boot_error_fixture("missing.php");
+    let (status, _stdout, stderr) = spawn_crafted_child(&crafted_preamble(&autoload, &[])?)?;
+    let stderr = String::from_utf8_lossy(&stderr);
+
+    ensure(status == Some(98), || {
+        format!("expected exit 98, got {status:?}; stderr {stderr}")
+    })?;
+    ensure(stderr.contains(autoload.to_string_lossy().as_ref()), || {
+        format!("stderr names no autoload path: {stderr}")
+    })
+}
+
+/// The autoload's return value is not part of the boot contract: one that declares
+/// the entry and returns `false` still reaches `ForkChild::main`.
+fn an_autoload_returning_false_still_boots(_process: EngineProcess) -> CaseResult {
+    let autoload = boot_error_fixture("returns_false.php");
+    let (status, _stdout, stderr) = spawn_crafted_child(&crafted_preamble(&autoload, &[])?)?;
+
+    ensure(status == Some(93), || {
+        format!(
+            "expected ForkChild::main's 93, got {status:?}; stderr {}",
+            String::from_utf8_lossy(&stderr)
+        )
+    })
+}
+
+/// An autoload the prepend already included still reaches `ForkChild::main`.
+fn an_autoload_the_prepend_included_still_boots(_process: EngineProcess) -> CaseResult {
+    let autoload = boot_error_fixture("stand_in.php");
+    let prepend = autoload.to_string_lossy().into_owned();
+    let preamble = crafted_preamble(&autoload, &[("auto_prepend_file", &prepend)])?;
+    let (status, _stdout, stderr) = spawn_crafted_child(&preamble)?;
+
+    ensure(status == Some(93), || {
+        format!(
+            "expected ForkChild::main's 93, got {status:?}; stderr {}",
+            String::from_utf8_lossy(&stderr)
+        )
+    })
+}
+
+/// A parse error in the autoload stays PHP's fatal error, not the boot diagnostic.
+fn a_broken_autoload_stays_fatal(_process: EngineProcess) -> CaseResult {
+    let autoload = boot_error_fixture("broken.php");
+    let (status, stdout, stderr) = spawn_crafted_child(&crafted_preamble(&autoload, &[])?)?;
+    let output = format!(
+        "{}{}",
+        String::from_utf8_lossy(&stdout),
+        String::from_utf8_lossy(&stderr)
+    );
+
+    ensure(status == Some(255), || {
+        format!("expected exit 255, got {status:?}; output {output}")
+    })?;
+    ensure(output.contains("syntax error"), || {
+        format!("no parse error reported: {output}")
+    })?;
+    ensure(!output.contains("did not provide"), || {
+        format!("a parse error was reported as a missing entry: {output}")
+    })
+}
+
+/// Through `ripht_process_run`, a child whose autoload lacks the entry exits with the
+/// boot-refused status and sends no reply.
+fn a_child_without_fork_child_sends_no_reply(process: EngineProcess) -> CaseResult {
+    process.fork_boot(ForkBoot::autoload(boot_error_fixture("no_fork_child.php")))?;
+    process.fingerprint_secret(FingerprintSecret::ephemeral()?)?;
+    process.start(cli_config())?;
+
+    let round_trip = fork_round_trip("")?;
+
+    ensure(round_trip["child_exit"] == 98, || {
+        format!("expected the child to exit 98: {round_trip}")
+    })?;
+    ensure(round_trip["reply"].is_null(), || {
+        format!("a child without its entry sent a reply: {round_trip}")
+    })
+}
+
 /// A host that set no INI of its own: the child gets the Ripht defaults, and no time
 /// limit.
 fn child_of_a_host_with_no_ini_gets_the_defaults(process: EngineProcess) -> CaseResult {
@@ -1280,44 +1455,13 @@ fn child_keeps_a_host_time_limit(process: EngineProcess) -> CaseResult {
 /// A preamble whose INI PHP cannot hold (an embedded NUL, a newline, a bad key) ends
 /// the child with 98 before it runs PHP, naming the engine.
 fn child_refuses_ini_php_cannot_hold(_process: EngineProcess) -> CaseResult {
-    let autoload = fixture_autoload();
-    let autoload = autoload.as_os_str().as_encoded_bytes();
-
     for (label, key, value) in [
         ("nul in a value", "k", "a\0b"),
         ("newline in a value", "k", "a\nb"),
         ("nul in a key", "bad\0key", "1"),
         ("bad key", "bad=key", "1"),
     ] {
-        let mut body = Vec::new();
-
-        body.extend_from_slice(b"RPF");
-        body.push(PREAMBLE_VERSION);
-        body.extend_from_slice(&u32::try_from(autoload.len())?.to_be_bytes());
-        body.extend_from_slice(autoload);
-        body.extend_from_slice(&0_u32.to_be_bytes());
-        // Flags, then four empty strings (ini_path, executable_location, pretty_name,
-        // server_software), then one entry.
-        body.push(0);
-
-        for _ in 0..4 {
-            body.extend_from_slice(&0_u32.to_be_bytes());
-        }
-
-        body.extend_from_slice(&1_u32.to_be_bytes());
-
-        for field in [key, value] {
-            body.extend_from_slice(&u32::try_from(field.len())?.to_be_bytes());
-            body.extend_from_slice(field.as_bytes());
-        }
-
-        // No defaults below php.ini.
-        body.extend_from_slice(&0_u32.to_be_bytes());
-
-        let mut frame = u32::try_from(body.len())?.to_be_bytes().to_vec();
-
-        frame.extend_from_slice(&body);
-
+        let frame = crafted_preamble(&fixture_autoload(), &[(key, value)])?;
         let (status, stdout, stderr) = spawn_crafted_child(&frame)?;
         let stderr = String::from_utf8_lossy(&stderr);
 
