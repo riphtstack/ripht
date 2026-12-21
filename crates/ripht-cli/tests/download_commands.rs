@@ -10,12 +10,12 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use serde_json::{Value, json};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 mod support;
@@ -91,22 +91,73 @@ fn use_reads_its_prerelease_and_replaces_a_tampered_cache_entry() {
     let again = project.command(&["use", DOWNLOAD, "--global"], true);
     assert_eq!(again["data"]["default"], DOWNLOAD);
 
-    let requests = server.requests.lock().unwrap();
+    let sums = format!("/{TAG}/SHA256SUMS");
     assert_eq!(
-        requests
-            .iter()
-            .filter(|path| path.as_str() == "/package")
-            .count(),
-        1
+        *server.requests.lock().unwrap(),
+        [sums.clone(), format!("/{TAG}/{name}"), sums]
     );
-    assert_eq!(requests[0], format!("/releases/tags/{TAG}"));
+}
+
+#[test]
+fn a_busy_server_is_asked_again() {
+    let project = Project::new();
+    let bytes = release_archive(project.root.path(), DOWNLOAD);
+    let name = filename(DOWNLOAD);
+    let server = Server::start(release_files(&name, &digest(&bytes), bytes), 1);
+    project.registry(&server);
+
+    let used = project.command(&["use", DOWNLOAD, "--global"], true);
+
+    assert_eq!(used["data"]["default"], DOWNLOAD);
+    let sums = format!("/{TAG}/SHA256SUMS");
     assert_eq!(
-        requests
-            .iter()
-            .filter(|path| path.starts_with("/releases/tags/"))
-            .count(),
-        2
+        *server.requests.lock().unwrap(),
+        [sums.clone(), sums, format!("/{TAG}/{name}")]
     );
+}
+
+#[test]
+fn a_server_that_stays_busy_is_reported_once() {
+    let project = Project::new();
+    let server = Server::start(BTreeMap::new(), usize::MAX);
+    project.registry(&server);
+
+    let failed = project.command(&["use", DOWNLOAD, "--global"], false);
+
+    assert_eq!(failed["error"]["code"], "php_download_failed");
+    assert_eq!(
+        failed["error"]["detail"],
+        "curl: (22) The requested URL returned error: 503"
+    );
+}
+
+#[test]
+fn a_wait_longer_than_the_download_allows_fails_it() {
+    let project = Project::new();
+    let server = Server::start(BTreeMap::new(), usize::MAX);
+    project.registry(&server);
+    server.retry_after.store(120, Ordering::Relaxed);
+
+    let failed = project.command(&["use", DOWNLOAD, "--global"], false);
+
+    assert_eq!(failed["error"]["code"], "php_download_failed");
+    assert_eq!(server.requests.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn an_unpublished_release_is_reported_without_a_retry() {
+    let project = Project::new();
+    let server = Server::start(BTreeMap::new(), 0);
+    project.registry(&server);
+
+    let failed = project.command(&["use", DOWNLOAD, "--global"], false);
+
+    assert_eq!(failed["error"]["code"], "php_download_failed");
+    assert_eq!(
+        failed["error"]["message"],
+        format!("Ripht couldn't download PHP {DOWNLOAD}. Ripht {TAG} isn't published yet.")
+    );
+    assert_eq!(server.requests.lock().unwrap().len(), 1);
 }
 
 #[test]
@@ -210,40 +261,41 @@ fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
+fn release_files(name: &str, checksum: &str, archive: Vec<u8>) -> BTreeMap<String, Vec<u8>> {
+    let other = "0".repeat(64);
+    let sums = format!(
+        "{other}  install.sh\n{other}  {}\n{checksum}  {name}\n",
+        filename(EXISTING)
+    );
+    BTreeMap::from([
+        (format!("/{TAG}/SHA256SUMS"), sums.into_bytes()),
+        (format!("/{TAG}/{name}"), archive),
+    ])
+}
+
 struct Server {
     url: String,
     requests: Arc<Mutex<Vec<String>>>,
+    /// Seconds each 503 asks the client to wait; 0 asks for none.
+    retry_after: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Server {
     fn new(name: &str, checksum: String, archive: Vec<u8>) -> Self {
+        Self::start(release_files(name, &checksum, archive), 0)
+    }
+
+    /// Answers the first `busy` requests with a 503.
+    fn start(files: BTreeMap<String, Vec<u8>>, busy: usize) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
-        let metadata = json!({
-            "tag_name": TAG,
-            "draft": false,
-            "prerelease": true,
-            "assets": [
-                {"name": name, "browser_download_url": format!("{url}/package")},
-                {"name": "SHA256SUMS", "browser_download_url": format!("{url}/sums")}
-            ]
-        });
-        let routes = BTreeMap::from([
-            (
-                format!("/releases/tags/{TAG}"),
-                serde_json::to_vec(&metadata).unwrap(),
-            ),
-            ("/package".to_owned(), archive),
-            (
-                "/sums".to_owned(),
-                format!("{checksum}  {name}\n").into_bytes(),
-            ),
-        ]);
         let requests = Arc::new(Mutex::new(Vec::new()));
         let sent = Arc::clone(&requests);
+        let retry_after = Arc::new(AtomicU64::new(0));
+        let wait = Arc::clone(&retry_after);
         let stop = Arc::new(AtomicBool::new(false));
         let shutdown = Arc::clone(&stop);
         let thread = thread::spawn(move || {
@@ -295,13 +347,23 @@ impl Server {
                 if !headers_complete {
                     continue;
                 }
-                sent.lock().unwrap().push(path.to_owned());
-                let (status, body): (&str, &[u8]) = routes
-                    .get(path)
-                    .map_or(("404 Not Found", &[]), |body| ("200 OK", body.as_slice()));
+                let answered = {
+                    let mut sent = sent.lock().unwrap();
+                    sent.push(path.to_owned());
+                    sent.len()
+                };
+                let (status, body): (&str, &[u8]) = match files.get(path) {
+                    _ if answered <= busy => ("503 Service Unavailable", &[]),
+                    Some(body) => ("200 OK", body),
+                    None => ("404 Not Found", &[]),
+                };
+                let retry_after = match wait.load(Ordering::Relaxed) {
+                    0 => String::new(),
+                    seconds => format!("Retry-After: {seconds}\r\n"),
+                };
                 write!(
                     stream,
-                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\n{retry_after}Connection: close\r\n\r\n",
                     body.len()
                 )
                 .unwrap();
@@ -311,6 +373,7 @@ impl Server {
         Self {
             url,
             requests,
+            retry_after,
             stop,
             thread: Some(thread),
         }

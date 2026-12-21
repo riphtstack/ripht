@@ -7,7 +7,6 @@ use std::process::{Command, Stdio};
 
 use http::Uri;
 use ripht::advanced::build::{PHP_SECURITY_FLOOR, PhpRelease};
-use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 use toml_edit::DocumentMut;
@@ -28,7 +27,7 @@ struct ReleaseSettings {
 impl Default for ReleaseSettings {
     fn default() -> Self {
         Self {
-            base_url: "https://api.github.com/repos/riphtstack/ripht".to_owned(),
+            base_url: "https://github.com/riphtstack/ripht/releases/download".to_owned(),
         }
     }
 }
@@ -67,17 +66,9 @@ impl ReleaseSettings {
     }
 }
 
-#[derive(Deserialize)]
 struct Release {
-    tag_name: String,
-    draft: bool,
-    assets: Vec<Asset>,
-}
-
-#[derive(Deserialize)]
-struct Asset {
-    name: String,
-    browser_download_url: String,
+    url: String,
+    checksums: String,
 }
 
 #[derive(Clone, Copy)]
@@ -174,159 +165,146 @@ impl Session {
             );
         }
         let release = Release::fetch(&settings).map_err(fail)?;
-        let Some((version, asset)) = release.php_asset(requested, platform) else {
+        let Some((version, file)) = release.php_file(requested, platform) else {
             return Err(self.error(
                 "php_download_unavailable",
                 Some("download"),
                 format!("Ripht {RELEASE_TAG} has no PHP {name} download for this computer."),
             ));
         };
-        let sums = release.checksums().map_err(fail)?;
-        let checksum = checksum_for(&sums, &asset.name).map_err(fail)?;
         let cache = home.join("cache/releases").join(RELEASE_TAG);
-        let archive = verified_archive(
-            &cache,
-            asset,
-            &checksum,
-            (!self.json).then_some("Downloading the PHP build…"),
-        )
-        .map_err(fail)?;
-        self.publish_archive(&cache.join(&asset.name), archive, Some(version))?;
+        let archive = release
+            .verified_archive(
+                &cache,
+                file,
+                (!self.json).then_some("Downloading the PHP build…"),
+            )
+            .map_err(fail)?;
+        self.publish_archive(&cache.join(file), archive, Some(version))?;
         Ok(true)
     }
 }
 
 impl Release {
     fn fetch(settings: &ReleaseSettings) -> io::Result<Self> {
-        let url = format!("{}/releases/tags/{RELEASE_TAG}", settings.base_url);
+        let url = format!("{}/{RELEASE_TAG}", settings.base_url);
         let mut bytes = Vec::new();
-        fetch(&url, &mut bytes, METADATA_LIMIT, 30)?;
-        let release: Self = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
-        if release.tag_name != RELEASE_TAG || release.draft {
-            return Err(invalid(format!(
-                "The server did not return published Ripht {RELEASE_TAG}."
-            )));
-        }
-        Ok(release)
+        fetch(
+            &format!("{url}/{CHECKSUMS}"),
+            &mut bytes,
+            METADATA_LIMIT,
+            30,
+        )
+        .map_err(|error| {
+            if error.to_string().contains("returned error: 404") {
+                invalid(format!("Ripht {RELEASE_TAG} isn't published yet."))
+            } else {
+                error
+            }
+        })?;
+        let checksums = String::from_utf8(bytes).map_err(io::Error::other)?;
+        Ok(Self { url, checksums })
     }
 
-    fn php_asset(&self, requested: RequestedPhp<'_>, platform: &str) -> Option<(&str, &Asset)> {
+    /// Each listed file's checksum and name.
+    fn files(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.checksums.lines().filter_map(|line| {
+            let (checksum, file) = line.split_once(' ')?;
+            Some((checksum, file.strip_prefix([' ', '*'])?))
+        })
+    }
+
+    fn php_file(&self, requested: RequestedPhp<'_>, platform: &str) -> Option<(&str, &str)> {
         let suffix = format!("-{platform}.tar.gz");
-        self.assets
-            .iter()
-            .filter_map(|asset| {
-                let version = asset
-                    .name
-                    .strip_prefix(ARCHIVE_PREFIX)?
-                    .strip_suffix(&suffix)?;
+        self.files()
+            .filter_map(|(_, file)| {
+                let version = file.strip_prefix(ARCHIVE_PREFIX)?.strip_suffix(&suffix)?;
                 let release = PhpRelease::parse(version)?;
                 requested
                     .matches(release)
-                    .then_some((release, version, asset))
+                    .then_some((release, version, file))
             })
             .max_by_key(|(release, _, _)| *release)
-            .map(|(_, version, asset)| (version, asset))
+            .map(|(_, version, file)| (version, file))
     }
 
-    fn checksums(&self) -> io::Result<String> {
-        let sums = self.asset(CHECKSUMS)?;
-        let mut bytes = Vec::new();
-        fetch(&sums.browser_download_url, &mut bytes, METADATA_LIMIT, 30)?;
-        String::from_utf8(bytes).map_err(io::Error::other)
-    }
-
-    fn asset(&self, name: &str) -> io::Result<&Asset> {
-        let mut assets = self.assets.iter().filter(|asset| asset.name == name);
-        assets
+    fn checksum(&self, name: &str) -> io::Result<String> {
+        let mut found = self.files().filter(|(_, file)| *file == name);
+        let (checksum, _) = found
             .next()
-            .filter(|_| assets.next().is_none())
-            .ok_or_else(|| invalid(format!("The release must provide one '{name}' file.")))
-    }
-}
-
-pub(super) fn source_archive(home: &Path, announce: bool) -> io::Result<File> {
-    let release = Release::fetch(&ReleaseSettings::read(home)?)?;
-    let asset = release.asset(SOURCE_ARCHIVE)?;
-    let checksum = checksum_for(&release.checksums()?, SOURCE_ARCHIVE)?;
-    verified_archive(
-        &home.join("cache/releases").join(RELEASE_TAG),
-        asset,
-        &checksum,
-        announce.then_some("Downloading the Rust source for this version of Ripht…"),
-    )
-}
-
-fn checksum_for(sums: &str, name: &str) -> io::Result<String> {
-    let mut found = None;
-    for line in sums.lines() {
-        let Some((digest, file)) = line.split_once(' ') else {
-            continue;
-        };
-        let Some(file) = file.strip_prefix([' ', '*']) else {
-            continue;
-        };
-        if file != name {
-            continue;
-        }
-        if found.is_some()
-            || digest.len() != 64
-            || !digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+            .ok_or_else(|| invalid("The release does not list a checksum for this download."))?;
+        if found.next().is_some()
+            || checksum.len() != 64
+            || !checksum.bytes().all(|byte| byte.is_ascii_hexdigit())
         {
             return Err(invalid(
                 "The release lists an invalid or repeated checksum for this download.",
             ));
         }
-        found = Some(digest.to_ascii_lowercase());
+        Ok(checksum.to_ascii_lowercase())
     }
-    found.ok_or_else(|| invalid("The release does not list a checksum for this download."))
+
+    fn verified_archive(
+        &self,
+        directory: &Path,
+        file: &str,
+        announcement: Option<&str>,
+    ) -> io::Result<File> {
+        let checksum = self.checksum(file)?;
+        fs::create_dir_all(directory)?;
+        let lock = File::open(directory)?;
+        lock.lock()?;
+        let path = directory.join(file);
+        let mut stage = tempfile::tempfile_in(directory)?;
+        let cached = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&path);
+        if let Ok(cached) = cached
+            && cached.metadata()?.is_file()
+            && io::copy(&mut cached.take(ARCHIVE_LIMIT + 1), &mut stage)? <= ARCHIVE_LIMIT
+            && verify(&mut stage, &checksum)?
+        {
+            return Ok(stage);
+        }
+        match fs::remove_file(&path) {
+            Ok(()) => (),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error),
+        }
+        stage.set_len(0)?;
+        stage.rewind()?;
+        if let Some(message) = announcement {
+            let _ = writeln!(io::stderr().lock(), "{message}");
+        }
+        fetch(
+            &format!("{}/{file}", self.url),
+            &mut stage,
+            ARCHIVE_LIMIT,
+            300,
+        )?;
+        if !verify(&mut stage, &checksum)? {
+            return Err(invalid(
+                "The downloaded file does not match the release checksum.",
+            ));
+        }
+        let mut cached = NamedTempFile::new_in(directory)?;
+        io::copy(&mut stage, &mut cached)?;
+        cached.as_file().sync_all()?;
+        cached.persist(&path)?;
+        lock.sync_all()?;
+        // The verified bytes stay private through extraction.
+        stage.rewind()?;
+        Ok(stage)
+    }
 }
 
-fn verified_archive(
-    directory: &Path,
-    asset: &Asset,
-    checksum: &str,
-    announcement: Option<&str>,
-) -> io::Result<File> {
-    fs::create_dir_all(directory)?;
-    let lock = File::open(directory)?;
-    lock.lock()?;
-    let path = directory.join(&asset.name);
-    let mut stage = tempfile::tempfile_in(directory)?;
-    let cached = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(&path);
-    if let Ok(cached) = cached
-        && cached.metadata()?.is_file()
-        && io::copy(&mut cached.take(ARCHIVE_LIMIT + 1), &mut stage)? <= ARCHIVE_LIMIT
-        && verify(&mut stage, checksum)?
-    {
-        return Ok(stage);
-    }
-    match fs::remove_file(&path) {
-        Ok(()) => (),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => (),
-        Err(error) => return Err(error),
-    }
-    stage.set_len(0)?;
-    stage.rewind()?;
-    if let Some(message) = announcement {
-        let _ = writeln!(io::stderr().lock(), "{message}");
-    }
-    fetch(&asset.browser_download_url, &mut stage, ARCHIVE_LIMIT, 300)?;
-    if !verify(&mut stage, checksum)? {
-        return Err(invalid(
-            "The downloaded file does not match the release checksum.",
-        ));
-    }
-    let mut cached = NamedTempFile::new_in(directory)?;
-    io::copy(&mut stage, &mut cached)?;
-    cached.as_file().sync_all()?;
-    cached.persist(&path)?;
-    lock.sync_all()?;
-    // The verified bytes stay private through extraction.
-    stage.rewind()?;
-    Ok(stage)
+pub(super) fn source_archive(home: &Path, announce: bool) -> io::Result<File> {
+    Release::fetch(&ReleaseSettings::read(home)?)?.verified_archive(
+        &home.join("cache/releases").join(RELEASE_TAG),
+        SOURCE_ARCHIVE,
+        announce.then_some("Downloading the Rust source for this version of Ripht…"),
+    )
 }
 
 fn verify(archive: &mut File, expected: &str) -> io::Result<bool> {
@@ -367,10 +345,15 @@ fn fetch(url: &str, output: &mut impl Write, limit: u64, seconds: u32) -> io::Re
             "--silent",
             "--show-error",
             "--location",
+            // macOS's curl doesn't retry an HTTP/2 error.
+            "--http1.1",
             "--connect-timeout",
             "5",
             "--max-time",
         ])
+        .arg(seconds.to_string())
+        // A transfer that used up its time isn't retried: its bytes are already in `output`.
+        .args(["--retry", "3", "--retry-max-time"])
         .arg(seconds.to_string())
         .arg("--max-filesize")
         .arg(limit.to_string())
@@ -404,16 +387,22 @@ fn fetch(url: &str, output: &mut impl Write, limit: u64, seconds: u32) -> io::Re
         let _ = child.kill();
     }
     let status = child.wait()?;
-    if copied? > limit {
+    let copied = copied?;
+    if copied > limit {
         return Err(invalid("The response exceeds the download size limit."));
     }
-    if !status.success() {
+    // Some curl versions exit 0 without a body when the server's Retry-After is too long.
+    if !status.success() || copied == 0 {
         diagnostics.rewind()?;
         let mut text = Vec::new();
         diagnostics.take(4096).read_to_end(&mut text)?;
-        return Err(io::Error::other(
-            String::from_utf8_lossy(&text).into_owned(),
-        ));
+        let text = String::from_utf8_lossy(&text);
+        // Each attempt adds a line.
+        let last = text
+            .lines()
+            .last()
+            .unwrap_or("The server sent an empty file.");
+        return Err(io::Error::other(last.to_owned()));
     }
     Ok(())
 }
