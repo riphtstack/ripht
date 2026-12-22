@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.4.0-beta.6] - 2026-12-21
 
 ### Changed
 - `execution_context` accepts a development-server frame with

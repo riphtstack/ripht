@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.4.0-beta.6] - 2026-12-21
 
 ### Added
 - `[serve] write_timeout = "30s"` in `ripht.toml` (or

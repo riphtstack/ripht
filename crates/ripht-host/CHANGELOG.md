@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.4.0-beta.6] - 2026-12-21
 
 ### Added
 - `ServerBuilder::write_timeout` closes a connection once a write, flush or

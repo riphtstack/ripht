@@ -10,7 +10,7 @@ This crate is internal to Ripht. Its API carries no stability promise, and it is
 
 ```toml
 [dependencies]
-ripht-php-protocol = "=0.4.0-beta.5"
+ripht-php-protocol = "=0.4.0-beta.6"
 ```
 
 API documentation: <https://docs.rs/ripht-php-protocol>.

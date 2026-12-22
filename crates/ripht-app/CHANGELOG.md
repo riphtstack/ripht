@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.4.0-beta.6] - 2026-12-21
 
 ### Added
 - `ConfigKey::WriteTimeout`: `[serve] write_timeout` in `ripht.toml`, or
