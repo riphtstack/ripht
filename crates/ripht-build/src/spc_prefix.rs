@@ -552,6 +552,15 @@ pub fn materialize_static_php_cli_prefix_with_execution(
         PrefixCopyMode::ProviderOutput,
     )?;
     copy_archives(&buildroot.join("lib"), &prefix.join("lib"))?;
+    if prefix.join("lib/libsqlite3.a").is_file() {
+        for header in ["sqlite3.h", "sqlite3ext.h"] {
+            copy_regular(
+                &buildroot.join("include").join(header),
+                &prefix.join("include").join(header),
+                Some(0o644),
+            )?;
+        }
+    }
     copy_optional_pkgconfig(&buildroot, prefix)?;
 
     if let StaticPhpCliPlatformInputs::MacOs {

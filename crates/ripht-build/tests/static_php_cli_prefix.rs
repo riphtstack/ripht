@@ -813,6 +813,43 @@ fn rejects_existing_destination_unsupported_tokens_and_escaping_archive_links() 
 }
 
 #[test]
+fn sqlite_archive_includes_the_provider_headers() {
+    let fixture = Fixture::new("-Lplaceholder -lphp -lsqlite3");
+    let buildroot = fixture.workspace.join("buildroot");
+    write_archive(&buildroot.join("lib/libsqlite3.a"), &["sqlite3.o"]);
+    let recipe = recipe("x86_64-unknown-linux-musl");
+    let destination = fixture.destination("prefix");
+    let missing_header = materialize_static_php_cli_prefix(
+        &recipe,
+        &build_lock(&recipe),
+        &fixture.workspace,
+        &destination,
+        &StaticPhpCliPlatformInputs::Linux {
+            compiler_sha256: DIGEST.to_string(),
+        },
+    );
+    assert!(matches!(
+        missing_header,
+        Err(StaticPhpCliPrefixError::Io { path, source })
+            if path == buildroot.join("include/sqlite3.h") && source.kind() == std::io::ErrorKind::NotFound
+    ));
+    assert!(!destination.exists());
+
+    fs::write(buildroot.join("include/sqlite3.h"), b"api").unwrap();
+    fs::write(buildroot.join("include/sqlite3ext.h"), b"extension").unwrap();
+
+    let prefix = materialized_linux_prefix(&fixture, "prefix");
+    assert_eq!(
+        fs::read(prefix.path().join("include/sqlite3.h")).unwrap(),
+        b"api"
+    );
+    assert_eq!(
+        fs::read(prefix.path().join("include/sqlite3ext.h")).unwrap(),
+        b"extension"
+    );
+}
+
+#[test]
 fn materializes_safe_selected_file_aliases_as_regular_files() {
     let fixture = Fixture::new("-Lplaceholder -lphp -lz");
     let buildroot = fixture.workspace.join("buildroot");

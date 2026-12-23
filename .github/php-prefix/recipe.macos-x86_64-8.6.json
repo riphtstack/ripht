@@ -257,6 +257,10 @@
     "php-src": {
       "location": "https://www.php.net/distributions/php-8.6.1.tar.gz",
       "sha256": "32684d9c10e9a412d7eec42697010f08eeef7fa225f28fef20fda95740c24018"
+    },
+    "sqlite": {
+      "location": "https://www.sqlite.org/2026/sqlite-autoconf-3540100.tar.gz",
+      "sha256": "926ef8d3eab93fbf6e06011901273eec076b25594a4e1cdadd50c987f4f6d64e"
     }
   }
 }

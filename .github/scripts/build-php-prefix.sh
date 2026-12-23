@@ -123,9 +123,11 @@ done
 (cd "$spc" && php bin/spc dev:info ext-iconv --json --no-interaction) |
   jq -e '.package["php-extension"]["arg-type@unix"] == "with"' > /dev/null ||
   fail "static-php-cli does not configure ext-iconv --with-iconv"
-(cd "$spc" && php bin/spc dev:dump-stages libxml2 "$work/stages.json" --no-interaction > /dev/null)
-jq -e '.libxml2.stages.build.class == "Ripht\\SpcOverlay\\libxml2"' "$work/stages.json" > /dev/null ||
-  fail "static-php-cli does not build libxml2 with the overlay class"
+for library in libxml2 sqlite; do
+  (cd "$spc" && php bin/spc dev:dump-stages "$library" "$work/stages.json" --no-interaction > /dev/null)
+  jq -e --arg library "$library" '.[$library].stages.build.class == ("Ripht\\SpcOverlay\\" + $library)' "$work/stages.json" > /dev/null ||
+    fail "static-php-cli does not build $library with the overlay class"
+done
 
 (cd "$spc" && php bin/spc craft craft.yml --no-interaction)
 
