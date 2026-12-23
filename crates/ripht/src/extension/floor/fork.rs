@@ -7,12 +7,12 @@
 //!         -> spawn current_exe   stdin null, RIPHT_FORK_CHILD=1, _FD=<n>
 //!         -> (handle, pid)       PHP writes its init frame after the preamble
 //! child   EngineProcess::enter sees RIPHT_FORK_CHILD=1
-//!         -> strip both markers from environ
+//!         -> strip child markers from environ
 //!         -> check the socket, read exactly the preamble (bounded wait)
 //!         -> fill its floor's tables + secret, start the engine, adopt the socket
 //!         -> require ini_get('auto_prepend_file') when it is non-empty
-//!         -> include_once <autoload>; exit 98 unless \Ripht\Runtime\ForkChild exists
-//!         -> exit(\Ripht\Runtime\ForkChild::main())
+//!         -> load the autoloader and optional bootstrap
+//!         -> signal readiness for a spare, then call the child entry
 //! ```
 //!
 //! The pair is an AF_UNIX socketpair on Unix and a verified loopback TCP
@@ -28,7 +28,7 @@
 //! its own engine with. None of it ever enters the environment or argv, so none of
 //! it shows in `ps`, `/proc/<pid>/environ`, or `getenv()`. It is one frame,
 //! `[u32-BE body_len]` then a body of `b"RPF"`, a version byte,
-//! `[u32-BE len][autoload]`, `[u32-BE len][secret]` (an empty secret when none is
+//! length-prefixed autoload, bootstrap, entry and secret (an empty secret when none is
 //! installed), and the INI section (see [`InheritedIni`]). The child reads exactly
 //! that frame and not a byte more, so the PHP init frame that follows it on the same
 //! stream is left for PHP. A missing, truncated, over-long, or unrecognized preamble
@@ -52,6 +52,8 @@ use super::reactor::Reactor;
 use super::{Floor, ProcessFacts};
 use crate::extension::RegisteredExtensions;
 
+#[cfg(feature = "serve")]
+mod spares;
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]
@@ -76,7 +78,7 @@ pub(crate) const FORK_CHILD_HANDLE: &str = "RIPHT_FORK_CHILD_HANDLE";
 const MAGIC: &[u8; 3] = b"RPF";
 
 /// The preamble layout this build writes and accepts.
-const VERSION: u8 = 3;
+const VERSION: u8 = 4;
 
 /// The longest autoload path a preamble carries, in bytes.
 pub(crate) const MAX_AUTOLOAD_LENGTH: usize = 4096;
@@ -88,20 +90,26 @@ const MAX_SECRET_LENGTH: usize = mac::MAX_TRANSFER_LENGTH;
 ///
 /// The preamble is written to the socketpair before the child exists, so it must fit
 /// the socket's send buffer (8 KiB on macOS). With the autoload path and key at their
-/// bounds the whole frame stays under 6.3 KiB. A host whose INI encodes larger
+/// bounds the whole frame stays under 6.7 KiB. A host whose INI encodes larger
 /// refuses `fork_ini_bound` at spawn instead of having a child boot with a
 /// truncated set.
 pub(crate) const MAX_INI_LENGTH: usize = 2048;
 
-/// Magic, version, and the two length prefixes.
-const FIXED_BODY_LENGTH: usize = MAGIC.len() + 1 + 4 + 4 + MIN_INI_LENGTH;
+/// The longest fully qualified child entry, including the static method name.
+const MAX_ENTRY_LENGTH: usize = 256;
+
+/// Magic, version, and four length prefixes.
+const FIXED_BODY_LENGTH: usize = MAGIC.len() + 1 + 4 * 4 + MIN_INI_LENGTH;
 
 /// The smallest INI section: flags, four empty strings, and a zero count.
 const MIN_INI_LENGTH: usize = 1 + 4 * 4 + 4 + 4;
 
 /// The longest preamble body a child accepts.
-const MAX_BODY_LENGTH: usize =
-    FIXED_BODY_LENGTH - MIN_INI_LENGTH + MAX_AUTOLOAD_LENGTH + MAX_SECRET_LENGTH + MAX_INI_LENGTH;
+const MAX_BODY_LENGTH: usize = FIXED_BODY_LENGTH - MIN_INI_LENGTH
+    + MAX_AUTOLOAD_LENGTH
+    + MAX_ENTRY_LENGTH
+    + MAX_SECRET_LENGTH
+    + MAX_INI_LENGTH;
 
 /// Flag bit: the host ignores the system `php.ini`.
 const FLAG_IGNORE_PHP_INI: u8 = 1;
@@ -133,11 +141,23 @@ const EXECUTION_FAILED: i32 = 97;
 /// Set once `EngineProcess::enter` has installed the endpoint table in this
 /// process. Until then `ripht_process_run` refuses `fork_entry_unwired`.
 /// It moves with the process-facts row.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub(crate) struct ForkState {
+    environment: OnceLock<std::sync::Arc<Environment>>,
     entry_wired: AtomicBool,
-    boot: OnceLock<Vec<u8>>,
+    boot: OnceLock<Program>,
     ini: OnceLock<InheritedIni>,
+    max_active: OnceLock<usize>,
+    #[cfg(feature = "serve")]
+    spares: OnceLock<spares::Pool>,
+}
+
+impl fmt::Debug for ForkState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ForkState")
+            .field("configured", &self.boot.get().is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 /// Whether a fork boot is set.
@@ -160,13 +180,46 @@ pub(crate) fn wire_entry(state: &ForkState) {
     state.entry_wired.store(true, Ordering::Release);
 }
 
-/// Records the autoload file children require. The first call wins; a later call
-/// returns `false` and changes nothing. The path is validated by the caller.
-pub(crate) fn set_boot(state: &ForkState, autoload: &Path) -> bool {
-    state
-        .boot
-        .set(autoload.as_os_str().as_encoded_bytes().to_vec())
-        .is_ok()
+#[derive(Debug, Default, PartialEq, Eq, Clone)]
+struct Program {
+    autoload: Vec<u8>,
+    bootstrap: Vec<u8>,
+    entry: String,
+}
+
+pub(super) fn valid_entry(entry: &str) -> bool {
+    fn identifier(name: &str) -> bool {
+        let mut bytes = name.bytes();
+        bytes
+            .next()
+            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+            && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    }
+    entry.len() <= MAX_ENTRY_LENGTH
+        && entry
+            .split_once("::")
+            .is_some_and(|(class, method)| class.split('\\').all(identifier) && identifier(method))
+}
+
+pub(crate) fn set_boot(state: &ForkState, boot: process::ForkBoot) -> bool {
+    fn bytes(path: &Path) -> Vec<u8> {
+        path.as_os_str().as_encoded_bytes().to_vec()
+    }
+    let program = Program {
+        autoload: bytes(&boot.autoload),
+        bootstrap: boot.bootstrap.as_deref().map(bytes).unwrap_or_default(),
+        entry: boot.entry.unwrap_or_default(),
+    };
+    if state.boot.set(program).is_err() {
+        return false;
+    }
+    let _ = state.max_active.set(boot.max_active);
+    #[cfg(feature = "serve")]
+    if boot.prespawn > 0 {
+        let _ = state.spares.set(spares::Pool::new(boot.prespawn));
+    }
+    wire_entry(state);
+    true
 }
 
 /// Whether this process was spawned by [`spawn_child`].
@@ -189,50 +242,149 @@ pub(crate) fn spawn_child(
     state: &ForkState,
     fingerprints: &FingerprintState,
     reactor: &Reactor,
+    deadline: Option<std::time::Instant>,
+    control: Option<std::sync::Weak<ripht_php_sapi::ExecutionControl>>,
 ) -> Result<(u64, i64), String> {
     if !state.entry_wired.load(Ordering::Acquire) {
         return Err("fork_entry_unwired".to_string());
     }
 
-    let Some(autoload) = state.boot.get() else {
+    let Some(program) = state.boot.get() else {
         return Err("fork_boot_unavailable".to_string());
     };
 
-    let exe = env::current_exe().map_err(|error| format!("current_exe: {error}"))?;
+    let managed = !program.entry.is_empty() || deadline.is_some();
+    if managed && children::active() >= state.max_active.get().copied().unwrap_or(8) {
+        return Err("child_capacity".to_owned());
+    }
+    reactor.open()?;
+    #[cfg(not(feature = "serve"))]
+    let ready = None;
+    #[cfg(feature = "serve")]
+    let ready = state
+        .spares
+        .get()
+        .map(spares::Pool::take)
+        .transpose()?
+        .flatten();
+    let child = match ready {
+        Some(child) => child,
+        None => launch(
+            &preamble(state, fingerprints, program)?,
+            false,
+            &state
+                .environment
+                .get()
+                .cloned()
+                .unwrap_or_else(|| std::sync::Arc::new(environment())),
+        )?,
+    };
+    let pid = child.pid;
+    let handle = reactor.adopt(child.socket).inspect_err(|_| discard(pid))?;
+    if managed && let Err(reason) = children::track(pid, deadline, control) {
+        let _ = reactor.close(handle);
+        discard(pid);
+        return Err(reason);
+    }
+    Ok((handle, i64::from(pid)))
+}
+
+#[cfg(feature = "serve")]
+pub(super) fn ready(facts: &ProcessFacts) {
+    if boot_is_set(&facts.fork) {
+        // A linked child inherits the worker environment before PHP handles any request.
+        let _ = facts
+            .fork
+            .environment
+            .set(std::sync::Arc::new(environment()));
+        refill(facts);
+    }
+}
+
+#[cfg(feature = "serve")]
+pub(super) fn refill(facts: &ProcessFacts) {
+    let state = &facts.fork;
+    if let Some(pool) = state.spares.get()
+        && let Some(program) = state.boot.get()
+        && let Some(env) = state.environment.get()
+        && let Ok(bytes) = preamble(state, &facts.fingerprints, program)
+    {
+        pool.refill(bytes, env);
+    }
+}
+
+fn discard(pid: u32) {
+    let _ = children::kill(i64::from(pid));
+    let _ = children::reap(i64::from(pid));
+}
+
+#[cfg(feature = "serve")]
+pub(super) fn shutdown(state: &ForkState) {
+    if let Some(pool) = state.spares.get() {
+        pool.shutdown();
+    }
+}
+
+fn preamble(
+    state: &ForkState,
+    fingerprints: &FingerprintState,
+    program: &Program,
+) -> Result<Vec<u8>, String> {
     let Some(ini) = state.ini.get() else {
         return Err("fork_ini_unavailable".to_string());
     };
-    let preamble = encode_preamble(autoload, fingerprints.transfer_key().as_deref(), ini)?;
+    encode_program(program, fingerprints.transfer_key().as_deref(), ini)
+}
 
-    reactor.open()?;
-    let (handle, child_end) = reactor.spawn_socketpair(&preamble)?;
+#[derive(Debug)]
+struct Child {
+    socket: super::sys::Owned,
+    pid: u32,
+}
 
-    let spawned = platform::spawn(&exe, &[], &[(FORK_CHILD_MARKER, "1")], &child_end);
+type Environment = Vec<(std::ffi::OsString, std::ffi::OsString)>;
+
+fn environment() -> Environment {
+    env::vars_os().collect()
+}
+
+fn launch(preamble: &[u8], spare: bool, inherited: &Environment) -> Result<Child, String> {
+    let exe = env::current_exe().map_err(|error| format!("current_exe: {error}"))?;
+    let (socket, child_end) = Reactor::child_sockets(preamble)?;
+    let owner = std::process::id().to_string();
+    let spawned = platform::spawn(
+        &exe,
+        &[],
+        inherited,
+        &[
+            (FORK_CHILD_MARKER, "1"),
+            ("RIPHT_FORK_OWNER", &owner),
+            ("RIPHT_FORK_SPARE", if spare { "1" } else { "0" }),
+        ],
+        &child_end,
+    );
 
     // The parent's copy of the child end closes here on both paths, leaving the
     // child as the only holder: a child that dies before replying reaches the
     // parent's read as EOF or a reset, never a hang.
     drop(child_end);
 
-    match spawned {
+    let pid = match spawned {
         #[cfg(unix)]
         Ok(pid) => {
             children::record(pid);
 
-            Ok((handle, i64::from(pid)))
+            pid
         }
         #[cfg(windows)]
         Ok((pid, process)) => {
             children::record(pid, process);
 
-            Ok((handle, i64::from(pid)))
+            pid
         }
-        Err(error) => {
-            let _ = reactor.close(handle);
-
-            Err(format!("spawn: {error}"))
-        }
-    }
+        Err(error) => return Err(format!("spawn: {error}")),
+    };
+    Ok(Child { pid, socket })
 }
 
 /// The parts of the host's `SapiConfig` a fork child starts with.
@@ -459,19 +611,31 @@ fn text(bytes: &[u8]) -> Result<String, PreambleError> {
 /// Returns `fork_preamble_bound` when the autoload path or key exceeds its bound,
 /// which the setters already prevent, and `fork_ini_bound` when the INI section
 /// exceeds [`MAX_INI_LENGTH`].
-fn encode_preamble(
-    autoload: &[u8],
+fn encode_program(
+    program: &Program,
     secret: Option<&[u8]>,
     ini: &InheritedIni,
 ) -> Result<Vec<u8>, String> {
     let secret = secret.unwrap_or_default();
 
-    if autoload.len() > MAX_AUTOLOAD_LENGTH || secret.len() > MAX_SECRET_LENGTH {
+    let Program {
+        autoload,
+        bootstrap,
+        entry,
+    } = program;
+    if autoload.len() + bootstrap.len() > MAX_AUTOLOAD_LENGTH
+        || entry.len() > MAX_ENTRY_LENGTH
+        || secret.len() > MAX_SECRET_LENGTH
+    {
         return Err("fork_preamble_bound".to_string());
     }
 
-    let body_length =
-        FIXED_BODY_LENGTH - MIN_INI_LENGTH + autoload.len() + secret.len() + ini.encoded_length();
+    let body_length = FIXED_BODY_LENGTH - MIN_INI_LENGTH
+        + autoload.len()
+        + bootstrap.len()
+        + entry.len()
+        + secret.len()
+        + ini.encoded_length();
     let mut frame = Vec::with_capacity(4 + body_length);
 
     frame.extend_from_slice(&length_prefix(body_length));
@@ -479,6 +643,10 @@ fn encode_preamble(
     frame.push(VERSION);
     frame.extend_from_slice(&length_prefix(autoload.len()));
     frame.extend_from_slice(autoload);
+    frame.extend_from_slice(&length_prefix(bootstrap.len()));
+    frame.extend_from_slice(bootstrap);
+    frame.extend_from_slice(&length_prefix(entry.len()));
+    frame.extend_from_slice(entry.as_bytes());
     frame.extend_from_slice(&length_prefix(secret.len()));
     frame.extend_from_slice(secret);
     ini.encode(&mut frame)?;
@@ -494,7 +662,7 @@ fn length_prefix(length: usize) -> [u8; 4] {
 /// What a child's preamble carries.
 #[derive(Debug, PartialEq, Eq)]
 struct Preamble {
-    autoload: Vec<u8>,
+    program: Program,
     secret: Option<Vec<u8>>,
     ini: InheritedIni,
 }
@@ -561,6 +729,12 @@ fn parse_body(body: &[u8]) -> Result<Preamble, PreambleError> {
     }
 
     let (autoload, rest) = take_field(rest, MAX_AUTOLOAD_LENGTH)?;
+    let (bootstrap, rest) = take_field(rest, MAX_AUTOLOAD_LENGTH - autoload.len())?;
+    let (entry, rest) = take_field(rest, MAX_ENTRY_LENGTH)?;
+    let entry = text(entry)?;
+    if !entry.is_empty() && !valid_entry(&entry) {
+        return Err(PreambleError::Layout);
+    }
     let (secret, rest) = take_field(rest, MAX_SECRET_LENGTH)?;
     let (ini, rest) = InheritedIni::parse(rest)?;
 
@@ -569,7 +743,11 @@ fn parse_body(body: &[u8]) -> Result<Preamble, PreambleError> {
     }
 
     Ok(Preamble {
-        autoload: autoload.to_vec(),
+        program: Program {
+            autoload: autoload.to_vec(),
+            bootstrap: bootstrap.to_vec(),
+            entry,
+        },
         secret: (!secret.is_empty()).then(|| secret.to_vec()),
         ini,
     })
@@ -617,7 +795,7 @@ impl fmt::Display for ChildBootError {
 
 /// Boots this fork child and exits with its PHP's status. Never returns.
 ///
-/// Only `EngineProcess::enter` calls this, as the first call in `main`. The child
+/// The engine entry or linked dispatch calls this before starting a runtime. The child
 /// refuses to boot when another thread already runs, since it removes its
 /// markers from the process environment. The child's own floor, taken from `registered`
 /// like a root process's, is reset before every exit, which restores any standard
@@ -626,19 +804,55 @@ pub(crate) fn run_child(
     registered: RegisteredExtensions,
     floor: Option<Floor>,
     facts: &ProcessFacts,
+    functions: Vec<ripht_php_sapi::native::OwnedFunction>,
+    classes: Vec<ripht_php_sapi::native::OwnedClass>,
 ) -> ! {
     let named = env::var_os(FORK_CHILD_FD);
+    let spare = env::var_os("RIPHT_FORK_SPARE").is_some_and(|v| v == "1");
+    #[cfg(unix)]
+    let owner = env::var("RIPHT_FORK_OWNER")
+        .ok()
+        .and_then(|pid| pid.parse::<u32>().ok());
 
-    let booted =
-        crate::process_env::remove_while_single_threaded(&[FORK_CHILD_MARKER, FORK_CHILD_FD])
-            .map(|()| {
-                // For `cli_set_process_title()` in a host that registers it.
-                // SAFETY: the process still runs one thread, and a child takes
-                // its arguments from the preamble, never from `std::env::args`.
-                unsafe { ripht_php_sapi::capture_process_title() };
-            })
-            .map_err(ChildBootError::Environment)
-            .and_then(|()| boot_child(named.as_deref(), &registered, floor.as_ref(), facts));
+    let booted = crate::process_env::remove_while_single_threaded(&[
+        FORK_CHILD_MARKER,
+        FORK_CHILD_FD,
+        "RIPHT_FORK_OWNER",
+        "RIPHT_FORK_SPARE",
+    ])
+    .map(|()| {
+        // For `cli_set_process_title()` in a host that registers it.
+        // SAFETY: the process still runs one thread, and a child takes
+        // its arguments from the preamble, never from `std::env::args`.
+        unsafe { ripht_php_sapi::capture_process_title() };
+    })
+    .map_err(ChildBootError::Environment)
+    .and_then(|()| {
+        #[cfg(unix)]
+        if let Some(owner) = owner {
+            super::sys::spawn_masked(
+                std::thread::Builder::new().name("ripht-child-owner".into()),
+                move || loop {
+                    // SAFETY: getppid has no arguments and returns the current parent.
+                    if unsafe { libc::getppid() }.unsigned_abs() != owner {
+                        // SAFETY: the worker is gone. Stop even if PHP is spinning.
+                        unsafe { libc::_exit(137) }
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                },
+            )
+            .map_err(|error| ChildBootError::Reactor(error.to_string()))?;
+        }
+        boot_child(
+            named.as_deref(),
+            &registered,
+            floor.as_ref(),
+            facts,
+            functions,
+            classes,
+            spare,
+        )
+    });
     let status = match booted {
         Ok(status) => status,
         Err(error) => {
@@ -660,17 +874,21 @@ fn boot_child(
     registered: &RegisteredExtensions,
     floor: Option<&Floor>,
     facts: &ProcessFacts,
+    functions: Vec<ripht_php_sapi::native::OwnedFunction>,
+    classes: Vec<ripht_php_sapi::native::OwnedClass>,
+    spare: bool,
 ) -> Result<i32, ChildBootError> {
     let socket = platform::inherited_socket(named)?;
     let (socket, preamble) = platform::consume_preamble(socket)?;
     let floor =
         floor.ok_or_else(|| ChildBootError::Reactor("the set has no runtime floor".to_string()))?;
 
-    // A child is an engine process of its own: it serves the same endpoints and
-    // offload jobs, and may fork again with the same autoload file and key.
+    // Only the default engine entry supports nested children.
     floor.install(registered);
-    wire_entry(&facts.fork);
-    let _ = facts.fork.boot.set(preamble.autoload.clone());
+    if preamble.program.entry.is_empty() {
+        wire_entry(&facts.fork);
+        let _ = facts.fork.boot.set(preamble.program.clone());
+    }
 
     if let Some(secret) = preamble.secret {
         let _ = facts
@@ -684,7 +902,7 @@ fn boot_child(
     let _ = facts.fork.ini.set(preamble.ini.clone());
     let config = preamble.ini.clone().child_config();
 
-    process::configure_engine(config, registered)
+    process::configure_engine_with(config, registered, functions, classes)
         .map_err(|error| ChildBootError::Engine(error.to_string()))?;
     Engine::start().map_err(|error| ChildBootError::Engine(error.to_string()))?;
     #[cfg(unix)]
@@ -700,16 +918,16 @@ fn boot_child(
         .enter()
         .map_err(|error| ChildBootError::Capabilities(error.to_string()))?;
 
-    Ok(run_boot_php(&preamble.autoload, handle))
+    Ok(run_boot_php(&preamble.program, handle, spare))
 }
 
 /// Runs the boot PHP and returns the process exit status. PHP output goes straight
 /// to the inherited stdout, flushed per chunk, because `ForkChild` may end the
 /// process without returning.
-fn run_boot_php(autoload: &[u8], handle: u64) -> i32 {
+fn run_boot_php(program: &Program, handle: u64, spare: bool) -> i32 {
     let command = CliRequest::new()
         .env(FORK_CHILD_HANDLE, handle.to_string())
-        .build_inline(boot_code(autoload));
+        .build_inline(boot_code(program, spare));
 
     let executed = Engine::execute_cli_streaming(command, |chunk| {
         let mut stdout = io::stdout().lock();
@@ -750,7 +968,8 @@ fn run_boot_php(autoload: &[u8], handle: u64) -> i32 {
 /// unreadable file is PHP's warning, then one stderr line naming the file and the
 /// package and exit [`BOOT_REFUSED`]; so is a file that loads without the class. A
 /// parse error or an uncaught throw in the autoload stays PHP's fatal error.
-fn boot_code(autoload: &[u8]) -> Vec<u8> {
+fn boot_code(program: &Program, spare: bool) -> Vec<u8> {
+    let autoload = &program.autoload;
     let mut code = Vec::with_capacity(2 * autoload.len() + 400);
 
     code.extend_from_slice(
@@ -758,6 +977,24 @@ fn boot_code(autoload: &[u8]) -> Vec<u8> {
     );
     code.extend_from_slice(b"include_once ");
     push_php_literal(&mut code, autoload);
+    if !program.bootstrap.is_empty() {
+        code.extend_from_slice(b"; require ");
+        push_php_literal(&mut code, &program.bootstrap);
+    }
+    if !program.entry.is_empty() {
+        code.extend_from_slice(b"; if (!is_callable(");
+        push_php_literal(&mut code, program.entry.as_bytes());
+        code.extend_from_slice(b")) { file_put_contents('php://stderr', 'ripht: child entry is not callable'.PHP_EOL); exit(98); } ");
+        if spare {
+            code.extend_from_slice(
+                b"ripht_fd_write((int) getenv('RIPHT_FORK_CHILD_HANDLE'), 'R'); if ((ripht_fd_read((int) getenv('RIPHT_FORK_CHILD_HANDLE'), 1)['data'] ?? '') !== 'L') { exit(98); } ",
+            );
+        }
+        code.extend_from_slice(b"exit((");
+        push_php_literal(&mut code, program.entry.as_bytes());
+        code.extend_from_slice(b")());");
+        return code;
+    }
     code.extend_from_slice(
         br#"; if (!class_exists(\Ripht\Runtime\ForkChild::class)) { file_put_contents('php://stderr', "ripht: the fork child's autoload file " . "#,
     );
@@ -795,6 +1032,21 @@ mod tests {
 
     const AUTOLOAD: &[u8] = b"/app/vendor/autoload.php";
 
+    fn encode_preamble(
+        autoload: &[u8],
+        secret: Option<&[u8]>,
+        ini: &InheritedIni,
+    ) -> Result<Vec<u8>, String> {
+        encode_program(
+            &Program {
+                autoload: autoload.to_vec(),
+                ..Program::default()
+            },
+            secret,
+            ini,
+        )
+    }
+
     fn defaults() -> InheritedIni {
         InheritedIni::of(&SapiConfig::new())
     }
@@ -814,7 +1066,10 @@ mod tests {
         assert_eq!(
             preamble,
             Preamble {
-                autoload: AUTOLOAD.to_vec(),
+                program: Program {
+                    autoload: AUTOLOAD.to_vec(),
+                    ..Program::default()
+                },
                 secret: Some(b"key-bytes".to_vec()),
                 ini: defaults(),
             }
@@ -919,7 +1174,14 @@ mod tests {
 
     #[test]
     fn the_boot_code_quotes_the_path_as_a_php_literal() {
-        let code = String::from_utf8(boot_code(br"/a'b\c/autoload.php")).expect("utf-8");
+        let code = String::from_utf8(boot_code(
+            &Program {
+                autoload: br"/a'b\c/autoload.php".to_vec(),
+                ..Program::default()
+            },
+            false,
+        ))
+        .expect("utf-8");
 
         assert!(code.contains(r"include_once '/a\'b\\c/autoload.php';"));
         assert_eq!(code.matches(r"'/a\'b\\c/autoload.php'").count(), 2);
@@ -928,7 +1190,14 @@ mod tests {
 
     #[test]
     fn the_boot_code_requires_the_resolved_prepend_before_the_autoload() {
-        let code = String::from_utf8(boot_code(b"/app/autoload.php")).expect("utf-8");
+        let code = String::from_utf8(boot_code(
+            &Program {
+                autoload: b"/app/autoload.php".to_vec(),
+                ..Program::default()
+            },
+            false,
+        ))
+        .expect("utf-8");
         let prepend = code.find("require (string)").expect("prepend required");
         let autoload = code
             .find("include_once '/app/autoload.php'")
@@ -1118,12 +1387,15 @@ mod tests {
         let base = InheritedIni::of(&SapiConfig::new().ini_entries(Vec::new())).encoded_length();
         let entry = "x".repeat(MAX_INI_LENGTH - base - 8 - 1);
         let ini = InheritedIni::of(&SapiConfig::new().ini_entries(vec![("k".into(), entry)]));
-        let frame = encode_preamble(
-            &[b'a'; MAX_AUTOLOAD_LENGTH],
-            Some(&[1; MAX_SECRET_LENGTH]),
-            &ini,
-        )
-        .expect("every field at its bound");
+        let program = Program {
+            autoload: vec![b'a'; MAX_AUTOLOAD_LENGTH - 1],
+            bootstrap: vec![b'b'],
+            entry: format!("Task::{}", "x".repeat(MAX_ENTRY_LENGTH - 6)),
+        };
+        let frame = encode_program(&program, Some(&[1; MAX_SECRET_LENGTH]), &ini)
+            .expect("every field at its bound");
+        assert_eq!(frame.len(), 4 + MAX_BODY_LENGTH);
+        assert_eq!(parse_body(&frame[4..]).expect("program").program, program);
         let (mut writer, _reader) = UnixStream::pair().expect("pair");
 
         writer.set_nonblocking(true).expect("nonblocking");

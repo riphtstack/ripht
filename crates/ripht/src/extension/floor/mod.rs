@@ -36,6 +36,8 @@ mod children;
 mod duplex;
 mod endpoint;
 mod fork;
+#[cfg(feature = "serve")]
+pub(crate) use fork::is_fork_child;
 mod mac;
 mod memory;
 mod natives;
@@ -159,6 +161,9 @@ impl Floor {
     /// descriptors' original flags. Idempotent. Runs at shutdown, before a fork
     /// child exits, and after every request a serve worker runs.
     pub(crate) fn reset(&self) {
+        #[cfg(feature = "serve")]
+        fork::shutdown(&self.facts.fork);
+        children::end_request();
         self.reactor.reset();
     }
 
@@ -173,14 +178,25 @@ impl Floor {
         self.duplex.join_handlers_until(deadline);
     }
 
+    #[cfg(feature = "serve")]
+    pub(crate) fn worker_ready(&self) -> impl Fn() + Send + Sync + 'static {
+        let facts = self.facts();
+        move || fork::ready(&facts)
+    }
+
     /// The serve worker's after-request hook: [`reset`](Self::reset), so no
     /// handle a request opened — including one a PHP fatal abandoned — can be named
     /// by the next.
     #[cfg(feature = "serve")]
     pub(crate) fn request_reset(&self) -> impl Fn() + Send + Sync + 'static {
         let reactor = self.reactor();
+        let facts = self.facts();
 
-        move || reactor.reset()
+        move || {
+            children::end_request();
+            reactor.reset();
+            fork::refill(&facts);
+        }
     }
 
     /// The parts the signal watcher's forced exit releases.
@@ -279,7 +295,13 @@ mod tests {
         let facts = ProcessFacts::default();
 
         assert_eq!(
-            fork::spawn_child(&facts.fork, &facts.fingerprints, &Reactor::new()),
+            fork::spawn_child(
+                &facts.fork,
+                &facts.fingerprints,
+                &Reactor::new(),
+                None,
+                None
+            ),
             Err("fork_entry_unwired".to_string())
         );
     }

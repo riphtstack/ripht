@@ -203,6 +203,11 @@ impl ExtensionRegistry<'_> {
 
 #[cfg(feature = "native-functions")]
 impl RegisteredExtensions {
+    #[cfg(feature = "serve")]
+    pub(crate) fn has_floor(&self) -> bool {
+        self.registrations.floor.is_some()
+    }
+
     pub(super) fn take_floor(&mut self) -> Option<Floor> {
         self.registrations.floor.take()
     }

@@ -211,6 +211,7 @@ struct RequestLoop {
     extensions: String,
     relay: Option<RelaySource>,
     request_scope: Option<RequestScopeFactory>,
+    on_ready: Option<Box<dyn FnOnce() + Send + Sync>>,
     after_request: Option<AfterRequest>,
 }
 
@@ -240,6 +241,7 @@ where
                 extensions: String::new(),
                 relay: None,
                 request_scope: None,
+                on_ready: None,
                 after_request: None,
             },
             payload: PhantomData,
@@ -275,6 +277,14 @@ where
     #[must_use]
     pub fn extension_fingerprint(mut self, fingerprint: impl Into<String>) -> Self {
         self.requests.extensions = fingerprint.into();
+        self
+    }
+
+    /// Runs once in the serving process after the ready handshake and before
+    /// the first request. A worker template never runs this callback.
+    #[must_use]
+    pub fn on_ready(mut self, hook: impl FnOnce() + Send + Sync + 'static) -> Self {
+        self.requests.on_ready = Some(Box::new(hook));
         self
     }
 
@@ -411,6 +421,9 @@ impl RequestLoop {
             },
         )
         .map_err(WorkerError::Ready)?;
+        if let Some(ready) = self.on_ready {
+            ready();
+        }
 
         while let Some(request) = input.next_request().map_err(WorkerError::Input)? {
             // Before the request, because the engine re-reads its selection at

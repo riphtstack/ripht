@@ -133,10 +133,12 @@ impl<T> WorkerExecution<T> {
 
     /// Separates the payload and request-scoped options for synchronous execution.
     ///
+    /// The request state includes a `Weak<ExecutionControl>` for native waits.
     /// When a host writer was attached, the options carry the request's
     /// [`HostPort`] as request state, and the request releases it when it ends.
     pub fn into_payload_and_options(self) -> (T, ExecutionOptions) {
         let options = ExecutionOptions::default()
+            .request_state(Arc::new(Arc::downgrade(&self.control)))
             .control(self.control)
             .trace_session(self.trace);
         let options = match self.host_port {

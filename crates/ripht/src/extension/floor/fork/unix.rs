@@ -7,7 +7,9 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::Path;
 use std::time::Instant;
 
-use super::{ChildBootError, FORK_CHILD_FD, PREAMBLE_TIMEOUT, Preamble, read_preamble};
+use super::{
+    ChildBootError, Environment, FORK_CHILD_FD, PREAMBLE_TIMEOUT, Preamble, read_preamble,
+};
 
 /// Where the macOS child finds its socket: the first descriptor after stderr.
 #[cfg(target_os = "macos")]
@@ -47,6 +49,7 @@ pub(super) fn child_descriptor(child_end: &OwnedFd) -> RawFd {
 pub(super) fn spawn(
     program: &Path,
     args: &[&OsStr],
+    inherited: &Environment,
     env: &[(&str, &str)],
     child_end: &OwnedFd,
 ) -> io::Result<u32> {
@@ -59,7 +62,7 @@ pub(super) fn spawn(
         .map(|arg| CString::new(arg.as_bytes()))
         .collect::<Result<Vec<_>, _>>()?;
     let descriptor = child_descriptor(child_end).to_string();
-    let environment = environment(env, &descriptor);
+    let environment = environment(inherited, env, &descriptor);
 
     let argv: Vec<*mut libc::c_char> = std::iter::once(&program)
         .chain(&args)
@@ -101,7 +104,11 @@ pub(super) fn spawn(
 /// set, each a `KEY=VALUE` string. An entry that holds a NUL byte cannot cross an
 /// `execve` and is left out.
 #[cfg(target_os = "macos")]
-fn environment(overrides: &[(&str, &str)], descriptor: &str) -> Vec<std::ffi::CString> {
+fn environment(
+    inherited: &Environment,
+    overrides: &[(&str, &str)],
+    descriptor: &str,
+) -> Vec<std::ffi::CString> {
     use std::os::unix::ffi::OsStrExt;
 
     let overrides: Vec<(&str, &str)> = overrides
@@ -117,7 +124,7 @@ fn environment(overrides: &[(&str, &str)], descriptor: &str) -> Vec<std::ffi::CS
         entry.extend_from_slice(value);
         entry
     };
-    let inherited = std::env::vars_os().filter(|(key, _)| {
+    let inherited = inherited.iter().filter(|(key, _)| {
         !overrides
             .iter()
             .any(|(name, _)| key.as_bytes() == name.as_bytes())
@@ -306,6 +313,7 @@ fn is_open(fd: RawFd) -> bool {
 pub(super) fn spawn(
     program: &Path,
     args: &[&OsStr],
+    inherited: &Environment,
     env: &[(&str, &str)],
     child_end: &OwnedFd,
 ) -> io::Result<u32> {
@@ -318,13 +326,25 @@ pub(super) fn spawn(
     command
         .args(args)
         .stdin(Stdio::null())
+        .env_clear()
+        .envs(inherited.iter().map(|(key, value)| (key, value)))
         .envs(env.iter().copied())
         .env(FORK_CHILD_FD, child_descriptor(child_end).to_string());
 
     // SAFETY: the closure runs in the forked child before `execve`, and makes only
     // async-signal-safe system calls: it allocates nothing and takes no lock.
     unsafe {
-        command.pre_exec(move || keep_only(socket));
+        command.pre_exec(move || {
+            // A refill thread blocks asynchronous signals. Start each child with
+            // the same empty mask as a child spawned through posix_spawn.
+            let mut mask = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
+            if libc::sigemptyset(mask.as_mut_ptr()) != 0
+                || libc::sigprocmask(libc::SIG_SETMASK, mask.as_ptr(), std::ptr::null_mut()) != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            keep_only(socket)
+        });
     }
 
     command.spawn().map(|child| child.id())
@@ -604,6 +624,7 @@ mod tests {
             let pid = spawn(
                 Path::new("/bin/sleep"),
                 &[OsStr::new("30")],
+                &std::env::vars_os().collect(),
                 &[],
                 &child_end,
             )

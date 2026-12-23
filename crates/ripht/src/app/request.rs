@@ -79,7 +79,7 @@ impl App {
     /// classes, and trace selection.
     fn execute(&self, mut context: ExecutionContext) -> crate::Result<ExecutionResult> {
         #[cfg(feature = "serve")]
-        if self.extensions.is_some() {
+        if self.needs_linked_extensions() {
             return Err(AppRequestError::ExtensionsNeedServe.into());
         }
         self.configure_engine()?;

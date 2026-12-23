@@ -275,7 +275,7 @@ impl AppServer {
     ///
     /// Call from ordinary `main`, before starting a Tokio runtime.
     pub fn run(self) -> Result<()> {
-        if is_linked_worker() {
+        if is_linked_worker() || is_child() {
             return dispatch_with(&self.app).map(|_| ());
         }
         require_parent()?;
@@ -531,7 +531,7 @@ fn roll_in_background(control: &super::ServerControl) {
 }
 
 fn require_linked_parent() -> Result<()> {
-    if is_linked_worker() {
+    if is_linked_worker() || is_child() {
         let message = "Call ripht::worker::dispatch_with(&app) (or dispatch() for an app \
             without functions, classes or extensions) in main before starting Tokio.";
         return Err(ServeError::without_source(ServeErrorKind::WorkerNotReady, message).into());
@@ -592,6 +592,19 @@ fn linked_builder(
         Some(extensions) => Some(extensions.build().map_err(ServeError::extension_build)?),
         None => None,
     };
+    #[cfg(feature = "native-functions")]
+    if let Some(boot) = &app.children {
+        if !registered.as_ref().is_some_and(|set| set.has_floor()) {
+            return Err(ServeError::without_source(
+                ServeErrorKind::Application,
+                "App::children requires RuntimeFloorExtension",
+            )
+            .into());
+        }
+        boot.clone().resolve(app.root(), true).map_err(|error| {
+            ServeError::without_source(ServeErrorKind::Application, error.to_string())
+        })?;
+    }
     #[cfg(feature = "native-functions")]
     let registered = match settings.held_streams {
         Some(_) => Some(with_held_streams(registered).map_err(ServeError::extension_build)?),
@@ -846,6 +859,17 @@ fn linked_command(function_tracing: bool, fingerprint: &str) -> Result<WorkerCom
     Ok(command)
 }
 
+fn is_child() -> bool {
+    #[cfg(feature = "native-functions")]
+    {
+        crate::extension::floor::is_fork_child()
+    }
+    #[cfg(not(feature = "native-functions"))]
+    {
+        false
+    }
+}
+
 fn is_linked_worker() -> bool {
     super::is_worker_process()
         && std::env::var_os(LINKED_WORKER_ENV).is_some_and(|value| value == "1")
@@ -868,6 +892,31 @@ pub fn dispatch_with(app: &App) -> Result<bool> {
 }
 
 fn dispatch_linked(app: Option<&App>) -> Result<bool> {
+    #[cfg(feature = "native-functions")]
+    if is_child() {
+        let app = app.filter(|app| app.children.is_some()).ok_or_else(|| {
+            ServeError::without_source(
+                ServeErrorKind::WorkerDispatch,
+                "linked children require dispatch_with and App::children",
+            )
+        })?;
+        let registered = app
+            .extensions
+            .as_ref()
+            .ok_or_else(|| {
+                ServeError::without_source(
+                    ServeErrorKind::Application,
+                    "App::children requires RuntimeFloorExtension",
+                )
+            })?
+            .build()
+            .map_err(ApplicationWorkerError::configure)?;
+        let functions = crate::php_function::register_all(&app.functions)
+            .map_err(ApplicationWorkerError::configure)?;
+        let classes = crate::php_function::register_classes(&app.classes)
+            .map_err(ApplicationWorkerError::configure)?;
+        crate::extension::floor::EngineProcess::enter_child(registered, functions, classes);
+    }
     if !is_linked_worker() {
         return Ok(false);
     }
@@ -942,6 +991,17 @@ fn extension_worker(
         crate::php_function::register_all(functions).map_err(ApplicationWorkerError::configure)?;
     let classes = crate::php_function::register_classes(app.map_or(&[][..], |app| &app.classes))
         .map_err(ApplicationWorkerError::configure)?;
+    if let Some(app) = app
+        && let Some(boot) = &app.children
+    {
+        process
+            .fork_boot(
+                boot.clone()
+                    .resolve(app.root(), true)
+                    .map_err(ApplicationWorkerError::configure)?,
+            )
+            .map_err(ApplicationWorkerError::configure)?;
+    }
     let engine = &process;
     let worker = PhpWorker::new(move |mut init: LinkedWorkerInit| {
         let php_ini = std::mem::take(&mut init.php_ini);
@@ -959,7 +1019,9 @@ fn extension_worker(
     let capabilities = process.capability_runtime();
     let worker = worker.request_scope(move || capabilities.enter());
     let worker = match process.floor() {
-        Some(floor) => worker.after_request(floor.request_reset()),
+        Some(floor) => worker
+            .on_ready(floor.worker_ready())
+            .after_request(floor.request_reset()),
         None => worker,
     };
     worker.serve().map_err(ApplicationWorkerError::worker)?;
@@ -1021,7 +1083,12 @@ fn linked_fingerprint(
 ) -> String {
     #[cfg(feature = "native-functions")]
     let typed = app.map_or_else(String::new, |app| {
-        crate::php_function::fingerprint(&app.functions, &app.classes)
+        let typed = crate::php_function::fingerprint(&app.functions, &app.classes);
+        match app.children {
+            Some(_) if typed.is_empty() => String::from("children"),
+            Some(_) => format!("{typed}|children"),
+            None => typed,
+        }
     });
     #[cfg(not(feature = "native-functions"))]
     let typed = {

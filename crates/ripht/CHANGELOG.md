@@ -1,5 +1,14 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+- `App::children` configures single-use PHP children for linked servers and pools
+  with `RuntimeFloorExtension`. `ForkBoot` selects the bootstrap, entry method,
+  active child limit and optional number of prestarted children per worker.
+- `ripht_process_run` accepts a `timeout_ms` option. When the deadline kills
+  the child, `ripht_process_reap` reports `timed_out: true`.
+
 ## [0.4.0-beta.6] - 2026-12-21
 
 ### Added

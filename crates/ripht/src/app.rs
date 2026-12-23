@@ -43,6 +43,8 @@ pub struct App {
     pub(crate) classes: Vec<crate::php_class::NativeClass>,
     #[cfg(feature = "serve")]
     pub(crate) extensions: Option<Extensions>,
+    #[cfg(all(feature = "serve", feature = "native-functions"))]
+    pub(crate) children: Option<crate::extension::floor::ForkBoot>,
 }
 
 /// The function that builds an application's extension set, once in the
@@ -92,6 +94,8 @@ impl App {
             classes: Vec::new(),
             #[cfg(feature = "serve")]
             extensions: None,
+            #[cfg(all(feature = "serve", feature = "native-functions"))]
+            children: None,
         })
     }
 
@@ -223,6 +227,27 @@ impl App {
         self
     }
 
+    /// Configure single-use PHP children in linked workers. Paths resolve from the
+    /// app root. Register `RuntimeFloorExtension`. Use an absolute app root when
+    /// discovering the same app on re-exec, since a worker can change its working
+    /// directory. Call `worker::dispatch_with` before starting Tokio, or let
+    /// `AppServer::run` dispatch the worker and its children.
+    #[cfg(all(feature = "serve", feature = "native-functions"))]
+    #[must_use]
+    pub fn children(mut self, boot: crate::extension::floor::ForkBoot) -> Self {
+        self.children = Some(boot);
+        self
+    }
+
+    #[cfg(feature = "serve")]
+    fn needs_linked_extensions(&self) -> bool {
+        #[cfg(feature = "native-functions")]
+        if self.children.is_some() {
+            return true;
+        }
+        self.extensions.is_some()
+    }
+
     pub(crate) fn into_plan(
         self,
         env_vars: EnvVars,
@@ -233,7 +258,7 @@ impl App {
             return Err(crate::PhpFunctionError::LinkedWorkerRequired.into());
         }
         #[cfg(feature = "serve")]
-        if self.extensions.is_some() {
+        if self.needs_linked_extensions() {
             return Err(crate::serve::ServeError::extensions_need_linked_workers().into());
         }
         let plan = self.project.into_plan(env_vars, runtime);

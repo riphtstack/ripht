@@ -187,7 +187,10 @@ static NET_CONNECT_RESULT_ARGINFO: [ArgInfo; 2] = [
 
 // --- Rust-owned forking arginfo (no args: PHP builds the init frame and writes
 //     it over the returned handle) ---
-static PROCESS_RUN_ARGINFO: [ArgInfo; 1] = [ArgInfo::return_type(NativeType::Array, 0)];
+static PROCESS_RUN_ARGINFO: [ArgInfo; 2] = [
+    ArgInfo::return_type(NativeType::Array, 0),
+    ArgInfo::required(c"options".as_ptr(), NativeType::Array),
+];
 
 // --- spawned-children arginfo (one required child pid; hard exit takes none and
 //     never returns) ---
@@ -999,24 +1002,41 @@ fn net_connect_result(reactor: &Reactor, call: &Call<'_>) -> NativeResult<PhpVal
     })
 }
 
-/// `ripht_process_run(): array` → `{ok: true, handle: int, pid: int}` or a refusal.
+/// `ripht_process_run(array $options = []): array` → `{ok: true, handle: int, pid: int}` or a refusal.
 ///
-/// Re-execs `current_exe` as a fresh sibling process (child-boot mode) over an
-/// inherited socket (an AF_UNIX socketpair end on Unix, a loopback TCP end on
-/// Windows), returning the parent-end reactor handle and the child pid. PHP writes
-/// the version-led init frame over the handle, parks on it for the child's reply
-/// frame, and reaps the pid — Rust owns only spawn, fd-inheritance, and the
-/// parent-end handle. Takes no arguments: the payload (autoload path, comproot
-/// class, config snapshot, and the projected wires) is PHP-built and travels over
-/// the socket, never argv/env. Refuses `fork_entry_unwired` until the engine entry
-/// has wired the fork.
+/// Leases a booted child or starts one on demand. PHP exchanges one task and
+/// reply over the handle and calls `ripht_process_reap` with the pid. A supplied
+/// `timeout_ms` (1 through 3,600,000) counts from this call. When the deadline
+/// kills the child, reaping it returns `timed_out: true`.
 fn process_run(
     facts: &super::ProcessFacts,
     reactor: &Reactor,
-    _call: &Call<'_>,
+    call: &Call<'_>,
 ) -> NativeResult<PhpValue> {
+    let deadline = match call.num_args() {
+        0 => None,
+        1 => match call.arg_value(1)?.owned_value()? {
+            PhpValue::List(items) if items.is_empty() => None,
+            PhpValue::Array(items) => match items.as_slice() {
+                [(native::PhpKey::String(key), PhpValue::Int(ms))]
+                    if key == b"timeout_ms" && (1..=3_600_000).contains(ms) =>
+                {
+                    Some(
+                        std::time::Instant::now()
+                            + std::time::Duration::from_millis(ms.unsigned_abs()),
+                    )
+                }
+                _ => return Ok(protocol::refused_value("invalid_options")),
+            },
+            _ => return Ok(protocol::refused_value("invalid_options")),
+        },
+        _ => return Ok(protocol::refused_value("invalid_options")),
+    };
+    let control = call
+        .request_state::<std::sync::Weak<ripht_php_sapi::ExecutionControl>>()
+        .cloned();
     Ok(
-        match fork::spawn_child(&facts.fork, &facts.fingerprints, reactor) {
+        match fork::spawn_child(&facts.fork, &facts.fingerprints, reactor, deadline, control) {
             Ok((handle, pid)) => protocol::ok_value([
                 ("handle", PhpValue::from(handle as i64)),
                 ("pid", PhpValue::from(pid)),
@@ -1148,6 +1168,7 @@ unsafe extern "C" fn zif_process_reap(execute_data: *mut c_void, return_value: *
                         protocol::ok_value([("signal", PhpValue::from(i64::from(signal)))])
                     }
                     Ok(Exit::Unobserved) => protocol::ok_value([]),
+                    Ok(Exit::TimedOut) => protocol::ok_value([("timed_out", PhpValue::Bool(true))]),
                     Err(reason) => protocol::refused_value(&reason),
                 })
             },

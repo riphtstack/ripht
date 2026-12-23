@@ -415,8 +415,8 @@ impl Reactor {
     ///
     /// Neither end is inheritable, so neither leaks into a process anything else in
     /// this host spawns; the fork's spawn hands the CHILD end to its child alone. The
-    /// PARENT end has `preamble` written to it and only then is registered in the
-    /// reactor as an opaque handle for PHP, so anything PHP later writes follows the
+    /// parent end receives `preamble` before the caller can register it in the
+    /// reactor as a handle for PHP, so anything PHP later writes follows the
     /// preamble in the stream. The caller drops its copy of the child end right after
     /// the spawn, leaving the child as the only holder, so a child that dies before
     /// replying reaches the parent's read as EOF (Unix) or a reset (Windows), never a
@@ -429,7 +429,7 @@ impl Reactor {
     ///
     /// Returns a reason when the pair or the preamble write fails; nothing is
     /// registered then.
-    pub fn spawn_socketpair(&self, preamble: &[u8]) -> Result<(u64, Owned), String> {
+    pub fn child_sockets(preamble: &[u8]) -> Result<(Owned, Owned), String> {
         let (parent_end, child_end) = sys::pair("spawn_socketpair", false)?;
         let mut unwritten = preamble;
 
@@ -442,13 +442,7 @@ impl Reactor {
             }
         }
 
-        let id = self.with_handles(|reactor| {
-            let id = reactor.next;
-            reactor.next += 1;
-            reactor.fds.insert(id, parent_end);
-            Ok(id)
-        })?;
-        Ok((id, child_end))
+        Ok((parent_end, child_end))
     }
 
     /// Mints a connected pair for a duplex endpoint ([`sys::pair`]): end A is

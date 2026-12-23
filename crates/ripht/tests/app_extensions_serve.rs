@@ -169,6 +169,10 @@ mod worker_extensions {
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
+    #[cfg(feature = "native-functions")]
+    if std::env::var_os("RIPHT_FORK_CHILD").is_some() {
+        return child("floor", "");
+    }
     let args = std::env::args().collect::<Vec<_>>();
     if args.get(1).is_some_and(|arg| arg == CHILD_FLAG) {
         return child(&args[2], &args[3]);
@@ -226,6 +230,65 @@ fn main() -> Result<(), Box<dyn Error>> {
 fn worker_scenarios(project: &Path) -> Result<(), Box<dyn Error>> {
     let root = project.join("app");
     let address = unused_address()?;
+    fs::write(
+        root.join("autoload.php"),
+        r#"<?php
+final class Task
+{
+    public static function run(): int
+    {
+        $fd = (int) getenv('RIPHT_FORK_CHILD_HANDLE');
+        if (defined('RECORD_PID')) {
+            file_put_contents(__DIR__.'/entered', getmypid());
+        }
+        if (PHP_OS_FAMILY === 'Linux') {
+            preg_match('/^SigBlk:\s+(\w+)/m', file_get_contents('/proc/self/status'), $mask);
+            if (hexdec($mask[1]) & (1 << 14)) {
+                ripht_fd_write($fd, 'SIGTERM blocked');
+                return 1;
+            }
+        }
+        if (getenv('RIPHT_REQUEST_LOCAL') !== 'baseline') {
+            ripht_fd_write($fd, 'wrong environment');
+            return 1;
+        }
+        $op = ripht_fd_read($fd, 1)['data'];
+        if ($op === 'x') {
+            ripht_fd_write($fd, 'x');
+            $end = microtime(true) + 5;
+            while (microtime(true) < $end) {}
+        }
+        if ($op === 'p') {
+            ripht_fd_write($fd, (string) getmypid());
+        } else {
+            ripht_fd_write($fd, Acme\Text\slugify(CHILD_LABEL));
+        }
+        return 0;
+    }
+}"#,
+    )?;
+    fs::write(
+        root.join("boot.php"),
+        "<?php const CHILD_LABEL = 'Child Process';",
+    )?;
+    let missing = output(project, "without-floor", &address)?;
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("RuntimeFloorExtension"));
+    let mut plain = spawn(project, "unwired", &address)?;
+    assert_eq!(
+        get(&address, "/refused", &mut plain.0)?,
+        "fork_entry_unwired"
+    );
+    plain.stop()?;
+    let mismatch = output(project, "children-mismatch", &address)?;
+    assert!(!mismatch.status.success());
+    assert!(String::from_utf8_lossy(&mismatch.stderr).contains("children"));
+    let pool = output(project, "pool", &address)?;
+    assert!(
+        pool.status.success(),
+        "{}",
+        String::from_utf8_lossy(&pool.stderr)
+    );
     let mut server = spawn(project, "floor", &address)?;
     assert_eq!(
         get(&address, "/slug?title=Hello+Rust", &mut server.0)?,
@@ -248,7 +311,41 @@ fn worker_scenarios(project: &Path) -> Result<(), Box<dyn Error>> {
     assert_eq!(leak_pid, probe_pid, "the probe reached another worker");
     assert!(read.contains("unknown_handle"), "{probe}");
     let fork = get(&address, "/fork", &mut server.0)?;
-    assert!(fork.contains("fork_entry_unwired"), "{fork}");
+    assert_eq!(fork, "child-process:0");
+    assert_eq!(get(&address, "/capacity", &mut server.0)?, "child_capacity");
+    let start = Instant::now();
+    assert_eq!(get(&address, "/timeout", &mut server.0)?, "timed out");
+    assert!(start.elapsed() < Duration::from_millis(1300));
+    let abandoned = get(&address, "/abandon", &mut server.0)?;
+    let pid = abandoned.parse::<i32>()?;
+    assert!(pid > 0);
+
+    assert_eq!(get(&address, "/fork", &mut server.0)?, "child-process:0");
+    // SAFETY: signal 0 checks the child pid without delivering a signal.
+    assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+    assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
+    let client = TcpStream::connect(&address)?;
+    client.set_read_timeout(Some(Duration::from_secs(5)))?;
+    let mut client = io::BufReader::new(client);
+    client
+        .get_mut()
+        .write_all(b"GET /events HTTP/1.0\r\nHost: localhost\r\n\r\n")?;
+    let streaming_child = loop {
+        let mut line = String::new();
+        assert!(
+            io::BufRead::read_line(&mut client, &mut line)? > 0,
+            "missing event"
+        );
+        if let Some(pid) = line.strip_prefix("data: ") {
+            break pid.trim().parse()?;
+        }
+    };
+    drop(client);
+    assert_exited(streaming_child);
+    assert_eq!(get(&address, "/fork", &mut server.0)?, "child-process:0");
+    let _ = http_get(address.parse()?, "/owner");
+    let orphan = fs::read_to_string(root.join("orphan"))?.parse::<i32>()?;
+    assert_exited(orphan);
     let traced = root.join("traced-names");
     let deadline = Instant::now() + Duration::from_secs(8);
     while !traced.is_file() && Instant::now() < deadline {
@@ -256,6 +353,77 @@ fn worker_scenarios(project: &Path) -> Result<(), Box<dyn Error>> {
     }
     assert_eq!(fs::read_to_string(&traced)?, "Acme\\Text\\slugify");
     server.stop()?;
+
+    fs::write(
+        root.join("boot.php"),
+        "<?php const CHILD_LABEL = 'Child Process'; const RECORD_PID = true; file_put_contents(__DIR__.'/booted', getmypid());",
+    )?;
+    let mut warm = spawn(project, "spares", &address)?;
+    assert_eq!(get(&address, "/healthz", &mut warm.0)?, "ok from rust");
+    let booted = root.join("booted");
+    let mut previous = String::new();
+    for _ in 0..2 {
+        let end = Instant::now() + Duration::from_secs(5);
+        let pid = loop {
+            if let Ok(pid) = fs::read_to_string(&booted)
+                && !pid.is_empty()
+                && pid != previous
+            {
+                break pid;
+            }
+            assert!(Instant::now() < end, "no booted child");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let entered = root.join("entered");
+        assert!(!entered.exists());
+        assert_eq!(get(&address, "/spare", &mut warm.0)?, pid);
+        assert_eq!(fs::read_to_string(&entered)?, pid);
+        fs::remove_file(entered)?;
+        previous = pid;
+    }
+    warm.stop()?;
+
+    fs::write(
+        root.join("boot.php"),
+        "<?php file_put_contents(__DIR__.'/failed-pid', getmypid()); file_put_contents(__DIR__.'/failures', 'x', FILE_APPEND); exit(255);",
+    )?;
+    let mut broken = spawn(project, "spares", &address)?;
+    assert_eq!(get(&address, "/healthz", &mut broken.0)?, "ok from rust");
+    let end = Instant::now() + Duration::from_secs(6);
+    while fs::read_to_string(root.join("failures"))
+        .unwrap_or_default()
+        .len()
+        < 3
+    {
+        assert!(Instant::now() < end, "no bootstrap failures");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_exited(fs::read_to_string(root.join("failed-pid"))?.parse()?);
+    assert_eq!(
+        get(&address, "/refused", &mut broken.0)?,
+        "child_boot_failed"
+    );
+    assert_eq!(fs::read_to_string(root.join("failures"))?, "xxx");
+    broken.stop()?;
+
+    fs::write(
+        root.join("boot.php"),
+        "<?php file_put_contents(__DIR__.'/waiting', getmypid()); sleep(30);",
+    )?;
+    let mut waiting = spawn(project, "spares", &address)?;
+    assert_eq!(get(&address, "/healthz", &mut waiting.0)?, "ok from rust");
+    let end = Instant::now() + Duration::from_secs(5);
+    let starting = loop {
+        if let Ok(value) = fs::read_to_string(root.join("waiting"))
+            && let Ok(pid) = value.parse()
+        {
+            break pid;
+        }
+        assert!(Instant::now() < end, "no child started");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    waiting.stop()?;
+    assert_exited(starting);
 
     let released = unused_address()?;
     let refused = output(project, "mismatch", &released)?;
@@ -326,7 +494,7 @@ fn extensions_for(kind: &str) -> Result<RegisteredExtensions, ExtensionError> {
         "parent-build-error" => set.extension(Broken).build(),
         "worker-build-error" if worker => set.extension(Broken).build(),
         #[cfg(feature = "native-functions")]
-        "floor" => set
+        "floor" | "spares" | "pool" | "unwired" | "children-mismatch" => set
             .extension(ripht::advanced::extension::RuntimeFloorExtension)
             .extension(worker_extensions::Jobs)
             .extension(worker_extensions::Echo)
@@ -355,9 +523,10 @@ fn child(kind: &str, address: &str) -> Result<(), Box<dyn Error>> {
         unsafe { std::env::set_var(PARENT_PID_ENV, std::process::id().to_string()) };
     }
     let owned_kind = kind.to_owned();
-    let app = App::discover("app")?.extensions(move || extensions_for(&owned_kind));
+    let root = std::env::var_os("RIPHT_TEST_APP_ROOT").expect("test app root");
+    let app = App::discover(root)?.extensions(move || extensions_for(&owned_kind));
     #[cfg(feature = "native-functions")]
-    let app = if matches!(kind, "floor" | "collision") {
+    let app = if matches!(kind, "floor" | "spares" | "pool" | "collision") {
         let php = ripht::PhpNamespace::new("Acme\\Text")?;
         let slugify = php.function("slugify", ["text"], |text: &str| {
             text.split_whitespace()
@@ -379,6 +548,23 @@ fn child(kind: &str, address: &str) -> Result<(), Box<dyn Error>> {
             .map_err(|error| report(error).into());
     }
 
+    #[cfg(feature = "native-functions")]
+    let app = if matches!(kind, "floor" | "spares" | "pool" | "without-floor")
+        || kind == "children-mismatch" && !in_worker()
+    {
+        app.children(
+            ripht::advanced::extension::ForkBoot::autoload("autoload.php")
+                .bootstrap("boot.php")
+                .entry("Task::run")
+                .max_active(2)
+                .prespawn(usize::from(kind == "spares")),
+        )
+    } else {
+        app
+    };
+    if std::env::var_os("RIPHT_FORK_SPARE").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        return app.serve(address).run().map_err(Into::into);
+    }
     if ripht::worker::dispatch_with(&app)? {
         return Ok(());
     }
@@ -386,6 +572,35 @@ fn child(kind: &str, address: &str) -> Result<(), Box<dyn Error>> {
         .enable_all()
         .build()?;
     runtime.block_on(async move {
+        #[cfg(feature = "native-functions")]
+        if kind == "pool" {
+            use axum::{
+                body::{Body, to_bytes},
+                http::Request,
+            };
+            use tower::ServiceExt;
+            let pool = app.pool().workers(1).start().await?;
+            let response = pool
+                .service()
+                .oneshot(
+                    Request::get("/fork")
+                        .header("host", "localhost")
+                        .extension(axum::extract::ConnectInfo(ripht::tower::Connection::new(
+                            "127.0.0.1:1234".parse()?,
+                            address.parse()?,
+                            false,
+                        )))
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(
+                to_bytes(response.into_body(), 128).await?,
+                "child-process:0"
+            );
+            pool.shutdown(ripht::ShutdownRequest::graceful().build()?)
+                .await?;
+            return Ok(());
+        }
         if kind == "retry" {
             let occupied = TcpListener::bind("127.0.0.1:0")?;
             let taken = occupied.local_addr()?.to_string();
@@ -511,8 +726,66 @@ if ($path === '/probe') {
     exit;
 }
 
+if ($path === '/capacity') {
+    foreach ([['timeout_ms' => 0], ['timeout_ms' => 3_600_001], ['unexpected' => 1]] as $options) {
+        if (ripht_process_run($options)['reason'] !== 'invalid_options') {
+            exit('invalid child options accepted');
+        }
+    }
+    ripht_process_run();
+    ripht_process_run();
+    echo ripht_process_run()['reason'];
+    exit;
+}
+if ($path === '/owner' || $path === '/events') {
+    $run = ripht_process_run();
+    ripht_fd_write($run['handle'], 'x');
+    if (ripht_fd_read($run['handle'], 1)['data'] === 'x') {
+        if ($path === '/events') {
+            header('Content-Type: text/event-stream');
+            echo "data: {$run['pid']}\n\n";
+            flush();
+            ripht_process_reap($run['pid']);
+            exit;
+        }
+        file_put_contents(dirname(__DIR__).'/orphan', $run['pid']);
+        ripht_process_hard_exit();
+    }
+    exit;
+}
+if ($path === '/timeout') {
+    $task = ripht_process_run(['timeout_ms' => 300]);
+    ripht_fd_write($task['handle'], 'x');
+    $result = ripht_process_reap($task['pid']);
+    echo ($result['timed_out'] ?? false) ? 'timed out' : json_encode($result);
+    exit;
+}
+if ($path === '/abandon') {
+    echo ripht_process_run()['pid'];
+    exit;
+}
+if ($path === '/refused') {
+    echo ripht_process_run()['reason'];
+    exit;
+}
+if ($path === '/spare' || $path === '/fork') {
+    putenv('RIPHT_REQUEST_LOCAL=request');
+}
+if ($path === '/spare') {
+    $run = ripht_process_run();
+    ripht_fd_write($run['handle'], 'p');
+    echo read_reply($run['handle']);
+    ripht_process_reap($run['pid']);
+    exit;
+}
 if ($path === '/fork') {
-    echo json_encode(ripht_process_run());
+    $run = ripht_process_run();
+    if (!$run['ok']) {
+        echo json_encode($run);
+        exit;
+    }
+    ripht_fd_write($run['handle'], 'y');
+    echo read_reply($run['handle']), ':', ripht_process_reap($run['pid'])['exit'];
     exit;
 }
 
@@ -541,10 +814,24 @@ fn unused_address() -> io::Result<String> {
     Ok(TcpListener::bind("127.0.0.1:0")?.local_addr()?.to_string())
 }
 
+#[cfg(feature = "native-functions")]
+fn assert_exited(pid: i32) {
+    assert!(pid > 0);
+    let end = Instant::now() + Duration::from_secs(2);
+    // SAFETY: signal 0 checks this child's pid without sending it a signal.
+    while unsafe { libc::kill(pid, 0) } == 0 {
+        assert!(Instant::now() < end, "task {pid} survived");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
+}
+
 fn command(dir: &Path, kind: &str, address: &str) -> Command {
     let mut command = Command::new(std::env::current_exe().expect("the test binary"));
     command
         .current_dir(dir)
+        .env("RIPHT_TEST_APP_ROOT", dir.join("app"))
+        .env("RIPHT_REQUEST_LOCAL", "baseline")
         .args([CHILD_FLAG, kind, address])
         .stdin(Stdio::null());
     command

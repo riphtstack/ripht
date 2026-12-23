@@ -1,5 +1,10 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+- `PhpWorker::on_ready` runs a startup callback in each worker.
+
 ## [0.4.0-beta.6] - 2026-12-21
 
 ### Changed

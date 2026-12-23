@@ -109,15 +109,23 @@ impl EngineProcess {
         Self::enter_with(registered, true)
     }
 
-    /// Enters a linked application worker: the same once-per-process guard and
-    /// floor installation as [`enter`](Self::enter), with no fork-child boot and
-    /// the fork entry left unwired, so `ripht_process_run` refuses
-    /// `fork_entry_unwired`.
+    /// Only an app with an explicit child program wires the linked worker entry.
     #[cfg(feature = "serve")]
     pub(crate) fn enter_linked_worker(
         registered: RegisteredExtensions,
     ) -> Result<Self, EngineProcessError> {
         Self::enter_with(registered, false)
+    }
+
+    #[cfg(feature = "serve")]
+    pub(crate) fn enter_child(
+        mut registered: RegisteredExtensions,
+        functions: Vec<ripht_php_sapi::native::OwnedFunction>,
+        classes: Vec<ripht_php_sapi::native::OwnedClass>,
+    ) -> ! {
+        let floor = registered.take_floor();
+        let facts = floor.as_ref().map(Floor::facts).unwrap_or_default();
+        fork::run_child(registered, floor, &facts, functions, classes)
     }
 
     fn enter_with(
@@ -135,7 +143,7 @@ impl EngineProcess {
             .unwrap_or_else(|| Arc::new(SignalSubscribers::default()));
 
         if wire_fork && fork::is_fork_child() {
-            fork::run_child(registered, floor, &facts);
+            fork::run_child(registered, floor, &facts, Vec::new(), Vec::new());
         }
 
         if ENTERED.swap(true, Ordering::AcqRel) {
@@ -166,28 +174,15 @@ impl EngineProcess {
     /// # Errors
     ///
     /// Returns [`EngineProcessError::ForkBootAlreadySet`] on a second call and
-    /// [`EngineProcessError::AutoloadPath`] when the path cannot be made absolute or
-    /// is longer than 4096 bytes.
+    /// [`EngineProcessError::AutoloadPath`] for an invalid child program or limit.
     pub fn fork_boot(&self, boot: ForkBoot) -> Result<(), EngineProcessError> {
-        let autoload = std::path::absolute(&boot.autoload)
-            .map_err(|error| EngineProcessError::AutoloadPath(error.to_string()))?;
-        // PHP cannot open a verbatim `\\?\` path, which a canonicalized Windows path
-        // is; the plain form names the same file wherever one exists.
-        #[cfg(windows)]
-        let autoload = dunce::simplified(&autoload).to_path_buf();
-
-        if autoload.as_os_str().len() > fork::MAX_AUTOLOAD_LENGTH {
-            return Err(EngineProcessError::AutoloadPath(format!(
-                "longer than {} bytes",
-                fork::MAX_AUTOLOAD_LENGTH
-            )));
-        }
+        let boot = boot.resolve(Path::new("."), false)?;
 
         if !fork::recorded_ini_fits(&self.facts.fork) {
             return Err(EngineProcessError::ForkIniBound);
         }
 
-        if !fork::set_boot(&self.facts.fork, &autoload) {
+        if !fork::set_boot(&self.facts.fork, boot) {
             return Err(EngineProcessError::ForkBootAlreadySet);
         }
 
@@ -485,7 +480,11 @@ impl Drop for EngineProcess {
 /// Windows a verbatim `\\?\` path is set in its plain form when one exists.
 #[derive(Clone, Debug)]
 pub struct ForkBoot {
-    autoload: PathBuf,
+    pub(super) autoload: PathBuf,
+    pub(super) bootstrap: Option<PathBuf>,
+    pub(super) entry: Option<String>,
+    pub(super) max_active: usize,
+    pub(super) prespawn: usize,
 }
 
 impl ForkBoot {
@@ -493,7 +492,78 @@ impl ForkBoot {
     pub fn autoload(path: impl Into<PathBuf>) -> Self {
         Self {
             autoload: path.into(),
+            bootstrap: None,
+            entry: None,
+            max_active: 8,
+            prespawn: 0,
         }
+    }
+
+    /// Require a PHP file after loading the autoloader, before invoking the entry.
+    #[must_use]
+    pub fn bootstrap(mut self, path: impl Into<PathBuf>) -> Self {
+        self.bootstrap = Some(path.into());
+        self
+    }
+
+    /// Invoke a public static method named as `Namespace\\Class::method`.
+    #[must_use]
+    pub fn entry(mut self, method: impl Into<String>) -> Self {
+        self.entry = Some(method.into());
+        self
+    }
+
+    /// Keep this many booted single-use children in each linked worker.
+    /// Disabled by default. The count cannot exceed `max_active`.
+    #[must_use]
+    pub fn prespawn(mut self, count: usize) -> Self {
+        self.prespawn = count;
+        self
+    }
+
+    /// The maximum number of simultaneous tasks in each worker. Defaults to eight.
+    #[must_use]
+    pub fn max_active(mut self, limit: usize) -> Self {
+        self.max_active = limit;
+        self
+    }
+
+    pub(crate) fn resolve(mut self, root: &Path, linked: bool) -> Result<Self, EngineProcessError> {
+        let invalid = |reason: &str| EngineProcessError::AutoloadPath(reason.to_owned());
+        let mut length = 0;
+        for file in std::iter::once(&mut self.autoload).chain(self.bootstrap.iter_mut()) {
+            if file.as_os_str().is_empty() || file.as_os_str().as_encoded_bytes().contains(&0) {
+                return Err(invalid("empty path or embedded NUL"));
+            }
+            *file = std::path::absolute(root.join(&*file)).map_err(|e| invalid(&e.to_string()))?;
+            #[cfg(windows)]
+            {
+                *file = dunce::simplified(file.as_path()).to_path_buf();
+            }
+            if linked && !file.is_file() {
+                return Err(invalid(&format!("{} is not a file", file.display())));
+            }
+            length += file.as_os_str().len();
+        }
+        if length > fork::MAX_AUTOLOAD_LENGTH {
+            return Err(invalid("combined paths longer than 4096 bytes"));
+        }
+        if self.max_active == 0 || self.max_active > 256 {
+            return Err(invalid("max_active must be between 1 and 256"));
+        }
+        if self.prespawn > self.max_active || self.prespawn > 0 && self.entry.is_none() {
+            return Err(invalid(
+                "prespawn requires a child entry and cannot exceed max_active",
+            ));
+        }
+        match &self.entry {
+            None if linked => return Err(invalid("child entry is required")),
+            Some(entry) if !fork::valid_entry(entry) => {
+                return Err(invalid("expected Class::method"));
+            }
+            _ => {}
+        }
+        Ok(self)
     }
 
     /// The autoload file.
@@ -516,7 +586,7 @@ pub enum EngineProcessError {
     /// boot is set and by [`EngineProcess::fork_boot`] when the engine config is
     /// already recorded, so the failure is at startup and not at the first crossing.
     ForkIniBound,
-    /// The autoload path cannot be made absolute or is too long.
+    /// The child boot path or entry settings are invalid.
     AutoloadPath(String),
     /// The fingerprint secret could not be installed.
     Secret(SecretError),
@@ -542,7 +612,7 @@ impl fmt::Display for EngineProcessError {
             Self::ForkIniBound => formatter.write_str(
                 "fork_ini_bound: the INI entries and identity strings exceed 2048 bytes",
             ),
-            Self::AutoloadPath(reason) => write!(formatter, "fork boot autoload path: {reason}"),
+            Self::AutoloadPath(reason) => write!(formatter, "fork boot: {reason}"),
             Self::Secret(error) => write!(formatter, "fingerprint secret: {error}"),
             Self::Engine(error) => write!(formatter, "engine: {error}"),
             Self::SignalsObserved => formatter.write_str("signals are already observed"),
@@ -595,17 +665,8 @@ fn checked_cleanup_bound(cleanup_bound: Duration) -> Result<Duration, EngineProc
     Ok(cleanup_bound)
 }
 
-/// Configures the engine with the set's native functions, or plainly when it has
-/// none.
-pub(crate) fn configure_engine(
-    config: SapiConfig,
-    registered: &RegisteredExtensions,
-) -> Result<(), SapiError> {
-    configure_engine_with(config, registered, Vec::new(), Vec::new())
-}
-
-/// [`configure_engine`], with `extra` appended to the set's owned functions.
-fn configure_engine_with(
+/// Configures the engine with the set's native functions and the app's typed classes and functions.
+pub(super) fn configure_engine_with(
     config: SapiConfig,
     registered: &RegisteredExtensions,
     extra: Vec<ripht_php_sapi::native::OwnedFunction>,

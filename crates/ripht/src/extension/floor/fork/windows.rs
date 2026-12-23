@@ -50,7 +50,9 @@ use windows_sys::Win32::System::Threading::{
     STARTF_USESTDHANDLES, STARTUPINFOEXW, UpdateProcThreadAttribute,
 };
 
-use super::{ChildBootError, FORK_CHILD_FD, PREAMBLE_TIMEOUT, Preamble, read_preamble};
+use super::{
+    ChildBootError, Environment, FORK_CHILD_FD, PREAMBLE_TIMEOUT, Preamble, read_preamble,
+};
 
 /// Serializes this process's spawns, so a listed handle is inheritable for one
 /// `CreateProcessW` at a time.
@@ -73,13 +75,14 @@ static SPAWN: Mutex<()> = Mutex::new(());
 pub(super) fn spawn(
     program: &Path,
     args: &[&OsStr],
+    inherited: &Environment,
     env: &[(&str, &str)],
     child_end: &OwnedSocket,
 ) -> io::Result<(u32, OwnedHandle)> {
     let application = wide(program.as_os_str());
     let mut command_line = command_line(program.as_os_str(), args)?;
     let socket = child_end.as_raw_socket().to_string();
-    let environment = environment(env, &socket);
+    let environment = environment(inherited, env, &socket);
 
     let stdin = open_nul()?;
     let stdout = duplicate_std(STD_OUTPUT_HANDLE)?;
@@ -369,7 +372,7 @@ fn command_line(program: &OsStr, args: &[&OsStr]) -> io::Result<Vec<u16>> {
 /// The parent's environment with `overrides` and `FORK_CHILD_FD=<socket>` set, as
 /// a sorted, double-NUL-terminated UTF-16 block. Names compare case-insensitively,
 /// as Windows compares them.
-fn environment(overrides: &[(&str, &str)], socket: &str) -> Vec<u16> {
+fn environment(inherited: &Environment, overrides: &[(&str, &str)], socket: &str) -> Vec<u16> {
     let overrides: Vec<(OsString, OsString)> = overrides
         .iter()
         .copied()
@@ -377,12 +380,14 @@ fn environment(overrides: &[(&str, &str)], socket: &str) -> Vec<u16> {
         .map(|(key, value)| (OsString::from(key), OsString::from(value)))
         .collect();
     let folded = |key: &OsStr| key.to_string_lossy().to_uppercase();
-    let mut variables: Vec<(OsString, OsString)> = std::env::vars_os()
+    let mut variables: Vec<(OsString, OsString)> = inherited
+        .iter()
         .filter(|(key, _)| {
             !overrides
                 .iter()
                 .any(|(name, _)| folded(name) == folded(key))
         })
+        .cloned()
         .chain(overrides.iter().cloned())
         .collect();
 
@@ -564,6 +569,7 @@ mod tests {
         let (pid, process) = spawn(
             Path::new(&comspec),
             &[OsStr::new("/c"), OsStr::new("exit 5")],
+            &std::env::vars_os().collect(),
             &[],
             &child_end,
         )
@@ -592,7 +598,11 @@ mod tests {
 
     #[test]
     fn the_environment_block_is_sorted_and_overridden() {
-        let block = environment(&[("RIPHT_FORK_CHILD", "1")], "1234");
+        let block = environment(
+            &std::env::vars_os().collect(),
+            &[("RIPHT_FORK_CHILD", "1")],
+            "1234",
+        );
         let text = String::from_utf16(&block).expect("utf-16");
         let entries: Vec<&str> = text.trim_end_matches('\0').split('\0').collect();
         let keys: Vec<String> = entries

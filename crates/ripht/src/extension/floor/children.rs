@@ -23,13 +23,16 @@
 //! no-op; an older one is refused [`UNKNOWN_PROCESS`] and is equally not
 //! signaled.
 
+use ripht_php_sapi::ExecutionControl;
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
 #[cfg(windows)]
 use std::os::windows::io::{AsRawHandle, OwnedHandle};
 #[cfg(windows)]
 use std::sync::Arc;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::Weak;
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use super::reactor::Reactor;
 
@@ -62,7 +65,15 @@ enum Record {
     Reaped,
 }
 
+struct Task {
+    control: Option<Weak<ExecutionControl>>,
+    deadline: Option<Instant>,
+    timed_out: bool,
+}
+
 struct Table {
+    tasks: BTreeMap<u32, Task>,
+    watching: bool,
     records: BTreeMap<u32, Record>,
     reaped: VecDeque<u32>,
     /// The process handle of every `Live` Windows child. A reap waits on a clone
@@ -75,6 +86,8 @@ struct Table {
 impl Table {
     const fn new() -> Self {
         Self {
+            tasks: BTreeMap::new(),
+            watching: false,
             records: BTreeMap::new(),
             reaped: VecDeque::new(),
             #[cfg(windows)]
@@ -83,6 +96,9 @@ impl Table {
     }
 
     fn mark_reaped(&mut self, pid: u32) {
+        if self.tasks.remove(&pid).is_some() {
+            CHANGED.notify_one();
+        }
         self.records.insert(pid, Record::Reaped);
         #[cfg(windows)]
         self.processes.remove(&pid);
@@ -111,6 +127,103 @@ fn table() -> MutexGuard<'static, Table> {
     TABLE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+static CHANGED: Condvar = Condvar::new();
+
+impl Task {
+    fn remaining(&self, now: Instant) -> Option<Duration> {
+        let deadline = self.deadline.map(|at| at.saturating_duration_since(now));
+        let Some(handle) = &self.control else {
+            return deadline;
+        };
+        let Some(control) = handle.upgrade() else {
+            return Some(Duration::ZERO);
+        };
+        if control.is_client_closed() || control.is_cancelled() || control.deadline_exceeded(now) {
+            return Some(Duration::ZERO);
+        }
+        // A closed client must interrupt even a blocking read on the child socket.
+        let interval = Duration::from_millis(20);
+        Some(deadline.map_or(interval, |remaining| remaining.min(interval)))
+    }
+}
+
+pub(super) fn active() -> usize {
+    table().tasks.len()
+}
+
+pub(super) fn track(
+    pid: u32,
+    deadline: Option<Instant>,
+    control: Option<Weak<ExecutionControl>>,
+) -> Result<(), String> {
+    let mut table = table();
+    if (deadline.is_some() || control.is_some()) && !table.watching {
+        super::sys::spawn_masked(
+            std::thread::Builder::new().name("ripht-child-deadlines".into()),
+            expire,
+        )
+        .map_err(|error| format!("watchdog: {error}"))?;
+        table.watching = true;
+    }
+    table.tasks.insert(
+        pid,
+        Task {
+            control,
+            deadline,
+            timed_out: false,
+        },
+    );
+    CHANGED.notify_one();
+    Ok(())
+}
+
+// No pid survives a wait. Reaping, choosing an expired lease and signaling it
+// all use the same lock, so an expired lease can never target a reused pid.
+fn expire() {
+    let mut table = table();
+    loop {
+        let now = Instant::now();
+        let Some((remaining, pid)) = table
+            .tasks
+            .iter()
+            .filter_map(|(&pid, task)| task.remaining(now).map(|delay| (delay, pid)))
+            .min()
+        else {
+            table.watching = false;
+            return;
+        };
+        if !remaining.is_zero() {
+            table = CHANGED
+                .wait_timeout(table, remaining)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+            continue;
+        }
+        let sent = signal(&table, i64::from(pid)) == Ok(Kill::Sent);
+        if let Some(task) = table.tasks.get_mut(&pid) {
+            task.timed_out = sent
+                && (task.deadline.is_some_and(|at| at <= now)
+                    || task
+                        .control
+                        .as_ref()
+                        .and_then(Weak::upgrade)
+                        .is_some_and(|control| control.is_deadline_exceeded()));
+            task.deadline = None;
+            task.control = None;
+        }
+    }
+}
+
+pub(super) fn end_request() {
+    let pids = table().tasks.keys().copied().collect::<Vec<_>>();
+    for pid in &pids {
+        let _ = kill(i64::from(*pid));
+    }
+    for pid in pids {
+        let _ = reap(i64::from(pid));
+    }
+}
+
 /// What a kill did.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Kill {
@@ -123,6 +236,8 @@ pub(crate) enum Kill {
 /// What a reap observed.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Exit {
+    /// The deadline expired while this task was running.
+    TimedOut,
     /// The child called `exit` with this status. A Windows child always reports
     /// its exit code here, including [`TERMINATED_STATUS`] after a [`kill`].
     Exited(i32),
@@ -141,15 +256,26 @@ pub(crate) fn record(pid: u32) {
     table().records.insert(pid, Record::Live);
 }
 
+pub(crate) fn kill(pid: i64) -> Result<Kill, String> {
+    let mut table = table();
+    let result = signal(&table, pid)?;
+    if let Ok(key) = u32::try_from(pid)
+        && let Some(task) = table.tasks.get_mut(&key)
+    {
+        task.deadline = None;
+        task.control = None;
+        CHANGED.notify_one();
+    }
+    Ok(result)
+}
+
 /// Sends `SIGKILL` to `pid` when it is a live child of this table.
 ///
 /// # Errors
 ///
 /// [`UNKNOWN_PROCESS`] for a pid the table does not hold, or `kill: <os error>`.
 #[cfg(unix)]
-pub(crate) fn kill(pid: i64) -> Result<Kill, String> {
-    let table = table();
-
+fn signal(table: &Table, pid: i64) -> Result<Kill, String> {
     match u32::try_from(pid)
         .ok()
         .and_then(|pid| table.records.get(&pid))
@@ -234,9 +360,11 @@ pub(crate) fn reap(pid: i64) -> Result<Exit, String> {
         }
     };
 
+    let timeout = table.tasks.get(&key).is_some_and(|task| task.timed_out)
+        && exit == Exit::Signaled(libc::SIGKILL);
     table.mark_reaped(key);
 
-    Ok(exit)
+    Ok(if timeout { Exit::TimedOut } else { exit })
 }
 
 /// Blocks until the child `pid` has ended, leaving it waitable.
@@ -316,9 +444,7 @@ fn lookup(table: &Table, pid: i64) -> Option<(u32, Option<Arc<OwnedHandle>>)> {
 /// Ends the live child `pid` through its process handle with
 /// `TerminateProcess(handle, 1)`.
 ///
-/// The handle is cloned out of the table and the call runs without the lock: the
-/// open handle keeps the pid from being reused, so even a reap racing this kill
-/// leaves the call naming the same, already ended, process. A child that is
+/// The open handle keeps the pid from being reused. A child that is
 /// already exiting refuses termination with `ERROR_ACCESS_DENIED`; the kill then
 /// waits up to [`EXITING_BOUND`] for it to end, and reports it sent.
 ///
@@ -326,11 +452,11 @@ fn lookup(table: &Table, pid: i64) -> Option<(u32, Option<Arc<OwnedHandle>>)> {
 ///
 /// [`UNKNOWN_PROCESS`] for a pid the table does not hold, or `kill: <os error>`.
 #[cfg(windows)]
-pub(crate) fn kill(pid: i64) -> Result<Kill, String> {
+fn signal(table: &Table, pid: i64) -> Result<Kill, String> {
     use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
     use windows_sys::Win32::System::Threading::{TerminateProcess, WaitForSingleObject};
 
-    let Some((_, live)) = lookup(&table(), pid) else {
+    let Some((_, live)) = lookup(table, pid) else {
         return Err(UNKNOWN_PROCESS.to_string());
     };
     let Some(process) = live else {
@@ -399,9 +525,15 @@ pub(crate) fn reap(pid: i64) -> Result<Exit, String> {
         return Err(format!("reap: {}", io::Error::last_os_error()));
     }
 
+    let timeout =
+        table.tasks.get(&key).is_some_and(|task| task.timed_out) && code == TERMINATED_STATUS;
     table.mark_reaped(key);
 
-    Ok(Exit::Exited(code.cast_signed()))
+    Ok(if timeout {
+        Exit::TimedOut
+    } else {
+        Exit::Exited(code.cast_signed())
+    })
 }
 
 /// Ends this process at once, without engine teardown, destructors, or exit
@@ -543,6 +675,33 @@ mod tests {
     }
 
     #[test]
+    fn a_disconnect_ends_a_child_without_a_task_deadline() {
+        let _globals = test_globals();
+        let pid = owned_sleeper();
+        let control = std::sync::Arc::new(ExecutionControl::default());
+        track(
+            u32::try_from(pid).expect("child pid"),
+            None,
+            Some(std::sync::Arc::downgrade(&control)),
+        )
+        .expect("client");
+        control.mark_client_closed();
+        assert_eq!(reap(pid), Ok(Exit::Signaled(libc::SIGKILL)));
+    }
+
+    #[test]
+    fn manual_kill_cancels_a_pending_deadline() {
+        let _globals = test_globals();
+        let pid = owned_sleeper();
+        let until = Instant::now() + Duration::from_secs(60);
+        let key = u32::try_from(pid).expect("child pid");
+        track(key, Some(until), None).expect("deadline");
+        assert_eq!(kill(pid), Ok(Kill::Sent));
+        assert!(table().tasks[&key].deadline.is_none());
+        assert_eq!(reap(pid), Ok(Exit::Signaled(libc::SIGKILL)));
+    }
+
+    #[test]
     fn pids_that_name_groups_are_refused() {
         let _globals = test_globals();
 
@@ -575,8 +734,17 @@ mod tests {
         let last = u32::try_from(REAPED_HISTORY).expect("small") + 1;
 
         table.records.insert(1, Record::Live);
+        table.tasks.insert(
+            1,
+            Task {
+                control: None,
+                deadline: Some(Instant::now()),
+                timed_out: false,
+            },
+        );
         table.mark_reaped(1);
         table.records.insert(1, Record::Live);
+        assert!(!table.tasks.contains_key(&1));
 
         for pid in 2..=last {
             table.mark_reaped(pid);

@@ -41,7 +41,7 @@ use serde_json::Value;
 const CASE_ENV: &str = "RIPHT_TEST_FLOOR_CASE";
 
 /// The preamble layout version this build speaks (`floor/fork.rs` `VERSION`).
-const PREAMBLE_VERSION: u8 = 3;
+const PREAMBLE_VERSION: u8 = 4;
 
 /// Names the file the duplex handler writes when its peer closes.
 const MARKER_ENV: &str = "RIPHT_TEST_FLOOR_MARKER";
@@ -629,7 +629,7 @@ fn preamble_rejects_bad_version_before_engine_start(_process: EngineProcess) -> 
     body.push(PREAMBLE_VERSION + 1);
     body.extend_from_slice(&u32::try_from(autoload.len())?.to_be_bytes());
     body.extend_from_slice(autoload);
-    body.extend_from_slice(&0_u32.to_be_bytes());
+    body.extend_from_slice(&[0; 12]);
 
     let mut frame = u32::try_from(body.len())?.to_be_bytes().to_vec();
 
@@ -671,7 +671,7 @@ fn crafted_preamble(autoload: &Path, entries: &[(&str, &str)]) -> Result<Vec<u8>
     body.push(PREAMBLE_VERSION);
     body.extend_from_slice(&u32::try_from(autoload.len())?.to_be_bytes());
     body.extend_from_slice(autoload);
-    body.extend_from_slice(&0_u32.to_be_bytes());
+    body.extend_from_slice(&[0; 12]);
     // Flags, then four empty strings (ini_path, executable_location, pretty_name,
     // server_software), then the entries.
     body.push(0);
