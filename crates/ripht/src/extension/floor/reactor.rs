@@ -322,7 +322,7 @@ impl Reactor {
             if reactor.armed.contains(&id) {
                 reactor
                     .poller
-                    .modify(fd, event)
+                    .modify_with_mode(fd, event, PollMode::Level)
                     .map_err(|error| format!("modify: {error}"))?;
             } else {
                 // Level mode is supported on every backend the floor builds for: epoll,
@@ -1065,6 +1065,29 @@ mod tests {
             reactor.shutdown_write(u64::MAX).err().as_deref(),
             Some("unknown_handle"),
         );
+    }
+
+    #[test]
+    fn changing_interest_keeps_partial_reads_ready() {
+        use std::io::Write;
+
+        let reactor = Reactor::new();
+        reactor.open().expect("open");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let id = reactor
+            .connect("127.0.0.1", listener.local_addr().unwrap().port())
+            .unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        let wait = || reactor.poll(Some(Duration::from_secs(1))).unwrap();
+        reactor.arm(id, false, true).unwrap();
+        assert!(wait().iter().any(|event| event.id == id && event.writable));
+        reactor.arm(id, true, false).unwrap();
+        peer.write_all(b"ab").unwrap();
+        for byte in b"ab" {
+            assert!(wait().iter().any(|event| event.id == id && event.readable));
+            assert_eq!(reactor.read(id, 1).unwrap(), [*byte]);
+        }
+        reactor.close(id).unwrap();
     }
 
     /// A connect to a local listener reports writable and then connected.
