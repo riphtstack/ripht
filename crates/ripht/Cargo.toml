@@ -28,7 +28,7 @@ extension = []
 serve = ["app", "run", "runtime", "process", "runtime-bundle", "extension", "ripht-host/http", "dep:axum", "dep:tokio", "tokio/rt-multi-thread", "tokio/signal", "tokio/macros", "dep:ripht-php-worker", "dep:serde", "dep:tracing"]
 runtime-bundle = ["runtime", "dep:ripht-host", "ripht-host/runtime-bundle"]
 build-contract = ["runtime"]
-native-functions = ["run", "extension", "process", "ripht-php-sapi/serde", "dep:getrandom", "dep:hex", "dep:hmac", "dep:libc", "dep:nix", "dep:polling", "dep:sha2", "dep:socket2", "dep:tokio", "dep:windows-sys", "dep:dunce"]
+native-functions = ["run", "extension", "process", "ripht-php-sapi/serde", "dep:getrandom", "dep:hex", "dep:hmac", "dep:libc", "dep:nix", "dep:polling", "dep:rustix", "dep:sha2", "dep:socket2", "dep:tokio", "dep:windows-sys", "dep:dunce"]
 private-process-events = ["process"]
 full = ["app", "ast", "env", "extension", "serve", "runtime-bundle", "build", "build-contract", "native-functions", "terminal", "watch"]
 
@@ -58,6 +58,9 @@ tokio = { workspace = true, optional = true, features = ["net"] }
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 libc = { workspace = true, optional = true }
 nix = { workspace = true, optional = true, features = ["net", "socket"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { workspace = true, optional = true }
 
 # The PHP-runtime floor's socket, standard-stream, process, and process-memory calls on
 # Windows. `dunce` turns a verbatim fork-boot path or runtime root into one PHP can open.

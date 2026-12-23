@@ -1142,7 +1142,7 @@ unsafe extern "C" fn zif_process_kill(execute_data: *mut c_void, return_value: *
 }
 
 /// `ripht_process_reap(int $pid): array` → `{ok: true, exit: int}`,
-/// `{ok: true, signal: int}`, `{ok: true}`, or a refusal.
+/// `{ok: true, signal: int}`, `{ok: true, timed_out: true}`, `{ok: true}`, or a refusal.
 ///
 /// Blocks until exactly `$pid`, a child `ripht_process_run` spawned, has ended,
 /// then reaps it and reports its exit status or the signal that ended it; a

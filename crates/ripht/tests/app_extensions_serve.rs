@@ -235,6 +235,8 @@ fn worker_scenarios(project: &Path) -> Result<(), Box<dyn Error>> {
         r#"<?php
 final class Task
 {
+    public static function other(): int { return 0; }
+
     public static function run(): int
     {
         $fd = (int) getenv('RIPHT_FORK_CHILD_HANDLE');
@@ -280,9 +282,20 @@ final class Task
         "fork_entry_unwired"
     );
     plain.stop()?;
-    let mismatch = output(project, "children-mismatch", &address)?;
-    assert!(!mismatch.status.success());
-    assert!(String::from_utf8_lossy(&mismatch.stderr).contains("children"));
+    for kind in ["child-limit", "child-program", "children-mismatch"] {
+        let mismatch = output(project, kind, &address)?;
+        let stderr = String::from_utf8_lossy(&mismatch.stderr);
+        assert!(
+            !mismatch.status.success(),
+            "{kind} accepted a different child configuration"
+        );
+        assert!(stderr.contains("children:"), "{stderr}");
+        assert!(
+            !stderr.contains("autoload.php")
+                && !stderr.contains("boot.php")
+                && !stderr.contains("Task::")
+        );
+    }
     let pool = output(project, "pool", &address)?;
     assert!(
         pool.status.success(),
@@ -442,7 +455,9 @@ final class Task
         "{stderr}"
     );
     assert!(
-        stderr.contains("Register the same App::function, App::class and App::extensions"),
+        stderr.contains(
+            "Register the same App::function, App::class, App::extensions and App::children"
+        ),
         "{stderr}"
     );
 
@@ -494,7 +509,8 @@ fn extensions_for(kind: &str) -> Result<RegisteredExtensions, ExtensionError> {
         "parent-build-error" => set.extension(Broken).build(),
         "worker-build-error" if worker => set.extension(Broken).build(),
         #[cfg(feature = "native-functions")]
-        "floor" | "spares" | "pool" | "unwired" | "children-mismatch" => set
+        "floor" | "spares" | "pool" | "unwired" | "children-mismatch" | "child-limit"
+        | "child-program" => set
             .extension(ripht::advanced::extension::RuntimeFloorExtension)
             .extension(worker_extensions::Jobs)
             .extension(worker_extensions::Echo)
@@ -549,14 +565,28 @@ fn child(kind: &str, address: &str) -> Result<(), Box<dyn Error>> {
     }
 
     #[cfg(feature = "native-functions")]
-    let app = if matches!(kind, "floor" | "spares" | "pool" | "without-floor")
-        || kind == "children-mismatch" && !in_worker()
+    let app = if matches!(
+        kind,
+        "floor" | "spares" | "pool" | "without-floor" | "child-limit" | "child-program"
+    ) || kind == "children-mismatch" && !in_worker()
     {
+        let worker = in_worker();
+        let root = if worker { app.root() } else { Path::new(".") };
+        let entry = if worker && kind == "child-program" {
+            "Task::other"
+        } else {
+            "Task::run"
+        };
+        let max_active = if worker && kind == "child-limit" {
+            1
+        } else {
+            2
+        };
+        let boot = ripht::advanced::extension::ForkBoot::autoload(root.join("autoload.php"))
+            .bootstrap(root.join("boot.php"));
         app.children(
-            ripht::advanced::extension::ForkBoot::autoload("autoload.php")
-                .bootstrap("boot.php")
-                .entry("Task::run")
-                .max_active(2)
+            boot.entry(entry)
+                .max_active(max_active)
                 .prespawn(usize::from(kind == "spares")),
         )
     } else {
@@ -630,7 +660,10 @@ fn child(kind: &str, address: &str) -> Result<(), Box<dyn Error>> {
                 }
             }
         });
-        if kind != "retry" {
+        if !matches!(
+            kind,
+            "retry" | "children-mismatch" | "child-limit" | "child-program"
+        ) {
             let mut terminate =
                 tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
             terminate.recv().await;

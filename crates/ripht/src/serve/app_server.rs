@@ -593,19 +593,6 @@ fn linked_builder(
         None => None,
     };
     #[cfg(feature = "native-functions")]
-    if let Some(boot) = &app.children {
-        if !registered.as_ref().is_some_and(|set| set.has_floor()) {
-            return Err(ServeError::without_source(
-                ServeErrorKind::Application,
-                "App::children requires RuntimeFloorExtension",
-            )
-            .into());
-        }
-        boot.clone().resolve(app.root(), true).map_err(|error| {
-            ServeError::without_source(ServeErrorKind::Application, error.to_string())
-        })?;
-    }
-    #[cfg(feature = "native-functions")]
     let registered = match settings.held_streams {
         Some(_) => Some(with_held_streams(registered).map_err(ServeError::extension_build)?),
         None => registered,
@@ -624,7 +611,7 @@ fn linked_builder(
         }
         .into());
     }
-    let fingerprint = linked_fingerprint(Some(app), registered.as_ref());
+    let fingerprint = linked_registration(Some(app), registered.as_ref())?.fingerprint;
     let count = super::worker_count(pool.workers())?;
     let commands = match settings.traced_workers {
         None => vec![linked_command(trace_selection.is_some(), &fingerprint)?; count],
@@ -939,12 +926,12 @@ fn dispatch_linked(app: Option<&App>) -> Result<bool> {
         false => registered,
     };
 
-    let fingerprint = linked_fingerprint(app, registered.as_ref());
+    let registration = linked_registration(app, registered.as_ref())?;
     if let Some(registered) = registered
         && !registered.linked_natives().is_empty()
     {
         #[cfg(feature = "native-functions")]
-        return extension_worker(app, registered, settings, fingerprint).map(|()| true);
+        return extension_worker(app, registered, settings, registration).map(|()| true);
         #[cfg(not(feature = "native-functions"))]
         return Err(ApplicationWorkerError::configure(io::Error::other(
             "extensions that run in the worker need the native-functions feature",
@@ -970,7 +957,7 @@ fn dispatch_linked(app: Option<&App>) -> Result<bool> {
         Ok::<_, ApplicationWorkerBootstrapError>(WorkerEngine::new(linked_runtime()?))
     })
     .drain_on_signal(true)
-    .extension_fingerprint(fingerprint);
+    .extension_fingerprint(registration.fingerprint);
     worker.serve().map_err(ApplicationWorkerError::worker)?;
     Ok(true)
 }
@@ -982,7 +969,7 @@ fn extension_worker(
     app: Option<&App>,
     registered: crate::extension::RegisteredExtensions,
     settings: super::WorkerSettings,
-    fingerprint: String,
+    registration: LinkedRegistration,
 ) -> Result<()> {
     let process = crate::extension::floor::EngineProcess::enter_linked_worker(registered)
         .map_err(ApplicationWorkerError::configure)?;
@@ -991,15 +978,9 @@ fn extension_worker(
         crate::php_function::register_all(functions).map_err(ApplicationWorkerError::configure)?;
     let classes = crate::php_function::register_classes(app.map_or(&[][..], |app| &app.classes))
         .map_err(ApplicationWorkerError::configure)?;
-    if let Some(app) = app
-        && let Some(boot) = &app.children
-    {
+    if let Some(boot) = registration.children {
         process
-            .fork_boot(
-                boot.clone()
-                    .resolve(app.root(), true)
-                    .map_err(ApplicationWorkerError::configure)?,
-            )
+            .fork_boot(boot)
             .map_err(ApplicationWorkerError::configure)?;
     }
     let engine = &process;
@@ -1015,7 +996,7 @@ fn extension_worker(
         Ok::<_, ApplicationWorkerBootstrapError>(WorkerEngine::new(linked_runtime()?))
     })
     .drain_on_signal(true)
-    .extension_fingerprint(fingerprint);
+    .extension_fingerprint(registration.fingerprint);
     let capabilities = process.capability_runtime();
     let worker = worker.request_scope(move || capabilities.enter());
     let worker = match process.floor() {
@@ -1047,7 +1028,7 @@ fn linked_start_error(error: ripht_host::ServeError) -> ServeError {
         return ServeError::with_source(
             ServeErrorKind::Host,
             format!(
-                "{error}. Register the same App::function, App::class and App::extensions in every process before run() or dispatch_with(&app)."
+                "{error}. Register the same App::function, App::class, App::extensions and App::children in every process before run() or dispatch_with(&app)."
             ),
             error,
         );
@@ -1075,34 +1056,56 @@ fn linked_start_error(error: ripht_host::ServeError) -> ServeError {
     ServeError::host(error)
 }
 
-/// The fingerprint a linked worker announces and the parent expects: the
-/// app's typed native functions, then the extensions that run in the worker.
-fn linked_fingerprint(
+/// A linked worker boots the child program it announces to the host.
+struct LinkedRegistration {
+    fingerprint: String,
+    #[cfg(feature = "native-functions")]
+    children: Option<crate::extension::floor::ForkBoot>,
+}
+
+fn linked_registration(
     app: Option<&App>,
     registered: Option<&crate::extension::RegisteredExtensions>,
-) -> String {
+) -> Result<LinkedRegistration> {
+    let mut parts = Vec::new();
     #[cfg(feature = "native-functions")]
-    let typed = app.map_or_else(String::new, |app| {
-        let typed = crate::php_function::fingerprint(&app.functions, &app.classes);
-        match app.children {
-            Some(_) if typed.is_empty() => String::from("children"),
-            Some(_) => format!("{typed}|children"),
-            None => typed,
+    let children = if let Some(app) = app {
+        parts.push(crate::php_function::fingerprint(
+            &app.functions,
+            &app.classes,
+        ));
+        if let Some(boot) = &app.children {
+            if !registered.is_some_and(|set| set.has_floor()) {
+                return Err(ServeError::without_source(
+                    ServeErrorKind::Application,
+                    "App::children requires RuntimeFloorExtension",
+                )
+                .into());
+            }
+            let boot = boot.clone().resolve(app.root(), true).map_err(|error| {
+                ServeError::without_source(ServeErrorKind::Application, error.to_string())
+            })?;
+            parts.push(boot.fingerprint());
+            Some(boot)
+        } else {
+            None
         }
-    });
-    #[cfg(not(feature = "native-functions"))]
-    let typed = {
-        let _ = app;
-        String::new()
+    } else {
+        None
     };
-    let extensions = registered
-        .map(crate::extension::fingerprint::worker_fingerprint)
-        .unwrap_or_default();
-    match (typed.is_empty(), extensions.is_empty()) {
-        (_, true) => typed,
-        (true, false) => extensions,
-        (false, false) => format!("{typed}|{extensions}"),
+    #[cfg(not(feature = "native-functions"))]
+    let _ = app;
+    if let Some(registered) = registered {
+        parts.push(crate::extension::fingerprint::worker_fingerprint(
+            registered,
+        ));
     }
+    parts.retain(|part| !part.is_empty());
+    Ok(LinkedRegistration {
+        fingerprint: parts.join("|"),
+        #[cfg(feature = "native-functions")]
+        children,
+    })
 }
 
 #[cfg(test)]
@@ -1126,7 +1129,9 @@ mod start_error_tests {
         assert!(text.contains("echo@1.0.0;jobs@1.0.0"), "{text}");
         assert!(text.contains("reported \"echo@1.0.0\""), "{text}");
         assert!(
-            text.contains("Register the same App::function, App::class and App::extensions"),
+            text.contains(
+                "Register the same App::function, App::class, App::extensions and App::children"
+            ),
             "{text}"
         );
     }

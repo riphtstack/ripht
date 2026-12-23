@@ -637,13 +637,13 @@ function floor_fork_round_trip(): array
     $reply = $prefix === null ? null : floor_read_exact($run['handle'], unpack('N', $prefix)[1]);
 
     ripht_fd_close($run['handle']);
-    pcntl_waitpid($run['pid'], $status);
+    $status = ripht_process_reap($run['pid']);
 
     return [
         'run' => ['ok' => true],
         'init' => $init,
         'reply' => $reply === null ? null : json_decode($reply, true),
-        'child_exit' => pcntl_wexitstatus($status),
+        'child_exit' => $status['exit'] ?? null,
     ];
 }
 

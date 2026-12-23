@@ -232,6 +232,10 @@ impl App {
     /// discovering the same app on re-exec, since a worker can change its working
     /// directory. Call `worker::dispatch_with` before starting Tokio, or let
     /// `AppServer::run` dispatch the worker and its children.
+    ///
+    /// Use `ripht_process_reap` to wait for these children. Leave child status
+    /// collection to the runtime, including in signal handlers. On systems without
+    /// process descriptors, exclusive reaping keeps a pid reserved until cleanup.
     #[cfg(all(feature = "serve", feature = "native-functions"))]
     #[must_use]
     pub fn children(mut self, boot: crate::extension::floor::ForkBoot) -> Self {

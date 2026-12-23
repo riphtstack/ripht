@@ -271,7 +271,11 @@ pub(crate) fn spawn_child(
         Some(child) => child,
         None => launch(
             &preamble(state, fingerprints, program)?,
-            false,
+            if managed {
+                Launch::Managed
+            } else {
+                Launch::Standalone
+            },
             &state
                 .environment
                 .get()
@@ -348,8 +352,20 @@ fn environment() -> Environment {
     env::vars_os().collect()
 }
 
-fn launch(preamble: &[u8], spare: bool, inherited: &Environment) -> Result<Child, String> {
+enum Launch {
+    Standalone,
+    Managed,
+    #[cfg(feature = "serve")]
+    Spare,
+}
+
+fn launch(preamble: &[u8], mode: Launch, inherited: &Environment) -> Result<Child, String> {
     let exe = env::current_exe().map_err(|error| format!("current_exe: {error}"))?;
+    let spare = match mode {
+        #[cfg(feature = "serve")]
+        Launch::Spare => true,
+        Launch::Standalone | Launch::Managed => false,
+    };
     let (socket, child_end) = Reactor::child_sockets(preamble)?;
     let owner = std::process::id().to_string();
     let spawned = platform::spawn(
@@ -372,7 +388,7 @@ fn launch(preamble: &[u8], spare: bool, inherited: &Environment) -> Result<Child
     let pid = match spawned {
         #[cfg(unix)]
         Ok(pid) => {
-            children::record(pid);
+            children::record(pid, !matches!(mode, Launch::Standalone));
 
             pid
         }

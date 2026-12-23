@@ -2,33 +2,23 @@
 //! natives that end them: `ripht_process_kill`, `ripht_process_reap`, and
 //! `ripht_process_hard_exit`.
 //!
-//! ```text
-//!              Unix                        Windows
-//! spawn_child  record(pid)                 record(pid, process HANDLE)
-//! kill(pid)    SIGKILL exactly pid         TerminateProcess(handle, 1)
-//! reap(pid)    waitid WNOWAIT, unlocked    WaitForSingleObject, unlocked
-//!              waitpid WNOHANG, locked     GetExitCodeProcess, locked
-//!              -> Reaped                   -> Reaped, handle closed
-//! ```
+//! Linux uses process descriptors for managed children when available. Windows
+//! keeps each process handle until reap. The Unix fallback waits with WNOWAIT,
+//! then reaps under the table lock. The child must have one reaper so its pid
+//! stays reserved while the table can still signal it.
 //!
-//! Kill and reap act only on a pid this table holds, and only on that pid: never
-//! a process group, never `waitpid(-1)`, so a child some other part of the host
-//! spawned is never signaled or reaped here. A pid is signaled only while it is
-//! `Live`, under the table lock, and the reap that frees it marks it `Reaped`
-//! under that same lock. A Unix zombie keeps its pid, and on Windows the held
-//! process handle keeps it, so no kill can reach a process that reused the pid of
-//! a child reaped here. On Windows both calls go through the handle and never
-//! through the pid; the reap closes the handle. The table remembers the last
-//! [`REAPED_HISTORY`] reaped pids so a late kill or a second reap of one is a
-//! no-op; an older one is refused [`UNKNOWN_PROCESS`] and is equally not
-//! signaled.
+//! Kill and reap accept only individual children in the table. The last
+//! [`REAPED_HISTORY`] reaped pids accept a second reap or kill as a no-op.
+//! Older pids return [`UNKNOWN_PROCESS`].
 
 use ripht_php_sapi::ExecutionControl;
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
+#[cfg(target_os = "linux")]
+use std::os::fd::OwnedFd;
 #[cfg(windows)]
 use std::os::windows::io::{AsRawHandle, OwnedHandle};
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 use std::sync::Arc;
 use std::sync::Weak;
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
@@ -81,6 +71,8 @@ struct Table {
     /// marks the child `Reaped` drops the last clone.
     #[cfg(windows)]
     processes: BTreeMap<u32, Arc<OwnedHandle>>,
+    #[cfg(target_os = "linux")]
+    processes: BTreeMap<u32, Arc<OwnedFd>>,
 }
 
 impl Table {
@@ -90,9 +82,16 @@ impl Table {
             watching: false,
             records: BTreeMap::new(),
             reaped: VecDeque::new(),
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             processes: BTreeMap::new(),
         }
+    }
+
+    fn record(&mut self, pid: u32) {
+        if self.tasks.remove(&pid).is_some() {
+            CHANGED.notify_one();
+        }
+        self.records.insert(pid, Record::Live);
     }
 
     fn mark_reaped(&mut self, pid: u32) {
@@ -100,7 +99,7 @@ impl Table {
             CHANGED.notify_one();
         }
         self.records.insert(pid, Record::Reaped);
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         self.processes.remove(&pid);
         self.reaped.push_back(pid);
 
@@ -252,8 +251,21 @@ pub(crate) enum Exit {
 /// Records a child [`super::fork::spawn_child`] just spawned. A pid reaped
 /// earlier and now reused by this spawn becomes `Live` again.
 #[cfg(unix)]
-pub(crate) fn record(pid: u32) {
-    table().records.insert(pid, Record::Live);
+pub(crate) fn record(pid: u32, _managed: bool) {
+    let mut table = table();
+    table.record(pid);
+    #[cfg(target_os = "linux")]
+    table.processes.remove(&pid);
+    #[cfg(target_os = "linux")]
+    if _managed {
+        use rustix::process::{Pid, PidfdFlags, pidfd_open};
+        if let Ok(raw) = i32::try_from(pid)
+            && let Some(id) = Pid::from_raw(raw)
+            && let Ok(fd) = pidfd_open(id, PidfdFlags::empty())
+        {
+            table.processes.insert(pid, Arc::new(fd));
+        }
+    }
 }
 
 pub(crate) fn kill(pid: i64) -> Result<Kill, String> {
@@ -285,10 +297,25 @@ fn signal(table: &Table, pid: i64) -> Result<Kill, String> {
         Some(Record::Live) => {
             let raw = pid_t(pid)?;
 
-            // SAFETY: `kill` takes plain integers. `raw` is positive, so it names
-            // exactly one process and never a group. The table lock is held and the
-            // record is `Live`, so the pid has not been reaped here and cannot have
-            // been reused.
+            #[cfg(target_os = "linux")]
+            if let Some(handle) = table.processes.get(&raw.unsigned_abs()) {
+                use rustix::process::{Signal, pidfd_send_signal};
+                return match pidfd_send_signal(handle.as_ref(), Signal::KILL) {
+                    Ok(()) => Ok(Kill::Sent),
+                    Err(rustix::io::Errno::SRCH) => Ok(Kill::AlreadyReaped),
+                    Err(error) => Err(format!("kill: {error}")),
+                };
+            }
+
+            // Without a process handle, reject an already collected child and
+            // keep exclusive ownership of the wait until the signal is sent.
+            if let Err(error) = check_child(raw, libc::WNOHANG) {
+                return match error.raw_os_error() {
+                    Some(libc::ECHILD) => Ok(Kill::AlreadyReaped),
+                    _ => Err(format!("kill: {error}")),
+                };
+            }
+            // SAFETY: the positive pid names a single child under the table lock.
             if unsafe { libc::kill(raw, libc::SIGKILL) } < 0 {
                 return Err(format!("kill: {}", io::Error::last_os_error()));
             }
@@ -306,6 +333,15 @@ fn signal(table: &Table, pid: i64) -> Result<Kill, String> {
 /// `reap: <os error>`.
 #[cfg(unix)]
 pub(crate) fn reap(pid: i64) -> Result<Exit, String> {
+    #[cfg(target_os = "linux")]
+    if let Ok(key) = u32::try_from(pid) {
+        let handle = table().processes.get(&key).cloned();
+        if let Some(fd) = handle
+            && let Some(exit) = reap_fd(key, &fd)?
+        {
+            return Ok(exit);
+        }
+    }
     let live = u32::try_from(pid).ok().and_then(|pid| {
         table()
             .records
@@ -367,9 +403,50 @@ pub(crate) fn reap(pid: i64) -> Result<Exit, String> {
     Ok(if timeout { Exit::TimedOut } else { exit })
 }
 
+/// Wait by kernel process identity. Kernels without P_PIDFD use the Unix wait.
+#[cfg(target_os = "linux")]
+fn reap_fd(key: u32, fd: &Arc<OwnedFd>) -> Result<Option<Exit>, String> {
+    use rustix::io::Errno;
+    use rustix::process::{WaitId, WaitIdOptions, waitid};
+    use std::os::fd::AsFd;
+    let exit = loop {
+        match waitid(WaitId::PidFd(fd.as_fd()), WaitIdOptions::EXITED) {
+            Ok(Some(status)) => {
+                if let Some(code) = status.exit_status() {
+                    break Exit::Exited(code);
+                }
+                break status
+                    .terminating_signal()
+                    .map_or(Exit::Unobserved, Exit::Signaled);
+            }
+            Ok(None) | Err(Errno::INTR) => continue,
+            Err(Errno::CHILD) => break Exit::Unobserved,
+            Err(Errno::INVAL) => return Ok(None),
+            Err(error) => return Err(format!("reap: {error}")),
+        }
+    };
+    let mut table = table();
+    if !table
+        .processes
+        .get(&key)
+        .is_some_and(|current| Arc::ptr_eq(current, fd))
+    {
+        return Ok(Some(Exit::Unobserved));
+    }
+    let timeout = table.tasks.get(&key).is_some_and(|task| task.timed_out)
+        && exit == Exit::Signaled(libc::SIGKILL);
+    table.mark_reaped(key);
+    Ok(Some(if timeout { Exit::TimedOut } else { exit }))
+}
+
 /// Blocks until the child `pid` has ended, leaving it waitable.
 #[cfg(unix)]
 fn wait_until_waitable(pid: libc::pid_t) -> io::Result<()> {
+    check_child(pid, 0)
+}
+
+#[cfg(unix)]
+fn check_child(pid: libc::pid_t, options: libc::c_int) -> io::Result<()> {
     let id = pid.unsigned_abs();
 
     loop {
@@ -383,7 +460,7 @@ fn wait_until_waitable(pid: libc::pid_t) -> io::Result<()> {
                 libc::P_PID,
                 id,
                 &raw mut info,
-                libc::WEXITED | libc::WNOWAIT,
+                libc::WEXITED | libc::WNOWAIT | options,
             )
         };
 
@@ -425,7 +502,7 @@ fn pid_t(pid: i64) -> Result<libc::pid_t, String> {
 pub(crate) fn record(pid: u32, process: OwnedHandle) {
     let mut table = table();
 
-    table.records.insert(pid, Record::Live);
+    table.record(pid);
     table.processes.insert(pid, Arc::new(process));
 }
 
@@ -598,7 +675,7 @@ mod tests {
     fn owned_sleeper() -> i64 {
         let pid = spawn("sleep", &["30"]);
 
-        record(pid);
+        record(pid, true);
 
         i64::from(pid)
     }
@@ -637,7 +714,7 @@ mod tests {
         let _globals = test_globals();
         let pid = spawn("sh", &["-c", "exit 7"]);
 
-        record(pid);
+        record(pid, true);
 
         assert_eq!(reap(i64::from(pid)), Ok(Exit::Exited(7)));
     }
@@ -718,12 +795,24 @@ mod tests {
         let _globals = test_globals();
         let pid = spawn("true", &[]);
 
-        record(pid);
+        record(pid, true);
+        track(pid, None, None).expect("lease");
         wait_until_waitable(pid as libc::pid_t).expect("child ends");
         assert_eq!(try_reap(pid), pid as libc::pid_t);
-
+        assert_eq!(kill(i64::from(pid)), Ok(Kill::AlreadyReaped));
         assert_eq!(reap(i64::from(pid)), Ok(Exit::Unobserved));
         assert_eq!(kill(i64::from(pid)), Ok(Kill::AlreadyReaped));
+    }
+
+    #[test]
+    fn a_reused_pid_has_no_previous_lease() {
+        let _globals = test_globals();
+        let pid = spawn("true", &[]);
+        record(pid, true);
+        track(pid, None, None).expect("lease");
+        record(pid, true);
+        assert!(!table().tasks.contains_key(&pid));
+        assert_eq!(reap(i64::from(pid)), Ok(Exit::Exited(0)));
     }
 
     /// The history is bounded: the oldest reaped pids are forgotten, and a pid

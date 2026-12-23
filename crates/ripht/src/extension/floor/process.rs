@@ -566,6 +566,25 @@ impl ForkBoot {
         Ok(self)
     }
 
+    /// Resolved paths stay private when the host reports a worker mismatch.
+    #[cfg(feature = "serve")]
+    pub(crate) fn fingerprint(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        hash.update(self.autoload.as_os_str().as_encoded_bytes());
+        hash.update([0]);
+        if let Some(file) = &self.bootstrap {
+            hash.update(file.as_os_str().as_encoded_bytes());
+        }
+        hash.update([0]);
+        if let Some(entry) = &self.entry {
+            hash.update(entry.as_bytes());
+        }
+        hash.update(self.max_active.to_be_bytes());
+        hash.update(self.prespawn.to_be_bytes());
+        format!("children:{:x}", hash.finalize())
+    }
+
     /// The autoload file.
     #[must_use]
     pub fn autoload_path(&self) -> &Path {

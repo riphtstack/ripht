@@ -102,7 +102,7 @@ fn refill(shared: Arc<Mutex<State>>, target: usize, preamble: &[u8], inherited: 
         if state.stopped {
             return;
         }
-        if let Ok(child) = launch(preamble, true, inherited) {
+        if let Ok(child) = launch(preamble, super::Launch::Spare, inherited) {
             let pid = child.pid;
             state.starting = Some(pid);
             drop(state);
