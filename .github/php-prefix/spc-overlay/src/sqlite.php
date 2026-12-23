@@ -24,7 +24,7 @@ final class sqlite
                     . ' -DSQLITE_ENABLE_RTREE -DSQLITE_ENABLE_GEOPOLY -DSQLITE_ENABLE_DBSTAT_VTAB',
             ])
             ->configure()
-            ->make();
+            ->make('install-lib install-headers install-pc', false);
         $lib->patchPkgconfPrefix(['sqlite3.pc']);
     }
 }
