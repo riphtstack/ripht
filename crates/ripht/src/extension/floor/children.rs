@@ -126,6 +126,8 @@ fn table() -> MutexGuard<'static, Table> {
     TABLE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Wakes the waiters on [`TABLE`] when a child changes state: it mirrors the
+/// operating system's one child table per process, as `TABLE` does.
 static CHANGED: Condvar = Condvar::new();
 
 impl Task {
