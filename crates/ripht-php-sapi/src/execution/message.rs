@@ -1,7 +1,8 @@
 /// PHP diagnostic severity, in syslog priority order (0 = worst).
 ///
 /// One mapping surprises PHP developers: **`error_log()` output arrives at
-/// [`Notice`](Self::Notice)** — PHP logs it at syslog level 5 — so
+/// [`Notice`](Self::Notice)** — PHP logs it at syslog level 5, which is 6 on
+/// Windows (see [`ExecutionMessage::from_syslog`]) — so
 /// [`ExecutionMessage::is_error`] is `false` for it. Filter with
 /// [`is_warning_or_worse`](Self::is_warning_or_worse) or match levels
 /// yourself when triaging.
@@ -112,9 +113,13 @@ impl ExecutionMessage {
         }
     }
 
-    /// Builds a message from a raw syslog integer.
+    /// Builds a message from the level PHP passes the SAPI's `log_message` on
+    /// this platform: syslog's numbers, or on Windows those of PHP's
+    /// `win32/syslog.h`, where `LOG_ERR` is 4, `LOG_WARNING` 5, `LOG_NOTICE`,
+    /// `LOG_INFO` and `LOG_DEBUG` 6, and `LOG_EMERG`, `LOG_ALERT` and
+    /// `LOG_CRIT` 1.
     pub fn from_syslog(syslog_level: i32, message: impl Into<String>) -> Self {
-        Self::new(SyslogLevel::from_raw(syslog_level), message)
+        Self::new(php_log_level(syslog_level), message)
     }
 
     /// `Error` or more severe. `false` for `error_log()` output (Notice).
@@ -137,5 +142,50 @@ impl ExecutionMessage {
 impl std::fmt::Display for ExecutionMessage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "[{}] {}", self.level, self.message)
+    }
+}
+
+/// The level PHP's `log_message` value names on this platform.
+#[cfg(windows)]
+fn php_log_level(raw: i32) -> SyslogLevel {
+    match raw {
+        ..=1 => SyslogLevel::Alert,
+        2..=4 => SyslogLevel::Error,
+        5 => SyslogLevel::Warning,
+        _ => SyslogLevel::Notice,
+    }
+}
+
+/// The level PHP's `log_message` value names on this platform.
+#[cfg(not(windows))]
+fn php_log_level(raw: i32) -> SyslogLevel {
+    SyslogLevel::from_raw(raw)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ExecutionMessage, SyslogLevel};
+
+    fn level(raw: i32) -> SyslogLevel {
+        ExecutionMessage::from_syslog(raw, "").level
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn php_log_levels_follow_win32_syslog_h() {
+        assert_eq!(level(1), SyslogLevel::Alert);
+        assert_eq!(level(4), SyslogLevel::Error);
+        assert_eq!(level(5), SyslogLevel::Warning);
+        assert_eq!(level(6), SyslogLevel::Notice);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn php_log_levels_follow_syslog_h() {
+        assert_eq!(level(0), SyslogLevel::Emergency);
+        assert_eq!(level(3), SyslogLevel::Error);
+        assert_eq!(level(4), SyslogLevel::Warning);
+        assert_eq!(level(5), SyslogLevel::Notice);
+        assert_eq!(level(7), SyslogLevel::Debug);
     }
 }

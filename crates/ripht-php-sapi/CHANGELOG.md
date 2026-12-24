@@ -16,6 +16,10 @@
 
 ### Fixed
 
+- On Windows, PHP's fatal errors count as errors: `ExecutionMessage::from_syslog`
+  reads the level PHP passes the SAPI as `win32/syslog.h` numbers it, where
+  `LOG_ERR` is 4, so `ExecutionResult::errors()` and `has_errors()` no longer
+  see every fatal as a warning. `SyslogLevel::from_raw` keeps syslog's numbers.
 - A fatal error under a raw native no longer aborts the process on Windows
   ("panic in a function that cannot unwind"): PHP's `longjmp` no longer crosses
   the handler's Rust frame, which MSVC unwinds. On every platform the

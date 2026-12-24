@@ -30,6 +30,8 @@ use tracing::{debug, error, info, trace, warn};
 use super::RESOLVED_CONFIG;
 use super::ffi;
 use super::server_context::ServerContext;
+#[cfg(feature = "tracing")]
+use crate::execution::SyslogLevel;
 use crate::execution::{ExecutionMessage, ResponseHeader};
 
 const HTTP_STATUS_MIN: i32 = 100;
@@ -500,20 +502,32 @@ pub unsafe extern "C" fn ripht_sapi_log_message(
                 eprintln!("{msg}");
             }
 
+            let message = ExecutionMessage::from_syslog(syslog_type, msg);
+
             #[cfg(feature = "tracing")]
-            match syslog_type {
-                0..=3 => error!(message = %msg, "PHP error"),
-                4 => warn!(message = %msg, "PHP warning"),
-                5 => info!(message = %msg, "PHP notice"),
-                6 => info!(message = %msg, "PHP info"),
-                _ => debug!(message = %msg, "PHP debug"),
+            match message.level {
+                SyslogLevel::Emergency
+                | SyslogLevel::Alert
+                | SyslogLevel::Critical
+                | SyslogLevel::Error => {
+                    error!(message = %message.message, "PHP error")
+                }
+                SyslogLevel::Warning => {
+                    warn!(message = %message.message, "PHP warning")
+                }
+                SyslogLevel::Notice => {
+                    info!(message = %message.message, "PHP notice")
+                }
+                SyslogLevel::Info => {
+                    info!(message = %message.message, "PHP info")
+                }
+                SyslogLevel::Debug => {
+                    debug!(message = %message.message, "PHP debug")
+                }
             }
 
             if let Some(ctx_ptr) = get_context() {
-                (*ctx_ptr).add_message(ExecutionMessage::from_syslog(
-                    syslog_type,
-                    msg.to_string(),
-                ));
+                (*ctx_ptr).add_message(message);
             }
         });
     }
