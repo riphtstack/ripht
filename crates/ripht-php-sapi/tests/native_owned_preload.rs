@@ -47,6 +47,10 @@ static CLASSIC: [Function; 1] = [
 ];
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "opcache refuses opcache.preload on Windows: \"Preloading is not supported on Windows\""
+)]
 fn preload_runs_before_natives_answer_and_both_kinds_answer_after() {
     let directory = tempfile::Builder::new()
         .prefix("ripht-owned-preload-")

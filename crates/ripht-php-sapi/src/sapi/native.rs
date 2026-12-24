@@ -895,7 +895,9 @@ impl<'frame> Call<'frame> {
     /// Where the platform arms the timer against wall-clock time (Apple
     /// Silicon, Cygwin, PASE) the value falls while a native waits. Elsewhere
     /// PHP counts process CPU time, a parked native consumes none of it, and
-    /// the value is only an upper bound on a safe wait.
+    /// the value is only an upper bound on a safe wait. Windows PHP keeps no
+    /// timer it can read back, so an armed limit reads `Some(Duration::ZERO)`
+    /// there, and a wait bounded by it doesn't wait.
     pub fn execution_time_remaining(&self) -> Option<Duration> {
         let mut microseconds = 0_u64;
 

@@ -40,6 +40,25 @@ const WAIT_CEILING: Duration = Duration::from_secs(3);
 const WALL_CLOCK_TIMER: bool =
     cfg!(all(target_os = "macos", target_arch = "aarch64"));
 
+/// Whether PHP's armed limit can be read back. Windows PHP has no `setitimer`
+/// (`config.w32.h`), so an armed limit reads as expired there: zero, the value
+/// that keeps a wait bounded by it from overrunning.
+const READS_REMAINING_TIME: bool = !cfg!(windows);
+
+/// Asserts the reading of an armed limit: within `range` where the time left
+/// can be read, zero where it can't.
+fn assert_armed(
+    reading: i64,
+    range: std::ops::RangeInclusive<i64>,
+    what: &str,
+) {
+    if READS_REMAINING_TIME {
+        assert!(range.contains(&reading), "{what}: {reading} us");
+    } else {
+        assert_eq!(reading, 0, "{what}: an unreadable limit reads as expired");
+    }
+}
+
 struct Marker {
     label: &'static str,
 }
@@ -453,26 +472,29 @@ fn remaining_time_follows_the_limit_php_armed() {
     eprintln!("[timer] max_execution_time=2: {body}");
 
     assert!(report.php_success, "{body}");
-    assert!(
-        (1_000_000..=2_000_000).contains(&before),
-        "a 2 s limit reads at most 2 s: {before} us"
+    assert_armed(
+        before,
+        1_000_000..=2_000_000,
+        "a 2 s limit reads at most 2 s",
     );
-
-    if WALL_CLOCK_TIMER {
+    assert_armed(
+        after_raise,
+        4_000_000..=5_000_000,
+        "set_time_limit(5) restarts the limit from 5 s",
+    );
+    if !READS_REMAINING_TIME {
+        assert_eq!(after_sleep, 0, "{body}");
+    } else if WALL_CLOCK_TIMER {
         assert!(
             after_sleep <= before - 250_000,
             "a 300 ms sleep must consume the wall-clock limit: \
              {before} -> {after_sleep} us"
         );
+        assert!(after_raise > before);
     } else {
         assert!(after_sleep <= before, "{before} -> {after_sleep} us");
+        assert!(after_raise > before);
     }
-
-    assert!(
-        (4_000_000..=5_000_000).contains(&after_raise),
-        "set_time_limit(5) restarts the limit from 5 s: {after_raise} us"
-    );
-    assert!(after_raise > before);
 
     let (body, report) = run(
         "native_time_limit.php",
@@ -485,16 +507,23 @@ fn remaining_time_follows_the_limit_php_armed() {
     assert!(report.php_success, "{body}");
     assert_eq!(microseconds(&body, "before"), -1, "no limit reads as None");
     assert_eq!(microseconds(&body, "after_sleep"), -1);
-    assert!(
-        (4_000_000..=5_000_000).contains(&microseconds(&body, "after_raise")),
-        "set_time_limit(5) arms a limit that was absent: {body}"
+    assert_armed(
+        microseconds(&body, "after_raise"),
+        4_000_000..=5_000_000,
+        "set_time_limit(5) arms a limit that was absent",
     );
 }
 
 /// `EG(timeout_seconds)` keeps the INI value as written, but PHP arms no timer
-/// for a negative value or one above 999999999, so neither is a limit.
+/// for a negative value or one above 999999999, so neither is a limit. The
+/// 999999999 guard is `setitimer`'s, so it applies only where that timer runs.
 fn a_limit_php_never_arms_reads_as_none() {
-    for seconds in ["-1", "1000000000"] {
+    let never_armed: &[&str] = if READS_REMAINING_TIME {
+        &["-1", "1000000000"]
+    } else {
+        &["-1"]
+    };
+    for &seconds in never_armed {
         let (body, report) = run(
             "native_time_limit.php",
             Some(seconds),
@@ -508,10 +537,10 @@ fn a_limit_php_never_arms_reads_as_none() {
             "max_execution_time={seconds} arms no timer: {body}"
         );
         assert_eq!(microseconds(&body, "after_sleep"), -1, "{seconds}");
-        assert!(
-            (4_000_000..=5_000_000)
-                .contains(&microseconds(&body, "after_raise")),
-            "set_time_limit(5) arms a limit that was absent: {body}"
+        assert_armed(
+            microseconds(&body, "after_raise"),
+            4_000_000..=5_000_000,
+            "set_time_limit(5) arms a limit that was absent",
         );
     }
 }
@@ -530,12 +559,19 @@ fn a_parked_native_bounded_by_the_reading_returns_before_the_limit() {
     eprintln!("[timer] park(10000) under a 2 s limit: {body}, {elapsed:?}");
 
     assert!(report.php_success, "PHP must not hit its own limit: {body}");
-    assert!(
-        (900..=1_500).contains(&slept_ms),
-        "the wait clamps to the remaining time minus the margin: {slept_ms} ms"
-    );
     assert!(elapsed < WAIT_CEILING, "{elapsed:?}");
-    assert!(after > 0, "the limit had not expired when the wait ended");
+    if READS_REMAINING_TIME {
+        assert!(
+            (900..=1_500).contains(&slept_ms),
+            "the wait clamps to the remaining time minus the margin: {slept_ms} ms"
+        );
+        assert!(after > 0, "the limit had not expired when the wait ended");
+    } else {
+        assert!(
+            slept_ms <= 50,
+            "an unreadable limit allows no wait: {slept_ms} ms"
+        );
+    }
 }
 
 #[test]

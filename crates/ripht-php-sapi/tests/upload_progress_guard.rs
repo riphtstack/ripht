@@ -6,7 +6,7 @@
 //!
 //! Its own binary: a failed startup is final for the process.
 
-use ripht_php_sapi::{Engine, SapiConfig, SapiError};
+use ripht_php_sapi::{CliRequest, Engine, SapiConfig, SapiError};
 
 #[test]
 fn an_entry_that_swallows_the_forced_line_fails_startup() {
@@ -27,10 +27,33 @@ fn an_entry_that_swallows_the_forced_line_fails_startup() {
     )
     .expect("configure precedes the first start()");
 
-    let error = Engine::start()
-        .expect_err("startup must not serve with upload progress on");
-    assert!(
-        matches!(&error, SapiError::InitializationFailed(message) if message.contains("CVE-2026-115560")),
-        "{error}"
-    );
+    match Engine::start() {
+        Err(error) => assert!(
+            matches!(&error, SapiError::InitializationFailed(message) if message.contains("CVE-2026-115560")),
+            "{error}"
+        ),
+        // A build without the session extension has no upload progress to
+        // guard, so startup may serve; the setting must then not exist.
+        Ok(()) => {
+            let script = directory
+                .path()
+                .join("session.php");
+            std::fs::write(
+                &script,
+                "<?php echo extension_loaded('session') ? 'loaded' : 'absent', ',', var_export(ini_get('session.upload_progress.enabled'), true);",
+            )
+            .expect("write the probe");
+            let result = Engine::execute(
+                CliRequest::new()
+                    .build(&script)
+                    .expect("probe request"),
+            )
+            .expect("probe runs");
+            assert_eq!(
+                result.text(),
+                "absent,false",
+                "startup must not serve with upload progress on"
+            );
+        }
+    }
 }
