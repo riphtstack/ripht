@@ -16,6 +16,10 @@
 
 ### Fixed
 
+- On Windows, `Engine::start_with_isolated_ini` hides `PHPRC` and
+  `PHP_INI_SCAN_DIR` from PHP too: they are cleared and restored in the C
+  runtime's environment, which PHP's `getenv` reads, as well as the process
+  environment, so an ambient scan directory's ini no longer loads.
 - On Windows, PHP's fatal errors count as errors: `ExecutionMessage::from_syslog`
   reads the level PHP passes the SAPI as `win32/syslog.h` numbers it, where
   `LOG_ERR` is 4, so `ExecutionResult::errors()` and `has_errors()` no longer

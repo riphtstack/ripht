@@ -1088,6 +1088,12 @@ unsafe extern "C" {
     pub fn ripht_sapi_capture_process_title() -> bool;
     pub fn ripht_sapi_signal_startup();
     pub fn ripht_sapi_session_upload_progress_enabled() -> c_int;
+
+    /// Sets `name` to `value`, or removes it when `value` is null, in the C
+    /// runtime's environment and the process environment. Both strings are
+    /// nul-terminated UTF-16.
+    #[cfg(windows)]
+    pub fn ripht_sapi_crt_setenv(name: *const u16, value: *const u16) -> c_int;
     pub fn ripht_php_sapi_reset_exit_status();
     pub fn ripht_sapi_error_shim(
         error_type: c_int,

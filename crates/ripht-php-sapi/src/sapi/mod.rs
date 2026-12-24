@@ -83,12 +83,8 @@ impl StartupEnvironmentMask {
         let phprc = std::env::var_os("PHPRC");
         let scan_dir = std::env::var_os("PHP_INI_SCAN_DIR");
 
-        // SAFETY: The caller guarantees that no other thread accesses the
-        // process environment while this mask exists.
-        unsafe {
-            std::env::remove_var("PHPRC");
-            std::env::remove_var("PHP_INI_SCAN_DIR");
-        }
+        Self::restore("PHPRC", None);
+        Self::restore("PHP_INI_SCAN_DIR", None);
 
         Self { phprc, scan_dir }
     }
@@ -102,6 +98,33 @@ impl StartupEnvironmentMask {
             } else {
                 std::env::remove_var(name);
             }
+        }
+        // PHP's `getenv` reads the C runtime's copy, which `std::env` leaves.
+        #[cfg(windows)]
+        Self::restore_crt(name, value);
+    }
+
+    #[cfg(windows)]
+    fn restore_crt(name: &str, value: Option<&OsString>) {
+        use std::os::windows::ffi::OsStrExt;
+
+        let wide = |text: &std::ffi::OsStr| {
+            text.encode_wide()
+                .chain([0])
+                .collect::<Vec<u16>>()
+        };
+        let name = wide(name.as_ref());
+        let value = value.map(|value| wide(value));
+
+        // SAFETY: both buffers are nul-terminated UTF-16 that outlive the
+        // call, and the caller holds exclusive environment access.
+        unsafe {
+            ffi::ripht_sapi_crt_setenv(
+                name.as_ptr(),
+                value
+                    .as_ref()
+                    .map_or(std::ptr::null(), |value| value.as_ptr()),
+            );
         }
     }
 }

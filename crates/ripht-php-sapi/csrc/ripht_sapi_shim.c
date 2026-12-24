@@ -544,6 +544,16 @@ int ripht_test_signal_in_critical_section(int signo) {
 
 /* Whether session upload progress ended up enabled; 0 when the session
  * extension is absent. */
+#ifdef PHP_WIN32
+/* Sets `name` to `value` (NULL removes it) in the C runtime's environment,
+ * which PHP's `getenv` reads; `_wputenv_s` updates the process environment
+ * too. Rust's `std::env` changes only the process environment, which the
+ * static CRT copied at startup. Returns 0 on success. */
+int ripht_sapi_crt_setenv(const wchar_t *name, const wchar_t *value) {
+    return (int) _wputenv_s(name, value != NULL ? value : L"");
+}
+#endif
+
 int ripht_sapi_session_upload_progress_enabled(void) {
     return zend_ini_long(
         "session.upload_progress.enabled",
