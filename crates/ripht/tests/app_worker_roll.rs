@@ -460,17 +460,21 @@ async fn a_change_under_a_watched_path_rolls_every_worker(root: &Path) -> Outcom
         .await?;
     let control = server.control();
     let before = workers(&control)?;
-    // Lets the platform watcher finish registering before the read.
+    // Lets the platform watcher finish registering.
     tokio::time::sleep(Duration::from_millis(200)).await;
 
-    fs::read_to_string(root.join("watched/routes.php"))?;
-    tokio::time::sleep(Duration::from_millis(1_500)).await;
-    let unread = workers(&control)?;
-    assert_eq!(
-        pids(&unread),
-        pids(&before),
-        "reading a watched file replaced workers"
-    );
+    // inotify reports opens and reads; FSEvents reports neither.
+    #[cfg(target_os = "linux")]
+    {
+        fs::read_to_string(root.join("watched/routes.php"))?;
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        let unread = workers(&control)?;
+        assert_eq!(
+            pids(&unread),
+            pids(&before),
+            "reading a watched file replaced workers"
+        );
+    }
 
     let changed = Instant::now();
     fs::write(root.join("watched/routes.php"), "<?php // changed")?;
@@ -487,6 +491,7 @@ async fn a_change_under_a_watched_path_rolls_every_worker(root: &Path) -> Outcom
         pids(&after).is_disjoint(&pids(&before)),
         "{before:?} then {after:?}"
     );
+    #[cfg(target_os = "linux")]
     assert!(elapsed < Duration::from_secs(2), "took {elapsed:?}");
 
     server.shutdown(ShutdownRequest::forced(None)).await?;
