@@ -5,7 +5,7 @@ use std::fmt;
 use std::io;
 
 use thiserror::Error;
-use toml_edit::{DocumentMut, Item};
+use toml_edit::{DocumentMut, Item, value};
 
 use crate::PhpRelease;
 
@@ -149,6 +149,23 @@ pub fn parse_build_selection(doc: &DocumentMut) -> io::Result<BuildSelection> {
     })
 }
 
+/// Writes a build store's name map in the form [`parse_build_names`] reads.
+pub fn format_build_names(names: &BuildNames) -> String {
+    let mut doc = DocumentMut::new();
+    for (name, id) in names {
+        doc[name.as_str()] = value(id.as_str());
+    }
+    doc.to_string()
+}
+
+/// Writes the default PHP build record in the form [`parse_build_selection`] reads.
+pub fn format_build_selection(selection: &BuildSelection) -> String {
+    let mut doc = DocumentMut::new();
+    doc["name"] = value(selection.name.as_str());
+    doc["generation"] = value(selection.build_id.as_str());
+    doc.to_string()
+}
+
 fn invalid_record(reason: impl ToString) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, reason.to_string())
 }
@@ -170,4 +187,37 @@ pub fn resolve_build_name<'a>(
         })
         .max_by_key(|(release, _, _)| *release)
         .map(|(_, candidate, id)| (candidate, id))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn id(digit: char) -> BuildId {
+        BuildId::parse(digit.to_string().repeat(64)).unwrap()
+    }
+
+    #[test]
+    fn written_names_read_back_unchanged() {
+        let names = BuildNames::from([
+            (BuildName::parse("8.5.14").unwrap(), id('a')),
+            (BuildName::parse("custom-8.4").unwrap(), id('b')),
+        ]);
+        let doc = format_build_names(&names).parse::<DocumentMut>().unwrap();
+
+        assert_eq!(parse_build_names(&doc).unwrap(), names);
+    }
+
+    #[test]
+    fn a_written_selection_reads_back_unchanged() {
+        let selection = BuildSelection {
+            name: BuildName::parse("8.6.1").unwrap(),
+            build_id: id('c'),
+        };
+        let doc = format_build_selection(&selection)
+            .parse::<DocumentMut>()
+            .unwrap();
+
+        assert_eq!(parse_build_selection(&doc).unwrap(), selection);
+    }
 }

@@ -98,7 +98,7 @@ pub fn prefix_diagnostic(
     };
     let recovery = match (origin, target_os) {
         (_, "windows") => format!(
-            "Set {PHP_PREFIX_ENV} to a staged Windows PHP prefix for the x86_64-pc-windows-msvc target, then retry Cargo."
+            "Run `ripht use {branch}` in this project to install and select a Windows PHP build, or set {PHP_PREFIX_ENV} to a staged Windows PHP prefix for the x86_64-pc-windows-msvc target, then retry Cargo."
         ),
         (CargoPrefixOrigin::Explicit, _) => format!(
             "Correct {PHP_PREFIX_ENV} to point to a supported static PHP prefix, or remove that override to use a build installed by Ripht. Run `ripht doctor --cargo` to check the effective Cargo configuration."
@@ -117,7 +117,7 @@ pub fn prefix_diagnostic(
 pub fn selection_diagnostic(error: &io::Error, target_os: &str) -> String {
     if target_os == "windows" {
         return format!(
-            "{error}\nCheck {BUILD_ENV}, {PROJECT_ENV} and {STORE_ENV}, or set {PHP_PREFIX_ENV} to a staged Windows PHP prefix."
+            "{error}\nRun `ripht use <version>` in this project to install and select a PHP build. Check {BUILD_ENV}, {PROJECT_ENV} and {STORE_ENV}, or set {PHP_PREFIX_ENV} to a staged Windows PHP prefix."
         );
     }
     format!(
