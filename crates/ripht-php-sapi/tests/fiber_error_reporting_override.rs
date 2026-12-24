@@ -24,8 +24,11 @@ fn a_configured_error_reporting_applies_inside_fibers() {
     )
     .expect("configure must precede the first start() in this binary");
 
+    // One component per join: PHP prints Windows paths with `\`.
     let script_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/php_scripts/fiber_errors.php");
+        .join("tests")
+        .join("php_scripts")
+        .join("fiber_errors.php");
     let script = script_path.to_string_lossy();
     let exec = CliRequest::new()
         .build(&script_path)
