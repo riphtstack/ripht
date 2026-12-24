@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.4.0-beta.7] - Unreleased
 
 ### Added
 - `ripht use <version>` on Windows downloads Ripht's Windows PHP build, pins it

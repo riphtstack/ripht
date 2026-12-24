@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.4.0-beta.7] - Unreleased
 
 ### Added
 - `App::children` (features `serve` and `native-functions`) configures

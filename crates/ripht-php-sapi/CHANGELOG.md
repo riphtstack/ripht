@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.4.0-beta.7] - Unreleased
 
 ### Changed
 
@@ -28,7 +28,6 @@
   ("panic in a function that cannot unwind"): PHP's `longjmp` no longer crosses
   the handler's Rust frame, which MSVC unwinds. On every platform the
   handler's locals now drop.
-
 - The build finds managed PHP builds under the home directory
   `std::env::home_dir` reports, the one the `ripht` command uses: on Windows
   `%USERPROFILE%` even with `HOME` set, as Git Bash sets it, and on macOS and
