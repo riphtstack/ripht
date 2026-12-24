@@ -1,5 +1,12 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+- The worker's request reader and its template lifeline block every signal
+  except the synchronous faults, so PHP receives the signals a request blocks on
+  its own thread.
+
 ## [0.4.0-beta.6] - 2026-12-21
 
 ### Changed

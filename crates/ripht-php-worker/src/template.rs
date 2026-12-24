@@ -33,6 +33,7 @@ use ripht_php_protocol::{
 use serde::de::DeserializeOwned;
 
 use crate::WorkerEngine;
+use crate::threads::spawn_masked;
 use crate::worker::{WorkerError, check_protocol, request_stream};
 
 /// A worker this template forked, with what its request loop needs.
@@ -510,9 +511,9 @@ impl Template {
 
 /// Ends this worker once the template has exited.
 fn watch_lifeline(lifeline: File) -> io::Result<()> {
-    std::thread::Builder::new()
-        .name("ripht-template-lifeline".to_string())
-        .spawn(move || {
+    spawn_masked(
+        std::thread::Builder::new().name("ripht-template-lifeline".to_string()),
+        move || {
             let mut byte = [0_u8; 1];
             while let Err(error) = (&lifeline).read(&mut byte) {
                 if error.kind() != io::ErrorKind::Interrupted {
@@ -521,7 +522,8 @@ fn watch_lifeline(lifeline: File) -> io::Result<()> {
             }
             // SAFETY: signals this process only.
             unsafe { libc::kill(libc::getpid(), libc::SIGKILL) };
-        })?;
+        },
+    )?;
 
     Ok(())
 }

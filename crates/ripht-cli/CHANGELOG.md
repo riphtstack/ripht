@@ -1,5 +1,13 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+- On Linux, a `ripht serve` request that blocks SIGTERM, SIGINT or another
+  signal keeps it pending until the request unblocks it, through a drain too.
+  Before, a worker thread took it and PHP's handler ran while the request still
+  blocked it.
+
 ## [0.4.0-beta.6] - 2026-12-21
 
 ### Added

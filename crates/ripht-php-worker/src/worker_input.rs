@@ -13,6 +13,7 @@ use thiserror::Error;
 
 use crate::host_mailbox::{Mailbox, Reply};
 use crate::host_port::{HostPort, HostRequestWriter};
+use crate::threads::spawn_masked;
 
 struct ActiveRequest {
     request_id: u64,
@@ -168,9 +169,10 @@ where
         let registry = Arc::new(Mutex::new(RequestRegistry::default()));
         let reader_registry = Arc::clone(&registry);
         let (requests, receiver) = mpsc::sync_channel(1);
-        let reader = thread::Builder::new()
-            .name("ripht-worker-input".to_string())
-            .spawn(move || read_inputs(reader, identity, reader_registry, requests))?;
+        let reader = spawn_masked(
+            thread::Builder::new().name("ripht-worker-input".to_string()),
+            move || read_inputs(reader, identity, reader_registry, requests),
+        )?;
 
         Ok(Self {
             identity,
