@@ -15,6 +15,11 @@
   signal keeps it pending until the request unblocks it, through a drain too.
   Before, a worker thread took it and PHP's handler ran while the request still
   blocked it.
+- `ripht build` and `ripht spc` give each `cargo --version` and
+  `spc --version` check 10 seconds. A Cargo that fails or times out its check is
+  reported as `cargo_version_unavailable` with its path and stderr, not as a
+  Cargo too old to build with, and `cargo_version_unsupported` names the Cargo
+  and the version it reported.
 
 ## [0.4.0-beta.6] - 2026-12-21
 
