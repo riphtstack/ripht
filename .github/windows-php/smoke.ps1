@@ -3,7 +3,10 @@ Asserts what a release ripht.exe linked against the Windows PHP prefix must do.
 
     run -r version       stdout is exactly <craft php-version>Windows, exit 0
     run -r argv, exit(3) the script sees its arguments, exit 3
-    run -m               every crafted extension and Zend OPcache load; session does not
+    run -m               every crafted extension and Zend OPcache load; mbregex is mbstring's
+                         mb_ereg, a build option run -m never lists
+    run -r extensions    sessions start, msgpack packs, pgsql and pdo_pgsql load, and intl
+                         collates with ICU's data
     run -r binary bytes  stdout is 61 0a 62 0a (no text-mode \r\n translation)
     dumpbin /dependents  system DLLs only: no php8.dll, no dynamic C runtime
 
@@ -68,10 +71,17 @@ $modules = Invoke-Ripht @('run', '-m')
 $loaded = @($modules.Stdout -split "`r?`n" | ForEach-Object { $_.Trim().ToLowerInvariant() } | Where-Object { $_ })
 Assert-That ($modules.Code -eq 0) 'run -m exits 0' $modules
 # PHP 8.4 builds OPcache as the crafted extension `opcache`, which run -m lists as Zend OPcache.
-foreach ($module in @($build.extensions | Where-Object { $_ -ne 'opcache' }) + 'Zend OPcache') {
+# mbregex is a build option of mbstring, which run -m lists under mbstring.
+foreach ($module in @($build.extensions | Where-Object { $_ -ne 'opcache' -and $_ -ne 'mbregex' }) + 'Zend OPcache') {
     Assert-That ($loaded -contains $module.ToLowerInvariant()) "run -m lists $module" $null
 }
-Assert-That (-not ($loaded -contains 'session')) 'run -m does not list session' $null
+if ($build.extensions -contains 'mbregex') {
+    $mbregex = Invoke-Ripht @('run', '-r', 'echo function_exists(''mb_ereg'') ? ''yes'' : ''no'';')
+    Assert-That ($mbregex.Code -eq 0 -and $mbregex.Stdout -ceq 'yes') "mbstring has mb_ereg (got '$($mbregex.Stdout)')" $mbregex
+}
+
+$extensions = Invoke-Ripht @('run', '-r', 'session_start(); $_SESSION[''n''] = 1; echo session_status() === PHP_SESSION_ACTIVE ? ''session'' : ''no-session'', '','', bin2hex(msgpack_pack([1])), '','', (int) (extension_loaded(''pgsql'') && extension_loaded(''pdo_pgsql'')), '','', (new Collator(''sv_SE''))->compare(''z'', "\u{e4}");')
+Assert-That ($extensions.Code -eq 0 -and $extensions.Stdout -ceq 'session,9101,1,-1') "sessions start, msgpack packs, pgsql and pdo_pgsql load, and intl collates Swedish (got '$($extensions.Stdout)')" $extensions
 
 $jit = Invoke-Ripht @('run', '-d', 'opcache.enable_cli=1', '-r', '$status = opcache_get_status(false); echo isset($status[''jit'']) ? (int) $status[''jit''][''enabled''] : ''none'';')
 Assert-That ($jit.Code -eq 0 -and $jit.Stdout -ceq '0') "run -r reports compiled JIT that is off (got '$($jit.Stdout)')" $jit

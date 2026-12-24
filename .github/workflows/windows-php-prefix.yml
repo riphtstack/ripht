@@ -133,6 +133,20 @@ jobs:
           Write-Host "extensions: $list"
           "extensions=$list" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
+      # Static libpq builds with meson and ninja, and generates sources with perl
+      # (the runner image's Strawberry Perl).
+      - name: Install the libpq build tools
+        shell: pwsh
+        run: |
+          python -m pip install --disable-pip-version-check --no-input meson==1.6.1 ninja==1.11.1.1
+          if ($LASTEXITCODE -ne 0) { throw 'pip could not install meson and ninja' }
+          foreach ($tool in 'meson', 'ninja', 'perl') {
+            if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) { throw "$tool is not on PATH" }
+          }
+          meson --version
+          ninja --version
+          perl -e 'print "perl $^V\n"'
+
       - name: Build PHP with static-php-cli
         shell: pwsh
         working-directory: spc

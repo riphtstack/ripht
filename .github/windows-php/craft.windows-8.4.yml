@@ -7,11 +7,7 @@
 # against the download command's.
 #
 # Omitted on purpose:
-# - pdo_pgsql: static libpq needs the meson/perl/python toolchain.
 # - readline: the prefix serves embedding, not an interactive shell.
-# - msgpack: ext-msgpack.yml declares `depends: [ext-session]`, and session
-#   stays off (PHP's Windows configure runs --disable-all, so an unlisted
-#   extension is not built).
 # - pcntl, posix: static-php-cli limits them to Linux and Darwin.
 php-version: "8.4.29"
 
@@ -28,14 +24,20 @@ extensions:
   - gd
   - iconv
   - igbinary
+  - intl
+  - mbregex
   - mbstring
+  - msgpack
   - mysqli
   - opcache
   - openssl
   - pdo_mysql
+  - pdo_pgsql
   - pdo_sqlite
+  - pgsql
   - phar
   - redis
+  - session
   - simplexml
   - sockets
   - sodium
