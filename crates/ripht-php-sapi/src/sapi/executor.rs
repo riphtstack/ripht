@@ -1106,7 +1106,7 @@ impl RequestGuard {
             ffi::ripht_tracer_forget_request_fibers();
             debug_assert!(
                 !ffi::ripht_bailout_latched(),
-                "every latched bailout is re-raised before its native returns"
+                "every latched bailout is re-raised by its native's trampoline"
             );
             let exit_status = ffi::ripht_php_sapi_exit_status();
             ffi::sapi_globals.server_context = std::ptr::null_mut();

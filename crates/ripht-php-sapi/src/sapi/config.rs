@@ -14,8 +14,9 @@ use std::num::NonZeroU32;
 use thiserror::Error;
 
 use super::SapiError;
-use super::ffi::zend_function_entry;
+use super::ffi::{self, zend_function_entry};
 use super::native::Function as NativeFunction;
+use super::native::Handler as NativeHandler;
 use super::native::{OwnedClass, OwnedFunction, php_name_problem};
 use super::native_functions;
 
@@ -602,7 +603,22 @@ impl SapiConfig {
                     .take_while(|entry| !entry.fname.is_null()),
             );
         }
-        native_entries.extend(self.native_functions);
+        // Every raw native registers behind the C trampoline, which re-raises
+        // a fatal error once the Rust handler has returned.
+        // SAFETY: returns the address of a C function; no state is read.
+        let trampoline = unsafe { ffi::ripht_raw_trampoline_handler() };
+        let mut raw_functions = Vec::with_capacity(self.native_functions.len());
+        for mut entry in self.native_functions {
+            if let Some(handler) = entry.handler {
+                // SAFETY: `NativeFunction::entry`'s constructor requires a
+                // process-lifetime nul-terminated name, and `with_native_functions`
+                // stops before the first null one.
+                raw_functions
+                    .push((unsafe { CStr::from_ptr(entry.fname) }, handler));
+                entry.handler = trampoline;
+            }
+            native_entries.push(entry);
+        }
         native_entries.extend(
             self.owned_functions
                 .iter()
@@ -637,6 +653,7 @@ impl SapiConfig {
             .map(|path| Box::leak(path.into_boxed_c_str()) as &'static CStr);
 
         let native_functions = Box::leak(native_entries.into_boxed_slice());
+        let raw_functions = Box::leak(raw_functions.into_boxed_slice());
         // PHP reads each closure's address from a reserved slot on every call.
         let owned_functions = Box::leak(
             self.owned_functions
@@ -666,9 +683,22 @@ impl SapiConfig {
             automatic_trace_sessions: self.automatic_trace_sessions,
             automatic_trace_node_limit: self.automatic_trace_node_limit,
             native_functions,
+            raw_functions,
             owned_functions,
             owned_classes,
         })
+    }
+}
+
+impl ResolvedConfig {
+    /// Raw and owned natives find their handlers through one reserved slot.
+    pub(crate) fn wants_native_slot(&self) -> bool {
+        !self.raw_functions.is_empty()
+            || !super::native::raw_methods().is_empty()
+            || !self
+                .owned_functions
+                .is_empty()
+            || !self.owned_classes.is_empty()
     }
 }
 
@@ -741,6 +771,8 @@ pub(crate) struct ResolvedConfig {
     pub automatic_trace_sessions: bool,
     pub automatic_trace_node_limit: NonZeroU32,
     pub native_functions: &'static [zend_function_entry],
+    /// Each raw native's name and the Rust handler its trampoline calls.
+    pub raw_functions: &'static [(&'static CStr, NativeHandler)],
     pub owned_functions: &'static [OwnedFunction],
     pub owned_classes: &'static [OwnedClass],
 }

@@ -2,7 +2,24 @@
 
 ## [Unreleased]
 
+### Changed
+
+- A raw native (`native::Function`), a function or a `native::Class` static
+  method, registers behind a C trampoline that finds its handler in one of
+  PHP's reserved function slots, the slot owned natives use, so raw natives
+  now take that slot; `SapiError::NativeSlotUnavailable` covers both.
+  `native::invoke` and `native::invoke_throwing` return after a fatal error
+  instead of re-raising it, and the trampoline re-raises it once the handler
+  returns, so they no longer have to be the handler's tail. Once a fatal error
+  has ended the script they run nothing and return the new
+  `NativeError::ScriptEnded`.
+
 ### Fixed
+
+- A fatal error under a raw native no longer aborts the process on Windows
+  ("panic in a function that cannot unwind"): PHP's `longjmp` no longer crosses
+  the handler's Rust frame, which MSVC unwinds. On every platform the
+  handler's locals now drop.
 
 - The build finds managed PHP builds under the home directory
   `std::env::home_dir` reports, the one the `ripht` command uses: on Windows

@@ -202,7 +202,7 @@ void ripht_owned_dispatch(const void *closure, zend_execute_data *execute_data, 
 
 /* The `zif_handler` of every owned native: a load of `EX(func)` and one of the
  * slot, then Rust, then the bailout a throw latched while Rust ran. The index
- * is -1 only when no owned native is configured or startup refused them, so a
+ * is -1 only when no raw or owned native is configured or startup refused them, so a
  * registered owned native never takes either guard's false branch. */
 ZEND_NAMED_FUNCTION(ripht_owned_trampoline) {
     const void *closure = NULL;
@@ -222,6 +222,34 @@ zif_handler ripht_owned_trampoline_handler(void) {
     return ripht_owned_trampoline;
 }
 
+/* A raw native's Rust handler (`native::Handler`), stored in the slot. */
+typedef void (*ripht_raw_handler)(zend_execute_data *execute_data, zval *return_value);
+
+/* The `zif_handler` of every raw native: the Rust handler from the slot, then
+ * the bailout a fatal error latched while it ran. Re-raising here, after the
+ * handler returned, keeps PHP's `longjmp` off every Rust frame: on MSVC a
+ * `longjmp` unwinds the frames it crosses. */
+ZEND_NAMED_FUNCTION(ripht_raw_trampoline) {
+    ripht_raw_handler handler = NULL;
+
+    if (execute_data != NULL && ripht_native_slot >= 0) {
+        handler = (ripht_raw_handler) execute_data->func->internal_function.reserved[ripht_native_slot];
+    }
+
+    if (handler == NULL) {
+        zend_throw_error(NULL, "Native function %s is not bound",
+            execute_data != NULL ? ZSTR_VAL(execute_data->func->common.function_name) : "");
+        return;
+    }
+
+    handler(execute_data, return_value);
+    ripht_bailout_resume();
+}
+
+zif_handler ripht_raw_trampoline_handler(void) {
+    return ripht_raw_trampoline;
+}
+
 /* Writes `closure` into the slot of the function named `name` (`len` bytes,
  * ASCII case-insensitive), a method of the class `class_name` when that is not
  * NULL. Returns 1 when written, 0 when PHP has no such function or class
@@ -236,8 +264,9 @@ zif_handler ripht_owned_trampoline_handler(void) {
  * (Zend/zend_API.c). `CG(function_table)` holds pointers to the persistent
  * `zend_internal_function`s themselves, and no later startup step copies
  * them. */
-int ripht_bind_owned_function(
-    const char *class_name, size_t class_len, const char *name, size_t len, void *closure
+static int ripht_bind_slot(
+    const char *class_name, size_t class_len, const char *name, size_t len,
+    zif_handler trampoline, void *value
 ) {
     if (ripht_native_slot < 0) {
         return -1;
@@ -261,13 +290,26 @@ int ripht_bind_owned_function(
     }
 
     if (function->type != ZEND_INTERNAL_FUNCTION
-        || function->internal_function.handler != ripht_owned_trampoline) {
+        || function->internal_function.handler != trampoline) {
         return -1;
     }
 
-    function->internal_function.reserved[ripht_native_slot] = closure;
+    function->internal_function.reserved[ripht_native_slot] = value;
 
     return 1;
+}
+
+int ripht_bind_owned_function(
+    const char *class_name, size_t class_len, const char *name, size_t len, void *closure
+) {
+    return ripht_bind_slot(class_name, class_len, name, len, ripht_owned_trampoline, closure);
+}
+
+/* As `ripht_bind_owned_function`, for a raw native's Rust handler. */
+int ripht_bind_raw_function(
+    const char *class_name, size_t class_len, const char *name, size_t len, ripht_raw_handler handler
+) {
+    return ripht_bind_slot(class_name, class_len, name, len, ripht_raw_trampoline, (void *) handler);
 }
 
 /* Rust's binder (`src/sapi/native/owned.rs`): calls

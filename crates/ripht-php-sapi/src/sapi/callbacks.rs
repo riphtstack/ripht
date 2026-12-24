@@ -96,7 +96,7 @@ unsafe fn contain_panic<T>(
 /// keeps running: `fastcgi_finish_request()` from Rust.
 pub(super) fn finish_current_request() -> bool {
     // SAFETY: the output and header calls run in C, which latches a fatal
-    // error for the native's tail to re-raise.
+    // error for the native's C trampoline to re-raise.
     ripht_sapi_finish_request_begin() != 0
         && unsafe { ffi::ripht_sapi_finish_output() }
         && ripht_sapi_finish_request_end() != 0

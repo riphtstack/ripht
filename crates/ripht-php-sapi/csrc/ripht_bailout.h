@@ -8,7 +8,7 @@
  * the engine claim among them, so Rust never calls into code that can run user
  * PHP. Such a call either happens in C, above Rust, or is caught in C and
  * latched here; Rust then returns normally and the nearest C frame above it,
- * or a Rust frame with nothing left to drop, re-raises the bailout.
+ * a native's trampoline or the C caller, re-raises the bailout.
  *
  * One latch serves the process: the engine runs one request at a time. */
 

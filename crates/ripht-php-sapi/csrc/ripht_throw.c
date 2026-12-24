@@ -387,7 +387,7 @@ static int ripht_throw_named_unguarded(
 /* `ripht_throw_named_unguarded` with the constructor's fatal errors caught.
  * The constructor, the property defaults, and the destructors of what a
  * failed object held are user PHP; a fatal among them is latched and the
- * native re-raises it once Rust has returned. */
+ * native's trampoline re-raises it once Rust has returned. */
 int ripht_throw_named(
     const char *class_name,
     size_t class_len,

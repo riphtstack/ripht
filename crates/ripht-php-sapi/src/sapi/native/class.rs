@@ -24,7 +24,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::OnceLock;
 
 use super::{
-    Call, Function, OwnedFunction, PhpException, PhpResult, ffi,
+    Call, Function, Handler, OwnedFunction, PhpException, PhpResult, ffi,
     is_php_identifier, php_name_problem, zend_function_entry,
 };
 use crate::SapiError;
@@ -380,19 +380,21 @@ struct RawClass {
 
 struct RawClasses(Vec<RawClass>);
 
-// SAFETY: every pointer refers to `'static` data: what the host handed over
-// (`Class::name` and `Class::methods`), an owned class's `'static` name, or the
-// method table `OwnedClass::raw` leaked, and nothing writes through them; the
-// vector itself is never mutated after it is stored.
+// SAFETY: every pointer refers to `'static` data: the host's `Class::name`,
+// the copy of `Class::methods` `configure_classes` leaked, an owned class's
+// `'static` name, or the method table `OwnedClass::raw` leaked;
+// nothing writes through them, and the vector is never mutated once stored.
 unsafe impl Send for RawClasses {}
 // SAFETY: as above: the pointers are `'static` and nothing writes through them.
 unsafe impl Sync for RawClasses {}
 
-/// The classes [`configure_classes`] took. It mirrors PHP's one module startup
+/// The classes [`configure_classes`] took, with the raw methods startup binds
+/// behind the trampoline. It mirrors PHP's one module startup
 /// per process: [`configure_classes`] takes no handle to hold them, and MINIT's
 /// C entry `ripht_pending_classes(size_t *)` (`csrc/ripht_module.c`) takes no
 /// context.
-static PENDING_CLASSES: OnceLock<RawClasses> = OnceLock::new();
+static PENDING_CLASSES: OnceLock<(RawClasses, Vec<RawMethod>)> =
+    OnceLock::new();
 
 /// The classes MINIT registers: [`PENDING_CLASSES`], then the owned classes of
 /// the resolved configuration. Built on MINIT's first read; it mirrors PHP's
@@ -403,7 +405,7 @@ fn minit_classes() -> &'static [RawClass] {
     let classes = MINIT_CLASSES.get_or_init(|| {
         let configured = PENDING_CLASSES
             .get()
-            .map_or(&[][..], |raw| raw.0.as_slice());
+            .map_or(&[][..], |(raw, _)| raw.0.as_slice());
         let owned = crate::sapi::RESOLVED_CONFIG
             .get()
             .map_or(&[][..], |resolved| resolved.owned_classes);
@@ -455,22 +457,61 @@ pub fn configure_classes(classes: &'static [Class]) -> Result<(), SapiError> {
         return Err(SapiError::AlreadyInitialized);
     }
 
+    // SAFETY: returns the address of a C function; no state is read.
+    let trampoline = unsafe { ffi::ripht_raw_trampoline_handler() };
+    let mut methods = Vec::new();
     let raw = classes
         .iter()
-        .map(|class| RawClass {
-            name: class.name.as_ptr(),
-            name_len: class.name.to_bytes().len(),
-            methods: class
+        .map(|class| {
+            // Each method registers behind the raw trampoline, which re-raises a
+            // fatal error once the Rust handler has returned.
+            let table: Vec<zend_function_entry> = class
                 .methods
-                .as_ptr()
-                .cast::<zend_function_entry>(),
-            instantiable: 0,
+                .iter()
+                .map(|method| {
+                    let mut entry = method.entry;
+                    if let Some(handler) = entry.handler {
+                        // SAFETY: `validate` checked that every method before
+                        // the terminator has a name, which
+                        // `static_method_unchecked` requires to be a
+                        // process-lifetime nul-terminated string.
+                        let name = unsafe { CStr::from_ptr(entry.fname) };
+                        methods.push(RawMethod {
+                            class: class.name,
+                            name,
+                            handler,
+                        });
+                        entry.handler = trampoline;
+                    }
+                    entry
+                })
+                .collect();
+            RawClass {
+                name: class.name.as_ptr(),
+                name_len: class.name.to_bytes().len(),
+                methods: Box::leak(table.into_boxed_slice()).as_ptr(),
+                instantiable: 0,
+            }
         })
         .collect();
 
     PENDING_CLASSES
-        .set(RawClasses(raw))
+        .set((RawClasses(raw), methods))
         .map_err(|_| SapiError::AlreadyConfigured)
+}
+
+/// One static method of a [`Class`] and the Rust handler its trampoline calls.
+pub(crate) struct RawMethod {
+    pub class: &'static CStr,
+    pub name: &'static CStr,
+    pub handler: Handler,
+}
+
+/// The raw class methods whose handlers startup binds.
+pub(crate) fn raw_methods() -> &'static [RawMethod] {
+    PENDING_CLASSES
+        .get()
+        .map_or(&[], |(_, methods)| methods.as_slice())
 }
 
 fn validate(classes: &[Class]) -> Result<(), SapiError> {

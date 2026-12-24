@@ -21,7 +21,7 @@ use std::sync::Arc;
 
 use super::{
     ArgInfo, Call, Function, NativeResult, OwnedClass, PhpException, PhpResult,
-    PhpValue, ReturnValue, ffi, invoke_throwing_latching, invoke_with_fallback,
+    PhpValue, ReturnValue, ffi, invoke_throwing, invoke_with_fallback,
 };
 use crate::SapiError;
 use crate::sapi::forget_panic_or_else;
@@ -295,11 +295,9 @@ impl OwnedFunction {
 ///
 /// [`configure`](super::configure) with `owned` added after `functions`. The
 /// name rules and the startup collision check described there cover both.
-/// Startup also takes one of PHP's reserved function slots
-/// (`zend_get_resource_handle`) for the owned functions, after the
-/// [`configure_startup`](super::configure_startup) hook has run; when none is
-/// left it fails with [`SapiError::NativeSlotUnavailable`] and the engine is
-/// shut down again. An empty `owned` takes no slot.
+/// Startup takes one of PHP's reserved function slots
+/// (`zend_get_resource_handle`) for these natives, as [`configure`](super::configure)
+/// describes.
 ///
 /// # Errors
 ///
@@ -337,18 +335,13 @@ pub fn configure_owned_classes(
     )
 }
 
-/// Refuses startup when owned functions or classes are configured but MINIT
-/// found no reserved slot for them.
+/// Refuses startup when raw or owned natives are configured but MINIT found no
+/// reserved slot for them.
 ///
 /// # Safety
 ///
 /// PHP module startup must have returned.
-pub(crate) unsafe fn require_slot(
-    owned: &[OwnedFunction],
-    classes: &[OwnedClass],
-) -> Result<(), SapiError> {
-    let wanted = !owned.is_empty() || !classes.is_empty();
-
+pub(crate) unsafe fn require_slot(wanted: bool) -> Result<(), SapiError> {
     // SAFETY: reads a C static MINIT wrote; module startup has returned.
     if wanted && unsafe { ffi::ripht_native_slot_index() } < 0 {
         return Err(SapiError::NativeSlotUnavailable);
@@ -357,7 +350,8 @@ pub(crate) unsafe fn require_slot(
     Ok(())
 }
 
-/// Writes each owned function's closure into its reserved slot.
+/// Writes each owned function's closure, and each raw native's handler, into its
+/// reserved slot.
 ///
 /// `csrc/ripht_module.c` calls this from the `zend_post_startup_cb` it chains
 /// in MINIT, once a slot was taken. That runs inside `php_module_startup`
@@ -423,6 +417,32 @@ fn bind_owned_natives() {
             );
         }
     }
+
+    let raw_functions = resolved
+        .raw_functions
+        .iter()
+        .map(|(name, handler)| (None, *name, *handler));
+    let raw_methods = super::raw_methods()
+        .iter()
+        .map(|method| (Some(method.class), method.name, method.handler));
+
+    for (class, name, handler) in raw_functions.chain(raw_methods) {
+        let (class_name, class_len) = class
+            .map_or((std::ptr::null(), 0), |class| {
+                (class.as_ptr(), class.to_bytes().len())
+            });
+
+        // SAFETY: as above; `handler` is a function pointer.
+        unsafe {
+            ffi::ripht_bind_raw_function(
+                class_name,
+                class_len,
+                name.as_ptr(),
+                name.to_bytes().len(),
+                handler,
+            );
+        }
+    }
 }
 
 /// Called by `ripht_owned_trampoline` with the closure from the active
@@ -458,7 +478,7 @@ unsafe extern "C" fn ripht_owned_dispatch(
         Some(Closure::Throwing(respond)) => {
             // SAFETY: as above.
             let _ = unsafe {
-                invoke_throwing_latching(execute_data, return_value, |call| {
+                invoke_throwing(execute_data, return_value, |call| {
                     respond(call)
                 })
             };
@@ -466,7 +486,7 @@ unsafe extern "C" fn ripht_owned_dispatch(
         None => {
             // SAFETY: as above; the handler reads neither pointer.
             let _ = unsafe {
-                invoke_throwing_latching(execute_data, return_value, |_| {
+                invoke_throwing(execute_data, return_value, |_| {
                     Err(PhpException::error(
                         "native function has no bound handler",
                     ))

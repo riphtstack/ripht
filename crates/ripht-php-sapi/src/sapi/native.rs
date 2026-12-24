@@ -25,11 +25,12 @@ mod name;
 mod owned;
 mod startup;
 
+pub(crate) use class::raw_methods;
 pub(super) use class::refused_class;
 pub use class::{Class, OwnedClass, class_name_problem, configure_classes};
 pub use exception::{PhpException, PhpResult};
 pub use name::{is_php_identifier, php_name_problem};
-pub(super) use owned::require_slot as require_owned_slot;
+pub(super) use owned::require_slot as require_native_slot;
 pub use owned::{OwnedFunction, configure_owned, configure_owned_classes};
 pub use startup::{class_declared, configure_startup};
 
@@ -130,6 +131,9 @@ pub enum NativeError {
     /// The PHP engine could not grant callback-scoped access.
     #[error("PHP engine is unavailable to the active native callback")]
     EngineUnavailable,
+    /// A fatal error already ended the script; the call ran nothing.
+    #[error("a fatal error already ended the script")]
+    ScriptEnded,
 }
 
 /// A PHP array key: integer index or (byte) string.
@@ -372,6 +376,12 @@ pub struct Function {
 /// PHP and its extensions register are known only after startup, which is why
 /// the second step exists.
 ///
+/// Each function registers behind a C trampoline that finds its handler in one
+/// of PHP's reserved function slots (`zend_get_resource_handle`), taken after
+/// the [`configure_startup`] hook has run. When none is left, startup fails with
+/// [`SapiError::NativeSlotUnavailable`](crate::SapiError::NativeSlotUnavailable)
+/// and the engine is shut down again. An empty table takes no slot.
+///
 /// # Errors
 ///
 /// Returns [`SapiError::AlreadyInitialized`](crate::SapiError::AlreadyInitialized)
@@ -414,7 +424,8 @@ impl Function {
     ///
     /// `fname` must point to a process-lifetime nul-terminated string.
     /// `arg_info` must point to process-lifetime Zend-compatible arginfo.
-    /// `handler` must obey PHP's `zif_handler` calling convention.
+    /// `handler` is called through Ripht's C trampoline with the call frame and
+    /// return slot PHP supplied, under the C calling convention its type names.
     pub const unsafe fn new_unchecked(
         fname: *const c_char,
         handler: Handler,
@@ -911,11 +922,11 @@ impl<'frame> Call<'frame> {
     ) -> NativeResult<()> {
         debug_assert!(super::current_thread_holds_engine());
 
-        // A fatal error ended the script; the bailout re-raised at the
-        // native's tail leaves nothing to write.
+        // A fatal error ended the script, and the C trampoline re-raises it
+        // once the handler returns; there is nothing to write.
         // SAFETY: reads the latch the guarded C calls set.
         if unsafe { ffi::ripht_bailout_latched() } {
-            return response.map(drop);
+            return Err(NativeError::ScriptEnded);
         }
 
         let response = match response {
@@ -1358,18 +1369,16 @@ unsafe fn set_value(
 ///
 /// A fatal error PHP raises under the call, from the output handlers
 /// [`Call::finish_current_request`] runs, ends the script, as does a write
-/// those output buffers make after a web client has gone: once `respond` and
-/// every guard have dropped, `invoke` re-raises it with `zend_bailout`, a
-/// `longjmp` that never returns here.
+/// those output buffers make after a web client has gone. `invoke` returns
+/// with it latched, and the C trampoline the function is registered behind
+/// re-raises it once the handler returns, so no `longjmp` crosses a Rust frame.
+/// Once a fatal error is latched, `invoke` runs nothing and returns
+/// [`NativeError::ScriptEnded`].
 ///
 /// # Safety
 ///
 /// `execute_data` and `return_value` must be the pointers PHP supplied to the
 /// active invocation. Neither pointer may be retained by `respond`.
-///
-/// The call must be the handler's tail, with nothing left to drop in the
-/// handler's frame: a re-raised fatal error crosses that frame without running
-/// its destructors.
 ///
 /// ```compile_fail
 /// use std::ffi::c_void;
@@ -1401,26 +1410,9 @@ where
     F: for<'frame> FnOnce(&'frame Call<'frame>) -> NativeResult<PhpValue>,
 {
     // SAFETY: forwarded from this function's caller.
-    let outcome = unsafe {
+    unsafe {
         invoke_with_fallback(execute_data, return_value, &fallback, respond)
-    };
-    drop(fallback);
-    resume_bailout(outcome)
-}
-
-/// Returns `outcome`, or re-raises a fatal error latched during the call after
-/// dropping it. The caller's frame must hold nothing else to drop.
-fn resume_bailout<T>(outcome: T) -> T {
-    // SAFETY: reads the latch the guarded C calls set.
-    if unsafe { ffi::ripht_bailout_latched() } {
-        drop(outcome);
-        // SAFETY: the bailout's target is a `zend_try` in a C frame above this
-        // native; every guard of the call has dropped, and the callers' frames
-        // are in tail position.
-        unsafe { ffi::ripht_bailout_resume() };
-        unreachable!("a latched bailout does not return");
     }
-    outcome
 }
 
 /// [`invoke`] with the fallback borrowed, so an owned native keeps one value
@@ -1429,7 +1421,7 @@ fn resume_bailout<T>(outcome: T) -> T {
 ///
 /// # Safety
 ///
-/// As [`invoke`], without the tail requirement.
+/// As [`invoke`].
 unsafe fn invoke_with_fallback<F>(
     execute_data: *mut c_void,
     return_value: *mut ReturnValue,
@@ -1439,6 +1431,11 @@ unsafe fn invoke_with_fallback<F>(
 where
     F: for<'frame> FnOnce(&'frame Call<'frame>) -> NativeResult<PhpValue>,
 {
+    // SAFETY: reads the latch the guarded C calls set.
+    if unsafe { ffi::ripht_bailout_latched() } {
+        return Err(NativeError::ScriptEnded);
+    }
+
     forget_panic_or_else(
         catch_unwind(AssertUnwindSafe(|| {
             if return_value.is_null() {
@@ -1493,9 +1490,9 @@ where
 /// An exception already pending becomes the new one's `previous`, except the
 /// exit `exit()` throws while it unwinds the request, which nothing replaces.
 ///
-/// A fatal error the named class's constructor raises ends the script: once
-/// `respond` and every guard have dropped, `invoke_throwing` re-raises it with
-/// `zend_bailout`, a `longjmp` that never returns here.
+/// A fatal error the named class's constructor raises ends the script: it is
+/// latched, and the C trampoline re-raises it once the handler returns, as for
+/// [`invoke`].
 ///
 /// Returns the exception for diagnostics. [`PhpException::raised`] is `false`
 /// when nothing was thrown: the engine refused the callback, PHP supplied no
@@ -1507,8 +1504,6 @@ where
 ///
 /// `execute_data` and `return_value` must be the pointers PHP supplied to the
 /// active invocation. Neither pointer may be retained by `respond`.
-///
-/// The call must be the handler's tail, as for [`invoke`].
 ///
 /// ```compile_fail
 /// use std::ffi::c_void;
@@ -1533,27 +1528,11 @@ pub unsafe fn invoke_throwing<F>(
 where
     F: for<'frame> FnOnce(&'frame Call<'frame>) -> PhpResult<PhpValue>,
 {
-    // SAFETY: forwarded from this function's caller.
-    let outcome = unsafe {
-        invoke_throwing_latching(execute_data, return_value, respond)
-    };
-    resume_bailout(outcome)
-}
+    // SAFETY: reads the latch the guarded C calls set.
+    if unsafe { ffi::ripht_bailout_latched() } {
+        return Err(NativeError::ScriptEnded.into());
+    }
 
-/// [`invoke_throwing`] with a fatal error left latched for the C trampoline to
-/// re-raise.
-///
-/// # Safety
-///
-/// As [`invoke_throwing`], without the tail requirement.
-pub(super) unsafe fn invoke_throwing_latching<F>(
-    execute_data: *mut c_void,
-    return_value: *mut ReturnValue,
-    respond: F,
-) -> PhpResult<()>
-where
-    F: for<'frame> FnOnce(&'frame Call<'frame>) -> PhpResult<PhpValue>,
-{
     forget_panic_or_else(
         catch_unwind(AssertUnwindSafe(|| {
             if return_value.is_null() {

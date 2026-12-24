@@ -776,6 +776,23 @@ unsafe extern "C" {
         closure: *const c_void,
     ) -> c_int;
 
+    /// The `zif_handler` every raw native registers with: it calls the Rust
+    /// handler in the function's reserved slot, then re-raises a fatal error
+    /// the handler latched.
+    pub fn ripht_raw_trampoline_handler() -> zif_handler;
+
+    /// Writes `handler` into the reserved slot of the raw native named `name`
+    /// (`len` bytes, ASCII case-insensitive), a static method of the class
+    /// `class_name` when that is not null, with the answers of
+    /// [`ripht_bind_owned_function`].
+    pub fn ripht_bind_raw_function(
+        class_name: *const c_char,
+        class_len: usize,
+        name: *const c_char,
+        len: usize,
+        handler: crate::sapi::native::Handler,
+    ) -> c_int;
+
     /// The state slot of `$this` in the call `execute_data`, or null when
     /// `$this` is not an object of an instantiable owned class. The slot lives
     /// as long as the object, which the call frame holds.
@@ -1036,10 +1053,6 @@ unsafe extern "C" {
     /// re-raised (`csrc/ripht_bailout.h`).
     pub fn ripht_bailout_latched() -> bool;
     pub fn ripht_bailout_clear();
-    /// Re-raises a latched fatal error with `zend_bailout`, a longjmp to the
-    /// nearest `zend_try`; returns when none is latched. Every Rust frame it
-    /// crosses must have nothing left to drop.
-    pub fn ripht_bailout_resume();
     /// `php_register_variable_safe` with a fatal error latched, not raised.
     pub fn ripht_sapi_register_variable(
         name: *const c_char,
