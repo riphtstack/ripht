@@ -217,6 +217,7 @@ impl ProcessBlock {
         }
     }
 
+    #[cfg(all(test, unix))]
     fn drain(semaphore: &Semaphore) {
         while let Ok(permit) = semaphore.try_acquire() {
             permit.forget();
@@ -324,17 +325,17 @@ impl ProcessFaults {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[derive(Clone, Default)]
 pub(crate) struct ProcessFaultControl(ProcessFaults);
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) struct ProcessKillBlockGuard {
     block: Arc<ProcessBlock>,
     released: bool,
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 impl ProcessKillBlockGuard {
     pub(crate) async fn wait_until_blocked(&self) {
         if let Ok(permit) = self.block.entered.acquire().await {
@@ -356,14 +357,14 @@ impl ProcessKillBlockGuard {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 impl Drop for ProcessKillBlockGuard {
     fn drop(&mut self) {
         self.release_once();
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 impl ProcessFaultControl {
     pub(crate) fn block_next_kill(&self) -> ProcessKillBlockGuard {
         ProcessBlock::drain(&self.0.kill_block.entered);
@@ -599,7 +600,7 @@ impl WorkerCommand {
         &self.extension_fingerprint
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn with_process_failures(self, try_wait: usize, kill: usize, wait: usize) -> Self {
         self.process_faults
             .try_wait
@@ -673,7 +674,7 @@ impl WorkerCommand {
         process
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn with_process_fault_control(mut self, control: &ProcessFaultControl) -> Self {
         self.process_faults = control.0.clone();
         self
@@ -921,7 +922,7 @@ impl WorkerTraceConfigurator {
         Ok(())
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) async fn pending_generation(&self) -> Option<u64> {
         *self.pending_generation.lock().await
     }
@@ -1057,7 +1058,7 @@ impl WorkerInputWriter {
             .map_err(|_| RuntimeError::InputWriterClosed)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     async fn pause(&self) -> Result<(oneshot::Receiver<()>, oneshot::Sender<()>), RuntimeError> {
         let (entered, entered_rx) = oneshot::channel();
         let (release, release_rx) = oneshot::channel();
@@ -1101,7 +1102,7 @@ enum WorkerInputCommand {
         result: oneshot::Sender<Result<(), RuntimeError>>,
     },
     Close(oneshot::Sender<()>),
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     Pause {
         entered: oneshot::Sender<()>,
         release: oneshot::Receiver<()>,
@@ -1184,7 +1185,7 @@ async fn run_worker_input<W: AsyncWrite + Unpin>(
                 let _ = result.send(());
                 return;
             }
-            #[cfg(test)]
+            #[cfg(all(test, unix))]
             WorkerInputCommand::Pause { entered, release } => {
                 let _ = entered.send(());
                 let _ = release.await;
@@ -1283,7 +1284,7 @@ impl FailedSpawnChild {
 }
 
 impl ChildWorker {
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn from_test_child(
         mut child: Child,
         slot_id: u32,

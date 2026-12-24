@@ -3,25 +3,25 @@ use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::{Mutex, mpsc, oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 
 use super::{
     ControlCommand, FailureLedger, FailureSubject, OperationAllocator, OperationId,
     RETAINED_RETRY_DELAY, Rolls, ShutdownScope, SlotEventContext, SpawnIntent, StopIntent,
-    StopRecord, Supervisor, SupervisorRuntime, cleanup_bootstrap_children,
-    finalize_shutdown_lifecycle, flush_pending_spawns, handle_slot_event, host_status,
-    publish_status_if_changed, publish_terminal_shutdown, send_stop, test_snapshot_origin,
+    StopRecord, SupervisorRuntime, finalize_shutdown_lifecycle, flush_pending_spawns,
+    handle_slot_event, host_status, publish_status_if_changed, publish_terminal_shutdown,
+    send_stop, test_snapshot_origin,
 };
 use crate::access::ObserverLease;
-use crate::host::slot::{OwnedChild, SlotCommand, SlotEvent, run_slot};
+use crate::host::slot::{SlotCommand, SlotEvent};
 use crate::host::{
     AdmissionCapacity, AdmissionCommand, BackgroundFailures, HostRequestPort, MaintenanceWake,
-    ShutdownCompletion, ShutdownOutcome, TraceConfiguration, TraceSelection, Work,
+    ShutdownCompletion, ShutdownOutcome, Work,
 };
 use crate::host_call::HostCalls;
 use crate::pool::FailedSpawnOwnership;
-use crate::runtime::{ChildWorker, RuntimeError, WorkerCommand};
+use crate::runtime::RuntimeError;
 use crate::status::HostSnapshotPublication;
 use crate::stream::StreamHub;
 use crate::traced_slots::TracedSlots;
@@ -31,6 +31,14 @@ use crate::{
     WorkerMemoryPolicy, WorkerPool, WorkerState, fact_channel,
 };
 use ripht_php_protocol::{HostDecision, HostRefusal, WorkerIdentity};
+#[cfg(unix)]
+use {
+    super::{Supervisor, cleanup_bootstrap_children},
+    crate::host::slot::{OwnedChild, run_slot},
+    crate::host::{TraceConfiguration, TraceSelection},
+    crate::runtime::{ChildWorker, WorkerCommand},
+    tokio::sync::Mutex,
+};
 
 struct FakeMemoryProbe(Vec<super::WorkerMemoryObservation>);
 
@@ -49,6 +57,7 @@ fn test_streams() -> StreamHub {
     StreamHub::new(MaintenanceWake::channel().0)
 }
 
+#[cfg(all(test, unix))]
 fn published_phase(status: &watch::Receiver<HostSnapshotPublication>) -> Option<ShutdownPhase> {
     match &*status.borrow() {
         HostSnapshotPublication::Snapshot(snapshot) => Some(snapshot.phase()),

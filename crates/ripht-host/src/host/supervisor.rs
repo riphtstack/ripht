@@ -318,6 +318,8 @@ pub(super) struct Rolls {
     active: Option<ActiveRoll>,
     /// The epoch being prepared and the task starting its templates.
     preparing: Option<(u64, tokio::task::AbortHandle)>,
+    /// Only Unix templates send on it; holding it keeps `prepared_rx` open.
+    #[cfg_attr(not(unix), expect(dead_code))]
     prepared_tx: mpsc::UnboundedSender<Prepared>,
     prepared_rx: mpsc::UnboundedReceiver<Prepared>,
 }

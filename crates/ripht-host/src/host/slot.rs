@@ -48,7 +48,7 @@ pub(super) enum SlotCommand<P> {
         deadline: watch::Receiver<tokio::time::Instant>,
         exit: WorkerExit,
     },
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     Panic,
 }
 
@@ -317,7 +317,7 @@ where
                 }
                 self.stop(operation, expected, deadline, exit, child).await
             }
-            #[cfg(test)]
+            #[cfg(all(test, unix))]
             SlotCommand::Panic => panic!("injected slot actor panic"),
         }
     }
