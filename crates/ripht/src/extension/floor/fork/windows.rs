@@ -3,7 +3,7 @@
 //! of taking that socket over.
 //!
 //! ```text
-//! parent  spawn lock
+//! parent  Ripht's spawn lock
 //!         -> socket, NUL, stdout, stderr marked inheritable
 //!         -> CreateProcessW  bInheritHandles, HANDLE_LIST = those four
 //!         -> the four marked non-inheritable again
@@ -17,8 +17,9 @@
 //! listed handles, so a handle another thread made inheritable never reaches it.
 //! Every listed handle must itself be inheritable while `CreateProcessW` runs, and
 //! a handle inheritable at that moment is visible to any list-less spawn running
-//! at the same time; the lock serializes this process's crossings, and the window
-//! closes as soon as `CreateProcessW` returns.
+//! at the same time; `ripht_host::process::lock_spawns` serializes every Ripht
+//! spawn that lists handles, and the window closes as soon as `CreateProcessW`
+//! returns.
 
 use std::ffi::{OsStr, OsString, c_void};
 use std::io::{self, Read};
@@ -28,7 +29,6 @@ use std::os::windows::io::{
     AsRawHandle, AsRawSocket, FromRawHandle, FromRawSocket, OwnedHandle, OwnedSocket, RawHandle,
 };
 use std::path::Path;
-use std::sync::Mutex;
 use std::time::Instant;
 
 use socket2::{SockRef, Type};
@@ -53,11 +53,6 @@ use windows_sys::Win32::System::Threading::{
 use super::{
     ChildBootError, Environment, FORK_CHILD_FD, PREAMBLE_TIMEOUT, Preamble, read_preamble,
 };
-
-/// Serializes this process's spawns, so a listed handle is inheritable for one
-/// `CreateProcessW` at a time.
-/// It mirrors the process's one handle table, which every spawn inherits from.
-static SPAWN: Mutex<()> = Mutex::new(());
 
 /// Spawns `program` with `args`, the parent's environment plus `env` and
 /// [`FORK_CHILD_FD`] naming `child_end`'s `SOCKET` value, and returns its pid and
@@ -110,9 +105,7 @@ pub(super) fn spawn(
     let mut information: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
 
     let created = {
-        let _serialized = SPAWN
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _serialized = ripht_host::process::lock_spawns();
 
         if let Err(error) = set_inheritable(&inherited) {
             clear_inheritable(&inherited);

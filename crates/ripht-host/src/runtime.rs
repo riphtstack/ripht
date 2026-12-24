@@ -8,7 +8,9 @@ use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsString;
 use std::num::{NonZeroU32, NonZeroU64};
 use std::path::PathBuf;
-use std::process::{ExitStatus, Stdio};
+use std::process::ExitStatus;
+#[cfg(unix)]
+use std::process::Stdio;
 use std::time::Duration;
 
 #[cfg(unix)]
@@ -25,6 +27,7 @@ use serde::de::DeserializeOwned;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::net::TcpStream;
+#[cfg(unix)]
 use tokio::process::{Child, Command};
 #[cfg(test)]
 use tokio::sync::Semaphore;
@@ -36,6 +39,8 @@ use crate::http::Connection;
 #[cfg(unix)]
 use crate::process::inheritance::ChildDescriptors;
 use crate::process::{ProcessSignal, ProcessTopology};
+#[cfg(windows)]
+use crate::windows_worker::{FramePipes, JobProcess, WorkerLaunch};
 use crate::worker::ResponseSequence;
 #[cfg(unix)]
 use crate::worker_template::{ForkedWorker, WorkerTemplate};
@@ -43,6 +48,8 @@ use crate::write_deadline::WriteDeadlineListener;
 use crate::{AdmissionError, ControlError, PoolBuildError, PoolError};
 #[cfg(unix)]
 use ripht_php_protocol::WORKER_APPLICATION_STDOUT_FD;
+#[cfg(windows)]
+use ripht_php_protocol::WORKER_CHANNEL_ENV;
 use ripht_php_protocol::{
     DEFAULT_FRAME_LIMIT, HOST_CALL_FRAME_LIMIT, HOST_REPLY_FRAME_LIMIT, HOST_REQUEST_FRAME_LIMIT,
     HostCallFailure, HostCallResult, HostDecision, HostRefusal, ProtocolError,
@@ -145,25 +152,6 @@ impl WorkerApplicationStdout {
     }
 }
 
-/// The application-stdout handoff needs descriptor inheritance across exec, so
-/// off Unix no value of this type exists and every spawn refuses.
-#[cfg(not(unix))]
-enum WorkerApplicationStdout {}
-
-#[cfg(not(unix))]
-impl WorkerApplicationStdout {
-    fn current() -> Result<Self, std::io::Error> {
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "worker application stdout handoff requires Unix descriptors",
-        ))
-    }
-
-    fn spawn(self, _command: &mut Command) -> Result<Child, std::io::Error> {
-        match self {}
-    }
-}
-
 #[cfg(unix)]
 fn install_worker_application_stdout(source: RawFd) -> Result<(), std::io::Error> {
     // SAFETY: `source` is a live duplicated descriptor owned by the parent at
@@ -225,46 +213,62 @@ impl ProcessBlock {
     }
 }
 
-/// A worker's process: a child the host executed, or one its template forked.
+/// A worker's process: a child the host executed, one its template forked, or
+/// on Windows one the host started in its own job object.
 enum WorkerProcess {
+    #[cfg(unix)]
     Exec(Child),
     #[cfg(unix)]
     Forked(ForkedWorker),
+    #[cfg(windows)]
+    Job(JobProcess),
 }
 
 impl WorkerProcess {
     fn id(&self) -> Option<u32> {
         match self {
+            #[cfg(unix)]
             Self::Exec(child) => child.id(),
             #[cfg(unix)]
             Self::Forked(worker) => Some(worker.id()),
+            #[cfg(windows)]
+            Self::Job(process) => Some(process.id()),
         }
     }
 
     fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
         match self {
+            #[cfg(unix)]
             Self::Exec(child) => child.try_wait(),
             #[cfg(unix)]
             Self::Forked(worker) => Ok(worker.try_wait()),
+            #[cfg(windows)]
+            Self::Job(process) => process.try_wait(),
         }
     }
 
     async fn kill(&mut self) -> std::io::Result<()> {
         match self {
+            #[cfg(unix)]
             Self::Exec(child) => child.kill().await,
             #[cfg(unix)]
             Self::Forked(worker) => {
                 worker.kill().await;
                 Ok(())
             }
+            #[cfg(windows)]
+            Self::Job(process) => process.kill(),
         }
     }
 
     async fn wait(&mut self) -> std::io::Result<ExitStatus> {
         match self {
+            #[cfg(unix)]
             Self::Exec(child) => child.wait().await,
             #[cfg(unix)]
             Self::Forked(worker) => Ok(worker.wait().await),
+            #[cfg(windows)]
+            Self::Job(process) => process.wait().await,
         }
     }
 }
@@ -653,6 +657,7 @@ impl WorkerCommand {
     }
 
     /// The process this command starts, before its standard streams are set.
+    #[cfg(unix)]
     pub(crate) fn process(&self) -> Command {
         let mut process = Command::new(&self.program);
         process
@@ -1386,6 +1391,18 @@ impl ChildWorker {
                 .await;
         }
 
+        #[cfg(unix)]
+        let launch = Self::launch_unix(command, payload)?;
+        #[cfg(windows)]
+        let launch = Self::launch_windows(command, payload).await?;
+
+        Self::handshake(command, slot_id, generation, launch, deadline, cancelled).await
+    }
+
+    /// Executes the worker with frames on its stdin and stdout, and the host's
+    /// stdout on the protocol's private application-stdout descriptor.
+    #[cfg(unix)]
+    fn launch_unix<T>(command: &WorkerCommand, payload: T) -> Result<Launch<T>, Box<SpawnFailure>> {
         let mut process = command.process();
         process.stdin(Stdio::piped()).stdout(Stdio::piped());
 
@@ -1418,14 +1435,49 @@ impl ChildWorker {
             }
         };
 
-        let launch = Launch {
+        Ok(Launch {
             child: WorkerProcess::Exec(child),
             stdin: Box::new(stdin),
             stdout: Box::new(stdout),
             init: Some(payload),
-        };
+        })
+    }
 
-        Self::handshake(command, slot_id, generation, launch, deadline, cancelled).await
+    /// Starts the worker in its own job object with frames on two named pipes,
+    /// named to it by [`WORKER_CHANNEL_ENV`]. Its stdout is the host's stdout.
+    #[cfg(windows)]
+    async fn launch_windows<T>(
+        command: &WorkerCommand,
+        payload: T,
+    ) -> Result<Launch<T>, Box<SpawnFailure>> {
+        let failure = |error: std::io::Error| SpawnFailure {
+            error: RuntimeError::from(error),
+            retained: None,
+        };
+        let pipes = FramePipes::create().await.map_err(failure)?;
+        let mut env = command.env.clone();
+        insert_environment(
+            &mut env,
+            OsString::from(WORKER_CHANNEL_ENV),
+            pipes.channel_value(),
+        );
+        let launch = WorkerLaunch {
+            program: &command.program,
+            args: &command.args,
+            env: &env,
+            current_dir: command.current_dir.as_deref(),
+        };
+        let child = JobProcess::spawn(&launch, &pipes.client_handles()).map_err(failure)?;
+        // The host's copies of the client ends close here, so a worker that
+        // exits ends both streams.
+        let (requests, responses) = pipes.into_host_ends();
+
+        Ok(Launch {
+            child: WorkerProcess::Job(child),
+            stdin: Box::new(requests),
+            stdout: Box::new(responses),
+            init: Some(payload),
+        })
     }
 
     /// Reads a started worker's handshake, writing its init frame first when
@@ -1536,9 +1588,12 @@ impl ChildWorker {
     /// executed worker.
     pub(crate) fn template_epoch(&self) -> Option<u64> {
         match &self.child {
+            #[cfg(unix)]
             WorkerProcess::Exec(_) => None,
             #[cfg(unix)]
             WorkerProcess::Forked(worker) => Some(worker.epoch()),
+            #[cfg(windows)]
+            WorkerProcess::Job(_) => None,
         }
     }
 

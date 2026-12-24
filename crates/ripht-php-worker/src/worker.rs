@@ -363,6 +363,9 @@ where
                 None => Ok(()),
             };
         }
+        #[cfg(windows)]
+        let (mut requests, responses) = take_frame_pipes().map_err(WorkerError::RequestStream)?;
+        #[cfg(unix)]
         let mut requests = request_stream().map_err(WorkerError::RequestStream)?;
         let init: WorkerInit<I> = read_frame(&mut requests)
             .map_err(WorkerError::Init)?
@@ -372,6 +375,9 @@ where
 
         let pid = NonZeroU32::new(std::process::id()).ok_or(WorkerError::ProcessIdentity)?;
         let identity = WorkerIdentity::new(init.slot_id, init.generation, pid);
+        #[cfg(windows)]
+        let mut output = SharedOutput::new(responses);
+        #[cfg(unix)]
         let mut output = SharedOutput::new(protocol_stream().map_err(WorkerError::ProtocolStream)?);
 
         // Everything that can fail happens before the ready frame. A worker
@@ -672,14 +678,6 @@ where
 /// spawns inherits a descriptor for the host's request pipe. The frames move to
 /// a close-on-exec duplicate that only the input thread reads, and descriptor 0
 /// becomes `/dev/null`, which is what a PHP request in a worker then sees.
-#[cfg(not(unix))]
-fn request_stream() -> io::Result<std::fs::File> {
-    Err(io::Error::other(
-        "separating request frames from application stdin needs descriptor \
-         duplication and replacement, which this platform does not provide",
-    ))
-}
-
 #[cfg(unix)]
 pub(crate) fn request_stream() -> io::Result<std::fs::File> {
     use std::os::fd::AsFd;
@@ -711,6 +709,114 @@ fn separate_input_stream(
     Ok(request_stream.into())
 }
 
+/// Takes over the request and response pipe client ends [`WORKER_CHANNEL_ENV`]
+/// names, which the host listed for this worker, and removes the variable.
+///
+/// Frames never touch a standard handle: stdin is the host's `NUL`, so a script
+/// reading `STDIN` sees no frames, and stdout is the host's stdout. Each handle
+/// must be a pipe's client end, the two must differ, and both are made
+/// non-inheritable before either is used, so no process a request starts
+/// receives them.
+#[cfg(windows)]
+fn take_frame_pipes() -> io::Result<(std::fs::File, std::fs::File)> {
+    use std::os::windows::io::FromRawHandle;
+
+    use ripht_php_protocol::WORKER_CHANNEL_ENV;
+    use windows_sys::Win32::Foundation::{HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation};
+    use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_PIPE, GetFileType};
+    use windows_sys::Win32::System::Pipes::{GetNamedPipeInfo, PIPE_SERVER_END};
+
+    let invalid = |reason: &str| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{WORKER_CHANNEL_ENV}: {reason}"),
+        )
+    };
+    let value = std::env::var(WORKER_CHANNEL_ENV).map_err(|_| invalid("not set"))?;
+    let handles: Vec<usize> = value
+        .split(',')
+        .map(|part| part.parse::<usize>().ok().filter(|&raw| raw != 0))
+        .collect::<Option<_>>()
+        .ok_or_else(|| invalid("expected two nonzero handle values"))?;
+    let [requests, responses] = handles[..] else {
+        return Err(invalid("expected two nonzero handle values"));
+    };
+    if requests == responses {
+        return Err(invalid("the request and response handles are the same"));
+    }
+
+    for raw in [requests, responses] {
+        let handle = raw as HANDLE;
+
+        // SAFETY: `GetFileType` only inspects the handle; an invalid one fails.
+        if unsafe { GetFileType(handle) } != FILE_TYPE_PIPE {
+            return Err(invalid("a named handle is not a pipe"));
+        }
+
+        let mut flags = 0_u32;
+
+        // SAFETY: `handle` is a pipe and `flags` a valid out pointer; the other
+        // out parameters may be null.
+        let read = unsafe {
+            GetNamedPipeInfo(
+                handle,
+                &raw mut flags,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+
+        if read == 0 || flags & PIPE_SERVER_END != 0 {
+            return Err(invalid("a named handle is not a pipe client end"));
+        }
+    }
+
+    for raw in [requests, responses] {
+        // SAFETY: the handle is open in this process; this only clears its
+        // inherit flag.
+        if unsafe { SetHandleInformation(raw as HANDLE, HANDLE_FLAG_INHERIT, 0) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+
+    remove_worker_channel_variable();
+
+    // SAFETY: the host transfers sole ownership of each listed client end to
+    // this worker, the two values differ, and each is taken once.
+    Ok(unsafe {
+        (
+            std::fs::File::from_raw_handle(requests as HANDLE),
+            std::fs::File::from_raw_handle(responses as HANDLE),
+        )
+    })
+}
+
+/// Removes [`WORKER_CHANNEL_ENV`] from the C runtime's environment, which PHP's
+/// `$_ENV` is built from, and from the process environment `getenv` and child
+/// processes read. The static C runtime Ripht links on Windows is the one PHP
+/// uses, and `_wputenv_s` with an empty value removes the variable from both.
+#[cfg(windows)]
+fn remove_worker_channel_variable() {
+    use std::os::windows::ffi::OsStrExt;
+
+    unsafe extern "C" {
+        fn _wputenv_s(name: *const u16, value: *const u16) -> i32;
+    }
+
+    let name: Vec<u16> = std::ffi::OsStr::new(ripht_php_protocol::WORKER_CHANNEL_ENV)
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    let empty = [0_u16];
+
+    // SAFETY: both arguments are NUL-terminated wide strings that outlive the
+    // call; the C runtime serializes its own environment updates.
+    unsafe {
+        _wputenv_s(name.as_ptr(), empty.as_ptr());
+    }
+}
+
 /// Reserves stdout for protocol frames and restores application stdout.
 ///
 /// PHP writes to stdout — `echo` before headers, an extension's `printf`, a
@@ -718,14 +824,6 @@ fn separate_input_stream(
 /// desynchronizes it permanently with no way to resynchronize. Duplicating the
 /// descriptor first means frames keep a private channel. The host-provided
 /// application descriptor then becomes fd 1 and is closed before PHP boots.
-#[cfg(not(unix))]
-fn protocol_stream() -> io::Result<std::fs::File> {
-    Err(io::Error::other(
-        "separating response frames from application stdout needs descriptor \
-         duplication and replacement, which this platform does not provide",
-    ))
-}
-
 #[cfg(unix)]
 fn protocol_stream() -> io::Result<std::fs::File> {
     use std::os::fd::AsFd;
@@ -1227,5 +1325,146 @@ mod tests {
         let writer = unsafe { std::fs::File::from_raw_fd(descriptors[1]) };
 
         (reader, writer)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn take_frame_pipes_takes_two_client_ends_and_removes_the_variable() {
+        use std::io::{Read, Write};
+        use std::os::windows::ffi::OsStrExt;
+        use std::os::windows::io::{AsRawHandle, FromRawHandle};
+
+        use ripht_php_protocol::WORKER_CHANNEL_ENV;
+        use windows_sys::Win32::Foundation::{
+            GENERIC_READ, GENERIC_WRITE, GetHandleInformation, HANDLE_FLAG_INHERIT,
+            INVALID_HANDLE_VALUE, SetHandleInformation,
+        };
+        use windows_sys::Win32::Storage::FileSystem::{
+            CreateFileW, OPEN_EXISTING, PIPE_ACCESS_INBOUND, PIPE_ACCESS_OUTBOUND,
+        };
+        use windows_sys::Win32::System::Pipes::{ConnectNamedPipe, CreateNamedPipeW};
+
+        let wide = |name: &str| -> Vec<u16> {
+            std::ffi::OsStr::new(name)
+                .encode_wide()
+                .chain(Some(0))
+                .collect()
+        };
+        // A connected pipe: the server end this test keeps and the client end a
+        // worker would inherit, marked inheritable as the handle list leaves it.
+        let pipe = |name: &str, server_access: u32, client_access: u32| {
+            let name = wide(&format!(
+                r"\\.\pipe\ripht-worker-test-{}-{name}",
+                std::process::id()
+            ));
+            // SAFETY: `name` is NUL-terminated; the call creates a new pipe.
+            let server = unsafe {
+                CreateNamedPipeW(
+                    name.as_ptr(),
+                    server_access,
+                    0,
+                    1,
+                    4096,
+                    4096,
+                    0,
+                    std::ptr::null(),
+                )
+            };
+            assert_ne!(server, INVALID_HANDLE_VALUE, "create pipe");
+            // SAFETY: as above; this opens the pipe's client end.
+            let client = unsafe {
+                CreateFileW(
+                    name.as_ptr(),
+                    client_access,
+                    0,
+                    std::ptr::null(),
+                    OPEN_EXISTING,
+                    0,
+                    std::ptr::null_mut(),
+                )
+            };
+            assert_ne!(client, INVALID_HANDLE_VALUE, "open client");
+            // SAFETY: both handles are open; a connected client makes this return at once.
+            unsafe {
+                ConnectNamedPipe(server, std::ptr::null_mut());
+                SetHandleInformation(client, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+            }
+            // SAFETY: `server` is open and owned here.
+            (unsafe { std::fs::File::from_raw_handle(server) }, client)
+        };
+        let (mut requests_server, requests_client) = pipe("in", PIPE_ACCESS_OUTBOUND, GENERIC_READ);
+        let (mut responses_server, responses_client) =
+            pipe("out", PIPE_ACCESS_INBOUND, GENERIC_WRITE);
+        let set_channel = |value: String| {
+            // SAFETY: sound while the suite runs one test at a time, as above.
+            unsafe { std::env::set_var(WORKER_CHANNEL_ENV, value) };
+        };
+
+        set_channel(format!(
+            "{},{}",
+            requests_server.as_raw_handle() as usize,
+            responses_client as usize
+        ));
+        assert!(take_frame_pipes().is_err(), "a server end is refused");
+        set_channel(format!(
+            "{},{}",
+            requests_client as usize, requests_client as usize
+        ));
+        assert!(
+            take_frame_pipes().is_err(),
+            "one handle named twice is refused"
+        );
+        set_channel("0,0".to_string());
+        assert!(take_frame_pipes().is_err(), "a zero handle is refused");
+
+        set_channel(format!(
+            "{},{}",
+            requests_client as usize, responses_client as usize
+        ));
+        let (mut requests, mut responses) = take_frame_pipes().expect("frame pipes");
+
+        assert!(
+            std::env::var_os(WORKER_CHANNEL_ENV).is_none(),
+            "removed from the process environment"
+        );
+        unsafe extern "C" {
+            fn _wgetenv(name: *const u16) -> *const u16;
+        }
+        let name = wide(WORKER_CHANNEL_ENV);
+        // SAFETY: `name` is NUL-terminated; this only reads the C runtime's environment.
+        assert!(
+            unsafe { _wgetenv(name.as_ptr()) }.is_null(),
+            "removed from the C runtime's environment"
+        );
+
+        for end in [&requests, &responses] {
+            let mut flags = 0_u32;
+            // SAFETY: the handle is open; `flags` is a valid out pointer.
+            assert_ne!(
+                unsafe { GetHandleInformation(end.as_raw_handle(), &raw mut flags) },
+                0
+            );
+            assert_eq!(
+                flags & HANDLE_FLAG_INHERIT,
+                0,
+                "taken ends are not inheritable"
+            );
+        }
+
+        requests_server
+            .write_all(b"frame")
+            .expect("host writes a request");
+        let mut request = [0_u8; 5];
+        requests.read_exact(&mut request).expect("worker reads it");
+        assert_eq!(&request, b"frame");
+        responses
+            .write_all(b"reply")
+            .expect("worker writes a response");
+        let mut response = [0_u8; 5];
+        responses_server
+            .read_exact(&mut response)
+            .expect("host reads it");
+        assert_eq!(&response, b"reply");
+        assert!(take_frame_pipes().is_err(), "an unset channel is refused");
     }
 }

@@ -168,6 +168,10 @@ pub const WORKER_TRACE_ENV: &str = "RIPHT_WORKER_FUNCTION_TRACING";
 pub const WORKER_TRACE_TOKEN: &str = "enabled";
 /// Private descriptor carrying application stdout into a worker.
 pub const WORKER_APPLICATION_STDOUT_FD: i32 = 3;
+/// Environment variable naming a Windows worker's frame pipes: the inherited
+/// client ends of its request pipe and its response pipe, as
+/// `<requests>,<responses>` handle values in decimal.
+pub const WORKER_CHANNEL_ENV: &str = "RIPHT_WORKER_CHANNEL";
 /// Private environment switch that starts a worker process as its pool's
 /// template; carries `1`.
 pub const WORKER_TEMPLATE_ENV: &str = "RIPHT_WORKER_TEMPLATE";

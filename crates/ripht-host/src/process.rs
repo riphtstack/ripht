@@ -33,6 +33,24 @@ pub use registry::{
 };
 pub use topology::{ProcessSignal, ProcessSignalError, ProcessTopology, ProcessTopologyError};
 
+/// Serializes this process's handle-list spawns.
+///
+/// A handle listed in `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` must be inheritable
+/// while `CreateProcessW` runs, and a spawn without a list that runs at that
+/// moment inherits it too. Every Ripht spawner that lists handles holds this
+/// guard from marking them inheritable until it clears them again.
+#[cfg(windows)]
+#[doc(hidden)]
+pub fn lock_spawns() -> std::sync::MutexGuard<'static, ()> {
+    // The lock mirrors the process's one handle table, which every spawn
+    // inherits from.
+    static SPAWNS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    SPAWNS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// One process-directed signal observed by a process-event waiter.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum ObservedSignal {

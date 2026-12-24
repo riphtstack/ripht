@@ -50,6 +50,20 @@ impl RuntimeAdapter<DynamicRequest> for TestAdapter {
     }
 }
 
+/// Reports whether a listener accepts at `address`. An open loopback listener
+/// accepts at once, so an attempt still pending after 250 ms counts as closed:
+/// Windows reports a refusal only after about 2 s of retries.
+async fn accepts_connections(address: std::net::SocketAddr) -> bool {
+    matches!(
+        tokio::time::timeout(
+            Duration::from_millis(250),
+            tokio::net::TcpStream::connect(address)
+        )
+        .await,
+        Ok(Ok(_))
+    )
+}
+
 fn command(marker: &Path) -> WorkerCommand {
     WorkerCommand::new(PathBuf::from(env!("CARGO_BIN_EXE_ripht-host-smoke")))
         .expect("absolute smoke command")
@@ -319,7 +333,7 @@ async fn control_stops_listener_and_reaps_workers() {
         .expect("shutdown request");
     tokio::time::timeout(Duration::from_secs(1), async {
         loop {
-            if tokio::net::TcpStream::connect(address).await.is_err() {
+            if !accepts_connections(address).await {
                 break;
             }
             tokio::task::yield_now().await;
@@ -373,7 +387,7 @@ async fn a_php_drain_request_stops_the_listener_and_reaps_the_workers() {
 
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            if tokio::net::TcpStream::connect(address).await.is_err() {
+            if !accepts_connections(address).await {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -788,7 +802,7 @@ fn dropping_server_outside_runtime_context_reaps_workers() {
     drop(server);
     runtime.block_on(async {
         wait_until_all_reaped(&marker).await;
-        assert!(tokio::net::TcpStream::connect(address).await.is_err());
+        assert!(!accepts_connections(address).await);
         assert_eq!(
             retained_control
                 .wait_stopped()

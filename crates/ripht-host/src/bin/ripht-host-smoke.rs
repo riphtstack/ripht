@@ -217,6 +217,39 @@ fn host_call_reply(
     }
 }
 
+/// The frame streams a host gives an executed worker: stdin and stdout on Unix,
+/// and on Windows the pipe client ends `WORKER_CHANNEL_ENV` names.
+#[cfg(unix)]
+fn frame_streams() -> std::io::Result<(Box<dyn Read>, Box<dyn Write>)> {
+    Ok((
+        Box::new(std::io::stdin().lock()),
+        Box::new(std::io::stdout().lock()),
+    ))
+}
+
+#[cfg(windows)]
+fn frame_streams() -> std::io::Result<(Box<dyn Read>, Box<dyn Write>)> {
+    use std::os::windows::io::FromRawHandle;
+
+    let value = std::env::var(ripht_php_protocol::WORKER_CHANNEL_ENV)
+        .map_err(|error| std::io::Error::other(error.to_string()))?;
+    let mut handles = value.split(',').map(|part| {
+        part.parse::<usize>()
+            .map_err(|error| std::io::Error::other(error.to_string()))
+    });
+    let mut take = || -> std::io::Result<std::fs::File> {
+        let raw = handles
+            .next()
+            .ok_or_else(|| std::io::Error::other("missing a frame pipe handle"))??;
+        // SAFETY: the host lists each client end for this worker alone.
+        Ok(unsafe { std::fs::File::from_raw_handle(raw as std::os::windows::io::RawHandle) })
+    };
+    let input = take()?;
+    let output = take()?;
+
+    Ok((Box::new(input), Box::new(output)))
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     if args.next().as_deref() != Some("--worker") {
@@ -244,7 +277,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     if mode == "truncated-ready" {
-        let mut output = std::io::stdout().lock();
+        let (_, mut output) = frame_streams()?;
         output.write_all(&16_u32.to_be_bytes())?;
         output.write_all(b"{")?;
         output.flush()?;
@@ -252,8 +285,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    let mut input = std::io::stdin().lock();
-    let mut output = std::io::stdout().lock();
+    let (mut input, mut output) = frame_streams()?;
     let init: WorkerInit<SmokeInit> = read_frame(&mut input)?.ok_or("missing init")?;
     let _application = init.payload.application;
     let pid = NonZeroU32::new(std::process::id()).ok_or("zero pid")?;

@@ -116,11 +116,7 @@ const KEPT: [(&str, &str, &str); 42] = [
         "PHP_ENDS",
         MIRRORS,
     ),
-    (
-        "ripht/src/extension/floor/fork/windows.rs",
-        "SPAWN",
-        MIRRORS,
-    ),
+    ("ripht-host/src/process.rs", "SPAWNS", MIRRORS),
     (
         "ripht-host/src/process/events/macos.rs",
         "SIGNAL_AUTHORITY_OWNER",

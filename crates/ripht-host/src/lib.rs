@@ -143,6 +143,8 @@ mod stream;
 mod traced_slots;
 #[cfg(feature = "watch")]
 pub mod watch;
+#[cfg(all(windows, feature = "http"))]
+mod windows_worker;
 #[cfg(feature = "http")]
 mod worker;
 #[cfg(feature = "http")]
