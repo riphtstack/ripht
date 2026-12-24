@@ -9,6 +9,14 @@
 - `ripht_process_run` accepts a `timeout_ms` option. When the deadline kills
   the child, `ripht_process_reap` reports `timed_out: true`.
 
+### Fixed
+- On Linux, a `ripht_process_run` child starts with an empty signal mask, as on
+  macOS. Before, it inherited the mask of the script's thread, so a script that
+  blocked SIGINT and SIGTERM gave its child the same block.
+- A descriptor that `ripht_fd_arm` switches from write to read interest reports
+  readable again while unread bytes remain, so reading a reply one chunk at a
+  time no longer stalls after the first chunk.
+
 ## [0.4.0-beta.6] - 2026-12-21
 
 ### Added

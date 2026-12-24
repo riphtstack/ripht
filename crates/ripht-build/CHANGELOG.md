@@ -1,5 +1,13 @@
 # Changelog
 
+## [Unreleased]
+
+### Changed
+
+- A staged prefix whose build produced `lib/libsqlite3.a` also holds the
+  matching `include/sqlite3.h` and `include/sqlite3ext.h`, so code that links
+  the prefix's SQLite compiles against the same version.
+
 ## [0.4.0-beta.6] - 2026-12-21
 
 ### Changed
