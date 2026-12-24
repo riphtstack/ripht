@@ -3,7 +3,8 @@
 ## [Unreleased]
 
 ### Added
-- `PhpWorker::on_ready` runs a startup callback in each worker.
+- `PhpWorker::on_ready` runs a callback once in each serving worker, after its
+  ready handshake and before its first request.
 
 ### Fixed
 - The worker's request reader and its template lifeline block every signal
