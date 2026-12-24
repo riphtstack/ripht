@@ -490,6 +490,44 @@ fn a_blocked_sigterm_stays_pending_until_the_script_unblocks_it() {
     );
 }
 
+/// A SIGTERM that arrives while a script without a handler blocks it stops
+/// `ripht run` only once the script unblocks it, as plain php leaves it pending.
+#[test]
+fn a_stop_signal_the_script_blocks_waits_for_its_unblock() {
+    let application = application(
+        r#"<?php
+            pcntl_sigprocmask(SIG_BLOCK, [SIGTERM]);
+            fwrite(STDERR, "READY\n");
+            usleep(500000);
+            fwrite(STDERR, "unblocking\n");
+            pcntl_sigprocmask(SIG_UNBLOCK, [SIGTERM]);
+            sleep(30);
+            fwrite(STDERR, "finished\n");
+        "#,
+    );
+    let mut child = ripht_run(application.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("ripht run starts");
+    let stderr = child.stderr.take().expect("stderr pipe");
+    let stderr = await_ready(&mut child, stderr);
+    let exited = signal_and_wait(&mut child, libc::SIGTERM, stderr);
+    let stderr = text(&exited.stderr);
+
+    assert_eq!(
+        exited.status.signal(),
+        Some(libc::SIGTERM),
+        "{:?}; stderr {stderr}",
+        exited.status
+    );
+    assert!(
+        stderr.starts_with("unblocking\n") && !stderr.contains("finished"),
+        "the stop came before the unblock or after the sleep: {stderr}"
+    );
+}
+
 /// The kernel gives a signal sent to the process to any thread that does not
 /// block it, so every thread but the script's own must block both.
 #[cfg(target_os = "linux")]

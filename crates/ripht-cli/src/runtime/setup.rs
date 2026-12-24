@@ -12,7 +12,7 @@ use tempfile::NamedTempFile;
 
 use super::{StoreError, Validator, load_bundle, store_failure};
 use crate::bundled::{executable_digest, verify};
-use crate::host_commands::{home_problem, ripht_home};
+use crate::locations::{home_problem, ripht_home};
 use crate::problem::Problem;
 use crate::{emit_json_response, render_problem, write_stdout};
 

@@ -16,7 +16,7 @@ links = "php"
 
 [dependencies]
 libc.workspace = true
-dunce = "1.0.5"
+dunce.workspace = true
 serde_json = { workspace = true, optional = true }
 sha2.workspace = true
 tracing = { workspace = true, optional = true }

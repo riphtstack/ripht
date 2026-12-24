@@ -19,6 +19,7 @@ mod host_mailbox;
 mod host_port;
 #[cfg(unix)]
 mod template;
+mod threads;
 mod worker;
 mod worker_input;
 mod worker_response;

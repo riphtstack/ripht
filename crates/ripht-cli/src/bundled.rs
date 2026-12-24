@@ -8,7 +8,7 @@ use ripht::advanced::build::{BuildLease, BuildStore, BuildStoreError};
 use ripht::build::BuildName;
 use sha2::{Digest, Sha256};
 
-use crate::host_commands::runtime_store_path_if_available;
+use crate::locations::runtime_store_path_if_available;
 use crate::problem::Problem;
 
 pub(crate) fn install(

@@ -415,7 +415,6 @@ impl Problem {
         self
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(crate) fn external(mut self, source: Source, detail: impl fmt::Display) -> Self {
         self.source = source;
         self.detail = Some(detail.to_string());
@@ -461,7 +460,6 @@ impl Problem {
         problem.debug(error)
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(crate) fn io(
         code: &'static str,
         message: impl Into<Cow<'static, str>>,

@@ -2158,6 +2158,7 @@ version = "0.4.0-beta.6"
 dependencies = [
  "clap",
  "command-group",
+ "dunce",
  "flate2",
  "http",
  "libc",
@@ -2178,6 +2179,7 @@ dependencies = [
  "toml_edit",
  "tracing",
  "tracing-subscriber",
+ "zip",
 ]
 
 [[package]]
@@ -2302,6 +2304,7 @@ dependencies = [
  "http",
  "libc",
  "mime",
+ "nix 0.31.3",
  "ripht-php-protocol",
  "ripht-php-sapi",
  "serde",

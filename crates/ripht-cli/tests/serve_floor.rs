@@ -523,6 +523,104 @@ fn serve_drains_an_in_flight_request_on_group_signals() {
     }
 }
 
+/// The kernel gives a signal sent to the worker process to any thread that does
+/// not block it, so every worker thread but PHP's must block both stop signals.
+#[cfg(target_os = "linux")]
+#[test]
+fn serve_worker_threads_leave_stop_signals_to_php() {
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.app.join("public/index.php"),
+        r#"<?php
+        foreach (glob('/proc/self/task/*/status') as $status) {
+            $fields = file_get_contents($status);
+            preg_match('/^Name:\s*(.+)$/m', $fields, $name);
+            preg_match('/^Pid:\s*(\d+)$/m', $fields, $tid);
+            preg_match('/^SigBlk:\s*(\w+)$/m', $fields, $blocked);
+            if ((int) $tid[1] !== getmypid()) {
+                echo "$name[1] $blocked[1]\n";
+            }
+        }
+        "#,
+    )
+    .expect("write front controller");
+    let server = Server::start_with(&fixture, &["--workers", "1"]);
+    let (status, body) = server.get("/");
+    let body = String::from_utf8_lossy(&body).into_owned();
+    let threads: Vec<(&str, u64)> = body
+        .lines()
+        .map(|line| {
+            let (name, blocked) = line.rsplit_once(' ').expect("a name and a mask");
+
+            (name, u64::from_str_radix(blocked, 16).expect("a hex mask"))
+        })
+        .collect();
+    let stops = (1 << (libc::SIGINT - 1)) | (1 << (libc::SIGTERM - 1));
+    let accepting: Vec<&str> = threads
+        .iter()
+        .filter(|(_, blocked)| blocked & stops != stops)
+        .map(|(name, _)| *name)
+        .collect();
+
+    assert_eq!(status, 200, "{body}");
+    for name in ["ripht-worker-in", "ripht-template-"] {
+        assert!(
+            threads.iter().any(|(thread, _)| *thread == name),
+            "no {name} thread: {body}"
+        );
+    }
+    assert!(accepting.is_empty(), "{accepting:?} accept a stop signal");
+    server.stop();
+}
+
+/// A group SIGTERM reaches the worker as well as the host. While the request
+/// blocks SIGTERM, the signal waits for PHP's thread, so PHP's handler runs
+/// only once the request unblocks it, and the drain still answers the request.
+#[test]
+fn serve_holds_a_sigterm_the_request_blocks_through_a_drain() {
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.app.join("public/index.php"),
+        r#"<?php
+        $root = dirname(__DIR__);
+        $handled = 0;
+        pcntl_async_signals(true);
+        pcntl_signal(SIGTERM, function () use (&$handled): void {
+            $handled++;
+        });
+        pcntl_sigprocmask(SIG_BLOCK, [SIGTERM]);
+        touch($root . '/request-started');
+        $deadline = microtime(true) + 15;
+        while (!is_file($root . '/release-request') && microtime(true) < $deadline) {
+            usleep(10000);
+            clearstatcache();
+        }
+        $early = $handled;
+        pcntl_sigprocmask(SIG_UNBLOCK, [SIGTERM]);
+        pcntl_signal_dispatch();
+        echo "early=$early after=$handled";
+        "#,
+    )
+    .expect("write front controller");
+    let mut server = Server::start_with(&fixture, &["--workers", "1"]);
+    let response = server.request("/");
+    wait_for_marker(&fixture.app.join("request-started"));
+    server.signal_group(libc::SIGTERM);
+    server.wait_for_listener_to_close(Instant::now() + Duration::from_secs(4));
+    fs::write(fixture.app.join("release-request"), "").expect("release PHP");
+
+    let (status, body) = Server::read_response(response);
+    assert_eq!(
+        (status, String::from_utf8_lossy(&body).as_ref()),
+        (200, "early=0 after=1")
+    );
+    assert!(
+        wait_bounded(&mut server.child)
+            .expect("ripht serve exits")
+            .success()
+    );
+}
+
 /// SIGHUP replaces every worker while `ripht serve` keeps serving, and a
 /// SIGTERM during a roll still drains.
 #[test]

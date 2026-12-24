@@ -101,7 +101,7 @@ jobs:
         run: cargo check --locked --workspace
 
       - name: Clippy
-        if: matrix.battery == 'full'
+        if: matrix.battery == 'full' || matrix.battery == 'arm64'
         run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 
       - name: Document

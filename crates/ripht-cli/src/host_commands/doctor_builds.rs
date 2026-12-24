@@ -18,8 +18,9 @@ use ripht_runtime_manifest::{
 use serde::Serialize;
 use toml_edit::DocumentMut;
 
-use super::{resolve_php_config, settings_problem};
+use super::settings_problem;
 use crate::handoff::{self, Worker};
+use crate::locations::resolve_php_config;
 use crate::problem::Problem;
 use crate::{JsonAlreadyRendered, emit_json_response, write_stdout};
 

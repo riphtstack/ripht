@@ -144,7 +144,7 @@ impl zval {
             }
 
             let len = (*s).len;
-            let ptr = (*s).val.as_ptr() as *const u8;
+            let ptr = (*s).val.as_ptr().cast::<u8>();
 
             Some(std::slice::from_raw_parts(ptr, len))
         }
@@ -636,7 +636,7 @@ pub unsafe fn zend_string_init_rust(s: &[u8]) -> *mut zend_string {
 
         std::ptr::copy_nonoverlapping(
             s.as_ptr(),
-            (*ptr).val.as_mut_ptr() as *mut u8,
+            (*ptr).val.as_mut_ptr().cast(),
             s.len(),
         );
         *((*ptr)

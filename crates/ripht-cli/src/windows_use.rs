@@ -1,0 +1,434 @@
+//! `ripht use` on Windows: installs Ripht's Windows PHP build for Cargo to link and
+//! pins it, as `ripht use` does on macOS and Linux. `ripht run` keeps running the
+//! PHP built into `ripht.exe`.
+
+use std::error::Error;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use ripht::config::ConfigOverrides;
+use ripht_runtime_manifest::cargo_selection::BUILD_ENV;
+use ripht_runtime_manifest::{
+    BuildId, BuildName, BuildSelection, PhpRelease, php_version, query_libs, resolve_build_name,
+    validate_runtime_prefix,
+};
+use serde::Serialize;
+
+use crate::locations::{
+    global_runtime_store_path, home_problem, resolve_php_config, ripht_home, runtime_store_path,
+    settings_problem,
+};
+use crate::prefix_store::Store;
+use crate::problem::{Problem, Source};
+use crate::project::{cargo, project_build, project_file, set_project_build};
+use crate::release::{RELEASE_TAG, Release, ReleaseSettings, RequestedPhp};
+use crate::runtime_args::UseArgs;
+use crate::{emit_json_response, render_problem, write_stdout};
+
+const LABEL: &str = "use";
+const PREFIX_ARCHIVE: &str = concat!("ripht-prefix-", env!("CARGO_PKG_VERSION"), "-php");
+const PLATFORM_SUFFIX: &str = "-windows-x86_64.zip";
+
+#[derive(Serialize)]
+struct SelectedPhp<'a> {
+    version: &'a str,
+    source: &'static str,
+    generation: Option<&'a str>,
+    file: Option<&'a Path>,
+    default: Option<&'a str>,
+}
+
+pub(crate) fn select(
+    args: UseArgs,
+    config_file: Option<&Path>,
+) -> Result<ExitCode, Box<dyn Error>> {
+    let json = args.options.json;
+    let failed = |problem| render_problem(json, LABEL, Some("config"), problem);
+    if args.global && args.options.runtime_store.is_some() {
+        return Err(failed(Problem::reported(
+            "global_runtime_store_conflict",
+            "Remove --runtime-store when using --global. Set RIPHT_RUNTIME_STORE or RIPHT_HOME to an absolute directory to change where Ripht keeps its global builds.",
+        )));
+    }
+    let (project, store_root) = if args.global {
+        let root = global_runtime_store_path()
+            .and_then(|store| {
+                store.ok_or_else(|| io::Error::other("Cannot find your home directory."))
+            })
+            .map_err(|error| failed(home_problem(&error)))?;
+        (None, root)
+    } else {
+        let mut overrides = ConfigOverrides::default();
+        overrides.runtime_store = args.options.runtime_store;
+        let config = resolve_php_config(Path::new("."), config_file, overrides)
+            .map_err(|error| failed(settings_problem(error.as_ref())))?;
+        let root = runtime_store_path(&config).map_err(|error| failed(home_problem(&error)))?;
+        (project_file(&config), root)
+    };
+    let store = Store::open(&store_root, can_link).map_err(|error| {
+        failed(Problem::io(
+            "runtime_store_unavailable",
+            format!(
+                "Ripht couldn't open its PHP builds in '{}'.",
+                store_root.display()
+            ),
+            &error,
+        ))
+    })?;
+    let command = UseCommand {
+        json,
+        store,
+        project,
+    };
+    match args.name {
+        Some(requested) => command.choose(&requested, args.global)?,
+        None => command.show()?,
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Whether Cargo can link the PHP prefix: the check `ripht-php-sapi`'s build runs.
+fn can_link(prefix: &Path) -> Result<(), String> {
+    validate_runtime_prefix(prefix, "windows", "x86_64", "msvc", query_libs)
+}
+
+struct UseCommand {
+    json: bool,
+    store: Store,
+    project: Option<PathBuf>,
+}
+
+impl UseCommand {
+    fn choose(&self, requested: &str, global: bool) -> Result<(), Box<dyn Error>> {
+        let name = BuildName::parse(requested).map_err(|error| {
+            self.problem(
+                None,
+                Problem::reported(
+                    "selector_invalid",
+                    format!(
+                        "'{}' is not a valid PHP build name. Use up to 64 letters, numbers, dots, dashes or underscores.",
+                        requested.escape_default()
+                    ),
+                )
+                .debug(error),
+            )
+        })?;
+        let project = self.project.as_deref().filter(|_| !global);
+        let workspace = match project {
+            Some(file) => self.check_cargo(file)?,
+            None => None,
+        };
+        let names = self
+            .store
+            .names()
+            .map_err(|error| self.store_failed(&error))?;
+        let (version, id) = match resolve_build_name(&names, &name) {
+            Some((version, id)) if self.store.is_ready(id) => (version.clone(), id.clone()),
+            _ => self.install(requested)?,
+        };
+        let default = self
+            .store
+            .default_build()
+            .map_err(|error| self.store_failed(&error))?;
+        let Some(file) = project else {
+            let selection = BuildSelection {
+                name: version.clone(),
+                build_id: id.clone(),
+            };
+            self.store
+                .select(&selection)
+                .map_err(|error| self.store_failed(&error))?;
+            self.render(version.as_str(), Some(&id), None, "global", Some(&version))?;
+            self.announce(
+                "A Cargo project links it once its .cargo/config.toml has [target.x86_64-pc-windows-msvc] rustflags = [\"-C\", \"target-feature=+crt-static\"]; ripht use <version> in a project writes that line and pins the version there.",
+            );
+            return Ok(());
+        };
+        if let Some(workspace) = &workspace {
+            self.connect_cargo(file, workspace)?;
+        }
+        let pin = if PhpRelease::parse(&format!("{name}.0")).is_some() {
+            version.as_str()
+        } else {
+            name.as_str()
+        };
+        set_project_build(file, pin).map_err(|error| {
+            self.problem(
+                Some("config"),
+                Problem::io(
+                    "config_write_failed",
+                    format!("Ripht couldn't save '{}'.", file.display()),
+                    &error,
+                ),
+            )
+        })?;
+        self.render(
+            version.as_str(),
+            Some(&id),
+            Some(file),
+            "project",
+            default.as_ref().map(|selection| &selection.name),
+        )
+    }
+
+    /// Downloads the release's PHP prefix for `requested`, installs it, and names it
+    /// by its PHP version.
+    fn install(&self, requested: &str) -> Result<(BuildName, BuildId), Box<dyn Error>> {
+        let Some(wanted) = RequestedPhp::parse(requested) else {
+            return Err(self.problem(
+                None,
+                Problem::reported(
+                    "build_not_found",
+                    format!(
+                        "No PHP build named {requested} is installed. On Windows, ripht use installs PHP from Ripht's release: name a PHP version such as 8.5."
+                    ),
+                ),
+            ));
+        };
+        let fail = |error: io::Error| {
+            let code = "php_download_failed";
+            let what = format!("Ripht couldn't download PHP {requested}.");
+            let problem = if error.kind() == io::ErrorKind::InvalidData {
+                Problem::reported(code, format!("{what} {error}"))
+            } else {
+                Problem::reported(code, what).external(Source::Os, error)
+            };
+            self.problem(Some("download"), problem)
+        };
+        let home = ripht_home()
+            .and_then(|home| {
+                home.ok_or_else(|| io::Error::other("Set RIPHT_HOME to a writable directory."))
+            })
+            .map_err(fail)?;
+        let settings = ReleaseSettings::read(&home).map_err(fail)?;
+        self.announce(&format!(
+            "Looking for PHP {requested} in Ripht {RELEASE_TAG}…"
+        ));
+        let release = Release::fetch(&settings).map_err(fail)?;
+        let Some((version, file)) = release.php_file(wanted, PREFIX_ARCHIVE, PLATFORM_SUFFIX)
+        else {
+            return Err(self.problem(
+                Some("download"),
+                Problem::reported(
+                    "php_download_unavailable",
+                    format!("Ripht {RELEASE_TAG} has no PHP {requested} download for Windows."),
+                ),
+            ));
+        };
+        let id = release
+            .checksum(file)
+            .and_then(|checksum| BuildId::parse(checksum).map_err(io::Error::other))
+            .map_err(fail)?;
+        let archive = release
+            .verified_archive(
+                &home.join("cache/releases").join(RELEASE_TAG),
+                file,
+                (!self.json).then_some("Downloading the PHP build…"),
+            )
+            .map_err(fail)?;
+        let install_failed = |problem| self.problem(None, problem);
+        self.store.install(archive, &id, file).map_err(|error| {
+            install_failed(Problem::io(
+                "php_install_failed",
+                format!("Ripht couldn't install PHP {version}."),
+                &error,
+            ))
+        })?;
+        let declared = php_version(&self.store.prefix(&id));
+        if declared.as_deref() != Some(version) {
+            return Err(install_failed(Problem::reported(
+                "php_install_failed",
+                format!(
+                    "{file} is named for PHP {version}, but its headers declare {}.",
+                    declared.as_deref().unwrap_or("no version")
+                ),
+            )));
+        }
+        let name = BuildName::parse(version).expect("a PHP release is a valid build name");
+        self.store
+            .name(&name, &id)
+            .map_err(|error| self.store_failed(&error))?;
+        Ok((name, id))
+    }
+
+    /// The project's Cargo workspace, once its settings can take the crt-static
+    /// rustflags Ripht's Windows PHP build needs.
+    fn check_cargo(&self, file: &Path) -> Result<Option<PathBuf>, Box<dyn Error>> {
+        let failed = |error: io::Error| self.cargo_failed(file, error);
+        let Some(workspace) = cargo::workspace(file).map_err(failed)? else {
+            return Ok(None);
+        };
+        let directory = std::env::current_dir().map_err(failed)?;
+        let cargo_home = std::env::var_os("CARGO_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::home_dir().map(|home| home.join(".cargo")));
+        let conflict = cargo::crt_static_conflict(&workspace, &directory, cargo_home.as_deref())
+            .map_err(failed)?;
+        if let Some(conflict) = conflict {
+            return Err(self.problem(
+                Some("config"),
+                Problem::reported("cargo_rustflags_conflict", conflict),
+            ));
+        }
+        Ok(Some(workspace))
+    }
+
+    /// Points the project's Cargo workspace at its `ripht.toml` and makes it link
+    /// the static C runtime.
+    fn connect_cargo(&self, file: &Path, workspace: &Path) -> Result<(), Box<dyn Error>> {
+        cargo::reference_in(file, workspace).map_err(|error| self.cargo_failed(file, error))?;
+        for variable in [
+            "RUSTFLAGS",
+            "CARGO_ENCODED_RUSTFLAGS",
+            "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS",
+        ] {
+            if std::env::var_os(variable).is_some() {
+                self.announce(&format!(
+                    "{variable} is set, so Cargo ignores the rustflags in .cargo/config.toml. Add -C target-feature=+crt-static to {variable} to link this PHP build."
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn cargo_failed(&self, file: &Path, error: io::Error) -> Box<dyn Error> {
+        self.problem(
+            Some("config"),
+            Problem::reported(
+                "config_write_failed",
+                format!("Ripht couldn't connect Cargo to '{}'.", file.display()),
+            )
+            .external(Source::Cargo, error),
+        )
+    }
+
+    /// Reports the PHP build Cargo links here: the one `RIPHT_PHP_BUILD` names, else
+    /// the project's pin, else the default.
+    fn show(&self) -> Result<(), Box<dyn Error>> {
+        let names = self
+            .store
+            .names()
+            .map_err(|error| self.store_failed(&error))?;
+        let default = self
+            .store
+            .default_build()
+            .map_err(|error| self.store_failed(&error))?;
+        let pin = match &self.project {
+            Some(file) => project_build(file).map_err(|error| {
+                self.problem(
+                    Some("config"),
+                    Problem::io(
+                        "config_invalid",
+                        format!("Ripht couldn't read '{}'.", file.display()),
+                        &error,
+                    ),
+                )
+            })?,
+            None => None,
+        };
+        let environment = std::env::var(BUILD_ENV)
+            .ok()
+            .filter(|name| !name.is_empty());
+        let (chosen, source, file) = match (&environment, &pin, &self.project) {
+            (Some(name), _, _) => (Some(name.as_str()), "environment", None),
+            (None, Some(pin), Some(file)) => (Some(pin.as_str()), "project", Some(file.as_path())),
+            _ => (None, "global", None),
+        };
+        let (version, id, source) = match chosen {
+            Some(chosen) => {
+                let resolved = BuildName::parse(chosen)
+                    .ok()
+                    .and_then(|name| resolve_build_name(&names, &name));
+                let Some((version, id)) = resolved else {
+                    let from = file
+                        .map_or_else(|| BUILD_ENV.to_owned(), |file| file.display().to_string());
+                    return Err(self.problem(
+                        None,
+                        Problem::reported(
+                            "build_not_found",
+                            format!(
+                                "{from} selects PHP build {chosen}, which isn't installed. Run ripht use {chosen} to install it."
+                            ),
+                        ),
+                    ));
+                };
+                (version.as_str(), Some(id), source)
+            }
+            None => match &default {
+                Some(selection) => (selection.name.as_str(), Some(&selection.build_id), source),
+                None => (ripht::execution::PHP_VERSION, None, "builtin"),
+            },
+        };
+        self.render(
+            version,
+            id,
+            file,
+            source,
+            default.as_ref().map(|selection| &selection.name),
+        )
+    }
+
+    fn render(
+        &self,
+        version: &str,
+        id: Option<&BuildId>,
+        file: Option<&Path>,
+        source: &'static str,
+        default: Option<&BuildName>,
+    ) -> Result<(), Box<dyn Error>> {
+        let default = default.map(BuildName::as_str);
+        if self.json {
+            emit_json_response(
+                LABEL,
+                true,
+                Some(SelectedPhp {
+                    version,
+                    source,
+                    generation: id.map(BuildId::as_str),
+                    file,
+                    default,
+                }),
+                None,
+            )?;
+            return Ok(());
+        }
+        let builtin = ripht::execution::PHP_VERSION;
+        let selected = match (source, file) {
+            ("project", Some(file)) => format!("PHP {version} for Cargo (from {})", file.display()),
+            ("environment", _) => format!("PHP {version} for Cargo (from {BUILD_ENV})"),
+            ("global", _) => format!("PHP {version} for Cargo (from your default)"),
+            _ => "No PHP build is selected for Cargo. Run ripht use <version> in your project."
+                .to_owned(),
+        };
+        write_stdout(|stdout| {
+            writeln!(
+                stdout,
+                "{selected}\nDefault: {}\nripht run uses its built-in PHP {builtin}.",
+                default.unwrap_or("not set")
+            )
+        })?;
+        Ok(())
+    }
+
+    fn announce(&self, message: &str) {
+        if !self.json {
+            let _ = writeln!(io::stderr().lock(), "{message}");
+        }
+    }
+
+    fn store_failed(&self, error: &io::Error) -> Box<dyn Error> {
+        self.problem(
+            None,
+            Problem::io(
+                "runtime_store_unavailable",
+                "Ripht couldn't read or update its PHP builds.",
+                error,
+            ),
+        )
+    }
+
+    fn problem(&self, phase: Option<&'static str>, problem: Problem) -> Box<dyn Error> {
+        render_problem(self.json, LABEL, phase, problem)
+    }
+}

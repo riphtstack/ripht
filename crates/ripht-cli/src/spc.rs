@@ -12,7 +12,7 @@ use clap::Parser;
 use processkit::{Command, JobRunner, Outcome, OutputBufferPolicy, ProcessResult, ProcessRunner};
 use toml_edit::DocumentMut;
 
-use crate::host_commands::ripht_home;
+use crate::locations::ripht_home;
 use crate::problem::{Problem, Source};
 use crate::{Cli, CommandKind};
 
@@ -145,7 +145,7 @@ fn is_executable(path: &Path) -> bool {
 }
 
 fn require_version(program: &Path) -> Result<(), Box<Problem>> {
-    let output = version_output(program, Duration::from_secs(5))?;
+    let output = version_output(program, Duration::from_secs(10))?;
     if output.outcome() != Outcome::Exited(0) || output.truncated() {
         let mut problem = Problem::reported(
             "spc_version_unavailable",
@@ -184,7 +184,7 @@ pub(crate) fn installed_version(program: &Path) -> Option<String> {
     if !is_executable(program) {
         return None;
     }
-    let output = version_output(program, Duration::from_secs(2)).ok()?;
+    let output = version_output(program, Duration::from_secs(10)).ok()?;
     if output.outcome() == Outcome::Exited(0) && !output.truncated() {
         return version_from_output(&String::from_utf8_lossy(output.stdout())).map(str::to_owned);
     }

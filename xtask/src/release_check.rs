@@ -26,6 +26,9 @@ const ICONV_ROUND_TRIP: &str =
     include_str!("../../crates/ripht-cli/tests/fixtures/iconv_round_trip.php");
 const SEPARATE_PROCESS_TEST: &str =
     include_str!("../../crates/ripht-cli/tests/fixtures/phpunit/SeparateTest.php");
+/// Prints the PostgreSQL extensions a release build lacks. `pgsql` loads only as
+/// `pdo_pgsql`'s dependency, so it is named on its own.
+const MISSING_POSTGRES_EXTENSIONS: &str = r#"echo implode(" ", array_filter(["pgsql", "pdo_pgsql"], fn ($name) => !extension_loaded($name)));"#;
 const CLOSED_READER_DEADLINE: Duration = Duration::from_secs(10);
 /// A first serve on a macOS x86_64 runner has taken over a minute to log its
 /// first line.
@@ -158,6 +161,15 @@ pub(crate) fn run(args: CheckRelease) -> DynResult<()> {
         "ripht run",
         stdout(Command::new(&ripht).args(["run", "-r", echo_version]))
             .and_then(|printed| expect(printed, pin)),
+    );
+    report.record(
+        "pgsql and pdo_pgsql",
+        php_r(MISSING_POSTGRES_EXTENSIONS).and_then(all_loaded),
+    );
+    report.record(
+        "pgsql and pdo_pgsql under ripht run",
+        stdout(Command::new(&ripht).args(["run", "-r", MISSING_POSTGRES_EXTENSIONS]))
+            .and_then(all_loaded),
     );
     report.record("NOTICE", check_notice(&root, &args.dist, pin));
     report.record(
@@ -570,6 +582,15 @@ fn stdout(command: &mut Command) -> DynResult<String> {
         .into());
     }
     Ok(String::from_utf8(output.stdout)?)
+}
+
+/// Passes when the extensions the probe found missing, one space-separated line,
+/// are none.
+fn all_loaded(missing: String) -> DynResult<String> {
+    if missing.is_empty() {
+        return Ok("loaded".to_string());
+    }
+    Err(io::Error::other(format!("not loaded: {missing}")).into())
 }
 
 fn expect(printed: String, expected: &str) -> DynResult<String> {
@@ -1053,6 +1074,13 @@ mod tests {
         let error = report.finish().unwrap_err().to_string();
         assert_eq!(error, "2 release checks failed");
         assert!(Report::default().finish().is_ok());
+    }
+
+    #[test]
+    fn a_missing_extension_is_named() {
+        assert!(all_loaded(String::new()).is_ok());
+        let error = all_loaded("pgsql".to_string()).unwrap_err().to_string();
+        assert_eq!(error, "not loaded: pgsql");
     }
 
     #[test]

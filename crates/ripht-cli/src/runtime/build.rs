@@ -19,7 +19,7 @@ use ripht_build::{
 };
 
 use super::{Session, StoreError, add::extract_release_source, download::source_archive};
-use crate::host_commands::{home_problem, ripht_home};
+use crate::locations::{home_problem, ripht_home};
 use crate::problem::{Problem, Source};
 use crate::runtime_args::BuildArgs;
 
@@ -171,15 +171,9 @@ impl Session {
                     &error,
                 ))
             })?;
-        if !runtime.block_on(cargo_version_supported(&cargo)) {
-            return Err(inputs(Problem::reported(
-                "cargo_version_unsupported",
-                format!(
-                    "Ripht needs Cargo {} or later.",
-                    env!("CARGO_PKG_RUST_VERSION")
-                ),
-            )));
-        }
+        runtime
+            .block_on(check_cargo(&cargo))
+            .map_err(|problem| inputs(*problem))?;
         let source = runtime
             .block_on(StaticPhpCliSource::prepare(&spc, scratch.path()))
             .map_err(|error| {
@@ -534,30 +528,60 @@ fn find_program(name: &str) -> Option<PathBuf> {
         .and_then(|path| std::path::absolute(path).ok())
 }
 
-async fn cargo_version_supported(cargo: &Path) -> bool {
+/// Refuses a Cargo older than the project's MSRV, and one whose version check fails.
+async fn check_cargo(cargo: &Path) -> Result<(), Box<Problem>> {
     let command = Command::new(cargo)
         .arg("--version")
-        .timeout(Duration::from_secs(2))
+        .timeout(Duration::from_secs(10))
         .timeout_grace(Duration::from_millis(200))
         .output_buffer(OutputBufferPolicy::unbounded().with_max_bytes(4096));
-    let supported = |release: (u32, u32)| {
-        release
-            >= rust_release(env!("CARGO_PKG_RUST_VERSION"))
-                .expect("Cargo supplies the project MSRV")
+    let unavailable = || {
+        Problem::reported(
+            "cargo_version_unavailable",
+            format!(
+                "Ripht couldn't check the version of Cargo at '{}'. Run that executable with --version.",
+                cargo.display()
+            ),
+        )
     };
-    JobRunner::new()
+    let output = JobRunner::new()
         .output_bytes(&command)
         .await
-        .is_ok_and(|output| {
-            output.outcome() == Outcome::Exited(0)
-                && std::str::from_utf8(output.stdout()).is_ok_and(|stdout| {
-                    stdout
-                        .split_whitespace()
-                        .nth(1)
-                        .and_then(rust_release)
-                        .is_some_and(supported)
-                })
-        })
+        .map_err(|error| Box::new(unavailable().external(Source::Os, error)))?;
+    if output.outcome() != Outcome::Exited(0) {
+        let mut problem = unavailable().debug(format!("{:?}", output.outcome()));
+        if !output.stderr().is_empty() {
+            problem = problem.external(Source::Cargo, output.stderr());
+        }
+        return Err(Box::new(problem));
+    }
+
+    let stdout = String::from_utf8_lossy(output.stdout());
+    let minimum =
+        rust_release(env!("CARGO_PKG_RUST_VERSION")).expect("Cargo supplies the project MSRV");
+    if stdout
+        .split_whitespace()
+        .nth(1)
+        .and_then(rust_release)
+        .is_some_and(|release| release >= minimum)
+    {
+        return Ok(());
+    }
+
+    let found = stdout
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("no version");
+    Err(Box::new(Problem::reported(
+        "cargo_version_unsupported",
+        format!(
+            "Ripht needs Cargo {} or later. The Cargo at '{}' reported '{}'.",
+            env!("CARGO_PKG_RUST_VERSION"),
+            cargo.display(),
+            found.escape_default()
+        ),
+    )))
 }
 
 fn rust_release(version: &str) -> Option<(u32, u32)> {

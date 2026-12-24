@@ -5,6 +5,11 @@ The run named in .github/windows-prefix-run-id must be a successful Windows PHP 
 whose commit is in this checkout's history, with no Windows prefix input changed since, and
 its prefix must hold the PHP version asked for. Prints the prefix directory.
 
+A commit in .github/windows-prefix-staging-reviewed holds Windows prefix input changes a
+reviewer found to change nothing a staged Windows prefix holds, so the run's prefix still
+fits: the inputs are compared from that commit instead of the run's. Empty the file when
+pinning a newer run.
+
     windows-prefix-artifact.ps1 -Php 8.5.14 -Destination <empty directory>
 #>
 [CmdletBinding()]
@@ -39,9 +44,21 @@ $inputs = @(
     'crates/ripht-runtime-manifest/examples',
     'crates/ripht-runtime-manifest/Cargo.toml'
 )
-git diff --quiet $info.headSha HEAD -- @inputs
+$since = $info.headSha
+# An empty file reads as $null.
+$reviewed = "$(Get-Content -Raw -LiteralPath .github/windows-prefix-staging-reviewed)".Trim()
+if ($reviewed) {
+    git merge-base --is-ancestor $info.headSha $reviewed 2>$null
+    $after = $LASTEXITCODE -eq 0
+    git merge-base --is-ancestor $reviewed HEAD 2>$null
+    if (-not $after -or $LASTEXITCODE -ne 0) {
+        throw ".github/windows-prefix-staging-reviewed names $reviewed, which is not a commit between run $run's $($info.headSha) and this checkout. Empty it, or name a commit on this branch."
+    }
+    $since = $reviewed
+}
+git diff --quiet $since HEAD -- @inputs
 if ($LASTEXITCODE -ne 0) {
-    throw "the Windows prefix inputs changed since run $run built $($info.headSha); name a newer run in .github/windows-prefix-run-id"
+    throw "the Windows prefix inputs changed since $since, after run $run built $($info.headSha); name a newer run in .github/windows-prefix-run-id"
 }
 
 $branch = ($Php -split '\.')[0..1] -join '.'

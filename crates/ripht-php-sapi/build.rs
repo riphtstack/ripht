@@ -26,7 +26,8 @@
 //! `ripht-runtime-manifest`), built non-thread-safe.
 //!
 //! If neither names a prefix, the build script checks these fallback locations
-//! (`HOME` is `%USERPROFILE%` on a Windows host that leaves `HOME` unset):
+//! (`~` is the home directory `std::env::home_dir` reports: `HOME` on macOS and
+//! Linux, `%USERPROFILE%` on Windows):
 //! - `~/.ripht/php` (project-recommended location)
 //! - `~/.local/php` (common user install location)
 //! - `/usr/local` (system location)
@@ -303,18 +304,13 @@ fn find_php_prefix(
     target_arch: &str,
     target_env: &str,
 ) -> Result<PhpPrefix, String> {
-    let home = env::var("HOME")
-        .ok()
-        .or_else(|| {
-            cfg!(windows)
-                .then(|| env::var("USERPROFILE").ok())
-                .flatten()
-        });
+    // The same home the `ripht` command keeps its PHP builds under.
+    let home = env::home_dir();
     let (explicit, origin) = if let Some(prefix) = env::var_os(PHP_PREFIX_ENV) {
         (Some(PathBuf::from(prefix)), CargoPrefixOrigin::Explicit)
     } else {
         let managed = managed_php_prefix(
-            home.as_deref().map(Path::new),
+            home.as_deref(),
             |name| env::var_os(name),
             |path| println!("cargo:rerun-if-changed={}", path.display()),
         )
@@ -330,7 +326,7 @@ fn find_php_prefix(
     let version = version
         .as_deref()
         .map(std::ffi::OsStr::to_string_lossy);
-    let candidates = prefix_candidates(home.as_deref(), version.as_deref(), explicit.as_deref())
+    let candidates = prefix_candidates(home.as_deref().and_then(Path::to_str), version.as_deref(), explicit.as_deref())
         .map_err(|error| format!("{error}\nCorrect {PHP_VERSION_ENV} or set {PHP_PREFIX_ENV} to a supported static PHP prefix."))?;
 
     select_php_prefix(

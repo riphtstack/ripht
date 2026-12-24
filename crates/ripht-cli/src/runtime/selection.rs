@@ -1,7 +1,7 @@
 use std::error::Error;
-use std::fs::{self, File};
-use std::io::{self, Read, Write};
-use std::path::{Path, PathBuf};
+use std::fs::File;
+use std::io::{self, Read};
+use std::path::Path;
 use std::time::Duration;
 
 use processkit::{Command, JobRunner, Outcome, OutputBufferPolicy, ProcessRunner};
@@ -11,14 +11,15 @@ use ripht::build::{BuildId, BuildName, BuildSelection};
 use ripht::config::PhpSelection;
 use ripht::runtime::RuntimeProfileMetadata;
 use serde::Serialize;
-use tempfile::NamedTempFile;
-use toml_edit::{DocumentMut, Item, Table, value};
+use toml_edit::Item;
 
 use super::{InstalledBuild, Session, StoreError};
-use crate::host_commands::{bundle_problem, uses_global_runtime_store};
+use crate::host_commands::bundle_problem;
+use crate::locations::uses_global_runtime_store;
 use crate::problem::{Problem, Source};
-
-mod cargo_project;
+use crate::project::{
+    cargo, lock_project, project_document, project_file, project_target, set_project_build,
+};
 
 #[derive(Serialize)]
 struct SelectedPhp<'a> {
@@ -32,7 +33,7 @@ struct SelectedPhp<'a> {
 impl Session {
     pub(super) fn check_project_selection(&self) -> Result<(), Box<dyn Error>> {
         if let Some(file) = self.config.as_ref().and_then(project_file) {
-            cargo_project::workspace(&file).map_err(|error| {
+            cargo::workspace(&file).map_err(|error| {
                 self.problem(
                     Some("config"),
                     Problem::reported(
@@ -119,7 +120,7 @@ impl Session {
             } else {
                 name.as_str()
             };
-            cargo_project::reference(file).map_err(|error| {
+            cargo::reference(file).map_err(|error| {
                 self.problem(
                     Some("config"),
                     Problem::reported(
@@ -337,101 +338,6 @@ impl Session {
             None,
         )
     }
-}
-
-fn project_file(config: &ripht::RiphtConfig) -> Option<PathBuf> {
-    if let Some(path) = config.config_file() {
-        return Some(path.to_path_buf());
-    }
-    let root = config.app_root();
-    let home = std::env::home_dir().and_then(|home| home.canonicalize().ok());
-    let boundary = home
-        .as_deref()
-        .filter(|home| root.starts_with(home))
-        .unwrap_or(root);
-    for directory in root.ancestors() {
-        if directory.join("composer.json").is_file() || directory.join("Cargo.toml").is_file() {
-            return Some(directory.join("ripht.toml"));
-        }
-        if directory == boundary {
-            break;
-        }
-    }
-    None
-}
-
-fn project_target(file: &Path) -> io::Result<PathBuf> {
-    match file.canonicalize() {
-        Ok(path) => Ok(path),
-        Err(error) if error.kind() == io::ErrorKind::NotFound && !file.is_symlink() => {
-            Ok(file.to_path_buf())
-        }
-        Err(error) => Err(error),
-    }
-}
-
-fn lock_project(path: &Path, write: bool) -> io::Result<File> {
-    let directory = File::open(
-        path.parent()
-            .ok_or_else(|| io::Error::other("the file has no parent directory"))?,
-    )?;
-    if write {
-        directory.lock()?;
-    } else {
-        directory.lock_shared()?;
-    }
-    Ok(directory)
-}
-
-fn project_document(path: &Path) -> io::Result<(DocumentMut, Option<fs::Permissions>)> {
-    match File::open(path) {
-        Ok(mut file) => {
-            let permissions = file.metadata()?.permissions();
-            let mut contents = String::new();
-            file.read_to_string(&mut contents)?;
-            let config = contents.parse::<DocumentMut>().map_err(io::Error::other)?;
-            Ok((config, Some(permissions)))
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok((DocumentMut::new(), None)),
-        Err(error) => Err(error),
-    }
-}
-
-fn set_project_build(file: &Path, name: &str) -> io::Result<()> {
-    let target = project_target(file)?;
-    let directory = lock_project(&target, true)?;
-    let (mut config, permissions) = project_document(&target)?;
-    let php = config
-        .entry("php")
-        .or_insert_with(|| Item::Table(Table::new()));
-    let php = php
-        .as_table_like_mut()
-        .ok_or_else(|| io::Error::other("[php] must be a table"))?;
-    if php.get("build").and_then(Item::as_str) == Some(name) {
-        return Ok(());
-    }
-    php.insert("build", value(name));
-    write_project_document(&target, &config, permissions, &directory)
-}
-
-fn write_project_document(
-    target: &Path,
-    config: &DocumentMut,
-    permissions: Option<fs::Permissions>,
-    directory: &File,
-) -> io::Result<()> {
-    let parent = target
-        .parent()
-        .expect("a locked configuration has a parent directory");
-    let mut stage = NamedTempFile::new_in(parent)?;
-    if let Some(permissions) = permissions {
-        stage.as_file().set_permissions(permissions)?;
-    }
-    write!(stage, "{config}")?;
-    stage.as_file().sync_all()?;
-    stage.persist(target)?;
-    directory.sync_all()?;
-    Ok(())
 }
 
 fn probe_worker(lease: &BuildLease, version: &str) -> Result<(), Box<Problem>> {

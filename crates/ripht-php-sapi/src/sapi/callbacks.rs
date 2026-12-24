@@ -182,7 +182,7 @@ pub unsafe extern "C" fn ripht_sapi_ub_write(
             };
 
             let bytes =
-                std::slice::from_raw_parts(str as *const u8, str_length);
+                std::slice::from_raw_parts(str.cast::<u8>(), str_length);
 
             #[cfg(feature = "tracing")]
             trace!(bytes_written = str_length, "Output captured");
@@ -334,7 +334,7 @@ pub unsafe extern "C" fn ripht_sapi_send_header(
             }
 
             let bytes =
-                std::slice::from_raw_parts(header_ptr as *const u8, header_len);
+                std::slice::from_raw_parts(header_ptr.cast::<u8>(), header_len);
 
             if let Some(h) = ResponseHeader::parse(bytes) {
                 (*ctx_ptr).add_header(h);
@@ -361,8 +361,10 @@ pub unsafe extern "C" fn ripht_sapi_read_post(
                 return 0;
             };
 
-            let slice =
-                std::slice::from_raw_parts_mut(buffer as *mut u8, count_bytes);
+            let slice = std::slice::from_raw_parts_mut(
+                buffer.cast::<u8>(),
+                count_bytes,
+            );
             (*ctx_ptr).read_post(slice)
         })
     }
@@ -558,7 +560,7 @@ pub unsafe extern "C" fn ripht_sapi_getenv(
 
         contain_panic("ripht_sapi_getenv", std::ptr::null_mut(), || {
             let name_bytes =
-                std::slice::from_raw_parts(name as *const u8, name_len);
+                std::slice::from_raw_parts(name.cast::<u8>(), name_len);
 
             if let Some(ctx_ptr) = get_context()
                 && let Some(ptr) = (*ctx_ptr).get_env(name_bytes)

@@ -8,9 +8,10 @@ use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::fs::{Dir, OpenOptions};
 use ripht_runtime_manifest::{
     BuildNames as Names, NAMES_FILE, PhpRelease, RECORD_BYTE_LIMIT, SELECTION_FILE,
-    parse_build_names, parse_build_selection, php_version, resolve_build_name,
+    format_build_names, format_build_selection, parse_build_names, parse_build_selection,
+    php_version, resolve_build_name,
 };
-use toml_edit::{DocumentMut, value};
+use toml_edit::DocumentMut;
 
 use super::lease::{self, is_not_found};
 use super::reader::{classify_generation, open_optional_child, open_root};
@@ -124,10 +125,13 @@ pub(super) fn replace<E>(
         Some(build) if build == replacement => true,
         Some(build) if build == expected => {
             // The default can read the replacement before the name is published.
-            let mut doc = DocumentMut::new();
-            doc["name"] = value(name.as_str());
-            doc["generation"] = value(replacement.as_str());
-            writer.replace(SELECTION_FILE, &doc.to_string(), || Ok(()))?;
+            let selection = BuildSelection {
+                name: name.clone(),
+                build_id: replacement.clone(),
+            };
+            writer.replace(SELECTION_FILE, &format_build_selection(&selection), || {
+                Ok(())
+            })?;
             true
         }
         _ => false,
@@ -226,10 +230,9 @@ pub(super) fn select<E>(
     if current.as_ref() == Some(&selection) {
         return Ok((selection, false));
     }
-    let mut doc = DocumentMut::new();
-    doc["name"] = value(selection.name.as_str());
-    doc["generation"] = value(selection.build_id.as_str());
-    writer.replace(SELECTION_FILE, &doc.to_string(), || Ok(()))?;
+    writer.replace(SELECTION_FILE, &format_build_selection(&selection), || {
+        Ok(())
+    })?;
     Ok((selection, true))
 }
 
@@ -410,12 +413,7 @@ impl<'a> RecordWriter<'a> {
     }
 
     fn write_names(&self, names: &Names) -> Result<(), RuntimePublicationStoreError> {
-        let mut doc = DocumentMut::new();
-        for (name, id) in names {
-            doc[name.as_str()] = value(id.as_str());
-        }
-
-        self.replace(NAMES_FILE, &doc.to_string(), || Ok(()))
+        self.replace(NAMES_FILE, &format_build_names(names), || Ok(()))
     }
 
     fn replace(
