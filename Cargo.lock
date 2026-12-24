@@ -2157,6 +2157,7 @@ version = "0.4.0-beta.6"
 dependencies = [
  "clap",
  "command-group",
+ "dunce",
  "flate2",
  "http",
  "libc",
@@ -2177,6 +2178,7 @@ dependencies = [
  "toml_edit",
  "tracing",
  "tracing-subscriber",
+ "zip",
 ]
 
 [[package]]

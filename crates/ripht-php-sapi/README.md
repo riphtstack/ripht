@@ -97,8 +97,11 @@ staged `lib/ripht-link-plan.json`; Windows never derives a plan. A build of an
 unreleased commit is the `windows-php-prefix-<branch>` artifact of the `Windows
 PHP prefix` workflow (`.github/workflows/windows-php-prefix.yml`).
 
+`ripht use <version>` in the project downloads that prefix, pins it for Cargo
+and writes the `rustflags` below. By hand:
+
 1. Unzip the prefix and set `RIPHT_PHP_SAPI_PREFIX` to its folder, or place it
-   at `~/.ripht/php` (`%USERPROFILE%\.ripht\php` when `HOME` is unset).
+   at `~/.ripht/php` (`%USERPROFILE%\.ripht\php`).
 2. Build for `x86_64-pc-windows-msvc` with `-C target-feature=+crt-static`,
    for example in your project's `.cargo/config.toml`:
 

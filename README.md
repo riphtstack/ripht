@@ -322,7 +322,7 @@ The rest, the worker bridge and the build tooling, are in [How Ripht works](http
 
 ## Platform, limits and status
 
-- Release builds: macOS and Linux with glibc, each on arm64 and x86_64, and Windows x86_64 for `ripht run` and `php`. Serving and the other commands are macOS and Linux only. On Windows, `irm https://github.com/riphtstack/ripht/releases/download/<tag>/install.ps1 | iex` installs `ripht.exe` and `php.exe`.
+- Release builds: macOS and Linux with glibc, each on arm64 and x86_64, and Windows x86_64 for `ripht run`, `php` and `ripht use`. Serving and the other commands are macOS and Linux only. On Windows, `irm https://github.com/riphtstack/ripht/releases/download/<tag>/install.ps1 | iex` installs `ripht.exe` and `php.exe`, and `ripht use <version>` in a Rust project downloads that PHP build and sets up Cargo to link it.
 - PHP: non-thread-safe builds at or above 8.4.29, 8.5.14 or 8.6.1 on their branch.
 - Not yet: WebSockets, certificate management, and reloading Rust code without a restart. [Limits](https://github.com/riphtstack/ripht/blob/main/docs/limits.md) lists each with what to use instead.
 

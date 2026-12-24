@@ -11,8 +11,9 @@ use ripht::advanced::build::{BuildLease, BuildStore, BuildStoreError};
 use ripht::build::{BuildId, BuildName};
 use ripht::config::{ConfigOverrides, PhpSelection};
 
-use crate::host_commands::{
-    resolve_config, resolve_php_config, runtime_store_path_if_available, uses_global_runtime_store,
+use crate::host_commands::resolve_config;
+use crate::locations::{
+    resolve_php_config, runtime_store_path_if_available, uses_global_runtime_store,
 };
 use crate::{Cli, CommandKind, Problem, run};
 
@@ -141,7 +142,7 @@ pub(crate) fn select_php(
         return Ok(PhpSelection::Builtin { explicit: true });
     }
     let store = runtime_store_path_if_available(config)
-        .map_err(|error| Box::new(crate::host_commands::home_problem(&error)))?
+        .map_err(|error| Box::new(crate::locations::home_problem(&error)))?
         .map(open_store)
         .transpose()?;
     PhpSelection::resolve(
@@ -244,7 +245,7 @@ fn application(arguments: &[OsString]) -> Option<Startup> {
 }
 
 fn invalid_php_config(error: &(dyn std::error::Error + 'static)) -> Box<Problem> {
-    Box::new(crate::host_commands::settings_problem(error))
+    Box::new(crate::locations::settings_problem(error))
 }
 
 fn worker_generation(executable: &Path) -> Option<(&Path, BuildId)> {

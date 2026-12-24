@@ -6,7 +6,7 @@ use std::fmt::Display;
 use std::io::{self, IsTerminal, Write};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::num::{NonZeroU32, NonZeroUsize};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
@@ -18,7 +18,7 @@ use ripht::advanced::serve::{
     HostRouterConfig, PoolConfig, ResolverConfig, RestartPolicy, ServePlan, ServeRequest,
     ServeResolver, WorkerCount, serve_directory,
 };
-use ripht::config::{ConfigBuilder, ConfigKey, ConfigOverrides, ConfigSource};
+use ripht::config::ConfigOverrides;
 use ripht::extension::RegisteredExtensions;
 use ripht::host::{FactReceiveError, FactSubscriber, HostFact, RequestCompletion};
 use ripht::process::ObservedSignal;
@@ -32,6 +32,7 @@ use tokio::signal::unix::{SignalKind, signal};
 use tracing_subscriber::EnvFilter;
 
 use crate::handoff::Worker;
+use crate::locations::{config_builder, home_problem, runtime_store_path, settings_problem};
 use crate::problem::{Problem, Source, enabled};
 
 mod doctor_builds;
@@ -200,62 +201,6 @@ pub(crate) fn resolve_config(
         .build()?)
 }
 
-pub(crate) fn resolve_php_config(
-    app_root: &Path,
-    config_file: Option<&Path>,
-    overrides: ConfigOverrides,
-) -> Result<RiphtConfig, Box<dyn Error>> {
-    Ok(config_builder(app_root, config_file)?
-        .cli(overrides)
-        .build_php_selection()?)
-}
-
-fn config_builder(app_root: &Path, config_file: Option<&Path>) -> io::Result<ConfigBuilder> {
-    let invocation_dir = std::env::current_dir()?;
-    Ok(ConfigBuilder::new(app_root, invocation_dir)
-        .discover_ancestor_config(std::env::home_dir())
-        .config_file(config_file.map(Path::to_path_buf))
-        .environment(std::env::vars_os()))
-}
-
-pub(crate) fn runtime_store_path(config: &RiphtConfig) -> io::Result<PathBuf> {
-    runtime_store_path_if_available(config)?
-        .ok_or_else(|| io::Error::other("Cannot find your home directory. Set RIPHT_HOME."))
-}
-
-pub(crate) fn runtime_store_path_if_available(config: &RiphtConfig) -> io::Result<Option<PathBuf>> {
-    if uses_global_runtime_store(config) {
-        global_runtime_store_path()
-    } else {
-        Ok(Some(config.runtime_store_path().to_path_buf()))
-    }
-}
-
-pub(crate) fn uses_global_runtime_store(config: &RiphtConfig) -> bool {
-    matches!(
-        config.origin(ConfigKey::BuildStore).winner().source,
-        ConfigSource::Default | ConfigSource::Environment
-    )
-}
-
-pub(crate) fn global_runtime_store_path() -> io::Result<Option<PathBuf>> {
-    use ripht_runtime_manifest::cargo_selection::{STORE_ENV, absolute_path};
-
-    if let Some(value) = std::env::var_os(STORE_ENV) {
-        return absolute_path(STORE_ENV, value.into()).map(Some);
-    }
-    Ok(ripht_home()?.map(|home| home.join("builds")))
-}
-
-pub(crate) fn ripht_home() -> io::Result<Option<PathBuf>> {
-    use ripht_runtime_manifest::cargo_selection::{HOME_ENV, absolute_path};
-
-    match std::env::var_os(HOME_ENV).filter(|value| !value.is_empty()) {
-        Some(value) => absolute_path(HOME_ENV, value.into()).map(Some),
-        None => Ok(std::env::home_dir().map(|home| home.join(".ripht"))),
-    }
-}
-
 fn init_observability(
     log_format: LogFormat,
     log_level: Option<&str>,
@@ -369,40 +314,12 @@ pub(crate) fn run_ext(args: ExtArgs, config_file: Option<&Path>) -> Result<(), B
     }
 }
 
-pub(crate) fn settings_problem(error: &(dyn Error + 'static)) -> Problem {
-    if let Some(problem) = Problem::from_library(error) {
-        return problem;
-    }
-    if let Some(error) = error.downcast_ref::<io::Error>() {
-        return Problem::io(
-            "config_directory_unavailable",
-            "Ripht couldn't open the working directory.",
-            error,
-        );
-    }
-    Problem::reported(
-        "config_invalid",
-        "Ripht couldn't read the project settings.",
-    )
-    .debug(error)
-}
-
 fn application_problem(path: &Path, error: &io::Error) -> Problem {
     Problem::io(
         "application_unavailable",
         format!("Ripht couldn't open '{}'.", path.display()),
         error,
     )
-}
-
-pub(crate) fn home_problem(error: &io::Error) -> Problem {
-    let message = if error.kind() == io::ErrorKind::InvalidInput {
-        error.to_string()
-    } else {
-        "Ripht couldn't find your PHP builds. Set RIPHT_HOME to an absolute directory you can use."
-            .to_owned()
-    };
-    Problem::reported("php_home_unavailable", message).debug(error)
 }
 
 pub(crate) fn bundle_problem(error: &PhpBuildError) -> Problem {

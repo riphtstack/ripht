@@ -1,5 +1,14 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- The build finds managed PHP builds under the home directory
+  `std::env::home_dir` reports, the one the `ripht` command uses: on Windows
+  `%USERPROFILE%` even with `HOME` set, as Git Bash sets it, and on macOS and
+  Linux the account's home when `HOME` is unset.
+
 ## [0.4.0-beta.6] - 2026-12-21
 
 ### Changed

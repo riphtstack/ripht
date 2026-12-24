@@ -19,7 +19,7 @@ use ripht_build::{
 };
 
 use super::{Session, StoreError, add::extract_release_source, download::source_archive};
-use crate::host_commands::{home_problem, ripht_home};
+use crate::locations::{home_problem, ripht_home};
 use crate::problem::{Problem, Source};
 use crate::runtime_args::BuildArgs;
 

@@ -12,7 +12,7 @@ use clap::Parser;
 use processkit::{Command, JobRunner, Outcome, OutputBufferPolicy, ProcessResult, ProcessRunner};
 use toml_edit::DocumentMut;
 
-use crate::host_commands::ripht_home;
+use crate::locations::ripht_home;
 use crate::problem::{Problem, Source};
 use crate::{Cli, CommandKind};
 

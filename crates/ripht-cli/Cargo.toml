@@ -21,12 +21,20 @@ test-support = ["dep:ripht-php-protocol"]
 [dependencies]
 clap.workspace = true
 command-group.workspace = true
+dunce.workspace = true
+# Also the decoder behind zip's deflate support, which names no backend of its own.
+flate2.workspace = true
+http.workspace = true
 ripht = { workspace = true, features = ["app", "native-functions"] }
 ripht-console = { workspace = true, optional = true }
 ripht-php-protocol = { workspace = true, optional = true }
+ripht-runtime-manifest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+toml_edit.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
@@ -34,17 +42,14 @@ tracing-subscriber.workspace = true
 # on macOS and Linux.
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
 libc.workspace = true
-flate2.workspace = true
-http.workspace = true
 processkit.workspace = true
-ripht-runtime-manifest.workspace = true
 ripht-build = { workspace = true, features = ["custom-build"] }
 rustix = { workspace = true, features = ["fs"] }
-sha2.workspace = true
 tar.workspace = true
-toml_edit.workspace = true
 ripht = { workspace = true, features = ["app", "build", "native-functions", "runtime-bundle", "serve"] }
-tempfile.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+zip.workspace = true
 
 [dev-dependencies]
 nix = { workspace = true, features = ["process", "term"] }
@@ -52,6 +57,7 @@ libc.workspace = true
 ripht-php-protocol.workspace = true
 ripht-runtime-manifest.workspace = true
 tempfile.workspace = true
+zip.workspace = true
 
 [[bin]]
 name = "ripht"

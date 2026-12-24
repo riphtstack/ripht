@@ -28,13 +28,22 @@ mod engine;
 mod handoff;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod host_commands;
+mod locations;
+#[cfg(any(windows, test))]
+mod prefix_store;
 mod problem;
+mod project;
+mod release;
+mod replace;
 mod run;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod runtime;
 mod runtime_args;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod spc;
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+mod windows_use;
 
 use problem::{JsonProblem, Problem};
 
@@ -712,7 +721,7 @@ fn run(cli: Cli, context: CommandContext<'_>) -> Result<ExitCode, Box<dyn Error>
             run::execute(args, cli.config.as_deref(), context.process, None).map_err(php_diagnostic)
         }
         CommandKind::Serve(_) => Err(unsupported_command(false, "serve")),
-        CommandKind::Use(args) => Err(unsupported_command(args.options.json, "use")),
+        CommandKind::Use(args) => windows_use::select(args, cli.config.as_deref()),
         CommandKind::Builds(args) => Err(unsupported_command(args.options.json, "builds")),
         CommandKind::Add(args) => Err(unsupported_command(args.options.json, "add")),
         CommandKind::Remove(args) => Err(unsupported_command(args.options.json, "remove")),

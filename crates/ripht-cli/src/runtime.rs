@@ -20,7 +20,7 @@ use ripht::config::ConfigOverrides;
 use ripht::{PhpBuild, PhpBuildError};
 use serde::Serialize;
 
-use crate::host_commands::{
+use crate::locations::{
     global_runtime_store_path, home_problem, resolve_php_config, ripht_home, runtime_store_path,
     settings_problem,
 };

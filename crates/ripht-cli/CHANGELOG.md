@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+- `ripht use <version>` on Windows downloads Ripht's Windows PHP build, pins it
+  in the project's `ripht.toml`, and writes `RIPHT_PHP_PROJECT` and
+  `-C target-feature=+crt-static` into the workspace's `.cargo/config.toml`, so
+  `cargo build` links it with no environment variables. `--global` sets the
+  default, and a bare `ripht use` reports what Cargo links. `ripht run` keeps
+  the PHP built into `ripht.exe`.
+
 ### Fixed
 - On Linux, a `ripht serve` request that blocks SIGTERM, SIGINT or another
   signal keeps it pending until the request unblocks it, through a drain too.

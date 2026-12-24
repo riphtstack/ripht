@@ -1,5 +1,18 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- `format_build_names` and `format_build_selection` write `names.toml` and
+  `selection.toml` in the form `parse_build_names` and `parse_build_selection`
+  read.
+
+### Changed
+
+- On Windows, Cargo's PHP selection errors suggest `ripht use` before
+  `RIPHT_PHP_SAPI_PREFIX`.
+
 ## [0.4.0-beta.6] - 2026-12-21
 
 ### Changed
