@@ -788,6 +788,11 @@ impl LinkedWorkerInit {
         crate::process_env::while_single_threaded(|| {
             let previous: Vec<_> = std::env::vars_os().map(|(key, _)| key).collect();
             for key in previous {
+                // PHP's curl extension fails to start without `SystemRoot`.
+                #[cfg(windows)]
+                if key.eq_ignore_ascii_case("SystemRoot") {
+                    continue;
+                }
                 // SAFETY: the worker bootstrap is single-threaded.
                 unsafe { std::env::remove_var(key) };
             }
