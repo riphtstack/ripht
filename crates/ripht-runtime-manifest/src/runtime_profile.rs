@@ -499,6 +499,8 @@ impl RuntimeTargetTriple {
             Some("macos")
         } else if components.clone().any(|component| component == "linux") {
             Some("linux")
+        } else if components.clone().any(|component| component == "windows") {
+            Some("windows")
         } else {
             None
         }
@@ -509,7 +511,7 @@ impl RuntimeTargetTriple {
         self.triple
             .split('-')
             .next_back()
-            .filter(|component| matches!(*component, "gnu" | "musl"))
+            .filter(|component| matches!(*component, "gnu" | "musl" | "msvc"))
     }
 
     pub(crate) fn validate(&self) -> Result<(), RuntimeTargetTripleError> {

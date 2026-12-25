@@ -293,6 +293,13 @@ fn profile_schema_and_target_environment_are_explicit() {
 }
 
 #[test]
+fn windows_msvc_targets_name_their_os_and_environment() {
+    let target = RuntimeTargetTriple::new("x86_64-pc-windows-msvc").unwrap();
+    assert_eq!(target.os(), Some("windows"));
+    assert_eq!(target.environment(), Some("msvc"));
+}
+
+#[test]
 fn profile_requires_a_canonical_build_lock_digest() {
     let uppercase = "A".repeat(64);
     for digest in ["", "4", uppercase.as_str()] {
