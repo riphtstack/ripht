@@ -1,17 +1,24 @@
 use std::fs;
+#[cfg(unix)]
 use std::io::{BufRead, BufReader, Read, Write};
+#[cfg(unix)]
 use std::process::{Command, Stdio};
+#[cfg(unix)]
 use std::sync::mpsc;
+#[cfg(unix)]
 use std::time::Duration;
 
+#[cfg(unix)]
 use ripht::execution::PHP_VERSION;
 
 mod support;
 
+#[cfg(unix)]
 use support::{
-    install_current_generation, json_report, tempdir, write_bundle, write_bundle_with_baseline,
+    install_current_generation, write_bundle, write_bundle_with_baseline,
     write_bundle_with_trace_markers, write_bundle_with_worker_marker,
 };
+use support::{json_report, tempdir};
 
 #[cfg(unix)]
 struct ExactChild {
@@ -134,9 +141,24 @@ fn extension_list_renders_the_typed_records() {
 fn json_command_load_failures_use_the_versioned_error_envelope() {
     let temp = tempdir().unwrap();
     let missing_store = temp.path().join("runtime/missing");
-    let branch = ripht_runtime_manifest::PhpRelease::parse(PHP_VERSION)
-        .unwrap()
-        .branch();
+    #[cfg(unix)]
+    let (message, next, next_line) = {
+        let branch = ripht_runtime_manifest::PhpRelease::parse(PHP_VERSION)
+            .unwrap()
+            .branch();
+        (
+            "No PHP build is ready to use.",
+            serde_json::json!(["ripht", "use", branch]),
+            format!("  next: ripht use {branch}\n"),
+        )
+    };
+    // Windows serves from its own store, which `ripht use` never fills.
+    #[cfg(windows)]
+    let (message, next, next_line) = (
+        "No PHP build is ready to use. Run `ripht setup --from <release-dir>` with the folder this Ripht was installed from.",
+        serde_json::Value::Null,
+        String::new(),
+    );
 
     let ext_list = || {
         let mut command = support::ripht_command(temp.path());
@@ -150,21 +172,15 @@ fn json_command_load_failures_use_the_versioned_error_envelope() {
     let extension_report = json_report(&extension_output, "ext.list", false);
     assert!(extension_report["data"].is_null());
     assert_eq!(extension_report["error"]["code"], "runtime_load_failed");
-    assert_eq!(
-        extension_report["error"]["message"],
-        "No PHP build is ready to use."
-    );
-    assert_eq!(
-        extension_report["error"]["next"],
-        serde_json::json!(["ripht", "use", branch])
-    );
+    assert_eq!(extension_report["error"]["message"], message);
+    assert_eq!(extension_report["error"]["next"], next);
 
     let text = ext_list().output().unwrap();
     assert!(!text.status.success());
     assert!(text.stdout.is_empty());
     assert_eq!(
         String::from_utf8(text.stderr).unwrap(),
-        format!("error: No PHP build is ready to use.\n  next: ripht use {branch}\n")
+        format!("error: {message}\n{next_line}")
     );
 }
 
@@ -408,18 +424,29 @@ fn unknown_config_key_fails_before_runtime_loading_without_echoing_its_value() {
         "[runtime]\nsecret = \"private-config-value-48291\"\n",
     )
     .unwrap();
+    let commands: &[(&[&str], &str)] = &[
+        (&["ext", "list"], "ext.list"),
+        #[cfg(unix)]
+        (&["builds"], "builds"),
+    ];
 
-    let output = support::ripht_command(temp.path())
-        .args(["builds", "--json", "--config"])
-        .arg(&config)
-        .output()
-        .unwrap();
+    for (arguments, label) in commands {
+        let output = support::ripht_command(temp.path())
+            .args(*arguments)
+            .args(["--json", "--config"])
+            .arg(&config)
+            .output()
+            .unwrap();
 
-    assert!(!output.status.success());
-    let report = json_report(&output, "builds", false);
-    assert_eq!(report["error"]["code"], "config_key_unknown");
-    assert_eq!(report["error"]["phase"], "config");
-    assert!(!String::from_utf8_lossy(&output.stdout).contains("private-config-value-48291"));
+        assert!(!output.status.success(), "{label}");
+        let report = json_report(&output, label, false);
+        assert_eq!(report["error"]["code"], "config_key_unknown", "{label}");
+        assert_eq!(report["error"]["phase"], "config", "{label}");
+        assert!(
+            !String::from_utf8_lossy(&output.stdout).contains("private-config-value-48291"),
+            "{label}"
+        );
+    }
 }
 
 #[cfg(unix)]
