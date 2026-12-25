@@ -15,11 +15,25 @@ use ripht_build::{
     BuildSapi, PackageSourcePolicy, ResolvedArtifact, ResolvedArtifactKind, RuntimeBuildLock,
     RuntimeRecipe,
 };
+use ripht_runtime_manifest::php_static_library;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// The PHP release a fixture bundle records: the one the worker links.
 pub use ripht::execution::PHP_VERSION;
+
+/// The bundle's worker executable.
+#[cfg(unix)]
+const WORKER: &str = "worker";
+/// The bundle's PHP executable.
+#[cfg(unix)]
+const PHP: &str = "php";
+/// The bundle's worker executable.
+#[cfg(windows)]
+const WORKER: &str = "worker.exe";
+/// A Windows bundle's PHP binary is its worker.
+#[cfg(windows)]
+const PHP: &str = WORKER;
 
 /// Shuts `server` down gracefully and checks that it reached `Stopped`.
 ///
@@ -125,7 +139,7 @@ pub fn write_runtime_bundle(root: &Path, worker_source: &Path) -> Result<String,
     fs::create_dir_all(root.join("prefix/include/php/main"))?;
     fs::create_dir_all(root.join("prefix/include/php/Zend"))?;
     fs::create_dir_all(root.join("prefix/lib"))?;
-    for header in ripht::advanced::build::REQUIRED_PHP_HEADERS {
+    for header in prefix_headers() {
         let path = root.join("prefix/include/php").join(header);
         fs::create_dir_all(path.parent().expect("required header parent"))?;
         fs::write(path, b"fixture")?;
@@ -143,14 +157,18 @@ pub fn write_runtime_bundle(root: &Path, worker_source: &Path) -> Result<String,
     )?;
 
     let archive = static_php_archive();
-    fs::write(root.join("prefix/lib/libphp.a"), &archive)?;
+    let static_library = php_static_library(std::env::consts::OS);
+    fs::write(root.join("prefix").join(static_library), &archive)?;
     let archive_digest = sha256(&archive);
     let worker = fs::read(worker_source)?;
-    let php = b"#!/bin/sh\nexit 0\n";
-    fs::write(root.join("worker"), &worker)?;
-    fs::write(root.join("php"), php)?;
-    make_executable(&root.join("worker"))?;
-    make_executable(&root.join("php"))?;
+    fs::write(root.join(WORKER), &worker)?;
+    #[cfg(unix)]
+    {
+        fs::write(root.join(PHP), b"#!/bin/sh\nexit 0\n")?;
+        make_executable(&root.join(WORKER))?;
+        make_executable(&root.join(PHP))?;
+    }
+    let php = fs::read(root.join(PHP))?;
 
     let extensions = ExtensionInputs::new().resolve()?;
     let runtime_target = RuntimeTargetTriple::new(runtime_target_triple())?;
@@ -187,7 +205,7 @@ pub fn write_runtime_bundle(root: &Path, worker_source: &Path) -> Result<String,
                 "env": runtime_target.environment().unwrap_or_default()
             },
             "archives": [{
-                "path": "lib/libphp.a",
+                "path": static_library,
                 "sha256": archive_digest
             }],
             "directives": directives,
@@ -213,8 +231,8 @@ pub fn write_runtime_bundle(root: &Path, worker_source: &Path) -> Result<String,
         ThreadModel::Nts,
         runtime_target,
         BuiltExtensions::default(),
-        RuntimeArtifacts::new("prefix", "worker", "php")?,
-        RuntimeArtifactDigests::new(sha256(&worker), sha256(php))?,
+        RuntimeArtifacts::new("prefix", WORKER, PHP)?,
+        RuntimeArtifactDigests::new(sha256(&worker), sha256(&php))?,
         RuntimeProvenance::new(provider.provider())?
             .with_provider_version(provider.version())?
             .with_link_plan_digest(link_plan_digest)?,
@@ -242,12 +260,22 @@ pub fn write_runtime_bundle(root: &Path, worker_source: &Path) -> Result<String,
     Ok(fingerprint)
 }
 
+/// The headers a bundle's prefix carries on this host.
+fn prefix_headers() -> Vec<&'static str> {
+    let mut headers = ripht::advanced::build::REQUIRED_PHP_HEADERS.to_vec();
+    if cfg!(windows) {
+        headers.extend(ripht_runtime_manifest::WINDOWS_REQUIRED_PHP_HEADERS);
+    }
+    headers
+}
+
 fn runtime_target_triple() -> &'static str {
     match (std::env::consts::ARCH, std::env::consts::OS) {
         ("aarch64", "macos") => "aarch64-apple-darwin",
         ("x86_64", "macos") => "x86_64-apple-darwin",
         ("aarch64", "linux") => "aarch64-unknown-linux-musl",
         ("x86_64", "linux") => "x86_64-unknown-linux-musl",
+        ("x86_64", "windows") => "x86_64-pc-windows-msvc",
         _ => panic!("unsupported test target"),
     }
 }
@@ -256,6 +284,7 @@ fn provider_target_triple() -> &'static str {
     match (std::env::consts::ARCH, std::env::consts::OS, target_env()) {
         ("aarch64", "macos", _) => "aarch64-apple-darwin",
         ("x86_64", "macos", _) => "x86_64-apple-darwin",
+        ("x86_64", "windows", _) => "x86_64-pc-windows-msvc",
         ("aarch64", "linux", "musl") => "aarch64-unknown-linux-musl",
         ("x86_64", "linux", "musl") => "x86_64-unknown-linux-musl",
         ("aarch64", "linux", _) => "aarch64-unknown-linux-gnu",
@@ -292,6 +321,12 @@ fn link_directives() -> Vec<String> {
             "rustc-link-lib=dylib=c".to_string(),
             "rustc-link-lib=dylib=resolv".to_string(),
         ]),
+        "windows" => {
+            directives.push("rustc-link-arg={prefix}/lib/php8embed.lib".to_string());
+            directives.extend(
+                ripht_runtime_manifest::WINDOWS_REQUIRED_LINK_DIRECTIVES.map(str::to_string),
+            );
+        }
         _ => directives.push("rustc-link-arg={prefix}/lib/libphp.a".to_string()),
     }
     directives

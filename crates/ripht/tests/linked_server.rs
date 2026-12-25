@@ -2,6 +2,7 @@ use std::error::Error;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -69,6 +70,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     } else {
         ":production:production:production:missing:app"
     };
+    // A Windows server drains on a console event instead, which
+    // `app_server_windows` covers.
+    #[cfg(unix)]
     for (signal, kind) in [(libc::SIGINT, "int"), (libc::SIGTERM, "term")] {
         let address = unused_address()?;
         let mut child = spawn(project.path(), address, kind)?;
@@ -151,11 +155,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     let logged = fs::read_to_string(&error_log)?;
     assert!(logged.contains("undefined_function_here"), "{logged}");
-    assert_eq!(
-        unsafe { libc::kill(child.0.id() as libc::pid_t, libc::SIGTERM) },
-        0
-    );
-    wait_for_exit(&mut child.0)?;
+    stop(&mut child.0)?;
 
     for configured in [false, true] {
         if configured {
@@ -175,11 +175,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             std::thread::sleep(Duration::from_millis(50));
         }
         assert_eq!(fs::read_to_string(&traced)?, "implode");
-        assert_eq!(
-            unsafe { libc::kill(child.0.id() as libc::pid_t, libc::SIGTERM) },
-            0
-        );
-        wait_for_exit(&mut child.0)?;
+        stop(&mut child.0)?;
         fs::remove_file(&traced)?;
         if configured {
             fs::remove_file(root.join("ripht.toml"))?;
@@ -286,6 +282,7 @@ fn child_main(args: &[String]) -> Result<(), Box<dyn Error>> {
             .enable_all()
             .build()?;
         return runtime.block_on(async move {
+            #[cfg(unix)]
             let mut terminate =
                 tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
             let server = builder.start().await?;
@@ -300,7 +297,11 @@ fn child_main(args: &[String]) -> Result<(), Box<dyn Error>> {
                     }
                 });
             }
+            #[cfg(unix)]
             terminate.recv().await;
+            // A Windows child waits here until `stop` ends it.
+            #[cfg(windows)]
+            std::future::pending::<()>().await;
             server
                 .shutdown(ripht::ShutdownRequest::graceful().build()?)
                 .await?;
@@ -326,9 +327,10 @@ fn command(dir: &Path, address: SocketAddr, kind: &str) -> Command {
         ])
         .env("APP_ENV", "local")
         .env("CALLER_ONLY", "1")
-        .process_group(0)
         .stdin(Stdio::null())
         .stdout(Stdio::null());
+    #[cfg(unix)]
+    command.process_group(0);
     command
 }
 
@@ -345,6 +347,26 @@ fn spawn(dir: &Path, address: SocketAddr, kind: &str) -> io::Result<ServerChild>
     command(dir, address, kind).spawn().map(ServerChild)
 }
 
+/// SIGTERM drains the server, which then exits cleanly.
+#[cfg(unix)]
+fn stop(child: &mut Child) -> io::Result<()> {
+    // SAFETY: `kill` reads only its two integers; the pid is this test's child.
+    assert_eq!(
+        unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) },
+        0
+    );
+    wait_for_exit(child)
+}
+
+/// Ends the server: a Windows server drains only on a console event, which
+/// needs a console the test runner may not have.
+#[cfg(windows)]
+fn stop(child: &mut Child) -> io::Result<()> {
+    child.kill()?;
+    child.wait().map(drop)
+}
+
+#[cfg(unix)]
 fn wait_for_exit(child: &mut Child) -> io::Result<()> {
     let deadline = Instant::now() + Duration::from_secs(12);
     while child.try_wait()?.is_none() {

@@ -1042,7 +1042,7 @@ fn push_php_literal(code: &mut Vec<u8>, text: &[u8]) {
 
 #[cfg(test)]
 mod tests {
-    use std::io::{Cursor, Read, Write};
+    use std::io::{Cursor, Read};
 
     use super::*;
 
@@ -1398,6 +1398,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_preamble_at_every_bound_fits_an_unread_socket() {
+        use std::io::Write;
         use std::os::unix::net::UnixStream;
 
         let base = InheritedIni::of(&SapiConfig::new().ini_entries(Vec::new())).encoded_length();

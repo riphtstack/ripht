@@ -217,16 +217,22 @@ fn main() -> Result<(), Box<dyn Error>> {
         String::from_utf8_lossy(&retried.stderr)
     );
     assert!(stdout.contains("occupied refused: kind=Host"), "{stdout}");
-    assert!(stdout.contains("Address already in use"), "{stdout}");
+    let in_use = if cfg!(windows) {
+        "os error 10048"
+    } else {
+        "Address already in use"
+    };
+    assert!(stdout.contains(in_use), "{stdout}");
     assert!(stdout.contains("retry served: ok from rust"), "{stdout}");
 
-    #[cfg(feature = "native-functions")]
+    // The worker scenarios fork children and probe them by pid.
+    #[cfg(all(feature = "native-functions", unix))]
     worker_scenarios(project.path())?;
 
     Ok(())
 }
 
-#[cfg(feature = "native-functions")]
+#[cfg(all(feature = "native-functions", unix))]
 fn worker_scenarios(project: &Path) -> Result<(), Box<dyn Error>> {
     let root = project.join("app");
     let address = unused_address()?;
@@ -665,9 +671,13 @@ fn child(kind: &str, address: &str) -> Result<(), Box<dyn Error>> {
             kind,
             "retry" | "children-mismatch" | "child-limit" | "child-program"
         ) {
-            let mut terminate =
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-            terminate.recv().await;
+            #[cfg(unix)]
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?
+                .recv()
+                .await;
+            // A Windows child waits here until `Server::stop` ends it.
+            #[cfg(windows)]
+            std::future::pending::<()>().await;
         }
         server
             .shutdown(ripht::ShutdownRequest::graceful().build()?)
@@ -829,6 +839,7 @@ echo 'php-root';
 }
 
 /// The failed child left its address free and no worker of its own behind.
+#[cfg(unix)]
 fn assert_released(kind: &str, address: &str) -> Result<(), Box<dyn Error>> {
     TcpListener::bind(address)?;
     let leftover = Command::new("pgrep")
@@ -844,11 +855,19 @@ fn assert_released(kind: &str, address: &str) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// The failed child left its address free; its workers ran in a job that
+/// ended with it.
+#[cfg(windows)]
+fn assert_released(_kind: &str, address: &str) -> Result<(), Box<dyn Error>> {
+    TcpListener::bind(address)?;
+    Ok(())
+}
+
 fn unused_address() -> io::Result<String> {
     Ok(TcpListener::bind("127.0.0.1:0")?.local_addr()?.to_string())
 }
 
-#[cfg(feature = "native-functions")]
+#[cfg(all(feature = "native-functions", unix))]
 fn assert_exited(pid: i32) {
     assert!(pid > 0);
     let end = Instant::now() + Duration::from_secs(2);
@@ -874,6 +893,16 @@ fn command(dir: &Path, kind: &str, address: &str) -> Command {
 struct Server(Child);
 
 impl Server {
+    /// Ends the server: a Windows server drains only on a console event, which
+    /// needs a console the test runner may not have.
+    #[cfg(windows)]
+    fn stop(mut self) -> io::Result<()> {
+        self.0.kill()?;
+        self.0.wait().map(drop)
+    }
+
+    /// SIGTERM drains the server, which then exits cleanly.
+    #[cfg(unix)]
     fn stop(mut self) -> io::Result<()> {
         // SAFETY: the pid is this test's own child process.
         unsafe { libc::kill(self.0.id() as libc::pid_t, libc::SIGTERM) };

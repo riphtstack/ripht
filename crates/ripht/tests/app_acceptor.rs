@@ -2,6 +2,7 @@ use std::error::Error;
 use std::fs;
 use std::io;
 use std::net::SocketAddr;
+#[cfg(unix)]
 use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::sync::Arc;
@@ -128,8 +129,12 @@ fn main() -> Result<(), Box<dyn Error>> {
 async fn verify(root: &Path) -> Result<(), Box<dyn Error>> {
     let provided = std::net::TcpListener::bind("127.0.0.1:0")?;
     let address = provided.local_addr()?;
+    // A Windows worker inherits only the handles its spawn lists, so there the
+    // listener's inheritance cannot reach a worker.
+    #[cfg(unix)]
     let fd = provided.as_raw_fd();
     // SAFETY: the listener owns this descriptor for the duration of both fcntl calls.
+    #[cfg(unix)]
     assert_eq!(unsafe { libc::fcntl(fd, libc::F_SETFD, 0) }, 0);
     #[cfg(target_os = "linux")]
     fs::write(
@@ -144,6 +149,7 @@ async fn verify(root: &Path) -> Result<(), Box<dyn Error>> {
         .start()
         .await?;
     assert_eq!(server.local_address(), address);
+    #[cfg(unix)]
     assert_ne!(
         unsafe { libc::fcntl(fd, libc::F_GETFD) } & libc::FD_CLOEXEC,
         0

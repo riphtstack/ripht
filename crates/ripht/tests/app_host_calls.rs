@@ -103,12 +103,10 @@ impl EngineExtension for Calls {
         })?;
         calls.handler("kill", |call: HostCall| async move {
             let pid = String::from_utf8_lossy(call.payload())
-                .parse::<libc::pid_t>()
+                .parse::<u32>()
                 .map_err(|error| error.to_string())?;
 
-            // SAFETY: `kill` reads only its two integers; the pid is a worker
-            // this test started, which asked to be killed.
-            unsafe { libc::kill(pid, libc::SIGKILL) };
+            kill(pid);
 
             tokio::time::sleep(Duration::from_secs(30)).await;
 
@@ -500,6 +498,30 @@ async fn wait_for(what: &str, done: impl Fn() -> bool) -> TestResult {
     }
 
     Ok(())
+}
+
+/// Ends a worker this test started, which asked to be killed.
+#[cfg(unix)]
+fn kill(pid: u32) {
+    // SAFETY: `kill` reads only its two integers.
+    unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+}
+
+/// Ends a worker this test started, which asked to be killed.
+#[cfg(windows)]
+fn kill(pid: u32) {
+    use windows_sys::Win32::Foundation::{CloseHandle, FALSE};
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
+
+    // SAFETY: `OpenProcess` reads only its arguments, and the handle it returns
+    // is used once and closed here.
+    unsafe {
+        let process = OpenProcess(PROCESS_TERMINATE, FALSE, pid);
+        if !process.is_null() {
+            TerminateProcess(process, 1);
+            CloseHandle(process);
+        }
+    }
 }
 
 fn hex(bytes: &[u8]) -> String {

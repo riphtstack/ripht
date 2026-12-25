@@ -200,7 +200,6 @@ fn serving_and_worker_types_are_available_from_the_facade() {
         _: ripht::process::ProcessTopology,
     ) {
     }
-    fn accepts_service(_: ripht::advanced::serve::managed_service::ManagedServiceStatus) {}
     fn accepts_worker(_: ripht::advanced::serve::worker::WorkerEngine) {}
     fn accepts_host_support(
         _: ripht::advanced::serve::PoolConfigError,
@@ -263,7 +262,6 @@ fn serving_and_worker_types_are_available_from_the_facade() {
     let _ = accepts_host_facts;
     let _ = worker_sapi_config;
     let _ = accepts_process;
-    let _ = accepts_service;
     let _ = accepts_worker;
     let _ = accepts_host_support;
     let _ = accepts_host_runtime_support;
@@ -290,6 +288,7 @@ fn unix_service_types_are_available_from_the_facade() {
         _: ripht::advanced::serve::managed_service::ManagedServiceCompletion,
         _: ripht::host::ManagedServiceExit,
         _: ripht::advanced::serve::managed_service::ManagedServiceHealth,
+        _: ripht::advanced::serve::managed_service::ManagedServiceStatus,
     ) {
     }
     fn accepts_managed_service_outcomes(
