@@ -435,7 +435,7 @@ pub fn run_application_worker_with(
 ) -> Result<(), ApplicationWorkerError> {
     let settings = take_worker_markers()?;
 
-    ripht_php_worker::PhpWorker::new(|init: ApplicationWorkerInit| {
+    let worker = ripht_php_worker::PhpWorker::new(|init: ApplicationWorkerInit| {
         let bundle = PhpBuild::open_in_worker(init.runtime_root())?;
         PhpVersionMismatch::check(bundle.metadata().php_version())?;
         let current = std::env::current_exe()?.canonicalize()?;
@@ -469,11 +469,13 @@ pub fn run_application_worker_with(
         php_ini::check_known(&init.php_ini)?;
 
         Ok(ripht_php_worker::WorkerEngine::new(runtime))
-    })
-    .drain_on_signal(settings.app_server || settings.drain_on_signal)
-    .extension_fingerprint(fingerprint::worker_fingerprint(extensions))
-    .serve()
-    .map_err(ApplicationWorkerError::worker)
+    });
+    #[cfg(unix)]
+    let worker = worker.drain_on_signal(settings.app_server || settings.drain_on_signal);
+    worker
+        .extension_fingerprint(fingerprint::worker_fingerprint(extensions))
+        .serve()
+        .map_err(ApplicationWorkerError::worker)
 }
 
 /// Runs the standard worker half of [`serve`] inside an entered
@@ -892,6 +894,7 @@ const DRAIN_WORKER_ON_SIGNAL_ENV: &str = "RIPHT_WORKER_DRAIN_ON_SIGNAL";
 pub(super) struct WorkerSettings {
     function_tracing: bool,
     app_server: bool,
+    #[cfg(unix)]
     drain_on_signal: bool,
 }
 
@@ -899,6 +902,7 @@ fn take_worker_markers() -> Result<WorkerSettings, ApplicationWorkerError> {
     let settings = WorkerSettings {
         function_tracing: ripht_php_worker::trace_observer_requested(),
         app_server: std::env::var_os(APP_SERVER_WORKER_ENV).is_some_and(|value| value == "1"),
+        #[cfg(unix)]
         drain_on_signal: std::env::var_os(DRAIN_WORKER_ON_SIGNAL_ENV)
             .is_some_and(|value| value == "1"),
     };

@@ -83,9 +83,8 @@ libc.workspace = true
 nix.workspace = true
 socket2.workspace = true
 
-# Runtime generations are built by static-php-cli on macOS and Linux only; the
-# `runtime-bundle` feature refuses to compile anywhere else.
-[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
+# The `runtime-bundle` feature refuses to compile outside macOS, Linux, and Windows.
+[target.'cfg(any(target_os = "macos", target_os = "linux", windows))'.dependencies]
 ripht-build = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]

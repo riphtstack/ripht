@@ -1,18 +1,29 @@
 use std::ffi::{OsStr, OsString};
 use std::fs;
+use std::num::NonZeroU32;
 use std::path::Path;
+use std::time::Duration;
 
+#[cfg(unix)]
+use ripht_build::BuildState;
 use ripht_build::{
-    BuildId, BuildName, BuildState, BuildStore, BuildStoreError, RuntimeActivationMode,
-    RuntimeGcKeepReason, RuntimeGcOptions,
+    BuildId, BuildName, BuildStore, BuildStoreError, RuntimeActivationMode, RuntimeGcKeepReason,
+    RuntimeGcOptions,
 };
-use ripht_host::{PhpBuild, PhpBuildError, RuntimeProfileMetadata};
+use ripht_host::{
+    HostRuntime, PhpBuild, PhpBuildError, PoolConfig, ProcessModel, ResolverConfig,
+    RuntimeProfileMetadata, ServeResolver, ShutdownRequest, WorkerCount,
+};
 use ripht_runtime_manifest::RuntimeLicenseManifest;
 use sha2::{Digest, Sha256};
+use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
 mod support;
 
-use support::{install_generation, tempdir, write_bundle, write_variant_bundle};
+use support::{
+    WORKER, install_generation, static_library, tempdir, write_bundle, write_bundle_with_worker,
+    write_variant_bundle,
+};
 
 fn replace_runtime_metadata(root: &Path, metadata: serde_json::Value) {
     let metadata = serde_json::to_string_pretty(&metadata).unwrap();
@@ -51,6 +62,7 @@ fn loads_and_validates_a_generation() {
 
     assert_eq!(bundle.metadata().php_version(), "8.5.14");
     assert_eq!(bundle.metadata().provenance().provider(), "test-provider");
+    #[cfg(unix)]
     assert!(bundle.php_command().is_ok());
 }
 
@@ -216,7 +228,7 @@ fn an_older_generation_is_named_without_validating_the_rest() {
     write_bundle(temp.path());
     PhpBuild::check_link_plan_schema(temp.path()).unwrap();
     stage_under_schema_5(temp.path());
-    fs::write(temp.path().join("worker"), b"replaced").unwrap();
+    fs::write(temp.path().join(WORKER), b"replaced").unwrap();
 
     for error in [
         PhpBuild::check_link_plan_schema(temp.path()).unwrap_err(),
@@ -270,7 +282,6 @@ fn refuses_a_generation_staged_under_a_newer_link_plan_schema() {
     );
 }
 
-#[cfg(unix)]
 #[test]
 fn rejects_a_hard_linked_generation_manifest() {
     let temp = tempdir().unwrap();
@@ -288,12 +299,11 @@ fn rejects_a_hard_linked_generation_manifest() {
     ));
 }
 
-#[cfg(unix)]
 #[test]
 fn rejects_a_hard_linked_runtime_artifact() {
     let temp = tempdir().unwrap();
     write_bundle(temp.path());
-    fs::hard_link(temp.path().join("worker"), temp.path().join("worker-alias")).unwrap();
+    fs::hard_link(temp.path().join(WORKER), temp.path().join("worker-alias")).unwrap();
 
     assert!(matches!(
         PhpBuild::open(temp.path()),
@@ -474,7 +484,26 @@ fn the_named_default_and_legacy_current_are_independent() {
     );
 }
 
-#[cfg(unix)]
+/// Unix checks the same beside its legacy `current` link, in
+/// `the_named_default_and_legacy_current_are_independent`.
+#[cfg(windows)]
+#[test]
+fn the_selected_build_is_the_named_default() {
+    let temp = tempdir().unwrap();
+    let store = store_at(temp.path());
+    let named = install_variant(temp.path(), "named", None);
+    let name = BuildName::parse("stable").unwrap();
+
+    assert!(PhpBuild::selected(temp.path()).unwrap().is_none());
+    store.name_build(&name, &named).unwrap();
+    store.select_named(&name, &named).unwrap();
+
+    assert_eq!(
+        PhpBuild::selected(temp.path()).unwrap().unwrap().root(),
+        store.generation_path(&named).canonicalize().unwrap()
+    );
+}
+
 #[test]
 fn a_named_bundle_and_a_bundle_loaded_by_id_both_hold_leases() {
     let temp = tempdir().unwrap();
@@ -510,33 +539,116 @@ fn a_named_bundle_and_a_bundle_loaded_by_id_both_hold_leases() {
     );
 }
 
-#[cfg(unix)]
 #[test]
 fn a_plain_load_holds_no_lease() {
     let temp = tempdir().unwrap();
     let store = store_at(temp.path());
-    let leased = install_variant(temp.path(), "a", Some(RuntimeActivationMode::Initialize));
-    let path = temp.path().join("generations").join(leased.as_str());
-    let bundle = PhpBuild::open(&path).unwrap();
-
-    install_variant(
-        temp.path(),
-        "b",
-        Some(RuntimeActivationMode::ReplaceCurrent),
-    );
+    let unleased = install_variant(temp.path(), "a", None);
+    let bundle = PhpBuild::open(store.generation_path(&unleased)).unwrap();
 
     assert_eq!(
         store.gc(RuntimeGcOptions::default()).unwrap().retired,
-        [leased]
+        [unleased]
     );
     drop(bundle);
+}
+
+/// The host keeps the lease while the worker it starts runs from the
+/// generation's own worker executable.
+#[test]
+fn a_published_build_starts_its_own_worker_and_stays_leased() {
+    let temp = tempdir().unwrap();
+    let application = tempdir().unwrap();
+    let store = store_at(temp.path());
+    let smoke = fs::read(env!("CARGO_BIN_EXE_ripht-host-smoke")).unwrap();
+    let id = install_generation(temp.path(), load_bundle, None, |root| {
+        write_bundle_with_worker(root, &smoke)
+    });
+    let bundle = PhpBuild::by_id(temp.path(), &id).unwrap();
+    let marker = application.path().join("worker-pids");
+    fs::create_dir(application.path().join("public")).unwrap();
+    fs::write(application.path().join("public/index.php"), "<?php").unwrap();
+    let command = bundle
+        .worker_command(application.path())
+        .unwrap()
+        .arg("--worker")
+        .arg("normal")
+        .arg(&marker)
+        .env(
+            "RIPHT_SMOKE_RUNTIME_FINGERPRINT",
+            bundle.metadata().runtime_fingerprint(),
+        )
+        .env(
+            "RIPHT_SMOKE_RUNTIME_PHP_VERSION",
+            bundle.metadata().php_version(),
+        );
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    runtime.block_on(async {
+        let host = within_deadline(
+            "the worker handshake",
+            HostRuntime::<serde_json::Value, serde_json::Value>::start(
+                PoolConfig::builder(WorkerCount::Fixed(NonZeroU32::MIN))
+                    .process_model(ProcessModel::Exec)
+                    .startup_timeout(Duration::from_secs(20))
+                    .build()
+                    .unwrap(),
+                vec![command],
+                serde_json::json!({"application": "bundle"}),
+                ServeResolver::new(application.path(), &ResolverConfig::default()).unwrap(),
+            ),
+        )
+        .await
+        .unwrap();
+
+        let pid = fs::read_to_string(&marker).unwrap().trim().parse().unwrap();
+        let mut system = System::new();
+        system.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&[Pid::from_u32(pid)]),
+            true,
+            ProcessRefreshKind::nothing().with_exe(UpdateKind::Always),
+        );
+        let executable = system
+            .process(Pid::from_u32(pid))
+            .and_then(|process| process.exe())
+            .unwrap()
+            .canonicalize()
+            .unwrap();
+
+        assert_eq!(executable, bundle.root().join(WORKER));
+        assert!(
+            store
+                .gc(RuntimeGcOptions::default())
+                .unwrap()
+                .kept
+                .iter()
+                .any(|kept| kept.build_id == id && kept.reason == RuntimeGcKeepReason::Leased)
+        );
+
+        within_deadline(
+            "the host shutdown",
+            host.shutdown(ShutdownRequest::forced(Some("test cleanup".to_string()))),
+        )
+        .await
+        .unwrap();
+    });
+}
+
+/// Awaits `future`, failing the test once 30 s pass.
+async fn within_deadline<T>(label: &str, future: impl Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(30), future)
+        .await
+        .unwrap_or_else(|_| panic!("{label} did not finish within 30 s"))
 }
 
 #[test]
 fn incomplete_static_prefix_is_rejected() {
     let temp = tempdir().unwrap();
     write_bundle(temp.path());
-    fs::remove_file(temp.path().join("prefix/lib/libphp.a")).unwrap();
+    fs::remove_file(static_library(temp.path())).unwrap();
 
     assert!(matches!(
         PhpBuild::open(temp.path()),
@@ -733,15 +845,42 @@ fn non_executable_php_is_rejected() {
     ));
 }
 
+/// Windows runs a file as a program only by its `.exe` name.
+#[cfg(windows)]
+#[test]
+fn a_windows_executable_without_an_exe_name_is_rejected() {
+    let temp = tempdir().unwrap();
+    write_bundle(temp.path());
+    fs::rename(temp.path().join(WORKER), temp.path().join("worker.bin")).unwrap();
+    let mut metadata: serde_json::Value =
+        serde_json::from_slice(&fs::read(temp.path().join("ripht-runtime.json")).unwrap()).unwrap();
+    metadata["artifacts"]["worker"] = "worker.bin".into();
+    metadata["artifacts"]["php"] = "worker.bin".into();
+    replace_runtime_metadata(temp.path(), metadata);
+
+    for result in [
+        PhpBuild::open(temp.path()).map(drop),
+        PhpBuild::open_in_worker(temp.path()).map(drop),
+    ] {
+        assert!(
+            matches!(&result, Err(PhpBuildError::NotExecutable(path)) if path.ends_with("worker.bin")),
+            "{result:?}"
+        );
+    }
+}
+
 #[test]
 fn a_worker_load_leaves_the_executable_digests_to_the_host() {
     let temp = tempdir().unwrap();
     write_bundle(temp.path());
-    fs::write(temp.path().join("php"), b"#!/bin/sh\nexit 1\n").unwrap();
+    fs::write(temp.path().join(WORKER), b"#!/bin/sh\nexit 1\n").unwrap();
 
     assert!(matches!(
         PhpBuild::open(temp.path()),
-        Err(PhpBuildError::DigestMismatch { label: "php", .. })
+        Err(PhpBuildError::DigestMismatch {
+            label: "worker",
+            ..
+        })
     ));
     assert!(PhpBuild::open_in_worker(temp.path()).is_ok());
 }
@@ -750,11 +889,7 @@ fn a_worker_load_leaves_the_executable_digests_to_the_host() {
 fn a_worker_load_leaves_the_link_plan_archives_to_the_host() {
     let temp = tempdir().unwrap();
     write_bundle(temp.path());
-    fs::write(
-        temp.path().join("prefix/lib/libphp.a"),
-        b"!<arch>\nreplaced",
-    )
-    .unwrap();
+    fs::write(static_library(temp.path()), b"!<arch>\nreplaced").unwrap();
 
     assert!(matches!(
         PhpBuild::open(temp.path()),
@@ -904,7 +1039,7 @@ fn worker_command_rejects_a_replaced_worker_after_load() {
     let temp = tempdir().unwrap();
     write_bundle(temp.path());
     let bundle = PhpBuild::open(temp.path()).unwrap();
-    fs::write(temp.path().join("worker"), b"#!/bin/sh\nexit 1\n").unwrap();
+    fs::write(temp.path().join(WORKER), b"#!/bin/sh\nexit 1\n").unwrap();
 
     assert!(matches!(
         bundle.worker_command(temp.path()),
@@ -915,6 +1050,7 @@ fn worker_command_rejects_a_replaced_worker_after_load() {
     ));
 }
 
+#[cfg(unix)]
 #[test]
 fn php_command_rejects_a_replaced_php_after_load() {
     let temp = tempdir().unwrap();
@@ -928,6 +1064,7 @@ fn php_command_rejects_a_replaced_php_after_load() {
     ));
 }
 
+#[cfg(unix)]
 #[test]
 fn the_php_command_child_inherits_only_its_stdio() {
     use std::io::Read;

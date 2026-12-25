@@ -461,7 +461,7 @@ impl WorkerCommand {
     /// an arbitrary worker path while retaining the profile identity.
     #[cfg(all(
         feature = "runtime-bundle",
-        any(target_os = "macos", target_os = "linux")
+        any(target_os = "macos", target_os = "linux", windows)
     ))]
     pub fn from_php_build(bundle: &crate::PhpBuild) -> Result<Self, RuntimeError> {
         let profile = bundle.metadata();

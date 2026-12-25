@@ -1,3 +1,6 @@
+//! Generations assembled from a provider run, which only macOS and Linux
+//! assemble; Windows assembles from a staged prefix artifact.
+
 #![cfg(all(unix, any(target_os = "linux", target_os = "macos")))]
 
 use std::fs;

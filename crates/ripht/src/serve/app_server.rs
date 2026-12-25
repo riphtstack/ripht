@@ -11,11 +11,14 @@ use ripht_host::{
 };
 use ripht_php_worker::{PhpWorker, WorkerEngine, WorkerRuntimeIdentity};
 use serde::{Deserialize, Serialize};
+#[cfg(unix)]
 use tokio::signal::unix::{SignalKind, signal};
 
 use crate::app::RuntimeIdentity;
 use crate::app::php_ini::{self, PhpIniEntry};
-use crate::{App, Result, RollRequest, ShutdownRequest};
+use crate::{App, Result};
+#[cfg(unix)]
+use crate::{RollRequest, ShutdownRequest};
 
 use super::{
     APP_SERVER_WORKER_ENV, ApplicationWorkerBootstrapError, ApplicationWorkerError,
@@ -274,6 +277,7 @@ impl AppServer {
     /// `tracing`; a SIGINT or SIGTERM during the roll still drains.
     ///
     /// Call from ordinary `main`, before starting a Tokio runtime.
+    #[cfg(unix)]
     pub fn run(self) -> Result<()> {
         if is_linked_worker() || is_child() {
             return dispatch_with(&self.app).map(|_| ());
@@ -506,6 +510,7 @@ impl AppPool {
 
 /// Replaces every worker one at a time in a task of its own, so the caller
 /// keeps answering signals, and logs how the roll ended.
+#[cfg(unix)]
 fn roll_in_background(control: &super::ServerControl) {
     let control = control.clone();
     tokio::spawn(async move {
@@ -729,6 +734,7 @@ fn require_parent() -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn check_shutdown(outcome: crate::ShutdownOutcome) -> Result<()> {
     if outcome.abandoned_request_ids.is_empty() {
         return Ok(());
@@ -837,9 +843,13 @@ fn linked_command(function_tracing: bool, fingerprint: &str) -> Result<WorkerCom
         .runtime_identity(runtime)
         .extension_fingerprint(fingerprint);
     let mut args = std::env::args_os();
+    #[cfg(unix)]
     if let Some(arg0) = args.next() {
         command = command.arg0(arg0);
     }
+    // A Windows process's program name is its executable path.
+    #[cfg(windows)]
+    args.next();
     for arg in args {
         command = command.arg(arg);
     }
@@ -955,9 +965,10 @@ fn dispatch_linked(app: Option<&App>) -> Result<bool> {
         ripht_php_sapi::Engine::start()?;
         php_ini::check_known(&php_ini)?;
         Ok::<_, ApplicationWorkerBootstrapError>(WorkerEngine::new(linked_runtime()?))
-    })
-    .drain_on_signal(true)
-    .extension_fingerprint(registration.fingerprint);
+    });
+    #[cfg(unix)]
+    let worker = worker.drain_on_signal(true);
+    let worker = worker.extension_fingerprint(registration.fingerprint);
     worker.serve().map_err(ApplicationWorkerError::worker)?;
     Ok(true)
 }

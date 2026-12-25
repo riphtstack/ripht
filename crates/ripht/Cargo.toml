@@ -79,7 +79,7 @@ windows-sys = { workspace = true, optional = true, features = [
 ] }
 
 # Runtime generations are built by static-php-cli on macOS and Linux only; the
-# `build`, `serve`, and `runtime-bundle` features refuse to compile anywhere else.
+# `build` feature refuses to compile anywhere else.
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
 ripht-build = { workspace = true, optional = true }
 

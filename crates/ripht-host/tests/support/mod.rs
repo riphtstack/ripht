@@ -8,6 +8,7 @@
 use std::fmt::{Debug, Display};
 use std::fs;
 use std::io;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -20,15 +21,38 @@ use ripht_runtime_manifest::{
     BuiltExtension, BuiltExtensions, ExtensionInputs, LINK_PLAN_SCHEMA_VERSION, ProviderPin,
     RuntimeArtifactDigests, RuntimeArtifacts, RuntimeLicenseEntry, RuntimeLicenseManifest,
     RuntimeProfileMetadata, RuntimeProvenance, RuntimeSapi, RuntimeTargetTriple, ThreadModel,
+    php_static_library,
 };
 use sha2::{Digest, Sha256};
+
+/// The generation's worker executable.
+#[cfg(unix)]
+pub const WORKER: &str = "worker";
+/// The generation's PHP executable.
+#[cfg(unix)]
+pub const PHP: &str = "php";
+/// The generation's worker executable.
+#[cfg(windows)]
+pub const WORKER: &str = "worker.exe";
+/// A Windows generation's PHP binary is its worker.
+#[cfg(windows)]
+pub const PHP: &str = WORKER;
+
+/// The fixture's worker and PHP executables.
+const EXECUTABLE: &[u8] = b"#!/bin/sh\nexit 0\n";
+
+/// The static PHP library of a generation at `root`.
+pub fn static_library(root: &Path) -> PathBuf {
+    root.join("prefix")
+        .join(php_static_library(std::env::consts::OS))
+}
 
 /// A temporary directory removed on drop, even after it held a frozen generation.
 ///
 /// A published generation is read-only, so `TempDir` cannot delete it and hides
-/// that failure. Drop restores owner access to every directory, removes the tree,
-/// and panics with the path when that fails, or reports it on stderr when the
-/// thread is already panicking.
+/// that failure. Drop restores owner access to the tree, removes it, and panics
+/// with the path when that fails, or reports it on stderr when the thread is
+/// already panicking.
 pub struct TempDirectory(PathBuf);
 
 impl TempDirectory {
@@ -39,8 +63,7 @@ impl TempDirectory {
 
 impl Drop for TempDirectory {
     fn drop(&mut self) {
-        let Err(error) =
-            make_directories_writable(&self.0).and_then(|()| fs::remove_dir_all(&self.0))
+        let Err(error) = make_tree_writable(&self.0).and_then(|()| fs::remove_dir_all(&self.0))
         else {
             return;
         };
@@ -61,7 +84,10 @@ pub fn tempdir() -> io::Result<TempDirectory> {
     tempfile::tempdir().map(|directory| TempDirectory(directory.keep()))
 }
 
-fn make_directories_writable(path: &Path) -> io::Result<()> {
+/// Gives the owner write access to every directory: a Unix generation freezes
+/// its directories.
+#[cfg(unix)]
+fn make_tree_writable(path: &Path) -> io::Result<()> {
     let metadata = fs::symlink_metadata(path)?;
 
     if !metadata.is_dir() {
@@ -74,7 +100,31 @@ fn make_directories_writable(path: &Path) -> io::Result<()> {
     fs::set_permissions(path, permissions)?;
 
     for entry in fs::read_dir(path)? {
-        make_directories_writable(&entry?.path())?;
+        make_tree_writable(&entry?.path())?;
+    }
+
+    Ok(())
+}
+
+/// Clears the read-only attribute from every file: a Windows generation freezes
+/// its files.
+#[cfg(windows)]
+fn make_tree_writable(path: &Path) -> io::Result<()> {
+    let metadata = fs::symlink_metadata(path)?;
+
+    if metadata.is_dir() {
+        for entry in fs::read_dir(path)? {
+            make_tree_writable(&entry?.path())?;
+        }
+    } else if metadata.is_file() {
+        let mut permissions = metadata.permissions();
+
+        #[expect(
+            clippy::permissions_set_readonly_false,
+            reason = "the test removes the frozen tree it published"
+        )]
+        permissions.set_readonly(false);
+        fs::set_permissions(path, permissions)?;
     }
 
     Ok(())
@@ -113,6 +163,7 @@ fn metadata(
     link_plan_digest: &str,
     provider: &ProviderPin,
     extensions: BuiltExtensions,
+    worker_sha256: &str,
 ) -> RuntimeProfileMetadata {
     RuntimeProfileMetadata::new(
         "sha256:runtime",
@@ -122,12 +173,8 @@ fn metadata(
         ThreadModel::Nts,
         target,
         extensions,
-        RuntimeArtifacts::new("prefix", "worker", "php").unwrap(),
-        RuntimeArtifactDigests::new(
-            "306c6ca7407560340797866e077e053627ad409277d1b9da58106fce4cf717cb",
-            "306c6ca7407560340797866e077e053627ad409277d1b9da58106fce4cf717cb",
-        )
-        .unwrap(),
+        RuntimeArtifacts::new("prefix", WORKER, PHP).unwrap(),
+        RuntimeArtifactDigests::new(worker_sha256, php_sha256(worker_sha256)).unwrap(),
         RuntimeProvenance::new(provider.provider())
             .unwrap()
             .with_provider_version(provider.version())
@@ -138,12 +185,27 @@ fn metadata(
     .unwrap()
 }
 
+#[cfg(unix)]
+fn php_sha256(_worker_sha256: &str) -> String {
+    sha256(EXECUTABLE)
+}
+
+#[cfg(windows)]
+fn php_sha256(worker_sha256: &str) -> String {
+    worker_sha256.to_string()
+}
+
+fn sha256(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
 pub fn compatible_runtime_target_triple() -> &'static str {
     match (std::env::consts::ARCH, std::env::consts::OS) {
         ("aarch64", "macos") => "aarch64-apple-darwin",
         ("x86_64", "macos") => "x86_64-apple-darwin",
         ("aarch64", "linux") => "aarch64-unknown-linux-musl",
         ("x86_64", "linux") => "x86_64-unknown-linux-musl",
+        ("x86_64", "windows") => "x86_64-pc-windows-msvc",
         _ => panic!("unsupported test target"),
     }
 }
@@ -152,6 +214,7 @@ pub fn provider_execution_target_triple() -> &'static str {
     match (std::env::consts::ARCH, std::env::consts::OS, target_env()) {
         ("aarch64", "macos", _) => "aarch64-apple-darwin",
         ("x86_64", "macos", _) => "x86_64-apple-darwin",
+        ("x86_64", "windows", _) => "x86_64-pc-windows-msvc",
         ("aarch64", "linux", "musl") => "aarch64-unknown-linux-musl",
         ("x86_64", "linux", "musl") => "x86_64-unknown-linux-musl",
         ("aarch64", "linux", _) => "aarch64-unknown-linux-gnu",
@@ -189,6 +252,12 @@ pub fn link_directives() -> Vec<String> {
             "rustc-link-lib=dylib=c".to_string(),
             "rustc-link-lib=dylib=resolv".to_string(),
         ]),
+        "windows" => {
+            directives.push("rustc-link-arg={prefix}/lib/php8embed.lib".to_string());
+            directives.extend(
+                ripht_runtime_manifest::WINDOWS_REQUIRED_LINK_DIRECTIVES.map(str::to_string),
+            );
+        }
         _ => directives.push("rustc-link-arg={prefix}/lib/libphp.a".to_string()),
     }
 
@@ -229,16 +298,36 @@ pub fn static_php_archive() -> Vec<u8> {
 }
 
 pub fn write_bundle(root: &Path) {
-    write_bundle_for_target(root, compatible_runtime_target_triple());
+    write_bundle_with_worker(root, EXECUTABLE);
+}
+
+/// A generation whose worker executable holds `worker`.
+pub fn write_bundle_with_worker(root: &Path, worker: &[u8]) {
+    write_generation(root, compatible_runtime_target_triple(), worker);
 }
 
 pub fn write_bundle_for_target(root: &Path, target: &str) {
+    write_generation(root, target, EXECUTABLE);
+}
+
+/// The headers a generation's prefix carries on this host.
+fn prefix_headers() -> Vec<&'static str> {
+    let mut headers = ripht_runtime_manifest::REQUIRED_PHP_HEADERS.to_vec();
+
+    if cfg!(windows) {
+        headers.extend(ripht_runtime_manifest::WINDOWS_REQUIRED_PHP_HEADERS);
+    }
+
+    headers
+}
+
+fn write_generation(root: &Path, target: &str, worker: &[u8]) {
     fs::create_dir_all(root.join("prefix/include/php/main")).unwrap();
     fs::create_dir_all(root.join("prefix/include/php/Zend")).unwrap();
     fs::create_dir_all(root.join("prefix/lib")).unwrap();
     // From the contract, not restated. See the `ripht-cli` package fixture for
     // the same note.
-    for header in ripht_runtime_manifest::REQUIRED_PHP_HEADERS {
+    for header in prefix_headers() {
         let path = root.join("prefix/include/php").join(header);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, b"fixture").unwrap();
@@ -254,8 +343,8 @@ pub fn write_bundle_for_target(root: &Path, target: &str) {
     )
     .unwrap();
     let archive = static_php_archive();
-    fs::write(root.join("prefix/lib/libphp.a"), &archive).unwrap();
-    let archive_digest = format!("{:x}", Sha256::digest(&archive));
+    fs::write(static_library(root), &archive).unwrap();
+    let archive_digest = sha256(&archive);
     let extensions = ExtensionInputs::new().resolve().unwrap();
     let runtime_target = RuntimeTargetTriple::new(target).unwrap();
     let recipe = RuntimeRecipe::builder("8.5.14", runtime_target.clone(), extensions)
@@ -307,7 +396,7 @@ pub fn write_bundle_for_target(root: &Path, target: &str) {
                 "env": runtime_target.environment().unwrap_or_default()
             },
             "archives": [{
-                "path": "lib/libphp.a",
+                "path": php_static_library(std::env::consts::OS),
                 "sha256": archive_digest
             }],
             "directives": directives,
@@ -325,13 +414,14 @@ pub fn write_bundle_for_target(root: &Path, target: &str) {
         .to_string(),
     )
     .unwrap();
-    let link_plan_digest = format!("{:x}", Sha256::digest(fs::read(link_plan_path).unwrap()));
+    let link_plan_digest = sha256(&fs::read(link_plan_path).unwrap());
     let runtime = metadata(
         runtime_target,
         &build_lock_sha256,
         &link_plan_digest,
         &provider,
         closure,
+        &sha256(worker),
     );
     let notice = b"PHP fixture license\n";
     let notice_name = "php_LICENSE.txt";
@@ -350,12 +440,11 @@ pub fn write_bundle_for_target(root: &Path, target: &str) {
     )
     .unwrap();
 
-    fs::write(root.join("worker"), b"#!/bin/sh\nexit 0\n").unwrap();
-    fs::write(root.join("php"), b"#!/bin/sh\nexit 0\n").unwrap();
+    fs::write(root.join(WORKER), worker).unwrap();
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        for path in [root.join("worker"), root.join("php")] {
+        fs::write(root.join(PHP), EXECUTABLE).unwrap();
+        for path in [root.join(WORKER), root.join(PHP)] {
             let mut permissions = fs::metadata(&path).unwrap().permissions();
             permissions.set_mode(0o755);
             fs::set_permissions(path, permissions).unwrap();

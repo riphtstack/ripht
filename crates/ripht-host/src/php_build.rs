@@ -2,17 +2,22 @@
 
 use std::convert::Infallible;
 use std::error::Error;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
+#[cfg(windows)]
+use cap_fs_ext::MetadataExt as _;
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::ambient_authority;
-use cap_std::fs::{Dir, Metadata as CapMetadata, MetadataExt, OpenOptions, PermissionsExt};
+#[cfg(unix)]
+use cap_std::fs::PermissionsExt;
+use cap_std::fs::{Dir, File, Metadata as CapMetadata, MetadataExt, OpenOptions};
 
+#[cfg(unix)]
 use crate::process::inheritance::ChildDescriptors;
 use crate::{
     RuntimeError, RuntimeProfileJsonError, RuntimeProfileMetadata, RuntimeSapi, ThreadModel,
@@ -27,8 +32,8 @@ use ripht_php_protocol::{WORKER_ENV, WORKER_TOKEN};
 use ripht_runtime_manifest::{
     LINK_PLAN_SCHEMA_VERSION, LicenseBundleError, LicenseManifestJsonError, LinkPlanSchema,
     PHP_CONFIG, REQUIRED_PHP_HEADERS as REQUIRED_PREFIX_FILES, RuntimeLicenseManifest,
-    ValidatedLinkPlan, inspect_link_plan_from_bytes, link_plan_schema, query_libs,
-    validate_runtime_prefix,
+    ValidatedLinkPlan, inspect_link_plan_from_bytes, link_plan_schema, php_static_library,
+    query_libs, validate_runtime_prefix,
 };
 use sha2::{Digest, Sha256};
 
@@ -37,7 +42,6 @@ const RUNTIME_RECIPE_FILE: &str = "ripht-recipe.json";
 const RUNTIME_BUILD_LOCK_FILE: &str = "ripht-build-lock.json";
 const RUNTIME_LICENSES_FILE: &str = "ripht-licenses.json";
 const RUNTIME_NOTICES_DIRECTORY: &str = "notices";
-const STATIC_PHP_LIBRARY: &str = "lib/libphp.a";
 const PHP_INCLUDE_DIRS: &[&str] = &["include/php", "php"];
 
 fn validate_runtime_target(actual: &str) -> Result<(), PhpBuildError> {
@@ -58,6 +62,7 @@ fn validate_runtime_target(actual: &str) -> Result<(), PhpBuildError> {
         ),
         ("aarch64", "linux", false) => ("aarch64-unknown-linux-musl", None),
         ("x86_64", "linux", false) => ("x86_64-unknown-linux-musl", None),
+        ("x86_64", "windows", _) => ("x86_64-pc-windows-msvc", None),
         (arch, os, _) => return Err(PhpBuildError::UnsupportedHost { arch, os }),
     };
     if actual == expected || compatible == Some(actual) {
@@ -73,19 +78,20 @@ fn validate_runtime_target(actual: &str) -> Result<(), PhpBuildError> {
 /// A validated, immutable PHP runtime generation.
 ///
 /// A bundle returned by [`PhpBuild::current`] holds a shared lease on
-/// its generation directory: an `flock` on the directory's inode that keeps
-/// `BuildStore::gc` from retiring the generation while any clone of the bundle
-/// is alive. Clones share one lease, and it is released when the last clone
-/// drops or the process exits. A bundle from [`PhpBuild::open`] names a
-/// path outside any store and holds no lease.
+/// its generation directory that keeps `BuildStore::gc` from retiring the
+/// generation while any clone of the bundle is alive: an `flock` on the
+/// directory's inode on Unix, and on Windows a handle on the directory that
+/// refuses delete sharing. Clones share one lease, and it is released when the
+/// last clone drops or the process exits. A bundle from [`PhpBuild::open`]
+/// names a path outside any store and holds no lease.
 ///
 /// The host process holds the lease for as long as it keeps the bundle, so it
 /// must keep the bundle alive for as long as it runs workers from it. Workers
 /// are child processes that reload the generation by path and rely on the host's
-/// lease. The lock is held on a close-on-exec descriptor, so a worker never
-/// inherits it: a worker that outlives its host, for example after `SIGKILL` of
-/// the host, runs without a lease, and a later collection can retire the
-/// generation it was started from.
+/// lease. The lease is held on a close-on-exec descriptor or a handle that is
+/// not inheritable, so a worker never inherits it: a worker that outlives its
+/// host, for example after the host is killed, runs without a lease, and a
+/// later collection can retire the generation it was started from.
 #[derive(Clone, Debug)]
 pub struct PhpBuild {
     root: PathBuf,
@@ -191,7 +197,8 @@ impl PhpBuild {
         check_link_plan_schema(&root, &directory, &metadata)
     }
 
-    /// Loads the build from the store's legacy `current` link.
+    /// Loads the build from the store's legacy `current` link. Windows has no
+    /// `current` link, and loads the default build instead.
     ///
     /// Returns an error when the link or its build is missing.
     ///
@@ -270,6 +277,7 @@ impl PhpBuild {
     /// Creates a PHP command after revalidating this runtime generation.
     ///
     /// The child inherits only its standard input, output and error.
+    #[cfg(unix)]
     pub fn php_command(&self) -> Result<tokio::process::Command, PhpBuildError> {
         let current = self.revalidate()?;
         let php = current
@@ -333,7 +341,10 @@ impl PhpBuild {
         if self.metadata.thread_model() != ThreadModel::Nts {
             return Err(PhpBuildError::UnsupportedThreadModel);
         }
-        validate_runtime_target(self.metadata.target().triple())?;
+        let target = self.metadata.target();
+        validate_runtime_target(target.triple())?;
+        let target_os = target.os().expect("the supported runtime target has an OS");
+        let static_library = php_static_library(target_os);
 
         let prefix = self.root.join(self.metadata.artifacts().prefix().as_str());
         let worker = self.root.join(self.metadata.artifacts().worker().as_str());
@@ -347,6 +358,10 @@ impl PhpBuild {
             ("worker", paths.worker().as_str(), &worker, digests.worker()),
             ("php", paths.php().as_str(), &php_executable, digests.php()),
         ] {
+            // A Windows generation's PHP binary is its worker, read once.
+            if label == "php" && relative == paths.worker().as_str() && digest == digests.worker() {
+                continue;
+            }
             let executable = match artifacts {
                 ArtifactCheck::Full => {
                     let file = read_verified_file(&self.root, directory, relative, label)?;
@@ -355,7 +370,7 @@ impl PhpBuild {
                 }
                 ArtifactCheck::Layout => {
                     let entry = artifact_entry(&self.root, directory, relative, label)?;
-                    metadata_is_executable(&entry.metadata)
+                    is_executable(&entry.name, &entry.metadata)
                 }
             };
             if !executable {
@@ -377,15 +392,11 @@ impl PhpBuild {
         for relative in REQUIRED_PREFIX_FILES {
             require_file(&self.root, &include_dir.join(relative), relative)?;
         }
-        require_file(
-            &self.root,
-            &prefix.join(STATIC_PHP_LIBRARY),
-            STATIC_PHP_LIBRARY,
-        )?;
+        require_file(&self.root, &prefix.join(static_library), static_library)?;
 
         // A staged plan is optional only on macOS, where the manifest crate can
-        // derive it from php-config. Linux validation below requires one. Any
-        // staged plan is an attestation whose recorded digest must match.
+        // derive it from php-config. Linux and Windows validation below require
+        // one. Any staged plan is an attestation whose recorded digest must match.
         let link_plan_relative =
             Path::new(self.metadata.artifacts().prefix().as_str()).join("lib/ripht-link-plan.json");
         let link_plan_path = self.root.join(&link_plan_relative);
@@ -405,9 +416,8 @@ impl PhpBuild {
                 if matches!(artifacts, ArtifactCheck::Layout) {
                     return Ok(());
                 }
-                let target = self.metadata.target();
                 let validated = inspect_link_plan_from_bytes(
-                    target.os().expect("the supported runtime target has an OS"),
+                    target_os,
                     target.arch(),
                     target.environment().unwrap_or_default(),
                     &prefix,
@@ -440,10 +450,9 @@ impl PhpBuild {
             confine_file_if_present(&self.root, &prefix.join(PHP_CONFIG), "php-config")?;
         }
 
-        let target = self.metadata.target();
         validate_runtime_prefix(
             &prefix,
-            target.os().expect("the supported runtime target has an OS"),
+            target_os,
             target.arch(),
             target.environment().unwrap_or_default(),
             query_libs,
@@ -592,8 +601,12 @@ struct FileSnapshot {
     inode: u64,
     length: u64,
     links: u64,
+    #[cfg(unix)]
     modified_seconds: i64,
+    #[cfg(unix)]
     modified_nanoseconds: i64,
+    #[cfg(windows)]
+    last_write: u64,
 }
 
 fn read_optional_verified_file(
@@ -711,17 +724,15 @@ fn read_verified_file(
     let expected = cap_snapshot(&before);
     let mut options = OpenOptions::new();
     options.read(true).follow(FollowSymlinks::No);
-    let mut file = directory
-        .open_with(&name, &options)
-        .map_err(|source| PhpBuildError::Io {
-            path: path.clone(),
-            source,
-        })?;
+    let mut file = open_file(&directory, &name, &options).map_err(|source| PhpBuildError::Io {
+        path: path.clone(),
+        source,
+    })?;
     let opened = file.metadata().map_err(|source| PhpBuildError::Io {
         path: path.clone(),
         source,
     })?;
-    let executable = metadata_is_executable(&opened);
+    let executable = is_executable(&name, &opened);
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)
         .map_err(|source| PhpBuildError::Io {
@@ -752,22 +763,21 @@ fn read_verified_file(
 }
 
 fn open_capability_directory(path: &Path) -> Result<Dir, PhpBuildError> {
-    let mut directory = Dir::open_ambient_dir(
-        if path.is_absolute() {
-            Path::new("/")
-        } else {
-            Path::new(".")
-        },
-        ambient_authority(),
-    )
-    .map_err(|source| PhpBuildError::Io {
+    let start = walk_start(path).ok_or_else(|| PhpBuildError::ArtifactEscapes {
         path: path.to_path_buf(),
-        source,
+        resolved: path.to_path_buf(),
     })?;
+    let mut directory =
+        Dir::open_ambient_dir(start, ambient_authority()).map_err(|source| PhpBuildError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
 
     for component in path.components() {
         match component {
             Component::RootDir | Component::CurDir => {}
+            // The walk starts at the drive `walk_start` admitted.
+            Component::Prefix(_) if cfg!(windows) => {}
             Component::Normal(name) => {
                 directory =
                     directory
@@ -789,25 +799,87 @@ fn open_capability_directory(path: &Path) -> Result<Dir, PhpBuildError> {
     Ok(directory)
 }
 
+/// The directory the walk to `path` starts from: `/` for an absolute path, and
+/// the current directory for a relative one.
+#[cfg(unix)]
+fn walk_start(path: &Path) -> Option<&'static Path> {
+    Some(Path::new(if path.is_absolute() { "/" } else { "." }))
+}
+
+/// The directory the walk to `path` starts from: the drive of an absolute path,
+/// written `C:\` or `\\?\C:\`. Any other prefix, and a path without one, has
+/// no start.
+#[cfg(windows)]
+fn walk_start(path: &Path) -> Option<PathBuf> {
+    use std::path::Prefix;
+
+    match path.components().next() {
+        Some(Component::Prefix(prefix))
+            if path.is_absolute()
+                && matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)) =>
+        {
+            let mut start = PathBuf::from(prefix.as_os_str());
+            start.push(Component::RootDir);
+            Some(start)
+        }
+        _ => None,
+    }
+}
+
 fn cap_snapshot(metadata: &CapMetadata) -> FileSnapshot {
     FileSnapshot {
         device: metadata.dev(),
         inode: metadata.ino(),
         length: metadata.len(),
         links: metadata.nlink(),
+        #[cfg(unix)]
         modified_seconds: metadata.mtime(),
+        #[cfg(unix)]
         modified_nanoseconds: metadata.mtime_nsec(),
+        #[cfg(windows)]
+        last_write: metadata.last_write_time(),
     }
 }
 
 #[cfg(unix)]
-fn metadata_is_executable(metadata: &CapMetadata) -> bool {
+fn open_file(directory: &Dir, name: &OsStr, options: &OpenOptions) -> std::io::Result<File> {
+    directory.open_with(name, options)
+}
+
+/// Opens `name`, waiting out real-time scanning, which holds a newly written
+/// file exclusively for up to about 430 ms.
+#[cfg(windows)]
+fn open_file(directory: &Dir, name: &OsStr, options: &OpenOptions) -> std::io::Result<File> {
+    use std::time::{Duration, Instant};
+    use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION};
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match directory.open_with(name, options) {
+            Err(error)
+                if matches!(
+                    error.raw_os_error().map(i32::cast_unsigned),
+                    Some(ERROR_SHARING_VIOLATION | ERROR_ACCESS_DENIED)
+                ) && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            result => return result,
+        }
+    }
+}
+
+#[cfg(unix)]
+fn is_executable(_name: &OsStr, metadata: &CapMetadata) -> bool {
     metadata.permissions().mode() & 0o111 != 0
 }
 
-#[cfg(not(unix))]
-fn metadata_is_executable(_metadata: &CapMetadata) -> bool {
-    true
+/// Windows runs a regular file as a program by its `.exe` name.
+#[cfg(windows)]
+fn is_executable(name: &OsStr, _metadata: &CapMetadata) -> bool {
+    Path::new(name)
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("exe"))
 }
 
 fn ensure_beneath(root: &Path, path: &Path) -> Result<(), PhpBuildError> {
@@ -1015,7 +1087,8 @@ pub enum PhpBuildError {
         /// Validation detail.
         detail: String,
     },
-    /// The worker file is not executable on a Unix host.
+    /// A worker or PHP file is not executable: it has no execute permission on
+    /// Unix, or no `.exe` name on Windows.
     NotExecutable(PathBuf),
     /// The requested store generation could not be leased.
     Lease(BuildStoreError<Infallible>),
@@ -1037,7 +1110,7 @@ pub enum PhpBuildError {
     },
     /// No runtime bundle target exists for the host architecture and
     /// operating system; bundles are built for macOS and Linux on aarch64 or
-    /// x86_64.
+    /// x86_64, and for Windows on x86_64.
     UnsupportedHost {
         /// Host architecture.
         arch: &'static str,
@@ -1232,7 +1305,8 @@ impl fmt::Display for PhpBuildError {
             }
             Self::UnsupportedHost { arch, os } => write!(
                 formatter,
-                "runtime bundles support macOS and Linux on aarch64 or x86_64; host is {os} on {arch}"
+                "runtime bundles support macOS and Linux on aarch64 or x86_64, and Windows on \
+                 x86_64; host is {os} on {arch}"
             ),
             Self::UnsupportedSapi => {
                 formatter.write_str("runtime bundle must use the embedded PHP SAPI")
@@ -1264,16 +1338,16 @@ impl Error for PhpBuildError {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 #[path = "../tests/support/mod.rs"]
 mod test_support;
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::test_support as support;
     use super::*;
 
-    use ripht_build::{RuntimeActivationMode, RuntimeGcKeepReason, RuntimeGcOptions};
+    use ripht_build::{RuntimeGcKeepReason, RuntimeGcOptions};
 
     fn load_bundle(path: &Path) -> Result<(), PhpBuildError> {
         PhpBuild::open(path).map(|_| ())
@@ -1283,20 +1357,9 @@ mod tests {
     fn revalidation_keeps_the_lease_of_the_bundle_it_came_from() {
         let temp = support::tempdir().unwrap();
         let store = BuildStore::open(temp.path(), load_bundle).unwrap();
-        let leased = support::install_generation(
-            temp.path(),
-            load_bundle,
-            Some(RuntimeActivationMode::Initialize),
-            |root| support::write_variant_bundle(root, "a"),
-        );
-        let bundle = PhpBuild::current(temp.path()).unwrap();
-
-        support::install_generation(
-            temp.path(),
-            load_bundle,
-            Some(RuntimeActivationMode::ReplaceCurrent),
-            |root| support::write_variant_bundle(root, "b"),
-        );
+        let leased =
+            support::install_generation(temp.path(), load_bundle, None, support::write_bundle);
+        let bundle = PhpBuild::by_id(temp.path(), &leased).unwrap();
 
         let revalidated = bundle.revalidate().unwrap();
 
