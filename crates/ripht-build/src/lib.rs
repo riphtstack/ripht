@@ -29,8 +29,8 @@ mod provider;
 #[cfg(unix)]
 mod provider_bootstrap;
 mod provider_catalog;
-// The store operations are Unix-only; other targets compile the typed
-// `UnsupportedPlatform` paths and leave the rest unreferenced.
+// Windows has no `current` link, so the code that selects through it is
+// unreferenced there.
 #[cfg_attr(not(unix), allow(dead_code))]
 mod publication;
 mod recipe;

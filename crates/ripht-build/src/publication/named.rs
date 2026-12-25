@@ -1,5 +1,9 @@
 //! Build names and the per-user default, written under the publication lock.
 
+#[cfg_attr(
+    windows,
+    allow(unused_imports, reason = "only the Unix removal lock uses `fs`")
+)]
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::Path;
@@ -22,6 +26,7 @@ use super::{
     open_child_directory, open_verified_file, sync_cap_directory, verify_new_file,
     verify_opened_file,
 };
+#[cfg(unix)]
 use crate::directory_sync;
 
 pub(super) fn list<E>(root: &Path) -> Result<Names, BuildStoreError<E>> {
@@ -314,6 +319,7 @@ fn require_ready<E>(root: &Path, directory: &Dir, id: &BuildId) -> Result<(), Bu
     }
 }
 
+#[cfg(unix)]
 fn lock_for_removal<E>(
     root: &Path,
     directory: &Dir,
@@ -340,6 +346,37 @@ fn lock_for_removal<E>(
         Err(fs::TryLockError::Error(source)) => {
             Err(io_error("lock generation directory", &path, source).into())
         }
+    }
+}
+
+/// Holds `generations/<id>` for deletion, which Windows refuses while a lease
+/// or another program holds the directory.
+#[cfg(windows)]
+fn lock_for_removal<E>(
+    root: &Path,
+    directory: &Dir,
+    id: &BuildId,
+) -> Result<Option<File>, BuildStoreError<E>> {
+    let generations_path = root.join(GENERATIONS_DIRECTORY);
+    let Some(generations) =
+        open_optional_child(directory, GENERATIONS_DIRECTORY, &generations_path)?
+    else {
+        return Ok(None);
+    };
+    let name = std::ffi::OsStr::new(id.as_str());
+    let path = generations_path.join(id.as_str());
+    match open_child_directory(&generations, name, &path) {
+        Ok(_) => {}
+        Err(error) if is_not_found(&error) => return Ok(None),
+        Err(error) => return Err(error.into()),
+    }
+    match lease::lock_exclusive(&generations, name, &path)? {
+        lease::ExclusiveLock::Held(lock) => {
+            lease::require_local(&lock, &path)?;
+            Ok(Some(lock))
+        }
+        lease::ExclusiveLock::InUse => Err(BuildStoreError::LeaseContended),
+        lease::ExclusiveLock::Vanished => Ok(None),
     }
 }
 

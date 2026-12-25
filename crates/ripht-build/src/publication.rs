@@ -37,7 +37,7 @@ use crate::{RuntimeBuildLock, RuntimeBuildLockError, directory_sync};
 
 #[cfg(any(unix, windows))]
 mod filesystem;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod gc;
 #[cfg(unix)]
 mod lease;

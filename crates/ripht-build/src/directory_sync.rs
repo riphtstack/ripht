@@ -53,10 +53,17 @@ struct Snapshot {
 
 /// A read-only descriptor of `directory` itself. Linux opens a cap-std
 /// directory `O_PATH`, which `fsync`, `fchmod` and `flock` refuse.
+#[cfg(not(windows))]
 pub(crate) fn readable_directory(directory: &Dir) -> io::Result<File> {
     directory
         .open_with(".", OpenOptions::new().read(true))
         .map(cap_std::fs::File::into_std)
+}
+
+/// A duplicate of `directory`'s own handle.
+#[cfg(windows)]
+pub(crate) fn readable_directory(directory: &Dir) -> io::Result<File> {
+    directory.try_clone().map(Dir::into_std_file)
 }
 
 /// Creates `path` beneath `parent` as a directory whose mode is exactly `mode`.

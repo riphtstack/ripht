@@ -19,8 +19,10 @@
 
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
+#[cfg(unix)]
 use std::fs;
 use std::io;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
@@ -28,6 +30,8 @@ use cap_std::fs::Dir;
 
 use crate::directory_sync;
 
+#[cfg(windows)]
+use super::lease::{ExclusiveLock, is_in_use, lock_exclusive};
 use super::lease::{is_not_found, require_local};
 use super::named::{read_names, read_selection};
 use super::publishing::{identity_validator, publication_error};
@@ -208,6 +212,14 @@ where
             interrupt,
         )? {
             Collection::Retired => report.retired.push(id),
+            #[cfg(windows)]
+            Collection::RetiredInUse(retired) => {
+                report.retired.push(id);
+                report.leftovers.push(RuntimeGcLeftover {
+                    name: retired.to_string_lossy().into_owned(),
+                    outcome: RuntimeGcLeftoverOutcome::Leased,
+                });
+            }
             Collection::Kept(reason) => report.kept.push(RuntimeGcKept {
                 build_id: id,
                 reason,
@@ -223,6 +235,11 @@ where
 
 enum Collection {
     Retired,
+
+    /// Retired, with a file in the retired directory still in use.
+    #[cfg(windows)]
+    RetiredInUse(OsString),
+
     Kept(RuntimeGcKeepReason),
     Vanished,
 
@@ -230,6 +247,7 @@ enum Collection {
     InFlight,
 }
 
+#[cfg(unix)]
 fn collect_generation(
     generations: &Dir,
     generations_path: &Path,
@@ -314,6 +332,7 @@ fn collect_generation(
 /// Finishes a `.retired-*` entry that an interrupted collection left behind.
 ///
 /// Returns `None` when the entry vanished.
+#[cfg(unix)]
 fn finish_leftover(
     generations: &Dir,
     generations_path: &Path,
@@ -369,6 +388,7 @@ fn remove_retired(
 }
 
 /// Makes every directory in the tree owner-writable, parent before children.
+#[cfg(unix)]
 fn thaw_tree(
     directory: &Dir,
     path: &Path,
@@ -438,6 +458,165 @@ fn remove_contents(
         }
 
         step(interrupt, GcStep::Deleting, &child_path)?;
+    }
+
+    Ok(())
+}
+
+/// Retires `generations/<id>` under a delete-access handle, which Windows
+/// refuses while a lease or another program holds the directory.
+///
+/// A rename refused because a file inside is open keeps the generation in use,
+/// and a delete refused because a file is still in use, such as a running
+/// `worker.exe`, leaves the retired directory for a later collection.
+#[cfg(windows)]
+fn collect_generation(
+    generations: &Dir,
+    generations_path: &Path,
+    id: &BuildId,
+    dry_run: bool,
+    interrupt: Interrupt<'_>,
+) -> Result<Collection, RuntimePublicationStoreError> {
+    let name: &OsStr = id.as_str().as_ref();
+    let path = generations_path.join(id.as_str());
+    let directory = match open_child_directory(generations, name, &path) {
+        Ok(directory) => directory,
+        Err(error) if is_not_found(&error) => return Ok(Collection::Vanished),
+        Err(RuntimePublicationStoreError::UnsafePath { reason, .. }) => {
+            return Ok(Collection::Kept(RuntimeGcKeepReason::Unsafe { reason }));
+        }
+        Err(error) => return Err(error),
+    };
+
+    if dry_run
+        && matches!(
+            classify_generation(generations, name, &path)?,
+            Some(BuildState::Publishing)
+        )
+    {
+        return Ok(Collection::InFlight);
+    }
+
+    let lock = match lock_exclusive(generations, name, &path)? {
+        ExclusiveLock::Held(lock) => lock,
+        ExclusiveLock::InUse => return Ok(Collection::Kept(RuntimeGcKeepReason::Leased)),
+        ExclusiveLock::Vanished => return Ok(Collection::Vanished),
+    };
+
+    if dry_run {
+        return Ok(Collection::Retired);
+    }
+
+    let retired_name = next_retired_name(generations, generations_path, id)?;
+    let retired_path = generations_path.join(&retired_name);
+    verify_opened_directory(generations, name, &path, &directory, "generation directory")?;
+
+    if !crate::windows_file::names_opened(generations, name, &lock)
+        .map_err(|source| io_error("inspect generation directory", &path, source))?
+    {
+        return Err(unsafe_path(
+            &path,
+            "generation directory changed while opening",
+        ));
+    }
+
+    step(interrupt, GcStep::BeforeRename, &path)?;
+
+    match generations.rename(name, generations, &retired_name) {
+        Ok(()) => {}
+        Err(source) if crate::windows_file::is_held(&source) => {
+            return Ok(Collection::Kept(RuntimeGcKeepReason::Leased));
+        }
+        Err(source) => return Err(io_error("retire generation", &path, source)),
+    }
+    step(interrupt, GcStep::AfterRename, &retired_path)?;
+
+    let removal = remove_retired(
+        generations,
+        generations_path,
+        &retired_name,
+        &directory,
+        interrupt,
+    );
+
+    drop(lock);
+
+    match removal {
+        Ok(()) => Ok(Collection::Retired),
+        Err(error) if is_in_use(&error) => Ok(Collection::RetiredInUse(retired_name)),
+        Err(error) => Err(error),
+    }
+}
+
+/// Finishes a `.retired-*` entry that an earlier collection left behind, or
+/// leaves it while a file in it is still in use.
+///
+/// Returns `None` when the entry vanished.
+#[cfg(windows)]
+fn finish_leftover(
+    generations: &Dir,
+    generations_path: &Path,
+    name: &OsStr,
+    dry_run: bool,
+    interrupt: Interrupt<'_>,
+) -> Result<Option<RuntimeGcLeftoverOutcome>, RuntimePublicationStoreError> {
+    let path = generations_path.join(name);
+    let directory = match open_child_directory(generations, name, &path) {
+        Ok(directory) => directory,
+        Err(error) if is_not_found(&error) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let lock = match lock_exclusive(generations, name, &path)? {
+        ExclusiveLock::Held(lock) => lock,
+        ExclusiveLock::InUse => return Ok(Some(RuntimeGcLeftoverOutcome::Leased)),
+        ExclusiveLock::Vanished => return Ok(None),
+    };
+
+    if dry_run {
+        return Ok(Some(RuntimeGcLeftoverOutcome::WouldRemove));
+    }
+
+    let removal = remove_retired(generations, generations_path, name, &directory, interrupt);
+
+    drop(lock);
+
+    match removal {
+        Ok(()) => Ok(Some(RuntimeGcLeftoverOutcome::Removed)),
+        Err(error) if is_in_use(&error) => Ok(Some(RuntimeGcLeftoverOutcome::Leased)),
+        Err(error) => Err(error),
+    }
+}
+
+/// Clears `FILE_ATTRIBUTE_READONLY` from every file in the tree, which
+/// `DeleteFileW` otherwise refuses with `ERROR_ACCESS_DENIED`.
+#[cfg(windows)]
+fn thaw_tree(
+    directory: &Dir,
+    path: &Path,
+    depth: usize,
+) -> Result<(), RuntimePublicationStoreError> {
+    if depth > COLLECTION_DEPTH_LIMIT {
+        return Err(unsafe_path(path, "retired generation is nested too deeply"));
+    }
+
+    for name in read_directory_names(directory, path)? {
+        let child_path = path.join(&name);
+        let metadata = directory
+            .symlink_metadata(&name)
+            .map_err(|source| io_error("inspect retired entry", &child_path, source))?;
+
+        if metadata.file_type().is_dir() {
+            let child = open_child_directory(directory, &name, &child_path)?;
+
+            thaw_tree(&child, &child_path, depth + 1)?;
+        } else if metadata.is_file() && metadata.permissions().readonly() {
+            let mut permissions = metadata.permissions();
+
+            permissions.set_readonly(false);
+            directory
+                .set_permissions(&name, permissions)
+                .map_err(|source| io_error("thaw retired file", &child_path, source))?;
+        }
     }
 
     Ok(())

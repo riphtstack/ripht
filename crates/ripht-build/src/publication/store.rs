@@ -39,6 +39,8 @@ use super::{
 };
 #[cfg(windows)]
 use super::{RUNTIME_TREE_DEPTH_LIMIT, RUNTIME_TREE_ENTRY_LIMIT, named, publishing, reader};
+#[cfg(windows)]
+use super::{gc, lease};
 
 /// Bounds for the tree digest that names a generation.
 ///
@@ -323,6 +325,9 @@ pub enum RuntimeGcKeepReason {
     Named,
 
     /// A lease is held on it.
+    ///
+    /// On Windows, another program holding its folder open without sharing
+    /// delete, such as Explorer, also keeps it; a later collection retries.
     Leased,
 
     /// The entry is not a plain directory, so it was neither locked nor removed.
@@ -372,6 +377,10 @@ pub enum RuntimeGcLeftoverOutcome {
     WouldRemove,
 
     /// A lease still holds it, so it stays.
+    ///
+    /// On Windows, a file in it that is still in use, such as a running
+    /// `worker.exe`, or another program holding its folder open also keeps it;
+    /// a later collection retries.
     Leased,
 }
 
@@ -427,6 +436,11 @@ pub struct RuntimeGcReport {
 ///
 /// The descriptor is close-on-exec. The launcher can transfer a lease to
 /// the selected worker during its exec.
+///
+/// On Windows the lease is a handle on the directory that does not share
+/// delete, so Windows refuses to rename or delete the generation while it is
+/// open. The handle is not inheritable, and no lease crosses into a child
+/// process.
 #[derive(Debug)]
 pub struct BuildLease {
     _lock: File,
@@ -435,7 +449,7 @@ pub struct BuildLease {
 }
 
 impl BuildLease {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub(super) fn new(lock: File, generation: BuildId, path: PathBuf) -> Self {
         Self {
             _lock: lock,
@@ -462,6 +476,13 @@ impl BuildLease {
     #[cfg(unix)]
     pub fn worker(&self) -> PathBuf {
         self.path.join(crate::runtime_build::WORKER_FILE)
+    }
+
+    /// The executable Ripht worker in this generation, which is also its PHP
+    /// binary.
+    #[cfg(windows)]
+    pub fn worker(&self) -> PathBuf {
+        self.path.join(lease::WORKER_FILE)
     }
 
     /// Creates or reuses the generation's php-named entry point.
@@ -644,7 +665,11 @@ pub enum BuildStoreError<E> {
 
     /// A lease could not be taken because the generation stayed locked or kept
     /// changing.
-    #[error("the PHP build is busy")]
+    ///
+    /// On Windows, [`BuildStore::remove_name`] also returns it while another
+    /// program holds the build's folder open.
+    #[cfg_attr(unix, error("the PHP build is busy"))]
+    #[cfg_attr(not(unix), error("the PHP build is in use"))]
     LeaseContended,
 
     /// Leases and collection need a local filesystem.
@@ -745,8 +770,11 @@ impl<E> BuildStoreError<E> {
 /// with a Unix id. There is no `current` link, so [`BuildStore::select`] and an
 /// activating [`BuildStore::install`] return
 /// [`RuntimePublicationStoreError::UnsupportedPlatform`]; the default is set
-/// through [`BuildStore::select_named`]. Leases and collection are not
-/// supported on Windows.
+/// through [`BuildStore::select_named`], and [`BuildStore::acquire_lease`]
+/// leases that default. A lease is a handle on the generation directory that
+/// does not share delete; [`BuildStore::gc`] and [`BuildStore::remove_name`]
+/// open the directory for deletion, which Windows refuses while a lease, or
+/// another program that holds the folder open the same way, keeps it in use.
 ///
 /// # Reading
 ///
@@ -996,7 +1024,13 @@ where
             lease::acquire_current(&self.root)
         }
 
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            named::acquire_default(&self.root, lease::LeaseCheck::Tree)?
+                .ok_or(BuildStoreError::NoCurrentBuild)
+        }
+
+        #[cfg(not(any(unix, windows)))]
         {
             Err(unsupported())
         }
@@ -1053,12 +1087,15 @@ where
     }
 
     /// Removes a build name. Collection removes the generation when nothing uses it.
+    ///
+    /// On Windows, another program holding the build's folder open without
+    /// sharing delete, such as Explorer, refuses the removal as in use.
     pub fn remove_name(&self, name: &BuildName) -> Result<BuildId, BuildStoreError<E>> {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             named::remove(&self.root, name)
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = name;
             Err(unsupported())
@@ -1113,11 +1150,11 @@ where
 
     /// Leases a build by exact name or by PHP branch, such as `8.5`.
     pub fn acquire_named(&self, name: &BuildName) -> Result<BuildLease, BuildStoreError<E>> {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             named::acquire(&self.root, name, lease::LeaseCheck::Tree)
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = name;
             Err(unsupported())
@@ -1126,11 +1163,11 @@ where
 
     /// Leases one immutable generation by its full content id.
     pub fn acquire_build(&self, id: &BuildId) -> Result<BuildLease, BuildStoreError<E>> {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             lease::acquire_build(&self.root, id, lease::LeaseCheck::Tree)
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = id;
             Err(unsupported())
@@ -1138,25 +1175,25 @@ where
     }
 
     /// Leases the named default build after validating its frozen tree.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub fn acquire_default(&self) -> Result<Option<BuildLease>, BuildStoreError<E>> {
         named::acquire_default(&self.root, lease::LeaseCheck::Tree)
     }
 
     /// Leases the default worker, checking the frozen root and executable.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub fn lease_default_worker(&self) -> Result<Option<BuildLease>, BuildStoreError<E>> {
         named::acquire_default(&self.root, lease::LeaseCheck::Worker)
     }
 
     /// Leases a named worker, checking the frozen root and executable.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub fn lease_named_worker(&self, name: &BuildName) -> Result<BuildLease, BuildStoreError<E>> {
         named::acquire(&self.root, name, lease::LeaseCheck::Worker)
     }
 
     /// Leases one generation's worker, checking the frozen root and executable.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub fn lease_worker(&self, id: &BuildId) -> Result<BuildLease, BuildStoreError<E>> {
         lease::acquire_build(&self.root, id, lease::LeaseCheck::Worker)
     }
@@ -1182,13 +1219,19 @@ where
     /// transaction that cannot be resumed stops the collection with the storage
     /// error. A `current` that is not a pointer to any generation stops it with
     /// [`BuildStoreError::CurrentUnusable`]; [`BuildStore::select`] repairs it.
+    ///
+    /// On Windows, another program holding a generation's folder open without
+    /// sharing delete, such as Explorer, keeps it as
+    /// [`RuntimeGcKeepReason::Leased`], and a retired directory whose files are
+    /// still in use, such as a running `worker.exe`, stays for a later
+    /// collection. Neither stops the collection.
     pub fn gc(&self, options: RuntimeGcOptions) -> Result<RuntimeGcReport, BuildStoreError<E>> {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             gc::collect(&self.root, &self.validator, options)
         }
 
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = options;
 
