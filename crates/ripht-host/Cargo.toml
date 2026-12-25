@@ -42,7 +42,6 @@ http = [
     "dep:tokio-util",
     "dep:tower",
     "dep:tracing",
-    "dep:windows-sys",
 ]
 runtime-bundle = ["http", "dep:ripht-build", "dep:sha2"]
 watch = ["dep:blake3", "dep:notify"]
@@ -91,7 +90,7 @@ ripht-build = { workspace = true, optional = true }
 rustix.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true, optional = true, features = [
+windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Globalization",
     "Win32_Security",

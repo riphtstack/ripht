@@ -2,8 +2,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io;
 
-#[cfg(not(unix))]
-use sysinfo::Pid;
 use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
 
 use super::{
@@ -333,46 +331,84 @@ pub(super) fn signal_exact(
     }
 }
 
-#[cfg(not(unix))]
+/// Ends an exact process with `TerminateProcess`, the only signal Windows can
+/// deliver to another process.
+///
+/// The identity is checked through an open handle: Windows does not reuse a
+/// PID while a handle to its process is open, so the instance checked is the
+/// instance ended.
+#[cfg(windows)]
 pub(super) fn signal_exact(
     identity: ProcessIdentity,
     signal: ProcessSignal,
 ) -> Result<(), ProcessSignalError> {
-    use sysinfo::Signal;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 
-    let native = match signal {
-        ProcessSignal::Terminate => Signal::Term,
-        ProcessSignal::Kill => Signal::Kill,
-        ProcessSignal::Urgent => {
-            return Err(ProcessSignalError {
-                identity,
-                signal,
-                source: io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "urgent process signals require Unix",
-                ),
-            });
-        }
+    use windows_sys::Win32::Foundation::{ERROR_INVALID_PARAMETER, FALSE};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+        TerminateProcess,
     };
-    if !identity.is_current().map_err(|error| ProcessSignalError {
+
+    let refused = |source| ProcessSignalError {
         identity,
         signal,
-        source: io::Error::other(error),
-    })? {
+        source,
+    };
+    if signal != ProcessSignal::Kill {
+        return Err(refused(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "only kill is delivered to a Windows process",
+        )));
+    }
+    // SAFETY: `OpenProcess` reads only its three arguments.
+    let handle = unsafe {
+        OpenProcess(
+            PROCESS_TERMINATE | PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+            FALSE,
+            identity.pid().get(),
+        )
+    };
+    if handle.is_null() {
+        let error = io::Error::last_os_error();
+        // No process has this PID.
+        if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
+            return Ok(());
+        }
+        return Err(refused(error));
+    }
+    // SAFETY: `OpenProcess` succeeded, so `handle` is open and owned here.
+    let process = unsafe { OwnedHandle::from_raw_handle(handle) };
+    if !identity
+        .is_current()
+        .map_err(|error| refused(io::Error::other(error)))?
+    {
         return Ok(());
     }
-    let system = System::new_all();
-    match system
-        .process(Pid::from_u32(identity.pid().get()))
-        .and_then(|process| process.kill_with(native))
-    {
-        Some(true) | None => Ok(()),
-        Some(false) => Err(ProcessSignalError {
-            identity,
-            signal,
-            source: io::Error::new(io::ErrorKind::PermissionDenied, "signal was refused"),
-        }),
+    if has_exited(&process) {
+        return Ok(());
     }
+    // SAFETY: `process` is open with `PROCESS_TERMINATE`.
+    if unsafe { TerminateProcess(process.as_raw_handle(), 1) } == 0 {
+        let error = io::Error::last_os_error();
+        // The process exited between the check and the call.
+        if !has_exited(&process) {
+            return Err(refused(error));
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(windows)]
+fn has_exited(process: &std::os::windows::io::OwnedHandle) -> bool {
+    use std::os::windows::io::AsRawHandle;
+
+    use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+    use windows_sys::Win32::System::Threading::WaitForSingleObject;
+
+    // SAFETY: `process` is an open process handle with `PROCESS_SYNCHRONIZE`.
+    unsafe { WaitForSingleObject(process.as_raw_handle(), 0) == WAIT_OBJECT_0 }
 }
 
 #[cfg(test)]
@@ -451,6 +487,30 @@ mod tests {
         assert!(live.is_current().expect("revalidate sentinel"));
         sentinel.kill().expect("stop sentinel");
         sentinel.wait().expect("reap sentinel");
+    }
+
+    /// Worker teardown kills its remembered tree while the worker's own handle
+    /// is still open, so an ended member is still visible with its identity.
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_member_is_only_killed_and_an_ended_one_is_not_refused() {
+        let mut sentinel = std::process::Command::new("cmd")
+            .args(["/d", "/c", "pause"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn sentinel");
+        let live = ProcessIdentity::read(sentinel.id())
+            .expect("read sentinel identity")
+            .expect("live sentinel");
+
+        let terminate = signal_exact(live, ProcessSignal::Terminate).expect_err("terminate");
+
+        assert_eq!(terminate.source.kind(), io::ErrorKind::Unsupported);
+        assert!(live.is_current().expect("revalidate sentinel"));
+        signal_exact(live, ProcessSignal::Kill).expect("kill sentinel");
+        assert_eq!(sentinel.wait().expect("reap sentinel").code(), Some(1));
+        signal_exact(live, ProcessSignal::Kill).expect("kill the ended sentinel");
     }
 
     #[test]
