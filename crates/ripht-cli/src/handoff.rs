@@ -1,15 +1,19 @@
 use std::convert::Infallible;
-use std::ffi::{CString, OsString};
+#[cfg(unix)]
+use std::ffi::CString;
+use std::ffi::OsString;
 use std::io::{self, IsTerminal};
+#[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use clap::Parser;
 use ripht::PhpBuild;
 use ripht::advanced::build::{BuildLease, BuildStore, BuildStoreError};
-use ripht::build::{BuildId, BuildName};
 use ripht::config::{ConfigOverrides, PhpSelection};
+use ripht_runtime_manifest::{BuildId, BuildName};
 
 use crate::host_commands::resolve_config;
 use crate::locations::{
@@ -17,11 +21,14 @@ use crate::locations::{
 };
 use crate::{Cli, CommandKind, Problem, run};
 
+#[cfg(unix)]
 const LEASE_ENV: &str = "RIPHT_LEASE_FD";
 
+/// The PHP build `ripht serve` and `ripht doctor` run, leased for this process.
 pub(crate) struct Worker {
     store: PathBuf,
     lease: BuildLease,
+    #[cfg(unix)]
     php: PathBuf,
 }
 
@@ -34,25 +41,37 @@ impl Worker {
         self.lease.build_id()
     }
 
-    pub(crate) fn php(&self) -> &Path {
-        &self.php
+    /// The `PHP_BINARY` this build's PHP runs with: its `php` entry on macOS
+    /// and Linux. A Windows build's PHP binary is its worker, which takes Ripht's
+    /// arguments rather than php's, so there PHP names none.
+    pub(crate) fn php_binary(&self) -> Option<&Path> {
+        #[cfg(unix)]
+        {
+            Some(&self.php)
+        }
+        #[cfg(windows)]
+        {
+            None
+        }
     }
 }
 
-/// Runs before the engine starts, while the process is still single-threaded.
+/// Selects the PHP build a command runs.
+///
+/// On macOS and Linux this runs before the engine starts, while the process is
+/// still single-threaded, and hands the process to the selected build's worker,
+/// which returns the leased build. On Windows the selected build is leased here
+/// for `ripht serve` and `ripht doctor`, whose workers it starts; `ripht run`
+/// runs the PHP built into this executable.
 pub(crate) fn enter(arguments: &[OsString]) -> Result<Option<Worker>, Box<Problem>> {
+    #[cfg(unix)]
     let fork_child = std::env::var_os("RIPHT_FORK_CHILD").is_some_and(|value| value == "1");
+    #[cfg(unix)]
     let child = fork_child || ripht::advanced::serve::is_worker_process();
+    #[cfg(unix)]
     let passed = take_descriptor(child);
-    let executable = std::env::current_exe()
-        .and_then(|path| path.canonicalize())
-        .map_err(|error| {
-            Problem::from_os(
-                "php_executable_missing",
-                "Ripht couldn't find its running executable.",
-                &error,
-            )
-        })?;
+    let executable = running_executable()?;
+    #[cfg(unix)]
     if let Some((store, id)) = worker_generation(&executable) {
         let worker = start_worker(store, id, passed)?;
         #[cfg(feature = "test-support")]
@@ -67,7 +86,9 @@ pub(crate) fn enter(arguments: &[OsString]) -> Result<Option<Worker>, Box<Proble
         }
         return Ok(Some(worker));
     }
+    #[cfg(unix)]
     drop(passed);
+    #[cfg(unix)]
     if child {
         return Ok(None);
     }
@@ -81,6 +102,10 @@ pub(crate) fn enter(arguments: &[OsString]) -> Result<Option<Worker>, Box<Proble
     else {
         return Ok(None);
     };
+    #[cfg(windows)]
+    if app.is_none() {
+        return Ok(None);
+    }
     let config_file = config_file.as_deref();
     let config = if let Some(app) = &app {
         match resolve_config(app, config_file, overrides) {
@@ -119,19 +144,41 @@ pub(crate) fn enter(arguments: &[OsString]) -> Result<Option<Worker>, Box<Proble
         return Err(Box::new(problem));
     }
 
-    let descriptor = lease.descriptor_for_exec().map_err(|error| {
-        Problem::from_os(
-            "php_lease_failed",
-            "Ripht couldn't keep the PHP build open.",
+    #[cfg(unix)]
+    {
+        let descriptor = lease.descriptor_for_exec().map_err(|error| {
+            Problem::from_os(
+                "php_lease_failed",
+                "Ripht couldn't keep the PHP build open.",
+                &error,
+            )
+        })?;
+        let error = exec_worker(&lease.worker(), arguments, &descriptor).unwrap_err();
+        Err(Problem::from_os(
+            "php_exec_failed",
+            "Ripht couldn't start the selected PHP build.",
             &error,
-        )
-    })?;
-    let error = exec_worker(&lease.worker(), arguments, &descriptor).unwrap_err();
-    Err(Problem::from_os(
-        "php_exec_failed",
-        "Ripht couldn't start the selected PHP build.",
-        &error,
-    ))
+        ))
+    }
+    #[cfg(windows)]
+    {
+        let store = crate::locations::runtime_store_path(&config)
+            .map_err(|error| Box::new(crate::locations::home_problem(&error)))?;
+        Ok(Some(Worker { store, lease }))
+    }
+}
+
+/// This process's executable, without a `\\?\` prefix on Windows.
+pub(crate) fn running_executable() -> Result<PathBuf, Box<Problem>> {
+    std::env::current_exe()
+        .and_then(dunce::canonicalize)
+        .map_err(|error| {
+            Problem::from_os(
+                "php_executable_missing",
+                "Ripht couldn't find its running executable.",
+                &error,
+            )
+        })
 }
 
 pub(crate) fn select_php(
@@ -174,6 +221,7 @@ pub(crate) fn select_php(
     )
 }
 
+#[cfg(unix)]
 fn exec_worker(
     worker: &Path,
     arguments: &[OsString],
@@ -248,6 +296,7 @@ fn invalid_php_config(error: &(dyn std::error::Error + 'static)) -> Box<Problem>
     Box::new(crate::locations::settings_problem(error))
 }
 
+#[cfg(unix)]
 fn worker_generation(executable: &Path) -> Option<(&Path, BuildId)> {
     if executable.file_name()? != "worker" {
         return None;
@@ -261,6 +310,7 @@ fn worker_generation(executable: &Path) -> Option<(&Path, BuildId)> {
     Some((generations.parent()?, id))
 }
 
+#[cfg(unix)]
 fn start_worker(
     root: &Path,
     id: BuildId,
@@ -303,6 +353,7 @@ fn unavailable_build(error: BuildStoreError<Infallible>) -> Box<Problem> {
     Box::new(Problem::store(&error))
 }
 
+#[cfg(unix)]
 fn take_descriptor(child: bool) -> Option<OwnedFd> {
     let value = std::env::var_os(LEASE_ENV)?;
     // SAFETY: the process has not started PHP or any threads.
@@ -328,7 +379,7 @@ fn take_descriptor(child: bool) -> Option<OwnedFd> {
     Some(fd)
 }
 
-#[cfg(feature = "test-support")]
+#[cfg(all(unix, feature = "test-support"))]
 fn pause_worker(worker: &Worker) -> io::Result<()> {
     use std::time::{Duration, Instant};
 

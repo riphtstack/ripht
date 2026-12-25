@@ -479,10 +479,14 @@ pub mod advanced {
         #[cfg(feature = "build")]
         pub use ripht_build::{ApplicationCache, ExtractedApplication, ExtractionDisposition};
 
-        #[cfg(feature = "build")]
+        #[cfg(any(feature = "build", feature = "runtime-bundle"))]
         pub use ripht_build::{
-            BuildLease, BuildStore, BuildStoreError, RuntimeGcOptions, RuntimeVerification,
+            BuildLease, BuildStore, BuildStoreError, RuntimePublicationOutcome,
+            RuntimePublicationStoreError,
         };
+
+        #[cfg(feature = "build")]
+        pub use ripht_build::{RuntimeGcOptions, RuntimeVerification};
 
         #[cfg(all(feature = "build", unix))]
         pub use ripht_build::{BuildAssembly, RuntimeAssemblyError, RuntimeBuildError};
@@ -495,7 +499,6 @@ pub mod advanced {
             ProviderExecutableDisposition, ProviderExecutableError, ProviderExecutablePublication,
             ProviderOutputError, ProviderPlanError, RuntimeActivationMode,
             RuntimePublicationDisposition, RuntimePublicationError, RuntimePublicationInputsError,
-            RuntimePublicationOutcome, RuntimePublicationStoreError,
             StaticPhpCliBootstrapCancellation, StaticPhpCliBootstrapInputs,
             StaticPhpCliBootstrapTools, StaticPhpCliBuildPlan, StaticPhpCliCommandFailure,
             StaticPhpCliLicenseError, StaticPhpCliOutput, StaticPhpCliOutputReadError,

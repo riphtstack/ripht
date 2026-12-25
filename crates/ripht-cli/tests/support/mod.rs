@@ -11,18 +11,13 @@ use std::ffi::OsStr;
 use std::fmt::Debug;
 use std::fs;
 use std::io;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::thread;
 
-use ripht::advanced::build::{
-    BuildStore, BuildStoreError, PhpRelease, REQUIRED_PHP_HEADERS, RuntimeActivationMode,
-};
-use ripht::build::{
-    BuildId, BuildSapi, PackageSourcePolicy, ResolvedArtifact, ResolvedArtifactKind,
-    RuntimeBuildLock, RuntimeRecipe,
-};
+use ripht::advanced::build::{BuildStore, BuildStoreError, PhpRelease, REQUIRED_PHP_HEADERS};
 use ripht::execution::PHP_VERSION;
 use ripht::runtime::{
     BuiltExtension, BuiltExtensions, ExtensionInputs, ProviderPin, RuntimeArtifactDigests,
@@ -30,7 +25,24 @@ use ripht::runtime::{
     RuntimeProvenance, RuntimeSapi, RuntimeTargetTriple, ThreadModel,
 };
 use ripht::{PhpBuild, PhpBuildError};
+use ripht_build::{
+    BuildId, BuildSapi, PackageSourcePolicy, ResolvedArtifact, ResolvedArtifactKind,
+    RuntimeActivationMode, RuntimeBuildLock, RuntimeRecipe,
+};
 use sha2::{Digest, Sha256};
+
+/// A generation's worker executable.
+#[cfg(unix)]
+pub const WORKER: &str = "worker";
+/// A generation's PHP executable.
+#[cfg(unix)]
+pub const PHP: &str = "php";
+/// A generation's worker executable.
+#[cfg(windows)]
+pub const WORKER: &str = "worker.exe";
+/// A Windows generation's PHP binary is its worker.
+#[cfg(windows)]
+pub const PHP: &str = WORKER;
 
 /// A temporary directory removed on drop, even after it held a frozen generation.
 ///
@@ -142,11 +154,17 @@ pub fn external_file(variable: &str, name: &str) -> Option<PathBuf> {
 fn on_path(path: &OsStr, name: &str) -> Option<PathBuf> {
     std::env::split_paths(path)
         .map(|directory| directory.join(name))
-        .find(|candidate| {
-            fs::metadata(candidate).is_ok_and(|metadata| {
-                metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
-            })
-        })
+        .find(|candidate| fs::metadata(candidate).is_ok_and(|metadata| runs(&metadata)))
+}
+
+#[cfg(unix)]
+fn runs(metadata: &fs::Metadata) -> bool {
+    metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+}
+
+#[cfg(windows)]
+fn runs(metadata: &fs::Metadata) -> bool {
+    metadata.is_file()
 }
 
 /// `found`, else `None` once a note says how to provide `name`.
@@ -175,6 +193,9 @@ fn found_or_required(
     found
 }
 
+/// Gives the owner write access to every directory: a Unix generation freezes
+/// its directories.
+#[cfg(unix)]
 fn make_directories_writable(path: &Path) -> io::Result<()> {
     let metadata = fs::symlink_metadata(path)?;
 
@@ -194,6 +215,30 @@ fn make_directories_writable(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Clears the read-only attribute from every file: a Windows generation freezes
+/// its files.
+#[cfg(windows)]
+fn make_directories_writable(path: &Path) -> io::Result<()> {
+    let metadata = fs::symlink_metadata(path)?;
+
+    if metadata.is_dir() {
+        for entry in fs::read_dir(path)? {
+            make_directories_writable(&entry?.path())?;
+        }
+    } else if metadata.is_file() {
+        let mut permissions = metadata.permissions();
+
+        #[expect(
+            clippy::permissions_set_readonly_false,
+            reason = "the test removes the frozen tree it published"
+        )]
+        permissions.set_readonly(false);
+        fs::set_permissions(path, permissions)?;
+    }
+
+    Ok(())
+}
+
 /// The structural check `ripht` applies to every generation: it loads as a runtime bundle.
 pub fn load_bundle(path: &Path) -> Result<(), PhpBuildError> {
     PhpBuild::open(path).map(|_| ())
@@ -201,6 +246,10 @@ pub fn load_bundle(path: &Path) -> Result<(), PhpBuildError> {
 
 pub type FixtureStore = BuildStore<fn(&Path) -> Result<(), PhpBuildError>>;
 
+#[cfg_attr(
+    windows,
+    allow(clippy::result_large_err, reason = "tests unwrap the store's error")
+)]
 pub fn open_store(root: &Path) -> Result<FixtureStore, BuildStoreError<PhpBuildError>> {
     let validator: fn(&Path) -> Result<(), PhpBuildError> = load_bundle;
 
@@ -294,6 +343,7 @@ pub fn compatible_runtime_target_triple() -> &'static str {
         ("x86_64", "macos") => "x86_64-apple-darwin",
         ("aarch64", "linux") => "aarch64-unknown-linux-musl",
         ("x86_64", "linux") => "x86_64-unknown-linux-musl",
+        ("x86_64", "windows") => "x86_64-pc-windows-msvc",
         _ => panic!("unsupported test target"),
     }
 }
@@ -306,6 +356,7 @@ pub fn provider_execution_target_triple() -> &'static str {
         ("x86_64", "linux", "musl") => "x86_64-unknown-linux-musl",
         ("aarch64", "linux", _) => "aarch64-unknown-linux-gnu",
         ("x86_64", "linux", _) => "x86_64-unknown-linux-gnu",
+        ("x86_64", "windows", _) => "x86_64-pc-windows-msvc",
         _ => panic!("unsupported test target"),
     }
 }
@@ -339,6 +390,12 @@ pub fn link_directives() -> Vec<String> {
             "rustc-link-lib=dylib=c".to_string(),
             "rustc-link-lib=dylib=resolv".to_string(),
         ]),
+        "windows" => {
+            directives.push("rustc-link-arg={prefix}/lib/php8embed.lib".to_string());
+            directives.extend(
+                ripht_runtime_manifest::WINDOWS_REQUIRED_LINK_DIRECTIVES.map(str::to_string),
+            );
+        }
         _ => directives.push("rustc-link-arg={prefix}/lib/libphp.a".to_string()),
     }
 
@@ -475,7 +532,12 @@ fn write_bundle_files(
     fs::create_dir_all(root.join("prefix/lib")).unwrap();
     // The header list comes from the contract, never restated here, so a header
     // the contract adds reaches this fixture.
-    for header in REQUIRED_PHP_HEADERS {
+    let windows_headers = if cfg!(windows) {
+        ripht_runtime_manifest::WINDOWS_REQUIRED_PHP_HEADERS.as_slice()
+    } else {
+        &[]
+    };
+    for header in REQUIRED_PHP_HEADERS.iter().chain(windows_headers) {
         let path = root.join("prefix/include/php").join(header);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, b"fixture").unwrap();
@@ -494,7 +556,8 @@ fn write_bundle_files(
     )
     .unwrap();
     let archive = static_php_archive();
-    fs::write(root.join("prefix/lib/libphp.a"), &archive).unwrap();
+    let library = ripht_runtime_manifest::php_static_library(std::env::consts::OS);
+    fs::write(root.join("prefix").join(library), &archive).unwrap();
     let archive_digest = format!("{:x}", Sha256::digest(&archive));
     let runtime_target = RuntimeTargetTriple::new(target).unwrap();
     let recipe = RuntimeRecipe::builder(
@@ -506,12 +569,14 @@ fn write_bundle_files(
         }
         .resolve()
         .unwrap(),
-    )
-    .sapi(BuildSapi::Cli)
-    .sapi(BuildSapi::Embed)
-    .package_source_policy(PackageSourcePolicy::PreferBinary)
-    .build()
-    .unwrap();
+    );
+    #[cfg(unix)]
+    let recipe = recipe.sapi(BuildSapi::Cli);
+    let recipe = recipe
+        .sapi(BuildSapi::Embed)
+        .package_source_policy(PackageSourcePolicy::PreferBinary)
+        .build()
+        .unwrap();
     let provider = ProviderPin::new(
         "test-provider",
         "1.0.0",
@@ -556,7 +621,7 @@ fn write_bundle_files(
                 "env": runtime_target.environment().unwrap_or_default()
             },
             "archives": [{
-                "path": "lib/libphp.a",
+                "path": library,
                 "sha256": archive_digest
             }],
             "directives": directives,
@@ -575,30 +640,26 @@ fn write_bundle_files(
     )
     .unwrap();
     let link_plan_digest = format!("{:x}", Sha256::digest(fs::read(link_plan_path).unwrap()));
-    fs::write(root.join("worker"), worker).unwrap();
-    fs::write(
-        root.join("php"),
-        br#"#!/bin/sh
+    fs::write(root.join(WORKER), worker).unwrap();
+    #[cfg(unix)]
+    {
+        fs::write(
+            root.join(PHP),
+            br#"#!/bin/sh
 printf '%s\n' "$@" > "$RIPHT_TEST_PHP_ARGS"
 cat "$RIPHT_TEST_COMPOSER_OUTPUT"
 exit "${RIPHT_TEST_PHP_EXIT:-0}"
 "#,
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        for path in [root.join("worker"), root.join("php")] {
+        )
+        .unwrap();
+        for path in [root.join(WORKER), root.join(PHP)] {
             let mut permissions = fs::metadata(&path).unwrap().permissions();
             permissions.set_mode(0o755);
             fs::set_permissions(path, permissions).unwrap();
         }
     }
-    let worker_digest = format!(
-        "{:x}",
-        Sha256::digest(fs::read(root.join("worker")).unwrap())
-    );
-    let php_digest = format!("{:x}", Sha256::digest(fs::read(root.join("php")).unwrap()));
+    let worker_digest = format!("{:x}", Sha256::digest(fs::read(root.join(WORKER)).unwrap()));
+    let php_digest = format!("{:x}", Sha256::digest(fs::read(root.join(PHP)).unwrap()));
     let runtime = RuntimeProfileMetadata::new(
         "sha256:runtime",
         &build_lock_sha256,
@@ -607,7 +668,7 @@ exit "${RIPHT_TEST_PHP_EXIT:-0}"
         ThreadModel::Nts,
         runtime_target,
         closure,
-        RuntimeArtifacts::new("prefix", "worker", "php").unwrap(),
+        RuntimeArtifacts::new("prefix", WORKER, PHP).unwrap(),
         RuntimeArtifactDigests::new(&worker_digest, &php_digest).unwrap(),
         RuntimeProvenance::new(provider.provider())
             .unwrap()
@@ -714,6 +775,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_variable_names_the_tool_before_path() {
         let home = std::env::var_os("HOME").map(PathBuf::from);
@@ -722,6 +784,7 @@ mod tests {
         assert_eq!(external_file("HOME", "home"), home);
     }
 
+    #[cfg(unix)]
     #[test]
     fn path_holds_only_executable_files() {
         let directory = tempfile::tempdir().unwrap();

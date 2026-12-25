@@ -2,14 +2,31 @@ use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use ripht::PhpBuild;
-use ripht::RiphtConfig;
-use ripht::advanced::build::{BuildLease, BuildStore, BuildStoreError};
-use ripht::build::BuildName;
+use ripht::advanced::build::{BuildLease, BuildStore, BuildStoreError, LINK_PLAN_SCHEMA_VERSION};
+use ripht::{PhpBuild, PhpBuildError, RiphtConfig};
+use ripht_runtime_manifest::{BuildId, BuildName};
 use sha2::{Digest, Sha256};
 
 use crate::locations::runtime_store_path_if_available;
 use crate::problem::Problem;
+use crate::render_problem;
+
+pub(crate) type StoreError = BuildStoreError<PhpBuildError>;
+pub(crate) type Validator = fn(&Path) -> Result<(), PhpBuildError>;
+
+/// The structural check every generation must pass: it loads as a runtime bundle.
+pub(crate) fn load_bundle(path: &Path) -> Result<(), PhpBuildError> {
+    PhpBuild::open(path).map(|_| ())
+}
+
+/// Renders a store failure as the command's error, with its stable code.
+pub(crate) fn store_failure(
+    json: bool,
+    label: &'static str,
+    error: &StoreError,
+) -> Box<dyn std::error::Error> {
+    render_problem(json, label, None, Problem::store(error))
+}
 
 pub(crate) fn install(
     executable: &Path,
@@ -27,8 +44,8 @@ pub(crate) fn install(
         return Ok(None);
     }
 
-    let store = BuildStore::open(&path, |path: &Path| PhpBuild::open(path).map(drop))
-        .map_err(|error| failure(&error))?;
+    let validator: Validator = load_bundle;
+    let store = BuildStore::open(&path, validator).map_err(|error| failure(&error))?;
     if let Some(lease) = store
         .lease_default_worker()
         .map_err(|error| failure(&error))?
@@ -53,7 +70,7 @@ pub(crate) fn install(
     match store.name_build(&name, lease.build_id()) {
         Ok(()) => {}
         Err(BuildStoreError::BuildNameTaken { .. }) => {
-            crate::runtime::replace_older_build(&store, &name, lease.build_id())
+            replace_older_build(&store, &name, lease.build_id())
                 .map_err(|error| failure(&error))?;
         }
         Err(error) => return Err(failure(&error)),
@@ -73,6 +90,33 @@ pub(crate) fn install(
     store
         .lease_default_worker()
         .map_err(|error| failure(&error))
+}
+
+/// Whether the generation at `build` was staged by an older Ripht, whose link
+/// plan this Ripht refuses.
+pub(crate) fn made_by_older_ripht(build: &Path) -> Option<PhpBuildError> {
+    PhpBuild::check_link_plan_schema(build).err().filter(|error| {
+        matches!(error, PhpBuildError::UnsupportedLinkPlanSchema { found, .. } if *found < LINK_PLAN_SCHEMA_VERSION)
+    })
+}
+
+/// Points `name` at `replacement` when the build holding it was made by an older
+/// Ripht, returning whether the default followed. Any other holder keeps the name.
+pub(crate) fn replace_older_build<V, E>(
+    store: &BuildStore<V>,
+    name: &BuildName,
+    replacement: &BuildId,
+) -> Result<bool, BuildStoreError<E>>
+where
+    V: Fn(&Path) -> Result<(), E>,
+    E: std::fmt::Display,
+{
+    match store.named_builds()?.get(name) {
+        Some(held) if made_by_older_ripht(&store.generation_path(held)).is_some() => {
+            store.replace_name(name, held, replacement)
+        }
+        _ => Err(BuildStoreError::BuildNameTaken { name: name.clone() }),
+    }
 }
 
 pub(crate) fn locate(executable: &Path) -> Result<Option<PathBuf>, Box<Problem>> {

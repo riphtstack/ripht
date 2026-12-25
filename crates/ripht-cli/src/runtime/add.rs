@@ -86,7 +86,7 @@ impl Session {
         match self.store.name_build(&name, &outcome.build_id) {
             Ok(()) => {}
             Err(StoreError::BuildNameTaken { .. }) => {
-                super::replace_older_build(&self.store, &name, &outcome.build_id)
+                crate::bundled::replace_older_build(&self.store, &name, &outcome.build_id)
                     .map_err(|error| self.fail(&error))?;
             }
             Err(error) => return Err(self.fail(&error)),

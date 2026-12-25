@@ -1,0 +1,474 @@
+//! `ripht setup --from` and `ripht serve` on Windows: setup publishes an unpacked
+//! release's PHP build into the store and links nothing, `ripht serve` and
+//! `ripht doctor` run the selected build's workers, Ctrl-Break drains a request
+//! in flight, a second Ctrl-C stops at once, and closing the console stops the
+//! server before Windows ends it.
+//!
+//! The release's runtime is a fixture generation whose worker is this build's
+//! `ripht.exe`. Console events go only to a process group or console this test
+//! created; `close_console_helper` is the process that attaches to a server's
+//! console to press Ctrl-C or close its window.
+
+#![cfg(windows)]
+
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use ripht::advanced::build::BuildStore;
+use ripht::execution::PHP_VERSION;
+use ripht_runtime_manifest::BuildName;
+
+mod support;
+
+use support::{
+    TempDirectory, isolated_command, json_report, tempdir, write_bundle_with_worker_binary,
+};
+
+/// The bound on every wait.
+const DEADLINE: Duration = Duration::from_secs(30);
+/// Windows ends a process 5 s after its console closes.
+const CLOSE_BOUND: Duration = Duration::from_secs(4);
+/// The status of a process Windows ended for a console event.
+const STATUS_CONTROL_C_EXIT: u32 = 0xC000_013A;
+const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const CTRL_C_EVENT: u32 = 0;
+const CTRL_BREAK_EVENT: u32 = 1;
+const WM_CLOSE: u32 = 0x0010;
+/// Names the server and event `close_console_helper` sends.
+const SEND_ENV: &str = "RIPHT_TEST_CONSOLE_EVENT";
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn AttachConsole(process: u32) -> i32;
+    fn FreeConsole() -> i32;
+    fn GenerateConsoleCtrlEvent(event: u32, group: u32) -> i32;
+    fn GetConsoleProcessList(processes: *mut u32, count: u32) -> u32;
+    fn GetConsoleWindow() -> *mut std::ffi::c_void;
+    fn SetConsoleCtrlHandler(handler: *const std::ffi::c_void, add: i32) -> i32;
+}
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn PostMessageW(window: *mut std::ffi::c_void, message: u32, w: usize, l: isize) -> i32;
+}
+
+const INDEX: &str = r#"<?php
+$root = dirname(__DIR__);
+if (isset($_GET['hold'])) {
+    touch($root . '/held');
+    $until = microtime(true) + 20;
+    while (!is_file($root . '/release') && microtime(true) < $until) {
+        usleep(5000);
+        clearstatcache();
+    }
+    echo 'held';
+    return;
+}
+echo 'ready';
+"#;
+
+/// An unpacked release: `bin\ripht.exe` and the `runtime\` built for it, a
+/// Ripht home of its own, and an application.
+struct Release {
+    root: TempDirectory,
+}
+
+impl Release {
+    fn new() -> Self {
+        let root = tempdir().unwrap();
+        let launcher = root.path().join("release").join("bin").join("ripht.exe");
+        fs::create_dir_all(launcher.parent().unwrap()).unwrap();
+        fs::copy(env!("CARGO_BIN_EXE_ripht"), &launcher).unwrap();
+        write_bundle_with_worker_binary(
+            &root.path().join("release").join("runtime"),
+            &launcher,
+            PHP_VERSION,
+        );
+        let app = root.path().join("app");
+        fs::create_dir_all(app.join("public")).unwrap();
+        fs::write(app.join("public").join("index.php"), INDEX).unwrap();
+        fs::create_dir(root.path().join("home")).unwrap();
+        Self { root }
+    }
+
+    fn release(&self) -> PathBuf {
+        self.root.path().join("release")
+    }
+
+    fn home(&self) -> PathBuf {
+        self.root.path().join("home")
+    }
+
+    fn app(&self) -> PathBuf {
+        self.root.path().join("app")
+    }
+
+    /// `program` with this release's home, in the application.
+    fn command(&self, program: &Path) -> Command {
+        let mut command = isolated_command(program, &self.home());
+        command.current_dir(self.app());
+        command
+    }
+
+    fn ripht(&self, args: &[&str]) -> Output {
+        self.command(Path::new(env!("CARGO_BIN_EXE_ripht")))
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    fn setup(&self) -> serde_json::Value {
+        let release = self.release();
+        json_report(
+            &self.ripht(&["setup", "--from", release.to_str().unwrap(), "--json"]),
+            "setup",
+            true,
+        )
+    }
+
+    fn store(&self) -> AnyStore {
+        BuildStore::open(self.home().join("builds"), accept_any as fn(&Path) -> _).unwrap()
+    }
+}
+
+type AnyStore = BuildStore<fn(&Path) -> Result<(), std::io::Error>>;
+
+fn accept_any(_: &Path) -> Result<(), std::io::Error> {
+    Ok(())
+}
+
+#[test]
+fn setup_publishes_the_release_and_links_nothing() {
+    let release = Release::new();
+
+    let first = release.setup();
+    let again = release.setup();
+
+    let generation = first["data"]["generation"].as_str().unwrap();
+    assert_eq!(first["data"]["already_installed"], false);
+    assert_eq!(first["data"]["selected"], true);
+    let default = release.store().default_build().unwrap().unwrap();
+    assert_eq!(default.name.as_str(), PHP_VERSION);
+    assert_eq!(default.build_id.as_str(), generation);
+    assert_eq!(again["data"]["generation"], generation);
+    assert_eq!(again["data"]["already_installed"], true);
+    assert_eq!(again["data"]["selected"], false);
+    assert!(!release.home().join("bin").exists());
+}
+
+#[test]
+fn doctor_runs_the_build_ripht_php_build_names() {
+    let release = Release::new();
+    release.setup();
+    let other = release.root.path().join("other");
+    let launcher = release.release().join("bin").join("ripht.exe");
+    write_bundle_with_worker_binary(&other, &launcher, PHP_VERSION);
+    fs::write(other.join("variant"), "other").unwrap();
+    let store = release.store();
+    let id = store.install(&other, None).unwrap().build_id;
+    store
+        .name_build(&BuildName::parse("other").unwrap(), &id)
+        .unwrap();
+
+    let output = release
+        .command(Path::new(env!("CARGO_BIN_EXE_ripht")))
+        .env("RIPHT_PHP_BUILD", "other")
+        .args(["doctor", "--json"])
+        .output()
+        .unwrap();
+
+    let report = json_report(&output, "doctor", true);
+    assert_eq!(report["data"]["builds"]["serve"]["generation"], id.as_str());
+    assert_eq!(report["data"]["application_probe"]["status"], 200);
+}
+
+#[test]
+fn a_release_s_own_launcher_installs_its_build_on_first_use() {
+    let release = Release::new();
+    let launcher = release.release().join("bin").join("ripht.exe");
+
+    let output = release
+        .command(&launcher)
+        .args(["doctor", "--json"])
+        .output()
+        .unwrap();
+
+    json_report(&output, "doctor", true);
+    let default = release.store().default_build().unwrap().unwrap();
+    assert_eq!(default.name.as_str(), PHP_VERSION);
+}
+
+#[test]
+fn ctrl_break_drains_the_request_in_flight() {
+    if !has_console() {
+        return;
+    }
+    let release = Release::new();
+    release.setup();
+    let mut server = Server::start(&release, CREATE_NEW_PROCESS_GROUP);
+    let held = server.hold();
+
+    server.ctrl_break();
+    server.draining();
+    server.release();
+
+    assert_eq!(
+        held.join().unwrap().as_deref(),
+        Ok("held"),
+        "{}",
+        server.log()
+    );
+    let status = server.exit_within(DEADLINE);
+    assert_eq!(status.code(), Some(0), "{}", server.log());
+}
+
+#[test]
+fn a_second_ctrl_c_stops_at_once() {
+    let release = Release::new();
+    release.setup();
+    let mut server = Server::start(&release, CREATE_NEW_CONSOLE);
+    let held = server.hold();
+
+    server.send("ctrl-c");
+    server.draining();
+    server.send("ctrl-c");
+
+    server.exit_within(CLOSE_BOUND);
+    assert_ne!(
+        held.join().unwrap().as_deref(),
+        Ok("held"),
+        "{}",
+        server.log()
+    );
+}
+
+#[test]
+fn closing_the_console_stops_before_windows_ends_the_server() {
+    let release = Release::new();
+    release.setup();
+    let mut server = Server::start(&release, CREATE_NEW_CONSOLE);
+    let held = server.hold();
+    let closed = Instant::now();
+
+    server.send("close");
+
+    let status = server.exit_within(DEADLINE);
+    let elapsed = closed.elapsed();
+    assert_ne!(
+        held.join().unwrap().as_deref(),
+        Ok("held"),
+        "{}",
+        server.log()
+    );
+    assert_ne!(
+        status.code().map(i32::cast_unsigned),
+        Some(STATUS_CONTROL_C_EXIT),
+        "Windows ended the server: {}",
+        server.log()
+    );
+    assert!(elapsed < CLOSE_BOUND, "stopped after {elapsed:?}");
+}
+
+/// Attaches to the console of the process `RIPHT_TEST_CONSOLE_EVENT` names and
+/// presses Ctrl-C on it or closes its window, as a user would. Without the
+/// variable it does nothing.
+#[test]
+fn close_console_helper() {
+    let Ok(request) = std::env::var(SEND_ENV) else {
+        return;
+    };
+    let (pid, event) = request.split_once(':').unwrap();
+    let pid: u32 = pid.parse().unwrap();
+    // SAFETY: console calls on this process's own console attachment; Ctrl-C
+    // goes to the console it attached to, which it ignores itself.
+    let sent = unsafe {
+        FreeConsole();
+        assert_ne!(AttachConsole(pid), 0, "{}", std::io::Error::last_os_error());
+        let sent = if event == "ctrl-c" {
+            SetConsoleCtrlHandler(std::ptr::null(), 1);
+            GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0)
+        } else {
+            let window = GetConsoleWindow();
+            assert!(!window.is_null(), "the server's console has no window");
+            FreeConsole();
+            PostMessageW(window, WM_CLOSE, 0, 0)
+        };
+        FreeConsole();
+        sent
+    };
+    assert_ne!(sent, 0, "{}", std::io::Error::last_os_error());
+}
+
+fn has_console() -> bool {
+    let mut processes = [0_u32; 1];
+    // SAFETY: the buffer holds the one entry the call is told it may write.
+    unsafe { GetConsoleProcessList(processes.as_mut_ptr(), 1) != 0 }
+}
+
+/// `ripht serve` of the release's application, killed by its exact PID when
+/// dropped while still running; its workers end with it, in their jobs.
+struct Server {
+    child: Child,
+    address: SocketAddr,
+    app: PathBuf,
+    log: PathBuf,
+}
+
+impl Server {
+    fn start(release: &Release, flags: u32) -> Self {
+        let address = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let log = release.root.path().join("serve.log");
+        let child = release
+            .command(Path::new(env!("CARGO_BIN_EXE_ripht")))
+            .args(["serve", "--workers", "1", "--log-format", "json", "--addr"])
+            .arg(address.to_string())
+            .creation_flags(flags)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(File::create(&log).unwrap())
+            .spawn()
+            .unwrap();
+        let mut server = Self {
+            child,
+            address,
+            app: release.app(),
+            log,
+        };
+        server.ready();
+        server
+    }
+
+    fn ready(&mut self) {
+        let deadline = Instant::now() + DEADLINE;
+        loop {
+            let answer = get(self.address, "/");
+            if answer.as_deref() == Ok("ready") {
+                return;
+            }
+            assert!(
+                matches!(self.child.try_wait(), Ok(None)) && Instant::now() < deadline,
+                "the server never served: {answer:?}\n{}",
+                self.log()
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Starts a request that holds its worker until [`Self::release`], and
+    /// returns once PHP is running it.
+    fn hold(&self) -> JoinHandle<Result<String, String>> {
+        let address = self.address;
+        let held = thread::spawn(move || get(address, "/?hold"));
+        let deadline = Instant::now() + DEADLINE;
+        while !self.app.join("held").is_file() {
+            assert!(
+                Instant::now() < deadline,
+                "the held request never started\n{}",
+                self.log()
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        held
+    }
+
+    fn release(&self) {
+        fs::write(self.app.join("release"), "").unwrap();
+    }
+
+    /// Waits until the server stops accepting, as it does once it begins to stop.
+    fn draining(&self) {
+        let deadline = Instant::now() + DEADLINE;
+        while TcpStream::connect_timeout(&self.address, Duration::from_millis(200)).is_ok() {
+            assert!(
+                Instant::now() < deadline,
+                "the server kept accepting\n{}",
+                self.log()
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn ctrl_break(&self) {
+        // SAFETY: the group is the server's, started with
+        // CREATE_NEW_PROCESS_GROUP; this process is not in it.
+        let sent = unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, self.child.id()) };
+        assert_ne!(sent, 0, "Ctrl-Break: {}", std::io::Error::last_os_error());
+    }
+
+    /// Runs [`close_console_helper`] against this server.
+    fn send(&self, event: &str) {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "close_console_helper", "--nocapture"])
+            .env(SEND_ENV, format!("{}:{event}", self.child.id()))
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{event}: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn exit_within(&mut self, bound: Duration) -> ExitStatus {
+        let deadline = Instant::now() + bound;
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                return status;
+            }
+            if Instant::now() >= deadline {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+                panic!("still running after {bound:?}; killed\n{}", self.log());
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn log(&self) -> String {
+        fs::read_to_string(&self.log).unwrap_or_default()
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        if matches!(self.child.try_wait(), Ok(None)) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+/// The body of a `200` response to `target`; anything else is an error.
+fn get(address: SocketAddr, target: &str) -> Result<String, String> {
+    let request = || -> std::io::Result<String> {
+        let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(1))?;
+        stream.set_read_timeout(Some(DEADLINE))?;
+        write!(
+            stream,
+            "GET {target} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+        )?;
+        let mut response = String::new();
+        stream.read_to_string(&mut response)?;
+        Ok(response)
+    };
+    let response = request().map_err(|error| error.to_string())?;
+    let (head, body) = response.split_once("\r\n\r\n").unwrap_or((&response, ""));
+    if !head.starts_with("HTTP/1.1 200 ") {
+        return Err(format!("not a 200: {head}"));
+    }
+    Ok(body.to_owned())
+}

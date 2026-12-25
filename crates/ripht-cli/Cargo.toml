@@ -55,6 +55,7 @@ zip.workspace = true
 [dev-dependencies]
 nix = { workspace = true, features = ["process", "term"] }
 libc.workspace = true
+ripht-build.workspace = true
 ripht-php-protocol.workspace = true
 ripht-runtime-manifest.workspace = true
 tempfile.workspace = true

@@ -8,13 +8,10 @@ use clap::CommandFactory;
 use clap::error::{ContextKind, ErrorKind};
 use serde::Serialize;
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 use ripht::PhpBuildError;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-use ripht::advanced::build::{
-    BuildStoreError, PhpRelease, RuntimeAssemblyError, RuntimeBuildError,
-    RuntimePublicationStoreError,
-};
+use ripht::advanced::build::{BuildStoreError, PhpRelease, RuntimePublicationStoreError};
+#[cfg(unix)]
+use ripht::advanced::build::{RuntimeAssemblyError, RuntimeBuildError};
 use ripht::config::{ConfigError, ConfigKey};
 
 use crate::Cli;
@@ -22,13 +19,10 @@ use crate::Cli;
 #[cfg(test)]
 const LIBRARY_CODES: &[&[&str]] = &[
     ConfigError::ALL_CODES,
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     PhpBuildError::ALL_CODES,
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     BuildStoreError::<PhpBuildError>::ALL_CODES,
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(unix)]
     RuntimeAssemblyError::ALL_CODES,
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     RuntimePublicationStoreError::ALL_CODES,
 ];
 
@@ -95,23 +89,22 @@ fn library_code(error: &(dyn Error + 'static)) -> Option<&'static str> {
         return Some(error.code());
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    {
-        if let Some(error) = error.downcast_ref::<PhpBuildError>() {
-            return Some(error.code());
-        }
-        if let Some(error) = error.downcast_ref::<BuildStoreError<PhpBuildError>>() {
-            return Some(error.code());
-        }
-        if let Some(error) = error.downcast_ref::<RuntimeAssemblyError>() {
-            return Some(error.code());
-        }
-        if let Some(error) = error.downcast_ref::<RuntimeBuildError<PhpBuildError>>() {
-            return Some(error.code());
-        }
-        if let Some(error) = error.downcast_ref::<RuntimePublicationStoreError>() {
-            return Some(error.code());
-        }
+    if let Some(error) = error.downcast_ref::<PhpBuildError>() {
+        return Some(error.code());
+    }
+    if let Some(error) = error.downcast_ref::<BuildStoreError<PhpBuildError>>() {
+        return Some(error.code());
+    }
+    #[cfg(unix)]
+    if let Some(error) = error.downcast_ref::<RuntimeAssemblyError>() {
+        return Some(error.code());
+    }
+    #[cfg(unix)]
+    if let Some(error) = error.downcast_ref::<RuntimeBuildError<PhpBuildError>>() {
+        return Some(error.code());
+    }
+    if let Some(error) = error.downcast_ref::<RuntimePublicationStoreError>() {
+        return Some(error.code());
     }
     None
 }
@@ -303,7 +296,6 @@ impl Problem {
         problem
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(crate) fn from_os(
         code: &'static str,
         message: &'static str,
@@ -315,7 +307,6 @@ impl Problem {
         Box::new(problem)
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(crate) fn with_debug(
         code: &'static str,
         message: &'static str,
@@ -343,11 +334,9 @@ impl Problem {
         if let Some(error) = error.downcast_ref::<ConfigError>() {
             problem = config_problem(error, problem);
         }
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
         if let Some(error) = error.downcast_ref::<BuildStoreError<PhpBuildError>>() {
             problem = Self::store(error);
         }
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
         if let Some(bundle) = error.downcast_ref::<PhpBuildError>() {
             match bundle {
                 PhpBuildError::Io { path, source } => {
@@ -372,7 +361,6 @@ impl Problem {
     /// A PHP build another Ripht staged, or `None` for any other error. One an
     /// older Ripht made names the `ripht use` command, with `extra` arguments,
     /// that replaces it; one a newer Ripht made asks for that Ripht.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(crate) fn other_ripht_build(error: &PhpBuildError, extra: &[&str]) -> Option<Self> {
         let PhpBuildError::UnsupportedLinkPlanSchema { php_version, .. } = error else {
             return None;
@@ -409,7 +397,6 @@ impl Problem {
         self
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(crate) fn next(mut self, arguments: impl IntoIterator<Item = impl Into<String>>) -> Self {
         self.next = Some(NextCommand(arguments.into_iter().map(Into::into).collect()));
         self
@@ -421,18 +408,15 @@ impl Problem {
         self
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(crate) fn with_code(mut self, code: &'static str) -> Self {
         self.code = code;
         self
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(crate) fn code(&self) -> &'static str {
         self.code
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(crate) fn store<E: Error + 'static>(error: &BuildStoreError<E>) -> Self {
         let code = error.code();
         let problem = Self::reported(
@@ -476,7 +460,6 @@ impl Problem {
         problem
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(crate) fn log_message(&self) -> String {
         let mut report = self.message().into_owned();
         if let Some(detail) = self.detail(enabled("RIPHT_DEBUG")) {
@@ -652,7 +635,6 @@ mod tests {
                 assert_plain(message);
             }
         }
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
         for code in RuntimePublicationStoreError::ALL_CODES {
             assert_plain(catalog_message(code).expect("publication error message"));
         }

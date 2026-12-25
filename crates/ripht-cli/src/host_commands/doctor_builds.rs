@@ -171,6 +171,13 @@ fn differs(left: &BuildChoice, right: &BuildChoice) -> bool {
             .is_some_and(|(left, right)| left != right)
 }
 
+/// The PHP `ripht run` runs. On Windows that is the PHP built into Ripht.
+#[cfg(windows)]
+fn run_choice(_config: &RiphtConfig) -> BuildChoice {
+    BuildChoice::selected(ripht::execution::PHP_VERSION, None, "built into Ripht")
+}
+
+#[cfg(unix)]
 fn run_choice(config: &RiphtConfig) -> BuildChoice {
     match handoff::select_php(config) {
         Ok(PhpSelection::Builtin { explicit }) => BuildChoice::selected(

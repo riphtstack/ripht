@@ -7,19 +7,20 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use ripht::PhpBuildError;
 use ripht::RiphtConfig;
 use ripht::advanced::build::{
-    BuildStore, BuildStoreError, LINK_PLAN_SCHEMA_VERSION, PhpRelease, RuntimeGcOptions,
-    RuntimePublicationDisposition, RuntimePublicationOutcome, RuntimeVerification,
+    BuildStore, PhpRelease, RuntimeGcOptions, RuntimePublicationDisposition,
+    RuntimePublicationOutcome, RuntimeVerification,
 };
 use ripht::build::{
     BuildEntry, BuildId, BuildName, BuildSelection, BuildStoreListing, BuildVerification,
     CurrentBuild, RuntimeGcReport,
 };
 use ripht::config::ConfigOverrides;
-use ripht::{PhpBuild, PhpBuildError};
 use serde::Serialize;
 
+use crate::bundled::{StoreError, Validator, load_bundle, made_by_older_ripht, store_failure};
 use crate::locations::{
     global_runtime_store_path, home_problem, resolve_php_config, ripht_home, runtime_store_path,
     settings_problem,
@@ -32,44 +33,8 @@ mod add;
 mod build;
 mod download;
 mod selection;
-mod setup;
 
 pub(crate) use build::build;
-
-type StoreError = BuildStoreError<PhpBuildError>;
-type Validator = fn(&Path) -> Result<(), PhpBuildError>;
-
-/// Whether the generation at `build` was staged by an older Ripht, whose link
-/// plan this Ripht refuses.
-pub(crate) fn made_by_older_ripht(build: &Path) -> Option<PhpBuildError> {
-    PhpBuild::check_link_plan_schema(build).err().filter(|error| {
-        matches!(error, PhpBuildError::UnsupportedLinkPlanSchema { found, .. } if *found < LINK_PLAN_SCHEMA_VERSION)
-    })
-}
-
-/// Points `name` at `replacement` when the build holding it was made by an older
-/// Ripht, returning whether the default followed. Any other holder keeps the name.
-pub(crate) fn replace_older_build<V, E>(
-    store: &BuildStore<V>,
-    name: &BuildName,
-    replacement: &BuildId,
-) -> Result<bool, BuildStoreError<E>>
-where
-    V: Fn(&Path) -> Result<(), E>,
-    E: std::fmt::Display,
-{
-    match store.named_builds()?.get(name) {
-        Some(held) if made_by_older_ripht(&store.generation_path(held)).is_some() => {
-            store.replace_name(name, held, replacement)
-        }
-        _ => Err(BuildStoreError::BuildNameTaken { name: name.clone() }),
-    }
-}
-
-/// The structural check every generation must pass: it loads as a runtime bundle.
-fn load_bundle(path: &Path) -> Result<(), PhpBuildError> {
-    PhpBuild::open(path).map(|_| ())
-}
 
 /// One invocation: its JSON command name, its output mode, and its store.
 pub(crate) struct Session {
@@ -123,7 +88,7 @@ pub(crate) fn select(
 
 pub(crate) fn setup(args: SetupArgs) -> Result<(), Box<dyn Error>> {
     if let Some(source) = args.from.as_deref() {
-        return setup::install(
+        return crate::setup::install(
             source,
             args.bin.as_deref(),
             args.json,
@@ -451,11 +416,6 @@ fn failed_verification(entry: &BuildEntry) -> bool {
         .verification
         .as_ref()
         .is_some_and(|outcome| *outcome != BuildVerification::Verified)
-}
-
-/// Renders a store failure as the command's error, with its stable code.
-fn store_failure(json: bool, label: &'static str, error: &StoreError) -> Box<dyn Error> {
-    render_problem(json, label, None, Problem::store(error))
 }
 
 #[derive(Serialize)]

@@ -17,16 +17,12 @@ use ripht::advanced::extension::{EngineProcess, FingerprintSecret};
 use serde::Serialize;
 
 mod app;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod bundled;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod composer;
 #[cfg(feature = "console")]
 mod console;
 mod engine;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod handoff;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod host_commands;
 mod locations;
 #[cfg(any(windows, test))]
@@ -39,6 +35,7 @@ mod run;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod runtime;
 mod runtime_args;
+mod setup;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod spc;
 #[cfg(any(windows, test))]
@@ -75,10 +72,6 @@ enum CommandKind {
     /// Run PHP code or a PHP script.
     Run(run::RunArgs),
     /// Serve a PHP application.
-    #[cfg_attr(
-        not(any(target_os = "macos", target_os = "linux")),
-        command(about = "Serve a PHP application (not available on this platform)")
-    )]
     Serve(ServeArgs),
     /// Show or select the PHP build for this project.
     #[cfg_attr(
@@ -117,7 +110,7 @@ enum CommandKind {
     /// Set up the php command.
     #[cfg_attr(
         not(any(target_os = "macos", target_os = "linux")),
-        command(about = "Set up the php command (not available on this platform)")
+        command(about = "Install the PHP build of an unpacked release")
     )]
     Setup(runtime_args::SetupArgs),
     /// Run an installed static-php-cli
@@ -154,31 +147,12 @@ enum CommandKind {
     )]
     App(app::AppCommand),
     /// List or check the PHP extensions in the selected build.
-    #[cfg_attr(
-        not(any(target_os = "macos", target_os = "linux")),
-        command(
-            about = "List or check the PHP extensions in the selected build (not available on this platform)"
-        )
-    )]
     Ext(ExtArgs),
     /// Check the PHP build for Cargo or an application.
-    #[cfg_attr(
-        not(any(target_os = "macos", target_os = "linux")),
-        command(
-            about = "Check the PHP build for Cargo or an application (not available on this platform)"
-        )
-    )]
     Doctor(DoctorArgs),
 }
 
 #[derive(Debug, Args)]
-#[cfg_attr(
-    not(any(target_os = "macos", target_os = "linux")),
-    allow(
-        dead_code,
-        reason = "`serve`, `ext`, and `doctor` read these fields on macOS and Linux only"
-    )
-)]
 #[command(
     after_help = "Trace precedence: any --trace flags replace the resolved lower-precedence include list, and any --trace-exclude flags replace the resolved lower-precedence exclude list. Omitting either flag preserves that list. Use include = [] or exclude = [] in ripht.toml, [] in RIPHT_SERVE_TRACE_INCLUDE or RIPHT_SERVE_TRACE_EXCLUDE, or an empty builder list to clear one list."
 )]
@@ -257,13 +231,6 @@ struct ExtArgs {
 }
 
 #[derive(Debug, Args)]
-#[cfg_attr(
-    not(any(target_os = "macos", target_os = "linux")),
-    allow(
-        dead_code,
-        reason = "`serve`, `ext`, and `doctor` read these fields on macOS and Linux only"
-    )
-)]
 struct ExtListArgs {
     /// Runtime store containing `current`.
     #[arg(long, hide_short_help = true)]
@@ -274,13 +241,6 @@ struct ExtListArgs {
 }
 
 #[derive(Debug, Args)]
-#[cfg_attr(
-    not(any(target_os = "macos", target_os = "linux")),
-    allow(
-        dead_code,
-        reason = "`serve`, `ext`, and `doctor` read these fields on macOS and Linux only"
-    )
-)]
 struct ExtCheckArgs {
     /// Runtime store containing `current`.
     #[arg(long, hide_short_help = true)]
@@ -308,13 +268,6 @@ enum ExtCommand {
 }
 
 #[derive(Debug, Args)]
-#[cfg_attr(
-    not(any(target_os = "macos", target_os = "linux")),
-    allow(
-        dead_code,
-        reason = "`serve`, `ext`, and `doctor` read these fields on macOS and Linux only"
-    )
-)]
 struct DoctorArgs {
     /// Check the native PHP build Cargo will link from this directory.
     #[arg(long, conflicts_with_all = ["app", "document_root", "entry_script", "probe_path", "runtime_store", "dev", "composer_bin"])]
@@ -399,23 +352,7 @@ fn main() -> ExitCode {
     }
     let worker = match handoff::enter(&arguments) {
         Ok(worker) => worker,
-        Err(problem) => {
-            if let Ok(Cli {
-                command: CommandKind::Doctor(args),
-                ..
-            }) = Cli::try_parse_from(&arguments)
-                && args.json
-            {
-                return exit_code(Err(render_problem(
-                    true,
-                    "doctor",
-                    Some("runtime"),
-                    problem.with_code("preflight_failed"),
-                )));
-            }
-            problem.print_stderr();
-            return ExitCode::FAILURE;
-        }
+        Err(problem) => return preflight_failed(&arguments, *problem),
     };
     if !ripht::advanced::serve::is_worker_process()
         && std::env::var_os("RIPHT_FORK_CHILD").is_none_or(|value| value != "1")
@@ -453,9 +390,12 @@ fn main() -> ExitCode {
 
     if ripht::advanced::serve::is_worker_process() {
         let code = exit_code(
-            serve_as_worker(&process, worker.as_ref().map(handoff::Worker::php))
-                .map(|()| ExitCode::SUCCESS)
-                .map_err(php_diagnostic),
+            serve_as_worker(
+                &process,
+                worker.as_ref().and_then(handoff::Worker::php_binary),
+            )
+            .map(|()| ExitCode::SUCCESS)
+            .map_err(php_diagnostic),
         );
 
         drop(process);
@@ -487,8 +427,9 @@ fn main() -> ExitCode {
     code
 }
 
-/// Enters the engine process with the floor, runs the command or serves as a
-/// worker, then drops the process, closing every floor handle PHP left open
+/// Enters the engine process with the floor, then serves as a worker or
+/// selects the PHP build `ripht serve` and `ripht doctor` run and runs the
+/// command, then drops the process, closing every floor handle PHP left open
 /// before the exit code is returned.
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn main() -> ExitCode {
@@ -517,11 +458,42 @@ fn main() -> ExitCode {
     }
 
     let arguments: Vec<_> = std::env::args_os().collect();
-    let code = exit_code(dispatch(&arguments, CommandContext { process: &process }));
+    let worker = match handoff::enter(&arguments) {
+        Ok(worker) => worker,
+        Err(problem) => return preflight_failed(&arguments, *problem),
+    };
+    let code = exit_code(dispatch(
+        &arguments,
+        CommandContext {
+            process: &process,
+            worker: worker.as_ref(),
+        },
+    ));
 
+    drop(worker);
     drop(process);
 
     code
+}
+
+/// Reports a PHP build that could not be selected, as `ripht doctor --json`'s
+/// response when that is the command.
+fn preflight_failed(arguments: &[std::ffi::OsString], problem: Problem) -> ExitCode {
+    if let Ok(Cli {
+        command: CommandKind::Doctor(args),
+        ..
+    }) = Cli::try_parse_from(arguments)
+        && args.json
+    {
+        return exit_code(Err(render_problem(
+            true,
+            "doctor",
+            Some("runtime"),
+            problem.with_code("preflight_failed"),
+        )));
+    }
+    problem.print_stderr();
+    ExitCode::FAILURE
 }
 
 /// Serves requests as a worker, the half of `ripht serve`, `ripht doctor` and
@@ -549,20 +521,12 @@ fn serve_as_worker(
 
 struct CommandContext<'a> {
     process: &'a EngineProcess,
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     worker: Option<&'a handoff::Worker>,
 }
 
 impl CommandContext<'_> {
     fn php_binary(&self) -> Option<&std::path::Path> {
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        {
-            self.worker.map(handoff::Worker::php)
-        }
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        {
-            None
-        }
+        self.worker.and_then(handoff::Worker::php_binary)
     }
 }
 
@@ -646,12 +610,9 @@ fn exit_code(outcome: Result<ExitCode, Box<dyn Error>>) -> ExitCode {
     match outcome {
         Ok(code) => code,
         Err(error) => {
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
             let serve_rendered = error
                 .downcast_ref::<host_commands::ServeErrorRendered>()
                 .is_some();
-            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-            let serve_rendered = false;
 
             if serve_rendered || error.is::<JsonAlreadyRendered>() {
                 return ExitCode::FAILURE;
@@ -726,25 +687,63 @@ fn run(cli: Cli, context: CommandContext<'_>) -> Result<ExitCode, Box<dyn Error>
         CommandKind::Run(args) => {
             run::execute(args, cli.config.as_deref(), context.process, None).map_err(php_diagnostic)
         }
-        CommandKind::Serve(_) => Err(unsupported_command(false, "serve")),
+        CommandKind::Serve(args) => host_commands::serve(
+            args,
+            cli.config.as_deref(),
+            context.process.registered(),
+            context.worker,
+        ),
         CommandKind::Use(args) => windows_use::select(args, cli.config.as_deref()),
         CommandKind::Builds(args) => Err(unsupported_command(args.options.json, "builds")),
         CommandKind::Add(args) => Err(unsupported_command(args.options.json, "add")),
         CommandKind::Remove(args) => Err(unsupported_command(args.options.json, "remove")),
         CommandKind::Clean(args) => Err(unsupported_command(args.options.json, "clean")),
-        CommandKind::Setup(args) => Err(unsupported_command(args.json, "setup")),
+        CommandKind::Setup(args) => setup_from_release(args),
         CommandKind::Spc => Err(unsupported_command(false, "spc")),
         CommandKind::Build(args) => Err(unsupported_command(args.options.json, "build")),
         CommandKind::App(_) => Err(Box::new(Problem::reported(
             "unsupported_platform",
             "`ripht app` requires macOS or Linux",
         ))),
-        CommandKind::Ext(args) => Err(match args.command {
-            ExtCommand::List(args) => unsupported_command(args.json, "ext.list"),
-            ExtCommand::Check(args) => unsupported_command(args.json, "ext.check"),
-        }),
-        CommandKind::Doctor(args) => Err(unsupported_command(args.json, "doctor")),
+        CommandKind::Ext(args) => {
+            host_commands::run_ext(args, cli.config.as_deref()).map(|()| ExitCode::SUCCESS)
+        }
+        CommandKind::Doctor(args) if args.cargo => {
+            host_commands::cargo_doctor(args).map(|()| ExitCode::SUCCESS)
+        }
+        CommandKind::Doctor(args) => host_commands::run_doctor(
+            args,
+            cli.config.as_deref(),
+            context.process.registered(),
+            context.worker,
+        )
+        .map(|()| ExitCode::SUCCESS),
     }
+}
+
+/// `ripht setup --from`: installs the release's PHP build. The installer links
+/// `ripht.exe` and `php.exe` itself, so `ripht setup` links nothing here.
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn setup_from_release(args: runtime_args::SetupArgs) -> Result<ExitCode, Box<dyn Error>> {
+    let Some(source) = args.from.as_deref() else {
+        return Err(command_error(
+            args.json,
+            "setup",
+            "setup_release_missing",
+            Some("inputs"),
+            "On Windows, `ripht setup` installs an unpacked release: pass --from <DIR>.".to_owned(),
+        ));
+    };
+    if args.bin.is_some() {
+        return Err(command_error(
+            args.json,
+            "setup",
+            "setup_bin_unsupported",
+            Some("inputs"),
+            "On Windows, `ripht setup` installs no commands; remove --bin.".to_owned(),
+        ));
+    }
+    setup::install(source, None, args.json, args.replace_existing).map(|()| ExitCode::SUCCESS)
 }
 
 /// The refusal of a command that needs a runtime generation, on a platform
@@ -905,7 +904,7 @@ mod tests {
         let expected = if cfg!(any(target_os = "macos", target_os = "linux")) {
             0
         } else {
-            10
+            8
         };
 
         assert_eq!(marked, expected, "{help}");
@@ -919,15 +918,15 @@ mod tests {
                 .expect("this test enters the engine process once");
 
         for (argv, label) in [
-            (vec!["ripht", "serve"], "serve"),
-            (vec!["ripht", "use"], "use"),
             (vec!["ripht", "builds"], "builds"),
-            (vec!["ripht", "ext", "check"], "ext.check"),
-            (vec!["ripht", "doctor"], "doctor"),
+            (vec!["ripht", "clean"], "clean"),
         ] {
             let error = run(
                 Cli::try_parse_from(argv).unwrap(),
-                CommandContext { process: &process },
+                CommandContext {
+                    process: &process,
+                    worker: None,
+                },
             )
             .unwrap_err();
 

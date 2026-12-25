@@ -605,7 +605,11 @@ pub(crate) fn serve(
 
     match run_serve(args, config_file, extensions, worker) {
         Ok(None) => Ok(ExitCode::SUCCESS),
+        #[cfg(unix)]
         Ok(Some(stop)) => Err(Box::new(crate::run::SignalExit(stop))),
+        // Interrupted while its workers started: Windows has no signal to end by.
+        #[cfg(windows)]
+        Ok(Some(_)) => Ok(ExitCode::SUCCESS),
         Err(error) => {
             tracing::error!(
                 target: "ripht::server",
@@ -745,7 +749,10 @@ fn run_serve(
                 biased;
                 signal = signals.recv() => match signal {
                     StopSignal::Interrupt => ObservedSignal::Interrupt,
+                    #[cfg(unix)]
                     StopSignal::Terminate => ObservedSignal::Terminate,
+                    #[cfg(windows)]
+                    StopSignal::Close => ObservedSignal::Interrupt,
                 },
                 result = &mut startup => break 'startup result.map_err(startup_error)?,
             };
@@ -779,14 +786,14 @@ fn run_serve(
         let completion = server.wait();
         tokio::pin!(completion);
         let outcome = 'serve: {
-            loop {
+            let signal = loop {
                 tokio::select! {
                     biased;
                     result = &mut completion => break 'serve result,
-                    _ = signals.recv() => break,
+                    signal = signals.recv() => break signal,
                     () = roll.recv() => roll_workers_in_background(&control),
                 }
-            }
+            };
 
             let stop_error = |error: ServeError| {
                 Problem::with_debug(
@@ -795,6 +802,11 @@ fn run_serve(
                     &error,
                 )
             };
+            if !signal.drains() {
+                let forced = ShutdownRequest::forced(Some("console closed".to_owned()));
+                control.request_shutdown(forced).await.map_err(stop_error)?;
+                break 'serve completion.await;
+            }
             let graceful = ShutdownRequest::graceful()
                 .reason("server signal")
                 .drain(Duration::from_secs(5))
@@ -898,7 +910,9 @@ fn application_server(
 }
 
 /// Refuses INI entries the worker could not hand the children its PHP forks,
-/// for an application whose Composer autoload boots them.
+/// for an application whose Composer autoload boots them. The bound is the
+/// macOS and Linux fork's.
+#[cfg(unix)]
 fn check_fork_ini(
     app: &Path,
     server: &ServeBuilder,
@@ -908,7 +922,7 @@ fn check_fork_ini(
     if crate::run::directory_fork_boot(app).is_none() {
         return Ok(());
     }
-    match server.fork_ini_fits(worker.map(Worker::php)) {
+    match server.fork_ini_fits(worker.and_then(Worker::php_binary)) {
         Ok(true) => Ok(()),
         Ok(false) => Err(Box::new(Problem::reported(
             "serve_php_ini_too_long",
@@ -916,6 +930,16 @@ fn check_fork_ini(
         ))),
         Err(error) => Err(Box::new(serve_problem(&error, selected))),
     }
+}
+
+#[cfg(windows)]
+fn check_fork_ini(
+    _app: &Path,
+    _server: &ServeBuilder,
+    _worker: Option<&Worker>,
+    _selected: &str,
+) -> Result<(), Box<Problem>> {
+    Ok(())
 }
 
 fn host_pool_config(workers: NonZeroU32) -> Result<PoolConfig, Box<dyn Error>> {

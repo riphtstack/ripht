@@ -26,7 +26,7 @@ terminal = ["dep:ripht-terminal"]
 watch = ["dep:ripht-host", "ripht-host/watch"]
 extension = []
 serve = ["app", "run", "runtime", "process", "runtime-bundle", "extension", "ripht-host/http", "dep:axum", "dep:tokio", "tokio/rt-multi-thread", "tokio/signal", "tokio/macros", "dep:ripht-php-worker", "dep:serde", "dep:tracing", "dep:windows-sys"]
-runtime-bundle = ["runtime", "dep:ripht-host", "ripht-host/runtime-bundle"]
+runtime-bundle = ["runtime", "dep:ripht-build", "dep:ripht-host", "ripht-host/runtime-bundle"]
 build-contract = ["runtime"]
 native-functions = ["run", "extension", "process", "ripht-php-sapi/serde", "dep:getrandom", "dep:hex", "dep:hmac", "dep:libc", "dep:nix", "dep:polling", "dep:rustix", "dep:sha2", "dep:socket2", "dep:tokio", "dep:windows-sys", "dep:dunce"]
 private-process-events = ["process"]
@@ -78,9 +78,10 @@ windows-sys = { workspace = true, optional = true, features = [
     "Win32_System_Threading",
 ] }
 
-# Runtime generations are built by static-php-cli on macOS and Linux only; the
-# `build` feature refuses to compile anywhere else.
-[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
+# The runtime store `runtime-bundle` reads. Runtime generations are built by
+# static-php-cli on macOS and Linux only; the `build` feature refuses to compile
+# anywhere else.
+[target.'cfg(any(target_os = "macos", target_os = "linux", windows))'.dependencies]
 ripht-build = { workspace = true, optional = true }
 
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dev-dependencies]

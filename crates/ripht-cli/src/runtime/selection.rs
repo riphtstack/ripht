@@ -57,7 +57,7 @@ impl Session {
         };
         let name = self.parse_name(requested)?;
         let lease = match self.store.acquire_named(&name) {
-            Ok(lease) if let Some(older) = super::made_by_older_ripht(lease.path()) => {
+            Ok(lease) if let Some(older) = crate::bundled::made_by_older_ripht(lease.path()) => {
                 drop(lease);
                 if !self.install_requested_php(requested)? {
                     let extra: &[&str] = if global { &["--global"] } else { &[] };
