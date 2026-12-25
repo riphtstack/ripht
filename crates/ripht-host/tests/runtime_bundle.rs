@@ -845,6 +845,45 @@ fn non_executable_php_is_rejected() {
     ));
 }
 
+/// A Windows generation's PHP binary is its Ripht worker, which runs PHP
+/// arguments through `run`.
+#[cfg(windows)]
+#[test]
+fn a_windows_php_command_runs_php_through_the_worker() {
+    let temp = tempdir().unwrap();
+    write_bundle(temp.path());
+    let bundle = PhpBuild::open(temp.path()).unwrap();
+
+    let command = bundle.php_command().unwrap();
+
+    let command = command.as_std();
+    assert_eq!(Path::new(command.get_program()), bundle.root().join(WORKER));
+    assert_eq!(command.get_args().collect::<Vec<_>>(), [OsStr::new("run")]);
+    fs::write(temp.path().join(WORKER), b"replaced").unwrap();
+    assert!(matches!(
+        bundle.php_command(),
+        Err(PhpBuildError::DigestMismatch { .. })
+    ));
+}
+
+/// PHP's curl extension fails to start without `SystemRoot`, so a Windows
+/// worker keeps it and nothing else of the host's environment.
+#[cfg(windows)]
+#[test]
+fn a_windows_bundle_worker_starts_with_the_system_root_alone() {
+    let temp = tempdir().unwrap();
+    write_bundle(temp.path());
+    let bundle = PhpBuild::open(temp.path()).unwrap();
+
+    let command = ripht_host::WorkerCommand::from_php_build(&bundle).unwrap();
+
+    let system_root = std::env::var_os("SystemRoot").unwrap();
+    assert_eq!(
+        command.environment().iter().collect::<Vec<_>>(),
+        [(&OsString::from("SystemRoot"), &system_root)]
+    );
+}
+
 /// Windows runs a file as a program only by its `.exe` name.
 #[cfg(windows)]
 #[test]

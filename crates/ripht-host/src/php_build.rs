@@ -298,6 +298,23 @@ impl PhpBuild {
         Ok(command)
     }
 
+    /// Creates a PHP command after revalidating this runtime generation.
+    ///
+    /// A Windows generation's PHP binary is its Ripht worker, so the command
+    /// runs it as `run`, which takes php's arguments.
+    #[cfg(windows)]
+    pub fn php_command(&self) -> Result<tokio::process::Command, PhpBuildError> {
+        let current = self.revalidate()?;
+        let php = current
+            .root
+            .join(current.metadata.artifacts().php().as_str());
+
+        let mut command = tokio::process::Command::new(php);
+        command.arg("run");
+
+        Ok(command)
+    }
+
     /// Creates a worker command bound to this profile and application directory.
     pub fn worker_command(
         &self,

@@ -458,7 +458,9 @@ impl WorkerCommand {
     /// Creates a hermetic worker command from a validated runtime bundle.
     ///
     /// The bundle owns path and digest validation; callers cannot substitute
-    /// an arbitrary worker path while retaining the profile identity.
+    /// an arbitrary worker path while retaining the profile identity. A Windows
+    /// worker keeps the host's `SystemRoot`, without which PHP's curl extension
+    /// fails to start.
     #[cfg(all(
         feature = "runtime-bundle",
         any(target_os = "macos", target_os = "linux", windows)
@@ -476,11 +478,15 @@ impl WorkerCommand {
                 .collect(),
         )
         .expect("validated runtime profile must produce a canonical worker identity");
-        Self::new(program).map(|command| {
-            command
-                .current_dir(bundle.root().to_path_buf())
-                .runtime_identity(runtime_identity)
-        })
+        let command = Self::new(program)?
+            .current_dir(bundle.root().to_path_buf())
+            .runtime_identity(runtime_identity);
+        #[cfg(windows)]
+        let command = match std::env::var_os("SystemRoot") {
+            Some(root) => command.env("SystemRoot", root),
+            None => command,
+        };
+        Ok(command)
     }
 
     /// Appends one worker-mode argument.
