@@ -194,6 +194,9 @@ impl App {
                 source: io::Error::new(io::ErrorKind::InvalidInput, "expected a PHP script"),
             });
         }
+        // PHP cannot open a `\\?\` verbatim path.
+        #[cfg(windows)]
+        let resolved = dunce::simplified(&resolved).to_path_buf();
         Ok(resolved)
     }
 }
