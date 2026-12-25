@@ -11,13 +11,10 @@ use ripht_host::{
 };
 use ripht_php_worker::{PhpWorker, WorkerEngine, WorkerRuntimeIdentity};
 use serde::{Deserialize, Serialize};
-#[cfg(unix)]
-use tokio::signal::unix::{SignalKind, signal};
 
 use crate::app::RuntimeIdentity;
 use crate::app::php_ini::{self, PhpIniEntry};
 use crate::{App, Result};
-#[cfg(unix)]
 use crate::{RollRequest, ShutdownRequest};
 
 use super::{
@@ -29,6 +26,7 @@ use super::{
 
 #[cfg(not(feature = "native-functions"))]
 use super::configure_worker_engine;
+use super::stop_signals::{RollSignal, StopSignals};
 
 const LINKED_WORKER_ENV: &str = "RIPHT_LINKED_WORKER";
 
@@ -269,7 +267,9 @@ impl AppServer {
     }
 
     /// Runs the worker or serves until shutdown, draining on SIGINT and
-    /// SIGTERM and replacing every worker on SIGHUP.
+    /// SIGTERM, or on Windows Ctrl-C and Ctrl-Break, and replacing every
+    /// worker on SIGHUP. A second signal during the drain stops at once, and
+    /// so does closing the console on Windows.
     ///
     /// SIGHUP rolls one worker at a time, as
     /// [`ServerControl::roll_workers`](crate::ServerControl::roll_workers)
@@ -277,7 +277,6 @@ impl AppServer {
     /// `tracing`; a SIGINT or SIGTERM during the roll still drains.
     ///
     /// Call from ordinary `main`, before starting a Tokio runtime.
-    #[cfg(unix)]
     pub fn run(self) -> Result<()> {
         if is_linked_worker() || is_child() {
             return dispatch_with(&self.app).map(|_| ());
@@ -296,47 +295,41 @@ impl AppServer {
             .build()
             .map_err(ServeError::io)?;
         runtime.block_on(async move {
-            let mut interrupt = signal(SignalKind::interrupt()).map_err(ServeError::io)?;
-            let mut terminate = signal(SignalKind::terminate()).map_err(ServeError::io)?;
-            let mut hangup = signal(SignalKind::hangup()).map_err(ServeError::io)?;
+            let mut signals = StopSignals::new().map_err(ServeError::io)?;
+            let mut roll = RollSignal::new().map_err(ServeError::io)?;
             let server = self.start().await?;
             let control = server.control();
             let finished = server.wait();
             tokio::pin!(finished);
 
-            loop {
+            let first = loop {
                 tokio::select! {
-                    outcome = &mut finished => {
-                        check_shutdown(outcome?)?;
-                        return Ok(());
-                    }
-                    _ = interrupt.recv() => break,
-                    _ = terminate.recv() => break,
-                    _ = hangup.recv() => roll_in_background(&control),
-                }
-            }
-            let shutdown = ShutdownRequest::graceful()
-                .reason("server signal")
-                .drain(Duration::from_secs(5))
-                .deadline(Duration::from_secs(10))
-                .build()
-                .map_err(|error| {
-                    ServeError::with_source(ServeErrorKind::Host, error.to_string(), error)
-                })?;
-            control.request_shutdown(shutdown).await?;
-            let reason = || Some("second server signal".to_owned());
-            let outcome = tokio::select! {
-                outcome = &mut finished => outcome?,
-                _ = interrupt.recv() => {
-                    control.request_shutdown(ShutdownRequest::forced(reason())).await?;
-                    finished.await?
-                }
-                _ = terminate.recv() => {
-                    control.request_shutdown(ShutdownRequest::forced(reason())).await?;
-                    finished.await?
+                    outcome = &mut finished => return check_shutdown(outcome?),
+                    signal = signals.recv() => break signal,
+                    () = roll.recv() => roll_in_background(&control),
                 }
             };
-            check_shutdown(outcome)
+            let reason = if first.drains() {
+                let shutdown = ShutdownRequest::graceful()
+                    .reason("server signal")
+                    .drain(Duration::from_secs(5))
+                    .deadline(Duration::from_secs(10))
+                    .build()
+                    .map_err(|error| {
+                        ServeError::with_source(ServeErrorKind::Host, error.to_string(), error)
+                    })?;
+                control.request_shutdown(shutdown).await?;
+                tokio::select! {
+                    outcome = &mut finished => return check_shutdown(outcome?),
+                    _ = signals.recv() => "second server signal",
+                }
+            } else {
+                "console closed"
+            };
+            control
+                .request_shutdown(ShutdownRequest::forced(Some(reason.to_owned())))
+                .await?;
+            check_shutdown(finished.await?)
         })
     }
 
@@ -510,7 +503,6 @@ impl AppPool {
 
 /// Replaces every worker one at a time in a task of its own, so the caller
 /// keeps answering signals, and logs how the roll ended.
-#[cfg(unix)]
 fn roll_in_background(control: &super::ServerControl) {
     let control = control.clone();
     tokio::spawn(async move {
@@ -734,7 +726,6 @@ fn require_parent() -> Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
 fn check_shutdown(outcome: crate::ShutdownOutcome) -> Result<()> {
     if outcome.abandoned_request_ids.is_empty() {
         return Ok(());
@@ -761,13 +752,13 @@ fn linked_worker_config(
     function_tracing: bool,
     php_ini: &[PhpIniEntry],
 ) -> ripht_php_sapi::SapiConfig {
-    php_ini::apply(
+    super::worker_closing_entries(php_ini::apply(
         super::serving_sapi_config()
             .sapi_name("embed")
             .function_tracing(function_tracing)
             .server_environment(true),
         php_ini,
-    )
+    ))
 }
 
 impl LinkedWorkerInit {
@@ -966,9 +957,9 @@ fn dispatch_linked(app: Option<&App>) -> Result<bool> {
         php_ini::check_known(&php_ini)?;
         Ok::<_, ApplicationWorkerBootstrapError>(WorkerEngine::new(linked_runtime()?))
     });
-    #[cfg(unix)]
-    let worker = worker.drain_on_signal(true);
-    let worker = worker.extension_fingerprint(registration.fingerprint);
+    let worker = worker
+        .drain_on_signal(true)
+        .extension_fingerprint(registration.fingerprint);
     worker.serve().map_err(ApplicationWorkerError::worker)?;
     Ok(true)
 }

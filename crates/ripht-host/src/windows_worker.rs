@@ -277,8 +277,8 @@ impl JobProcess {
     /// Returns the error a handle, job or spawn call reported, or
     /// `InvalidInput` for a batch file as the program (`cmd.exe` would parse its
     /// arguments again), a program path holding a quote, an environment name
-    /// that is empty or holds `=`, or any value holding a NUL; nothing is left
-    /// running then.
+    /// that is empty or holds `=` past its first character, or any value
+    /// holding a NUL; nothing is left running then.
     pub(crate) fn spawn(launch: &WorkerLaunch<'_>, inherited: &[HANDLE]) -> io::Result<Self> {
         refuse_batch_file(launch.program)?;
         let application = wide_checked(launch.program.as_os_str())?;
@@ -783,7 +783,14 @@ fn environment(env: &BTreeMap<OsString, OsString>) -> io::Result<Vec<u16>> {
     let mut block = Vec::new();
 
     for (name, value) in variables {
-        if name.is_empty() || name.encode_wide().any(|unit| unit == u16::from(b'=')) {
+        // A leading `=` belongs to the name: Windows keeps each drive's
+        // current directory as `=C:` and its like.
+        if name.is_empty()
+            || name
+                .encode_wide()
+                .skip(1)
+                .any(|unit| unit == u16::from(b'='))
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "a worker environment name is empty or holds '='",
@@ -1211,7 +1218,7 @@ mod tests {
             assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{batch}");
         }
 
-        for name in ["", "A=B"] {
+        for name in ["", "A=B", "=C:=D"] {
             let env = BTreeMap::from([(OsString::from(name), OsString::from("value"))]);
             let launch = WorkerLaunch {
                 program: &program,
@@ -1249,6 +1256,16 @@ mod tests {
         let exiting = spawn_fixture(&exiting_env, &[], &[]);
 
         assert_eq!(exiting.wait().await.expect("wait").code(), Some(7));
+    }
+
+    #[tokio::test]
+    async fn a_drive_directory_variable_reaches_the_worker() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut env = fixture_env("exit", &dir.path().join("exit"), &[]);
+        env.insert(OsString::from("=C:"), OsString::from(r"C:\Windows"));
+        let worker = spawn_fixture(&env, &[], &[]);
+
+        assert_eq!(worker.wait().await.expect("wait").code(), Some(7));
     }
 
     #[tokio::test]

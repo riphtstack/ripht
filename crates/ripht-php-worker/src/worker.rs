@@ -117,8 +117,7 @@ impl WorkerEngine {
 #[non_exhaustive]
 #[derive(Debug, Error)]
 pub enum WorkerError {
-    /// Installing shutdown signal handlers failed.
-    #[cfg(unix)]
+    /// Installing shutdown signal or console handlers failed.
     #[error("installing worker shutdown signal handlers")]
     ShutdownSignals(#[source] io::Error),
     /// Reading the init frame failed, or it carried something unreadable.
@@ -199,7 +198,6 @@ pub enum WorkerError {
 /// Drives one worker process from handshake to clean end of stream.
 pub struct PhpWorker<I, B> {
     bootstrap: B,
-    #[cfg(unix)]
     drain_on_signal: bool,
     requests: RequestLoop,
     payload: PhantomData<fn() -> I>,
@@ -234,7 +232,6 @@ where
     pub fn new(bootstrap: B) -> Self {
         Self {
             bootstrap,
-            #[cfg(unix)]
             drain_on_signal: false,
             requests: RequestLoop {
                 buffer_limit: DEFAULT_RESPONSE_BUFFER_LIMIT,
@@ -248,8 +245,8 @@ where
         }
     }
 
-    /// Keeps HTTP workers running while the host drains after SIGINT or SIGTERM.
-    #[cfg(unix)]
+    /// Keeps HTTP workers running while the host drains after SIGINT or SIGTERM,
+    /// or on Windows after Ctrl-C or Ctrl-Break.
     #[must_use]
     pub fn drain_on_signal(mut self, enabled: bool) -> Self {
         self.drain_on_signal = enabled;
@@ -347,7 +344,6 @@ where
     /// *request* is not one of these — it is answered with a status and the
     /// worker stays available.
     pub fn serve(self) -> Result<(), WorkerError> {
-        #[cfg(unix)]
         if self.drain_on_signal {
             defer_shutdown_to_host().map_err(WorkerError::ShutdownSignals)?;
         }
@@ -922,6 +918,29 @@ fn defer_shutdown_to_host() -> io::Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+/// Leaves Ctrl-C and Ctrl-Break to the host: the worker shares the host's
+/// console, so both reach it as well. Console close, logoff and shutdown fall
+/// through to the default handler, which ends the worker at once, so Windows
+/// moves on to the host without waiting on the worker.
+#[cfg(windows)]
+fn defer_shutdown_to_host() -> io::Result<()> {
+    use windows_sys::Win32::System::Console::{
+        CTRL_BREAK_EVENT, CTRL_C_EVENT, SetConsoleCtrlHandler,
+    };
+
+    /// Nothing here can panic: an unwind out of an `extern "system"` function aborts.
+    unsafe extern "system" fn defer(event: u32) -> windows_sys::core::BOOL {
+        i32::from(event == CTRL_C_EVENT || event == CTRL_BREAK_EVENT)
+    }
+
+    // SAFETY: `defer` is a valid handler for the life of the process.
+    if unsafe { SetConsoleCtrlHandler(Some(defer), 1) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+
     Ok(())
 }
 

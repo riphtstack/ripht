@@ -75,9 +75,7 @@ pub fn execution_context(frame: &PhpRequestFrame) -> Result<ExecutionContext, Re
             } else {
                 router.script.as_str()
             };
-            let named = Path::new(named)
-                .canonicalize()
-                .map_err(RequestMapError::Script)?;
+            let named = dunce::canonicalize(named).map_err(RequestMapError::Script)?;
             (document_root, named)
         }
         _ if development.is_some_and(|development| development.links_leave_root) => {
@@ -137,9 +135,7 @@ pub fn execution_context(frame: &PhpRequestFrame) -> Result<ExecutionContext, Re
     }
     if let Some(router) = router {
         context.router = Some(ScriptRouter {
-            script: Path::new(&router.script)
-                .canonicalize()
-                .map_err(RequestMapError::Script)?,
+            script: dunce::canonicalize(&router.script).map_err(RequestMapError::Script)?,
             then_script: router.then_script,
         });
     }
@@ -147,9 +143,7 @@ pub fn execution_context(frame: &PhpRequestFrame) -> Result<ExecutionContext, Re
 }
 
 fn canonical_document_root(document_root: &str) -> Result<PathBuf, RequestMapError> {
-    let root = Path::new(document_root)
-        .canonicalize()
-        .map_err(RequestMapError::DocumentRoot)?;
+    let root = dunce::canonicalize(document_root).map_err(RequestMapError::DocumentRoot)?;
     if !root.is_dir() {
         return Err(RequestMapError::DocumentRootNotDirectory(root));
     }
@@ -164,9 +158,7 @@ fn canonical_paths(
     any_case: bool,
 ) -> Result<(PathBuf, PathBuf), RequestMapError> {
     let root = canonical_document_root(document_root)?;
-    let script = Path::new(script)
-        .canonicalize()
-        .map_err(RequestMapError::Script)?;
+    let script = dunce::canonicalize(script).map_err(RequestMapError::Script)?;
     let php = script
         .extension()
         .and_then(|value| value.to_str())
@@ -203,7 +195,7 @@ fn linked_paths(script: &str, document_root: &str) -> Result<(PathBuf, PathBuf),
         .extension()
         .and_then(|value| value.to_str())
         .is_some_and(|extension| extension.eq_ignore_ascii_case("php"));
-    let target = requested.canonicalize().map_err(RequestMapError::Script)?;
+    let target = dunce::canonicalize(requested).map_err(RequestMapError::Script)?;
     if !target.is_file() || !php {
         return Err(RequestMapError::InvalidScript(target));
     }
@@ -960,8 +952,8 @@ mod tests {
         fs::write(&script, "<?php echo 'ok';").expect("PHP script");
         let router = temp.path().join("router.php");
         fs::write(&router, "<?php return false;").expect("router");
-        let root_path = root.canonicalize().unwrap();
-        let router_path = router.canonicalize().unwrap();
+        let root_path = dunce::canonicalize(&root).unwrap();
+        let router_path = dunce::canonicalize(&router).unwrap();
 
         let mut value = frame_value(&root, &script);
         value["development_server"] = json!({ "router": null });
@@ -981,7 +973,7 @@ mod tests {
             "script": router, "then_script": true, "target_found": true
         }});
         let context = execution_context(&serde_json::from_value(value).unwrap()).expect("script");
-        assert_eq!(context.script_path, script.canonicalize().unwrap());
+        assert_eq!(context.script_path, dunce::canonicalize(&script).unwrap());
         assert_eq!(
             context.router,
             Some(ScriptRouter {
@@ -1031,6 +1023,15 @@ mod tests {
 
         let context = execution_context(&frame(&root, &script)).expect("execution context");
 
+        for path in [
+            context.script_path.to_str(),
+            server_var(&context, "DOCUMENT_ROOT"),
+        ] {
+            assert!(
+                path.is_some_and(|path| !path.starts_with(r"\\?\")),
+                "{path:?}"
+            );
+        }
         assert_eq!(server_var(&context, "REQUEST_METHOD"), Some("PROPFIND"));
         assert_eq!(server_var(&context, "REQUEST_URI"), Some("/users?active=1"));
         assert_eq!(server_var(&context, "QUERY_STRING"), Some("active=1"));
@@ -1065,8 +1066,7 @@ mod tests {
         assert_eq!(
             server_var(&context, "SCRIPT_FILENAME"),
             Some(
-                script
-                    .canonicalize()
+                dunce::canonicalize(&script)
                     .expect("canonical script")
                     .to_string_lossy()
                     .as_ref()
@@ -1075,7 +1075,7 @@ mod tests {
         assert_eq!(
             server_var(&context, "DOCUMENT_ROOT"),
             Some(
-                root.canonicalize()
+                dunce::canonicalize(&root)
                     .expect("canonical root")
                     .to_string_lossy()
                     .as_ref()
@@ -1086,7 +1086,9 @@ mod tests {
             Some(
                 format!(
                     "{}/users",
-                    root.canonicalize().expect("canonical root").display()
+                    dunce::canonicalize(&root)
+                        .expect("canonical root")
+                        .display()
                 )
                 .as_str()
             )
@@ -1131,8 +1133,12 @@ mod tests {
         let target = temp.path().join("storage/run.php");
         fs::write(&target, "<?php").expect("PHP script");
         std::os::unix::fs::symlink("../storage", root.join("storage")).expect("storage link");
-        let root = root.canonicalize().expect("canonical root");
-        (temp, root, target.canonicalize().expect("canonical script"))
+        let root = dunce::canonicalize(&root).expect("canonical root");
+        (
+            temp,
+            root,
+            dunce::canonicalize(&target).expect("canonical script"),
+        )
     }
 
     #[cfg(unix)]
@@ -1868,7 +1874,7 @@ mod tests {
         assert_eq!(
             server_var(&context, "DOCUMENT_ROOT"),
             Some(
-                root.canonicalize()
+                dunce::canonicalize(&root)
                     .expect("canonical root")
                     .to_string_lossy()
                     .as_ref()
@@ -1879,7 +1885,9 @@ mod tests {
             Some(
                 format!(
                     "{}/users",
-                    root.canonicalize().expect("canonical root").display()
+                    dunce::canonicalize(&root)
+                        .expect("canonical root")
+                        .display()
                 )
                 .as_str()
             )

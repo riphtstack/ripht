@@ -22,6 +22,10 @@ use crate::extension::RegisteredExtensions;
 use crate::extension::fingerprint::{self, LinkedNatives};
 
 mod app_server;
+mod stop_signals;
+
+#[doc(hidden)]
+pub use stop_signals::{RollSignal, StopSignal, StopSignals};
 
 pub use app_server::dispatch_with;
 pub use app_server::{AppPool, AppServer, ListenAddress, WorkerSource, dispatch};
@@ -470,9 +474,8 @@ pub fn run_application_worker_with(
 
         Ok(ripht_php_worker::WorkerEngine::new(runtime))
     });
-    #[cfg(unix)]
-    let worker = worker.drain_on_signal(settings.app_server || settings.drain_on_signal);
     worker
+        .drain_on_signal(settings.app_server || settings.drain_on_signal)
         .extension_fingerprint(fingerprint::worker_fingerprint(extensions))
         .serve()
         .map_err(ApplicationWorkerError::worker)
@@ -607,7 +610,7 @@ fn bundled_worker_config(
         })?;
         config = config.executable_location(path);
     }
-    Ok(php_ini::apply(config, php_ini))
+    Ok(worker_closing_entries(php_ini::apply(config, php_ini)))
 }
 
 /// Marks a worker of [`DevelopmentServer`]; [`run_development_worker_in`]
@@ -855,7 +858,7 @@ pub fn run_development_worker_in(
                 ripht_php_sapi::PHP_VERSION
             ))
             .function_tracing(function_tracing);
-        process.start(config)?;
+        process.start(worker_closing_entries(config))?;
         let runtime = ripht_php_worker::WorkerRuntimeIdentity::try_new(
             "development-server",
             ripht_php_sapi::PHP_VERSION,
@@ -873,6 +876,25 @@ pub fn run_development_worker_in(
     };
 
     worker.serve().map_err(ApplicationWorkerError::worker)
+}
+
+/// The entries every worker's engine configuration ends with, after php.ini,
+/// `-d` and the app's own entries.
+///
+/// A Windows worker shares the host's console, so a script's
+/// `sapi_windows_generate_ctrl_event` would Ctrl-C or Ctrl-Break the host too.
+/// It joins whatever `disable_functions` already holds: PHP resolves
+/// `${disable_functions}` to the value set before this entry.
+pub(crate) fn worker_closing_entries(
+    config: ripht_php_sapi::SapiConfig,
+) -> ripht_php_sapi::SapiConfig {
+    #[cfg(windows)]
+    let config = config.ini_entry(
+        "disable_functions",
+        r#"${disable_functions} ",sapi_windows_generate_ctrl_event""#,
+    );
+
+    config
 }
 
 /// The engine settings a served app's workers start from: `display_errors` and
@@ -894,7 +916,6 @@ const DRAIN_WORKER_ON_SIGNAL_ENV: &str = "RIPHT_WORKER_DRAIN_ON_SIGNAL";
 pub(super) struct WorkerSettings {
     function_tracing: bool,
     app_server: bool,
-    #[cfg(unix)]
     drain_on_signal: bool,
 }
 
@@ -902,7 +923,6 @@ fn take_worker_markers() -> Result<WorkerSettings, ApplicationWorkerError> {
     let settings = WorkerSettings {
         function_tracing: ripht_php_worker::trace_observer_requested(),
         app_server: std::env::var_os(APP_SERVER_WORKER_ENV).is_some_and(|value| value == "1"),
-        #[cfg(unix)]
         drain_on_signal: std::env::var_os(DRAIN_WORKER_ON_SIGNAL_ENV)
             .is_some_and(|value| value == "1"),
     };

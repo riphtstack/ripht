@@ -15,8 +15,8 @@ use ripht::advanced::extension::SignalStop;
 use ripht::advanced::runtime::RuntimeError;
 use ripht::advanced::serve::ServeBuilder;
 use ripht::advanced::serve::{
-    HostRouterConfig, PoolConfig, ResolverConfig, RestartPolicy, ServePlan, ServeRequest,
-    ServeResolver, WorkerCount, serve_directory,
+    HostRouterConfig, PoolConfig, ResolverConfig, RestartPolicy, RollSignal, ServePlan,
+    ServeRequest, ServeResolver, StopSignal, StopSignals, WorkerCount, serve_directory,
 };
 use ripht::config::ConfigOverrides;
 use ripht::extension::RegisteredExtensions;
@@ -28,7 +28,6 @@ use ripht::{RiphtConfig, RollRequest, ShutdownOutcome, ShutdownRequest, TraceSel
 use ripht::{ServeError, ServeErrorKind, ServerControl};
 use serde::Serialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::signal::unix::{SignalKind, signal};
 use tracing_subscriber::EnvFilter;
 
 use crate::handoff::Worker;
@@ -722,9 +721,8 @@ fn run_serve(
                 &error,
             )
         };
-        let mut interrupt = signal(SignalKind::interrupt()).map_err(signal_error)?;
-        let mut terminate = signal(SignalKind::terminate()).map_err(signal_error)?;
-        let mut hangup = signal(SignalKind::hangup()).map_err(signal_error)?;
+        let mut signals = StopSignals::new().map_err(signal_error)?;
+        let mut roll = RollSignal::new().map_err(signal_error)?;
 
         // Marks the start of worker startup: on macOS a worker binary new to the
         // machine is assessed on its first run, so the gap to `server.ready` can
@@ -745,8 +743,10 @@ fn run_serve(
         let server = 'startup: {
             let signal = tokio::select! {
                 biased;
-                _ = interrupt.recv() => ObservedSignal::Interrupt,
-                _ = terminate.recv() => ObservedSignal::Terminate,
+                signal = signals.recv() => match signal {
+                    StopSignal::Interrupt => ObservedSignal::Interrupt,
+                    StopSignal::Terminate => ObservedSignal::Terminate,
+                },
                 result = &mut startup => break 'startup result.map_err(startup_error)?,
             };
             let stop = SignalStop {
@@ -783,9 +783,8 @@ fn run_serve(
                 tokio::select! {
                     biased;
                     result = &mut completion => break 'serve result,
-                    _ = interrupt.recv() => break,
-                    _ = terminate.recv() => break,
-                    _ = hangup.recv() => roll_workers_in_background(&control),
+                    _ = signals.recv() => break,
+                    () = roll.recv() => roll_workers_in_background(&control),
                 }
             }
 
@@ -816,8 +815,7 @@ fn run_serve(
             tokio::select! {
                 biased;
                 result = &mut completion => break 'serve result,
-                _ = interrupt.recv() => {}
-                _ = terminate.recv() => {}
+                _ = signals.recv() => {}
             }
             let forced = ShutdownRequest::forced(Some("second server signal".to_owned()));
             let snapshot = control.request_shutdown(forced).await.map_err(stop_error)?;

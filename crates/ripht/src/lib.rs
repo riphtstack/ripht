@@ -562,6 +562,8 @@ pub mod advanced {
             DevelopmentWorkerInit, ServeBuilder, is_development_worker, is_worker_process,
             run_application_worker, run_application_worker_with, serve, serve_directory,
         };
+        #[doc(hidden)]
+        pub use crate::serve::{RollSignal, StopSignal, StopSignals};
         #[cfg(all(
             feature = "native-functions",
             any(target_os = "linux", target_os = "macos")

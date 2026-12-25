@@ -1,0 +1,394 @@
+//! `AppServer::run` on Windows. Ctrl-Break to its process group and Ctrl-C on
+//! its own console drain the request in flight, a second one stops at once, a
+//! script cannot send console events, and closing the console stops the server
+//! before Windows ends it.
+//!
+//! The binary is its own host and linked worker: `--serve <root> <address>`
+//! serves through `AppServer::run`, and `--send <pid> ctrl-c|close` attaches
+//! to that host's console to press Ctrl-C or close its window. Console events
+//! go only to a process group or console this test created.
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(windows)]
+    windows::main()?;
+    Ok(())
+}
+
+#[cfg(windows)]
+mod windows {
+    use std::error::Error;
+    use std::fs::{self, File};
+    use std::io::{self, Read, Write};
+    use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::os::windows::process::CommandExt;
+    use std::path::{Path, PathBuf};
+    use std::process::{Child, Command, ExitStatus, Stdio};
+    use std::thread::{self, JoinHandle};
+    use std::time::{Duration, Instant};
+
+    use windows_sys::Win32::System::Console::{
+        AttachConsole, CTRL_BREAK_EVENT, CTRL_C_EVENT, FreeConsole, GenerateConsoleCtrlEvent,
+        GetConsoleProcessList, GetConsoleWindow, SetConsoleCtrlHandler,
+    };
+    use windows_sys::Win32::System::Threading::{
+        CREATE_NEW_CONSOLE, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
+
+    type Outcome<T = ()> = Result<T, Box<dyn Error>>;
+
+    /// The bound on every wait.
+    const DEADLINE: Duration = Duration::from_secs(30);
+    /// Windows ends a process 5 s after its console closes.
+    const CLOSE_BOUND: Duration = Duration::from_secs(4);
+    /// The status of a process Windows ended for a console event.
+    const STATUS_CONTROL_C_EXIT: u32 = 0xC000_013A;
+
+    const INDEX: &str = r#"<?php
+$root = dirname(__DIR__);
+if (isset($_GET['hold'])) {
+    touch($root . '/held');
+    $until = microtime(true) + 20;
+    while (!is_file($root . '/release') && microtime(true) < $until) {
+        usleep(5000);
+        clearstatcache();
+    }
+    echo 'held';
+    return;
+}
+if (isset($_GET['ctrl'])) {
+    echo var_export(ini_set('disable_functions', ''), true), '|';
+    echo var_export(function_exists('shell_exec'), true), '|';
+    try {
+        sapi_windows_generate_ctrl_event(1);
+        echo 'sent';
+    } catch (Error $error) {
+        echo $error->getMessage();
+    }
+    return;
+}
+echo 'ready';
+"#;
+
+    pub(super) fn main() -> Outcome {
+        let args: Vec<String> = std::env::args().collect();
+        match args.get(1).map(String::as_str) {
+            Some("--serve") => {
+                return Ok(ripht::App::discover(&args[2])?
+                    .serve(args[3].as_str())
+                    .workers(2)
+                    .run()?);
+            }
+            Some("--send") => return send(args[2].parse()?, &args[3]),
+            _ => {}
+        }
+
+        let project = tempfile::tempdir()?;
+        let root = project.path().join("app");
+        fs::create_dir_all(root.join("public"))?;
+        fs::write(root.join("composer.json"), "{}")?;
+        fs::write(root.join("public/index.php"), INDEX)?;
+        fs::write(
+            project.path().join("php.ini"),
+            "disable_functions=shell_exec\n",
+        )?;
+
+        if runner_has_console() {
+            ctrl_break_to_the_group_drains(project.path())?;
+            a_second_ctrl_break_stops_at_once(project.path())?;
+        } else {
+            eprintln!("app_server_windows: no console here, so no process group to Ctrl-Break");
+        }
+        ctrl_c_on_its_console_drains_and_scripts_send_no_event(project.path())?;
+        closing_the_console_stops_inside_the_bound(project.path())?;
+
+        Ok(())
+    }
+
+    fn ctrl_break_to_the_group_drains(project: &Path) -> Outcome {
+        let mut host = Host::start(project, CREATE_NEW_PROCESS_GROUP)?;
+        host.ready()?;
+        let held = host.hold()?;
+        host.ctrl_break()?;
+        host.draining()?;
+        host.release()?;
+
+        let response = join(held)?;
+        host.check(
+            response == "held",
+            &format!("in-flight request: {response}"),
+        )?;
+        let status = host.exit_within(DEADLINE)?;
+        host.check(status.code() == Some(0), &format!("exit: {status:?}"))
+    }
+
+    fn a_second_ctrl_break_stops_at_once(project: &Path) -> Outcome {
+        let mut host = Host::start(project, CREATE_NEW_PROCESS_GROUP)?;
+        host.ready()?;
+        let held = host.hold()?;
+        host.ctrl_break()?;
+        host.draining()?;
+        host.ctrl_break()?;
+
+        host.exit_within(CLOSE_BOUND)?;
+        let response = join(held)?;
+        host.check(response != "held", "the request outlived a forced stop")
+    }
+
+    fn ctrl_c_on_its_console_drains_and_scripts_send_no_event(project: &Path) -> Outcome {
+        let mut host = Host::start(project, CREATE_NEW_CONSOLE)?;
+        host.ready()?;
+        let refused = host.get("/?ctrl")?;
+        host.check(
+            refused == "false|false|Call to undefined function sapi_windows_generate_ctrl_event()",
+            &format!("console event from a script: {refused}"),
+        )?;
+        host.check(host.get("/")? == "ready", "serving after the script's call")?;
+
+        let held = host.hold()?;
+        host.send("ctrl-c")?;
+        host.draining()?;
+        host.release()?;
+
+        let response = join(held)?;
+        host.check(
+            response == "held",
+            &format!("in-flight request: {response}"),
+        )?;
+        let status = host.exit_within(DEADLINE)?;
+        host.check(status.code() == Some(0), &format!("exit: {status:?}"))
+    }
+
+    fn closing_the_console_stops_inside_the_bound(project: &Path) -> Outcome {
+        let mut host = Host::start(project, CREATE_NEW_CONSOLE)?;
+        host.ready()?;
+        let held = host.hold()?;
+        let closed = Instant::now();
+        host.send("close")?;
+
+        let status = host.exit_within(DEADLINE)?;
+        let elapsed = closed.elapsed();
+        eprintln!("app_server_windows: the host stopped {elapsed:?} after its console closed");
+        let response = join(held)?;
+        host.check(response != "held", "the request outlived the console")?;
+        host.check(
+            status.code().map(i32::cast_unsigned) != Some(STATUS_CONTROL_C_EXIT),
+            "Windows ended the host before it stopped",
+        )?;
+        host.check(elapsed < CLOSE_BOUND, &format!("stopped after {elapsed:?}"))
+    }
+
+    fn runner_has_console() -> bool {
+        let mut processes = [0u32; 1];
+        // SAFETY: the buffer holds the one entry the call is told it may write.
+        unsafe { GetConsoleProcessList(processes.as_mut_ptr(), 1) != 0 }
+    }
+
+    /// Attaches to `pid`'s console and presses Ctrl-C on it, or closes its
+    /// window, as a user would.
+    fn send(pid: u32, event: &str) -> Outcome {
+        // SAFETY: console calls on this process's own console attachment;
+        // Ctrl-C goes to the console it attached to, which it ignores itself.
+        let sent = unsafe {
+            FreeConsole();
+            if AttachConsole(pid) == 0 {
+                return Err(io::Error::last_os_error().into());
+            }
+            let sent = if event == "ctrl-c" {
+                SetConsoleCtrlHandler(None, 1);
+                GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0)
+            } else {
+                let window = GetConsoleWindow();
+                if window.is_null() {
+                    return Err("the host's console has no window".into());
+                }
+                FreeConsole();
+                PostMessageW(window, WM_CLOSE, 0, 0)
+            };
+            FreeConsole();
+            sent
+        };
+        if sent == 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        Ok(())
+    }
+
+    /// A server started by this test, killed by its exact PID when dropped
+    /// while still running; its workers end with it, in their jobs.
+    struct Host {
+        child: Child,
+        address: SocketAddr,
+        root: PathBuf,
+        log: PathBuf,
+    }
+
+    impl Host {
+        fn start(project: &Path, flags: u32) -> Outcome<Self> {
+            let address = TcpListener::bind("127.0.0.1:0")?.local_addr()?;
+            let root = project.join("app");
+            let log = project.join(format!("host-{}.log", address.port()));
+            for marker in ["held", "release"] {
+                let _ = fs::remove_file(root.join(marker));
+            }
+            let child = Command::new(std::env::current_exe()?)
+                .arg("--serve")
+                .arg(&root)
+                .arg(address.to_string())
+                .env("PHPRC", project.join("php.ini"))
+                .creation_flags(flags)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(File::create(&log)?)
+                .spawn()?;
+            Ok(Self {
+                child,
+                address,
+                root,
+                log,
+            })
+        }
+
+        fn ready(&mut self) -> Outcome {
+            let deadline = Instant::now() + DEADLINE;
+            loop {
+                let answer = self.get("/");
+                if answer.as_deref().is_ok_and(|body| body == "ready") {
+                    return Ok(());
+                }
+                if self.child.try_wait()?.is_some() || Instant::now() >= deadline {
+                    return self.fail(&format!("the host never served: {answer:?}"));
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+        }
+
+        fn get(&self, target: &str) -> Outcome<String> {
+            get(self.address, target)
+        }
+
+        /// Starts a request that holds its worker until [`Self::release`],
+        /// and returns once PHP is running it.
+        fn hold(&self) -> Outcome<JoinHandle<Result<String, String>>> {
+            let address = self.address;
+            let held =
+                thread::spawn(move || get(address, "/?hold").map_err(|error| error.to_string()));
+            let deadline = Instant::now() + DEADLINE;
+            while !self.root.join("held").is_file() {
+                if Instant::now() >= deadline {
+                    return self.fail("the held request never started");
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            Ok(held)
+        }
+
+        /// Waits until the host stops accepting, as it does once it begins to stop.
+        fn draining(&self) -> Outcome {
+            let deadline = Instant::now() + DEADLINE;
+            while TcpStream::connect_timeout(&self.address, Duration::from_millis(200)).is_ok() {
+                if Instant::now() >= deadline {
+                    return self.fail("the host kept accepting after the event");
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            Ok(())
+        }
+
+        fn release(&self) -> Outcome {
+            Ok(fs::write(self.root.join("release"), "")?)
+        }
+
+        fn ctrl_break(&self) -> Outcome {
+            // SAFETY: the group is the host's, started with
+            // CREATE_NEW_PROCESS_GROUP; this process is not in it.
+            if unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, self.child.id()) } == 0 {
+                return Err(io::Error::last_os_error().into());
+            }
+            Ok(())
+        }
+
+        fn send(&mut self, event: &str) -> Outcome {
+            let mut helper = Command::new(std::env::current_exe()?)
+                .args(["--send", &self.child.id().to_string(), event])
+                .creation_flags(CREATE_NO_WINDOW)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()?;
+            let status = wait_within(&mut helper, DEADLINE)?;
+            let mut error = String::new();
+            if let Some(mut stderr) = helper.stderr.take() {
+                stderr.read_to_string(&mut error)?;
+            }
+            self.check(status.success(), &format!("--send {event}: {error}"))
+        }
+
+        fn exit_within(&mut self, bound: Duration) -> Outcome<ExitStatus> {
+            match wait_within(&mut self.child, bound) {
+                Ok(status) => Ok(status),
+                Err(error) => self.fail(&error.to_string()),
+            }
+        }
+
+        /// Fails with `message` and the host's log unless `condition` holds.
+        fn check(&self, condition: bool, message: &str) -> Outcome {
+            if condition {
+                Ok(())
+            } else {
+                self.fail(message)
+            }
+        }
+
+        fn fail<T>(&self, message: &str) -> Outcome<T> {
+            let log = fs::read_to_string(&self.log).unwrap_or_default();
+            Err(format!("{message}\n--- host log ---\n{log}").into())
+        }
+    }
+
+    impl Drop for Host {
+        fn drop(&mut self) {
+            if matches!(self.child.try_wait(), Ok(None)) {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+            }
+        }
+    }
+
+    fn wait_within(child: &mut Child, bound: Duration) -> Outcome<ExitStatus> {
+        let deadline = Instant::now() + bound;
+        loop {
+            if let Some(status) = child.try_wait()? {
+                return Ok(status);
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("still running after {bound:?}; killed").into());
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn join(request: JoinHandle<Result<String, String>>) -> Outcome<String> {
+        match request.join() {
+            Ok(Ok(body)) => Ok(body),
+            Ok(Err(error)) => Ok(format!("failed: {error}")),
+            Err(_) => Err("the request thread panicked".into()),
+        }
+    }
+
+    /// The body of a `200` response to `target`; anything else is an error.
+    fn get(address: SocketAddr, target: &str) -> Outcome<String> {
+        let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(1))?;
+        stream.set_read_timeout(Some(DEADLINE))?;
+        write!(stream, "GET {target} HTTP/1.0\r\nHost: localhost\r\n\r\n")?;
+        let mut response = String::new();
+        stream.read_to_string(&mut response)?;
+        let (head, body) = response.split_once("\r\n\r\n").unwrap_or((&response, ""));
+        if !head.starts_with("HTTP/1.0 200 ") && !head.starts_with("HTTP/1.1 200 ") {
+            return Err(format!("not a 200: {head}").into());
+        }
+        Ok(body.to_owned())
+    }
+}

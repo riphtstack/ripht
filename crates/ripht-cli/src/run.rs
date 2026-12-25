@@ -471,9 +471,8 @@ fn serve_development(
         .enable_all()
         .build()?;
     runtime.block_on(async move {
-        use tokio::signal::unix::{SignalKind, signal};
-        let mut interrupt = signal(SignalKind::interrupt())?;
-        let mut terminate = signal(SignalKind::terminate())?;
+        use ripht::advanced::serve::{StopSignal, StopSignals};
+        let mut signals = StopSignals::new()?;
         let running = match server.start().await {
             Ok(running) => running,
             Err(error) => {
@@ -498,15 +497,17 @@ fn serve_development(
             result = &mut completion => {
                 result?;
             }
-            _ = interrupt.recv() => stop(&control, completion).await?,
-            _ = terminate.recv() => {
-                stop(&control, completion).await?;
-                return Err(SignalExit(SignalStop {
-                    signal: ripht::process::ObservedSignal::Terminate,
-                    deadline: std::time::Instant::now(),
-                })
-                .into());
-            }
+            signal = signals.recv() => match signal {
+                StopSignal::Interrupt => stop(&control, completion).await?,
+                StopSignal::Terminate => {
+                    stop(&control, completion).await?;
+                    return Err(SignalExit(SignalStop {
+                        signal: ripht::process::ObservedSignal::Terminate,
+                        deadline: std::time::Instant::now(),
+                    })
+                    .into());
+                }
+            },
         }
         Ok::<_, Box<dyn Error>>(ExitCode::SUCCESS)
     })

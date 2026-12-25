@@ -13,6 +13,7 @@ readme = "README.md"
 
 [dependencies]
 axum.workspace = true
+dunce.workspace = true
 http.workspace = true
 mime.workspace = true
 ripht-php-sapi.workspace = true
@@ -26,7 +27,7 @@ libc = "0.2"
 nix.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Pipes"] }
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Pipes"] }
 
 [dev-dependencies]
 tempfile.workspace = true

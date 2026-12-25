@@ -25,7 +25,7 @@ process = ["dep:ripht-host"]
 terminal = ["dep:ripht-terminal"]
 watch = ["dep:ripht-host", "ripht-host/watch"]
 extension = []
-serve = ["app", "run", "runtime", "process", "runtime-bundle", "extension", "ripht-host/http", "dep:axum", "dep:tokio", "tokio/rt-multi-thread", "tokio/signal", "tokio/macros", "dep:ripht-php-worker", "dep:serde", "dep:tracing"]
+serve = ["app", "run", "runtime", "process", "runtime-bundle", "extension", "ripht-host/http", "dep:axum", "dep:tokio", "tokio/rt-multi-thread", "tokio/signal", "tokio/macros", "dep:ripht-php-worker", "dep:serde", "dep:tracing", "dep:windows-sys"]
 runtime-bundle = ["runtime", "dep:ripht-host", "ripht-host/runtime-bundle"]
 build-contract = ["runtime"]
 native-functions = ["run", "extension", "process", "ripht-php-sapi/serde", "dep:getrandom", "dep:hex", "dep:hmac", "dep:libc", "dep:nix", "dep:polling", "dep:rustix", "dep:sha2", "dep:socket2", "dep:tokio", "dep:windows-sys", "dep:dunce"]
@@ -86,6 +86,9 @@ ripht-build = { workspace = true, optional = true }
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dev-dependencies]
 libc.workspace = true
 ripht-build.workspace = true
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Console", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
 
 [dev-dependencies]
 h2 = "0.4"
@@ -272,6 +275,12 @@ required-features = ["serve", "watch"]
 [[test]]
 name = "linked_server"
 path = "tests/linked_server.rs"
+harness = false
+required-features = ["serve"]
+
+[[test]]
+name = "app_server_windows"
+path = "tests/app_server_windows.rs"
 harness = false
 required-features = ["serve"]
 
