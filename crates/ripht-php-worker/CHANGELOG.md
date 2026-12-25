@@ -1,5 +1,14 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+- On Windows, a worker reads request frames and writes response frames over
+  the two named pipes its host names in `RIPHT_WORKER_CHANNEL`, and request
+  paths reach PHP without the `\\?\` prefix.
+- On Windows, `PhpWorker::drain_on_signal` leaves Ctrl-C and Ctrl-Break to the
+  host, so the request in flight finishes while the host drains.
+
 ## [0.4.0-beta.7] - 2026-12-25
 
 ### Added

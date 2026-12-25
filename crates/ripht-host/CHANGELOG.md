@@ -1,5 +1,26 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+- On Windows, worker pools and `ServerBuilder` serve PHP. Each worker runs in a
+  job object, so ending it ends every process it started, and it inherits only
+  the handles the host lists.
+- On Windows, the `runtime-bundle` feature opens published PHP builds:
+  `PhpBuild::open` reads a Windows generation, `WorkerCommand::from_php_build`
+  runs its `worker.exe` with the host's `SystemRoot`, and
+  `PhpBuild::php_command` runs its PHP as `worker.exe run`.
+
+### Changed
+- On Windows, `ProcessTopology::signal_all` and the other exact-signal paths
+  deliver only `ProcessSignal::Kill`, through `TerminateProcess`; `Terminate`
+  and `Urgent` return an `Unsupported` error instead of succeeding without
+  effect.
+
+### Fixed
+- On Windows, `php_log_time` returns the ctime stamp PHP's built-in development
+  server logs, as on macOS and Linux.
+
 ## [0.4.0-beta.7] - 2026-12-25
 
 ### Changed

@@ -2,9 +2,19 @@
 
 ## [Unreleased]
 
+### Added
+- On Windows, `AppServer::run`, `ServeBuilder` and `DevelopmentServer` serve
+  PHP. Ctrl-C and Ctrl-Break drain the requests in flight, a second one stops
+  the server at once, and closing the console stops it before Windows ends the
+  process. A script can't send console events to the server:
+  `sapi_windows_generate_ctrl_event` is disabled in every worker. The workers
+  of one server share one OPcache, apart from any other server's.
+
 ### Fixed
 - A request for a PHP child that arrives while a prespawned spare is still
   booting waits for that spare (up to 5 s) instead of starting a cold child.
+- On Windows, an app's entry script reaches PHP without the `\\?\` prefix, so
+  `App` requests no longer fail with "Failed opening required".
 
 ## [0.4.0-beta.7] - 2026-12-25
 

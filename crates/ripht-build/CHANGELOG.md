@@ -1,5 +1,19 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+- On Windows, `BuildStore` publishes, names, selects, leases and collects PHP
+  builds. A lease is a share-mode handle on the build's directory, so a build in
+  use is neither collected nor removed (`BuildStoreError::LeaseContended`, "the
+  PHP build is in use"), and a collected build's directory is deleted once no
+  process holds it. A store on a network drive is refused.
+- On Windows, `BuildTree::from_prefix_artifact` builds a runtime generation from
+  a static Windows PHP prefix: `prefix\`, `worker.exe` (a copy of the Ripht
+  executable, which also runs PHP), `notices\` and its manifests.
+- `ripht-prefix stage-windows` records a Windows PHP prefix's recipe, build lock
+  and link plan from its static-php-cli workspace.
+
 ## [0.4.0-beta.7] - 2026-12-25
 
 ### Changed
