@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 //! Typed PHP extension records: selection, version, digest, unsupported and
 //! tamper refusals, reproducibility, and the loaded-extension probe.
 

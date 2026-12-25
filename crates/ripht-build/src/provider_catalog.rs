@@ -61,6 +61,7 @@ impl ReviewedStaticPhpCliProvider {
         &self.patch_sha256
     }
 
+    #[cfg(unix)]
     pub(crate) fn patch_bytes(&self) -> &'static [u8] {
         PATCH_BYTES
     }
@@ -90,7 +91,7 @@ impl ReviewedStaticPhpCliProvider {
         &self.micro_sha256
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn fixture(pin: ProviderPin) -> Self {
         let digest = "0".repeat(64);
         Self {

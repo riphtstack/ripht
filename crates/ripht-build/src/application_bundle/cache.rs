@@ -80,6 +80,7 @@ use cap_std::fs::Dir;
 #[derive(Clone, Debug)]
 pub struct ApplicationCache {
     root: PathBuf,
+    #[cfg(unix)]
     limits: ApplicationBundleLimits,
 }
 

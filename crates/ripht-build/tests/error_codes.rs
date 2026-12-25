@@ -63,6 +63,10 @@ fn publication_errors() -> [(RuntimePublicationStoreError, &'static str); 6] {
 }
 
 fn store_errors() -> Vec<(StoreError, &'static str)> {
+    #[cfg_attr(
+        not(unix),
+        expect(unused_mut, reason = "Unix adds platform-only errors")
+    )]
     let mut errors = vec![
         (
             BuildStoreError::Storage(RuntimePublicationStoreError::PublisherBusy { root: path() }),

@@ -3,6 +3,7 @@
 use std::collections::BTreeSet;
 
 use ripht_runtime_manifest::PhpExtensionName;
+#[cfg(unix)]
 use serde::{Deserialize, Serialize};
 
 use super::error::ApplicationBundleError;
@@ -19,6 +20,7 @@ pub const APPLICATION_BUNDLE_SCHEMA: &str = "ripht.application-bundle.v1";
 pub const APPLICATION_MANIFEST_MEMBER: &str = "ripht-bundle.json";
 
 /// Largest manifest an extractor reads, in bytes.
+#[cfg(unix)]
 pub(super) const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 
 /// What a bundle says about its application tree.
@@ -35,6 +37,7 @@ pub struct ApplicationManifest {
     php_extensions: BTreeSet<PhpExtensionName>,
 }
 
+#[cfg(unix)]
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct ManifestWire {

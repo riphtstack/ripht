@@ -12,10 +12,11 @@ use std::time::Duration;
 
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::ambient_authority;
+#[cfg(unix)]
+use cap_std::fs::MetadataExt as CapMetadataExt;
+#[cfg(unix)]
 use cap_std::fs::OpenOptionsExt as _;
-use cap_std::fs::{
-    Dir, Metadata as CapMetadata, MetadataExt as CapMetadataExt, OpenOptions as CapOpenOptions,
-};
+use cap_std::fs::{Dir, Metadata as CapMetadata, OpenOptions as CapOpenOptions};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -1951,6 +1952,7 @@ fn verify_directory_snapshot(
     Ok(())
 }
 
+#[cfg(unix)]
 fn open_verified_file(
     directory: &Dir,
     name: &OsStr,
@@ -1984,6 +1986,16 @@ fn open_verified_file(
     Ok((file, identity))
 }
 
+#[cfg(not(unix))]
+fn open_verified_file(
+    _directory: &Dir,
+    _name: &OsStr,
+    _path: &Path,
+    _label: &str,
+) -> Result<(File, FileSnapshot), RuntimePublicationStoreError> {
+    Err(RuntimePublicationStoreError::UnsupportedPlatform)
+}
+
 fn verify_new_file(
     directory: &Dir,
     name: &OsStr,
@@ -2001,6 +2013,7 @@ fn verify_new_file(
     Ok(identity)
 }
 
+#[cfg(unix)]
 fn verify_opened_file(
     directory: &Dir,
     name: &OsStr,
@@ -2027,6 +2040,18 @@ fn verify_opened_file(
     }
 
     Ok(())
+}
+
+#[cfg(not(unix))]
+fn verify_opened_file(
+    _directory: &Dir,
+    _name: &OsStr,
+    _path: &Path,
+    _file: &File,
+    _expected: &FileSnapshot,
+    _label: &str,
+) -> Result<(), RuntimePublicationStoreError> {
+    Err(RuntimePublicationStoreError::UnsupportedPlatform)
 }
 
 fn ensure_managed_directory(
@@ -2072,16 +2097,12 @@ struct DirectoryObservation {
     relative: PathBuf,
 }
 
+#[cfg(unix)]
 fn validate_bound_runtime_tree(
     root: &Dir,
     path: &Path,
     require_read_only: bool,
 ) -> Result<(), RuntimePublicationStoreError> {
-    #[cfg(not(unix))]
-    if require_read_only {
-        return Err(RuntimePublicationStoreError::UnsupportedPlatform);
-    }
-
     let root_identity = directory_snapshot(root, path)?;
     let mut pending = vec![(PathBuf::new(), path.to_path_buf(), 0, root_identity)];
     let mut observed = Vec::new();
@@ -2221,6 +2242,15 @@ fn validate_bound_runtime_tree(
     }
 
     Ok(())
+}
+
+#[cfg(not(unix))]
+fn validate_bound_runtime_tree(
+    _root: &Dir,
+    _path: &Path,
+    _require_read_only: bool,
+) -> Result<(), RuntimePublicationStoreError> {
+    Err(RuntimePublicationStoreError::UnsupportedPlatform)
 }
 
 fn open_relative_directory(
@@ -2415,6 +2445,7 @@ fn sync_tree(path: &Path) -> Result<(), RuntimePublicationStoreError> {
     })
 }
 
+#[cfg(unix)]
 fn open_lock_file(
     root: &Path,
     directory: &Dir,
@@ -2460,6 +2491,14 @@ fn open_lock_file(
         }
         Err(source) => Err(io_error("create publication lock", &path, source)),
     }
+}
+
+#[cfg(not(unix))]
+fn open_lock_file(
+    _root: &Path,
+    _directory: &Dir,
+) -> Result<(File, FileSnapshot, bool), RuntimePublicationStoreError> {
+    Err(RuntimePublicationStoreError::UnsupportedPlatform)
 }
 
 fn sync_cap_directory(directory: &Dir, path: &Path) -> Result<(), RuntimePublicationStoreError> {

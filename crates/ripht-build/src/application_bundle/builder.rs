@@ -16,6 +16,10 @@ use super::{ApplicationBundle, ApplicationBundleLimits};
 ///
 /// [`write_to`]: ApplicationBundleBuilder::write_to
 #[derive(Clone, Debug)]
+#[cfg_attr(
+    not(unix),
+    expect(dead_code, reason = "only `write_to` reads the tree fields")
+)]
 pub struct ApplicationBundleBuilder {
     root: PathBuf,
     entrypoint: String,

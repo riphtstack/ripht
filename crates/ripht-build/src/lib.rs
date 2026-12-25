@@ -15,10 +15,18 @@ mod application_bundle;
 mod build_lock;
 #[cfg(feature = "custom-build")]
 mod craft;
+#[cfg_attr(
+    not(unix),
+    expect(dead_code, reason = "only the store paths reach it off Unix")
+)]
 mod directory_sync;
+#[cfg(unix)]
 mod exec_descriptor;
+#[cfg(unix)]
 mod platform;
+#[cfg(unix)]
 mod provider;
+#[cfg(unix)]
 mod provider_bootstrap;
 mod provider_catalog;
 // The store operations are Unix-only; other targets compile the typed
@@ -26,16 +34,21 @@ mod provider_catalog;
 #[cfg_attr(not(unix), allow(dead_code))]
 mod publication;
 mod recipe;
+#[cfg(unix)]
 mod rename_noreplace;
 #[cfg(unix)]
 mod runtime_build;
 #[cfg(all(unix, feature = "custom-build"))]
 mod spc_build;
+#[cfg(unix)]
 mod spc_license;
+#[cfg(unix)]
 mod spc_output;
+#[cfg(unix)]
 mod spc_prefix;
 #[cfg(all(unix, feature = "custom-build"))]
 mod spc_source;
+#[cfg(unix)]
 mod spc_stage;
 #[cfg(unix)]
 mod tree_identity;
@@ -56,11 +69,13 @@ pub use build_lock::{
 pub use craft::{CraftImportError, ImportedCraft, import_static_php_cli_craft};
 #[cfg(target_os = "macos")]
 pub use platform::resolve_macos_developer_tool;
+#[cfg(unix)]
 pub use platform::{
     CapturedBuildTool, StaticPhpCliPlatformCommandFailure, StaticPhpCliPlatformError,
     StaticPhpCliPlatformExecution, StaticPhpCliPlatformTools,
     collect_static_php_cli_platform_inputs,
 };
+#[cfg(unix)]
 pub use provider::{
     ProviderCommandCancellation, ProviderCommandExecution, ProviderCommandExecutionError,
     ProviderCommandOutcome, ProviderCommandOutput, ProviderCommandPlan, ProviderExecutableError,
@@ -68,6 +83,7 @@ pub use provider::{
     StaticPhpCliProvider, render_static_php_cli_craft, source_build_lock,
     static_php_cli_execution_target,
 };
+#[cfg(unix)]
 pub use provider_bootstrap::{
     ProviderExecutableDisposition, ProviderExecutablePublication, ReviewedProviderAcquisitionTools,
     ReviewedProviderCache, StaticPhpCliBootstrapCancellation, StaticPhpCliBootstrapError,
@@ -98,8 +114,11 @@ pub use recipe::{
 pub use runtime_build::{BuildAssembly, BuildTree, RuntimeAssemblyError, RuntimeBuildError};
 #[cfg(all(unix, feature = "custom-build"))]
 pub use spc_build::{StaticPhpCliSourceBuild, StaticPhpCliSourceBuildError};
+#[cfg(unix)]
 pub use spc_license::{StaticPhpCliLicenseError, ingest_static_php_cli_licenses};
+#[cfg(unix)]
 pub use spc_output::{StaticPhpCliOutputReadError, read_static_php_cli_output};
+#[cfg(unix)]
 pub use spc_prefix::{
     StaticPhpCliPlatformInputs, StaticPhpCliPrefix, StaticPhpCliPrefixActivation,
     StaticPhpCliPrefixActivationError, StaticPhpCliPrefixBackup, StaticPhpCliPrefixError,
@@ -108,6 +127,7 @@ pub use spc_prefix::{
 };
 #[cfg(all(unix, feature = "custom-build"))]
 pub use spc_source::{StaticPhpCliSource, StaticPhpCliSourceError, static_php_cli_source_commit};
+#[cfg(unix)]
 pub use spc_stage::{
     StagedStaticPhpCliPrefix, StaticPhpCliStageError, stage_static_php_cli_prefix,
 };

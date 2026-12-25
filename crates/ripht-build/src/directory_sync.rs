@@ -1,14 +1,20 @@
 use std::ffi::OsStr;
-use std::fs::{self, File, OpenOptions as StdOpenOptions};
+#[cfg(unix)]
+use std::fs::OpenOptions as StdOpenOptions;
+use std::fs::{self, File};
 use std::io;
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
+#[cfg(unix)]
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::ambient_authority;
+#[cfg(unix)]
+use cap_std::fs::MetadataExt as _;
+#[cfg(unix)]
 use cap_std::fs::OpenOptionsExt as _;
-use cap_std::fs::{Dir, Metadata, MetadataExt as _, OpenOptions};
+use cap_std::fs::{Dir, Metadata, OpenOptions};
 #[cfg(unix)]
 use cap_std::fs::{DirBuilder, DirBuilderExt};
 use thiserror::Error;
@@ -216,6 +222,7 @@ fn walk_tree_with_limits(
     Ok(())
 }
 
+#[cfg(unix)]
 fn walk_open_tree(
     directory: &Dir,
     path: &Path,
@@ -307,6 +314,22 @@ fn walk_open_tree(
     }
 }
 
+#[cfg(not(unix))]
+fn walk_open_tree(
+    _directory: &Dir,
+    path: &Path,
+    _synchronize: bool,
+    _require_read_only: bool,
+    _depth: usize,
+    _budget: &mut TreeBudget,
+) -> Result<(), DirectorySyncError> {
+    Err(io_error(
+        "walk directory tree",
+        path,
+        io::Error::from(io::ErrorKind::Unsupported),
+    ))
+}
+
 struct TreeBudget {
     remaining_entries: usize,
     max_depth: usize,
@@ -328,6 +351,7 @@ fn verify_directory(
     Ok(())
 }
 
+#[cfg(unix)]
 fn verify_file(
     parent: &Dir,
     name: &OsStr,
