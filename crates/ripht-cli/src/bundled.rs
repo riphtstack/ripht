@@ -7,7 +7,7 @@ use ripht::{PhpBuild, PhpBuildError, RiphtConfig};
 use ripht_runtime_manifest::{BuildId, BuildName};
 use sha2::{Digest, Sha256};
 
-use crate::locations::runtime_store_path_if_available;
+use crate::locations::served_store_path_if_available;
 use crate::problem::Problem;
 use crate::render_problem;
 
@@ -36,7 +36,7 @@ pub(crate) fn install(
     let Some(runtime) = locate(executable)? else {
         return Ok(None);
     };
-    let Some(path) = runtime_store_path_if_available(config).map_err(|error| failure(&error))?
+    let Some(path) = served_store_path_if_available(config).map_err(|error| failure(&error))?
     else {
         return Ok(None);
     };

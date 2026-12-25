@@ -111,16 +111,23 @@ impl DoctorBuilds {
                     "from the app's installed PHP build".to_owned()
                 }
             });
-        let serve = BuildChoice::selected(
-            bundle.metadata().php_version(),
-            serve_id.as_ref(),
-            serve_source,
-        );
+        let serve = BuildChoice {
+            prefix: cfg!(windows).then(|| dunce::simplified(bundle.root()).to_path_buf()),
+            ..BuildChoice::selected(
+                bundle.metadata().php_version(),
+                serve_id.as_ref(),
+                serve_source,
+            )
+        };
         let cargo = cargo_choice(config.app_root(), None, Some(bundle));
-        let agreement = if [(&run, &serve), (&cargo, &serve)]
-            .into_iter()
-            .any(|(left, right)| differs(left, right))
-        {
+        // Windows serves from its own store, apart from the prefixes Cargo links,
+        // so the two never share a generation.
+        let cargo_differs = if cfg!(windows) {
+            differs_in_version(&cargo, &serve)
+        } else {
+            differs(&cargo, &serve)
+        };
+        let agreement = if differs(&run, &serve) || cargo_differs {
             "different"
         } else if run.error.is_some() || cargo.error.is_some() {
             "unavailable"
@@ -160,15 +167,19 @@ impl DoctorBuilds {
 }
 
 fn differs(left: &BuildChoice, right: &BuildChoice) -> bool {
-    left.php_version
-        .as_ref()
-        .zip(right.php_version.as_ref())
-        .is_some_and(|(left, right)| left != right)
+    differs_in_version(left, right)
         || left
             .generation
             .as_ref()
             .zip(right.generation.as_ref())
             .is_some_and(|(left, right)| left != right)
+}
+
+fn differs_in_version(left: &BuildChoice, right: &BuildChoice) -> bool {
+    left.php_version
+        .as_ref()
+        .zip(right.php_version.as_ref())
+        .is_some_and(|(left, right)| left != right)
 }
 
 /// The PHP `ripht run` runs. On Windows that is the PHP built into Ripht.

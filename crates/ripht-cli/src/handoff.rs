@@ -17,7 +17,7 @@ use ripht_runtime_manifest::{BuildId, BuildName};
 
 use crate::host_commands::resolve_config;
 use crate::locations::{
-    resolve_php_config, runtime_store_path_if_available, uses_global_runtime_store,
+    resolve_php_config, served_store_path_if_available, uses_global_runtime_store,
 };
 use crate::{Cli, CommandKind, Problem, run};
 
@@ -162,7 +162,7 @@ pub(crate) fn enter(arguments: &[OsString]) -> Result<Option<Worker>, Box<Proble
     }
     #[cfg(windows)]
     {
-        let store = crate::locations::runtime_store_path(&config)
+        let store = crate::locations::served_store_path(&config)
             .map_err(|error| Box::new(crate::locations::home_problem(&error)))?;
         Ok(Some(Worker { store, lease }))
     }
@@ -188,7 +188,7 @@ pub(crate) fn select_php(
     if choice.as_deref().is_some_and(|value| value == "builtin") {
         return Ok(PhpSelection::Builtin { explicit: true });
     }
-    let store = runtime_store_path_if_available(config)
+    let store = served_store_path_if_available(config)
         .map_err(|error| Box::new(crate::locations::home_problem(&error)))?
         .map(open_store)
         .transpose()?;

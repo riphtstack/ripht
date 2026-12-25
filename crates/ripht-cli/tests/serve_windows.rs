@@ -11,6 +11,7 @@
 
 #![cfg(windows)]
 
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -22,7 +23,10 @@ use std::time::{Duration, Instant};
 
 use ripht::advanced::build::BuildStore;
 use ripht::execution::PHP_VERSION;
-use ripht_runtime_manifest::BuildName;
+use ripht_runtime_manifest::{
+    BuildId, BuildName, BuildSelection, NAMES_FILE, SELECTION_FILE, format_build_names,
+    format_build_selection,
+};
 
 mod support;
 
@@ -135,7 +139,34 @@ impl Release {
     }
 
     fn store(&self) -> AnyStore {
-        BuildStore::open(self.home().join("builds"), accept_any as fn(&Path) -> _).unwrap()
+        BuildStore::open(self.home().join("runtimes"), accept_any as fn(&Path) -> _).unwrap()
+    }
+
+    /// The store `ripht use` keeps for Cargo, holding one prefix-only build of
+    /// this PHP version as its default.
+    fn write_use_store(&self) -> BuildId {
+        let store = self.home().join("builds");
+        let id = BuildId::parse("c".repeat(64)).unwrap();
+        fs::create_dir_all(store.join("generations").join(id.as_str()).join("prefix")).unwrap();
+        let name = BuildName::parse(PHP_VERSION).unwrap();
+        fs::write(
+            store.join(NAMES_FILE),
+            format_build_names(&BTreeMap::from([(name.clone(), id.clone())])),
+        )
+        .unwrap();
+        fs::write(
+            store.join(SELECTION_FILE),
+            format_build_selection(&BuildSelection {
+                name,
+                build_id: id.clone(),
+            }),
+        )
+        .unwrap();
+        id
+    }
+
+    fn use_default(&self) -> serde_json::Value {
+        json_report(&self.ripht(&["use", "--json"]), "use", true)["data"]["generation"].clone()
     }
 }
 
@@ -162,6 +193,34 @@ fn setup_publishes_the_release_and_links_nothing() {
     assert_eq!(again["data"]["already_installed"], true);
     assert_eq!(again["data"]["selected"], false);
     assert!(!release.home().join("bin").exists());
+}
+
+#[test]
+fn setup_beside_a_ripht_use_store_serves_its_own_build() {
+    let release = Release::new();
+    let cargo_build = release.write_use_store();
+
+    let generation = release.setup()["data"]["generation"].clone();
+    let doctor = json_report(&release.ripht(&["doctor", "--json"]), "doctor", true);
+
+    let serve = &doctor["data"]["builds"]["serve"];
+    assert_eq!(serve["generation"], generation);
+    assert!(
+        Path::new(serve["prefix"].as_str().unwrap()).starts_with(release.home().join("runtimes")),
+        "{serve}"
+    );
+    assert_eq!(doctor["data"]["application_probe"]["status"], 200);
+    assert_eq!(release.use_default(), cargo_build.as_str());
+}
+
+#[test]
+fn ripht_use_opens_its_store_after_setup() {
+    let release = Release::new();
+    let generation = release.setup()["data"]["generation"].clone();
+
+    assert_eq!(release.use_default(), serde_json::Value::Null);
+    let cargo_builds = release.home().join("builds").join("generations");
+    assert!(!cargo_builds.join(generation.as_str().unwrap()).exists());
 }
 
 #[test]

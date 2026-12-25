@@ -31,7 +31,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tracing_subscriber::EnvFilter;
 
 use crate::handoff::Worker;
-use crate::locations::{config_builder, home_problem, runtime_store_path, settings_problem};
+use crate::locations::{config_builder, home_problem, served_store_path, settings_problem};
 use crate::problem::{Problem, Source, enabled};
 
 mod doctor_builds;
@@ -325,6 +325,15 @@ pub(crate) fn bundle_problem(error: &PhpBuildError) -> Problem {
     Problem::from_library(error).expect("registered PHP build error")
 }
 
+#[cfg(windows)]
+fn missing_build() -> Problem {
+    Problem::reported(
+        "runtime_load_failed",
+        "No PHP build is ready to use. Run `ripht setup --from <release-dir>` with the folder this Ripht was installed from.",
+    )
+}
+
+#[cfg(unix)]
 fn missing_build() -> Problem {
     let branch = ripht_runtime_manifest::PhpRelease::parse(ripht::execution::PHP_VERSION)
         .expect("the linked PHP release passed the build contract")
@@ -339,7 +348,7 @@ fn missing_build() -> Problem {
 fn load_config_runtime(config: &RiphtConfig, announce: bool) -> Result<PhpBuild, Box<Problem>> {
     use ripht::config::PhpSelection;
     let selection = crate::handoff::select_php(config)?;
-    let store = runtime_store_path(config).map_err(|error| Box::new(home_problem(&error)))?;
+    let store = served_store_path(config).map_err(|error| Box::new(home_problem(&error)))?;
     let lease = match selection {
         PhpSelection::Builtin { explicit: false } => {
             let executable = std::env::current_exe()
@@ -471,7 +480,7 @@ pub(crate) fn run_doctor(
     let bundle = match worker {
         Some(worker) => load_worker_runtime(worker),
         None => {
-            let store = runtime_store_path(&config)
+            let store = served_store_path(&config)
                 .map_err(|error| failed("config", home_problem(&error)))?;
             load_current_runtime(&store)
         }
@@ -642,7 +651,7 @@ fn run_serve(
     let bundle = match worker {
         Some(worker) => load_worker_runtime(worker),
         None => load_current_runtime(
-            &runtime_store_path(&config).map_err(|error| Box::new(home_problem(&error)))?,
+            &served_store_path(&config).map_err(|error| Box::new(home_problem(&error)))?,
         ),
     }?;
     tracing::info!(

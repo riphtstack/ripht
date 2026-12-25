@@ -24,7 +24,7 @@ use crate::bundled::{
     StoreError, Validator, executable_digest, load_bundle, made_by_older_ripht, store_failure,
     verify,
 };
-use crate::locations::{home_problem, ripht_home};
+use crate::locations::{SERVED_STORE_DIR, home_problem, ripht_home};
 use crate::problem::Problem;
 use crate::{emit_json_response, render_problem, write_stdout};
 
@@ -100,7 +100,8 @@ impl Release<'_> {
     ) -> Result<(BuildStore<Validator>, Published), Box<dyn Error>> {
         let store_error = |error: StoreError| store_failure(self.json, "setup", &error);
         let validator: Validator = load_bundle;
-        let store = BuildStore::open(self.home.join("builds"), validator).map_err(store_error)?;
+        let store =
+            BuildStore::open(self.home.join(SERVED_STORE_DIR), validator).map_err(store_error)?;
         let published = match store.acquire_named(name) {
             Ok(existing) => {
                 let older_schema = made_by_older_ripht(existing.path()).is_some();
