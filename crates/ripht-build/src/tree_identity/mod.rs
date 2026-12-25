@@ -28,6 +28,10 @@
 //! The root directory is not an entry. Owner, group, timestamps, and every
 //! mode bit other than the executable bit are not hashed.
 //!
+//! Windows has no executable bit: there `executable` is 0x01 for a regular file
+//! whose name ends in `.exe` in any ASCII case, and file attributes are not
+//! hashed. A digest taken on Windows is never compared with one taken on Unix.
+//!
 //! # Archive bytes (`tar_sha256`)
 //!
 //! Uncompressed POSIX ustar. Entries appear in the same sorted order as the
@@ -63,11 +67,13 @@ mod archive;
 mod copy;
 mod digest;
 mod error;
+#[cfg(unix)]
 mod extract;
 mod path;
 mod scan;
 mod scanned;
 
+#[cfg(unix)]
 #[cfg(test)]
 mod tests;
 
@@ -83,8 +89,10 @@ pub(crate) use archive::LeadingMember;
 pub(crate) use archive::TreeArchiveIdentity;
 pub(crate) use copy::copy_tree;
 pub use error::{PathRefusal, TreeIdentityError, TreeLimit, UnarchivableReason, UnsupportedKind};
+#[cfg(unix)]
 #[cfg(test)]
 pub(crate) use extract::{ExtractedTree, extract_archive, extract_archive_expecting};
+#[cfg(unix)]
 pub(crate) use extract::{LeadingSpec, extract_archive_with_leading, read_leading_member};
 #[cfg(test)]
 pub(crate) use path::{EntryKind, TreeEntry};

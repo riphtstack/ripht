@@ -7,7 +7,9 @@ use std::io;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-#[cfg(unix)]
+#[cfg(windows)]
+use cap_fs_ext::MetadataExt as _;
+#[cfg(any(unix, windows))]
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::ambient_authority;
 #[cfg(unix)]
@@ -71,6 +73,12 @@ pub(crate) fn create_directory(parent: &Dir, path: &Path, mode: u32) -> io::Resu
     set_directory_mode(parent, path, mode)
 }
 
+/// Creates `path` beneath `parent`. Windows directories carry no mode.
+#[cfg(windows)]
+pub(crate) fn create_directory(parent: &Dir, path: &Path, _mode: u32) -> io::Result<()> {
+    parent.create_dir(path)
+}
+
 #[cfg(unix)]
 fn set_directory_mode(parent: &Dir, path: &Path, mode: u32) -> io::Result<()> {
     parent
@@ -100,6 +108,7 @@ pub(crate) fn open_syncable_directory(path: &Path) -> io::Result<File> {
     }
 }
 
+#[cfg(not(windows))]
 pub(crate) fn sync_directory(directory: &Dir, path: &Path) -> Result<(), DirectorySyncError> {
     let expected = snapshot(
         &directory
@@ -139,6 +148,12 @@ pub(crate) fn sync_directory(directory: &Dir, path: &Path) -> Result<(), Directo
     verify_directory(&parent, name, path, expected)
 }
 
+/// Windows has no directory sync.
+#[cfg(windows)]
+pub(crate) fn sync_directory(_directory: &Dir, _path: &Path) -> Result<(), DirectorySyncError> {
+    Ok(())
+}
+
 pub(crate) fn sync_tree(path: &Path) -> Result<(), DirectorySyncError> {
     walk_tree(path, true, false)
 }
@@ -147,7 +162,7 @@ pub(crate) fn validate_tree(path: &Path) -> Result<(), DirectorySyncError> {
     walk_tree(path, false, false)
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) fn validate_read_only_tree(path: &Path) -> Result<(), DirectorySyncError> {
     walk_tree(path, false, true)
 }
@@ -199,6 +214,12 @@ fn walk_tree_with_limits(
     {
         return Err(unsafe_entry(path, "root changed while opening"));
     }
+    #[cfg(windows)]
+    if !crate::windows_file::path_names_opened(path, &directory)
+        .map_err(|source| io_error("reinspect directory", path, source))?
+    {
+        return Err(unsafe_entry(path, "root changed while opening"));
+    }
 
     let mut budget = TreeBudget {
         remaining_entries: max_entries,
@@ -216,6 +237,12 @@ fn walk_tree_with_limits(
     let current = fs::symlink_metadata(path)
         .map_err(|source| io_error("reinspect directory", path, source))?;
     if current.file_type().is_symlink() || snapshot_std(&current) != expected {
+        return Err(unsafe_entry(path, "root changed while synchronizing"));
+    }
+    #[cfg(windows)]
+    if !crate::windows_file::path_names_opened(path, &directory)
+        .map_err(|source| io_error("reinspect directory", path, source))?
+    {
         return Err(unsafe_entry(path, "root changed while synchronizing"));
     }
 
@@ -314,7 +341,125 @@ fn walk_open_tree(
     }
 }
 
-#[cfg(not(unix))]
+/// Walks the tree as the Unix walk does. Directories carry no read-only state,
+/// and a file is synced through a handle opened for writing, which
+/// `FlushFileBuffers` requires.
+#[cfg(windows)]
+fn walk_open_tree(
+    directory: &Dir,
+    path: &Path,
+    synchronize: bool,
+    require_read_only: bool,
+    depth: usize,
+    budget: &mut TreeBudget,
+) -> Result<(), DirectorySyncError> {
+    if depth > budget.max_depth {
+        return Err(unsafe_entry(path, "directory tree exceeds the depth limit"));
+    }
+    let mut names = Vec::new();
+    for entry in directory
+        .entries()
+        .map_err(|source| io_error("read directory", path, source))?
+    {
+        if budget.remaining_entries == 0 {
+            return Err(unsafe_entry(path, "directory tree exceeds the entry limit"));
+        }
+        budget.remaining_entries -= 1;
+        names.push(
+            entry
+                .map_err(|source| io_error("read directory entry", path, source))?
+                .file_name(),
+        );
+    }
+    names.sort();
+
+    for name in names {
+        let child_path = path.join(&name);
+        let before = directory
+            .symlink_metadata(&name)
+            .map_err(|source| io_error("inspect entry", &child_path, source))?;
+        if before.file_type().is_symlink() || is_reparse_point(&before) {
+            return Err(unsafe_entry(&child_path, "symbolic links are not allowed"));
+        }
+
+        if before.is_dir() {
+            let child = directory
+                .open_dir_nofollow(&name)
+                .map_err(|source| io_error("open directory", &child_path, source))?;
+            let expected = snapshot(
+                &child
+                    .dir_metadata()
+                    .map_err(|source| io_error("inspect opened directory", &child_path, source))?,
+            );
+            verify_directory(directory, &name, &child_path, expected)?;
+            verify_directory_id(directory, &name, &child_path, &child)?;
+            walk_open_tree(
+                &child,
+                &child_path,
+                synchronize,
+                require_read_only,
+                depth + 1,
+                budget,
+            )?;
+            verify_directory(directory, &name, &child_path, expected)?;
+            verify_directory_id(directory, &name, &child_path, &child)?;
+        } else if before.is_file() && before.nlink() == 1 {
+            if require_read_only && !before.permissions().readonly() {
+                return Err(unsafe_entry(&child_path, "entry must be read-only"));
+            }
+            let expected = snapshot(&before);
+            let mut options = OpenOptions::new();
+            options
+                .read(true)
+                .write(synchronize)
+                .follow(FollowSymlinks::No);
+            let file =
+                crate::windows_file::retry_while_held(|| directory.open_with(&name, &options))
+                    .map(cap_std::fs::File::into_std)
+                    .map_err(|source| io_error("open file", &child_path, source))?;
+            verify_file(directory, &name, &child_path, &file, expected)?;
+            if synchronize {
+                file.sync_all()
+                    .map_err(|source| io_error("sync file", &child_path, source))?;
+            }
+            verify_file(directory, &name, &child_path, &file, expected)?;
+        } else {
+            return Err(unsafe_entry(
+                &child_path,
+                "entry must be a directory or single-link regular file",
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(windows)]
+fn verify_directory_id(
+    parent: &Dir,
+    name: &OsStr,
+    path: &Path,
+    directory: &Dir,
+) -> Result<(), DirectorySyncError> {
+    if crate::windows_file::names_opened(parent, name, directory)
+        .map_err(|source| io_error("reinspect directory", path, source))?
+    {
+        Ok(())
+    } else {
+        Err(unsafe_entry(path, "directory changed while synchronizing"))
+    }
+}
+
+#[cfg(windows)]
+fn is_reparse_point(metadata: &Metadata) -> bool {
+    use cap_std::fs::MetadataExt as _;
+
+    metadata.file_attributes()
+        & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
+        != 0
+}
+
+#[cfg(not(any(unix, windows)))]
 fn walk_open_tree(
     _directory: &Dir,
     path: &Path,
@@ -351,7 +496,7 @@ fn verify_directory(
     Ok(())
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn verify_file(
     parent: &Dir,
     name: &OsStr,
@@ -371,6 +516,12 @@ fn verify_file(
         || current.nlink() != 1
         || snapshot_std(&opened) != expected
         || snapshot(&current) != expected
+    {
+        return Err(unsafe_entry(path, "file changed while synchronizing"));
+    }
+    #[cfg(windows)]
+    if !crate::windows_file::names_opened(parent, name, file)
+        .map_err(|source| io_error("reinspect file", path, source))?
     {
         return Err(unsafe_entry(path, "file changed while synchronizing"));
     }
@@ -408,7 +559,47 @@ fn snapshot_std(metadata: &fs::Metadata) -> Snapshot {
     }
 }
 
-#[cfg(not(unix))]
+/// std exposes no file id on Windows, so the identity fields stay zero and each
+/// identity check compares the volume serial number and file id of two handles.
+/// The attributes stand in for the mode.
+#[cfg(windows)]
+fn snapshot(metadata: &Metadata) -> Snapshot {
+    use cap_std::fs::MetadataExt as _;
+
+    windows_snapshot(
+        metadata.len(),
+        metadata.file_attributes(),
+        metadata.last_write_time(),
+    )
+}
+
+#[cfg(windows)]
+fn snapshot_std(metadata: &fs::Metadata) -> Snapshot {
+    use std::os::windows::fs::MetadataExt as _;
+
+    windows_snapshot(
+        metadata.len(),
+        metadata.file_attributes(),
+        metadata.last_write_time(),
+    )
+}
+
+#[cfg(windows)]
+fn windows_snapshot(length: u64, attributes: u32, written: u64) -> Snapshot {
+    Snapshot {
+        device: 0,
+        inode: 0,
+        length,
+        links: 0,
+        mode: attributes,
+        modified_seconds: written as i64,
+        modified_nanoseconds: 0,
+        changed_seconds: 0,
+        changed_nanoseconds: 0,
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 fn snapshot(metadata: &Metadata) -> Snapshot {
     Snapshot {
         device: 0,
@@ -423,7 +614,7 @@ fn snapshot(metadata: &Metadata) -> Snapshot {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn snapshot_std(metadata: &fs::Metadata) -> Snapshot {
     Snapshot {
         device: 0,

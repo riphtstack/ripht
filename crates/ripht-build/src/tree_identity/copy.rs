@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::io::{self, Read};
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
@@ -59,6 +60,7 @@ pub(crate) fn copy_tree(
     Ok(())
 }
 
+#[cfg(unix)]
 fn copy_file(
     root: &Dir,
     target: &Dir,
@@ -119,4 +121,57 @@ fn copy_file(
         .into_std()
         .set_permissions(fs::Permissions::from_mode(mode))
         .map_err(|error| TreeIdentityError::io("chmod", &entry.path, error))
+}
+
+/// Copies one file. Windows files carry no mode, and the executable flag follows
+/// the name, so the copy has the source's canonical digest without one.
+#[cfg(windows)]
+fn copy_file(
+    root: &Dir,
+    target: &Dir,
+    entry: &TreeEntry,
+    _executable: bool,
+    size: u64,
+) -> Result<(), TreeIdentityError> {
+    use cap_fs_ext::MetadataExt as _;
+
+    let changed = || TreeIdentityError::ChangedDuringRead {
+        path: entry.path.clone(),
+    };
+    let mut read = OpenOptions::new();
+
+    read.read(true).follow(FollowSymlinks::No);
+
+    let mut input = crate::windows_file::retry_while_held(|| root.open_with(&entry.path, &read))
+        .map_err(|error| TreeIdentityError::io("open", &entry.path, error))?;
+    let metadata = input
+        .metadata()
+        .map_err(|error| TreeIdentityError::io("inspect", &entry.path, error))?;
+
+    if !metadata.is_file() || metadata.nlink() != 1 || metadata.len() != size {
+        return Err(changed());
+    }
+
+    let mut write = OpenOptions::new();
+
+    write
+        .write(true)
+        .create_new(true)
+        .follow(FollowSymlinks::No);
+
+    let mut output = target
+        .open_with(&entry.path, &write)
+        .map_err(|error| TreeIdentityError::io("create", &entry.path, error))?;
+    let copied = io::copy(&mut Read::by_ref(&mut input).take(size), &mut output)
+        .map_err(|error| TreeIdentityError::io("copy", &entry.path, error))?;
+    let mut probe = [0_u8; 1];
+    let grown = input
+        .read(&mut probe)
+        .map_err(|error| TreeIdentityError::io("read", &entry.path, error))?;
+
+    if copied != size || grown != 0 {
+        return Err(changed());
+    }
+
+    Ok(())
 }

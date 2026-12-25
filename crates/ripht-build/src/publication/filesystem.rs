@@ -3,6 +3,8 @@
 //! `flock` on a directory is dependable on local filesystems. On network
 //! filesystems its behavior depends on the server and the client, so leases and
 //! collection refuse them.
+//!
+//! Windows refuses a path whose volume `GetDriveTypeW` reports as a remote drive.
 
 use std::fs::File;
 use std::io;
@@ -51,6 +53,18 @@ pub(super) fn network_magic_name(magic: u64) -> Option<&'static str> {
         0x4750_4653 => Some("gpfs"),
         0x0BD0_0BD0 => Some("lustre"),
         _ => None,
+    }
+}
+
+/// The filesystem kind of a drive type `GetDriveTypeW` reports.
+#[cfg(windows)]
+pub(super) fn drive_kind(drive_type: u32) -> FilesystemKind {
+    use windows_sys::Win32::System::WindowsProgramming::DRIVE_REMOTE;
+
+    if drive_type == DRIVE_REMOTE {
+        FilesystemKind::Network("remote drive".to_owned())
+    } else {
+        FilesystemKind::Local
     }
 }
 
@@ -123,7 +137,74 @@ mod platform {
     }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+/// Resolves the handle's final path to its volume, so a `subst` drive of a
+/// local folder classifies as the local volume it names.
+#[cfg(windows)]
+mod platform {
+    use std::fs::File;
+    use std::io;
+    use std::os::windows::io::AsRawHandle;
+
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_NAME_NORMALIZED, GetDriveTypeW, GetFinalPathNameByHandleW, GetVolumePathNameW,
+        VOLUME_NAME_DOS,
+    };
+
+    use super::{FilesystemKind, drive_kind};
+
+    pub(super) fn classify(file: &File) -> io::Result<FilesystemKind> {
+        let path = final_path(file)?;
+        let mut volume = vec![0_u16; path.len() + 1];
+        let capacity = u32::try_from(volume.len()).map_err(io::Error::other)?;
+
+        // SAFETY: `path` is NUL-terminated, and `volume` is writable for
+        // `capacity` UTF-16 units for the whole call.
+        if unsafe { GetVolumePathNameW(path.as_ptr(), volume.as_mut_ptr(), capacity) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+
+        // SAFETY: `GetVolumePathNameW` succeeded, so `volume` holds a
+        // NUL-terminated root path.
+        let drive_type = unsafe { GetDriveTypeW(volume.as_ptr()) };
+
+        Ok(drive_kind(drive_type))
+    }
+
+    /// The NUL-terminated path the handle names, with drive letters resolved.
+    fn final_path(file: &File) -> io::Result<Vec<u16>> {
+        let mut path = vec![0_u16; 512];
+
+        loop {
+            let capacity = u32::try_from(path.len()).map_err(io::Error::other)?;
+
+            // SAFETY: the handle stays open for the call, and `path` is writable
+            // for `capacity` UTF-16 units.
+            let length = unsafe {
+                GetFinalPathNameByHandleW(
+                    file.as_raw_handle(),
+                    path.as_mut_ptr(),
+                    capacity,
+                    FILE_NAME_NORMALIZED | VOLUME_NAME_DOS,
+                )
+            } as usize;
+
+            if length == 0 {
+                return Err(io::Error::last_os_error());
+            }
+
+            if length < path.len() {
+                path.truncate(length + 1);
+
+                return Ok(path);
+            }
+
+            // A buffer that is too small gets the length with the NUL.
+            path.resize(length, 0);
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 mod platform {
     use std::fs::File;
     use std::io;
@@ -177,6 +258,52 @@ mod tests {
         ] {
             assert_eq!(network_magic_name(magic), None, "{magic:#x}");
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_remote_drive_is_refused_and_every_other_drive_type_is_local() {
+        use windows_sys::Win32::System::WindowsProgramming::{
+            DRIVE_CDROM, DRIVE_FIXED, DRIVE_NO_ROOT_DIR, DRIVE_RAMDISK, DRIVE_REMOTE,
+            DRIVE_REMOVABLE, DRIVE_UNKNOWN,
+        };
+
+        assert_eq!(
+            drive_kind(DRIVE_REMOTE),
+            FilesystemKind::Network("remote drive".to_owned())
+        );
+
+        for drive_type in [
+            DRIVE_UNKNOWN,
+            DRIVE_NO_ROOT_DIR,
+            DRIVE_REMOVABLE,
+            DRIVE_FIXED,
+            DRIVE_CDROM,
+            DRIVE_RAMDISK,
+        ] {
+            assert_eq!(
+                drive_kind(drive_type),
+                FilesystemKind::Local,
+                "{drive_type}"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_temporary_directory_on_a_fixed_drive_is_local() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+
+        let directory = tempfile::tempdir().unwrap();
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(directory.path())
+            .unwrap();
+
+        assert_eq!(classify(&file).unwrap(), FilesystemKind::Local);
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]

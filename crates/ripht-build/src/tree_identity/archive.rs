@@ -5,7 +5,10 @@ use std::borrow::Cow;
 use std::io::{self, Read, Write};
 
 use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
+#[cfg(unix)]
 use cap_std::fs::{Dir, MetadataExt, OpenOptions};
+#[cfg(windows)]
+use cap_std::fs::{Dir, OpenOptions};
 use sha2::{Digest, Sha256};
 
 use super::digest::TreeHasher;
@@ -230,6 +233,7 @@ fn write_header<W: Write>(
         .map_err(TreeIdentityError::ArchiveWrite)
 }
 
+#[cfg(unix)]
 fn stream_file<W: Write>(
     root: &Dir,
     entry: &TreeEntry,
@@ -257,6 +261,80 @@ fn stream_file<W: Write>(
         || metadata.len() != size
         || (metadata.mode() & EXECUTE_BITS != 0) != executable
     {
+        return Err(changed());
+    }
+
+    let mut remaining = size;
+
+    while remaining > 0 {
+        let chunk_len = buffer
+            .len()
+            .min(usize::try_from(remaining).unwrap_or(usize::MAX));
+        let chunk = &mut buffer[..chunk_len];
+
+        file.read_exact(chunk).map_err(|source| {
+            if source.kind() == io::ErrorKind::UnexpectedEof {
+                changed()
+            } else {
+                TreeIdentityError::io("read", &entry.path, source)
+            }
+        })?;
+        hasher.content(chunk);
+
+        if let Some(tar) = tar.as_deref_mut() {
+            tar.write_all(chunk)
+                .map_err(TreeIdentityError::ArchiveWrite)?;
+        }
+
+        remaining -= chunk_len as u64;
+    }
+
+    let mut probe = [0_u8; 1];
+    let grown = file
+        .read(&mut probe)
+        .map_err(|source| TreeIdentityError::io("read", &entry.path, source))?;
+
+    if grown != 0 {
+        return Err(changed());
+    }
+
+    if let Some(tar) = tar {
+        let padding = (BLOCK_BYTES - (size % BLOCK_BYTES as u64) as usize) % BLOCK_BYTES;
+
+        tar.write_all(&ZERO_BLOCKS[..padding])
+            .map_err(TreeIdentityError::ArchiveWrite)?;
+    }
+
+    Ok(())
+}
+
+/// Streams one file as the Unix version does. Its executable flag comes from
+/// its name, so only the type, link count, and size are rechecked.
+#[cfg(windows)]
+fn stream_file<W: Write>(
+    root: &Dir,
+    entry: &TreeEntry,
+    (_, size): (bool, u64),
+    hasher: &mut TreeHasher,
+    mut tar: Option<&mut DigestWriter<W>>,
+    buffer: &mut [u8],
+) -> Result<(), TreeIdentityError> {
+    use cap_fs_ext::MetadataExt as _;
+
+    let changed = || TreeIdentityError::ChangedDuringRead {
+        path: entry.path.clone(),
+    };
+    let mut options = OpenOptions::new();
+
+    options.read(true).follow(FollowSymlinks::No);
+
+    let mut file = crate::windows_file::retry_while_held(|| root.open_with(&entry.path, &options))
+        .map_err(|source| TreeIdentityError::io("open", &entry.path, source))?;
+    let metadata = file
+        .metadata()
+        .map_err(|source| TreeIdentityError::io("inspect", &entry.path, source))?;
+
+    if !metadata.is_file() || metadata.nlink() != 1 || metadata.len() != size {
         return Err(changed());
     }
 

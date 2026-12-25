@@ -10,6 +10,9 @@
 //!   generations/.retired-<id>-<n>/   generation being collected
 //!   staging/  transactions/  .publication.lock
 //! ```
+//!
+//! Windows keeps the same layout without `current`: the default is the
+//! registered name `selection.toml` records.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -21,7 +24,7 @@ use thiserror::Error;
 
 pub use ripht_runtime_manifest::{BuildName, BuildNameError, BuildSelection};
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use crate::tree_identity::{TreeIdentityError, TreeLimits};
 #[cfg(unix)]
 use crate::{BuildAssembly, RuntimeBuildError};
@@ -34,13 +37,15 @@ use super::{
 use super::{
     RUNTIME_TREE_DEPTH_LIMIT, RUNTIME_TREE_ENTRY_LIMIT, gc, lease, named, publishing, reader,
 };
+#[cfg(windows)]
+use super::{RUNTIME_TREE_DEPTH_LIMIT, RUNTIME_TREE_ENTRY_LIMIT, named, publishing, reader};
 
 /// Bounds for the tree digest that names a generation.
 ///
 /// The entry and depth bounds match the publisher's own tree limits. A runtime
 /// tree holds a few thousand small files and a few archives of tens of
 /// megabytes.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(super) const IDENTITY_LIMITS: TreeLimits = TreeLimits {
     max_entries: RUNTIME_TREE_ENTRY_LIMIT,
     max_depth: RUNTIME_TREE_DEPTH_LIMIT + 1,
@@ -515,7 +520,7 @@ pub enum BuildStoreError<E> {
     },
 
     /// A tree could not be scanned or hashed.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[error("runtime tree identity failed for {path}: {source}")]
     Identity {
         /// The tree that was being hashed.
@@ -680,7 +685,7 @@ impl<E> BuildStoreError<E> {
         match self {
             Self::Storage(error) => error.code(),
             Self::Validation { .. } => "runtime_invalid",
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             Self::Identity { .. } => "runtime_tree_invalid",
             Self::Digest(_) => "runtime_tree_invalid",
             Self::Selector(_) => "selector_invalid",
@@ -730,6 +735,18 @@ impl<E> BuildStoreError<E> {
 /// [`RuntimeVerification::Full`] report the disagreement as
 /// [`BuildVerification::IdentityMismatch`], and
 /// [`BuildStore::select`] refuses such a generation.
+///
+/// # Windows
+///
+/// Windows has no mode bits, so its rules differ. A frozen generation is one
+/// whose every file carries `FILE_ATTRIBUTE_READONLY`; directories carry no
+/// frozen state. The digest counts a regular file as executable when its name
+/// ends in `.exe` in any ASCII case. A Windows id is therefore never compared
+/// with a Unix id. There is no `current` link, so [`BuildStore::select`] and an
+/// activating [`BuildStore::install`] return
+/// [`RuntimePublicationStoreError::UnsupportedPlatform`]; the default is set
+/// through [`BuildStore::select_named`]. Leases and collection are not
+/// supported on Windows.
 ///
 /// # Reading
 ///
@@ -839,12 +856,12 @@ where
         &self,
         verification: RuntimeVerification,
     ) -> Result<BuildStoreListing, BuildStoreError<E>> {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             reader::list(&self.root, &self.validator, verification)
         }
 
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = verification;
 
@@ -858,12 +875,12 @@ where
         selector: &BuildSelector,
         verification: RuntimeVerification,
     ) -> Result<BuildEntry, BuildStoreError<E>> {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             reader::show(&self.root, &self.validator, selector, verification)
         }
 
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = (selector, verification);
 
@@ -892,7 +909,15 @@ where
             publishing::install(&self.root, &self.validator, source, activation)
         }
 
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            match activation {
+                Some(_) => Err(unsupported()),
+                None => publishing::install(&self.root, &self.validator, source, None),
+            }
+        }
+
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = (source, activation);
 
@@ -903,7 +928,7 @@ where
     /// Installs a generation and records an unused name under one store lock.
     ///
     /// The existing selection is retained until the caller selects the build.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub fn install_named(
         &self,
         source: &Path,
@@ -979,11 +1004,11 @@ where
 
     /// Lists the build names and their generation ids without changing the store.
     pub fn named_builds(&self) -> Result<BTreeMap<BuildName, BuildId>, BuildStoreError<E>> {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             named::list(&self.root)
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             Err(unsupported())
         }
@@ -995,11 +1020,11 @@ where
         name: &BuildName,
         generation: &BuildId,
     ) -> Result<(), BuildStoreError<E>> {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             named::register(&self.root, name, generation)
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = (name, generation);
             Err(unsupported())
@@ -1016,11 +1041,11 @@ where
         expected: &BuildId,
         replacement: &BuildId,
     ) -> Result<bool, BuildStoreError<E>> {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             named::replace(&self.root, name, expected, replacement)
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = (name, expected, replacement);
             Err(unsupported())
@@ -1042,11 +1067,11 @@ where
 
     /// Reads the default PHP build without changing the store.
     pub fn default_build(&self) -> Result<Option<BuildSelection>, BuildStoreError<E>> {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             named::default_build(&self.root)
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             Err(unsupported())
         }
@@ -1058,11 +1083,11 @@ where
         name: &BuildName,
         expected: &BuildId,
     ) -> Result<BuildSelection, BuildStoreError<E>> {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             named::select(&self.root, name, expected, false).map(|(selection, _)| selection)
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = (name, expected);
             Err(unsupported())
@@ -1075,11 +1100,11 @@ where
         name: &BuildName,
         expected: &BuildId,
     ) -> Result<bool, BuildStoreError<E>> {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             named::select(&self.root, name, expected, true).map(|(_, changed)| changed)
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = (name, expected);
             Err(unsupported())

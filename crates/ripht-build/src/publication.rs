@@ -10,32 +10,45 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::Duration;
 
+#[cfg(windows)]
+use cap_fs_ext::MetadataExt as _;
+#[cfg_attr(
+    windows,
+    allow(unused_imports, reason = "only the Unix directory open uses `DirExt`")
+)]
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::ambient_authority;
 #[cfg(unix)]
 use cap_std::fs::MetadataExt as CapMetadataExt;
 #[cfg(unix)]
 use cap_std::fs::OpenOptionsExt as _;
+#[cfg(windows)]
+use cap_std::fs::OpenOptionsExt as _;
 use cap_std::fs::{Dir, Metadata as CapMetadata, OpenOptions as CapOpenOptions};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+#[cfg(windows)]
+use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
 
 pub use ripht_runtime_manifest::{BuildId, BuildIdError};
 use ripht_runtime_manifest::{LicenseManifestError, RuntimeLicenseManifest};
 
 use crate::{RuntimeBuildLock, RuntimeBuildLockError, directory_sync};
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod filesystem;
 #[cfg(unix)]
 mod gc;
 #[cfg(unix)]
 mod lease;
-#[cfg(unix)]
+#[cfg(windows)]
+#[path = "publication/windows_lease.rs"]
+mod lease;
+#[cfg(any(unix, windows))]
 mod named;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod publishing;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod reader;
 mod store;
 #[cfg(all(test, unix))]
@@ -369,6 +382,13 @@ impl BuildPublicationStore {
             return Err(unsafe_path(&root, "store root changed while resolving"));
         }
 
+        #[cfg(windows)]
+        if !crate::windows_file::path_names_opened(&root, &directory)
+            .map_err(|source| io_error("inspect store root", &root, source))?
+        {
+            return Err(unsafe_path(&root, "store root changed while resolving"));
+        }
+
         Ok(Self { directory, root })
     }
 
@@ -491,7 +511,7 @@ enum LockWait {
 
 #[derive(Clone, Copy)]
 enum PublicationAccess {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     Read,
     Write,
 }
@@ -504,7 +524,7 @@ fn lock_publication(
 ) -> Result<(File, FileSnapshot), RuntimePublicationStoreError> {
     let path = root.join(LOCK_FILE);
     let (lock, original, created) = match access {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         PublicationAccess::Read => {
             let (file, identity) =
                 open_verified_file(directory, LOCK_FILE.as_ref(), &path, "publication lock")?;
@@ -562,7 +582,7 @@ fn acquire_publication_lock(
 
     for attempt in 0..attempts {
         let result = match access {
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             PublicationAccess::Read => lock.try_lock_shared(),
             PublicationAccess::Write => lock.try_lock(),
         };
@@ -1277,6 +1297,16 @@ where
             ));
         }
 
+        #[cfg(windows)]
+        if !crate::windows_file::path_names_opened(&self.root, &self.directory)
+            .map_err(|source| io_error("inspect publication root", &self.root, source))?
+        {
+            return Err(unsafe_path(
+                &self.root,
+                "publication root changed while in use",
+            ));
+        }
+
         Ok(())
     }
 
@@ -1809,7 +1839,47 @@ fn cap_snapshot(metadata: &CapMetadata) -> FileSnapshot {
     }
 }
 
-#[cfg(not(unix))]
+/// std exposes no file id on Windows, so the identity fields stay zero and each
+/// identity check compares the volume serial number and file id of two handles.
+/// The attributes stand in for the mode.
+#[cfg(windows)]
+fn std_snapshot(metadata: &fs::Metadata) -> FileSnapshot {
+    use std::os::windows::fs::MetadataExt as _;
+
+    windows_snapshot(
+        metadata.len(),
+        metadata.file_attributes(),
+        metadata.last_write_time(),
+    )
+}
+
+#[cfg(windows)]
+fn cap_snapshot(metadata: &CapMetadata) -> FileSnapshot {
+    use cap_std::fs::MetadataExt as _;
+
+    windows_snapshot(
+        metadata.len(),
+        metadata.file_attributes(),
+        metadata.last_write_time(),
+    )
+}
+
+#[cfg(windows)]
+fn windows_snapshot(length: u64, attributes: u32, written: u64) -> FileSnapshot {
+    FileSnapshot {
+        device: 0,
+        inode: 0,
+        length,
+        links: 0,
+        mode: attributes,
+        modified_seconds: written as i64,
+        modified_nanoseconds: 0,
+        changed_seconds: 0,
+        changed_nanoseconds: 0,
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 fn std_snapshot(metadata: &fs::Metadata) -> FileSnapshot {
     FileSnapshot {
         device: 0,
@@ -1824,7 +1894,7 @@ fn std_snapshot(metadata: &fs::Metadata) -> FileSnapshot {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn cap_snapshot(metadata: &CapMetadata) -> FileSnapshot {
     FileSnapshot {
         device: 0,
@@ -1867,9 +1937,17 @@ fn open_ambient_directory(path: &Path) -> Result<Dir, RuntimePublicationStoreErr
         return Err(unsafe_path(path, "directory changed while opening"));
     }
 
+    #[cfg(windows)]
+    if !crate::windows_file::path_names_opened(path, &directory)
+        .map_err(|source| io_error("inspect directory", path, source))?
+    {
+        return Err(unsafe_path(path, "directory changed while opening"));
+    }
+
     Ok(directory)
 }
 
+#[cfg(not(windows))]
 fn open_child_directory(
     parent: &Dir,
     name: &OsStr,
@@ -1885,6 +1963,38 @@ fn open_child_directory(
 
     let directory = parent
         .open_dir_nofollow(name)
+        .map_err(|source| io_error("open directory", path, source))?;
+    verify_opened_directory(parent, name, path, &directory, "directory")?;
+
+    Ok(directory)
+}
+
+/// Opens a child directory as the Unix version does, sharing delete access.
+///
+/// cap-std opens a directory without `FILE_SHARE_DELETE`, which would refuse the
+/// rename of a stage and the removal of a transaction while the store holds it.
+#[cfg(windows)]
+fn open_child_directory(
+    parent: &Dir,
+    name: &OsStr,
+    path: &Path,
+) -> Result<Dir, RuntimePublicationStoreError> {
+    let before = parent
+        .symlink_metadata(name)
+        .map_err(|source| io_error("inspect directory", path, source))?;
+
+    if before.file_type().is_symlink() || !before.is_dir() {
+        return Err(unsafe_path(path, "directory must not be a symbolic link"));
+    }
+
+    let mut options = CapOpenOptions::new();
+    options
+        .read(true)
+        .follow(FollowSymlinks::No)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
+    let directory = parent
+        .open_with(name, &options)
+        .map(|file| Dir::from_std_file(file.into_std()))
         .map_err(|source| io_error("open directory", path, source))?;
     verify_opened_directory(parent, name, path, &directory, "directory")?;
 
@@ -1908,6 +2018,13 @@ fn verify_opened_directory(
     if current.file_type().is_symlink()
         || !current.is_dir()
         || !same_identity(&cap_snapshot(&opened), &cap_snapshot(&current))
+    {
+        return Err(unsafe_path(path, format!("{label} changed while opening")));
+    }
+
+    #[cfg(windows)]
+    if !crate::windows_file::names_opened(parent, name, directory)
+        .map_err(|source| io_error("inspect directory", path, source))?
     {
         return Err(unsafe_path(path, format!("{label} changed while opening")));
     }
@@ -1942,6 +2059,16 @@ fn verify_directory_snapshot(
         || !current.is_dir()
         || opened != expected
         || cap_snapshot(&current) != expected
+    {
+        return Err(unsafe_path(
+            path,
+            format!("{label} changed during validation"),
+        ));
+    }
+
+    #[cfg(windows)]
+    if !crate::windows_file::names_opened(parent, name, directory)
+        .map_err(|source| io_error("reinspect directory", path, source))?
     {
         return Err(unsafe_path(
             path,
@@ -1986,7 +2113,37 @@ fn open_verified_file(
     Ok((file, identity))
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn open_verified_file(
+    directory: &Dir,
+    name: &OsStr,
+    path: &Path,
+    label: &str,
+) -> Result<(File, FileSnapshot), RuntimePublicationStoreError> {
+    let before = directory
+        .symlink_metadata(name)
+        .map_err(|source| io_error("inspect file", path, source))?;
+
+    if before.file_type().is_symlink() || !before.is_file() || before.nlink() != 1 {
+        return Err(unsafe_path(
+            path,
+            format!("{label} must be one non-symlink regular file"),
+        ));
+    }
+
+    let mut options = CapOpenOptions::new();
+    options.read(true).follow(FollowSymlinks::No);
+    let file = crate::windows_file::retry_while_held(|| directory.open_with(name, &options))
+        .map(cap_std::fs::File::into_std)
+        .map_err(|source| io_error("open file", path, source))?;
+    let identity = cap_snapshot(&before);
+
+    verify_opened_file(directory, name, path, &file, &identity, label)?;
+
+    Ok((file, identity))
+}
+
+#[cfg(not(any(unix, windows)))]
 fn open_verified_file(
     _directory: &Dir,
     _name: &OsStr,
@@ -2013,7 +2170,7 @@ fn verify_new_file(
     Ok(identity)
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn verify_opened_file(
     directory: &Dir,
     name: &OsStr,
@@ -2039,10 +2196,17 @@ fn verify_opened_file(
         return Err(unsafe_path(path, format!("{label} changed while open")));
     }
 
+    #[cfg(windows)]
+    if !crate::windows_file::names_opened(directory, name, file)
+        .map_err(|source| io_error("inspect file", path, source))?
+    {
+        return Err(unsafe_path(path, format!("{label} changed while open")));
+    }
+
     Ok(())
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn verify_opened_file(
     _directory: &Dir,
     _name: &OsStr,
@@ -2097,7 +2261,7 @@ struct DirectoryObservation {
     relative: PathBuf,
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn validate_bound_runtime_tree(
     root: &Dir,
     path: &Path,
@@ -2207,6 +2371,22 @@ fn validate_bound_runtime_tree(
                     ));
                 }
 
+                #[cfg(windows)]
+                if require_read_only
+                    && !file
+                        .metadata()
+                        .map_err(|source| {
+                            io_error("inspect runtime tree file", &entry_path, source)
+                        })?
+                        .permissions()
+                        .readonly()
+                {
+                    return Err(unsafe_path(
+                        &entry_path,
+                        "runtime generation must be read-only",
+                    ));
+                }
+
                 verify_opened_file(
                     &directory,
                     &name,
@@ -2244,7 +2424,7 @@ fn validate_bound_runtime_tree(
     Ok(())
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn validate_bound_runtime_tree(
     _root: &Dir,
     _path: &Path,
@@ -2292,7 +2472,7 @@ fn validate_tree_shape(path: &Path) -> Result<(), RuntimePublicationStoreError> 
     })
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn freeze_child_tree(
     parent: &Dir,
     name: &OsStr,
@@ -2402,7 +2582,117 @@ fn freeze_directory(
         .map_err(|source| io_error("sync runtime tree directory", path, source))
 }
 
-#[cfg(not(unix))]
+/// Freezes every file under `directory` by setting `FILE_ATTRIBUTE_READONLY`.
+/// Windows directories carry no frozen state.
+#[cfg(windows)]
+fn freeze_directory(
+    directory: &Dir,
+    path: &Path,
+    depth: usize,
+    entry_count: &mut usize,
+) -> Result<(), RuntimePublicationStoreError> {
+    let names = read_directory_names(directory, path)?;
+
+    for name in names {
+        let entry_path = path.join(&name);
+        *entry_count = entry_count
+            .checked_add(1)
+            .ok_or_else(|| unsafe_path(path, "runtime tree entry count overflowed"))?;
+
+        if *entry_count > RUNTIME_TREE_ENTRY_LIMIT {
+            return Err(unsafe_path(
+                path,
+                format!("runtime tree exceeds the {RUNTIME_TREE_ENTRY_LIMIT} entry limit"),
+            ));
+        }
+
+        let metadata = directory
+            .symlink_metadata(&name)
+            .map_err(|source| io_error("inspect runtime tree entry", &entry_path, source))?;
+
+        if metadata.file_type().is_symlink() {
+            return Err(unsafe_path(
+                &entry_path,
+                "runtime tree must not contain symbolic links",
+            ));
+        }
+
+        if metadata.is_dir() {
+            let child_depth = depth + 1;
+
+            if child_depth > RUNTIME_TREE_DEPTH_LIMIT {
+                return Err(unsafe_path(
+                    &entry_path,
+                    format!(
+                        "runtime tree exceeds the {RUNTIME_TREE_DEPTH_LIMIT} directory depth limit"
+                    ),
+                ));
+            }
+
+            let child = open_child_directory(directory, &name, &entry_path)?;
+            freeze_directory(&child, &entry_path, child_depth, entry_count)?;
+        } else if metadata.is_file() && metadata.nlink() == 1 {
+            if metadata.permissions().readonly() {
+                continue;
+            }
+
+            let mut options = CapOpenOptions::new();
+            options.read(true).write(true).follow(FollowSymlinks::No);
+            let file =
+                crate::windows_file::retry_while_held(|| directory.open_with(&name, &options))
+                    .map(cap_std::fs::File::into_std)
+                    .map_err(|source| io_error("open runtime tree file", &entry_path, source))?;
+            let opened = file
+                .metadata()
+                .map_err(|source| io_error("inspect runtime tree file", &entry_path, source))?;
+
+            if !crate::windows_file::names_opened(directory, &name, &file)
+                .map_err(|source| io_error("inspect runtime tree file", &entry_path, source))?
+            {
+                return Err(unsafe_path(
+                    &entry_path,
+                    "runtime tree file changed while freezing",
+                ));
+            }
+
+            let mut permissions = opened.permissions();
+            permissions.set_readonly(true);
+            file.set_permissions(permissions)
+                .map_err(|source| io_error("freeze runtime tree file", &entry_path, source))?;
+            file.sync_all()
+                .map_err(|source| io_error("sync runtime tree file", &entry_path, source))?;
+
+            let frozen = file.metadata().map_err(|source| {
+                io_error("inspect frozen runtime tree file", &entry_path, source)
+            })?;
+
+            if !frozen.permissions().readonly() {
+                return Err(unsafe_path(
+                    &entry_path,
+                    "runtime tree file changed while freezing",
+                ));
+            }
+
+            verify_opened_file(
+                directory,
+                &name,
+                &entry_path,
+                &file,
+                &std_snapshot(&frozen),
+                "runtime tree file",
+            )?;
+        } else {
+            return Err(unsafe_path(
+                &entry_path,
+                "runtime tree entries must be single-link regular files or directories",
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
 fn freeze_child_tree(
     _parent: &Dir,
     _name: &OsStr,
@@ -2411,7 +2701,7 @@ fn freeze_child_tree(
     Err(RuntimePublicationStoreError::UnsupportedPlatform)
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn validate_tree_frozen(path: &Path) -> Result<(), RuntimePublicationStoreError> {
     let directory = open_ambient_directory(path)?;
     validate_bound_runtime_tree(&directory, path, true)?;
@@ -2426,7 +2716,7 @@ fn validate_tree_frozen(path: &Path) -> Result<(), RuntimePublicationStoreError>
     })
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn validate_tree_frozen(_path: &Path) -> Result<(), RuntimePublicationStoreError> {
     Err(RuntimePublicationStoreError::UnsupportedPlatform)
 }
@@ -2445,7 +2735,7 @@ fn sync_tree(path: &Path) -> Result<(), RuntimePublicationStoreError> {
     })
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn open_lock_file(
     root: &Path,
     directory: &Dir,
@@ -2493,7 +2783,7 @@ fn open_lock_file(
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn open_lock_file(
     _root: &Path,
     _directory: &Dir,
@@ -2501,6 +2791,13 @@ fn open_lock_file(
     Err(RuntimePublicationStoreError::UnsupportedPlatform)
 }
 
+/// Windows has no directory sync.
+#[cfg(windows)]
+fn sync_cap_directory(_directory: &Dir, _path: &Path) -> Result<(), RuntimePublicationStoreError> {
+    Ok(())
+}
+
+#[cfg(not(windows))]
 fn sync_cap_directory(directory: &Dir, path: &Path) -> Result<(), RuntimePublicationStoreError> {
     directory_sync::readable_directory(directory)
         .and_then(|directory| directory.sync_all())

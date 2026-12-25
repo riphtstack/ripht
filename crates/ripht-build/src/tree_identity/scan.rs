@@ -3,13 +3,24 @@
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt as StdMetadataExt;
 use std::path::Path;
 
+#[cfg(windows)]
+use super::error::PathRefusal;
 use cap_fs_ext::DirExt;
 use cap_std::ambient_authority;
+#[cfg(windows)]
+use cap_std::fs::{Dir, FileType};
+#[cfg(unix)]
 use cap_std::fs::{Dir, FileType, FileTypeExt, MetadataExt};
+#[cfg(windows)]
+use std::os::windows::fs::MetadataExt as _;
+#[cfg(windows)]
+use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
 use super::error::{TreeIdentityError, UnsupportedKind};
 use super::path::{EntryKind, PathRegistry, TreeEntry, validate_component};
@@ -19,6 +30,7 @@ use super::{Budget, TreeLimits};
 pub(super) const EXECUTE_BITS: u32 = 0o111;
 
 /// Opens `path` as a plain directory, refusing a symlink or a swapped inode.
+#[cfg(unix)]
 pub(super) fn open_directory(path: &Path) -> Result<Dir, TreeIdentityError> {
     let before = fs::symlink_metadata(path)
         .map_err(|source| TreeIdentityError::io("inspect", path, source))?;
@@ -45,7 +57,46 @@ pub(super) fn open_directory(path: &Path) -> Result<Dir, TreeIdentityError> {
     Ok(directory)
 }
 
+/// Opens `path` as a plain directory, refusing a link, a reparse point, or a
+/// directory swapped while it was opened.
+#[cfg(windows)]
+pub(super) fn open_directory(path: &Path) -> Result<Dir, TreeIdentityError> {
+    let before = fs::symlink_metadata(path)
+        .map_err(|source| TreeIdentityError::io("inspect", path, source))?;
+
+    if !before.is_dir() || is_reparse_point(before.file_attributes()) {
+        return Err(TreeIdentityError::UnsafeRoot {
+            path: path.to_path_buf(),
+        });
+    }
+
+    let directory = Dir::open_ambient_dir(path, ambient_authority())
+        .map_err(|source| TreeIdentityError::io("open", path, source))?;
+
+    if !crate::windows_file::path_names_opened(path, &directory)
+        .map_err(|source| TreeIdentityError::io("inspect", path, source))?
+    {
+        return Err(TreeIdentityError::UnsafeRoot {
+            path: path.to_path_buf(),
+        });
+    }
+
+    Ok(directory)
+}
+
+#[cfg(windows)]
+fn is_reparse_point(attributes: u32) -> bool {
+    attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+/// Whether Windows treats the file at `path` as executable.
+#[cfg(windows)]
+fn is_windows_executable(path: &str) -> bool {
+    path.len() >= 4 && path.as_bytes()[path.len() - 4..].eq_ignore_ascii_case(b".exe")
+}
+
 /// Classifies a file type that is neither a regular file nor a directory.
+#[cfg(unix)]
 pub(super) fn unsupported_kind(file_type: &FileType) -> UnsupportedKind {
     if file_type.is_symlink() {
         UnsupportedKind::Symlink
@@ -62,10 +113,21 @@ pub(super) fn unsupported_kind(file_type: &FileType) -> UnsupportedKind {
     }
 }
 
+/// Classifies a file type that is neither a regular file nor a directory.
+#[cfg(windows)]
+pub(super) fn unsupported_kind(file_type: &FileType) -> UnsupportedKind {
+    if file_type.is_symlink() {
+        UnsupportedKind::Symlink
+    } else {
+        UnsupportedKind::Unknown
+    }
+}
+
 /// Lists every entry under `root` in ascending path order.
 ///
 /// Accepts only directories and regular files with a single link, and
 /// enforces `limits`. The root itself is not an entry.
+#[cfg(unix)]
 pub(super) fn scan_tree(
     root: &Dir,
     limits: &TreeLimits,
@@ -117,6 +179,72 @@ pub(super) fn scan_tree(
     Ok(registry.into_sorted())
 }
 
+/// Lists every entry under `root` in ascending path order.
+///
+/// Accepts only directories and regular files with a single link and no
+/// reparse point, and enforces `limits`. A file is executable when its name
+/// ends in `.exe`. The root itself is not an entry.
+#[cfg(windows)]
+pub(super) fn scan_tree(
+    root: &Dir,
+    limits: &TreeLimits,
+) -> Result<Vec<TreeEntry>, TreeIdentityError> {
+    use cap_fs_ext::MetadataExt as _;
+    use cap_std::fs::MetadataExt as _;
+
+    let mut registry = PathRegistry::new();
+    let mut budget = Budget::new(limits);
+    let mut pending = vec![String::new()];
+
+    while let Some(directory_path) = pending.pop() {
+        let directory = open_scanned_directory(root, &directory_path)?;
+
+        for name in sorted_names(&directory, &directory_path)? {
+            let path = child_path(&directory_path, &name)?;
+            let metadata = directory
+                .symlink_metadata(&name)
+                .map_err(|source| TreeIdentityError::io("inspect", &path, source))?;
+            let file_type = metadata.file_type();
+
+            if is_reparse_point(metadata.file_attributes()) {
+                return Err(TreeIdentityError::UnsupportedEntry {
+                    path,
+                    kind: unsupported_kind(&file_type),
+                });
+            } else if file_type.is_dir() {
+                budget.admit(&path, None)?;
+                registry.register(TreeEntry {
+                    path: path.clone(),
+                    kind: EntryKind::Directory,
+                })?;
+                pending.push(path);
+            } else if file_type.is_file() && metadata.nlink() == 1 {
+                budget.admit(&path, Some(metadata.len()))?;
+                let executable = is_windows_executable(&path);
+                registry.register(TreeEntry {
+                    path,
+                    kind: EntryKind::File {
+                        executable,
+                        size: metadata.len(),
+                    },
+                })?;
+            } else if file_type.is_file() {
+                return Err(TreeIdentityError::UnsupportedEntry {
+                    path,
+                    kind: UnsupportedKind::HardLink,
+                });
+            } else {
+                return Err(TreeIdentityError::UnsupportedEntry {
+                    path,
+                    kind: unsupported_kind(&file_type),
+                });
+            }
+        }
+    }
+
+    Ok(registry.into_sorted())
+}
+
 fn open_scanned_directory(root: &Dir, path: &str) -> Result<Dir, TreeIdentityError> {
     let opened = if path.is_empty() {
         root.try_clone()
@@ -142,8 +270,30 @@ fn sorted_names(directory: &Dir, path: &str) -> Result<Vec<OsString>, TreeIdenti
     Ok(names)
 }
 
+#[cfg(unix)]
 fn child_path(parent: &str, name: &OsStr) -> Result<String, TreeIdentityError> {
     match validate_component(name.as_bytes()) {
+        Ok(component) if parent.is_empty() => Ok(component.to_owned()),
+        Ok(component) => Ok(format!("{parent}/{component}")),
+        Err(reason) => Err(TreeIdentityError::InvalidPath {
+            path: if parent.is_empty() {
+                name.to_string_lossy().into_owned()
+            } else {
+                format!("{parent}/{}", name.to_string_lossy())
+            },
+            reason,
+        }),
+    }
+}
+
+#[cfg(windows)]
+fn child_path(parent: &str, name: &OsStr) -> Result<String, TreeIdentityError> {
+    let validated = match name.to_str() {
+        Some(text) => validate_component(text.as_bytes()),
+        None => Err(PathRefusal::NonUtf8),
+    };
+
+    match validated {
         Ok(component) if parent.is_empty() => Ok(component.to_owned()),
         Ok(component) => Ok(format!("{parent}/{component}")),
         Err(reason) => Err(TreeIdentityError::InvalidPath {

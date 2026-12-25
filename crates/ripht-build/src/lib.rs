@@ -50,8 +50,18 @@ mod spc_prefix;
 mod spc_source;
 #[cfg(unix)]
 mod spc_stage;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
+#[cfg_attr(
+    windows,
+    allow(
+        dead_code,
+        unused_imports,
+        reason = "Windows uses the digest and the copy, not the archives"
+    )
+)]
 mod tree_identity;
+#[cfg(windows)]
+mod windows_file;
 
 pub use application_bundle::{
     APPLICATION_BUNDLE_SCHEMA, APPLICATION_MANIFEST_MEMBER, ApplicationBundle,
@@ -131,7 +141,7 @@ pub use spc_source::{StaticPhpCliSource, StaticPhpCliSourceError, static_php_cli
 pub use spc_stage::{
     StagedStaticPhpCliPrefix, StaticPhpCliStageError, stage_static_php_cli_prefix,
 };
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub use tree_identity::{
     PathRefusal, TreeIdentityError, TreeLimit, UnarchivableReason, UnsupportedKind,
 };

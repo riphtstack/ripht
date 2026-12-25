@@ -481,6 +481,7 @@ impl<'a> RecordWriter<'a> {
     }
 }
 
+#[cfg(unix)]
 #[cfg(test)]
 mod tests {
     use std::io::{BufRead, BufReader};
