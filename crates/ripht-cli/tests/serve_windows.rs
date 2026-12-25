@@ -214,6 +214,28 @@ fn setup_beside_a_ripht_use_store_serves_its_own_build() {
 }
 
 #[test]
+fn a_project_pin_from_ripht_use_serves_the_setup_build() {
+    let release = Release::new();
+    let generation = release.setup()["data"]["generation"].clone();
+    let branch = PHP_VERSION.rsplit_once('.').unwrap().0;
+
+    for pin in [PHP_VERSION, branch] {
+        fs::write(
+            release.app().join("ripht.toml"),
+            format!("[php]\nbuild = \"{pin}\"\n"),
+        )
+        .unwrap();
+        let doctor = json_report(&release.ripht(&["doctor", "--json"]), "doctor", true);
+
+        assert_eq!(
+            doctor["data"]["builds"]["serve"]["generation"], generation,
+            "{pin}"
+        );
+        assert_eq!(doctor["data"]["application_probe"]["status"], 200, "{pin}");
+    }
+}
+
+#[test]
 fn ripht_use_opens_its_store_after_setup() {
     let release = Release::new();
     let generation = release.setup()["data"]["generation"].clone();
