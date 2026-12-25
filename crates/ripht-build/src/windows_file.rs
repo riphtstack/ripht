@@ -1,4 +1,5 @@
-//! Windows file identity, and the retry around a file another program holds.
+//! Windows file identity and snapshots, and the retry around a file another
+//! program holds.
 
 use std::fs;
 use std::io;
@@ -9,8 +10,8 @@ use std::path::Path;
 use std::thread;
 use std::time::Duration;
 
-use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
-use cap_std::fs::{Dir, OpenOptions, OpenOptionsExt as _};
+use cap_fs_ext::{FollowSymlinks, MetadataExt as _, OpenOptionsFollowExt};
+use cap_std::fs::{Dir, Metadata, MetadataExt as _, OpenOptions, OpenOptionsExt as _};
 use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION};
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FileIdInfo,
@@ -29,6 +30,60 @@ const IDENTITY_FLAGS: u32 = FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_
 /// apart cover ten times the longest hold.
 const HELD_ATTEMPTS: u32 = 50;
 const HELD_BACKOFF: Duration = Duration::from_millis(100);
+
+/// What one file's metadata records at a moment: its volume serial number and
+/// file index, which stand for a device and an inode, its size, link count,
+/// attributes and last write time.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct FileSnapshot {
+    pub(crate) device: u64,
+    pub(crate) inode: u64,
+    pub(crate) length: u64,
+    links: u64,
+    attributes: u32,
+    last_write: u64,
+}
+
+/// The snapshot of `metadata`, which must have been read through an open handle.
+pub(crate) fn snapshot(metadata: &Metadata) -> FileSnapshot {
+    FileSnapshot {
+        device: metadata.dev(),
+        inode: metadata.ino(),
+        length: metadata.len(),
+        links: metadata.nlink(),
+        attributes: metadata.file_attributes(),
+        last_write: metadata.last_write_time(),
+    }
+}
+
+/// The metadata of `path` itself, a reparse point included.
+pub(crate) fn symlink_metadata(path: &Path) -> io::Result<Metadata> {
+    let file = fs::OpenOptions::new()
+        .access_mode(0)
+        .custom_flags(IDENTITY_FLAGS)
+        .open(path)?;
+
+    Metadata::from_file(&file)
+}
+
+/// The metadata of the file `file` is open on, with its volume serial number,
+/// file index and link count.
+pub(crate) fn file_metadata(file: &fs::File) -> io::Result<Metadata> {
+    Metadata::from_file(file)
+}
+
+/// Opens `path` for reading without following a reparse point it names.
+pub(crate) fn open_nofollow(path: &Path) -> io::Result<fs::File> {
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+}
+
+/// Whether `metadata` describes a regular file with one link.
+pub(crate) fn is_single_regular_file(metadata: &Metadata) -> bool {
+    metadata.is_file() && !metadata.file_type().is_symlink() && metadata.nlink() == 1
+}
 
 /// The volume serial number and 128-bit file id that name one file.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

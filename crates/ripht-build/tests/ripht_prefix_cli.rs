@@ -1,4 +1,4 @@
-#![cfg(feature = "cli")]
+#![cfg(all(unix, feature = "cli"))]
 
 use std::process::Command;
 

@@ -29,7 +29,7 @@ mod provider;
 #[cfg(unix)]
 mod provider_bootstrap;
 mod provider_catalog;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod provider_output;
 // Windows has no `current` link, so the code that selects through it is
 // unreferenced there.
@@ -38,15 +38,15 @@ mod publication;
 mod recipe;
 #[cfg(unix)]
 mod rename_noreplace;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod runtime_build;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod runtime_probe;
 #[cfg(all(unix, feature = "custom-build"))]
 mod spc_build;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod spc_license;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod spc_output;
 #[cfg(unix)]
 mod spc_prefix;
@@ -54,6 +54,8 @@ mod spc_prefix;
 mod spc_source;
 #[cfg(unix)]
 mod spc_stage;
+#[cfg(windows)]
+mod spc_windows;
 #[cfg(any(unix, windows))]
 #[cfg_attr(
     windows,
@@ -108,7 +110,7 @@ pub use provider_bootstrap::{
 pub use provider_catalog::{
     ReviewedProviderError, ReviewedStaticPhpCliProvider, reviewed_static_php_cli_provider,
 };
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub use provider_output::{ProviderOutputError, StaticPhpCliOutput, source_build_lock};
 pub use publication::{
     BuildEntry, BuildId, BuildIdError, BuildLease, BuildName, BuildNameError,
@@ -126,12 +128,16 @@ pub use recipe::{
     SourceOverride,
 };
 #[cfg(unix)]
-pub use runtime_build::{BuildAssembly, BuildTree, RuntimeAssemblyError, RuntimeBuildError};
+pub use runtime_build::{BuildAssembly, RuntimeBuildError};
+#[cfg(any(unix, windows))]
+pub use runtime_build::{BuildTree, RuntimeAssemblyError};
+#[cfg(windows)]
+pub use runtime_probe::RuntimeProbeError;
 #[cfg(all(unix, feature = "custom-build"))]
 pub use spc_build::{StaticPhpCliSourceBuild, StaticPhpCliSourceBuildError};
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub use spc_license::{StaticPhpCliLicenseError, ingest_static_php_cli_licenses};
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub use spc_output::{StaticPhpCliOutputReadError, read_static_php_cli_output};
 #[cfg(unix)]
 pub use spc_prefix::{
@@ -145,6 +151,10 @@ pub use spc_source::{StaticPhpCliSource, StaticPhpCliSourceError, static_php_cli
 #[cfg(unix)]
 pub use spc_stage::{
     StagedStaticPhpCliPrefix, StaticPhpCliStageError, stage_static_php_cli_prefix,
+};
+#[cfg(windows)]
+pub use spc_windows::{
+    StaticPhpCliWindowsProvenanceError, record_static_php_cli_windows_provenance,
 };
 #[cfg(any(unix, windows))]
 pub use tree_identity::{

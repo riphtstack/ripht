@@ -35,6 +35,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
 };
 
+use crate::runtime_build::WORKER_FILE;
 use crate::windows_file;
 
 use super::filesystem::{self, FilesystemKind};
@@ -47,9 +48,6 @@ use super::{
 
 const LEASE_ATTEMPTS: usize = 64;
 const LEASE_BACKOFF: Duration = Duration::from_millis(5);
-
-/// A Windows generation's worker, which is also its PHP binary.
-pub(super) const WORKER_FILE: &str = "worker.exe";
 
 #[derive(Clone, Copy)]
 pub(super) enum LeaseCheck {

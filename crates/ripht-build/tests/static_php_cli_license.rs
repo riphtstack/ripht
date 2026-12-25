@@ -1,4 +1,4 @@
-#![cfg(unix)]
+#![cfg(any(unix, windows))]
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -104,6 +104,7 @@ fn host_target() -> &'static str {
         ("x86_64", "macos") => "x86_64-apple-darwin",
         ("aarch64", "linux") => "aarch64-unknown-linux-gnu",
         ("x86_64", "linux") => "x86_64-unknown-linux-gnu",
+        ("x86_64", "windows") => "x86_64-pc-windows-msvc",
         _ => panic!("unsupported test target"),
     }
 }
@@ -304,7 +305,6 @@ fn import_rejects_symlinked_notices() {
     ));
 }
 
-#[cfg(unix)]
 #[test]
 fn import_rejects_hard_linked_summary_and_notices() {
     let summary = Fixture::new();

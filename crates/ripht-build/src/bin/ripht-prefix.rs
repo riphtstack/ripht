@@ -2,26 +2,37 @@
 //!
 //! `craft` renders the Static PHP CLI manifest for a recipe; Static PHP CLI then
 //! runs from its source tree on a patched PHP; `stage` turns that run's
-//! workspace into a validated prefix carrying a link plan.
+//! workspace into a validated prefix carrying a link plan. On Windows, where
+//! Static PHP CLI runs from a committed craft file, `stage-windows` records the
+//! recipe, build lock, and link plan in a prefix already staged from that
+//! workspace.
 
+#[cfg(unix)]
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
+#[cfg(unix)]
 use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand};
+use ripht_build::RuntimeRecipe;
+#[cfg(windows)]
+use ripht_build::record_static_php_cli_windows_provenance;
+#[cfg(unix)]
 use ripht_build::{
-    RuntimeRecipe, StagedStaticPhpCliPrefix, StaticPhpCliPlatformExecution,
-    StaticPhpCliPlatformTools, render_static_php_cli_craft, stage_static_php_cli_prefix,
-    static_php_cli_execution_target,
+    StagedStaticPhpCliPrefix, StaticPhpCliPlatformExecution, StaticPhpCliPlatformTools,
+    render_static_php_cli_craft, stage_static_php_cli_prefix, static_php_cli_execution_target,
 };
 use ripht_runtime_manifest::ProviderPin;
 use serde_json::json;
 
+#[cfg(unix)]
 const PLATFORM_TOOL_TIMEOUT: Duration = Duration::from_secs(60);
+#[cfg(unix)]
 const PLATFORM_TOOL_SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
+#[cfg(unix)]
 const PLATFORM_TOOL_OUTPUT_LIMIT_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Parser)]
@@ -34,11 +45,18 @@ struct Cli {
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Print the Static PHP CLI craft manifest for a recipe.
+    #[cfg(unix)]
     Craft(CraftArgs),
     /// Turn a finished Static PHP CLI workspace into a validated prefix.
+    #[cfg(unix)]
     Stage(StageArgs),
+    /// Record the recipe, build lock, and link plan in a Windows prefix staged
+    /// from a finished Static PHP CLI workspace.
+    #[cfg(windows)]
+    StageWindows(StageWindowsArgs),
 }
 
+#[cfg(unix)]
 #[derive(Debug, Args)]
 struct CraftArgs {
     /// Runtime recipe JSON file.
@@ -52,6 +70,7 @@ struct CraftArgs {
     sources: Vec<(String, PathBuf)>,
 }
 
+#[cfg(unix)]
 #[derive(Debug, Args)]
 struct StageArgs {
     /// Runtime recipe JSON file the workspace was built from.
@@ -80,6 +99,34 @@ struct StageArgs {
     out: PathBuf,
 }
 
+#[cfg(windows)]
+#[derive(Debug, Args)]
+struct StageWindowsArgs {
+    /// Runtime recipe JSON file the workspace was built from.
+    #[arg(long, value_name = "FILE")]
+    recipe: PathBuf,
+    /// Static PHP CLI workspace: buildroot\, downloads\, source\php-src\.
+    #[arg(long, value_name = "DIR")]
+    workspace: PathBuf,
+    /// Static PHP CLI version the run recorded in buildroot\build-manifest.json.
+    #[arg(long, value_name = "VERSION")]
+    provider_version: String,
+    /// Git commit of the Static PHP CLI source tree the run used.
+    #[arg(long, value_name = "COMMIT", value_parser = parse_commit)]
+    provider_source_commit: String,
+    /// SHA-256 of that source tree (`git archive --format=tar <COMMIT>`).
+    #[arg(long, value_name = "SHA256")]
+    provider_source_sha256: String,
+    /// File holding the run's `spc spc-config <extensions> --libs` output.
+    #[arg(long, value_name = "FILE")]
+    spc_libs: PathBuf,
+    /// The staged prefix: include\ and lib\, with no recipe, build lock, or
+    /// link plan yet.
+    #[arg(long, value_name = "DIR")]
+    prefix: PathBuf,
+}
+
+#[cfg(unix)]
 fn parse_source(value: &str) -> Result<(String, PathBuf), String> {
     let (name, path) = value
         .split_once('=')
@@ -116,8 +163,12 @@ fn main() -> ExitCode {
 
 fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
     match cli.command {
+        #[cfg(unix)]
         Command::Craft(args) => craft(args),
+        #[cfg(unix)]
         Command::Stage(args) => stage(args),
+        #[cfg(windows)]
+        Command::StageWindows(args) => stage_windows(args),
     }
 }
 
@@ -128,6 +179,7 @@ fn read_recipe(path: &PathBuf) -> Result<RuntimeRecipe, Box<dyn Error>> {
         .map_err(|error| format!("invalid recipe {}: {error}", path.display()).into())
 }
 
+#[cfg(unix)]
 fn craft(args: CraftArgs) -> Result<(), Box<dyn Error>> {
     let recipe = read_recipe(&args.recipe)?;
     let archives = args.sources.into_iter().collect::<BTreeMap<_, _>>();
@@ -138,6 +190,7 @@ fn craft(args: CraftArgs) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn stage(args: StageArgs) -> Result<(), Box<dyn Error>> {
     let recipe = read_recipe(&args.recipe)?;
     let tools = match (recipe.target().os(), &args.sdk) {
@@ -188,6 +241,40 @@ fn stage(args: StageArgs) -> Result<(), Box<dyn Error>> {
             "php_version": recipe.php_version(),
             "recipe": recipe,
             "identity": prefix.identity(),
+            "build_lock": build_lock,
+        }))?
+    );
+    Ok(())
+}
+
+#[cfg(windows)]
+fn stage_windows(args: StageWindowsArgs) -> Result<(), Box<dyn Error>> {
+    let recipe = read_recipe(&args.recipe)?;
+    let spc_libs = fs::read_to_string(&args.spc_libs)
+        .map_err(|error| format!("cannot read {}: {error}", args.spc_libs.display()))?;
+    // The run executed on the recipe's own target, from the named source tree.
+    let provider = ProviderPin::new(
+        "static-php-cli",
+        format!(
+            "{}+source.{}",
+            args.provider_version, args.provider_source_commit
+        ),
+        recipe.target().clone(),
+        &args.provider_source_sha256,
+    )?;
+    let build_lock = record_static_php_cli_windows_provenance(
+        &recipe,
+        &args.workspace,
+        &args.prefix,
+        provider,
+        &spc_libs,
+    )?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json!({
+            "prefix": args.prefix,
+            "php_version": recipe.php_version(),
+            "recipe": recipe,
             "build_lock": build_lock,
         }))?
     );

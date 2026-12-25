@@ -2,14 +2,21 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, File, Metadata};
+use std::fs::File;
+#[cfg(unix)]
+use std::fs::{Metadata, symlink_metadata};
 use std::io::{self, Read, Write};
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
+#[cfg(windows)]
+use cap_fs_ext::MetadataExt as _;
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::ambient_authority;
-use cap_std::fs::{Dir, Metadata as CapMetadata, MetadataExt, OpenOptions as CapOpenOptions};
+use cap_std::fs::{Dir, OpenOptions as CapOpenOptions};
+#[cfg(unix)]
+use cap_std::fs::{Metadata as CapMetadata, MetadataExt};
 use ripht_runtime_manifest::{
     BuiltExtension, BuiltExtensions, ExtensionArtifact, ExtensionSource, PhpExtensionName,
     RuntimeProfileError,
@@ -18,6 +25,10 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
+#[cfg(windows)]
+use crate::windows_file::{
+    FileSnapshot, file_metadata, snapshot, snapshot as cap_snapshot, symlink_metadata,
+};
 use crate::{
     PackageSourcePolicy, ResolvedArtifact, ResolvedArtifactKind, RuntimeBuildLockError,
     RuntimeRecipe, StaticPhpCliOutput,
@@ -488,6 +499,7 @@ fn provider_platform(recipe: &RuntimeRecipe) -> Result<&'static str, StaticPhpCl
         "x86_64-apple-darwin" => Ok("macos-x86_64"),
         "aarch64-unknown-linux-gnu" | "aarch64-unknown-linux-musl" => Ok("linux-aarch64"),
         "x86_64-unknown-linux-gnu" | "x86_64-unknown-linux-musl" => Ok("linux-x86_64"),
+        "x86_64-pc-windows-msvc" => Ok("windows-x86_64"),
         triple => Err(StaticPhpCliOutputReadError::UnsupportedTarget {
             triple: triple.to_string(),
         }),
@@ -588,9 +600,7 @@ fn verify_unchanged(
     file: &File,
     expected: &FileSnapshot,
 ) -> Result<(), StaticPhpCliOutputReadError> {
-    let opened = file
-        .metadata()
-        .map_err(|source| io_error("inspect", path, source))?;
+    let opened = file_metadata(file).map_err(|source| io_error("inspect", path, source))?;
     let current = directory
         .symlink_metadata(name)
         .map_err(|source| io_error("inspect", path, source))?;
@@ -620,6 +630,7 @@ fn hash_directory(
     Ok(identity)
 }
 
+#[cfg(unix)]
 pub(crate) fn stage_directory_replay_archive(
     source: &Path,
     destination: impl Write,
@@ -630,6 +641,7 @@ pub(crate) fn stage_directory_replay_archive(
     Ok(identity)
 }
 
+#[cfg(unix)]
 pub(crate) fn stage_regular_replay_file(
     source: &Path,
     mut destination: impl Write,
@@ -1007,7 +1019,7 @@ impl<W: Write> Write for DigestWriter<W> {
 }
 
 fn open_ambient_directory(path: &Path) -> Result<(Dir, FileSnapshot), StaticPhpCliOutputReadError> {
-    let before = fs::symlink_metadata(path).map_err(|source| io_error("inspect", path, source))?;
+    let before = symlink_metadata(path).map_err(|source| io_error("inspect", path, source))?;
     if before.file_type().is_symlink() || !before.is_dir() {
         return Err(StaticPhpCliOutputReadError::UnsafePath {
             path: path.to_path_buf(),
@@ -1028,7 +1040,7 @@ fn verify_ambient_directory(
     let opened = directory
         .dir_metadata()
         .map_err(|source| io_error("inspect", path, source))?;
-    let current = fs::symlink_metadata(path).map_err(|source| io_error("inspect", path, source))?;
+    let current = symlink_metadata(path).map_err(|source| io_error("inspect", path, source))?;
     if current.file_type().is_symlink()
         || !current.is_dir()
         || cap_snapshot(&opened) != *expected
@@ -1087,6 +1099,7 @@ fn verify_opened_directory(
     Ok(())
 }
 
+#[cfg(unix)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct FileSnapshot {
     device: u64,
@@ -1097,6 +1110,12 @@ struct FileSnapshot {
     modified_nanoseconds: i64,
 }
 
+#[cfg(unix)]
+fn file_metadata(file: &File) -> io::Result<Metadata> {
+    file.metadata()
+}
+
+#[cfg(unix)]
 fn snapshot(metadata: &Metadata) -> FileSnapshot {
     FileSnapshot {
         device: metadata.dev(),
@@ -1108,6 +1127,7 @@ fn snapshot(metadata: &Metadata) -> FileSnapshot {
     }
 }
 
+#[cfg(unix)]
 fn cap_snapshot(metadata: &CapMetadata) -> FileSnapshot {
     FileSnapshot {
         device: metadata.dev(),

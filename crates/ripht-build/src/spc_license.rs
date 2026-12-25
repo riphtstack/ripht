@@ -3,14 +3,23 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fmt;
-use std::fs::{self, File, Metadata};
+use std::fs::File;
+#[cfg(unix)]
+use std::fs::{Metadata, symlink_metadata};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
+#[cfg(windows)]
+use cap_fs_ext::MetadataExt as _;
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::ambient_authority;
+#[cfg(windows)]
+use cap_std::fs::Metadata;
+#[cfg(unix)]
 use cap_std::fs::OpenOptionsExt as _;
-use cap_std::fs::{Dir, Metadata as CapMetadata, MetadataExt, OpenOptions as CapOpenOptions};
+use cap_std::fs::{Dir, OpenOptions as CapOpenOptions};
+#[cfg(unix)]
+use cap_std::fs::{Metadata as CapMetadata, MetadataExt};
 use ripht_runtime_manifest::{
     LicenseBundleError, LicenseManifestCreateError, RuntimeLicenseEntry, RuntimeLicenseManifest,
     RuntimeProfileError, RuntimeProfileMetadata,
@@ -20,6 +29,10 @@ use serde::{Deserialize, Deserializer};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
+#[cfg(windows)]
+use crate::windows_file::{
+    FileSnapshot, file_metadata, snapshot, snapshot as cap_snapshot, symlink_metadata,
+};
 use crate::{
     RuntimeBuildLock, RuntimeBuildLockError, RuntimeBuildLockJsonError,
     RuntimePublicationInputsError, directory_sync, validate_runtime_publication_inputs,
@@ -413,7 +426,7 @@ fn validate_destination(
 }
 
 fn open_directory(path: &Path) -> Result<Dir, StaticPhpCliLicenseError> {
-    let before = fs::symlink_metadata(path).map_err(|source| io_error("inspect", path, source))?;
+    let before = symlink_metadata(path).map_err(|source| io_error("inspect", path, source))?;
     if before.file_type().is_symlink() || !before.is_dir() {
         return Err(StaticPhpCliLicenseError::UnsafeProviderPath {
             path: path.to_path_buf(),
@@ -423,7 +436,7 @@ fn open_directory(path: &Path) -> Result<Dir, StaticPhpCliLicenseError> {
     let directory = Dir::open_ambient_dir(path, ambient_authority())
         .map_err(|source| io_error("open", path, source))?;
     let opened = directory_snapshot(&directory, path)?;
-    let after = fs::symlink_metadata(path).map_err(|source| io_error("inspect", path, source))?;
+    let after = symlink_metadata(path).map_err(|source| io_error("inspect", path, source))?;
 
     if after.file_type().is_symlink()
         || !after.is_dir()
@@ -483,10 +496,9 @@ fn open_verified_file(
     }
 
     let mut options = CapOpenOptions::new();
-    options
-        .read(true)
-        .follow(FollowSymlinks::No)
-        .custom_flags(libc::O_NONBLOCK);
+    options.read(true).follow(FollowSymlinks::No);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NONBLOCK);
     let file = directory
         .open_with(name, &options)
         .map(cap_std::fs::File::into_std)
@@ -505,9 +517,7 @@ fn verify_opened_file(
     file: &File,
     expected: &FileSnapshot,
 ) -> Result<(), StaticPhpCliLicenseError> {
-    let opened = file
-        .metadata()
-        .map_err(|source| io_error("inspect", path, source))?;
+    let opened = file_metadata(file).map_err(|source| io_error("inspect", path, source))?;
     let current = directory
         .symlink_metadata(name)
         .map_err(|source| io_error("inspect", path, source))?;
@@ -527,6 +537,7 @@ fn verify_opened_file(
     Ok(())
 }
 
+#[cfg(unix)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct FileSnapshot {
     device: u64,
@@ -538,6 +549,11 @@ struct FileSnapshot {
     modified_nanoseconds: i64,
     changed_seconds: i64,
     changed_nanoseconds: i64,
+}
+
+#[cfg(unix)]
+fn file_metadata(file: &File) -> io::Result<Metadata> {
+    file.metadata()
 }
 
 #[cfg(unix)]
@@ -572,36 +588,6 @@ fn cap_snapshot(metadata: &CapMetadata) -> FileSnapshot {
     }
 }
 
-#[cfg(not(unix))]
-fn snapshot(_metadata: &Metadata) -> FileSnapshot {
-    FileSnapshot {
-        device: 0,
-        inode: 0,
-        length: 0,
-        links: 0,
-        mode: 0,
-        modified_seconds: 0,
-        modified_nanoseconds: 0,
-        changed_seconds: 0,
-        changed_nanoseconds: 0,
-    }
-}
-
-#[cfg(not(unix))]
-fn cap_snapshot(_metadata: &CapMetadata) -> FileSnapshot {
-    FileSnapshot {
-        device: 0,
-        inode: 0,
-        length: 0,
-        links: 0,
-        mode: 0,
-        modified_seconds: 0,
-        modified_nanoseconds: 0,
-        changed_seconds: 0,
-        changed_nanoseconds: 0,
-    }
-}
-
 fn same_snapshot(left: &FileSnapshot, right: &FileSnapshot) -> bool {
     left == right
 }
@@ -628,9 +614,9 @@ fn same_file(left: &Metadata, right: &Metadata) -> bool {
     left.dev() == right.dev() && left.ino() == right.ino()
 }
 
-#[cfg(not(unix))]
-fn same_file(_left: &Metadata, _right: &Metadata) -> bool {
-    false
+#[cfg(windows)]
+fn same_file(left: &Metadata, right: &Metadata) -> bool {
+    same_identity(&snapshot(left), &snapshot(right))
 }
 
 fn sync_directory(directory: &Dir, path: &Path) -> Result<(), StaticPhpCliLicenseError> {
@@ -927,6 +913,7 @@ pub enum StaticPhpCliLicenseError {
 mod tests {
     #[cfg(unix)]
     use std::ffi::CString;
+    use std::fs;
     #[cfg(unix)]
     use std::os::unix::ffi::OsStrExt;
     #[cfg(unix)]
@@ -937,6 +924,7 @@ mod tests {
 
     use super::*;
 
+    #[cfg(unix)]
     #[test]
     fn directory_sync_rejects_a_replaced_path() {
         let root = tempdir().unwrap();
@@ -955,6 +943,7 @@ mod tests {
         ));
     }
 
+    #[cfg(unix)]
     #[test]
     fn destination_cleanup_removes_the_opened_directory_and_preserves_replacement() {
         let root = tempdir().unwrap();
@@ -972,7 +961,6 @@ mod tests {
         assert!(!displaced.exists());
     }
 
-    #[cfg(unix)]
     #[test]
     fn notice_open_rejects_a_hard_link() {
         let root = tempdir().unwrap();
@@ -987,7 +975,6 @@ mod tests {
         ));
     }
 
-    #[cfg(unix)]
     #[test]
     fn notice_revalidation_rejects_a_replacement() {
         let root = tempdir().unwrap();

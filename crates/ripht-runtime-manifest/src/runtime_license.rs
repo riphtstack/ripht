@@ -560,24 +560,24 @@ fn open_notice_root(root: &Path) -> Result<Dir, LicenseBundleError> {
         });
     }
 
-    let mut directory = Dir::open_ambient_dir(
-        if root.is_absolute() {
-            Path::new("/")
-        } else {
-            Path::new(".")
-        },
-        ambient_authority(),
-    )
-    .map_err(|source| LicenseBundleError::ReadDirectory {
+    let start = notice_walk_start(root).ok_or_else(|| LicenseBundleError::UnsafeRoot {
         path: root.to_path_buf(),
-        source,
+        source: None,
+    })?;
+    let mut directory = Dir::open_ambient_dir(start, ambient_authority()).map_err(|source| {
+        LicenseBundleError::ReadDirectory {
+            path: root.to_path_buf(),
+            source,
+        }
     })?;
 
     for component in root.components() {
         match component {
             Component::RootDir | Component::CurDir => {}
+            // The walk starts at the drive `notice_walk_start` admitted.
+            Component::Prefix(_) if cfg!(windows) => {}
             Component::Normal(name) => {
-                directory = directory.open_dir_nofollow(name).map_err(|source| {
+                directory = open_notice_component(&directory, name).map_err(|source| {
                     LicenseBundleError::UnsafeRoot {
                         path: root.to_path_buf(),
                         source: Some(source),
@@ -594,6 +594,70 @@ fn open_notice_root(root: &Path) -> Result<Dir, LicenseBundleError> {
     }
 
     Ok(directory)
+}
+
+/// The directory the walk to `root` starts from: `/` for an absolute root, and
+/// the current directory for a relative one.
+#[cfg(not(windows))]
+fn notice_walk_start(root: &Path) -> Option<PathBuf> {
+    Some(PathBuf::from(if root.is_absolute() { "/" } else { "." }))
+}
+
+/// The directory the walk to `root` starts from: the drive of an absolute root,
+/// written `C:\` or `\\?\C:\`, and the current directory for a relative one.
+/// Any other prefix, and a root that starts at the current drive's root, has no
+/// start.
+#[cfg(windows)]
+fn notice_walk_start(root: &Path) -> Option<PathBuf> {
+    use std::path::Prefix;
+
+    match root.components().next() {
+        Some(Component::Prefix(prefix))
+            if root.is_absolute()
+                && matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)) =>
+        {
+            let mut start = PathBuf::from(prefix.as_os_str());
+            start.push(Component::RootDir);
+            Some(start)
+        }
+        Some(Component::Prefix(_) | Component::RootDir) => None,
+        _ => Some(PathBuf::from(".")),
+    }
+}
+
+#[cfg(not(windows))]
+fn open_notice_component(directory: &Dir, name: &std::ffi::OsStr) -> std::io::Result<Dir> {
+    directory.open_dir_nofollow(name)
+}
+
+/// Opens the directory `name` itself, refusing a reparse point such as a
+/// junction or a symbolic link.
+#[cfg(windows)]
+fn open_notice_component(directory: &Dir, name: &std::ffi::OsStr) -> std::io::Result<Dir> {
+    use std::os::windows::fs::MetadataExt as _;
+
+    use cap_std::fs::OpenOptionsExt as _;
+
+    // Win32 values; the crate takes no Windows API dependency.
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+
+    let mut options = OpenOptions::new();
+    options
+        .read(true)
+        .follow(FollowSymlinks::No)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
+    let file = directory.open_with(name, &options)?.into_std();
+    let metadata = file.metadata()?;
+    if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "a notice root component must be a directory and not a reparse point",
+        ));
+    }
+
+    Ok(Dir::from_std_file(file))
 }
 
 fn read_notice(

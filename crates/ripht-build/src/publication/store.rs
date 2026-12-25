@@ -48,7 +48,7 @@ use super::{gc, lease};
 /// tree holds a few thousand small files and a few archives of tens of
 /// megabytes.
 #[cfg(any(unix, windows))]
-pub(super) const IDENTITY_LIMITS: TreeLimits = TreeLimits {
+pub(crate) const IDENTITY_LIMITS: TreeLimits = TreeLimits {
     max_entries: RUNTIME_TREE_ENTRY_LIMIT,
     max_depth: RUNTIME_TREE_DEPTH_LIMIT + 1,
     max_file_bytes: 4 * 1024 * 1024 * 1024,
@@ -472,17 +472,10 @@ impl BuildLease {
         Ok(unsafe { OwnedFd::from_raw_fd(descriptor) })
     }
 
-    /// The executable Ripht worker in this generation.
-    #[cfg(unix)]
+    /// The executable Ripht worker in this generation. A Windows worker is also
+    /// its generation's PHP binary.
     pub fn worker(&self) -> PathBuf {
         self.path.join(crate::runtime_build::WORKER_FILE)
-    }
-
-    /// The executable Ripht worker in this generation, which is also its PHP
-    /// binary.
-    #[cfg(windows)]
-    pub fn worker(&self) -> PathBuf {
-        self.path.join(lease::WORKER_FILE)
     }
 
     /// Creates or reuses the generation's php-named entry point.

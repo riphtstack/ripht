@@ -1,4 +1,4 @@
-#![cfg(unix)]
+#![cfg(any(unix, windows))]
 
 use std::fs;
 use std::path::Path;
@@ -12,6 +12,9 @@ use ripht_runtime_manifest::{ExtensionInputs, ProviderPin, RuntimeTargetTriple};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use tempfile::tempdir;
+
+const WINDOWS_TARGET: &str = "x86_64-pc-windows-msvc";
+const SPC_COMMIT: &str = "47643b0d7cb79e875d82b77706671ea1cdfcc3c4";
 
 fn target_environment() -> &'static str {
     if cfg!(target_env = "musl") {
@@ -35,6 +38,7 @@ fn host() -> (&'static str, &'static str) {
         ("x86_64", "linux", "musl") => ("x86_64-unknown-linux-musl", "linux-x86_64"),
         ("aarch64", "linux", _) => ("aarch64-unknown-linux-gnu", "linux-aarch64"),
         ("x86_64", "linux", _) => ("x86_64-unknown-linux-gnu", "linux-x86_64"),
+        ("x86_64", "windows", _) => (WINDOWS_TARGET, "windows-x86_64"),
         _ => panic!("unsupported test target"),
     }
 }
@@ -167,6 +171,121 @@ fn use_directory_backed_zlib_source(root: &Path) {
         b"zlib source",
     )
     .unwrap();
+}
+
+fn windows_recipe(policy: PackageSourcePolicy) -> RuntimeRecipe {
+    RuntimeRecipe::builder(
+        "8.5.14",
+        RuntimeTargetTriple::new(WINDOWS_TARGET).unwrap(),
+        zlib_extensions(),
+    )
+    .sapi(BuildSapi::Embed)
+    .package_source_policy(policy)
+    .build()
+    .unwrap()
+}
+
+fn windows_source_pin() -> ProviderPin {
+    ProviderPin::new(
+        "static-php-cli",
+        format!("3.0.0-alpha1+source.{SPC_COMMIT}"),
+        RuntimeTargetTriple::new(WINDOWS_TARGET).unwrap(),
+        "e".repeat(64),
+    )
+    .unwrap()
+}
+
+/// A Windows run whose ICU, as Static PHP CLI hosts it for Windows, has a binary
+/// and no source, and whose zlib binary exists only for Linux.
+fn windows_fixture_with_hosted_icu(root: &Path) {
+    fixture_for_target(root, false, "windows-x86_64", None);
+    let manifest_path = root.join("buildroot/build-manifest.json");
+    let mut manifest: Value = serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+    manifest["packages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"name":"icu", "type":"library", "artifact":"icu"}));
+    fs::write(
+        &manifest_path,
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+
+    let cache_path = root.join("downloads/.cache.json");
+    let mut cache: Value = serde_json::from_slice(&fs::read(&cache_path).unwrap()).unwrap();
+    let zlib_binary = cache["zlib"]["binary"]["windows-x86_64"].take();
+    cache["zlib"]["binary"] = json!({ "linux-x86_64": zlib_binary });
+    cache["icu"] = json!({
+        "binary": {
+            "windows-x86_64": {
+                "cache_type":"archive",
+                "filename":"icu-static-windows-x64.zip",
+                "version":"74.2",
+                "config":{"url":"https://dl.static-php.dev/static-php-cli/deps/icu-static-windows-x64/icu-static-windows-x64.zip"},
+                "downloader":"StaticPHP\\Artifact\\Downloader\\Type\\Url"
+            }
+        }
+    });
+    fs::write(&cache_path, serde_json::to_vec_pretty(&cache).unwrap()).unwrap();
+    fs::write(
+        root.join("downloads/icu-static-windows-x64.zip"),
+        b"icu binary",
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_windows_run_binds_a_source_build_lock() {
+    let workspace = tempdir().unwrap();
+    fixture_for_target(workspace.path(), false, "windows-x86_64", None);
+    let recipe = windows_recipe(PackageSourcePolicy::SourceOnly);
+
+    let output = read_static_php_cli_output(&recipe, workspace.path()).unwrap();
+    let lock = source_build_lock(&recipe, output, windows_source_pin()).unwrap();
+
+    lock.validate_recipe(&recipe).unwrap();
+    assert_eq!(lock.provider(), &windows_source_pin());
+    assert_eq!(
+        lock.artifacts()
+            .iter()
+            .map(|artifact| (artifact.name(), artifact.kind()))
+            .collect::<Vec<_>>(),
+        [
+            ("php-src", ResolvedArtifactKind::Source),
+            ("zlib", ResolvedArtifactKind::Source)
+        ]
+    );
+}
+
+#[test]
+fn a_prefer_binary_windows_lock_takes_only_the_hosted_icu_as_a_binary() {
+    let workspace = tempdir().unwrap();
+    windows_fixture_with_hosted_icu(workspace.path());
+    let recipe = windows_recipe(PackageSourcePolicy::PreferBinary);
+
+    let output = read_static_php_cli_output(&recipe, workspace.path()).unwrap();
+    let lock = source_build_lock(&recipe, output, windows_source_pin()).unwrap();
+
+    lock.validate_recipe(&recipe).unwrap();
+    assert_eq!(
+        lock.artifacts()
+            .iter()
+            .map(|artifact| (artifact.name(), artifact.kind()))
+            .collect::<Vec<_>>(),
+        [
+            ("icu", ResolvedArtifactKind::Binary),
+            ("php-src", ResolvedArtifactKind::Source),
+            ("zlib", ResolvedArtifactKind::Source)
+        ]
+    );
+    assert!(matches!(
+        read_static_php_cli_output(
+            &windows_recipe(PackageSourcePolicy::SourceOnly),
+            workspace.path()
+        )
+        .unwrap_err(),
+        StaticPhpCliOutputReadError::MissingResolvedInput { artifact, .. } if artifact == "icu"
+    ));
 }
 
 #[test]
@@ -582,7 +701,6 @@ fn output_rejects_symlinked_resolved_bytes() {
     ));
 }
 
-#[cfg(unix)]
 #[test]
 fn output_rejects_hard_linked_resolved_bytes() {
     let workspace = tempdir().unwrap();
@@ -748,7 +866,6 @@ fn output_rejects_symlink_escape_absolute_cycle_and_directory_targets() {
     ));
 }
 
-#[cfg(unix)]
 #[test]
 fn output_rejects_a_hardlink_in_a_directory_backed_source() {
     let workspace = tempdir().unwrap();

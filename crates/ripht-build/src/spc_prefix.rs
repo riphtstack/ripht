@@ -1,6 +1,6 @@
 //! Static PHP CLI buildroot materialization.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, Read, Seek, Write};
@@ -30,8 +30,9 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
+use crate::provider_output::patched_files_sha256;
 use crate::rename_noreplace::rename_directory_noreplace;
-use crate::runtime_probe::core_loaded_extensions;
+use crate::runtime_probe::{ProbeKind, RuntimeProbeError, validate_probe_output};
 use crate::{
     RuntimeBuildLock, RuntimeBuildLockJsonError, RuntimeBuildLockRecipeError, RuntimeRecipe,
     directory_sync,
@@ -44,21 +45,6 @@ const MAX_PREFIX_METADATA_BYTES: u64 = 8 * 1024 * 1024;
 const DEFAULT_RUNTIME_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 const DEFAULT_RUNTIME_PROBE_SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 const DEFAULT_RUNTIME_PROBE_OUTPUT_LIMIT_BYTES: usize = 1024 * 1024;
-
-const PATCHED_PHP_SOURCES: [&str; 12] = [
-    "configure.ac",
-    "build/php.m4",
-    "main/main.c",
-    "TSRM/TSRM.h",
-    "ext/ffi/ffi.c",
-    "ext/opcache/ZendAccelerator.c",
-    "ext/standard/php_fopen_wrapper.c",
-    "ext/standard/proc_open.c",
-    "ext/standard/info.c",
-    "ext/sqlite3/sqlite3.c",
-    "ext/pdo_sqlite/pdo_sqlite.c",
-    "ext/readline/readline_cli.c",
-];
 
 /// Toolchain inputs that cannot be inferred from an SPC buildroot.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -516,7 +502,7 @@ pub fn materialize_static_php_cli_prefix_with_execution(
     let rewritten = relocatable_php_config(&php_config, &buildroot)?;
     write_new(&prefix.join(PHP_CONFIG), rewritten.as_bytes(), 0o755)?;
 
-    let patched_files_sha256 = patched_files_sha256(&source_root)?;
+    let patched_files_sha256 = patched_files_sha256(&source_root, patched_file_sha256)?;
     let php_version = installed_php_version(prefix)?;
     if php_version != recipe.php_version() {
         return Err(StaticPhpCliPrefixError::PhpVersionMismatch {
@@ -2787,32 +2773,6 @@ fn installed_php_version(prefix: &Path) -> Result<String, StaticPhpCliPrefixErro
         })
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RuntimeProbe {
-    php_version: String,
-    sapi: String,
-    zts: bool,
-    extensions: Vec<String>,
-    #[serde(default)]
-    zend_extensions: Vec<String>,
-    #[serde(default)]
-    functions: BTreeMap<String, bool>,
-}
-
-/// Extensions a provider builds into another module instead of a module of
-/// their own: each with the module that carries it and a function only it
-/// defines.
-const BUILD_OPTION_EXTENSIONS: [(&str, &str, &str); 1] = [("mbregex", "mbstring", "mb_ereg")];
-
-const RUNTIME_PROBE: &str = "echo json_encode(['php_version' => PHP_VERSION, 'sapi' => PHP_SAPI, 'zts' => PHP_ZTS, 'extensions' => get_loaded_extensions(), 'zend_extensions' => get_loaded_extensions(true), 'functions' => ['mb_ereg' => function_exists('mb_ereg')]], JSON_THROW_ON_ERROR);";
-
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum ProbeKind {
-    StockPhp,
-    RiphtWorker,
-}
-
 fn validate_runtime_executable(
     recipe: &RuntimeRecipe,
     build_lock: &RuntimeBuildLock,
@@ -2852,78 +2812,10 @@ fn validate_runtime_probe(
     kind: ProbeKind,
     execution: &StaticPhpCliProbeExecution,
 ) -> Result<BTreeSet<String>, StaticPhpCliPrefixError> {
-    let arguments: &[&str] = match kind {
-        ProbeKind::StockPhp => &["-n", "-r", RUNTIME_PROBE],
-        ProbeKind::RiphtWorker => &["run", "-n", "-r", RUNTIME_PROBE],
-    };
-    let environment: &[(&str, &str)] = match kind {
-        ProbeKind::StockPhp => &[],
-        ProbeKind::RiphtWorker => &[(
-            ripht_runtime_manifest::cargo_selection::BUILD_ENV,
-            "builtin",
-        )],
-    };
-    let output = run_private_executable(executable, arguments, environment, execution)?;
-    let probe: RuntimeProbe = serde_json::from_slice(&output).map_err(|source| {
-        StaticPhpCliPrefixError::InvalidRuntimeProbe {
-            detail: source.to_string(),
-        }
-    })?;
-    if probe.php_version != recipe.php_version() || probe.sapi != "cli" || probe.zts {
-        return Err(StaticPhpCliPrefixError::InvalidRuntimeProbe {
-            detail: format!(
-                "expected PHP {} CLI NTS, found PHP {} {} zts={}",
-                recipe.php_version(),
-                probe.php_version,
-                probe.sapi,
-                probe.zts
-            ),
-        });
-    }
-    let mut extensions = probe.extensions;
-    if kind == ProbeKind::RiphtWorker {
-        extensions.extend(probe.zend_extensions);
-    }
-    let loaded = extensions
-        .into_iter()
-        .map(|extension| {
-            extension
-                .strip_prefix("Zend ")
-                .unwrap_or(&extension)
-                .to_ascii_lowercase()
-        })
-        .collect::<BTreeSet<_>>();
-    let mut expected = build_lock
-        .resolved_extensions()
-        .iter()
-        .map(|extension| extension.name().as_str())
-        .chain(core_loaded_extensions(recipe.php_version()))
-        .collect::<BTreeSet<_>>();
-    if kind == ProbeKind::RiphtWorker {
-        expected.insert("ripht");
-    }
+    let output =
+        run_private_executable(executable, kind.arguments(), kind.environment(), execution)?;
 
-    for (option, module, function) in BUILD_OPTION_EXTENSIONS {
-        if expected.remove(option) {
-            if probe.functions.get(function) != Some(&true) {
-                return Err(StaticPhpCliPrefixError::MissingRuntimeExtension {
-                    extension: option.to_string(),
-                });
-            }
-            expected.insert(module);
-        }
-    }
-    if let Some(missing) = expected.iter().find(|name| !loaded.contains(**name)) {
-        return Err(StaticPhpCliPrefixError::MissingRuntimeExtension {
-            extension: (*missing).to_string(),
-        });
-    }
-    if let Some(unexpected) = loaded.iter().find(|name| !expected.contains(name.as_str())) {
-        return Err(StaticPhpCliPrefixError::UnexpectedRuntimeExtension {
-            extension: unexpected.clone(),
-        });
-    }
-    Ok(loaded)
+    validate_probe_output(recipe, build_lock, &output, kind).map_err(StaticPhpCliPrefixError::from)
 }
 
 fn run_private_executable(
@@ -3311,18 +3203,12 @@ fn copy_verified_executable(
     Ok(format!("{:x}", digest.finalize()))
 }
 
-fn patched_files_sha256(source_root: &Path) -> Result<String, StaticPhpCliPrefixError> {
-    let mut digest_input = Vec::new();
-    for relative in PATCHED_PHP_SOURCES {
-        let path = source_root.join(relative);
-        let digest = match fs::symlink_metadata(&path) {
-            Ok(_) => sha256_file(&path)?,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => "ABSENT".to_string(),
-            Err(error) => return Err(io_error(&path, error)),
-        };
-        writeln!(digest_input, "{relative}\t{digest}").expect("writing to Vec cannot fail");
+fn patched_file_sha256(path: &Path) -> Result<Option<String>, StaticPhpCliPrefixError> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => sha256_file(path).map(Some),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(io_error(path, error)),
     }
-    Ok(format!("{:x}", Sha256::digest(digest_input)))
 }
 
 /// The plan's directives, and on Linux the dependency archives that
@@ -3830,6 +3716,20 @@ pub enum StaticPhpCliPrefixError {
         /// Exact rollback failure.
         rollback: String,
     },
+}
+
+impl From<RuntimeProbeError> for StaticPhpCliPrefixError {
+    fn from(error: RuntimeProbeError) -> Self {
+        match error {
+            RuntimeProbeError::Invalid { detail } => Self::InvalidRuntimeProbe { detail },
+            RuntimeProbeError::MissingExtension { extension } => {
+                Self::MissingRuntimeExtension { extension }
+            }
+            RuntimeProbeError::UnexpectedExtension { extension } => {
+                Self::UnexpectedRuntimeExtension { extension }
+            }
+        }
+    }
 }
 
 impl From<io::Error> for StaticPhpCliPrefixError {

@@ -54,6 +54,8 @@ mod store;
 #[cfg(all(test, unix))]
 mod tests;
 
+#[cfg(windows)]
+pub(crate) use store::IDENTITY_LIMITS;
 pub use store::{
     BuildEntry, BuildLease, BuildName, BuildNameError, BuildSelection, BuildSelector,
     BuildSelectorError, BuildState, BuildStore, BuildStoreError, BuildStoreListing,

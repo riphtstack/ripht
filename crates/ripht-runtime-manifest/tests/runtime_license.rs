@@ -336,9 +336,7 @@ fn serialized_digests_must_be_lowercase_sha256() {
     }
 }
 
-// A Windows absolute root starts with a drive prefix, which the bundle walk
-// refuses by design.
-#[cfg(unix)]
+// The walk to an absolute root starts at `/` on Unix and at its drive on Windows.
 #[test]
 fn complete_notice_bundle_passes() {
     let (root, profile, manifest) = fixture();
@@ -358,9 +356,7 @@ fn notice_bundle_rejects_a_different_runtime_profile() {
     ));
 }
 
-// A Windows absolute root starts with a drive prefix, which the bundle walk
-// refuses by design.
-#[cfg(unix)]
+// The walk to an absolute root starts at `/` on Unix and at its drive on Windows.
 #[test]
 fn nested_notice_bundle_passes() {
     let root = tempdir();
@@ -401,9 +397,7 @@ fn missing_or_nondirectory_notice_root_fails() {
     }
 }
 
-// A Windows absolute root starts with a drive prefix, which the bundle walk
-// refuses by design.
-#[cfg(unix)]
+// The walk to an absolute root starts at `/` on Unix and at its drive on Windows.
 #[test]
 fn missing_empty_extra_and_tampered_notices_fail() {
     let (root, profile, manifest) = fixture();
@@ -590,4 +584,62 @@ fn a_generated_license_manifest_round_trips_byte_for_byte() {
     let manifest = RuntimeLicenseManifest::from_json(generated).unwrap();
 
     assert_eq!(manifest.to_json().unwrap(), generated);
+}
+
+/// Makes `link` a junction to the directory `target`, waiting at most 30 s.
+#[cfg(windows)]
+fn junction(link: &std::path::Path, target: &std::path::Path) {
+    use std::time::{Duration, Instant};
+
+    let mut child = std::process::Command::new("cmd.exe")
+        .arg("/d")
+        .arg("/c")
+        .arg("mklink")
+        .arg("/J")
+        .arg(link)
+        .arg(target)
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            assert!(status.success(), "mklink /J {} failed", link.display());
+            return;
+        }
+        if Instant::now() >= deadline {
+            child.kill().unwrap();
+            panic!("mklink /J {} did not finish within 30 s", link.display());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn a_junction_on_the_way_to_or_inside_the_notice_root_fails() {
+    let (root, profile, manifest) = fixture();
+    let parent = tempdir();
+    let linked_root = parent.path().join("notices");
+    junction(&linked_root, root.path());
+    let linked_parent = parent.path().join("generation");
+    junction(&linked_parent, root.path().parent().unwrap());
+
+    manifest.validate_bundle(&profile, root.path()).unwrap();
+    for path in [
+        linked_root.clone(),
+        linked_parent.join(root.path().file_name().unwrap()),
+    ] {
+        assert!(matches!(
+            manifest.validate_bundle(&profile, &path).unwrap_err(),
+            LicenseBundleError::UnsafeRoot { .. }
+        ));
+    }
+
+    let outside = tempdir();
+    junction(&root.path().join("licenses"), outside.path());
+    assert!(matches!(
+        manifest.validate_bundle(&profile, root.path()).unwrap_err(),
+        LicenseBundleError::UnsafeNotice { .. }
+    ));
 }

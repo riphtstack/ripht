@@ -1,6 +1,11 @@
-//! Validated Static PHP CLI output and the build lock bound from it.
+//! Validated Static PHP CLI output, the build lock bound from it, and the digest
+//! of the PHP sources the run patched.
+
+use std::io::Write as _;
+use std::path::Path;
 
 use ripht_runtime_manifest::{BuiltExtensions, ProviderPin, RuntimeTargetTriple};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 #[cfg(unix)]
@@ -173,6 +178,46 @@ pub fn source_build_lock(
         output.artifacts,
     )
     .map_err(ProviderOutputError::BuildLock)
+}
+
+/// The php-src files the build pipeline patches, relative to the source root.
+const PATCHED_PHP_SOURCES: [&str; 12] = [
+    "configure.ac",
+    "build/php.m4",
+    "main/main.c",
+    "TSRM/TSRM.h",
+    "ext/ffi/ffi.c",
+    "ext/opcache/ZendAccelerator.c",
+    "ext/standard/php_fopen_wrapper.c",
+    "ext/standard/proc_open.c",
+    "ext/standard/info.c",
+    "ext/sqlite3/sqlite3.c",
+    "ext/pdo_sqlite/pdo_sqlite.c",
+    "ext/readline/readline_cli.c",
+];
+
+/// The digest over every patched php-src file under `source_root`, each named
+/// with its SHA-256, or `ABSENT` when `file_sha256` finds no file there.
+pub(crate) fn patched_files_sha256<E>(
+    source_root: &Path,
+    mut file_sha256: impl FnMut(&Path) -> Result<Option<String>, E>,
+) -> Result<String, E> {
+    let mut digest_input = Vec::new();
+    for relative in PATCHED_PHP_SOURCES {
+        let path = relative
+            .split('/')
+            .fold(source_root.to_path_buf(), |path, component| {
+                path.join(component)
+            });
+        let digest = file_sha256(&path)?;
+        writeln!(
+            digest_input,
+            "{relative}\t{}",
+            digest.as_deref().unwrap_or("ABSENT")
+        )
+        .expect("writing to Vec cannot fail");
+    }
+    Ok(format!("{:x}", Sha256::digest(digest_input)))
 }
 
 fn reviewed_upstream_version(version: &str) -> &str {
