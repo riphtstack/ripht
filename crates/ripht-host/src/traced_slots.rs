@@ -170,7 +170,8 @@ mod tests {
             .iter()
             .enumerate()
             .map(|(slot_id, traces)| {
-                let command = WorkerCommand::new("/bin/true".into())
+                let program = std::env::current_exe().expect("test executable");
+                let command = WorkerCommand::new(program)
                     .expect("command")
                     .function_tracing(*traces);
                 (u32::try_from(slot_id).expect("slot id"), command)

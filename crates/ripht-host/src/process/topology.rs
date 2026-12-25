@@ -419,8 +419,17 @@ mod tests {
     /// come back refused rather than killed.
     #[test]
     fn a_recycled_member_identifier_is_never_signaled() {
+        #[cfg(unix)]
         let mut sentinel = std::process::Command::new("/bin/sleep")
             .arg("30")
+            .spawn()
+            .expect("spawn sentinel");
+        // `pause` waits on its piped stdin until the sentinel is killed.
+        #[cfg(windows)]
+        let mut sentinel = std::process::Command::new("cmd")
+            .args(["/d", "/c", "pause"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
             .spawn()
             .expect("spawn sentinel");
         let live = ProcessIdentity::read(sentinel.id())

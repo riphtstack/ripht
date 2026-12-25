@@ -1748,11 +1748,12 @@ mod tests {
         }
         #[cfg(windows)]
         {
+            // Windows fails to follow a relative link target written with `/`.
             use std::os::windows::fs::{symlink_dir, symlink_file};
-            symlink_dir("../storage/app/public", public.join("storage")).expect("storage link");
-            symlink_file("../outside-secret.txt", public.join("secret.txt")).expect("file link");
+            symlink_dir(r"..\storage\app\public", public.join("storage")).expect("storage link");
+            symlink_file(r"..\outside-secret.txt", public.join("secret.txt")).expect("file link");
             symlink_file(
-                "../../storage/app/public/run.php",
+                r"..\..\storage\app\public\run.php",
                 public.join("docs/index.php"),
             )
             .expect("index link");
