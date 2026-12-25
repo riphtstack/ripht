@@ -4,13 +4,18 @@
 
 use std::fs;
 use std::io::{self, Write};
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use clap::Args;
+#[cfg(unix)]
 use flate2::{Compression, GzBuilder};
+use ripht_build::BuildTree;
+#[cfg(unix)]
 use ripht_build::RuntimeBuildLock;
+#[cfg(unix)]
 use ripht_runtime_manifest::RuntimeProfileMetadata;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -83,6 +88,7 @@ const PHP_LICENSE_TEXT: &str = "crates/ripht-php-sapi/LICENSE-PHP";
 /// The file whose header holds the PostgreSQL License notice Ripht carries.
 const POSTGRESQL_NOTICE: &str = "crates/ripht-php-sapi/csrc/vendor/php-8.5/ps_title.c";
 
+#[cfg(unix)]
 #[derive(Debug, Args)]
 pub(crate) struct PackageRelease {
     /// The `ripht` executable to package.
@@ -115,7 +121,8 @@ pub(crate) struct PackageWindowsRelease {
     binary: PathBuf,
 
     /// A downloaded `windows-php-prefix-<branch>` artifact: `lib/`,
-    /// `include/`, `licenses/`, `sources/` and `ripht/build-lock.json`.
+    /// `include/`, `licenses/`, `provider-licenses/`, `sources/`, and
+    /// `ripht/ripht-recipe.json` and `ripht/build-lock.json`.
     #[arg(long)]
     artifact: PathBuf,
 
@@ -127,14 +134,18 @@ pub(crate) struct PackageWindowsRelease {
     /// sources and `SHA256SUMS`.
     #[arg(long)]
     output: PathBuf,
+
+    /// Directory that holds the runtime generation tree while it is assembled;
+    /// defaults to the system temporary directory.
+    #[arg(long)]
+    scratch: Option<PathBuf>,
 }
 
-/// What a release names: the crate version, the source commit and its time,
-/// the PHP prefix, and Ripht's own licensing.
+/// What a release names: the crate version, the source commit, the PHP
+/// prefix, and Ripht's own licensing.
 struct Release {
     version: String,
     commit: String,
-    timestamp: u64,
     php_version: String,
     platform: &'static str,
     licensing: Licensing,
@@ -219,12 +230,14 @@ enum Entry {
         source: PathBuf,
         mode: u32,
     },
+    #[cfg(unix)]
     Symlink {
         path: String,
         target: String,
     },
 }
 
+#[cfg(unix)]
 pub(crate) fn run(args: PackageRelease) -> DynResult<()> {
     let workspace = workspace_root()?;
     require_clean_tree(&workspace)?;
@@ -233,9 +246,9 @@ pub(crate) fn run(args: PackageRelease) -> DynResult<()> {
         .no_deps()
         .exec()?;
     let commit = git_output(&workspace, &["rev-parse", "HEAD"])?;
+    let timestamp = git_output(&workspace, &["log", "-1", "--format=%ct"])?.parse()?;
     let release = Release {
         version: cli_version(&metadata)?,
-        timestamp: git_output(&workspace, &["log", "-1", "--format=%ct"])?.parse()?,
         php_version: php_version(&args.artifact.join("php"))?,
         platform: platform(&args.artifact.join("php"))?,
         licensing: licensing(&workspace, &commit, &metadata)?,
@@ -261,7 +274,7 @@ pub(crate) fn run(args: PackageRelease) -> DynResult<()> {
 
     let mut released = vec![(
         format!("{}.tar.gz", release.name()),
-        tarball(&entries, release.timestamp)?,
+        tarball(&entries, timestamp)?,
     )];
     released.extend(sources);
     let mut sums = String::new();
@@ -275,6 +288,7 @@ pub(crate) fn run(args: PackageRelease) -> DynResult<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn entries(
     release: &Release,
     binary: &[u8],
@@ -354,7 +368,8 @@ fn notice_entries(
 }
 
 /// Packages a Windows `ripht.exe` and the PHP prefix it links as two zips:
-/// `ripht-<v>-php<ver>-windows-x86_64.zip` with `bin/ripht.exe`, and
+/// `ripht-<v>-php<ver>-windows-x86_64.zip` with `bin/ripht.exe` and the
+/// runtime generation `runtime/` assembled from the two, and
 /// `ripht-prefix-<v>-php<ver>-windows-x86_64.zip` with the prefix's `lib/`,
 /// `include/` and `ripht/`, each beside the same notices.
 pub(crate) fn run_windows(args: PackageWindowsRelease) -> DynResult<()> {
@@ -367,7 +382,6 @@ pub(crate) fn run_windows(args: PackageWindowsRelease) -> DynResult<()> {
     let commit = git_output(&workspace, &["rev-parse", "HEAD"])?;
     let release = Release {
         version: cli_version(&metadata)?,
-        timestamp: git_output(&workspace, &["log", "-1", "--format=%ct"])?.parse()?,
         php_version: php_version(&args.artifact)?,
         platform: platform(&args.artifact)?,
         licensing: licensing(&workspace, &commit, &metadata)?,
@@ -382,6 +396,8 @@ pub(crate) fn run_windows(args: PackageWindowsRelease) -> DynResult<()> {
         .into());
     }
     require_empty(&args.output)?;
+    let scratch = args.scratch.unwrap_or_else(std::env::temp_dir);
+    let runtime = runtime_tree(&args.artifact, &args.binary, &scratch)?;
 
     let sources = source_assets(&args.artifact.join("sources"), &release.php_version)?;
     let licenses = regular_files(&args.artifact.join("licenses"))?;
@@ -401,14 +417,16 @@ pub(crate) fn run_windows(args: PackageWindowsRelease) -> DynResult<()> {
         licenses.clone(),
         &rust_notices,
     )?;
+    let ripht = fs::read(&args.binary)?;
     binary.extend([
         Entry::Directory(format!("{root}/bin/")),
         Entry::File {
             path: format!("{root}/bin/ripht.exe"),
-            bytes: fs::read(&args.binary)?,
+            bytes: ripht.clone(),
             mode: 0o755,
         },
     ]);
+    append_runtime(&mut binary, runtime.path(), &root, &ripht)?;
 
     let prefix_root = release.prefix_name();
     let mut prefix = notice_entries(
@@ -441,6 +459,40 @@ pub(crate) fn run_windows(args: PackageWindowsRelease) -> DynResult<()> {
 
     print!("{sums}");
     Ok(())
+}
+
+/// The runtime generation tree `binary` serves from, assembled from the Windows
+/// prefix `artifact` in `scratch`. Assembly runs `binary` to check its PHP, so
+/// it needs Windows.
+#[cfg(windows)]
+fn runtime_tree(artifact: &Path, binary: &Path, scratch: &Path) -> DynResult<BuildTree> {
+    Ok(BuildTree::from_prefix_artifact(artifact, binary, scratch)?)
+}
+
+#[cfg(not(windows))]
+fn runtime_tree(_artifact: &Path, _binary: &Path, _scratch: &Path) -> DynResult<BuildTree> {
+    Err(io::Error::other(
+        "package-windows-release runs on Windows: it assembles runtime/ by running ripht.exe",
+    )
+    .into())
+}
+
+/// Appends the runtime generation tree at `tree` as `{root}/runtime`, refusing
+/// one whose `worker.exe` is not a copy of `binary`.
+fn append_runtime(
+    entries: &mut Vec<Entry>,
+    tree: &Path,
+    root: &str,
+    binary: &[u8],
+) -> DynResult<()> {
+    if fs::read(tree.join("worker.exe"))? != binary {
+        return Err(io::Error::other(format!(
+            "{} is not a copy of the release's ripht.exe",
+            tree.join("worker.exe").display()
+        ))
+        .into());
+    }
+    append_tree(entries, tree, &format!("{root}/runtime"))
 }
 
 /// Appends `source`'s directories and regular files under `archive_path`, by
@@ -497,6 +549,7 @@ fn zip(entries: &[Entry]) -> DynResult<Vec<u8>> {
                 writer.start_file(path, options.unix_permissions(*mode))?;
                 io::copy(&mut fs::File::open(source)?, &mut writer)?;
             }
+            #[cfg(unix)]
             Entry::Symlink { path, .. } => {
                 return Err(io::Error::other(format!(
                     "{path} is a symlink, which a zip does not carry"
@@ -508,6 +561,7 @@ fn zip(entries: &[Entry]) -> DynResult<Vec<u8>> {
     Ok(writer.finish()?.into_inner())
 }
 
+#[cfg(unix)]
 fn validate_generation(
     generation: &Path,
     artifact: &Path,
@@ -542,6 +596,7 @@ fn validate_generation(
     Ok(())
 }
 
+#[cfg(unix)]
 fn append_generation(
     entries: &mut Vec<Entry>,
     source: &Path,
@@ -706,8 +761,9 @@ fn notice(
     ));
     if release.windows() {
         text.push_str(&format!(
-            "\n{prefix}.zip carries its static PHP build prefix\n\
-             from the same PHP build under the same third-party licenses.\n",
+            " runtime/worker.exe is a copy of bin/ripht.exe.\n\
+             runtime/prefix/ and {prefix}.zip carry its static PHP build\n\
+             prefix from the same PHP build under the same third-party licenses.\n",
             prefix = release.prefix_name(),
         ));
     } else {
@@ -862,6 +918,7 @@ pub(crate) fn acknowledgments(licenses: &[(String, Vec<u8>)]) -> Vec<String> {
 
 /// A gzip-compressed tar of `entries`, owned by root and dated `timestamp`,
 /// so the same inputs give the same bytes.
+#[cfg(unix)]
 fn tarball(entries: &[Entry], timestamp: u64) -> io::Result<Vec<u8>> {
     let encoder = GzBuilder::new()
         .mtime(0)
@@ -1172,7 +1229,6 @@ mod tests {
         Release {
             version: "0.3.0-beta.1".to_string(),
             commit: "0123456789abcdef0123456789abcdef01234567".to_string(),
-            timestamp: 1_700_000_000,
             php_version: "8.5.12".to_string(),
             platform: "linux-glibc-x86_64",
             licensing: licensing(),
@@ -1180,6 +1236,8 @@ mod tests {
     }
 
     const PHP_SOURCE: &str = "php source";
+    #[cfg(unix)]
+    const TIMESTAMP: u64 = 1_700_000_000;
 
     fn artifact(lgpl: bool) -> tempfile::TempDir {
         let root = tempfile::tempdir().unwrap();
@@ -1231,6 +1289,7 @@ mod tests {
         .unwrap();
     }
 
+    #[cfg(unix)]
     fn listing(bytes: &[u8]) -> Vec<(String, tar::EntryType, u32, Option<String>)> {
         let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(bytes));
         archive
@@ -1252,6 +1311,7 @@ mod tests {
             .collect()
     }
 
+    #[cfg(unix)]
     fn artifact_entries(artifact: &Path) -> Vec<Entry> {
         entries(
             &release(),
@@ -1277,10 +1337,11 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_tarball_holds_the_binary_the_php_name_and_the_notices() {
         let artifact = artifact(false);
-        let bytes = tarball(&artifact_entries(artifact.path()), release().timestamp).unwrap();
+        let bytes = tarball(&artifact_entries(artifact.path()), TIMESTAMP).unwrap();
         let root = "ripht-0.3.0-beta.1-php8.5.12-linux-glibc-x86_64";
         let paths = listing(&bytes)
             .into_iter()
@@ -1318,6 +1379,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_frozen_generation_retains_its_executable_files_in_the_tarball() {
         use std::os::unix::fs::PermissionsExt;
@@ -1333,7 +1395,7 @@ mod tests {
         fs::set_permissions(generation.path(), fs::Permissions::from_mode(0o755)).unwrap();
         added.unwrap();
 
-        let bytes = tarball(&entries, release().timestamp).unwrap();
+        let bytes = tarball(&entries, TIMESTAMP).unwrap();
         assert_eq!(
             listing(&bytes),
             [
@@ -1353,6 +1415,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_generation_cannot_archive_a_symlink_even_with_a_relative_target() {
         use std::os::unix::fs::{PermissionsExt, symlink};
@@ -1370,11 +1433,12 @@ mod tests {
         assert!(error.contains("frozen generation"), "{error}");
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_same_inputs_give_the_same_bytes() {
         let artifact = artifact(true);
-        let first = tarball(&artifact_entries(artifact.path()), release().timestamp).unwrap();
-        let second = tarball(&artifact_entries(artifact.path()), release().timestamp).unwrap();
+        let first = tarball(&artifact_entries(artifact.path()), TIMESTAMP).unwrap();
+        let second = tarball(&artifact_entries(artifact.path()), TIMESTAMP).unwrap();
         assert_eq!(first, second);
     }
 
@@ -1439,13 +1503,51 @@ mod tests {
         for expected in [
             "source.tar.gz, released with this\nzip, and",
             "\nbin/ripht.exe statically links PHP 8.5.12 ",
-            "THIRD-PARTY/rust.txt.\nripht-prefix-0.3.0-beta.1-php8.5.12-windows-x86_64.zip carries its static PHP build prefix\nfrom",
             "These parts of bin/ripht.exe are under the GNU Lesser General Public License;\neach one's exact source is released with this zip:",
             "To relink bin/ripht.exe against a modified copy, build the PHP prefix from\nthe prefix job of .github/workflows/windows-php-prefix.yml (PHP 8.5) in ripht-0.3.0-beta.1-source.tar.gz",
+            "THIRD-PARTY/rust.txt. runtime/worker.exe is a copy of bin/ripht.exe.\nruntime/prefix/ and ripht-prefix-0.3.0-beta.1-php8.5.12-windows-x86_64.zip carry its static PHP build\nprefix",
         ] {
             assert!(text.contains(expected), "{expected:?} in {text}");
         }
-        assert!(!text.contains("runtime/"), "{text}");
+    }
+
+    #[test]
+    fn a_windows_zip_holds_the_runtime_built_for_its_ripht_exe() {
+        let tree = tempfile::tempdir().unwrap();
+        fs::create_dir_all(tree.path().join("prefix/lib")).unwrap();
+        fs::write(tree.path().join("prefix/lib/php8embed.lib"), b"archive").unwrap();
+        fs::write(tree.path().join("ripht-runtime.json"), b"{}").unwrap();
+        fs::write(tree.path().join("worker.exe"), b"ripht.exe").unwrap();
+        let mut entries = Vec::new();
+
+        append_runtime(&mut entries, tree.path(), "R", b"ripht.exe").unwrap();
+
+        let mut archive = zip::ZipArchive::new(io::Cursor::new(zip(&entries).unwrap())).unwrap();
+        let names = (0..archive.len())
+            .map(|index| {
+                archive
+                    .by_index(index)
+                    .unwrap()
+                    .name()
+                    .unwrap()
+                    .into_owned()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            names,
+            [
+                "R/runtime/",
+                "R/runtime/prefix/",
+                "R/runtime/prefix/lib/",
+                "R/runtime/prefix/lib/php8embed.lib",
+                "R/runtime/ripht-runtime.json",
+                "R/runtime/worker.exe",
+            ]
+        );
+        let error = append_runtime(&mut Vec::new(), tree.path(), "R", b"another ripht.exe")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("not a copy of"), "{error}");
     }
 
     #[test]
@@ -1485,11 +1587,14 @@ mod tests {
         .unwrap();
         assert_eq!(library, "archive");
 
-        let symlink = [Entry::Symlink {
-            path: "R/bin/php".to_string(),
-            target: "ripht".to_string(),
-        }];
-        assert!(zip(&symlink).is_err());
+        #[cfg(unix)]
+        {
+            let symlink = [Entry::Symlink {
+                path: "R/bin/php".to_string(),
+                target: "ripht".to_string(),
+            }];
+            assert!(zip(&symlink).is_err());
+        }
     }
 
     #[test]

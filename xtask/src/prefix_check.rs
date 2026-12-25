@@ -288,6 +288,7 @@ mod tests {
         "rustc-link-arg={prefix}/lib/libripht_php_deps.a",
     ];
 
+    #[cfg(unix)]
     #[test]
     fn a_tool_s_output_is_returned_only_when_it_succeeds() {
         assert_eq!(

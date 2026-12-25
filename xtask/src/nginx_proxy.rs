@@ -2042,6 +2042,7 @@ mod tests {
         ));
     }
 
+    #[cfg(unix)]
     #[test]
     fn socket_deadline_stops_a_stalled_write() {
         let (mut client, peer) = connected_streams();

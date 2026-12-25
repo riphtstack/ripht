@@ -24,7 +24,9 @@ use serde::Deserialize;
 mod nginx_proxy;
 mod php_security_floor;
 mod prefix_check;
+#[cfg(unix)]
 mod provider_rebuild;
+#[cfg(unix)]
 mod release_check;
 mod release_package;
 
@@ -72,6 +74,7 @@ enum Task {
     /// Refuse a PHP prefix holding GNU libiconv or code for a newer macOS than its target.
     CheckPrefix(prefix_check::CheckPrefix),
     /// Check a packaged release tarball the way its users run it.
+    #[cfg(unix)]
     CheckRelease(release_check::CheckRelease),
     /// Validate every production crate from the cohesive workspace root.
     CheckWorkspace,
@@ -82,10 +85,12 @@ enum Task {
     /// Compare the PHP security floor and pins with PHP's newest releases.
     PhpSecurityFloor(php_security_floor::PhpSecurityFloor),
     /// Package a built `ripht` and its PHP prefix as a release tarball.
+    #[cfg(unix)]
     PackageRelease(release_package::PackageRelease),
     /// Package a built Windows `ripht.exe` and its PHP prefix as release zips.
     PackageWindowsRelease(release_package::PackageWindowsRelease),
     /// Rebuild one reviewed Static PHP CLI provider executable.
+    #[cfg(unix)]
     RebuildStaticPhpCliProvider(provider_rebuild::RebuildStaticPhpCliProvider),
     /// Exercise and benchmark the real HTTP response-sink path.
     SinkHttpLatency(SinkHttpLatency),
@@ -228,13 +233,16 @@ fn main() {
 fn run(cli: Cli) -> DynResult<()> {
     match cli.command {
         Task::CheckPrefix(args) => prefix_check::run(args),
+        #[cfg(unix)]
         Task::CheckRelease(args) => release_check::run(args),
         Task::CheckWorkspace => run_check_workspace(),
         Task::FinishHttp(args) => run_finish_http(args),
         Task::NginxProxy(args) => nginx_proxy::run(args),
         Task::PhpSecurityFloor(args) => php_security_floor::run(args),
+        #[cfg(unix)]
         Task::PackageRelease(args) => release_package::run(args),
         Task::PackageWindowsRelease(args) => release_package::run_windows(args),
+        #[cfg(unix)]
         Task::RebuildStaticPhpCliProvider(args) => provider_rebuild::run(args),
         Task::SinkHttpLatency(args) => run_sink_http_latency(args),
     }
