@@ -9,6 +9,7 @@ use ripht_runtime_manifest::{
     ProviderPin, RuntimeArtifactDigests, RuntimeArtifacts, RuntimeProfileMetadata,
     RuntimeProvenance, RuntimeSapi, RuntimeTargetTriple, ThreadModel,
 };
+use sha2::{Digest, Sha256};
 
 fn extension_name(name: &str) -> PhpExtensionName {
     PhpExtensionName::new(name).unwrap()
@@ -659,4 +660,33 @@ fn lock_json_rejects_prior_schema_and_duplicate_keys() {
         RuntimeBuildLock::from_json(&file_with_replay_digest).unwrap_err(),
         RuntimeBuildLockJsonError::Invalid(RuntimeBuildLockError::UnexpectedReplayDigest { .. })
     ));
+}
+
+/// Each fixture holds the lock a shipped Unix prefix staged and the digest it recorded.
+#[test]
+fn staged_unix_locks_reserialize_to_their_recorded_digest() {
+    for (php_version, fixture) in [
+        (
+            "8.4.29",
+            include_str!("fixtures/staged-locks/php-8.4.29.json"),
+        ),
+        (
+            "8.5.14",
+            include_str!("fixtures/staged-locks/php-8.5.14.json"),
+        ),
+        (
+            "8.6.1",
+            include_str!("fixtures/staged-locks/php-8.6.1.json"),
+        ),
+    ] {
+        let staged: serde_json::Value = serde_json::from_str(fixture).unwrap();
+        let lock = RuntimeBuildLock::from_json(&staged["build_lock"].to_string()).unwrap();
+        let digest = format!("{:x}", Sha256::digest(lock.to_json().unwrap()));
+
+        assert_eq!(
+            digest,
+            staged["identity"]["build_lock_sha256"].as_str().unwrap(),
+            "{php_version}"
+        );
+    }
 }

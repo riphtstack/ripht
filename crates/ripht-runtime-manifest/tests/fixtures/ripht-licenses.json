@@ -1,0 +1,200 @@
+{
+  "schema_version": 2,
+  "runtime_profile_sha256": "de58b762955c4b78c83873f757a3691164b3bef674da181be407cce742add17f",
+  "provider": {
+    "provider": "static-php-cli",
+    "version": "3.0.0-alpha1+source.47643b0d7cb79e875d82b77706671ea1cdfcc3c4",
+    "execution_target": {
+      "triple": "aarch64-apple-darwin"
+    },
+    "executable_sha256": "18c953328f77e63813ac02147f851057079fa54febb0bdfcb65e4c136da6b3c1"
+  },
+  "artifacts": [
+    {
+      "artifact": "brotli",
+      "license": "MIT",
+      "notice": "brotli_LICENSE.txt",
+      "notice_sha256": "3d180008e36922a4e8daec11c34c7af264fed5962d07924aea928c38e8663c94"
+    },
+    {
+      "artifact": "bzip2",
+      "license": "bzip2-1.0.6",
+      "notice": "bzip2_LICENSE.txt",
+      "notice_sha256": "d572faac0098a07d00e299803df4acc61036ad595f1bd95f2da792f362462a01"
+    },
+    {
+      "artifact": "curl",
+      "license": "curl",
+      "notice": "curl_LICENSE.txt",
+      "notice_sha256": "82f2f4427d6545ee5aaac4f0b80428da6cc8ba41c2cf5da3a03680ec327b9681"
+    },
+    {
+      "artifact": "ext-igbinary",
+      "license": "BSD-3-Clause",
+      "notice": "ext-igbinary_LICENSE.txt",
+      "notice_sha256": "fea1fcee44deac260242b535e9da96c339d7568a35d59f5aa2b752a578b6110a"
+    },
+    {
+      "artifact": "ext-msgpack",
+      "license": "BSD-3-Clause",
+      "notice": "ext-msgpack_LICENSE.txt",
+      "notice_sha256": "ea5d8371ee33159ed580657b6ab9efdb1100121eb2292dc167aea375db3199d5"
+    },
+    {
+      "artifact": "ext-redis",
+      "license": "PHP-3.01",
+      "notice": "ext-redis_LICENSE.txt",
+      "notice_sha256": "24e8e3a9529204ead9422fa17cf3ddd75d292a8763b87fdb20591964f2e6ebe0"
+    },
+    {
+      "artifact": "ext-zip",
+      "license": "PHP-3.01",
+      "notice": "ext-zip_LICENSE.txt",
+      "notice_sha256": "d8d3ec04702c55302a070a040ed7a91980d1468777e7882390b23945baae5f7b"
+    },
+    {
+      "artifact": "ext-zstd",
+      "license": "MIT",
+      "notice": "ext-zstd_LICENSE.txt",
+      "notice_sha256": "427775beeb8b71ebe7265eda570aa64f5cfb879af6dba1a6773053d0e5e6589f"
+    },
+    {
+      "artifact": "freetype",
+      "license": "FTL",
+      "notice": "freetype_LICENSE.txt",
+      "notice_sha256": "bd36c8b474855fa294c2ec5c184544478ef3720aad37d65a6296a4f264fd2d3b"
+    },
+    {
+      "artifact": "icu",
+      "license": "ICU",
+      "notice": "icu_LICENSE.txt",
+      "notice_sha256": "e55522d81edc687a341a4411e0776e54ca654e90147f354a90458aaced4116af"
+    },
+    {
+      "artifact": "libaom",
+      "license": "Custom",
+      "notice": "libaom_LICENSE.txt",
+      "notice_sha256": "4764a286d8b2faeaf42f4418e7d7a28d58fc8fd4d00a3d0a7f44b0a4099de7f2"
+    },
+    {
+      "artifact": "libavif",
+      "license": "BSD-2-Clause",
+      "notice": "libavif_LICENSE.txt",
+      "notice_sha256": "165abf92cc04b39e80d29cadea7a6a7e8fddf59407d4ad2616507a7ebe8216f9"
+    },
+    {
+      "artifact": "libcares",
+      "license": "Custom",
+      "notice": "libcares_LICENSE.txt",
+      "notice_sha256": "460f5e768fda3752ca2169a95df062578a10fb126bfd65f3b9b1a1bed2f84807"
+    },
+    {
+      "artifact": "libedit",
+      "license": "BSD-3-Clause",
+      "notice": "libedit_LICENSE.txt",
+      "notice_sha256": "9da6c9c74987a36c84302982799d17d2f748ba1c1c0c471425716173c1d07649"
+    },
+    {
+      "artifact": "libffi",
+      "license": "MIT",
+      "notice": "libffi_LICENSE.txt",
+      "notice_sha256": "17b64dc60f3b6897a60f971e288b973f655c2edcdf08b25f3c3dd5549857881c"
+    },
+    {
+      "artifact": "libjpeg",
+      "license": "IJG",
+      "notice": "libjpeg_LICENSE.txt",
+      "notice_sha256": "ba6bceebcba0fdd35488477c2cca8c4632ce82c74dbfbc87d886ce6fc4433579"
+    },
+    {
+      "artifact": "libpng",
+      "license": "PNG",
+      "notice": "libpng_LICENSE.txt",
+      "notice_sha256": "bdb0a645ea18c60507d0368379b1ac5474b92255fcc2d115e07486a7672ba526"
+    },
+    {
+      "artifact": "libsodium",
+      "license": "Custom",
+      "notice": "libsodium_LICENSE.txt",
+      "notice_sha256": "508a76d186356c0dd807a670ef510964f8724557024796a2c426c6c0e19ab683"
+    },
+    {
+      "artifact": "libwebp",
+      "license": "BSD-3-Clause",
+      "notice": "libwebp_LICENSE.txt",
+      "notice_sha256": "5aec868f669e384a22372a4e8a1a6cd7d44c64cd451f960ca69cc170d1e13acf"
+    },
+    {
+      "artifact": "libxml2",
+      "license": "MIT",
+      "notice": "libxml2_LICENSE.txt",
+      "notice_sha256": "5d4873884a890122a4b9b20ad56ac6f7da1d796a5bfcf04a427970ac96217626"
+    },
+    {
+      "artifact": "libzip",
+      "license": "BSD-3-Clause",
+      "notice": "libzip_LICENSE.txt",
+      "notice_sha256": "84a3444c82344fe8e6e13e5745a3e74dc13abd714d307aa0eb41ae26e51f9ae7"
+    },
+    {
+      "artifact": "ncurses",
+      "license": "Custom",
+      "notice": "ncurses_LICENSE.txt",
+      "notice_sha256": "708999f95527e1ffa670c6fce288c6c600cb477dd04afcc1171422b3dd4ee226"
+    },
+    {
+      "artifact": "nghttp2",
+      "license": "Custom",
+      "notice": "nghttp2_LICENSE.txt",
+      "notice_sha256": "6b94f3abc1aabd0c72a7c7d92a77f79dda7c8a0cb3df839a97890b4116a2de2a"
+    },
+    {
+      "artifact": "onig",
+      "license": "Custom",
+      "notice": "onig_LICENSE.txt",
+      "notice_sha256": "70ba5469ea0bab6e18a32d7009068f996503168d27be57747e08da34337ff26f"
+    },
+    {
+      "artifact": "openssl",
+      "license": "OpenSSL",
+      "notice": "openssl_LICENSE.txt",
+      "notice_sha256": "7d5450cb2d142651b8afa315b5f238efc805dad827d91ba367d8516bc9d49e7a"
+    },
+    {
+      "artifact": "php-src",
+      "license": "PHP-3.01",
+      "notice": "php-src_LICENSE.txt",
+      "notice_sha256": "76000691f0de039d3080fe8226131f5c4bb29e8996c1de96b94823fad0499fbd"
+    },
+    {
+      "artifact": "postgresql",
+      "license": "PostgreSQL",
+      "notice": "postgresql_LICENSE.txt",
+      "notice_sha256": "3d6af92ff8a4c2cdf69afb1cf44edea727922f5cd0cf8b5f72b11cdecac8fdfd"
+    },
+    {
+      "artifact": "sqlite",
+      "license": "Unlicense",
+      "notice": "sqlite_LICENSE.txt",
+      "notice_sha256": "9c6479123f32a1ed50d9a0af203dfe8972e65035b0cdeef436b5f8d0924517fe"
+    },
+    {
+      "artifact": "xz",
+      "license": "0BSD",
+      "notice": "xz_LICENSE.txt",
+      "notice_sha256": "616a3ad264ce29b8f1cb97e53037b139d406899ca8d1f799651e17bfa09830b8"
+    },
+    {
+      "artifact": "zlib",
+      "license": "Zlib-Custom",
+      "notice": "zlib_LICENSE.txt",
+      "notice_sha256": "73be3aac4576e17468a4315d385a8387e1c898dbc96de4e55dae04b012eb2b35"
+    },
+    {
+      "artifact": "zstd",
+      "license": "BSD-3-Clause",
+      "notice": "zstd_LICENSE.txt",
+      "notice_sha256": "7055266497633c9025b777c78eb7235af13922117480ed5c674677adc381c9d8"
+    }
+  ]
+}

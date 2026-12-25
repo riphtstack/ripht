@@ -29,6 +29,8 @@ mod provider;
 #[cfg(unix)]
 mod provider_bootstrap;
 mod provider_catalog;
+#[cfg(unix)]
+mod provider_output;
 // Windows has no `current` link, so the code that selects through it is
 // unreferenced there.
 #[cfg_attr(not(unix), allow(dead_code))]
@@ -38,6 +40,8 @@ mod recipe;
 mod rename_noreplace;
 #[cfg(unix)]
 mod runtime_build;
+#[cfg(unix)]
+mod runtime_probe;
 #[cfg(all(unix, feature = "custom-build"))]
 mod spc_build;
 #[cfg(unix)]
@@ -89,8 +93,7 @@ pub use platform::{
 pub use provider::{
     ProviderCommandCancellation, ProviderCommandExecution, ProviderCommandExecutionError,
     ProviderCommandOutcome, ProviderCommandOutput, ProviderCommandPlan, ProviderExecutableError,
-    ProviderOutputError, ProviderPlanError, StaticPhpCliBuildPlan, StaticPhpCliOutput,
-    StaticPhpCliProvider, render_static_php_cli_craft, source_build_lock,
+    ProviderPlanError, StaticPhpCliBuildPlan, StaticPhpCliProvider, render_static_php_cli_craft,
     static_php_cli_execution_target,
 };
 #[cfg(unix)]
@@ -105,6 +108,8 @@ pub use provider_bootstrap::{
 pub use provider_catalog::{
     ReviewedProviderError, ReviewedStaticPhpCliProvider, reviewed_static_php_cli_provider,
 };
+#[cfg(unix)]
+pub use provider_output::{ProviderOutputError, StaticPhpCliOutput, source_build_lock};
 pub use publication::{
     BuildEntry, BuildId, BuildIdError, BuildLease, BuildName, BuildNameError,
     BuildPublicationStore, BuildPublisher, BuildSelection, BuildSelector, BuildSelectorError,

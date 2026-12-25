@@ -1,0 +1,671 @@
+{
+  "build_lock": {
+    "artifacts": [
+      {
+        "kind": "source",
+        "location": "https://github.com/google/brotli",
+        "name": "brotli",
+        "replay_sha256": null,
+        "representation": "file",
+        "sha256": "faa6efa5345f2a63076190f5f6e63454a881fa03696271775a30d59de7cd6e91"
+      },
+      {
+        "kind": "source",
+        "location": "https://dl.static-php.dev/static-php-cli/deps/bzip2/bzip2-1.0.8.tar.gz",
+        "name": "bzip2",
+        "replay_sha256": null,
+        "representation": "file",
+        "sha256": "ab5a03176ee106d3f0fa90e381da478ddae405918153cca248e682cd0c4a2269"
+      },
+      {
+        "kind": "source",
+        "location": "https://github.com/curl/curl",
+        "name": "curl",
+        "replay_sha256": null,
+        "representation": "file",
+        "sha256": "8dadd7d2536a314f982ad05a651b713f426bf7d02cc2c76cffb9796f2218e6c5"
+      },
+      {
+        "kind": "source",
+        "location": "https://github.com/igbinary/igbinary",
+        "name": "ext-igbinary",
+        "replay_sha256": null,
+        "representation": "file",
+        "sha256": "2f80a5ff6d798cd8d95d923d364a5a25e728b290633f141e27c2c5ef74f6c01b"
+      },
+      {
+        "kind": "source",
+        "location": "https://github.com/msgpack/msgpack-php",
+        "name": "ext-msgpack",
+        "replay_sha256": null,
+        "representation": "file",
+        "sha256": "05568854b99ce9661999a0ee1cd46df099847316c07e52d59f114d135ade18f7"
+      },
+      {
+        "kind": "source",
+        "location": "https://github.com/phpredis/phpredis",
+        "name": "ext-redis",
+        "replay_sha256": null,
+        "representation": "file",
+        "sha256": "0bb717687263487acec10b7cee294c04b711b9c4e3842e9ce249ee3edf5cbfe5"
+      },
+      {
+        "kind": "source",
+        "location": "https://github.com/pecl/zip",
+        "name": "ext-zip",
+        "replay_sha256": null,
+        "representation": "file",
+        "sha256": "adb9a2a6b1e25b60ae7797afee581066f3aaa18767dc0608a09ac147a7dc80e3"
+      },
+      {
+        "kind": "source",
+        "location": "https://github.com/kjdev/php-ext-zstd",
+        "name": "ext-zstd",
+        "replay_sha256": null,
+        "representation": "file",
+        "sha256": "9aa9fce5023adf579d56bc7ce45358fee67bd29819103c305029c4739aa5cbe3"
+      },
+      {
+        "kind": "source",
+        "location": "https://github.com/freetype/freetype",
+        "name": "freetype",
+        "replay_sha256": null,
+        "representation": "file",
+        "sha256": "144a7ca44e8ff1de2cdfd559a3ab9551668e98df42ccc0bef04f152f8b270b64"
+      },
+      {
+        "kind": "source",
+        "location": "https://github.com/unicode-org/icu",
+        "name": "icu",
+        "replay_sha256": null,
+        "representation": "file",
+        "sha256": "588e431f77327c39031ffbb8843c0e3bc122c211374485fa87dc5f3faff24061"
+      },
+      {
+        "kind": "source",
+        "location": "https://aomedia.googlesource.com/aom",
+        "name": "libaom",
+        "replay_sha256": "e8e991608a070803291cad6940ee51dcd084919ea5f1a7ab894615620c8484ed",
+        "representation": "directory",
+        "sha256": "503e75b81e1d19f9c6ba2ad66080a2394831b890c8b1ecd2dcc8ff5e0a233836"
+      },
+      {
+        "kind": "source",
+        "location": "https://github.com/AOMediaCodec/libavif",
+        "name": "libavif",
+        "replay_sha256": null,
+        "representation": "file",
+        "sha256": "e7f11216722ef8b17dcf0186d6be1739be634bbe73312b16a025aa53c08c3d7a"
+      },
+      {
+        "kind": "source",
+        "location": "https://github.com/c-ares/c-ares",
+        "name": "libcares",
+        "replay_sha256": null,
+        "representation": "file",
+        "sha256": "9364b70a12eb59a06830fb488d9357f90100dff0d98b23ea3593a183d43e6f2f"
+      },
+      {
+        "kind": "source",
+        "location": "https://thrysoee.dk/editline/",
+        "name": "libedit",
+        "replay_sha256": null,
+        "representation": "file",
+        "sha256": "432d5e7ea8b0116dd39f2eca7bc11d0eed77faa6b77ea526ace89907c23ea4a0"
+      },
+      {
+        "kind": "source",
+        "location": "https://github.com/libffi/libffi",
+        "name": "libffi",
+        "replay_sha256": null,
+        "representation": "file",
+        "sha256": "7da3e2d9a171eb0a038f592ecad3ff2bb2550f3496d87b3b29ad0cf4430c0db4"
+      },
+      {
+        "kind": "source",
+        "location": "https://github.com/libjpeg-turbo/libjpeg-turbo",
+        "name": "libjpeg",
+        "replay_sha256": null,
+        "representation": "file",
+        "sha256": "f9d7fad5a49dcab5270cccd2a75f567e21cbc5fcea408671034f083651874c86"
+      },
+      {
+        "kind": "source",
+        "location": "https://github.com/pnggroup/libpng",
+        "name": "libpng",
+        "replay_sha256": null,
+        "representation": "file",
+        "sha256": "56de06e936077ac9282b0de7e4510a18245b8dfbc305fbf94c272258f7c4b0d4"
+      },
+      {
+        "kind": "source",
+        "location": "https://github.com/jedisct1/libsodium",
+        "name": "libsodium",
+        "replay_sha256": null,
+        "representation": "file",
+        "sha256": "adbdd8f16149e81ac6078a03aca6fc03b592b89ef7b5ed83841c086191be3349"
+      },
+      {
+        "kind": "source",
+        "location": "https://github.com/webmproject/libwebp",
+        "name": "libwebp",
+        "replay_sha256": null,
+        "representation": "file",
+        "sha256": "48c7b41fc22d53c5a8dd969fd0c5b302987a654df8c9f0e7e353c896703ff81c"
+      },
+      {
+        "kind": "source",
+        "location": "https://github.com/GNOME/libxml2",
+        "name": "libxml2",
+        "replay_sha256": null,
+        "representation": "file",
+        "sha256": "e6a7327f851b2798f228f6a0cf8cceb67e5ff11f7b01c07430c8bdfb33edc01c"
+      },
+      {
+        "kind": "source",
+        "location": "https://github.com/nih-at/libzip",
+        "name": "libzip",
+        "replay_sha256": null,
+        "representation": "file",
+        "sha256": "c40062022a1963c80573d48f6070792297cecd7c6bffe3aefcac0d8b9bee8913"
+      },
+      {
+        "kind": "source",
+        "location": "https://ftp.gnu.org/gnu/ncurses/",
+        "name": "ncurses",
+        "replay_sha256": null,
+        "representation": "file",
+        "sha256": "355b4cbbed880b0381a04c46617b7656e362585d52e9cf84a67e2009b749ff11"
+      },
+      {
+        "kind": "source",
+        "location": "https://github.com/nghttp2/nghttp2",
+        "name": "nghttp2",
+        "replay_sha256": null,
+        "representation": "file",
+        "sha256": "c0f55121d88650e4b9227aec28cebaf664d2417ca60fe70be0f8d38829f52116"
+      },
+      {
+        "kind": "source",
+        "location": "https://github.com/kkos/oniguruma",
+        "name": "onig",
+        "replay_sha256": null,
+        "representation": "file",
+        "sha256": "2a5cfc5ae259e4e97f86b68dfffc152cdaffe94e2060b770cb827238d769fc05"
+      },
+      {
+        "kind": "source",
+        "location": "https://github.com/openssl/openssl",
+        "name": "openssl",
+        "replay_sha256": null,
+        "representation": "file",
+        "sha256": "a2157c2830efdec3788939b00c9b0638306d3f0bbb76dc4832ee503bb397df98"
+      },
+      {
+        "kind": "source",
+        "location": "https://www.php.net/distributions/php-8.4.29.tar.gz",
+        "name": "php-src",
+        "replay_sha256": null,
+        "representation": "file",
+        "sha256": "af98d3953944696a41a2264fbea8551170ebbcc933527dc846d93ff17849097a"
+      },
+      {
+        "kind": "source",
+        "location": "https://github.com/postgres/postgres",
+        "name": "postgresql",
+        "replay_sha256": null,
+        "representation": "file",
+        "sha256": "b67c45c4d1fed213e0bc61ea0c353c52e48c01020cc815c8f42e853a57aa813b"
+      },
+      {
+        "kind": "source",
+        "location": "https://www.sqlite.org/2024/sqlite-autoconf-3450200.tar.gz",
+        "name": "sqlite",
+        "replay_sha256": null,
+        "representation": "file",
+        "sha256": "bc9067442eedf3dd39989b5c5cfbfff37ae66cc9c99274e0c3052dc4d4a8f6ae"
+      },
+      {
+        "kind": "source",
+        "location": "https://github.com/tukaani-project/xz",
+        "name": "xz",
+        "replay_sha256": null,
+        "representation": "file",
+        "sha256": "4ce24038fd4221e0d13bc1a2de7a4db56e90b92b3bf75321f6c14be73f65de4b"
+      },
+      {
+        "kind": "source",
+        "location": "https://github.com/madler/zlib",
+        "name": "zlib",
+        "replay_sha256": null,
+        "representation": "file",
+        "sha256": "02dd159783677a749c04adbdd02b55b8a2bcc7e054f51b76b549199a916ad584"
+      },
+      {
+        "kind": "source",
+        "location": "https://github.com/facebook/zstd",
+        "name": "zstd",
+        "replay_sha256": null,
+        "representation": "file",
+        "sha256": "eb33e51f49a15e023950cd7825ca74a4a2b43db8354825ac24fc1b7ee09e6fa3"
+      }
+    ],
+    "provider": {
+      "executable_sha256": "18c953328f77e63813ac02147f851057079fa54febb0bdfcb65e4c136da6b3c1",
+      "execution_target": {
+        "triple": "aarch64-apple-darwin"
+      },
+      "provider": "static-php-cli",
+      "version": "3.0.0-alpha1+source.47643b0d7cb79e875d82b77706671ea1cdfcc3c4"
+    },
+    "recipe_sha256": "e6a1c0fd493c11897e4c59fcea091e31de6c4e45daaafdfd0ecd5869c1b9f038",
+    "resolved_extensions": [
+      {
+        "artifact": null,
+        "name": "bcmath",
+        "origin": "builtin",
+        "sources": [
+          "baseline"
+        ],
+        "version": "8.4.29"
+      },
+      {
+        "artifact": null,
+        "name": "bz2",
+        "origin": "builtin",
+        "sources": [
+          "baseline"
+        ],
+        "version": "8.4.29"
+      },
+      {
+        "artifact": null,
+        "name": "ctype",
+        "origin": "builtin",
+        "sources": [
+          "baseline"
+        ],
+        "version": "8.4.29"
+      },
+      {
+        "artifact": null,
+        "name": "curl",
+        "origin": "builtin",
+        "sources": [
+          "baseline"
+        ],
+        "version": "8.4.29"
+      },
+      {
+        "artifact": null,
+        "name": "dom",
+        "origin": "builtin",
+        "sources": [
+          "baseline"
+        ],
+        "version": "8.4.29"
+      },
+      {
+        "artifact": null,
+        "name": "exif",
+        "origin": "builtin",
+        "sources": [
+          "baseline"
+        ],
+        "version": "8.4.29"
+      },
+      {
+        "artifact": null,
+        "name": "ffi",
+        "origin": "builtin",
+        "sources": [
+          "baseline"
+        ],
+        "version": "8.4.29"
+      },
+      {
+        "artifact": null,
+        "name": "fileinfo",
+        "origin": "builtin",
+        "sources": [
+          "baseline"
+        ],
+        "version": "8.4.29"
+      },
+      {
+        "artifact": null,
+        "name": "filter",
+        "origin": "builtin",
+        "sources": [
+          "baseline"
+        ],
+        "version": "8.4.29"
+      },
+      {
+        "artifact": null,
+        "name": "gd",
+        "origin": "builtin",
+        "sources": [
+          "baseline"
+        ],
+        "version": "8.4.29"
+      },
+      {
+        "artifact": null,
+        "name": "iconv",
+        "origin": "builtin",
+        "sources": [
+          "baseline"
+        ],
+        "version": "8.4.29"
+      },
+      {
+        "artifact": {
+          "location": "https://github.com/igbinary/igbinary",
+          "sha256": "2f80a5ff6d798cd8d95d923d364a5a25e728b290633f141e27c2c5ef74f6c01b"
+        },
+        "name": "igbinary",
+        "origin": "third_party",
+        "sources": [
+          "baseline"
+        ],
+        "version": "3.2.17RC1"
+      },
+      {
+        "artifact": null,
+        "name": "intl",
+        "origin": "builtin",
+        "sources": [
+          "baseline"
+        ],
+        "version": "8.4.29"
+      },
+      {
+        "artifact": null,
+        "name": "libxml",
+        "origin": "builtin",
+        "sources": [
+          "dependency"
+        ],
+        "version": "8.4.29"
+      },
+      {
+        "artifact": null,
+        "name": "mbregex",
+        "origin": "builtin",
+        "sources": [
+          "baseline"
+        ],
+        "version": "8.4.29"
+      },
+      {
+        "artifact": null,
+        "name": "mbstring",
+        "origin": "builtin",
+        "sources": [
+          "baseline"
+        ],
+        "version": "8.4.29"
+      },
+      {
+        "artifact": {
+          "location": "https://github.com/msgpack/msgpack-php",
+          "sha256": "05568854b99ce9661999a0ee1cd46df099847316c07e52d59f114d135ade18f7"
+        },
+        "name": "msgpack",
+        "origin": "third_party",
+        "sources": [
+          "baseline"
+        ],
+        "version": "v3.0.1"
+      },
+      {
+        "artifact": null,
+        "name": "mysqli",
+        "origin": "builtin",
+        "sources": [
+          "baseline"
+        ],
+        "version": "8.4.29"
+      },
+      {
+        "artifact": null,
+        "name": "mysqlnd",
+        "origin": "builtin",
+        "sources": [
+          "dependency"
+        ],
+        "version": "8.4.29"
+      },
+      {
+        "artifact": null,
+        "name": "opcache",
+        "origin": "builtin",
+        "sources": [
+          "baseline"
+        ],
+        "version": "8.4.29"
+      },
+      {
+        "artifact": null,
+        "name": "openssl",
+        "origin": "builtin",
+        "sources": [
+          "baseline"
+        ],
+        "version": "8.4.29"
+      },
+      {
+        "artifact": null,
+        "name": "pcntl",
+        "origin": "builtin",
+        "sources": [
+          "baseline"
+        ],
+        "version": "8.4.29"
+      },
+      {
+        "artifact": null,
+        "name": "pdo",
+        "origin": "builtin",
+        "sources": [
+          "dependency"
+        ],
+        "version": "8.4.29"
+      },
+      {
+        "artifact": null,
+        "name": "pdo_mysql",
+        "origin": "builtin",
+        "sources": [
+          "baseline"
+        ],
+        "version": "8.4.29"
+      },
+      {
+        "artifact": null,
+        "name": "pdo_pgsql",
+        "origin": "builtin",
+        "sources": [
+          "baseline"
+        ],
+        "version": "8.4.29"
+      },
+      {
+        "artifact": null,
+        "name": "pdo_sqlite",
+        "origin": "builtin",
+        "sources": [
+          "baseline"
+        ],
+        "version": "8.4.29"
+      },
+      {
+        "artifact": null,
+        "name": "pgsql",
+        "origin": "builtin",
+        "sources": [
+          "dependency"
+        ],
+        "version": "8.4.29"
+      },
+      {
+        "artifact": null,
+        "name": "phar",
+        "origin": "builtin",
+        "sources": [
+          "baseline"
+        ],
+        "version": "8.4.29"
+      },
+      {
+        "artifact": null,
+        "name": "posix",
+        "origin": "builtin",
+        "sources": [
+          "baseline"
+        ],
+        "version": "8.4.29"
+      },
+      {
+        "artifact": null,
+        "name": "readline",
+        "origin": "builtin",
+        "sources": [
+          "baseline"
+        ],
+        "version": "8.4.29"
+      },
+      {
+        "artifact": {
+          "location": "https://github.com/phpredis/phpredis",
+          "sha256": "0bb717687263487acec10b7cee294c04b711b9c4e3842e9ce249ee3edf5cbfe5"
+        },
+        "name": "redis",
+        "origin": "third_party",
+        "sources": [
+          "baseline"
+        ],
+        "version": "6.3.0"
+      },
+      {
+        "artifact": null,
+        "name": "session",
+        "origin": "builtin",
+        "sources": [
+          "dependency"
+        ],
+        "version": "8.4.29"
+      },
+      {
+        "artifact": null,
+        "name": "simplexml",
+        "origin": "builtin",
+        "sources": [
+          "baseline"
+        ],
+        "version": "8.4.29"
+      },
+      {
+        "artifact": null,
+        "name": "sockets",
+        "origin": "builtin",
+        "sources": [
+          "baseline"
+        ],
+        "version": "8.4.29"
+      },
+      {
+        "artifact": null,
+        "name": "sodium",
+        "origin": "builtin",
+        "sources": [
+          "baseline"
+        ],
+        "version": "8.4.29"
+      },
+      {
+        "artifact": null,
+        "name": "sqlite3",
+        "origin": "builtin",
+        "sources": [
+          "baseline"
+        ],
+        "version": "8.4.29"
+      },
+      {
+        "artifact": null,
+        "name": "tokenizer",
+        "origin": "builtin",
+        "sources": [
+          "baseline"
+        ],
+        "version": "8.4.29"
+      },
+      {
+        "artifact": null,
+        "name": "xml",
+        "origin": "builtin",
+        "sources": [
+          "baseline"
+        ],
+        "version": "8.4.29"
+      },
+      {
+        "artifact": null,
+        "name": "xmlreader",
+        "origin": "builtin",
+        "sources": [
+          "baseline"
+        ],
+        "version": "8.4.29"
+      },
+      {
+        "artifact": null,
+        "name": "xmlwriter",
+        "origin": "builtin",
+        "sources": [
+          "baseline"
+        ],
+        "version": "8.4.29"
+      },
+      {
+        "artifact": {
+          "location": "https://github.com/pecl/zip",
+          "sha256": "adb9a2a6b1e25b60ae7797afee581066f3aaa18767dc0608a09ac147a7dc80e3"
+        },
+        "name": "zip",
+        "origin": "third_party",
+        "sources": [
+          "baseline"
+        ],
+        "version": "1.22.8"
+      },
+      {
+        "artifact": null,
+        "name": "zlib",
+        "origin": "builtin",
+        "sources": [
+          "dependency"
+        ],
+        "version": "8.4.29"
+      },
+      {
+        "artifact": {
+          "location": "https://github.com/kjdev/php-ext-zstd",
+          "sha256": "9aa9fce5023adf579d56bc7ce45358fee67bd29819103c305029c4739aa5cbe3"
+        },
+        "name": "zstd",
+        "origin": "third_party",
+        "sources": [
+          "baseline"
+        ],
+        "version": "0.18.0"
+      }
+    ],
+    "schema_version": 4
+  },
+  "identity": {
+    "build_lock_sha256": "38fe4b6c44383c521bdd475d9fc2e9b4a82d8082593a6042d58c15a6c08170ea"
+  }
+}

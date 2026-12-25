@@ -1,0 +1,196 @@
+//! Validated Static PHP CLI output and the build lock bound from it.
+
+use ripht_runtime_manifest::{BuiltExtensions, ProviderPin, RuntimeTargetTriple};
+use thiserror::Error;
+
+#[cfg(unix)]
+use crate::ProviderPlanError;
+use crate::{
+    ResolvedArtifact, ResolvedArtifactKind, RuntimeBuildLock, RuntimeBuildLockCreateError,
+    RuntimeRecipe,
+};
+
+/// One validated output-identity set emitted by Static PHP CLI resolution.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StaticPhpCliOutput {
+    recipe_sha256: String,
+    provider_version: String,
+    php_version: String,
+    target: RuntimeTargetTriple,
+    resolved_extensions: BuiltExtensions,
+    artifacts: Vec<ResolvedArtifact>,
+}
+
+impl StaticPhpCliOutput {
+    pub(crate) fn new_validated(
+        recipe_sha256: String,
+        provider_version: impl Into<String>,
+        php_version: impl Into<String>,
+        target: RuntimeTargetTriple,
+        resolved_extensions: BuiltExtensions,
+        artifacts: Vec<ResolvedArtifact>,
+    ) -> Self {
+        Self {
+            recipe_sha256,
+            provider_version: provider_version.into(),
+            php_version: php_version.into(),
+            target,
+            resolved_extensions,
+            artifacts,
+        }
+    }
+
+    /// Returns the exact Static PHP CLI version that emitted the output.
+    pub fn provider_version(&self) -> &str {
+        &self.provider_version
+    }
+
+    /// Returns the exact PHP patch version reported by the resolved source.
+    pub fn php_version(&self) -> &str {
+        &self.php_version
+    }
+
+    /// Returns the exact output target.
+    pub fn target(&self) -> &RuntimeTargetTriple {
+        &self.target
+    }
+
+    /// Returns the static extension closure from the provider manifest, with each
+    /// extension's provenance, origin, version, and artifact.
+    pub fn resolved_extensions(&self) -> &BuiltExtensions {
+        &self.resolved_extensions
+    }
+
+    /// Returns the digest-pinned artifact identities emitted by resolution.
+    pub fn artifacts(&self) -> &[ResolvedArtifact] {
+        &self.artifacts
+    }
+}
+
+/// Failure while validating provider output identities.
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum ProviderOutputError {
+    /// The recipe cannot be built by this native provider.
+    #[cfg(unix)]
+    #[error(transparent)]
+    Plan(#[from] ProviderPlanError),
+    /// The supplied recipe identity could not be computed.
+    #[error("could not compute runtime recipe identity: {0}")]
+    RecipeIdentity(#[source] crate::RuntimeRecipeJsonError),
+    /// Provider output was validated against another recipe.
+    #[error("provider output belongs to another runtime recipe")]
+    RecipeMismatch,
+    /// A replay resolved bytes or identities different from its build lock.
+    #[error("provider replay output differs from the runtime build lock")]
+    ReplayMismatch,
+    /// Provider output came from another Static PHP CLI release.
+    #[error("provider version mismatch: expected {expected:?}, found {found:?}")]
+    ProviderVersionMismatch {
+        /// Reviewed provider version.
+        expected: String,
+        /// Version recorded by the provider output.
+        found: String,
+    },
+    /// The provider resolved another PHP patch release.
+    #[error("resolved PHP version mismatch: expected {expected:?}, found {found:?}")]
+    PhpVersionMismatch {
+        /// Recipe patch version.
+        expected: String,
+        /// Provider-reported patch version.
+        found: String,
+    },
+    /// The provider emitted artifacts for another target.
+    #[error("provider output target mismatch: expected {expected:?}, found {found:?}")]
+    TargetMismatch {
+        /// Recipe target.
+        expected: String,
+        /// Provider output target.
+        found: String,
+    },
+    /// The provider output omitted the PHP source archive identity.
+    #[error("provider output is missing the php-src source identity")]
+    MissingPhpSource,
+    /// The provider labeled PHP source bytes as a binary artifact.
+    #[error("provider output must resolve php-src as a source artifact")]
+    PhpSourceNotSource,
+    /// Artifact identities violate the immutable build-lock contract.
+    #[error(transparent)]
+    BuildLock(#[from] RuntimeBuildLockCreateError),
+}
+
+/// Binds the output of one Static PHP CLI run to `provider` without invoking a
+/// pinned executable, as when the provider runs from its source tree.
+///
+/// `provider` names the source the run used: its version must be the one the
+/// run recorded, and its digest identifies that source tree. Every other check
+/// [`crate::StaticPhpCliProvider::build_lock`] applies to the output applies here.
+pub fn source_build_lock(
+    recipe: &RuntimeRecipe,
+    output: StaticPhpCliOutput,
+    provider: ProviderPin,
+) -> Result<RuntimeBuildLock, ProviderOutputError> {
+    let recipe_sha256 = recipe
+        .sha256()
+        .map_err(ProviderOutputError::RecipeIdentity)?;
+    if output.recipe_sha256 != recipe_sha256 {
+        return Err(ProviderOutputError::RecipeMismatch);
+    }
+    if output.provider_version != provider.version()
+        && output.provider_version != reviewed_upstream_version(provider.version())
+    {
+        return Err(ProviderOutputError::ProviderVersionMismatch {
+            expected: provider.version().to_string(),
+            found: output.provider_version,
+        });
+    }
+    if output.php_version != recipe.php_version() {
+        return Err(ProviderOutputError::PhpVersionMismatch {
+            expected: recipe.php_version().to_string(),
+            found: output.php_version,
+        });
+    }
+    if output.target != *recipe.target() {
+        return Err(ProviderOutputError::TargetMismatch {
+            expected: recipe.target().triple().to_string(),
+            found: output.target.triple().to_string(),
+        });
+    }
+
+    let php_source = output
+        .artifacts
+        .iter()
+        .find(|artifact| artifact.name() == "php-src")
+        .ok_or(ProviderOutputError::MissingPhpSource)?;
+    if php_source.kind() != ResolvedArtifactKind::Source {
+        return Err(ProviderOutputError::PhpSourceNotSource);
+    }
+
+    RuntimeBuildLock::new_with_resolved_extensions(
+        recipe,
+        provider,
+        output.resolved_extensions,
+        output.artifacts,
+    )
+    .map_err(ProviderOutputError::BuildLock)
+}
+
+fn reviewed_upstream_version(version: &str) -> &str {
+    version
+        .split_once('+')
+        .map_or(version, |(upstream, _)| upstream)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reviewed_upstream_version;
+
+    #[test]
+    fn reviewed_provider_build_metadata_is_not_required_from_upstream_output() {
+        assert_eq!(
+            reviewed_upstream_version("3.0.0-alpha1+ripht.1"),
+            "3.0.0-alpha1"
+        );
+        assert_eq!(reviewed_upstream_version("3.0.0-alpha1"), "3.0.0-alpha1");
+    }
+}

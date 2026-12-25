@@ -583,3 +583,11 @@ fn concurrent_symlink_replacement_never_validates() {
     assert!(!unexpected_success);
     assert!(successful_symlinks.load(Ordering::Relaxed) > 0);
 }
+
+#[test]
+fn a_generated_license_manifest_round_trips_byte_for_byte() {
+    let generated = include_str!("fixtures/ripht-licenses.json");
+    let manifest = RuntimeLicenseManifest::from_json(generated).unwrap();
+
+    assert_eq!(manifest.to_json().unwrap(), generated);
+}
