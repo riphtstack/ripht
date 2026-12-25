@@ -384,10 +384,9 @@ pub(super) fn execute_arguments(
 }
 
 /// php -S (`do_cli_server`, php-src `sapi/cli/php_cli_server.c`): php's
-/// development server on the Ripht host, until SIGINT or SIGTERM. Its checks
-/// and messages come in php's order: the document root, the address, then
-/// the listener.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+/// development server on the Ripht host, until SIGINT or SIGTERM, or on Windows
+/// Ctrl-C, Ctrl-Break or console close. Its checks and messages come in php's
+/// order: the document root, the address, then the listener.
 #[allow(
     clippy::disallowed_macros,
     reason = "The development server writes PHP-compatible diagnostics"
@@ -499,6 +498,13 @@ fn serve_development(
             }
             signal = signals.recv() => match signal {
                 StopSignal::Interrupt => stop(&control, completion).await?,
+                #[cfg(windows)]
+                StopSignal::Close => {
+                    let forced = ripht::ShutdownRequest::forced(Some("console closed".to_owned()));
+                    control.request_shutdown(forced).await?;
+                    completion.await?;
+                }
+                #[cfg(unix)]
                 StopSignal::Terminate => {
                     stop(&control, completion).await?;
                     return Err(SignalExit(SignalStop {
@@ -513,24 +519,7 @@ fn serve_development(
     })
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn serve_development(
-    _address: &OsStr,
-    _document_root: Option<&OsStr>,
-    _router: Option<&OsStr>,
-    _startup: CommandStartup,
-    _php_binary: PathBuf,
-    _process: &EngineProcess,
-) -> Result<ExitCode, Box<dyn Error>> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "php's development server (-S) runs on macOS and Linux",
-    )
-    .into())
-}
-
 /// Ends the server gracefully and waits for it.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 async fn stop(
     control: &ripht::ServerControl,
     completion: std::pin::Pin<
@@ -549,7 +538,6 @@ async fn stop(
 
 /// php's `php_cli_server_parse_addr`: `host:port` or `[host]:port`, with a
 /// port from 0 to 65535.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn server_address(address: &str) -> Option<(&str, u16)> {
     let (host, port) = match address.strip_prefix('[') {
         Some(rest) => {
@@ -563,7 +551,6 @@ fn server_address(address: &str) -> Option<(&str, u16)> {
 
 /// A port as php reads it with `strtol`: leading whitespace and a sign are
 /// accepted, nothing may follow the digits, and an empty port is 0.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn server_port(port: &str) -> Option<u16> {
     if port.is_empty() {
         return Some(0);
@@ -628,6 +615,12 @@ fn configure(
     let config = startup
         .sapi_config(&php_binary)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
+    // Below php.ini and `-d`, which may name another.
+    #[cfg(windows)]
+    let config = config.ini_default(
+        "opcache.cache_id",
+        ripht::advanced::serve::opcache_cache_id("")?,
+    );
     Ok(config.function_tracing(trace_enabled))
 }
 
@@ -713,7 +706,6 @@ mod tests {
     use super::*;
 
     #[test]
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn a_server_address_reads_its_port_as_php_strtol_does() {
         for (address, parsed) in [
             ("127.0.0.1:8080", Some(("127.0.0.1", 8080))),

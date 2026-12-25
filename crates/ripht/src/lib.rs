@@ -557,6 +557,9 @@ pub mod advanced {
     /// HTTP hosting, worker-pool, and child-service capabilities.
     #[cfg(feature = "serve")]
     pub mod serve {
+        #[cfg(windows)]
+        #[doc(hidden)]
+        pub use crate::serve::opcache_cache_id;
         pub use crate::serve::{
             ApplicationWorkerInit, ConfiguredServeBuilder, DevelopmentServer,
             DevelopmentWorkerInit, ServeBuilder, is_development_worker, is_worker_process,
@@ -564,10 +567,7 @@ pub mod advanced {
         };
         #[doc(hidden)]
         pub use crate::serve::{RollSignal, StopSignal, StopSignals};
-        #[cfg(all(
-            feature = "native-functions",
-            any(target_os = "linux", target_os = "macos")
-        ))]
+        #[cfg(feature = "native-functions")]
         pub use crate::serve::{
             run_application_worker_in, run_application_worker_in_with_php_binary,
             run_development_worker_in,

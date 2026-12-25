@@ -514,10 +514,7 @@ pub fn run_application_worker_with(
 /// or an engine already started in this process is in the source chain, and the
 /// host sees the worker exit before it is ready. A panic in the after-request
 /// reset ends the worker with the same kind.
-#[cfg(all(
-    feature = "native-functions",
-    any(target_os = "linux", target_os = "macos")
-))]
+#[cfg(feature = "native-functions")]
 pub fn run_application_worker_in(
     process: &crate::extension::floor::EngineProcess,
 ) -> Result<(), ApplicationWorkerError> {
@@ -529,10 +526,7 @@ pub fn run_application_worker_in(
 /// # Errors
 ///
 /// Returns the worker bootstrap failures from [`run_application_worker_in`].
-#[cfg(all(
-    feature = "native-functions",
-    any(target_os = "linux", target_os = "macos")
-))]
+#[cfg(feature = "native-functions")]
 pub fn run_application_worker_in_with_php_binary(
     process: &crate::extension::floor::EngineProcess,
     php_binary: Option<&Path>,
@@ -578,8 +572,9 @@ pub fn run_application_worker_in_with_php_binary(
     })
     .drain_on_signal(drain_on_signal)
     .extension_fingerprint(fingerprint::worker_fingerprint(process.registered()));
-    let capabilities = process.capability_runtime();
-    let worker = worker.request_scope(move || capabilities.enter());
+    // Windows has no capability runtime.
+    #[cfg(unix)]
+    let worker = worker.request_scope(process.capability_scopes());
     let worker = match process.floor() {
         Some(floor) => worker.after_request(floor.request_reset()),
         None => worker,
@@ -610,7 +605,10 @@ fn bundled_worker_config(
         })?;
         config = config.executable_location(path);
     }
-    Ok(worker_closing_entries(php_ini::apply(config, php_ini)))
+    Ok(worker_closing_entries(
+        php_ini::apply(config, php_ini),
+        settings,
+    ))
 }
 
 /// Marks a worker of [`DevelopmentServer`]; [`run_development_worker_in`]
@@ -755,6 +753,8 @@ impl DevelopmentServer {
                     .extension_fingerprint(&extension_fingerprint),
             );
         }
+        #[cfg(windows)]
+        let commands = one_server(commands);
 
         ripht_host::ServerBuilder::new(
             self.address,
@@ -823,14 +823,11 @@ pub fn is_development_worker() -> bool {
 /// # Errors
 ///
 /// As [`run_application_worker_in`].
-#[cfg(all(
-    feature = "native-functions",
-    any(target_os = "linux", target_os = "macos")
-))]
+#[cfg(feature = "native-functions")]
 pub fn run_development_worker_in(
     process: &crate::extension::floor::EngineProcess,
 ) -> Result<(), ApplicationWorkerError> {
-    let function_tracing = take_worker_markers()?.function_tracing;
+    let settings = take_worker_markers()?;
     crate::process_env::remove_while_single_threaded(&[DEVELOPMENT_WORKER_ENV])
         .map_err(ApplicationWorkerError::environment)?;
 
@@ -857,8 +854,8 @@ pub fn run_development_worker_in(
                 "PHP/{} (Development Server)",
                 ripht_php_sapi::PHP_VERSION
             ))
-            .function_tracing(function_tracing);
-        process.start(worker_closing_entries(config))?;
+            .function_tracing(settings.function_tracing);
+        process.start(worker_closing_entries(config, &settings))?;
         let runtime = ripht_php_worker::WorkerRuntimeIdentity::try_new(
             "development-server",
             ripht_php_sapi::PHP_VERSION,
@@ -867,9 +864,12 @@ pub fn run_development_worker_in(
 
         Ok::<_, ApplicationWorkerBootstrapError>(ripht_php_worker::WorkerEngine::new(runtime))
     })
+    // Windows hands Ctrl-C to every process on the console; the host decides.
+    .drain_on_signal(cfg!(windows))
     .extension_fingerprint(fingerprint::worker_fingerprint(process.registered()));
-    let capabilities = process.capability_runtime();
-    let worker = worker.request_scope(move || capabilities.enter());
+    // Windows has no capability runtime.
+    #[cfg(unix)]
+    let worker = worker.request_scope(process.capability_scopes());
     let worker = match process.floor() {
         Some(floor) => worker.after_request(floor.request_reset()),
         None => worker,
@@ -884,17 +884,53 @@ pub fn run_development_worker_in(
 /// A Windows worker shares the host's console, so a script's
 /// `sapi_windows_generate_ctrl_event` would Ctrl-C or Ctrl-Break the host too.
 /// It joins whatever `disable_functions` already holds: PHP resolves
-/// `${disable_functions}` to the value set before this entry.
+/// `${disable_functions}` to the value set before this entry. The worker's
+/// `opcache.cache_id` is its server's, from `opcache_cache_id`.
 pub(crate) fn worker_closing_entries(
     config: ripht_php_sapi::SapiConfig,
+    #[cfg_attr(not(windows), allow(unused_variables))] settings: &WorkerSettings,
 ) -> ripht_php_sapi::SapiConfig {
     #[cfg(windows)]
-    let config = config.ini_entry(
-        "disable_functions",
-        r#"${disable_functions} ",sapi_windows_generate_ctrl_event""#,
-    );
+    let config = config
+        .ini_entry(
+            "disable_functions",
+            r#"${disable_functions} ",sapi_windows_generate_ctrl_event""#,
+        )
+        .ini_entry("opcache.cache_id", &settings.opcache_cache_id);
 
     config
+}
+
+/// An `opcache.cache_id` for this executable within `server`.
+///
+/// Windows maps one OPcache segment per id, and a process whose executable
+/// sits at another path dies attaching to another's: "Opcode handlers are
+/// unusable due to ASLR".
+#[cfg(windows)]
+#[doc(hidden)]
+pub fn opcache_cache_id(server: &str) -> std::io::Result<String> {
+    use std::hash::{Hash, Hasher};
+
+    let mut hasher = std::hash::DefaultHasher::new();
+    server.hash(&mut hasher);
+    std::env::current_exe()?.hash(&mut hasher);
+    Ok(format!("{:016x}", hasher.finish()))
+}
+
+/// Names one server to each of its workers, so they share one OPcache and no
+/// other server's workers attach to it.
+#[cfg(windows)]
+fn one_server(commands: Vec<ripht_host::WorkerCommand>) -> Vec<ripht_host::WorkerCommand> {
+    // It mirrors the operating system's one namespace of OPcache segment
+    // names: the process id tells this process's servers from another's.
+    static SERVERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    let server = SERVERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let instance = format!("{}.{server}", std::process::id());
+    commands
+        .into_iter()
+        .map(|command| command.env(SERVER_INSTANCE_ENV, &instance))
+        .collect()
 }
 
 /// The engine settings a served app's workers start from: `display_errors` and
@@ -912,11 +948,15 @@ pub(crate) fn serving_sapi_config() -> ripht_php_sapi::SapiConfig {
 
 const APP_SERVER_WORKER_ENV: &str = "RIPHT_APP_SERVER_WORKER";
 const DRAIN_WORKER_ON_SIGNAL_ENV: &str = "RIPHT_WORKER_DRAIN_ON_SIGNAL";
+#[cfg(windows)]
+const SERVER_INSTANCE_ENV: &str = "RIPHT_SERVER_INSTANCE";
 
 pub(super) struct WorkerSettings {
     function_tracing: bool,
     app_server: bool,
     drain_on_signal: bool,
+    #[cfg(windows)]
+    opcache_cache_id: String,
 }
 
 fn take_worker_markers() -> Result<WorkerSettings, ApplicationWorkerError> {
@@ -925,6 +965,9 @@ fn take_worker_markers() -> Result<WorkerSettings, ApplicationWorkerError> {
         app_server: std::env::var_os(APP_SERVER_WORKER_ENV).is_some_and(|value| value == "1"),
         drain_on_signal: std::env::var_os(DRAIN_WORKER_ON_SIGNAL_ENV)
             .is_some_and(|value| value == "1"),
+        #[cfg(windows)]
+        opcache_cache_id: opcache_cache_id(&std::env::var(SERVER_INSTANCE_ENV).unwrap_or_default())
+            .map_err(ApplicationWorkerError::configure)?,
     };
     crate::process_env::remove_while_single_threaded(&[
         ripht_php_worker::WORKER_ENV,
@@ -933,6 +976,9 @@ fn take_worker_markers() -> Result<WorkerSettings, ApplicationWorkerError> {
         DRAIN_WORKER_ON_SIGNAL_ENV,
     ])
     .map_err(ApplicationWorkerError::environment)?;
+    #[cfg(windows)]
+    crate::process_env::remove_while_single_threaded(&[SERVER_INSTANCE_ENV])
+        .map_err(ApplicationWorkerError::environment)?;
     Ok(settings)
 }
 
@@ -1055,6 +1101,8 @@ where
                 .map(|command| command.env(DRAIN_WORKER_ON_SIGNAL_ENV, "1"))
                 .collect();
         }
+        #[cfg(windows)]
+        let commands = one_server(commands);
         let mut server = ripht_host::ServerBuilder::unbound(
             pool,
             commands,
@@ -1829,10 +1877,7 @@ enum ApplicationWorkerBootstrapError {
     EngineStartup(ripht_php_sapi::SapiError),
     EngineConfig(crate::command::CommandConfigError),
     PhpIni(crate::app::AppRequestError),
-    #[cfg(all(
-        feature = "native-functions",
-        any(target_os = "linux", target_os = "macos")
-    ))]
+    #[cfg(feature = "native-functions")]
     EngineProcess(crate::extension::floor::EngineProcessError),
     ExecutableMismatch {
         expected: std::path::PathBuf,
@@ -1858,10 +1903,7 @@ impl fmt::Display for ApplicationWorkerBootstrapError {
             Self::EngineStartup(error) => write!(formatter, "starting the PHP engine: {error}"),
             Self::EngineConfig(error) => write!(formatter, "configuring the PHP engine: {error}"),
             Self::PhpIni(error) => error.fmt(formatter),
-            #[cfg(all(
-                feature = "native-functions",
-                any(target_os = "linux", target_os = "macos")
-            ))]
+            #[cfg(feature = "native-functions")]
             Self::EngineProcess(error) => write!(formatter, "starting the engine process: {error}"),
             Self::ExecutableMismatch { expected, actual } => write!(
                 formatter,
@@ -1887,10 +1929,7 @@ impl Error for ApplicationWorkerBootstrapError {
             Self::EngineStartup(error) => Some(error),
             Self::EngineConfig(error) => Some(error),
             Self::PhpIni(error) => Some(error),
-            #[cfg(all(
-                feature = "native-functions",
-                any(target_os = "linux", target_os = "macos")
-            ))]
+            #[cfg(feature = "native-functions")]
             Self::EngineProcess(error) => Some(error),
             Self::ExecutableMismatch { .. } => None,
         }
@@ -1942,10 +1981,7 @@ impl From<ripht_php_sapi::SapiError> for ApplicationWorkerBootstrapError {
 /// An engine that would not start reads exactly as it does from
 /// [`run_application_worker_with`]; the other process failures keep their own
 /// variant.
-#[cfg(all(
-    feature = "native-functions",
-    any(target_os = "linux", target_os = "macos")
-))]
+#[cfg(feature = "native-functions")]
 impl From<crate::extension::floor::EngineProcessError> for ApplicationWorkerBootstrapError {
     fn from(error: crate::extension::floor::EngineProcessError) -> Self {
         match error {

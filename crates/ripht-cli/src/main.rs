@@ -11,9 +11,9 @@ use std::process::ExitCode;
 
 use clap::error::ErrorKind;
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use ripht::advanced::extension::EngineProcess;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-use ripht::advanced::extension::{FingerprintSecret, exit_by_signal};
+use ripht::advanced::extension::exit_by_signal;
+use ripht::advanced::extension::{EngineProcess, FingerprintSecret};
 use serde::Serialize;
 
 mod app;
@@ -453,7 +453,7 @@ fn main() -> ExitCode {
 
     if ripht::advanced::serve::is_worker_process() {
         let code = exit_code(
-            serve_as_worker(&process, worker.as_ref())
+            serve_as_worker(&process, worker.as_ref().map(handoff::Worker::php))
                 .map(|()| ExitCode::SUCCESS)
                 .map_err(php_diagnostic),
         );
@@ -487,9 +487,9 @@ fn main() -> ExitCode {
     code
 }
 
-/// Enters the engine process with the floor, runs the command, then drops the
-/// process, closing every floor handle PHP left open before the exit code is
-/// returned.
+/// Enters the engine process with the floor, runs the command or serves as a
+/// worker, then drops the process, closing every floor handle PHP left open
+/// before the exit code is returned.
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn main() -> ExitCode {
     let process = match engine::engine_extensions()
@@ -504,6 +504,18 @@ fn main() -> ExitCode {
         }
     };
 
+    if ripht::advanced::serve::is_worker_process() {
+        let code = exit_code(
+            serve_as_worker(&process, None)
+                .map(|()| ExitCode::SUCCESS)
+                .map_err(php_diagnostic),
+        );
+
+        drop(process);
+
+        return code;
+    }
+
     let arguments: Vec<_> = std::env::args_os().collect();
     let code = exit_code(dispatch(&arguments, CommandContext { process: &process }));
 
@@ -512,17 +524,16 @@ fn main() -> ExitCode {
     code
 }
 
-/// Serves requests as a runtime bundle's worker, the half of `ripht serve` and
-/// `ripht doctor` that runs PHP.
+/// Serves requests as a worker, the half of `ripht serve`, `ripht doctor` and
+/// `ripht run -S` that runs PHP.
 ///
 /// The host starts the worker in the application root, so a request's
 /// `ripht_process_run` boots its child from that application's Composer
 /// autoload file when one exists. The fingerprint secret is minted here, once
 /// per worker, and every child it forks inherits it out of band.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn serve_as_worker(
     process: &EngineProcess,
-    worker: Option<&handoff::Worker>,
+    php_binary: Option<&std::path::Path>,
 ) -> Result<(), Box<dyn Error>> {
     if let Some(boot) = run::directory_fork_boot(&std::env::current_dir()?) {
         process.fork_boot(boot)?;
@@ -533,12 +544,7 @@ fn serve_as_worker(
     if ripht::advanced::serve::is_development_worker() {
         return Ok(ripht::advanced::serve::run_development_worker_in(process)?);
     }
-    Ok(
-        ripht::advanced::serve::run_application_worker_in_with_php_binary(
-            process,
-            worker.map(handoff::Worker::php),
-        )?,
-    )
+    Ok(ripht::advanced::serve::run_application_worker_in_with_php_binary(process, php_binary)?)
 }
 
 struct CommandContext<'a> {

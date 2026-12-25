@@ -1,7 +1,8 @@
 //! `AppServer::run` on Windows. Ctrl-Break to its process group and Ctrl-C on
 //! its own console drain the request in flight, a second one stops at once, a
 //! script cannot send console events, and closing the console stops the server
-//! before Windows ends it.
+//! before Windows ends it. The workers of one server share one OPcache, and a
+//! server whose executable is a copy at another path starts beside it.
 //!
 //! The binary is its own host and linked worker: `--serve <root> <address>`
 //! serves through `AppServer::run`, and `--send <pid> ctrl-c|close` attaches
@@ -46,6 +47,20 @@ mod windows {
 
     const INDEX: &str = r#"<?php
 $root = dirname(__DIR__);
+$others = [];
+if (isset($_GET['seen'])) {
+    $mine = __DIR__ . DIRECTORY_SEPARATOR . 'seen-' . getmypid() . '.php';
+    if (!is_file($mine)) {
+        file_put_contents($mine, '<?php return 1;');
+    }
+    require $mine;
+    foreach (scandir(__DIR__) as $name) {
+        $seen = __DIR__ . DIRECTORY_SEPARATOR . $name;
+        if (str_starts_with($name, 'seen-') && $seen !== $mine) {
+            $others[] = var_export(opcache_is_script_cached($seen), true);
+        }
+    }
+}
 if (isset($_GET['hold'])) {
     touch($root . '/held');
     $until = microtime(true) + 20;
@@ -67,7 +82,7 @@ if (isset($_GET['ctrl'])) {
     }
     return;
 }
-echo 'ready';
+echo isset($_GET['seen']) ? implode(',', $others) : 'ready';
 "#;
 
     pub(super) fn main() -> Outcome {
@@ -90,9 +105,11 @@ echo 'ready';
         fs::write(root.join("public/index.php"), INDEX)?;
         fs::write(
             project.path().join("php.ini"),
-            "disable_functions=shell_exec\n",
+            "disable_functions=shell_exec\nopcache.file_update_protection=0\n",
         )?;
 
+        the_workers_of_one_server_share_one_opcache(project.path())?;
+        a_server_from_a_copy_of_the_binary_starts_beside_it(project.path())?;
         if runner_has_console() {
             ctrl_break_to_the_group_drains(project.path())?;
             a_second_ctrl_break_stops_at_once(project.path())?;
@@ -108,7 +125,7 @@ echo 'ready';
     fn ctrl_break_to_the_group_drains(project: &Path) -> Outcome {
         let mut host = Host::start(project, CREATE_NEW_PROCESS_GROUP)?;
         host.ready()?;
-        let held = host.hold()?;
+        let held = host.hold("/?hold")?;
         host.ctrl_break()?;
         host.draining()?;
         host.release()?;
@@ -125,7 +142,7 @@ echo 'ready';
     fn a_second_ctrl_break_stops_at_once(project: &Path) -> Outcome {
         let mut host = Host::start(project, CREATE_NEW_PROCESS_GROUP)?;
         host.ready()?;
-        let held = host.hold()?;
+        let held = host.hold("/?hold")?;
         host.ctrl_break()?;
         host.draining()?;
         host.ctrl_break()?;
@@ -145,7 +162,7 @@ echo 'ready';
         )?;
         host.check(host.get("/")? == "ready", "serving after the script's call")?;
 
-        let held = host.hold()?;
+        let held = host.hold("/?hold")?;
         host.send("ctrl-c")?;
         host.draining()?;
         host.release()?;
@@ -162,7 +179,7 @@ echo 'ready';
     fn closing_the_console_stops_inside_the_bound(project: &Path) -> Outcome {
         let mut host = Host::start(project, CREATE_NEW_CONSOLE)?;
         host.ready()?;
-        let held = host.hold()?;
+        let held = host.hold("/?hold")?;
         let closed = Instant::now();
         host.send("close")?;
 
@@ -176,6 +193,40 @@ echo 'ready';
             "Windows ended the host before it stopped",
         )?;
         host.check(elapsed < CLOSE_BOUND, &format!("stopped after {elapsed:?}"))
+    }
+
+    fn the_workers_of_one_server_share_one_opcache(project: &Path) -> Outcome {
+        let mut host = Host::start(project, 0)?;
+        host.ready()?;
+        let held = host.hold("/?seen&hold")?;
+        let seen = host.get("/?seen")?;
+        host.release()?;
+
+        join(held)?;
+        host.check(
+            seen == "true",
+            &format!("the other worker's script: {seen}"),
+        )
+    }
+
+    fn a_server_from_a_copy_of_the_binary_starts_beside_it(project: &Path) -> Outcome {
+        let original = std::env::current_exe()?;
+        let copy = project
+            .join("copy")
+            .join(original.file_name().ok_or("no file name")?);
+        fs::create_dir_all(copy.parent().ok_or("no directory")?)?;
+        fs::copy(&original, &copy)?;
+
+        let mut first = Host::start(project, 0)?;
+        first.ready()?;
+        first.get("/?seen")?;
+        let mut second = Host::start_program(&copy, project, 0)?;
+        second.ready()?;
+        let seen = second.get("/?seen")?;
+        second.check(
+            !seen.is_empty() && !seen.contains("true"),
+            &format!("the other server's scripts: {seen}"),
+        )
     }
 
     fn runner_has_console() -> bool {
@@ -225,13 +276,17 @@ echo 'ready';
 
     impl Host {
         fn start(project: &Path, flags: u32) -> Outcome<Self> {
+            Self::start_program(&std::env::current_exe()?, project, flags)
+        }
+
+        fn start_program(program: &Path, project: &Path, flags: u32) -> Outcome<Self> {
             let address = TcpListener::bind("127.0.0.1:0")?.local_addr()?;
             let root = project.join("app");
             let log = project.join(format!("host-{}.log", address.port()));
             for marker in ["held", "release"] {
                 let _ = fs::remove_file(root.join(marker));
             }
-            let child = Command::new(std::env::current_exe()?)
+            let child = Command::new(program)
                 .arg("--serve")
                 .arg(&root)
                 .arg(address.to_string())
@@ -269,10 +324,11 @@ echo 'ready';
 
         /// Starts a request that holds its worker until [`Self::release`],
         /// and returns once PHP is running it.
-        fn hold(&self) -> Outcome<JoinHandle<Result<String, String>>> {
+        fn hold(&self, target: &str) -> Outcome<JoinHandle<Result<String, String>>> {
             let address = self.address;
+            let target = target.to_owned();
             let held =
-                thread::spawn(move || get(address, "/?hold").map_err(|error| error.to_string()));
+                thread::spawn(move || get(address, &target).map_err(|error| error.to_string()));
             let deadline = Instant::now() + DEADLINE;
             while !self.root.join("held").is_file() {
                 if Instant::now() >= deadline {

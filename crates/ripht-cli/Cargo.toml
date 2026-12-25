@@ -49,6 +49,7 @@ tar.workspace = true
 ripht = { workspace = true, features = ["app", "build", "native-functions", "runtime-bundle", "serve"] }
 
 [target.'cfg(windows)'.dependencies]
+ripht = { workspace = true, features = ["serve"] }
 zip.workspace = true
 
 [dev-dependencies]

@@ -619,6 +619,8 @@ fn linked_builder(
             commands
         }
     };
+    #[cfg(windows)]
+    let commands = super::one_server(commands);
     #[cfg(feature = "native-functions")]
     let commands = match settings.held_streams {
         Some(_) => commands
@@ -749,16 +751,19 @@ struct LinkedWorkerInit {
 
 /// The engine configuration a linked worker starts with.
 fn linked_worker_config(
-    function_tracing: bool,
+    settings: &super::WorkerSettings,
     php_ini: &[PhpIniEntry],
 ) -> ripht_php_sapi::SapiConfig {
-    super::worker_closing_entries(php_ini::apply(
-        super::serving_sapi_config()
-            .sapi_name("embed")
-            .function_tracing(function_tracing)
-            .server_environment(true),
-        php_ini,
-    ))
+    super::worker_closing_entries(
+        php_ini::apply(
+            super::serving_sapi_config()
+                .sapi_name("embed")
+                .function_tracing(settings.function_tracing)
+                .server_environment(true),
+            php_ini,
+        ),
+        settings,
+    )
 }
 
 impl LinkedWorkerInit {
@@ -946,7 +951,7 @@ fn dispatch_linked(app: Option<&App>) -> Result<bool> {
     let worker = PhpWorker::new(move |mut init: LinkedWorkerInit| {
         let php_ini = std::mem::take(&mut init.php_ini);
         init.apply()?;
-        let config = linked_worker_config(settings.function_tracing, &php_ini);
+        let config = linked_worker_config(&settings, &php_ini);
         #[cfg(feature = "native-functions")]
         crate::php_function::configure(functions, classes, Some(config))
             .map_err(ApplicationWorkerBootstrapError::TypedRegistration)?;
@@ -989,18 +994,15 @@ fn extension_worker(
     let worker = PhpWorker::new(move |mut init: LinkedWorkerInit| {
         let php_ini = std::mem::take(&mut init.php_ini);
         init.apply()?;
-        engine.start_with(
-            linked_worker_config(settings.function_tracing, &php_ini),
-            typed,
-            classes,
-        )?;
+        engine.start_with(linked_worker_config(&settings, &php_ini), typed, classes)?;
         php_ini::check_known(&php_ini)?;
         Ok::<_, ApplicationWorkerBootstrapError>(WorkerEngine::new(linked_runtime()?))
     })
     .drain_on_signal(true)
     .extension_fingerprint(registration.fingerprint);
-    let capabilities = process.capability_runtime();
-    let worker = worker.request_scope(move || capabilities.enter());
+    // Windows has no capability runtime.
+    #[cfg(unix)]
+    let worker = worker.request_scope(process.capability_scopes());
     let worker = match process.floor() {
         Some(floor) => worker
             .on_ready(floor.worker_ready())

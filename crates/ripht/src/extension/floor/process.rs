@@ -25,8 +25,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use ripht_host::process::ObservedSignal;
-#[cfg(all(unix, feature = "serve"))]
-use ripht_host::process::capabilities::CapabilityRuntime;
 #[cfg(unix)]
 use ripht_host::process::capabilities::{CapabilityError, CapabilityScope};
 use ripht_php_sapi::{Engine, SapiConfig, SapiError};
@@ -427,9 +425,13 @@ impl EngineProcess {
         self.facts.capabilities.enter()
     }
 
-    #[cfg(feature = "serve")]
-    pub(crate) fn capability_runtime(&self) -> CapabilityRuntime {
-        self.facts.capabilities.clone()
+    /// What opens a capability scope around each request a worker serves.
+    #[cfg(all(unix, feature = "serve"))]
+    pub(crate) fn capability_scopes(
+        &self,
+    ) -> impl Fn() -> Result<CapabilityScope, CapabilityError> + Send + Sync + 'static {
+        let capabilities = self.facts.capabilities.clone();
+        move || capabilities.enter()
     }
 
     /// The runtime floor this process took from its set, when the set registered
