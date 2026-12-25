@@ -189,11 +189,16 @@ fn main() -> Result<(), Box<dyn Error>> {
     let error = String::from_utf8(output.stderr)?;
     assert!(error.contains("run_application_worker"), "{error}");
 
-    let output = command(project.path(), unused_address()?, "stdout").output()?;
-    assert!(!output.status.success());
-    let error = String::from_utf8(output.stderr)?;
-    assert!(error.contains("ready"), "{error}");
-    assert!(error.contains("stdout"), "{error}");
+    // A Windows worker's frames travel over named pipes, so its stdout
+    // cannot break the handshake.
+    #[cfg(unix)]
+    {
+        let output = command(project.path(), unused_address()?, "stdout").output()?;
+        assert!(!output.status.success());
+        let error = String::from_utf8(output.stderr)?;
+        assert!(error.contains("ready"), "{error}");
+        assert!(error.contains("stdout"), "{error}");
+    }
 
     #[cfg(feature = "native-functions")]
     {

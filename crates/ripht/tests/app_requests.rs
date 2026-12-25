@@ -51,7 +51,8 @@ fn app_requests_use_the_discovered_entrypoints_and_request_environment() {
 
     fs::remove_file(project.path().join("web/index.php")).unwrap();
     let error = app.get("/").send().unwrap_err();
-    assert!(error.to_string().contains("web/index.php"));
+    let script = Path::new("web").join("index.php");
+    assert!(error.to_string().contains(&script.display().to_string()));
 }
 
 #[cfg(unix)]
