@@ -2015,7 +2015,7 @@ mod tests {
                 other => other,
             })
             .collect();
-        // `%e` pads a one-digit day with a space.
+        // `ctime` pads a one-digit day with a space.
         assert!(
             ["Aaa Aaa 00 00:00:00 0000", "Aaa Aaa  0 00:00:00 0000"].contains(&shape.as_str()),
             "{time:?}"

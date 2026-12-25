@@ -791,9 +791,26 @@ pub fn php_log_time() -> String {
             String::from_utf8_lossy(&buffer[..written]).into_owned()
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        httpdate::fmt_http_date(std::time::SystemTime::now())
+        unsafe extern "C" {
+            // The CRT's `ctime_s`, which php's development server calls on Windows.
+            fn _ctime64_s(buffer: *mut std::ffi::c_char, size: usize, time: *const i64) -> i32;
+        }
+        let now: i64 = std::time::UNIX_EPOCH.elapsed().map_or(0, |elapsed| {
+            elapsed.as_secs().try_into().unwrap_or(i64::MAX)
+        });
+        let mut buffer = [0u8; 52];
+        // SAFETY: `_ctime64_s` reads `now` and writes at most `buffer.len()`
+        // bytes, NUL included, into `buffer`.
+        if unsafe { _ctime64_s(buffer.as_mut_ptr().cast(), buffer.len(), &now) } != 0 {
+            return "unknown time, can't be fetched".to_string();
+        }
+        std::ffi::CStr::from_bytes_until_nul(&buffer)
+            .unwrap_or_default()
+            .to_string_lossy()
+            .trim_end_matches('\n')
+            .to_owned()
     }
 }
 
