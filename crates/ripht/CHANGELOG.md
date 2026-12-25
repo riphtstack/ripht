@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+- A request for a PHP child that arrives while a prespawned spare is still
+  booting waits for that spare (up to 5 s) instead of starting a cold child.
+
 ## [0.4.0-beta.7] - 2026-12-25
 
 ### Added

@@ -5,7 +5,7 @@ use std::io::{self, Read, Write};
 use std::net::TcpStream as Stream;
 #[cfg(unix)]
 use std::os::unix::net::UnixStream as Stream;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 
 use super::super::sys;
@@ -15,6 +15,7 @@ use super::{Child, Environment, PREAMBLE_TIMEOUT, discard, launch};
 pub(super) struct Pool {
     target: usize,
     state: Arc<Mutex<State>>,
+    booted: Arc<Condvar>,
 }
 
 #[derive(Debug, Default)]
@@ -33,11 +34,20 @@ impl Pool {
         Self {
             target,
             state: Arc::default(),
+            booted: Arc::default(),
         }
     }
 
+    /// Takes a ready spare. With none ready but one booting, waits for that one:
+    /// it started first, so it is ready no later than a child launched now.
     pub(super) fn take(&self) -> Result<Option<Child>, String> {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let (mut state, _) = self
+            .booted
+            .wait_timeout_while(state, PREAMBLE_TIMEOUT, |state| {
+                state.ready.is_empty() && state.starting.is_some() && !state.stopped
+            })
+            .unwrap_or_else(PoisonError::into_inner);
         while let Some(child) = state.ready.pop_front() {
             let mut stream = Stream::from(child.socket);
             let mut byte = [0];
@@ -69,11 +79,12 @@ impl Pool {
         }
         state.refilling = true;
         let shared = Arc::clone(&self.state);
+        let booted = Arc::clone(&self.booted);
         let target = self.target;
         let inherited = Arc::clone(env);
         let builder = thread::Builder::new().name("ripht-child-refill".into());
         if sys::spawn_masked(builder, move || {
-            refill(shared, target, &preamble, &inherited)
+            refill(&shared, &booted, target, &preamble, &inherited)
         })
         .is_err()
         {
@@ -85,6 +96,7 @@ impl Pool {
     pub(super) fn shutdown(&self) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.stopped = true;
+        self.booted.notify_all();
         if let Some(pid) = state.starting.take() {
             discard(pid);
         }
@@ -96,7 +108,13 @@ impl Pool {
     }
 }
 
-fn refill(shared: Arc<Mutex<State>>, target: usize, preamble: &[u8], inherited: &Environment) {
+fn refill(
+    shared: &Mutex<State>,
+    booted: &Condvar,
+    target: usize,
+    preamble: &[u8],
+    inherited: &Environment,
+) {
     loop {
         let mut state = shared.lock().unwrap_or_else(PoisonError::into_inner);
         if state.stopped {
@@ -119,6 +137,7 @@ fn refill(shared: Arc<Mutex<State>>, target: usize, preamble: &[u8], inherited: 
                 state.failures += 1;
                 discard(pid);
             }
+            booted.notify_all();
         } else {
             state.failures += 1;
         }

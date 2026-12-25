@@ -369,7 +369,8 @@ final class Task
 
     fs::write(
         root.join("boot.php"),
-        "<?php const CHILD_LABEL = 'Child Process'; const RECORD_PID = true; file_put_contents(__DIR__.'/booted', getmypid());",
+        // The pause after writing `booted` keeps each spare booting when its request arrives.
+        "<?php const CHILD_LABEL = 'Child Process'; const RECORD_PID = true; file_put_contents(__DIR__.'/booted', getmypid()); usleep(300000);",
     )?;
     let mut warm = spawn(project, "spares", &address)?;
     assert_eq!(get(&address, "/healthz", &mut warm.0)?, "ok from rust");
