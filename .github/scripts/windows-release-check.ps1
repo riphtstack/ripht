@@ -14,7 +14,11 @@ branches are unzipped the same way install.ps1 lays them out. Then:
     a script file            runs with its arguments, and exit(3) exits 3
     PHP_BINARY               runs PHP again
     ripht run -r             runs PHP
-    NOTICE                   names ripht.exe and the prefix zip
+    ripht setup --from       installs the release's PHP build; run again, it reports
+                             already_installed, and worker.exe is bin\ripht.exe with its
+                             sha256 in ripht-runtime.json; store paths stay under 248
+    ripht serve              a sample app answers 200
+    NOTICE                   names ripht.exe, runtime/prefix/ and the prefix zip
     the prefix zip           holds php8embed.lib, the headers and the link plan
     iconv                    UTF-8 to ISO-8859-1 and back, and an ISO-8859-1 document
                              through DOM (libxml2's iconv)
@@ -80,6 +84,10 @@ if ($Php.StartsWith('8.5.')) {
     $bin = Join-Path $riphtHome 'bin'
     New-Item -ItemType Directory -Force -Path $releases, $bin | Out-Null
     Expand-Archive -LiteralPath $zip[0].FullName -DestinationPath $releases
+    $env:RIPHT_HOME = $riphtHome
+    $setup = Invoke-Program (Join-Path $releases "$name\bin\ripht.exe") @('setup', '--from', (Join-Path $releases $name))
+    Remove-Item Env:RIPHT_HOME
+    Assert-That ($setup.Code -eq 0) "ripht setup --from installs the release's PHP build ($($setup.Text))"
     foreach ($command in 'ripht.exe', 'php.exe') {
         New-Item -ItemType HardLink -Path (Join-Path $bin $command) -Target (Join-Path $releases "$name\bin\ripht.exe") | Out-Null
     }
@@ -119,14 +127,56 @@ Assert-That ($iconv.Text -ceq '636166e9 636166c3a9 636166c3a9') "iconv converts 
 $riphtRun = Invoke-Program $riphtExe @('run', '-r', 'echo PHP_VERSION;')
 Assert-That ($riphtRun.Text -ceq $Php) 'ripht run -r runs PHP'
 
+$env:RIPHT_HOME = $riphtHome
+$repeat = (& $riphtExe setup --from $release --json 2>$null | Out-String) | ConvertFrom-Json
+Assert-That ($LASTEXITCODE -eq 0 -and $repeat.ok -and $repeat.data.already_installed) 'a second ripht setup --from reports already_installed'
+$store = Join-Path $riphtHome 'runtimes'
+$generation = @(Get-ChildItem -LiteralPath $store -Recurse -Directory -Filter $repeat.data.generation)
+Assert-That ($generation.Count -eq 1) "the runtime store holds build $($repeat.data.generation)"
+if ($generation.Count -eq 1) {
+    $worker = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $generation[0].FullName 'worker.exe')).Hash.ToLowerInvariant()
+    $launcher = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $release 'bin\ripht.exe')).Hash.ToLowerInvariant()
+    $runtimeProfile = Get-Content -Raw -LiteralPath (Join-Path $generation[0].FullName 'ripht-runtime.json') | ConvertFrom-Json
+    Assert-That ($worker -eq $launcher -and $worker -eq $runtimeProfile.artifact_digests.worker) "worker.exe is bin\ripht.exe, and ripht-runtime.json records its sha256 ($worker)"
+}
+$longest = (Get-ChildItem -LiteralPath $store -Recurse -Force | ForEach-Object { $_.FullName.Length } | Measure-Object -Maximum).Maximum
+Assert-That ($longest -lt 248) "every runtime store path is shorter than 248 characters (longest $longest)"
+
+$app = Join-Path $env:RUNNER_TEMP "serve-app-$Php"
+New-Item -ItemType Directory -Force -Path (Join-Path $app 'public') | Out-Null
+Set-Content -LiteralPath (Join-Path $app 'public\index.php') -Value '<?php echo "served ", PHP_VERSION;' -Encoding utf8NoBOM
+$listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
+$listener.Start()
+$port = $listener.LocalEndpoint.Port
+$listener.Stop()
+$server = Start-Process -FilePath $riphtExe -ArgumentList @('serve', $app, '--address', "127.0.0.1:$port") -PassThru -NoNewWindow `
+    -RedirectStandardOutput (Join-Path $env:RUNNER_TEMP "serve-$Php.out") -RedirectStandardError (Join-Path $env:RUNNER_TEMP "serve-$Php.err")
+$body = $null
+try {
+    foreach ($attempt in 1..60) {
+        try {
+            $response = Invoke-WebRequest -UseBasicParsing -Uri "http://127.0.0.1:$port/" -TimeoutSec 5
+            if ($response.StatusCode -eq 200) { $body = $response.Content; break }
+        } catch {
+            if ($server.HasExited) { break }
+            Start-Sleep -Milliseconds 500
+        }
+    }
+} finally {
+    if (-not $server.HasExited) { Stop-Process -Id $server.Id -Force }
+}
+Assert-That ($body -ceq "served $Php") "ripht serve answers 200 with the app's output (got '$body')"
+if ($body -cne "served $Php") { Get-Content -LiteralPath (Join-Path $env:RUNNER_TEMP "serve-$Php.err") -ErrorAction SilentlyContinue | Write-Host }
+Remove-Item Env:RIPHT_HOME
+
 $notice = Get-Content -Raw -LiteralPath (Join-Path $release 'NOTICE')
 Assert-That ($notice.Contains("bin/ripht.exe statically links PHP $Php ")) 'NOTICE names bin/ripht.exe and the PHP version'
-Assert-That ($notice.Contains("$([IO.Path]::GetFileNameWithoutExtension($prefixZip[0].Name)).zip carries its static PHP build prefix")) 'NOTICE names the prefix zip'
+Assert-That ($notice.Contains("runtime/prefix/ and $([IO.Path]::GetFileNameWithoutExtension($prefixZip[0].Name)).zip carry its static PHP build")) 'NOTICE names runtime/prefix/ and the prefix zip'
 
 $prefixes = Join-Path $env:RUNNER_TEMP "ripht-prefix-$Php"
 Expand-Archive -LiteralPath $prefixZip[0].FullName -DestinationPath $prefixes
 $prefix = Join-Path $prefixes ([IO.Path]::GetFileNameWithoutExtension($prefixZip[0].Name))
-foreach ($file in 'lib\php8embed.lib', 'lib\ripht-link-plan.json', 'include\php\main\php_version.h', 'include\php\sapi\cli\cli.h', 'ripht\build.json', 'NOTICE') {
+foreach ($file in 'lib\php8embed.lib', 'lib\ripht-link-plan.json', 'include\php\main\php_version.h', 'include\php\sapi\cli\cli.h', 'ripht\build.json', 'ripht\build-lock.json', 'ripht\ripht-recipe.json', 'NOTICE') {
     Assert-That (Test-Path -LiteralPath (Join-Path $prefix $file) -PathType Leaf) "the prefix zip holds $file"
 }
 

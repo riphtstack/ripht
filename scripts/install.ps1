@@ -88,6 +88,16 @@
         Remove-Replaced $installed
         Move-Item -LiteralPath $release -Destination $installed
         $ripht = Join-Path $installed 'bin\ripht.exe'
+        # setup reads the home from RIPHT_HOME; it gets the resolved path, and the caller's value is restored.
+        $callerHome = $env:RIPHT_HOME
+        $env:RIPHT_HOME = $riphtHome
+        try {
+            & $ripht setup --from $installed
+            $setup = $LASTEXITCODE
+        } finally {
+            $env:RIPHT_HOME = $callerHome
+        }
+        if ($setup -ne 0) { Fail "ripht setup couldn't install PHP (exit $setup)." }
         foreach ($command in 'ripht.exe', 'php.exe') {
             $link = Join-Path $bin $command
             Remove-Replaced $link

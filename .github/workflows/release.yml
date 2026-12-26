@@ -171,8 +171,9 @@ jobs:
   windows-package:
     name: windows-x86_64 PHP ${{ matrix.php }} package
     needs: windows-build
-    runs-on: ubuntu-22.04
-    timeout-minutes: 30
+    # The runtime generation in the zip is built by Windows-only code.
+    runs-on: windows-2025
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -188,15 +189,18 @@ jobs:
           fetch-depth: 0
 
       - name: Install Rust 1.96
+        shell: bash
         run: rustup toolchain install 1.96.0 --profile minimal && rustup default 1.96.0
 
       - name: Match the tag to the version
         if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
         run: |
           version=$(cargo pkgid -p ripht-cli | sed -E 's/.*[#@]//')
           [ "$GITHUB_REF_NAME" = "v$version" ] || { echo "tag $GITHUB_REF_NAME does not name ripht-cli $version"; exit 1; }
 
       - name: Refuse stale PHP pins
+        shell: bash
         run: cargo xtask php-security-floor --check
 
       - name: Fetch the PHP prefix
@@ -213,11 +217,13 @@ jobs:
           path: ${{ runner.temp }}/windows-build
 
       - name: List the Rust crates' licenses
+        shell: bash
         run: |
           cargo install --locked cargo-about --version "$CARGO_ABOUT_VERSION" --features cli
           cargo about generate --locked --target x86_64-pc-windows-msvc --manifest-path crates/ripht-cli/Cargo.toml about.hbs -o "$RUNNER_TEMP/rust.txt"
 
       - name: Package
+        shell: bash
         run: cargo xtask package-windows-release --binary "$RUNNER_TEMP/windows-build/ripht.exe" --artifact "$RUNNER_TEMP/prefix" --rust-notices "$RUNNER_TEMP/rust.txt" --output dist
 
       - name: Upload the zips

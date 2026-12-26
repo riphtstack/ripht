@@ -202,7 +202,7 @@ jobs:
   windows-test:
     name: windows-x86_64 PHP ${{ matrix.php }} tests
     runs-on: windows-2025
-    timeout-minutes: 90
+    timeout-minutes: 150
     strategy:
       fail-fast: false
       matrix:
@@ -237,6 +237,38 @@ jobs:
       - name: Test the SAPI
         shell: pwsh
         run: cargo test --locked -p ripht-php-sapi --no-fail-fast -- --test-threads=1
+
+      - name: Lint the build crates
+        shell: pwsh
+        run: cargo clippy --locked -p ripht-build --features cli --all-targets -- -D warnings
+
+      - name: Test the build crates
+        shell: pwsh
+        run: cargo test --locked -p ripht-build --features cli --no-fail-fast -- --test-threads=1; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; cargo test --locked -p ripht-runtime-manifest --no-fail-fast -- --test-threads=1
+
+      - name: Lint the host and worker
+        shell: pwsh
+        run: cargo clippy --locked -p ripht-host -p ripht-php-worker -p ripht-php-protocol --all-targets -- -D warnings; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; cargo clippy --locked -p ripht-host --all-targets --features runtime-bundle -- -D warnings
+
+      - name: Test the host and worker
+        shell: pwsh
+        run: cargo test --locked -p ripht-host --tests -- --test-threads=1; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; cargo test --locked -p ripht-host --features runtime-bundle --test '*' -- --test-threads=1; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; cargo test --locked -p ripht-php-worker -- --test-threads=1
+
+      - name: Lint the server
+        shell: pwsh
+        run: cargo clippy --locked -p ripht --features serve --all-targets -- -D warnings; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; cargo clippy --locked -p ripht --features serve,native-functions --all-targets -- -D warnings
+
+      - name: Test the server
+        shell: pwsh
+        run: cargo test --locked -p ripht --features serve -- --test-threads=1
+
+      - name: Lint the CLI
+        shell: pwsh
+        run: cargo clippy --locked -p ripht-cli --features test-support --all-targets -- -D warnings; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; cargo clippy --locked -p xtask --all-targets -- -D warnings
+
+      - name: Test the CLI
+        shell: pwsh
+        run: cargo test --locked -p ripht-cli --no-fail-fast -- --test-threads=1; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; cargo test --locked -p ripht-cli --features test-support --no-fail-fast -- --test-threads=1
 
   macos:
     # macOS prefixes come from the PHP prefix workflow only on a public repository.
