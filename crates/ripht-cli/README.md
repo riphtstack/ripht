@@ -24,7 +24,7 @@ Release builds target macOS and Linux glibc, each on arm64 and x86_64, and Windo
 
 Release tarballs for macOS and Linux hold `bin/ripht`, `bin/php -> ripht`, and the notices of everything linked into it. The Windows zips hold `bin/ripht.exe`, the PHP build `ripht serve` runs in `runtime/`, and the notices; `install.ps1` installs that build with `ripht setup --from` and hard-links `php.exe` to `ripht.exe`.
 
-`cargo install ripht-cli --version =0.4.0-beta.8` builds against a static PHP prefix you provide: set `RIPHT_PHP_SAPI_PREFIX` to it, as the [`ripht-php-sapi`](https://docs.rs/ripht-php-sapi) README describes.
+`cargo install ripht-cli --version =0.4.0-beta.9` builds against a static PHP prefix you provide: set `RIPHT_PHP_SAPI_PREFIX` to it, as the [`ripht-php-sapi`](https://docs.rs/ripht-php-sapi) README describes.
 
 ## Features
 

@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.4.0-beta.9] - 2026-12-26
 
 ### Added
 - The runtime profile reads an `x86_64-pc-windows-msvc` target as OS `windows`

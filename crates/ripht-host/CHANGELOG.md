@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.4.0-beta.9] - 2026-12-26
 
 ### Added
 - On Windows, worker pools and `ServerBuilder` serve PHP. Each worker runs in a

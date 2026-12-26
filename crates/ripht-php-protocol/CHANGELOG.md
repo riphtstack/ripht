@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.4.0-beta.9] - 2026-12-26
 
 ### Added
 - `WORKER_CHANNEL_ENV` (`RIPHT_WORKER_CHANNEL`) names the environment variable

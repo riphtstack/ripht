@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.4.0-beta.9] - 2026-12-26
 
 ### Added
 - On Windows, `ripht serve`, `ripht doctor` and `ripht ext` run the selected
