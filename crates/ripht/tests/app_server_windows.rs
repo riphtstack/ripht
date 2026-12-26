@@ -34,7 +34,7 @@ mod windows {
     use windows_sys::Win32::System::Threading::{
         CREATE_NEW_CONSOLE, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW,
     };
-    use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetClassNameW, PostMessageW, WM_CLOSE};
 
     type Outcome<T = ()> = Result<T, Box<dyn Error>>;
 
@@ -113,18 +113,47 @@ echo isset($_GET['seen']) ? implode(',', $others) : 'ready';
             "disable_functions=shell_exec\nopcache.file_update_protection=0\n",
         )?;
 
-        the_workers_of_one_server_share_one_opcache(project.path())?;
-        a_server_from_a_copy_of_the_binary_starts_beside_it(project.path())?;
+        let project = project.path();
+        scenario(
+            "the_workers_of_one_server_share_one_opcache",
+            the_workers_of_one_server_share_one_opcache,
+            project,
+        )?;
+        scenario(
+            "a_server_from_a_copy_of_the_binary_starts_beside_it",
+            a_server_from_a_copy_of_the_binary_starts_beside_it,
+            project,
+        )?;
         if runner_has_console() {
-            ctrl_break_to_the_group_drains(project.path())?;
-            a_second_ctrl_break_stops_at_once(project.path())?;
+            scenario(
+                "ctrl_break_to_the_group_drains",
+                ctrl_break_to_the_group_drains,
+                project,
+            )?;
+            scenario(
+                "a_second_ctrl_break_stops_at_once",
+                a_second_ctrl_break_stops_at_once,
+                project,
+            )?;
         } else {
             eprintln!("app_server_windows: no console here, so no process group to Ctrl-Break");
         }
-        ctrl_c_on_its_console_drains_and_scripts_send_no_event(project.path())?;
-        closing_the_console_stops_inside_the_bound(project.path())?;
+        scenario(
+            "ctrl_c_on_its_console_drains_and_scripts_send_no_event",
+            ctrl_c_on_its_console_drains_and_scripts_send_no_event,
+            project,
+        )?;
+        scenario(
+            "closing_the_console_stops_inside_the_bound",
+            closing_the_console_stops_inside_the_bound,
+            project,
+        )
+    }
 
-        Ok(())
+    /// Runs one scenario, naming it as it starts and in its failure.
+    fn scenario(name: &str, run: fn(&Path) -> Outcome, project: &Path) -> Outcome {
+        eprintln!("app_server_windows: {name}");
+        run(project).map_err(|error| format!("{name}: {error}").into())
     }
 
     fn ctrl_break_to_the_group_drains(project: &Path) -> Outcome {
@@ -263,6 +292,12 @@ echo isset($_GET['seen']) ? implode(',', $others) : 'ready';
                 if window.is_null() {
                     return Err("the host's console has no window".into());
                 }
+                let mut class = [0u16; 64];
+                let length = GetClassNameW(window, class.as_mut_ptr(), 64);
+                eprintln!(
+                    "app_server_windows: the host's console window is a {}",
+                    String::from_utf16_lossy(&class[..usize::try_from(length).unwrap_or(0)])
+                );
                 FreeConsole();
                 PostMessageW(window, WM_CLOSE, 0, 0)
             };
@@ -386,6 +421,9 @@ echo isset($_GET['seen']) ? implode(',', $others) : 'ready';
             let mut error = String::new();
             if let Some(mut stderr) = helper.stderr.take() {
                 stderr.read_to_string(&mut error)?;
+            }
+            if status.success() {
+                eprint!("{error}");
             }
             self.check(status.success(), &format!("--send {event}: {error}"))
         }
