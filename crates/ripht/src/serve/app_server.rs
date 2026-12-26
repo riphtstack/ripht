@@ -309,6 +309,13 @@ impl AppServer {
                     () = roll.recv() => roll_in_background(&control),
                 }
             };
+            tracing::info!(
+                target: "ripht::server",
+                event = "server.stopping",
+                signal = ?first,
+                drains = first.drains(),
+                "stopping on {first:?}"
+            );
             let reason = if first.drains() {
                 let shutdown = ShutdownRequest::graceful()
                     .reason("server signal")

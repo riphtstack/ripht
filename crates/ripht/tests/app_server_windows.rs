@@ -131,8 +131,13 @@ echo isset($_GET['seen']) ? implode(',', $others) : 'ready';
         let mut host = Host::start(project, CREATE_NEW_PROCESS_GROUP)?;
         host.ready()?;
         let held = host.hold("/?hold")?;
+        let sent = Instant::now();
         host.ctrl_break()?;
         host.draining()?;
+        eprintln!(
+            "app_server_windows: the host stopped accepting {:?} after Ctrl-Break",
+            sent.elapsed()
+        );
         host.release()?;
 
         let response = join(held)?;

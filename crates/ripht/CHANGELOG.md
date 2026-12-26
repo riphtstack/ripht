@@ -9,6 +9,8 @@
   process. A script can't send console events to the server:
   `sapi_windows_generate_ctrl_event` is disabled in every worker. The workers
   of one server share one OPcache, apart from any other server's.
+- `AppServer::run` logs a `server.stopping` event (target `ripht::server`)
+  when a stop signal arrives, naming the signal and whether the server drains.
 
 ### Fixed
 - A request for a PHP child that arrives while a prespawned spare is still
