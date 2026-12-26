@@ -1,0 +1,240 @@
+{
+  "schema_version": 1,
+  "php_version": "8.5.14",
+  "target": {
+    "triple": "x86_64-pc-windows-msvc"
+  },
+  "thread_model": "nts",
+  "sapis": [
+    "embed"
+  ],
+  "extensions": [
+    {
+      "name": "bcmath",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "bz2",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "ctype",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "curl",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "dom",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "exif",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "ffi",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "fileinfo",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "filter",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "gd",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "iconv",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "igbinary",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "intl",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "mbregex",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "mbstring",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "msgpack",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "mysqli",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "openssl",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "pdo_mysql",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "pdo_pgsql",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "pdo_sqlite",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "pgsql",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "phar",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "redis",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "session",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "simplexml",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "sockets",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "sodium",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "sqlite3",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "tokenizer",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "xml",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "xmlreader",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "xmlwriter",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "zip",
+      "sources": [
+        "baseline"
+      ]
+    },
+    {
+      "name": "zstd",
+      "sources": [
+        "baseline"
+      ]
+    }
+  ],
+  "packages": [],
+  "package_source_policy": "prefer_binary",
+  "php_configuration": {},
+  "source_overrides": {
+    "libffi-win": {
+      "location": "https://github.com/static-php/libffi-win/archive/de5cdfa07678e4039ffc55cea24be80c9137a96b.tar.gz",
+      "sha256": "fc8e343b10ebe1bb2c45ee5ce960d0cef15360270302a7958605aa758e03890e"
+    },
+    "libiconv-win": {
+      "location": "https://github.com/win-iconv/win-iconv/archive/70a279dcfe6318bbe63e019e33b3230b55c19762.tar.gz",
+      "sha256": "1ffe6afb659b5818e873890d727f584eb48957e829b0dc31e586179bc709fde3"
+    },
+    "php-src": {
+      "location": "https://www.php.net/distributions/php-8.5.14.tar.gz",
+      "sha256": "d8dc44125cc86137dbd5d8fa15852ecf319705c07d67ee8068656ee385742ca1"
+    }
+  }
+}

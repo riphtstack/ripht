@@ -59,7 +59,8 @@ build-options:
   no-strip: true
 
 download-options:
-  # Every library is compiled from source with the same /MT toolchain.
+  # Libraries build from source with the /MT toolchain; static-php-cli takes ICU and the
+  # build tools as its hosted binaries.
   prefer-binary: false
   # The sources recipe.*-8.6.json names in source_overrides.
   custom-url:
@@ -68,7 +69,7 @@ download-options:
     - "ext-msgpack:https://github.com/msgpack/msgpack-php/archive/4a6890850a9065f9a211951df4fc39c5a4c498ab.tar.gz"
     - "ext-redis:https://github.com/phpredis/phpredis/archive/234d1e7cda01f6bc79be36c9b7dabedc26358597.tar.gz"
     # static-php-cli fetches libffi-win from a branch, and spc-overlay replaces libiconv-win
-    # with win-iconv; .github/windows-sources.json pins both.
+    # with win-iconv; recipe.windows-x86_64-8.6.json pins both.
     - "libffi-win:https://github.com/static-php/libffi-win/archive/de5cdfa07678e4039ffc55cea24be80c9137a96b.tar.gz"
     - "libiconv-win:https://github.com/win-iconv/win-iconv/archive/70a279dcfe6318bbe63e019e33b3230b55c19762.tar.gz"
 

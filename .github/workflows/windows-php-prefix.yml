@@ -29,7 +29,7 @@ jobs:
         php: ["8.4", "8.5", "8.6"]
     env:
       CRAFT_FILE: .github/windows-php/craft.windows-${{ matrix.php }}.yml
-      RECIPE_FILE: .github/php-prefix/recipe.linux-glibc-x86_64-${{ matrix.php }}.json
+      RECIPE_FILE: .github/windows-php/recipe.windows-x86_64-${{ matrix.php }}.json
       # static-php-cli reads its registry list at startup and splits it on ':', which a
       # drive letter would break; every spc step runs in spc\, so the path is relative to it.
       SPC_REGISTRIES: ..\.github\windows-php\spc-overlay\spc.registry.yml
@@ -157,22 +157,18 @@ jobs:
         run: |
           if (-not (Test-Path -LiteralPath spc\buildroot\include\win_iconv.h)) { throw 'static-php-cli built GNU libiconv as libiconv-win' }
 
-      # The Unix recipes pin each overridden source's sha256; Windows builds the same bytes.
-      # .github/windows-sources.json pins the Windows-only libraries.
+      # The recipe pins each overridden source's sha256; the shared sources match the Unix recipes.
       - name: Check the overridden sources
         shell: pwsh
         run: |
           $overrides = (Get-Content -Raw -LiteralPath $env:RECIPE_FILE | ConvertFrom-Json).source_overrides
-          foreach ($pin in (Get-Content -Raw -LiteralPath .github/windows-sources.json | ConvertFrom-Json).PSObject.Properties) {
-            $overrides | Add-Member -NotePropertyName $pin.Name -NotePropertyValue $pin.Value
-          }
           $sources = @(Select-String -LiteralPath $env:CRAFT_FILE -Pattern '^\s+-\s+"([a-z0-9-]+):(https://[^"]+)"')
           if ($sources.Count -eq 0) { throw "$env:CRAFT_FILE names no custom-url sources" }
           foreach ($source in $sources) {
             $name = $source.Matches[0].Groups[1].Value
             $url = $source.Matches[0].Groups[2].Value
             $pin = $overrides.$name
-            if (-not $pin -or $pin.location -ne $url) { throw "$name`: $url is not the location $env:RECIPE_FILE or windows-sources.json pins" }
+            if (-not $pin -or $pin.location -ne $url) { throw "$name`: $url is not the location $env:RECIPE_FILE pins" }
             $file = Join-Path 'spc\downloads' ([IO.Path]::GetFileName($url))
             $sha = (Get-FileHash -Algorithm SHA256 -LiteralPath $file).Hash.ToLowerInvariant()
             if ($sha -ne $pin.sha256) { throw "$name`: $file has sha256 $sha; the pin is $($pin.sha256)" }
@@ -212,12 +208,51 @@ jobs:
           -Extensions $env:EXTENSIONS
           -ContractSource crates\ripht-runtime-manifest\src\build_contract.rs
 
-      - name: Generate the staged link plan
+      # ripht-prefix writes ripht\ripht-recipe.json, ripht\build-lock.json and lib\ripht-link-plan.json,
+      # binding the link plan to the PHP source, the patched php-src files and the build lock.
+      - name: Record the recipe, build lock and link plan
         shell: pwsh
-        run: >-
-          cargo run --locked -p ripht-runtime-manifest --example windows_link_plan --
-          (Join-Path $env:RUNNER_TEMP 'windows-php-prefix')
-          (Join-Path $env:RUNNER_TEMP 'windows-php-prefix\ripht\spc-config-libs.txt')
+        run: |
+          $head = git -C spc rev-parse HEAD
+          if ($head -ne $env:SPC_SHA) { throw "spc is at $head; static-php-cli is pinned to $env:SPC_SHA" }
+          $version = (Get-Content -Raw -LiteralPath spc\buildroot\build-manifest.json | ConvertFrom-Json).'spc-version'
+          if (-not $version) { throw 'spc\buildroot\build-manifest.json names no spc-version' }
+          $tar = Join-Path $env:RUNNER_TEMP 'static-php-cli-source.tar'
+          git -C spc archive --format=tar -o $tar HEAD
+          if ($LASTEXITCODE -ne 0) { throw 'git archive of static-php-cli failed' }
+          $sha = (Get-FileHash -Algorithm SHA256 -LiteralPath $tar).Hash.ToLowerInvariant()
+          $stage = Join-Path $env:RUNNER_TEMP 'stage.json'
+          cargo run --locked -p ripht-build --features cli --bin ripht-prefix -- stage-windows `
+            --recipe $env:RECIPE_FILE --workspace spc `
+            --provider-version $version --provider-source-commit $env:SPC_SHA --provider-source-sha256 $sha `
+            --spc-libs (Join-Path $env:RUNNER_TEMP 'spc-config-libs.txt') `
+            --prefix (Join-Path $env:RUNNER_TEMP 'windows-php-prefix') > $stage
+          if ($LASTEXITCODE -ne 0) { throw "ripht-prefix stage-windows exited $LASTEXITCODE" }
+          Get-Content -LiteralPath $stage
+
+      # ICU comes from static-php-cli's prebuilt icu-static-windows-x64.zip, which must link the
+      # same static C runtime (/MT, LIBCMT) as every other library in the prefix.
+      - name: Check that ICU links the static C runtime
+        shell: pwsh
+        run: |
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $vcVersion = (Get-Content -LiteralPath (Join-Path $vsPath 'VC\Auxiliary\Build\Microsoft.VCToolsVersion.default.txt') -Raw).Trim()
+          $dumpbin = Join-Path $vsPath "VC\Tools\MSVC\$vcVersion\bin\Hostx64\x64\dumpbin.exe"
+          $libraries = @(Get-ChildItem -LiteralPath (Join-Path $env:RUNNER_TEMP 'windows-php-prefix\lib') -Filter '*icu*.lib' -File)
+          if ($libraries.Count -eq 0) { throw 'the prefix holds no ICU library' }
+          $static = $false
+          foreach ($library in $libraries) {
+            $directives = & $dumpbin /nologo /directives $library.FullName
+            if ($LASTEXITCODE -ne 0) { throw "dumpbin /directives $($library.Name) exited $LASTEXITCODE" }
+            $runtimes = @($directives | Select-String -Pattern '/DEFAULTLIB:"?([A-Za-z0-9_]+)' -AllMatches |
+              ForEach-Object { $_.Matches } | ForEach-Object { $_.Groups[1].Value.ToUpperInvariant() } | Sort-Object -Unique)
+            Write-Host "$($library.Name): $($runtimes -join ' ')"
+            $dynamic = @($runtimes | Where-Object { $_ -in 'MSVCRT', 'MSVCRTD', 'MSVCPRT', 'MSVCPRTD', 'UCRT', 'UCRTD', 'VCRUNTIME', 'VCRUNTIMED', 'LIBCMTD', 'LIBCPMTD', 'LIBUCRTD', 'LIBVCRUNTIMED' })
+            if ($dynamic.Count -gt 0) { throw "$($library.Name) links $($dynamic -join ', '), not the static release C runtime" }
+            if ($runtimes -contains 'LIBCMT') { $static = $true }
+          }
+          if (-not $static) { throw 'no ICU library names LIBCMT' }
 
       - name: Export licenses
         shell: pwsh
@@ -228,10 +263,9 @@ jobs:
           $packages = @('php', 'php-embed') + ($env:EXTENSIONS -split ',' | ForEach-Object { "ext-$_" })
           .\bin\spc.ps1 dump-license --for-packages ($packages -join ',') --without-suggests --dump-dir (Join-Path $env:RUNNER_TEMP 'windows-php-prefix\licenses') --no-interaction
 
-      # A release NOTICE needs php-src's bundled licenses, the source of every LGPL part and
-      # each source's sha256, which the Unix prefixes carry as licenses/php-src+<path>,
-      # sources/ and the build lock.
-      - name: Stage php-src licenses, sources and the build lock
+      # A release NOTICE needs php-src's bundled licenses and the source of every LGPL part,
+      # which the Unix prefixes carry as licenses/php-src+<path> and sources/.
+      - name: Stage php-src licenses and sources
         shell: pwsh
         run: |
           $prefix = Join-Path $env:RUNNER_TEMP 'windows-php-prefix'
@@ -244,24 +278,10 @@ jobs:
               Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $prefix "licenses\php-src+$relative")
             }
           $cache = Get-Content -Raw -LiteralPath spc\downloads\.cache.json | ConvertFrom-Json
-          $summary = Get-Content -Raw -LiteralPath (Join-Path $prefix 'licenses\SUMMARY.json') | ConvertFrom-Json
-          $artifacts = foreach ($name in $summary.artifacts.PSObject.Properties.Name) {
-            $source = $cache.$name.source
-            if (-not $source) { throw "static-php-cli recorded no source for $name" }
-            if ($source.filename) {
-              $sha = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path spc\downloads $source.filename)).Hash.ToLowerInvariant()
-              [ordered]@{ name = $name; file = $source.filename; sha256 = $sha }
-            } else {
-              [ordered]@{ name = $name; git = $source.dirname; revision = $source.hash }
-            }
-          }
           $php = $cache.'php-src'.source.filename
           if (-not $php) { throw 'static-php-cli recorded no php-src archive' }
           New-Item -ItemType Directory -Path (Join-Path $prefix 'sources') | Out-Null
           Copy-Item -LiteralPath (Join-Path spc\downloads $php) -Destination (Join-Path $prefix 'sources')
-          [ordered]@{ artifacts = @($artifacts) } | ConvertTo-Json -Depth 4 |
-            Set-Content -LiteralPath (Join-Path $prefix 'ripht\build-lock.json') -Encoding utf8NoBOM
-          Get-Content -LiteralPath (Join-Path $prefix 'ripht\build-lock.json')
 
       - name: Upload the prefix
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1

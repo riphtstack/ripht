@@ -12,7 +12,8 @@
   a static Windows PHP prefix: `prefix\`, `worker.exe` (a copy of the Ripht
   executable, which also runs PHP), `notices\` and its manifests.
 - `ripht-prefix stage-windows` records a Windows PHP prefix's recipe, build lock
-  and link plan from its static-php-cli workspace.
+  and link plan from its static-php-cli workspace. A tool static-php-cli
+  downloads as a plain file, such as Meson's wheel, is locked by its sha256.
 
 ## [0.4.0-beta.7] - 2026-12-25
 

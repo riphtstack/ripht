@@ -188,7 +188,7 @@ pub fn read_static_php_cli_output(
             artifact_versions.insert(name.clone(), version.to_string());
         }
         let (relative, digest, replay_digest) = match cache_type {
-            "archive" => {
+            "archive" | "file" => {
                 let filename = entry
                     .get("filename")
                     .and_then(Value::as_str)

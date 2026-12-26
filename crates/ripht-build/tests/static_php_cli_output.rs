@@ -289,6 +289,59 @@ fn a_prefer_binary_windows_lock_takes_only_the_hosted_icu_as_a_binary() {
 }
 
 #[test]
+fn a_windows_tool_downloaded_as_a_plain_file_is_locked_with_its_digest() {
+    let workspace = tempdir().unwrap();
+    windows_fixture_with_hosted_icu(workspace.path());
+    let manifest_path = workspace.path().join("buildroot/build-manifest.json");
+    let mut manifest: Value = serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+    manifest["packages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"name":"meson", "type":"tool", "artifact":"meson"}));
+    fs::write(
+        &manifest_path,
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+    let cache_path = workspace.path().join("downloads/.cache.json");
+    let mut cache: Value = serde_json::from_slice(&fs::read(&cache_path).unwrap()).unwrap();
+    cache["meson"] = json!({
+        "binary": {
+            "windows-x86_64": {
+                "cache_type":"file",
+                "filename":"meson-1.11.1-py3-none-any.whl",
+                "config":{"url":"https://github.com/mesonbuild/meson/releases/download/1.11.1/meson-1.11.1-py3-none-any.whl"},
+                "downloader":"StaticPHP\\Artifact\\Downloader\\Type\\Url"
+            }
+        }
+    });
+    fs::write(&cache_path, serde_json::to_vec_pretty(&cache).unwrap()).unwrap();
+    fs::write(
+        workspace
+            .path()
+            .join("downloads/meson-1.11.1-py3-none-any.whl"),
+        b"meson wheel",
+    )
+    .unwrap();
+    let recipe = windows_recipe(PackageSourcePolicy::PreferBinary);
+
+    let output = read_static_php_cli_output(&recipe, workspace.path()).unwrap();
+    let lock = source_build_lock(&recipe, output, windows_source_pin()).unwrap();
+
+    let meson = lock
+        .artifacts()
+        .iter()
+        .find(|artifact| artifact.name() == "meson")
+        .unwrap();
+    assert_eq!(meson.kind(), ResolvedArtifactKind::Binary);
+    assert_eq!(meson.representation(), ResolvedArtifactRepresentation::File);
+    assert_eq!(
+        meson.sha256(),
+        format!("{:x}", Sha256::digest(b"meson wheel"))
+    );
+}
+
+#[test]
 fn linux_gnu_provider_output_validates_a_musl_runtime_recipe() {
     let workspace = tempdir().unwrap();
     fixture_for_target(workspace.path(), false, "linux-x86_64", Some("musl"));

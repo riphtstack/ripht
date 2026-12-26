@@ -36,12 +36,10 @@ if ($LASTEXITCODE -ne 0) { throw "run $run built $($info.headSha), which is not 
 # Everything the Windows prefix job reads to build and stage a prefix.
 $inputs = @(
     '.github/windows-php',
-    '.github/windows-sources.json',
     '.github/workflows/windows-php-prefix.yml',
-    '.github/php-prefix',
-    'crates/ripht-build/src/spc-sha',
+    'crates/ripht-build/src',
+    'crates/ripht-build/Cargo.toml',
     'crates/ripht-runtime-manifest/src',
-    'crates/ripht-runtime-manifest/examples',
     'crates/ripht-runtime-manifest/Cargo.toml'
 )
 $since = $info.headSha
