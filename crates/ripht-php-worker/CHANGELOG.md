@@ -1,6 +1,6 @@
 # Changelog
 
-## [0.4.0-beta.7] - 2026-12-25
+## [0.4.0-beta.8] - 2026-12-26
 
 ### Added
 - `PhpWorker::on_ready` runs a callback once in each serving worker, after its

@@ -1,12 +1,6 @@
 # Changelog
 
-## [Unreleased]
-
-### Fixed
-- A request for a PHP child that arrives while a prespawned spare is still
-  booting waits for that spare (up to 5 s) instead of starting a cold child.
-
-## [0.4.0-beta.7] - 2026-12-25
+## [0.4.0-beta.8] - 2026-12-26
 
 ### Added
 - `App::children` (features `serve` and `native-functions`) configures
@@ -26,6 +20,8 @@
 - A descriptor `ripht_fd_arm` arms again keeps reporting readable while unread
   bytes remain, so reading a reply one chunk at a time no longer stalls after the
   first chunk.
+- A request for a PHP child that arrives while a prespawned spare is still
+  booting waits for that spare (up to 5 s) instead of starting a cold child.
 
 ## [0.4.0-beta.6] - 2026-12-21
 
