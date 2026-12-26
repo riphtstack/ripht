@@ -224,7 +224,7 @@ echo Rust | php hello/bin/console --loud
 HELLO, RUST
 ```
 
-Inside the project, `php` follows the PHP version `ripht use` selected, so `php -r`, `php -S` and your scripts run on the same branch as the binary you build. [Ripht as your php](https://github.com/riphtstack/ripht/blob/main/docs/php-command.md) covers the development server and tracing a script.
+On macOS and Linux, inside the project, `php` follows the PHP version `ripht use` selected, so `php -r`, `php -S` and your scripts run on the same branch as the binary you build. [Ripht as your php](https://github.com/riphtstack/ripht/blob/main/docs/php-command.md) covers the development server and tracing a script.
 
 ## What else you can build
 
@@ -269,7 +269,7 @@ Ripht's release builds run on macOS and on Linux with glibc, on arm64 and x86_64
    curl -fsSL "https://github.com/riphtstack/ripht/releases/download/$tag/install.sh" | sh
    ```
 
-2. Make a directory for the app, save the four files of the `hello` app from the top of this page under `hello-host/hello/`, and pick PHP 8.5. Outside a Cargo project, `ripht use` sets your default PHP build.
+2. Make a directory for the app, save the four files of the `hello` app from the top of this page under `hello-host/hello/`, and pick PHP 8.5. Outside a Ripht, Composer or Cargo project, `ripht use` sets your default PHP build.
 
    ```sh
    mkdir hello-host && cd hello-host

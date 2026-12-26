@@ -6,10 +6,10 @@
 - `App::children` (features `serve` and `native-functions`) configures
   single-use PHP children for linked servers and pools with
   `RuntimeFloorExtension`. `ForkBoot` names the Composer autoloader each child
-  requires, plus an optional bootstrap file, the entry method (default
-  `\Ripht\Runtime\ForkChild::main()`), how many run at once in each worker
-  (default 8), and how many each worker keeps booted ahead of time (none by
-  default).
+  requires, plus an optional bootstrap file, the public static method each
+  child runs (`ForkBoot::entry("Class::method")`, required), how many run at
+  once in each worker (default 8), and how many each worker keeps booted ahead
+  of time (none by default).
 - `ripht_process_run` accepts a `timeout_ms` option. When the deadline kills
   the child, `ripht_process_reap` reports `timed_out: true`.
 

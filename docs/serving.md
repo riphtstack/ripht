@@ -24,7 +24,7 @@ fn main() -> ripht::Result<()> {
 | `.queue(n)` | 64 | Requests wait here when every worker is busy. A full queue answers `503` |
 | `.max_requests(n)` | 500 | A worker that has served `n` requests is replaced with a fresh one |
 | `.request_timeout(d)` | 30 s | A request still running after `d` is stopped and its worker replaced. Ripht answers `504` if it hasn't sent a response yet, and cuts a [stream](#server-sent-events) that's already open |
-| `.process_model(m)` | `Fork` on macOS and Linux, `Exec` on Windows | `Fork`: workers fork from one process that started PHP once and share its OPcache. `Exec`: each worker starts PHP itself ([How it works](how-it-works.md#how-the-server-starts-its-workers)) |
+| `.process_model(m)` | `Fork` | `Fork`: workers fork from one process that started PHP once and share its OPcache. `Exec`: each worker starts PHP itself ([How it works](how-it-works.md#how-the-server-starts-its-workers)) |
 | `.traced_workers(n)` | every worker, when the app traces | Only `n` workers start with the tracer ([Trace part of the pool](observing.md#trace-part-of-the-pool)) |
 | `.trace_sample(s)` | every request | Which requests traced workers record (same section) |
 | `.write_timeout(d)` | off | A connection whose writes stay stuck for `d`, none completing, is closed. Any write that completes starts the clock over, and an idle connection is never touched. `write_timeout = "30s"` under `[serve]` in `ripht.toml` sets it too (`ms`, `s`, `m` or `h`); the method wins |

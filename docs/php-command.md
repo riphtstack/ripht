@@ -1,6 +1,6 @@
 # Ripht as your php
 
-The `ripht` CLI carries PHP, so it can be your `php` command too: scripts, `php -r`, the development server and your app's console. Inside a project, it runs the PHP build `ripht use` selected for it.
+The `ripht` CLI carries PHP, so it can be your `php` command too: scripts, `php -r`, the development server and your app's console. On macOS and Linux, inside a project, it runs the PHP build `ripht use` selected for it; on Windows, `php` and `ripht run` run the PHP built into `ripht.exe` ([Limits](limits.md)).
 
 ## Put it on your PATH
 
@@ -32,7 +32,7 @@ HELLO, RUST
 
 `php -S` resolves files, runs a router script and logs the way PHP's built-in server does; Ripht's tests compare it against stock PHP. `PHP_SAPI` reports `cli` under it, not `cli-server`.
 
-`ripht run` takes the same arguments as `php`, so `ripht run -r …` works when `php` isn't linked. `php` and `ripht run` pick their PHP build from `RIPHT_PHP_BUILD`, then the project's `ripht use` selection, then your global default; a server executable you built keeps the PHP it was built with.
+`ripht run` takes the same arguments as `php`, so `ripht run -r …` works when `php` isn't linked. On macOS and Linux, `php` and `ripht run` pick their PHP build from `RIPHT_PHP_BUILD`, then the project's `ripht use` selection, then your global default; a server executable you built keeps the PHP it was built with.
 
 ## Trace a script
 
