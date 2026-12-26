@@ -16,9 +16,9 @@ The installed `ripht` command for PHP applications. This crate ships only the bi
 
 Run under the name `php` (`ripht setup` links one), it takes php-cli's arguments directly, so `php -v` and `php script.php` behave as php-cli does.
 
-`ripht run -S ADDR [-t ROOT] [ROUTER]` is php's development server on the Ripht host: it resolves requests as `php -S` does, runs `ROUTER` first when given, honors `PHP_CLI_SERVER_WORKERS`, and logs in php's format. `PHP_SAPI` is `cli`, not `cli-server`, and `-S` runs on macOS and Linux only.
+`ripht run -S ADDR [-t ROOT] [ROUTER]` is php's development server on the Ripht host: it resolves requests as `php -S` does, runs `ROUTER` first when given, honors `PHP_CLI_SERVER_WORKERS`, and logs in php's format. `PHP_SAPI` is `cli`, not `cli-server`.
 
-Release builds target macOS and Linux glibc, each on arm64 and x86_64, and Windows x86_64. On Windows, commands other than `ripht run` and `ripht use` refuse with the `unsupported_platform` error.
+Release builds target macOS and Linux glibc, each on arm64 and x86_64, and Windows x86_64. On Windows, `ripht app`, `build`, `builds`, `add`, `remove`, `clean` and `spc` refuse with the `unsupported_platform` error.
 
 ## Install
 

@@ -9,7 +9,7 @@ Two kinds of settings meet in a Ripht app. `ripht.toml` is Ripht's own: where th
 | `[app] public` | `public` | the directory requests are served from |
 | `[app] front_controller` | `public/index.php` | the script that answers requests for paths that aren't files |
 | `[php] build` | none | the PHP build `ripht use` selected |
-| `[runtime] store` | `.ripht/runtime/default` (the `ripht` command uses `$RIPHT_HOME/builds` when unset) | where the project keeps PHP builds |
+| `[runtime] store` | `.ripht/runtime/default` (the `ripht` command uses `$RIPHT_HOME/builds` when unset) | where the project keeps PHP builds. On Windows, it holds the builds `ripht use` installs for Cargo; `ripht setup --from`, `ripht serve`, `ripht doctor` and `ripht ext` keep theirs in `<RIPHT_HOME>\runtimes`, which only `RIPHT_HOME` moves |
 | `[serve] address` | `127.0.0.1:8747` | the address `ripht serve` listens on |
 | `[serve] workers` | 1 | the worker count when the program doesn't set one |
 | `[serve] write_timeout` | off | how long a connection's writes may stay stuck before it's closed, such as `"30s"` ([Serving](serving.md#what-each-setting-does)) |
