@@ -17,7 +17,7 @@
   Meson and Ninja on Windows): a tool isn't part of the prefix and carries no
   license notice.
 
-## [0.4.0-beta.7] - 2026-12-25
+## [0.4.0-beta.8] - 2026-12-26
 
 ### Changed
 

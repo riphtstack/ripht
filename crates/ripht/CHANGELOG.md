@@ -13,21 +13,19 @@
   when a stop signal arrives, naming the signal and whether the server drains.
 
 ### Fixed
-- A request for a PHP child that arrives while a prespawned spare is still
-  booting waits for that spare (up to 5 s) instead of starting a cold child.
 - On Windows, an app's entry script reaches PHP without the `\\?\` prefix, so
   `App` requests no longer fail with "Failed opening required".
 
-## [0.4.0-beta.7] - 2026-12-25
+## [0.4.0-beta.8] - 2026-12-26
 
 ### Added
 - `App::children` (features `serve` and `native-functions`) configures
   single-use PHP children for linked servers and pools with
   `RuntimeFloorExtension`. `ForkBoot` names the Composer autoloader each child
-  requires, plus an optional bootstrap file, the entry method (default
-  `\Ripht\Runtime\ForkChild::main()`), how many run at once in each worker
-  (default 8), and how many each worker keeps booted ahead of time (none by
-  default).
+  requires, plus an optional bootstrap file, the public static method each
+  child runs (required, set with `.entry("Class::method")`), how many run at
+  once in each worker (default 8), and how many each worker keeps booted ahead
+  of time (none by default).
 - `ripht_process_run` accepts a `timeout_ms` option. When the deadline kills
   the child, `ripht_process_reap` reports `timed_out: true`.
 
@@ -38,6 +36,8 @@
 - A descriptor `ripht_fd_arm` arms again keeps reporting readable while unread
   bytes remain, so reading a reply one chunk at a time no longer stalls after the
   first chunk.
+- A request for a PHP child that arrives while a prespawned spare is still
+  booting waits for that spare (up to 5 s) instead of starting a cold child.
 
 ## [0.4.0-beta.6] - 2026-12-21
 

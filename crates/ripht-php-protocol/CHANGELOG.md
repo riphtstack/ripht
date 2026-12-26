@@ -6,7 +6,7 @@
 - `WORKER_CHANNEL_ENV` (`RIPHT_WORKER_CHANNEL`) names the environment variable
   that passes a Windows worker its request and response pipes.
 
-## [0.4.0-beta.7] - 2026-12-25
+## [0.4.0-beta.8] - 2026-12-26
 
 ### Changed
 

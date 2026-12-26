@@ -62,11 +62,11 @@ location the build searches in order:
 2. `~/.local/php`
 3. `/usr/local`
 
-With `RIPHT_PHP_SAPI_PREFIX` unset, `RIPHT_PHP_VERSION` selects by PHP
-version: `8.4` links `~/.ripht/php84` and `8.6` links `~/.ripht/php86`, each
-failing when that prefix is unusable; `8.5` searches the list above, and any
-other value fails. An explicit
-`RIPHT_PHP_SAPI_PREFIX` wins over `RIPHT_PHP_VERSION`.
+The build checks `RIPHT_PHP_SAPI_PREFIX` first, then the build `ripht use`
+selected: `RIPHT_PHP_BUILD`, the project's pin, then your global default. Only
+when none applies does `RIPHT_PHP_VERSION` select by PHP version: `8.4` links
+`~/.ripht/php84` and `8.6` links `~/.ripht/php86`, each failing when that
+prefix is unusable; `8.5` searches the list above, and any other value fails.
 
 Fallback locations are considered usable only when the archive, required PHP
 headers, and target-specific linker-input source produce a valid plan.
@@ -179,10 +179,10 @@ plan itself; Ripht still builds and links its SAPI shim.
 
 ```toml
 [dependencies]
-ripht-php-sapi = "=0.4.0-beta.7"
+ripht-php-sapi = "=0.4.0-beta.8"
 ```
 
-This is the `0.4.0-beta.7` API; the earlier `0.1.0-rc.9` release predates it.
+This is the `0.4.0-beta.8` API; the earlier `0.1.0-rc.9` release predates it.
 
 For convenience, the crate provides a `prelude` module — import it with `use ripht_php_sapi::prelude::*;` to get commonly used types.
 

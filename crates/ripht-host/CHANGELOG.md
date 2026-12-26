@@ -21,7 +21,7 @@
 - On Windows, `php_log_time` returns the ctime stamp PHP's built-in development
   server logs, as on macOS and Linux.
 
-## [0.4.0-beta.7] - 2026-12-25
+## [0.4.0-beta.8] - 2026-12-26
 
 ### Changed
 

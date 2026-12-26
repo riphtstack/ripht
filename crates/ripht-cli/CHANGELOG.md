@@ -17,15 +17,16 @@
 - On Windows, `ripht doctor` shows where the served build lives, and compares
   it with Cargo's build by PHP version.
 
-## [0.4.0-beta.7] - 2026-12-25
+## [0.4.0-beta.8] - 2026-12-26
 
 ### Added
 - `ripht use <version>` on Windows downloads Ripht's Windows PHP build, pins it
-  in the project's `ripht.toml`, and writes `RIPHT_PHP_PROJECT` and
-  `-C target-feature=+crt-static` into the workspace's `.cargo/config.toml`, so
+  in the project's `ripht.toml`, and in a Cargo workspace writes
+  `RIPHT_PHP_PROJECT` and `-C target-feature=+crt-static` into its
+  `.cargo/config.toml`, so
   `cargo build` links it with no environment variables. `--global` sets the
-  default, and a bare `ripht use` reports what Cargo links. `ripht run` keeps
-  the PHP built into `ripht.exe`.
+  default for projects that pin no build, and a bare `ripht use` reports the
+  build Ripht selects. `ripht run` keeps the PHP built into `ripht.exe`.
 
 ### Fixed
 - On Linux, a `ripht serve` request that blocks SIGTERM, SIGINT or another

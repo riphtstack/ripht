@@ -1,6 +1,6 @@
 # Changelog
 
-## [0.4.0-beta.7] - 2026-12-25
+## [0.4.0-beta.8] - 2026-12-26
 
 ### Changed
 
@@ -11,8 +11,9 @@
   `native::invoke` and `native::invoke_throwing` return after a fatal error
   instead of re-raising it, and the trampoline re-raises it once the handler
   returns, so they no longer have to be the handler's tail. Once a fatal error
-  has ended the script they run nothing and return the new
-  `NativeError::ScriptEnded`.
+  has ended the script they run nothing: `invoke` returns the new
+  `NativeError::ScriptEnded`, and `invoke_throwing` a `PhpException` whose
+  `native_error()` is that error.
 
 ### Fixed
 
