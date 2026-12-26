@@ -46,6 +46,9 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const CTRL_C_EVENT: u32 = 0;
 const CTRL_BREAK_EVENT: u32 = 1;
 const WM_CLOSE: u32 = 0x0010;
+/// `close_console_helper`'s exit code when the server's console has no window
+/// to close: a pseudo console's window ignores `WM_CLOSE`.
+const NO_WINDOW_TO_CLOSE: i32 = 3;
 /// Names the server and event `close_console_helper` sends.
 const SEND_ENV: &str = "RIPHT_TEST_CONSOLE_EVENT";
 
@@ -61,6 +64,7 @@ unsafe extern "system" {
 
 #[link(name = "user32")]
 unsafe extern "system" {
+    fn GetClassNameW(window: *mut std::ffi::c_void, class: *mut u16, capacity: i32) -> i32;
     fn PostMessageW(window: *mut std::ffi::c_void, message: u32, w: usize, l: isize) -> i32;
 }
 
@@ -205,10 +209,10 @@ fn setup_beside_a_ripht_use_store_serves_its_own_build() {
 
     let serve = &doctor["data"]["builds"]["serve"];
     assert_eq!(serve["generation"], generation);
-    assert!(
-        Path::new(serve["prefix"].as_str().unwrap()).starts_with(release.home().join("runtimes")),
-        "{serve}"
-    );
+    // Canonical on both sides: the test's TEMP may be an 8.3 short path.
+    let prefix = fs::canonicalize(serve["prefix"].as_str().unwrap()).unwrap();
+    let runtimes = fs::canonicalize(release.home().join("runtimes")).unwrap();
+    assert!(prefix.starts_with(&runtimes), "{serve}");
     assert_eq!(doctor["data"]["application_probe"]["status"], 200);
     assert_eq!(release.use_default(), cargo_build.as_str());
 }
@@ -332,6 +336,10 @@ fn a_second_ctrl_c_stops_at_once() {
 }
 
 #[test]
+#[allow(
+    clippy::disallowed_macros,
+    reason = "Test reports a scenario this console cannot run"
+)]
 fn closing_the_console_stops_before_windows_ends_the_server() {
     let release = Release::new();
     release.setup();
@@ -339,7 +347,10 @@ fn closing_the_console_stops_before_windows_ends_the_server() {
     let held = server.hold();
     let closed = Instant::now();
 
-    server.send("close");
+    if !server.send("close") {
+        eprintln!("serve_windows: skipped closing: the server's console has no window to close");
+        return;
+    }
 
     let status = server.exit_within(DEADLINE);
     let elapsed = closed.elapsed();
@@ -360,7 +371,8 @@ fn closing_the_console_stops_before_windows_ends_the_server() {
 
 /// Attaches to the console of the process `RIPHT_TEST_CONSOLE_EVENT` names and
 /// presses Ctrl-C on it or closes its window, as a user would. Without the
-/// variable it does nothing.
+/// variable it does nothing; it exits [`NO_WINDOW_TO_CLOSE`] when that console
+/// has no console host window.
 #[test]
 fn close_console_helper() {
     let Ok(request) = std::env::var(SEND_ENV) else {
@@ -378,8 +390,13 @@ fn close_console_helper() {
             GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0)
         } else {
             let window = GetConsoleWindow();
-            assert!(!window.is_null(), "the server's console has no window");
+            let mut class = [0_u16; 64];
+            let length = GetClassNameW(window, class.as_mut_ptr(), 64);
             FreeConsole();
+            let class = String::from_utf16_lossy(&class[..usize::try_from(length).unwrap_or(0)]);
+            if class != "ConsoleWindowClass" {
+                std::process::exit(NO_WINDOW_TO_CLOSE);
+            }
             PostMessageW(window, WM_CLOSE, 0, 0)
         };
         FreeConsole();
@@ -488,7 +505,9 @@ impl Server {
     }
 
     /// Runs [`close_console_helper`] against this server.
-    fn send(&self, event: &str) {
+    /// Sends `event` to the server's console; `false` when the console has no
+    /// window to close.
+    fn send(&self, event: &str) -> bool {
         let output = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "close_console_helper", "--nocapture"])
             .env(SEND_ENV, format!("{}:{event}", self.child.id()))
@@ -496,12 +515,16 @@ impl Server {
             .stdin(Stdio::null())
             .output()
             .unwrap();
+        if output.status.code() == Some(NO_WINDOW_TO_CLOSE) {
+            return false;
+        }
         assert!(
             output.status.success(),
             "{event}: {}{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
+        true
     }
 
     fn exit_within(&mut self, bound: Duration) -> ExitStatus {
