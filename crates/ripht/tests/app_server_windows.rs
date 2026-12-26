@@ -44,6 +44,9 @@ mod windows {
     const CLOSE_BOUND: Duration = Duration::from_secs(4);
     /// The status of a process Windows ended for a console event.
     const STATUS_CONTROL_C_EXIT: u32 = 0xC000_013A;
+    /// The helper's exit code when the host's console has no window to close:
+    /// a pseudo console's window ignores `WM_CLOSE`.
+    const NO_WINDOW_TO_CLOSE: i32 = 3;
 
     const INDEX: &str = r#"<?php
 $root = dirname(__DIR__);
@@ -220,7 +223,12 @@ echo isset($_GET['seen']) ? implode(',', $others) : 'ready';
         host.ready()?;
         let held = host.hold("/?hold")?;
         let closed = Instant::now();
-        host.send("close")?;
+        if !host.send("close")? {
+            eprintln!(
+                "app_server_windows: skipped closing: the host's console has no window to close"
+            );
+            return Ok(());
+        }
 
         let status = host.exit_within(DEADLINE)?;
         let elapsed = closed.elapsed();
@@ -275,7 +283,8 @@ echo isset($_GET['seen']) ? implode(',', $others) : 'ready';
     }
 
     /// Attaches to `pid`'s console and presses Ctrl-C on it, or closes its
-    /// window, as a user would.
+    /// window, as a user would. Exits [`NO_WINDOW_TO_CLOSE`] when that console
+    /// has no console host window.
     fn send(pid: u32, event: &str) -> Outcome {
         // SAFETY: console calls on this process's own console attachment;
         // Ctrl-C goes to the console it attached to, which it ignores itself.
@@ -289,16 +298,14 @@ echo isset($_GET['seen']) ? implode(',', $others) : 'ready';
                 GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0)
             } else {
                 let window = GetConsoleWindow();
-                if window.is_null() {
-                    return Err("the host's console has no window".into());
-                }
                 let mut class = [0u16; 64];
                 let length = GetClassNameW(window, class.as_mut_ptr(), 64);
-                eprintln!(
-                    "app_server_windows: the host's console window is a {}",
-                    String::from_utf16_lossy(&class[..usize::try_from(length).unwrap_or(0)])
-                );
                 FreeConsole();
+                let class =
+                    String::from_utf16_lossy(&class[..usize::try_from(length).unwrap_or(0)]);
+                if class != "ConsoleWindowClass" {
+                    std::process::exit(NO_WINDOW_TO_CLOSE);
+                }
                 PostMessageW(window, WM_CLOSE, 0, 0)
             };
             FreeConsole();
@@ -409,7 +416,9 @@ echo isset($_GET['seen']) ? implode(',', $others) : 'ready';
             Ok(())
         }
 
-        fn send(&mut self, event: &str) -> Outcome {
+        /// Sends `event` to the host's console through `--send`; `false` when
+        /// the console has no window to close.
+        fn send(&mut self, event: &str) -> Outcome<bool> {
             let mut helper = Command::new(std::env::current_exe()?)
                 .args(["--send", &self.child.id().to_string(), event])
                 .creation_flags(CREATE_NO_WINDOW)
@@ -422,10 +431,11 @@ echo isset($_GET['seen']) ? implode(',', $others) : 'ready';
             if let Some(mut stderr) = helper.stderr.take() {
                 stderr.read_to_string(&mut error)?;
             }
-            if status.success() {
-                eprint!("{error}");
+            if status.code() == Some(NO_WINDOW_TO_CLOSE) {
+                return Ok(false);
             }
-            self.check(status.success(), &format!("--send {event}: {error}"))
+            self.check(status.success(), &format!("--send {event}: {error}"))?;
+            Ok(true)
         }
 
         fn exit_within(&mut self, bound: Duration) -> Outcome<ExitStatus> {
