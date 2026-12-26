@@ -89,6 +89,11 @@ echo isset($_GET['seen']) ? implode(',', $others) : 'ready';
         let args: Vec<String> = std::env::args().collect();
         match args.get(1).map(String::as_str) {
             Some("--serve") => {
+                tracing_subscriber::fmt()
+                    .with_writer(io::stderr)
+                    .with_ansi(false)
+                    .with_env_filter("debug,hyper=info,h2=info,mio=info,tokio=info")
+                    .init();
                 return Ok(ripht::App::discover(&args[2])?
                     .serve(args[3].as_str())
                     .workers(2)
