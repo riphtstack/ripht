@@ -74,12 +74,6 @@ enum CommandKind {
     /// Serve a PHP application.
     Serve(ServeArgs),
     /// Show or select the PHP build for this project.
-    #[cfg_attr(
-        not(any(target_os = "macos", target_os = "linux")),
-        command(
-            about = "Show or select the PHP build for this project (not available on this platform)"
-        )
-    )]
     Use(runtime_args::UseArgs),
     /// List installed PHP builds.
     #[cfg_attr(
@@ -904,7 +898,7 @@ mod tests {
         let expected = if cfg!(any(target_os = "macos", target_os = "linux")) {
             0
         } else {
-            8
+            7
         };
 
         assert_eq!(marked, expected, "{help}");
