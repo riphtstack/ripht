@@ -260,7 +260,7 @@ jobs:
 
       - name: Test the server
         shell: pwsh
-        run: cargo test --locked -p ripht --features serve -- --test-threads=1
+        run: cargo test --locked -p ripht --features serve --no-fail-fast -- --test-threads=1
 
       - name: Lint the CLI
         shell: pwsh
