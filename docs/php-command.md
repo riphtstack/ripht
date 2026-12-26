@@ -4,7 +4,7 @@ The `ripht` CLI carries PHP, so it can be your `php` command too: scripts, `php 
 
 ## Put it on your PATH
 
-The installer already ran `ripht setup`, which links `php` to `ripht` in `~/.ripht/bin` (or `$RIPHT_HOME/bin`) and leaves a `php` that's already there alone. Its `export` line puts that directory first on your `PATH`. Check which `php` your shell finds:
+On macOS and Linux, the installer already ran `ripht setup`, which links `php` to `ripht` in `~/.ripht/bin` (or `$RIPHT_HOME/bin`) and leaves a `php` that's already there alone. Its `export` line puts that directory first on your `PATH`. On Windows, `install.ps1` puts `php.exe` beside `ripht.exe` in `%USERPROFILE%\.ripht\bin` (or `%RIPHT_HOME%\bin`). Check which `php` your shell finds:
 
 ```sh
 command -v php
@@ -30,7 +30,7 @@ HELLO, RUST
 [Sun Dec 13 04:27:34 2026] PHP 8.5.14 Development Server (http://127.0.0.1:8000) started
 ```
 
-`php -S` resolves files, runs a router script and logs the way PHP's built-in server does; Ripht's tests compare it against stock PHP. `PHP_SAPI` reports `cli` under it, not `cli-server`.
+On macOS and Linux, `php -S` resolves files, runs a router script and logs the way PHP's built-in server does; Ripht's tests compare it against stock PHP. `PHP_SAPI` reports `cli` under it, not `cli-server`.
 
 `ripht run` takes the same arguments as `php`, so `ripht run -r …` works when `php` isn't linked. On macOS and Linux, `php` and `ripht run` pick their PHP build from `RIPHT_PHP_BUILD`, then the project's `ripht use` selection, then your global default; a server executable you built keeps the PHP it was built with.
 
