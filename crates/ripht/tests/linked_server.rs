@@ -22,7 +22,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     fs::write(
         project.path().join("php.ini"),
         format!(
-            "variables_order=EGPCS\ndisplay_errors=0\nlog_errors=1\nerror_log={}\n",
+            "variables_order=EGPCS\ndisplay_errors=0\nlog_errors=1\nerror_log=\"{}\"\n",
             error_log.display()
         ),
     )?;
