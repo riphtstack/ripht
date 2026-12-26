@@ -128,11 +128,19 @@ $riphtRun = Invoke-Program $riphtExe @('run', '-r', 'echo PHP_VERSION;')
 Assert-That ($riphtRun.Text -ceq $Php) 'ripht run -r runs PHP'
 
 $env:RIPHT_HOME = $riphtHome
-$repeat = (& $riphtExe setup --from $release --json 2>$null | Out-String) | ConvertFrom-Json
-Assert-That ($LASTEXITCODE -eq 0 -and $repeat.ok -and $repeat.data.already_installed) 'a second ripht setup --from reports already_installed'
+$setupErr = Join-Path $env:RUNNER_TEMP "setup-$Php.err"
+$repeatJson = & $riphtExe setup --from $release --json 2> $setupErr | Out-String
+$repeatCode = $LASTEXITCODE
+if ($repeatCode -ne 0) {
+    Get-Content -LiteralPath $setupErr | Write-Host
+    throw "a second ripht setup --from exited $repeatCode"
+}
+$repeat = $repeatJson | ConvertFrom-Json
+$published = $repeat.ok -and $repeat.PSObject.Properties['data'] -and $repeat.data.already_installed
+Assert-That $published 'a second ripht setup --from reports already_installed'
 $store = Join-Path $riphtHome 'runtimes'
-$generation = @(Get-ChildItem -LiteralPath $store -Recurse -Directory -Filter $repeat.data.generation)
-Assert-That ($generation.Count -eq 1) "the runtime store holds build $($repeat.data.generation)"
+$generation = @(if ($published) { Get-ChildItem -LiteralPath $store -Recurse -Directory -Filter $repeat.data.generation })
+Assert-That ($generation.Count -eq 1) "the runtime store holds the installed build"
 if ($generation.Count -eq 1) {
     $worker = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $generation[0].FullName 'worker.exe')).Hash.ToLowerInvariant()
     $launcher = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $release 'bin\ripht.exe')).Hash.ToLowerInvariant()
@@ -149,7 +157,7 @@ $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
 $listener.Start()
 $port = $listener.LocalEndpoint.Port
 $listener.Stop()
-$server = Start-Process -FilePath $riphtExe -ArgumentList @('serve', $app, '--address', "127.0.0.1:$port") -PassThru -NoNewWindow `
+$server = Start-Process -FilePath $riphtExe -ArgumentList @('serve', "`"$app`"", '--addr', "127.0.0.1:$port") -PassThru -NoNewWindow `
     -RedirectStandardOutput (Join-Path $env:RUNNER_TEMP "serve-$Php.out") -RedirectStandardError (Join-Path $env:RUNNER_TEMP "serve-$Php.err")
 $body = $null
 try {

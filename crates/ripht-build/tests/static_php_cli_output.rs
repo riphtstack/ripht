@@ -289,7 +289,7 @@ fn a_prefer_binary_windows_lock_takes_only_the_hosted_icu_as_a_binary() {
 }
 
 #[test]
-fn a_windows_tool_downloaded_as_a_plain_file_is_locked_with_its_digest() {
+fn a_windows_build_tool_stays_out_of_the_build_lock() {
     let workspace = tempdir().unwrap();
     windows_fixture_with_hosted_icu(workspace.path());
     let manifest_path = workspace.path().join("buildroot/build-manifest.json");
@@ -328,16 +328,11 @@ fn a_windows_tool_downloaded_as_a_plain_file_is_locked_with_its_digest() {
     let output = read_static_php_cli_output(&recipe, workspace.path()).unwrap();
     let lock = source_build_lock(&recipe, output, windows_source_pin()).unwrap();
 
-    let meson = lock
-        .artifacts()
-        .iter()
-        .find(|artifact| artifact.name() == "meson")
-        .unwrap();
-    assert_eq!(meson.kind(), ResolvedArtifactKind::Binary);
-    assert_eq!(meson.representation(), ResolvedArtifactRepresentation::File);
-    assert_eq!(
-        meson.sha256(),
-        format!("{:x}", Sha256::digest(b"meson wheel"))
+    lock.validate_recipe(&recipe).unwrap();
+    assert!(
+        lock.artifacts()
+            .iter()
+            .all(|artifact| artifact.name() != "meson")
     );
 }
 

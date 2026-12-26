@@ -116,8 +116,7 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
-  # ripht.exe is built and smoked on Windows, packaged on Linux by xtask (which
-  # depends on the Unix-only ripht-build), then installed and checked on Windows.
+  # ripht.exe is built and smoked, packaged by xtask, then installed and checked, all on Windows.
   windows-build:
     name: windows-x86_64 PHP ${{ matrix.php }} build
     runs-on: windows-2025

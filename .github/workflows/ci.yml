@@ -252,7 +252,7 @@ jobs:
 
       - name: Test the host and worker
         shell: pwsh
-        run: cargo test --locked -p ripht-host --tests -- --test-threads=1; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; cargo test --locked -p ripht-host --features runtime-bundle --test '*' -- --test-threads=1; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; cargo test --locked -p ripht-php-worker -- --test-threads=1
+        run: cargo test --locked -p ripht-host --tests -- --test-threads=1; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; cargo test --locked -p ripht-host --features runtime-bundle --test '*' -- --test-threads=1; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; cargo test --locked -p ripht-php-worker -p ripht-php-protocol -- --test-threads=1
 
       - name: Lint the server
         shell: pwsh

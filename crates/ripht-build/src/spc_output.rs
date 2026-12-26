@@ -101,6 +101,11 @@ pub fn read_static_php_cli_output(
             .get("type")
             .and_then(Value::as_str)
             .ok_or_else(|| missing(&manifest_path, "packages[].type"))?;
+        // A build tool isn't part of the prefix, so it carries no license notice and stays
+        // out of the build lock.
+        if package_type == "tool" {
+            continue;
+        }
         let extension = if package_type == "php-extension" {
             let extension = name.strip_prefix("ext-").ok_or_else(|| {
                 invalid(
@@ -188,7 +193,7 @@ pub fn read_static_php_cli_output(
             artifact_versions.insert(name.clone(), version.to_string());
         }
         let (relative, digest, replay_digest) = match cache_type {
-            "archive" | "file" => {
+            "archive" => {
                 let filename = entry
                     .get("filename")
                     .and_then(Value::as_str)

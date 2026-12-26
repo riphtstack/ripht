@@ -254,14 +254,18 @@ jobs:
           }
           if (-not $static) { throw 'no ICU library names LIBCMT' }
 
+      # provider-licenses\ is static-php-cli's export for exactly the build lock's artifacts, which
+      # a runtime generation reads; licenses\ is that export plus php-src's own, for the NOTICE.
       - name: Export licenses
         shell: pwsh
         working-directory: spc
-        env:
-          EXTENSIONS: ${{ steps.craft.outputs.extensions }}
         run: |
-          $packages = @('php', 'php-embed') + ($env:EXTENSIONS -split ',' | ForEach-Object { "ext-$_" })
-          .\bin\spc.ps1 dump-license --for-packages ($packages -join ',') --without-suggests --dump-dir (Join-Path $env:RUNNER_TEMP 'windows-php-prefix\licenses') --no-interaction
+          $prefix = Join-Path $env:RUNNER_TEMP 'windows-php-prefix'
+          $stage = Get-Content -Raw -LiteralPath (Join-Path $env:RUNNER_TEMP 'stage.json') | ConvertFrom-Json
+          $artifacts = @($stage.build_lock.artifacts | ForEach-Object { $_.name }) -join ','
+          .\bin\spc.ps1 dump-license $artifacts --dump-dir (Join-Path $prefix 'provider-licenses') --no-interaction
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item -LiteralPath (Join-Path $prefix 'provider-licenses') -Destination (Join-Path $prefix 'licenses') -Recurse
 
       # A release NOTICE needs php-src's bundled licenses and the source of every LGPL part,
       # which the Unix prefixes carry as licenses/php-src+<path> and sources/.
