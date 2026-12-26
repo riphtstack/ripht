@@ -260,7 +260,7 @@ The program is in [Reading PHP source](https://github.com/riphtstack/ripht/blob/
 
 ## Get started
 
-Ripht's release builds run on macOS and on Linux with glibc, on arm64 and x86_64, and building with Ripht needs Rust 1.96 or later.
+Ripht's release builds run on macOS and on Linux with glibc, on arm64 and x86_64, and on Windows x86_64 ([its installer](#platform-limits-and-status)). Building with Ripht needs Rust 1.96 or later.
 
 1. Install the `ripht` CLI. Set `tag` to the newest tag on the [releases page](https://github.com/riphtstack/ripht/releases), `v` included, and keep this shell open for step 4. The script downloads PHP 8.5, checks it against `SHA256SUMS`, installs `ripht` and a `php` link in `~/.ripht/bin`, and prints `export PATH=~/.ripht/bin:$PATH`; run that line, and add it to your shell profile to keep it.
 

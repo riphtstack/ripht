@@ -14,7 +14,7 @@ The installed `ripht` command for PHP applications. This crate ships only the bi
 | `ripht ext` | List or check the PHP extensions in the selected build |
 | `ripht doctor` | Check that the app's PHP build meets its Composer requirements |
 
-Run under the name `php` (`ripht setup` links one), it takes php-cli's arguments directly, so `php -v` and `php script.php` behave as php-cli does.
+Run under the name `php` (`ripht setup` links one on macOS and Linux, `install.ps1` on Windows), it takes php-cli's arguments directly, so `php -v` and `php script.php` behave as php-cli does.
 
 `ripht run -S ADDR [-t ROOT] [ROUTER]` is php's development server on the Ripht host: it resolves requests as `php -S` does, runs `ROUTER` first when given, honors `PHP_CLI_SERVER_WORKERS`, and logs in php's format. `PHP_SAPI` is `cli`, not `cli-server`.
 
@@ -22,7 +22,7 @@ Release builds target macOS and Linux glibc, each on arm64 and x86_64, and Windo
 
 ## Install
 
-Release tarballs for macOS and Linux hold `bin/ripht`, `bin/php -> ripht`, and the notices of everything linked into it. The Windows zips hold `bin/ripht.exe`, the PHP build `ripht serve` runs in `runtime/`, and the notices; `install.ps1` installs that build with `ripht setup --from` and hard-links `php.exe` to `ripht.exe`.
+Release tarballs for macOS and Linux hold `bin/ripht`, `bin/php -> ripht`, the PHP build `ripht serve` runs in `runtime/`, and the notices of everything linked into it. The Windows zips hold `bin/ripht.exe`, the same `runtime/`, and the notices; `install.ps1` installs that build with `ripht setup --from` and hard-links `php.exe` to `ripht.exe`.
 
 `cargo install ripht-cli --version =0.4.0-beta.9` builds against a static PHP prefix you provide: set `RIPHT_PHP_SAPI_PREFIX` to it, as the [`ripht-php-sapi`](https://docs.rs/ripht-php-sapi) README describes.
 

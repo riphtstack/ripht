@@ -13,9 +13,9 @@
 
 ### Changed
 - On Windows, `ProcessTopology::signal_all` and the other exact-signal paths
-  deliver only `ProcessSignal::Kill`, through `TerminateProcess`; `Terminate`
-  and `Urgent` return an `Unsupported` error instead of succeeding without
-  effect.
+  deliver only `ProcessSignal::Kill`, through `TerminateProcess`. `Terminate`
+  returns an `Unsupported` error, as `Urgent` does, instead of succeeding
+  without effect.
 
 ### Fixed
 - On Windows, `php_log_time` returns the ctime stamp PHP's built-in development

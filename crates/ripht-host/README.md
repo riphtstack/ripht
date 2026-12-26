@@ -65,7 +65,7 @@ cargo run --locked -p ripht-cli --bin ripht -- doctor --runtime-store .ripht/run
 cargo run --locked -p ripht-cli --bin ripht -- serve . --runtime-store .ripht/runtime/default
 ```
 
-Without a selected worker, the runtime store's immutable `current` generation is used; it must contain `ripht-runtime.json`, a worker, a PHP executable, and a validated embedded-PHP prefix containing `include/php/` (or the compatible `php/` layout) and `lib/libphp.a`. macOS additionally requires `bin/php-config` or a staged schema-6 `lib/ripht-link-plan.json`; Linux requires that canonical staged plan. When a plan is staged, `ripht-runtime.json` must record its digest and the digest must match.
+Without a selected worker, the runtime store's immutable `current` generation is used; it must contain `ripht-runtime.json`, a worker, a PHP executable, and a validated embedded-PHP prefix containing `include/php/` (or the compatible `php/` layout) and `lib/libphp.a`. macOS additionally requires `bin/php-config` or a staged schema-6 `lib/ripht-link-plan.json`; Linux requires that canonical staged plan. On Windows, the store's default build is used: `ripht-runtime.json`, `worker.exe`, which also runs PHP, and a prefix containing `lib\php8embed.lib` and a staged link plan. When a plan is staged, `ripht-runtime.json` must record its digest and the digest must match.
 
 `doctor` checks the locked Composer platform through the bundle's PHP executable and executes a structural application probe through the same resolver and worker bridge used by `serve`. The default probe is `GET /`; use `--probe-path /health` to probe another origin-form path. Any completed PHP response is reported with its HTTP status, while execution, transport, timeout, abort, or cleanup failures fail the check. `serve` performs the same production Composer check before binding its listener.
 
@@ -197,9 +197,8 @@ instance token. The token is checked before and after each memory read. A
 missing registration or unavailable identity evidence is retried or fails open;
 an identity mismatch is never rebound automatically. Repeated identical
 unavailable observations are diagnosed at debug level after their first
-warning. The metric is the platform's resident-memory value. Worker pools run
-on Unix only: off Unix every worker spawn is refused. RSS is not PHP's `memory_limit` and
-does not impose a hard operating-system memory ceiling.
+warning. The metric is the platform's resident-memory value. RSS is not
+PHP's `memory_limit` and does not impose a hard operating-system memory ceiling.
 
 Run the policy example:
 

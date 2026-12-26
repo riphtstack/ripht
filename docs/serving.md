@@ -24,7 +24,7 @@ fn main() -> ripht::Result<()> {
 | `.queue(n)` | 64 | Requests wait here when every worker is busy. A full queue answers `503` |
 | `.max_requests(n)` | 500 | A worker that has served `n` requests is replaced with a fresh one |
 | `.request_timeout(d)` | 30 s | A request still running after `d` is stopped and its worker replaced. Ripht answers `504` if it hasn't sent a response yet, and cuts a [stream](#server-sent-events) that's already open |
-| `.process_model(m)` | `Fork` | `Fork`: workers fork from one process that started PHP once and share its OPcache. `Exec`: each worker starts PHP itself ([How it works](how-it-works.md#how-the-server-starts-its-workers)) |
+| `.process_model(m)` | `Fork`; `Exec` on Windows | `Fork`: workers fork from one process that started PHP once and share its OPcache; not available on Windows. `Exec`: each worker starts PHP itself ([How it works](how-it-works.md#how-the-server-starts-its-workers)) |
 | `.traced_workers(n)` | every worker, when the app traces | Only `n` workers start with the tracer ([Trace part of the pool](observing.md#trace-part-of-the-pool)) |
 | `.trace_sample(s)` | every request | Which requests traced workers record (same section) |
 | `.write_timeout(d)` | off | A connection whose writes stay stuck for `d`, none completing, is closed. Any write that completes starts the clock over, and an idle connection is never touched. `write_timeout = "30s"` under `[serve]` in `ripht.toml` sets it too (`ms`, `s`, `m` or `h`); the method wins |
@@ -35,7 +35,7 @@ A served response is buffered and sent when PHP finishes, except for the streams
 
 ## Each request starts clean
 
-Within one worker, every request starts with fresh PHP state, as under PHP-FPM: statics, globals and `define()`d constants from the last request are gone. With the release PHP builds, OPcache is on, so a script's compiled code stays cached between requests, in one cache every worker shares (one per worker under `ProcessModel::Exec`). (A script edited less than `opcache.file_update_protection` seconds before a request, 2 by default, isn't cached yet.) Session cookies and multipart file uploads work through PHP's own handling; session upload progress is off by default.
+Within one worker, every request starts with fresh PHP state, as under PHP-FPM: statics, globals and `define()`d constants from the last request are gone. With the release PHP builds, OPcache is on, so a script's compiled code stays cached between requests, in one cache every worker shares (one per worker under `ProcessModel::Exec` on macOS and Linux). (A script edited less than `opcache.file_update_protection` seconds before a request, 2 by default, isn't cached yet.) Session cookies and multipart file uploads work through PHP's own handling; session upload progress is off by default.
 
 ## Your php.ini
 
@@ -251,17 +251,17 @@ Put `h2` and `http/1.1` in the `ServerConfig`'s ALPN protocols to offer HTTP/2 o
 
 ## Reloading workers
 
-A roll replaces every worker with a fresh one, without dropping a connection or stopping the listener. Send the server `SIGHUP`, from a deploy script or `kill -HUP`, and it rolls one worker at a time: a replacement is ready before the next old worker stops, and the roll never takes the last serving worker out of service. A crash or a recycle during the roll still takes its worker out, as at any other time. A single-worker server has none while its replacement starts; requests wait in the queue, and a full queue answers `503`. `SIGINT` or `SIGTERM` during a roll still drains as usual. `ripht serve` rolls on `SIGHUP` too.
+A roll replaces every worker with a fresh one, without dropping a connection or stopping the listener. Send the server `SIGHUP`, from a deploy script or `kill -HUP`, and it rolls one worker at a time: a replacement is ready before the next old worker stops, and the roll never takes the last serving worker out of service. A crash or a recycle during the roll still takes its worker out, as at any other time. A single-worker server has none while its replacement starts; requests wait in the queue, and a full queue answers `503`. `SIGINT` or `SIGTERM` during a roll still drains as usual. `ripht serve` rolls on `SIGHUP` too. Windows has no `SIGHUP`: there, roll with `roll_workers` in your program, and restart `ripht serve`.
 
 A roll picks up what PHP reads when it starts:
 
 | Picked up | Not picked up; restart the server |
 |---|---|
 | `php.ini` found through `PHPRC` and the scan directory | `App::php_ini` and the `[php.ini]` table in `ripht.toml` |
-| a fresh OPcache, preloading included | Rust code: the server keeps running the executable it started with |
+| on macOS and Linux, a fresh OPcache, preloading included | Rust code: the server keeps running the executable it started with |
 | the realpath cache, so a release symlink swapped into place is seen | |
 
-With PHP's default `opcache.validate_timestamps=1`, an edited `.php` file shows up within about 2 seconds without a roll; set it to `0` in production and roll on deploy. Under `ProcessModel::Fork`, the roll first starts a new process to fork from and waits until it's ready; if that fails, no worker stops and the roll returns the error.
+With PHP's default `opcache.validate_timestamps=1`, an edited `.php` file shows up within about 2 seconds without a roll; set it to `0` in production and roll on deploy (on Windows, restart the server). Under `ProcessModel::Fork`, the roll first starts a new process to fork from and waits until it's ready; if that fails, no worker stops and the roll returns the error.
 
 In a Tokio program, `roll_workers` on the server's control rolls and returns what happened:
 

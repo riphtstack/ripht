@@ -3,11 +3,12 @@
 ## [0.4.0-beta.9] - 2026-12-26
 
 ### Added
-- On Windows, `BuildStore` publishes, names, selects, leases and collects PHP
-  builds. A lease is a share-mode handle on the build's directory, so a build in
-  use is neither collected nor removed (`BuildStoreError::LeaseContended`, "the
-  PHP build is in use"), and a collected build's directory is deleted once no
-  process holds it. A store on a network drive is refused.
+- On Windows, `BuildStore` publishes, names, leases and collects PHP builds, and
+  `select_named` sets the default; `select` and an activating `install` return
+  `UnsupportedPlatform`. A lease is a share-mode handle on the build's
+  directory: collection keeps a build in use, and removing its name returns
+  `BuildStoreError::LeaseContended` ("the PHP build is in use"). Leasing,
+  removing or collecting a build on a network drive is refused.
 - On Windows, `BuildTree::from_prefix_artifact` builds a runtime generation from
   a static Windows PHP prefix: `prefix\`, `worker.exe` (a copy of the Ripht
   executable, which also runs PHP), `notices\` and its manifests.

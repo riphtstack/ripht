@@ -22,7 +22,7 @@ A typical PHP deployment is two programs, their configs and a socket: nginx for 
 
 ## What stays the same
 
-Each request starts with fresh PHP state, as under FPM: statics, globals and constants don't carry over, and OPcache keeps compiled scripts cached in one cache the workers share (one per worker under `ProcessModel::Exec`). Session cookies, multipart uploads in `$_FILES`, `header()` and `fastcgi_finish_request()` work through PHP's own handling. Your `php.ini` decides whether errors show in responses and where they're logged ([Your php.ini](serving.md#your-phpini)).
+Each request starts with fresh PHP state, as under FPM: statics, globals and constants don't carry over, and OPcache keeps compiled scripts cached in one cache the workers share (one per worker under `ProcessModel::Exec` on macOS and Linux). Session cookies, multipart uploads in `$_FILES`, `header()` and `fastcgi_finish_request()` work through PHP's own handling. Your `php.ini` decides whether errors show in responses and where they're logged ([Your php.ini](serving.md#your-phpini)).
 
 When the client of a streamed response (`Content-Type: text/event-stream`) disconnects, the script stops at its next output that leaves PHP's output buffer or its next `flush()`, as under FPM: `connection_aborted()` reports 1, shutdown functions and destructors run, and with `ignore_user_abort(true)` the script runs to its end with its output discarded. Any other response is sent whole when the script ends or calls `fastcgi_finish_request()`, so the script runs to its end. Three cases differ from FPM:
 

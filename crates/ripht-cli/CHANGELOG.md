@@ -3,9 +3,10 @@
 ## [0.4.0-beta.9] - 2026-12-26
 
 ### Added
-- On Windows, `ripht serve`, `ripht doctor` and `ripht ext` run the selected
-  PHP build's workers. Ctrl-C and Ctrl-Break drain, a second one stops at once,
-  and closing the console stops the server.
+- On Windows, `ripht serve` and `ripht doctor` run the selected PHP build's
+  workers, and `ripht ext` reads its extensions. Under `ripht serve`, Ctrl-C and
+  Ctrl-Break drain, a second one stops at once, and closing the console stops
+  the server.
 - On Windows, `ripht run -S` serves PHP's built-in development server, and each
   running server keeps its own OPcache.
 - On Windows, `ripht setup --from <release-dir>` installs the release's PHP

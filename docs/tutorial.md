@@ -64,7 +64,7 @@ data: 13:10:49
 data: 13:10:50
 ```
 
-Run `ps` in another terminal and you'll see five `hello-host` processes: the one you started, which listens, and four PHP workers it started from the same executable. Ctrl-C in the first terminal stops them all.
+Run `ps` in another terminal and you'll see six `hello-host` processes on macOS and Linux: the one you started, which listens, one it runs from the same executable to start PHP, and the four PHP workers forked from that one. Ctrl-C in the first terminal stops them all.
 
 ## 4. Deploy it
 

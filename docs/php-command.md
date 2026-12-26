@@ -30,7 +30,7 @@ HELLO, RUST
 [Sun Dec 13 04:27:34 2026] PHP 8.5.14 Development Server (http://127.0.0.1:8000) started
 ```
 
-On macOS and Linux, `php -S` resolves files, runs a router script and logs the way PHP's built-in server does; Ripht's tests compare it against stock PHP. `PHP_SAPI` reports `cli` under it, not `cli-server`.
+`php -S` resolves files, runs a router script and logs the way PHP's built-in server does; on macOS and Linux, Ripht's tests compare it against stock PHP. `PHP_SAPI` reports `cli` under it, not `cli-server`.
 
 `ripht run` takes the same arguments as `php`, so `ripht run -r …` works when `php` isn't linked. On macOS and Linux, `php` and `ripht run` pick their PHP build from `RIPHT_PHP_BUILD`, then the project's `ripht use` selection, then your global default; a server executable you built keeps the PHP it was built with.
 
@@ -65,10 +65,10 @@ A Rust tool can accept php's arguments and act on them. `ripht::command::Command
 | Choose PHP for this project | `ripht use 8.5` |
 | List, add or remove PHP builds | `ripht builds` · `ripht add PATH` · `ripht remove NAME` · `ripht clean` |
 | Build PHP with your extensions | `ripht build craft.yml --spc DIR --use` |
-| Add a `php` command | `ripht setup` |
+| Add a `php` command (macOS and Linux) | `ripht setup` |
 | Check the app against the PHP build | `ripht doctor hello` · `ripht ext check --app hello`, after the same lock file exists |
 | Pack or unpack an app bundle | `ripht app pack --output FILE APP` · `ripht app unpack --cache DIR FILE` |
 | List the PHP extensions in the selected build | `ripht ext list` |
 | Run an installed static-php-cli 3.x | `ripht spc …` |
 
-Every command takes `--help`, and most take `--json` for scripts. `php -S` and `ripht serve` run on macOS and Linux.
+Every command takes `--help`, and most take `--json` for scripts. On Windows, `ripht app`, `build`, `builds`, `add`, `remove`, `clean` and `spc` aren't available ([Limits](limits.md)).

@@ -4,13 +4,16 @@
 
 ### Added
 - On Windows, `AppServer::run`, `ServeBuilder` and `DevelopmentServer` serve
-  PHP. Ctrl-C and Ctrl-Break drain the requests in flight, a second one stops
-  the server at once, and closing the console stops it before Windows ends the
-  process. A script can't send console events to the server:
+  PHP. Under `AppServer::run`, Ctrl-C and Ctrl-Break drain the requests in
+  flight, a second one stops the server at once, and closing the console stops
+  it before Windows ends the process. A script can't send console events to the server:
   `sapi_windows_generate_ctrl_event` is disabled in every worker. The workers
   of one server share one OPcache, apart from any other server's.
 - `AppServer::run` logs a `server.stopping` event (target `ripht::server`)
   when a stop signal arrives, naming the signal and whether the server drains.
+- `ripht::advanced::build` exports `BuildLease`, `BuildStore`,
+  `BuildStoreError`, `RuntimePublicationOutcome` and
+  `RuntimePublicationStoreError` with the `runtime-bundle` feature alone.
 
 ### Fixed
 - On Windows, an app's entry script reaches PHP without the `\\?\` prefix, so
