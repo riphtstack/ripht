@@ -537,14 +537,27 @@ fn only_the_scripts_thread_accepts_sigint_and_sigterm() {
         r#"<?php
             ripht_duplex_open('signals');
             ripht_offload_thread(2_000_000_000);
-            foreach (glob('/proc/self/task/*/status') as $status) {
-                $fields = file_get_contents($status);
-                preg_match('/^Name:\s*(.+)$/m', $fields, $name);
-                preg_match('/^Pid:\s*(\d+)$/m', $fields, $tid);
-                preg_match('/^SigBlk:\s*(\w+)$/m', $fields, $blocked);
-                if ((int) $tid[1] !== getmypid()) {
-                    echo "$name[1] $blocked[1]\n";
+            function threads(): array {
+                $threads = [];
+                foreach (glob('/proc/self/task/*/status') as $status) {
+                    $fields = file_get_contents($status);
+                    preg_match('/^Name:\s*(.+)$/m', $fields, $name);
+                    preg_match('/^Pid:\s*(\d+)$/m', $fields, $tid);
+                    preg_match('/^SigBlk:\s*(\w+)$/m', $fields, $blocked);
+                    if ((int) $tid[1] !== getmypid()) {
+                        $threads[] = "$name[1] $blocked[1]";
+                    }
                 }
+
+                return $threads;
+            }
+            // A new thread names itself once it runs, after it shows up in /proc.
+            $deadline = hrtime(true) + 2_000_000_000;
+            while (!preg_grep('/^ripht-signals /', $threads = threads()) && hrtime(true) < $deadline) {
+                usleep(10_000);
+            }
+            foreach ($threads as $thread) {
+                echo "$thread\n";
             }
         "#,
     );
