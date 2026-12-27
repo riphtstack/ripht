@@ -179,7 +179,7 @@ fn version_surface_is_stable() {
     assert!(output.stderr.is_empty());
     assert_eq!(
         String::from_utf8(output.stdout).unwrap(),
-        "ripht 0.4.0-beta.10\n"
+        "ripht 0.4.0-beta.11\n"
     );
 }
 
