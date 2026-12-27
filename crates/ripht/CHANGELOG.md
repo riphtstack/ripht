@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.4.0-beta.10] - 2026-12-26
 
 ### Changed
 - On Windows, closing the console gives the requests in flight 3 seconds to

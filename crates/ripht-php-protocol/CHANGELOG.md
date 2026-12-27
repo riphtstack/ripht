@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.4.0-beta.10] - 2026-12-26
 
 ### Added
 - `WORKER_ROLL_ENV` names the variable that tells a Windows worker which roll
