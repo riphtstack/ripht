@@ -17,7 +17,8 @@ use crate::ExecutionError;
 
 /// `path` as the bytes PHP takes for a file name: the operating system's own
 /// bytes on Unix, which need not be UTF-8; elsewhere its UTF-8 spelling, with
-/// anything unrepresentable replaced and without the `\\?\` prefix PHP refuses.
+/// anything unrepresentable replaced and a `\\?\C:\` path, which PHP refuses,
+/// spelled `C:\`.
 pub(crate) fn path_bytes(path: &Path) -> Vec<u8> {
     #[cfg(unix)]
     {

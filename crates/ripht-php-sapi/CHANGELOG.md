@@ -4,8 +4,8 @@
 
 ### Fixed
 
-- On Windows, a script, router or document root named by a `\\?\` verbatim path
-  runs: PHP gets the path's plain form.
+- On Windows, a script, router or document root named by a `\\?\C:\` path runs:
+  PHP gets the path as `C:\`.
 
 ## [0.4.0-beta.9] - 2026-12-26
 
