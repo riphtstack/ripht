@@ -1,7 +1,7 @@
 name: Release
 
 # Checks a `ripht` tarball per Unix platform and PHP branch, and the Windows
-# zips per PHP branch. A public version tag creates a draft prerelease with
+# zips per PHP branch. A public version tag creates a draft release with
 # them, the source archives and the installers. A branch push or a dry-run
 # dispatch checks them and the release's asset list.
 
@@ -366,4 +366,4 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           (cd out && sha256sum -c SHA256SUMS)
-          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --prerelease --verify-tag --title "ripht $TAG" --notes "Draft release for $TAG." out/*
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --verify-tag --title "ripht $TAG" --notes "Draft release for $TAG." out/*
