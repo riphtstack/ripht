@@ -266,11 +266,11 @@ jobs:
 
       - name: Lint the server
         shell: pwsh
-        run: cargo clippy --locked -p ripht --features serve --all-targets -- -D warnings; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; cargo clippy --locked -p ripht --features serve,transform,native-functions --all-targets -- -D warnings
+        run: cargo clippy --locked -p ripht-app -p ripht --features ripht/serve --all-targets -- -D warnings; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; cargo clippy --locked -p ripht --features serve,transform,native-functions --all-targets -- -D warnings
 
       - name: Test the server
         shell: pwsh
-        run: .github/scripts/windows-test.ps1 '-p ripht --features serve,transform,native-functions --no-fail-fast' '-p ripht --features serve,watch --test app_worker_roll'
+        run: .github/scripts/windows-test.ps1 '-p ripht-app --no-fail-fast' '-p ripht --features serve,transform,native-functions --no-fail-fast' '-p ripht --features serve,watch --test app_worker_roll'
 
       - name: Lint the CLI
         shell: pwsh

@@ -1089,7 +1089,8 @@ impl Settings {
             if !valid_script_path(&value) {
                 return Err(invalid(ConfigKey::FrontController, &site));
             }
-            self.set_front_controller(self.public.value.join(value), site.clone())?;
+            let script = normalized_relative_path(&self.public.value.join(value));
+            self.set_front_controller(script, site.clone())?;
         }
         if let Some(value) = overrides.runtime_store {
             self.set_runtime_store(value, site.clone())?;
@@ -1634,15 +1635,22 @@ fn valid_script_path(path: &Path) -> bool {
             .any(|component| matches!(component, Component::Normal(_)))
 }
 
+/// `path` without its `.` components, `/`-separated on every platform.
 fn normalized_relative_path(path: &Path) -> PathBuf {
-    let result = path
-        .components()
-        .filter(|component| matches!(component, Component::Normal(_)))
-        .collect::<PathBuf>();
-    if result.as_os_str().is_empty() {
+    let mut normalized = OsString::new();
+    for component in path.components() {
+        if let Component::Normal(name) = component {
+            if !normalized.is_empty() {
+                normalized.push("/");
+            }
+            normalized.push(name);
+        }
+    }
+
+    if normalized.is_empty() {
         PathBuf::from(".")
     } else {
-        result
+        normalized.into()
     }
 }
 

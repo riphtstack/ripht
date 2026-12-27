@@ -5,6 +5,11 @@
 ### Added
 - `App::at` reads the Composer project in a directory, and never one above it.
 
+### Fixed
+- On Windows, `ConfigBuilder` accepts an entry script, and
+  `RiphtConfig::to_toml_string` writes a front controller read from
+  `ripht.toml`. Both used to be refused for the `\` between directory and file.
+
 ## [0.4.0-beta.10] - 2026-12-26
 
 ### Changed
