@@ -24,8 +24,8 @@ use std::time::{Duration, Instant};
 use ripht::advanced::build::BuildStore;
 use ripht::execution::PHP_VERSION;
 use ripht_runtime_manifest::{
-    BuildId, BuildName, BuildSelection, NAMES_FILE, SELECTION_FILE, format_build_names,
-    format_build_selection,
+    BuildId, BuildName, BuildSelection, NAMES_FILE, PHP_SECURITY_FLOOR, SELECTION_FILE,
+    format_build_names, format_build_selection,
 };
 
 mod support;
@@ -197,6 +197,32 @@ fn setup_publishes_the_release_and_links_nothing() {
     assert_eq!(again["data"]["already_installed"], true);
     assert_eq!(again["data"]["selected"], false);
     assert!(!release.home().join("bin").exists());
+}
+
+#[test]
+fn setup_makes_its_build_the_default() {
+    let release = Release::new();
+    let other = release.root.path().join("other");
+    let launcher = release.release().join("bin").join("ripht.exe");
+    let (_, version) = PHP_SECURITY_FLOOR
+        .into_iter()
+        .find(|(_, version)| *version != PHP_VERSION)
+        .unwrap();
+    write_bundle_with_worker_binary(&other, &launcher, version);
+    let name = BuildName::parse(version).unwrap();
+    let store = release.store();
+    let id = store.install_named(&other, &name).unwrap().build_id;
+    store.select_named(&name, &id).unwrap();
+
+    let setup = release.setup();
+
+    assert_eq!(setup["data"]["selected"], true);
+    let doctor = json_report(&release.ripht(&["doctor", "--json"]), "doctor", true);
+    assert_eq!(
+        doctor["data"]["builds"]["serve"]["generation"],
+        setup["data"]["generation"]
+    );
+    assert_eq!(doctor["data"]["application_probe"]["status"], 200);
 }
 
 #[test]

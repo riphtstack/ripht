@@ -747,7 +747,7 @@ fn unsupported_platform(label: &'static str) -> JsonProblem<'static> {
     JsonProblem::reported(
         "unsupported_platform",
         format!(
-            "`ripht {}` requires macOS or Linux; on Windows, use static-php-cli's prebuilt Windows binaries",
+            "`ripht {}` requires macOS or Linux. On Windows, PHP comes in the release zip: unpack it and run `ripht setup --from <release-dir>`.",
             label.replace('.', " ")
         ),
         None,
@@ -878,7 +878,7 @@ mod tests {
         assert_eq!(refusal.code, "unsupported_platform");
         assert_eq!(
             refusal.message,
-            "`ripht ext list` requires macOS or Linux; on Windows, use static-php-cli's prebuilt Windows binaries"
+            "`ripht ext list` requires macOS or Linux. On Windows, PHP comes in the release zip: unpack it and run `ripht setup --from <release-dir>`."
         );
         assert_eq!(
             unsupported_command(false, "doctor").to_string(),

@@ -137,7 +137,7 @@ pub(crate) fn enter(arguments: &[OsString]) -> Result<Option<Worker>, Box<Proble
 
     if let Err(error) = PhpBuild::check_link_plan_schema(lease.path()) {
         let problem = match Problem::other_ripht_build(&error, replace_with) {
-            Some(problem) if environment => problem.next(["ripht", "builds"]),
+            Some(problem) if environment => problem.next_build(["ripht", "builds"]),
             Some(problem) => problem,
             None => crate::host_commands::bundle_problem(&error),
         };

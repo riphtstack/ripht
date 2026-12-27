@@ -238,9 +238,10 @@ fn install_launcher(
     Ok(())
 }
 
-/// Publishes the release's build and makes it the default when none is set,
-/// reading the launcher at `destination` only to learn which build it
-/// replaces. Nothing is written outside the store.
+/// Publishes the release's build and makes it the default: `ripht serve` runs
+/// only the PHP its own release was built with. The launcher at `destination`
+/// is read only to learn which build it replaces, and nothing is written
+/// outside the store.
 #[cfg(windows)]
 fn publish_only(release: &Release<'_>, destination: &Path) -> Result<(), Box<dyn Error>> {
     let json = release.json;
@@ -248,9 +249,11 @@ fn publish_only(release: &Release<'_>, destination: &Path) -> Result<(), Box<dyn
         installed_launcher(destination).map_err(|error| file_problem(json, destination, &error))?;
     let name = BuildName::parse(PHP_VERSION).expect("PHP version is a valid build name");
     let (store, published) = release.publish(&name, previous.as_deref())?;
-    let selected = store
-        .select_named_if_unset(&name, published.lease.build_id())
+    let previous_default = store.default_build().ok().flatten();
+    let default = store
+        .select_named(&name, published.lease.build_id())
         .map_err(|error| store_failure(json, "setup", &error))?;
+    let selected = previous_default.as_ref() != Some(&default);
     let generation = published.lease.build_id().as_str();
     if json {
         return emit_json_response(

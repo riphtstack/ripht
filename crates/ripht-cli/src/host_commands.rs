@@ -325,20 +325,11 @@ pub(crate) fn bundle_problem(error: &PhpBuildError) -> Problem {
     Problem::from_library(error).expect("registered PHP build error")
 }
 
-#[cfg(windows)]
-fn missing_build() -> Problem {
-    Problem::reported(
-        "runtime_load_failed",
-        "No PHP build is ready to use. Run `ripht setup --from <release-dir>` with the folder this Ripht was installed from.",
-    )
-}
-
-#[cfg(unix)]
 fn missing_build() -> Problem {
     let branch = ripht_runtime_manifest::PhpRelease::parse(ripht::execution::PHP_VERSION)
         .expect("the linked PHP release passed the build contract")
         .branch();
-    Problem::reported("runtime_load_failed", "No PHP build is ready to use.").next([
+    Problem::reported("runtime_load_failed", "No PHP build is ready to use.").next_build([
         "ripht",
         "use",
         branch.as_str(),
@@ -1072,7 +1063,7 @@ fn serve_problem(error: &ServeError, selected: &str) -> Problem {
                 ripht::execution::PHP_VERSION
             ),
         )
-        .next(["ripht", "use"])
+        .next_build(["ripht", "use"])
         .debug(error);
     }
     if let Some(source) = std::iter::successors(error.source(), |error| (*error).source())
@@ -1108,10 +1099,15 @@ fn serve_problem(error: &ServeError, selected: &str) -> Problem {
     if error.kind() == ServeErrorKind::WorkerNotReady {
         let branch = ripht_runtime_manifest::PhpRelease::parse(selected)
             .map_or_else(|| selected.to_owned(), |release| release.branch());
+        let replacement = if cfg!(windows) {
+            "`ripht setup --from <release-dir> --replace-existing`".to_owned()
+        } else {
+            format!("`ripht use {branch}` or rebuild it with `ripht build`")
+        };
         return Problem::reported(
             "serve_worker_not_ready",
             format!(
-                "A PHP worker ended before it was ready. If its PHP build was made by an earlier Ripht, replace it with `ripht use {branch}` or rebuild it with `ripht build`."
+                "A PHP worker ended before it was ready. If its PHP build was made by an earlier Ripht, replace it with {replacement}."
             ),
         )
         .debug(error);
@@ -1148,7 +1144,7 @@ fn serve_problem(error: &ServeError, selected: &str) -> Problem {
     };
     let problem = Problem::reported(code, message).debug(error);
     if code == "serve_build_mismatch" {
-        problem.next(["ripht", "use"])
+        problem.next_build(["ripht", "use"])
     } else {
         problem
     }
