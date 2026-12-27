@@ -1,5 +1,17 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+- `ApplicationBundleBuilder::exclude` leaves a path, and everything under it,
+  out of an application bundle.
+- `ApplicationCache::open_published` opens a cache that already holds a bundle,
+  without writing to it.
+
+### Changed
+- Packing and extracting an application bundle opens each directory once. On
+  macOS, extracting a tree of 6,800 files takes about a third of the time.
+
 ## [0.4.0-beta.10] - 2026-12-26
 
 ### Changed

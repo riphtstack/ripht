@@ -35,6 +35,8 @@ mod children;
 mod duplex;
 mod endpoint;
 mod fork;
+#[cfg(all(feature = "serve", any(target_os = "linux", target_os = "macos")))]
+pub(crate) use fork::FORK_EMBEDDED_CACHE;
 #[cfg(feature = "serve")]
 pub(crate) use fork::is_fork_child;
 mod mac;

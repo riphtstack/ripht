@@ -55,6 +55,7 @@ mod digest;
 mod error;
 #[cfg(unix)]
 mod extract;
+mod parent;
 mod path;
 mod scan;
 mod scanned;

@@ -56,6 +56,23 @@ fn discovers_current_ancestor_and_explicit_project_paths() {
 }
 
 #[test]
+fn a_project_read_at_its_root_is_never_the_one_above() {
+    let outer = project(r#"{"name":"acme/outer"}"#);
+    let inner = outer.path().join("inner");
+    directory(&inner);
+
+    assert!(matches!(
+        App::at(&inner),
+        Err(DiscoveryError::ReadComposer { path, .. })
+            if path == inner.canonicalize().expect("canonical root").join("composer.json")
+    ));
+
+    file(&inner, "composer.json", r#"{"name":"acme/inner"}"#);
+    let app = App::at(&inner).expect("project at its root");
+    assert_eq!(app.descriptor().composer().package(), Some("acme/inner"));
+}
+
+#[test]
 fn empty_input_uses_the_current_directory_search() {
     let root = project("{}");
 

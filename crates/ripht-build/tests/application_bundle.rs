@@ -428,6 +428,50 @@ fn symlinks_in_the_source_tree_are_refused() {
 }
 
 #[test]
+fn an_excluded_directory_stays_out_whatever_it_holds() {
+    let scratch = TestDirectory::new("excluded");
+    let (without, _) = golden_bundle(&scratch);
+    let source = scratch.join("golden-source");
+
+    write_file(&source, "vendor/bin/tool", RUN_SCRIPT, 0o755);
+    symlink("tool", source.join("vendor/bin/alias")).unwrap();
+    fs::create_dir_all(source.join("vendor/binary")).unwrap();
+
+    let (bytes, bundle) = build(&builder(&source).exclude("vendor/bin"));
+    let extracted = cache(&scratch).extract(bytes.as_slice()).unwrap();
+
+    assert_eq!(bundle.manifest().file_count(), 2);
+    assert!(!extracted.root().join("vendor/bin").exists());
+    assert!(extracted.root().join("vendor/binary").is_dir());
+
+    let (bytes, _) = build(&builder(&source).exclude("vendor").exclude("missing"));
+    assert_eq!(bytes, without);
+}
+
+#[test]
+fn an_exclusion_that_no_entry_can_match_is_refused() {
+    let scratch = TestDirectory::new("exclusion");
+    golden_bundle(&scratch);
+    let source = scratch.join("golden-source");
+
+    for path in ["public/", "./public", "/public", ""] {
+        let error = builder(&source)
+            .exclude(path)
+            .write_to(io::sink())
+            .unwrap_err();
+
+        assert!(
+            matches!(
+                &error,
+                ApplicationBundleError::Tree(TreeIdentityError::InvalidPath { path: refused, .. })
+                    if refused == path
+            ),
+            "{path:?}: {error:?}"
+        );
+    }
+}
+
+#[test]
 fn the_manifest_path_is_reserved_in_any_case() {
     for name in [APPLICATION_MANIFEST_MEMBER, "Ripht-Bundle.JSON"] {
         let scratch = TestDirectory::new("reserved");
@@ -1437,6 +1481,27 @@ fn a_read_only_preferred_root_falls_back_to_the_supplied_root() {
         error,
         ApplicationBundleError::NoUsableCacheRoot { .. }
     ));
+}
+
+#[test]
+fn a_published_bundle_opens_without_a_write() {
+    let scratch = TestDirectory::new("published");
+    let (bytes, bundle) = golden_bundle(&scratch);
+    let root = scratch.join("cache");
+    let open = || ApplicationCache::open_published(&root, bundle.id(), LIMITS).unwrap();
+
+    assert!(open().is_none());
+    assert!(!root.exists());
+
+    let cache = ApplicationCache::open(&root, LIMITS).unwrap();
+    assert!(open().is_none());
+
+    cache.extract(bytes.as_slice()).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o555)).unwrap();
+    assert_eq!(open().unwrap().root(), root);
+
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o775)).unwrap();
+    assert!(open().is_none());
 }
 
 #[test]

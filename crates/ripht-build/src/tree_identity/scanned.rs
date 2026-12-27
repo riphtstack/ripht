@@ -26,10 +26,15 @@ pub(crate) struct ScannedTree {
 }
 
 impl ScannedTree {
-    /// Lists the tree at `path` under `limits` and computes its canonical digest.
-    pub(crate) fn open(path: &Path, limits: &TreeLimits) -> Result<Self, TreeIdentityError> {
+    /// Lists the tree at `path` under `limits`, without the `excluded` paths,
+    /// and computes its canonical digest.
+    pub(crate) fn open(
+        path: &Path,
+        excluded: &[String],
+        limits: &TreeLimits,
+    ) -> Result<Self, TreeIdentityError> {
         let root = scan::open_directory(path)?;
-        let entries = scan::scan_tree(&root, limits)?;
+        let entries = scan::scan_tree_without(&root, excluded, limits)?;
         let tree_sha256 = archive::emit_tree::<io::Sink>(&root, &entries, None)?;
         let files = entries
             .iter()

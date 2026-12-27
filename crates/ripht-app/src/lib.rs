@@ -185,6 +185,22 @@ impl App {
         Self::discover_with(path.as_ref(), std::env::current_dir)
     }
 
+    /// Reads the Composer project whose root is `root`.
+    ///
+    /// Unlike [`App::discover`], this never looks above `root`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DiscoveryError::ReadComposer`] if `root` holds no readable
+    /// `composer.json`, or another [`DiscoveryError`] variant if `root` is not a
+    /// directory or its `composer.json` is invalid JSON.
+    pub fn at(root: impl AsRef<Path>) -> Result<Self, DiscoveryError> {
+        let root = ProjectRoot::try_from_path(root.as_ref())?;
+        let composer = root.path().join(project::COMPOSER_FILE);
+
+        ProjectDescriptor::read(root, composer).map(|descriptor| Self { descriptor })
+    }
+
     fn discover_with(
         path: &Path,
         current_directory: impl FnOnce() -> io::Result<PathBuf>,

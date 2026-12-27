@@ -1,5 +1,10 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+- `App::at` reads the Composer project in a directory, and never one above it.
+
 ## [0.4.0-beta.10] - 2026-12-26
 
 ### Changed

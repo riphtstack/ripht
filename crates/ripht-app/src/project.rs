@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use crate::{DiscoveryError, ProjectDescriptor};
 
-const COMPOSER_FILE: &str = "composer.json";
+pub(crate) const COMPOSER_FILE: &str = "composer.json";
 
 /// A canonicalized directory that serves as a PHP project's root.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]

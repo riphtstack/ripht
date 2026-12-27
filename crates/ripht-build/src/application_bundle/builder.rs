@@ -57,6 +57,7 @@ pub struct ApplicationBundleBuilder {
     root: PathBuf,
     entrypoint: String,
     php_extensions: BTreeSet<PhpExtensionName>,
+    excluded: Vec<String>,
     limits: ApplicationBundleLimits,
 }
 
@@ -74,6 +75,7 @@ impl ApplicationBundleBuilder {
             root: root.into(),
             entrypoint: entrypoint.into(),
             php_extensions: BTreeSet::new(),
+            excluded: Vec::new(),
             limits,
         }
     }
@@ -83,6 +85,18 @@ impl ApplicationBundleBuilder {
     #[must_use]
     pub fn php_extensions(mut self, names: impl IntoIterator<Item = PhpExtensionName>) -> Self {
         self.php_extensions.extend(names);
+
+        self
+    }
+
+    /// Leaves `path` and everything under it out of the bundle.
+    ///
+    /// `path` is `/`-separated and relative to the root, without a leading or
+    /// trailing `/`. Nothing under it is read, so it may hold entries a bundle
+    /// refuses. A path the tree does not have is ignored.
+    #[must_use]
+    pub fn exclude(mut self, path: impl Into<String>) -> Self {
+        self.excluded.push(path.into());
 
         self
     }
@@ -100,8 +114,8 @@ impl ApplicationBundleBuilder {
     /// [`ApplicationBundleError::EntrypointMissing`] if `entrypoint` is invalid
     /// or missing, and [`ApplicationBundleError::Tree`] for symlinks, hard
     /// links, non-ASCII names, paths too long for ustar, a reserved
-    /// `ripht-bundle.json` file in the tree, exceeded limits, or concurrent
-    /// edits.
+    /// `ripht-bundle.json` file in the tree, an invalid excluded path, exceeded
+    /// limits, or concurrent edits.
     #[cfg(unix)]
     pub fn write_to<W: Write>(&self, out: W) -> Result<ApplicationBundle, ApplicationBundleError> {
         use crate::tree_identity::{LeadingMember, ScannedTree, validate_file_path};
@@ -115,7 +129,11 @@ impl ApplicationBundleBuilder {
                 source,
             }
         })?;
-        let tree = ScannedTree::open(&self.root, &self.limits.tree_limits())?;
+        for path in &self.excluded {
+            validate_file_path(path)?;
+        }
+
+        let tree = ScannedTree::open(&self.root, &self.excluded, &self.limits.tree_limits())?;
 
         if !tree.contains_file(&entrypoint) {
             return Err(ApplicationBundleError::EntrypointMissing { entrypoint });

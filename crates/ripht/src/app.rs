@@ -52,6 +52,19 @@ pub(crate) use request::configure_linked_worker;
 #[cfg(feature = "run")]
 pub use request::{AppCommand, AppRequestError, AppWebRequest};
 
+#[cfg(all(
+    feature = "run",
+    feature = "runtime-bundle",
+    any(target_os = "linux", target_os = "macos")
+))]
+pub use crate::embedded::{EmbeddedApp, EmbeddedAppError};
+#[cfg(all(
+    feature = "run",
+    feature = "runtime-bundle",
+    any(target_os = "linux", target_os = "macos")
+))]
+pub use ripht_build::ApplicationBundleError;
+
 #[cfg(all(feature = "ast", any(target_os = "linux", target_os = "macos")))]
 mod index;
 
@@ -98,6 +111,8 @@ pub struct App {
     pub(crate) extensions: Option<Extensions>,
     #[cfg(all(feature = "serve", feature = "native-functions"))]
     pub(crate) children: Option<crate::extension::floor::ForkBoot>,
+    /// Whether the files were unpacked from this executable.
+    pub(crate) embedded: bool,
 }
 
 /// Factory closure that builds an application's extension set once in the
@@ -141,8 +156,12 @@ impl App {
     /// Returns [`DiscoveryError`] if `path` does not exist, no `composer.json`
     /// is found, or `composer.json` cannot be parsed.
     pub fn discover(path: impl AsRef<Path>) -> Result<Self, DiscoveryError> {
-        Ok(Self {
-            project: ripht_app::App::discover(path)?,
+        ripht_app::App::discover(path).map(Self::from_project)
+    }
+
+    pub(crate) fn from_project(project: ripht_app::App) -> Self {
+        Self {
+            project,
             #[cfg(all(feature = "ast", any(target_os = "linux", target_os = "macos")))]
             source: Default::default(),
             config: None,
@@ -161,7 +180,8 @@ impl App {
             extensions: None,
             #[cfg(all(feature = "serve", feature = "native-functions"))]
             children: None,
-        })
+            embedded: false,
+        }
     }
 
     /// Returns the application's canonical root directory (the directory
@@ -203,6 +223,8 @@ impl App {
     /// `RIPHT_*` environment variable overrides, replacing any configuration
     /// loaded earlier.
     ///
+    /// For an app that `App::embedded` opened, only [`App::root`] is searched.
+    ///
     /// Call this before `get()`/`post()` or `serve()` when you want Ripht to
     /// honor `[app] public`, `[app] front_controller`, `[php.ini]`, `[serve]`,
     /// and `[serve.trace]` from `ripht.toml`.
@@ -212,7 +234,13 @@ impl App {
     /// Returns [`ConfigError`] if `ripht.toml` contains invalid TOML, an
     /// unknown key, or an invalid override value.
     pub fn load_config(mut self) -> Result<Self, ConfigError> {
-        self.config = Some(RiphtConfig::load(self.root())?);
+        self.config = Some(if self.embedded {
+            RiphtConfig::builder(self.root())
+                .environment(std::env::vars_os())
+                .build()?
+        } else {
+            RiphtConfig::load(self.root())?
+        });
         Ok(self)
     }
 

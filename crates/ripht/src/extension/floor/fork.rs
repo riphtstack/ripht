@@ -26,7 +26,7 @@
 use std::env;
 use std::fmt;
 use std::io::{self, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -63,6 +63,10 @@ pub(crate) const FORK_CHILD_FD: &str = "RIPHT_FORK_CHILD_FD";
 
 /// The child's opaque reactor handle, passed to its PHP as request environment.
 pub(crate) const FORK_CHILD_HANDLE: &str = "RIPHT_FORK_CHILD_HANDLE";
+
+/// The directory the parent unpacked its embedded application under, for the child's
+/// Rust only. Stripped from the child's environment at once.
+pub(crate) const FORK_EMBEDDED_CACHE: &str = "RIPHT_FORK_EMBEDDED_CACHE";
 
 /// The preamble's leading bytes.
 const MAGIC: &[u8; 3] = b"RPF";
@@ -134,6 +138,7 @@ const EXECUTION_FAILED: i32 = 97;
 #[derive(Default)]
 pub(crate) struct ForkState {
     environment: OnceLock<std::sync::Arc<Environment>>,
+    embedded_cache: OnceLock<PathBuf>,
     entry_wired: AtomicBool,
     boot: OnceLock<Program>,
     ini: OnceLock<InheritedIni>,
@@ -212,6 +217,9 @@ pub(crate) fn set_boot(state: &ForkState, boot: process::ForkBoot) -> bool {
         return false;
     }
     let _ = state.max_active.set(boot.max_active);
+    if let Some(cache) = boot.embedded_cache {
+        let _ = state.embedded_cache.set(cache);
+    }
     #[cfg(feature = "serve")]
     if boot.prespawn > 0 {
         let _ = state.spares.set(spares::Pool::new(boot.prespawn));
@@ -278,7 +286,7 @@ pub(crate) fn spawn_child(
                 .environment
                 .get()
                 .cloned()
-                .unwrap_or_else(|| std::sync::Arc::new(environment())),
+                .unwrap_or_else(|| std::sync::Arc::new(environment(state))),
         )?,
     };
     let pid = child.pid;
@@ -298,7 +306,7 @@ pub(super) fn ready(facts: &ProcessFacts) {
         let _ = facts
             .fork
             .environment
-            .set(std::sync::Arc::new(environment()));
+            .set(std::sync::Arc::new(environment(&facts.fork)));
         refill(facts);
     }
 }
@@ -346,8 +354,16 @@ struct Child {
 
 type Environment = Vec<(std::ffi::OsString, std::ffi::OsString)>;
 
-fn environment() -> Environment {
-    env::vars_os().collect()
+fn environment(state: &ForkState) -> Environment {
+    let cache = state
+        .embedded_cache
+        .get()
+        .map(|cache| (FORK_EMBEDDED_CACHE.into(), cache.into()));
+
+    env::vars_os()
+        .filter(|(name, _)| name != FORK_EMBEDDED_CACHE)
+        .chain(cache)
+        .collect()
 }
 
 enum Launch {
@@ -851,6 +867,7 @@ pub(crate) fn run_child(
     let booted = crate::process_env::remove_while_single_threaded(&[
         FORK_CHILD_MARKER,
         FORK_CHILD_FD,
+        FORK_EMBEDDED_CACHE,
         "RIPHT_FORK_OWNER",
         "RIPHT_FORK_SPARE",
     ])

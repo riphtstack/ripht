@@ -1,6 +1,6 @@
 # Shipping
 
-A Ripht server ships as one executable with PHP linked in, next to your app's files.
+A Ripht server ships as one executable with PHP linked in. Your app's files go next to it or, on macOS and Linux, [inside it](#one-file-with-the-app-inside).
 
 ## Choose the PHP
 
@@ -28,7 +28,7 @@ mkdir deploy && cp target/release/hello-host deploy/ && cp -R hello deploy/
 - the executable (87 MB for the `hello` server with PHP 8.4.29 on Apple Silicon, linked only against system libraries)
 - the app directory: `public/`, your source, and `vendor/` after `composer install --no-dev`
 
-Run the executable from the directory that holds the app, since `App::discover("hello")` resolves against the working directory. The app's source isn't inside the executable; ship them together.
+Run the executable from the directory that holds the app, since `App::discover("hello")` resolves against the working directory.
 
 Release builds of Ripht target macOS and Linux with glibc, each on arm64 and x86_64, and Windows x86_64. Build each executable on the system and architecture it runs on, in CI or a container: a Mac build runs only on macOS, and an arm64 build only on arm64.
 
@@ -56,6 +56,52 @@ Ripht drives [static-php-cli](https://github.com/crazywhalecc/static-php-cli) to
    ```
 
 Ripht adds the `cli` and `embed` SAPIs it needs and builds against the new PHP. `ripht spc …` passes its arguments to an installed static-php-cli 3.x.
+
+## One file with the app inside
+
+On macOS and Linux, the executable can carry the app directory. `build.rs` packs it, using Ripht's `build` feature, which links no PHP:
+
+```sh
+cargo add --build ripht --no-default-features --features build
+```
+
+```rust,no_run
+// build.rs
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    ripht::build::embed_app("hello")?;
+    Ok(())
+}
+```
+
+`main.rs` opens it with `App::embedded` in place of `App::discover`:
+
+```rust,no_run
+// src/main.rs
+use ripht::App;
+
+fn main() -> ripht::Result<()> {
+    App::embedded(ripht::include_app!().cache_dir("/var/lib/hello"))?
+        .serve("127.0.0.1:8747")
+        .workers(4)
+        .run()
+}
+```
+
+The first start unpacks the app into a directory of its own under `cache_dir`, and PHP runs from the files there. On a server, set `cache_dir` to a directory that belongs to the server's user. Without it, Ripht unpacks into that user's cache directory, or into the system's temporary directory when it can't write there, and macOS and Linux clean out old temporary files. Each release unpacks into a new directory; delete the old one once the old server has stopped. Have the app write its logs and uploads somewhere else, since a new release starts from a fresh copy of its files.
+
+`.git` and `vendor/bin` stay out of the executable. The build stops at `.env`, `.env.*` (`.env.example` and `.env.dist` are fine) and Composer's `auth.json`, since anyone who has the executable can read them. It stops at symlinks such as `public/storage` too. To leave a path out, or to embed a `.env` anyway, use the builder in `build.rs`:
+
+```rust,no_run
+use ripht::build::EmbedApp;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    EmbedApp::new("hello")
+        .exclude("public/storage")
+        .include(".env")
+        .write()?;
+    Ok(())
+}
+```
 
 ## App bundles
 

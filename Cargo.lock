@@ -2202,6 +2202,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ripht-embedded-app"
+version = "0.0.0"
+dependencies = [
+ "libc",
+ "ripht",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "ripht-host"
 version = "0.4.0-beta.10"
 dependencies = [

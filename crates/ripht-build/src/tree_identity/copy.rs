@@ -12,13 +12,15 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
-use cap_std::fs::{Dir, MetadataExt, OpenOptions, OpenOptionsExt};
+use cap_std::fs::{MetadataExt, OpenOptions, OpenOptionsExt};
 
 use super::TreeLimits;
 use super::archive::{DIRECTORY_MODE, EXECUTABLE_MODE, FILE_MODE};
 use super::error::TreeIdentityError;
+use super::parent::ParentDirectory;
 use super::path::{EntryKind, TreeEntry};
 use super::scan::{self, EXECUTE_BITS};
+use crate::directory_sync::create_directory;
 
 /// Copies the tree at `source` into the empty directory `destination`.
 ///
@@ -46,18 +48,21 @@ pub(crate) fn copy_tree(
         });
     }
 
+    let mut sources = ParentDirectory::under(&root);
+    let mut targets = ParentDirectory::under(&target);
+
     for entry in &entries {
         match entry.kind {
             EntryKind::Directory => {
-                crate::directory_sync::create_directory(
-                    &target,
-                    Path::new(&entry.path),
-                    DIRECTORY_MODE,
-                )
-                .map_err(|error| TreeIdentityError::io("create", &entry.path, error))?;
+                targets
+                    .of(&entry.path)
+                    .and_then(|(parent, name)| {
+                        create_directory(parent, Path::new(name), DIRECTORY_MODE)
+                    })
+                    .map_err(|error| TreeIdentityError::io("create", &entry.path, error))?;
             }
             EntryKind::File { executable, size } => {
-                copy_file(&root, &target, entry, executable, size)?;
+                copy_file(&mut sources, &mut targets, entry, executable, size)?;
             }
         }
     }
@@ -67,8 +72,8 @@ pub(crate) fn copy_tree(
 
 #[cfg(unix)]
 fn copy_file(
-    root: &Dir,
-    target: &Dir,
+    sources: &mut ParentDirectory<'_>,
+    targets: &mut ParentDirectory<'_>,
     entry: &TreeEntry,
     executable: bool,
     size: u64,
@@ -85,8 +90,9 @@ fn copy_file(
 
     read.read(true).follow(FollowSymlinks::No);
 
-    let mut input = root
-        .open_with(&entry.path, &read)
+    let mut input = sources
+        .of(&entry.path)
+        .and_then(|(parent, name)| parent.open_with(name, &read))
         .map_err(|error| TreeIdentityError::io("open", &entry.path, error))?;
     let metadata = input
         .metadata()
@@ -108,8 +114,9 @@ fn copy_file(
         .follow(FollowSymlinks::No)
         .mode(mode);
 
-    let mut output = target
-        .open_with(&entry.path, &write)
+    let mut output = targets
+        .of(&entry.path)
+        .and_then(|(parent, name)| parent.open_with(name, &write))
         .map_err(|error| TreeIdentityError::io("create", &entry.path, error))?;
     let copied = io::copy(&mut Read::by_ref(&mut input).take(size), &mut output)
         .map_err(|error| TreeIdentityError::io("copy", &entry.path, error))?;
@@ -132,8 +139,8 @@ fn copy_file(
 /// the name, so the copy has the source's canonical digest without one.
 #[cfg(windows)]
 fn copy_file(
-    root: &Dir,
-    target: &Dir,
+    sources: &mut ParentDirectory<'_>,
+    targets: &mut ParentDirectory<'_>,
     entry: &TreeEntry,
     _executable: bool,
     size: u64,
@@ -147,7 +154,11 @@ fn copy_file(
 
     read.read(true).follow(FollowSymlinks::No);
 
-    let mut input = crate::windows_file::retry_while_held(|| root.open_with(&entry.path, &read))
+    let mut input = sources
+        .of(&entry.path)
+        .and_then(|(parent, name)| {
+            crate::windows_file::retry_while_held(|| parent.open_with(name, &read))
+        })
         .map_err(|error| TreeIdentityError::io("open", &entry.path, error))?;
     let metadata = input
         .metadata()
@@ -164,8 +175,9 @@ fn copy_file(
         .create_new(true)
         .follow(FollowSymlinks::No);
 
-    let mut output = target
-        .open_with(&entry.path, &write)
+    let mut output = targets
+        .of(&entry.path)
+        .and_then(|(parent, name)| parent.open_with(name, &write))
         .map_err(|error| TreeIdentityError::io("create", &entry.path, error))?;
     let copied = io::copy(&mut Read::by_ref(&mut input).take(size), &mut output)
         .map_err(|error| TreeIdentityError::io("copy", &entry.path, error))?;

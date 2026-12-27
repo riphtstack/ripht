@@ -426,6 +426,17 @@ pub mod command;
 
 mod error;
 
+#[cfg(any(
+    feature = "build",
+    all(
+        feature = "app",
+        feature = "run",
+        feature = "runtime-bundle",
+        any(target_os = "linux", target_os = "macos")
+    )
+))]
+mod embedded;
+
 #[cfg(all(feature = "app", feature = "native-functions"))]
 mod php_class;
 #[cfg(all(feature = "app", feature = "native-functions"))]
@@ -548,6 +559,8 @@ pub mod runtime {
 /// `ripht::PhpBuild`, which represents a validated PHP runtime build.
 #[cfg(feature = "build")]
 pub mod build {
+    pub use crate::embedded::{EmbedApp, EmbedAppError, embed_app};
+
     #[cfg(unix)]
     pub use ripht_build::{
         BuildTree, PathRefusal, TreeIdentityError, TreeLimit, UnarchivableReason, UnsupportedKind,
