@@ -449,6 +449,29 @@ fn an_excluded_directory_stays_out_whatever_it_holds() {
 }
 
 #[test]
+fn an_exclusion_that_no_entry_can_match_is_refused() {
+    let scratch = TestDirectory::new("exclusion");
+    golden_bundle(&scratch);
+    let source = scratch.join("golden-source");
+
+    for path in ["public/", "./public", "/public", ""] {
+        let error = builder(&source)
+            .exclude(path)
+            .write_to(io::sink())
+            .unwrap_err();
+
+        assert!(
+            matches!(
+                &error,
+                ApplicationBundleError::Tree(TreeIdentityError::InvalidPath { path: refused, .. })
+                    if refused == path
+            ),
+            "{path:?}: {error:?}"
+        );
+    }
+}
+
+#[test]
 fn the_manifest_path_is_reserved_in_any_case() {
     for name in [APPLICATION_MANIFEST_MEMBER, "Ripht-Bundle.JSON"] {
         let scratch = TestDirectory::new("reserved");
@@ -1458,6 +1481,27 @@ fn a_read_only_preferred_root_falls_back_to_the_supplied_root() {
         error,
         ApplicationBundleError::NoUsableCacheRoot { .. }
     ));
+}
+
+#[test]
+fn a_published_bundle_opens_without_a_write() {
+    let scratch = TestDirectory::new("published");
+    let (bytes, bundle) = golden_bundle(&scratch);
+    let root = scratch.join("cache");
+    let open = || ApplicationCache::open_published(&root, bundle.id(), LIMITS).unwrap();
+
+    assert!(open().is_none());
+    assert!(!root.exists());
+
+    let cache = ApplicationCache::open(&root, LIMITS).unwrap();
+    assert!(open().is_none());
+
+    cache.extract(bytes.as_slice()).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o555)).unwrap();
+    assert_eq!(open().unwrap().root(), root);
+
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o775)).unwrap();
+    assert!(open().is_none());
 }
 
 #[test]

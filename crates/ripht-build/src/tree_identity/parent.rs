@@ -51,3 +51,25 @@ impl<'a> ParentDirectory<'a> {
             .map_or(self.root, |(_, directory)| directory)
     }
 }
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    use cap_std::ambient_authority;
+
+    use super::*;
+
+    #[test]
+    fn a_symlinked_parent_is_refused() {
+        let scratch = tempfile::tempdir().unwrap();
+        fs::create_dir(scratch.path().join("real")).unwrap();
+        symlink("real", scratch.path().join("alias")).unwrap();
+        let root = Dir::open_ambient_dir(scratch.path(), ambient_authority()).unwrap();
+        let mut parents = ParentDirectory::under(&root);
+
+        assert!(parents.of("real/file").is_ok());
+        assert!(parents.of("alias/file").is_err());
+    }
+}

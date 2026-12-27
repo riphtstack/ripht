@@ -181,6 +181,42 @@ impl ApplicationCache {
         }
     }
 
+    /// Opens the cache at `root` when it already holds the bundle `id`.
+    ///
+    /// This writes nothing, so it works on a read-only filesystem. It returns
+    /// `None` when `root` lacks the bundle, and when `root` is not a directory
+    /// [`ApplicationCache::open`] would trust.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ApplicationBundleError::CacheEntryUntrusted`] when the
+    /// directory named `id` is owned by another user or writable by group or
+    /// others, and [`ApplicationBundleError::UnsupportedPlatform`] off Unix.
+    pub fn open_published(
+        root: impl Into<PathBuf>,
+        id: &ApplicationBundleId,
+        limits: ApplicationBundleLimits,
+    ) -> Result<Option<Self>, ApplicationBundleError> {
+        #[cfg(unix)]
+        {
+            let cache = Self {
+                root: root.into(),
+                limits,
+            };
+            let holds_bundle = super::trust::require_trusted_root(&cache.root).is_ok()
+                && is_published(&cache.path_of(id))?;
+
+            Ok(holds_bundle.then_some(cache))
+        }
+
+        #[cfg(not(unix))]
+        {
+            let _ = (root, id, limits);
+
+            Err(ApplicationBundleError::UnsupportedPlatform)
+        }
+    }
+
     /// The cache root in use.
     pub fn root(&self) -> &Path {
         &self.root
