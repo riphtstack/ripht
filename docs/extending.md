@@ -331,6 +331,43 @@ A call that fails throws `\RuntimeException`. Its message starts with the reason
 
 A worker built without the extension is refused at startup, the way any [extension mismatch](#every-worker-builds-the-same-set) is. `App::get` refuses an app with extensions (`ExtensionsNeedServe`), so host calls only run in a served app.
 
+## Change PHP files as they compile
+
+With the `transform` feature, `App::transform` runs a Rust `Transform` on each PHP file before PHP compiles it, files under `vendor/` included. Return edits to change the file, or a `Rejection` to stop it. This server refuses files that call `eval()`:
+
+```rust,no_run
+use ripht::{App, Edit, Rejection, SourceFile, Transform};
+
+struct NoEval;
+
+impl Transform for NoEval {
+    fn name(&self) -> &str {
+        "no-eval"
+    }
+
+    fn cache_key(&self) -> String {
+        "1".into()
+    }
+
+    fn transform(&self, file: &SourceFile<'_>) -> Result<Vec<Edit>, Rejection> {
+        let found = file.source().windows(5).position(|bytes| bytes == b"eval(");
+
+        match found {
+            Some(offset) => Err(Rejection::at(file.line_of(offset), "eval() is not allowed")),
+            None => Ok(Vec::new()),
+        }
+    }
+}
+
+fn main() -> ripht::Result<()> {
+    App::discover("hello")?.transform(NoEval).serve("127.0.0.1:8747").run()
+}
+```
+
+The byte search also finds `eval(` in comments; use a PHP parser when that matters. PHP throws a rejection as a `CompileError` with the file and line. The [`compile_transform` example](https://github.com/riphtstack/ripht/blob/main/crates/ripht/examples/compile_transform.rs) also turns on strict types in the app's own files.
+
+OPcache keeps the edited file, so a transform costs nothing once a file is cached. Change `cache_key` whenever the same file would come out differently, or PHP keeps running the old output.
+
 ## Every worker builds the same set
 
 Each worker needs the same extensions the server mounted. `App::extensions` takes a function, not a finished set. The server calls it once for itself, and the process the workers fork from calls it once more, because that process runs your `main` again. Under `ProcessModel::Exec`, each worker calls it once. At startup the server compares the names and versions of the extensions each worker runs with its own, and refuses a worker whose set differs:
