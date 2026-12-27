@@ -1208,9 +1208,7 @@ int ripht_data_map_add_zval(
 
 #ifdef PHP_WIN32
 /* PHP arms a timer-queue timer on Windows, and those can't be read back. This
- * is taken just before PHP arms it. With `max_input_time` set, PHP arms it
- * again before the script, so the time left then reads short by the time the
- * input took. */
+ * is taken just before PHP arms it. */
 static ULONGLONG ripht_timeout_armed_at;
 
 void ripht_sapi_timeout_arming(void);
@@ -1229,6 +1227,14 @@ void ripht_sapi_timeout_arming(void) {
 #ifdef PHP_WIN32
     ripht_timeout_armed_at = GetTickCount64();
 #endif
+}
+
+/* Called before each script: with `max_input_time` set, PHP arms the timeout
+ * again for it. */
+void ripht_sapi_script_arming(void) {
+    if (PG(max_input_time) != -1) {
+        ripht_sapi_timeout_arming();
+    }
 }
 
 /* Called from the Ripht module's MINIT, once PHP has its own directives. */
@@ -1265,16 +1271,20 @@ void ripht_sapi_watch_timeout(void) {
  * measure of wall time.
  *
  * Returns UNLIMITED when no timer is armed. `EG(timeout_seconds)` keeps the
- * INI value as written, and `zend_set_timeout_ex` arms no timer for zero or a
- * negative value, nor, on the setitimer path, for a value above 999999999
- * (its EINVAL guard). Returns LIMITED with the reading otherwise; zero means
+ * INI value as written, and `zend_set_timeout_ex` arms no timer for zero, nor,
+ * on the setitimer path, for a negative value or one above 999999999 (its
+ * EINVAL guard). Returns LIMITED with the reading otherwise; zero means
  * expired, and it is also what every configuration this ladder does not cover
  * reports (ZTS, per-thread execution timers, no setitimer). Callers bound
  * waits by this value, so an unknown state must look like an expired one. */
 int ripht_sapi_execution_time_remaining(uint64_t *microseconds) {
     *microseconds = 0;
 
+#if defined(PHP_WIN32) && !defined(ZTS)
+    if (EG(timeout_seconds) == 0) {
+#else
     if (EG(timeout_seconds) <= 0) {
+#endif
         return RIPHT_EXECUTION_TIME_UNLIMITED;
     }
 

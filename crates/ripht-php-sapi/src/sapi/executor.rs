@@ -812,6 +812,7 @@ impl Executor {
                 let router_cstr = c_path(&router.script)?;
                 ffi::ripht_sapi_set_skip_shebang(1);
                 ffi::ripht_sapi_disable_script_chdir();
+                ffi::ripht_sapi_script_arming();
                 let handoff = super::EngineHandoff::begin();
                 let declined =
                     ffi::ripht_sapi_execute_router(router_cstr.as_ptr());
@@ -846,6 +847,7 @@ impl Executor {
             // Match PHP CLI: execute primary scripts from the caller's directory.
             ffi::ripht_sapi_disable_script_chdir();
 
+            ffi::ripht_sapi_script_arming();
             let handoff = super::EngineHandoff::begin();
             let _ = ffi::php_execute_script(&mut file_handle);
             drop(handoff);

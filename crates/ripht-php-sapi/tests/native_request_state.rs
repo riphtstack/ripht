@@ -21,7 +21,7 @@ use ripht_php_sapi::native::{
 };
 use ripht_php_sapi::{
     AbortReason, Engine, ExecutionOptions, ExecutionReport, ResponseHeader,
-    ResponseSink, SapiConfig, SinkResult, WebRequest,
+    ResponseSink, SapiConfig, ScriptRouter, SinkResult, WebRequest,
 };
 
 /// Drops of [`Marker`] since the last reset.
@@ -503,16 +503,57 @@ fn remaining_time_follows_the_limit_php_armed() {
     );
 }
 
-/// `EG(timeout_seconds)` keeps the INI value as written, but PHP arms no timer
-/// for a negative value or one above 999999999, so neither is a limit. The
-/// 999999999 guard is `setitimer`'s, so it applies only where that timer runs.
+/// Windows takes the milliseconds as an unsigned 32-bit number, 49.7 days here.
+#[cfg(windows)]
+fn a_negative_limit_is_the_one_windows_arms() {
+    let (body, _) = run(
+        "native_time_limit.php",
+        Some("-1"),
+        ExecutionOptions::default(),
+    );
+
+    assert_armed(
+        microseconds(&body, "before"),
+        4_294_900_000_000..=4_294_966_296_000,
+        "-1 second",
+    );
+}
+
+/// With `max_input_time` set, PHP arms the limit again before each script.
+fn a_script_after_a_router_has_its_whole_limit() {
+    let sink = CollectingSink::default();
+    let body = Arc::clone(&sink.body);
+    let mut request = WebRequest::get()
+        .ini("max_execution_time", "3")
+        .ini("max_input_time", "60")
+        .build(script("native_time_limit.php"))
+        .expect("valid request");
+    request.router = Some(ScriptRouter {
+        script: script("native_time_router.php"),
+        then_script: true,
+    });
+
+    Engine::execute_with_sink(request, sink).expect("execution");
+
+    let bytes = body
+        .lock()
+        .expect("body lock")
+        .clone();
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&bytes).expect("JSON body");
+
+    assert_armed(
+        microseconds(&parsed, "before"),
+        2_500_000..=3_000_000,
+        "the router's 0.8 s don't count",
+    );
+}
+
+/// `EG(timeout_seconds)` keeps the INI value as written, but `setitimer` arms no
+/// timer for a negative value or one above 999999999, so neither is a limit.
+#[cfg(unix)]
 fn a_limit_php_never_arms_reads_as_none() {
-    let never_armed: &[&str] = if cfg!(windows) {
-        &["-1"]
-    } else {
-        &["-1", "1000000000"]
-    };
-    for &seconds in never_armed {
+    for seconds in ["-1", "1000000000"] {
         let (body, report) = run(
             "native_time_limit.php",
             Some(seconds),
@@ -562,7 +603,11 @@ fn natives_read_request_state_and_remaining_time() {
         .expect("configure must precede the first start() in this binary");
 
     remaining_time_follows_the_limit_php_armed();
+    #[cfg(unix)]
     a_limit_php_never_arms_reads_as_none();
+    #[cfg(windows)]
+    a_negative_limit_is_the_one_windows_arms();
+    a_script_after_a_router_has_its_whole_limit();
     a_parked_native_bounded_by_the_reading_returns_before_the_limit();
     state_visible_and_dropped_with_the_request();
     state_is_absent_when_not_set_or_another_type();

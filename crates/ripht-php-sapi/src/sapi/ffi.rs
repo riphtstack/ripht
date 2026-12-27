@@ -980,14 +980,20 @@ unsafe extern "C" {
         len: *mut usize,
     ) -> *const c_char;
 
-    /// What remains of the timeout timer PHP armed for `max_execution_time`.
-    ///
     /// Records on Windows that PHP is about to arm its timeout, which
     /// [`ripht_sapi_execution_time_remaining`] counts from. Must run on the
     /// engine's thread.
     #[doc(hidden)]
     pub fn ripht_sapi_timeout_arming();
 
+    /// [`ripht_sapi_timeout_arming`] for the script about to run, when
+    /// `max_input_time` makes PHP arm the timeout for it. Must run inside an
+    /// engine entry.
+    #[doc(hidden)]
+    pub fn ripht_sapi_script_arming();
+
+    /// What remains of the timeout timer PHP armed for `max_execution_time`.
+    ///
     /// Writes microseconds through `microseconds` and returns
     /// [`RIPHT_EXECUTION_TIME_LIMITED`], or returns
     /// [`RIPHT_EXECUTION_TIME_UNLIMITED`] when no timeout is set. The reading
