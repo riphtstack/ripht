@@ -56,6 +56,30 @@ mod docs_how_it_works {}
 #[doc = include_str!("../../../docs/limits.md")]
 mod docs_limits {}
 
+#[cfg(all(doctest, feature = "full"))]
+#[doc = include_str!("../../../crates/ripht-app/README.md")]
+mod app_readme {}
+
+#[cfg(all(doctest, feature = "full"))]
+#[doc = include_str!("../../../crates/ripht-build/README.md")]
+mod build_readme {}
+
+#[cfg(all(doctest, feature = "full"))]
+#[doc = include_str!("../../../crates/ripht-console/README.md")]
+mod console_readme {}
+
+#[cfg(all(doctest, feature = "full"))]
+#[doc = include_str!("../../../crates/ripht-php-ast/README.md")]
+mod php_ast_readme {}
+
+#[cfg(all(doctest, feature = "full"))]
+#[doc = include_str!("../../../crates/ripht-runtime-manifest/README.md")]
+mod runtime_manifest_readme {}
+
+#[cfg(all(doctest, feature = "full"))]
+#[doc = include_str!("../../../crates/ripht-terminal/README.md")]
+mod terminal_readme {}
+
 #[cfg(feature = "app")]
 /// Accepts a discovered PHP application without naming its implementation crate.
 pub fn accepts_app(_: &ripht::App) {}

@@ -25,7 +25,7 @@
 
 ### Discover a Composer project
 
-```rust
+```rust,no_run
 use ripht_app::App;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
