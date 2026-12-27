@@ -13,6 +13,7 @@ use sha2::{Digest, Sha256};
 
 use super::digest::TreeHasher;
 use super::error::{TreeIdentityError, UnarchivableReason};
+use super::parent::ParentDirectory;
 use super::path::{EntryKind, TreeEntry};
 use super::scan::EXECUTE_BITS;
 
@@ -166,6 +167,7 @@ pub(super) fn emit_tree<W: Write>(
 ) -> Result<String, TreeIdentityError> {
     let mut hasher = TreeHasher::new();
     let mut buffer = vec![0_u8; COPY_BUFFER_BYTES];
+    let mut parents = ParentDirectory::under(root);
 
     for entry in entries {
         hasher.begin_entry(entry);
@@ -176,7 +178,7 @@ pub(super) fn emit_tree<W: Write>(
 
         if let EntryKind::File { executable, size } = entry.kind {
             stream_file(
-                root,
+                &mut parents,
                 entry,
                 (executable, size),
                 &mut hasher,
@@ -235,7 +237,7 @@ fn write_header<W: Write>(
 
 #[cfg(unix)]
 fn stream_file<W: Write>(
-    root: &Dir,
+    parents: &mut ParentDirectory<'_>,
     entry: &TreeEntry,
     (executable, size): (bool, u64),
     hasher: &mut TreeHasher,
@@ -249,8 +251,9 @@ fn stream_file<W: Write>(
 
     options.read(true).follow(FollowSymlinks::No);
 
-    let mut file = root
-        .open_with(&entry.path, &options)
+    let mut file = parents
+        .of(&entry.path)
+        .and_then(|(parent, name)| parent.open_with(name, &options))
         .map_err(|source| TreeIdentityError::io("open", &entry.path, source))?;
     let metadata = file
         .metadata()
@@ -312,7 +315,7 @@ fn stream_file<W: Write>(
 /// its name, so only the type, link count, and size are rechecked.
 #[cfg(windows)]
 fn stream_file<W: Write>(
-    root: &Dir,
+    parents: &mut ParentDirectory<'_>,
     entry: &TreeEntry,
     (_, size): (bool, u64),
     hasher: &mut TreeHasher,
@@ -328,7 +331,11 @@ fn stream_file<W: Write>(
 
     options.read(true).follow(FollowSymlinks::No);
 
-    let mut file = crate::windows_file::retry_while_held(|| root.open_with(&entry.path, &options))
+    let mut file = parents
+        .of(&entry.path)
+        .and_then(|(parent, name)| {
+            crate::windows_file::retry_while_held(|| parent.open_with(name, &options))
+        })
         .map_err(|source| TreeIdentityError::io("open", &entry.path, source))?;
     let metadata = file
         .metadata()

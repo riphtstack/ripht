@@ -23,6 +23,7 @@ use std::os::windows::fs::MetadataExt as _;
 use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
 use super::error::{TreeIdentityError, UnsupportedKind};
+use super::parent::ParentDirectory;
 use super::path::{EntryKind, PathRegistry, TreeEntry, validate_component};
 use super::{Budget, TreeLimits};
 
@@ -134,10 +135,11 @@ pub(super) fn scan_tree(
 ) -> Result<Vec<TreeEntry>, TreeIdentityError> {
     let mut registry = PathRegistry::new();
     let mut budget = Budget::new(limits);
+    let mut parents = ParentDirectory::under(root);
     let mut pending = vec![String::new()];
 
     while let Some(directory_path) = pending.pop() {
-        let directory = open_scanned_directory(root, &directory_path)?;
+        let directory = open_scanned_directory(root, &mut parents, &directory_path)?;
 
         for name in sorted_names(&directory, &directory_path)? {
             let path = child_path(&directory_path, &name)?;
@@ -194,10 +196,11 @@ pub(super) fn scan_tree(
 
     let mut registry = PathRegistry::new();
     let mut budget = Budget::new(limits);
+    let mut parents = ParentDirectory::under(root);
     let mut pending = vec![String::new()];
 
     while let Some(directory_path) = pending.pop() {
-        let directory = open_scanned_directory(root, &directory_path)?;
+        let directory = open_scanned_directory(root, &mut parents, &directory_path)?;
 
         for name in sorted_names(&directory, &directory_path)? {
             let path = child_path(&directory_path, &name)?;
@@ -245,11 +248,17 @@ pub(super) fn scan_tree(
     Ok(registry.into_sorted())
 }
 
-fn open_scanned_directory(root: &Dir, path: &str) -> Result<Dir, TreeIdentityError> {
+fn open_scanned_directory(
+    root: &Dir,
+    parents: &mut ParentDirectory<'_>,
+    path: &str,
+) -> Result<Dir, TreeIdentityError> {
     let opened = if path.is_empty() {
         root.try_clone()
     } else {
-        root.open_dir_nofollow(path)
+        parents
+            .of(path)
+            .and_then(|(parent, name)| parent.open_dir_nofollow(name))
     };
 
     opened.map_err(|source| TreeIdentityError::io("open", path, source))

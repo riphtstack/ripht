@@ -16,6 +16,7 @@ use tar::{Archive, Entry, EntryType};
 
 use super::archive::{BLOCK_BYTES, DIRECTORY_MODE, EXECUTABLE_MODE, FILE_MODE};
 use super::error::{TreeIdentityError, TreeLimit, UnsupportedKind};
+use super::parent::ParentDirectory;
 use super::path::{EntryKind, PathRegistry, TreeEntry, parse_archive_path};
 use super::scan::{EXECUTE_BITS, open_directory};
 use super::{Budget, TreeLimits, digest_directory};
@@ -370,7 +371,7 @@ fn unpack_capped<R: Read>(
     leading: Option<&LeadingSpec<'_>>,
 ) -> Result<Unpacked, TreeIdentityError> {
     let mut unpacker = Unpacker {
-        root,
+        parents: ParentDirectory::under(root),
         destination,
         registry: PathRegistry::new(),
         budget: Budget::new(limits),
@@ -474,7 +475,7 @@ fn classify(entry_type: EntryType) -> Result<EntryClass, UnsupportedKind> {
 }
 
 struct Unpacker<'a> {
-    root: &'a Dir,
+    parents: ParentDirectory<'a>,
     destination: &'a Path,
     registry: PathRegistry,
     budget: Budget<'a>,
@@ -550,8 +551,12 @@ impl Unpacker<'_> {
         Ok(())
     }
 
-    fn create_directory(&self, path: &str) -> Result<(), TreeIdentityError> {
-        crate::directory_sync::create_directory(self.root, Path::new(path), DIRECTORY_MODE)
+    fn create_directory(&mut self, path: &str) -> Result<(), TreeIdentityError> {
+        self.parents
+            .of(path)
+            .and_then(|(parent, name)| {
+                crate::directory_sync::create_directory(parent, Path::new(name), DIRECTORY_MODE)
+            })
             .map_err(|source| self.io("create directory", path, source))
     }
 
@@ -571,8 +576,9 @@ impl Unpacker<'_> {
             .follow(FollowSymlinks::No);
 
         let mut file = self
-            .root
-            .open_with(path, &options)
+            .parents
+            .of(path)
+            .and_then(|(parent, name)| parent.open_with(name, &options))
             .map_err(|source| self.io("create", path, source))?;
         let mut remaining = size;
 
