@@ -241,6 +241,8 @@ async fn run_composer_with_timeout(
     command
         .args(args)
         .current_dir(app)
+        // Unset, Composer runs git, hg, fossil and svn to guess a version this check never reads.
+        .env("COMPOSER_ROOT_VERSION", "1.0.0")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -567,28 +569,39 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[test]
-    fn timed_out_composer_reports_the_typed_timeout_code() {
+    fn run_script(script: &str, timeout: Duration) -> ComposerReport {
         let app = tempfile::tempdir().unwrap();
-        let command = Command::new("sh");
-        let args = vec!["-c".to_string(), "sleep 60".to_string()];
-        let runtime = tokio::runtime::Builder::new_current_thread()
+        let args = vec!["-c".to_string(), script.to_string()];
+
+        tokio::runtime::Builder::new_current_thread()
             .enable_io()
             .enable_time()
             .build()
-            .unwrap();
-
-        let report = runtime
+            .unwrap()
             .block_on(run_composer_with_timeout(
-                command,
+                Command::new("sh"),
                 args,
                 app.path(),
                 false,
-                Duration::from_millis(20),
+                timeout,
             ))
-            .unwrap();
+            .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn timed_out_composer_reports_the_typed_timeout_code() {
+        let report = run_script("sleep 60", Duration::from_millis(20));
 
         assert_eq!(report.failure_code, Some(ComposerFailureCode::Timeout));
         assert!(report.timed_out);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn composer_is_told_a_root_version() {
+        let report = run_script(r#"echo "\"$COMPOSER_ROOT_VERSION\"""#, COMPOSER_TIMEOUT);
+
+        assert_eq!(report.details, Some(Value::from("1.0.0")));
     }
 }

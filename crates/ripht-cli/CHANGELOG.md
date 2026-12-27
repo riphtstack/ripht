@@ -8,6 +8,9 @@
   (`\\server\share`). Every request used to fail to open its script.
 - On Windows, the Composer check runs a `composer.bat` for an application on a
   network share. It used to look for `composer.json` in `C:\Windows`.
+- The Composer check no longer runs `git`, `hg`, `fossil` and `svn` to guess the
+  application's own version. On one Windows machine it takes 0.2 s where it took
+  1.9 s.
 - On Windows, `ripht serve --entry-script start.php` works. It used to stop with
   "Check the PHP entry script."
 - On Windows, PHP under `ripht serve` opens relative paths, and `getcwd()`
