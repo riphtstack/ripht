@@ -323,3 +323,9 @@ name = "app_transform"
 path = "tests/app_transform.rs"
 harness = false
 required-features = ["transform"]
+
+[[test]]
+name = "app_transform_serve"
+path = "tests/app_transform_serve.rs"
+harness = false
+required-features = ["serve", "native-functions", "transform"]

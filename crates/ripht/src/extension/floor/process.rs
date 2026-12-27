@@ -118,12 +118,12 @@ impl EngineProcess {
     #[cfg(feature = "serve")]
     pub(crate) fn enter_child(
         mut registered: RegisteredExtensions,
+        config: SapiConfig,
         functions: Vec<ripht_php_sapi::native::OwnedFunction>,
         classes: Vec<ripht_php_sapi::native::OwnedClass>,
     ) -> ! {
         let floor = registered.take_floor();
-        let facts = floor.as_ref().map(Floor::facts).unwrap_or_default();
-        fork::run_child(registered, floor, &facts, functions, classes)
+        fork::run_child(registered, floor, config, functions, classes)
     }
 
     fn enter_with(
@@ -141,7 +141,7 @@ impl EngineProcess {
             .unwrap_or_else(|| Arc::new(SignalSubscribers::default()));
 
         if wire_fork && fork::is_fork_child() {
-            fork::run_child(registered, floor, &facts, Vec::new(), Vec::new());
+            fork::run_child(registered, floor, SapiConfig::new(), Vec::new(), Vec::new());
         }
 
         if ENTERED.swap(true, Ordering::AcqRel) {
@@ -212,8 +212,9 @@ impl EngineProcess {
     /// has `max_execution_time` 0 at startup unless it is among the entries (a CLI
     /// request still runs with 0). It also inherits `executable_location`,
     /// `pretty_name` and `server_software`, and nothing a script changes later with
-    /// `ini_set`. When a fork boot is set and the entries and identity strings encode
-    /// to more than 2 KiB, this returns [`EngineProcessError::ForkIniBound`].
+    /// `ini_set`. It compiles files without this config's compile transforms. When a
+    /// fork boot is set and the entries and identity strings encode to more than
+    /// 2 KiB, this returns [`EngineProcessError::ForkIniBound`].
     ///
     /// # Errors
     ///

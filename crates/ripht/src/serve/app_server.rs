@@ -344,7 +344,7 @@ impl AppServer {
     ///
     /// Call [`crate::worker::dispatch`] in synchronous `main` before creating
     /// the runtime when the current program supplies the worker. When the app
-    /// registers native functions, classes or extensions, use
+    /// registers native functions, classes, transforms or extensions, use
     /// `ripht::worker::dispatch_with(&app)`.
     pub async fn start(mut self) -> Result<RunningServer> {
         require_linked_parent()?;
@@ -537,7 +537,7 @@ fn roll_in_background(control: &super::ServerControl) {
 fn require_linked_parent() -> Result<()> {
     if is_linked_worker() || is_child() {
         let message = "Call ripht::worker::dispatch_with(&app) (or dispatch() for an app \
-            without functions, classes or extensions) in main before starting Tokio.";
+            without functions, classes, transforms or extensions) in main before starting Tokio.";
         return Err(ServeError::without_source(ServeErrorKind::WorkerNotReady, message).into());
     }
     require_parent()
@@ -756,12 +756,13 @@ struct LinkedWorkerInit {
     php_ini: Vec<PhpIniEntry>,
 }
 
-/// The engine configuration a linked worker starts with.
+/// The engine configuration a linked worker of `app` starts with.
 fn linked_worker_config(
+    app: Option<&App>,
     settings: &super::WorkerSettings,
     php_ini: &[PhpIniEntry],
 ) -> ripht_php_sapi::SapiConfig {
-    super::worker_closing_entries(
+    let config = super::worker_closing_entries(
         php_ini::apply(
             super::serving_sapi_config()
                 .sapi_name("embed")
@@ -770,7 +771,11 @@ fn linked_worker_config(
             php_ini,
         ),
         settings,
-    )
+    );
+    match app {
+        Some(app) => app.with_transforms(config),
+        None => config,
+    }
 }
 
 impl LinkedWorkerInit {
@@ -888,8 +893,8 @@ pub fn dispatch() -> Result<bool> {
     dispatch_linked(None)
 }
 
-/// Dispatches a linked worker with the functions, classes and extensions
-/// registered on `app`.
+/// Dispatches a linked worker with the functions, classes, transforms and
+/// extensions registered on `app`.
 ///
 /// Call in synchronous `main` before creating any threads or a Tokio runtime.
 pub fn dispatch_with(app: &App) -> Result<bool> {
@@ -920,7 +925,12 @@ fn dispatch_linked(app: Option<&App>) -> Result<bool> {
             .map_err(ApplicationWorkerError::configure)?;
         let classes = crate::php_function::register_classes(&app.classes)
             .map_err(ApplicationWorkerError::configure)?;
-        crate::extension::floor::EngineProcess::enter_child(registered, functions, classes);
+        crate::extension::floor::EngineProcess::enter_child(
+            registered,
+            app.with_transforms(ripht_php_sapi::SapiConfig::new()),
+            functions,
+            classes,
+        );
     }
     if !is_linked_worker() {
         return Ok(false);
@@ -963,7 +973,7 @@ fn dispatch_linked(app: Option<&App>) -> Result<bool> {
     let worker = PhpWorker::new(move |mut init: LinkedWorkerInit| {
         let php_ini = std::mem::take(&mut init.php_ini);
         init.apply()?;
-        let config = linked_worker_config(&settings, &php_ini);
+        let config = linked_worker_config(app, &settings, &php_ini);
         #[cfg(feature = "native-functions")]
         crate::php_function::configure(functions, classes, Some(config))
             .map_err(ApplicationWorkerBootstrapError::TypedRegistration)?;
@@ -1006,7 +1016,11 @@ fn extension_worker(
     let worker = PhpWorker::new(move |mut init: LinkedWorkerInit| {
         let php_ini = std::mem::take(&mut init.php_ini);
         init.apply()?;
-        engine.start_with(linked_worker_config(&settings, &php_ini), typed, classes)?;
+        engine.start_with(
+            linked_worker_config(app, &settings, &php_ini),
+            typed,
+            classes,
+        )?;
         php_ini::check_known(&php_ini)?;
         Ok::<_, ApplicationWorkerBootstrapError>(WorkerEngine::new(linked_runtime()?))
     })
@@ -1044,7 +1058,7 @@ fn linked_start_error(error: ripht_host::ServeError) -> ServeError {
         return ServeError::with_source(
             ServeErrorKind::Host,
             format!(
-                "{error}. Register the same App::function, App::class, App::extensions and App::children in every process before run() or dispatch_with(&app)."
+                "{error}. Register the same App::function, App::class, App::extensions and App::children, and the same App::transform calls in the same order, in every process before run() or dispatch_with(&app)."
             ),
             error,
         );
@@ -1109,7 +1123,11 @@ fn linked_registration(
     } else {
         None
     };
-    #[cfg(not(feature = "native-functions"))]
+    #[cfg(feature = "transform")]
+    if let Some(app) = app {
+        parts.push(crate::transform::fingerprint(&app.transforms));
+    }
+    #[cfg(not(any(feature = "native-functions", feature = "transform")))]
     let _ = app;
     if let Some(registered) = registered {
         parts.push(crate::extension::fingerprint::worker_fingerprint(

@@ -155,12 +155,17 @@ impl App {
     /// PHP's configuration with `ini` and this application's transforms, or
     /// `None` when it has neither.
     fn engine_config(&self, ini: &[PhpIniEntry]) -> Option<SapiConfig> {
+        let configures = !ini.is_empty();
         #[cfg(feature = "transform")]
-        if !self.transforms.is_empty() {
-            let config = php_ini::apply(SapiConfig::new(), ini);
-            return Some(crate::transform::apply(config, &self.transforms));
-        }
-        (!ini.is_empty()).then(|| php_ini::apply(SapiConfig::new(), ini))
+        let configures = configures || !self.transforms.is_empty();
+        configures.then(|| self.with_transforms(php_ini::apply(SapiConfig::new(), ini)))
+    }
+
+    /// `config` with this application's transforms.
+    pub(crate) fn with_transforms(&self, config: SapiConfig) -> SapiConfig {
+        #[cfg(feature = "transform")]
+        let config = crate::transform::apply(config, &self.transforms);
+        config
     }
 
     /// Starts PHP with the tracer registered, together with `config` and this

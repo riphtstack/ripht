@@ -45,11 +45,13 @@ use std::time::Duration;
 
 use ripht_php_sapi::{CliRequest, Engine, SapiConfig};
 
+use super::Floor;
+#[cfg(feature = "serve")]
+use super::ProcessFacts;
 use super::children;
 use super::mac::{self, FingerprintSecret, FingerprintState};
 use super::process;
 use super::reactor::Reactor;
-use super::{Floor, ProcessFacts};
 use crate::extension::RegisteredExtensions;
 
 #[cfg(feature = "serve")]
@@ -457,17 +459,17 @@ impl InheritedIni {
         self.encoded_length() <= MAX_INI_LENGTH
     }
 
-    /// The engine configuration a child starts with.
+    /// `config` as a child starts with it.
     ///
     /// A child runs with a startup `max_execution_time` of `0` unless the host set
     /// one itself, in which case the host's value is the startup value. A CLI
     /// request still overrides it to `0` for its own run.
-    fn child_config(self) -> SapiConfig {
+    fn child_config(self, config: SapiConfig) -> SapiConfig {
         let sets_time_limit = self
             .entries
             .iter()
             .any(|(key, _)| key == "max_execution_time");
-        let mut config = SapiConfig::new()
+        let mut config = config
             .sapi_name("cli")
             .pretty_name(self.pretty_name)
             .server_software(self.server_software)
@@ -819,7 +821,7 @@ impl fmt::Display for ChildBootError {
 pub(crate) fn run_child(
     registered: RegisteredExtensions,
     floor: Option<Floor>,
-    facts: &ProcessFacts,
+    config: SapiConfig,
     functions: Vec<ripht_php_sapi::native::OwnedFunction>,
     classes: Vec<ripht_php_sapi::native::OwnedClass>,
 ) -> ! {
@@ -863,7 +865,7 @@ pub(crate) fn run_child(
             named.as_deref(),
             &registered,
             floor.as_ref(),
-            facts,
+            config,
             functions,
             classes,
             spare,
@@ -889,7 +891,7 @@ fn boot_child(
     named: Option<&std::ffi::OsStr>,
     registered: &RegisteredExtensions,
     floor: Option<&Floor>,
-    facts: &ProcessFacts,
+    config: SapiConfig,
     functions: Vec<ripht_php_sapi::native::OwnedFunction>,
     classes: Vec<ripht_php_sapi::native::OwnedClass>,
     spare: bool,
@@ -898,6 +900,7 @@ fn boot_child(
     let (socket, preamble) = platform::consume_preamble(socket)?;
     let floor =
         floor.ok_or_else(|| ChildBootError::Reactor("the set has no runtime floor".to_string()))?;
+    let facts = floor.facts();
 
     // Only the default engine entry supports nested children.
     floor.install(registered);
@@ -916,7 +919,7 @@ fn boot_child(
     // `auto_prepend_file` names a virtual file the host's compile hook (installed
     // at MINIT by the host's `main`, which a child re-runs) resolves.
     let _ = facts.fork.ini.set(preamble.ini.clone());
-    let config = preamble.ini.clone().child_config();
+    let config = preamble.ini.clone().child_config(config);
 
     process::configure_engine_with(config, registered, functions, classes)
         .map_err(|error| ChildBootError::Engine(error.to_string()))?;
@@ -1250,7 +1253,7 @@ mod tests {
 
         assert_eq!(received, ini);
 
-        let config = received.child_config();
+        let config = received.child_config(SapiConfig::new());
 
         assert_eq!(
             config.executable_location.as_deref(),
@@ -1262,7 +1265,12 @@ mod tests {
 
     #[test]
     fn an_unset_executable_location_stays_unset() {
-        assert_eq!(defaults().child_config().executable_location, None);
+        assert_eq!(
+            defaults()
+                .child_config(SapiConfig::new())
+                .executable_location,
+            None
+        );
     }
 
     fn host_ini() -> InheritedIni {
@@ -1289,7 +1297,7 @@ mod tests {
 
     #[test]
     fn a_child_config_keeps_every_host_entry_and_adds_no_time_limit() {
-        let config = host_ini().child_config();
+        let config = host_ini().child_config(SapiConfig::new());
 
         assert_eq!(config.sapi_name, "cli");
         assert!(config.ignore_php_ini);
@@ -1326,7 +1334,7 @@ mod tests {
             let config = read_preamble(&mut Cursor::new(frame))
                 .expect("valid")
                 .ini
-                .child_config();
+                .child_config(SapiConfig::new());
 
             assert_eq!(config.cli_functions, cli_functions);
             assert_eq!(
@@ -1339,7 +1347,7 @@ mod tests {
     #[test]
     fn a_host_time_limit_is_not_overridden() {
         let config = InheritedIni::of(&SapiConfig::new().ini_entry("max_execution_time", "7"))
-            .child_config();
+            .child_config(SapiConfig::new());
         let limits: Vec<_> = config
             .ini_entries
             .iter()

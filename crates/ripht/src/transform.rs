@@ -227,6 +227,9 @@ pub enum TransformError {
         /// Those of the app's transforms.
         app: Vec<String>,
     },
+    /// The selected host cannot run this application's transforms.
+    #[error("serve this app with a linked worker to run its transforms")]
+    LinkedWorkerRequired,
 }
 
 fn listed(transforms: &[String]) -> String {
@@ -282,6 +285,15 @@ pub(crate) fn identities(transforms: &[AppTransform]) -> Vec<String> {
     transforms.iter().map(AppTransform::to_string).collect()
 }
 
+/// What a linked worker and its server compare, empty without a transform.
+#[cfg(feature = "serve")]
+pub(crate) fn fingerprint(transforms: &[AppTransform]) -> String {
+    match transforms {
+        [] => String::new(),
+        transforms => format!("transforms:{}", identities(transforms).join(",")),
+    }
+}
+
 /// `config` with `transforms`, in their order.
 pub(crate) fn apply(config: SapiConfig, transforms: &[AppTransform]) -> SapiConfig {
     transforms
@@ -299,6 +311,10 @@ impl App {
     /// `send()`, `output()` and every served worker, and a process keeps the
     /// first set it starts PHP with: a request of an app with other transforms
     /// fails with [`TransformError::DifferentTransforms`].
+    ///
+    /// Workers run them from this program, not from a runtime bundle or an
+    /// application plan, which refuse the app with
+    /// [`TransformError::LinkedWorkerRequired`].
     #[must_use]
     pub fn transform(mut self, transform: impl Transform + 'static) -> Self {
         self.transforms.push(AppTransform(Arc::new(transform)));

@@ -265,6 +265,10 @@ impl App {
         if !self.functions.is_empty() || !self.classes.is_empty() {
             return Err(crate::PhpFunctionError::LinkedWorkerRequired.into());
         }
+        #[cfg(feature = "transform")]
+        if !self.transforms.is_empty() {
+            return Err(crate::TransformError::LinkedWorkerRequired.into());
+        }
         #[cfg(feature = "serve")]
         if self.needs_linked_extensions() {
             return Err(crate::serve::ServeError::extensions_need_linked_workers().into());
