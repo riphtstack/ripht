@@ -16,10 +16,29 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::ExecutionError;
 
+/// `path` as PHP can open it. PHP on Windows refuses a path with a `?`, so
+/// `\\?\C:\app` becomes `C:\app` and `\\?\UNC\server\share` becomes
+/// `\\server\share`; every other path stays as it is.
+#[doc(hidden)]
+pub fn php_path(path: &Path) -> Cow<'_, Path> {
+    #[cfg(windows)]
+    {
+        let path = dunce::simplified(path);
+        match path
+            .to_str()
+            .and_then(|path| path.strip_prefix(r"\\?\UNC\"))
+        {
+            Some(share) => Cow::Owned(format!(r"\\{share}").into()),
+            None => Cow::Borrowed(path),
+        }
+    }
+    #[cfg(not(windows))]
+    Cow::Borrowed(path)
+}
+
 /// `path` as the bytes PHP takes for a file name: the operating system's own
-/// bytes on Unix, which need not be UTF-8; elsewhere its UTF-8 spelling, with
-/// anything unrepresentable replaced and the `\\?\` forms PHP refuses spelled
-/// `C:\` and `\\server\share\`.
+/// bytes on Unix, which need not be UTF-8; elsewhere the UTF-8 spelling of
+/// [`php_path`], with anything unrepresentable replaced.
 pub(crate) fn path_bytes(path: &Path) -> Vec<u8> {
     #[cfg(unix)]
     {
@@ -31,11 +50,10 @@ pub(crate) fn path_bytes(path: &Path) -> Vec<u8> {
     }
     #[cfg(not(unix))]
     {
-        let path = dunce::simplified(path).to_string_lossy();
-        match path.strip_prefix(r"\\?\UNC\") {
-            Some(share) => format!(r"\\{share}").into_bytes(),
-            None => path.into_owned().into_bytes(),
-        }
+        php_path(path)
+            .to_string_lossy()
+            .into_owned()
+            .into_bytes()
     }
 }
 

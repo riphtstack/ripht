@@ -253,6 +253,9 @@ pub use sapi::{
     capture_process_title, native, validate_ini_directive,
 };
 
+#[doc(hidden)]
+pub use sapi::php_path;
+
 pub use execution::{
     AbortReason, ExecutionContext, ExecutionControl, ExecutionHooks,
     ExecutionMessage, ExecutionOptions, ExecutionReport, ExecutionResult,

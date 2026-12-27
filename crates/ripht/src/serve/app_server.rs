@@ -1082,7 +1082,7 @@ fn linked_worker_config(
 
 impl LinkedWorkerInit {
     fn apply(self) -> std::result::Result<(), ApplicationWorkerBootstrapError> {
-        std::env::set_current_dir(&self.root)?;
+        std::env::set_current_dir(ripht_php_sapi::php_path(&self.root))?;
         let Some(environment) = self.environment else {
             return Ok(());
         };

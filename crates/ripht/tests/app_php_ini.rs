@@ -116,7 +116,11 @@ fn scenario(name: &str) -> Result<String, Box<dyn Error>> {
         "unknown" => body(&app.php_ini("memory_limt", "1G")),
         "php-already-started" => {
             ripht::Engine::start()?;
-            body(&app.load_config()?)
+            let app = app.load_config()?;
+            let first = body(&app).unwrap_err().to_string();
+            let second = body(&app).unwrap_err().to_string();
+            assert_eq!(first, second);
+            Err(first.into())
         }
         "conflict" => {
             let first = app.load_config()?;

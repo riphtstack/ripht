@@ -39,6 +39,8 @@ pub use executor::{ExecutionError, Executor};
 pub use process_title::capture_process_title;
 pub use response::{BufferedResponseSink, StreamingResponseSink};
 pub(crate) use server_context::RequestCStrings;
+#[doc(hidden)]
+pub use server_vars::php_path;
 pub(crate) use server_vars::{ServerVars, ServerVarsCString, path_bytes};
 
 use crate::execution::{

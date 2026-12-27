@@ -380,6 +380,7 @@ fn an_application_on_a_network_share_is_served() {
     // `\\localhost\C$` is drive C as a share, open to administrators only.
     let share = PathBuf::from(format!(r"\\localhost\{}", app.replacen(':', "$", 1)));
     if !share.is_dir() {
+        eprintln!("skipped: {} needs an administrator", share.display());
         return;
     }
     release.setup();

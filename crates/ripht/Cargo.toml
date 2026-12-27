@@ -18,7 +18,7 @@ default = ["app", "ast", "env", "run", "runtime"]
 app = ["env"]
 ast = ["dep:ripht-php-ast"]
 env = ["dep:ripht-app"]
-run = ["dep:ripht-php-sapi", "dep:libc", "dep:dunce"]
+run = ["dep:ripht-php-sapi", "dep:libc"]
 runtime = ["dep:ripht-runtime-manifest"]
 build = ["runtime", "dep:ripht-build"]
 process = ["dep:ripht-host"]
@@ -28,7 +28,7 @@ extension = []
 serve = ["app", "run", "runtime", "process", "runtime-bundle", "extension", "ripht-host/http", "dep:axum", "dep:tokio", "tokio/rt-multi-thread", "tokio/signal", "tokio/macros", "dep:ripht-php-worker", "dep:serde", "dep:tracing", "dep:windows-sys"]
 runtime-bundle = ["runtime", "dep:ripht-build", "dep:ripht-host", "ripht-host/runtime-bundle"]
 build-contract = ["runtime"]
-native-functions = ["run", "extension", "process", "ripht-php-sapi/serde", "dep:getrandom", "dep:hex", "dep:hmac", "dep:libc", "dep:nix", "dep:polling", "dep:rustix", "dep:sha2", "dep:socket2", "dep:tokio", "dep:windows-sys", "dep:dunce"]
+native-functions = ["run", "extension", "process", "ripht-php-sapi/serde", "dep:getrandom", "dep:hex", "dep:hmac", "dep:libc", "dep:nix", "dep:polling", "dep:rustix", "dep:sha2", "dep:socket2", "dep:tokio", "dep:windows-sys"]
 transform = ["app", "run", "dep:mago-text-edit"]
 private-process-events = ["process"]
 full = ["app", "ast", "env", "extension", "serve", "runtime-bundle", "build", "build-contract", "native-functions", "terminal", "transform", "watch"]
@@ -65,9 +65,8 @@ nix = { workspace = true, optional = true, features = ["net", "socket"] }
 rustix = { workspace = true, optional = true }
 
 # The PHP-runtime floor's socket, standard-stream, process, and process-memory calls on
-# Windows. `dunce` turns a verbatim fork-boot path or runtime root into one PHP can open.
+# Windows.
 [target.'cfg(windows)'.dependencies]
-dunce = { workspace = true, optional = true }
 socket2 = { workspace = true, optional = true }
 windows-sys = { workspace = true, optional = true, features = [
     "Win32_Foundation",

@@ -544,11 +544,9 @@ impl ForkBoot {
             if file.as_os_str().is_empty() || file.as_os_str().as_encoded_bytes().contains(&0) {
                 return Err(invalid("empty path or embedded NUL"));
             }
-            *file = std::path::absolute(root.join(&*file)).map_err(|e| invalid(&e.to_string()))?;
-            #[cfg(windows)]
-            {
-                *file = dunce::simplified(file.as_path()).to_path_buf();
-            }
+            let absolute =
+                std::path::absolute(root.join(&*file)).map_err(|e| invalid(&e.to_string()))?;
+            *file = ripht_php_sapi::php_path(&absolute).into_owned();
             if linked && !file.is_file() {
                 return Err(invalid(&format!("{} is not a file", file.display())));
             }
@@ -726,6 +724,22 @@ pub(crate) fn ignore_sigpipe() {
     // no Rust memory, and SIG_IGN installs no handler that could run Rust code.
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use std::path::Path;
+
+    use super::ForkBoot;
+
+    #[test]
+    fn a_child_loads_its_files_from_a_network_share() {
+        let boot = ForkBoot::autoload("Task.php")
+            .resolve(Path::new(r"\\?\UNC\files\app"), false)
+            .unwrap();
+
+        assert_eq!(boot.autoload, Path::new(r"\\files\app\Task.php"));
     }
 }
 

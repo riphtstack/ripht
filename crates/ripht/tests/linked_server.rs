@@ -62,14 +62,18 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         echo implode(':', [getmypid(), $reported, $_ENV['APP_ENV'] ?? '',
             $_SERVER['APP_ENV'] ?? '', getenv('CALLER_ONLY') === false ? 'missing' : 'present',
-            basename(getcwd())]);"#,
+            file_exists('composer.json') ? getcwd() : 'composer.json not found in ' . getcwd()]);"#,
     )?;
 
-    let expected = if cfg!(feature = "native-functions") {
-        ":PRODUCTION x2:production:production:missing:app"
+    let reported = if cfg!(feature = "native-functions") {
+        "PRODUCTION x2"
     } else {
-        ":production:production:production:missing:app"
+        "production"
     };
+    let directory = root.canonicalize()?;
+    let directory = directory.to_str().unwrap().trim_start_matches(r"\\?\");
+    let expected = format!(":{reported}:production:production:missing:{directory}");
+    let expected = expected.as_str();
     // A Windows server drains on a console event instead, which
     // `app_server_windows` covers.
     #[cfg(unix)]
@@ -132,7 +136,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let address = unused_address()?;
     let mut child = spawn(project.path(), address, "async")?;
     let healthy = response(address, &mut child.0)?;
-    assert!(healthy.ends_with(expected));
+    assert!(healthy.ends_with(expected), "{healthy}");
     for (case, status, displayed) in [
         ("1", 500, false),
         ("display", 500, true),
@@ -184,7 +188,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let address = unused_address()?;
     let mut child = spawn(project.path(), address, "send first")?;
-    assert!(response(address, &mut child.0)?.ends_with(":app"));
+    assert!(response(address, &mut child.0)?.ends_with(directory));
     stop(&mut child.0)?;
 
     let output = command(project.path(), unused_address()?, "worker")

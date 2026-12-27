@@ -549,8 +549,9 @@ pub(crate) fn configure(
     }
 
     // The engine may already be configured through its advanced API. Reserve
-    // the single registration attempt before allocating its retained metadata.
-    *installed = Some(Registration::Unavailable);
+    // the single registration attempt before allocating its retained metadata;
+    // with nothing to register, each attempt gets PHP's own error.
+    *installed = (!natives).then_some(Registration::Unavailable);
     let owned = functions
         .iter()
         .map(PhpFunction::register)

@@ -2083,7 +2083,6 @@ name = "ripht"
 version = "0.4.0-beta.10"
 dependencies = [
  "axum",
- "dunce",
  "getrandom 0.4.3",
  "h2",
  "hex",

@@ -1261,10 +1261,8 @@ fn executable_root() -> Option<PathBuf> {
 /// machine's prefix. A canonical Windows root loses its `\\?\` prefix, which
 /// PHP cannot open.
 pub(crate) fn extension_dir(root: &Path) -> Result<String, CommandConfigError> {
-    #[cfg(windows)]
-    let root = dunce::simplified(root);
-
-    root.join("lib")
+    ripht_php_sapi::php_path(root)
+        .join("lib")
         .join("php")
         .join("extensions")
         .into_os_string()
@@ -1465,10 +1463,14 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn the_extension_dir_is_lib_php_extensions_under_a_plain_windows_root() {
-        for root in [r"C:\ripht", r"\\?\C:\ripht"] {
+        for (root, expected) in [
+            (r"C:\ripht", r"C:\ripht\lib\php\extensions"),
+            (r"\\?\C:\ripht", r"C:\ripht\lib\php\extensions"),
+            (r"\\?\UNC\files\ripht", r"\\files\ripht\lib\php\extensions"),
+        ] {
             assert_eq!(
                 extension_dir(Path::new(root)),
-                Ok(r"C:\ripht\lib\php\extensions".to_string()),
+                Ok(expected.to_string()),
                 "{root}"
             );
         }
