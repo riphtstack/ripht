@@ -65,6 +65,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     for (name, needles) in [
         ("unknown", &["memory_limt", "App::php_ini"][..]),
+        ("php-already-started", &["error: PHP initialization"]),
         ("linked-unknown", &["memory_limt", "App::php_ini"]),
         (
             "linked-with-other-ini-after-send",
@@ -113,6 +114,10 @@ fn scenario(name: &str) -> Result<String, Box<dyn Error>> {
         "in-process" | "phprc" => Ok(body(&app.load_config()?)?),
         "rust-override" => body(&app.php_ini("memory_limit", "96M").load_config()?),
         "unknown" => body(&app.php_ini("memory_limt", "1G")),
+        "php-already-started" => {
+            ripht::Engine::start()?;
+            body(&app.load_config()?)
+        }
         "conflict" => {
             let first = app.load_config()?;
             let served = body(&first)?;

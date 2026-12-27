@@ -23,6 +23,9 @@
 - When a request sent before serving started PHP with other INI entries than
   the server's, the worker reports the first one that differs. It used to serve
   with the request's.
+- An app without Rust functions or classes gets PHP's own error when PHP was
+  already configured or started. It used to say that the application functions
+  could not be registered.
 
 ## [0.4.0-beta.10] - 2026-12-26
 

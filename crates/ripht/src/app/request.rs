@@ -91,11 +91,18 @@ fn configure_php(
     config: Option<SapiConfig>,
 ) -> crate::Result<()> {
     #[cfg(feature = "native-functions")]
-    crate::php_function::configure(
-        app.map_or(&[], |app| &app.functions),
-        app.map_or(&[], |app| &app.classes),
-        config,
-    )?;
+    {
+        let functions = app.map_or(&[][..], |app| &app.functions);
+        let classes = app.map_or(&[][..], |app| &app.classes);
+        match crate::php_function::configure(functions, classes, config) {
+            Err(crate::PhpFunctionError::Engine(error))
+                if functions.is_empty() && classes.is_empty() =>
+            {
+                return Err(error.into());
+            }
+            configured => configured?,
+        }
+    }
     #[cfg(not(feature = "native-functions"))]
     if let Some(config) = config {
         Engine::configure(config)?;
