@@ -7,6 +7,7 @@ use std::error::Error;
 use std::path::Path;
 use std::process::Command;
 
+use ripht::execution::TraceError;
 use ripht::{App, Edit, Rejection, SourceFile, Transform};
 
 const SCENARIO: &str = "--transform-scenario";
@@ -67,7 +68,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         ),
         ("refused-later", REFUSED_LATER),
         ("added-later", ADDED_LATER),
-        ("php-already-started", "refused"),
+        ("php-already-started", ALREADY_STARTED),
     ];
     if cfg!(feature = "native-functions") {
         scenarios.push(("beside-functions-and-tracing", "hello Ana, traced"));
@@ -85,6 +86,9 @@ const REFUSED_LATER: &str = "hello from line 2, hello vendor; PHP in this proces
 const ADDED_LATER: &str = "ORIGINAL from line 2, ORIGINAL vendor; PHP in this process compiles \
      files with no transforms, and this app has the transform greet@1; run apps with different \
      transforms in separate processes";
+
+const ALREADY_STARTED: &str = "PHP started before this app's transforms could apply; send the \
+     app's first request, or serve it, before anything else in the process configures or starts PHP";
 
 fn run(project: &Path, name: &str) -> Result<String, Box<dyn Error>> {
     let output = Command::new(std::env::current_exe()?)
@@ -124,10 +128,15 @@ fn scenario(name: &str) -> Result<String, Box<dyn Error>> {
         "php-already-started" => {
             ripht::Engine::start()?;
             let trace = ripht::execution::TracePatterns::new().include("strlen");
+            let traced = app.clone().trace(trace);
 
-            assert!(app.clone().trace(trace).get("/").send().is_err());
-            assert!(app.transform(HELLO).get("/").send().is_err());
-            Ok("refused".to_owned())
+            assert!(matches!(
+                traced.get("/").send(),
+                Err(ripht::Error::Trace(TraceError::NotRegistered))
+            ));
+            let refused = refusal(&app.transform(HELLO))?;
+            assert_eq!(refusal(&traced.transform(HELLO))?, refused);
+            Ok(refused)
         }
         #[cfg(feature = "native-functions")]
         "beside-functions-and-tracing" => {

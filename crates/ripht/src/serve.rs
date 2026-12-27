@@ -1990,8 +1990,7 @@ enum ApplicationWorkerBootstrapError {
     WorkerEnvironment(crate::process_env::OtherThreads),
     RuntimeIdentity(ripht_php_worker::WorkerRuntimeIdentityError),
     Configure(ripht_php_sapi::SapiError),
-    #[cfg(feature = "native-functions")]
-    TypedRegistration(crate::PhpFunctionError),
+    App(crate::Error),
     EngineStartup(ripht_php_sapi::SapiError),
     EngineConfig(crate::command::CommandConfigError),
     PhpIni(crate::app::AppRequestError),
@@ -2016,8 +2015,7 @@ impl fmt::Display for ApplicationWorkerBootstrapError {
                 write!(formatter, "validating runtime identity: {error}")
             }
             Self::Configure(error) => write!(formatter, "configuring the PHP engine: {error}"),
-            #[cfg(feature = "native-functions")]
-            Self::TypedRegistration(error) => error.fmt(formatter),
+            Self::App(error) => error.fmt(formatter),
             Self::EngineStartup(error) => write!(formatter, "starting the PHP engine: {error}"),
             Self::EngineConfig(error) => write!(formatter, "configuring the PHP engine: {error}"),
             Self::PhpIni(error) => error.fmt(formatter),
@@ -2042,8 +2040,7 @@ impl Error for ApplicationWorkerBootstrapError {
             Self::WorkerEnvironment(error) => Some(error),
             Self::RuntimeIdentity(error) => Some(error),
             Self::Configure(error) => Some(error),
-            #[cfg(feature = "native-functions")]
-            Self::TypedRegistration(error) => Some(error),
+            Self::App(error) => Some(error),
             Self::EngineStartup(error) => Some(error),
             Self::EngineConfig(error) => Some(error),
             Self::PhpIni(error) => Some(error),

@@ -11,7 +11,7 @@ use std::process::Command;
 
 use ripht::advanced::extension::{ForkBoot, RuntimeFloorExtension};
 use ripht::extension::{ExtensionError, ExtensionSet, RegisteredExtensions};
-use ripht::{App, Edit, PhpBuild, Rejection, SourceFile, Transform};
+use ripht::{App, Edit, PhpBuild, PhpFunction, PhpFunctionError, Rejection, SourceFile, Transform};
 
 mod support;
 
@@ -65,6 +65,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut scenarios = vec![
         ("linked", served),
         ("extension", served),
+        ("send-then-serve", served),
+        ("send-then-serve-with-a-function", served),
+        ("send-then-transform", ADDED_AFTER_SEND),
+        ("send-then-transform-with-a-function", ADDED_AFTER_SEND),
         ("mismatch", MISMATCH),
         ("bundled", LINKED_ONLY),
         ("plan", LINKED_ONLY),
@@ -81,6 +85,9 @@ fn main() -> Result<(), Box<dyn Error>> {
 }
 
 const LINKED_ONLY: &str = "serve this app with a linked worker to run its transforms";
+const ADDED_AFTER_SEND: &str = "PHP host runtime failed: PHP worker failed to start: PHP in this \
+     process compiles files with no transforms, and this app has the transform greet@1; run apps \
+     with different transforms in separate processes";
 const MISMATCH: &str = "PHP host runtime failed: worker extension mismatch: expected \
      \"transforms:greet@1\", reported \"transforms:greet@2\". Register the same App::function, \
      App::class, App::extensions and App::children, and the same App::transform calls in the same \
@@ -107,6 +114,12 @@ fn scenario(name: &str) -> Result<String, Box<dyn Error>> {
             app()?.transform(Greet { version: 1 }).extensions(floor),
             "/",
         ),
+        "send-then-serve" => send_then_serve(app()?.transform(Greet { version: 1 })),
+        "send-then-serve-with-a-function" => {
+            send_then_serve(app()?.function(visitor()?)?.transform(Greet { version: 1 }))
+        }
+        "send-then-transform" => send_then_transform(app()?),
+        "send-then-transform-with-a-function" => send_then_transform(app()?.function(visitor()?)?),
         "children" => serve(app_with_children()?, "/child"),
         "mismatch" => {
             let version = match ripht::advanced::serve::is_worker_process() {
@@ -134,6 +147,23 @@ fn scenario(name: &str) -> Result<String, Box<dyn Error>> {
         }
         _ => Err(format!("unknown scenario {name}").into()),
     }
+}
+
+/// The request runs in the worker too, which executes the same `main`.
+fn send_then_serve(app: App) -> Result<String, Box<dyn Error>> {
+    let sent = app.get("/").send()?.text();
+    let served = serve(app, "/")?;
+    assert_eq!(sent, served);
+    Ok(served)
+}
+
+fn send_then_transform(app: App) -> Result<String, Box<dyn Error>> {
+    let _ = app.get("/").send()?;
+    refusal(serve(app.transform(Greet { version: 1 }), "/"))
+}
+
+fn visitor() -> Result<PhpFunction, PhpFunctionError> {
+    PhpFunction::new("visitor", [], || "Ana".to_owned())
 }
 
 fn refusal(outcome: Result<String, Box<dyn Error>>) -> Result<String, Box<dyn Error>> {
@@ -171,8 +201,14 @@ fn serve(app: App, path: &str) -> Result<String, Box<dyn Error>> {
 }
 
 fn serve_with(app: App, build: Option<PhpBuild>, path: &str) -> Result<String, Box<dyn Error>> {
-    if ripht::worker::dispatch_with(&app)? {
-        std::process::exit(0);
+    // A worker reports on stderr: its stdout is the application's output.
+    match ripht::worker::dispatch_with(&app) {
+        Ok(true) => std::process::exit(0),
+        Ok(false) => {}
+        Err(error) => {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
     }
     tokio::runtime::Builder::new_current_thread()
         .enable_all()

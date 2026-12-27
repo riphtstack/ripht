@@ -7,6 +7,8 @@ use std::sync::{Mutex, PoisonError};
 
 use crate::Engine;
 use crate::advanced::execution::SapiConfig;
+#[cfg(feature = "transform")]
+use crate::advanced::execution::SapiError;
 use crate::app::App;
 use crate::app::php_ini::{self, PhpIniEntry};
 use crate::execution::{
@@ -14,8 +16,8 @@ use crate::execution::{
 };
 use crate::run;
 
-/// The process has one PHP engine; this mirrors what it was configured with at
-/// an app's first request, which every later one needs.
+/// The process has one PHP engine; this mirrors what an app's first request or
+/// a linked worker configured it with, which every later request needs.
 static ENGINE_SETUP: Mutex<Option<EngineSetup>> = Mutex::new(None);
 
 struct EngineSetup {
@@ -25,6 +27,29 @@ struct EngineSetup {
 }
 
 impl EngineSetup {
+    fn of(
+        #[cfg_attr(not(feature = "transform"), allow(unused_variables))] app: Option<&App>,
+        ini: Vec<PhpIniEntry>,
+    ) -> Self {
+        Self {
+            ini,
+            #[cfg(feature = "transform")]
+            transforms: app.map_or_else(Vec::new, |app| {
+                crate::transform::identities(&app.transforms)
+            }),
+        }
+    }
+
+    /// `error` from configuring PHP with this setup, which names its transforms
+    /// when they are what PHP starts without.
+    fn unapplied(&self, error: crate::Error) -> crate::Error {
+        #[cfg(feature = "transform")]
+        if !self.transforms.is_empty() && already_configured(&error) {
+            return crate::TransformError::PhpAlreadyStarted.into();
+        }
+        error
+    }
+
     fn ensure_same(&self, engine: &Self) -> crate::Result<()> {
         if let Some(directive) = php_ini::first_difference(&self.ini, &engine.ini) {
             return Err(AppRequestError::PhpIniConflict {
@@ -42,6 +67,63 @@ impl EngineSetup {
         }
         Ok(())
     }
+}
+
+#[cfg(feature = "transform")]
+fn already_configured(error: &crate::Error) -> bool {
+    let error = match error {
+        crate::Error::Initialization(error) => error,
+        #[cfg(feature = "native-functions")]
+        crate::Error::Native(crate::PhpFunctionError::Engine(error)) => error,
+        _ => return false,
+    };
+    matches!(
+        error,
+        SapiError::AlreadyConfigured | SapiError::AlreadyInitialized
+    )
+}
+
+/// Configures PHP with `config` and the Rust functions and classes of `app`.
+/// Without a `config`, PHP keeps the one it has and must have the same
+/// functions and classes.
+fn configure_php(
+    #[cfg_attr(not(feature = "native-functions"), allow(unused_variables))] app: Option<&App>,
+    config: Option<SapiConfig>,
+) -> crate::Result<()> {
+    #[cfg(feature = "native-functions")]
+    crate::php_function::configure(
+        app.map_or(&[], |app| &app.functions),
+        app.map_or(&[], |app| &app.classes),
+        config,
+    )?;
+    #[cfg(not(feature = "native-functions"))]
+    if let Some(config) = config {
+        Engine::configure(config)?;
+    }
+    Ok(())
+}
+
+/// Configures the PHP of a linked worker that serves `app`. When a request in
+/// this process already configured PHP, the worker serves with that PHP, which
+/// needs the same INI entries and transforms.
+#[cfg(feature = "serve")]
+pub(crate) fn configure_linked_worker(
+    app: Option<&App>,
+    ini: &[PhpIniEntry],
+    config: SapiConfig,
+) -> crate::Result<()> {
+    let setup = EngineSetup::of(app, ini.to_vec());
+    let mut applied = ENGINE_SETUP.lock().unwrap_or_else(PoisonError::into_inner);
+    let config = match applied.as_ref() {
+        None => Some(config),
+        Some(applied) => {
+            setup.ensure_same(applied)?;
+            None
+        }
+    };
+    configure_php(app, config).map_err(|error| setup.unapplied(error))?;
+    *applied = Some(setup);
+    Ok(())
 }
 
 impl App {
@@ -155,11 +237,10 @@ impl App {
     /// a later one, requires the INI entries and transforms PHP was configured
     /// with.
     fn configure_engine(&self) -> crate::Result<()> {
-        let setup = EngineSetup {
-            ini: php_ini::entries(self.config.as_ref(), &self.php_ini),
-            #[cfg(feature = "transform")]
-            transforms: crate::transform::identities(&self.transforms),
-        };
+        let setup = EngineSetup::of(
+            Some(self),
+            php_ini::entries(self.config.as_ref(), &self.php_ini),
+        );
         let mut applied = ENGINE_SETUP.lock().unwrap_or_else(PoisonError::into_inner);
         let config = match applied.as_ref() {
             None => self.engine_config(&setup.ini),
@@ -169,16 +250,10 @@ impl App {
             }
         };
         match &self.trace {
-            Some(_) => self.start_tracing(config)?,
-            #[cfg(feature = "native-functions")]
-            None => crate::php_function::configure(&self.functions, &self.classes, config)?,
-            #[cfg(not(feature = "native-functions"))]
-            None => {
-                if let Some(config) = config {
-                    Engine::configure(config)?;
-                }
-            }
+            Some(_) => self.start_tracing(applied.is_none(), config),
+            None => configure_php(Some(self), config),
         }
+        .map_err(|error| setup.unapplied(error))?;
         let ini = &applied.insert(setup).ini;
         if !ini.is_empty() {
             Engine::start()?;
@@ -204,8 +279,13 @@ impl App {
     }
 
     /// Starts PHP with the tracer registered, together with `config` and this
-    /// application's Rust functions and classes when it has any.
-    fn start_tracing(&self, config: Option<SapiConfig>) -> crate::Result<()> {
+    /// application's Rust functions and classes when it has any. After the
+    /// process's first app request PHP has its functions and classes already.
+    fn start_tracing(
+        &self,
+        #[cfg_attr(not(feature = "native-functions"), allow(unused_variables))] first_request: bool,
+        config: Option<SapiConfig>,
+    ) -> crate::Result<()> {
         let required = config.is_some();
         let tracing = config.unwrap_or_default().function_tracing(true);
         #[cfg(feature = "native-functions")]
@@ -213,7 +293,7 @@ impl App {
             crate::php_function::configure(&[], &[], None)?;
             Some(tracing)
         } else {
-            crate::php_function::configure(&self.functions, &self.classes, Some(tracing))?;
+            configure_php(Some(self), first_request.then_some(tracing))?;
             None
         };
         #[cfg(not(feature = "native-functions"))]

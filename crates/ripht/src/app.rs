@@ -47,6 +47,8 @@ pub(crate) mod php_ini;
 #[cfg(feature = "run")]
 mod request;
 
+#[cfg(feature = "serve")]
+pub(crate) use request::configure_linked_worker;
 #[cfg(feature = "run")]
 pub use request::{AppCommand, AppRequestError, AppWebRequest};
 

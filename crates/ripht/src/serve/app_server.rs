@@ -24,8 +24,6 @@ use super::{
     project_resolver_config, take_worker_markers,
 };
 
-#[cfg(not(feature = "native-functions"))]
-use super::configure_worker_engine;
 use super::stop_signals::{RollSignal, StopSignals};
 
 const LINKED_WORKER_ENV: &str = "RIPHT_LINKED_WORKER";
@@ -1297,20 +1295,12 @@ fn dispatch_linked(app: Option<&App>) -> Result<bool> {
         ))
         .into());
     }
-    #[cfg(feature = "native-functions")]
-    let functions = app.map_or(&[][..], |app| &app.functions);
-    #[cfg(feature = "native-functions")]
-    let classes = app.map_or(&[][..], |app| &app.classes);
     let worker = PhpWorker::new(move |mut init: LinkedWorkerInit| {
         let php_ini = std::mem::take(&mut init.php_ini);
         init.apply()?;
         let config = linked_worker_config(app, &settings, &php_ini);
-        #[cfg(feature = "native-functions")]
-        crate::php_function::configure(functions, classes, Some(config))
-            .map_err(ApplicationWorkerBootstrapError::TypedRegistration)?;
-        #[cfg(not(feature = "native-functions"))]
-        configure_worker_engine(config, &Default::default())
-            .map_err(ApplicationWorkerBootstrapError::Configure)?;
+        crate::app::configure_linked_worker(app, &php_ini, config)
+            .map_err(ApplicationWorkerBootstrapError::App)?;
         ripht_php_sapi::Engine::start()?;
         php_ini::check_known(&php_ini)?;
         Ok::<_, ApplicationWorkerBootstrapError>(WorkerEngine::new(linked_runtime()?))

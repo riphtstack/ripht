@@ -182,6 +182,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
     }
 
+    let address = unused_address()?;
+    let mut child = spawn(project.path(), address, "send first")?;
+    assert!(response(address, &mut child.0)?.ends_with(":app"));
+    stop(&mut child.0)?;
+
     let output = command(project.path(), unused_address()?, "worker")
         .env(ripht_php_worker::WORKER_ENV, ripht_php_worker::WORKER_TOKEN)
         .output()?;
@@ -263,6 +268,10 @@ fn child_main(args: &[String]) -> Result<(), Box<dyn Error>> {
         )?)?
         .class(visits)?
     };
+    if args[4] == "send first" {
+        // It runs in the worker too, which executes the same `main`.
+        assert_eq!(app.get("/").send()?.status(), 200);
+    }
     if serves_async {
         #[cfg(feature = "native-functions")]
         let dispatched = ripht::worker::dispatch_with(&app)?;

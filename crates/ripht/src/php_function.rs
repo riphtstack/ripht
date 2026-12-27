@@ -535,9 +535,9 @@ pub(crate) fn configure(
             && same_set(previous_classes, classes, NativeClass::same)
         {
             return match worker_config {
-                // The empty set was kept without configuring PHP.
-                Some(config) if natives => Ok(ripht_php_sapi::Engine::configure(config)?),
-                _ => Ok(()),
+                // PHP takes it only if the empty set was kept without configuring PHP.
+                Some(config) => Ok(ripht_php_sapi::Engine::configure(config)?),
+                None => Ok(()),
             };
         }
         return Err(PhpFunctionError::DifferentRegistration);

@@ -227,6 +227,12 @@ pub enum TransformError {
         /// Those of the app's transforms.
         app: Vec<String>,
     },
+    /// PHP in this process was configured or started before the app's transforms
+    /// could apply to it.
+    #[error(
+        "PHP started before this app's transforms could apply; send the app's first request, or serve it, before anything else in the process configures or starts PHP"
+    )]
+    PhpAlreadyStarted,
     /// The selected host cannot run this application's transforms.
     #[error("serve this app with a linked worker to run its transforms")]
     LinkedWorkerRequired,
