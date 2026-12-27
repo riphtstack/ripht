@@ -71,8 +71,10 @@ pub trait Transform: Send + Sync {
     /// compiled under another name or key apart. Under the same one, PHP goes on
     /// running the old output.
     ///
-    /// Requests, workers and PHP children compare names and keys too, and refuse
-    /// to run with others than the app or server they belong to.
+    /// A server compares names and keys too, and refuses a worker or a PHP child
+    /// with others than its own. Hash settings longer than a few hundred bytes:
+    /// a worker reports all names and keys in 4,096 bytes, and a PHP child
+    /// receives them with the INI entries in 2,048.
     fn cache_key(&self) -> String;
 
     /// Returns the edits to make before PHP compiles `file`, none to leave it

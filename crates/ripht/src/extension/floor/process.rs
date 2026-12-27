@@ -170,10 +170,16 @@ impl EngineProcess {
     ///
     /// Returns [`EngineProcessError::ForkBootAlreadySet`] if already set,
     /// [`EngineProcessError::ForkIniBound`] if the recorded PHP INI config
-    /// exceeds 2,048 bytes, or [`EngineProcessError::AutoloadPath`] if any
-    /// path, entry name, or pool limit in `boot` is invalid.
+    /// exceeds 2,048 bytes, [`EngineProcessError::ForkCompileTransforms`] if
+    /// PHP started with compile transforms, or
+    /// [`EngineProcessError::AutoloadPath`] if any path, entry name, or pool
+    /// limit in `boot` is invalid.
     pub fn fork_boot(&self, boot: ForkBoot) -> Result<(), EngineProcessError> {
         let boot = boot.resolve(Path::new("."), false)?;
+
+        if fork::recorded_compile_transforms(&self.facts.fork) {
+            return Err(EngineProcessError::ForkCompileTransforms);
+        }
 
         if !fork::recorded_ini_fits(&self.facts.fork) {
             return Err(EngineProcessError::ForkIniBound);
@@ -214,14 +220,21 @@ impl EngineProcess {
     /// # Errors
     ///
     /// Returns [`EngineProcessError::ForkIniBound`] if a fork boot is set and
-    /// `config`'s inherited INI data exceeds 2,048 bytes, or
-    /// [`EngineProcessError::Engine`] if PHP configuration or startup fails.
+    /// `config`'s inherited INI data exceeds 2,048 bytes,
+    /// [`EngineProcessError::ForkCompileTransforms`] if a fork boot is set and
+    /// `config` has compile transforms, or [`EngineProcessError::Engine`] if
+    /// PHP configuration or startup fails.
     pub fn start(&self, config: SapiConfig) -> Result<(), EngineProcessError> {
+        if fork::boot_is_set(&self.facts.fork) && config.compile_transform_identity().is_some() {
+            return Err(EngineProcessError::ForkCompileTransforms);
+        }
+
         self.start_with(config, Vec::new(), Vec::new())
     }
 
     /// [`start`](Self::start), with `owned` and `classes` registered beside the
-    /// set's native functions in the same configuration call.
+    /// set's native functions in the same configuration call. The children of a
+    /// linked worker register the compile transforms in `config` themselves.
     pub(crate) fn start_with(
         &self,
         config: SapiConfig,
@@ -597,9 +610,13 @@ pub enum EngineProcessError {
     AlreadyEntered,
     /// [`EngineProcess::fork_boot`] was already called in this process.
     ForkBootAlreadySet,
-    /// Inherited PHP INI entries and identity strings encode to more than 2,048
-    /// bytes, exceeding the child preamble limit.
+    /// Inherited PHP INI entries, identity strings, and the names and cache keys
+    /// of compile transforms encode to more than 2,048 bytes, exceeding the
+    /// child preamble limit.
     ForkIniBound,
+    /// The PHP children of a fork boot would compile their files without this
+    /// process's compile transforms.
+    ForkCompileTransforms,
     /// One of the [`ForkBoot`] paths, entry names, or concurrency settings is invalid.
     AutoloadPath(String),
     /// Installing the HMAC fingerprint secret failed.
@@ -625,7 +642,10 @@ impl fmt::Display for EngineProcessError {
             Self::AlreadyEntered => formatter.write_str("the engine process was already entered"),
             Self::ForkBootAlreadySet => formatter.write_str("a fork boot is already set"),
             Self::ForkIniBound => formatter.write_str(
-                "fork_ini_bound: the INI entries and identity strings exceed 2048 bytes",
+                "fork_ini_bound: the INI entries, identity strings and compile transforms exceed 2048 bytes",
+            ),
+            Self::ForkCompileTransforms => formatter.write_str(
+                "a fork boot and compile transforms cannot be combined: the PHP children would compile without the transforms",
             ),
             Self::AutoloadPath(reason) => write!(formatter, "fork boot: {reason}"),
             Self::Secret(error) => write!(formatter, "fingerprint secret: {error}"),

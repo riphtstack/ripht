@@ -17,7 +17,7 @@
 //! TCP socket on Windows. Children inherit only stdin (`null`), stdout, stderr,
 //! and their single control socket (`fork/unix.rs`, `fork/windows.rs`).
 //!
-//! The binary preamble (`[u32-BE len]["RPF"][version=4][autoload][bootstrap][entry][secret][InheritedIni]`)
+//! The binary preamble (`[u32-BE len]["RPF"][version=5][autoload][bootstrap][entry][secret][InheritedIni]`)
 //! transfers boot paths, HMAC secret, and startup INI settings without exposing
 //! them in `argv` or environment variables. Children read the exact preamble
 //! bytes so any subsequent PHP task frame stays intact on the socket. Invalid
@@ -68,7 +68,7 @@ pub(crate) const FORK_CHILD_HANDLE: &str = "RIPHT_FORK_CHILD_HANDLE";
 const MAGIC: &[u8; 3] = b"RPF";
 
 /// The preamble layout this build writes and accepts.
-const VERSION: u8 = 4;
+const VERSION: u8 = 5;
 
 /// The longest autoload path a preamble carries, in bytes.
 pub(crate) const MAX_AUTOLOAD_LENGTH: usize = 4096;
@@ -91,8 +91,8 @@ const MAX_ENTRY_LENGTH: usize = 256;
 /// Magic, version, and four length prefixes.
 const FIXED_BODY_LENGTH: usize = MAGIC.len() + 1 + 4 * 4 + MIN_INI_LENGTH;
 
-/// The smallest INI section: flags, four empty strings, and a zero count.
-const MIN_INI_LENGTH: usize = 1 + 4 * 4 + 4 + 4;
+/// The smallest INI section: flags, five empty strings, and two zero counts.
+const MIN_INI_LENGTH: usize = 1 + 5 * 4 + 4 + 4;
 
 /// The longest preamble body a child accepts.
 const MAX_BODY_LENGTH: usize = FIXED_BODY_LENGTH - MIN_INI_LENGTH
@@ -158,6 +158,14 @@ pub(crate) fn boot_is_set(state: &ForkState) -> bool {
 /// Whether the INI recorded so far, if any, fits the preamble.
 pub(crate) fn recorded_ini_fits(state: &ForkState) -> bool {
     state.ini.get().is_none_or(InheritedIni::fits)
+}
+
+/// Whether the process started PHP with compile transforms.
+pub(crate) fn recorded_compile_transforms(state: &ForkState) -> bool {
+    state
+        .ini
+        .get()
+        .is_some_and(|ini| !ini.compile_transforms.is_empty())
 }
 
 /// Records the INI children inherit from `config`. The first call wins.
@@ -406,9 +414,13 @@ fn launch(preamble: &[u8], mode: Launch, inherited: &Environment) -> Result<Chil
 /// that request; the tracing settings; and the SAPI name, since a child is always
 /// `cli`.
 ///
-/// Wire layout, inside the preamble body: `[u8 flags]`, then four
+/// Compile transforms are Rust, so a child registers its own; their identity
+/// crosses for it to compare, and it refuses to boot with others.
+///
+/// Wire layout, inside the preamble body: `[u8 flags]`, then five
 /// `[u32-BE len][bytes]` strings (`ini_path`, `executable_location`, `pretty_name`,
-/// `server_software`; the first two are empty when unset), then the entries and
+/// `server_software`, the compile transforms' identity; the first two and the last
+/// are empty when unset), then the entries and
 /// then the defaults, each as `[u32-BE count]` and `count` pairs of
 /// `[u32-BE len][key][u32-BE len][value]`. The whole section is at most
 /// [`MAX_INI_LENGTH`] bytes.
@@ -424,6 +436,7 @@ pub(crate) struct InheritedIni {
     executable_location: Option<String>,
     pretty_name: String,
     server_software: String,
+    compile_transforms: String,
 }
 
 impl InheritedIni {
@@ -439,6 +452,7 @@ impl InheritedIni {
             executable_location: config.executable_location.clone(),
             pretty_name: config.pretty_name.clone(),
             server_software: config.server_software.clone(),
+            compile_transforms: config.compile_transform_identity().unwrap_or_default(),
         }
     }
 
@@ -489,6 +503,7 @@ impl InheritedIni {
             + self.executable_location.as_deref().map_or(0, str::len)
             + self.pretty_name.len()
             + self.server_software.len()
+            + self.compile_transforms.len()
             + self
                 .entries
                 .iter()
@@ -527,6 +542,7 @@ impl InheritedIni {
             self.executable_location.as_deref().unwrap_or_default(),
             &self.pretty_name,
             &self.server_software,
+            &self.compile_transforms,
         ] {
             frame.extend_from_slice(&length_prefix(field.len()));
             frame.extend_from_slice(field.as_bytes());
@@ -549,6 +565,7 @@ impl InheritedIni {
         let (location, rest) = take_field(rest, MAX_INI_LENGTH)?;
         let (pretty_name, rest) = take_field(rest, MAX_INI_LENGTH)?;
         let (server_software, rest) = take_field(rest, MAX_INI_LENGTH)?;
+        let (compile_transforms, rest) = take_field(rest, MAX_INI_LENGTH)?;
         let (entries, rest) = take_pairs(rest)?;
         let (defaults, rest) = take_pairs(rest)?;
 
@@ -563,6 +580,7 @@ impl InheritedIni {
             executable_location: (!location.is_empty()).then(|| text(location)).transpose()?,
             pretty_name: text(pretty_name)?,
             server_software: text(server_software)?,
+            compile_transforms: text(compile_transforms)?,
         };
 
         Ok((ini, rest))
@@ -779,6 +797,10 @@ enum ChildBootError {
     Environment(crate::process_env::OtherThreads),
     Descriptor(String),
     Preamble(PreambleError),
+    CompileTransforms {
+        child: String,
+        parent: String,
+    },
     Engine(String),
     Reactor(String),
     #[cfg(unix)]
@@ -791,6 +813,12 @@ impl fmt::Display for ChildBootError {
             Self::Environment(error) => error.fmt(formatter),
             Self::Descriptor(reason) => write!(formatter, "inherited descriptor: {reason}"),
             Self::Preamble(error) => error.fmt(formatter),
+            Self::CompileTransforms { child, parent } => write!(
+                formatter,
+                "compile transforms: this child has [{}], and the process that started it [{}]",
+                child.replace('\0', ", "),
+                parent.replace('\0', ", ")
+            ),
             Self::Engine(reason) => write!(formatter, "engine: {reason}"),
             Self::Reactor(reason) => write!(formatter, "reactor: {reason}"),
             #[cfg(unix)]
@@ -886,6 +914,13 @@ fn boot_child(
 ) -> Result<i32, ChildBootError> {
     let socket = platform::inherited_socket(named)?;
     let (socket, preamble) = platform::consume_preamble(socket)?;
+    let transforms = config.compile_transform_identity().unwrap_or_default();
+    if transforms != preamble.ini.compile_transforms {
+        return Err(ChildBootError::CompileTransforms {
+            child: transforms,
+            parent: preamble.ini.compile_transforms,
+        });
+    }
     let floor =
         floor.ok_or_else(|| ChildBootError::Reactor("the set has no runtime floor".to_string()))?;
     let facts = floor.facts();

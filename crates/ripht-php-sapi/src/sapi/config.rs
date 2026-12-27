@@ -443,6 +443,10 @@ impl SapiConfig {
     /// Call it once per transform. They run in that order, each on the source
     /// the one before it returned. Without one, PHP's own compiler reads each
     /// file directly.
+    ///
+    /// The `ripht` crate's `EngineProcess` refuses a config with transforms when
+    /// a fork boot is set, since the PHP children it starts would compile their
+    /// files without them.
     #[must_use]
     pub fn compile_transform(
         mut self,
@@ -451,6 +455,14 @@ impl SapiConfig {
         self.compile_transforms
             .push(transform);
         self
+    }
+
+    /// Returns the name and cache key of every
+    /// [`compile_transform`](Self::compile_transform) as one text, or `None`
+    /// without one. Two processes with the same text compile files alike.
+    pub fn compile_transform_identity(&self) -> Option<String> {
+        self.compile_transforms
+            .identity()
     }
 
     /// Opts out of forcing `session.upload_progress.enabled=0`. See

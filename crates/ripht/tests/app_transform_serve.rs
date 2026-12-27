@@ -18,6 +18,8 @@ mod support;
 use support::serve_fixture::{request, response_body, stop, write_runtime_bundle};
 
 const SCENARIO: &str = "--transform-scenario";
+/// Set for a PHP child whose app has another transform than its worker's.
+const OTHER_CHILD: &str = "RIPHT_TEST_OTHER_CHILD";
 
 /// Writes `greeting` over the word `ORIGINAL`, and refuses `eval`.
 struct Greet {
@@ -51,7 +53,11 @@ impl Transform for Greet {
 
 fn main() -> Result<(), Box<dyn Error>> {
     if std::env::var_os("RIPHT_FORK_CHILD").is_some() {
-        ripht::worker::dispatch_with(&app_with_children()?)?;
+        let greeting = match std::env::var_os(OTHER_CHILD) {
+            Some(_) => "goodbye",
+            None => "hello",
+        };
+        ripht::worker::dispatch_with(&app_with_children(Greet { greeting })?)?;
         return Err("a PHP child ends in dispatch_with".into());
     }
     let args = std::env::args().collect::<Vec<_>>();
@@ -78,6 +84,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     // PHP children report over an inherited descriptor.
     if cfg!(unix) {
         scenarios.push(("children", "hello from a child"));
+        scenarios.push(("children-mismatch", "exit 98"));
     }
     for (name, expected) in scenarios {
         assert_eq!(run(project.path(), name)?, expected, "scenario {name}");
@@ -90,22 +97,29 @@ const LINKED_ONLY: &str = "serve this app with a linked worker to run its transf
 const ADDED_AFTER_SEND: &str = "PHP host runtime failed: PHP worker failed to start: PHP in this \
      process compiles files with no transforms, and this app has the transform greet@hello; run apps \
      with different transforms in separate processes";
+const CHILD_MISMATCH: &str = "ripht fork child refused to boot: compile transforms: this child has \
+     [greet@goodbye], and the process that started it [greet@hello]";
 const MISMATCH: &str = "PHP host runtime failed: worker extension mismatch: expected \
      \"transforms:greet@hello\", reported \"transforms:greet@goodbye\". Register the same App::function, \
      App::class, App::extensions and App::children, and the same App::transform calls in the same \
      order, in every process before run() or dispatch_with(&app).";
 
 fn run(project: &Path, name: &str) -> Result<String, Box<dyn Error>> {
-    let output = Command::new(std::env::current_exe()?)
-        .args([SCENARIO, name])
-        .current_dir(project)
-        .output()?;
+    let mut command = Command::new(std::env::current_exe()?);
+    command.args([SCENARIO, name]).current_dir(project);
+    if name == "children-mismatch" {
+        command.env(OTHER_CHILD, "1");
+    }
+    let output = command.output()?;
     let stdout = String::from_utf8(output.stdout)?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         output.status.success(),
-        "scenario {name} failed: {stdout}{}",
-        String::from_utf8_lossy(&output.stderr)
+        "scenario {name} failed: {stdout}{stderr}",
     );
+    if name == "children-mismatch" {
+        assert!(stderr.contains(CHILD_MISMATCH), "{stderr}");
+    }
     Ok(stdout.trim_end().to_owned())
 }
 
@@ -119,7 +133,7 @@ fn scenario(name: &str) -> Result<String, Box<dyn Error>> {
         }
         "send-then-transform" => send_then_transform(app()?),
         "send-then-transform-with-a-function" => send_then_transform(app()?.function(visitor()?)?),
-        "children" => serve(app_with_children()?, "/child"),
+        "children" | "children-mismatch" => serve(app_with_children(HELLO)?, "/child"),
         "mismatch" => {
             let greeting = match ripht::advanced::serve::is_worker_process() {
                 true => "goodbye",
@@ -182,9 +196,9 @@ fn app() -> Result<App, Box<dyn Error>> {
     Ok(App::discover(std::path::absolute(root)?)?)
 }
 
-fn app_with_children() -> Result<App, Box<dyn Error>> {
+fn app_with_children(transform: Greet) -> Result<App, Box<dyn Error>> {
     Ok(app()?
-        .transform(HELLO)
+        .transform(transform)
         .extensions(floor)
         .children(ForkBoot::autoload("Task.php").entry("Task::run")))
 }
@@ -239,8 +253,9 @@ if ($_SERVER['REQUEST_URI'] === '/child') {
     if (!$child['ok']) {
         exit(json_encode($child));
     }
-    echo ripht_fd_read($child['handle'], 64)['data'];
-    ripht_process_reap($child['pid']);
+    $reply = ripht_fd_read($child['handle'], 64)['data'] ?? '';
+    $ended = ripht_process_reap($child['pid']);
+    echo $reply ?: "exit {$ended['exit']}";
     exit;
 }
 try {

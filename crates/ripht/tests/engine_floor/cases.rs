@@ -23,9 +23,9 @@ use std::time::{Duration, Instant};
 
 use ripht::Engine;
 use ripht::PhpValue;
-use ripht::advanced::execution::SapiConfig;
 use ripht::advanced::execution::native;
 use ripht::advanced::execution::native::{ArgInfo, NativeType};
+use ripht::advanced::execution::{CompileTransform, Compiled, SapiConfig};
 use ripht::advanced::extension::{
     DuplexSocket, EngineProcess, EngineProcessError, FingerprintSecret, ForkBoot,
     RuntimeFloorExtension, native_functions, owned_native_functions,
@@ -41,7 +41,7 @@ use serde_json::Value;
 const CASE_ENV: &str = "RIPHT_TEST_FLOOR_CASE";
 
 /// The preamble layout version this build speaks (`floor/fork.rs` `VERSION`).
-const PREAMBLE_VERSION: u8 = 4;
+const PREAMBLE_VERSION: u8 = 5;
 
 /// Names the file the duplex handler writes when its peer closes.
 const MARKER_ENV: &str = "RIPHT_TEST_FLOOR_MARKER";
@@ -145,6 +145,14 @@ const CASES: &[Case] = &[
     (
         "oversized_ini_refuses_a_later_fork_boot",
         oversized_ini_refuses_a_later_fork_boot,
+    ),
+    (
+        "compile_transforms_refuse_at_start",
+        compile_transforms_refuse_at_start,
+    ),
+    (
+        "compile_transforms_refuse_a_later_fork_boot",
+        compile_transforms_refuse_a_later_fork_boot,
     ),
     (
         "grandchild_inherits_the_same_ini",
@@ -672,11 +680,11 @@ fn crafted_preamble(autoload: &Path, entries: &[(&str, &str)]) -> Result<Vec<u8>
     body.extend_from_slice(&u32::try_from(autoload.len())?.to_be_bytes());
     body.extend_from_slice(autoload);
     body.extend_from_slice(&[0; 12]);
-    // Flags, then four empty strings (ini_path, executable_location, pretty_name,
-    // server_software), then the entries.
+    // Flags, then five empty strings (ini_path, executable_location, pretty_name,
+    // server_software, the compile transforms), then the entries.
     body.push(0);
 
-    for _ in 0..4 {
+    for _ in 0..5 {
         body.extend_from_slice(&0_u32.to_be_bytes());
     }
 
@@ -1489,6 +1497,51 @@ fn oversized_ini_refuses_at_start(process: EngineProcess) -> CaseResult {
     ensure(error.to_string().contains("fork_ini_bound"), || {
         format!("expected fork_ini_bound, got {error}")
     })
+}
+
+struct Untouched;
+
+impl CompileTransform for Untouched {
+    fn name(&self) -> &str {
+        "untouched"
+    }
+
+    fn cache_key(&self) -> String {
+        "1".into()
+    }
+
+    fn transform(&self, _path: &Path, _source: &[u8]) -> Compiled {
+        Compiled::Unchanged
+    }
+}
+
+/// `EngineProcess::enter` boots a child before the host can hand it a config, so its
+/// files would compile without the host's transforms.
+fn compile_transforms_refuse_at_start(process: EngineProcess) -> CaseResult {
+    process.fork_boot(ForkBoot::autoload(fixture_autoload()))?;
+
+    let error = process
+        .start(cli_config().compile_transform(Untouched))
+        .expect_err("a forking engine must not start with transforms its children lack");
+
+    ensure(
+        matches!(error, EngineProcessError::ForkCompileTransforms),
+        || format!("expected ForkCompileTransforms, got {error}"),
+    )
+}
+
+/// The same check when the fork boot is set after the engine has started.
+fn compile_transforms_refuse_a_later_fork_boot(process: EngineProcess) -> CaseResult {
+    process.start(cli_config().compile_transform(Untouched))?;
+
+    let error = process
+        .fork_boot(ForkBoot::autoload(fixture_autoload()))
+        .expect_err("an engine with transforms must refuse the fork boot");
+
+    ensure(
+        matches!(error, EngineProcessError::ForkCompileTransforms),
+        || format!("expected ForkCompileTransforms, got {error}"),
+    )
 }
 
 /// The same check when the fork boot is set after the engine has started.
