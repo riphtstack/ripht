@@ -94,7 +94,7 @@ fn invoice_endpoint_returns_json() -> ripht::Result<()> {
 
 Expose a Rust struct with typed constructors, methods, and static methods (`native-functions`). PHP calls `new Quote(...)`, receives generated stubs via `php_declaration()`, and Rust drops every instance deterministically when the request ends.
 
-```rust
+```rust,no_run
 use ripht::{App, PhpNamespace};
 
 struct Quote {
@@ -146,7 +146,7 @@ flowchart LR
     router -->|"everything else"| pool["PHP worker pool"]
 ```
 
-```rust
+```rust,no_run
 use ripht::App;
 use ripht::advanced::extension::routing;
 
@@ -182,7 +182,7 @@ sequenceDiagram
     R-->>C: event: paid / data: {...}
 ```
 
-```rust
+```rust,no_run
 use ripht::{App, HeldStreams};
 
 fn main() -> ripht::Result<()> {
@@ -209,7 +209,7 @@ $delivered = publish('orders', json_encode(['id' => 42]), event: 'paid');
 
 **Publish from Rust too.** Inside a Tokio program, `.start().await?` returns a `server` handle you can publish through directly:
 
-```rust
+```rust,no_run
 use std::error::Error;
 use ripht::{App, HeldStreams, ShutdownRequest, StreamMessage};
 
@@ -247,7 +247,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 
 PHP workers stay isolated per process. A `Capability::HostCall` handler runs once in the Rust host process on Tokio (`serve`, `native-functions`), so every worker shares one connection pool, counter, or signing key PHP never reads.
 
-```rust
+```rust,no_run
 use std::sync::atomic::{AtomicU64, Ordering};
 use ripht::App;
 use ripht::advanced::extension::{Bytes, HostCall};
@@ -300,7 +300,7 @@ Need worker-local background work or raw streaming bytes? Extensions also regist
 
 Start the tracer on 1 of 4 workers and sample 1-in-10 requests. Untraced workers pay nothing; traced requests record microsecond call trees across PHP, built-ins, and your Rust code.
 
-```rust
+```rust,no_run
 use std::num::NonZeroU32;
 use ripht::execution::TracePatterns;
 use ripht::{App, TraceSample};
