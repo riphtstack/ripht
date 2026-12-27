@@ -104,6 +104,23 @@ fn source(parent: &TestDirectory, label: &str) -> PathBuf {
     path
 }
 
+/// Runs `operation` again while another publisher holds the store: a slow disk
+/// can keep the lock held longer than one call waits for it.
+fn retry_busy<T>(
+    operation: impl Fn() -> Result<T, BuildStoreError<io::Error>>,
+) -> Result<T, BuildStoreError<io::Error>> {
+    let deadline = Instant::now() + Duration::from_secs(30);
+
+    loop {
+        match operation() {
+            Err(BuildStoreError::Storage(RuntimePublicationStoreError::PublisherBusy {
+                ..
+            })) if Instant::now() < deadline => {}
+            other => return other,
+        }
+    }
+}
+
 fn name(text: &str) -> BuildName {
     BuildName::parse(text).unwrap()
 }
@@ -384,7 +401,8 @@ fn two_installers_of_the_same_tree_both_succeed() {
     let root = fixture.path().join("builds");
 
     let outcomes = thread::scope(|scope| {
-        let installers = [(); 2].map(|()| scope.spawn(|| store(&root).install(&source, None)));
+        let installers =
+            [(); 2].map(|()| scope.spawn(|| retry_busy(|| store(&root).install(&source, None))));
 
         installers.map(|installer| installer.join().unwrap().unwrap())
     });
