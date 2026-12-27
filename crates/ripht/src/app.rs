@@ -218,8 +218,10 @@ impl App {
         self.project.descriptor()
     }
 
-    /// Loads `ripht.toml` from [`App::root`] and applies `RIPHT_*` environment
-    /// variable overrides, replacing any configuration loaded earlier.
+    /// Loads `ripht.toml` from [`App::root`] (walking up parent directories to
+    /// the user's home directory if none exists in [`App::root`]) and applies
+    /// `RIPHT_*` environment variable overrides, replacing any configuration
+    /// loaded earlier.
     ///
     /// `ripht.toml` may also be in a directory above the root, up to the home
     /// directory, except for an app that `App::embedded` opened.

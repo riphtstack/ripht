@@ -67,7 +67,7 @@ The installer and `ripht use` configure the managed static PHP prefix, so `cargo
 ## PHP included — versions & extensions out of the box
 
 - **Multiple PHP versions, auto-managed:** `ripht use 8.4`, `8.5`, or `8.6` downloads that prebuilt static PHP runtime on first use—no system PHP install needed—pins it in `ripht.toml`, and configures Cargo to link it (override with `RIPHT_PHP_SAPI_PREFIX` for a custom build).
-- **Common extensions built in:** Ships with `bcmath`, `curl`, `gd`, `intl`, `mbstring`, `pdo_mysql`, `pdo_pgsql`, `pdo_sqlite`, `redis`, `sodium`, `zip` (not in the Windows PHP 8.6 build), and more (`ripht ext list`). Need a custom extension set? Build one with `ripht build craft.yml`.
+- **Common extensions built in:** Ships with `bcmath`, `curl`, `gd`, `intl`, `mbstring`, `pdo_mysql`, `pdo_pgsql`, `pdo_sqlite`, `redis`, `sodium`, `zip` (not in the Windows PHP 8.6 build), and more (`ripht ext list`). Need a custom extension set on macOS or Linux? Build one with `ripht build craft.yml --spc /path/to/static-php-cli --use`.
 - **Drop-in `php` command:** `php -r`, `php -S`, console scripts, and `ripht run --trace=...` all follow the version selected by `ripht use` on macOS and Linux. On Windows, `php.exe`, `ripht run` and `ripht serve` use the PHP built into `ripht.exe`.
 
 ---
@@ -326,7 +326,7 @@ fn main() -> ripht::Result<()> {
 }
 ```
 
-Sample output:
+Captured call tree (delivered via `HostFact::RequestTrace` on `server.control().subscribe_facts()`, or printed directly by `ripht run --trace=...`):
 
 ```text
 App\Checkout::submit 412 µs
@@ -375,7 +375,7 @@ Depend on `ripht`; it re-exports everything an application needs behind feature 
 |---|---|
 | `app`, `ast`, `env`, `run`, `runtime` *(default)* | Discovery, source indexing, layered env vars, embedded PHP execution |
 | `serve` | HTTP host, worker pool, static files, held SSE, Rust routes beside PHP |
-| `native-functions` | Rust functions & classes in PHP, offload jobs, duplex sockets, host calls |
+| `native-functions` | Rust functions & classes in PHP, offload jobs, duplex sockets, host calls (with `serve`) |
 | `full` | All public capabilities (macOS and Linux) |
 
 | Crate | Role |

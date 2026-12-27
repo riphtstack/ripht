@@ -100,7 +100,7 @@ The library installs no `SIGINT`, `SIGTERM` or `SIGHUP` handler—wire Ctrl-C or
 | `runtime-bundle` | no | Loading validated PHP runtime bundles (implies `http`) |
 | `watch` | no | Filesystem change watching and batching |
 
-Need only process supervision without HTTP? Disable default features (`default-features = false`) to use `process`, `managed_service`, `service_endpoint`, and `ProcessEventWait` without the HTTP dependencies. `managed_service` and `service_endpoint` are macOS and Linux only.
+Need only process supervision without HTTP? Disable default features (`default-features = false`) to use `process` (plus `managed_service` and `service_endpoint` on Unix, and `process::events::ProcessEventWait` on macOS and Linux) without the HTTP dependencies.
 
 ---
 

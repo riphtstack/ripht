@@ -51,6 +51,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // Terminal settings are restored automatically when `_raw` drops.
         }
         TerminalFacts::Redirected => println!("stdout is piped or redirected"),
+        _ => println!("unknown terminal state"),
     }
     Ok(())
 }

@@ -60,11 +60,25 @@ fn main() -> TestResult {
     // SAFETY: still single-threaded.
     unsafe { std::env::set_var("RIPHT_WORKER_HELD_STREAMS", "1") };
 
-    tokio::runtime::Runtime::new()?.block_on(async {
-        tokio::time::timeout(Duration::from_secs(300), serve_scenarios(&root)).await?
+    // A debug build needs up to 3 MB of stack here; Windows gives a main thread 1 MB.
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .stack_size(8 << 20)
+            .spawn_scoped(scope, || {
+                run_scenarios(&root).map_err(|error| error.to_string())
+            })?
+            .join()
+            .expect("the scenarios don't panic")
+            .map_err(Box::<dyn Error>::from)
     })?;
 
     a_cli_run_has_no_port(&root)
+}
+
+fn run_scenarios(root: &Path) -> TestResult {
+    tokio::runtime::Runtime::new()?.block_on(async {
+        tokio::time::timeout(Duration::from_secs(300), serve_scenarios(root)).await?
+    })
 }
 
 async fn serve_scenarios(root: &Path) -> TestResult {

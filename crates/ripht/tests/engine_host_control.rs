@@ -15,6 +15,7 @@ use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -513,13 +514,20 @@ async fn drains_the_host_and_leaves_no_worker(fixture: &Fixture) -> Result<(), B
         .extensions(&extensions);
     let server = within(START_BOUND, "start for the drain scenario", builder.start()).await??;
     let address = server.local_address();
-    let template = pids.pids()?;
+    let started = pids.pids()?;
 
-    expect(template.len() == 1, "one process started PHP")?;
-
-    let workers = children(template[0])?;
-
-    expect(workers.len() == 2, "two workers forked from it")?;
+    #[cfg(unix)]
+    let workers = {
+        expect(started.len() == 1, "one process started PHP")?;
+        let forked = children(started[0])?;
+        expect(forked.len() == 2, "two workers forked from it")?;
+        [started, forked].concat()
+    };
+    #[cfg(windows)]
+    let workers = {
+        expect(started.len() == 2, "two workers started")?;
+        started
+    };
 
     let reply = get_json(address, "/?case=drain").await?;
     let drained = Instant::now();
@@ -550,7 +558,6 @@ async fn drains_the_host_and_leaves_no_worker(fixture: &Fixture) -> Result<(), B
         "the drained server reached Stopped",
     )?;
 
-    let workers = [template, workers].concat();
     let gone_after = all_gone(&workers, REAP_BOUND).await?;
 
     println!(
@@ -657,8 +664,9 @@ async fn listener_refuses(address: SocketAddr) -> Result<Duration, Box<dyn Error
     let started = Instant::now();
 
     while started.elapsed() < LISTENER_BOUND {
+        // Windows takes 2 s to refuse a connection to a closed local port.
         let attempt = tokio::time::timeout(
-            Duration::from_secs(1),
+            Duration::from_secs(5),
             tokio::net::TcpStream::connect(address),
         )
         .await;
@@ -693,6 +701,7 @@ async fn all_gone(pids: &[u32], bound: Duration) -> Result<Duration, Box<dyn Err
 }
 
 /// The process ids whose parent is `pid`.
+#[cfg(unix)]
 fn children(pid: u32) -> Result<Vec<u32>, Box<dyn Error>> {
     let output = Command::new("pgrep")
         .arg("-P")
@@ -705,7 +714,30 @@ fn children(pid: u32) -> Result<Vec<u32>, Box<dyn Error>> {
         .collect::<Result<_, _>>()?)
 }
 
+/// Whether `pid` still runs: a process that ended can be opened while a handle
+/// to it remains.
+#[cfg(windows)]
+fn exists(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, FALSE, WAIT_TIMEOUT};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+    };
+
+    // SAFETY: `OpenProcess` reads only its arguments, and the handle it returns
+    // is used once and closed here.
+    unsafe {
+        let process = OpenProcess(PROCESS_SYNCHRONIZE, FALSE, pid);
+        if process.is_null() {
+            return false;
+        }
+        let running = WaitForSingleObject(process, 0) == WAIT_TIMEOUT;
+        CloseHandle(process);
+        running
+    }
+}
+
 /// Probes `pid` with signal 0, which delivers nothing.
+#[cfg(unix)]
 fn exists(pid: u32) -> bool {
     Command::new("kill")
         .arg("-0")

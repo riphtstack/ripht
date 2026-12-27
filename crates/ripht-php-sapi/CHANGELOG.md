@@ -16,6 +16,8 @@
 
 - On Windows, a script, router or document root on a network share runs when it
   is named by a `\\?\UNC\server\share` path: PHP gets `\\server\share`.
+- On Windows, `Call::execution_time_remaining` returns the time left under
+  `max_execution_time`. It used to return zero as soon as a limit was set.
 
 ## [0.4.0-beta.10] - 2026-12-26
 

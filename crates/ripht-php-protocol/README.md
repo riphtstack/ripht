@@ -4,7 +4,7 @@
 [![docs.rs](https://docs.rs/ripht-php-protocol/badge.svg)](https://docs.rs/ripht-php-protocol)
 ![Status: Internal](https://img.shields.io/badge/status-internal-lightgrey)
 
-**Versioned binary wire format shared between Ripht's HTTP host and its PHP workers.**
+**Versioned length-prefixed UTF-8 JSON wire protocol shared between Ripht's HTTP host and its PHP workers.**
 
 > **Internal crate — no stability promise.** Application code should depend on [`ripht`](https://github.com/riphtstack/ripht). This crate is published only because `ripht-host` and `ripht-php-worker` depend on it.
 
@@ -23,10 +23,6 @@ This crate owns **only** versioned data types and byte framing—it does not exe
 
 ---
 
-## Install & license
-
-```sh
-cargo add ripht-php-protocol
-```
+## Requirements & license
 
 Rust 1.96+. MIT licensed (see [`LICENSE`](https://github.com/riphtstack/ripht/blob/main/LICENSE)).

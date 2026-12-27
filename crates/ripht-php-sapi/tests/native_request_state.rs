@@ -37,26 +37,17 @@ const WAIT_CEILING: Duration = Duration::from_secs(3);
 /// Whether the platform arms `max_execution_time` against the wall clock, so
 /// that a sleeping native visibly consumes it. Mirrors the ladder in
 /// `zend_set_timeout_ex`.
-const WALL_CLOCK_TIMER: bool =
-    cfg!(all(target_os = "macos", target_arch = "aarch64"));
+const WALL_CLOCK_TIMER: bool = cfg!(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    windows
+));
 
-/// Whether PHP's armed limit can be read back. Windows PHP has no `setitimer`
-/// (`config.w32.h`), so an armed limit reads as expired there: zero, the value
-/// that keeps a wait bounded by it from overrunning.
-const READS_REMAINING_TIME: bool = !cfg!(windows);
-
-/// Asserts the reading of an armed limit: within `range` where the time left
-/// can be read, zero where it can't.
 fn assert_armed(
     reading: i64,
     range: std::ops::RangeInclusive<i64>,
     what: &str,
 ) {
-    if READS_REMAINING_TIME {
-        assert!(range.contains(&reading), "{what}: {reading} us");
-    } else {
-        assert_eq!(reading, 0, "{what}: an unreadable limit reads as expired");
-    }
+    assert!(range.contains(&reading), "{what}: {reading} us");
 }
 
 struct Marker {
@@ -482,9 +473,7 @@ fn remaining_time_follows_the_limit_php_armed() {
         4_000_000..=5_000_000,
         "set_time_limit(5) restarts the limit from 5 s",
     );
-    if !READS_REMAINING_TIME {
-        assert_eq!(after_sleep, 0, "{body}");
-    } else if WALL_CLOCK_TIMER {
+    if WALL_CLOCK_TIMER {
         assert!(
             after_sleep <= before - 250_000,
             "a 300 ms sleep must consume the wall-clock limit: \
@@ -518,10 +507,10 @@ fn remaining_time_follows_the_limit_php_armed() {
 /// for a negative value or one above 999999999, so neither is a limit. The
 /// 999999999 guard is `setitimer`'s, so it applies only where that timer runs.
 fn a_limit_php_never_arms_reads_as_none() {
-    let never_armed: &[&str] = if READS_REMAINING_TIME {
-        &["-1", "1000000000"]
-    } else {
+    let never_armed: &[&str] = if cfg!(windows) {
         &["-1"]
+    } else {
+        &["-1", "1000000000"]
     };
     for &seconds in never_armed {
         let (body, report) = run(
@@ -560,18 +549,11 @@ fn a_parked_native_bounded_by_the_reading_returns_before_the_limit() {
 
     assert!(report.php_success, "PHP must not hit its own limit: {body}");
     assert!(elapsed < WAIT_CEILING, "{elapsed:?}");
-    if READS_REMAINING_TIME {
-        assert!(
-            (900..=1_500).contains(&slept_ms),
-            "the wait clamps to the remaining time minus the margin: {slept_ms} ms"
-        );
-        assert!(after > 0, "the limit had not expired when the wait ended");
-    } else {
-        assert!(
-            slept_ms <= 50,
-            "an unreadable limit allows no wait: {slept_ms} ms"
-        );
-    }
+    assert!(
+        (900..=1_500).contains(&slept_ms),
+        "the wait clamps to the remaining time minus the margin: {slept_ms} ms"
+    );
+    assert!(after > 0, "the limit had not expired when the wait ended");
 }
 
 #[test]

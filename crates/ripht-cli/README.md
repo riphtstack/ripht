@@ -110,7 +110,7 @@ Use `--trace-exclude` to skip noisy helpers. See [Seeing what PHP did →](https
 | `ripht use` | Show or select the PHP build (`8.4`, `8.5`, `8.6`, or exact version) |
 | `ripht doctor` | Verify the selected PHP build matches an app's Composer lock file |
 | `ripht ext` | List built-in PHP extensions or check them against an app |
-| `ripht setup` | Configure the drop-in `php` link on macOS and Linux |
+| `ripht setup` | Configure the drop-in `php` link (macOS/Linux) or install an unpacked release (`--from DIR`) |
 | `ripht builds`, `add`, `remove`, `clean` | Manage installed PHP builds in the local store |
 | `ripht build`, `spc` | Build a custom static PHP runtime via `static-php-cli` |
 | `ripht app` | Pack or unpack deterministic PHP app bundles |

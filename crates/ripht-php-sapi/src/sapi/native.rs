@@ -923,9 +923,8 @@ impl<'frame> Call<'frame> {
     /// active request, or `None` if execution time is unlimited.
     ///
     /// Reflects live changes made by `set_time_limit()`, `ini_set()`, and
-    /// per-request INI overrides. `Some(Duration::ZERO)` means either the
-    /// limit expired or this platform (such as Windows) cannot read back the
-    /// timer — treat both as "do not block".
+    /// per-request INI overrides. `Some(Duration::ZERO)` means that the limit
+    /// expired or cannot be read: do not block.
     ///
     /// # Bounding blocking waits in native functions
     ///

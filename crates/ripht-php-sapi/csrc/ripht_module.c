@@ -41,6 +41,7 @@
 
 void ripht_cli_register_request_constants(void);
 void ripht_sapi_publish_php_binary(void);
+void ripht_sapi_watch_timeout(void);
 void ripht_install_fatal_response_status(void);
 void ripht_restore_fatal_response_status(void);
 void ripht_compile_transform_minit(void);
@@ -391,6 +392,7 @@ static PHP_MINIT_FUNCTION(ripht) {
     (void) module_number;
     ripht_minit_calls += 1;
     ripht_sapi_publish_php_binary();
+    ripht_sapi_watch_timeout();
     ripht_install_fatal_response_status();
 #if PHP_VERSION_ID < 80500
     ripht_wrap_opcache_startup();

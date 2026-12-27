@@ -509,6 +509,9 @@ impl ServeResolver {
     ///   to a regular file.
     /// - [`ResolverBuildError::EntryNotPhp`] — the entry does not use the
     ///   `php` extension.
+    /// - [`ResolverBuildError::RouterNotAFile`] — in
+    ///   [`ServeMode::DevelopmentServer`], the configured `router` does not
+    ///   exist or is not a file.
     /// - [`ResolverBuildError::UnsupportedTryFile`] — a `try_files`
     ///   candidate is not `{path}`, `{path}/`, `{entry}`, or `/index.php`.
     pub fn new(project_root: &Path, config: &ResolverConfig) -> Result<Self, ResolverBuildError> {

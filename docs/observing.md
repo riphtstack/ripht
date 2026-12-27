@@ -4,7 +4,24 @@ Ripht can tell you which PHP functions a request called and how long each took, 
 
 ## Trace a request in your process
 
-To see where a request spends its time, name the functions you care about. `App::trace` takes patterns for the functions to record. The README's [See what PHP did](../README.md#see-what-php-did) prints the tree for the `hello` app. A pattern is a function name, a `Class::method`, or either with a trailing `*`; excludes win over includes, and an empty set records nothing:
+To see where a request spends its time, name the functions you care about. `App::trace` takes patterns for the functions to record:
+
+```rust,no_run
+use ripht::App;
+use ripht::execution::TracePatterns;
+
+fn main() -> ripht::Result<()> {
+    let app = App::discover("hello")?
+        .trace(TracePatterns::new().include("greet").include("json_*"));
+    let response = app.get("/hello?name=Rust").send()?;
+    for call in response.trace().into_iter().flat_map(|trace| trace.nodes()) {
+        println!("{}{} {} µs", "  ".repeat(call.depth as usize), call.name, call.elapsed_ns / 1_000);
+    }
+    Ok(())
+}
+```
+
+A pattern is a function name, a `Class::method`, or either with a trailing `*`; excludes win over includes, and an empty set records nothing:
 
 ```rust
 use ripht::execution::TracePatterns;

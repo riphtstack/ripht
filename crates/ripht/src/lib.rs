@@ -190,10 +190,9 @@
 //!   `spc`) require macOS or Linux. Windows PHP builds omit `readline`,
 //!   `pcntl`, and `posix` (and Windows PHP 8.6 omits `zip`; use 8.4 or 8.5 if
 //!   you need `zip`). Windows has no `SIGHUP` (use `ServerControl::roll_workers`
-//!   or restart) and PHP's OPcache rejects `opcache.preload` on Windows.
-//!   `Call::execution_time_remaining` reads an armed `max_execution_time` limit
-//!   as zero on Windows. Each Windows `ripht.exe` runs the PHP version it was
-//!   compiled with (`ripht use` still selects the PHP version Cargo links).
+//!   or restart) and PHP's OPcache rejects `opcache.preload` on Windows. Each
+//!   Windows `ripht.exe` runs the PHP version it was compiled with (`ripht use`
+//!   still selects the PHP version Cargo links).
 //!
 //! # Module map
 //!

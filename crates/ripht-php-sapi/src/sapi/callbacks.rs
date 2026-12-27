@@ -161,6 +161,10 @@ pub unsafe extern "C" fn ripht_sapi_shutdown(
 /// SAPI `activate` callback invoked at the start of each PHP request.
 #[unsafe(no_mangle)]
 pub extern "C" fn ripht_sapi_activate() -> c_int {
+    // SAFETY: stores the current time; PHP runs this callback on the engine's
+    // thread.
+    unsafe { ffi::ripht_sapi_timeout_arming() };
+
     ffi::SUCCESS
 }
 

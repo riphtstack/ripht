@@ -26,10 +26,12 @@
 //!
 //! The same binary plays three roles: the CLI frontend, a pool worker for
 //! `ripht serve` / `ripht doctor` / `php -S`, and a forked PHP child started by
-//! `ripht_process_run`. Before parsing normal CLI flags, `main` handles early
-//! pass-through commands (`--cargo` doctor, `spc`, `build`), resolves the
-//! selected PHP build via [`handoff::enter`], and enters [`EngineProcess`] so
-//! forked children and workers start cleanly without ever seeing CLI parsing.
+//! `ripht_process_run`. Before parsing normal CLI flags, `main` keeps forked
+//! children and workers out of CLI parsing: on macOS and Linux it
+//! short-circuits `doctor --cargo`, resolves the selected PHP build via
+//! [`handoff::enter`], handles early `spc` and `build` commands, and enters
+//! [`EngineProcess`]; on Windows it enters [`EngineProcess`] and worker mode
+//! first, then leases the selected PHP build via [`handoff::enter`].
 
 #![deny(clippy::disallowed_macros)]
 
