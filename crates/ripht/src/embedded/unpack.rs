@@ -67,8 +67,8 @@ impl EmbeddedApp {
     /// Reads every unpacked file on each start and refuses to run when one
     /// changed since it was unpacked.
     ///
-    /// Off by default, since the check grows with the application's size and
-    /// runs in every PHP worker and child.
+    /// Off by default: the check grows with the application's size, and every
+    /// process that runs `main` repeats it, each PHP child included.
     #[must_use]
     pub fn verify_on_start(mut self, verify: bool) -> Self {
         self.verify_on_start = verify;

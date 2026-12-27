@@ -223,8 +223,7 @@ impl App {
     /// `RIPHT_*` environment variable overrides, replacing any configuration
     /// loaded earlier.
     ///
-    /// `ripht.toml` may also be in a directory above the root, up to the home
-    /// directory, except for an app that `App::embedded` opened.
+    /// For an app that `App::embedded` opened, only [`App::root`] is searched.
     ///
     /// Call this before `get()`/`post()` or `serve()` when you want Ripht to
     /// honor `[app] public`, `[app] front_controller`, `[php.ini]`, `[serve]`,
