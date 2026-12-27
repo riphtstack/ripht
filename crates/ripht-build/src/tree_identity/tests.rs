@@ -1699,7 +1699,7 @@ fn concurrent_publishers_leave_one_winner_and_the_losers_reuse_it() {
 const LEADING_NAME: &str = "leading.json";
 
 fn leading_archive(root: &Path, content: &[u8]) -> (Vec<u8>, TreeArchiveIdentity) {
-    let tree = ScannedTree::open(root, &LIMITS).unwrap();
+    let tree = ScannedTree::open(root, &[], &LIMITS).unwrap();
     let mut bytes = Vec::new();
     let identity = tree
         .write_archive(
@@ -1756,7 +1756,7 @@ fn a_tree_with_an_entry_at_the_leading_path_is_refused() {
     build_golden(source.path());
     write_file(source.path(), "LEADING.json", b"{}", 0o644);
 
-    let tree = ScannedTree::open(source.path(), &LIMITS).unwrap();
+    let tree = ScannedTree::open(source.path(), &[], &LIMITS).unwrap();
     let error = tree
         .write_archive(
             &LeadingMember {
@@ -1776,7 +1776,7 @@ fn a_tree_that_changes_after_its_digest_is_refused() {
 
     build_golden(source.path());
 
-    let tree = ScannedTree::open(source.path(), &LIMITS).unwrap();
+    let tree = ScannedTree::open(source.path(), &[], &LIMITS).unwrap();
 
     fs::write(source.join("top.txt"), b"TOP").unwrap();
 

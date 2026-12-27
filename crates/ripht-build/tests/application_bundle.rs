@@ -428,6 +428,27 @@ fn symlinks_in_the_source_tree_are_refused() {
 }
 
 #[test]
+fn an_excluded_directory_stays_out_whatever_it_holds() {
+    let scratch = TestDirectory::new("excluded");
+    let (without, _) = golden_bundle(&scratch);
+    let source = scratch.join("golden-source");
+
+    write_file(&source, "vendor/bin/tool", RUN_SCRIPT, 0o755);
+    symlink("tool", source.join("vendor/bin/alias")).unwrap();
+    fs::create_dir_all(source.join("vendor/binary")).unwrap();
+
+    let (bytes, bundle) = build(&builder(&source).exclude("vendor/bin"));
+    let extracted = cache(&scratch).extract(bytes.as_slice()).unwrap();
+
+    assert_eq!(bundle.manifest().file_count(), 2);
+    assert!(!extracted.root().join("vendor/bin").exists());
+    assert!(extracted.root().join("vendor/binary").is_dir());
+
+    let (bytes, _) = build(&builder(&source).exclude("vendor").exclude("missing"));
+    assert_eq!(bytes, without);
+}
+
+#[test]
 fn the_manifest_path_is_reserved_in_any_case() {
     for name in [APPLICATION_MANIFEST_MEMBER, "Ripht-Bundle.JSON"] {
         let scratch = TestDirectory::new("reserved");

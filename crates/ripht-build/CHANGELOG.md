@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+- `ApplicationBundleBuilder::exclude` leaves a path, and everything under it,
+  out of an application bundle.
+
 ### Changed
 - Packing and extracting an application bundle opens each directory once. On
   macOS, extracting a tree of 6,800 files takes about a third of the time.

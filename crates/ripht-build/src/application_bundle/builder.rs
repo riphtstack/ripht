@@ -24,6 +24,7 @@ pub struct ApplicationBundleBuilder {
     root: PathBuf,
     entrypoint: String,
     php_extensions: BTreeSet<PhpExtensionName>,
+    excluded: Vec<String>,
     limits: ApplicationBundleLimits,
 }
 
@@ -41,6 +42,7 @@ impl ApplicationBundleBuilder {
             root: root.into(),
             entrypoint: entrypoint.into(),
             php_extensions: BTreeSet::new(),
+            excluded: Vec::new(),
             limits,
         }
     }
@@ -49,6 +51,18 @@ impl ApplicationBundleBuilder {
     #[must_use]
     pub fn php_extensions(mut self, names: impl IntoIterator<Item = PhpExtensionName>) -> Self {
         self.php_extensions.extend(names);
+
+        self
+    }
+
+    /// Leaves `path` and everything under it out of the bundle.
+    ///
+    /// `path` is `/`-separated and relative to the root. Nothing under it is
+    /// read, so it may hold entries a bundle refuses. A path the tree does not
+    /// have is ignored.
+    #[must_use]
+    pub fn exclude(mut self, path: impl Into<String>) -> Self {
+        self.excluded.push(path.into());
 
         self
     }
@@ -82,7 +96,7 @@ impl ApplicationBundleBuilder {
                 source,
             }
         })?;
-        let tree = ScannedTree::open(&self.root, &self.limits.tree_limits())?;
+        let tree = ScannedTree::open(&self.root, &self.excluded, &self.limits.tree_limits())?;
 
         if !tree.contains_file(&entrypoint) {
             return Err(ApplicationBundleError::EntrypointMissing { entrypoint });

@@ -125,12 +125,22 @@ pub(super) fn unsupported_kind(file_type: &FileType) -> UnsupportedKind {
 }
 
 /// Lists every entry under `root` in ascending path order.
+pub(super) fn scan_tree(
+    root: &Dir,
+    limits: &TreeLimits,
+) -> Result<Vec<TreeEntry>, TreeIdentityError> {
+    scan_tree_without(root, &[], limits)
+}
+
+/// Lists the entries under `root` in ascending path order, leaving out each
+/// `excluded` path and everything under it.
 ///
 /// Accepts only directories and regular files with a single link, and
 /// enforces `limits`. The root itself is not an entry.
 #[cfg(unix)]
-pub(super) fn scan_tree(
+pub(super) fn scan_tree_without(
     root: &Dir,
+    excluded: &[String],
     limits: &TreeLimits,
 ) -> Result<Vec<TreeEntry>, TreeIdentityError> {
     let mut registry = PathRegistry::new();
@@ -143,6 +153,11 @@ pub(super) fn scan_tree(
 
         for name in sorted_names(&directory, &directory_path)? {
             let path = child_path(&directory_path, &name)?;
+
+            if excluded.contains(&path) {
+                continue;
+            }
+
             let metadata = directory
                 .symlink_metadata(&name)
                 .map_err(|source| TreeIdentityError::io("inspect", &path, source))?;
@@ -181,14 +196,16 @@ pub(super) fn scan_tree(
     Ok(registry.into_sorted())
 }
 
-/// Lists every entry under `root` in ascending path order.
+/// Lists the entries under `root` in ascending path order, leaving out each
+/// `excluded` path and everything under it.
 ///
 /// Accepts only directories and regular files with a single link and no
 /// reparse point, and enforces `limits`. A file is executable when its name
 /// ends in `.exe`. The root itself is not an entry.
 #[cfg(windows)]
-pub(super) fn scan_tree(
+pub(super) fn scan_tree_without(
     root: &Dir,
+    excluded: &[String],
     limits: &TreeLimits,
 ) -> Result<Vec<TreeEntry>, TreeIdentityError> {
     use cap_fs_ext::MetadataExt as _;
@@ -204,6 +221,11 @@ pub(super) fn scan_tree(
 
         for name in sorted_names(&directory, &directory_path)? {
             let path = child_path(&directory_path, &name)?;
+
+            if excluded.contains(&path) {
+                continue;
+            }
+
             let metadata = directory
                 .symlink_metadata(&name)
                 .map_err(|source| TreeIdentityError::io("inspect", &path, source))?;
