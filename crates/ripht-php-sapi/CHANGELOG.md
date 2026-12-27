@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+### Added
+
+- `SapiConfig::compile_transform` registers a `CompileTransform`: Rust that
+  sees each PHP file before PHP compiles it and returns `Compiled::Unchanged`,
+  `Compiled::Source` with another source, or `Compiled::Reject`, which PHP
+  throws as a `CompileError`. It covers includes, phars and `opcache.preload`,
+  and `CompileTransform::cache_key` separates its output in OPcache.
+  `SapiConfig::compile_transform_identity` returns the names and cache keys
+  configured.
+
 ### Fixed
 
 - On Windows, a script, router or document root on a network share runs when it

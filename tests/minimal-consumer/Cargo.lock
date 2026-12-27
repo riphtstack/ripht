@@ -1530,6 +1530,7 @@ dependencies = [
  "hex",
  "hmac",
  "libc",
+ "mago-text-edit",
  "nix",
  "polling",
  "ripht-app",

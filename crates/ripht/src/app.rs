@@ -47,6 +47,8 @@ pub(crate) mod php_ini;
 #[cfg(feature = "run")]
 mod request;
 
+#[cfg(feature = "serve")]
+pub(crate) use request::configure_linked_worker;
 #[cfg(feature = "run")]
 pub use request::{AppCommand, AppRequestError, AppWebRequest};
 
@@ -68,6 +70,8 @@ pub use index::IndexRefresh;
 ///   environment variables and function-call tracing.
 /// - `App::function` and `App::class` (with the `native-functions` feature)
 ///   register Rust closures and classes callable from PHP.
+/// - `App::transform` (with the `transform` feature) rewrites or rejects each
+///   PHP file as PHP compiles it.
 /// - `App::extensions` and `App::serve` (with the `serve` feature) mount Rust
 ///   extensions and start a multi-process HTTP server.
 ///
@@ -88,6 +92,8 @@ pub struct App {
     pub(crate) functions: Vec<crate::PhpFunction>,
     #[cfg(feature = "native-functions")]
     pub(crate) classes: Vec<crate::php_class::NativeClass>,
+    #[cfg(feature = "transform")]
+    pub(crate) transforms: Vec<crate::transform::AppTransform>,
     #[cfg(feature = "serve")]
     pub(crate) extensions: Option<Extensions>,
     #[cfg(all(feature = "serve", feature = "native-functions"))]
@@ -149,6 +155,8 @@ impl App {
             functions: Vec::new(),
             #[cfg(feature = "native-functions")]
             classes: Vec::new(),
+            #[cfg(feature = "transform")]
+            transforms: Vec::new(),
             #[cfg(feature = "serve")]
             extensions: None,
             #[cfg(all(feature = "serve", feature = "native-functions"))]
@@ -360,6 +368,10 @@ impl App {
         #[cfg(feature = "native-functions")]
         if !self.functions.is_empty() || !self.classes.is_empty() {
             return Err(crate::PhpFunctionError::LinkedWorkerRequired.into());
+        }
+        #[cfg(feature = "transform")]
+        if !self.transforms.is_empty() {
+            return Err(crate::TransformError::LinkedWorkerRequired.into());
         }
         #[cfg(feature = "serve")]
         if self.needs_linked_extensions() {

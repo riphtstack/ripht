@@ -17,7 +17,7 @@
 //! TCP socket on Windows. Children inherit only stdin (`null`), stdout, stderr,
 //! and their single control socket (`fork/unix.rs`, `fork/windows.rs`).
 //!
-//! The binary preamble (`[u32-BE len]["RPF"][version=4][autoload][bootstrap][entry][secret][InheritedIni]`)
+//! The binary preamble (`[u32-BE len]["RPF"][version=5][autoload][bootstrap][entry][secret][InheritedIni]`)
 //! transfers boot paths, HMAC secret, and startup INI settings without exposing
 //! them in `argv` or environment variables. Children read the exact preamble
 //! bytes so any subsequent PHP task frame stays intact on the socket. Invalid
@@ -33,11 +33,13 @@ use std::time::Duration;
 
 use ripht_php_sapi::{CliRequest, Engine, SapiConfig};
 
+use super::Floor;
+#[cfg(feature = "serve")]
+use super::ProcessFacts;
 use super::children;
 use super::mac::{self, FingerprintSecret, FingerprintState};
 use super::process;
 use super::reactor::Reactor;
-use super::{Floor, ProcessFacts};
 use crate::extension::RegisteredExtensions;
 
 #[cfg(feature = "serve")]
@@ -66,7 +68,7 @@ pub(crate) const FORK_CHILD_HANDLE: &str = "RIPHT_FORK_CHILD_HANDLE";
 const MAGIC: &[u8; 3] = b"RPF";
 
 /// The preamble layout this build writes and accepts.
-const VERSION: u8 = 4;
+const VERSION: u8 = 5;
 
 /// The longest autoload path a preamble carries, in bytes.
 pub(crate) const MAX_AUTOLOAD_LENGTH: usize = 4096;
@@ -89,8 +91,8 @@ const MAX_ENTRY_LENGTH: usize = 256;
 /// Magic, version, and four length prefixes.
 const FIXED_BODY_LENGTH: usize = MAGIC.len() + 1 + 4 * 4 + MIN_INI_LENGTH;
 
-/// The smallest INI section: flags, four empty strings, and a zero count.
-const MIN_INI_LENGTH: usize = 1 + 4 * 4 + 4 + 4;
+/// The smallest INI section: flags, five empty strings, and two zero counts.
+const MIN_INI_LENGTH: usize = 1 + 5 * 4 + 4 + 4;
 
 /// The longest preamble body a child accepts.
 const MAX_BODY_LENGTH: usize = FIXED_BODY_LENGTH - MIN_INI_LENGTH
@@ -156,6 +158,14 @@ pub(crate) fn boot_is_set(state: &ForkState) -> bool {
 /// Whether the INI recorded so far, if any, fits the preamble.
 pub(crate) fn recorded_ini_fits(state: &ForkState) -> bool {
     state.ini.get().is_none_or(InheritedIni::fits)
+}
+
+/// Whether the process started PHP with compile transforms.
+pub(crate) fn recorded_compile_transforms(state: &ForkState) -> bool {
+    state
+        .ini
+        .get()
+        .is_some_and(|ini| !ini.compile_transforms.is_empty())
 }
 
 /// Records the INI children inherit from `config`. The first call wins.
@@ -404,9 +414,13 @@ fn launch(preamble: &[u8], mode: Launch, inherited: &Environment) -> Result<Chil
 /// that request; the tracing settings; and the SAPI name, since a child is always
 /// `cli`.
 ///
-/// Wire layout, inside the preamble body: `[u8 flags]`, then four
+/// Compile transforms are Rust, so a child registers its own; their identity
+/// crosses for it to compare, and it refuses to boot with others.
+///
+/// Wire layout, inside the preamble body: `[u8 flags]`, then five
 /// `[u32-BE len][bytes]` strings (`ini_path`, `executable_location`, `pretty_name`,
-/// `server_software`; the first two are empty when unset), then the entries and
+/// `server_software`, the compile transforms' identity; the first two and the last
+/// are empty when unset), then the entries and
 /// then the defaults, each as `[u32-BE count]` and `count` pairs of
 /// `[u32-BE len][key][u32-BE len][value]`. The whole section is at most
 /// [`MAX_INI_LENGTH`] bytes.
@@ -422,6 +436,7 @@ pub(crate) struct InheritedIni {
     executable_location: Option<String>,
     pretty_name: String,
     server_software: String,
+    compile_transforms: String,
 }
 
 impl InheritedIni {
@@ -437,6 +452,7 @@ impl InheritedIni {
             executable_location: config.executable_location.clone(),
             pretty_name: config.pretty_name.clone(),
             server_software: config.server_software.clone(),
+            compile_transforms: config.compile_transform_identity().unwrap_or_default(),
         }
     }
 
@@ -445,17 +461,17 @@ impl InheritedIni {
         self.encoded_length() <= MAX_INI_LENGTH
     }
 
-    /// The engine configuration a child starts with.
+    /// `config` as a child starts with it.
     ///
     /// A child runs with a startup `max_execution_time` of `0` unless the host set
     /// one itself, in which case the host's value is the startup value. A CLI
     /// request still overrides it to `0` for its own run.
-    fn child_config(self) -> SapiConfig {
+    fn child_config(self, config: SapiConfig) -> SapiConfig {
         let sets_time_limit = self
             .entries
             .iter()
             .any(|(key, _)| key == "max_execution_time");
-        let mut config = SapiConfig::new()
+        let mut config = config
             .sapi_name("cli")
             .pretty_name(self.pretty_name)
             .server_software(self.server_software)
@@ -487,6 +503,7 @@ impl InheritedIni {
             + self.executable_location.as_deref().map_or(0, str::len)
             + self.pretty_name.len()
             + self.server_software.len()
+            + self.compile_transforms.len()
             + self
                 .entries
                 .iter()
@@ -525,6 +542,7 @@ impl InheritedIni {
             self.executable_location.as_deref().unwrap_or_default(),
             &self.pretty_name,
             &self.server_software,
+            &self.compile_transforms,
         ] {
             frame.extend_from_slice(&length_prefix(field.len()));
             frame.extend_from_slice(field.as_bytes());
@@ -547,6 +565,7 @@ impl InheritedIni {
         let (location, rest) = take_field(rest, MAX_INI_LENGTH)?;
         let (pretty_name, rest) = take_field(rest, MAX_INI_LENGTH)?;
         let (server_software, rest) = take_field(rest, MAX_INI_LENGTH)?;
+        let (compile_transforms, rest) = take_field(rest, MAX_INI_LENGTH)?;
         let (entries, rest) = take_pairs(rest)?;
         let (defaults, rest) = take_pairs(rest)?;
 
@@ -561,6 +580,7 @@ impl InheritedIni {
             executable_location: (!location.is_empty()).then(|| text(location)).transpose()?,
             pretty_name: text(pretty_name)?,
             server_software: text(server_software)?,
+            compile_transforms: text(compile_transforms)?,
         };
 
         Ok((ini, rest))
@@ -777,6 +797,10 @@ enum ChildBootError {
     Environment(crate::process_env::OtherThreads),
     Descriptor(String),
     Preamble(PreambleError),
+    CompileTransforms {
+        child: String,
+        parent: String,
+    },
     Engine(String),
     Reactor(String),
     #[cfg(unix)]
@@ -789,6 +813,12 @@ impl fmt::Display for ChildBootError {
             Self::Environment(error) => error.fmt(formatter),
             Self::Descriptor(reason) => write!(formatter, "inherited descriptor: {reason}"),
             Self::Preamble(error) => error.fmt(formatter),
+            Self::CompileTransforms { child, parent } => write!(
+                formatter,
+                "compile transforms: this child has [{}], and the process that started it [{}]",
+                child.replace('\0', ", "),
+                parent.replace('\0', ", ")
+            ),
             Self::Engine(reason) => write!(formatter, "engine: {reason}"),
             Self::Reactor(reason) => write!(formatter, "reactor: {reason}"),
             #[cfg(unix)]
@@ -807,7 +837,7 @@ impl fmt::Display for ChildBootError {
 pub(crate) fn run_child(
     registered: RegisteredExtensions,
     floor: Option<Floor>,
-    facts: &ProcessFacts,
+    config: SapiConfig,
     functions: Vec<ripht_php_sapi::native::OwnedFunction>,
     classes: Vec<ripht_php_sapi::native::OwnedClass>,
 ) -> ! {
@@ -851,7 +881,7 @@ pub(crate) fn run_child(
             named.as_deref(),
             &registered,
             floor.as_ref(),
-            facts,
+            config,
             functions,
             classes,
             spare,
@@ -877,15 +907,23 @@ fn boot_child(
     named: Option<&std::ffi::OsStr>,
     registered: &RegisteredExtensions,
     floor: Option<&Floor>,
-    facts: &ProcessFacts,
+    config: SapiConfig,
     functions: Vec<ripht_php_sapi::native::OwnedFunction>,
     classes: Vec<ripht_php_sapi::native::OwnedClass>,
     spare: bool,
 ) -> Result<i32, ChildBootError> {
     let socket = platform::inherited_socket(named)?;
     let (socket, preamble) = platform::consume_preamble(socket)?;
+    let transforms = config.compile_transform_identity().unwrap_or_default();
+    if transforms != preamble.ini.compile_transforms {
+        return Err(ChildBootError::CompileTransforms {
+            child: transforms,
+            parent: preamble.ini.compile_transforms,
+        });
+    }
     let floor =
         floor.ok_or_else(|| ChildBootError::Reactor("the set has no runtime floor".to_string()))?;
+    let facts = floor.facts();
 
     // Only the default engine entry supports nested children.
     floor.install(registered);
@@ -904,7 +942,7 @@ fn boot_child(
     // `auto_prepend_file` names a virtual file the host's compile hook (installed
     // at MINIT by the host's `main`, which a child re-runs) resolves.
     let _ = facts.fork.ini.set(preamble.ini.clone());
-    let config = preamble.ini.clone().child_config();
+    let config = preamble.ini.clone().child_config(config);
 
     process::configure_engine_with(config, registered, functions, classes)
         .map_err(|error| ChildBootError::Engine(error.to_string()))?;
@@ -1238,7 +1276,7 @@ mod tests {
 
         assert_eq!(received, ini);
 
-        let config = received.child_config();
+        let config = received.child_config(SapiConfig::new());
 
         assert_eq!(
             config.executable_location.as_deref(),
@@ -1250,7 +1288,12 @@ mod tests {
 
     #[test]
     fn an_unset_executable_location_stays_unset() {
-        assert_eq!(defaults().child_config().executable_location, None);
+        assert_eq!(
+            defaults()
+                .child_config(SapiConfig::new())
+                .executable_location,
+            None
+        );
     }
 
     fn host_ini() -> InheritedIni {
@@ -1277,7 +1320,7 @@ mod tests {
 
     #[test]
     fn a_child_config_keeps_every_host_entry_and_adds_no_time_limit() {
-        let config = host_ini().child_config();
+        let config = host_ini().child_config(SapiConfig::new());
 
         assert_eq!(config.sapi_name, "cli");
         assert!(config.ignore_php_ini);
@@ -1314,7 +1357,7 @@ mod tests {
             let config = read_preamble(&mut Cursor::new(frame))
                 .expect("valid")
                 .ini
-                .child_config();
+                .child_config(SapiConfig::new());
 
             assert_eq!(config.cli_functions, cli_functions);
             assert_eq!(
@@ -1327,7 +1370,7 @@ mod tests {
     #[test]
     fn a_host_time_limit_is_not_overridden() {
         let config = InheritedIni::of(&SapiConfig::new().ini_entry("max_execution_time", "7"))
-            .child_config();
+            .child_config(SapiConfig::new());
         let limits: Vec<_> = config
             .ini_entries
             .iter()

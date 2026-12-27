@@ -7,6 +7,8 @@ use std::sync::{Mutex, PoisonError};
 
 use crate::Engine;
 use crate::advanced::execution::SapiConfig;
+#[cfg(feature = "transform")]
+use crate::advanced::execution::SapiError;
 use crate::app::App;
 use crate::app::php_ini::{self, PhpIniEntry};
 use crate::execution::{
@@ -14,9 +16,115 @@ use crate::execution::{
 };
 use crate::run;
 
-/// The process has one PHP engine; this mirrors the INI entries it was
-/// configured with at an app's first request, which every later one needs.
-static ENGINE_INI: Mutex<Option<Vec<PhpIniEntry>>> = Mutex::new(None);
+/// The process has one PHP engine; this mirrors what an app's first request or
+/// a linked worker configured it with, which every later request needs.
+static ENGINE_SETUP: Mutex<Option<EngineSetup>> = Mutex::new(None);
+
+struct EngineSetup {
+    ini: Vec<PhpIniEntry>,
+    #[cfg(feature = "transform")]
+    transforms: Vec<String>,
+}
+
+impl EngineSetup {
+    fn of(
+        #[cfg_attr(not(feature = "transform"), allow(unused_variables))] app: Option<&App>,
+        ini: Vec<PhpIniEntry>,
+    ) -> Self {
+        Self {
+            ini,
+            #[cfg(feature = "transform")]
+            transforms: app.map_or_else(Vec::new, |app| {
+                crate::transform::identities(&app.transforms)
+            }),
+        }
+    }
+
+    /// `error` from configuring PHP with this setup, which names its transforms
+    /// when they are what PHP starts without.
+    fn unapplied(&self, error: crate::Error) -> crate::Error {
+        #[cfg(feature = "transform")]
+        if !self.transforms.is_empty() && already_configured(&error) {
+            return crate::TransformError::PhpAlreadyStarted.into();
+        }
+        error
+    }
+
+    fn ensure_same(&self, engine: &Self) -> crate::Result<()> {
+        if let Some(directive) = php_ini::first_difference(&self.ini, &engine.ini) {
+            return Err(AppRequestError::PhpIniConflict {
+                directive: directive.to_owned(),
+            }
+            .into());
+        }
+        #[cfg(feature = "transform")]
+        if self.transforms != engine.transforms {
+            return Err(crate::TransformError::DifferentTransforms {
+                engine: engine.transforms.clone(),
+                app: self.transforms.clone(),
+            }
+            .into());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "transform")]
+fn already_configured(error: &crate::Error) -> bool {
+    let error = match error {
+        crate::Error::Initialization(error) => error,
+        #[cfg(feature = "native-functions")]
+        crate::Error::Native(crate::PhpFunctionError::Engine(error)) => error,
+        _ => return false,
+    };
+    matches!(
+        error,
+        SapiError::AlreadyConfigured | SapiError::AlreadyInitialized
+    )
+}
+
+/// Configures PHP with `config` and the Rust functions and classes of `app`.
+/// Without a `config`, PHP keeps the one it has and must have the same
+/// functions and classes.
+fn configure_php(
+    #[cfg_attr(not(feature = "native-functions"), allow(unused_variables))] app: Option<&App>,
+    config: Option<SapiConfig>,
+) -> crate::Result<()> {
+    #[cfg(feature = "native-functions")]
+    crate::php_function::configure(
+        app.map_or(&[], |app| &app.functions),
+        app.map_or(&[], |app| &app.classes),
+        config,
+    )?;
+    #[cfg(not(feature = "native-functions"))]
+    if let Some(config) = config {
+        Engine::configure(config)?;
+    }
+    Ok(())
+}
+
+/// Configures the PHP of a linked worker that serves `app`. When a request in
+/// this process already configured PHP, the worker serves with that PHP, which
+/// needs the same INI entries and transforms.
+#[cfg(feature = "serve")]
+pub(crate) fn configure_linked_worker(
+    app: Option<&App>,
+    ini: &[PhpIniEntry],
+    config: SapiConfig,
+) -> crate::Result<()> {
+    let setup = EngineSetup::of(app, ini.to_vec());
+    let mut applied = ENGINE_SETUP.lock().unwrap_or_else(PoisonError::into_inner);
+    let config = match applied.as_ref() {
+        None => Some(config),
+        Some(applied) => {
+            setup.ensure_same(applied)?;
+            None
+        }
+    };
+    configure_php(app, config).map_err(|error| setup.unapplied(error))?;
+    *applied = Some(setup);
+    Ok(())
+}
 
 impl App {
     /// Builds an in-process HTTP `GET` request to the application's front controller.
@@ -110,8 +218,8 @@ impl App {
         Ok(())
     }
 
-    /// Runs one request with the application's INI entries, Rust functions and
-    /// classes, and trace selection.
+    /// Runs one request with the application's INI entries, transforms, Rust
+    /// functions and classes, and trace selection.
     fn execute(&self, mut context: ExecutionContext) -> crate::Result<ExecutionResult> {
         #[cfg(feature = "serve")]
         if self.needs_linked_extensions() {
@@ -124,40 +232,29 @@ impl App {
         run(context)
     }
 
-    /// Configures PHP with this application's INI entries, Rust functions and
-    /// classes, and tracer at its first request in the process; at a later one, requires
-    /// the INI entries PHP was configured with.
+    /// Configures PHP with this application's INI entries, transforms, Rust
+    /// functions and classes, and tracer at its first request in the process; at
+    /// a later one, requires the INI entries and transforms PHP was configured
+    /// with.
     fn configure_engine(&self) -> crate::Result<()> {
-        let ini = php_ini::entries(self.config.as_ref(), &self.php_ini);
-        let mut applied = ENGINE_INI.lock().unwrap_or_else(PoisonError::into_inner);
-        let configuring: &[PhpIniEntry] = match applied.as_deref() {
-            None => &ini,
-            Some(applied) => match php_ini::first_difference(&ini, applied) {
-                None => &[],
-                Some(directive) => {
-                    return Err(AppRequestError::PhpIniConflict {
-                        directive: directive.to_owned(),
-                    }
-                    .into());
-                }
-            },
+        let setup = EngineSetup::of(
+            Some(self),
+            php_ini::entries(self.config.as_ref(), &self.php_ini),
+        );
+        let mut applied = ENGINE_SETUP.lock().unwrap_or_else(PoisonError::into_inner);
+        let config = match applied.as_ref() {
+            None => self.engine_config(&setup.ini),
+            Some(applied) => {
+                setup.ensure_same(applied)?;
+                None
+            }
         };
         match &self.trace {
-            Some(_) => self.start_tracing(configuring)?,
-            #[cfg(feature = "native-functions")]
-            None => crate::php_function::configure(
-                &self.functions,
-                &self.classes,
-                (!configuring.is_empty()).then(|| php_ini::apply(SapiConfig::new(), configuring)),
-            )?,
-            #[cfg(not(feature = "native-functions"))]
-            None if !configuring.is_empty() => {
-                Engine::configure(php_ini::apply(SapiConfig::new(), configuring))?
-            }
-            #[cfg(not(feature = "native-functions"))]
-            None => {}
+            Some(_) => self.start_tracing(applied.is_none(), config),
+            None => configure_php(Some(self), config),
         }
-        let ini = applied.insert(ini);
+        .map_err(|error| setup.unapplied(error))?;
+        let ini = &applied.insert(setup).ini;
         if !ini.is_empty() {
             Engine::start()?;
             php_ini::check_known(ini)?;
@@ -165,16 +262,38 @@ impl App {
         Ok(())
     }
 
-    /// Starts PHP with the tracer registered, together with `ini` and this
-    /// application's Rust functions and classes when it has any.
-    fn start_tracing(&self, ini: &[PhpIniEntry]) -> crate::Result<()> {
-        let tracing = php_ini::apply(SapiConfig::new().function_tracing(true), ini);
+    /// PHP's configuration with `ini` and this application's transforms, or
+    /// `None` when it has neither.
+    fn engine_config(&self, ini: &[PhpIniEntry]) -> Option<SapiConfig> {
+        let configures = !ini.is_empty();
+        #[cfg(feature = "transform")]
+        let configures = configures || !self.transforms.is_empty();
+        configures.then(|| self.with_transforms(php_ini::apply(SapiConfig::new(), ini)))
+    }
+
+    /// `config` with this application's transforms.
+    pub(crate) fn with_transforms(&self, config: SapiConfig) -> SapiConfig {
+        #[cfg(feature = "transform")]
+        let config = crate::transform::apply(config, &self.transforms);
+        config
+    }
+
+    /// Starts PHP with the tracer registered, together with `config` and this
+    /// application's Rust functions and classes when it has any. After the
+    /// process's first app request PHP has its functions and classes already.
+    fn start_tracing(
+        &self,
+        #[cfg_attr(not(feature = "native-functions"), allow(unused_variables))] first_request: bool,
+        config: Option<SapiConfig>,
+    ) -> crate::Result<()> {
+        let required = config.is_some();
+        let tracing = config.unwrap_or_default().function_tracing(true);
         #[cfg(feature = "native-functions")]
         let tracing = if self.functions.is_empty() && self.classes.is_empty() {
             crate::php_function::configure(&[], &[], None)?;
             Some(tracing)
         } else {
-            crate::php_function::configure(&self.functions, &self.classes, Some(tracing))?;
+            configure_php(Some(self), first_request.then_some(tracing))?;
             None
         };
         #[cfg(not(feature = "native-functions"))]
@@ -182,9 +301,9 @@ impl App {
         if let Some(tracing) = tracing {
             // An engine configured or started earlier keeps its configuration;
             // the capability check below decides whether it can trace. The
-            // app's INI entries cannot apply to it.
+            // app's INI entries and transforms cannot apply to it.
             match Engine::configure(tracing) {
-                Err(error) if !ini.is_empty() => return Err(error.into()),
+                Err(error) if required => return Err(error.into()),
                 _ => {}
             }
         }

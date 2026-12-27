@@ -29,6 +29,9 @@ static STARTUP_HOOK: OnceLock<extern "C" fn()> = OnceLock::new();
 ///   transformed script.
 /// - **Replacing `zend_execute_ex` disables OPcache JIT** for the process.
 ///
+/// To rewrite or reject PHP source, use a
+/// [`CompileTransform`](crate::CompileTransform) instead.
+///
 /// Inside `hook`, use [`class_declared`] to inspect declared PHP classes. Do
 /// not unwind out of `hook` (a panic crossing `extern "C"` aborts the process),
 /// and do not call [`configure_classes`](super::configure_classes) or

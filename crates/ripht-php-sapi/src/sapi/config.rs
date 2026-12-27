@@ -11,6 +11,7 @@ use std::num::NonZeroU32;
 use thiserror::Error;
 
 use super::SapiError;
+use super::compile_transform::{CompileTransform, CompileTransforms};
 use super::ffi::{self, zend_function_entry};
 use super::native::Function as NativeFunction;
 use super::native::Handler as NativeHandler;
@@ -233,6 +234,7 @@ pub struct SapiConfig {
     /// Compile PHP scripts with extended statement information (like `php -e`)
     /// for debuggers and profilers. Default: `false`.
     pub extended_info: bool,
+    compile_transforms: CompileTransforms,
     native_functions: Vec<zend_function_entry>,
     owned_functions: Vec<OwnedFunction>,
     owned_classes: Vec<OwnedClass>,
@@ -265,6 +267,7 @@ impl Default for SapiConfig {
             session_upload_progress: false,
             cli_functions: false,
             extended_info: false,
+            compile_transforms: CompileTransforms::default(),
             native_functions: Vec::new(),
             owned_functions: Vec::new(),
             owned_classes: Vec::new(),
@@ -433,6 +436,33 @@ impl SapiConfig {
     pub fn extended_info(mut self, enabled: bool) -> Self {
         self.extended_info = enabled;
         self
+    }
+
+    /// Runs `transform` on every PHP file before PHP compiles it.
+    ///
+    /// Call it once per transform. They run in that order, each on the source
+    /// the one before it returned. Without one, PHP's own compiler reads each
+    /// file directly.
+    ///
+    /// The `ripht` crate's `EngineProcess` refuses a config with transforms when
+    /// a fork boot is set, since the PHP children it starts would compile their
+    /// files without them.
+    #[must_use]
+    pub fn compile_transform(
+        mut self,
+        transform: impl CompileTransform + 'static,
+    ) -> Self {
+        self.compile_transforms
+            .push(transform);
+        self
+    }
+
+    /// Returns the name and cache key of every
+    /// [`compile_transform`](Self::compile_transform) as one text, or `None`
+    /// without one. Two processes with the same text compile files alike.
+    pub fn compile_transform_identity(&self) -> Option<String> {
+        self.compile_transforms
+            .identity()
     }
 
     /// Opts out of forcing `session.upload_progress.enabled=0`. See
@@ -667,6 +697,10 @@ impl SapiConfig {
             session_upload_progress: self.session_upload_progress,
             cli_functions: self.cli_functions,
             extended_info: self.extended_info,
+            compile_transform_identity: self
+                .compile_transforms
+                .identity(),
+            compile_transforms: self.compile_transforms,
             ignore_php_ini: self.ignore_php_ini,
             ignore_cwd_ini: self.ignore_cwd_ini,
             phpinfo_as_text: self.phpinfo_as_text,
@@ -756,6 +790,8 @@ pub(crate) struct ResolvedConfig {
     pub session_upload_progress: bool,
     pub cli_functions: bool,
     pub extended_info: bool,
+    pub compile_transforms: CompileTransforms,
+    pub compile_transform_identity: Option<String>,
     pub ignore_php_ini: bool,
     pub ignore_cwd_ini: bool,
     pub phpinfo_as_text: bool,

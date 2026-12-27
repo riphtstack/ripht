@@ -29,8 +29,9 @@ serve = ["app", "run", "runtime", "process", "runtime-bundle", "extension", "rip
 runtime-bundle = ["runtime", "dep:ripht-build", "dep:ripht-host", "ripht-host/runtime-bundle"]
 build-contract = ["runtime"]
 native-functions = ["run", "extension", "process", "ripht-php-sapi/serde", "dep:getrandom", "dep:hex", "dep:hmac", "dep:libc", "dep:nix", "dep:polling", "dep:rustix", "dep:sha2", "dep:socket2", "dep:tokio", "dep:windows-sys", "dep:dunce"]
+transform = ["app", "run", "dep:mago-text-edit"]
 private-process-events = ["process"]
-full = ["app", "ast", "env", "extension", "serve", "runtime-bundle", "build", "build-contract", "native-functions", "terminal", "watch"]
+full = ["app", "ast", "env", "extension", "serve", "runtime-bundle", "build", "build-contract", "native-functions", "terminal", "transform", "watch"]
 
 [dependencies]
 thiserror.workspace = true
@@ -47,6 +48,7 @@ tracing = { workspace = true, optional = true }
 getrandom = { workspace = true, optional = true }
 hex = { workspace = true, optional = true }
 hmac = { workspace = true, optional = true }
+mago-text-edit = { workspace = true, optional = true }
 polling = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
 # A duplex endpoint's socket converts into a tokio stream.
@@ -228,6 +230,10 @@ name = "serve_functions"
 required-features = ["serve", "native-functions"]
 
 [[example]]
+name = "compile_transform"
+required-features = ["transform"]
+
+[[example]]
 name = "stream_disconnect"
 required-features = ["serve"]
 
@@ -315,3 +321,15 @@ name = "app_held_streams"
 path = "tests/app_held_streams.rs"
 harness = false
 required-features = ["serve", "native-functions"]
+
+[[test]]
+name = "app_transform"
+path = "tests/app_transform.rs"
+harness = false
+required-features = ["transform"]
+
+[[test]]
+name = "app_transform_serve"
+path = "tests/app_transform_serve.rs"
+harness = false
+required-features = ["serve", "native-functions", "transform"]

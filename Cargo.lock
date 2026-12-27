@@ -2089,6 +2089,7 @@ dependencies = [
  "hex",
  "hmac",
  "libc",
+ "mago-text-edit",
  "nix 0.31.3",
  "polling",
  "rcgen",

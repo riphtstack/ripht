@@ -23,6 +23,9 @@ unsafe extern "C" {
     /// `Zend/zend_compile.h`: the engine's file compiler, replaceable by a
     /// module or extension during startup.
     static mut zend_compile_file: Option<CompileFile>;
+    /// `ext/phar/phar.c`: the compiler phar's own wrapper calls.
+    static phar_orig_compile_file: Option<CompileFile>;
+    fn compile_file(file_handle: *mut c_void, kind: c_int) -> *mut c_void;
 }
 
 static HOOK_CALLS: AtomicUsize = AtomicUsize::new(0);
@@ -139,6 +142,13 @@ fn the_startup_hook_installs_an_engine_hook_from_rust() {
         HOOK_CALLS.load(Ordering::Relaxed),
         1,
         "the hook ran once, during startup"
+    );
+    // SAFETY: phar set the pointer during startup, and nothing writes it again.
+    let compiler = unsafe { phar_orig_compile_file };
+    assert_eq!(
+        compiler.map(|compiler| compiler as usize),
+        Some(compile_file as *const () as usize),
+        "without a compile transform, PHP's own compiler reads the files"
     );
     assert_eq!(COMPILES.load(Ordering::Relaxed), 0, "nothing compiled yet");
     assert_eq!(

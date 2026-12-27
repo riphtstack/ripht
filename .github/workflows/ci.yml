@@ -121,7 +121,7 @@ jobs:
       - name: Run the examples
         if: matrix.battery != 'branch'
         run: |
-          for example in php_functions php_classes engine_ini serve_functions stream_disconnect request_ends worker_churn; do
+          for example in php_functions php_classes engine_ini serve_functions compile_transform stream_disconnect request_ends worker_churn; do
             cargo run --locked -p ripht --features full --example "$example"
           done
 
@@ -266,11 +266,11 @@ jobs:
 
       - name: Lint the server
         shell: pwsh
-        run: cargo clippy --locked -p ripht --features serve --all-targets -- -D warnings; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; cargo clippy --locked -p ripht --features serve,native-functions --all-targets -- -D warnings
+        run: cargo clippy --locked -p ripht --features serve --all-targets -- -D warnings; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; cargo clippy --locked -p ripht --features serve,transform,native-functions --all-targets -- -D warnings
 
       - name: Test the server
         shell: pwsh
-        run: .github/scripts/windows-test.ps1 '-p ripht --features serve --no-fail-fast' '-p ripht --features serve,watch --test app_worker_roll'
+        run: .github/scripts/windows-test.ps1 '-p ripht --features serve,transform,native-functions --no-fail-fast' '-p ripht --features serve,watch --test app_worker_roll'
 
       - name: Lint the CLI
         shell: pwsh
@@ -328,7 +328,7 @@ jobs:
       - name: Run the examples
         if: matrix.battery == 'full'
         run: |
-          for example in php_functions php_classes engine_ini serve_functions stream_disconnect request_ends worker_churn; do
+          for example in php_functions php_classes engine_ini serve_functions compile_transform stream_disconnect request_ends worker_churn; do
             cargo run --locked -p ripht --features full --example "$example"
           done
 

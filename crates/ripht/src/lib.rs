@@ -440,6 +440,12 @@ pub use php_function::{PhpFunction, PhpFunctionError, PhpNamespace};
 #[cfg(feature = "native-functions")]
 pub use ripht_php_sapi::native::{PhpException, PhpValue};
 
+#[cfg(feature = "transform")]
+mod transform;
+
+#[cfg(feature = "transform")]
+pub use transform::{Edit, Rejection, SourceFile, Transform, TransformError};
+
 #[cfg(feature = "serve")]
 mod serve;
 
@@ -710,11 +716,11 @@ pub mod advanced {
     #[cfg(feature = "run")]
     pub mod execution {
         pub use ripht_php_sapi::{
-            AdapterError, BufferedResponseSink, ExecutionControl, ExecutionHooks, ExecutionOptions,
-            Executor, IniDirectiveError, MAX_TRACE_NODES, MAX_TRACE_PATTERNS, NoOpHooks,
-            OutputAction, PHP_VERSION_ID, PhpSapiAdapter, ResponseSink, SapiConfig, SapiError,
-            SinkResult, StreamingCallback, StreamingResponseSink, TraceError, TracePatterns,
-            validate_ini_directive,
+            AdapterError, BufferedResponseSink, CompileTransform, Compiled, ExecutionControl,
+            ExecutionHooks, ExecutionOptions, Executor, IniDirectiveError, MAX_TRACE_NODES,
+            MAX_TRACE_PATTERNS, NoOpHooks, OutputAction, PHP_VERSION_ID, PhpSapiAdapter,
+            ResponseSink, SapiConfig, SapiError, SinkResult, StreamingCallback,
+            StreamingResponseSink, TraceError, TracePatterns, validate_ini_directive,
         };
 
         /// Native PHP function registration through the host's SAPI config.
