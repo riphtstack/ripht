@@ -1,8 +1,8 @@
 //! `ripht setup --from` and `ripht serve` on Windows: setup publishes an unpacked
 //! release's PHP build into the store and links nothing, `ripht serve` and
 //! `ripht doctor` run the selected build's workers, Ctrl-Break drains a request
-//! in flight, a second Ctrl-C stops at once, and closing the console stops the
-//! server before Windows ends it.
+//! in flight, a second Ctrl-C stops at once, and closing the console drains
+//! too.
 //!
 //! The release's runtime is a fixture generation whose worker is this build's
 //! `ripht.exe`. Console events go only to a process group or console this test
@@ -24,8 +24,8 @@ use std::time::{Duration, Instant};
 use ripht::advanced::build::BuildStore;
 use ripht::execution::PHP_VERSION;
 use ripht_runtime_manifest::{
-    BuildId, BuildName, BuildSelection, NAMES_FILE, SELECTION_FILE, format_build_names,
-    format_build_selection,
+    BuildId, BuildName, BuildSelection, NAMES_FILE, PHP_SECURITY_FLOOR, SELECTION_FILE,
+    format_build_names, format_build_selection,
 };
 
 mod support;
@@ -38,8 +38,6 @@ use support::{
 const DEADLINE: Duration = Duration::from_secs(30);
 /// Windows ends a process 5 s after its console closes.
 const CLOSE_BOUND: Duration = Duration::from_secs(4);
-/// The status of a process Windows ended for a console event.
-const STATUS_CONTROL_C_EXIT: u32 = 0xC000_013A;
 const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
 const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -200,6 +198,32 @@ fn setup_publishes_the_release_and_links_nothing() {
 }
 
 #[test]
+fn setup_makes_its_build_the_default() {
+    let release = Release::new();
+    let other = release.root.path().join("other");
+    let launcher = release.release().join("bin").join("ripht.exe");
+    let (_, version) = PHP_SECURITY_FLOOR
+        .into_iter()
+        .find(|(_, version)| *version != PHP_VERSION)
+        .unwrap();
+    write_bundle_with_worker_binary(&other, &launcher, version);
+    let name = BuildName::parse(version).unwrap();
+    let store = release.store();
+    let id = store.install_named(&other, &name).unwrap().build_id;
+    store.select_named(&name, &id).unwrap();
+
+    let setup = release.setup();
+
+    assert_eq!(setup["data"]["selected"], true);
+    let doctor = json_report(&release.ripht(&["doctor", "--json"]), "doctor", true);
+    assert_eq!(
+        doctor["data"]["builds"]["serve"]["generation"],
+        setup["data"]["generation"]
+    );
+    assert_eq!(doctor["data"]["application_probe"]["status"], 200);
+}
+
+#[test]
 fn setup_beside_a_ripht_use_store_serves_its_own_build() {
     let release = Release::new();
     let cargo_build = release.write_use_store();
@@ -275,6 +299,63 @@ fn doctor_runs_the_build_ripht_php_build_names() {
     assert_eq!(report["data"]["application_probe"]["status"], 200);
 }
 
+/// Composer's Windows installer puts a `composer` shell script, which Windows
+/// can't run, beside `composer.bat` and `composer.phar`.
+#[test]
+fn the_requirements_check_runs_composer_however_it_is_installed() {
+    let release = Release::new();
+    release.setup();
+    let app = release.app();
+    fs::write(app.join("composer.json"), "{}").unwrap();
+    fs::write(app.join("composer.lock"), "{}").unwrap();
+    let phar = r#"<?php echo json_encode(["phar" => __FILE__, "directory" => getcwd()]);"#;
+    let directory = |name: &str, files: &[(&str, &str)]| {
+        let directory = release.root.path().join(name);
+        fs::create_dir(&directory).unwrap();
+        for (file, contents) in files {
+            fs::write(directory.join(file), contents).unwrap();
+        }
+        directory
+    };
+    let installer = directory(
+        "installer",
+        &[
+            ("composer", "#!/bin/sh\nexit 1\n"),
+            ("composer.bat", "@exit /b 1\r\n"),
+            ("composer.phar", phar),
+        ],
+    );
+    let batch = directory("batch", &[("composer.bat", "@echo {\"batch\": true}\r\n")]);
+    let nothing = directory("nothing", &[]);
+    let check = |path: &Path, arguments: &[&str]| {
+        let output = release
+            .command(Path::new(env!("CARGO_BIN_EXE_ripht")))
+            .env("PATH", path)
+            .args(["ext", "check", "--json"])
+            .args(arguments)
+            .output()
+            .unwrap();
+        json_report(&output, "ext.check", true)["data"]["composer"]["details"].clone()
+    };
+    let ran = |phar: &Path| {
+        serde_json::json!({
+            "phar": dunce::canonicalize(phar).unwrap(),
+            "directory": dunce::canonicalize(&app).unwrap(),
+        })
+    };
+    let installed = installer.join("composer.phar");
+
+    assert_eq!(check(&installer, &[]), ran(&installed));
+    assert_eq!(
+        check(&nothing, &["--composer-bin", installed.to_str().unwrap()]),
+        ran(&installed)
+    );
+    assert_eq!(check(&batch, &[]), serde_json::json!({"batch": true}));
+
+    fs::write(app.join("composer.phar"), phar).unwrap();
+    assert_eq!(check(&nothing, &[]), ran(&app.join("composer.phar")));
+}
+
 #[test]
 fn a_release_s_own_launcher_installs_its_build_on_first_use() {
     let release = Release::new();
@@ -340,33 +421,31 @@ fn a_second_ctrl_c_stops_at_once() {
     clippy::disallowed_macros,
     reason = "Test reports a scenario this console cannot run"
 )]
-fn closing_the_console_stops_before_windows_ends_the_server() {
+fn closing_the_console_answers_the_request_in_flight() {
     let release = Release::new();
     release.setup();
     let mut server = Server::start(&release, CREATE_NEW_CONSOLE);
     let held = server.hold();
-    let closed = Instant::now();
 
     if !server.send("close") {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "CI opens closable consoles"
+        );
         eprintln!("serve_windows: skipped closing: the server's console has no window to close");
         return;
     }
+    server.draining();
+    server.release();
 
-    let status = server.exit_within(DEADLINE);
-    let elapsed = closed.elapsed();
-    assert_ne!(
+    assert_eq!(
         held.join().unwrap().as_deref(),
         Ok("held"),
         "{}",
         server.log()
     );
-    assert_ne!(
-        status.code().map(i32::cast_unsigned),
-        Some(STATUS_CONTROL_C_EXIT),
-        "Windows ended the server: {}",
-        server.log()
-    );
-    assert!(elapsed < CLOSE_BOUND, "stopped after {elapsed:?}");
+    let status = server.exit_within(CLOSE_BOUND);
+    assert_eq!(status.code(), Some(0), "{}", server.log());
 }
 
 /// Attaches to the console of the process `RIPHT_TEST_CONSOLE_EVENT` names and

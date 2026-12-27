@@ -543,8 +543,8 @@ impl AppServer {
     ///   (Windows) stops accepting new connections, drains in-flight requests
     ///   for up to 5 seconds, forces remaining workers to stop, and exits
     ///   within 10 seconds. A second signal stops immediately. Closing the
-    ///   console window on Windows stops immediately (in-flight requests return
-    ///   `502`).
+    ///   console window on Windows drains for up to 3 seconds, since Windows
+    ///   ends the process after 5.
     /// - **Zero-downtime reload:** On Unix, `SIGHUP` (`kill -HUP <pid>`) rolls
     ///   workers one at a time via
     ///   [`ServerControl::roll_workers`](crate::ServerControl::roll_workers) so PHP
@@ -594,29 +594,15 @@ impl AppServer {
                 target: "ripht::server",
                 event = "server.stopping",
                 signal = ?first,
-                drains = first.drains(),
                 "stopping on {first:?}"
             );
-            let reason = if first.drains() {
-                let shutdown = ShutdownRequest::graceful()
-                    .reason("server signal")
-                    .drain(Duration::from_secs(5))
-                    .deadline(Duration::from_secs(10))
-                    .build()
-                    .map_err(|error| {
-                        ServeError::with_source(ServeErrorKind::Host, error.to_string(), error)
-                    })?;
-                control.request_shutdown(shutdown).await?;
-                tokio::select! {
-                    outcome = &mut finished => return check_shutdown(outcome?),
-                    _ = signals.recv() => "second server signal",
-                }
-            } else {
-                "console closed"
-            };
-            control
-                .request_shutdown(ShutdownRequest::forced(Some(reason.to_owned())))
-                .await?;
+            control.request_shutdown(first.shutdown_request()).await?;
+            tokio::select! {
+                outcome = &mut finished => return check_shutdown(outcome?),
+                _ = signals.recv() => {}
+            }
+            let forced = ShutdownRequest::forced(Some("second server signal".to_owned()));
+            control.request_shutdown(forced).await?;
             check_shutdown(finished.await?)
         })
     }

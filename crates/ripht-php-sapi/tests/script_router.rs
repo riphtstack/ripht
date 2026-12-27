@@ -161,3 +161,29 @@ fn a_router_handles_or_declines_each_request() {
     assert_eq!(plain.text(), "target:-:target.php");
     assert!(!plain.router_declined());
 }
+
+#[cfg(windows)]
+#[test]
+fn scripts_named_by_verbatim_paths_run() {
+    Engine::start().expect("the engine starts");
+    let fixture = fixture();
+    let verbatim = fixture
+        .path()
+        .canonicalize()
+        .unwrap();
+    assert!(
+        verbatim
+            .as_os_str()
+            .to_string_lossy()
+            .starts_with(r"\\?\")
+    );
+
+    let script = WebRequest::get()
+        .build(verbatim.join("target.php"))
+        .unwrap();
+    let script = Engine::execute(script).expect("the request runs");
+    let routed = routed(&verbatim, "/page", true);
+
+    assert_eq!(script.text(), "target:-:target.php");
+    assert_eq!(routed.text(), "router:/page");
+}

@@ -267,8 +267,9 @@ where
     /// requests first.
     ///
     /// On Unix, installs no-op handlers for `SIGINT` and `SIGTERM`; on Windows,
-    /// intercepts `Ctrl-C` and `Ctrl-Break` while letting console-close and
-    /// logoff events exit immediately.
+    /// intercepts `Ctrl-C` and `Ctrl-Break`, and holds a closing console for a
+    /// host that listens for it. Without such a host, the close ends the worker
+    /// at once.
     #[must_use]
     pub fn drain_on_signal(mut self, enabled: bool) -> Self {
         self.drain_on_signal = enabled;
@@ -386,6 +387,10 @@ where
         }
         #[cfg(windows)]
         let (mut requests, responses) = take_frame_pipes().map_err(WorkerError::RequestStream)?;
+        #[cfg(windows)]
+        if self.drain_on_signal {
+            report_console_closing(&requests);
+        }
         #[cfg(unix)]
         let mut requests = request_stream().map_err(WorkerError::RequestStream)?;
         let init: WorkerInit<I> = read_frame(&mut requests)
@@ -932,18 +937,73 @@ fn defer_shutdown_to_host() -> io::Result<()> {
     Ok(())
 }
 
-/// Leaves Ctrl-C and Ctrl-Break to the host: the worker shares the host's
-/// console, so both reach it as well. Console close, logoff and shutdown fall
-/// through to the default handler, which ends the worker at once, so Windows
-/// moves on to the host without waiting on the worker.
+/// The host's [`console_closing_event`](ripht_php_protocol::console_closing_event),
+/// once this worker has opened it.
+#[cfg(windows)]
+static CONSOLE_CLOSING: std::sync::OnceLock<std::os::windows::io::OwnedHandle> =
+    std::sync::OnceLock::new();
+
+/// Has the console handler tell the host at the other end of `requests` that
+/// the console is closing. A host that doesn't listen has no such event, and
+/// then the close ends this worker at once.
+#[cfg(windows)]
+fn report_console_closing(requests: &std::fs::File) {
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+
+    use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
+    use windows_sys::Win32::System::Threading::{EVENT_MODIFY_STATE, OpenEventW};
+
+    let mut host = 0_u32;
+
+    // SAFETY: `requests` is an open pipe client end and `host` a valid out
+    // pointer.
+    if unsafe { GetNamedPipeServerProcessId(requests.as_raw_handle(), &raw mut host) } == 0 {
+        return;
+    }
+
+    let name: Vec<u16> = std::ffi::OsStr::new(&ripht_php_protocol::console_closing_event(host))
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+
+    // SAFETY: `name` is NUL-terminated and outlives the call.
+    let event = unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr()) };
+
+    if !event.is_null() {
+        // SAFETY: `OpenEventW` succeeded, so `event` is open and owned here.
+        let _ = CONSOLE_CLOSING.set(unsafe { OwnedHandle::from_raw_handle(event) });
+    }
+}
+
+/// Leaves Ctrl-C, Ctrl-Break and console close to the host: the worker shares
+/// the host's console, so all three reach it as well.
+///
+/// Returning from a console close ends the process, so the handler tells the
+/// host and sleeps; the host ends the worker once its request is done, and
+/// Windows does after 5 s. Without a host to tell, the close ends it at once.
 #[cfg(windows)]
 fn defer_shutdown_to_host() -> io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+
     use windows_sys::Win32::System::Console::{
-        CTRL_BREAK_EVENT, CTRL_C_EVENT, SetConsoleCtrlHandler,
+        CTRL_BREAK_EVENT, CTRL_C_EVENT, CTRL_CLOSE_EVENT, SetConsoleCtrlHandler,
     };
+    use windows_sys::Win32::System::Threading::{INFINITE, SetEvent, Sleep};
 
     /// Nothing here can panic: an unwind out of an `extern "system"` function aborts.
     unsafe extern "system" fn defer(event: u32) -> windows_sys::core::BOOL {
+        if event == CTRL_CLOSE_EVENT
+            && let Some(closing) = CONSOLE_CLOSING.get()
+        {
+            // SAFETY: the static keeps the event open. Windows runs this
+            // handler on a thread of its own, so PHP's keeps running.
+            unsafe {
+                SetEvent(closing.as_raw_handle());
+                Sleep(INFINITE);
+            }
+        }
+
         i32::from(event == CTRL_C_EVENT || event == CTRL_BREAK_EVENT)
     }
 

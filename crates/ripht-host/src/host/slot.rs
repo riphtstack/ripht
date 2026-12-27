@@ -23,6 +23,8 @@ use crate::runtime::{
     WorkerTraceConfigurator,
 };
 use crate::{Job, Lease, WorkerExit};
+#[cfg(windows)]
+use ripht_php_protocol::WORKER_ROLL_ENV;
 use ripht_php_protocol::WorkerIdentity;
 
 // Retry cadence for the three externally-paced operations: respawning
@@ -445,8 +447,15 @@ where
                 .await;
         }
         self.clear_child_retry_state();
+        #[cfg(unix)]
+        let command = &self.command;
+        #[cfg(windows)]
+        let command = &self
+            .command
+            .clone()
+            .env(WORKER_ROLL_ENV, intent.epoch.to_string());
         match ChildWorker::spawn(
-            &self.command,
+            command,
             self.slot_id,
             intent.generation,
             self.init.as_ref().clone(),

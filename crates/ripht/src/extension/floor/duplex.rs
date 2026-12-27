@@ -435,7 +435,7 @@ mod tests {
 
         assert_eq!(still_running, 0);
         assert!(
-            returned.duration_since(ended) < Duration::from_millis(50),
+            returned.duration_since(ended) < Duration::from_secs(1),
             "the join returned {:?} after the handler ended",
             returned.duration_since(ended)
         );

@@ -165,9 +165,22 @@ pub const WORKER_APPLICATION_STDOUT_FD: i32 = 3;
 /// `<requests>,<responses>` for a worker's frame pipes
 /// (`RIPHT_WORKER_CHANNEL`).
 pub const WORKER_CHANNEL_ENV: &str = "RIPHT_WORKER_CHANNEL";
+/// Environment variable telling a Windows worker which roll of its pool it was
+/// started in, in decimal (`RIPHT_WORKER_ROLL`). Unset for the workers a pool
+/// starts with.
+pub const WORKER_ROLL_ENV: &str = "RIPHT_WORKER_ROLL";
 /// Environment variable set to `"1"` to start a worker binary as a Unix
 /// fork-template process (`RIPHT_WORKER_TEMPLATE`).
 pub const WORKER_TEMPLATE_ENV: &str = "RIPHT_WORKER_TEMPLATE";
+/// Name of the Windows event a worker sets when the console it shares with its
+/// host, the process `host`, starts closing.
+///
+/// Windows tells one process on a console at a time that it's closing, and
+/// waits for that process to end before it tells the next.
+#[must_use]
+pub fn console_closing_event(host: u32) -> String {
+    format!(r"Local\ripht-console-closing-{host}")
+}
 /// Number of file descriptors passed via `SCM_RIGHTS` with
 /// [`TemplateCommand::Fork`]: `[request_read_end, response_write_end]`.
 pub const FORK_DESCRIPTORS: usize = 2;

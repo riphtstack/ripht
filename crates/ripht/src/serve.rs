@@ -892,7 +892,7 @@ pub fn run_development_worker_in(
 /// `sapi_windows_generate_ctrl_event` would Ctrl-C or Ctrl-Break the host too.
 /// It joins whatever `disable_functions` already holds: PHP resolves
 /// `${disable_functions}` to the value set before this entry. The worker's
-/// `opcache.cache_id` is its server's, from `opcache_cache_id`.
+/// `opcache.cache_id` is its server's and its roll's, from `opcache_cache_id`.
 pub(crate) fn worker_closing_entries(
     config: ripht_php_sapi::SapiConfig,
     #[cfg_attr(not(windows), allow(unused_variables))] settings: &WorkerSettings,
@@ -908,24 +908,27 @@ pub(crate) fn worker_closing_entries(
     config
 }
 
-/// An `opcache.cache_id` for this executable within `server`.
+/// An `opcache.cache_id` for this executable within `server`, as of its
+/// `roll`th roll.
 ///
 /// Windows maps one OPcache segment per id, and a process whose executable
 /// sits at another path dies attaching to another's: "Opcode handlers are
-/// unusable due to ASLR".
+/// unusable due to ASLR". A segment lives until its last process ends, so the
+/// workers a roll starts beside older ones need an id of their own.
 #[cfg(windows)]
 #[doc(hidden)]
-pub fn opcache_cache_id(server: &str) -> std::io::Result<String> {
+pub fn opcache_cache_id(server: &str, roll: u64) -> std::io::Result<String> {
     use std::hash::{Hash, Hasher};
 
     let mut hasher = std::hash::DefaultHasher::new();
     server.hash(&mut hasher);
+    roll.hash(&mut hasher);
     std::env::current_exe()?.hash(&mut hasher);
     Ok(format!("{:016x}", hasher.finish()))
 }
 
-/// Names one server to each of its workers, so they share one OPcache and no
-/// other server's workers attach to it.
+/// Names one server to each of its workers, so the workers of one roll share
+/// one OPcache and no other server's workers attach to it.
 #[cfg(windows)]
 fn one_server(commands: Vec<ripht_host::WorkerCommand>) -> Vec<ripht_host::WorkerCommand> {
     // It mirrors the operating system's one namespace of OPcache segment
@@ -973,8 +976,14 @@ fn take_worker_markers() -> Result<WorkerSettings, ApplicationWorkerError> {
         drain_on_signal: std::env::var_os(DRAIN_WORKER_ON_SIGNAL_ENV)
             .is_some_and(|value| value == "1"),
         #[cfg(windows)]
-        opcache_cache_id: opcache_cache_id(&std::env::var(SERVER_INSTANCE_ENV).unwrap_or_default())
-            .map_err(ApplicationWorkerError::configure)?,
+        opcache_cache_id: opcache_cache_id(
+            &std::env::var(SERVER_INSTANCE_ENV).unwrap_or_default(),
+            std::env::var(ripht_php_worker::WORKER_ROLL_ENV)
+                .ok()
+                .and_then(|roll| roll.parse().ok())
+                .unwrap_or_default(),
+        )
+        .map_err(ApplicationWorkerError::configure)?,
     };
     crate::process_env::remove_while_single_threaded(&[
         ripht_php_worker::WORKER_ENV,
@@ -984,8 +993,11 @@ fn take_worker_markers() -> Result<WorkerSettings, ApplicationWorkerError> {
     ])
     .map_err(ApplicationWorkerError::environment)?;
     #[cfg(windows)]
-    crate::process_env::remove_while_single_threaded(&[SERVER_INSTANCE_ENV])
-        .map_err(ApplicationWorkerError::environment)?;
+    crate::process_env::remove_while_single_threaded(&[
+        SERVER_INSTANCE_ENV,
+        ripht_php_worker::WORKER_ROLL_ENV,
+    ])
+    .map_err(ApplicationWorkerError::environment)?;
     Ok(settings)
 }
 

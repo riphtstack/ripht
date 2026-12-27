@@ -1,5 +1,25 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+- On Windows, `ripht serve`, `ripht doctor` and `ripht ext check` find Composer
+  as its Windows installer sets it up, and run a `composer.phar` from the
+  application or `--composer-bin`.
+- The Composer check compares the application with the PHP build Ripht serves
+  when `composer` on `PATH` or `--composer-bin` is an executable PHAR. It used
+  the `php` on `PATH`. A PHP build without the `phar` extension still does.
+- On Windows, errors about a missing, unusable or mismatched PHP build name
+  `ripht setup --from <release-dir>`, and a command Windows doesn't have points
+  to the release zip.
+
+### Changed
+- On Windows, `ripht setup --from <release-dir>` always makes the release's PHP
+  build the default, so `ripht serve` works after installing a release with
+  another PHP version.
+- On Windows, closing the console window under `ripht serve` gives the requests
+  in flight 3 seconds to finish before the server stops.
+
 ## [0.4.0-beta.9] - 2026-12-26
 
 ### Added

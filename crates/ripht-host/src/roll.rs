@@ -7,8 +7,8 @@
 //! # What a roll picks up
 //!
 //! - Changes to `php.ini` files loaded through `PHPRC` or PHP's scan directory.
-//! - A fresh OPcache (including preloading) on macOS and Linux, so deploying
-//!   with `opcache.validate_timestamps = 0` picks up new code cleanly.
+//! - A fresh OPcache (including preloading), so deploying with
+//!   `opcache.validate_timestamps = 0` picks up new code.
 //! - A fresh realpath cache, so swapping a deployment symlink into place takes
 //!   effect immediately.
 //!
