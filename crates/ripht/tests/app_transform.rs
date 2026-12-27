@@ -15,7 +15,6 @@ const SCENARIO: &str = "--transform-scenario";
 /// Writes `greeting` over the word `ORIGINAL`, and refuses `eval`.
 struct Greet {
     greeting: &'static str,
-    version: u32,
 }
 
 impl Transform for Greet {
@@ -23,8 +22,8 @@ impl Transform for Greet {
         "greet"
     }
 
-    fn version(&self) -> u32 {
-        self.version
+    fn cache_key(&self) -> String {
+        self.greeting.into()
     }
 
     fn transform(&self, file: &SourceFile<'_>) -> Result<Vec<Edit>, Rejection> {
@@ -41,13 +40,9 @@ impl Transform for Greet {
     }
 }
 
-const HELLO: Greet = Greet {
-    greeting: "hello",
-    version: 1,
-};
+const HELLO: Greet = Greet { greeting: "hello" };
 const GOODBYE: Greet = Greet {
     greeting: "goodbye",
-    version: 2,
 };
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -81,10 +76,10 @@ fn main() -> Result<(), Box<dyn Error>> {
 }
 
 const REFUSED_LATER: &str = "hello from line 2, hello vendor; PHP in this process compiles files \
-     with the transform greet@1, and this app has the transform greet@2; run apps with different \
+     with the transform greet@hello, and this app has the transform greet@goodbye; run apps with different \
      transforms in separate processes; hello from line 2, hello vendor";
 const ADDED_LATER: &str = "ORIGINAL from line 2, ORIGINAL vendor; PHP in this process compiles \
-     files with no transforms, and this app has the transform greet@1; run apps with different \
+     files with no transforms, and this app has the transform greet@hello; run apps with different \
      transforms in separate processes";
 
 const ALREADY_STARTED: &str = "PHP started before this app's transforms could apply; send the \

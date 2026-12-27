@@ -36,8 +36,8 @@ use crate::App;
 ///         "no-eval"
 ///     }
 ///
-///     fn version(&self) -> u32 {
-///         1
+///     fn cache_key(&self) -> String {
+///         "1".into()
 ///     }
 ///
 ///     fn transform(&self, file: &SourceFile<'_>) -> Result<Vec<Edit>, Rejection> {
@@ -61,18 +61,29 @@ pub trait Transform: Send + Sync {
     /// The name its errors start with, such as `no-eval`.
     fn name(&self) -> &str;
 
-    /// Raise it whenever the same file would come out differently.
+    /// Text that changes whenever the same file would come out differently.
     ///
-    /// OPcache's file cache on disk keeps files compiled under another name or
-    /// version apart, and a server refuses a worker whose transforms have other
-    /// names or versions than its own.
-    fn version(&self) -> u32;
+    /// `"1".into()` will do for a transform without settings; change it with the
+    /// code. Put settings in it: `format!("1 {}", self.prefix)`.
+    ///
+    /// Processes share compiled files through OPcache's file cache and, on
+    /// Windows, through the shared memory its workers attach to. Both keep files
+    /// compiled under another name or key apart. Under the same one, PHP goes on
+    /// running the old output.
+    ///
+    /// Requests, workers and PHP children compare names and keys too, and refuse
+    /// to run with others than the app or server they belong to.
+    fn cache_key(&self) -> String;
 
     /// Returns the edits to make before PHP compiles `file`, none to leave it
     /// as it is, or a [`Rejection`].
     ///
     /// The call runs in the middle of the PHP request that loads the file, so it
     /// cannot run PHP itself. A panic rejects the file.
+    ///
+    /// When PHP cannot parse the edited file, the `ParseError` names the
+    /// transform. PHP's other compile errors, such as a function declared twice,
+    /// do not.
     fn transform(&self, file: &SourceFile<'_>) -> Result<Vec<Edit>, Rejection>;
 }
 
@@ -169,8 +180,10 @@ fn line_breaks(source: &[u8], range: Range<usize>) -> usize {
 /// The edits of one file refer to the source the transform was given and may
 /// not overlap. Each keeps its line breaks: replace three lines with one
 /// statement and two empty lines, so that everything after it keeps the line
-/// PHP reports.
+/// PHP reports. Several insertions at one offset end up in the order they were
+/// returned in.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub struct Edit {
     /// The bytes to replace; an empty range inserts.
     pub range: Range<usize>,
@@ -201,12 +214,23 @@ pub struct Rejection {
 }
 
 impl Rejection {
-    /// Refuses the file because of what is on `line`, counted from 1.
+    /// Refuses the file because of what is on `line`, counted from 1. Line 0
+    /// becomes line 1.
     pub fn at(line: u32, message: impl Into<String>) -> Self {
         Self {
-            line,
+            line: line.max(1),
             message: message.into(),
         }
+    }
+
+    /// The line PHP reports, counted from 1.
+    pub fn line(&self) -> u32 {
+        self.line
+    }
+
+    /// Why the file is refused, without the transform's name.
+    pub fn message(&self) -> &str {
+        &self.message
     }
 }
 
@@ -222,7 +246,7 @@ pub enum TransformError {
         listed(app)
     )]
     DifferentTransforms {
-        /// The name and version of each transform PHP was configured with.
+        /// The name and cache key of each transform PHP was configured with.
         engine: Vec<String>,
         /// Those of the app's transforms.
         app: Vec<String>,
@@ -252,7 +276,7 @@ pub(crate) struct AppTransform(Arc<dyn Transform>);
 
 impl fmt::Display for AppTransform {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{}@{}", self.0.name(), self.0.version())
+        write!(formatter, "{}@{}", self.0.name(), self.0.cache_key())
     }
 }
 
@@ -267,8 +291,8 @@ impl CompileTransform for AppTransform {
         self.0.name()
     }
 
-    fn version(&self) -> u32 {
-        self.0.version()
+    fn cache_key(&self) -> String {
+        self.0.cache_key()
     }
 
     fn transform(&self, path: &Path, source: &[u8]) -> Compiled {
@@ -286,7 +310,7 @@ impl CompileTransform for AppTransform {
     }
 }
 
-/// The name and version of each transform, in the order they run.
+/// The name and cache key of each transform, in the order they run.
 pub(crate) fn identities(transforms: &[AppTransform]) -> Vec<String> {
     transforms.iter().map(AppTransform::to_string).collect()
 }
@@ -358,9 +382,18 @@ mod tests {
             Edit::replace(15..16, "20"),
             Edit::replace(11..12, "10"),
             Edit::replace(17..17, " echo 3;"),
+            Edit::replace(17..17, " echo 4;"),
         ]);
 
-        assert_eq!(edited, Ok(b"<?php echo 10 + 20; echo 3;".to_vec()));
+        assert_eq!(edited, Ok(b"<?php echo 10 + 20; echo 3; echo 4;".to_vec()));
+    }
+
+    #[test]
+    fn a_rejection_says_where_and_why() {
+        let rejection = Rejection::at(0, "eval() is not allowed");
+
+        assert_eq!(rejection.line(), 1);
+        assert_eq!(rejection.message(), "eval() is not allowed");
     }
 
     #[test]

@@ -38,8 +38,8 @@ use super::{RESOLVED_CONFIG, forget_panic_or_else};
 ///         "no-short-tags"
 ///     }
 ///
-///     fn version(&self) -> u32 {
-///         1
+///     fn cache_key(&self) -> String {
+///         "1".into()
 ///     }
 ///
 ///     fn transform(&self, _path: &Path, source: &[u8]) -> Compiled {
@@ -64,11 +64,16 @@ pub trait CompileTransform: Send + Sync {
     /// The name its errors start with.
     fn name(&self) -> &str;
 
-    /// Raise it whenever the same source would come out differently.
+    /// Text that changes whenever the same source would come out differently.
     ///
-    /// OPcache's file cache on disk keeps files compiled under another name or
-    /// version apart; with the same version it goes on serving the old output.
-    fn version(&self) -> u32;
+    /// `"1".into()` will do for a transform without settings; change it with the
+    /// code. Put settings in it: `format!("1 {}", self.prefix)`.
+    ///
+    /// Processes share compiled files through OPcache's file cache and, on
+    /// Windows, through the shared memory its workers attach to. Both keep files
+    /// compiled under another name or key apart. Under the same one, PHP goes on
+    /// running the old output.
+    fn cache_key(&self) -> String;
 
     /// Decides what PHP compiles for the file at `path`.
     ///
@@ -83,6 +88,7 @@ pub trait CompileTransform: Send + Sync {
 
 /// What a [`CompileTransform`] decided about one file.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum Compiled {
     /// PHP compiles the source it was given.
     Unchanged,
@@ -93,6 +99,9 @@ pub enum Compiled {
     /// is rejected. `__COMPILER_HALT_OFFSET__` counts bytes in it too, so a file
     /// that reads its own data after `__halt_compiler()` needs a rewrite of the
     /// same length.
+    ///
+    /// When PHP cannot parse it, the `ParseError` names the transform. PHP's
+    /// other compile errors, such as a function declared twice, do not.
     Source(Vec<u8>),
     /// PHP throws a `CompileError` for the file at this line, with the
     /// transform's name before the message.
@@ -100,24 +109,24 @@ pub enum Compiled {
     /// `include` throws it where the caller can catch it. For the script itself
     /// it is a fatal error.
     Reject {
-        /// The line, counted from 1.
+        /// The line, counted from 1. PHP reports 0 as line 1.
         line: u32,
         /// What the error says.
         message: String,
     },
 }
 
-/// A configured transform, with its name and version read once.
+/// A configured transform, with its name and cache key read once.
 #[derive(Clone)]
 struct Registered {
     name: String,
-    version: u32,
+    cache_key: String,
     transform: Arc<dyn CompileTransform>,
 }
 
 impl fmt::Display for Registered {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{}@{}", self.name, self.version)
+        write!(formatter, "{}@{}", self.name, self.cache_key)
     }
 }
 
@@ -149,12 +158,12 @@ impl CompileTransforms {
     pub(crate) fn push(&mut self, transform: impl CompileTransform + 'static) {
         self.0.push(Registered {
             name: transform.name().to_owned(),
-            version: transform.version(),
+            cache_key: transform.cache_key(),
             transform: Arc::new(transform),
         });
     }
 
-    /// Every transform's name and version in order, or `None` without one.
+    /// Every transform's name and cache key in order, or `None` without one.
     pub(crate) fn identity(&self) -> Option<String> {
         let identities = self
             .0
@@ -191,7 +200,7 @@ impl CompileTransforms {
                 Compiled::Source(source) => source,
                 Compiled::Reject { line, message } => {
                     return Transformed::Rejected {
-                        line,
+                        line: line.max(1),
                         message: format!("{name}: {message}"),
                     };
                 }
@@ -231,8 +240,8 @@ struct TransformedFile {
     line: u32,
 }
 
-/// The configured transforms' names and versions, or null without one; read before any
-/// module starts and again in MINIT.
+/// The configured transforms' names and cache keys, or null without one; read
+/// before any module starts and again in MINIT.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn ripht_compile_transform_identity(
     len: *mut usize,

@@ -22,8 +22,8 @@ impl CompileTransform for ByFileName {
         "by-name"
     }
 
-    fn version(&self) -> u32 {
-        1
+    fn cache_key(&self) -> String {
+        "1".into()
     }
 
     fn transform(&self, path: &Path, source: &[u8]) -> Compiled {
@@ -45,6 +45,14 @@ impl CompileTransform for ByFileName {
             "reject.php" => Compiled::Reject {
                 line: 3,
                 message: "eval is not allowed".to_owned(),
+            },
+            "nul.php" => Compiled::Reject {
+                line: 2,
+                message: "before\0after".to_owned(),
+            },
+            "line_zero.php" => Compiled::Reject {
+                line: 0,
+                message: "nowhere in particular".to_owned(),
             },
             "adds_a_line.php" => {
                 Compiled::Source(format!("{source}\n").into_bytes())
@@ -73,8 +81,8 @@ impl CompileTransform for Second {
         "second"
     }
 
-    fn version(&self) -> u32 {
-        4
+    fn cache_key(&self) -> String {
+        "4".into()
     }
 
     fn transform(&self, _path: &Path, source: &[u8]) -> Compiled {
@@ -189,6 +197,22 @@ fn a_rejected_include_throws_a_compile_error_at_the_named_line() {
     assert_eq!(
         result.text(),
         "CompileError: by-name: eval is not allowed at reject.php:3\nplain\n"
+    );
+}
+
+#[test]
+fn a_rejection_keeps_its_whole_message_and_names_a_line_that_exists() {
+    let scripts = Scripts::new();
+    scripts.write("nul.php", "<?php\nreturn 1;");
+    scripts.write("line_zero.php", "<?php\nreturn 1;");
+
+    let result =
+        scripts.run("messages.php", &including(&["nul.php", "line_zero.php"]));
+
+    assert_eq!(
+        result.text(),
+        "CompileError: by-name: before\0after at nul.php:2\n\
+         CompileError: by-name: nowhere in particular at line_zero.php:1\n"
     );
 }
 

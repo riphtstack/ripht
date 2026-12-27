@@ -19,18 +19,20 @@ use support::serve_fixture::{request, response_body, stop, write_runtime_bundle}
 
 const SCENARIO: &str = "--transform-scenario";
 
-/// Writes `hello` over the word `ORIGINAL`, and refuses `eval`.
+/// Writes `greeting` over the word `ORIGINAL`, and refuses `eval`.
 struct Greet {
-    version: u32,
+    greeting: &'static str,
 }
+
+const HELLO: Greet = Greet { greeting: "hello" };
 
 impl Transform for Greet {
     fn name(&self) -> &str {
         "greet"
     }
 
-    fn version(&self) -> u32 {
-        self.version
+    fn cache_key(&self) -> String {
+        self.greeting.into()
     }
 
     fn transform(&self, file: &SourceFile<'_>) -> Result<Vec<Edit>, Rejection> {
@@ -42,7 +44,7 @@ impl Transform for Greet {
 
         Ok(text
             .match_indices("ORIGINAL")
-            .map(|(start, word)| Edit::replace(start..start + word.len(), "hello"))
+            .map(|(start, word)| Edit::replace(start..start + word.len(), self.greeting))
             .collect())
     }
 }
@@ -86,10 +88,10 @@ fn main() -> Result<(), Box<dyn Error>> {
 
 const LINKED_ONLY: &str = "serve this app with a linked worker to run its transforms";
 const ADDED_AFTER_SEND: &str = "PHP host runtime failed: PHP worker failed to start: PHP in this \
-     process compiles files with no transforms, and this app has the transform greet@1; run apps \
+     process compiles files with no transforms, and this app has the transform greet@hello; run apps \
      with different transforms in separate processes";
 const MISMATCH: &str = "PHP host runtime failed: worker extension mismatch: expected \
-     \"transforms:greet@1\", reported \"transforms:greet@2\". Register the same App::function, \
+     \"transforms:greet@hello\", reported \"transforms:greet@goodbye\". Register the same App::function, \
      App::class, App::extensions and App::children, and the same App::transform calls in the same \
      order, in every process before run() or dispatch_with(&app).";
 
@@ -109,34 +111,31 @@ fn run(project: &Path, name: &str) -> Result<String, Box<dyn Error>> {
 
 fn scenario(name: &str) -> Result<String, Box<dyn Error>> {
     match name {
-        "linked" => serve(app()?.transform(Greet { version: 1 }), "/"),
-        "extension" => serve(
-            app()?.transform(Greet { version: 1 }).extensions(floor),
-            "/",
-        ),
-        "send-then-serve" => send_then_serve(app()?.transform(Greet { version: 1 })),
+        "linked" => serve(app()?.transform(HELLO), "/"),
+        "extension" => serve(app()?.transform(HELLO).extensions(floor), "/"),
+        "send-then-serve" => send_then_serve(app()?.transform(HELLO)),
         "send-then-serve-with-a-function" => {
-            send_then_serve(app()?.function(visitor()?)?.transform(Greet { version: 1 }))
+            send_then_serve(app()?.function(visitor()?)?.transform(HELLO))
         }
         "send-then-transform" => send_then_transform(app()?),
         "send-then-transform-with-a-function" => send_then_transform(app()?.function(visitor()?)?),
         "children" => serve(app_with_children()?, "/child"),
         "mismatch" => {
-            let version = match ripht::advanced::serve::is_worker_process() {
-                true => 2,
-                false => 1,
+            let greeting = match ripht::advanced::serve::is_worker_process() {
+                true => "goodbye",
+                false => "hello",
             };
-            refusal(serve(app()?.transform(Greet { version }), "/"))
+            refusal(serve(app()?.transform(Greet { greeting }), "/"))
         }
         "bundled" => {
             let runtime = Path::new("runtime");
             write_runtime_bundle(runtime, &std::env::current_exe()?)?;
-            let app = app()?.transform(Greet { version: 1 });
+            let app = app()?.transform(HELLO);
             refusal(serve_with(app, Some(PhpBuild::open(runtime)?), "/"))
         }
         "plan" => {
             let planned = ripht::advanced::app::plan(
-                app()?.transform(Greet { version: 1 }),
+                app()?.transform(HELLO),
                 ripht::EnvVars::builder().build()?,
                 ripht::app::RuntimeIdentity::new(
                     ripht::execution::PHP_VERSION,
@@ -159,7 +158,7 @@ fn send_then_serve(app: App) -> Result<String, Box<dyn Error>> {
 
 fn send_then_transform(app: App) -> Result<String, Box<dyn Error>> {
     let _ = app.get("/").send()?;
-    refusal(serve(app.transform(Greet { version: 1 }), "/"))
+    refusal(serve(app.transform(HELLO), "/"))
 }
 
 fn visitor() -> Result<PhpFunction, PhpFunctionError> {
@@ -185,7 +184,7 @@ fn app() -> Result<App, Box<dyn Error>> {
 
 fn app_with_children() -> Result<App, Box<dyn Error>> {
     Ok(app()?
-        .transform(Greet { version: 1 })
+        .transform(HELLO)
         .extensions(floor)
         .children(ForkBoot::autoload("Task.php").entry("Task::run")))
 }

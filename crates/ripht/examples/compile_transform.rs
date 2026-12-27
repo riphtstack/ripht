@@ -18,8 +18,8 @@ impl Transform for StrictTypes {
         "strict-types"
     }
 
-    fn version(&self) -> u32 {
-        1
+    fn cache_key(&self) -> String {
+        "1".into()
     }
 
     fn transform(&self, file: &SourceFile<'_>) -> Result<Vec<Edit>, Rejection> {
@@ -46,8 +46,8 @@ impl Transform for NoEval {
         "no-eval"
     }
 
-    fn version(&self) -> u32 {
-        1
+    fn cache_key(&self) -> String {
+        "1".into()
     }
 
     fn transform(&self, file: &SourceFile<'_>) -> Result<Vec<Edit>, Rejection> {

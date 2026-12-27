@@ -18,7 +18,7 @@
 #include <Zend/zend_stream.h>
 #include <Zend/zend_system_id.h>
 
-/* The transforms' names and versions, or NULL when none is configured. */
+/* The transforms' names and cache keys, or NULL when none is configured. */
 const char *ripht_compile_transform_identity(size_t *len);
 
 /* What the transforms made of a file: `text` is the source to compile, and `by`
@@ -72,16 +72,15 @@ static void ripht_replace_source(zend_file_handle *file_handle, const char *sour
 /* Reports the file and line as a `ParseError` in the file would, not those of
  * the statement that includes it. */
 static void ripht_reject_file(zend_string *path, const ripht_transformed_file *file) {
-    zend_object *error = zend_throw_exception_ex(
-        zend_ce_compile_error,
-        0,
-        "%.*s",
-        file->text_len > INT_MAX ? INT_MAX : (int) file->text_len,
-        file->text
-    );
+    zval error;
 
-    zend_update_property_str(zend_ce_error, error, ZEND_STRL("file"), path);
-    zend_update_property_long(zend_ce_error, error, ZEND_STRL("line"), file->line);
+    object_init_ex(&error, zend_ce_compile_error);
+    zend_update_property_stringl(
+        zend_ce_error, Z_OBJ(error), ZEND_STRL("message"), file->text, file->text_len
+    );
+    zend_update_property_str(zend_ce_error, Z_OBJ(error), ZEND_STRL("file"), path);
+    zend_update_property_long(zend_ce_error, Z_OBJ(error), ZEND_STRL("line"), file->line);
+    zend_throw_exception_object(&error);
 }
 
 static void ripht_name_rewriter(zend_object *error, const zend_string *by) {
