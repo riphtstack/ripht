@@ -243,9 +243,8 @@ fn run_from_the_file_cache(directory: &Path, stamps: &str) {
         .ini_entry("opcache.file_cache_only", "1")
         .ini_entry(
             "opcache.file_cache",
-            directory
-                .join("cache")
-                .to_string_lossy(),
+            // A Windows temporary path can hold `~`, an operator in php.ini.
+            format!("{:?}", directory.join("cache")),
         );
     Engine::configure(
         stamps
