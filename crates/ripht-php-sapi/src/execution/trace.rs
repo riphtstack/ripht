@@ -961,11 +961,11 @@ mod tests {
     fn patterns_accumulate_in_order() {
         let patterns = TracePatterns::new()
             .include("App\\*")
-            .include("Illuminate\\Database\\*")
-            .exclude("Illuminate\\Support\\Str::*");
+            .include("Acme\\Database\\*")
+            .exclude("Acme\\Text\\Str::*");
 
-        assert_eq!(patterns.includes(), ["App\\*", "Illuminate\\Database\\*"]);
-        assert_eq!(patterns.excludes(), ["Illuminate\\Support\\Str::*"]);
+        assert_eq!(patterns.includes(), ["App\\*", "Acme\\Database\\*"]);
+        assert_eq!(patterns.excludes(), ["Acme\\Text\\Str::*"]);
     }
 
     #[test]
@@ -1181,21 +1181,18 @@ mod tests {
         // itself otherwise.
         set(&["App\\*"], &[]);
         assert!(selects(Some("App\\Http\\Controllers\\Home"), "index"));
-        assert!(!selects(Some("Illuminate\\Foo"), "index"));
+        assert!(!selects(Some("Acme\\Foo"), "index"));
         set(&["app_helper"], &[]);
         assert!(selects(None, "app_helper"));
         assert!(!selects(None, "app_helper_extra"), "exact means exact");
 
         // `Scope::method`, both halves, with and without wildcards.
-        set(&["Illuminate\\Support\\Str::snake"], &[]);
-        assert!(selects(Some("Illuminate\\Support\\Str"), "snake"));
-        assert!(!selects(Some("Illuminate\\Support\\Str"), "camel"));
-        set(&["Illuminate\\*::get*"], &[]);
-        assert!(selects(
-            Some("Illuminate\\Container\\Container"),
-            "getInstance"
-        ));
-        assert!(!selects(Some("Illuminate\\Container\\Container"), "make"));
+        set(&["Acme\\Text\\Str::snake"], &[]);
+        assert!(selects(Some("Acme\\Text\\Str"), "snake"));
+        assert!(!selects(Some("Acme\\Text\\Str"), "camel"));
+        set(&["Acme\\*::get*"], &[]);
+        assert!(selects(Some("Acme\\Container\\Container"), "getInstance"));
+        assert!(!selects(Some("Acme\\Container\\Container"), "make"));
 
         // `::method` addresses a plain function, not any method of any class.
         set(&["::array_map"], &[]);
@@ -1203,9 +1200,9 @@ mod tests {
         assert!(!selects(Some("Some\\Klass"), "array_map"));
 
         // Exclude wins over include.
-        set(&["Illuminate\\*"], &["Illuminate\\Support\\Str::*"]);
-        assert!(selects(Some("Illuminate\\Database\\Connection"), "select"));
-        assert!(!selects(Some("Illuminate\\Support\\Str"), "snake"));
+        set(&["Acme\\*"], &["Acme\\Text\\Str::*"]);
+        assert!(selects(Some("Acme\\Database\\Connection"), "select"));
+        assert!(!selects(Some("Acme\\Text\\Str"), "snake"));
 
         // Case-sensitive, as documented.
         set(&["App\\*"], &[]);
