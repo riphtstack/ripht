@@ -56,11 +56,12 @@ impl std::fmt::Display for CliRequestError {
 /// `max_execution_time=0`, `max_input_time=-1`). Call [`build`](Self::build)
 /// for a script file, or one of the `build_*` methods for an interpreter
 /// command executed with [`Engine::execute_cli`](crate::Engine::execute_cli).
+///
+/// PHP runs in the host process's current directory.
 #[derive(Debug, Clone)]
 pub struct CliRequest {
     stdin: Vec<u8>,
     argv: Vec<Vec<u8>>,
-    working_dir: Option<PathBuf>,
     env_vars: Vec<(String, String)>,
     ini_overrides: Vec<(String, String)>,
 }
@@ -120,7 +121,6 @@ impl Default for CliRequest {
         Self {
             stdin: Default::default(),
             argv: Default::default(),
-            working_dir: Default::default(),
             env_vars: Default::default(),
             ini_overrides: vec![
                 (
@@ -237,15 +237,6 @@ impl CliRequest {
             iter.into_iter()
                 .map(|(k, v)| (k.into(), v.into())),
         );
-        self
-    }
-
-    /// Stores a working directory on the builder. It has no effect on the
-    /// request: PHP runs in the host process's current directory.
-    #[must_use]
-    pub fn working_dir(mut self, path: impl Into<PathBuf>) -> Self {
-        self.working_dir = Some(path.into());
-
         self
     }
 

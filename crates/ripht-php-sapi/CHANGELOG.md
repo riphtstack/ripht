@@ -1,5 +1,12 @@
 # Changelog
 
+## [Unreleased]
+
+### Removed
+
+- `CliRequest::working_dir`, which had no effect: PHP runs in the host process's
+  current directory.
+
 ## [0.4.0-beta.11] - 2026-12-27
 
 ### Added

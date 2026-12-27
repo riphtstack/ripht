@@ -30,7 +30,6 @@ fn a_writer_failure_stops_php_and_the_engine_serves_the_next_request() {
     )
     .expect("configure PHP CLI engine");
     Engine::start().expect("start PHP CLI engine");
-    let cwd = std::env::current_dir().expect("working directory");
     let directory = tempfile::Builder::new()
         .prefix("ripht-writer-")
         .tempdir()
@@ -43,7 +42,7 @@ fn a_writer_failure_stops_php_and_the_engine_serves_the_next_request() {
         .into(),
         arguments: Vec::new(),
     };
-    let prepared = action.prepare(&cwd).expect("prepare inline command");
+    let prepared = action.prepare().expect("prepare inline command");
 
     let Err(CommandExecutionError::Delivery { error, result }) =
         prepared.execute_to_writer(RefusingWriter)
@@ -58,7 +57,7 @@ fn a_writer_failure_stops_php_and_the_engine_serves_the_next_request() {
         code: "echo 'next';".into(),
         arguments: Vec::new(),
     }
-    .prepare(&cwd)
+    .prepare()
     .expect("prepare next command");
     let result = next
         .execute_to_writer(io::sink())

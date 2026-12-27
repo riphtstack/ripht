@@ -1699,7 +1699,6 @@ fn cli_request_preserves_the_callers_working_directory() {
         std::fs::canonicalize(&caller_dir).expect("canonical caller directory");
 
     let exec = CliRequest::new()
-        .working_dir(&caller_dir)
         .build(&script_path)
         .expect("failed to build CLI request");
     let result = Engine::execute(exec).expect("cli_argv.php execution failed");

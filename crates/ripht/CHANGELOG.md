@@ -1,5 +1,12 @@
 # Changelog
 
+## [Unreleased]
+
+### Removed
+
+- `CommandAction::prepare` takes no arguments. It ignored the working directory
+  it was given: PHP runs in the host process's current directory.
+
 ## [0.4.0-beta.11] - 2026-12-27
 
 ### Added

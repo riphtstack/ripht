@@ -367,15 +367,15 @@ fn attached_empty_reflection_operands_name_no_option() {
 #[test]
 fn command_preparation_keeps_native_modes_and_unsupported_actions_typed() {
     assert!(matches!(
-        CommandAction::Info.prepare(std::path::Path::new(".")),
+        CommandAction::Info.prepare(),
         Ok(PreparedCommand::Native(_))
     ));
     assert!(matches!(
-        CommandAction::Ini { diff: false }.prepare(std::path::Path::new(".")),
+        CommandAction::Ini { diff: false }.prepare(),
         Ok(PreparedCommand::Native(_))
     ));
     assert!(matches!(
-        CommandAction::Help.prepare(std::path::Path::new(".")),
+        CommandAction::Help.prepare(),
         Err(CommandExecutionError::UnsupportedAction)
     ));
     assert!(matches!(
@@ -383,7 +383,7 @@ fn command_preparation_keeps_native_modes_and_unsupported_actions_typed() {
             path: "missing-script.php".into(),
             arguments: Vec::new(),
         }
-        .prepare(std::path::Path::new(".")),
+        .prepare(),
         Err(CommandExecutionError::Request(_))
     ));
 }

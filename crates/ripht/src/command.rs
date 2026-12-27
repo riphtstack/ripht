@@ -645,7 +645,6 @@ pub enum PreparedCommand {
 /// if any script has a syntax error, the combined exit status is `255`.
 #[derive(Debug)]
 pub struct LintScripts {
-    working_dir: PathBuf,
     paths: Vec<OsString>,
 }
 
@@ -661,7 +660,6 @@ impl LintScripts {
         let mut messages = Vec::new();
         for path in self.paths {
             let command = CliRequest::new()
-                .working_dir(&self.working_dir)
                 .build_lint(PathBuf::from(&path))
                 .map_err(|_| ExecutionError::ScriptNotFound(PathBuf::from(path)))?;
             let result = lint(command)?;
@@ -748,8 +746,8 @@ impl CommandAction {
     /// [`CommandExecutionError::InvalidOperand`] if a non-Unix argument is not
     /// valid UTF-8, or [`CommandExecutionError::UnsupportedAction`] for
     /// [`CommandAction::Help`] and [`CommandAction::Serve`].
-    pub fn prepare(self, working_dir: &Path) -> Result<PreparedCommand, CommandExecutionError> {
-        let request = CliRequest::new().working_dir(working_dir);
+    pub fn prepare(self) -> Result<PreparedCommand, CommandExecutionError> {
+        let request = CliRequest::new();
         match self {
             Self::Script { path, arguments } => {
                 let request = request.args(program_bytes(arguments)?);
@@ -810,10 +808,7 @@ impl CommandAction {
             Self::Lint { paths } if paths.is_empty() => {
                 Ok(PreparedCommand::Native(request.build_lint_stdin()))
             }
-            Self::Lint { paths } => Ok(PreparedCommand::Lint(LintScripts {
-                working_dir: working_dir.to_path_buf(),
-                paths,
-            })),
+            Self::Lint { paths } => Ok(PreparedCommand::Lint(LintScripts { paths })),
             Self::Info => Ok(PreparedCommand::Native(request.build_info())),
             Self::Modules => Ok(PreparedCommand::Native(request.build_modules())),
             Self::Reflection { target, name } => {

@@ -1,7 +1,6 @@
 #![cfg(feature = "run")]
 
 use std::ffi::OsString;
-use std::path::Path;
 #[cfg(unix)]
 use std::path::PathBuf;
 
@@ -27,7 +26,7 @@ fn stock_php() -> Option<PathBuf> {
 
 fn reflect(target: ReflectionTarget, name: OsString) -> (i32, Vec<u8>) {
     let command = CommandAction::Reflection { target, name }
-        .prepare(Path::new("."))
+        .prepare()
         .expect("prepare reflection command");
     let result = command.execute().expect("execute reflection command");
 

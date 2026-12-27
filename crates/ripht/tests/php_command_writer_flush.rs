@@ -40,12 +40,11 @@ fn execute_to_writer_does_not_flush() {
     )
     .expect("configure PHP CLI engine");
     Engine::start().expect("start PHP CLI engine");
-    let cwd = std::env::current_dir().expect("working directory");
     let prepared = CommandAction::Inline {
         code: "echo 'one'; flush(); echo 'two'; flush(); echo 'three';".into(),
         arguments: Vec::new(),
     }
-    .prepare(&cwd)
+    .prepare()
     .expect("prepare inline command");
     let calls = Rc::new(Calls::default());
 

@@ -186,7 +186,6 @@ fn sibling_php(argv0: &OsStr, executable: &Path) -> Option<PathBuf> {
 /// (`255` for syntax errors, `1` for missing files).
 fn lint_each(
     paths: Vec<OsString>,
-    working_dir: &Path,
 ) -> Result<ripht::execution::ExecutionResult, CommandExecutionError> {
     let mut exit_status = 0;
     for path in paths {
@@ -194,7 +193,7 @@ fn lint_each(
             paths: vec![path.clone()],
         };
         match lint
-            .prepare(working_dir)
+            .prepare()
             .and_then(|prepared| prepared.execute_to_stdout())
         {
             Ok(result) => {
@@ -345,13 +344,13 @@ pub(super) fn execute_arguments(
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let _capabilities = process.capability_scope()?;
     let result = match action {
-        CommandAction::Lint { paths } if !paths.is_empty() => lint_each(paths, &working_dir),
+        CommandAction::Lint { paths } if !paths.is_empty() => lint_each(paths),
         action => {
             let named = match &action {
                 CommandAction::Script { path, .. } => path.clone(),
                 _ => OsString::new(),
             };
-            let prepared = match action.prepare(&working_dir) {
+            let prepared = match action.prepare() {
                 Ok(prepared) => prepared,
                 Err(CommandExecutionError::Request(CliRequestError::ScriptNotFound(_))) => {
                     return Ok(could_not_open(named.as_encoded_bytes()));

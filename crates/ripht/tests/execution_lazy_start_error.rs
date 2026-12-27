@@ -53,9 +53,8 @@ fn run_case(case: &str) {
                 code: "echo 'never reached';".into(),
                 arguments: Vec::new(),
             };
-            let working_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
             let prepared = action
-                .prepare(&working_dir)
+                .prepare()
                 .expect("inline command should prepare without starting PHP");
 
             assert!(!Engine::is_initialized());
