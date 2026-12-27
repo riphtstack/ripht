@@ -20,7 +20,7 @@ ast = ["dep:ripht-php-ast"]
 env = ["dep:ripht-app"]
 run = ["dep:ripht-php-sapi", "dep:libc", "dep:dunce"]
 runtime = ["dep:ripht-runtime-manifest"]
-build = ["runtime", "dep:ripht-build"]
+build = ["runtime", "dep:ripht-app", "dep:ripht-build"]
 process = ["dep:ripht-host"]
 terminal = ["dep:ripht-terminal"]
 watch = ["dep:ripht-host", "ripht-host/watch"]
@@ -131,6 +131,12 @@ required-features = ["serve"]
 name = "embedded_app"
 path = "tests/embedded_app.rs"
 required-features = ["app", "run", "runtime-bundle"]
+
+[[test]]
+name = "embedded_app_serve"
+path = "tests/embedded_app_serve.rs"
+harness = false
+required-features = ["serve", "native-functions"]
 
 [[test]]
 name = "engine_extension_serve"

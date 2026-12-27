@@ -1,20 +1,21 @@
 //! Packing an application from a build script.
 
 use std::env;
+use std::fmt;
 use std::fs::{self, File};
-use std::io::{self, BufWriter};
-use std::path::Path;
+use std::io::{self, BufWriter, Write};
+use std::path::{Path, PathBuf};
 
+use ripht_app::{App, ConfigBuilder, ConfigError, DiscoveryError};
 use ripht_build::{ApplicationBundleBuilder, ApplicationBundleError};
 
 use super::LIMITS;
 
-/// Puts the application in `dir` inside the executable being built.
+/// Puts the PHP application in `dir` inside the executable being built.
 ///
 /// Call it from `build.rs`, and pass [`include_app!`](crate::include_app) to
-/// `App::embedded` in the program. Cargo runs the build script again whenever a
-/// file under `dir` changes. The build script needs `ripht` with the `build`
-/// feature alone, which links no PHP:
+/// `App::embedded` in the program. The build script needs `ripht` with the
+/// `build` feature alone, which links no PHP:
 ///
 /// ```toml
 /// [build-dependencies]
@@ -24,56 +25,315 @@ use super::LIMITS;
 /// ```no_run
 /// // build.rs
 /// fn main() -> Result<(), Box<dyn std::error::Error>> {
-///     ripht::build::embed_app("hello", "public/index.php")?;
+///     ripht::build::embed_app("hello")?;
 ///     Ok(())
 /// }
 /// ```
 ///
-/// `dir` is relative to the package and holds a `composer.json`. `entrypoint`
-/// is a file in it that must exist. Requests run the web and console
-/// entrypoints that `App::discover` finds in the embedded files.
-///
-/// Everything in `dir` is embedded except `vendor/bin`, and anyone with the
-/// executable can read it: leave out `.env` files, keys, `.git` and development
-/// dependencies.
+/// [`EmbedApp`] describes what is embedded, and can leave paths out.
 ///
 /// # Errors
 ///
-/// Fails when `composer.json` or `entrypoint` is missing, when `dir` holds a
-/// symlink, a file with several hard links, a non-ASCII name or a path too long
-/// for a tar header (255 bytes at most), and past 100,000 entries, 256 MiB in
-/// one file or 2 GiB in all. The error names the path and the reason.
+/// Returns the same errors as [`EmbedApp::write`].
 ///
 /// # Panics
 ///
 /// Panics outside a build script, where Cargo sets no `OUT_DIR`.
-pub fn embed_app(dir: impl AsRef<Path>, entrypoint: &str) -> Result<(), ApplicationBundleError> {
-    let dir = dir.as_ref();
-    println!("cargo:rerun-if-changed={}", dir.display());
-
-    let out_dir = env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR for a build script");
-
-    pack(dir, entrypoint, Path::new(&out_dir))
+pub fn embed_app(dir: impl Into<PathBuf>) -> Result<(), EmbedAppError> {
+    EmbedApp::new(dir).write()
 }
 
-/// Writes the files `include_app!` reads.
-fn pack(dir: &Path, entrypoint: &str, out_dir: &Path) -> Result<(), ApplicationBundleError> {
-    let composer = dir.join("composer.json");
-    fs::metadata(&composer).map_err(|error| io_error("read", &composer, error))?;
-
-    let archive = out_dir.join("ripht-app.bundle");
-    let file = File::create(&archive).map_err(|error| io_error("create", &archive, error))?;
-    let bundle = ApplicationBundleBuilder::new(dir, entrypoint, LIMITS)
-        .exclude("vendor/bin")
-        .write_to(BufWriter::new(file))?;
-
-    let id = out_dir.join("ripht-app.id");
-    fs::write(&id, bundle.id().as_str()).map_err(|error| io_error("write", &id, error))
+/// Builder for the PHP application a build script puts inside its executable.
+///
+/// ```no_run
+/// // build.rs
+/// use ripht::build::EmbedApp;
+///
+/// fn main() -> Result<(), Box<dyn std::error::Error>> {
+///     EmbedApp::new("hello")
+///         .exclude(".env")
+///         .exclude("public/storage")
+///         .write()?;
+///     Ok(())
+/// }
+/// ```
+///
+/// Everything in the directory is embedded except `vendor/bin` and every
+/// `.git`. Anyone who has the executable can read it, so leave out keys and
+/// development dependencies too. The build fails on `.env`, on `.env.*` other
+/// than `.example` and `.dist`, and on the `auth.json` beside a `composer.json`,
+/// until [`exclude`](Self::exclude) or [`include`](Self::include) names the file.
+///
+/// Cargo runs the build script again when a file's modification time changes.
+/// `chmod +x` doesn't change it, and neither does replacing the directory with
+/// one whose files are older: touch a file in the directory after either.
+#[derive(Clone, Debug)]
+#[must_use = "`write` embeds the application"]
+pub struct EmbedApp {
+    dir: PathBuf,
+    excluded: Vec<String>,
+    included: Vec<String>,
 }
 
-fn io_error(operation: &'static str, path: &Path, source: io::Error) -> ApplicationBundleError {
-    ApplicationBundleError::Io {
-        operation,
+impl EmbedApp {
+    /// Embeds the Composer project in `dir`, which is relative to the package.
+    pub fn new(dir: impl Into<PathBuf>) -> Self {
+        Self {
+            dir: dir.into(),
+            excluded: Vec::new(),
+            included: Vec::new(),
+        }
+    }
+
+    /// Leaves `path` and everything under it out of the executable.
+    ///
+    /// `path` is relative to the application, such as `"public/storage"`.
+    /// Nothing under it is read, so it can be a symlink or hold one. A file
+    /// whose name is not ASCII is left out with the directory it is in.
+    pub fn exclude(mut self, path: impl Into<String>) -> Self {
+        self.excluded.push(path.into());
+        self
+    }
+
+    /// Embeds `path`, a file that the build otherwise refuses because it usually
+    /// holds secrets.
+    ///
+    /// `path` is relative to the application, such as `".env"`.
+    pub fn include(mut self, path: impl Into<String>) -> Self {
+        self.included.push(path.into());
+        self
+    }
+
+    /// Writes the application where [`include_app!`](crate::include_app) reads
+    /// it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EmbedAppError`] when the directory has no valid `composer.json`
+    /// or nothing to run, when it holds a file that usually has secrets, and when
+    /// `exclude` or `include` names a path it can't apply to. A symlink, a file
+    /// with several hard links, a non-ASCII name and a path over 255 bytes are
+    /// refused, and so are more than 100,000 entries, 256 MiB in one file or
+    /// 2 GiB in all.
+    ///
+    /// # Panics
+    ///
+    /// Panics outside a build script, where Cargo sets no `OUT_DIR`.
+    pub fn write(self) -> Result<(), EmbedAppError> {
+        let out_dir = env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR for a build script");
+
+        self.pack(Path::new(&out_dir), io::stdout())
+    }
+
+    /// Writes the files `include_app!` reads, and `cargo`'s instructions.
+    fn pack(&self, out_dir: &Path, mut cargo: impl Write) -> Result<(), EmbedAppError> {
+        writeln!(cargo, "cargo:rerun-if-changed={}", self.dir.display())
+            .map_err(|error| io_error(Path::new("stdout"), error))?;
+
+        let app = App::at(&self.dir)?;
+        let left_out = self.left_out()?;
+        let entrypoint = self.entrypoint(&app, &left_out)?;
+
+        let archive = out_dir.join("ripht-app.bundle");
+        let file = File::create(&archive).map_err(|error| io_error(&archive, error))?;
+        let bundle = left_out
+            .into_iter()
+            .fold(
+                ApplicationBundleBuilder::new(&self.dir, entrypoint, LIMITS),
+                ApplicationBundleBuilder::exclude,
+            )
+            .write_to(BufWriter::new(file))?;
+
+        let id = out_dir.join("ripht-app.id");
+        fs::write(&id, bundle.id().as_str()).map_err(|error| io_error(&id, error))
+    }
+
+    /// Every path to leave out, once `exclude` and `include` have each found
+    /// theirs and nothing else usually holds secrets.
+    fn left_out(&self) -> Result<Vec<String>, EmbedAppError> {
+        let mut left_out = Vec::new();
+        let mut included = Vec::new();
+        let mut pending = vec![String::new()];
+
+        while let Some(parent) = pending.pop() {
+            let directory = self.dir.join(&parent);
+
+            for (name, is_directory) in sorted_entries(&directory)? {
+                let path = match parent.as_str() {
+                    "" => name.clone(),
+                    parent => format!("{parent}/{name}"),
+                };
+
+                if name == ".git" || path == "vendor/bin" || self.excluded.contains(&path) {
+                    left_out.push(path);
+                    continue;
+                }
+
+                if holds_secrets(&directory, &name) {
+                    if !self.included.contains(&path) {
+                        return Err(EmbedAppError::Secrets {
+                            dir: self.dir.clone(),
+                            path,
+                        });
+                    }
+
+                    included.push(path.clone());
+                }
+
+                if is_directory {
+                    pending.push(path);
+                }
+            }
+        }
+
+        for path in &self.excluded {
+            let reason = match path.as_str() {
+                "composer.json" => "App::embedded reads it",
+                path if !left_out.iter().any(|found| found == path) => {
+                    "the application has no such path; paths look like \"vendor/bin\""
+                }
+                _ => continue,
+            };
+
+            return Err(EmbedAppError::Exclude {
+                path: path.clone(),
+                reason,
+            });
+        }
+
+        match self.included.iter().find(|path| !included.contains(path)) {
+            Some(path) => Err(EmbedAppError::Include { path: path.clone() }),
+            None => Ok(left_out),
+        }
+    }
+
+    /// The file that shows the application can run: its web front controller,
+    /// or its console script.
+    fn entrypoint(&self, app: &App, left_out: &[String]) -> Result<String, EmbedAppError> {
+        let embedded = |path: &&Path| !left_out.iter().any(|left_out| path.starts_with(left_out));
+        let found = app.descriptor().entrypoints();
+        let front_controller = found.web().map(|web| web.front_controller().declared());
+        let script = found.console().map(|console| console.script().declared());
+
+        if let Some(entrypoint) = front_controller.into_iter().chain(script).find(embedded) {
+            return Ok(entrypoint.to_string_lossy().into_owned());
+        }
+
+        let config = ConfigBuilder::new(&self.dir, ".").build()?;
+
+        Some(config.front_controller())
+            .filter(embedded)
+            .filter(|path| self.dir.join(path).is_file())
+            .map(|path| path.to_string_lossy().into_owned())
+            .ok_or_else(|| EmbedAppError::NothingToRun {
+                dir: self.dir.clone(),
+            })
+    }
+}
+
+/// Each name in `directory`, and whether it is a directory itself.
+fn sorted_entries(directory: &Path) -> Result<Vec<(String, bool)>, EmbedAppError> {
+    let mut entries = fs::read_dir(directory)
+        .and_then(|entries| {
+            entries
+                .map(|entry| {
+                    let entry = entry?;
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    Ok((name, entry.file_type()?.is_dir()))
+                })
+                .collect::<io::Result<Vec<_>>>()
+        })
+        .map_err(|error| io_error(directory, error))?;
+
+    entries.sort();
+    Ok(entries)
+}
+
+/// Whether the file `name` in `directory` usually holds secrets.
+fn holds_secrets(directory: &Path, name: &str) -> bool {
+    match name {
+        ".env" => true,
+        "auth.json" => directory.join("composer.json").is_file(),
+        _ => name.starts_with(".env.") && !name.ends_with(".example") && !name.ends_with(".dist"),
+    }
+}
+
+/// Why a build script could not embed an application.
+///
+/// `Debug` shows the message too, since that is what Cargo prints when `main`
+/// returns the error.
+#[derive(thiserror::Error)]
+#[non_exhaustive]
+pub enum EmbedAppError {
+    /// The directory is not a Composer project, or its `composer.json` is
+    /// invalid.
+    #[error(transparent)]
+    Project(#[from] DiscoveryError),
+    /// The application's `ripht.toml` is invalid.
+    #[error(transparent)]
+    Config(#[from] ConfigError),
+    /// The application has no web front controller and no console script.
+    #[error(
+        "{dir} has nothing to run: no public/index.php, no console script such as bin/console, and no front controller that its ripht.toml names"
+    )]
+    NothingToRun {
+        /// The application's directory.
+        dir: PathBuf,
+    },
+    /// A file that usually holds secrets is neither excluded nor included.
+    #[error(
+        "{path:?} usually holds secrets, and anyone who has the executable could read them: leave it out with EmbedApp::new({dir:?}).exclude({path:?}).write(), or embed it with .include({path:?})"
+    )]
+    Secrets {
+        /// The application's directory.
+        dir: PathBuf,
+        /// The file, relative to that directory.
+        path: String,
+    },
+    /// [`EmbedApp::exclude`] can't leave the path out.
+    #[error("EmbedApp::exclude({path:?}): {reason}")]
+    Exclude {
+        /// The path as it was given.
+        path: String,
+        /// Why it can't be left out.
+        reason: &'static str,
+    },
+    /// [`EmbedApp::include`] names something the build doesn't refuse.
+    #[error(
+        "EmbedApp::include({path:?}): the build doesn't stop at this path; include takes only a .env, .env.* or auth.json file it would stop at"
+    )]
+    Include {
+        /// The path as it was given.
+        path: String,
+    },
+    /// The application can't be packed.
+    #[error("{0}{hint}", hint = exclusion_hint(.0))]
+    Bundle(#[from] ApplicationBundleError),
+    /// Reading the application or writing the packed files failed.
+    #[error("{path}: {source}")]
+    Io {
+        /// The path of the failed operation.
+        path: PathBuf,
+        /// The underlying error.
+        source: io::Error,
+    },
+}
+
+impl fmt::Debug for EmbedAppError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, formatter)
+    }
+}
+
+fn exclusion_hint(error: &ApplicationBundleError) -> &'static str {
+    match error {
+        ApplicationBundleError::Tree(_) => "; EmbedApp::exclude leaves a path out",
+        _ => "",
+    }
+}
+
+fn io_error(path: &Path, source: io::Error) -> EmbedAppError {
+    EmbedAppError::Io {
         path: path.to_owned(),
         source,
     }
@@ -88,63 +348,188 @@ mod tests {
 
     use super::*;
 
-    fn application() -> TempDir {
+    fn application(files: &[&str]) -> TempDir {
         let dir = tempfile::tempdir().unwrap();
-        fs::create_dir_all(dir.path().join("public")).unwrap();
-        fs::create_dir_all(dir.path().join("vendor/bin")).unwrap();
-        fs::write(dir.path().join("composer.json"), "{}").unwrap();
-        fs::write(dir.path().join("public/index.php"), "<?php").unwrap();
-        fs::write(dir.path().join("vendor/autoload.php"), "<?php").unwrap();
-        symlink("../autoload.php", dir.path().join("vendor/bin/tool")).unwrap();
+        for file in ["composer.json", "public/index.php"].iter().chain(files) {
+            write(&dir, file, "{}");
+        }
         dir
     }
 
-    fn refusal(dir: &TempDir, entrypoint: &str) -> String {
-        let out_dir = tempfile::tempdir().unwrap();
-        let error = pack(dir.path(), entrypoint, out_dir.path()).unwrap_err();
-
-        assert!(!out_dir.path().join("ripht-app.id").exists());
-        error.to_string()
+    fn write(dir: &TempDir, file: &str, contents: &str) {
+        let path = dir.path().join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, contents).unwrap();
     }
 
-    #[test]
-    fn everything_but_the_vendor_scripts_is_packed() {
-        let dir = application();
+    /// The files `app` embeds, or the message a build script stops with.
+    fn embedded(app: &EmbedApp) -> Result<Vec<String>, String> {
         let out_dir = tempfile::tempdir().unwrap();
-        pack(dir.path(), "public/index.php", out_dir.path()).unwrap();
+        let mut cargo = Vec::new();
+        let packed = app.pack(out_dir.path(), &mut cargo);
+
+        assert_eq!(
+            String::from_utf8(cargo).unwrap(),
+            format!("cargo:rerun-if-changed={}\n", app.dir.display())
+        );
+        packed.map_err(|error| format!("{error:?}"))?;
 
         let archive = File::open(out_dir.path().join("ripht-app.bundle")).unwrap();
         let unpacked = ApplicationCache::open(out_dir.path().join("cache"), LIMITS)
             .unwrap()
             .extract(archive)
             .unwrap();
-
         assert_eq!(
             fs::read_to_string(out_dir.path().join("ripht-app.id")).unwrap(),
             unpacked.id().as_str()
         );
-        assert!(unpacked.root().join("composer.json").is_file());
-        assert!(unpacked.root().join("vendor/autoload.php").is_file());
-        assert!(!unpacked.root().join("vendor/bin").exists());
+
+        let mut files = Vec::new();
+        let mut pending = vec![unpacked.root().to_owned()];
+        while let Some(directory) = pending.pop() {
+            for (name, is_directory) in sorted_entries(&directory).unwrap() {
+                let path = directory.join(name);
+                match is_directory {
+                    true => pending.push(path),
+                    false => files.push(
+                        path.strip_prefix(unpacked.root())
+                            .unwrap()
+                            .display()
+                            .to_string(),
+                    ),
+                }
+            }
+        }
+        files.sort();
+        Ok(files)
     }
 
     #[test]
-    fn a_refused_application_names_the_path_and_the_reason() {
-        let dir = application();
-        assert!(refusal(&dir, "public/missing.php").contains("\"public/missing.php\""));
+    fn everything_but_git_and_the_vendor_scripts_is_embedded() {
+        let kept = [
+            ".env.example",
+            ".env.prod.dist",
+            "lang/auth.json",
+            "vendor/autoload.php",
+        ];
+        let dir = application(&kept);
+        write(&dir, ".git/config", "");
+        write(&dir, "vendor/acme/.git", "");
+        write(&dir, "vendor/bin/tool", "");
+        symlink("tool", dir.path().join("vendor/bin/alias")).unwrap();
 
-        symlink("index.php", dir.path().join("public/alias.php")).unwrap();
         assert_eq!(
-            refusal(&dir, "public/index.php"),
-            "unsupported symbolic link at \"public/alias.php\""
+            embedded(&EmbedApp::new(dir.path())).unwrap(),
+            [
+                ".env.example",
+                ".env.prod.dist",
+                "composer.json",
+                "lang/auth.json",
+                "public/index.php",
+                "vendor/autoload.php",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_file_that_usually_holds_secrets_waits_for_a_choice() {
+        for file in [".env", ".env.local", "auth.json", "packages/api/.env"] {
+            let dir = application(&[file]);
+            let app = EmbedApp::new(dir.path());
+
+            let message = embedded(&app).unwrap_err();
+            for choice in [
+                format!(".exclude({file:?}).write()"),
+                format!(".include({file:?})"),
+            ] {
+                assert!(message.contains(&choice), "{message}");
+            }
+
+            let without = embedded(&app.clone().exclude(file)).unwrap();
+            assert!(!without.iter().any(|path| path == file));
+            let with = embedded(&app.include(file)).unwrap();
+            assert!(with.iter().any(|path| path == file));
+        }
+    }
+
+    #[test]
+    fn an_excluded_symlink_does_not_stop_the_build() {
+        let dir = application(&[]);
+        symlink("../storage", dir.path().join("public/storage")).unwrap();
+        let app = EmbedApp::new(dir.path());
+
+        assert_eq!(
+            embedded(&app).unwrap_err(),
+            "unsupported symbolic link at \"public/storage\"; EmbedApp::exclude leaves a path out"
+        );
+        assert_eq!(
+            embedded(&app.exclude("public/storage")).unwrap(),
+            ["composer.json", "public/index.php"]
+        );
+    }
+
+    #[test]
+    fn an_exclusion_or_inclusion_without_effect_stops_the_build() {
+        let dir = application(&["vendor/bin/tool", ".git/config"]);
+        let app = EmbedApp::new(dir.path());
+
+        for path in ["vendor/bin/", "./public", "missing", "", "composer.json"] {
+            let message = embedded(&app.clone().exclude(path)).unwrap_err();
+            assert!(
+                message.starts_with(&format!("EmbedApp::exclude({path:?}): ")),
+                "{message}"
+            );
+        }
+        for path in [".env", ".git", "public/index.php"] {
+            let message = embedded(&app.clone().include(path)).unwrap_err();
+            assert!(
+                message.starts_with(&format!("EmbedApp::include({path:?}): ")),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_application_that_cannot_start_stops_the_build() {
+        let outer = application(&["app/public/index.php"]);
+        let inner = outer.path().join("app");
+        assert!(
+            embedded(&EmbedApp::new(&inner))
+                .unwrap_err()
+                .contains("app/composer.json")
         );
 
-        let composer = dir.path().join("composer.json");
-        fs::remove_file(&composer).unwrap();
-        let message = refusal(&dir, "public/index.php");
+        write(&outer, "app/composer.json", "{");
         assert!(
-            message.contains(&composer.display().to_string()),
-            "{message}"
+            embedded(&EmbedApp::new(&inner))
+                .unwrap_err()
+                .starts_with("invalid ")
         );
+
+        write(&outer, "app/composer.json", "{}");
+        let without_web = EmbedApp::new(&inner).exclude("public");
+        assert!(
+            embedded(&without_web)
+                .unwrap_err()
+                .contains("has nothing to run")
+        );
+
+        write(&outer, "app/bin/console", "<?php");
+        assert_eq!(
+            embedded(&without_web).unwrap(),
+            ["bin/console", "composer.json"]
+        );
+    }
+
+    #[test]
+    fn a_front_controller_that_ripht_toml_names_can_start() {
+        let dir = application(&["html/app.php"]);
+        write(
+            &dir,
+            "ripht.toml",
+            "[app]\npublic = \"html\"\nfront_controller = \"html/app.php\"\n",
+        );
+
+        assert!(embedded(&EmbedApp::new(dir.path()).exclude("public")).is_ok());
     }
 }

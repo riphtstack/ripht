@@ -36,7 +36,7 @@ mod duplex;
 mod endpoint;
 mod fork;
 #[cfg(feature = "serve")]
-pub(crate) use fork::is_fork_child;
+pub(crate) use fork::{FORK_EMBEDDED_CACHE, is_fork_child};
 mod mac;
 mod memory;
 mod natives;

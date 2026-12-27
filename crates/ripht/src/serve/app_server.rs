@@ -1433,9 +1433,12 @@ fn linked_registration(
                 )
                 .into());
             }
-            let boot = boot.clone().resolve(app.root(), true).map_err(|error| {
+            let mut boot = boot.clone().resolve(app.root(), true).map_err(|error| {
                 ServeError::without_source(ServeErrorKind::Application, error.to_string())
             })?;
+            if app.embedded {
+                boot.embedded_cache = app.root().parent().map(Into::into);
+            }
             parts.push(boot.fingerprint());
             Some(boot)
         } else {

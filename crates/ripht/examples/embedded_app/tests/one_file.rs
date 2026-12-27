@@ -36,17 +36,16 @@ fn hello(address: SocketAddr) -> io::Result<String> {
 #[test]
 fn the_executable_alone_serves_the_application() -> Result<(), Box<dyn Error>> {
     let deploy = tempfile::tempdir()?;
-    let home = tempfile::tempdir()?;
+    let cache = tempfile::tempdir()?;
     let executable = deploy.path().join("hello");
     fs::copy(env!("CARGO_BIN_EXE_ripht-embedded-app"), &executable)?;
 
     let address = TcpListener::bind("127.0.0.1:0")?.local_addr()?;
     let mut server = Server(
         Command::new(&executable)
+            .arg(cache.path())
             .arg(address.to_string())
             .current_dir(deploy.path())
-            .env("HOME", home.path())
-            .env_remove("XDG_CACHE_HOME")
             .stdin(Stdio::null())
             .spawn()?,
     );
@@ -80,12 +79,7 @@ fn the_executable_alone_serves_the_application() -> Result<(), Box<dyn Error>> {
         }
     }
 
-    let cache = if cfg!(target_os = "macos") {
-        "Library/Caches/ripht/apps"
-    } else {
-        ".cache/ripht/apps"
-    };
-    let unpacked: BTreeSet<_> = fs::read_dir(home.path().join(cache))?
+    let unpacked: BTreeSet<_> = fs::read_dir(cache.path())?
         .map(|entry| entry?.path().canonicalize())
         .collect::<io::Result<_>>()?;
     assert_eq!(roots.len(), 1, "{roots:?}");

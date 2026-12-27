@@ -3,14 +3,17 @@
 ## [Unreleased]
 
 ### Added
-- An executable can carry its PHP application. `ripht::build::embed_app` packs
-  a directory from `build.rs`, without its `vendor/bin`, and
-  `App::embedded(ripht::include_app!())` opens it on macOS and Linux. The first
-  start unpacks the files into the user's cache, and later starts reuse them.
-  `EmbeddedApp::cache_dir` picks another directory, and
+- An executable can carry its PHP application, on macOS and Linux.
+  `ripht::build::embed_app("hello")` packs a directory from `build.rs`, without
+  `vendor/bin` and `.git`, and `App::embedded(ripht::include_app!())` opens it.
+  The first start unpacks the files into the user's cache, and later starts reuse
+  them. A server sets `EmbeddedApp::cache_dir`, and
   `EmbeddedApp::verify_on_start` checks the files on each start. `App::embedded`
-  needs the `serve` feature, or `runtime-bundle` beside the default ones. On
-  Windows it returns an error.
+  needs the `serve` feature, or `runtime-bundle` beside the default ones.
+- `ripht::build::EmbedApp` leaves paths out of the executable with `exclude`.
+  The build stops at `.env`, `.env.*` and Composer's `auth.json` until `exclude`
+  or `include` names the file, and at an application with an invalid
+  `composer.json` or nothing to run.
 - `App::transform` (feature `transform`, part of `full`) runs a Rust
   `Transform` on each PHP file as PHP compiles it, in in-process requests,
   linked workers and their PHP children. It gets the file as a `SourceFile` and

@@ -1,6 +1,7 @@
 //! Unpacking the application an executable carries.
 
 use std::env;
+use std::error::Error;
 use std::fmt;
 use std::path::PathBuf;
 
@@ -16,7 +17,7 @@ use crate::App;
 ///
 /// Expands to an [`EmbeddedApp`](crate::app::EmbeddedApp) for
 /// [`App::embedded`](crate::App::embedded). The package's `build.rs` must call
-/// `ripht::build::embed_app`.
+/// `ripht::build::embed_app` or `ripht::build::EmbedApp`.
 #[macro_export]
 macro_rules! include_app {
     () => {
@@ -53,10 +54,10 @@ impl EmbeddedApp {
 
     /// Unpacks the application under `path` instead of the user's cache.
     ///
-    /// The directory is created when it is missing. It must belong to the
-    /// current user and be writable by nobody else. An application that uses
-    /// `App::children` sets an absolute path here: each child runs `main` again
-    /// from another directory, with the application's environment variables only.
+    /// Set it for a server, to a directory that nothing else cleans up. The
+    /// directory is created when it is missing. It must belong to the current
+    /// user and be writable by nobody else. Once it holds the application, a
+    /// start needs no write access to it.
     #[must_use]
     pub fn cache_dir(mut self, path: impl Into<PathBuf>) -> Self {
         self.cache_dir = Some(path.into());
@@ -67,30 +68,44 @@ impl EmbeddedApp {
     /// changed since it was unpacked.
     ///
     /// Off by default, since the check grows with the application's size and
-    /// runs in every PHP worker.
+    /// runs in every PHP worker and child.
     #[must_use]
     pub fn verify_on_start(mut self, verify: bool) -> Self {
         self.verify_on_start = verify;
         self
     }
 
-    /// The directory holding the application's files, unpacked on first use.
-    fn unpack(self) -> Result<PathBuf, EmbeddedAppError> {
+    /// The application's files, unpacked on first use.
+    fn open(self) -> Result<ripht_app::App, EmbeddedAppError> {
         let id = ApplicationBundleId::parse(self.id).expect("`embed_app` writes a valid identity");
-        let cache = open_cache(self.cache_dir)?;
+        let manifest = ApplicationManifest::from_archive(self.archive)?;
+        let (preferred, fallback) = match parent_cache().or(self.cache_dir) {
+            Some(chosen) => (chosen, None),
+            None => default_caches(
+                env::var_os("XDG_CACHE_HOME").map(PathBuf::from),
+                env::home_dir(),
+            ),
+        };
+        let cache = open_cache(&id, preferred, fallback)?;
         let unpacked = cache.extract_expecting(&id, self.archive)?;
-        let root = unpacked.root().to_owned();
+        let root = unpacked.root();
+        let damaged = |source: Box<dyn Error + Send + Sync>| EmbeddedAppError::Damaged {
+            path: root.to_owned(),
+            source,
+        };
 
         if self.verify_on_start && unpacked.disposition() == ExtractionDisposition::Reused {
-            ApplicationManifest::from_archive(self.archive)
-                .and_then(|manifest| cache.verify(&id, &manifest))
-                .map_err(|source| EmbeddedAppError::Verify {
-                    path: root.clone(),
-                    source,
-                })?;
+            cache
+                .verify(&id, &manifest)
+                .map_err(|error| damaged(error.into()))?;
         }
 
-        Ok(root)
+        let entrypoint = manifest.entrypoint();
+        if !root.join(entrypoint).is_file() {
+            return Err(damaged(format!("{entrypoint} is missing").into()));
+        }
+
+        ripht_app::App::at(root).map_err(|error| damaged(error.into()))
     }
 }
 
@@ -111,29 +126,31 @@ impl fmt::Debug for EmbeddedApp {
 pub enum EmbeddedAppError {
     /// The files could not be unpacked, or the directory they belong in is
     /// refused.
-    #[error("cannot unpack the embedded application: {0}")]
+    #[error(
+        "cannot unpack the embedded application: {0}; EmbeddedApp::cache_dir picks another directory"
+    )]
     Unpack(#[from] ApplicationBundleError),
-    /// The files unpacked earlier failed the check
+    /// The files unpacked earlier are incomplete, or failed the check
     /// [`EmbeddedApp::verify_on_start`] asks for.
     #[error(
-        "cannot verify the application files in {path}: {source}; delete that directory to unpack them again"
+        "the embedded application's files in {path} are damaged: {source}; stop the processes that use them, delete that directory and start again to unpack them"
     )]
-    Verify {
+    Damaged {
         /// The directory holding the files.
         path: PathBuf,
-        /// What the check found.
-        source: ApplicationBundleError,
+        /// What is wrong with them.
+        source: Box<dyn Error + Send + Sync>,
     },
 }
 
 impl App {
-    /// Opens the application carried inside this executable.
+    /// Opens the application carried inside this executable, on macOS and Linux.
     ///
     /// ```ignore
     /// use ripht::App;
     ///
     /// fn main() -> ripht::Result<()> {
-    ///     let app = App::embedded(ripht::include_app!())?;
+    ///     let app = App::embedded(ripht::include_app!().cache_dir("/var/lib/hello"))?;
     ///     app.serve("0.0.0.0:8080").workers(4).run()
     /// }
     /// ```
@@ -148,7 +165,9 @@ impl App {
     /// is set, else `~/Library/Caches/ripht/apps` on macOS and
     /// `~/.cache/ripht/apps` on Linux. When that is not writable, or another
     /// user could change it, the files go under the system's temporary
-    /// directory. [`EmbeddedApp::cache_dir`] picks another place.
+    /// directory. The system deletes old files there, and may delete some of the
+    /// application's while a server runs, so a server sets
+    /// [`EmbeddedApp::cache_dir`].
     ///
     /// Every process that runs the same release shares the files, so an
     /// application writes its logs, uploads and caches somewhere else. The files
@@ -157,43 +176,67 @@ impl App {
     /// # Errors
     ///
     /// Returns [`Error::Embedded`](crate::Error::Embedded) when the files can't
-    /// be unpacked or fail [`EmbeddedApp::verify_on_start`], and always on
-    /// Windows, where embedded applications are not supported. Returns
-    /// [`Error::Discovery`](crate::Error::Discovery) when the files are not a
-    /// Composer project.
+    /// be unpacked, and when `composer.json` or the entrypoint is gone from the
+    /// files unpacked earlier or they fail [`EmbeddedApp::verify_on_start`].
     pub fn embedded(app: EmbeddedApp) -> crate::Result<Self> {
-        Ok(Self::discover(app.unpack()?)?)
+        let mut embedded = Self::from_project(app.open()?);
+        embedded.embedded = true;
+
+        Ok(embedded)
     }
 }
 
-fn open_cache(chosen: Option<PathBuf>) -> Result<ApplicationCache, ApplicationBundleError> {
-    if let Some(path) = chosen {
-        return ApplicationCache::open(path, LIMITS);
+/// Where the process that started this PHP child unpacked its application.
+#[cfg(all(feature = "serve", feature = "native-functions"))]
+fn parent_cache() -> Option<PathBuf> {
+    use crate::extension::floor;
+
+    floor::is_fork_child()
+        .then(|| env::var_os(floor::FORK_EMBEDDED_CACHE))?
+        .map(PathBuf::from)
+}
+
+#[cfg(not(all(feature = "serve", feature = "native-functions")))]
+fn parent_cache() -> Option<PathBuf> {
+    None
+}
+
+/// Opens `preferred`, or `fallback` when `preferred` is unusable. A cache that
+/// already holds the application needs no write access.
+fn open_cache(
+    id: &ApplicationBundleId,
+    preferred: PathBuf,
+    fallback: Option<PathBuf>,
+) -> Result<ApplicationCache, ApplicationBundleError> {
+    if let Some(cache) = ApplicationCache::open_published(&preferred, id, LIMITS)? {
+        return Ok(cache);
     }
 
-    let xdg_cache = env::var_os("XDG_CACHE_HOME").map(PathBuf::from);
-
-    match user_cache(xdg_cache, env::home_dir()) {
-        Some(path) => ApplicationCache::open_with_fallback(path, temporary_cache(), LIMITS),
-        None => ApplicationCache::open(temporary_cache(), LIMITS),
+    match fallback {
+        Some(fallback) => ApplicationCache::open_with_fallback(preferred, fallback, LIMITS),
+        None => ApplicationCache::open(preferred, LIMITS),
     }
 }
 
-fn user_cache(xdg_cache: Option<PathBuf>, home: Option<PathBuf>) -> Option<PathBuf> {
+/// The current user's cache with its fallback, or the fallback alone when the
+/// user has none.
+fn default_caches(xdg_cache: Option<PathBuf>, home: Option<PathBuf>) -> (PathBuf, Option<PathBuf>) {
     let home_cache = if cfg!(target_os = "macos") {
         "Library/Caches"
     } else {
         ".cache"
     };
-
-    xdg_cache
+    let user_cache = xdg_cache
         .filter(|path| path.is_absolute())
-        .or_else(|| Some(home.filter(|path| path.is_absolute())?.join(home_cache)))
-        .map(|cache| cache.join("ripht/apps"))
+        .or_else(|| Some(home.filter(|path| path.is_absolute())?.join(home_cache)));
+
+    match user_cache {
+        Some(cache) => (cache.join("ripht/apps"), Some(temporary_cache())),
+        None => (temporary_cache(), None),
+    }
 }
 
 /// Users share the temporary directory on Linux, so each one has a name in it.
-#[cfg(unix)]
 fn temporary_cache() -> PathBuf {
     // SAFETY: `geteuid` takes no arguments, reads no caller memory, and cannot
     // fail.
@@ -202,13 +245,10 @@ fn temporary_cache() -> PathBuf {
     env::temp_dir().join(format!("ripht-apps-{user}"))
 }
 
-#[cfg(windows)]
-fn temporary_cache() -> PathBuf {
-    env::temp_dir().join("ripht-apps")
-}
-
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
 
     #[test]
@@ -228,10 +268,26 @@ mod tests {
             (None, None, None),
         ] {
             assert_eq!(
-                user_cache(xdg_cache.map(PathBuf::from), home.map(PathBuf::from)),
-                expected.map(PathBuf::from),
+                default_caches(xdg_cache.map(PathBuf::from), home.map(PathBuf::from)),
+                match expected {
+                    Some(path) => (path.into(), Some(temporary_cache())),
+                    None => (temporary_cache(), None),
+                },
                 "{xdg_cache:?} {home:?}"
             );
         }
+    }
+
+    #[test]
+    fn an_unusable_cache_gives_way_to_the_fallback() {
+        let scratch = tempfile::tempdir().unwrap();
+        let file = scratch.path().join("file");
+        fs::write(&file, "").unwrap();
+        let id = ApplicationBundleId::parse("a".repeat(64)).unwrap();
+        let fallback = scratch.path().join("fallback");
+
+        let cache = open_cache(&id, file.join("apps"), Some(fallback.clone())).unwrap();
+
+        assert_eq!(cache.root(), fallback);
     }
 }

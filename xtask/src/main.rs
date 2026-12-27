@@ -601,7 +601,6 @@ fn run_minimal_consumer_matrix(workspace: &Path) -> DynResult<()> {
             "build",
             &["--no-default-features", "--features", "build"],
             &[
-                "ripht-app",
                 "ripht-php-ast",
                 "ripht-host",
                 "axum",

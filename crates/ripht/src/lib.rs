@@ -429,7 +429,12 @@ mod error;
 
 #[cfg(any(
     feature = "build",
-    all(feature = "app", feature = "run", feature = "runtime-bundle")
+    all(
+        feature = "app",
+        feature = "run",
+        feature = "runtime-bundle",
+        any(target_os = "linux", target_os = "macos")
+    )
 ))]
 mod embedded;
 
@@ -555,7 +560,7 @@ pub mod runtime {
 /// `ripht::PhpBuild`, which represents a validated PHP runtime build.
 #[cfg(feature = "build")]
 pub mod build {
-    pub use crate::embedded::embed_app;
+    pub use crate::embedded::{EmbedApp, EmbedAppError, embed_app};
 
     #[cfg(unix)]
     pub use ripht_build::{

@@ -489,6 +489,8 @@ pub struct ForkBoot {
     pub(super) entry: Option<String>,
     pub(super) max_active: usize,
     pub(super) prespawn: usize,
+    /// The directory the parent unpacked its embedded application under.
+    pub(crate) embedded_cache: Option<PathBuf>,
 }
 
 impl ForkBoot {
@@ -501,6 +503,7 @@ impl ForkBoot {
             entry: None,
             max_active: 8,
             prespawn: 0,
+            embedded_cache: None,
         }
     }
 

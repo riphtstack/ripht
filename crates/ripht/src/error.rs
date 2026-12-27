@@ -30,8 +30,14 @@ pub enum Error {
     #[cfg(all(feature = "app", feature = "run"))]
     #[error("{0}")]
     Request(#[from] crate::app::AppRequestError),
-    /// The application inside this executable could not be unpacked or verified.
-    #[cfg(all(feature = "app", feature = "run", feature = "runtime-bundle"))]
+    /// The application inside this executable could not be unpacked, or its
+    /// unpacked files are damaged.
+    #[cfg(all(
+        feature = "app",
+        feature = "run",
+        feature = "runtime-bundle",
+        any(target_os = "linux", target_os = "macos")
+    ))]
     #[error("{0}")]
     Embedded(#[from] crate::app::EmbeddedAppError),
     /// A linked PHP worker process could not start or complete its worker loop.
@@ -113,7 +119,12 @@ impl Error {
             Self::Plan(_) => "app.invalid_plan",
             #[cfg(all(feature = "app", feature = "run"))]
             Self::Request(_) => "request.invalid",
-            #[cfg(all(feature = "app", feature = "run", feature = "runtime-bundle"))]
+            #[cfg(all(
+                feature = "app",
+                feature = "run",
+                feature = "runtime-bundle",
+                any(target_os = "linux", target_os = "macos")
+            ))]
             Self::Embedded(_) => "embedded_app.failed",
             #[cfg(feature = "serve")]
             Self::Worker(_) => "worker.failed",
