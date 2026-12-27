@@ -11,7 +11,10 @@ use std::process::Command;
 
 use ripht::advanced::extension::{ForkBoot, RuntimeFloorExtension};
 use ripht::extension::{ExtensionError, ExtensionSet, RegisteredExtensions};
-use ripht::{App, Edit, PhpBuild, PhpFunction, PhpFunctionError, Rejection, SourceFile, Transform};
+use ripht::{
+    App, AppServer, Edit, PhpBuild, PhpFunction, PhpFunctionError, ProcessModel, Rejection,
+    SourceFile, Transform,
+};
 
 mod support;
 
@@ -72,6 +75,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let served = "hello, greet: eval() is not allowed on line 3";
     let mut scenarios = vec![
         ("linked", served),
+        ("executed-workers", served),
         ("extension", served),
         ("send-then-serve", served),
         ("send-then-serve-with-a-function", served),
@@ -126,6 +130,11 @@ fn run(project: &Path, name: &str) -> Result<String, Box<dyn Error>> {
 fn scenario(name: &str) -> Result<String, Box<dyn Error>> {
     match name {
         "linked" => serve(app()?.transform(HELLO), "/"),
+        "executed-workers" => serve_with(
+            app()?.transform(HELLO),
+            |server| server.process_model(ProcessModel::Exec),
+            "/",
+        ),
         "extension" => serve(app()?.transform(HELLO).extensions(floor), "/"),
         "send-then-serve" => send_then_serve(app()?.transform(HELLO)),
         "send-then-serve-with-a-function" => {
@@ -144,8 +153,12 @@ fn scenario(name: &str) -> Result<String, Box<dyn Error>> {
         "bundled" => {
             let runtime = Path::new("runtime");
             write_runtime_bundle(runtime, &std::env::current_exe()?)?;
-            let app = app()?.transform(HELLO);
-            refusal(serve_with(app, Some(PhpBuild::open(runtime)?), "/"))
+            let build = PhpBuild::open(runtime)?;
+            refusal(serve_with(
+                app()?.transform(HELLO),
+                |server| server.worker_source(build),
+                "/",
+            ))
         }
         "plan" => {
             let planned = ripht::advanced::app::plan(
@@ -210,10 +223,14 @@ fn floor() -> Result<RegisteredExtensions, ExtensionError> {
 }
 
 fn serve(app: App, path: &str) -> Result<String, Box<dyn Error>> {
-    serve_with(app, None, path)
+    serve_with(app, |server| server, path)
 }
 
-fn serve_with(app: App, build: Option<PhpBuild>, path: &str) -> Result<String, Box<dyn Error>> {
+fn serve_with(
+    app: App,
+    configure: impl FnOnce(AppServer) -> AppServer,
+    path: &str,
+) -> Result<String, Box<dyn Error>> {
     // A worker reports on stderr: its stdout is the application's output.
     match ripht::worker::dispatch_with(&app) {
         Ok(true) => std::process::exit(0),
@@ -227,11 +244,9 @@ fn serve_with(app: App, build: Option<PhpBuild>, path: &str) -> Result<String, B
         .enable_all()
         .build()?
         .block_on(async move {
-            let mut server = app.serve("127.0.0.1:0").workers(1);
-            if let Some(build) = build {
-                server = server.worker_source(build);
-            }
-            let server = server.start().await?;
+            let server = configure(app.serve("127.0.0.1:0").workers(1))
+                .start()
+                .await?;
             let address = server.local_address();
             let control = server.control();
             let response = request(address, path).await;
