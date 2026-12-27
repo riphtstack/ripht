@@ -118,7 +118,7 @@
 //! | `native-functions` | `run`, `extension`, `process` | Typed `PhpFunction` / `PhpClass` / `PhpNamespace` closures (with `app`), `PhpValue`, `PhpException`, and the `ripht_*` runtime floor. |
 //! | `build` | `runtime` | Static PHP build recipes, build locks, build store, and application bundles. macOS and Linux only. |
 //! | `terminal` | — | Raw terminal input, key/mouse events, and automatic terminal restoration. |
-//! | `watch` | `process` | Filesystem observation, change batching, and hot worker reload triggers. |
+//! | `watch` | — | Filesystem observation, change batching, and hot worker reload triggers. |
 //! | `full` | All public features | Used for `docs.rs` builds. |
 //!
 //! Additional lower-level features (`process`, `extension`, `runtime-bundle`,

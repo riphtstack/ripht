@@ -304,9 +304,9 @@ pub(crate) fn set_cloexec(fd: &OwnedFd) -> Result<(), String> {
 /// Creates a close-on-exec `AF_UNIX` stream socketpair, optionally setting the
 /// first end non-blocking.
 ///
-/// Linux sets `SOCK_CLOEXEC` atomically at creation; macOS applies
-/// [`set_cloexec`] immediately after `socketpair()` so concurrent child spawns
-/// do not inherit the descriptors. `first_nonblocking` sets `O_NONBLOCK` on
+/// Linux sets `SOCK_CLOEXEC` atomically at creation. macOS has no atomic form,
+/// so [`set_cloexec`] runs right after `socketpair()`, and a child spawned in
+/// between can still inherit the descriptors. `first_nonblocking` sets `O_NONBLOCK` on
 /// only the first end via [`set_nonblocking`].
 fn cloexec_socketpair(label: &str, first_nonblocking: bool) -> Result<(OwnedFd, OwnedFd), String> {
     use nix::sys::socket::{AddressFamily, SockFlag, SockType, socketpair};

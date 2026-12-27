@@ -165,8 +165,8 @@ impl Credentials {
     ///
     /// # Safety
     ///
-    /// Mutates the process environment with [`std::env::remove_var`]. Call
-    /// this early in child startup before spawning any additional threads.
+    /// The caller must ensure no other thread can read or mutate the process
+    /// environment. Call this after `exec` and before creating threads.
     ///
     /// # Errors
     ///

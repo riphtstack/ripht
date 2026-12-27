@@ -114,8 +114,8 @@ delivery (`static_serve`), PHP worker serving (`php_host`), and pool tuning
 
 # Shutdown and signal handling
 
-This crate does not install OS signal handlers. Wire `SIGINT`/`SIGTERM` (or
-`SIGHUP` for rolling worker reloads) in your binary and call
+This crate installs no `SIGINT`, `SIGTERM` or `SIGHUP` handler. Wire
+`SIGINT`/`SIGTERM` (or `SIGHUP` for rolling worker reloads) in your binary and call
 [`RunningServer::shutdown`], [`PhpPool::shutdown`], or
 [`ServerControl::shutdown`] with a [`ShutdownRequest`]. Await shutdown before
 exiting so every worker process is cleanly drained and reaped.

@@ -13,7 +13,7 @@ This crate ships the `ripht` (and drop-in `php`) binary. Embedding PHP in Rust c
 
 ## Install
 
-Each release installer sets up `ripht`, a drop-in `php` link, and a default static PHP 8.5 build in `~/.ripht/bin`.
+Each release installer sets up `ripht` and a drop-in `php` in `~/.ripht/bin`, plus a default static PHP 8.5 build under `~/.ripht`.
 
 **macOS & Linux**
 
@@ -32,6 +32,8 @@ irm https://github.com/riphtstack/ripht/releases/latest/download/install.ps1 | i
 ```sh
 cargo install ripht-cli --version '>=0.4.0-beta.0'
 ```
+
+On Windows, first run `ripht use 8.5 --global` and set `$env:RUSTFLAGS = '-C target-feature=+crt-static'`.
 
 ---
 
@@ -62,6 +64,8 @@ ripht ext list         # prints built-in extensions (curl, gd, intl, pdo_mysql, 
 ripht doctor ./app     # checks your app's locked Composer requirements against this build
 ```
 
+On Windows, `ripht use` selects the PHP that Cargo links; `ripht run`, `php` and `ripht serve` use the version built into `ripht.exe`.
+
 ### 3. Serve a Composer app on a PHP worker pool
 
 No nginx, no Apache, and no PHP-FPM daemon to configure:
@@ -70,14 +74,14 @@ No nginx, no Apache, and no PHP-FPM daemon to configure:
 ripht serve ./app
 ```
 
-Listens on `http://127.0.0.1:8747`, serves static files (including `.br`, `.gz`, and `.zst` variants), and routes requests across isolated PHP workers with shared OPcache.
+Listens on `http://127.0.0.1:8747`, serves static files (including `.br`, `.gz`, and `.zst` variants), and routes requests across isolated PHP workers with shared OPcache. The app needs a `composer.lock`, and Composer has to be installed.
 
 ### 4. Trace slow PHP calls straight from the terminal
 
 Pass `--trace` patterns before your script to see a microsecond call tree with zero extensions to install:
 
 ```sh
-ripht run --trace='App\*' --trace='PDO::*' --trace='json_*' script.php
+ripht run --trace=greet --trace='json_*' script.php
 ```
 
 ```text
@@ -86,7 +90,7 @@ ripht run --trace='App\*' --trace='PDO::*' --trace='json_*' script.php
   #1 [fiber 1, parent #0] json_encode (17542 ns)
 ```
 
-Use `--trace-exclude` to skip noisy helpers. See [Seeing what PHP did →](https://docs.rs/ripht/latest/ripht/execution/struct.TracePatterns.html)
+Use `--trace-exclude` to skip noisy helpers. See [Seeing what PHP did →](https://github.com/riphtstack/ripht/blob/main/docs/observing.md).
 
 ---
 
@@ -111,12 +115,12 @@ Use `--trace-exclude` to skip noisy helpers. See [Seeing what PHP did →](https
 | `ripht build`, `spc` | Build a custom static PHP runtime via `static-php-cli` |
 | `ripht app` | Pack or unpack deterministic PHP app bundles |
 
-Every command supports `--help`, and most support `--json` for scripting. Full walkthrough: [Ripht as your php →](https://docs.rs/ripht/latest/ripht/command/index.html)
+Every command supports `--help`, and most support `--json` for scripting. Full walkthrough: [Ripht as your php →](https://github.com/riphtstack/ripht/blob/main/docs/php-command.md).
 
 ---
 
 ## Platform, features & license
 
-- **Targets:** macOS and Linux (glibc) on arm64 and x86_64, and Windows x86_64. On Windows, `php.exe` and `ripht run` use the PHP built into `ripht.exe`; `ripht app`, `build`, `builds`, `add`, `remove`, `clean`, and `spc` are macOS/Linux only.
+- **Targets:** macOS and Linux (glibc) on arm64 and x86_64, and Windows x86_64. On Windows, `php.exe`, `ripht run` and `ripht serve` use the PHP built into `ripht.exe`; `ripht app`, `build`, `builds`, `add`, `remove`, `clean`, and `spc` are macOS/Linux only.
 - **Features:** `console` (default) registers the `"console"` duplex endpoint so PHP scripts under `ripht run` can open a [`ripht-console`](https://github.com/riphtstack/ripht/tree/main/crates/ripht-console) terminal session. `test-support` is internal to this crate's tests.
 - **Requirements:** Rust 1.96+ to build from source. MIT licensed (see [`LICENSE`](https://github.com/riphtstack/ripht/blob/main/LICENSE)).

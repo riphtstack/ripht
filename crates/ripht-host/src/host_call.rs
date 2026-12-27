@@ -65,6 +65,7 @@ impl HostCall {
 /// PHP waits for the shortest of:
 ///
 /// - `$timeout` (default 5 seconds when `null`),
+/// - the request's own deadline,
 /// - the remaining PHP `max_execution_time` minus 50 ms, and
 /// - 60 seconds.
 ///

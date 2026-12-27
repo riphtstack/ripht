@@ -1,4 +1,4 @@
-//! Zero-downtime rolling worker replacement (`systemctl reload php-fpm` equivalent).
+//! Rolling worker replacement (`systemctl reload php-fpm` equivalent).
 //!
 //! Calling [`ServerControl::roll_workers`](crate::ServerControl::roll_workers)
 //! replaces every PHP worker process with a fresh generation without closing

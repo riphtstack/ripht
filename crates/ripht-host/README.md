@@ -4,7 +4,7 @@
 [![docs.rs](https://docs.rs/ripht-host/badge.svg)](https://docs.rs/ripht-host)
 ![Status: Beta](https://img.shields.io/badge/status-beta-orange)
 
-**The PHP-first HTTP host and isolated worker pool powering Ripht—safe static files, persistent non-blocking SSE, zero-downtime worker reloads, and graceful shutdown as a library.**
+**The PHP-first HTTP host and isolated worker pool powering Ripht—safe static files, persistent non-blocking SSE, rolling worker reloads, and graceful shutdown as a library.**
 
 > Most applications should depend on [`ripht`](https://github.com/riphtstack/ripht) (which wraps this crate behind `App::serve`). Use `ripht-host` directly when you are embedding the host runtime or worker pool into your own Rust server. Pre-1.0 beta.
 
@@ -82,13 +82,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-### Serving, persistent SSE, and zero-downtime reloads
+### Serving, persistent SSE, and rolling reloads
 
 - **Worker-backed HTTP routing:** `host_router` and `HostRuntime` connect Axum routes to your PHP workers; see [`examples/echo_host.rs`](https://github.com/riphtstack/ripht/blob/main/crates/ripht-host/examples/echo_host.rs) for a complete server with `/_ripht/status` and graceful Ctrl-C shutdown.
-- **Persistent, non-blocking SSE:** `HeldStreams` keeps client event streams open in Rust after PHP authorizes them so workers return immediately. Guide: [Held streams →](https://docs.rs/ripht/latest/ripht/struct.HeldStreams.html)
-- **Live reloads & events:** `RollRequest` replaces workers one by one without dropping traffic, and `HostFact` publishes request completions, worker exits, and traces. Guide: [Seeing what PHP did →](https://docs.rs/ripht/latest/ripht/execution/struct.TracePatterns.html)
+- **Persistent, non-blocking SSE:** `HeldStreams` keeps client event streams open in Rust after PHP authorizes them so workers return immediately. Guide: [Held streams →](https://github.com/riphtstack/ripht/blob/main/docs/serving.md#held-streams)
+- **Live reloads & events:** `RollRequest` replaces workers one by one with the listener open; with two or more workers, at least one keeps serving. `HostFact` publishes request completions, worker exits, and traces. Guide: [Seeing what PHP did →](https://github.com/riphtstack/ripht/blob/main/docs/observing.md)
 
-The library installs no signal handlers—wire Ctrl-C or `SIGTERM` to `ShutdownRequest` in your binary so child workers drain and exit cleanly.
+The library installs no `SIGINT`, `SIGTERM` or `SIGHUP` handler—wire Ctrl-C or `SIGTERM` to `ShutdownRequest` in your binary so child workers drain and exit cleanly.
 
 ---
 
@@ -100,7 +100,7 @@ The library installs no signal handlers—wire Ctrl-C or `SIGTERM` to `ShutdownR
 | `runtime-bundle` | no | Loading validated PHP runtime bundles (implies `http`) |
 | `watch` | no | Filesystem change watching and batching |
 
-Need only process supervision without HTTP? Disable default features (`default-features = false`) to use `process`, `managed_service`, `service_endpoint`, and `ProcessEventWait` with zero HTTP dependencies.
+Need only process supervision without HTTP? Disable default features (`default-features = false`) to use `process`, `managed_service`, `service_endpoint`, and `ProcessEventWait` without the HTTP dependencies. `managed_service` and `service_endpoint` are macOS and Linux only.
 
 ---
 

@@ -253,8 +253,9 @@ pub struct AppServer {
 /// - Call `pool.service().fallback_for(router)` **after** your last `.route(...)`.
 ///   Any unmatched path—or a method a Rust route does not handle—falls through
 ///   to PHP.
-/// - Serve with `.into_make_service_with_connect_info::<Connection>()` so PHP
-///   receives `REMOTE_ADDR` and `SERVER_PORT`.
+/// - Serve with `.into_make_service_with_connect_info::<Connection>()`, which
+///   gives PHP `REMOTE_ADDR` and `SERVER_PORT`. Without it, every PHP request
+///   fails.
 /// - Shut down in two steps: call `control.request_shutdown(...)` inside Axum's
 ///   graceful-shutdown future so in-flight PHP requests drain while Axum stops
 ///   accepting, then call `pool.wait().await?` so every worker exits cleanly.

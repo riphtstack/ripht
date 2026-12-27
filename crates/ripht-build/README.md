@@ -48,7 +48,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Full runnable example with lockfile generation: [`runtime_recipe.rs`](https://github.com/riphtstack/ripht/blob/main/crates/ripht/examples/runtime_recipe.rs). Custom extension guide: [Shipping →](https://docs.rs/ripht-build)
+Full runnable example with lockfile generation: [`runtime_recipe.rs`](https://github.com/riphtstack/ripht/blob/main/crates/ripht/examples/runtime_recipe.rs). Custom extension guide: [Shipping →](https://github.com/riphtstack/ripht/blob/main/docs/shipping.md#php-with-your-own-extensions)
 
 ---
 

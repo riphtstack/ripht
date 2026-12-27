@@ -1,5 +1,6 @@
 //! Supervise a single child service with graceful drain, forced-stop deadlines,
-//! health and readiness tracking, and guaranteed process-tree cleanup.
+//! health and readiness tracking, and process-group cleanup whose result is
+//! reported.
 //!
 //! Use this module when your host runs a long-lived child process (such as a
 //! PHP queue supervisor, scheduler, or custom daemon) and needs a clean way to

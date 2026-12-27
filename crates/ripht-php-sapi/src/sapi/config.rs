@@ -213,7 +213,8 @@ pub struct SapiConfig {
     ///
     /// Disable only if your host supplies its own `fastcgi_finish_request`
     /// native function (otherwise startup fails with
-    /// [`SapiError::NativeFunctionCollision`]).
+    /// [`SapiError::NativeFunctionCollision`]). Ripht can't finish a response
+    /// owned by an HTTP runtime that runs inside one long-lived PHP execution.
     pub fastcgi_finish_request_compatibility: bool,
     /// Allow `session.upload_progress.enabled` to be controlled by `php.ini`
     /// or [`ini_entries`](Self::ini_entries). Default: `false`.
@@ -406,6 +407,9 @@ impl SapiConfig {
 
     /// Controls whether Ripht registers its built-in `fastcgi_finish_request()`
     /// PHP function (default: `true`).
+    ///
+    /// A host that disables it must provide an equivalent global PHP function
+    /// before application code runs.
     #[must_use]
     pub fn fastcgi_finish_request_compatibility(
         mut self,

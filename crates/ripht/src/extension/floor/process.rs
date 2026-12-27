@@ -89,7 +89,9 @@ impl EngineProcess {
     ///
     /// Call this at the top of `main` before spawning any threads. If this
     /// process was spawned as a PHP child by `ripht_process_run`, `enter` runs
-    /// the child script and exits the process without returning. Otherwise it
+    /// the child script and exits the process without returning. The child
+    /// removes its fork markers from the process environment here, and with
+    /// another thread already running it refuses to boot and exits. Otherwise it
     /// installs the duplex endpoints and offload jobs from `registered` and
     /// enables `ripht_process_run`.
     ///

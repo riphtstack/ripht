@@ -126,8 +126,7 @@ impl Release<'_> {
                 if !already_installed
                     && (self.replace_existing || older_schema || replaces_launcher)
                 {
-                    self.replace(&store, name, existing.build_id())
-                        .map_err(store_error)?
+                    self.replace(&store, name, existing.build_id())?
                 } else {
                     Published {
                         lease: existing,
@@ -137,9 +136,7 @@ impl Release<'_> {
                     }
                 }
             }
-            Err(StoreError::BuildMissing { build_id }) => {
-                self.replace(&store, name, &build_id).map_err(store_error)?
-            }
+            Err(StoreError::BuildMissing { build_id }) => self.replace(&store, name, &build_id)?,
             Err(StoreError::BuildNotFound { .. }) => {
                 match store.install_named(self.runtime, name) {
                     Ok(_) | Err(StoreError::BuildNameTaken { .. }) => {}
@@ -163,11 +160,14 @@ impl Release<'_> {
         store: &BuildStore<Validator>,
         name: &BuildName,
         named: &BuildId,
-    ) -> Result<Published, StoreError> {
-        let outcome = store.install(self.runtime, None)?;
-        store.replace_name(name, named, &outcome.build_id)?;
+    ) -> Result<Published, Box<dyn Error>> {
+        let store_error = |error: StoreError| store_failure(self.json, "setup", &error);
+        let outcome = store.install(self.runtime, None).map_err(store_error)?;
+        store
+            .replace_name(name, named, &outcome.build_id)
+            .map_err(store_error)?;
         Ok(Published {
-            lease: store.lease_named_worker(name)?,
+            lease: store.lease_named_worker(name).map_err(store_error)?,
             replaced: true,
             kept_existing: false,
             already_installed: false,

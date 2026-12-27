@@ -2,7 +2,9 @@
 //! `ripht_fingerprint_mint` and `ripht_fingerprint_verify`.
 //!
 //! PHP canonicalizes the message bytes; Rust holds only the secret key and the
-//! MAC primitive:
+//! MAC primitive. Two messages get different MAC input only because PHP encodes
+//! them that way (one typed `json_encode` over the recursively key-sorted body);
+//! this module MACs the exact bytes it is handed:
 //!
 //! - **HMAC-SHA256** (immune to length-extension attacks).
 //! - **Constant-time verification** via `hmac::Mac::verify_slice` inside

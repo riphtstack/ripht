@@ -12,9 +12,12 @@
 //!         -> read preamble under SO_RCVTIMEO
 //! ```
 //!
-//! `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` ensures no stray inheritable handles
-//! leak into the child, while `ripht_host::process::lock_spawns` serializes
-//! handle-inheritance toggles across Ripht spawns.
+//! `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` limits what the child inherits to the
+//! listed handles. Each of them must itself be inheritable while
+//! `CreateProcessW` runs, and a handle inheritable at that moment is visible to
+//! any list-less spawn running at the same time.
+//! `ripht_host::process::lock_spawns` serializes every Ripht spawn that lists
+//! handles.
 
 use std::ffi::{OsStr, OsString, c_void};
 use std::io::{self, Read};

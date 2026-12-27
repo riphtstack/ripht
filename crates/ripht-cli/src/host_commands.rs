@@ -67,8 +67,8 @@ const PROBE_CLEANUP_WATCHDOG: Duration = Duration::from_secs(5);
 /// Number of watchdog windows `ripht doctor` waits for scratch-server cleanup:
 /// first on the initial forced shutdown, second on an escalated re-request.
 const PROBE_CLEANUP_WINDOWS: u32 = 2;
-/// Total cleanup time budget enforced by `ripht doctor` and reported in
-/// cleanup diagnostics.
+/// Total cleanup time `ripht doctor` allows. Messages name this, not a single
+/// window: nothing stops at 5 seconds.
 const PROBE_CLEANUP_BUDGET: Duration =
     match PROBE_CLEANUP_WATCHDOG.checked_mul(PROBE_CLEANUP_WINDOWS) {
         Some(budget) => budget,

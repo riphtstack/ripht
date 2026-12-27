@@ -42,6 +42,12 @@ use cap_std::fs::Dir;
 ///
 /// Give each OS user its own cache directory on a local filesystem.
 ///
+/// # Power loss
+///
+/// Extraction doesn't `fsync`. A killed process never publishes a partial tree,
+/// but power loss after publication can leave truncated files under a final
+/// name; [`Self::verify`] detects that.
+///
 /// # Keep app state outside the cache
 ///
 /// Extracted bundle directories remain writable, so do not point logs, caches,

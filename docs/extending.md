@@ -122,7 +122,7 @@ ok
 ```
 
 - `fallback_for` sends PHP every request the Rust routes don't answer, including a method a Rust path doesn't take: a `POST /api/health` reaches PHP rather than a 405. It only knows the routes added before it, so call it after the last `.route`.
-- `into_make_service_with_connect_info::<Connection>()` gives PHP the client's `REMOTE_ADDR` and the `SERVER_PORT`; without it, PHP sees neither.
+- `into_make_service_with_connect_info::<Connection>()` gives PHP the client's `REMOTE_ADDR` and the `SERVER_PORT`; without it, every PHP request fails with a server error.
 - Shutdown happens in two steps. Ask the pool to drain inside axum's shutdown future, so requests in flight finish while axum stops accepting; then `wait()` returns once every worker has exited. Dropping the pool instead stops its workers at once, and the service answers 503 from then on.
 
 ## Rust jobs and byte channels for PHP

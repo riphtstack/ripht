@@ -164,7 +164,8 @@ impl ServeBuilder {
 
     /// Checks whether the worker's PHP INI entries and identity strings (with
     /// optional `php_binary` as `PHP_BINARY`) fit within the 2,048-byte limit
-    /// passed to forked PHP children via `ripht_process_run`.
+    /// passed to forked PHP children via `ripht_process_run`. A worker over the
+    /// limit refuses to start.
     ///
     /// # Errors
     ///
@@ -1268,7 +1269,7 @@ impl RunningServer {
 /// Cloneable control handle for a running Ripht HTTP server.
 ///
 /// Obtained from [`RunningServer::control`]. Safe to clone and share across
-/// background Tokio tasks for live observability, zero-downtime worker reloads,
+/// background Tokio tasks for live observability, rolling worker reloads,
 /// dynamic PHP trace filtering, and remote shutdown.
 #[derive(Clone)]
 pub struct ServerControl {

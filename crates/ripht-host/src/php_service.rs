@@ -6,9 +6,9 @@
 //! [`PhpPool`], then mount [`PhpPool::service`] as a Tower [`Service`] or as
 //! the fallback for an axum [`Router`] with [`PhpService::fallback_for`].
 //!
-//! Remember to serve the router with
-//! `into_make_service_with_connect_info::<Connection>()` so PHP receives
-//! `REMOTE_ADDR` and `SERVER_PORT`.
+//! Serve the router with
+//! `into_make_service_with_connect_info::<Connection>()`, which gives PHP
+//! `REMOTE_ADDR` and `SERVER_PORT`. Without it, every PHP request fails.
 
 use std::convert::Infallible;
 use std::sync::{

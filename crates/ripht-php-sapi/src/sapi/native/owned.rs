@@ -53,6 +53,10 @@ enum Closure {
 /// its fallback value, [`throwing`](Self::throwing) throws PHP `Error`
 /// (`"native function panicked"`), and subsequent requests keep working. Any
 /// captured state should remain valid after an interrupted call.
+///
+/// A call made from an `opcache.preload` script is refused like any native's,
+/// because the engine reports ready only once startup returns: it returns
+/// `null` and raises nothing.
 #[derive(Clone)]
 pub struct OwnedFunction {
     name: &'static CStr,
@@ -90,6 +94,7 @@ impl OwnedFunction {
     /// [`ArgInfo::constructor`], and every parameter row built with
     /// [`ArgInfo::required`], [`ArgInfo::nullable`], [`ArgInfo::default_null`],
     /// or [`ArgInfo::optional`] using process-lifetime nul-terminated names.
+    /// `new` can't tell a return-type row from a parameter row.
     ///
     /// # Errors
     ///

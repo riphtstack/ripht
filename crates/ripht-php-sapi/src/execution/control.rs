@@ -263,8 +263,13 @@ impl ExecutionOptions {
     /// request and is released after `php_request_shutdown` completes, once no
     /// native callback can still borrow it.
     ///
-    /// `T::drop` should not panic, and `T` must be `Send + Sync` so the host
-    /// can build options on one thread and execute PHP on another:
+    /// `T::drop` must not panic. The request releases its reference inside
+    /// request teardown: a panic there is contained on an early-error path and
+    /// otherwise reaches the caller of the execute method, with the engine
+    /// already back between requests.
+    ///
+    /// `T` must be `Send + Sync` so the host can build options on one thread
+    /// and execute PHP on another:
     ///
     /// ```compile_fail
     /// use std::rc::Rc;

@@ -66,7 +66,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Guide: [Reading PHP source →](https://docs.rs/ripht-php-ast) · Runnable example: [`inspect_source.rs`](https://github.com/riphtstack/ripht/blob/main/crates/ripht/examples/inspect_source.rs)
+Guide: [Reading PHP source →](https://github.com/riphtstack/ripht/blob/main/docs/reading-source.md) · Runnable example: [`inspect_source.rs`](https://github.com/riphtstack/ripht/blob/main/crates/ripht/examples/inspect_source.rs)
 
 ---
 

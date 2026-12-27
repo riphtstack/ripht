@@ -753,7 +753,8 @@ impl Engine {
     ///
     /// Call once from a single thread during process startup before any
     /// [`start`](Self::start), [`executor`](Self::executor), or `execute*`
-    /// call.
+    /// call. `configure` isn't synchronized against them: configuration racing
+    /// an initialization path may be ignored without an error.
     ///
     /// # Errors
     ///

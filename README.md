@@ -1,9 +1,9 @@
 <div align="center">
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/hero-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="assets/hero-light.svg">
-  <img alt="Ripht — PHP inside your Rust binary" src="assets/hero-light.svg" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="https://github.com/riphtstack/ripht/raw/HEAD/assets/hero-dark.svg?sanitize=true">
+  <source media="(prefers-color-scheme: light)" srcset="https://github.com/riphtstack/ripht/raw/HEAD/assets/hero-light.svg?sanitize=true">
+  <img alt="Ripht — PHP inside your Rust binary" src="https://github.com/riphtstack/ripht/raw/HEAD/assets/hero-light.svg?sanitize=true" width="100%">
 </picture>
 
 <br>
@@ -23,7 +23,7 @@ Your PHP app keeps its Composer layout and `public/index.php`. Ripht links PHP's
 
 ## Install
 
-Installers pull the latest release and set up `ripht`, a drop-in `php` link, and a default static PHP 8.5 build in `~/.ripht/bin`.
+Installers pull the latest release and set up `ripht` and a drop-in `php` in `~/.ripht/bin`, plus a default static PHP 8.5 build under `~/.ripht`.
 
 **macOS & Linux**
 
@@ -37,13 +37,15 @@ curl -fsSL https://github.com/riphtstack/ripht/releases/latest/download/install.
 irm https://github.com/riphtstack/ripht/releases/latest/download/install.ps1 | iex
 ```
 
-**Run a PHP script or serve a Composer app immediately** (no Rust required):
+**Run a PHP script or serve a Composer app** (no Rust required). Run the `PATH` line the installer prints, then:
 
 ```sh
 ripht use 8.6          # downloads static PHP 8.6 on first use (no system PHP needed)
 ripht run script.php   # run any standalone PHP file (no Composer required; or use `php script.php`)
 ripht serve ./app      # serve a Composer app on a PHP worker pool at http://127.0.0.1:8747
 ```
+
+`ripht serve` needs Composer installed and a `composer.lock` in the app. On Windows, `ripht use` selects the PHP that Cargo links; `ripht run`, `php` and `ripht serve` use the version built into `ripht.exe`.
 
 **Or add Ripht to a Rust project:**
 
@@ -52,21 +54,21 @@ cargo add ripht --features serve,native-functions
 ripht use 8.5
 ```
 
-The installer and `ripht use` configure the managed static PHP prefix automatically, so `cargo build` and `cargo install ripht-cli --version '>=0.4.0-beta.0'` work out of the box. Set `RIPHT_PHP_SAPI_PREFIX` only when you want to override that with your own custom static PHP build. Step-by-step walkthrough: [Tutorial →](https://docs.rs/ripht)
+The installer and `ripht use` configure the managed static PHP prefix, so `cargo build` and `cargo install ripht-cli --version '>=0.4.0-beta.0'` find it. On Windows, run `ripht use 8.5` inside the Cargo project before building; before `cargo install`, run `ripht use 8.5 --global` and set `$env:RUSTFLAGS = '-C target-feature=+crt-static'`. Set `RIPHT_PHP_SAPI_PREFIX` only when you want to override that with your own custom static PHP build. Step-by-step walkthrough: [Tutorial →](https://github.com/riphtstack/ripht/blob/main/docs/tutorial.md)
 
 ---
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/architecture-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="assets/architecture-light.svg">
-  <img alt="Before and after architecture: nginx or Apache, FastCGI, PHP-FPM, and separate PHP installs collapsed into one Ripht executable" src="assets/architecture-light.svg" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="https://github.com/riphtstack/ripht/raw/HEAD/assets/architecture-dark.svg?sanitize=true">
+  <source media="(prefers-color-scheme: light)" srcset="https://github.com/riphtstack/ripht/raw/HEAD/assets/architecture-light.svg?sanitize=true">
+  <img alt="Before and after architecture: nginx or Apache, FastCGI, PHP-FPM, and separate PHP installs collapsed into one Ripht executable" src="https://github.com/riphtstack/ripht/raw/HEAD/assets/architecture-light.svg?sanitize=true" width="100%">
 </picture>
 
 ## PHP included — versions & extensions out of the box
 
 - **Multiple PHP versions, auto-managed:** `ripht use 8.4`, `8.5`, or `8.6` downloads that prebuilt static PHP runtime on first use—no system PHP install needed—pins it in `ripht.toml`, and configures Cargo to link it (override with `RIPHT_PHP_SAPI_PREFIX` for a custom build).
-- **Common extensions built in:** Ships with `bcmath`, `curl`, `gd`, `intl`, `mbstring`, `pdo_mysql`, `pdo_pgsql`, `pdo_sqlite`, `redis`, `sodium`, `zip`, and more (`ripht ext list`). Need a custom extension set? Build one with `ripht build craft.yml`.
-- **Drop-in `php` command:** `php -r`, `php -S`, console scripts, and `ripht run --trace=...` all follow the version selected by `ripht use` on macOS and Linux. On Windows, `php.exe` and `ripht run` use the PHP built into `ripht.exe`.
+- **Common extensions built in:** Ships with `bcmath`, `curl`, `gd`, `intl`, `mbstring`, `pdo_mysql`, `pdo_pgsql`, `pdo_sqlite`, `redis`, `sodium`, `zip` (not in the Windows PHP 8.6 build), and more (`ripht ext list`). Need a custom extension set? Build one with `ripht build craft.yml`.
+- **Drop-in `php` command:** `php -r`, `php -S`, console scripts, and `ripht run --trace=...` all follow the version selected by `ripht use` on macOS and Linux. On Windows, `php.exe`, `ripht run` and `ripht serve` use the PHP built into `ripht.exe`.
 
 ---
 
@@ -86,13 +88,13 @@ fn invoice_endpoint_returns_json() -> ripht::Result<()> {
 }
 ```
 
-[Calling PHP from Rust →](https://docs.rs/ripht/latest/ripht/app/index.html)
+[Calling PHP from Rust →](https://github.com/riphtstack/ripht/blob/main/docs/calling-php.md)
 
 ---
 
 ### 2. Hand PHP a real Rust class
 
-Expose a Rust struct with typed constructors, methods, and static methods (`native-functions`). PHP calls `new Quote(...)`, receives generated stubs via `php_declaration()`, and Rust drops every instance deterministically when the request ends.
+Expose a Rust struct with typed constructors, methods, and static methods (`native-functions`). PHP calls `new Quote(...)`, `php_declaration()` returns a stub for your IDE, and Rust drops each value when PHP frees its object, at the end of the request at the latest.
 
 ```rust,no_run
 use ripht::{App, PhpNamespace};
@@ -176,7 +178,7 @@ sequenceDiagram
     C->>R: GET /updates.php
     R->>P: Dispatch request
     P-->>R: 200 text/event-stream + Ripht-Stream: orders
-    Note over P: Worker exits and takes next request
+    Note over P: Script ends; worker takes the next request
     R-->>C: Connection held open (non-blocking)
     P->>R: publish('orders', $json, event: 'paid')
     R-->>C: event: paid / data: {...}
@@ -239,7 +241,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 }
 ```
 
-[Held streams →](https://docs.rs/ripht/latest/ripht/struct.HeldStreams.html)
+[Held streams →](https://github.com/riphtstack/ripht/blob/main/docs/serving.md#held-streams)
 
 ---
 
@@ -292,7 +294,7 @@ echo call('visits'); // "1", "2", ... across all 4 workers
 ```
 
 Need worker-local background work or raw streaming bytes? Extensions also register offload jobs and duplex sockets.
-[Host calls, offload jobs & duplex channels →](https://docs.rs/ripht/latest/ripht/extension/index.html)
+[Host calls, offload jobs & duplex channels →](https://github.com/riphtstack/ripht/blob/main/docs/extending.md)
 
 ---
 
@@ -334,7 +336,7 @@ App\Checkout::submit 412 µs
 ```
 
 You can also sample by incoming W3C `traceparent` header, export span timestamps, inspect observed argument and return kinds, or update trace patterns live without restarting.
-[Seeing what PHP did →](https://docs.rs/ripht/latest/ripht/execution/struct.TracePatterns.html)
+[Seeing what PHP did →](https://github.com/riphtstack/ripht/blob/main/docs/observing.md)
 
 ---
 
@@ -342,10 +344,10 @@ You can also sample by incoming W3C `traceparent` header, export span timestamps
 
 | Capability | What you get | Learn more |
 |---|---|---|
-| **Isolated PHP worker pool** | Fixed pool of `n` worker processes sharing OPcache under `Fork`, automatic crash replacement, request recycling, and zero-downtime `kill -HUP` rolling reloads | [Serving & reloading →](https://docs.rs/ripht/latest/ripht/struct.AppServer.html) |
+| **Isolated PHP worker pool** | Fixed pool of `n` worker processes sharing OPcache under `Fork`, automatic crash replacement, request recycling, and `kill -HUP` rolling reloads that keep the listener open; with two or more workers, at least one keeps serving | [Serving & reloading →](https://github.com/riphtstack/ripht/blob/main/docs/serving.md#reloading-workers) |
 | **Terminal UI & prompts** | `ripht-console` + `ripht-terminal` provide themed tables, trees, spinners, progress bars, and interactive prompts with automatic plain-text/ASCII fallback down pipes and JSON output—usable from Rust or PHP via `ripht run` | [`ripht-console` gallery →](https://github.com/riphtstack/ripht/blob/main/crates/ripht-console/examples/gallery.rs) |
-| **Single-binary shipping** | `ripht use 8.4 && cargo build --release` links PHP statically against only system libraries—no PHP needed on the server | [Shipping →](https://docs.rs/ripht/latest/ripht/build/index.html) |
-| **Parse PHP with no PHP installed** | `App::discover("app")?.index()?` indexes classes, methods, functions, and references with zero PHP runtime | [Reading PHP source →](https://docs.rs/ripht-php-ast) |
+| **Single-binary shipping** | `ripht use 8.4 && cargo build --release` links PHP statically against only system libraries—no PHP needed on the server | [Shipping →](https://github.com/riphtstack/ripht/blob/main/docs/shipping.md) |
+| **Parse PHP with no PHP installed** | With `cargo add ripht --no-default-features --features app,ast`, `App::discover("app")?.index()?` indexes classes, methods, functions, and references without linking PHP (macOS and Linux) | [Reading PHP source →](https://github.com/riphtstack/ripht/blob/main/docs/reading-source.md) |
 
 ---
 
@@ -361,7 +363,7 @@ You can also sample by incoming W3C `traceparent` header, export span timestamps
 | FastCGI socket + system PHP install | Direct worker bridge + statically linked PHP inside your binary |
 
 Put a TLS-terminating proxy (Caddy, nginx, or a load balancer) in front, or pass a TLS `Acceptor` directly to Ripht.
-[Full nginx & PHP-FPM migration guide →](https://docs.rs/ripht/latest/ripht/struct.AppServer.html)
+[Full nginx & PHP-FPM migration guide →](https://github.com/riphtstack/ripht/blob/main/docs/migrating-from-nginx-fpm.md)
 
 ---
 
@@ -386,7 +388,7 @@ Depend on `ripht`; it re-exports everything an application needs behind feature 
 | [`ripht-cli`](https://github.com/riphtstack/ripht/tree/main/crates/ripht-cli) | The `ripht` and drop-in `php` commands |
 | [`ripht-console`](https://github.com/riphtstack/ripht/tree/main/crates/ripht-console) · [`ripht-terminal`](https://github.com/riphtstack/ripht/tree/main/crates/ripht-terminal) | Terminal rendering, prompts, and raw input |
 
-Internal bridge and build crates are mapped in [How Ripht works →](https://docs.rs/ripht).
+Internal bridge and build crates are mapped in [How Ripht works →](https://github.com/riphtstack/ripht/blob/main/docs/how-it-works.md).
 
 ---
 
@@ -394,5 +396,5 @@ Internal bridge and build crates are mapped in [How Ripht works →](https://doc
 
 - **Targets:** Release builds ship for macOS and Linux (glibc) on arm64 and x86_64, and Windows x86_64 (`ripht app`, `build`, `builds`, `add`, `remove`, `clean`, and `spc` are macOS/Linux only).
 - **Requirements:** Rust 1.96+ to build. Non-thread-safe PHP at or above `8.4.29`, `8.5.14`, or `8.6.1` on its branch.
-- **Status & limits:** Pre-1.0 beta—public APIs may change. WebSockets, automatic TLS certificate management, and hot-reloading Rust code aren't built yet ([Limits →](https://docs.rs/ripht)).
+- **Status & limits:** Pre-1.0 beta—public APIs may change. WebSockets, automatic TLS certificate management, and hot-reloading Rust code aren't built yet ([Limits →](https://github.com/riphtstack/ripht/blob/main/docs/limits.md)).
 - **License:** `ripht` and `ripht-host` are `MIT AND PHP-3.01`. `ripht-php-sapi` is `MIT AND PostgreSQL AND PHP-3.01` ([vendored `ps_title.c`](https://github.com/riphtstack/ripht/blob/main/crates/ripht-php-sapi/csrc/vendor/php-8.5/ps_title.c)). See [LICENSE](https://github.com/riphtstack/ripht/blob/main/LICENSE) and [LICENSE-PHP](https://github.com/riphtstack/ripht/blob/main/LICENSE-PHP).

@@ -1555,7 +1555,8 @@ fn runtime_io_error(error: RuntimeError) -> io::Error {
 /// (`router.into_make_service_with_connect_info::<Connection>()`) when serving
 /// [`PhpService`](crate::PhpService) or [`host_router`] inside your own axum
 /// server so PHP receives `$_SERVER['REMOTE_ADDR']`, `$_SERVER['SERVER_PORT']`,
-/// and `$_SERVER['HTTPS']`. Without it, PHP sees none of those fields.
+/// and `$_SERVER['HTTPS']`. Without it, every PHP request fails with a server
+/// error, because the worker refuses a request that has no connection metadata.
 #[derive(Clone, Copy, Debug)]
 #[non_exhaustive]
 pub struct Connection {

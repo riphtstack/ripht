@@ -3,8 +3,9 @@
 //! A lease opens `generations/<id>` for reading without `FILE_SHARE_DELETE`.
 //! Garbage collection and name removal open the directory with `DELETE` access,
 //! which Windows refuses with `ERROR_SHARING_VIOLATION` while any lease (or
-//! another program such as Explorer) holds the folder open. Handles are not
-//! inheritable across child processes.
+//! another program such as Explorer) holds the folder open. A handle opened only
+//! for attributes takes no part in share checks, so a lease must open the
+//! directory for reading. Handles are not inheritable across child processes.
 //!
 //! # Acquisition sequence
 //!

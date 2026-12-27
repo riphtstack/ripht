@@ -44,7 +44,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Full runnable example: [`runtime_profile.rs`](https://github.com/riphtstack/ripht/blob/main/crates/ripht/examples/runtime_profile.rs). Architecture overview: [How Ripht works →](https://docs.rs/ripht)
+Full runnable example: [`runtime_profile.rs`](https://github.com/riphtstack/ripht/blob/main/crates/ripht/examples/runtime_profile.rs). Architecture overview: [How Ripht works →](https://github.com/riphtstack/ripht/blob/main/docs/how-it-works.md)
 
 ---
 

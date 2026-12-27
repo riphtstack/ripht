@@ -633,7 +633,7 @@ pub struct HostRuntime<I, P> {
 ///
 /// - Read a live status snapshot ([`Self::snapshot`], [`Self::snapshot_after`]).
 /// - Subscribe to request completions, PHP traces, and worker events ([`Self::subscribe_facts`]).
-/// - Roll every worker to a fresh PHP generation with zero dropped connections ([`Self::roll_workers`]).
+/// - Roll every worker to a fresh PHP generation with the listener open ([`Self::roll_workers`]).
 /// - Update PHP function trace patterns live without restarting ([`Self::set_trace_selection`]).
 /// - Stop accepting traffic and drain or force-stop the pool ([`Self::request_shutdown`], [`Self::shutdown`], [`Self::wait_stopped`]).
 #[derive(Clone)]

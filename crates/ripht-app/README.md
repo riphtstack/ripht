@@ -78,7 +78,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Use `Redactor` when logging env keys so secrets never leak. Full config guide: [Configuration →](https://docs.rs/ripht-app)
+Use `Redactor` when logging env keys so secrets never leak. Full config guide: [Configuration →](https://github.com/riphtstack/ripht/blob/main/docs/configuration.md)
 
 ---
 

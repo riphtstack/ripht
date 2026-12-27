@@ -240,8 +240,8 @@ impl CliRequest {
         self
     }
 
-    /// Records the working directory for this request without changing the
-    /// host process's current working directory.
+    /// Stores a working directory on the builder. It has no effect on the
+    /// request: PHP runs in the host process's current directory.
     #[must_use]
     pub fn working_dir(mut self, path: impl Into<PathBuf>) -> Self {
         self.working_dir = Some(path.into());

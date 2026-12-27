@@ -837,6 +837,9 @@ impl<E> BuildStoreError<E> {
 ///   handle (on Windows) on the generation directory so [`Self::gc`] skips
 ///   builds that active workers are using. Leases and garbage collection
 ///   require a local filesystem.
+/// - A worker that outlives its leasing host, for example after `SIGKILL` of
+///   the host, runs without a lease, and a later collection can retire the
+///   generation it was started from.
 ///
 /// [`BuildPublisher`]: super::BuildPublisher
 pub struct BuildStore<V> {

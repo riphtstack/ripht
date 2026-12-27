@@ -18,8 +18,8 @@
 //!   member identities and deliver portable signals only to members that still
 //!   match.
 //! - On Unix, `OwnedProcessRegistry` spawns children in their own session,
-//!   captures bounded stdout/stderr transcripts, and guarantees full
-//!   process-group cleanup; `failure_conduit` provides a private datagram
+//!   captures bounded stdout/stderr transcripts, and reports the result of
+//!   cleaning up the process group; `failure_conduit` provides a private datagram
 //!   channel for child failure reporting.
 //! - On Linux and macOS, `events` waits synchronously on kernel-backed wake
 //!   channels, `SIGINT`/`SIGTERM`, exact process exits, and deadlines, while

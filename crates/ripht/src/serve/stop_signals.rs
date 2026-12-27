@@ -147,7 +147,7 @@ fn hold_console_close() {
     }
 }
 
-/// Async listener for `SIGHUP`, which triggers a zero-downtime worker reload on Unix.
+/// Async listener for `SIGHUP`, which triggers a rolling worker reload on Unix.
 ///
 /// Windows has no `SIGHUP` equivalent, so [`recv`](Self::recv) remains pending
 /// indefinitely there.
