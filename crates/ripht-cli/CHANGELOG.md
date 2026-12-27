@@ -12,11 +12,14 @@
 - On Windows, errors about a missing, unusable or mismatched PHP build name
   `ripht setup --from <release-dir>`, and a command Windows doesn't have points
   to the release zip.
+- `ripht setup` installs the release's PHP build again when the files of the one
+  it installed before are gone. It used to stop with "The requested PHP build
+  is missing."
 
 ### Changed
-- On Windows, `ripht setup --from <release-dir>` always makes the release's PHP
-  build the default, so `ripht serve` works after installing a release with
-  another PHP version.
+- On Windows, `ripht setup --from <release-dir>` makes the build named for the
+  release's PHP version the default, so `ripht serve` works after installing a
+  release with another PHP version.
 - On Windows, closing the console window under `ripht serve` gives the requests
   in flight 3 seconds to finish before the server stops.
 

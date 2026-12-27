@@ -377,14 +377,16 @@ impl Problem {
         };
         let code = error.code();
         if code == "runtime_built_by_newer_ripht" {
-            return Some(
-                Self::reported(
-                    code,
-                    format!("PHP {php_version} was made by a newer Ripht. Update Ripht to use it."),
-                )
-                .debug(error)
-                .next_build(["ripht", "builds"]),
-            );
+            let problem = Self::reported(
+                code,
+                format!("PHP {php_version} was made by a newer Ripht. Update Ripht to use it."),
+            )
+            .debug(error);
+            return Some(if cfg!(windows) {
+                problem
+            } else {
+                problem.next(["ripht", "builds"])
+            });
         }
         let branch = PhpRelease::parse(php_version)
             .map_or_else(|| php_version.clone(), |release| release.branch());

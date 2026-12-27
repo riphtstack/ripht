@@ -22,7 +22,7 @@ use std::path::PathBuf;
 use ripht::PhpBuild;
 use ripht::advanced::build::{BuildLease, BuildStore};
 use ripht::execution::PHP_VERSION;
-use ripht_runtime_manifest::BuildName;
+use ripht_runtime_manifest::{BuildId, BuildName};
 use serde::Serialize;
 #[cfg(unix)]
 use tempfile::NamedTempFile;
@@ -98,8 +98,9 @@ struct Published {
 
 impl Release<'_> {
     /// Publishes the release's build and names it for its PHP version. A build
-    /// already holding the name keeps it unless it was made by an older Ripht,
-    /// it is the build of the launcher being replaced, or `replace_existing`.
+    /// already holding the name keeps it unless its files are gone, it was made
+    /// by an older Ripht, it is the build of the launcher being replaced, or
+    /// `replace_existing`.
     fn publish(
         &self,
         name: &BuildName,
@@ -125,16 +126,8 @@ impl Release<'_> {
                 if !already_installed
                     && (self.replace_existing || older_schema || replaces_launcher)
                 {
-                    let outcome = store.install(self.runtime, None).map_err(store_error)?;
-                    store
-                        .replace_name(name, existing.build_id(), &outcome.build_id)
-                        .map_err(store_error)?;
-                    Published {
-                        lease: store.lease_named_worker(name).map_err(store_error)?,
-                        replaced: true,
-                        kept_existing: false,
-                        already_installed: false,
-                    }
+                    self.replace(&store, name, existing.build_id())
+                        .map_err(store_error)?
                 } else {
                     Published {
                         lease: existing,
@@ -143,6 +136,9 @@ impl Release<'_> {
                         already_installed,
                     }
                 }
+            }
+            Err(StoreError::BuildMissing { build_id }) => {
+                self.replace(&store, name, &build_id).map_err(store_error)?
             }
             Err(StoreError::BuildNotFound { .. }) => {
                 match store.install_named(self.runtime, name) {
@@ -159,6 +155,23 @@ impl Release<'_> {
             Err(error) => return Err(store_error(error)),
         };
         Ok((store, published))
+    }
+
+    /// Installs the release's build and moves `name` to it from `named`.
+    fn replace(
+        &self,
+        store: &BuildStore<Validator>,
+        name: &BuildName,
+        named: &BuildId,
+    ) -> Result<Published, StoreError> {
+        let outcome = store.install(self.runtime, None)?;
+        store.replace_name(name, named, &outcome.build_id)?;
+        Ok(Published {
+            lease: store.lease_named_worker(name)?,
+            replaced: true,
+            kept_existing: false,
+            already_installed: false,
+        })
     }
 }
 
@@ -245,8 +258,9 @@ fn install_launcher(
     Ok(())
 }
 
-/// Publishes the release's build and makes it the default: `ripht serve` runs
-/// only the PHP its own release was built with. The launcher at `destination`
+/// Publishes the release's build and makes the build named for its PHP version
+/// the default: `ripht serve` runs only the PHP its own release was built with.
+/// The launcher at `destination`
 /// is read only to learn which build it replaces, and nothing is written
 /// outside the store.
 #[cfg(windows)]
