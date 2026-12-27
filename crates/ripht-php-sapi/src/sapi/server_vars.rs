@@ -17,8 +17,8 @@ use crate::ExecutionError;
 
 /// `path` as the bytes PHP takes for a file name: the operating system's own
 /// bytes on Unix, which need not be UTF-8; elsewhere its UTF-8 spelling, with
-/// anything unrepresentable replaced and a `\\?\C:\` path, which PHP refuses,
-/// spelled `C:\`.
+/// anything unrepresentable replaced and the `\\?\` forms PHP refuses spelled
+/// `C:\` and `\\server\share\`.
 pub(crate) fn path_bytes(path: &Path) -> Vec<u8> {
     #[cfg(unix)]
     {
@@ -30,10 +30,11 @@ pub(crate) fn path_bytes(path: &Path) -> Vec<u8> {
     }
     #[cfg(not(unix))]
     {
-        dunce::simplified(path)
-            .to_string_lossy()
-            .into_owned()
-            .into_bytes()
+        let path = dunce::simplified(path).to_string_lossy();
+        match path.strip_prefix(r"\\?\UNC\") {
+            Some(share) => format!(r"\\{share}").into_bytes(),
+            None => path.into_owned().into_bytes(),
+        }
     }
 }
 
@@ -740,6 +741,22 @@ mod tests {
             value("PATH_TRANSLATED"),
             Some(b"/srv/run\xff.php".as_slice())
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn verbatim_paths_reach_php_without_their_prefix() {
+        for (path, expected) in [
+            (r"\\?\C:\app\index.php", r"C:\app\index.php"),
+            (r"\\?\UNC\files\app\index.php", r"\\files\app\index.php"),
+            (r"\\files\app\index.php", r"\\files\app\index.php"),
+        ] {
+            assert_eq!(
+                path_bytes(Path::new(path)),
+                expected.as_bytes(),
+                "{path}"
+            );
+        }
     }
 
     #[cfg(unix)]

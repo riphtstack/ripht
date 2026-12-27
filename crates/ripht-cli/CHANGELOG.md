@@ -1,5 +1,12 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- On Windows, `ripht serve` runs an application on a network share
+  (`\\server\share`). Every request used to fail to open its script.
+
 ## [0.4.0-beta.10] - 2026-12-26
 
 ### Fixed

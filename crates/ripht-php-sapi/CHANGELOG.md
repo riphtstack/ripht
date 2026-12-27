@@ -1,5 +1,12 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- On Windows, a script, router or document root on a network share runs when it
+  is named by a `\\?\UNC\server\share` path: PHP gets `\\server\share`.
+
 ## [0.4.0-beta.10] - 2026-12-26
 
 ### Fixed

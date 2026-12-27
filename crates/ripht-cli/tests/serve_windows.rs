@@ -373,6 +373,21 @@ fn a_release_s_own_launcher_installs_its_build_on_first_use() {
 }
 
 #[test]
+fn an_application_on_a_network_share_is_served() {
+    let release = Release::new();
+    let app = fs::canonicalize(release.app()).unwrap();
+    let app = app.to_str().unwrap().trim_start_matches(r"\\?\");
+    // `\\localhost\C$` is drive C as a share, open to administrators only.
+    let share = PathBuf::from(format!(r"\\localhost\{}", app.replacen(':', "$", 1)));
+    if !share.is_dir() {
+        return;
+    }
+    release.setup();
+
+    Server::start_in(&release, &share, CREATE_NEW_PROCESS_GROUP);
+}
+
+#[test]
 fn ctrl_break_drains_the_request_in_flight() {
     if !has_console() {
         return;
@@ -501,6 +516,10 @@ struct Server {
 
 impl Server {
     fn start(release: &Release, flags: u32) -> Self {
+        Self::start_in(release, &release.app(), flags)
+    }
+
+    fn start_in(release: &Release, app: &Path, flags: u32) -> Self {
         let address = TcpListener::bind("127.0.0.1:0")
             .unwrap()
             .local_addr()
@@ -508,6 +527,7 @@ impl Server {
         let log = release.root.path().join("serve.log");
         let child = release
             .command(Path::new(env!("CARGO_BIN_EXE_ripht")))
+            .current_dir(app)
             .args(["serve", "--workers", "1", "--log-format", "json", "--addr"])
             .arg(address.to_string())
             .creation_flags(flags)
@@ -519,7 +539,7 @@ impl Server {
         let mut server = Self {
             child,
             address,
-            app: release.app(),
+            app: app.to_path_buf(),
             log,
         };
         server.ready();
