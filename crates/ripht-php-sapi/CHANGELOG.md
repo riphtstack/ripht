@@ -1,5 +1,12 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- On Windows, a script, router or document root named by a `\\?\` verbatim path
+  runs: PHP gets the path's plain form.
+
 ## [0.4.0-beta.9] - 2026-12-26
 
 ### Changed
