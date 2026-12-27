@@ -85,7 +85,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         ("bundled", LINKED_ONLY),
         ("plan", LINKED_ONLY),
     ];
-    // PHP children report over an inherited descriptor.
+    // A worker's PHP children are tested on Unix only, as in `app_extensions_serve`.
     if cfg!(unix) {
         scenarios.push(("children", "hello from a child"));
         scenarios.push(("children-mismatch", "exit 98"));
