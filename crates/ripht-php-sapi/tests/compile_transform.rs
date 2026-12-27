@@ -46,7 +46,7 @@ impl CompileTransform for ByFileName {
                 line: 3,
                 message: "eval is not allowed".to_owned(),
             },
-            "nul.php" => Compiled::Reject {
+            "zero_byte.php" => Compiled::Reject {
                 line: 2,
                 message: "before\0after".to_owned(),
             },
@@ -203,15 +203,17 @@ fn a_rejected_include_throws_a_compile_error_at_the_named_line() {
 #[test]
 fn a_rejection_keeps_its_whole_message_and_names_a_line_that_exists() {
     let scripts = Scripts::new();
-    scripts.write("nul.php", "<?php\nreturn 1;");
+    scripts.write("zero_byte.php", "<?php\nreturn 1;");
     scripts.write("line_zero.php", "<?php\nreturn 1;");
 
-    let result =
-        scripts.run("messages.php", &including(&["nul.php", "line_zero.php"]));
+    let result = scripts.run(
+        "messages.php",
+        &including(&["zero_byte.php", "line_zero.php"]),
+    );
 
     assert_eq!(
         result.text(),
-        "CompileError: by-name: before\0after at nul.php:2\n\
+        "CompileError: by-name: before\0after at zero_byte.php:2\n\
          CompileError: by-name: nowhere in particular at line_zero.php:1\n"
     );
 }
