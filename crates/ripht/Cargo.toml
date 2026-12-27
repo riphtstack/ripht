@@ -255,6 +255,14 @@ required-features = ["run"]
 name = "worker_churn"
 required-features = ["serve"]
 
+[[example]]
+name = "trace_in_process"
+required-features = ["app", "run"]
+
+[[example]]
+name = "observe_served_traces"
+required-features = ["serve"]
+
 [package.metadata.docs.rs]
 default-target = "x86_64-unknown-linux-gnu"
 targets = ["aarch64-apple-darwin"]

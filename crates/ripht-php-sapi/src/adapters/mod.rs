@@ -99,14 +99,21 @@ impl From<CliRequestError> for AdapterError {
 ///
 /// # Examples
 ///
-/// ```rust,no_run
+/// ```rust
 /// use ripht_php_sapi::{AdapterError, ExecutionContext, PhpSapiAdapter, WebRequest};
 ///
-/// fn prepare(adapter: impl PhpSapiAdapter) -> Result<ExecutionContext, AdapterError> {
-///     adapter.build("/var/www/index.php")
+/// # let temp = tempfile::tempdir().expect("tempdir");
+/// # let script = temp.path().join("index.php");
+/// # std::fs::write(&script, "<?php echo 'ok';").expect("write script");
+/// fn prepare(
+///     adapter: impl PhpSapiAdapter,
+///     script: &std::path::Path,
+/// ) -> Result<ExecutionContext, AdapterError> {
+///     adapter.build(script)
 /// }
 ///
-/// let ctx = prepare(WebRequest::get().uri("/health"))?;
+/// let ctx = prepare(WebRequest::get().uri("/health"), &script)?;
+/// # let _ = ctx;
 /// # Ok::<(), AdapterError>(())
 /// ```
 pub trait PhpSapiAdapter {

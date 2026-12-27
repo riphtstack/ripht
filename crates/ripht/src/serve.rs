@@ -1319,7 +1319,7 @@ impl ServerControl {
     /// Replaces every PHP worker with a fresh process without dropping
     /// connections or stopping the HTTP listener.
     ///
-    /// ```rust,no_run
+    /// ```rust
     /// use std::num::NonZeroU32;
     ///
     /// use ripht::{RollError, RollRequest, RunningServer};

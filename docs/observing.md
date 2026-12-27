@@ -33,7 +33,16 @@ let patterns = TracePatterns::new()
     .exclude("App\\Internal\\*");
 ```
 
-Patterns select PHP's built-in functions as well as yours, which is how `PDO::query` or `curl_exec` shows up in a tree. Each node has the function's `name`, its `depth` in the tree, and `elapsed_ns`, the wall time including the calls under it.
+Patterns select PHP's built-in functions as well as yours, which is how `PDO::query` or `curl_exec` shows up in a tree. Matching is case-sensitive prefix matching ending in `*`:
+
+| Pattern | Matches |
+|---|---|
+| `PDO*` | Both `PDO` and `PDOStatement` (prepared queries run in `PDOStatement::execute`) |
+| `PDO::*` | `PDO` methods only, not `PDOStatement` |
+| `PDO\*` | Nothing (`PDO` is a class, not a namespace) |
+| `Pdo\*` | Driver classes such as `Pdo\Sqlite` |
+
+Each node has the function's `name`, its `depth` in the tree, and `elapsed_ns`, the wall time including the calls under it.
 
 PHP has to start with the tracer in place, so trace before anything else runs PHP in the process. An engine started without it answers `Error::Trace(TraceError::NotRegistered)`.
 
@@ -172,9 +181,83 @@ A served trace stores each function name once, in `trace.names`, and its nodes p
 
 `control().snapshot()` returns the workers and the queue at one moment, for a status page.
 
+## Trace from the terminal (`ripht run`)
+
+Put repeatable `--trace` and `--trace-exclude` flags before the script path. Traces print to **stderr** (up to 200 displayed calls, `MAX_DISPLAY_NODES`), so script **stdout** and exit status stay unchanged:
+
+```sh
+ripht run --trace='Acme\TraceDemo\*' --trace='PDO*' --trace='json_encode' --trace-exclude='Acme\TraceDemo\Internal\*' crates/ripht/examples/php/trace/bin/report.php
+```
+
+Stdout (clean JSON from the script):
+
+```text
+{"sku":"pump-400","label":"pump-400    ","quantity":2,"totalCents":25000}
+{"sku":"valve-20","label":"valve-20    ","quantity":3,"totalCents":12600}
+```
+
+Stderr (nested call tree across both PHP fibers, with `Acme\TraceDemo\Internal\Format::pad` excluded):
+
+```text
+--- Function trace (20 selected calls) ---
+#0 [fiber 1, root] PDO::__construct (177625 ns)
+#1 [fiber 1, root] PDO::setAttribute (125 ns)
+#2 [fiber 1, root] PDO::exec (165542 ns)
+#3 [fiber 1, root] PDO::exec (10709 ns)
+#4 [fiber 1, root] Acme\TraceDemo\Pricing::__construct (3458 ns)
+#5 [fiber 1, root] Acme\TraceDemo\Checkout::__construct (125 ns)
+#6 [fiber 1, root] Acme\TraceDemo\LineItem::__construct (208 ns)
+#7 [fiber 1, root] Acme\TraceDemo\Checkout::submit (32542 ns)
+  #8 [fiber 1, parent #7] Acme\TraceDemo\Pricing::quote (22041 ns)
+    #9 [fiber 1, parent #8] PDO::prepare (6292 ns)
+    #10 [fiber 1, parent #8] PDOStatement::execute (4875 ns)
+    #11 [fiber 1, parent #8] PDOStatement::fetch (2209 ns)
+  #12 [fiber 1, parent #7] json_encode (2625 ns)
+#13 [fiber 2, root] Acme\TraceDemo\LineItem::__construct (250 ns)
+#14 [fiber 2, root] Acme\TraceDemo\Checkout::submit (8209 ns)
+  #15 [fiber 2, parent #14] Acme\TraceDemo\Pricing::quote (6500 ns)
+    #16 [fiber 2, parent #15] PDO::prepare (3750 ns)
+    #17 [fiber 2, parent #15] PDOStatement::execute (1250 ns)
+    #18 [fiber 2, parent #15] PDOStatement::fetch (375 ns)
+  #19 [fiber 2, parent #14] json_encode (500 ns)
+```
+
+For `ripht serve`, `--trace` replaces any resolved `[serve.trace] include` list, and `--trace-exclude` replaces the resolved `exclude` list; omitting either flag keeps the lower-precedence list from `RIPHT_SERVE_TRACE_INCLUDE`/`RIPHT_SERVE_TRACE_EXCLUDE` or `ripht.toml`.
+
 ## Access logs
 
-The `ripht serve` command writes one line per request; `--log-format json` makes it machine-readable.
+`ripht serve` logs one `ripht::access` event (`event="request.completed"`) per finished request on stderr at `INFO`, with the query string removed from `path`. Requests that finish while the server stops are logged too. With `--trace` or `[serve.trace]`, it emits one `ripht::trace` event (`event="request.traced"`) immediately before with the same `request_id`, indenting nested calls two spaces per level and showing up to 200 calls.
+
+`--log-format auto` (the default) uses compact output on a terminal and JSON otherwise. Pass `--log-level info,ripht::access=off` to hide per-request lines.
+
+Compact output from `crates/ripht/examples/php/trace` with `--trace 'PDO*'`:
+
+```text
+2026-12-27T21:44:42.488278Z  INFO ripht::trace: traced 7 call(s) event="request.traced" request_id=1 calls=7 dropped=0 tree=
+PDO::__construct 307 µs
+PDO::setAttribute 0 µs
+PDO::exec 375 µs
+PDO::exec 6 µs
+PDO::prepare 6 µs
+PDOStatement::execute 9 µs
+PDOStatement::fetch 0 µs
+2026-12-27T21:44:42.488291Z  INFO ripht::access: GET / 200 8969 µs event="request.completed" request_id=1 method="GET" path="/" route="script_file" status=200 duration_us=8969 response_bytes=74 outcome="completed"
+```
+
+The same request line with `--log-format json`:
+
+```json
+{"timestamp":"2026-12-27T21:44:43.160697Z","level":"INFO","message":"GET / 200 2209 µs","event":"request.completed","request_id":1,"method":"GET","path":"/","route":"script_file","status":200,"duration_us":2209,"response_bytes":74,"outcome":"completed","target":"ripht::access"}
+```
+
+## Runnable examples
+
+| What it shows | Run from the workspace root |
+|---|---|
+| CLI multi-fiber call tree + `--trace-exclude` (no Rust) | `ripht run --trace='Acme\TraceDemo\*' --trace='PDO*' --trace='json_encode' --trace-exclude='Acme\TraceDemo\Internal\*' crates/ripht/examples/php/trace/bin/report.php` |
+| In-process `App::trace`, span offsets, and `capture_types(true)` | `cargo run -p ripht --features app,run --example trace_in_process` |
+| Served pool (`traced_workers`), W3C `traceparent` sampling, `HostFact::RequestTrace` correlation, and live `set_trace_selection` | `cargo run -p ripht --features serve --example observe_served_traces` |
+| SAPI-level manual `begin_trace_session` / `finish_trace_session` | `cargo run -p ripht-php-sapi --example function_tracing` |
 
 ## Related
 

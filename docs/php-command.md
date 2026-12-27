@@ -36,7 +36,7 @@ HELLO, RUST
 
 ## Trace a script
 
-Trace options go before the script:
+Trace options go before the script. Traces print to **stderr** (up to 200 displayed calls), leaving script **stdout** and exit status unchanged:
 
 ```sh
 ripht run --trace=greet --trace='json_*' hello/public/index.php
@@ -50,7 +50,7 @@ ripht run --trace=greet --trace='json_*' hello/public/index.php
   #1 [fiber 1, parent #0] json_encode (17542 ns)
 ```
 
-`--trace-exclude` removes functions from the selection. The patterns are the ones [Seeing what PHP did](observing.md) describes.
+Pattern matching is case-sensitive prefix matching ending in `*`: `PDO*` captures both `PDO` and `PDOStatement`, and `--trace-exclude` removes matching functions (excludes win over includes). See [Seeing what PHP did](observing.md) for the full pattern table, a multi-fiber nested example, and runnable Rust examples.
 
 ## Parse php's command line from Rust
 

@@ -1,4 +1,6 @@
-//! Demonstrates how to enable and view tracing logs from the SAPI.
+//! Demonstrates how to enable and view `tracing` crate (`RUST_LOG`) logs from
+//! the SAPI. For PHP function-call trees (`TracePatterns` and manual trace
+//! sessions), see `function_tracing.rs`.
 //!
 //! To see logs, run with `RUST_LOG` set to a level (info, debug, trace):
 //! `RUST_LOG=debug cargo run --example tracing_demo --features tracing`

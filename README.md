@@ -47,6 +47,23 @@ ripht serve ./app      # serve a Composer app on a PHP worker pool at http://127
 
 `ripht serve` needs Composer installed and a `composer.lock` in the app. On Windows, `ripht use` selects the PHP that Cargo links; `ripht run`, `php` and `ripht serve` use the version built into `ripht.exe`.
 
+**Trace a script's function calls** (no Xdebug required):
+
+```sh
+ripht run --trace='App\*' --trace='PDO*' script.php
+```
+
+```text
+--- Function trace (5 selected calls) ---
+#0 [fiber 1, root] PDO::__construct (179459 ns)
+#1 [fiber 1, root] App\findInvoice (102708 ns)
+  #2 [fiber 1, parent #1] PDO::prepare (83625 ns)
+  #3 [fiber 1, parent #1] PDOStatement::execute (10375 ns)
+  #4 [fiber 1, parent #1] PDOStatement::fetch (2208 ns)
+```
+
+`App\*` selects your `App` namespace, and `PDO*` selects PHP's built-in `PDO` and `PDOStatement` classes. Add `--trace-exclude='App\Internal\*'` to leave out part of what you selected. `ripht run` prints the tree on stderr, and `--trace='*'` selects every call and prints the first 200. [Seeing what PHP did →](https://github.com/riphtstack/ripht/blob/main/docs/observing.md)
+
 **Or add Ripht to a Rust project:**
 
 ```sh
@@ -63,6 +80,8 @@ The installer and `ripht use` configure the managed static PHP prefix, so `cargo
   <source media="(prefers-color-scheme: light)" srcset="https://github.com/riphtstack/ripht/raw/HEAD/assets/architecture-light.svg?sanitize=true">
   <img alt="Before and after architecture: nginx or Apache, FastCGI, PHP-FPM, and separate PHP installs collapsed into one Ripht executable" src="https://github.com/riphtstack/ripht/raw/HEAD/assets/architecture-light.svg?sanitize=true" width="100%">
 </picture>
+
+*The four PHP workers shown above are for illustration—the pool size is configurable via `.workers(n)` (or `--workers` / `ripht.toml`).*
 
 ## PHP included — versions & extensions out of the box
 
@@ -178,7 +197,7 @@ sequenceDiagram
     C->>R: GET /updates.php
     R->>P: Dispatch request
     P-->>R: 200 text/event-stream + Ripht-Stream: orders
-    Note over P: Script ends; worker takes the next request
+    Note over P: Script ends, worker takes the next request
     R-->>C: Connection held open (non-blocking)
     P->>R: publish('orders', $json, event: 'paid')
     R-->>C: event: paid / data: {...}
@@ -336,6 +355,8 @@ App\Checkout::submit 412 µs
 ```
 
 You can also sample by incoming W3C `traceparent` header, export span timestamps, inspect observed argument and return kinds, or update trace patterns live without restarting.
+
+Try it live: `cargo run -p ripht --features serve --example observe_served_traces` (or `trace_in_process` with `--features app,run`, and `function_tracing` in `ripht-php-sapi`).
 [Seeing what PHP did →](https://github.com/riphtstack/ripht/blob/main/docs/observing.md)
 
 ---

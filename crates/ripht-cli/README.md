@@ -78,19 +78,26 @@ Listens on `http://127.0.0.1:8747`, serves static files (including `.br`, `.gz`,
 
 ### 4. Trace slow PHP calls straight from the terminal
 
-Pass `--trace` patterns before your script to see a microsecond call tree with zero extensions to install:
+Pass `--trace` and `--trace-exclude` patterns before your script to see a nested, per-fiber call tree on **stderr** (up to 200 displayed calls) while **stdout** and exit status stay untouched—with zero extensions to install:
 
 ```sh
-ripht run --trace=greet --trace='json_*' script.php
+ripht run --trace='Acme\TraceDemo\*' --trace='PDO*' --trace='json_encode' --trace-exclude='Acme\TraceDemo\Internal\*' report.php
 ```
 
 ```text
---- Function trace (2 selected calls) ---
-#0 [fiber 1, root] greet (26958 ns)
-  #1 [fiber 1, parent #0] json_encode (17542 ns)
+--- Function trace (20 selected calls) ---
+...
+#7 [fiber 1, root] Acme\TraceDemo\Checkout::submit (32542 ns)
+  #8 [fiber 1, parent #7] Acme\TraceDemo\Pricing::quote (22041 ns)
+    #9 [fiber 1, parent #8] PDO::prepare (6292 ns)
+    #10 [fiber 1, parent #8] PDOStatement::execute (4875 ns)
+    #11 [fiber 1, parent #8] PDOStatement::fetch (2209 ns)
+  #12 [fiber 1, parent #7] json_encode (2625 ns)
+#13 [fiber 2, root] Acme\TraceDemo\LineItem::__construct (250 ns)
+#14 [fiber 2, root] Acme\TraceDemo\Checkout::submit (8209 ns)
 ```
 
-Use `--trace-exclude` to skip noisy helpers. See [Seeing what PHP did →](https://github.com/riphtstack/ripht/blob/main/docs/observing.md).
+`PDO*` matches both `PDO` and `PDOStatement` (use `--trace-exclude` to skip noisy helpers; excludes win over includes). See [Seeing what PHP did →](https://github.com/riphtstack/ripht/blob/main/docs/observing.md).
 
 ---
 

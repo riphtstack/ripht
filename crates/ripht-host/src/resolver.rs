@@ -37,11 +37,13 @@ use crate::config::{HiddenFiles, PrecompressedEncoding, ResolverConfig, ServeMod
 ///
 /// # Examples
 ///
-/// ```rust,no_run
-/// use std::path::Path;
+/// ```rust
 /// use ripht_host::{ResolverConfig, ServePlan, ServeRequest, ServeResolver};
 ///
-/// let resolver = ServeResolver::new(Path::new("."), &ResolverConfig::default())?;
+/// # let root = tempfile::tempdir()?;
+/// # std::fs::create_dir(root.path().join("public"))?;
+/// # std::fs::write(root.path().join("public/index.php"), "<?php echo 'ok';")?;
+/// let resolver = ServeResolver::new(root.path(), &ResolverConfig::default())?;
 /// match resolver.resolve(&ServeRequest::get("/assets/app.css")) {
 ///     ServePlan::StaticFile(plan) => { /* pass `plan` to `static_response` */ }
 ///     ServePlan::PhpFrontController(plan) | ServePlan::PhpScriptFile(plan) => {
@@ -49,7 +51,7 @@ use crate::config::{HiddenFiles, PrecompressedEncoding, ResolverConfig, ServeMod
 ///     }
 ///     other => println!("other response: {other:?}"),
 /// }
-/// # Ok::<(), ripht_host::ResolverBuildError>(())
+/// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub struct ServeResolver {
     public_root: PathBoundary<PublicRoot>,

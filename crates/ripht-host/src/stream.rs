@@ -257,7 +257,7 @@ impl std::error::Error for StreamError {}
 ///
 /// # Examples
 ///
-/// ```rust,no_run
+/// ```rust
 /// use ripht_host::{RunningServer, StreamError, StreamMessage};
 ///
 /// fn notify_paid(server: &RunningServer) -> Result<usize, StreamError> {

@@ -71,7 +71,7 @@ impl std::error::Error for FactChannelError {}
 ///
 /// # Examples
 ///
-/// ```rust,no_run
+/// ```rust
 /// use ripht_host::{FactReceiveError, HostFact, ServerControl};
 ///
 /// async fn log_events(control: ServerControl) {

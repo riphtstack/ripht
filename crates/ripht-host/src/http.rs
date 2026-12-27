@@ -403,7 +403,7 @@ impl Drop for ResponseBufferLease {
 ///
 /// # Examples
 ///
-/// ```no_run
+/// ```
 /// use std::num::NonZeroUsize;
 /// use ripht_host::{HostRouterConfig, host_router};
 /// # fn demo<I, P, A>(runtime: ripht_host::SharedHostRuntime<I, P>, factory: impl Fn() -> A + Clone + Send + Sync + 'static)

@@ -539,7 +539,7 @@ impl PhpExecutionReport {
 ///
 /// # Examples
 ///
-/// ```no_run
+/// ```
 /// use ripht_host::{DynamicRequest, PhpResponseEvent, RuntimeAdapter, RuntimeError};
 ///
 /// #[derive(Default)]
@@ -562,6 +562,10 @@ impl PhpExecutionReport {
 ///         Ok(self.0)
 ///     }
 /// }
+/// # let mut adapter = Collect::default();
+/// # adapter.emit(&PhpResponseEvent::Body { bytes: b"hi".to_vec() })?;
+/// # assert_eq!(adapter.finish()?, b"hi");
+/// # Ok::<(), RuntimeError>(())
 /// ```
 pub trait RuntimeAdapter<Request>: Sized {
     /// Serializable payload sent to the worker for one request.
