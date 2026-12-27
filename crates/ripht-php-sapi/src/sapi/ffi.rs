@@ -982,6 +982,12 @@ unsafe extern "C" {
 
     /// What remains of the timeout timer PHP armed for `max_execution_time`.
     ///
+    /// Records on Windows that PHP is about to arm its timeout, which
+    /// [`ripht_sapi_execution_time_remaining`] counts from. Must run on the
+    /// engine's thread.
+    #[doc(hidden)]
+    pub fn ripht_sapi_timeout_arming();
+
     /// Writes microseconds through `microseconds` and returns
     /// [`RIPHT_EXECUTION_TIME_LIMITED`], or returns
     /// [`RIPHT_EXECUTION_TIME_UNLIMITED`] when no timeout is set. The reading

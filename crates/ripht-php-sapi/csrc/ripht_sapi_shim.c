@@ -1206,6 +1206,43 @@ int ripht_data_map_add_zval(
     return zend_hash_str_update(properties, key, key_len, value) != NULL;
 }
 
+#ifdef PHP_WIN32
+/* PHP arms a timer-queue timer on Windows, and those can't be read back. This
+ * is taken just before PHP arms it. With `max_input_time` set, PHP arms it
+ * again before the script, so the time left then reads short by the time the
+ * input took. */
+static ULONGLONG ripht_timeout_armed_at;
+
+void ripht_sapi_timeout_arming(void);
+
+static ZEND_INI_MH((*ripht_php_on_update_timeout));
+
+static ZEND_INI_MH(ripht_on_update_timeout) {
+    ripht_sapi_timeout_arming();
+    return ripht_php_on_update_timeout(entry, new_value, mh_arg1, mh_arg2, mh_arg3, stage);
+}
+#endif
+
+/* PHP arms the timeout after the SAPI's `activate` callback, which calls this,
+ * and on each change of `max_execution_time`. */
+void ripht_sapi_timeout_arming(void) {
+#ifdef PHP_WIN32
+    ripht_timeout_armed_at = GetTickCount64();
+#endif
+}
+
+/* Called from the Ripht module's MINIT, once PHP has its own directives. */
+void ripht_sapi_watch_timeout(void) {
+#ifdef PHP_WIN32
+    zend_ini_entry *limit = zend_hash_str_find_ptr(EG(ini_directives), ZEND_STRL("max_execution_time"));
+
+    if (limit != NULL) {
+        ripht_php_on_update_timeout = limit->on_modify;
+        limit->on_modify = ripht_on_update_timeout;
+    }
+#endif
+}
+
 /* Outcomes of `ripht_sapi_execution_time_remaining`. Mirrored by the
  * `RIPHT_EXECUTION_TIME_*` constants in `src/sapi/ffi.rs`. */
 #define RIPHT_EXECUTION_TIME_UNLIMITED 0
@@ -1221,7 +1258,8 @@ int ripht_data_map_add_zval(
  *
  * The `#if` ladder below repeats the one in `zend_set_timeout_ex` so this
  * reads the same timer that function armed: ITIMER_REAL (wall clock) on Apple
- * Silicon, Cygwin and PASE; ITIMER_PROF (process CPU time) everywhere else.
+ * Silicon, Cygwin and PASE; ITIMER_PROF (process CPU time) everywhere else. On
+ * Windows it is wall clock too, counted from `ripht_timeout_armed_at`.
  * Under ITIMER_PROF a blocked native consumes none of the remaining time, so
  * the value is an upper bound on how long a wait can safely last, never a
  * measure of wall time.
@@ -1244,7 +1282,19 @@ int ripht_sapi_execution_time_remaining(uint64_t *microseconds) {
         return RIPHT_EXECUTION_TIME_LIMITED;
     }
 
-#if defined(ZTS) || defined(ZEND_MAX_EXECUTION_TIMERS) || !defined(HAVE_SETITIMER)
+#if defined(PHP_WIN32) && !defined(ZTS)
+    {
+        /* The same truncation as `zend_set_timeout_ex`. */
+        uint64_t limit = (DWORD) (EG(timeout_seconds) * 1000);
+        uint64_t spent = GetTickCount64() - ripht_timeout_armed_at;
+
+        if (spent < limit) {
+            *microseconds = (limit - spent) * 1000u;
+        }
+
+        return RIPHT_EXECUTION_TIME_LIMITED;
+    }
+#elif defined(ZTS) || defined(ZEND_MAX_EXECUTION_TIMERS) || !defined(HAVE_SETITIMER)
     return RIPHT_EXECUTION_TIME_LIMITED;
 #else
     {

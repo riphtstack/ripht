@@ -14,7 +14,6 @@ Ripht is new. These are the things it doesn't do yet, and what to use meanwhile.
 | On Windows, choosing the PHP version `ripht run`, `php` and `ripht serve` use: each `ripht.exe` runs only the PHP version it was built with. `ripht use` chooses the PHP that Cargo links, and `ripht serve` stops with an error in a project pinned to another version | the release's Windows zip for that PHP version, `ripht-<v>-php<version>-windows-x86_64.zip`: unpack it, run its `bin\ripht.exe setup --from <folder>` once, and use that `ripht.exe` in the project |
 | On Windows, removing the PHP builds `ripht use` downloaded or `ripht setup` installed | none yet: leave them in place, since a project or your global default may still select them |
 | The `zip` extension in the Windows PHP 8.6 build: pecl/zip's Windows build refuses 8.6 | the Windows PHP 8.4 or 8.5 build |
-| On Windows, reading the time left under `max_execution_time` from a native: PHP keeps no timer there it can read back, so `Call::execution_time_remaining` reads an armed limit as zero | bound the wait by your own deadline, or run the request with no limit |
 | The `readline`, `pcntl` and `posix` extensions in the Windows PHP builds | the macOS or Linux build |
 | On Windows, replacing workers with `SIGHUP`: Windows has no such signal | `roll_workers` on the server's control ([Reloading workers](serving.md#reloading-workers)), or restart the server |
 | On Windows, `opcache.preload`: PHP's OPcache refuses it there | load the classes from the app's bootstrap |

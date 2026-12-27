@@ -159,7 +159,11 @@ fn main() -> TestResult {
 }
 
 async fn serve_scenarios(root: &Path) -> TestResult {
-    for model in [ProcessModel::Fork, ProcessModel::Exec] {
+    for model in [
+        #[cfg(unix)]
+        ProcessModel::Fork,
+        ProcessModel::Exec,
+    ] {
         let server = app(root)?
             .serve("127.0.0.1:0")
             .workers(1)

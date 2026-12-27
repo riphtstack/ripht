@@ -26,6 +26,10 @@
 - An app without Rust functions or classes gets PHP's own error when PHP was
   already configured or started. It used to say that the application functions
   could not be registered.
+- On Windows, `ripht_host_status`, `ripht_host_drain`,
+  `ripht_host_recycle_worker`, host calls and publishing to held streams work
+  in a request with a `max_execution_time`. They used to answer that no
+  execution time was left.
 
 ## [0.4.0-beta.10] - 2026-12-26
 
