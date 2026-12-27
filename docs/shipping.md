@@ -89,6 +89,8 @@ fn main() -> ripht::Result<()> {
 
 The first start unpacks the app into a directory of its own under `cache_dir`, and PHP runs from the files there. On a server, set `cache_dir` to a directory that belongs to the server's user. Without it, Ripht unpacks into that user's cache directory, or into the system's temporary directory when it can't write there, and macOS and Linux clean out old temporary files. Each release unpacks into a new directory; delete the old one once the old server has stopped. Have the app write its logs and uploads somewhere else, since a new release starts from a fresh copy of its files.
 
+Keep the app in a directory of its own, as `hello` is here. In the directory that holds `Cargo.toml`, `target/` is part of the app, and Cargo would run `build.rs` on every build.
+
 `.git` and `vendor/bin` stay out of the executable. The build stops at `.env`, `.env.*` (`.env.example` and `.env.dist` are fine) and Composer's `auth.json`, since anyone who has the executable can read them. It stops at symlinks such as `public/storage` too. To leave a path out, or to embed a `.env` anyway, use the builder in `build.rs`:
 
 ```rust,no_run
