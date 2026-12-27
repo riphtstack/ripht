@@ -313,29 +313,15 @@ impl AppServer {
                 target: "ripht::server",
                 event = "server.stopping",
                 signal = ?first,
-                drains = first.drains(),
                 "stopping on {first:?}"
             );
-            let reason = if first.drains() {
-                let shutdown = ShutdownRequest::graceful()
-                    .reason("server signal")
-                    .drain(Duration::from_secs(5))
-                    .deadline(Duration::from_secs(10))
-                    .build()
-                    .map_err(|error| {
-                        ServeError::with_source(ServeErrorKind::Host, error.to_string(), error)
-                    })?;
-                control.request_shutdown(shutdown).await?;
-                tokio::select! {
-                    outcome = &mut finished => return check_shutdown(outcome?),
-                    _ = signals.recv() => "second server signal",
-                }
-            } else {
-                "console closed"
-            };
-            control
-                .request_shutdown(ShutdownRequest::forced(Some(reason.to_owned())))
-                .await?;
+            control.request_shutdown(first.shutdown_request()).await?;
+            tokio::select! {
+                outcome = &mut finished => return check_shutdown(outcome?),
+                _ = signals.recv() => {}
+            }
+            let forced = ShutdownRequest::forced(Some("second server signal".to_owned()));
+            control.request_shutdown(forced).await?;
             check_shutdown(finished.await?)
         })
     }

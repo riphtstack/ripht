@@ -17,6 +17,8 @@
 - On Windows, `ripht setup --from <release-dir>` always makes the release's PHP
   build the default, so `ripht serve` works after installing a release with
   another PHP version.
+- On Windows, closing the console window under `ripht serve` gives the requests
+  in flight 3 seconds to finish before the server stops.
 
 ## [0.4.0-beta.9] - 2026-12-26
 

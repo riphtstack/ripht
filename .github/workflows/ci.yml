@@ -230,6 +230,16 @@ jobs:
           $prefix = .github/scripts/windows-prefix-artifact.ps1 -Php $env:PHP_PIN -Destination (Join-Path $env:RUNNER_TEMP 'prefix')
           "RIPHT_PHP_SAPI_PREFIX=$prefix" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
+      # A test closes its server's console window, and Windows Terminal gives a
+      # console none. The id is Windows Console Host's.
+      - name: Open new consoles in the console host
+        shell: pwsh
+        run: |
+          $startup = New-Item -Path 'HKCU:\Console\%%Startup' -Force
+          foreach ($name in 'DelegationConsole', 'DelegationTerminal') {
+            $startup | New-ItemProperty -Name $name -Value '{B23D10C0-E52E-411E-9D5B-C09FDF709C7D}' -Force | Out-Null
+          }
+
       - name: Lint the SAPI
         shell: pwsh
         run: cargo clippy --locked -p ripht-php-sapi --all-targets -- -D warnings

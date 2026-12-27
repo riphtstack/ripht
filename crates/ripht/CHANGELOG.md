@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+- On Windows, closing the console gives the requests in flight 3 seconds to
+  finish before the server stops.
+
 ### Fixed
 - On Windows, a worker roll starts the new workers on a fresh OPcache. With
   `opcache.validate_timestamps=0` and two or more workers, a rolled server used

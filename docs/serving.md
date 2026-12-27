@@ -29,7 +29,7 @@ fn main() -> ripht::Result<()> {
 | `.trace_sample(s)` | every request | Which requests traced workers record (same section) |
 | `.write_timeout(d)` | off | A connection whose writes stay stuck for `d`, none completing, is closed. Any write that completes starts the clock over, and an idle connection is never touched. `write_timeout = "30s"` under `[serve]` in `ripht.toml` sets it too (`ms`, `s`, `m` or `h`); the method wins |
 
-A worker that crashes, from a segfault in PHP or a C extension, is replaced while the others keep serving. Ctrl-C or `SIGTERM` starts a graceful drain: the server stops taking requests, gives the ones in flight 5 seconds to finish, then stops the workers still busy, and exits within 10 seconds. A second signal stops at once. On Windows, Ctrl-C and Ctrl-Break drain the same way, and closing the console window stops the server at once: requests in flight end with a 502.
+A worker that crashes, from a segfault in PHP or a C extension, is replaced while the others keep serving. Ctrl-C or `SIGTERM` starts a graceful drain: the server stops taking requests, gives the ones in flight 5 seconds to finish, then stops the workers still busy, and exits within 10 seconds. A second signal stops at once. On Windows, Ctrl-C and Ctrl-Break drain the same way, and closing the console window gives them 3 seconds, since Windows ends the process after 5.
 
 A served response is buffered and sent when PHP finishes, except for the streams below. `fastcgi_finish_request()` sends it early while PHP keeps running in that worker, as under FPM.
 

@@ -178,6 +178,15 @@ pub const WORKER_ROLL_ENV: &str = "RIPHT_WORKER_ROLL";
 /// Private environment switch that starts a worker process as its pool's
 /// template; carries `1`.
 pub const WORKER_TEMPLATE_ENV: &str = "RIPHT_WORKER_TEMPLATE";
+/// Name of the Windows event a worker sets when the console it shares with its
+/// host, the process `host`, starts closing.
+///
+/// Windows tells one process on a console at a time that it's closing, and
+/// waits for that process to end before it tells the next.
+#[must_use]
+pub fn console_closing_event(host: u32) -> String {
+    format!(r"Local\ripht-console-closing-{host}")
+}
 /// Descriptors a [`TemplateCommand::Fork`] carries: the worker's request
 /// stream read end, then its response stream write end.
 pub const FORK_DESCRIPTORS: usize = 2;

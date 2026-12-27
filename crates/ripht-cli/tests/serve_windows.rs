@@ -1,8 +1,8 @@
 //! `ripht setup --from` and `ripht serve` on Windows: setup publishes an unpacked
 //! release's PHP build into the store and links nothing, `ripht serve` and
 //! `ripht doctor` run the selected build's workers, Ctrl-Break drains a request
-//! in flight, a second Ctrl-C stops at once, and closing the console stops the
-//! server before Windows ends it.
+//! in flight, a second Ctrl-C stops at once, and closing the console drains
+//! too.
 //!
 //! The release's runtime is a fixture generation whose worker is this build's
 //! `ripht.exe`. Console events go only to a process group or console this test
@@ -38,8 +38,6 @@ use support::{
 const DEADLINE: Duration = Duration::from_secs(30);
 /// Windows ends a process 5 s after its console closes.
 const CLOSE_BOUND: Duration = Duration::from_secs(4);
-/// The status of a process Windows ended for a console event.
-const STATUS_CONTROL_C_EXIT: u32 = 0xC000_013A;
 const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
 const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -423,33 +421,31 @@ fn a_second_ctrl_c_stops_at_once() {
     clippy::disallowed_macros,
     reason = "Test reports a scenario this console cannot run"
 )]
-fn closing_the_console_stops_before_windows_ends_the_server() {
+fn closing_the_console_answers_the_request_in_flight() {
     let release = Release::new();
     release.setup();
     let mut server = Server::start(&release, CREATE_NEW_CONSOLE);
     let held = server.hold();
-    let closed = Instant::now();
 
     if !server.send("close") {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "CI opens closable consoles"
+        );
         eprintln!("serve_windows: skipped closing: the server's console has no window to close");
         return;
     }
+    server.draining();
+    server.release();
 
-    let status = server.exit_within(DEADLINE);
-    let elapsed = closed.elapsed();
-    assert_ne!(
+    assert_eq!(
         held.join().unwrap().as_deref(),
         Ok("held"),
         "{}",
         server.log()
     );
-    assert_ne!(
-        status.code().map(i32::cast_unsigned),
-        Some(STATUS_CONTROL_C_EXIT),
-        "Windows ended the server: {}",
-        server.log()
-    );
-    assert!(elapsed < CLOSE_BOUND, "stopped after {elapsed:?}");
+    let status = server.exit_within(CLOSE_BOUND);
+    assert_eq!(status.code(), Some(0), "{}", server.log());
 }
 
 /// Attaches to the console of the process `RIPHT_TEST_CONSOLE_EVENT` names and

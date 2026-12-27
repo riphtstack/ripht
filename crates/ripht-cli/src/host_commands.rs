@@ -802,25 +802,8 @@ fn run_serve(
                     &error,
                 )
             };
-            if !signal.drains() {
-                let forced = ShutdownRequest::forced(Some("console closed".to_owned()));
-                control.request_shutdown(forced).await.map_err(stop_error)?;
-                break 'serve completion.await;
-            }
-            let graceful = ShutdownRequest::graceful()
-                .reason("server signal")
-                .drain(Duration::from_secs(5))
-                .deadline(Duration::from_secs(10))
-                .build()
-                .map_err(|error| {
-                    Problem::with_debug(
-                        "serve_stop_failed",
-                        "Ripht couldn't prepare to stop the web server.",
-                        &error,
-                    )
-                })?;
             control
-                .request_shutdown(graceful)
+                .request_shutdown(signal.shutdown_request())
                 .await
                 .map_err(stop_error)?;
 

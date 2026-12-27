@@ -1,6 +1,9 @@
 //! The signals a server process stops or rolls on.
 
 use std::io;
+use std::time::Duration;
+
+use ripht_host::ShutdownRequest;
 
 /// How a signal asks a running server to stop.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -10,23 +13,29 @@ pub enum StopSignal {
     /// SIGTERM: drain, then stop.
     #[cfg(unix)]
     Terminate,
-    /// The console is closing: stop at once, since Windows ends the process
-    /// 5 s after it says so.
+    /// The console is closing: drain and stop inside the 5 s Windows allows.
     #[cfg(windows)]
     Close,
 }
 
 impl StopSignal {
-    /// Whether the server drains its requests before it stops.
+    /// The request that drains and stops a server for this signal.
     #[must_use]
-    pub fn drains(self) -> bool {
-        match self {
-            Self::Interrupt => true,
+    pub fn shutdown_request(self) -> ShutdownRequest {
+        let (reason, drain, deadline) = match self {
+            Self::Interrupt => ("server signal", 5, 10),
             #[cfg(unix)]
-            Self::Terminate => true,
+            Self::Terminate => ("server signal", 5, 10),
             #[cfg(windows)]
-            Self::Close => false,
-        }
+            Self::Close => ("console closed", 3, 4),
+        };
+
+        ShutdownRequest::graceful()
+            .reason(reason)
+            .drain(Duration::from_secs(drain))
+            .deadline(Duration::from_secs(deadline))
+            .build()
+            .expect("every drain ends before its deadline")
     }
 }
 
@@ -46,6 +55,12 @@ pub struct StopSignals {
     ctrl_break: tokio::signal::windows::CtrlBreak,
     #[cfg(windows)]
     ctrl_close: tokio::signal::windows::CtrlClose,
+    #[cfg(windows)]
+    worker_heard_close: ripht_host::ConsoleClosing,
+    /// A console closes once, and this process's own notice can follow a
+    /// worker's.
+    #[cfg(windows)]
+    closing: bool,
 }
 
 impl StopSignals {
@@ -86,6 +101,8 @@ impl StopSignals {
             ctrl_c: tokio::signal::windows::ctrl_c()?,
             ctrl_break: tokio::signal::windows::ctrl_break()?,
             ctrl_close: tokio::signal::windows::ctrl_close()?,
+            worker_heard_close: ripht_host::ConsoleClosing::listen()?,
+            closing: false,
         })
     }
 
@@ -101,12 +118,15 @@ impl StopSignals {
         }
         #[cfg(windows)]
         {
-            tokio::select! {
+            let signal = tokio::select! {
                 biased;
-                _ = self.ctrl_close.recv() => StopSignal::Close,
+                _ = self.ctrl_close.recv(), if !self.closing => StopSignal::Close,
+                () = self.worker_heard_close.heard(), if !self.closing => StopSignal::Close,
                 _ = self.ctrl_c.recv() => StopSignal::Interrupt,
                 _ = self.ctrl_break.recv() => StopSignal::Interrupt,
-            }
+            };
+            self.closing |= signal == StopSignal::Close;
+            signal
         }
     }
 }

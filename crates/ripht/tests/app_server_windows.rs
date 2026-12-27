@@ -1,7 +1,7 @@
 //! `AppServer::run` on Windows. Ctrl-Break to its process group and Ctrl-C on
 //! its own console drain the request in flight, a second one stops at once, a
-//! script cannot send console events, and closing the console stops the server
-//! before Windows ends it. The workers of one server share one OPcache, and a
+//! script cannot send console events, and closing the console drains the request in
+//! flight and stops the server before Windows ends it. The workers of one server share one OPcache, and a
 //! server whose executable is a copy at another path starts beside it.
 //!
 //! The binary is its own host and linked worker: `--serve <root> <address>`
@@ -147,6 +147,11 @@ echo isset($_GET['seen']) ? implode(',', $others) : 'ready';
             project,
         )?;
         scenario(
+            "closing_the_console_answers_the_request_in_flight",
+            closing_the_console_answers_the_request_in_flight,
+            project,
+        )?;
+        scenario(
             "closing_the_console_stops_inside_the_bound",
             closing_the_console_stops_inside_the_bound,
             project,
@@ -218,12 +223,42 @@ echo isset($_GET['seen']) ? implode(',', $others) : 'ready';
         host.check(status.code() == Some(0), &format!("exit: {status:?}"))
     }
 
+    fn closing_the_console_answers_the_request_in_flight(project: &Path) -> Outcome {
+        let mut host = Host::start(project, CREATE_NEW_CONSOLE)?;
+        host.ready()?;
+        let held = host.hold("/?hold")?;
+        if !host.send("close")? {
+            host.check(
+                std::env::var_os("CI").is_none(),
+                "CI opens closable consoles",
+            )?;
+            eprintln!(
+                "app_server_windows: skipped closing: the host's console has no window to close"
+            );
+            return Ok(());
+        }
+        host.draining()?;
+        host.release()?;
+
+        let response = join(held)?;
+        host.check(
+            response == "held",
+            &format!("in-flight request: {response}"),
+        )?;
+        let status = host.exit_within(CLOSE_BOUND)?;
+        host.check(status.code() == Some(0), &format!("exit: {status:?}"))
+    }
+
     fn closing_the_console_stops_inside_the_bound(project: &Path) -> Outcome {
         let mut host = Host::start(project, CREATE_NEW_CONSOLE)?;
         host.ready()?;
         let held = host.hold("/?hold")?;
         let closed = Instant::now();
         if !host.send("close")? {
+            host.check(
+                std::env::var_os("CI").is_none(),
+                "CI opens closable consoles",
+            )?;
             eprintln!(
                 "app_server_windows: skipped closing: the host's console has no window to close"
             );

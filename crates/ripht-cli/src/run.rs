@@ -470,7 +470,9 @@ fn serve_development(
         .enable_all()
         .build()?;
     runtime.block_on(async move {
-        use ripht::advanced::serve::{StopSignal, StopSignals};
+        #[cfg(unix)]
+        use ripht::advanced::serve::StopSignal;
+        use ripht::advanced::serve::StopSignals;
         let mut signals = StopSignals::new()?;
         let running = match server.start().await {
             Ok(running) => running,
@@ -496,44 +498,21 @@ fn serve_development(
             result = &mut completion => {
                 result?;
             }
-            signal = signals.recv() => match signal {
-                StopSignal::Interrupt => stop(&control, completion).await?,
-                #[cfg(windows)]
-                StopSignal::Close => {
-                    let forced = ripht::ShutdownRequest::forced(Some("console closed".to_owned()));
-                    control.request_shutdown(forced).await?;
-                    completion.await?;
-                }
+            signal = signals.recv() => {
+                control.request_shutdown(signal.shutdown_request()).await?;
+                completion.await?;
                 #[cfg(unix)]
-                StopSignal::Terminate => {
-                    stop(&control, completion).await?;
+                if signal == StopSignal::Terminate {
                     return Err(SignalExit(SignalStop {
                         signal: ripht::process::ObservedSignal::Terminate,
                         deadline: std::time::Instant::now(),
                     })
                     .into());
                 }
-            },
+            }
         }
         Ok::<_, Box<dyn Error>>(ExitCode::SUCCESS)
     })
-}
-
-/// Ends the server gracefully and waits for it.
-async fn stop(
-    control: &ripht::ServerControl,
-    completion: std::pin::Pin<
-        &mut impl std::future::Future<Output = Result<ripht::ShutdownOutcome, ripht::ServeError>>,
-    >,
-) -> Result<(), Box<dyn Error>> {
-    let request = ripht::ShutdownRequest::graceful()
-        .reason("development server signal")
-        .drain(std::time::Duration::from_secs(5))
-        .deadline(std::time::Duration::from_secs(10))
-        .build()?;
-    control.request_shutdown(request).await?;
-    completion.await?;
-    Ok(())
 }
 
 /// php's `php_cli_server_parse_addr`: `host:port` or `[host]:port`, with a

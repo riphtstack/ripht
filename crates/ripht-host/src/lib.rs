@@ -246,6 +246,9 @@ pub use stream::{HeldStreams, HeldStreamsError, StreamError, StreamHub, StreamMe
 pub use stream::{PUBLISH_CALL as STREAM_PUBLISH_CALL, encode_publish};
 #[cfg(feature = "http")]
 pub use traced_slots::TraceSample;
+#[cfg(all(windows, feature = "http"))]
+#[doc(hidden)]
+pub use windows_worker::ConsoleClosing;
 
 /// Compiles every README code block as a doctest so the published
 /// quick-start can never drift from the real API. `no_run` blocks
