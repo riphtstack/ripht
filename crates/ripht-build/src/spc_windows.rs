@@ -1,4 +1,10 @@
-//! Provenance of a Windows PHP prefix staged from a Static PHP CLI source run.
+//! Recording the recipe, build lock, and link plan inside a Windows static PHP
+//! prefix built by `static-php-cli`.
+//!
+//! On Windows (`x86_64-pc-windows-msvc`), `static-php-cli` stages `include\`
+//! and `lib\`; [`record_static_php_cli_windows_provenance`] reads the build
+//! workspace, generates `lib\ripht-link-plan.json`, and writes
+//! `ripht\ripht-recipe.json` and `ripht\build-lock.json`.
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write as _};
@@ -23,16 +29,14 @@ use crate::{
 const WINDOWS_TARGET: &str = "x86_64-pc-windows-msvc";
 const WINDOWS_TARGET_ENV: &str = "msvc";
 
-/// Records the provenance of a Windows `prefix` that Static PHP CLI built in
-/// `workspace` from its source tree, and returns the build lock.
+/// Writes `ripht\ripht-recipe.json`, `ripht\build-lock.json`, and
+/// `lib\ripht-link-plan.json` into a Windows static PHP `prefix` built by
+/// `static-php-cli` in `workspace`, returning the validated [`RuntimeBuildLock`].
 ///
-/// `provider` names that source tree, and `spc_libs` is the run's
-/// `spc spc-config --libs` output. The prefix receives three new files:
-/// `ripht\ripht-recipe.json`, `ripht\build-lock.json`, and
-/// `lib\ripht-link-plan.json`, whose `source_inputs` bind the PHP source, the
-/// patched php-src files, the build lock, and the provider's source digest. All
-/// three are refused when any already exists, and none is written until the
-/// plan validates.
+/// `provider` identifies the `static-php-cli` source tree and `spc_libs` is the
+/// output of `spc spc-config <extensions> --libs`. Fails without writing
+/// anything if any of the three destination files already exists or if the
+/// generated link plan does not pass validation.
 pub fn record_static_php_cli_windows_provenance(
     recipe: &RuntimeRecipe,
     workspace: &Path,
@@ -104,8 +108,9 @@ pub fn record_static_php_cli_windows_provenance(
     Ok(build_lock)
 }
 
-/// Why a Windows prefix's provenance could not be recorded. A failure before
-/// the first write leaves the prefix as it was.
+/// Errors returned when recording Windows prefix provenance and link-plan files.
+///
+/// Any failure before the first file write leaves the prefix untouched.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum StaticPhpCliWindowsProvenanceError {

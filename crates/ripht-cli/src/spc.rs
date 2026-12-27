@@ -1,3 +1,12 @@
+//! `ripht spc`: locates and invokes an installed static-php-cli 3.x executable
+//! on macOS and Linux.
+//!
+//! Intercepts `ripht spc ...` before clap processes flags so every argument
+//! (including `--help` and `--`) is passed straight through to `spc`. Searches
+//! `RIPHT_SPC`, `[spc] path` in `$RIPHT_HOME/config.toml`, `spc` on `PATH`,
+//! and `$RIPHT_HOME/tools/static-php-cli`, verifying that the binary reports
+//! version 3.x before `exec`ing it.
+
 use std::env;
 use std::ffi::OsString;
 use std::fs::{self, File};

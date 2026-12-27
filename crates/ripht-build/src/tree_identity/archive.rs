@@ -1,5 +1,8 @@
-//! Deterministic ustar writer. The byte layout is specified in the parent
-//! module documentation.
+//! Deterministic POSIX `ustar` archive writer used by [`ApplicationBundleBuilder`](crate::ApplicationBundleBuilder).
+//!
+//! Streams files in sorted order while computing both the canonical tree hash
+//! and the archive SHA-256 in a single read pass. See the parent module docs
+//! for the exact header layout.
 
 use std::borrow::Cow;
 use std::io::{self, Read, Write};

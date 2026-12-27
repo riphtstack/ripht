@@ -1,3 +1,21 @@
+//! Storing, naming, selecting, leasing, and garbage-collecting local PHP builds.
+//!
+//! Ripht keeps installed static PHP builds as immutable, read-only directories
+//! under `<store>/generations/<sha256>/`. Most callers work through
+//! [`BuildStore`], which sits on top of the low-level crash-safe publisher
+//! ([`BuildPublicationStore`] / [`BuildPublisher`]) in this module.
+//!
+//! # Security updates and named builds
+//!
+//! Each installed PHP build can be given a human-readable [`BuildName`] (such
+//! as `"8.5.14"` or a custom label) stored in `names.toml`, and one build can
+//! be marked as the default in `selection.toml`. When a PHP security release
+//! ships, install the patched build and select it by its full version number
+//! (`"8.5.14"` rather than a branch like `"8.5"`, which resolves to whichever
+//! patch on that branch is newest). Replacing an older build that shares the
+//! same name with [`BuildStore::replace_name`] automatically moves the default
+//! along with it.
+
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs::{self, File};
@@ -98,44 +116,47 @@ impl PathSequence {
     }
 }
 
-/// The policy for replacing a runtime generation that is already active.
+/// Whether publishing a new PHP generation may replace an already-active `current`
+/// pointer.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RuntimeActivationMode {
-    /// Activate only when no different generation is current.
+    /// Set `current` only when no other generation is currently active.
     Initialize,
 
-    /// Replace the current pointer while retaining every immutable generation.
+    /// Switch `current` to the newly published generation while keeping older
+    /// immutable generations on disk.
     ReplaceCurrent,
 }
 
-/// The result of atomically publishing and activating a generation.
+/// Summary returned after publishing a PHP runtime generation into the store.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RuntimePublicationOutcome {
-    /// The generation selected by the caller-supplied validator.
+    /// Content-addressed [`BuildId`] of the published generation.
     pub build_id: BuildId,
 
-    /// The generation that was current before an activating publication, when one existed.
-    ///
-    /// It is always `None` for a publication that does not activate, which never
-    /// reads the current pointer.
+    /// Generation that was active before this call, or `None` when no previous
+    /// generation existed or when publishing without activation.
     pub previous: Option<BuildId>,
 
-    /// Whether the immutable generation directory was newly published or reused.
+    /// Whether the generation directory was newly published or an existing
+    /// identical generation was reused.
     pub disposition: RuntimePublicationDisposition,
 }
 
-/// Whether publication created or reused the immutable generation directory.
+/// Whether publication wrote a new generation directory or reused an identical
+/// one already in the store.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RuntimePublicationDisposition {
-    /// The validated stage became a new immutable generation.
+    /// The staged tree was frozen and moved into `generations/<id>`.
     Published,
 
-    /// An already validated generation with the same content identity was reused.
+    /// An already frozen generation with the exact same [`BuildId`] was reused.
     Reused,
 }
 
 impl RuntimePublicationDisposition {
-    /// The stable snake_case name `ripht` emits as a publication's `disposition`.
+    /// Returns the stable `snake_case` label (`"published"` or `"reused"`)
+    /// emitted by the `ripht` CLI.
     pub fn code(self) -> &'static str {
         match self {
             Self::Published => "published",
@@ -144,41 +165,42 @@ impl RuntimePublicationDisposition {
     }
 }
 
-/// A mismatch between the resolved build lock and its runtime license manifest.
+/// Errors returned when a [`RuntimeBuildLock`] and `RuntimeLicenseManifest` do
+/// not describe the same build tool and artifact set.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum RuntimePublicationInputsError {
-    /// The resolved build lock is invalid.
+    /// The build lock failed validation.
     #[error("invalid runtime build lock: {0}")]
     BuildLock(#[from] RuntimeBuildLockError),
 
-    /// The runtime license manifest is invalid.
+    /// The license manifest failed validation.
     #[error("invalid runtime license manifest: {0}")]
     LicenseManifest(#[from] LicenseManifestError),
 
-    /// The license manifest names a different provider executable.
+    /// The license manifest records a different `static-php-cli` pin than the build lock.
     #[error("runtime license manifest provider does not match the runtime build lock")]
     ProviderMismatch,
 
-    /// A resolved provider artifact has no license entry.
+    /// An artifact in the build lock is missing from the license manifest.
     #[error("resolved artifact `{artifact}` has no runtime license entry")]
     MissingLicenseArtifact {
-        /// The resolved artifact missing from the license manifest.
+        /// Artifact missing its license entry.
         artifact: String,
     },
 
-    /// A license entry does not correspond to a resolved provider artifact.
+    /// The license manifest lists an artifact that is not in the build lock.
     #[error("runtime license entry `{artifact}` has no resolved artifact")]
     UnexpectedLicenseArtifact {
-        /// The license artifact missing from the resolved build lock.
+        /// Extra artifact name in the license manifest.
         artifact: String,
     },
 }
 
-/// Validates the publication identity shared by a build lock and license manifest.
+/// Checks that `build_lock` and `license_manifest` record the same build-tool
+/// pin and the exact same sorted set of artifact names.
 ///
-/// Call this before profile and notice-bundle validation. It rejects a provider
-/// substitution and requires an exact artifact-name bijection between both inputs.
+/// Run this before validating the runtime profile and notice files on disk.
 pub fn validate_runtime_publication_inputs(
     build_lock: &RuntimeBuildLock,
     license_manifest: &RuntimeLicenseManifest,
@@ -328,7 +350,10 @@ pub enum RuntimePublicationError<E> {
     },
 }
 
-/// A content-addressed runtime generation store.
+/// Low-level handle for transactional publication into a runtime store.
+///
+/// Most callers should use [`BuildStore`] instead, which layers reading,
+/// naming, leasing, and garbage collection on top of this type.
 pub struct BuildPublicationStore {
     directory: Dir,
     root: PathBuf,
@@ -466,7 +491,12 @@ impl BuildPublicationStore {
     }
 }
 
-/// Exclusive publication authority for one runtime generation store.
+/// Exclusive publication lock handle for a [`BuildPublicationStore`].
+///
+/// While this value is alive, no other writer can publish or switch generations
+/// in the same store. Use [`Self::create_stage`] to allocate a staging
+/// directory and [`Self::publish`] or [`Self::publish_without_activation`] to
+/// freeze and move it into `generations/`.
 pub struct BuildPublisher<V> {
     directory: Dir,
     root: PathBuf,
@@ -1337,7 +1367,13 @@ where
     }
 }
 
-/// A store-owned runtime staging directory.
+/// A temporary staging directory inside `<store>/staging/` owned by a
+/// [`BuildPublisher`].
+///
+/// Write the complete PHP runtime generation into [`Self::path`], then pass
+/// this value to [`BuildPublisher::publish`] or
+/// [`BuildPublisher::publish_without_activation`]. Dropping an unpublished
+/// stage removes its directory automatically.
 #[derive(Debug)]
 pub struct BuildStage {
     directory: Dir,

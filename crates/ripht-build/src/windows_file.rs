@@ -1,5 +1,5 @@
-//! Windows file identity and snapshots, and the retry around a file another
-//! program holds.
+//! Windows file-identity helpers (`FILE_ID_INFO`) and short retries when
+//! antivirus or another handle briefly holds a freshly copied file.
 
 use std::fs;
 use std::io;

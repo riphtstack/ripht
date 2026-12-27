@@ -1,9 +1,12 @@
-//! Cross-platform alternate-screen restoration guard.
+//! Single-owner alternate-screen guard with automatic restoration on drop.
 //!
-//! Entering switches the terminal to its alternate screen buffer; dropping the guard switches back,
-//! including during panic unwinding. The alternate screen is orthogonal to raw mode, so this guard
-//! owns its own single-owner lease rather than sharing the raw-mode lease — a full-screen prompt holds
-//! both at once. Sequences are emitted through crossterm, so the ANSI control codes never live here.
+//! Full-screen terminal programs draw on the terminal's alternate screen buffer
+//! so the user's shell scrollback reappears intact when the program exits.
+//! [`AltScreen`] switches into that buffer and leaves it automatically on drop,
+//! including during panics.
+//!
+//! Its single-owner lease is separate from [`RawMode`](crate::RawMode)'s lease
+//! because full-screen programs hold both at the same time.
 
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -16,12 +19,11 @@ const LEASE_IDLE: u8 = 0;
 const LEASE_OWNED: u8 = 1;
 const LEASE_POISONED: u8 = 2;
 
-/// It mirrors the process's one controlling terminal.
+/// Ownership of the alternate screen. It mirrors the process's one controlling terminal.
 static ALT_SCREEN_LEASE: AtomicU8 = AtomicU8::new(LEASE_IDLE);
 
-/// Single-owner lease for the alternate screen, separate from the raw-mode lease so the two orthogonal
-/// terminal states can be held at once. Mirrors `raw_mode`'s `TerminalLease`; kept as its own copy
-/// rather than a shared generic until a third owner would justify extracting one.
+/// Single-owner lease for the alternate screen, independent of `raw_mode`'s lease so both can be
+/// held at the same time.
 struct AltScreenLease {
     release_state: u8,
 }
@@ -54,21 +56,50 @@ impl Drop for AltScreenLease {
     }
 }
 
-/// Owned cross-platform alternate-screen restoration guard.
+/// Guard that switches to the terminal's alternate screen buffer and leaves it
+/// automatically on drop.
 ///
-/// Entering switches the terminal to its alternate screen buffer (crossterm `EnterAlternateScreen`);
-/// dropping the guard switches back during ordinary return, error return, and panic unwinding. Call
-/// [`Self::leave`] before suspension and [`Self::reenter`] after continuation. A failed restoration
-/// poisons a process-wide alternate-screen lease so another guard cannot overwrite uncertain state.
+/// Dropping the guard restores the user's normal screen buffer during ordinary
+/// return, `?` error return, and panic unwinding. Call [`Self::leave`] before
+/// suspending the process and [`Self::reenter`] once resumed. If leaving fails
+/// during [`Drop`], the process-wide alternate-screen lease is poisoned so
+/// another guard cannot overwrite uncertain screen state.
 ///
-/// The lease is distinct from the raw-mode lease, so a full-screen prompt can hold raw mode and the
-/// alternate screen at once. Enter this guard AFTER a [`RawMode`](crate::RawMode) guard and let it drop
-/// BEFORE — Rust's reverse drop order leaves the alternate screen before raw mode is restored, the
-/// required last-in-first-out teardown.
+/// # Pairing with [`RawMode`](crate::RawMode)
 ///
-/// This guard installs no signal handlers and is not async-signal-safe (see the crate root). Paths that
-/// skip destructors, including `SIGKILL`, `std::process::abort`, and `std::process::exit`, cannot
-/// restore the screen.
+/// `AltScreen` uses a separate lease from [`RawMode`](crate::RawMode), so a
+/// full-screen UI can hold both at once. Always enter `AltScreen` **after**
+/// enabling `RawMode`: Rust drops local variables in reverse order, which
+/// leaves the alternate screen first and restores raw mode second.
+///
+/// # Signals and abrupt exits
+///
+/// Like [`RawMode`](crate::RawMode), `AltScreen` installs no signal handlers
+/// and must not be restored directly inside an OS signal handler. Exits that
+/// skip destructors (`SIGKILL`, [`std::process::abort`],
+/// [`std::process::exit`]) cannot leave the alternate screen.
+///
+/// # Examples
+///
+/// ```rust,no_run
+/// use ripht_terminal::{AltScreen, RawMode, TerminalControlError, TerminalOutput};
+///
+/// fn run_fullscreen() -> Result<(), TerminalControlError> {
+///     let _raw = RawMode::enable()?;
+///     let mut screen = AltScreen::enter()?;
+///
+///     let mut out = TerminalOutput::default();
+///     out.clear_screen()?;
+///     out.write_all(b"Hello from the alternate screen\r\n")?;
+///
+///     // Temporarily return to the main screen, then switch back.
+///     screen.leave()?;
+///     screen.reenter()?;
+///
+///     // `_raw` drops after `screen`, leaving the alternate screen before restoring raw mode.
+///     Ok(())
+/// }
+/// ```
 #[must_use = "dropping the guard immediately leaves the alternate screen"]
 pub struct AltScreen {
     lease: AltScreenLease,
@@ -76,11 +107,14 @@ pub struct AltScreen {
 }
 
 impl AltScreen {
-    /// Switches to the alternate screen buffer.
+    /// Switches the terminal to its alternate screen buffer.
     ///
     /// # Errors
     ///
-    /// Returns a typed ownership, poison, or backend error.
+    /// Returns [`TerminalControlError::AlreadyOwned`] if another `AltScreen`
+    /// guard is active, [`TerminalControlError::Poisoned`] if an earlier guard
+    /// failed to leave on drop, or [`TerminalControlError::Backend`] if writing
+    /// the escape sequence fails.
     pub fn enter() -> Result<Self, TerminalControlError> {
         let lease = AltScreenLease::acquire()?;
         emit(write_enter)?;
@@ -91,18 +125,20 @@ impl AltScreen {
         })
     }
 
-    /// Returns whether the alternate screen is currently active through this guard.
+    /// Returns `true` while the alternate screen is active through this guard.
     pub fn is_active(&self) -> bool {
         self.active
     }
 
-    /// Leaves the alternate screen buffer.
+    /// Leaves the alternate screen buffer while keeping ownership of the lease.
     ///
-    /// A failed attempt leaves the guard active so the caller or [`Drop`] can retry it.
+    /// Calling `leave` when already on the main screen is a no-op. If writing
+    /// fails, the guard stays active so you (or [`Drop`]) can retry it.
     ///
     /// # Errors
     ///
-    /// Returns the terminal-control error when leaving fails.
+    /// Returns [`TerminalControlError::Backend`] when writing the leave
+    /// sequence fails.
     pub fn leave(&mut self) -> Result<(), TerminalControlError> {
         if self.active {
             emit(write_leave)?;
@@ -112,11 +148,14 @@ impl AltScreen {
         Ok(())
     }
 
-    /// Re-enters the alternate screen after a successful [`Self::leave`].
+    /// Re-enters the alternate screen buffer after a successful [`Self::leave`].
+    ///
+    /// Calling `reenter` when already on the alternate screen is a no-op.
     ///
     /// # Errors
     ///
-    /// Returns the terminal-control error when re-entry fails.
+    /// Returns [`TerminalControlError::Backend`] when writing the enter
+    /// sequence fails.
     pub fn reenter(&mut self) -> Result<(), TerminalControlError> {
         if !self.active {
             emit(write_enter)?;

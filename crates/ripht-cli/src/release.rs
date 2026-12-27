@@ -1,4 +1,11 @@
-//! Ripht's GitHub release: its checksum list and the verified files it lists.
+//! Downloading and SHA-256 verifying archives from Ripht's GitHub releases.
+//!
+//! Reads optional `[release] base_url` overrides from `$RIPHT_HOME/config.toml`,
+//! fetches the release's `SHA256SUMS` manifest via `curl` (HTTPS or loopback
+//! HTTP only, with strict size and redirect limits), picks the newest archive
+//! matching a PHP branch or exact version, caches verified downloads under
+//! `$RIPHT_HOME/cache/releases/<tag>`, and returns a private verified file
+//! handle for extraction.
 
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, Write};

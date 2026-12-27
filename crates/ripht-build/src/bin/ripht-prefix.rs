@@ -1,11 +1,13 @@
-//! Builds a static PHP prefix that `ripht-php-sapi` links, without linking PHP.
+//! CLI helper binary (`ripht-prefix`) for building and staging static PHP
+//! prefixes that `ripht-php-sapi` links against.
 //!
-//! `craft` renders the Static PHP CLI manifest for a recipe; Static PHP CLI then
-//! runs from its source tree on a patched PHP; `stage` turns that run's
-//! workspace into a validated prefix carrying a link plan. On Windows, where
-//! Static PHP CLI runs from a committed craft file, `stage-windows` records the
-//! recipe, build lock, and link plan in a prefix already staged from that
-//! workspace.
+//! - `craft` (Unix): renders a `static-php-cli` `craft.yml` from a
+//!   [`RuntimeRecipe`] JSON file.
+//! - `stage` (Unix): turns a finished `static-php-cli` workspace into a
+//!   validated static PHP prefix with `lib/ripht-link-plan.json`.
+//! - `stage-windows` (Windows): writes `ripht\ripht-recipe.json`,
+//!   `ripht\build-lock.json`, and `lib\ripht-link-plan.json` into a staged
+//!   Windows PHP prefix.
 
 #[cfg(unix)]
 use std::collections::BTreeMap;

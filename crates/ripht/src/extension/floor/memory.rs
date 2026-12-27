@@ -1,26 +1,19 @@
-//! The process resident set size behind `ripht_process_memory`.
+//! Whole-process resident memory (RSS) reader behind `ripht_process_memory`.
 //!
-//! PHP's own counters (`memory_get_usage()` and its siblings) cover only the Zend
-//! heap. The resident set size covers the whole process: the Zend heap, the Rust
-//! host, loaded libraries, and every thread stack. It is read from the kernel:
+//! Unlike PHP's `memory_get_usage()`, which measures only the Zend allocator,
+//! `ripht_process_memory()` reads the OS resident set size for the entire
+//! process (Zend heap, Rust host, shared libraries, and thread stacks):
 //!
-//! ```text
-//! Linux    rss   /proc/self/statm field 2 (resident pages) × sysconf(_SC_PAGESIZE)
-//!          peak  getrusage(RUSAGE_SELF).ru_maxrss, in KiB
-//! macOS    rss   proc_pidinfo(PROC_PIDTASKINFO).pti_resident_size
-//!          peak  getrusage(RUSAGE_SELF).ru_maxrss, in bytes
-//! Windows  rss   K32GetProcessMemoryInfo(GetCurrentProcess()).WorkingSetSize
-//!          peak  the same call's PeakWorkingSetSize
-//! ```
+//! - **Linux:** `/proc/self/statm` resident pages × `sysconf(_SC_PAGESIZE)` for
+//!   `rss`; `getrusage(RUSAGE_SELF).ru_maxrss` (KiB) for `peak_rss`.
+//! - **macOS:** `proc_pidinfo(PROC_PIDTASKINFO).pti_resident_size` for `rss`;
+//!   `getrusage(RUSAGE_SELF).ru_maxrss` (bytes) for `peak_rss`.
+//! - **Windows:** `K32GetProcessMemoryInfo` `WorkingSetSize` and
+//!   `PeakWorkingSetSize`.
 //!
-//! The kernel samples the two figures separately, so the peak is reported as at
-//! least the current size. A failed read is the refusal reason
-//! `rss_unavailable: <os error>`.
-//!
-//! A host binary that installs [`crate::alloc::CountingAllocator`] also gets the Rust
-//! heap counters: `rust_used` (live bytes), `rust_allocations` (live allocations), and
-//! `rust_allocated_total` (bytes handed out since start). Without the wrapper the three
-//! keys are absent, never zero.
+//! When the host binary installs [`crate::alloc::CountingAllocator`], the
+//! response also includes `rust_used`, `rust_allocations`, and
+//! `rust_allocated_total`. Without it, those three keys are omitted.
 
 use std::io;
 #[cfg(any(target_os = "linux", target_os = "macos"))]

@@ -1,5 +1,11 @@
-//! Validated Static PHP CLI output, the build lock bound from it, and the digest
-//! of the PHP sources the run patched.
+//! Validated `static-php-cli` build output and binding it into a [`RuntimeBuildLock`].
+//!
+//! After `static-php-cli` finishes building PHP, [`read_static_php_cli_output`](crate::read_static_php_cli_output)
+//! reads its workspace into a [`StaticPhpCliOutput`]. Calling
+//! [`source_build_lock`] (for builds run from a `static-php-cli` source checkout)
+//! or [`StaticPhpCliProvider::build_lock`](crate::StaticPhpCliProvider::build_lock)
+//! (for builds run from a pinned executable) turns that output into a
+//! [`RuntimeBuildLock`].
 
 use std::io::Write as _;
 use std::path::Path;
@@ -15,7 +21,8 @@ use crate::{
     RuntimeRecipe,
 };
 
-/// One validated output-identity set emitted by Static PHP CLI resolution.
+/// Validated extensions and downloaded artifacts read from a finished
+/// `static-php-cli` workspace.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StaticPhpCliOutput {
     recipe_sha256: String,
@@ -45,34 +52,34 @@ impl StaticPhpCliOutput {
         }
     }
 
-    /// Returns the exact Static PHP CLI version that emitted the output.
+    /// Returns the `static-php-cli` version recorded in `buildroot/build-manifest.json`.
     pub fn provider_version(&self) -> &str {
         &self.provider_version
     }
 
-    /// Returns the exact PHP patch version reported by the resolved source.
+    /// Returns the exact PHP version built (for example `"8.5.14"`).
     pub fn php_version(&self) -> &str {
         &self.php_version
     }
 
-    /// Returns the exact output target.
+    /// Returns the target triple this output was built for.
     pub fn target(&self) -> &RuntimeTargetTriple {
         &self.target
     }
 
-    /// Returns the static extension closure from the provider manifest, with each
-    /// extension's provenance, origin, version, and artifact.
+    /// Returns all static PHP extensions compiled into the build along with
+    /// each extension's origin, version, and artifact reference.
     pub fn resolved_extensions(&self) -> &BuiltExtensions {
         &self.resolved_extensions
     }
 
-    /// Returns the digest-pinned artifact identities emitted by resolution.
+    /// Returns every downloaded source or binary artifact with its SHA-256 digest.
     pub fn artifacts(&self) -> &[ResolvedArtifact] {
         &self.artifacts
     }
 }
 
-/// Failure while validating provider output identities.
+/// Errors returned when validating a [`StaticPhpCliOutput`] into a [`RuntimeBuildLock`].
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum ProviderOutputError {
@@ -124,12 +131,11 @@ pub enum ProviderOutputError {
     BuildLock(#[from] RuntimeBuildLockCreateError),
 }
 
-/// Binds the output of one Static PHP CLI run to `provider` without invoking a
-/// pinned executable, as when the provider runs from its source tree.
+/// Seals a [`StaticPhpCliOutput`] from a `static-php-cli` source checkout into
+/// a [`RuntimeBuildLock`].
 ///
-/// `provider` names the source the run used: its version must be the one the
-/// run recorded, and its digest identifies that source tree. Every other check
-/// [`crate::StaticPhpCliProvider::build_lock`] applies to the output applies here.
+/// Checks that `output` matches `recipe`'s hash, PHP version, target triple,
+/// and `provider`'s version, and that `php-src` resolved as a source artifact.
 pub fn source_build_lock(
     recipe: &RuntimeRecipe,
     output: StaticPhpCliOutput,

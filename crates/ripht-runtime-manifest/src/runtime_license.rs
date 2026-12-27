@@ -1,4 +1,12 @@
-//! Immutable provider and license identity for one PHP runtime.
+//! License manifest and notice-directory verification for a built PHP runtime.
+//!
+//! Static PHP builds link PHP together with C libraries and third-party
+//! extensions, each carrying its own license notice. [`RuntimeLicenseManifest`]
+//! binds a list of [`RuntimeLicenseEntry`] records and a [`ProviderPin`] to one
+//! [`RuntimeProfileMetadata`] via its SHA-256 digest, and
+//! [`RuntimeLicenseManifest::validate_bundle`] checks that a notices directory
+//! on disk contains the exact non-empty, non-symlink files with matching
+//! SHA-256 digests.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
@@ -20,10 +28,11 @@ use crate::{
     RuntimeTargetTriple,
 };
 
-/// Schema version for [`RuntimeLicenseManifest`].
+/// Current JSON schema version for [`RuntimeLicenseManifest`].
 pub const RUNTIME_LICENSE_MANIFEST_SCHEMA_VERSION: u32 = 2;
 
-/// Immutable identity of the reviewed runtime-provider executable.
+/// Version-, platform-, and SHA-256-pinned identity of the build-tool
+/// executable (such as `static-php-cli`) that produced a runtime.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct ProviderPin {
     provider: String,
@@ -58,7 +67,14 @@ impl<'de> Deserialize<'de> for ProviderPin {
 }
 
 impl ProviderPin {
-    /// Creates a version-, target-, and digest-pinned provider identity.
+    /// Creates a validated builder identity pinned to a version, target
+    /// triple, and lowercase 64-character SHA-256 hex digest.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LicenseManifestError`] if `provider` or `version` is empty,
+    /// padded, or contains NUL; if `execution_target` is invalid; or if
+    /// `executable_sha256` is not a lowercase SHA-256 hex digest.
     pub fn new(
         provider: impl Into<String>,
         version: impl Into<String>,
@@ -75,22 +91,22 @@ impl ProviderPin {
         Ok(pin)
     }
 
-    /// Returns the provider identifier.
+    /// Returns the builder identifier (for example, `"static-php-cli"`).
     pub fn provider(&self) -> &str {
         &self.provider
     }
 
-    /// Returns the exact provider version.
+    /// Returns the exact builder version string.
     pub fn version(&self) -> &str {
         &self.version
     }
 
-    /// Returns the exact platform on which this executable may run.
+    /// Returns the target triple this builder executable runs on.
     pub fn execution_target(&self) -> &RuntimeTargetTriple {
         &self.execution_target
     }
 
-    /// Returns the reviewed executable SHA-256 digest.
+    /// Returns the lowercase SHA-256 hex digest of the builder executable.
     pub fn executable_sha256(&self) -> &str {
         &self.executable_sha256
     }
@@ -107,7 +123,8 @@ impl ProviderPin {
     }
 }
 
-/// One runtime artifact and the exact notice file that licenses it.
+/// Links one bundled library or extension artifact to its license identifier
+/// and notice file SHA-256 digest.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct RuntimeLicenseEntry {
     artifact: String,
@@ -142,7 +159,13 @@ impl<'de> Deserialize<'de> for RuntimeLicenseEntry {
 }
 
 impl RuntimeLicenseEntry {
-    /// Creates one validated artifact-to-notice declaration.
+    /// Creates a validated license entry for one artifact and its notice file.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LicenseManifestError`] if `artifact` has invalid characters,
+    /// `license` is empty or contains NUL, `notice` is not a safe relative
+    /// path, or `notice_sha256` is not a lowercase SHA-256 hex digest.
     pub fn new(
         artifact: impl Into<String>,
         license: impl Into<String>,
@@ -159,22 +182,22 @@ impl RuntimeLicenseEntry {
         Ok(entry)
     }
 
-    /// Returns the provider artifact identifier.
+    /// Returns the artifact identifier (such as `"php"` or `"openssl"`).
     pub fn artifact(&self) -> &str {
         &self.artifact
     }
 
-    /// Returns the provider's license identifier.
+    /// Returns the SPDX or upstream license identifier.
     pub fn license(&self) -> &str {
         &self.license
     }
 
-    /// Returns the bundle-relative notice file.
+    /// Returns the bundle-relative path to the notice file.
     pub fn notice(&self) -> &ArtifactReference {
         &self.notice
     }
 
-    /// Returns the expected notice SHA-256 digest.
+    /// Returns the expected lowercase SHA-256 hex digest of the notice file.
     pub fn notice_sha256(&self) -> &str {
         &self.notice_sha256
     }
@@ -186,7 +209,11 @@ impl RuntimeLicenseEntry {
     }
 }
 
-/// Deterministic license summary for one immutable runtime generation.
+/// Deterministic license manifest bound to one [`RuntimeProfileMetadata`].
+///
+/// Records the SHA-256 digest of the profile's canonical JSON, the pinned
+/// builder executable ([`ProviderPin`]), and the sorted list of
+/// [`RuntimeLicenseEntry`] items whose notice files ship alongside the runtime.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct RuntimeLicenseManifest {
     schema_version: u32,
@@ -246,7 +273,15 @@ impl<'de> Deserialize<'de> for RuntimeLicenseManifest {
 }
 
 impl RuntimeLicenseManifest {
-    /// Creates a manifest and orders entries by artifact identifier.
+    /// Creates a license manifest bound to `runtime_profile`, sorting
+    /// `artifacts` alphabetically by artifact name.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LicenseManifestCreateError::RuntimeProfile`] if
+    /// `runtime_profile` cannot be serialized, or
+    /// [`LicenseManifestCreateError::Manifest`] if `artifacts` is empty or
+    /// contains duplicate artifacts or notice paths.
     pub fn new(
         runtime_profile: &RuntimeProfileMetadata,
         provider: ProviderPin,
@@ -267,7 +302,12 @@ impl RuntimeLicenseManifest {
         Ok(manifest)
     }
 
-    /// Validates schema, provider identity, ordering, and exact entry identity.
+    /// Validates schema version, provider pin, digests, sorting, and unique
+    /// artifact and notice paths.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LicenseManifestError`] if any check fails.
     pub fn validate(&self) -> Result<(), LicenseManifestError> {
         if self.schema_version != RUNTIME_LICENSE_MANIFEST_SCHEMA_VERSION {
             return Err(LicenseManifestError::UnsupportedSchemaVersion {
@@ -311,13 +351,27 @@ impl RuntimeLicenseManifest {
         Ok(())
     }
 
-    /// Serializes the validated manifest as deterministic pretty JSON.
+    /// Validates and serializes this manifest as deterministic pretty-printed
+    /// JSON.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LicenseManifestJsonError::Invalid`] if validation fails, or
+    /// [`LicenseManifestJsonError::Json`] if JSON serialization fails.
     pub fn to_json(&self) -> Result<String, LicenseManifestJsonError> {
         self.validate()?;
         serde_json::to_string_pretty(self).map_err(LicenseManifestJsonError::Json)
     }
 
-    /// Deserializes and validates one runtime-license manifest.
+    /// Parses and validates a license manifest from JSON, checking
+    /// `schema_version` against [`RUNTIME_LICENSE_MANIFEST_SCHEMA_VERSION`]
+    /// and rejecting unknown or duplicate keys.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LicenseManifestJsonError::Json`] for malformed JSON or
+    /// unknown keys, or [`LicenseManifestJsonError::Invalid`] when
+    /// `schema_version` or any field fails validation.
     pub fn from_json(input: &str) -> Result<Self, LicenseManifestJsonError> {
         let mut envelope =
             SchemaJsonObject::from_json(input).map_err(LicenseManifestJsonError::Json)?;
@@ -344,17 +398,25 @@ impl RuntimeLicenseManifest {
         Self::from_json_wire(wire).map_err(LicenseManifestJsonError::Invalid)
     }
 
-    /// Returns the reviewed provider identity.
+    /// Returns the pinned builder identity.
     pub fn provider(&self) -> &ProviderPin {
         &self.provider
     }
 
-    /// Returns the SHA-256 digest of the canonical runtime-profile JSON.
+    /// Returns the lowercase SHA-256 hex digest of the bound
+    /// [`RuntimeProfileMetadata`]'s canonical JSON.
     pub fn runtime_profile_sha256(&self) -> &str {
         &self.runtime_profile_sha256
     }
 
-    /// Verifies that this manifest belongs to the supplied runtime profile.
+    /// Verifies that this manifest matches `runtime_profile` by comparing
+    /// SHA-256 digests.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LicenseManifestProfileError::RuntimeProfile`] if
+    /// `runtime_profile` cannot be serialized, or
+    /// [`LicenseManifestProfileError::DigestMismatch`] if the digests differ.
     pub fn validate_runtime_profile(
         &self,
         runtime_profile: &RuntimeProfileMetadata,
@@ -370,15 +432,23 @@ impl RuntimeLicenseManifest {
         Ok(())
     }
 
-    /// Returns artifact declarations in canonical order.
+    /// Returns the artifact license entries sorted alphabetically by artifact
+    /// name.
     pub fn artifacts(&self) -> &[RuntimeLicenseEntry] {
         &self.artifacts
     }
 
-    /// Validates the notice directory against this manifest.
+    /// Verifies that `notices_root` matches this manifest and `runtime_profile`.
     ///
-    /// The directory must contain exactly the declared regular, non-symlink
-    /// files. Every file must be nonempty and match its declared digest.
+    /// Walks `notices_root` without following symlinks or Windows reparse
+    /// points and checks that the directory contains the exact set of declared
+    /// regular files — no missing files, no extra files, no empty files, and
+    /// every SHA-256 matching its [`RuntimeLicenseEntry`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LicenseBundleError`] on any manifest, profile-binding,
+    /// directory-safety, missing/extra file, or digest-mismatch error.
     pub fn validate_bundle(
         &self,
         runtime_profile: &RuntimeProfileMetadata,
@@ -764,72 +834,75 @@ fn validate_sha256(field: &'static str, value: &str) -> Result<(), LicenseManife
     Ok(())
 }
 
-/// Invalid provider or license-manifest data.
+/// Error returned when a [`ProviderPin`], [`RuntimeLicenseEntry`], or
+/// [`RuntimeLicenseManifest`] fails validation.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum LicenseManifestError {
-    /// A required current-schema field is missing.
+    /// A required field is missing from the JSON object.
     MissingField {
-        /// Missing field name.
+        /// Name of the missing field.
         field: &'static str,
     },
-    /// A required field is empty.
+    /// A required string field is empty or whitespace-only.
     EmptyField {
-        /// Field name.
+        /// Name of the empty field.
         field: &'static str,
     },
-    /// A required field contains a NUL byte.
+    /// A string field contains a NUL byte.
     ContainsNul {
-        /// Field name.
+        /// Name of the field containing NUL.
         field: &'static str,
     },
-    /// An identity field contains leading or trailing whitespace.
+    /// An identifier field has leading or trailing whitespace.
     NonCanonicalField {
-        /// Field name.
+        /// Name of the padded field.
         field: &'static str,
     },
-    /// A digest is not lowercase SHA-256.
+    /// A SHA-256 digest field is not a 64-character lowercase hex string.
     InvalidDigest {
-        /// Field name.
+        /// Name of the digest field.
         field: &'static str,
     },
-    /// The schema version is unsupported.
+    /// The JSON uses a `schema_version` other than
+    /// [`RUNTIME_LICENSE_MANIFEST_SCHEMA_VERSION`].
     UnsupportedSchemaVersion {
-        /// Supported schema version.
+        /// Schema version expected by this crate.
         expected: u32,
-        /// Version found in the manifest.
+        /// Schema version found in the manifest.
         found: u32,
     },
-    /// The manifest declares no artifacts.
+    /// The manifest lists zero artifacts.
     EmptyArtifacts,
-    /// An artifact identifier is not canonical.
+    /// An artifact name contains characters outside lowercase ASCII letters,
+    /// digits, `+`, `-`, `.`, and `_`.
     InvalidArtifact {
-        /// Rejected identifier.
+        /// The rejected artifact name.
         artifact: String,
     },
-    /// A provider executable target is not an exact canonical triple.
+    /// The builder executable's target triple is invalid.
     InvalidTargetTriple {
-        /// Rejected target triple.
+        /// The rejected target triple.
         triple: String,
     },
-    /// Two entries declare the same artifact.
+    /// Two entries share the same artifact name.
     DuplicateArtifact {
-        /// Duplicated artifact identifier.
+        /// Duplicated artifact name.
         artifact: String,
     },
-    /// Serialized entries are not in canonical order.
+    /// Serialized artifact entries are not sorted alphabetically.
     ArtifactsNotSorted {
-        /// Earlier identifier.
+        /// Artifact name that appeared first.
         previous: String,
-        /// Later identifier.
+        /// Out-of-order artifact name that appeared after it.
         current: String,
     },
-    /// Two artifacts declare the same notice file.
+    /// Two entries point to the same notice file path.
     DuplicateNotice {
-        /// Duplicated notice reference.
+        /// Duplicated notice file path.
         notice: String,
     },
-    /// A notice reference is unsafe.
+    /// A notice file path is unsafe or non-canonical.
     InvalidNotice(ArtifactReferenceError),
 }
 
@@ -888,13 +961,14 @@ impl From<ArtifactReferenceError> for LicenseManifestError {
     }
 }
 
-/// Construction failure for a profile-bound runtime-license manifest.
+/// Error returned by [`RuntimeLicenseManifest::new`].
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum LicenseManifestCreateError {
-    /// The canonical runtime-profile JSON could not be produced.
+    /// The supplied [`RuntimeProfileMetadata`] failed validation or JSON
+    /// serialization.
     RuntimeProfile(RuntimeProfileJsonError),
-    /// The provider or license declarations violate the manifest contract.
+    /// The provider pin or artifact entries failed validation.
     Manifest(LicenseManifestError),
 }
 
@@ -916,17 +990,19 @@ impl Error for LicenseManifestCreateError {
     }
 }
 
-/// Mismatch between a runtime-license manifest and runtime profile.
+/// Error returned by [`RuntimeLicenseManifest::validate_runtime_profile`].
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum LicenseManifestProfileError {
-    /// The canonical runtime-profile JSON could not be produced.
+    /// The supplied [`RuntimeProfileMetadata`] failed validation or JSON
+    /// serialization.
     RuntimeProfile(RuntimeProfileJsonError),
-    /// The runtime profile does not match the manifest's bound digest.
+    /// The runtime profile's JSON digest does not match the digest recorded in
+    /// the license manifest.
     DigestMismatch {
-        /// Digest recorded by the license manifest.
+        /// Digest recorded in the license manifest.
         expected: String,
-        /// Digest calculated from the supplied runtime profile.
+        /// Digest computed from the supplied runtime profile.
         found: String,
     },
 }
@@ -952,13 +1028,14 @@ impl Error for LicenseManifestProfileError {
     }
 }
 
-/// Serialization or validation failure for a runtime-license manifest.
+/// Error returned by [`RuntimeLicenseManifest::to_json`] and
+/// [`RuntimeLicenseManifest::from_json`].
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum LicenseManifestJsonError {
-    /// JSON could not be encoded or decoded.
+    /// JSON syntax, type, or unknown-field error from `serde_json`.
     Json(serde_json::Error),
-    /// Decoded data violates the manifest contract.
+    /// JSON parsed, but the manifest failed validation.
     Invalid(LicenseManifestError),
 }
 
@@ -986,67 +1063,70 @@ impl From<LicenseManifestError> for LicenseManifestJsonError {
     }
 }
 
-/// Filesystem mismatch between a license manifest and its notice directory.
+/// Error returned by [`RuntimeLicenseManifest::validate_bundle`].
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum LicenseBundleError {
-    /// The manifest itself is invalid.
+    /// The manifest itself failed validation.
     Manifest(LicenseManifestError),
-    /// The manifest is not bound to the supplied runtime profile.
+    /// The manifest does not match the supplied [`RuntimeProfileMetadata`].
     RuntimeProfile(LicenseManifestProfileError),
-    /// The notice root is missing, a symlink, or not a directory.
+    /// The notices root directory is missing, contains `..`, traverses a
+    /// symlink or reparse point, or is not a directory.
     UnsafeRoot {
-        /// Rejected root path.
+        /// The rejected notices root path.
         path: PathBuf,
-        /// Filesystem failure when the root could not be opened.
+        /// Underlying OS error when opening a path component failed.
         source: Option<std::io::Error>,
     },
-    /// A directory could not be enumerated.
+    /// A directory inside the notices tree could not be read.
     ReadDirectory {
-        /// Directory relative to the notice root when available.
+        /// Directory path (relative to the notices root when walking inside it).
         path: PathBuf,
-        /// Filesystem failure.
+        /// Underlying OS error.
         source: std::io::Error,
     },
-    /// A declared notice is absent.
+    /// A notice file listed in the manifest is missing from disk.
     MissingNotice {
         /// Missing bundle-relative notice path.
         path: PathBuf,
     },
-    /// A stale or undeclared notice exists.
+    /// A file exists in the notices directory that is not listed in the
+    /// manifest.
     ExtraNotice {
-        /// Extra bundle-relative notice path.
+        /// Unexpected bundle-relative notice path.
         path: PathBuf,
     },
-    /// A notice is a symlink or a non-regular filesystem object.
+    /// A notice entry on disk is a symlink or non-regular file (such as a FIFO
+    /// or device node).
     UnsafeNotice {
         /// Rejected bundle-relative notice path.
         path: PathBuf,
     },
-    /// A notice could not be read.
+    /// A notice file could not be opened or read.
     ReadNotice {
         /// Bundle-relative notice path.
         path: PathBuf,
-        /// Filesystem failure.
+        /// Underlying OS error.
         source: std::io::Error,
     },
-    /// A notice is empty.
+    /// A notice file exists on disk but is 0 bytes long.
     EmptyNotice {
         /// Bundle-relative notice path.
         path: PathBuf,
     },
-    /// A notice exceeds the representable byte count.
+    /// A notice file's byte count overflowed `u64`.
     NoticeTooLarge {
         /// Bundle-relative notice path.
         path: PathBuf,
     },
-    /// A notice does not match its declared digest.
+    /// A notice file's SHA-256 digest does not match its manifest entry.
     DigestMismatch {
         /// Bundle-relative notice path.
         path: PathBuf,
-        /// Declared digest.
+        /// SHA-256 hex digest declared in the manifest.
         expected: String,
-        /// Observed digest.
+        /// SHA-256 hex digest read from disk.
         found: String,
     },
 }

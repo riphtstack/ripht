@@ -1,10 +1,42 @@
+//! Importing a `static-php-cli` `craft.yml` file into a [`RuntimeRecipe`].
+//!
+//! When building PHP with your own extensions (`ripht build craft.yml --spc
+//! /path/to/static-php-cli --use`), Ripht parses `craft.yml`, checks that the
+//! PHP version meets its branch's security floor, rejects unsupported SAPIs
+//! (such as `fpm`) or thread-safe builds, and automatically adds whichever of
+//! `cli` and `embed` the craft file left out.
+
 use ripht_runtime_manifest::{ExtensionInputs, ExtensionResolutionError, RuntimeTargetTriple};
 use serde::Deserialize;
 use thiserror::Error;
 
 use crate::{BuildSapi, PackageSourcePolicy, RuntimeRecipe, RuntimeRecipeError};
 
-/// Imports the StaticPHP settings that a Ripht build can reproduce.
+/// Parses a `static-php-cli` `craft.yml` file into a validated [`RuntimeRecipe`].
+///
+/// Ripht always needs both the `cli` and `embed` SAPIs, so any missing one is
+/// added automatically and reported in [`ImportedCraft::added_sapis`]. Unknown
+/// YAML keys, unsupported SAPIs (such as `fpm` or `micro`), or disabled
+/// `clean-build` / `craft-options.doctor` / `craft-options.download` settings
+/// are rejected.
+///
+/// # Example
+///
+/// ```rust
+/// use ripht_build::{BuildSapi, import_static_php_cli_craft};
+/// use ripht_runtime_manifest::RuntimeTargetTriple;
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let craft_yml = "php-version: 8.5.14\nextensions: mbstring, curl\nsapi: [embed]\n";
+/// let target = RuntimeTargetTriple::new("aarch64-apple-darwin")?;
+/// let imported = import_static_php_cli_craft(craft_yml, target)?;
+///
+/// assert_eq!(imported.recipe.php_version(), "8.5.14");
+/// assert_eq!(imported.added_sapis, vec![BuildSapi::Cli]);
+/// assert_eq!(imported.recipe.sapis(), [BuildSapi::Cli, BuildSapi::Embed]);
+/// # Ok(())
+/// # }
+/// ```
 pub fn import_static_php_cli_craft(
     input: &str,
     target: RuntimeTargetTriple,
@@ -63,37 +95,39 @@ pub fn import_static_php_cli_craft(
     })
 }
 
-/// The canonical build recipe and the SAPIs that Ripht added.
+/// Result of importing a `static-php-cli` `craft.yml` file.
 #[derive(Debug)]
 pub struct ImportedCraft {
-    /// Recipe for the build and its static linker inputs.
+    /// Validated recipe ready to drive a static PHP build.
     pub recipe: RuntimeRecipe,
-    /// Required SAPIs omitted by the craft file.
+    /// Required SAPIs (`cli` and/or `embed`) that the `craft.yml` omitted and
+    /// Ripht added automatically.
     pub added_sapis: Vec<BuildSapi>,
 }
 
-/// A craft file does not describe a reproducible Ripht build.
+/// Errors returned when a `craft.yml` file cannot be imported as a Ripht build.
 #[derive(Debug, Error)]
 pub enum CraftImportError {
-    /// The YAML is invalid or contains a field Ripht does not support.
+    /// The YAML could not be parsed or contains a field Ripht does not support
+    /// (for example `enable-zts` or `extra-env`).
     #[error(transparent)]
     Yaml(#[from] serde_saphyr::Error),
-    /// An extension name is invalid.
+    /// An extension name in the craft file is invalid.
     #[error(transparent)]
     Extensions(#[from] ExtensionResolutionError),
-    /// The recipe does not meet Ripht's PHP build requirements.
+    /// The resulting recipe failed validation (for example, an unpatched PHP release).
     #[error(transparent)]
     Recipe(#[from] RuntimeRecipeError),
-    /// The requested SAPI cannot be built for Ripht.
+    /// The craft file requested a SAPI other than `cli` or `embed`.
     #[error("Ripht only builds cli and embed. Remove '{name}' from sapi.")]
     UnsupportedSapi {
-        /// SAPI requested in the craft file.
+        /// Unsupported SAPI name from the craft file.
         name: String,
     },
-    /// A setting conflicts with the way Ripht builds PHP.
+    /// A craft setting was disabled that Ripht requires to be enabled.
     #[error("Set {field} to true or remove it.")]
     UnsupportedSetting {
-        /// Path to the option in the craft file.
+        /// YAML field path in the craft file.
         field: &'static str,
     },
 }

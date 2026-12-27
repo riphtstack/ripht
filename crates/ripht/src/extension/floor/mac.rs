@@ -1,27 +1,20 @@
-//! Operation fingerprint: a per-message MAC over a PHP-canonicalized wire body —
-//! "OUR runtime minted this exact wire, unmodified." Rust holds ONLY the secret and
-//! the MAC primitive; it never sees the wire's structure.
+//! Process-local HMAC-SHA256 message fingerprinting behind
+//! `ripht_fingerprint_mint` and `ripht_fingerprint_verify`.
 //!
-//! Three properties make this security-critical, and each is enforced here:
+//! PHP canonicalizes the message bytes; Rust holds only the secret key and the
+//! MAC primitive. Two messages get different MAC input only because PHP encodes
+//! them that way (one typed `json_encode` over the recursively key-sorted body);
+//! this module MACs the exact bytes it is handed:
 //!
-//! - **Keyed, length-extension-immune** — the MAC is HMAC-SHA256. A bare
-//!   `hash(secret . body)` is forbidden (an attacker appends bytes and extends the
-//!   digest without the secret); HMAC's nested construction is immune.
-//! - **Constant-time verify** — [`verify`] recomputes the tag and compares through
-//!   the `hmac` crate's [`Mac::verify_slice`], which is constant-time (via `subtle`).
-//!   No `==` on the hex, which would leak a byte-by-byte early exit.
-//! - **Fail-closed, no default secret** — the secret lives only in process memory,
-//!   installed once by the host ([`install`]). Until one is installed, both mint and
-//!   verify refuse (`secret_unavailable`). There is no hardcoded/default-secret
-//!   fallback anywhere in this module, and the secret is never read from, or written
-//!   to, the process environment.
-//!
-//! The secret is either [`FingerprintSecret::ephemeral`] (32 random bytes minted at
-//! boot, the default) or, on Unix, `FingerprintSecret::from_key_file` (a private
-//! key file).
-//!
-//! Injectivity of the MAC input is PHP's job (a single typed `json_encode` over the
-//! recursively key-sorted body); this module MACs the exact bytes it is handed.
+//! - **HMAC-SHA256** (immune to length-extension attacks).
+//! - **Constant-time verification** via `hmac::Mac::verify_slice` inside
+//!   [`verify_with`].
+//! - **Fail-closed with no default key:** until the host installs a
+//!   [`FingerprintSecret`] via
+//!   [`EngineProcess::fingerprint_secret`](super::EngineProcess::fingerprint_secret),
+//!   both minting and verification refuse with `secret_unavailable`. Keys live
+//!   only in process memory (and cross to forked PHP children over their
+//!   private socket preamble, never via environment variables).
 
 use std::fmt;
 #[cfg(unix)]
@@ -60,10 +53,11 @@ pub(crate) struct FingerprintState {
     installed: OnceLock<FingerprintSecret>,
 }
 
-/// The key the operation-fingerprint natives MAC with.
+/// Secret key used by `ripht_fingerprint_mint` and `ripht_fingerprint_verify`.
 ///
-/// The bytes never leave process memory except to a fork child over its private
-/// channel, and `Debug` never prints them.
+/// Key bytes stay in process memory (and are transferred to forked PHP children
+/// only over their private socket preamble). Its [`Debug`](fmt::Debug) output
+/// prints only the key length, never the bytes.
 pub struct FingerprintSecret {
     bytes: Vec<u8>,
 }
@@ -78,12 +72,11 @@ impl fmt::Debug for FingerprintSecret {
 }
 
 impl FingerprintSecret {
-    /// Mints a fresh secret of 32 random bytes from the operating system.
+    /// Generates a fresh 32-byte secret from the operating system CSPRNG.
     ///
     /// # Errors
     ///
-    /// Returns [`SecretError::Random`] when the operating system's random source
-    /// fails.
+    /// Returns [`SecretError::Random`] if the OS random source fails.
     pub fn ephemeral() -> Result<Self, SecretError> {
         let mut bytes = vec![0_u8; EPHEMERAL_LENGTH];
 
@@ -92,20 +85,19 @@ impl FingerprintSecret {
         Ok(Self { bytes })
     }
 
-    /// Reads a secret from a private key file, or `Ok(None)` when `path` does not
-    /// exist.
+    /// Loads a secret from a private key file on Unix, returning `Ok(None)` if
+    /// `path` does not exist.
     ///
-    /// The file is checked through the descriptor that is read, so a replacement
-    /// between check and read cannot slip past.
+    /// File type and permission checks run against the open file descriptor to
+    /// avoid TOCTOU races.
     ///
     /// # Errors
     ///
-    /// Returns [`SecretError::NotRegularFile`] when `path` is not a regular file,
-    /// [`SecretError::Permissive`] when its group or other permission bits are set,
-    /// [`SecretError::Length`] when it holds fewer than 16 or more than 1024 bytes,
-    /// and [`SecretError::Read`] when it cannot be opened or read.
-    ///
-    /// Unix only: the Windows key-file check (ACLs) comes later.
+    /// Returns [`SecretError::NotRegularFile`] if `path` is not a regular file,
+    /// [`SecretError::Permissive`] if group or world permission bits are set
+    /// (must be `0600` or stricter), [`SecretError::Length`] if the file is
+    /// shorter than 16 bytes or longer than 1,024 bytes, or [`SecretError::Read`]
+    /// on I/O errors.
     #[cfg(unix)]
     pub fn from_key_file(path: &Path) -> Result<Option<Self>, SecretError> {
         let file = match File::open(path) {
@@ -156,27 +148,27 @@ impl FingerprintSecret {
     }
 }
 
-/// Why a fingerprint secret could not be made or installed.
+/// Error returned when creating or installing a [`FingerprintSecret`].
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum SecretError {
-    /// The operating system's random source failed.
+    /// The operating system random source failed.
     Random(getrandom::Error),
-    /// The key file could not be opened or read.
+    /// Opening or reading the key file failed.
     Read(io::Error),
-    /// The key file is not a regular file.
+    /// The key path is not a regular file.
     NotRegularFile,
-    /// The key file is readable, writable, or executable by group or others.
+    /// The key file grants group or world access (must be `0600` or stricter).
     Permissive {
-        /// The file's permission bits.
+        /// The file's Unix permission bits.
         mode: u32,
     },
-    /// The key file holds fewer than 16 or more than 1024 bytes.
+    /// The key file size is outside the 16–1,024 byte bounds.
     Length {
-        /// The bytes read, capped one past the maximum.
+        /// Number of bytes read (capped at `1025`).
         len: usize,
     },
-    /// A secret is already installed in this process.
+    /// A fingerprint secret was already installed in this process.
     AlreadyInstalled,
 }
 
@@ -245,35 +237,34 @@ fn install_into(
     slot.set(secret).map_err(|_| SecretError::AlreadyInstalled)
 }
 
-/// The outcome of a verify. Kept distinct from a bare bool so the boundary can map a
-/// missing secret and a bad MAC to different refusal reasons.
+/// Result of verifying an HMAC-SHA256 fingerprint tag.
 #[derive(Debug, PartialEq, Eq)]
 pub enum VerifyOutcome {
-    /// The fingerprint matches a fresh MAC of the body under the installed secret.
+    /// The tag matches the computed HMAC-SHA256 of `body`.
     Valid,
-    /// The fingerprint does not match, is malformed, or is the wrong length.
+    /// The tag does not match, is not valid hex, or has the wrong length.
     Invalid,
-    /// No secret is installed — mint and verify both refuse (fail-closed).
+    /// No secret key is installed (fail-closed).
     SecretUnavailable,
 }
 
-/// HMAC-SHA256(secret, body) as lowercase hex. `new_from_slice` is infallible for
-/// HMAC (any key length is accepted); the `expect` documents that and never fires.
+/// Computes `HMAC-SHA256(secret, body)` as a lowercase hex string.
 fn tag_hex(secret: &[u8], body: &[u8]) -> String {
     let mut mac = HmacSha256::new_from_slice(secret).expect("HMAC accepts a key of any length");
     mac.update(body);
     hex::encode(mac.finalize().into_bytes())
 }
 
-/// Mint a fingerprint for `body` under an explicit secret. `None` secret → `None`
-/// (fail-closed). Pure over its inputs, so mint's fail-closed rule is unit-testable.
+/// Mints a lowercase hex HMAC-SHA256 tag for `body` using `secret`, returning
+/// `None` if no secret is present.
 pub fn mint_with(secret: Option<&[u8]>, body: &[u8]) -> Option<String> {
     secret.map(|secret| tag_hex(secret, body))
 }
 
-/// Verify `fp` against a fresh MAC of `body` under an explicit secret, constant-time.
-/// `None` secret → [`VerifyOutcome::SecretUnavailable`] (fail-closed). A non-hex or
-/// wrong-length `fp` is [`VerifyOutcome::Invalid`].
+/// Verifies `fp` against `HMAC-SHA256(secret, body)` in constant time.
+///
+/// Returns [`VerifyOutcome::SecretUnavailable`] when `secret` is `None`, and
+/// [`VerifyOutcome::Invalid`] when `fp` is not valid hex or does not match.
 pub fn verify_with(secret: Option<&[u8]>, body: &[u8], fp: &str) -> VerifyOutcome {
     let Some(secret) = secret else {
         return VerifyOutcome::SecretUnavailable;

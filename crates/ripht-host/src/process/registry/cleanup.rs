@@ -1,3 +1,7 @@
+//! Bounded process-group retirement used by [`super::OwnedProcessRegistry`] to
+//! verify that every member of a child's Unix process group exits before the
+//! session leader is reaped.
+
 use std::collections::HashSet;
 use std::io;
 use std::time::{Duration, Instant};

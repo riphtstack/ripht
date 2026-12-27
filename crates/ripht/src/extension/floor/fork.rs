@@ -1,39 +1,27 @@
-//! Rust-owned forking: what `ripht_process_run` spawns and how the spawned child
-//! boots.
+//! Rust-managed PHP child spawning (`ripht_process_run`) and child bootstrap.
 //!
 //! ```text
 //! parent  ripht_process_run
-//!         -> pair; preamble written to the parent end
-//!         -> spawn current_exe   stdin null, RIPHT_FORK_CHILD=1, _FD=<n>
-//!         -> (handle, pid)       PHP writes its init frame after the preamble
-//! child   EngineProcess::enter sees RIPHT_FORK_CHILD=1
-//!         -> strip child markers from environ
-//!         -> check the socket, read exactly the preamble (bounded wait)
-//!         -> fill its floor's tables + secret, start the engine, adopt the socket
-//!         -> require ini_get('auto_prepend_file') when it is non-empty
-//!         -> load the autoloader and optional bootstrap
-//!         -> signal readiness for a spare, then call the child entry
+//!         -> create socket pair; write binary preamble to parent end
+//!         -> spawn current_exe with stdin=null, RIPHT_FORK_CHILD=1, RIPHT_FORK_CHILD_FD=<fd>
+//!         -> return (handle, pid) to PHP
+//! child   EngineProcess::enter / worker dispatch sees RIPHT_FORK_CHILD=1
+//!         -> strip fork markers from environment
+//!         -> validate inherited socket & read exact preamble (5 s timeout)
+//!         -> install floor tables, HMAC secret, and inherited PHP INI; start PHP
+//!         -> require auto_prepend_file (if set), autoloader, and optional bootstrap
+//!         -> signal spare readiness (if prespawned), then run child entry and exit
 //! ```
 //!
-//! The pair is an AF_UNIX socketpair on Unix and a verified loopback TCP
-//! connection on Windows. `_FD` names the descriptor on Unix and the `SOCKET`
-//! value on Windows. The child inherits its standard streams and that one socket
-//! and nothing else: on macOS through `posix_spawn` with
-//! `POSIX_SPAWN_CLOEXEC_DEFAULT`, on Linux by marking every other descriptor
-//! `CLOEXEC` before the `execve`, and on Windows through `CreateProcessW` with a
-//! `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` (`fork/unix.rs`, `fork/windows.rs`).
+//! The channel is an `AF_UNIX` socketpair on Unix and a peer-verified loopback
+//! TCP socket on Windows. Children inherit only stdin (`null`), stdout, stderr,
+//! and their single control socket (`fork/unix.rs`, `fork/windows.rs`).
 //!
-//! The preamble carries what the child's Rust needs before any PHP runs: the
-//! autoload file the host chose, the fingerprint key, and the INI the host started
-//! its own engine with. None of it ever enters the environment or argv, so none of
-//! it shows in `ps`, `/proc/<pid>/environ`, or `getenv()`. It is one frame,
-//! `[u32-BE body_len]` then a body of `b"RPF"`, a version byte,
-//! length-prefixed autoload, bootstrap, entry and secret (an empty secret when none is
-//! installed), and the INI section (see [`InheritedIni`]). The child reads exactly
-//! that frame and not a byte more, so the PHP init frame that follows it on the same
-//! stream is left for PHP. A missing, truncated, over-long, or unrecognized preamble
-//! ends the child with [`BOOT_REFUSED`] before the engine starts and without writing
-//! to stdout.
+//! The binary preamble (`[u32-BE len]["RPF"][version=4][autoload][bootstrap][entry][secret][InheritedIni]`)
+//! transfers boot paths, HMAC secret, and startup INI settings without exposing
+//! them in `argv` or environment variables. Children read the exact preamble
+//! bytes so any subsequent PHP task frame stays intact on the socket. Invalid
+//! preambles exit with [`BOOT_REFUSED`] (`98`) before PHP starts.
 
 use std::env;
 use std::fmt;

@@ -1,4 +1,5 @@
-//! Descriptors a child reaches through `/proc/self/fd/<n>`.
+//! Keeping open file descriptors alive across `exec` on Linux so child
+//! processes can open verified files through `/proc/self/fd/<n>`.
 
 use std::fs::File;
 use std::io;

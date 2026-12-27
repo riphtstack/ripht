@@ -1,50 +1,26 @@
-//! Named offload jobs: what `ripht_offload_call(job, input)` does.
+//! Worker-local thread pool behind `ripht_offload_call(job, input)`.
 //!
 //! ```text
 //! ripht_offload_call(job, input)
-//! -> look the job up in the pool's job table     unknown_job
-//! -> Reactor::open · offload_pair               PHP holds the read end's handle
-//! -> copy the input · queue the task            offload_queue: …
-//! pool worker
-//! -> caller already closed? skip the task
+//! -> look up job in table                (or return unknown_job)
+//! -> open socketpair in Reactor          (PHP gets the pollable read handle)
+//! -> copy input bytes & enqueue task     (or return offload_queue: ...)
+//! pool worker thread
+//! -> skip task if PHP already closed its end (sys::peer_closed)
 //! -> catch_unwind(job(&input))
-//! -> write one reply · drop the reply end       PHP reads the reply to EOF
+//! -> write status-prefixed reply & close (PHP reads to EOF)
 //! ```
 //!
-//! The reply is one status byte and its body:
+//! Reply wire format:
+//! - `[0x00][reply bytes]` — job returned `Ok(bytes)`
+//! - `[0x01][utf-8 error]` — job returned `Err(message)`
+//! - `[0x02]` — job panicked (worker thread stays alive)
 //!
-//! ```text
-//! [0x00][reply bytes]      the job returned Ok
-//! [0x01][utf-8 message]    the job returned Err
-//! [0x02]                   the job panicked
-//! ```
-//!
-//! The job table is the one the extensions registered through
-//! [`OffloadRegistry`](crate::extension::offload::OffloadRegistry) while their set
-//! was built; until the engine entry fills it ([`OffloadPool::fill`]) every call is
-//! refused `unknown_job`. The input is copied before the native returns, so no PHP
-//! string outlives the call.
-//!
-//! Jobs run on a fixed pool of [`workers`] threads, started by the first call and
-//! fed from one FIFO queue; the pool threads share its receiver behind one `Mutex`
-//! and end once the [`OffloadPool`] that feeds them drops. Pool threads
-//! never enter the PHP engine, so the occupancy model is untouched. A panicking job
-//! is contained by `catch_unwind` on its pool thread, which keeps serving; the
-//! process panic hook still reports it. That containment holds under
-//! `panic = "unwind"`; a binary built with `panic = "abort"` loses it.
-//!
-//! A caller that stops waiting — a cancelled park, or a serve worker's per-request
-//! reset — closes its end. A write to the closed end fails with `EPIPE` and is
-//! ignored, which is how a cancelled caller's result is discarded; `SO_NOSIGPIPE`
-//! on macOS (set by [`Reactor::offload_pair`]) and `MSG_NOSIGNAL` on Linux keep that
-//! write from raising `SIGPIPE`. As an optimization a worker also skips a queued
-//! task whose caller already closed ([`sys::peer_closed`]). On Unix it asks `poll`
-//! for `POLLIN` and reads `POLLHUP`: on macOS an AF_UNIX stream socket whose peer
-//! closed reports `POLLHUP` only when some event is requested — with `events = 0`
-//! `poll` reports nothing at all (measured). On Windows it asks `WSAPoll` the same
-//! question and confirms a bare readable with a one-byte peek. Windows raises no
-//! signal on a write to a closed peer, and a caller that closed with the reply
-//! unread resets the connection, so that write fails and is ignored the same way.
+//! Pool threads (`available_parallelism`, minimum 1) start lazily on the first
+//! call, never enter the PHP engine, block asynchronous signals on Unix, and
+//! exit when [`OffloadPool`] drops. Writes to a closed caller socket suppress
+//! `SIGPIPE` (`SO_NOSIGPIPE` on macOS, `MSG_NOSIGNAL` on Linux) and silently
+//! discard the unneeded result.
 
 use std::collections::BTreeMap;
 use std::io;

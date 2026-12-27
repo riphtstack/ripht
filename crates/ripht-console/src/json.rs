@@ -1,5 +1,3 @@
-//! The machine-readable projection.
-//!
 //! A command writes the body; the schema name and version are stamped here so
 //! no command can forget them and none can disagree about where they go.
 
@@ -9,9 +7,38 @@ use crate::Project;
 
 /// The document a `--json` run emits.
 ///
-/// `schema` and `schema_version` are added rather than merged over: a body that
-/// already carries those keys would silently win, and a consumer would be
-/// reading a version nobody registered.
+/// `schema` and `schema_version` are stamped from [`Project::schema`] and cannot
+/// be overwritten by keys in [`Project::json`], so a consumer always reads the
+/// registered schema identity. If [`Project::json`] returns a non-object value
+/// (such as an array), it is wrapped under `"data"`.
+///
+/// # Examples
+///
+/// ```rust
+/// use ripht_console::Project;
+/// use ripht_console::json;
+/// use ripht_console::report::{Detail, Report};
+/// use ripht_console::schema::Schema;
+///
+/// struct VersionInfo(&'static str);
+///
+/// impl Project for VersionInfo {
+///     fn schema(&self) -> Schema {
+///         Schema::new("mytool.version", 1)
+///     }
+///     fn human(&self, _detail: Detail) -> Report {
+///         Report::new()
+///     }
+///     fn json(&self) -> serde_json::Value {
+///         serde_json::json!({ "version": self.0 })
+///     }
+/// }
+///
+/// let doc = json::document(&VersionInfo("1.2.3"));
+/// assert_eq!(doc["schema"], "mytool.version");
+/// assert_eq!(doc["schema_version"], 1);
+/// assert_eq!(doc["version"], "1.2.3");
+/// ```
 pub fn document(report: &dyn Project) -> Value {
     let schema = report.schema();
     let mut document = Map::new();

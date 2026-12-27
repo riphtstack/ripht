@@ -1,3 +1,19 @@
+//! Static PHP installation prefix and schema-6 link-plan validation.
+//!
+//! When Cargo builds a Ripht binary, it statically links PHP's `embed` SAPI
+//! (`lib/libphp.a` on macOS and Linux, or `lib/php8embed.lib` on Windows MSVC)
+//! along with PHP's static dependency archives and required C headers. This
+//! module defines and validates that layout:
+//!
+//! - Prefix discovery and selection ([`prefix_candidates`],
+//!   [`select_php_prefix`], [`validate_runtime_prefix`])
+//! - Schema-6 `lib/ripht-link-plan.json` parsing, SHA-256 verification, and
+//!   Cargo directive expansion ([`inspect_link_plan`], [`cargo_plan`],
+//!   [`link_plan_schema`], [`derive_link_plan`])
+//! - Platform-specific compiler defines and linker directive translation
+//!   ([`sapi_shim_defines`], [`propagating_directive_for_target`],
+//!   [`windows_crt_static_required`])
+
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
@@ -11,31 +27,33 @@ use crate::php_release::{
 };
 use sha2::{Digest, Sha256};
 
-/// Environment variable selecting the static PHP installation prefix.
+/// Environment variable pointing directly at a static PHP installation prefix
+/// (`RIPHT_PHP_SAPI_PREFIX`). Takes precedence over managed builds and version
+/// selectors.
 pub const PHP_PREFIX_ENV: &str = "RIPHT_PHP_SAPI_PREFIX";
-/// Environment variable selecting a PHP version's prefix when
-/// [`PHP_PREFIX_ENV`] is unset.
+/// Environment variable selecting a PHP branch prefix (`"8.4"`, `"8.5"`, or
+/// `"8.6"`) when [`PHP_PREFIX_ENV`] is unset (`RIPHT_PHP_VERSION`).
 pub const PHP_VERSION_ENV: &str = "RIPHT_PHP_VERSION";
-/// The values [`PHP_VERSION_ENV`] accepts.
+/// Accepted branch values for [`PHP_VERSION_ENV`].
 pub const PHP_VERSION_SELECTORS: [&str; 3] = ["8.4", "8.5", "8.6"];
-/// Environment variable naming who emits the static-PHP link plan: `ripht`
-/// (the default when unset) or `consumer`.
+/// Environment variable controlling which crate emits Cargo linker directives
+/// for static PHP: `"ripht"` (default when unset) or `"consumer"`
+/// (`RIPHT_PHP_SAPI_LINK_OWNER`).
 pub const LINK_OWNER_ENV: &str = "RIPHT_PHP_SAPI_LINK_OWNER";
 
-/// Returns preprocessor definitions required by the SAPI shim on a target OS.
+/// Returns the C preprocessor macros (`NAME` or `NAME=value`) needed to
+/// compile Ripht's PHP SAPI C shim on `target_os`.
 ///
-/// Every entry is a define as the compiler receives it (`NAME` or `NAME=value`).
-/// The same list reaches bindgen as `-D` flags, so the shim and the layout
-/// validation read the headers identically.
+/// The same macro list is passed to both the C compiler and `bindgen` (`-D`
+/// flags) so compiled C code and generated Rust FFI layouts read PHP headers
+/// identically.
 ///
-/// On Windows, php-src passes these as compiler flags rather than defining them
-/// in a header (`win32/build/confutils.js`): `ZEND_WIN32`/`PHP_WIN32`, the
-/// release-build `NDEBUG` and `ZEND_DEBUG=0`, and
-/// `ENABLE_INTSAFE_SIGNED_FUNCTIONS`, which exposes the `<intsafe.h>`
-/// `LongLongAdd`/`LongLongSub` that `zend_operators.h` calls. The `*_EXPORTS`
-/// defines turn `PHPAPI`, `ZEND_API`, `SAPI_API` and `TSRM_API` from
-/// `dllimport` into plain declarations — the prefix is one static
-/// `php8embed.lib`, with no DLL to import from.
+/// On Windows, PHP's build system passes these flags on the compiler command
+/// line rather than in a header: `ZEND_WIN32` / `PHP_WIN32`, release flags
+/// (`NDEBUG`, `ZEND_DEBUG=0`), `ENABLE_INTSAFE_SIGNED_FUNCTIONS` (for
+/// `<intsafe.h>` helpers used by `zend_operators.h`), and the `*_EXPORTS`
+/// macros so `PHPAPI` / `ZEND_API` / `SAPI_API` / `TSRM_API` resolve against
+/// static `php8embed.lib` instead of `dllimport`.
 pub fn sapi_shim_defines(target_os: &str) -> &'static [&'static str] {
     match target_os {
         "linux" => &["_GNU_SOURCE"],
@@ -59,8 +77,8 @@ pub fn sapi_shim_defines(target_os: &str) -> &'static [&'static str] {
     }
 }
 
-/// The static PHP library a prefix must carry for `target_os`, relative to
-/// the prefix.
+/// Returns the prefix-relative path to the static PHP library required on
+/// `target_os` (`"lib/php8embed.lib"` on Windows, `"lib/libphp.a"` on Unix).
 pub fn php_static_library(target_os: &str) -> &'static str {
     match target_os {
         "windows" => WINDOWS_EMBED_LIBRARY,
@@ -70,11 +88,18 @@ pub fn php_static_library(target_os: &str) -> &'static str {
 
 const UNIX_STATIC_LIBRARY: &str = "lib/libphp.a";
 
-/// The static-CRT requirement of the Windows MSVC target.
+/// Checks that the Windows MSVC target enables the static C runtime
+/// (`+crt-static`).
 ///
-/// `target_features` is Cargo's comma-separated `CARGO_CFG_TARGET_FEATURE`.
-/// The prefix is built `/MT`; a dynamic-CRT Rust binary would carry a second C
-/// runtime, and file descriptors PHP opens would be invisible to the other.
+/// `target_features` is Cargo's comma-separated `CARGO_CFG_TARGET_FEATURE`
+/// value. Ripht's Windows PHP prefix is compiled with `/MT`; linking it into a
+/// dynamic-CRT Rust binary creates two separate C runtimes whose file
+/// descriptors cannot be shared across PHP and Rust.
+///
+/// # Errors
+///
+/// Returns an explanatory error message if `crt-static` is missing from
+/// `target_features`.
 pub fn windows_crt_static_required(target_features: &str) -> Result<(), String> {
     if target_features
         .split(',')
@@ -91,11 +116,13 @@ pub fn windows_crt_static_required(target_features: &str) -> Result<(), String> 
             .to_string(),
     )
 }
-/// The link plan Ripht writes and prefers to read.
+/// File name of the staged link plan inside `<prefix>/lib/`
+/// (`"ripht-link-plan.json"`).
 pub const LINK_PLAN: &str = "ripht-link-plan.json";
-/// The link plan schema this Ripht writes and reads.
+/// Link-plan JSON schema version written and accepted by this crate (`6`).
 pub const LINK_PLAN_SCHEMA_VERSION: u32 = 6;
-/// The verified macOS floor of platform link inputs.
+/// Minimum macOS Cargo link directives every validated macOS link plan must
+/// declare exactly once.
 pub const MACOS_REQUIRED_LINK_DIRECTIVES: [&str; 4] = [
     "rustc-link-lib=dylib=c++",
     "rustc-link-lib=framework=CoreFoundation",
@@ -103,7 +130,8 @@ pub const MACOS_REQUIRED_LINK_DIRECTIVES: [&str; 4] = [
     "rustc-link-lib=framework=SystemConfiguration",
 ];
 
-/// The verified Linux floor, including whole-archive PHP linkage.
+/// Minimum Linux Cargo link directives (including whole-archive PHP markers)
+/// every validated Linux link plan must declare exactly once.
 pub const LINUX_REQUIRED_LINK_DIRECTIVES: [&str; 5] = [
     "rustc-link-arg=-Wl,--whole-archive",
     "rustc-link-arg=-Wl,--no-whole-archive",
@@ -112,8 +140,8 @@ pub const LINUX_REQUIRED_LINK_DIRECTIVES: [&str; 5] = [
     "rustc-link-lib=dylib=resolv",
 ];
 
-/// The verified Windows MSVC floor: the system import libraries
-/// `php8embed.lib` references.
+/// Minimum Windows MSVC system import libraries referenced by `php8embed.lib`
+/// that every validated Windows link plan must declare exactly once.
 pub const WINDOWS_REQUIRED_LINK_DIRECTIVES: [&str; 10] = [
     "rustc-link-lib=dylib=kernel32",
     "rustc-link-lib=dylib=user32",
@@ -139,15 +167,15 @@ const WINDOWS_GENERATED_LINK_DIRECTIVES: [&str; 4] = [
     "rustc-link-lib=dylib=userenv",
 ];
 
-/// The static embed SAPI library of a Windows prefix, relative to the prefix.
+/// Prefix-relative path to the static Windows embed SAPI library
+/// (`"lib/php8embed.lib"`).
 pub const WINDOWS_EMBED_LIBRARY: &str = "lib/php8embed.lib";
 
-/// Headers a Windows prefix must ship beyond [`REQUIRED_PHP_HEADERS`].
+/// Additional PHP C headers a Windows prefix must ship beyond
+/// [`REQUIRED_PHP_HEADERS`], relative to `include/php/`.
 ///
-/// The PHP headers themselves include these on `PHP_WIN32`, except
-/// `sapi/cli/cli.h`, which `csrc/ripht_cli.c` includes. An spc install tree
-/// omits some of them, so a prefix missing one is refused here rather than
-/// failing as a C compile error.
+/// Checked up front during prefix validation so a partial Windows header tree
+/// fails with a clear diagnostic instead of a raw C compiler error.
 pub const WINDOWS_REQUIRED_PHP_HEADERS: [&str; 5] = [
     "main/php_version.h",
     "win32/ioutil.h",
@@ -156,19 +184,17 @@ pub const WINDOWS_REQUIRED_PHP_HEADERS: [&str; 5] = [
     "sapi/cli/cli.h",
 ];
 
-/// Configuration headers a Windows prefix may carry, in the order they are read.
+/// Configuration headers a Windows prefix may carry, checked in order.
 ///
-/// php-src's Windows build generates `main/config.w32.h`; static-php-cli's
-/// header install copies it to `main/php_config.h`
-/// (`src/Package/Target/php/windows.php:861-864` at `932096fe`), so that copy is
-/// read first and the generated original is the fallback.
+/// `php-src`'s Windows build generates `main/config.w32.h`, and
+/// `static-php-cli` copies it to `main/php_config.h`, so `main/php_config.h`
+/// is checked first with `main/config.w32.h` as fallback.
 const WINDOWS_CONFIG_HEADERS: [&str; 2] = [PHP_CONFIG_HEADER, "main/config.w32.h"];
-/// Headers a prefix must ship for this crate to build against it.
+/// Core PHP C headers every static prefix must ship under `include/php/` (or
+/// `php/`).
 ///
-/// Exported because consumers validate prefixes too — `ripht-host` checks a
-/// runtime generation before spawning workers against it. One list keeps the
-/// shim's includes and every host's check in agreement, so a host never accepts
-/// a prefix its own SAPI dependency rejects.
+/// Shared between `ripht-php-sapi`'s build script and host prefix validation
+/// so both enforce the exact same header set.
 pub const REQUIRED_PHP_HEADERS: [&str; 6] = [
     "main/SAPI.h",
     "main/php.h",
@@ -182,25 +208,30 @@ pub const REQUIRED_PHP_HEADERS: [&str; 6] = [
 ];
 
 const PHP_CONFIG_HEADER: &str = "main/php_config.h";
-/// The header declaring `PHP_VERSION_ID`, relative to the PHP include directory.
+/// Header declaring `PHP_VERSION` and `PHP_VERSION_ID`, relative to the PHP
+/// include directory (`"main/php_version.h"`).
 pub const PHP_VERSION_HEADER: &str = "main/php_version.h";
-/// The first `PHP_VERSION_ID` carrying the PHP 8.5 layouts.
+/// Minimum `PHP_VERSION_ID` (`80500`) that selects PHP 8.5 SAPI struct layouts.
 pub const PHP_8_5_VERSION_ID: u32 = 80_500;
-/// The first `PHP_VERSION_ID` carrying the PHP 8.6 layouts.
+/// Minimum `PHP_VERSION_ID` (`80600`) that selects PHP 8.6 SAPI struct layouts.
 pub const PHP_8_6_VERSION_ID: u32 = 80_600;
 const PHP_ARCHIVE_MAGIC: &[u8; 8] = b"!<arch>\n";
 const ARCHIVE_HEADER_LEN: u64 = 60;
 const MAX_ARCHIVE_MEMBER_NAME_LEN: usize = 4_096;
 
-/// php-cli's own SAPI object. Some static builds archive it into `libphp.a`,
-/// and the embed shim then must not define its symbols again.
+/// `php-cli`'s own SAPI object. Some static builds archive it into `libphp.a`,
+/// so the embed shim avoids redefining its symbols when present.
 const CLI_SAPI_ARCHIVE_MEMBER: &str = "php_cli.o";
 
-/// Whether `libphp.a` under `prefix` archives php-cli's own SAPI object.
+/// Checks whether `<prefix>/lib/libphp.a` already contains `php_cli.o`.
+///
+/// Build scripts use this to avoid duplicate-symbol linker errors when
+/// compiling the CLI SAPI bridge alongside `libphp.a`.
 ///
 /// # Errors
 ///
-/// Returns why the archive could not be read.
+/// Returns an error description if `lib/libphp.a` cannot be opened or is not a
+/// valid `ar` archive.
 pub fn libphp_archives_cli_sapi(prefix: &Path) -> Result<bool, String> {
     Ok(archive_members(&prefix.join("lib/libphp.a"))?.contains(CLI_SAPI_ARCHIVE_MEMBER))
 }
@@ -219,36 +250,33 @@ struct LinkPlan {
     source_inputs: Option<LinkPlanSourceInputs>,
 }
 
-/// Identity of the PHP source a prefix was built from.
+/// Optional PHP source provenance recorded inside a link plan.
 ///
-/// Every other digest in the plan covers an *output* — the archives, the
-/// directives, the compiler that produced them. None covers the input, so a
-/// prefix built from a different php-src, or from a tree whose patches
-/// silently stopped applying, is indistinguishable from a correct one.
-///
-/// Optional: a plan without it still loads.
+/// Captures the exact PHP release tarball, upstream tarball digest, and
+/// post-patch SHA-256 so a prefix built from a different `php-src` tree or
+/// mismatched patches can be distinguished from the expected build.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct LinkPlanSourceInputs {
-    /// Resolved PHP version, e.g. `8.5.9` — not the requested `8.5`.
+    /// Resolved PHP release version (for example, `"8.5.14"`, not `"8.5"`).
     php_version: String,
-    /// Release tarball the source was extracted from.
+    /// Upstream release tarball filename.
     php_tarball: String,
-    /// Upstream digest of that tarball, as published. SHA-1 today, so this
-    /// is checked for non-emptiness rather than a fixed width.
+    /// Upstream published digest of `php_tarball`.
     php_tarball_hash: String,
-    /// Digest over the source files the build pipeline patches, taken after
-    /// patching. A patch that stops matching changes this value.
+    /// Lowercase SHA-256 digest over the patched PHP source files after
+    /// patching.
     patched_files_sha256: String,
-    /// Digest of the canonical runtime build lock, when the producer records it.
+    /// Optional lowercase SHA-256 digest of the runtime build lock.
     #[serde(default)]
     build_lock_sha256: Option<String>,
-    /// Digest of the provider executable, when the producer records it.
+    /// Optional lowercase SHA-256 digest of the builder executable.
     #[serde(default)]
     staticphp_builder_sha256: Option<String>,
 }
 
-/// Cargo target recorded by a validated link plan.
+/// Cargo target triple components (`os`, `arch`, `env`) recorded in a
+/// [`ValidatedLinkPlan`].
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 pub struct LinkPlanTarget {
     os: String,
@@ -256,21 +284,24 @@ pub struct LinkPlanTarget {
     env: String,
 }
 
-/// One final-prefix archive recorded by a validated link plan.
+/// One static library archive (`lib/*.a` or `lib/*.lib`) and its SHA-256
+/// digest recorded in a [`ValidatedLinkPlan`].
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 pub struct LinkPlanArchive {
     path: String,
     sha256: String,
 }
 
-/// Platform toolchain identity recorded by a validated link plan.
+/// Optional compiler and SDK SHA-256 digests recorded in a
+/// [`ValidatedLinkPlan`].
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 pub struct LinkPlanPlatformInputs {
     compiler_sha256: String,
     sdk_sha256: String,
 }
 
-/// Validated identity and provenance from one static PHP link plan.
+/// Verified metadata and provenance extracted from a schema-6
+/// `ripht-link-plan.json` file.
 #[derive(Debug, Eq, PartialEq)]
 pub struct ValidatedLinkPlan {
     sha256: String,
@@ -398,30 +429,36 @@ impl ValidatedLinkPlan {
     }
 }
 
-/// Resolved linker inputs from a validated static-prefix link plan.
+/// Expanded Cargo linker directives and verified archive paths produced from a
+/// validated link plan.
 #[derive(Debug, Eq, PartialEq)]
 pub struct LinkPlanOutput {
-    /// Linker directives with `{prefix}` expanded to the validated prefix.
+    /// Cargo `rustc-link-*` directives with `{prefix}` expanded to the
+    /// validated prefix path and archive args converted to propagating form.
     pub directives: Vec<String>,
-    /// Archive paths relative to the validated prefix.
+    /// Prefix-relative paths to every verified static archive in `lib/`.
     pub archives: Vec<PathBuf>,
 }
 
-/// Owner responsible for emitting validated static PHP linker directives.
+/// Selects which crate emits static-PHP Cargo linker directives.
+///
+/// Configured via [`LINK_OWNER_ENV`] (`RIPHT_PHP_SAPI_LINK_OWNER`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StaticPhpLinkOwner {
-    /// The SAPI crate emits the directives.
+    /// `ripht-php-sapi` emits the Cargo linker directives (default).
     Ripht,
-    /// The final binary consumer emits the directives.
+    /// The downstream binary crate emits the Cargo linker directives itself.
     Consumer,
 }
 
 impl StaticPhpLinkOwner {
-    /// Resolves link ownership from the value of [`LINK_OWNER_ENV`].
+    /// Parses [`LINK_OWNER_ENV`] (`None` or `Some("ripht")` ->
+    /// [`Self::Ripht`]; `Some("consumer")` -> [`Self::Consumer`]).
     ///
     /// # Errors
     ///
-    /// Returns the reason when the value is neither `ripht` nor `consumer`.
+    /// Returns an error message when `value` is neither `"ripht"` nor
+    /// `"consumer"`.
     pub fn from_env_value(value: Option<&str>) -> Result<Self, String> {
         match value {
             None | Some("ripht") => Ok(Self::Ripht),
@@ -432,7 +469,7 @@ impl StaticPhpLinkOwner {
         }
     }
 
-    /// Returns the stable Cargo metadata value for this owner.
+    /// Returns `"ripht"` or `"consumer"` for Cargo build-script metadata.
     pub const fn metadata_value(self) -> &'static str {
         match self {
             Self::Ripht => "ripht",
@@ -440,7 +477,8 @@ impl StaticPhpLinkOwner {
         }
     }
 
-    /// Returns the directives this owner is responsible for emitting.
+    /// Returns the directives `ripht-php-sapi` should emit for this owner
+    /// (all directives for [`Self::Ripht`], empty slice for [`Self::Consumer`]).
     pub fn directives(self, plan: &LinkPlanOutput) -> &[String] {
         match self {
             Self::Ripht => &plan.directives,
@@ -449,87 +487,98 @@ impl StaticPhpLinkOwner {
     }
 }
 
-/// Failure while selecting an explicit, version-selected, or fallback static
-/// PHP prefix.
+/// Error returned by [`select_php_prefix`] when no valid static PHP prefix can
+/// be selected.
 #[derive(Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum PrefixSelectionError {
-    /// The explicitly selected prefix failed validation.
+    /// The prefix named explicitly (for example, by [`PHP_PREFIX_ENV`]) failed
+    /// validation.
     ExplicitInvalid {
-        /// Prefix selected by the caller.
+        /// Explicit prefix path.
         prefix: PathBuf,
-        /// Validation failure for that prefix.
+        /// Why validation failed.
         cause: PrefixValidationError,
     },
-    /// The prefix a [`PHP_VERSION_ENV`] selector names failed validation.
+    /// The prefix chosen by a [`PHP_VERSION_ENV`] branch selector failed
+    /// validation.
     SelectedInvalid {
-        /// The accepted selector value.
+        /// Accepted branch value (`"8.4"` or `"8.6"`).
         version: &'static str,
-        /// Prefix the selector names.
+        /// Prefix path implied by the selector.
         prefix: PathBuf,
-        /// Validation failure for that prefix.
+        /// Why validation failed.
         cause: PrefixValidationError,
     },
-    /// A fallback prefix could not be verified, so no later fallback stands in
-    /// for it.
+    /// Running `bin/php-config` on a fallback prefix failed to complete, so
+    /// selection stopped rather than silently skipping to another PHP install.
     FallbackUnverified {
-        /// The fallback that could not be verified.
+        /// Fallback prefix whose `php-config` check could not complete.
         prefix: PathBuf,
-        /// Why it could not be verified.
+        /// Underlying validation error.
         cause: PrefixValidationError,
     },
-    /// No fallback prefix satisfied the contract.
+    /// Every fallback prefix failed validation.
     NoUsableFallback {
-        /// Each fallback in lookup order, with why it was refused.
+        /// Each checked fallback prefix paired with why it was rejected.
         rejected: Vec<(PathBuf, PrefixValidationError)>,
     },
-    /// Static PHP linking is unsupported for the target OS.
+    /// Static PHP linking is not supported on this Cargo target OS/environment.
     UnsupportedTarget(String),
 }
 
-/// Failure while validating one static PHP prefix.
+/// Specific reason a single static PHP installation prefix failed validation.
 #[derive(Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum PrefixValidationError {
-    /// `lib/libphp.a` is absent or is not a regular file.
+    /// `lib/libphp.a` is missing, is a symlink, or is not a regular file.
     MissingStaticLibrary,
-    /// `lib/php8embed.lib` is absent or is not a regular file.
+    /// `lib/php8embed.lib` is missing, is a symlink, or is not a regular file.
     MissingWindowsEmbedLibrary,
-    /// The required PHP headers are absent.
+    /// One or more [`REQUIRED_PHP_HEADERS`] are missing under `include/php/`
+    /// (or `php/`).
     MissingHeaders,
-    /// Headers from [`WINDOWS_REQUIRED_PHP_HEADERS`] are absent.
+    /// One or more [`WINDOWS_REQUIRED_PHP_HEADERS`] are missing under
+    /// `include/php/`.
     MissingWindowsHeaders(Vec<&'static str>),
-    /// Neither Windows configuration header is present, so thread safety
-    /// cannot be read.
+    /// Neither `main/php_config.h` nor `main/config.w32.h` is present, so
+    /// non-thread-safe status cannot be verified.
     MissingWindowsConfigHeader,
-    /// The prefix's PHP is unsupported, unpatched, or thread-safe.
+    /// The prefix's PHP version is unreadable, unsupported, below
+    /// [`PHP_SECURITY_FLOOR`], inconsistent with `PHP_VERSION_ID`, or built
+    /// with `ZTS`.
     PhpRelease(PrefixReleaseError),
-    /// A [`PHP_VERSION_ENV`] selector named a prefix holding another branch.
+    /// A [`PHP_VERSION_ENV`] branch selector pointed at a prefix holding a
+    /// different PHP branch.
     BranchMismatch {
-        /// The selected branch.
+        /// Requested PHP branch (`"8.4"` or `"8.6"`).
         selected: &'static str,
-        /// The release the prefix holds.
+        /// Actual PHP release found in the prefix.
         found: PhpRelease,
     },
-    /// No target-supported link-plan source is available.
+    /// No valid link-plan source (`lib/ripht-link-plan.json` or macOS
+    /// `bin/php-config`) is available for the target OS.
     LinkPlanSource(String),
-    /// `php-config` did not start, its output could not be read, or it did not
-    /// finish within the deadline.
+    /// `bin/php-config --libs` failed to start, could not be read, or timed
+    /// out.
     PhpConfigUnavailable(String),
-    /// A plan derived from `php-config` failed schema validation.
+    /// A macOS link plan derived from `bin/php-config --libs` failed
+    /// validation.
     InvalidDerivedLinkPlan(String),
-    /// A staged plan was written under another link plan schema.
+    /// A staged `lib/ripht-link-plan.json` has a `schema_version` other than
+    /// [`LINK_PLAN_SCHEMA_VERSION`].
     UnsupportedLinkPlanSchema {
-        /// Path to the staged plan.
+        /// Path to the staged link-plan file.
         path: PathBuf,
-        /// The schema it was written under.
+        /// Schema version found in the file.
         found: u32,
     },
-    /// A staged plan failed schema validation.
+    /// A staged `lib/ripht-link-plan.json` failed target, digest, archive, or
+    /// directive validation.
     InvalidLinkPlan {
-        /// Path to the invalid staged plan.
+        /// Path to the invalid link-plan file.
         path: PathBuf,
-        /// Exact validation failure.
+        /// Validation error detail.
         detail: String,
     },
 }
@@ -577,29 +626,32 @@ impl std::fmt::Display for PrefixValidationError {
     }
 }
 
-/// One staged plan selected from a prefix.
+/// Path to a staged `lib/ripht-link-plan.json` file discovered inside a PHP
+/// prefix.
 #[derive(Debug, Eq, PartialEq)]
 pub struct StagedLinkPlan {
     path: PathBuf,
 }
 
 impl StagedLinkPlan {
-    /// Returns the canonical staged plan path.
+    /// Returns the path to the staged `lib/ripht-link-plan.json` file.
     pub fn path(&self) -> &Path {
         &self.path
     }
 }
 
-/// Target-qualified source of static PHP linker directives.
+/// How linker directives are obtained for a PHP prefix on the active target OS.
 #[derive(Debug, Eq, PartialEq)]
 pub enum LinkPlanInput {
-    /// Linker inputs derived from the macOS prefix's `php-config`.
+    /// Derived on macOS by querying the prefix's `bin/php-config --libs`.
     Derived,
-    /// Linker inputs read from the canonical staged plan.
+    /// Loaded from a staged `lib/ripht-link-plan.json` file (required on Linux
+    /// and Windows; preferred on macOS when present).
     Staged(StagedLinkPlan),
 }
 
-/// One prefix admitted with the exact linker inputs the build will emit.
+/// Validated PHP installation prefix paired with the exact Cargo linker
+/// directives ready to emit.
 #[derive(Debug, Eq, PartialEq)]
 pub struct PhpPrefix {
     path: PathBuf,
@@ -608,28 +660,30 @@ pub struct PhpPrefix {
 }
 
 impl PhpPrefix {
-    /// The admitted installation prefix.
+    /// Returns the validated PHP installation prefix path.
     pub fn path(&self) -> &Path {
         &self.path
     }
 
-    /// The target-qualified source of the admitted link plan.
+    /// Returns whether the link plan was staged on disk or derived on macOS.
     pub const fn input(&self) -> &LinkPlanInput {
         &self.input
     }
 
-    /// The exact validated linker inputs the build may emit.
+    /// Returns the validated Cargo linker directives and archive paths.
     pub const fn plan(&self) -> &LinkPlanOutput {
         &self.plan
     }
 }
 
-/// Returns whether a docs.rs build requested native discovery bypass.
+/// Returns `true` when `DOCS_RS` is set, allowing docs.rs builds to skip
+/// native PHP discovery.
 pub fn docs_rs_enabled(value: Option<&str>) -> bool {
     value.is_some()
 }
 
-/// Returns static PHP prefix candidates in lookup order.
+/// Returns the default static PHP prefix search paths in priority order:
+/// `~/.ripht/php`, `~/.local/php`, and `/usr/local`.
 pub fn fallback_prefixes(home: &str) -> [PathBuf; 3] {
     [
         PathBuf::from(home).join(".ripht").join("php"),
@@ -638,26 +692,28 @@ pub fn fallback_prefixes(home: &str) -> [PathBuf; 3] {
     ]
 }
 
-/// The prefixes one build may link, and whether any of them may be skipped.
+/// Candidate PHP prefix paths resolved for one Cargo build, along with whether
+/// validation failures may fall through to later paths.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PrefixCandidates {
-    /// The prefix [`PHP_PREFIX_ENV`] names. It is used or the build fails.
+    /// Exact prefix named by [`PHP_PREFIX_ENV`]. Must validate or the build
+    /// fails.
     Explicit(PathBuf),
-    /// The prefix a [`PHP_VERSION_ENV`] selector names. It is used or the
-    /// build fails; no fallback stands in for another PHP version.
+    /// Exact prefix named by [`PHP_VERSION_ENV`] (`8.4` -> `~/.ripht/php84`,
+    /// `8.6` -> `~/.ripht/php86`). Must validate and match that branch.
     Selected {
-        /// The accepted selector value.
+        /// Accepted branch selector (`"8.4"` or `"8.6"`).
         version: &'static str,
-        /// Prefix the selector names.
+        /// Prefix path implied by the selector.
         prefix: PathBuf,
     },
-    /// Prefixes tried in order. One the contract refuses is skipped; one that
-    /// cannot be verified ends the search.
+    /// Fallback prefixes searched in order; unusable prefixes are skipped,
+    /// while an unreadable `php-config` error stops the search.
     Fallbacks(Vec<PathBuf>),
 }
 
 impl PrefixCandidates {
-    /// Every candidate path in lookup order.
+    /// Returns all candidate prefix paths in lookup order.
     pub fn paths(&self) -> &[PathBuf] {
         match self {
             Self::Explicit(prefix) | Self::Selected { prefix, .. } => std::slice::from_ref(prefix),
@@ -666,15 +722,17 @@ impl PrefixCandidates {
     }
 }
 
-/// Failure while reading a [`PHP_VERSION_ENV`] selector.
+/// Error returned by [`prefix_candidates`] when [`PHP_VERSION_ENV`] cannot be
+/// resolved.
 #[derive(Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum PhpVersionSelectionError {
-    /// The selector value is not one of [`PHP_VERSION_SELECTORS`].
+    /// The value of [`PHP_VERSION_ENV`] is not in [`PHP_VERSION_SELECTORS`].
     Unsupported(String),
-    /// The selector names a prefix under `HOME`, and `HOME` is unset.
+    /// The selector maps to `~/.ripht/php84` or `~/.ripht/php86`, but `HOME`
+    /// is not set.
     HomeUnset {
-        /// The accepted selector value.
+        /// The requested PHP branch (`"8.4"` or `"8.6"`).
         version: &'static str,
     },
 }
@@ -699,11 +757,19 @@ impl std::fmt::Display for PhpVersionSelectionError {
 
 impl std::error::Error for PhpVersionSelectionError {}
 
-/// Resolves which prefixes a build may link.
+/// Resolves which static PHP prefix paths a build should consider.
 ///
-/// An explicit prefix wins over any selector. `8.4` names `~/.ripht/php84`
-/// alone and `8.6` names `~/.ripht/php86` alone. `8.5` and an unset selector search [`fallback_prefixes`], or
-/// `/usr/local` alone when `home` is unknown.
+/// An explicit `explicit` path (`RIPHT_PHP_SAPI_PREFIX`) always wins.
+/// Otherwise `version = Some("8.4")` selects `~/.ripht/php84`,
+/// `Some("8.6")` selects `~/.ripht/php86`, and `None` or `Some("8.5")`
+/// searches [`fallback_prefixes`] (or `/usr/local` alone when `home` is
+/// `None`).
+///
+/// # Errors
+///
+/// Returns [`PhpVersionSelectionError::Unsupported`] for an unknown branch
+/// selector, or [`PhpVersionSelectionError::HomeUnset`] when `8.4` or `8.6` is
+/// requested with `home == None`.
 pub fn prefix_candidates(
     home: Option<&str>,
     version: Option<&str>,
@@ -796,17 +862,18 @@ fn validate_php_prefix_result(
     })
 }
 
-/// Derives the link plan for a macOS `prefix` from its `php-config --libs`,
-/// which `query_libs` runs (normally [`query_libs`](crate::query_libs)), and
-/// validates it.
+/// Derives a macOS link plan for `prefix` by running `query_libs` (normally
+/// [`query_libs`](crate::query_libs)) on `bin/php-config --libs`, then runs
+/// the result through the same schema-6 validation as a staged plan.
 ///
 /// # Errors
 ///
-/// [`PrefixValidationError::PhpConfigUnavailable`] when the query does not run
-/// to completion, [`PrefixValidationError::LinkPlanSource`] when its output is
-/// refused or derives no plan, and
-/// [`PrefixValidationError::InvalidDerivedLinkPlan`] when the derived plan
-/// fails the contract.
+/// - [`PrefixValidationError::PhpConfigUnavailable`] — `php-config` failed to
+///   start, could not be read, or timed out.
+/// - [`PrefixValidationError::LinkPlanSource`] — `php-config` returned empty,
+///   non-UTF-8, failed, or unmappable output.
+/// - [`PrefixValidationError::InvalidDerivedLinkPlan`] — the derived plan
+///   failed schema-6 validation.
 pub fn derive_link_plan(
     prefix: &Path,
     target_os: &str,
@@ -876,7 +943,13 @@ fn validate_windows_prefix(prefix: &Path) -> Result<(), PrefixValidationError> {
     Ok(())
 }
 
-/// Selects the only link-plan source supported for `target_os`.
+/// Determines whether `prefix` supplies a staged `lib/ripht-link-plan.json` or
+/// (on macOS only) derives directives from `bin/php-config`.
+///
+/// # Errors
+///
+/// Returns an explanatory error string if `target_os` is unsupported or no
+/// link-plan source exists for `target_os`.
 pub fn link_plan_input(prefix: &Path, target_os: &str) -> Result<LinkPlanInput, String> {
     if !matches!(target_os, "macos" | "linux" | "windows") {
         return Err(format!(
@@ -911,14 +984,20 @@ pub fn link_plan_input(prefix: &Path, target_os: &str) -> Result<LinkPlanInput, 
     ))
 }
 
-/// Validates the explicit or selected prefix, or picks the first usable
-/// fallback.
+/// Validates an explicit or branch-selected prefix, or picks the first valid
+/// prefix from [`PrefixCandidates::Fallbacks`].
 ///
-/// `query_libs` runs a candidate's `bin/php-config --libs` (normally
-/// [`query_libs`](crate::query_libs)); it is called only for a macOS candidate
-/// that stages no plan. A fallback the contract refuses is skipped; one whose
-/// query does not run to completion ends the search, because a later fallback
-/// may hold a different PHP.
+/// `query_libs` runs `bin/php-config --libs` (typically
+/// [`query_libs`](crate::query_libs)) and is invoked only for macOS candidates
+/// without a staged `lib/ripht-link-plan.json`. In fallback mode, prefixes
+/// that fail validation are skipped, while an incomplete `php-config` query
+/// stops the search immediately so a different PHP installation is not silently
+/// substituted.
+///
+/// # Errors
+///
+/// Returns [`PrefixSelectionError`] when the target is unsupported or no
+/// candidate passes validation.
 pub fn select_php_prefix(
     target_os: &str,
     target_arch: &str,
@@ -1125,7 +1204,13 @@ pub fn selected_prefix_message(version: &str, prefix: &Path, target_os: &str) ->
     )
 }
 
-/// Validates and resolves a link plan read from disk.
+/// Validates a staged `lib/ripht-link-plan.json` file on disk and returns its
+/// expanded Cargo linker directives and archive paths.
+///
+/// # Errors
+///
+/// Returns an error description if reading, parsing, schema checking, archive
+/// SHA-256 verification, or directive resolution fails.
 pub fn cargo_plan(
     target_os: &str,
     target_arch: &str,
@@ -1137,14 +1222,17 @@ pub fn cargo_plan(
         .map(ValidatedLinkPlan::into_output)
 }
 
-/// Validates and resolves a link plan already in memory.
+/// Validates a schema-6 link plan already in memory and returns its expanded
+/// Cargo linker directives and archive paths.
 ///
-/// The same validation whatever produced the plan — a file staged by a build
-/// tool, or one Ripht derived from the prefix itself. A generated plan that
-/// skipped any of this would be a second, weaker contract wearing the first
-/// one's name.
+/// Both staged `lib/ripht-link-plan.json` files and macOS plans derived from
+/// `php-config` pass through this validator. `label` names the source in error
+/// messages.
 ///
-/// `label` names the source in error messages.
+/// # Errors
+///
+/// Returns an error description if parsing, schema checking, archive SHA-256
+/// verification, or directive resolution fails.
 pub fn cargo_plan_from_bytes(
     target_os: &str,
     target_arch: &str,
@@ -1157,7 +1245,13 @@ pub fn cargo_plan_from_bytes(
         .map(ValidatedLinkPlan::into_output)
 }
 
-/// Validates and inspects a link plan read from disk.
+/// Reads and validates a schema-6 `lib/ripht-link-plan.json` file from disk,
+/// returning its verified [`ValidatedLinkPlan`] metadata and digests.
+///
+/// # Errors
+///
+/// Returns an error description if reading, parsing, schema checking, archive
+/// SHA-256 verification, or directive resolution fails.
 pub fn inspect_link_plan(
     target_os: &str,
     target_arch: &str,
@@ -1178,13 +1272,18 @@ pub fn inspect_link_plan(
     )
 }
 
-/// Validates and inspects a link plan already in memory.
+/// Validates a schema-6 link plan already in memory and returns its
+/// [`ValidatedLinkPlan`] metadata, digests, and optional PHP source inputs.
 ///
-/// The returned identity contains only plan-owned values: relative archive
-/// paths, target values, digests, and optional PHP source identity. Expanded
-/// machine paths remain private to the linker output.
+/// Verifies `schema_version`, target triple, directive digest, required
+/// platform directives, every archive's SHA-256 on disk under `prefix`, and
+/// directive propagation. Machine-specific expanded prefix paths stay inside
+/// the private linker output rather than the inspected metadata. `label` names
+/// the source in error messages.
 ///
-/// `label` names the source in error messages.
+/// # Errors
+///
+/// Returns an error description if any check fails.
 pub fn inspect_link_plan_from_bytes(
     target_os: &str,
     target_arch: &str,
@@ -1298,23 +1397,24 @@ pub fn inspect_link_plan_from_bytes(
     })
 }
 
-/// How a link plan's schema relates to [`LINK_PLAN_SCHEMA_VERSION`].
+/// How a link plan's `schema_version` compares to [`LINK_PLAN_SCHEMA_VERSION`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LinkPlanSchema {
-    /// Written under the schema this Ripht reads.
+    /// Matches [`LINK_PLAN_SCHEMA_VERSION`].
     Current,
-    /// Written by an older Ripht under the given schema.
+    /// Written by an older Ripht release under the given schema version.
     Older(u32),
-    /// Written by a newer Ripht under the given schema.
+    /// Written by a newer Ripht release under the given schema version.
     Newer(u32),
 }
 
-/// Reads only a link plan's `schema_version`, so a plan written under another
-/// schema is named as such before its fields are judged.
+/// Inspects only the `schema_version` field of a link-plan JSON payload so an
+/// incompatible schema is diagnosed before validating any other fields.
 ///
 /// # Errors
 ///
-/// Returns the JSON error when the bytes hold no readable schema version.
+/// Returns the JSON parse error if `bytes` is not an object containing an
+/// integer `schema_version`.
 pub fn link_plan_schema(bytes: &[u8]) -> Result<LinkPlanSchema, String> {
     #[derive(Deserialize)]
     struct Envelope {
@@ -1379,14 +1479,15 @@ fn validate_platform_directives(
     }
 }
 
-/// Completes platform inputs while producing a canonical link plan.
+/// Ensures required platform system-library directives appear exactly once
+/// while generating a new link plan (before hashing its directives).
 ///
-/// Consumers validate the hashed plan exactly as supplied and never call this:
-/// repairing directives after identity verification would make the emitted
-/// linker inputs differ from the plan whose provenance was authenticated.
-///
-/// On Windows this appends the [`WINDOWS_REQUIRED_LINK_DIRECTIVES`] floor and
-/// the system libraries `spc spc-config --libs` omits, each exactly once.
+/// On macOS this ensures [`MACOS_REQUIRED_LINK_DIRECTIVES`] are present once
+/// each. On Windows this ensures [`WINDOWS_REQUIRED_LINK_DIRECTIVES`] plus
+/// additional system libraries (`secur32`, `crypt32`, `gdi32`, `userenv`)
+/// omitted by `spc spc-config --libs` are present once each. Callers
+/// validating an existing signed plan must never mutate directives after
+/// reading them.
 pub fn complete_generated_platform_directives(target_os: &str, directives: &mut Vec<String>) {
     let required: Vec<&str> = match target_os {
         "macos" => MACOS_REQUIRED_LINK_DIRECTIVES.to_vec(),
@@ -1416,12 +1517,17 @@ pub fn complete_generated_platform_directives(target_os: &str, directives: &mut 
     }
 }
 
-/// Validates every artifact required by the runtime static-prefix contract.
+/// Validates that `prefix` satisfies every static-PHP requirement for
+/// `target_os`/`target_arch`/`target_env`: static library, required headers,
+/// non-thread-safe PHP at or above [`PHP_SECURITY_FLOOR`], and a valid link
+/// plan.
 ///
-/// Consumers validate prefixes too — `ripht-host` checks a runtime generation
-/// before spawning workers against it — so this is the one place that answers
-/// "will this prefix work". `query_libs` runs `bin/php-config --libs` for a
-/// macOS prefix that stages no plan, as in [`select_php_prefix`].
+/// `query_libs` runs `bin/php-config --libs` for a macOS prefix without a
+/// staged `lib/ripht-link-plan.json` (as in [`select_php_prefix`]).
+///
+/// # Errors
+///
+/// Returns a human-readable diagnostic explaining why `prefix` cannot be used.
 pub fn validate_runtime_prefix(
     prefix: &Path,
     target_os: &str,
@@ -1434,11 +1540,10 @@ pub fn validate_runtime_prefix(
         .map_err(|error| error.to_string())
 }
 
-/// Returns the `PHP_VERSION_ID` declared by the prefix's `main/php_version.h`.
+/// Reads `#define PHP_VERSION_ID <n>` from `prefix`'s `main/php_version.h`.
 ///
-/// `None` when the prefix has no complete include directory, no version header,
-/// or no parsable `#define PHP_VERSION_ID` line. Prefix selection refuses such a
-/// prefix.
+/// Returns `None` if the include directory or version header is missing or
+/// contains no valid `#define PHP_VERSION_ID` line.
 pub fn php_version_id(prefix: &Path) -> Option<u32> {
     let header = php_include_dir(prefix)?.join(PHP_VERSION_HEADER);
     let text = fs::read_to_string(header).ok()?;
@@ -1724,25 +1829,37 @@ fn propagating_directives(target_os: &str, resolved: Vec<String>) -> Result<Vec<
     Ok(propagated)
 }
 
-/// Converts an archive linker argument into a propagating Cargo directive,
-/// with the archive naming of macOS and Linux.
+/// Converts a macOS or Linux `rustc-link-arg=` archive directive into a
+/// propagating `rustc-link-lib=` directive that reaches downstream binaries.
+///
+/// Equivalent to `propagating_directive_for_target("macos", resolved)`.
+///
+/// # Errors
+///
+/// Returns an error description if `resolved` carries a static archive in an
+/// unsupported flag form.
 pub fn propagating_directive(resolved: String) -> Result<String, String> {
     propagating_directive_for_target("macos", resolved)
 }
 
-/// Converts an archive linker argument into a propagating Cargo directive for
-/// `target_os`.
+/// Converts an archive-bearing `rustc-link-arg=` directive into a propagating
+/// `rustc-link-lib=` directive for `target_os` so downstream crates receive it.
 ///
-/// Unix archives are `lib<name>.a` and link as `<name>`. An MSVC library is
-/// `<name>.lib` with no `lib` prefix to strip — `php8embed.lib` links as
-/// `php8embed`, `libssl.lib` as `libssl` — and has no whole-archive form here.
-/// On Linux `-l<name>` and `-pthread` become dylib links, and an archive
-/// group marker is refused.
+/// Cargo's `rustc-link-arg=` applies only to the package that prints it,
+/// whereas `rustc-link-lib=static:-bundle=` (or `static:+whole-archive,-bundle=`)
+/// propagates to every binary linking that library.
+///
+/// - On macOS and Linux, `lib<name>.a` links as `<name>`, and `-Wl,-force_load`
+///   / `-Wl,--whole-archive` maps to `+whole-archive,-bundle`. On Linux,
+///   `-l<name>` and `-pthread` become `dylib=` links, while `--start-group` /
+///   `--end-group` are rejected.
+/// - On Windows MSVC, `<name>.lib` links as `<name>` without stripping any
+///   `lib` prefix (`php8embed.lib` -> `php8embed`, `libssl.lib` -> `libssl`).
 ///
 /// # Errors
 ///
-/// Returns the reason when an archive-bearing argument has no propagating
-/// form.
+/// Returns an error description if an archive-bearing linker argument has no
+/// valid propagating form for `target_os`.
 pub fn propagating_directive_for_target(
     target_os: &str,
     resolved: String,
@@ -1839,7 +1956,9 @@ fn safe_relative(path: &Path) -> bool {
             .all(|component| matches!(component, Component::Normal(_)))
 }
 
-/// Returns the PHP include directory for either supported prefix layout.
+/// Finds the PHP C header directory inside `php_prefix` (`include/php` or
+/// `php`), returning `Some` only when every header in [`REQUIRED_PHP_HEADERS`]
+/// is present as a file.
 pub fn php_include_dir(php_prefix: &Path) -> Option<PathBuf> {
     let include_candidates = [
         php_prefix.join("include").join("php"),
@@ -1855,12 +1974,14 @@ pub fn php_include_dir(php_prefix: &Path) -> Option<PathBuf> {
     })
 }
 
-/// Returns the canonical staged plan for a prefix, if one exists.
+/// Returns `<prefix>/lib/ripht-link-plan.json` if it exists as a regular,
+/// non-symlink file.
 pub fn staged_link_plan(prefix: &Path) -> Option<PathBuf> {
     staged_link_plan_entry(prefix).map(|plan| plan.path)
 }
 
-/// Returns the canonical staged plan entry for a prefix, if one exists.
+/// Returns a [`StagedLinkPlan`] for `<prefix>/lib/ripht-link-plan.json` if it
+/// exists as a regular, non-symlink file.
 pub fn staged_link_plan_entry(prefix: &Path) -> Option<StagedLinkPlan> {
     let current = prefix.join("lib").join(LINK_PLAN);
     if regular_file(&current) {

@@ -1,5 +1,3 @@
-//! Turning elements into styled text.
-//!
 //! Returns a `String` rather than writing, so the layout is testable without a
 //! terminal and the `surface` module remains the one place that emits bytes.
 //! The viewport determines whether the destination accepts styling, so native
@@ -197,6 +195,34 @@ fn write_field(out: &mut String, label: &str, widest: usize, value: &Text, viewp
 /// The one place layout happens. Whether the result carries ANSI styling is the
 /// viewport's decision, so a native caller and a terminal are handed the same
 /// bytes for the same content.
+///
+/// # Examples
+///
+/// ```rust
+/// use ripht_console::element::{Element, Tone};
+/// use ripht_console::human;
+/// use ripht_console::terminal::Viewport;
+/// use ripht_console::theme::{Brand, Depth, Glyphs, Ground, Theme};
+///
+/// let viewport = Viewport {
+///     theme: Theme::new(Depth::Basic, Glyphs::Ascii, Ground::Dark, Brand::default()),
+///     color: false,
+///     width: Some(50),
+///     height: None,
+/// };
+///
+/// let text = human::render(
+///     &[
+///         Element::title("Checks"),
+///         Element::status(Tone::Success, "all checks passed"),
+///     ],
+///     viewport,
+/// );
+///
+/// assert!(text.contains("> Checks"));
+/// assert!(text.contains("*  all checks passed"));
+/// assert!(!text.contains('\u{1b}'));
+/// ```
 pub fn render(elements: &[Element], viewport: Viewport) -> String {
     let needs_flattening = elements.iter().try_fold(false, |needed, element| {
         element

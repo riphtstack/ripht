@@ -1,3 +1,11 @@
+//! Compiling PHP with custom extensions from a pinned `static-php-cli` checkout.
+//!
+//! This module powers `ripht build craft.yml --spc /path/to/static-php-cli --use`.
+//! [`StaticPhpCliSourceBuild::run`] uses Ripht's own non-thread-safe PHP runtime
+//! to run `bin/spc craft`, streams compiler output into a log file, optionally
+//! enforces Ripht's system-`iconv` overlay, stages the resulting static PHP
+//! prefix with its link plan, and exports all third-party license notices.
+
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
@@ -22,32 +30,34 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 const PROBE_LIMIT: usize = 1024 * 1024;
 
-/// Inputs to a PHP build from a verified StaticPHP source checkout.
+/// Inputs for compiling PHP from a verified `static-php-cli` source checkout.
 pub struct StaticPhpCliSourceBuild<'a> {
-    /// Validated PHP build recipe.
+    /// Validated recipe describing the PHP version, extensions, and SAPIs (`cli` and `embed`).
     pub recipe: &'a RuntimeRecipe,
-    /// Verified source export and Composer dependencies.
+    /// Verified `static-php-cli` source snapshot at Ripht's pinned commit, with
+    /// locked `composer install --no-dev` dependencies.
     pub source: &'a StaticPhpCliSource,
-    /// Ripht executable that runs StaticPHP's PHP code.
+    /// Path to the `ripht` binary used to run `static-php-cli`'s PHP code (`ripht run -n`).
     pub ripht: &'a Path,
-    /// Exact installed build ID, or `builtin` for the launcher's own PHP.
+    /// Installed build ID to run `static-php-cli` with, or `builtin` for the launcher's own PHP.
     pub php_build: &'a OsStr,
-    /// Store containing the selected interpreter.
+    /// Optional runtime store directory holding `php_build`.
     pub store: Option<&'a Path>,
-    /// Private scratch directory for the build files.
+    /// Private scratch directory for `craft.yml`, `buildroot/`, `downloads/`, and `source/`.
     pub workspace: &'a Path,
-    /// New staged prefix directory.
+    /// Destination directory for the staged static PHP prefix (must not exist yet).
     pub destination: &'a Path,
-    /// New log file, with stdout and stderr appended as received.
+    /// New log file where `static-php-cli` stdout and stderr are appended as the build runs.
     pub log: &'a Path,
-    /// The verified release source archive's system-iconv overlay directory.
+    /// Optional path to Ripht's system-`iconv` overlay registry so `ext-iconv` links system iconv.
     pub iconv_overlay: Option<&'a Path>,
-    /// Native compiler and platform SDK used to stage the output.
+    /// Native C compiler and platform SDK (on macOS) used when staging the link plan.
     pub tools: &'a StaticPhpCliPlatformTools,
 }
 
 impl StaticPhpCliSourceBuild<'_> {
-    /// Builds PHP, stages its prefix, and exports provider notices in scratch.
+    /// Runs `static-php-cli craft`, stages the resulting static PHP prefix, and
+    /// exports license notices into `workspace/provider-licenses`.
     pub async fn run(
         &self,
         cancellation: &CancellationToken,
@@ -287,7 +297,7 @@ async fn verify_overlay(
     Ok(())
 }
 
-/// A build from the supported StaticPHP source stopped before completion.
+/// Errors returned when a `static-php-cli` source build fails before completion.
 #[derive(Debug, Error)]
 pub enum StaticPhpCliSourceBuildError {
     /// Ripht could not create or read build files.

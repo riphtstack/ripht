@@ -1,4 +1,4 @@
-//! Failures while building, reading, or extracting an application bundle.
+//! Error types for packing, reading, and extracting application bundles.
 
 use std::io;
 use std::path::PathBuf;
@@ -9,7 +9,8 @@ use super::id::ApplicationBundleId;
 #[cfg(unix)]
 use crate::tree_identity::TreeIdentityError;
 
-/// Failure while building, reading, or extracting an application bundle.
+/// Errors returned while packing, inspecting, or extracting an
+/// [`ApplicationBundle`](super::ApplicationBundle).
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum ApplicationBundleError {

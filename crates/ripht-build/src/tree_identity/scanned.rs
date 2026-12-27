@@ -1,4 +1,8 @@
-//! A scanned and digested tree that can then be archived with a leading member.
+//! Two-pass tree scanner used when packing an [`ApplicationBundle`](crate::ApplicationBundle).
+//!
+//! Computes `tree_sha256` on the first pass so `ripht-bundle.json` can be
+//! written as the archive's first member, then checks that the second pass
+//! archives the exact same digest.
 
 use std::io::{self, Write};
 use std::path::Path;

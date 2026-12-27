@@ -1,4 +1,9 @@
-//! Where Ripht keeps its home and PHP builds, and the settings that choose them.
+//! Resolves `RIPHT_HOME`, PHP build store paths, and project `ripht.toml`
+//! configuration loading.
+//!
+//! Defaults to `~/.ripht` (or `$RIPHT_HOME`) with installed PHP builds under
+//! `builds/` (`runtimes/` for served Windows release builds so they stay
+//! separate from Cargo link prefixes).
 
 use std::error::Error;
 use std::io;
@@ -43,19 +48,24 @@ pub(crate) fn runtime_store_path_if_available(config: &RiphtConfig) -> io::Resul
     }
 }
 
-/// The directory under `RIPHT_HOME` that `ripht setup --from` publishes into.
-/// On Windows it stands apart from `builds`, which holds the PHP prefixes
-/// `ripht use` installs for Cargo.
+/// Subdirectory under `RIPHT_HOME` that `ripht setup --from` installs into.
+///
+/// On Windows this is `runtimes` so served release builds stay separate from
+/// `builds`, which holds the PHP prefixes `ripht use` installs for Cargo.
 pub(crate) const SERVED_STORE_DIR: &str = if cfg!(windows) { "runtimes" } else { "builds" };
 
-/// The store `ripht serve`, `ripht doctor` and `ripht ext` run PHP builds from.
+/// Returns the build store directory used by `ripht serve`, `ripht doctor`,
+/// and `ripht ext`, failing if no home directory can be resolved.
 pub(crate) fn served_store_path(config: &RiphtConfig) -> io::Result<PathBuf> {
     served_store_path_if_available(config)?
         .ok_or_else(|| io::Error::other("Cannot find your home directory. Set RIPHT_HOME."))
 }
 
-/// As [`served_store_path`], or `None` when no home directory is known. On
-/// Windows only `RIPHT_HOME` moves it; elsewhere it is the runtime store.
+/// Same as [`served_store_path`], returning `Ok(None)` when no home directory
+/// is available.
+///
+/// On Windows only `RIPHT_HOME` relocates this directory; on macOS and Linux
+/// it follows the configured runtime store.
 pub(crate) fn served_store_path_if_available(config: &RiphtConfig) -> io::Result<Option<PathBuf>> {
     if cfg!(windows) {
         Ok(ripht_home()?.map(|home| home.join(SERVED_STORE_DIR)))

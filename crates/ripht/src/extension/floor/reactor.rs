@@ -1,37 +1,23 @@
-//! The floor's fd-readiness reactor.
+//! Non-blocking fd/socket readiness reactor behind the `ripht_fd_*` PHP natives.
 //!
-//! The process-events capability layer has no fd registration and does not expose
-//! its waiter fd, so this is a SEPARATE reactor: a `polling::Poller` (epoll,
-//! kqueue, or IOCP) plus Rust-minted socket pairs. PHP holds only opaque integer
-//! handles — never a raw fd — matching the reified-value discipline. Every socket
-//! and descriptor call goes through the platform seam ([`sys`]); a handle owns a
-//! [`sys::Owned`].
+//! Uses `polling::Poller` (epoll on Linux, kqueue on macOS, IOCP on Windows)
+//! paired with Rust-owned sockets ([`sys::Owned`]) exposed to PHP exclusively
+//! as opaque monotonic integer handles.
 //!
-//! # One reactor per floor
+//! # Locking and concurrency
 //!
-//! A [`Reactor`] is a `Mutex<Option<Handles>>` the floor owns and its natives share
-//! through an `Arc`. Every field is `Send` (`Poller`, [`sys::Owned`], plain
-//! collections), so no `unsafe impl` is needed. It is shared rather than
-//! thread-local because `reset` and `reset_before` wake a parked poll from off the
-//! PHP thread at shutdown, and successive requests may run on different threads,
-//! where a handle minted on one must stay valid on the next.
+//! One [`Reactor`] lives per [`Floor`](super::Floor) inside a `Mutex<Option<Handles>>`.
+//! PHP never executes on two threads at once, so native calls do not contend
+//! for the lock, and [`Reactor::poll`] clones the `Arc<Poller>` and releases
+//! the lock before blocking so off-thread resets at shutdown can wake it
+//! immediately.
 //!
-//! The lock is held for exactly one native call's reactor operation. Occupancy
-//! guarantees PHP never runs on two threads at once, so two natives never contend
-//! for it; the only other code that could reach the reactor — duplex handler and
-//! offload threads — never does (each owns its socket end outright).
-//! [`poll`](Reactor::poll) still releases the lock before it blocks: it clones the
-//! shared `Poller` out and waits on the clone, so no future caller outside PHP can be
-//! starved by a parked wait.
+//! # Per-request reset
 //!
-//! # Request-scoped reset
-//!
-//! [`reset`](Reactor::reset) closes every handle and restores the standard
-//! descriptors' original open-file flags ([`sys::std_reset`]). Handle ids are never reused across a
-//! reset — the counter keeps climbing — so an id a request held before a reset is
-//! `unknown_handle` afterwards, never an alias of a newer handle. The reset also
-//! drops the record of each standard stream's handle, so the next request's
-//! [`adopt_std`](Reactor::adopt_std) duplicates the stream afresh.
+//! [`Reactor::reset`] wakes any parked poll, deregisters and closes every open
+//! handle, and restores original open-file flags on standard streams
+//! ([`sys::std_reset`]). Handle IDs increase monotonically and are never reused
+//! across resets, so stale IDs always fail with `unknown_handle`.
 
 use std::collections::{HashMap, HashSet};
 #[cfg(unix)]
@@ -78,10 +64,13 @@ struct Handles {
     next: u64,
 }
 
-/// One readiness fact returned by [`Reactor::poll`].
+/// One readiness event returned by [`Reactor::poll`].
 pub struct Readiness {
+    /// Opaque handle ID that became ready.
     pub id: u64,
+    /// `true` when the handle is ready for reading (or reached EOF).
     pub readable: bool,
+    /// `true` when the handle is ready for writing (or finished connecting).
     pub writable: bool,
 }
 
@@ -262,16 +251,13 @@ impl Reactor {
         })
     }
 
-    /// Initiates a non-blocking, deadline-cancellable outbound TCP connection and
-    /// registers the socket as an opaque reactor handle (arm/poll/read/write/close
-    /// all apply). The handle returns IMMEDIATELY — the connection may still be in
-    /// flight — so the caller parks on WRITABLE and then calls [`connect_result`](Self::connect_result) to
-    /// learn the outcome; a deadline that fires first cancels the connect simply by
-    /// closing the handle. An immediate success (e.g. localhost returning `0`) is
-    /// treated as connected. TLS is not yet supported.
+    /// Starts a non-blocking outbound TCP connection and registers the socket
+    /// under an opaque reactor handle.
     ///
-    /// DNS resolution is synchronous (blocking); IP-literal fixtures never reach a
-    /// resolver, and async DNS is out of scope for the floor.
+    /// Returns immediately while the handshake may still be in flight: arm the
+    /// handle for writable readiness and call [`connect_result`](Self::connect_result)
+    /// once ready. Closing the handle cancels an in-flight connect. DNS
+    /// resolution is synchronous; TLS is not supported.
     pub fn connect(&self, host: &str, port: u16) -> Result<u64, String> {
         use std::net::ToSocketAddrs;
 

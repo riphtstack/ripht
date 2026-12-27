@@ -1,28 +1,40 @@
-//! Event-driven socket readiness and explicit cancellation for session I/O.
+//! Event-driven socket readiness waits with explicit cross-thread wakeups.
+//!
+//! The console session's reader and writer threads run non-blocking I/O on
+//! [`SessionSocket`] and block in [`SocketWait::wait`] until the socket becomes
+//! readable/writable, a closing deadline expires, or [`SocketWaker::wake`]
+//! interrupts the wait during teardown (using `select` + a `UnixStream`
+//! self-pipe on Unix, and `WSAPoll` + a loopback `TcpStream` pair on Windows).
 
 use std::io;
 use std::time::Instant;
 
 use super::SessionSocket;
 
+/// Which socket readiness direction a [`SocketWait`] monitors.
 #[derive(Clone, Copy)]
 pub(super) enum Interest {
     Read,
     Write,
 }
 
+/// Thread-safe handle that wakes a blocked [`SocketWait::wait`] call.
 #[derive(Clone)]
 pub(super) struct SocketWaker(platform::Waker);
 
 impl SocketWaker {
+    /// Signals the paired [`SocketWait`] to return promptly.
     pub(super) fn wake(&self) {
         let _ = self.0.wake();
     }
 }
 
+/// Per-thread readiness waiter paired with an internal wake socket.
 pub(super) struct SocketWait(platform::Wait);
 
 impl SocketWait {
+    /// Creates a readiness waiter and its matching [`SocketWaker`] for
+    /// `interest`.
     pub(super) fn new(
         socket: &SessionSocket,
         interest: Interest,
@@ -32,6 +44,8 @@ impl SocketWait {
         Ok((Self(wait), SocketWaker(waker)))
     }
 
+    /// Blocks until `socket` is ready for the configured [`Interest`],
+    /// [`SocketWaker::wake`] fires, or `deadline` elapses.
     pub(super) fn wait(
         &mut self,
         socket: &SessionSocket,
@@ -41,6 +55,7 @@ impl SocketWait {
     }
 }
 
+/// Switches `socket` into non-blocking mode for event-driven session I/O.
 pub(super) fn prepare(socket: &SessionSocket) -> io::Result<()> {
     socket.set_nonblocking(true)
 }

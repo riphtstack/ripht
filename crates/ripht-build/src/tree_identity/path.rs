@@ -1,4 +1,5 @@
-//! Path validation and the registry of listed entries.
+//! Relative-path validation and ASCII case-insensitive collision detection for
+//! tree entries.
 
 use std::collections::HashMap;
 

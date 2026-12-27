@@ -1,3 +1,14 @@
+//! Builder for PHP's `$_SERVER` superglobal and CGI/1.1 request metadata.
+//!
+//! [`ServerVars`] collects the key-value pairs exposed to PHP scripts in
+//! `$_SERVER` (`REQUEST_METHOD`, `REQUEST_URI`, `QUERY_STRING`, `REMOTE_ADDR`,
+//! `DOCUMENT_ROOT`, `HTTPS`, `HTTP_*` headers, CLI `$argv`, and more) and
+//! mirrors the subset PHP's embed SAPI reads directly during request startup
+//! (`REQUEST_METHOD`, `QUERY_STRING`, `CONTENT_TYPE`, and `HTTP_COOKIE`).
+//! Calling [`ServerVars::into_cstring_pairs`] converts them into
+//! [`ServerVarsCString`] so SAPI callbacks can hand C pointers to PHP without
+//! allocating during the request.
+
 use std::borrow::Cow;
 use std::ffi::CString;
 use std::path::Path;
@@ -7,7 +18,8 @@ use crate::ExecutionError;
 
 /// `path` as the bytes PHP takes for a file name: the operating system's own
 /// bytes on Unix, which need not be UTF-8; elsewhere its UTF-8 spelling, with
-/// anything unrepresentable replaced.
+/// anything unrepresentable replaced and a `\\?\C:\` path, which PHP refuses,
+/// spelled `C:\`.
 pub(crate) fn path_bytes(path: &Path) -> Vec<u8> {
     #[cfg(unix)]
     {
@@ -19,7 +31,8 @@ pub(crate) fn path_bytes(path: &Path) -> Vec<u8> {
     }
     #[cfg(not(unix))]
     {
-        path.to_string_lossy()
+        dunce::simplified(path)
+            .to_string_lossy()
             .into_owned()
             .into_bytes()
     }
@@ -42,11 +55,19 @@ pub(crate) fn path_from_bytes(bytes: &[u8]) -> Cow<'_, Path> {
     }
 }
 
-/// CGI/1.1 compliant server variables for PHP request execution.
+/// Builder for PHP's `$_SERVER` superglobal and CGI/1.1 request metadata.
 ///
-/// Values are bytes, as PHP's are: a file name need not be UTF-8.
+/// Each entry becomes a `$_SERVER[$key]` value inside PHP. Values are stored as
+/// raw bytes (matching PHP's binary-safe strings) so non-UTF-8 file paths and
+/// CLI arguments pass through unmodified.
 ///
-/// Implements meta-variable semantics per [RFC 3875 §4.1](https://datatracker.ietf.org/doc/html/rfc3875#section-4.1).
+/// Setting `REQUEST_METHOD`, `QUERY_STRING`, `CONTENT_TYPE`, or `HTTP_COOKIE`
+/// (either directly via [`Self::set`] or through the typed helper methods) also
+/// populates PHP's SAPI request metadata so superglobals such as `$_GET`,
+/// `$_POST`, `$_FILES`, and `$_COOKIE` work as expected.
+///
+/// Implements CGI/1.1 meta-variable conventions from
+/// [RFC 3875 §4.1](https://datatracker.ietf.org/doc/html/rfc3875#section-4.1).
 #[derive(Debug, Clone, Default)]
 pub struct ServerVars {
     cookie: Option<Vec<u8>>,
@@ -59,10 +80,13 @@ pub struct ServerVars {
 }
 
 impl ServerVars {
+    /// Creates an empty `ServerVars` builder with no `$_SERVER` entries set.
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Creates an empty `ServerVars` builder with storage pre-allocated for
+    /// `cap` `$_SERVER` entries.
     pub fn with_capacity(cap: usize) -> Self {
         Self {
             vars: Vec::with_capacity(cap),
@@ -70,6 +94,11 @@ impl ServerVars {
         }
     }
 
+    /// Adds a `$_SERVER[key]` entry with raw byte `value`.
+    ///
+    /// When `key` is `HTTP_COOKIE`, `CONTENT_TYPE`, `QUERY_STRING`, or
+    /// `REQUEST_METHOD`, the value is also tracked for PHP's SAPI request
+    /// metadata (`$_COOKIE`, body parsing, `$_GET`, and `SG(request_info)`).
     pub fn set(
         &mut self,
         key: impl Into<String>,
@@ -82,6 +111,7 @@ impl ServerVars {
         self
     }
 
+    /// Appends multiple `(key, value)` entries to `$_SERVER` via [`Self::set`].
     pub fn extend<I, K, V>(&mut self, iter: I) -> &mut Self
     where
         I: IntoIterator<Item = (K, V)>,
@@ -112,31 +142,44 @@ impl ServerVars {
         self
     }
 
+    /// Returns the number of `$_SERVER` entries currently recorded.
     pub fn len(&self) -> usize {
         self.vars.len()
     }
 
+    /// Iterates over the recorded `$_SERVER` `(key, value)` pairs in insertion
+    /// order.
     pub fn iter(&self) -> impl Iterator<Item = &(String, Vec<u8>)> {
         self.vars.iter()
     }
 
+    /// Consumes the builder and returns the recorded `(key, value)` pairs.
     #[cfg(test)]
     pub fn into_vec(self) -> Vec<(String, Vec<u8>)> {
         self.vars
     }
 
+    /// Sets `$_SERVER['REQUEST_METHOD']` (for example `"GET"` or `"POST"`) and
+    /// PHP's request method metadata.
     pub fn request_method(&mut self, method: &str) -> &mut Self {
         self.set("REQUEST_METHOD", method)
     }
 
+    /// Sets `$_SERVER['REQUEST_URI']` to the raw request target (path plus
+    /// optional `?query`, for example `"/users?page=2"`).
     pub fn request_uri(&mut self, uri: &str) -> &mut Self {
         self.set("REQUEST_URI", uri)
     }
 
+    /// Sets `$_SERVER['QUERY_STRING']` (without a leading `?`) and passes it
+    /// to PHP so `$_GET` is populated automatically.
     pub fn query_string(&mut self, qs: &str) -> &mut Self {
         self.set("QUERY_STRING", qs)
     }
 
+    /// Sets `$_SERVER['REQUEST_TIME']` (whole Unix seconds) and
+    /// `$_SERVER['REQUEST_TIME_FLOAT']` (fractional Unix seconds) from the
+    /// current system clock.
     pub fn request_time(&mut self) -> &mut Self {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -146,15 +189,20 @@ impl ServerVars {
             .set("REQUEST_TIME_FLOAT", now.as_secs_f64().to_string())
     }
 
+    /// Sets `$_SERVER['SCRIPT_FILENAME']` to the filesystem path of the PHP
+    /// script being executed.
     pub fn script_filename(&mut self, path: &Path) -> &mut Self {
         self.set("SCRIPT_FILENAME", path_bytes(path))
     }
 
+    /// Sets both `$_SERVER['SCRIPT_NAME']` and `$_SERVER['PHP_SELF']` to the
+    /// script's URI path (for example `"/index.php"`).
     pub fn script_name(&mut self, name: &str) -> &mut Self {
         self.set("SCRIPT_NAME", name)
             .set("PHP_SELF", name)
     }
 
+    /// Sets `$_SERVER['DOCUMENT_ROOT']` to the web root directory on disk.
     pub fn document_root(&mut self, path: &Path) -> &mut Self {
         self.set("DOCUMENT_ROOT", path_bytes(path))
     }
@@ -179,6 +227,9 @@ impl ServerVars {
             .set("DOCUMENT_ROOT", "")
     }
 
+    /// Sets `$_SERVER['PATH_INFO']` (the trailing URI path after the script
+    /// name, such as `"/posts/42"`) and `$_SERVER['PATH_TRANSLATED']`
+    /// (`document_root` concatenated with `path_info`).
     pub fn path_info(
         &mut self,
         path_info: &str,
@@ -190,45 +241,57 @@ impl ServerVars {
         self.set("PATH_TRANSLATED", translated)
     }
 
-    /// Sets `SERVER_NAME` meta-variable.
+    /// Sets `$_SERVER['SERVER_NAME']` to the server's configured hostname.
     ///
     /// Per [RFC 3875 §4.1.14](https://datatracker.ietf.org/doc/html/rfc3875#section-4.1.14).
     pub fn server_name(&mut self, name: &str) -> &mut Self {
         self.set("SERVER_NAME", name)
     }
 
+    /// Sets `$_SERVER['SERVER_PORT']` to the TCP port the server received the
+    /// request on (for example `80` or `443`).
     pub fn server_port(&mut self, port: u16) -> &mut Self {
         self.set("SERVER_PORT", port.to_string())
     }
 
+    /// Sets `$_SERVER['SERVER_ADDR']` to the local IP address of the server
+    /// handling the request.
     pub fn server_addr(&mut self, addr: &str) -> &mut Self {
         self.set("SERVER_ADDR", addr)
     }
 
-    /// Sets `SERVER_PROTOCOL` meta-variable.
+    /// Sets `$_SERVER['SERVER_PROTOCOL']` to the protocol and version string
+    /// (for example `"HTTP/1.1"`).
     ///
-    /// Per [RFC 3875 §4.1.16](https://datatracker.ietf.org/doc/html/rfc3875#section-4.1.16),
-    /// format is `protocol/version` (e.g., `HTTP/1.1`).
+    /// Per [RFC 3875 §4.1.16](https://datatracker.ietf.org/doc/html/rfc3875#section-4.1.16).
     pub fn server_protocol(&mut self, proto: &str) -> &mut Self {
         self.set("SERVER_PROTOCOL", proto)
     }
 
-    /// Sets `GATEWAY_INTERFACE` meta-variable.
+    /// Sets `$_SERVER['GATEWAY_INTERFACE']` to the CGI specification version
+    /// (typically `"CGI/1.1"`).
     ///
-    /// Per [RFC 3875 §4.1.4](https://datatracker.ietf.org/doc/html/rfc3875#section-4.1.4),
-    /// this identifies the CGI specification version (e.g., `CGI/1.1`).
+    /// Per [RFC 3875 §4.1.4](https://datatracker.ietf.org/doc/html/rfc3875#section-4.1.4).
     pub fn gateway_interface(&mut self, gi: &str) -> &mut Self {
         self.set("GATEWAY_INTERFACE", gi)
     }
 
+    /// Sets `$_SERVER['REMOTE_ADDR']` to the client's IP address.
     pub fn remote_addr(&mut self, addr: &str) -> &mut Self {
         self.set("REMOTE_ADDR", addr)
     }
 
+    /// Sets `$_SERVER['REMOTE_PORT']` to the client's source TCP port.
     pub fn remote_port(&mut self, port: u16) -> &mut Self {
         self.set("REMOTE_PORT", port.to_string())
     }
 
+    /// Sets `$_SERVER['REQUEST_SCHEME']` and, when `enabled` is `true`,
+    /// `$_SERVER['HTTPS']`.
+    ///
+    /// Passing `true` sets `HTTPS="on"` and `REQUEST_SCHEME="https"`. Passing
+    /// `false` sets `REQUEST_SCHEME="http"` and leaves `HTTPS` unset, matching
+    /// standard PHP web-server conventions.
     pub fn https(&mut self, enabled: bool) -> &mut Self {
         if enabled {
             self.set("HTTPS", "on")
@@ -238,6 +301,12 @@ impl ServerVars {
         }
     }
 
+    /// Maps an HTTP request header into its CGI `$_SERVER` entry.
+    ///
+    /// Uppercases `name` and replaces `-` with `_`. `Content-Type` and
+    /// `Content-Length` are stored directly as `CONTENT_TYPE` and
+    /// `CONTENT_LENGTH`; all other headers are prefixed with `HTTP_` (for
+    /// example `X-Request-Id` becomes `$_SERVER['HTTP_X_REQUEST_ID']`).
     pub fn http_header(&mut self, name: &str, value: &str) -> &mut Self {
         let upper = name
             .to_uppercase()
@@ -250,19 +319,26 @@ impl ServerVars {
         }
     }
 
+    /// Sets `$_SERVER['CONTENT_TYPE']` and PHP's request content-type metadata
+    /// (used by PHP to parse form bodies into `$_POST` and `$_FILES`).
     pub fn content_type(&mut self, ct: &str) -> &mut Self {
         self.set("CONTENT_TYPE", ct)
     }
 
+    /// Sets `$_SERVER['CONTENT_LENGTH']` to the request body length in bytes.
     pub fn content_length(&mut self, len: usize) -> &mut Self {
         self.set("CONTENT_LENGTH", len.to_string())
     }
 
+    /// Sets `$_SERVER['HTTP_COOKIE']` and PHP's cookie metadata from a raw
+    /// `Cookie` header string (for example `"session=abc; theme=dark"`), which
+    /// PHP parses into `$_COOKIE`.
     pub fn cookies(&mut self, cookie_str: &str) -> &mut Self {
         self.set("HTTP_COOKIE", cookie_str)
     }
 
-    /// Sets the CLI argument vector.
+    /// Sets the CLI argument vector exposed to PHP as `$argv`, `$argc`,
+    /// `$_SERVER['argv']`, and `$_SERVER['argc']`.
     ///
     /// Takes bytes rather than `String` because an operating system argument is
     /// a byte string: PHP hands `$argv` entries straight through, and a caller
@@ -306,21 +382,25 @@ impl ServerVars {
         vars
     }
 
+    /// Returns the tracked `CONTENT_TYPE` bytes, if set.
     #[cfg(test)]
     pub fn get_content_type(&self) -> Option<&[u8]> {
         self.content_type.as_deref()
     }
 
+    /// Returns the tracked `QUERY_STRING` bytes, if set.
     #[cfg(test)]
     pub fn get_query_string(&self) -> Option<&[u8]> {
         self.query_string.as_deref()
     }
 
+    /// Returns the tracked `HTTP_COOKIE` bytes, if set.
     #[cfg(test)]
     pub fn get_cookie(&self) -> Option<&[u8]> {
         self.cookie.as_deref()
     }
 
+    /// Returns the tracked `REQUEST_METHOD` bytes, if set.
     #[cfg(test)]
     pub fn get_request_method(&self) -> Option<&[u8]> {
         self.request_method.as_deref()
@@ -402,6 +482,11 @@ fn refused(name: &str) -> ExecutionError {
     }
 }
 
+/// Pre-converted C strings and byte values backing PHP's `$_SERVER` and
+/// `SG(request_info)` for a single request.
+///
+/// Built ahead of request startup by [`ServerVars::into_cstring_pairs`] so SAPI
+/// callbacks can pass stable C pointers to PHP while this struct stays alive.
 pub struct ServerVarsCString {
     /// Each `$_SERVER` name and its value's bytes, which PHP copies by length.
     pub vars: Vec<(CString, Vec<u8>)>,
@@ -411,9 +496,15 @@ pub struct ServerVarsCString {
     cli_argv_pointers: Vec<*mut std::ffi::c_char>,
     /// Built for a CLI request, with or without a script argv.
     pub cli: bool,
+    /// NUL-terminated `CONTENT_TYPE` value passed to `SG(request_info).content_type`.
     pub content_type: Option<CString>,
+    /// NUL-terminated `QUERY_STRING` value passed to `SG(request_info).query_string`
+    /// so PHP can populate `$_GET`.
     pub query_string: Option<CString>,
+    /// NUL-terminated `HTTP_COOKIE` value returned by the SAPI `read_cookies`
+    /// callback so PHP can populate `$_COOKIE`.
     pub cookie: Option<CString>,
+    /// NUL-terminated `REQUEST_METHOD` value passed to `SG(request_info).request_method`.
     pub request_method: Option<CString>,
 }
 
@@ -437,6 +528,9 @@ impl ServerVarsCString {
         )
     }
 
+    /// Returns a pointer to the NUL-terminated `CONTENT_TYPE` string for
+    /// `SG(request_info).content_type`, or null if unset. Valid while `self`
+    /// lives.
     pub fn content_type_ptr(&self) -> *const std::ffi::c_char {
         self.content_type
             .as_ref()
@@ -444,6 +538,9 @@ impl ServerVarsCString {
             .unwrap_or(std::ptr::null())
     }
 
+    /// Returns a pointer to the NUL-terminated `QUERY_STRING` string for
+    /// `SG(request_info).query_string` (`$_GET`), or null if unset. Valid while
+    /// `self` lives.
     pub fn query_string_ptr(&self) -> *mut std::ffi::c_char {
         self.query_string
             .as_ref()
@@ -451,6 +548,9 @@ impl ServerVarsCString {
             .unwrap_or(std::ptr::null_mut())
     }
 
+    /// Returns a pointer to the NUL-terminated `HTTP_COOKIE` header string for
+    /// PHP's `read_cookies` callback (`$_COOKIE`), or null if unset. Valid
+    /// while `self` lives.
     pub fn cookie_ptr(&self) -> *mut std::ffi::c_char {
         self.cookie
             .as_ref()
@@ -458,6 +558,9 @@ impl ServerVarsCString {
             .unwrap_or(std::ptr::null_mut())
     }
 
+    /// Returns a pointer to the NUL-terminated `REQUEST_METHOD` string for
+    /// `SG(request_info).request_method`, defaulting to `"GET"` when unset.
+    /// Valid while `self` lives.
     pub fn request_method_ptr(&self) -> *const std::ffi::c_char {
         self.request_method
             .as_ref()

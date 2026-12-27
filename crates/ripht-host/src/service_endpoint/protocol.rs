@@ -1,3 +1,6 @@
+//! Wire types and public lifecycle snapshots exchanged between
+//! [`super::Endpoint`] and [`super::Client`] / [`super::Observer`].
+
 use std::fmt;
 use std::time::Duration;
 
@@ -89,17 +92,19 @@ impl Command {
     }
 }
 
-/// Health fact accepted by the generic lifecycle owner.
+/// Health status reported over a [`super::Endpoint`] and returned in
+/// [`Snapshot::health`].
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Health {
-    /// No health conclusion is available.
+    /// No health status has been reported yet.
     Unknown,
-    /// Service behavior is healthy.
+    /// The service reports healthy operation.
     Healthy,
-    /// Service behavior is unhealthy for a bounded diagnostic reason.
+    /// The service reports degraded or unhealthy operation with a single-line
+    /// reason (up to 512 bytes).
     Unhealthy {
-        /// One-line diagnostic detail.
+        /// Non-empty single-line description of why the service is unhealthy.
         detail: String,
     },
 }
@@ -170,26 +175,37 @@ pub(super) enum ErrorCode {
     Lifecycle,
 }
 
-/// Process-authority-free lifecycle projection returned to a child.
+/// Read-only lifecycle snapshot returned by [`super::Client`] and
+/// [`super::Observer`] calls.
+///
+/// Reflects the current state of the backing
+/// [`crate::managed_service::ManagedService`] without exposing PIDs, start
+/// tokens, or process-control handles.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct Snapshot {
-    /// Endpoint generation.
+    /// Service generation number for this endpoint.
     pub generation: u64,
     /// Current lifecycle phase.
     pub phase: Phase,
-    /// Changed-only state revision.
+    /// Monotonic counter incremented only when a lifecycle field changes.
+    ///
+    /// Pass this value to [`super::Observer::wait_for_change`] to block until
+    /// the next state transition.
     pub revision: u64,
-    /// Startup readiness or refusal.
+    /// Startup readiness or refusal state.
     pub readiness: Readiness,
-    /// Latest accepted health fact.
+    /// Most recently reported health status.
     pub health: Health,
-    /// Remaining duration before drain escalates to graceful stop.
+    /// Approximate milliseconds left before drain escalates to the graceful
+    /// stop signal, or `None` if no soft stop timer is armed.
     pub stop_after_ms: Option<u64>,
-    /// Remaining duration before the exact process tree is forced to stop.
+    /// Approximate milliseconds left before the supervisor force-kills the
+    /// child's process group, or `None` if no kill timer is armed.
     pub kill_after_ms: Option<u64>,
-    /// Whether teardown reached forced process termination.
+    /// `true` if teardown has escalated to `SIGKILL`.
     pub forced: bool,
-    /// Terminal meaning when the phase is terminal.
+    /// Final outcome once [`phase`](Self::phase) reaches [`Phase::Stopped`] or
+    /// [`Phase::Failed`].
     pub outcome: Option<Outcome>,
 }
 
@@ -272,21 +288,24 @@ fn remaining_millis(
     })
 }
 
-/// Public lifecycle phase without supervisor or process authority.
+/// Lifecycle stage reported in [`Snapshot::phase`].
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Phase {
-    /// Child exists but has not accepted work.
+    /// The child has started and has not yet reported ready or refused.
     Booting,
-    /// Child accepted work.
+    /// The child reported ready and is serving work.
     Ready,
-    /// New work is closed while accepted work drains.
+    /// Graceful drain is underway; stop accepting new work and finish active
+    /// work.
     Draining,
-    /// Process termination is underway by supervisor signal or child acceptance.
+    /// Shutdown is in progress (either via stop signal or after
+    /// [`super::Client::accept_stop`]).
     Stopping,
-    /// Requested termination completed.
+    /// Requested shutdown finished cleanly.
     Stopped,
-    /// Startup or runtime ended unsuccessfully.
+    /// Startup was refused, the child exited unexpectedly, or supervision
+    /// failed.
     Failed,
 }
 
@@ -303,19 +322,19 @@ impl From<ManagedServicePhase> for Phase {
     }
 }
 
-/// Public startup result.
+/// Startup readiness reported in [`Snapshot::readiness`].
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Readiness {
-    /// No startup result has arrived.
+    /// Neither ready nor refused has been reported yet.
     Pending,
-    /// Startup accepted work.
+    /// Startup succeeded and the service is ready.
     Ready,
-    /// Startup refused work.
+    /// Startup was refused by the child service.
     Refused {
-        /// One-line refusal detail.
+        /// Single-line refusal explanation provided by the child.
         message: String,
-        /// Product exit code requested by the child.
+        /// Optional exit code requested by the child.
         exit_code: Option<u8>,
     },
 }
@@ -345,40 +364,44 @@ impl From<&ManagedServiceHealth> for Health {
     }
 }
 
-/// Public terminal meaning without process-control authority.
+/// Final outcome reported in [`Snapshot::outcome`] once the service stops or
+/// fails.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Outcome {
-    /// Requested stop completed.
+    /// A requested drain or stop completed.
     Stopped {
-        /// Normal operating-system exit code.
+        /// Exit code returned by the root process, if it exited normally.
         code: Option<i32>,
-        /// Operating-system termination signal.
+        /// Unix signal number that ended the root process, if terminated by a
+        /// signal.
         signal: Option<i32>,
-        /// Whether forced termination was used.
+        /// `true` if forced termination (`SIGKILL`) was used.
         forced: bool,
     },
-    /// Startup refusal was preserved through reap.
+    /// Startup refusal was preserved through final process exit.
     Refused {
-        /// Child refusal detail.
+        /// Refusal explanation reported by the child.
         message: String,
-        /// Product exit code requested by the child.
+        /// Optional exit code requested by the child.
         exit_code: Option<u8>,
-        /// Normal operating-system exit code.
+        /// Exit code returned by the root process, if it exited normally.
         code: Option<i32>,
-        /// Operating-system termination signal.
+        /// Unix signal number that ended the root process, if terminated by a
+        /// signal.
         signal: Option<i32>,
     },
-    /// Child exited without a requested stop.
+    /// The child exited without a drain or stop request.
     Exited {
-        /// Normal operating-system exit code.
+        /// Exit code returned by the root process, if it exited normally.
         code: Option<i32>,
-        /// Operating-system termination signal.
+        /// Unix signal number that ended the root process, if terminated by a
+        /// signal.
         signal: Option<i32>,
     },
-    /// Lifecycle mechanics failed.
+    /// Supervision or cleanup failed.
     Failed {
-        /// Bounded failure detail.
+        /// Short description of the failure.
         message: String,
     },
 }

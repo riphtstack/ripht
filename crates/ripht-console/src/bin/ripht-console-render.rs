@@ -1,11 +1,14 @@
-//! The compiled render endpoint: read a render-intent wire (`{v, elements}` JSON) on stdin, decode it,
-//! and draw it to stdout with the engine's renderer.
+//! Standalone render-wire CLI: reads a `{v, elements}` JSON envelope from
+//! stdin, decodes it through [`ripht_console::wire::decode`], and writes the
+//! rendered output to stdout via [`ripht_console::human::render`].
 //!
-//! This standalone binary is a compatibility and test artifact for exercising [`wire::decode`] and
-//! [`human::render`] without opening a console session. Color depth and width are read from the
-//! connected terminal, so inheriting a tty on stdout gives the real styled output.
+//! This binary is a test and verification tool for exercising the wire decoder
+//! and renderer directly without opening a duplex console session. Color depth
+//! and column width are measured from stdout, so running it in a live terminal
+//! produces styled output while piping produces plain text.
 //!
-//! Usage: `<emit wire> | ripht-console-render [ascii]` (`ascii` forces the no-color / ASCII fallback).
+//! Usage: `<emit wire> | ripht-console-render [ascii|--ascii]`
+//! (`ascii` or `--ascii` forces the 80-column no-color ASCII fallback).
 
 use std::io::{self, Read, Write};
 

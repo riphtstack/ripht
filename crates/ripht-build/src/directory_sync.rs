@@ -1,3 +1,11 @@
+//! Safe directory creation, recursive `fsync`, and read-only tree validation
+//! without following symlinks or hard links.
+//!
+//! Used by [`BuildStore`](crate::BuildStore), license ingestion, and static PHP
+//! prefix materialization to flush newly written files to disk and verify that
+//! a directory tree contains only plain directories and single-link regular
+//! files.
+
 use std::ffi::OsStr;
 #[cfg(unix)]
 use std::fs::OpenOptions as StdOpenOptions;

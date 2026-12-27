@@ -1,3 +1,11 @@
+//! Background reader for frames sent from the host to a worker.
+//!
+//! PHP runs synchronously on the worker's main thread, so [`WorkerInput`] runs
+//! a dedicated background thread to read the host's request pipe concurrently.
+//! That lets cancellation, client-disconnect, and deadline control frames—as
+//! well as replies to [`HostPort`] calls—reach an in-flight
+//! PHP request immediately without waiting for PHP to finish.
+
 use std::io::Read;
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -49,7 +57,8 @@ struct RequestRegistry {
     trace_generation: Option<u64>,
 }
 
-/// A trace selection handed from the input reader to the engine thread.
+/// Function-tracing pattern update sent by the host and applied on the PHP
+/// thread before the next request starts.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TraceSelection {
     /// Monotonic host generation that selected these patterns.
@@ -63,7 +72,12 @@ pub struct TraceSelection {
 }
 
 #[derive(Debug)]
-/// One request handed from the worker input reader to synchronous PHP execution.
+/// One incoming request received by [`WorkerInput`] and ready to run in PHP.
+///
+/// Carries the decoded request payload, the request's [`ExecutionControl`]
+/// (updated live by the background reader thread), and—once attached via
+/// [`with_host_writer`](Self::with_host_writer)—the [`HostPort`] used by Rust
+/// native functions to call back to the host.
 pub struct WorkerExecution<T> {
     request_id: u64,
     identity: WorkerIdentity,
@@ -74,7 +88,8 @@ pub struct WorkerExecution<T> {
     trace: bool,
 }
 
-/// Proof that one exact worker request completed synchronous PHP cleanup.
+/// Token proving that [`WorkerInput::complete`] released a finished request
+/// before the response session emits `RequestDone`.
 pub struct CompletedRequest {
     request_id: u64,
     identity: WorkerIdentity,
@@ -108,11 +123,11 @@ impl<T> WorkerExecution<T> {
         &self.control
     }
 
-    /// Attaches the transport this request's natives write host requests to.
+    /// Attaches the response-pipe writer so Rust native functions in this
+    /// request can call back to the host through [`HostPort`].
     ///
-    /// Builds the request's [`HostPort`] from the request's own mailbox and
-    /// control and the session's writer. Without this call the request carries
-    /// no port, and a native that looks for one finds none.
+    /// Without this call, [`host_port`](Self::host_port) returns `None` and
+    /// native functions find no [`HostPort`] in request state.
     #[must_use]
     pub fn with_host_writer(mut self, writer: HostRequestWriter) -> Self {
         self.host_port = Some(HostPort::new(
@@ -126,17 +141,17 @@ impl<T> WorkerExecution<T> {
         self
     }
 
-    /// Returns the request's host port, once
-    /// [`with_host_writer`](Self::with_host_writer) attached one.
+    /// Returns the request's [`HostPort`] after
+    /// [`with_host_writer`](Self::with_host_writer) has attached one.
     pub fn host_port(&self) -> Option<&HostPort> {
         self.host_port.as_ref()
     }
 
-    /// Separates the payload and request-scoped options for synchronous execution.
+    /// Splits this execution into its raw payload and [`ExecutionOptions`] for
+    /// [`ripht_php_sapi::Engine::execute_with_sink_and_options`].
     ///
-    /// The request state includes a `Weak<ExecutionControl>` for native waits.
-    /// When a host writer was attached, the options carry the request's
-    /// [`HostPort`] as request state, and the request releases it when it ends.
+    /// Stores a `Weak<ExecutionControl>` in request state for native waits, and
+    /// also stores the request's [`HostPort`] when a host writer was attached.
     pub fn into_payload_and_options(self) -> (T, ExecutionOptions) {
         let options = ExecutionOptions::default()
             .request_state(Arc::new(Arc::downgrade(&self.control)))
@@ -151,7 +166,12 @@ impl<T> WorkerExecution<T> {
     }
 }
 
-/// Process-lifetime reader for tagged worker request and control frames.
+/// Background reader for the host-to-worker pipe.
+///
+/// Reads request frames, live control frames (client close, host abort,
+/// deadline exceeded), trace pattern updates, and host call replies on a
+/// signal-masked thread, handing requests one at a time to the PHP execution
+/// thread via [`next_request`](Self::next_request).
 pub struct WorkerInput<T> {
     identity: WorkerIdentity,
     registry: Arc<Mutex<RequestRegistry>>,
@@ -163,7 +183,12 @@ impl<T> WorkerInput<T>
 where
     T: DeserializeOwned + Send + 'static,
 {
-    /// Starts the sole reader for the worker's parent-to-child stream.
+    /// Starts the background reader thread for this worker's host input pipe.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WorkerInputError::ReaderStart`] if the OS cannot spawn the
+    /// thread.
     pub fn spawn<R>(reader: R, identity: WorkerIdentity) -> Result<Self, WorkerInputError>
     where
         R: Read + Send + 'static,
@@ -184,7 +209,8 @@ where
         })
     }
 
-    /// Blocks until the next request, terminal protocol failure, or clean EOF.
+    /// Blocks until the next request arrives, the pipe closes cleanly
+    /// (`Ok(None)`), or a protocol error occurs.
     pub fn next_request(&self) -> Result<Option<WorkerExecution<T>>, WorkerInputError> {
         match self.requests.recv() {
             Ok(Ok(request)) => Ok(Some(request)),
@@ -193,19 +219,26 @@ where
         }
     }
 
-    /// Takes the trace selection received since the last call, if any.
+    /// Returns and clears the newest trace pattern selection received from the
+    /// host, if one has arrived since the last call.
     ///
-    /// Call on the engine thread before running a request: patterns are engine
-    /// state, the engine is pinned to one thread, and the reader is not it.
-    /// Returning `None` means nothing changed, so the caller leaves the current
-    /// selection alone rather than reapplying it every request.
+    /// Call on the PHP execution thread right before running a request.
+    /// Returning `Ok(None)` means no update arrived and the engine's current
+    /// trace patterns stay unchanged.
     pub fn take_trace_selection(&self) -> Result<Option<TraceSelection>, WorkerInputError> {
         let mut registry = lock_registry(&self.registry)?;
 
         Ok(registry.pending_trace.take())
     }
 
-    /// Records that a request finished, releasing the worker for the next one.
+    /// Marks the active request as finished, ends its [`HostPort`] mailbox, and
+    /// returns a [`CompletedRequest`] token for
+    /// [`WorkerResponseSession::complete`](crate::WorkerResponseSession::complete).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `identity` or `request_id` does not match the
+    /// currently active request or if no request is active.
     pub fn complete(
         &self,
         request_id: u64,
@@ -245,7 +278,8 @@ where
         })
     }
 
-    /// Waits for the input reader after the stream reaches a terminal state.
+    /// Waits for the background reader thread to exit after the input pipe
+    /// reaches EOF or fails.
     pub fn join(mut self) -> Result<(), WorkerInputError> {
         let reader = self
             .reader
@@ -554,7 +588,7 @@ fn lock_registry(
 
 #[non_exhaustive]
 #[derive(Debug, Error)]
-/// Failure while receiving or applying worker input frames.
+/// Failure while reading or dispatching frames on a worker's input pipe.
 pub enum WorkerInputError {
     /// Framing, serialization, request identity, or worker identity failed.
     #[error(transparent)]

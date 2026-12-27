@@ -1,23 +1,23 @@
-//! Exceptions a native handler throws into PHP.
+//! PHP exceptions thrown from native Rust handlers.
 //!
-//! A handler written for [`invoke_throwing`](super::invoke_throwing) returns
-//! [`PhpResult`]. Its `Err` becomes a thrown PHP exception rather than a
-//! fallback value, so a wrong argument reads in PHP exactly as it would from a
-//! built-in function:
+//! Handlers wrapped with [`invoke_throwing`](super::invoke_throwing) or
+//! [`OwnedFunction::throwing`](super::OwnedFunction::throwing) return
+//! [`PhpResult<PhpValue>`](PhpResult). Returning `Err(PhpException::...)`
+//! throws the matching PHP exception so PHP callers see standard error
+//! messages:
 //!
 //! ```text
 //! Host\Registry::slot(): Argument #2 ($limit) must be of type int, string given
 //! ```
 //!
-//! [`NativeError`] converts with `?`. The argument-shaped variants keep their
-//! PHP meaning — a type mismatch becomes `TypeError`, a count mismatch or a
-//! missing argument `ArgumentCountError` — and anything else becomes `Error`
-//! carrying the native error's message.
+//! [`NativeError`] converts automatically via `?` — type mismatches become
+//! `TypeError`, count mismatches or missing arguments become
+//! `ArgumentCountError`, invalid UTF-8 becomes `ValueError`, and other errors
+//! become `Error`.
 //!
-//! An exception already pending when the handler returns becomes the new
-//! exception's `previous`. The one exception nothing replaces is the exit
-//! `exit()` throws while it unwinds the request: then nothing is thrown, and
-//! [`PhpException::raised`] says so.
+//! If an exception is already pending when the handler returns, PHP chains it
+//! as `$e->getPrevious()`. Nothing replaces an in-flight `exit()` unwind; when
+//! that happens, [`PhpException::raised`] returns `false`.
 
 use std::borrow::Cow;
 use std::fmt;
@@ -25,15 +25,30 @@ use std::os::raw::{c_char, c_int};
 
 use super::{Call, NativeError, ffi};
 
-/// Result alias for handlers that throw through [`invoke_throwing`](super::invoke_throwing).
+/// Result alias for native Rust handlers that throw PHP exceptions via
+/// [`invoke_throwing`](super::invoke_throwing) or
+/// [`OwnedFunction::throwing`](super::OwnedFunction::throwing).
 pub type PhpResult<T> = Result<T, PhpException>;
 
-/// A PHP exception a native handler throws.
+/// A PHP exception to throw from a native Rust function or method.
 ///
-/// Build one with the constructor matching the PHP class it should become, or
-/// convert a [`NativeError`] with `?`. Every variant carries the code
-/// [`with_code`](Self::with_code) sets. Messages are UTF-8 text; PHP's
-/// formatter stops at an embedded nul byte.
+/// Construct one with the factory matching the PHP exception class you want
+/// (`argument_value`, `argument_type`, `type_error`, `value_error`, `error`,
+/// or `of_class`), or convert a [`NativeError`] with `?`. Call
+/// [`with_code`](Self::with_code) to set `$e->getCode()`.
+///
+/// # Examples
+///
+/// ```
+/// use ripht_php_sapi::native::PhpException;
+///
+/// let err = PhpException::argument_value(1, "must not be empty").with_code(422);
+/// assert_eq!(err.message(), "must not be empty");
+/// assert_eq!(err.code(), 422);
+///
+/// let custom = PhpException::of_class("RuntimeException", "upstream timed out");
+/// assert_eq!(custom.to_string(), "RuntimeException: upstream timed out");
+/// ```
 #[derive(Debug)]
 pub struct PhpException {
     kind: Kind,
@@ -110,13 +125,13 @@ impl PhpException {
         }
     }
 
-    /// `TypeError` for argument `index` (1-based):
-    /// `Class::method(): Argument #n ($name) must be of type <expected>, <given> given`.
+    /// Throws a PHP `TypeError` for 1-based argument `index`:
+    /// `func(): Argument #n ($name) must be of type <expected>, <given> given`.
     ///
-    /// PHP fills in the function name, the parameter name from arginfo, and
-    /// the given value's type, so `expected` is the PHP type alone (`int`,
-    /// `string`, `?array`). An argument that was not passed throws the
-    /// missing-argument error instead.
+    /// PHP fills in the function name, parameter name from arginfo, and the
+    /// actual type passed; pass only the expected PHP type name (such as
+    /// `"int"`, `"string"`, or `"?array"`). If the argument was not passed at
+    /// all, PHP throws an `ArgumentCountError` instead.
     pub fn argument_type(
         index: usize,
         expected: impl Into<Cow<'static, str>>,
@@ -130,57 +145,50 @@ impl PhpException {
         )
     }
 
-    /// `ValueError` for argument `index` (1-based):
-    /// `Class::method(): Argument #n ($name) <message>`, for example
-    /// `must be at least 1`.
+    /// Throws a PHP `ValueError` for 1-based argument `index`:
+    /// `func(): Argument #n ($name) <message>` (for example `"must not be empty"`).
     pub fn argument_value(index: usize, message: impl Into<String>) -> Self {
         Self::new(Kind::ArgumentValue { index }, message.into())
     }
 
-    /// `ArgumentCountError`: `Class::method() expects exactly <expected>
-    /// arguments, <n> given`.
+    /// Throws a PHP `ArgumentCountError`:
+    /// `func() expects exactly <expected> arguments, <n> given`.
     pub fn argument_count(expected: u32) -> Self {
         Self::new(Kind::ArgumentCount { expected }, String::new())
     }
 
-    /// `ArgumentCountError` for argument `index` (1-based), read but not
-    /// passed. With fewer arguments than the function requires it reads
-    /// `Class::method() expects at least <n> arguments, <m> given`; a missing
-    /// optional argument reads `Class::method(): Argument #n ($name) not
-    /// passed`. Both bounds come from the function's arginfo.
+    /// Throws a PHP `ArgumentCountError` when 1-based argument `index` was not
+    /// supplied.
     pub fn missing_argument(index: usize) -> Self {
         Self::new(Kind::MissingArgument { index }, String::new())
     }
 
-    /// `TypeError` carrying `message` as written.
+    /// Throws a PHP `TypeError` with `message` verbatim.
     pub fn type_error(message: impl Into<String>) -> Self {
         Self::new(Kind::Type, message.into())
     }
 
-    /// `ValueError` carrying `message` as written.
+    /// Throws a PHP `ValueError` with `message` verbatim.
     pub fn value_error(message: impl Into<String>) -> Self {
         Self::new(Kind::Value, message.into())
     }
 
-    /// `Error` carrying `message` as written.
+    /// Throws a PHP `Error` with `message` verbatim.
     pub fn error(message: impl Into<String>) -> Self {
         Self::new(Kind::Error, message.into())
     }
 
-    /// An instance of the named class, such as `RuntimeException` or
-    /// `App\QuotaExceeded`, constructed as `new $class($message, $code)`. A
-    /// leading `\` is accepted.
+    /// Throws an instance of any already-declared PHP `Throwable` class (such
+    /// as `"RuntimeException"` or `"App\\QuotaExceeded"`), instantiated as
+    /// `new $class($message, $code)`. A leading `\` is accepted.
     ///
-    /// The class is looked up without autoloading when the exception is
-    /// thrown, so it must already be declared; every built-in class is. Its
-    /// constructor runs, so promoted and readonly properties are initialized.
-    /// PHP receives `Error` instead, and [`fell_back`](Self::fell_back) reports
-    /// it, when the name resolves to no instantiable `Throwable` class, or the
-    /// constructor is not public or cannot take `(string $message, int $code)`.
-    /// A constructor that throws has its own exception thrown, also reported as
-    /// a fallback. The constructor runs with fiber switches blocked, so one
-    /// that suspends throws `FiberError`; one that calls `exit()` leaves the
-    /// exit in place and nothing is raised.
+    /// Lookup does not trigger PHP autoloading, so custom PHP exception
+    /// classes must already be loaded (all built-in SPL/core exceptions are
+    /// always loaded). If the class is missing, not an instantiable
+    /// `Throwable`, or lacks a public `(string, int)` constructor, PHP
+    /// receives an `Error` instead and [`fell_back`](Self::fell_back) returns
+    /// `true`. If the constructor itself throws, that exception is thrown and
+    /// [`fell_back`](Self::fell_back) also returns `true`.
     pub fn of_class(
         class: impl Into<String>,
         message: impl Into<String>,
@@ -188,43 +196,41 @@ impl PhpException {
         Self::new(Kind::Class(class.into()), message.into())
     }
 
-    /// Sets the exception's `getCode()` value, for every variant. Defaults to 0.
+    /// Sets the integer exception code returned by PHP's `$e->getCode()`
+    /// (default: `0`).
     #[must_use]
     pub fn with_code(mut self, code: i64) -> Self {
         self.code = code;
         self
     }
 
-    /// The message as written. Empty for the argument type, count, and
-    /// missing-argument variants, whose text PHP builds.
+    /// Returns the message passed when constructing this exception (empty for
+    /// variants whose message PHP formats from arginfo).
     pub fn message(&self) -> &str {
         &self.message
     }
 
-    /// The exception's `getCode()` value.
+    /// Returns the integer exception code (`0` by default).
     pub fn code(&self) -> i64 {
         self.code
     }
 
-    /// The native error this exception was converted from, if any.
+    /// Returns the [`NativeError`] this exception was converted from, if any.
     pub fn native_error(&self) -> Option<&NativeError> {
         self.source.as_ref()
     }
 
-    /// Whether an exception reached PHP.
+    /// Returns `true` if an exception was actually raised into PHP.
     ///
-    /// `false` when nothing was thrown: the engine refused the callback, PHP
-    /// supplied no call frame or return slot ([`native_error`](Self::native_error)
-    /// says which), or `exit()` was unwinding the request, which no exception
-    /// may replace.
+    /// Returns `false` before raising, if the engine refused the callback or
+    /// lacked a call frame/return slot, or if `exit()` was already unwinding
+    /// the request.
     pub fn raised(&self) -> bool {
         self.outcome != Outcome::NotRaised
     }
 
-    /// Whether PHP received something other than this exception: an
-    /// [`of_class`](Self::of_class) whose class could not be constructed, so
-    /// `Error` was thrown, or whose constructor threw its own exception.
-    /// [`Display`](fmt::Display) names what was actually thrown.
+    /// Returns `true` if PHP received a fallback `Error` (or a constructor
+    /// exception) instead of the class requested via [`of_class`](Self::of_class).
     pub fn fell_back(&self) -> bool {
         matches!(
             self.outcome,

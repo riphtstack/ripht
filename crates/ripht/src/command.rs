@@ -1,4 +1,41 @@
-//! PHP CLI parsing and execution without application command policy.
+//! Parse and execute standard `php` CLI command lines from Rust.
+//!
+//! Use [`Command::parse`] (or [`Command::parse_with_trace`] to also accept
+//! Ripht's `--trace` and `--trace-exclude` flags) to interpret OS arguments the
+//! same way the `php` binary does — preserving raw OS bytes in script paths,
+//! inline code, and `$argv` entries.
+//!
+//! A typical CLI flow has three steps:
+//! 1. Parse arguments with [`Command::parse`].
+//! 2. Build the PHP startup configuration with [`CommandStartup::sapi_config`]
+//!    and pass it to [`Engine::configure`].
+//! 3. Turn [`Command::action`] into a [`PreparedCommand`] with
+//!    [`CommandAction::prepare`], then run it via
+//!    [`PreparedCommand::execute`], [`PreparedCommand::execute_to_stdout`], or
+//!    [`PreparedCommand::execute_to_writer`].
+//!
+//! `php -h` ([`CommandAction::Help`]) and `php -S` ([`CommandAction::Serve`])
+//! parse cleanly but are handled by the host rather than
+//! [`CommandAction::prepare`]: print [`usage`] for `-h`, and start
+//! `ripht::advanced::serve::DevelopmentServer` (with the `serve` feature) for `-S`.
+//!
+//! ```rust
+//! use std::ffi::OsString;
+//! use ripht::command::{Command, CommandAction};
+//!
+//! let args: Vec<OsString> = ["-d", "memory_limit=256M", "-r", "echo 1 + 1;"]
+//!     .into_iter()
+//!     .map(OsString::from)
+//!     .collect();
+//! let parsed = Command::parse(&args)?;
+//!
+//! assert_eq!(parsed.startup.directives, [OsString::from("memory_limit=256M")]);
+//! assert!(matches!(
+//!     parsed.action,
+//!     CommandAction::Inline { ref code, .. } if code == "echo 1 + 1;"
+//! ));
+//! # Ok::<(), ripht::command::CommandParseError>(())
+//! ```
 
 mod getopt;
 mod stdout;
@@ -20,29 +57,48 @@ use crate::execution::{
     ExecutionResult,
 };
 
-/// A parsed PHP CLI invocation, excluding the executable name.
+/// A parsed `php` CLI invocation (excluding the executable name in `argv[0]`).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Command {
-    /// The requested PHP operation and its program arguments.
+    /// The PHP action to perform and the arguments passed to the PHP program.
     pub action: CommandAction,
-    /// Configuration inputs evaluated before PHP engine startup.
+    /// Engine startup settings (`-c`, `-n`, `-d`, `-e`, `-a`, and `--trace`)
+    /// evaluated before PHP initializes.
     pub startup: CommandStartup,
-    /// A script php opens before running an action that does not execute it
-    /// (`-f FILE -r CODE`, `--ini FILE`, `--rf NAME FILE`): php refuses the
-    /// command when it is missing.
+    /// A script path that `php` checks for existence before running an action
+    /// that does not execute it (such as `-f FILE -r CODE`, `--ini FILE`, or
+    /// `--rf NAME FILE`).
     pub checked_script: Option<OsString>,
 }
 
 impl Command {
-    /// Parse the OS arguments following a PHP-compatible executable name.
+    /// Parses OS arguments following a `php`-compatible executable name.
+    ///
+    /// Matches `php`'s own option scanning (`-r`, `-f`, `-d`, `-c`, `-n`, `-l`,
+    /// `-B`/`-R`/`-F`/`-E`, `-S`/`-t`, `-s`, `-w`, `-a`, `-i`, `-m`, `-v`,
+    /// `-h`, `--ini`, `--rf`/`--rc`/`--re`/`--rz`/`--ri`, bundled short flags,
+    /// and `--` argument termination).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CommandParseError`] on unknown options, missing operands,
+    /// conflicting modes (such as `-r` together with `-F`), or options
+    /// recognized by `php` that this API does not run.
     pub fn parse(args: &[OsString]) -> Result<Self, CommandParseError> {
         Self::parse_options(args, false)
     }
 
-    /// Parse a PHP command with Ripht's launch-time function trace options.
+    /// Parses a `php` command line while also accepting Ripht's launch-time
+    /// function-tracing flags (`--trace PATTERN` and `--trace-exclude PATTERN`).
     ///
-    /// Trace options must precede the PHP action. After a script or inline
-    /// source, they remain PHP program arguments.
+    /// Trace options must appear before the PHP script or `-r` code; once the
+    /// PHP program starts, any later `--trace` arguments remain part of `$argv`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CommandParseError`] on invalid PHP options, missing or non-UTF-8
+    /// trace patterns, `--trace-exclude` without any `--trace`, or trace flags
+    /// attached to a non-executing action such as `-v` or `-i`.
     pub fn parse_with_trace(args: &[OsString]) -> Result<Self, CommandParseError> {
         Self::parse_options(args, true)
     }
@@ -463,120 +519,129 @@ fn finish(action: CommandAction, startup: CommandStartup) -> Result<Command, Com
     })
 }
 
-/// PHP's requested operation. Executing it is a separate capability.
+/// The operation requested by a parsed `php` CLI command.
+///
+/// Convert executable actions into a [`PreparedCommand`] with
+/// [`CommandAction::prepare`]. [`CommandAction::Help`] and
+/// [`CommandAction::Serve`] are handled by the caller instead.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CommandAction {
-    /// Execute a script supplied as a bare operand or with `-f`.
+    /// Execute a PHP script passed as a positional path or with `-f`.
     Script {
-        /// The script path, retaining the operating system's original bytes.
+        /// Path to the script, preserving original OS bytes.
         path: OsString,
-        /// Arguments passed to the PHP script.
+        /// Positional arguments passed to the PHP script in `$argv`.
         arguments: Vec<OsString>,
     },
-    /// Execute source supplied with `-r`, without PHP opening tags.
+    /// Execute inline PHP code passed with `-r` (without `<?php` tags).
     Inline {
-        /// Inline source, retaining the original operating-system representation.
+        /// Inline PHP source, preserving original OS bytes.
         code: OsString,
-        /// Arguments passed to the inline PHP program.
+        /// Arguments passed to the inline program in `$argv`.
         arguments: Vec<OsString>,
     },
     /// Read and execute PHP source from standard input.
     Stdin {
-        /// Arguments passed to the standard-input PHP program.
+        /// Arguments passed to the standard-input program in `$argv`.
         arguments: Vec<OsString>,
     },
-    /// Run php's development server (`-S`).
+    /// Start PHP's built-in development server (`-S`).
     Serve {
-        /// The address to listen on, as given (`host:port` or `[host]:port`).
+        /// Listen address as supplied (`host:port` or `[host]:port`).
         address: OsString,
-        /// The document root (`-t`); the working directory when absent.
+        /// Document root passed with `-t`, or `None` to use the working directory.
         document_root: Option<OsString>,
-        /// The router script, the first operand.
+        /// Optional router script (first positional operand).
         router: Option<OsString>,
-        /// `-q`: no request log.
+        /// Whether `-q` was passed to suppress request logging.
         quiet: bool,
     },
-    /// Run PHP's interactive shell (`-a`).
+    /// Start PHP's interactive shell (`-a`).
     Interactive {
-        /// The script php-cli names as the program and does not run.
+        /// Optional script path that `php-cli` records without executing.
         script: Option<OsString>,
-        /// Arguments passed to the PHP program.
+        /// Arguments passed to the interactive session in `$argv`.
         arguments: Vec<OsString>,
     },
-    /// Run code for each line of standard input (`-B`, `-R`, `-F`, `-E`).
+    /// Process standard input line by line (`-B`, `-R`, `-F`, `-E`).
     LineLoop {
-        /// Code run before the first line (`-B`).
+        /// Code executed once before the first line (`-B`).
         begin: Option<OsString>,
-        /// What runs for each line (`-R` or `-F`).
+        /// Code (`-R`) or script (`-F`) executed for every input line.
         each: Option<LineAction>,
-        /// Code run after the last line (`-E`).
+        /// Code executed once after the last line (`-E`).
         end: Option<OsString>,
-        /// Arguments passed to the PHP program.
+        /// Arguments passed to the PHP program in `$argv`.
         arguments: Vec<OsString>,
     },
-    /// Print the source without comments and redundant whitespace (`-w`);
-    /// standard input when no path is given.
+    /// Print PHP source with comments and redundant whitespace removed (`-w`).
     Strip {
-        /// The script, retaining the operating system's original bytes.
+        /// Script to strip, or `None` to read from standard input.
         path: Option<OsString>,
     },
-    /// Print the source as highlighted HTML (`-s`); standard input when no
-    /// path is given.
+    /// Print syntax-highlighted HTML for PHP source (`-s`).
     Highlight {
-        /// The script, retaining the operating system's original bytes.
+        /// Script to highlight, or `None` to read from standard input.
         path: Option<OsString>,
     },
-    /// Check PHP syntax without executing a program.
+    /// Check PHP syntax without running the code (`-l`).
     Lint {
-        /// The scripts, each linted in its own request; none lints standard
-        /// input.
+        /// Scripts to syntax-check in order; an empty list lints standard input.
         paths: Vec<OsString>,
     },
-    /// Print PHP configuration and runtime information (`-i`).
+    /// Print `phpinfo()` output (`-i`).
     Info,
-    /// Print loaded PHP and Zend modules (`-m`).
+    /// Print compiled-in PHP and Zend modules (`-m`).
     Modules,
-    /// Print selected INI configuration (`--ini` or `--ini=diff`).
+    /// Print loaded INI file paths (`--ini`) or non-default settings (`--ini=diff`).
     Ini {
-        /// Show only settings different from PHP's built-in defaults.
+        /// When `true`, show only INI directives that differ from built-in defaults.
         diff: bool,
     },
-    /// Print PHP command help.
+    /// Print `php` CLI usage help (`-h` or `-?`); format with [`usage`].
     Help,
-    /// Print the PHP version.
+    /// Print the linked PHP version banner (`-v`).
     Version,
-    /// Print information about a PHP function, class, or extension.
+    /// Print reflection output for a function, class, or extension (`--rf`, `--rc`, `--re`, `--rz`, `--ri`).
     Reflection {
-        /// The PHP entity being inspected.
+        /// Which kind of PHP entity to inspect.
         target: ReflectionTarget,
-        /// The requested name, retaining original operating-system bytes.
+        /// Entity name, preserving original OS bytes.
         name: OsString,
     },
 }
 
-/// What a [`CommandAction::LineLoop`] runs for each line.
+/// Per-line body for a [`CommandAction::LineLoop`] (`-R` or `-F`).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum LineAction {
-    /// Code without PHP opening tags (`-R`).
+    /// Inline PHP code (without `<?php` tags) executed for each line (`-R`).
     Code(OsString),
-    /// A script, opened for each line (`-F`).
+    /// PHP script path opened and executed for each line (`-F`).
     Script(OsString),
 }
 
-/// A PHP command prepared for the configured engine.
+/// A parsed PHP command validated and ready to run on [`Engine`].
+///
+/// Created by [`CommandAction::prepare`]. Run it with [`execute`](Self::execute),
+/// [`execute_streaming`](Self::execute_streaming),
+/// [`execute_to_writer`](Self::execute_to_writer), or
+/// [`execute_to_stdout`](Self::execute_to_stdout).
 #[derive(Debug)]
 pub enum PreparedCommand {
-    /// A named PHP script with its byte-preserving program arguments.
+    /// A script file prepared as an [`ExecutionContext`].
     Script(ExecutionContext),
-    /// A native interpreter command such as inline source, stdin lint, or
-    /// phpinfo.
+    /// A native CLI command (inline `-r`, stdin, line loop, interactive shell,
+    /// strip, highlight, stdin lint, `-i`, `-m`, `-v`, `--ini`, or reflection).
     Native(CliCommand),
-    /// Scripts to lint, each in a request of its own, in order.
+    /// One or more script files to syntax-check (`-l`) sequentially.
     Lint(LintScripts),
 }
 
-/// `php -l a.php b.php`: each script is linted in a request of its own, and a
-/// missing one stops the run there, after the scripts before it.
+/// One or more scripts prepared for `php -l` syntax checking.
+///
+/// Each script is linted in its own PHP request in order. If a script is
+/// missing, linting stops at that script after reporting any earlier scripts;
+/// if any script has a syntax error, the combined exit status is `255`.
 #[derive(Debug)]
 pub struct LintScripts {
     working_dir: PathBuf,
@@ -615,26 +680,30 @@ impl LintScripts {
     }
 }
 
-/// Preparation, execution, or output failure for a PHP command.
+/// Error returned while preparing, running, or writing output for a PHP command.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum CommandExecutionError {
-    /// A named script could not become a CLI request.
+    /// Building the underlying [`CliRequest`] for a script failed (for example,
+    /// the script file does not exist).
     Request(CliRequestError),
-    /// PHP execution failed before producing an ordinary exit status.
+    /// The PHP engine failed before producing a normal exit status.
     Execution(ExecutionError),
-    /// A non-Unix argument could not be represented as PHP bytes.
+    /// On non-Unix platforms, an argument or inline code string was not valid UTF-8.
     InvalidOperand,
-    /// The action is parsed but has no generic execution implementation.
+    /// The action (`Help` or `Serve`) is handled by the caller rather than
+    /// [`CommandAction::prepare`].
     UnsupportedAction,
-    /// The selected output writer could not be opened.
+    /// Opening or flushing the output stream before execution failed.
     Output(io::Error),
-    /// PHP ran, and a write of its output failed. PHP stopped as php-cli does
-    /// on a failed stdout write; `result` holds its exit status and trace.
+    /// PHP ran, but writing an output chunk failed (for example, a broken pipe).
+    ///
+    /// PHP stopped the same way `php-cli` does when stdout fails, and `result`
+    /// retains its exit status, diagnostic messages, and function trace.
     Delivery {
-        /// The write failure.
+        /// The I/O error returned by the writer.
         error: io::Error,
-        /// The execution PHP completed.
+        /// The execution result PHP produced before stopping.
         result: Box<ExecutionResult>,
     },
 }
@@ -666,15 +735,18 @@ impl Error for CommandExecutionError {
 }
 
 impl CommandAction {
-    /// Prepare a supported PHP action without starting a request.
+    /// Prepares a parsed action for execution without starting PHP yet.
     ///
-    /// The caller configures [`Engine`] and any product-specific signal or
-    /// process policy before executing the returned value.
+    /// Configure [`Engine`] with [`CommandStartup::sapi_config`] (and any
+    /// signal or process handling your CLI needs) before running the returned
+    /// [`PreparedCommand`].
     ///
     /// # Errors
     ///
-    /// Returns a typed request or argument error, or `UnsupportedAction` for
-    /// help, version, and INI actions that require host policy.
+    /// Returns [`CommandExecutionError::Request`] if a script path is invalid,
+    /// [`CommandExecutionError::InvalidOperand`] if a non-Unix argument is not
+    /// valid UTF-8, or [`CommandExecutionError::UnsupportedAction`] for
+    /// [`CommandAction::Help`] and [`CommandAction::Serve`].
     pub fn prepare(self, working_dir: &Path) -> Result<PreparedCommand, CommandExecutionError> {
         let request = CliRequest::new().working_dir(working_dir);
         match self {
@@ -766,11 +838,12 @@ impl CommandAction {
 }
 
 impl PreparedCommand {
-    /// Execute through the configured engine and buffer PHP output.
+    /// Runs the command on the configured [`Engine`] and buffers all PHP output.
     ///
     /// # Errors
     ///
-    /// Returns the SAPI execution error before a PHP exit status exists.
+    /// Returns [`ExecutionError`] if PHP cannot start or fails before
+    /// producing an exit status.
     pub fn execute(self) -> Result<ExecutionResult, ExecutionError> {
         match self {
             Self::Script(context) => Engine::execute(context),
@@ -779,11 +852,13 @@ impl PreparedCommand {
         }
     }
 
-    /// Execute through the configured engine and stream each output chunk.
+    /// Runs the command on the configured [`Engine`], forwarding each output
+    /// chunk to `on_output` as PHP writes it.
     ///
     /// # Errors
     ///
-    /// Returns the SAPI execution error before a PHP exit status exists.
+    /// Returns [`ExecutionError`] if PHP cannot start or fails before
+    /// producing an exit status.
     pub fn execute_streaming<F>(self, on_output: F) -> Result<ExecutionResult, ExecutionError>
     where
         F: FnMut(&[u8]) + 'static,
@@ -803,21 +878,22 @@ impl PreparedCommand {
         }
     }
 
-    /// Execute and write PHP output to an owned writer.
+    /// Runs the command on [`Engine`] and writes each output chunk to `writer`.
     ///
-    /// Each output chunk is passed to one `write_all` call on `writer`. The
-    /// writer is never flushed: buffering, and when buffered bytes go out, are
-    /// the writer's own.
+    /// Each PHP output chunk is passed to a single [`Write::write_all`] call;
+    /// `writer` is never flushed automatically, so buffering stays under the
+    /// caller's control.
     ///
-    /// If the writer fails, PHP stops as php-cli does when stdout fails:
-    /// exit status 255, unless the script called `ignore_user_abort(true)`,
-    /// in which case it runs to its end with its output discarded.
+    /// If `writer` returns an error (such as `BrokenPipe`), PHP stops just as
+    /// `php-cli` does when stdout fails: exit status `255`, unless the script
+    /// called `ignore_user_abort(true)`, in which case it runs to completion
+    /// while discarding further output.
     ///
     /// # Errors
     ///
-    /// Returns a typed execution error, or
-    /// [`CommandExecutionError::Delivery`] holding the write error and the
-    /// completed execution.
+    /// Returns [`CommandExecutionError::Execution`] on engine failure, or
+    /// [`CommandExecutionError::Delivery`] carrying both the writer's I/O error
+    /// and the completed [`ExecutionResult`].
     pub fn execute_to_writer<W: Write + 'static>(
         self,
         writer: W,
@@ -853,27 +929,28 @@ impl PreparedCommand {
         Ok(result)
     }
 
-    /// Execute and write PHP output to the process's standard output.
+    /// Runs the command on [`Engine`] and writes every PHP output chunk
+    /// directly to the process's standard output.
     ///
-    /// Each output chunk is written in full to fd 1 before PHP continues, so a
-    /// partial line is never held back behind a later writer on the same
-    /// descriptor, such as a child process or a native writing the standard
-    /// stream directly. Output already buffered in `std`'s `Stdout` is flushed
-    /// first.
+    /// Any bytes already buffered in Rust's `std::io::stdout()` are flushed
+    /// before PHP starts. Each chunk reaches fd 1 in full before PHP resumes so
+    /// PHP output stays ordered with child processes or native handles writing
+    /// to standard output directly.
     ///
-    /// On Linux and macOS the chunk bypasses `std`'s buffer and goes straight to
-    /// fd 1. A non-blocking fd 1 that is full waits for writability and resumes
-    /// from the byte it reached; the write fails only when 30 seconds pass
-    /// without progress. Elsewhere each chunk is written and flushed through
-    /// `std`'s `Stdout`; on Windows with the runtime floor it first waits up to
-    /// 2 seconds for bytes PHP wrote through a stdout handle to be delivered, so
-    /// they land before the chunk.
+    /// On Linux and macOS, writes go straight to fd 1 without `std`'s line
+    /// buffer; if fd 1 is non-blocking and full, writes wait for writability
+    /// and fail with `TimedOut` only if 30 seconds pass without progress. On
+    /// Windows, chunks flush through `std::io::stdout()`, waiting up to 2
+    /// seconds when `native-functions` is enabled for any pending stdout relay
+    /// bytes to drain first.
     ///
-    /// A write failure is handled as in [`Self::execute_to_writer`].
+    /// Write failures behave the same as in [`Self::execute_to_writer`].
     ///
     /// # Errors
     ///
-    /// Returns a typed execution or standard-output error.
+    /// Returns [`CommandExecutionError::Output`] if flushing stdout fails,
+    /// [`CommandExecutionError::Execution`] on engine failure, or
+    /// [`CommandExecutionError::Delivery`] if writing a chunk fails.
     pub fn execute_to_stdout(self) -> Result<ExecutionResult, CommandExecutionError> {
         let stdout = stdout::ChunkStdout::new().map_err(CommandExecutionError::Output)?;
 
@@ -881,8 +958,9 @@ impl PreparedCommand {
     }
 }
 
-/// php-cli's usage text (`sapi/cli/php_cli.c` `php_cli_usage`, PHP License
-/// 3.01) for the linked PHP version, naming the command `program`.
+/// Formats `php-cli`'s help text (`sapi/cli/php_cli.c` `php_cli_usage`,
+/// PHP License 3.01) for the linked PHP version, using `program` as the
+/// command name.
 #[must_use]
 pub fn usage(program: &str) -> String {
     let options = if ripht_php_sapi::PHP_VERSION_ID < 80500 {
@@ -983,7 +1061,8 @@ const USAGE_OPTIONS_8_4: &str =
 
 ";
 
-/// Return PHP's one-byte process exit status from an execution result.
+/// Converts an [`ExecutionResult`]'s PHP exit status into a POSIX one-byte
+/// process exit code (`0..=255`).
 #[must_use]
 pub fn exit_code(result: &ExecutionResult) -> u8 {
     (result.exit_status() as u32 & 0xff) as u8
@@ -1057,36 +1136,39 @@ pub enum ReflectionTarget {
     ZendExtension,
 }
 
-/// PHP configuration inputs collected without applying them to an engine.
+/// PHP startup options parsed from a CLI command before initializing [`Engine`].
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 #[cfg_attr(feature = "serve", derive(serde::Serialize, serde::Deserialize))]
 pub struct CommandStartup {
-    /// The requested INI file policy.
+    /// How PHP should locate `php.ini` (`-c`, `-n`, or default search).
     pub ini: IniSelection,
-    /// Ordered `-d` operands, including duplicate names and their original bytes.
+    /// Ordered `-d` INI directives (preserving duplicates and original OS bytes).
     pub directives: Vec<OsString>,
-    /// Optional function selection applied before one PHP command executes.
+    /// Launch-time `--trace` / `--trace-exclude` patterns parsed by
+    /// [`Command::parse_with_trace`].
     pub trace: Option<CommandTraceSelection>,
-    /// Compile with extended statement information (`-e`).
+    /// Whether `-e` was passed to emit extended debugger/profiler information.
     pub extended_info: bool,
-    /// `-a` was given: php announces its interactive shell, which runs in
-    /// place of a script.
+    /// Whether `-a` was passed to run PHP's interactive shell.
     pub interactive: bool,
 }
 
 impl CommandStartup {
-    /// The engine configuration php-cli starts with for these options, with
-    /// `php_binary` as `PHP_BINARY`: the `cli` SAPI, php-cli's own functions,
-    /// PHP's built-in defaults below php.ini, and on Unix an `extension_dir`
-    /// default of `lib/php/extensions` beside the directory holding the
-    /// resolved executable; no php.ini from the working directory, then the
-    /// selected php.ini and each `-d` in order.
+    /// Builds a [`SapiConfig`](ripht_php_sapi::SapiConfig) matching stock
+    /// `php-cli` for these startup options, with `php_binary` exposed as
+    /// `PHP_BINARY`.
+    ///
+    /// Configures the `cli` SAPI, enables CLI functions, keeps PHP's built-in
+    /// `display_errors` / `log_errors` defaults below `php.ini`, ignores
+    /// `php.ini` in the current working directory, sets a Unix `extension_dir`
+    /// default of `lib/php/extensions` relative to the executable's parent
+    /// directory, and applies `-c` / `-n` and each `-d` entry in order.
     ///
     /// # Errors
     ///
-    /// Returns [`CommandConfigError`] for a path or directive that is not
-    /// UTF-8, the `extension_dir` default included, or a `-d` with an empty
-    /// name.
+    /// Returns [`CommandConfigError`] if `php_binary`, `-c`, a `-d` entry, or
+    /// the default `extension_dir` is not valid UTF-8, or if a `-d` entry has
+    /// an empty directive name.
     pub fn sapi_config(
         &self,
         php_binary: &Path,
@@ -1094,12 +1176,13 @@ impl CommandStartup {
         self.sapi_config_from(ripht_php_sapi::SapiConfig::new(), php_binary)
     }
 
-    /// As [`sapi_config`](Self::sapi_config), starting from `base`'s startup
-    /// entries; `-d` and the php.ini selection still come last.
+    /// Builds a CLI [`SapiConfig`](ripht_php_sapi::SapiConfig) like
+    /// [`sapi_config`](Self::sapi_config), starting from `base`'s existing
+    /// settings while applying `-c` / `-n` and `-d` entries on top.
     ///
     /// # Errors
     ///
-    /// As [`sapi_config`](Self::sapi_config).
+    /// Same as [`sapi_config`](Self::sapi_config).
     pub fn sapi_config_from(
         &self,
         base: ripht_php_sapi::SapiConfig,
@@ -1187,19 +1270,20 @@ pub(crate) fn extension_dir(root: &Path) -> Result<String, CommandConfigError> {
         .map_err(|_| CommandConfigError::NonUtf8ExtensionDir)
 }
 
-/// A PHP command's options that no engine configuration can take.
+/// Error returned by [`CommandStartup::sapi_config`] when a CLI startup option
+/// cannot be passed to PHP.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum CommandConfigError {
-    /// The `PHP_BINARY` path is not UTF-8.
+    /// The `php_binary` path (`PHP_BINARY`) is not valid UTF-8.
     NonUtf8Binary,
-    /// The `-c` path is not UTF-8.
+    /// The `-c` INI path is not valid UTF-8.
     NonUtf8IniPath,
-    /// A `-d` directive is not UTF-8.
+    /// A `-d` directive is not valid UTF-8.
     NonUtf8Directive,
-    /// A `-d` directive names no setting.
+    /// A `-d` directive starts with `=` or is empty (no setting name).
     EmptyIniKey,
-    /// The default `extension_dir` path is not UTF-8.
+    /// The derived default `extension_dir` path is not valid UTF-8.
     NonUtf8ExtensionDir,
 }
 
@@ -1217,7 +1301,8 @@ impl fmt::Display for CommandConfigError {
 
 impl Error for CommandConfigError {}
 
-/// Launch-time function selection for one PHP command.
+/// Function-tracing include and exclude patterns parsed by
+/// [`Command::parse_with_trace`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[cfg_attr(feature = "serve", derive(serde::Serialize, serde::Deserialize))]
 pub struct CommandTraceSelection {
@@ -1226,7 +1311,8 @@ pub struct CommandTraceSelection {
 }
 
 impl CommandTraceSelection {
-    /// Convert the command selection into the engine's trace matcher input.
+    /// Converts the parsed `--trace` and `--trace-exclude` flags into
+    /// [`TracePatterns`] for the engine.
     #[must_use]
     pub fn into_patterns(self) -> TracePatterns {
         let patterns = self
@@ -1240,44 +1326,48 @@ impl CommandTraceSelection {
     }
 }
 
-/// PHP's INI file selection before startup.
+/// How PHP locates `php.ini` files at startup (`-c`, `-n`, or default search).
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 #[cfg_attr(feature = "serve", derive(serde::Serialize, serde::Deserialize))]
 pub enum IniSelection {
-    /// Use PHP's ordinary configuration file search.
+    /// Use PHP's standard `php.ini` search rules.
     #[default]
     Default,
-    /// Ignore configuration files (`-n`) when no `-c` path was supplied.
+    /// Skip all `php.ini` files (`-n`) when no `-c` path was supplied.
     Ignore,
-    /// Use the supplied configuration path (`-c`), even if `-n` also appeared.
+    /// Load configuration from the specified file or directory (`-c`), even if
+    /// `-n` also appeared.
     Path(OsString),
 }
 
-/// A malformed or unsupported PHP CLI command line.
+/// Error returned when [`Command::parse`] or [`Command::parse_with_trace`]
+/// rejects a CLI argument list.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum CommandParseError {
-    /// php refuses the option: unknown, missing its operand, or `-:`. php
-    /// prints this and its usage, and exits 1.
+    /// An unknown option, missing option operand, or `-:`, matching the exact
+    /// position `php` reports (and for which `php` prints usage and exits `1`).
     Option(OptionError),
-    /// php refuses the combination of options (`You can use -f only once.`),
-    /// printing the message on stdout and exiting 1.
+    /// Conflicting or repeated PHP CLI modes (for example,
+    /// `"You can use -f only once."`), matching `php`'s diagnostic text.
     Parameter(&'static str),
-    /// A trace option requiring a pattern had none.
+    /// A `--trace` or `--trace-exclude` flag was not followed by a pattern.
     MissingOperand {
-        /// The trace option's name.
+        /// The trace flag name (`"--trace"` or `"--trace-exclude"`).
         option: &'static str,
     },
-    /// PHP recognizes the option, but this command API does not support it.
+    /// An option that stock `php` recognizes (such as `--repeat`), which this
+    /// command runner does not support.
     UnsupportedOption {
-        /// The unsupported option name.
+        /// The unsupported option as formatted in `php`'s usage output.
         option: OsString,
     },
-    /// A trace option's pattern was not valid UTF-8.
+    /// A `--trace` or `--trace-exclude` pattern was not valid UTF-8.
     NonUnicodeTracePattern,
-    /// Exclusions without an include pattern cannot select any function.
+    /// `--trace-exclude` was passed without any `--trace` include pattern.
     TraceRequiresInclude,
-    /// Trace selection was attached to a non-executing PHP action.
+    /// `--trace` was passed alongside a non-executing action (such as `-v`, `-i`,
+    /// or `-l`).
     UnsupportedTraceAction,
 }
 

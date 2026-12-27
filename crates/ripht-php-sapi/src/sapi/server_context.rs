@@ -1,3 +1,13 @@
+//! Per-request state passed between Rust and PHP's embed SAPI callbacks.
+//!
+//! While a PHP script executes, PHP stores a pointer to a boxed
+//! [`ServerContext`] in `SG(server_context)`. SAPI callbacks read incoming
+//! request metadata from it (`$_SERVER`, `$_GET` query string, `$_COOKIE`
+//! header, raw request body for `php://input` and `$_POST`, per-request
+//! `getenv()` entries, and INI overrides) and write outgoing response data back
+//! to it (HTTP status code, `header()` values, response body chunks, flush
+//! notifications, diagnostics, and function traces).
+
 use std::any::Any;
 use std::cell::Cell;
 use std::ffi::CString;
@@ -18,8 +28,11 @@ const DEFAULT_BUFFER_SIZE: usize = 65536;
 /// What a request hands PHP as C strings, converted before the request
 /// starts.
 pub(crate) struct RequestCStrings {
+    /// Prepared `$_SERVER` entries and `SG(request_info)` C strings.
     pub vars: ServerVarsCString,
+    /// Per-request environment `(name, value)` pairs served to PHP's `getenv()`.
     pub env_vars: Vec<(CString, CString)>,
+    /// Per-request INI `(directive, value)` overrides applied before execution.
     pub ini_overrides: Vec<(CString, CString)>,
 }
 
@@ -187,7 +200,14 @@ impl ResponseSink for ResponseTarget {
     }
 }
 
-/// Per-request state for the SAPI.
+/// Per-request state stored in PHP's `SG(server_context)` during script
+/// execution.
+///
+/// PHP's embed SAPI callbacks read incoming request data from this struct
+/// (`$_SERVER`, `$_GET`, `$_COOKIE`, raw request body for `php://input` and
+/// `$_POST`, per-request environment variables, and INI overrides) and write
+/// outgoing response data back (HTTP status, `header()` values, echoed output,
+/// flushes, log messages, and optional function traces).
 ///
 /// # Interior Mutability
 ///
@@ -203,20 +223,40 @@ pub struct ServerContext {
     /// teardown, so they never outlive the request even if the context does.
     request_state: RequestState,
     post_finish_started_at: Option<Instant>,
+    /// Raw request body bytes served incrementally to PHP via `read_post`
+    /// (backing `php://input`, `$_POST`, and multipart `$_FILES` parsing).
     pub post_data: Vec<u8>,
     post_position: Cell<usize>,
+    /// PHP errors, warnings, notices, and `error_log()` messages captured
+    /// during this request.
     pub messages: Vec<ExecutionMessage>,
     /// The request's call tree, drained at teardown when the tracer is
     /// registered. Held here so all three result-construction sites read one
     /// field rather than each reaching for the engine.
     pub trace: Option<crate::execution::FunctionTrace>,
+    /// Prepared `$_SERVER` entries and C-string request metadata
+    /// (`REQUEST_METHOD`, `QUERY_STRING`, `CONTENT_TYPE`, `HTTP_COOKIE`, and
+    /// CLI `$argv`).
     pub vars: Option<ServerVarsCString>,
+    /// Per-request environment `(name, value)` pairs returned to PHP's
+    /// `getenv()` callback.
     pub env_vars: Vec<(CString, CString)>,
+    /// Per-request INI `(directive, value)` overrides applied before the PHP
+    /// script starts.
     pub ini_overrides: Vec<(CString, CString)>,
+    /// HTTP response headers collected from PHP's `header()` calls before
+    /// headers are finalized and sent.
     pub response_headers: Vec<ResponseHeader>,
+    /// Optional callback invoked when PHP flushes output (for example via
+    /// `flush()`).
     pub flush_callback: Option<FlushCallback>,
+    /// Whether PHP log messages are also written to process stderr in addition
+    /// to being captured in [`Self::messages`].
     pub log_to_stderr: bool,
+    /// Optional router script configuration for built-in-server-style routing.
     pub router: Option<crate::ScriptRouter>,
+    /// Set to `true` when a configured router script returned `false`,
+    /// signaling that the host should serve the static file directly.
     pub router_declined: bool,
     callback_panics: Vec<&'static str>,
     /// Delivery stopped in a way PHP reacts to, and PHP has not been told.
@@ -230,6 +270,8 @@ impl Default for ServerContext {
 }
 
 impl ServerContext {
+    /// Creates a new buffered `ServerContext` with HTTP status `200`, default
+    /// output buffer sizing, and no request metadata attached yet.
     pub fn new() -> Self {
         Self::with_response_target(
             ResponseTarget::buffered(buffer_policy().initial_cap),
@@ -287,10 +329,14 @@ impl ServerContext {
         }
     }
 
+    /// Returns the current HTTP response status code (defaults to `200` until
+    /// PHP sets another code via `http_response_code()` or a status header).
     pub fn status_code(&self) -> u16 {
         self.status_code.get()
     }
 
+    /// Returns a pointer to the NUL-terminated `CONTENT_TYPE` string for
+    /// `SG(request_info).content_type`, or null if unset.
     pub fn content_type_ptr(&self) -> *const std::ffi::c_char {
         self.vars
             .as_ref()
@@ -298,6 +344,8 @@ impl ServerContext {
             .unwrap_or(std::ptr::null())
     }
 
+    /// Returns a pointer to the NUL-terminated `QUERY_STRING` string for
+    /// `SG(request_info).query_string` (`$_GET`), or null if unset.
     pub fn query_string_ptr(&self) -> *mut std::ffi::c_char {
         self.vars
             .as_ref()
@@ -305,6 +353,8 @@ impl ServerContext {
             .unwrap_or(std::ptr::null_mut())
     }
 
+    /// Returns a pointer to the NUL-terminated `HTTP_COOKIE` header value for
+    /// PHP's `read_cookies` callback (`$_COOKIE`), or null if unset.
     pub fn cookie_data_ptr(&self) -> *mut std::ffi::c_char {
         self.vars
             .as_ref()
@@ -312,6 +362,8 @@ impl ServerContext {
             .unwrap_or(std::ptr::null_mut())
     }
 
+    /// Returns a pointer to the NUL-terminated `REQUEST_METHOD` string for
+    /// `SG(request_info).request_method`, defaulting to `"GET"` when unset.
     pub fn request_method_ptr(&self) -> *const std::ffi::c_char {
         self.vars
             .as_ref()
@@ -319,6 +371,8 @@ impl ServerContext {
             .unwrap_or(c"GET".as_ptr())
     }
 
+    /// Returns the prepared `(name, value)` pairs registered into PHP's
+    /// `$_SERVER` superglobal.
     pub fn server_vars(&self) -> &[(CString, Vec<u8>)] {
         self.vars
             .as_ref()
@@ -326,6 +380,12 @@ impl ServerContext {
             .unwrap_or(&[])
     }
 
+    /// Copies the next unread chunk of [`Self::post_data`] into `buffer`,
+    /// advances the internal read cursor, and returns how many bytes were
+    /// copied (`0` at end of body).
+    ///
+    /// Invoked by PHP's SAPI `read_post` callback to populate `php://input`,
+    /// `$_POST`, and multipart file uploads in `$_FILES`.
     pub fn read_post(&self, buffer: &mut [u8]) -> usize {
         if buffer.is_empty() {
             return 0;
@@ -347,6 +407,12 @@ impl ServerContext {
         to_copy
     }
 
+    /// Appends PHP output bytes (from `echo`, `print`, etc.) to the active
+    /// buffered or streaming response sink.
+    ///
+    /// Respects request deadlines, host cancellation, and client disconnect
+    /// state, and grows buffered storage according to the configured buffer
+    /// policy. Returns the number of bytes reported to PHP as written.
     pub fn write_output(&mut self, data: &[u8]) -> usize {
         if self.stop_delivery_if_controlled() {
             return data.len();
@@ -433,6 +499,9 @@ impl ServerContext {
             .is_some_and(|vars| vars.cli)
     }
 
+    /// Appends a response header emitted by PHP (`header()`).
+    ///
+    /// Ignored once headers have been finalized and sent.
     pub fn add_header(&mut self, header: ResponseHeader) {
         if self
             .response
@@ -445,6 +514,10 @@ impl ServerContext {
             .push(header);
     }
 
+    /// Starts collecting the final header set with HTTP status `code`,
+    /// clearing any earlier uncommitted headers.
+    ///
+    /// Returns `false` if headers have already been finalized.
     pub fn start_headers(&mut self, code: u16) -> bool {
         if self
             .response
@@ -463,6 +536,11 @@ impl ServerContext {
             .headers_finalized()
     }
 
+    /// Sends the HTTP status code and accumulated response headers to the
+    /// response sink and prevents further header mutations.
+    ///
+    /// Returns `true` when headers transition to finalized on this call, or
+    /// `false` if they were already finalized or delivery stopped.
     pub fn finalize_headers(&mut self) -> bool {
         if self.stop_delivery_if_controlled() {
             return false;
@@ -487,10 +565,13 @@ impl ServerContext {
             .finalize_headers()
     }
 
+    /// Updates the HTTP response status code (for example from PHP's
+    /// `http_response_code()` or a `Status:` / `HTTP/` response header).
     pub fn set_status(&self, code: u16) {
         self.status_code.set(code);
     }
 
+    /// Appends a PHP diagnostic or `error_log()` entry to [`Self::messages`].
     pub fn add_message(&mut self, message: ExecutionMessage) {
         self.messages.push(message);
     }
@@ -508,10 +589,14 @@ impl ServerContext {
         std::mem::take(&mut self.callback_panics)
     }
 
+    /// Registers a callback to invoke whenever PHP flushes output (such as
+    /// through `flush()`).
     pub fn set_flush_callback<F: FnMut() + 'static>(&mut self, callback: F) {
         self.flush_callback = Some(Box::new(callback));
     }
 
+    /// Flushes the response sink and runs [`Self::flush_callback`] if one is
+    /// registered, unless response delivery has stopped or finished.
     pub fn flush(&mut self) {
         if self.stop_delivery_if_controlled() {
             return;
@@ -532,10 +617,18 @@ impl ServerContext {
         }
     }
 
+    /// Completes normal response delivery and finishes the underlying sink.
+    ///
+    /// Returns `true` if this call transitioned the response to finished.
     pub fn finalize_response(&mut self) -> bool {
         self.finish_response(false)
     }
 
+    /// Finishes response delivery to the client before the PHP script exits
+    /// (backing `fastcgi_finish_request()`), allowing the script to continue
+    /// post-response work while the client is already done.
+    ///
+    /// Returns `true` if this call transitioned the response to finished.
     pub fn finalize_response_early(&mut self) -> bool {
         self.finish_response(true)
     }
@@ -579,6 +672,10 @@ impl ServerContext {
         true
     }
 
+    /// Drains and returns the buffered response body bytes.
+    ///
+    /// Returns an empty `Vec` when a streaming host [`ResponseSink`] was used
+    /// because output chunks were already delivered directly to that sink.
     pub fn take_response_output(&mut self) -> Vec<u8> {
         self.sink.take_output()
     }
@@ -713,6 +810,9 @@ impl ServerContext {
         }
     }
 
+    /// Looks up a per-request environment variable by exact byte `key` for
+    /// PHP's `getenv()` SAPI callback, returning a pointer to its
+    /// NUL-terminated value if set on this request.
     pub fn get_env(&self, key: &[u8]) -> Option<*const std::ffi::c_char> {
         self.env_vars
             .iter()
@@ -720,6 +820,10 @@ impl ServerContext {
             .map(|(_, v)| v.as_ptr())
     }
 
+    /// Consumes this request context and builds an [`ExecutionResult`] carrying
+    /// the HTTP status code, PHP exit status, response `body`, collected
+    /// headers, messages, optional function trace, router-declined flag, and
+    /// any callback panics.
     pub fn into_result(
         mut self,
         exit_status: i32,
@@ -741,6 +845,10 @@ impl ServerContext {
         result
     }
 
+    /// Consumes this request context and builds an [`ExecutionReport`]
+    /// summarizing a sink-backed request's outcome (status, exit status,
+    /// early-finish, abort/timeout/disconnect flags, messages, trace, and any
+    /// callback panics).
     pub fn into_report(
         mut self,
         exit_status: i32,

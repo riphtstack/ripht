@@ -1,5 +1,9 @@
-//! The Unix arm of the fork: the spawn that hands a child exactly its standard
-//! streams and one socket, and the child's side of taking that socket over.
+//! Unix child spawning and inherited socket validation for `ripht_process_run`.
+//!
+//! Spawns the child executable with only stdin (`/dev/null`), stdout, stderr,
+//! and the single control socket open (`posix_spawn` with
+//! `POSIX_SPAWN_CLOEXEC_DEFAULT` on macOS; `close_range`/`FD_CLOEXEC` before
+//! `execve` on Linux), and reads the child preamble within [`PREAMBLE_TIMEOUT`].
 
 use std::ffi::OsStr;
 use std::io::{self, Read};

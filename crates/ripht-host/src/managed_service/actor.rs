@@ -1,3 +1,6 @@
+//! Supervisor task, controller handle, and completion future for a
+//! [`ManagedService`].
+
 use std::future::Future;
 use std::num::NonZeroU64;
 use std::pin::Pin;
@@ -54,7 +57,12 @@ enum ServiceCommand {
     RefreshChild(CommandResponse),
 }
 
-/// Cloneable typed control surface for one managed-service generation.
+/// Cloneable handle for sending lifecycle commands to a running
+/// [`ManagedService`] and reading its captured output.
+///
+/// Dropping all controllers for a running service immediately triggers a forced
+/// stop (`SIGKILL`) of the child's process group so orphaned services cannot
+/// outlive their supervisor.
 #[derive(Clone)]
 pub struct ManagedServiceController {
     generation: NonZeroU64,
@@ -64,27 +72,52 @@ pub struct ManagedServiceController {
 }
 
 impl ManagedServiceController {
-    /// Returns the generation fixed at service construction.
+    /// Returns the nonzero generation number fixed when this service was
+    /// launched.
     pub fn generation(&self) -> NonZeroU64 {
         self.generation
     }
 
-    /// Returns a new changed-only status subscription.
+    /// Returns a new [`watch::Receiver`] that receives [`ManagedServiceStatus`]
+    /// updates whenever the service's lifecycle state changes.
     pub fn subscribe(&self) -> watch::Receiver<ManagedServiceStatus> {
         self.status.clone()
     }
 
-    /// Returns a changed-only captured-output subscription when capture is enabled.
+    /// Returns a [`watch::Receiver`] notified whenever new captured stdout or
+    /// stderr lines arrive, or `None` if output capture was disabled.
+    ///
+    /// Use this as a wake signal and then call [`Self::read_output`] to drain
+    /// the buffered lines.
     pub fn subscribe_output(&self) -> Option<watch::Receiver<ProcessOutputActivity>> {
         self.output.clone()
     }
 
-    /// Reports that startup accepted service work.
+    /// Marks the service as ready to handle work, moving it from
+    /// [`crate::managed_service::ManagedServicePhase::Booting`] to
+    /// [`crate::managed_service::ManagedServicePhase::Ready`].
+    ///
+    /// Calling this after the service has left `Booting` is a no-op and returns
+    /// the current status unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ManagedServiceControlError`] if the supervisor task has
+    /// already closed.
     pub async fn report_ready(&self) -> Result<ManagedServiceStatus, ManagedServiceControlError> {
         self.call(ServiceCommand::Ready).await
     }
 
-    /// Reports a typed startup refusal.
+    /// Records a startup refusal from the child service, sends the configured
+    /// stop signal to its process group, and arms the refusal kill deadline.
+    ///
+    /// Ignored if the service is no longer in
+    /// [`crate::managed_service::ManagedServicePhase::Booting`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ManagedServiceControlError`] if the supervisor task is
+    /// closed, the refusal deadline overflows, or signaling the child fails.
     pub async fn report_refused(
         &self,
         refusal: ManagedServiceRefusal,
@@ -93,7 +126,14 @@ impl ManagedServiceController {
             .await
     }
 
-    /// Publishes the latest service health.
+    /// Records the latest health status reported for the child service.
+    ///
+    /// Ignored once the service reaches a terminal phase.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ManagedServiceControlError`] if the supervisor task is
+    /// closed.
     pub async fn report_health(
         &self,
         health: ManagedServiceHealth,
@@ -102,15 +142,33 @@ impl ManagedServiceController {
             .await
     }
 
-    /// Accepts responsibility for stopping after a requested drain.
+    /// Tells the supervisor that the child has acknowledged a drain request and
+    /// is shutting down on its own.
     ///
-    /// This cancels the supervisor's soft stop signal while retaining the
-    /// forced-stop deadline.
+    /// Moves the service from
+    /// [`crate::managed_service::ManagedServicePhase::Draining`] to
+    /// [`crate::managed_service::ManagedServicePhase::Stopping`] and cancels
+    /// the soft stop timer while keeping any armed `SIGKILL` deadline in place.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ManagedServiceControlError`] if the supervisor task is
+    /// closed.
     pub async fn accept_stop(&self) -> Result<ManagedServiceStatus, ManagedServiceControlError> {
         self.call(ServiceCommand::AcceptStop).await
     }
 
-    /// Starts or tightens graceful drain.
+    /// Starts graceful drain or tightens existing drain/kill deadlines.
+    ///
+    /// On the first transition into
+    /// [`crate::managed_service::ManagedServicePhase::Draining`], sends the
+    /// optional [`ManagedServiceConfig::drain_signal`] to the root child
+    /// process. Subsequent calls never extend an earlier deadline.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ManagedServiceControlError`] if the supervisor task is
+    /// closed, a deadline overflows, or delivering the drain signal fails.
     pub async fn request_drain(
         &self,
         request: ManagedServiceDrain,
@@ -119,7 +177,13 @@ impl ManagedServiceController {
             .await
     }
 
-    /// Requests graceful or forced stop.
+    /// Requests a graceful or immediate forced stop of the child's process
+    /// group.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ManagedServiceControlError`] if the supervisor task is
+    /// closed, a deadline overflows, or signaling the child fails.
     pub async fn request_stop(
         &self,
         request: ManagedServiceStop,
@@ -128,7 +192,13 @@ impl ManagedServiceController {
             .await
     }
 
-    /// Drains at most `max` retained child-output records.
+    /// Drains up to `max` buffered stdout/stderr lines captured from the child
+    /// process.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ManagedServiceControlError`] if the supervisor task is
+    /// closed or reading the output transcript fails.
     pub async fn read_output(
         &self,
         max: usize,
@@ -144,10 +214,13 @@ impl ManagedServiceController {
             .map_err(|_| ManagedServiceControlError::ResponseDropped)?
     }
 
-    /// Asks the actor to collect a pending exact-child exit.
+    /// Prompts the supervisor to immediately check whether the child process
+    /// has exited, without waiting for the next `SIGCHLD` notification.
     ///
-    /// The caller supplies no status and cannot manufacture completion; the
-    /// actor reads the owned child handle itself.
+    /// # Errors
+    ///
+    /// Returns a [`ManagedServiceControlError`] if the supervisor task is
+    /// closed.
     pub async fn refresh_child(&self) -> Result<ManagedServiceStatus, ManagedServiceControlError> {
         self.call(ServiceCommand::RefreshChild).await
     }
@@ -168,7 +241,11 @@ impl ManagedServiceController {
     }
 }
 
-/// Future resolving exactly once after the owned child is terminal and reaped.
+/// Future that resolves once the managed child process has exited, its process
+/// group has been cleaned up, and final output has been drained.
+///
+/// Await this (from [`ManagedService::completion`]) to obtain the final
+/// [`ManagedServiceCompletion`].
 pub struct ManagedServiceWait {
     completion: oneshot::Receiver<ManagedServiceCompletion>,
 }
@@ -183,23 +260,34 @@ impl Future for ManagedServiceWait {
     }
 }
 
-/// Controller, status subscription, and completion future for one actor.
+/// Handles returned by [`ManagedService::launch`] for controlling, observing,
+/// and awaiting one supervised child process.
 pub struct ManagedService {
-    /// Typed generation-scoped command surface.
+    /// Cloneable handle for sending lifecycle commands and reading captured
+    /// output.
     pub controller: ManagedServiceController,
-    /// Changed-only lifecycle subscription.
+    /// Watch channel updated whenever [`ManagedServiceStatus`] changes.
     pub status: watch::Receiver<ManagedServiceStatus>,
-    /// Terminal completion independent from controller lifetimes.
+    /// Future that resolves when the child exits and cleanup finishes.
+    ///
+    /// Safe to await even after all controllers have been dropped.
     pub completion: ManagedServiceWait,
 }
 
 impl ManagedService {
-    /// Launches one exact owned child and its wake-driven lifecycle actor.
+    /// Spawns the child process described by `configuration` and starts its
+    /// background Tokio supervisor task.
+    ///
+    /// The child runs in its own Unix session so stop and kill signals target
+    /// the entire process tree. If spawning, identity lookup, or output
+    /// capture setup fails, any partially started child is cleaned up before
+    /// returning an error.
     ///
     /// # Errors
     ///
-    /// Returns a typed process-event or owned-launch failure. A launch that
-    /// cannot establish exact identity is cleaned up before returning.
+    /// Returns [`ManagedServiceLaunchError::ChildEvents`] if Tokio cannot
+    /// listen for `SIGCHLD`, or [`ManagedServiceLaunchError::Process`] if the
+    /// child could not be launched or registered.
     pub async fn launch(
         configuration: ManagedServiceConfig,
     ) -> Result<Self, ManagedServiceLaunchError> {

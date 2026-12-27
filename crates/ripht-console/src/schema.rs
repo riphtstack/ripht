@@ -1,5 +1,3 @@
-//! What a machine-readable answer is named.
-//!
 //! A `--json` document carries the identity of the schema it follows, so a tool
 //! consuming it can tell which shape it received and anyone changing a schema
 //! can tell whether the change is one a consumer would notice.
@@ -12,6 +10,19 @@
 //! optional field.
 
 /// The identity of one machine-readable schema: a stable name and a version.
+///
+/// Declare your tool's schemas as `const` values and return them from
+/// [`Project::schema`](crate::Project::schema).
+///
+/// # Examples
+///
+/// ```rust
+/// use ripht_console::schema::Schema;
+///
+/// const STATUS_SCHEMA: Schema = Schema::new("mytool.status", 1);
+/// assert_eq!(STATUS_SCHEMA.name, "mytool.status");
+/// assert_eq!(STATUS_SCHEMA.version, 1);
+/// ```
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Schema {
     /// The dotted, stable schema name (for example `"ripht.doctor"`).

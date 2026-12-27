@@ -1,229 +1,378 @@
-//! Deserializable query filters used by the typed API and compatibility JSON protocol.
+//! Query filters and JSON request envelopes for parsing and searching PHP code.
 
 use serde::{Deserialize, Serialize};
 
-/// One parsing, indexing, or query operation accepted by the JSON adapter.
+/// A JSON-serializable command accepted by [`JsonSourceAdapter`](crate::JsonSourceAdapter) and
+/// [`dispatch_query_json`](crate::dispatch_query_json).
+///
+/// Serializes with an `"op"` tag in `snake_case` (for example, `{"op": "parse_source", ...}` or
+/// `{"op": "query_declarations", ...}`).
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum SourceRequest {
-    /// Parses source supplied directly as text or hexadecimal bytes.
+    /// Parses PHP source passed inline as UTF-8 text or hex-encoded bytes.
     ParseSource {
-        /// UTF-8 PHP source text used when `source_hex` is absent.
+        /// UTF-8 PHP source text used when `source_hex` is omitted.
         source: Option<String>,
-        /// Byte-exact PHP source encoded as hexadecimal; takes precedence over `source`.
+        /// Raw PHP source encoded as hexadecimal bytes; takes precedence over `source` when set.
         source_hex: Option<String>,
-        /// Optional logical source name used in records and diagnostics.
+        /// Optional logical file name recorded in the result (defaults to `"ripht://source.php"`).
         name: Option<String>,
     },
-    /// Parses one source file from its native filesystem path.
+    /// Reads and parses a single PHP file from disk.
     ParseFile {
-        /// Native filesystem path to the PHP file.
+        /// Filesystem path to the PHP file to parse.
         path: String,
-        /// Compatibility field; standalone file parsing performs no project traversal.
+        /// Accepted for schema compatibility; single-file parsing never scans `vendor/`.
         #[serde(default)]
         include_vendor: bool,
     },
-    /// Indexes the PHP source beneath one project root.
+    /// Indexes all PHP files under a project root and returns a summary payload.
     IndexProject {
-        /// Project root whose PHP source is indexed.
+        /// Path to the PHP project root directory.
         root: String,
-        /// Whether traversal includes the top-level Composer `vendor` directory.
+        /// Set to `true` to also index PHP files under `vendor/`.
         #[serde(default)]
         include_vendor: bool,
-        /// Current Composer or application-descriptor fingerprint for cache invalidation.
+        /// Optional external project fingerprint (such as a Composer lock hash) to invalidate
+        /// cached indexes when metadata changes.
         #[serde(default)]
         descriptor_fingerprint: Option<String>,
     },
-    /// Indexes a project and filters its declarations.
+    /// Indexes a project and returns declarations matching `query`.
     QueryDeclarations {
-        /// Project root whose PHP source is indexed.
+        /// Path to the PHP project root directory.
         root: String,
-        /// Whether traversal includes the top-level Composer `vendor` directory.
+        /// Set to `true` to also index PHP files under `vendor/`.
         #[serde(default)]
         include_vendor: bool,
-        /// Current Composer or application-descriptor fingerprint for cache invalidation.
+        /// Optional external project fingerprint for cache invalidation.
         #[serde(default)]
         descriptor_fingerprint: Option<String>,
-        /// Filters applied to the indexed records.
+        /// Filters applied to indexed declarations.
         #[serde(default)]
         query: DeclarationQuery,
     },
-    /// Indexes a project and filters its PHP types.
+    /// Indexes a project and returns classes, interfaces, traits, and enums matching `query`.
     QueryTypes {
-        /// Project root whose PHP source is indexed.
+        /// Path to the PHP project root directory.
         root: String,
-        /// Whether traversal includes the top-level Composer `vendor` directory.
+        /// Set to `true` to also index PHP files under `vendor/`.
         #[serde(default)]
         include_vendor: bool,
-        /// Current Composer or application-descriptor fingerprint for cache invalidation.
+        /// Optional external project fingerprint for cache invalidation.
         #[serde(default)]
         descriptor_fingerprint: Option<String>,
-        /// Filters applied to the indexed records.
+        /// Filters applied to indexed PHP types.
         #[serde(default)]
         query: TypeQuery,
     },
-    /// Indexes a project and filters its lexer tokens.
+    /// Indexes a project and returns lexer tokens matching `query`.
     QueryTokens {
-        /// Project root whose PHP source is indexed.
+        /// Path to the PHP project root directory.
         root: String,
-        /// Whether traversal includes the top-level Composer `vendor` directory.
+        /// Set to `true` to also index PHP files under `vendor/`.
         #[serde(default)]
         include_vendor: bool,
-        /// Current Composer or application-descriptor fingerprint for cache invalidation.
+        /// Optional external project fingerprint for cache invalidation.
         #[serde(default)]
         descriptor_fingerprint: Option<String>,
-        /// Filters applied to the indexed records.
+        /// Filters applied to indexed lexer tokens.
         #[serde(default)]
         query: TokenQuery,
     },
-    /// Indexes a project and filters its projected syntax nodes.
+    /// Indexes a project and returns syntax nodes matching `query`.
     QueryNodes {
-        /// Project root whose PHP source is indexed.
+        /// Path to the PHP project root directory.
         root: String,
-        /// Whether traversal includes the top-level Composer `vendor` directory.
+        /// Set to `true` to also index PHP files under `vendor/`.
         #[serde(default)]
         include_vendor: bool,
-        /// Current Composer or application-descriptor fingerprint for cache invalidation.
+        /// Optional external project fingerprint for cache invalidation.
         #[serde(default)]
         descriptor_fingerprint: Option<String>,
-        /// Filters applied to the indexed records.
+        /// Filters applied to indexed syntax nodes.
         #[serde(default)]
         query: NodeQuery,
     },
-    /// Indexes a project and filters its symbol references.
+    /// Indexes a project and returns syntactic symbol references matching `query`.
     QueryReferences {
-        /// Project root whose PHP source is indexed.
+        /// Path to the PHP project root directory.
         root: String,
-        /// Whether traversal includes the top-level Composer `vendor` directory.
+        /// Set to `true` to also index PHP files under `vendor/`.
         #[serde(default)]
         include_vendor: bool,
-        /// Current Composer or application-descriptor fingerprint for cache invalidation.
+        /// Optional external project fingerprint for cache invalidation.
         #[serde(default)]
         descriptor_fingerprint: Option<String>,
-        /// Filters applied to the indexed records.
+        /// Filters applied to indexed symbol references.
         #[serde(default)]
         query: ReferenceQuery,
     },
-    /// Indexes a project and filters its structural facts.
+    /// Indexes a project and returns attributes and custom source facts matching `query`.
     QuerySourceFacts {
-        /// Project root whose PHP source is indexed.
+        /// Path to the PHP project root directory.
         root: String,
-        /// Whether traversal includes the top-level Composer `vendor` directory.
+        /// Set to `true` to also index PHP files under `vendor/`.
         #[serde(default)]
         include_vendor: bool,
-        /// Current Composer or application-descriptor fingerprint for cache invalidation.
+        /// Optional external project fingerprint for cache invalidation.
         #[serde(default)]
         descriptor_fingerprint: Option<String>,
-        /// Filters applied to the indexed records.
+        /// Filters applied to indexed source facts.
         #[serde(default)]
         query: SourceFactQuery,
     },
 }
 
-/// Optional filters applied to projected declarations.
+/// Filters for finding PHP declarations across an indexed project.
+///
+/// Every `Some(...)` field must match exactly (fields are combined with logical AND). Leaving all
+/// fields `None` matches every declaration in the index.
+///
+/// Valid `kind` values match [`DeclarationKind::as_str`](crate::DeclarationKind::as_str):
+/// `"class"`, `"interface"`, `"trait"`, `"enum"`, `"function"`, `"constant"`,
+/// `"class-constant"`, `"method"`, and `"property"`.
+///
+/// # Example
+///
+/// ```rust
+/// # #[cfg(any(target_os = "linux", target_os = "macos"))]
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// # let dir = tempfile::tempdir()?;
+/// # std::fs::create_dir_all(dir.path().join("src"))?;
+/// # std::fs::write(
+/// #     dir.path().join("src/OrderService.php"),
+/// #     "<?php\nnamespace App;\nclass OrderService { public function createOrder(): void {} }\n",
+/// # )?;
+/// # let project_root = dir.path();
+/// use ripht_php_ast::{DeclarationKind, DeclarationQuery, SourceEngine};
+///
+/// let engine = SourceEngine::builder().build()?;
+/// let index = engine.index(project_root, false, None)?;
+///
+/// let query = DeclarationQuery {
+///     kind: Some(DeclarationKind::Method.as_str().to_string()),
+///     name: Some("createOrder".to_string()),
+///     ..DeclarationQuery::default()
+/// };
+/// let result = index.query_declarations(&query);
+///
+/// assert_eq!(result.declarations.len(), 1);
+/// assert_eq!(result.declarations[0].fqn, "App\\OrderService::createOrder");
+/// assert_eq!(result.declarations[0].file.as_deref(), Some("src/OrderService.php"));
+/// # Ok(())
+/// # }
+/// # #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+/// # fn main() {}
+/// ```
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct DeclarationQuery {
-    /// Exact projected record kind to match.
+    /// Exact declaration kind (see [`DeclarationKind::as_str`](crate::DeclarationKind::as_str)).
     pub kind: Option<String>,
-    /// Exact local or projected name to match.
+    /// Exact short name (for example, `"OrderService"`, `"createOrder"`, or `"$total"`).
     pub name: Option<String>,
-    /// Exact fully qualified name to match.
+    /// Exact fully qualified name without a leading `\` (for example,
+    /// `"App\\OrderService::createOrder"`).
     pub fqn: Option<String>,
-    /// Exact project-relative source path to match.
+    /// Exact project-relative file path (for example, `"src/OrderService.php"`).
     pub file: Option<String>,
 }
 
-/// Optional filters applied to projected PHP type declarations.
+/// Filters for finding PHP classes, interfaces, traits, and enums across an indexed project.
+///
+/// Every `Some(...)` field must match (fields are combined with logical AND). Type names in
+/// `fqn`, `extends`, `implements`, `trait_name`, and `attribute` use resolved fully qualified
+/// names without a leading `\` (for example, `"App\\Contracts\\Notifier"`).
+///
+/// - `extends` checks only **direct** parents declared on the type.
+/// - `implements` walks `implements` and `extends` chains **transitively** across every type in
+///   the index.
+///
+/// # Example
+///
+/// ```rust
+/// # #[cfg(any(target_os = "linux", target_os = "macos"))]
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// # let dir = tempfile::tempdir()?;
+/// # std::fs::create_dir_all(dir.path().join("src"))?;
+/// # std::fs::write(
+/// #     dir.path().join("src/Contracts.php"),
+/// #     "<?php\nnamespace App;\ninterface Notifier {}\ninterface EmailNotifier extends Notifier {}\nfinal class SmtpNotifier implements EmailNotifier {}\n",
+/// # )?;
+/// # let project_root = dir.path();
+/// use ripht_php_ast::{SourceEngine, TypeQuery};
+///
+/// let engine = SourceEngine::builder().build()?;
+/// let index = engine.index(project_root, false, None)?;
+///
+/// let query = TypeQuery {
+///     kind: Some("class".to_string()),
+///     is_final: Some(true),
+///     implements: Some("App\\Notifier".to_string()),
+///     ..TypeQuery::default()
+/// };
+/// let result = index.query_types(&query);
+///
+/// assert_eq!(result.types.len(), 1);
+/// assert_eq!(result.types[0].fqn, "App\\SmtpNotifier");
+/// # Ok(())
+/// # }
+/// # #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+/// # fn main() {}
+/// ```
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct TypeQuery {
-    /// Exact projected record kind to match.
+    /// Exact type kind: `"class"`, `"interface"`, `"trait"`, or `"enum"`.
     pub kind: Option<String>,
-    /// Exact local or projected name to match.
+    /// Exact short type name (for example, `"SmtpNotifier"`).
     pub name: Option<String>,
-    /// Exact fully qualified name to match.
+    /// Exact fully qualified type name without a leading `\` (for example,
+    /// `"App\\SmtpNotifier"`).
     pub fqn: Option<String>,
-    /// Exact namespace name to match.
+    /// Exact namespace without a leading `\` (for example, `"App\\Mail"`).
     pub namespace: Option<String>,
-    /// Exact project-relative source path to match.
+    /// Exact project-relative file path (for example, `"src/SmtpNotifier.php"`).
     pub relative_file: Option<String>,
-    /// Required abstract modifier state.
+    /// Matches types with (`Some(true)`) or without (`Some(false)`) the `abstract` modifier.
     #[serde(rename = "abstract")]
     pub is_abstract: Option<bool>,
-    /// Required final modifier state.
+    /// Matches types with (`Some(true)`) or without (`Some(false)`) the `final` modifier.
     #[serde(rename = "final")]
     pub is_final: Option<bool>,
-    /// Required readonly modifier state.
+    /// Matches types with (`Some(true)`) or without (`Some(false)`) the `readonly` modifier.
     #[serde(rename = "readonly")]
     pub is_readonly: Option<bool>,
-    /// Required direct or transitive parent type.
+    /// Matches types that directly extend this fully qualified parent class or interface.
     pub extends: Option<String>,
-    /// Required direct or transitive implemented interface.
+    /// Matches types that implement this fully qualified interface directly or transitively
+    /// through parent classes or parent interfaces in the index.
     pub implements: Option<String>,
-    /// Required used trait.
+    /// Matches types that directly `use` this fully qualified trait.
     #[serde(rename = "trait")]
     pub trait_name: Option<String>,
-    /// Required attached attribute name.
+    /// Matches types carrying this resolved fully qualified PHP attribute.
     pub attribute: Option<String>,
-    /// Required declared method name.
+    /// Matches types declaring a method with this exact name.
     pub method: Option<String>,
-    /// Required declared property name.
+    /// Matches types declaring a property with this exact name (including leading `$`, such as
+    /// `"$id"`).
     pub property: Option<String>,
-    /// Required declared constant name.
+    /// Matches types declaring a class constant or enum case with this exact name.
     pub constant: Option<String>,
 }
 
-/// Optional filters applied to lexer tokens.
+/// Filters for finding PHP lexer tokens across an indexed project.
+///
+/// Every `Some(...)` field must match exactly.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct TokenQuery {
-    /// Exact projected record kind to match.
+    /// Exact Mago lexer token kind string (such as `"Variable"` or `"Identifier"`).
     pub kind: Option<String>,
-    /// Exact token text to match.
+    /// Exact token source text (such as `"$user"` or `"return"`).
     pub text: Option<String>,
-    /// Exact project-relative source path to match.
+    /// Exact project-relative file path.
     pub file: Option<String>,
 }
 
-/// Optional filters applied to projected syntax nodes.
+/// Filters for finding structural syntax nodes across an indexed project.
+///
+/// Every `Some(...)` field must match exactly. Recorded `kind` values include declaration nodes
+/// (`"class"`, `"interface"`, `"trait"`, `"enum"`, `"function"`, `"method"`) and call/access
+/// nodes (`"function-call"`, `"method-call"`, `"null-safe-method-call"`, `"static-method-call"`,
+/// `"property-access"`, `"null-safe-property-access"`, `"class-constant-access"`).
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct NodeQuery {
-    /// Exact projected record kind to match.
+    /// Exact syntax node kind (for example, `"method-call"` or `"function"`).
     pub kind: Option<String>,
-    /// Exact local or projected name to match.
+    /// Exact identifier name associated with the node (for example, `"findByEmail"`).
     pub name: Option<String>,
-    /// Exact project-relative source path to match.
+    /// Exact project-relative file path.
     pub file: Option<String>,
-    /// Exact enclosing declaration context to match.
+    /// Exact fully qualified enclosing declaration (for example, `"App\\UserService::register"`).
     pub context: Option<String>,
 }
 
-/// Optional filters applied to projected symbol references.
+/// Filters for finding syntactic symbol references across an indexed project.
+///
+/// Every `Some(...)` field must match exactly. References are **syntactic**: they match what was
+/// written in source (function name, method name, receiver expression text, and enclosing
+/// declaration) without cross-file call resolution or variable type inference.
+///
+/// Recorded `kind` values are `"variable"`, `"function"`, `"method"` (covers both `->` and
+/// `?->`), `"static-method"`, `"constant"`, `"property"` (covers both `->` and `?->`), and
+/// `"class-constant"`.
+///
+/// # Example
+///
+/// ```rust
+/// # #[cfg(any(target_os = "linux", target_os = "macos"))]
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// # let dir = tempfile::tempdir()?;
+/// # std::fs::create_dir_all(dir.path().join("src"))?;
+/// # std::fs::write(
+/// #     dir.path().join("src/AuthService.php"),
+/// #     "<?php\nnamespace App;\nclass AuthService {\n    public function login(string $email): void {\n        $this->users->findByEmail($email);\n    }\n}\n",
+/// # )?;
+/// # let project_root = dir.path();
+/// use ripht_php_ast::{ReferenceQuery, SourceEngine};
+///
+/// let engine = SourceEngine::builder().build()?;
+/// let index = engine.index(project_root, false, None)?;
+///
+/// let query = ReferenceQuery {
+///     kind: Some("method".to_string()),
+///     name: Some("findByEmail".to_string()),
+///     ..ReferenceQuery::default()
+/// };
+/// let result = index.query_references(&query);
+///
+/// assert_eq!(result.references.len(), 1);
+/// assert_eq!(result.references[0].receiver.as_deref(), Some("$this->users"));
+/// assert_eq!(result.references[0].context.as_deref(), Some("App\\AuthService::login"));
+/// # Ok(())
+/// # }
+/// # #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+/// # fn main() {}
+/// ```
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct ReferenceQuery {
-    /// Exact projected record kind to match.
+    /// Exact reference kind (`"variable"`, `"function"`, `"method"`, `"static-method"`,
+    /// `"constant"`, `"property"`, or `"class-constant"`).
     pub kind: Option<String>,
-    /// Exact local or projected name to match.
+    /// Exact referenced name (for example, `"greet"`, `"findByEmail"`, or `"$email"`).
     pub name: Option<String>,
-    /// Exact projected call receiver to match.
+    /// Exact source text of the receiver expression for member accesses and calls (for example,
+    /// `"$this"`, `"$this->users"`, or `"Order"`).
     pub receiver: Option<String>,
-    /// Exact project-relative source path to match.
+    /// Exact project-relative file path.
     pub file: Option<String>,
-    /// Exact enclosing declaration context to match.
+    /// Exact fully qualified enclosing declaration (for example, `"App\\AuthService::login"`).
     pub context: Option<String>,
 }
 
-/// Optional filters applied to caller-classified structural facts.
+/// Filters for finding PHP attribute records and
+/// [`SourceFactPolicy`](crate::SourceFactPolicy)-classified structural facts across an indexed
+/// project.
+///
+/// Every `Some(...)` field must match exactly. Recorded `kind` values are `"attribute"` (always
+/// collected) plus `"inject_property"`, `"validate_parameter"`, `"executable_signature"`, and
+/// `"dispatchable_verb_signature"` (collected when configured on
+/// [`SourceFactPolicy`](crate::SourceFactPolicy)).
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct SourceFactQuery {
-    /// Exact projected record kind to match.
+    /// Exact fact kind (for example, `"attribute"` or `"executable_signature"`).
     pub kind: Option<String>,
-    /// Exact local or projected name to match.
+    /// Exact fact name (such as the attribute name or method name).
     pub name: Option<String>,
-    /// Exact project-relative source path to match.
+    /// Exact project-relative file path.
     pub file: Option<String>,
-    /// Exact structural-fact target kind to match.
+    /// Exact kind of PHP symbol the fact attaches to (`"class"`, `"interface"`, `"trait"`,
+    /// `"enum"`, `"function"`, `"method"`, `"property"`, or `"parameter"`).
     pub target_kind: Option<String>,
-    /// Exact structural-fact target name to match.
+    /// Exact fully qualified name of the target symbol (for example, `"App\\User::$email"`).
     pub target_name: Option<String>,
-    /// Exact declaring type to match.
+    /// Exact fully qualified declaring class, interface, trait, or enum when the fact belongs to
+    /// a member.
     pub declaring_type: Option<String>,
 }

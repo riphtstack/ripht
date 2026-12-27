@@ -1,18 +1,17 @@
-//! Changing the process environment.
+//! Single-threaded guards for mutating the process environment.
 //!
-//! `std::env::remove_var`, or replacing `environ`, is sound only while no other
-//! thread reads or writes the environment, which no caller can promise once a
-//! library may have spawned one. So a change first counts the process's threads
-//! and refuses unless there is exactly one. Windows serializes environment
-//! access itself, and the standard library documents removal there as always
-//! safe.
+//! Calling `std::env::remove_var` or replacing `environ` on Unix is only sound
+//! when no other thread is reading or writing the environment. Before mutating
+//! the environment on macOS or Linux, this module queries the OS thread count
+//! and refuses if more than one thread is running. Windows serializes
+//! environment access internally, so mutations are always permitted there.
 
 use std::error::Error;
 use std::fmt;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::time::{Duration, Instant};
 
-/// The process environment was left unchanged.
+/// Error returned when the process environment cannot be safely mutated.
 #[derive(Debug)]
 #[cfg_attr(
     windows,
@@ -22,9 +21,9 @@ use std::time::{Duration, Instant};
     )
 )]
 pub(crate) enum OtherThreads {
-    /// This many threads ran.
+    /// More than one OS thread is currently active in the process.
     Running(usize),
-    /// The process's thread count could not be read.
+    /// The OS thread count could not be determined.
     Unknown,
 }
 

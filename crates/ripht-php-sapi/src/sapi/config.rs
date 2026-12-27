@@ -1,11 +1,8 @@
-//! SAPI identity and PHP startup configuration.
-//!
-//! [`SapiConfig`] is a builder for the values PHP reads once at module
-//! startup: the SAPI name (`php_sapi_name()`), pretty name, `SERVER_SOFTWARE`,
-//! module-level INI entries, and `php.ini` discovery behavior. Apply it via
-//! [`super::Engine::configure`] before the first explicit
-//! [`super::Engine::start`], executor acquisition, or execution. The
-//! defaults below are live at module startup.
+//! Configure values that PHP reads once at module startup — `php_sapi_name()`,
+//! `phpinfo()` display name, `SERVER_SOFTWARE`, startup INI entries and
+//! defaults, `php.ini` discovery, function tracing, and CLI compatibility —
+//! then pass [`SapiConfig`] to [`crate::Engine::configure`] before the first
+//! start, executor acquisition, or script execution.
 
 use std::collections::HashSet;
 use std::ffi::{CStr, CString};
@@ -48,24 +45,30 @@ const DEFAULT_INI_DEFAULTS: &[(&str, &str)] = &[
     ("request_order", "GP"),
 ];
 
-/// Invalid syntax in a module-level PHP INI directive.
+/// Error returned by [`validate_ini_directive`] when a startup INI key or
+/// value has invalid syntax.
 #[derive(Clone, Debug, Eq, Error, PartialEq)]
 #[non_exhaustive]
 pub enum IniDirectiveError {
-    /// The key is empty or contains a character outside ASCII letters,
-    /// digits, underscore, dot, and hyphen.
+    /// Key is empty or contains characters outside ASCII letters, digits, `_`,
+    /// `.`, and `-`.
     #[error("php.ini directive key {0:?} is invalid")]
     InvalidKey(String),
 
-    /// The value contains a null byte or a line break.
+    /// Value contains a NUL byte or line break (`\n` or `\r`).
     #[error("php.ini directive {0:?} contains an invalid value")]
     InvalidValue(String),
 }
 
-/// Checks syntax before a directive is serialized into PHP's INI entries.
+/// Validates the syntax of a startup `php.ini` directive before PHP parses it.
 ///
-/// This validates only the key and value shape. A host may apply a separate
-/// allowlist or extension policy before passing the directive to PHP.
+/// Checks only key characters and single-line value safety; does not check
+/// whether PHP recognizes the directive name.
+///
+/// # Errors
+///
+/// Returns [`IniDirectiveError::InvalidKey`] or
+/// [`IniDirectiveError::InvalidValue`].
 pub fn validate_ini_directive(
     key: &str,
     value: &str,
@@ -88,58 +91,57 @@ pub fn validate_ini_directive(
     Ok(())
 }
 
-/// SAPI identity and PHP startup configuration.
+/// Startup configuration for the embedded PHP engine.
 ///
-/// Apply before the first start or execution call via
-/// [`super::Engine::configure()`]. Everything here is read once at
-/// engine startup; INI entries are parsed at the end of module startup
-/// and override any discovered `php.ini`. Omitting configuration keeps
-/// the defaults below.
+/// Pass to [`Engine::configure`](crate::Engine::configure) before the first
+/// [`Engine::start`](crate::Engine::start),
+/// [`Engine::executor`](crate::Engine::executor), or `execute*` call. All
+/// fields here are read once during PHP module startup. If you skip
+/// `Engine::configure`, Ripht uses [`SapiConfig::default`].
 ///
-/// # Default INI entries
+/// # Default INI entries (override `php.ini`)
 ///
-/// | Entry | Default | Meaning |
+/// Parsed after `php.ini`, so these override values in any discovered
+/// `php.ini`. [`ini_entry`](Self::ini_entry) appends to this list;
+/// [`ini_entries`](Self::ini_entries) replaces it.
+///
+/// | Directive | Default | Effect |
 /// |---|---|---|
-/// | `output_buffering` | `0` | deliver output as PHP writes it (streaming-friendly; raise to buffer) |
-/// | `implicit_flush` | `0` | no flush after every write |
-/// | `html_errors` | `0` | plain-text error output |
-/// | `display_errors` | `1` | errors appear in the response |
-/// | `log_errors` | `1` | errors also reach the message log |
+/// | `output_buffering` | `0` | Stream output as PHP writes it (raise to buffer) |
+/// | `implicit_flush` | `0` | Do not flush after every write |
+/// | `html_errors` | `0` | Format PHP errors as plain text |
+/// | `display_errors` | `1` | Include PHP errors in the response body |
+/// | `log_errors` | `1` | Also record PHP errors in request diagnostics |
 ///
-/// [`ini_entry`](Self::ini_entry) appends to these;
-/// [`ini_entries`](Self::ini_entries) replaces the whole set.
+/// # Default INI defaults (below `php.ini`)
 ///
-/// These entries are parsed after php.ini and override it. Defaults sit in
-/// the layer below php.ini instead, so php.ini and these entries both
-/// override them:
+/// Applied before `php.ini` is parsed, so `php.ini` and `ini_entries` both
+/// override them. [`ini_default`](Self::ini_default) appends to the first
+/// three; [`ini_defaults`](Self::ini_defaults) replaces them.
+/// `error_reporting` always sits beneath them all.
 ///
-/// | Entry | Default | Meaning |
+/// | Directive | Default | Effect |
 /// |---|---|---|
-/// | `expose_php` | `0` | no `X-Powered-By` header naming the PHP version |
-/// | `variables_order` | `EGPCS` | populate `$_ENV`, `$_GET`, `$_POST`, `$_COOKIE`, `$_SERVER` |
-/// | `request_order` | `GP` | `$_REQUEST` = GET then POST |
-/// | `error_reporting` | `E_ALL`, as a number | report everything, inside fibers too; `ini_get` reads the number rather than `""` |
-///
-/// [`ini_default`](Self::ini_default) appends to the first three;
-/// [`ini_defaults`](Self::ini_defaults) replaces them. `error_reporting`
-/// stays, below them all.
+/// | `expose_php` | `0` | Omit the `X-Powered-By` response header |
+/// | `variables_order` | `EGPCS` | Populate `$_ENV`, `$_GET`, `$_POST`, `$_COOKIE`, and `$_SERVER` |
+/// | `request_order` | `GP` | Build `$_REQUEST` from `$_GET` then `$_POST` |
+/// | `error_reporting` | `E_ALL` (numeric) | Report all PHP errors including inside Fibers |
 ///
 /// # Examples
 ///
-/// ```no_run
+/// ```rust,no_run
 /// use ripht_php_sapi::{Engine, SapiConfig};
 ///
 /// Engine::configure(
 ///     SapiConfig::new()
-///         .sapi_name("embed")
 ///         .ini_entry("memory_limit", "256M")
 ///         .ignore_php_ini(true),
 /// )
 /// .expect("configure before first start or execution");
 /// ```
 ///
-/// Native function registration lives behind the explicit
-/// [`native`](crate::native) boundary rather than this ordinary builder.
+/// Native Rust functions and classes are registered through the
+/// [`native`](crate::native) module rather than methods on `SapiConfig`:
 ///
 /// ```compile_fail
 /// use ripht_php_sapi::native::Function;
@@ -151,95 +153,86 @@ pub fn validate_ini_directive(
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct SapiConfig {
-    /// Value PHP reports from `php_sapi_name()`. Default: `"embed"`.
+    /// Value PHP reports from `php_sapi_name()` and `PHP_SAPI`. Default: `"embed"`.
     ///
-    /// A compatibility contract, not a branding surface. PHP itself branches on
-    /// it: `php://stdin`, `stdout` and `stderr` wrap the process descriptors
-    /// under `cli` and `micro` and duplicate them under any other name;
-    /// `opcache.enable_cli` governs `cli`, `micro` and `phpdbg`;
-    /// `display_errors=stderr` reaches stderr only under `cli`, `cgi`, `phpdbg` and `micro`;
-    /// PHP looks for `php-<name>.ini`; and scripts read it as `PHP_SAPI`. Ripht
-    /// is the embed SAPI. Branding belongs in [`pretty_name`](Self::pretty_name)
-    /// and [`server_software`](Self::server_software), not here.
+    /// Leave this as `"embed"` for serving HTTP requests. PHP branches on the
+    /// SAPI name internally (`php://stdin`/`stdout`/`stderr` descriptor
+    /// handling, `opcache.enable_cli`, `display_errors=stderr`, and
+    /// `php-<name>.ini` lookup). Put custom branding in
+    /// [`pretty_name`](Self::pretty_name) and
+    /// [`server_software`](Self::server_software) instead.
     pub sapi_name: String,
-    /// Human-readable engine name (shows in `phpinfo()`).
+    /// Human-readable name displayed in `phpinfo()`.
     pub pretty_name: String,
-    /// Default `$_SERVER['SERVER_SOFTWARE']` value.
+    /// Default value for `$_SERVER['SERVER_SOFTWARE']`.
     pub server_software: String,
-    /// Module-level INI entries applied at startup (see the type docs for
-    /// the defaults).
+    /// Startup INI entries applied after `php.ini` (override `php.ini`).
     pub ini_entries: Vec<(String, String)>,
-    /// INI defaults below php.ini (see the type docs).
+    /// Startup INI defaults applied before `php.ini` (`php.ini` overrides them).
     pub ini_defaults: Vec<(String, String)>,
-    /// Skip loading any system `php.ini`. Default: `false`.
+    /// When `true`, skip loading any system `php.ini`. Default: `false`.
     pub ignore_php_ini: bool,
-    /// Skip `php.ini` lookup in the current working directory. Default:
-    /// `true` (CLI-style cwd scanning is surprising for embedded hosts).
+    /// When `true`, do not look for `php.ini` in the current working
+    /// directory. Default: `true`.
     pub ignore_cwd_ini: bool,
-    /// Render `phpinfo()` as plain text instead of HTML. Default: `false`.
+    /// When `true`, render `phpinfo()` output as plain text instead of HTML.
+    /// Default: `false`.
     pub phpinfo_as_text: bool,
-    /// Explicit `php.ini` path or directory, like `PHPRC`.
+    /// Explicit path to a `php.ini` file or directory to scan (like `PHPRC`).
     pub ini_path: Option<String>,
-    /// Path PHP reports as the executable location (`PHP_BINARY`), as given.
+    /// Path PHP reports as `PHP_BINARY`, preserving symlinks.
     ///
-    /// It must name an executable file (on Windows, an existing one), else
-    /// `PHP_BINARY` is empty, and PHP looks for `php.ini` beside the file it
-    /// resolves to. Unlike stock PHP, symlinks in the reported path are kept:
-    /// a `php` symlink to the host stays `php`.
+    /// Must refer to an executable file (or existing file on Windows) or
+    /// `PHP_BINARY` is left empty. PHP also checks beside the resolved file
+    /// when discovering `php.ini`.
     pub executable_location: Option<String>,
-    /// Register the per-function tracer at engine startup. Default: `false`.
+    /// Enable Ripht's per-function tracer at module startup. Default: `false`.
     ///
-    /// `zend_observer_fcall_register` is legal only from a module MINIT, which
-    /// runs inside `php_module_startup`. So this is a boot-time decision and
-    /// cannot be reversed without a new process — declining to register is the
-    /// only true zero. What is traced *within* a registered engine stays
-    /// changeable at runtime, because the engine re-consults the selection on
-    /// every request.
+    /// PHP only allows registering function observers during module startup
+    /// (MINIT), so this cannot be enabled later in the same process. Enabling
+    /// it adds roughly 2 ns per PHP function call even when no patterns match;
+    /// once registered, [`Engine::set_trace_patterns`](crate::Engine::set_trace_patterns)
+    /// can change which functions are traced between requests without
+    /// restarting.
     pub function_tracing: bool,
-    /// Imports the process environment into web requests' `$_SERVER`.
+    /// When `true`, copy the host process's environment variables into web
+    /// requests' `$_SERVER`. Default: `false`.
     pub server_environment: bool,
-    /// Start one trace session around every execute call when tracing is
-    /// registered. Persistent hosts that own request boundaries can disable
-    /// this and use the generic session API from their callbacks. Default:
+    /// Automatically wrap every `Engine::execute*` call in a trace session
+    /// when [`function_tracing`](Self::function_tracing) is enabled. Default:
     /// `true`.
-    pub automatic_trace_sessions: bool,
-    /// Maximum nodes reserved for each automatic execute-session trace.
-    /// Default: `4_096`.
     ///
-    /// This applies only to automatic sessions. Persistent hosts retain the
-    /// bound they pass to `Call::begin_trace_session_limited`; the callback's
-    /// manual convenience call retains the native engine maximum.
+    /// Set to `false` only if a long-lived PHP script (such as a Fiber event
+    /// loop) manages trace session boundaries manually via
+    /// [`Call::begin_trace_session`](crate::native::Call::begin_trace_session).
+    pub automatic_trace_sessions: bool,
+    /// Maximum number of call nodes recorded per automatic trace session.
+    /// Default: `4_096` (must not exceed [`MAX_TRACE_NODES`](crate::MAX_TRACE_NODES)).
     pub automatic_trace_node_limit: NonZeroU32,
-    /// Register Ripht's `fastcgi_finish_request()` compatibility function.
+    /// Register Ripht's built-in `fastcgi_finish_request()` PHP function.
     /// Default: `true`.
     ///
-    /// Disable this only when a persistent host supplies the same global PHP
-    /// function against its own request transport. Ripht cannot finalize a
-    /// response owned by an HTTP runtime running inside one long-lived PHP
-    /// execution.
-    ///
-    /// While this is on, a native function of the same name is a collision
-    /// and engine startup fails with [`SapiError::NativeFunctionCollision`].
+    /// Disable only if your host supplies its own `fastcgi_finish_request`
+    /// native function (otherwise startup fails with
+    /// [`SapiError::NativeFunctionCollision`]). Ripht can't finish a response
+    /// owned by an HTTP runtime that runs inside one long-lived PHP execution.
     pub fastcgi_finish_request_compatibility: bool,
-    /// Leave `session.upload_progress.enabled` to php.ini. Default: `false`.
+    /// Allow `session.upload_progress.enabled` to be controlled by `php.ini`
+    /// or [`ini_entries`](Self::ini_entries). Default: `false`.
     ///
-    /// Session upload progress has an unpatched remote-code-execution flaw
-    /// (CVE-2026-115560). Until PHP ships its fix the engine sets
-    /// `session.upload_progress.enabled=0` after every other startup entry, so
-    /// neither php.ini nor [`ini_entries`](Self::ini_entries) re-enables it;
-    /// startup fails if the setting is still on afterwards.
+    /// Disabled by default to mitigate CVE-2026-115560: unless this is `true`,
+    /// Ripht forces `session.upload_progress.enabled=0` after all other
+    /// startup entries and fails startup if the directive remains enabled.
     pub session_upload_progress: bool,
-    /// Register php-cli's own functions, `dl`, `cli_set_process_title` and
-    /// `cli_get_process_title`, and define `PHP_CLI_PROCESS_TITLE` in every
-    /// request. Default: `false`.
+    /// Register `php-cli`'s extra functions (`dl`, `cli_set_process_title`,
+    /// `cli_get_process_title`) and define `PHP_CLI_PROCESS_TITLE`. Default:
+    /// `false`.
     ///
-    /// The process title needs
-    /// [`capture_process_title`](crate::capture_process_title) first;
-    /// without it the two title functions warn and fail, as they do in a
-    /// php-cli whose platform has no process title.
+    /// Process title changes require calling
+    /// [`capture_process_title`](crate::capture_process_title) beforehand.
     pub cli_functions: bool,
-    /// Compile every script with extended statement information, which
-    /// debuggers and profilers read, as `php -e` does. Default: `false`.
+    /// Compile PHP scripts with extended statement information (like `php -e`)
+    /// for debuggers and profilers. Default: `false`.
     pub extended_info: bool,
     compile_transforms: CompileTransforms,
     native_functions: Vec<zend_function_entry>,
@@ -283,41 +276,44 @@ impl Default for SapiConfig {
 }
 
 impl SapiConfig {
-    /// Starts from the documented defaults.
+    /// Creates a configuration with the default settings documented on
+    /// [`SapiConfig`].
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Sets the `php_sapi_name()` value.
+    /// Sets [`sapi_name`](Self::sapi_name) (reported by `php_sapi_name()`).
     #[must_use]
     pub fn sapi_name(mut self, name: impl Into<String>) -> Self {
         self.sapi_name = name.into();
         self
     }
 
-    /// Sets the human-readable engine name.
+    /// Sets [`pretty_name`](Self::pretty_name) (displayed in `phpinfo()`).
     #[must_use]
     pub fn pretty_name(mut self, name: impl Into<String>) -> Self {
         self.pretty_name = name.into();
         self
     }
 
-    /// Sets the default `SERVER_SOFTWARE` server variable.
+    /// Sets [`server_software`](Self::server_software) (`$_SERVER['SERVER_SOFTWARE']`).
     #[must_use]
     pub fn server_software(mut self, software: impl Into<String>) -> Self {
         self.server_software = software.into();
         self
     }
 
-    /// Replaces the entire INI entry set, defaults included.
+    /// Replaces the entire list of startup INI entries (including the
+    /// defaults).
     #[must_use]
     pub fn ini_entries(mut self, entries: Vec<(String, String)>) -> Self {
         self.ini_entries = entries;
         self
     }
 
-    /// Appends one INI entry after the defaults (later entries win).
+    /// Appends one startup INI entry after the defaults (overrides `php.ini`;
+    /// later entries win).
     #[must_use]
     pub fn ini_entry(
         mut self,
@@ -329,10 +325,11 @@ impl SapiConfig {
         self
     }
 
-    /// Adds an INI default below php.ini: php.ini and the INI entries win over
-    /// it. The value is stored as written, as PHP stores a SAPI's defaults:
-    /// constant names such as `E_ALL` are not expanded, so `error_reporting`
-    /// takes a number here.
+    /// Appends one INI default applied below `php.ini` (so `php.ini` and
+    /// `ini_entries` override it).
+    ///
+    /// Values are stored verbatim without expanding PHP constant names, so
+    /// pass a numeric value for directives like `error_reporting`.
     #[must_use]
     pub fn ini_default(
         mut self,
@@ -344,7 +341,7 @@ impl SapiConfig {
         self
     }
 
-    /// Replaces the INI defaults below php.ini.
+    /// Replaces the list of INI defaults applied below `php.ini`.
     #[must_use]
     pub fn ini_defaults(mut self, defaults: Vec<(String, String)>) -> Self {
         self.ini_defaults = defaults;
@@ -358,67 +355,64 @@ impl SapiConfig {
         self
     }
 
-    /// Skips current-directory `php.ini` scanning when `true` (the default).
+    /// Skips scanning the current working directory for `php.ini` when `true`
+    /// (default: `true`).
     #[must_use]
     pub fn ignore_cwd_ini(mut self, ignore: bool) -> Self {
         self.ignore_cwd_ini = ignore;
         self
     }
 
-    /// Renders `phpinfo()` as plain text when `true`.
+    /// Renders `phpinfo()` as plain text instead of HTML when `true`.
     #[must_use]
     pub fn phpinfo_as_text(mut self, enabled: bool) -> Self {
         self.phpinfo_as_text = enabled;
         self
     }
 
-    /// Registers the per-function tracer when the engine starts.
+    /// Registers the per-function tracer at module startup when `true`.
     ///
-    /// Must be set before the first explicit [`Engine::start`], executor
-    /// acquisition, or execution, because each consumes the module MINIT
-    /// registration window inside `php_module_startup`. A process that starts
-    /// without it cannot gain it later.
-    ///
-    /// [`Engine::start`]: crate::Engine::start
+    /// Must be configured before the first [`Engine::start`](crate::Engine::start),
+    /// [`Engine::executor`](crate::Engine::executor), or execution call. See
+    /// [`SapiConfig::function_tracing`].
     #[must_use]
     pub fn function_tracing(mut self, enabled: bool) -> Self {
         self.function_tracing = enabled;
         self
     }
 
-    /// Imports the process environment into web requests' `$_SERVER`.
+    /// Imports the host process's environment variables into web requests'
+    /// `$_SERVER` when `true`.
     #[must_use]
     pub fn server_environment(mut self, enabled: bool) -> Self {
         self.server_environment = enabled;
         self
     }
 
-    /// Controls whether Ripht wraps each execute call in a trace session.
+    /// Controls whether each `Engine::execute*` call automatically wraps
+    /// itself in a trace session (default: `true`).
     ///
-    /// Disable this only for a persistent interpreter host that starts and
-    /// finishes its own sessions. It does not alter observer registration or
-    /// function selection.
+    /// Set to `false` only when managing trace sessions manually via
+    /// [`Call::begin_trace_session`](crate::native::Call::begin_trace_session).
     #[must_use]
     pub fn automatic_trace_sessions(mut self, enabled: bool) -> Self {
         self.automatic_trace_sessions = enabled;
         self
     }
 
-    /// Sets the node bound for automatic execute-session traces.
-    ///
-    /// The value is validated against [`crate::MAX_TRACE_NODES`] before PHP
-    /// startup. Manual trace sessions use their own explicit bound.
+    /// Sets the maximum number of nodes reserved per automatic trace session
+    /// (default: `4_096`, validated against [`MAX_TRACE_NODES`](crate::MAX_TRACE_NODES)).
     #[must_use]
     pub fn automatic_trace_node_limit(mut self, limit: NonZeroU32) -> Self {
         self.automatic_trace_node_limit = limit;
         self
     }
 
-    /// Controls registration of Ripht's `fastcgi_finish_request()` symbol.
+    /// Controls whether Ripht registers its built-in `fastcgi_finish_request()`
+    /// PHP function (default: `true`).
     ///
     /// A host that disables it must provide an equivalent global PHP function
-    /// before application code runs. This is intended for persistent runtimes
-    /// whose per-request response transport lives above the embedded SAPI.
+    /// before application code runs.
     #[must_use]
     pub fn fastcgi_finish_request_compatibility(
         mut self,
@@ -428,16 +422,16 @@ impl SapiConfig {
         self
     }
 
-    /// Registers php-cli's own functions; see
-    /// [`cli_functions`](Self::cli_functions).
+    /// Registers `php-cli`'s extra functions (`dl`, `cli_set_process_title`,
+    /// `cli_get_process_title`). See [`SapiConfig::cli_functions`].
     #[must_use]
     pub fn cli_functions(mut self, enabled: bool) -> Self {
         self.cli_functions = enabled;
         self
     }
 
-    /// Compiles with extended statement information; see
-    /// [`extended_info`](Self::extended_info).
+    /// Compiles scripts with extended statement information (like `php -e`).
+    /// See [`SapiConfig::extended_info`].
     #[must_use]
     pub fn extended_info(mut self, enabled: bool) -> Self {
         self.extended_info = enabled;
@@ -459,8 +453,8 @@ impl SapiConfig {
         self
     }
 
-    /// Leaves `session.upload_progress.enabled` to php.ini and the startup
-    /// entries; see [`session_upload_progress`](Self::session_upload_progress).
+    /// Opts out of forcing `session.upload_progress.enabled=0`. See
+    /// [`SapiConfig::session_upload_progress`].
     #[must_use]
     pub fn allow_session_upload_progress(mut self) -> Self {
         self.session_upload_progress = true;
@@ -474,8 +468,8 @@ impl SapiConfig {
         self
     }
 
-    /// Sets the path PHP reports as `PHP_BINARY`; see
-    /// [`executable_location`](Self::executable_location).
+    /// Sets the path PHP reports as `PHP_BINARY`. See
+    /// [`SapiConfig::executable_location`].
     #[must_use]
     pub fn executable_location(mut self, path: impl Into<String>) -> Self {
         self.executable_location = Some(path.into());

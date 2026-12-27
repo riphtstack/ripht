@@ -1,22 +1,78 @@
 # ripht-build
 
-Reproducible construction of static PHP runtimes.
+[![Crates.io](https://img.shields.io/crates/v/ripht-build)](https://crates.io/crates/ripht-build)
+[![docs.rs](https://docs.rs/ripht-build/badge.svg)](https://docs.rs/ripht-build)
+![Status: Beta](https://img.shields.io/badge/status-beta-orange)
 
-It owns construction inputs and provider execution, the content-addressed runtime store of runtime generations, and the deterministic archive of an application's file tree with its content-addressed cache. Product configuration remains with the consumer.
+**Compile reproducible static PHP runtimes with your own extensions, manage local PHP build generations, and pack PHP apps into deterministic single-file bundles.**
 
-With the `cli` feature it builds `ripht-prefix`, which crafts a static-php-cli recipe and stages a finished build as a Ripht PHP prefix.
+> Most users interact with this crate through [`ripht-cli`](https://github.com/riphtstack/ripht/tree/main/crates/ripht-cli) (`ripht build`, `ripht builds`, `ripht app pack`) or [`ripht`](https://github.com/riphtstack/ripht) (`build` feature). Pre-1.0 beta.
 
-Most applications depend on [`ripht`](https://docs.rs/ripht), which re-exports this crate's public surface behind its features.
+---
 
-## Install
+## Three jobs it handles
 
-```toml
-[dependencies]
-ripht-build = "=0.4.0-beta.9"
+| Job | Main types | CLI shortcut |
+| --- | --- | --- |
+| **Custom static PHP recipes** | `RuntimeRecipe`, `RuntimeBuildLock`, `StaticPhpCliProvider` | `ripht build craft.yml --spc /path/to/static-php-cli --use` |
+| **Content-addressed build store** | `BuildStore`, `BuildEntry`, `BuildSelection` | `ripht builds`, `ripht add`, `ripht remove`, `ripht clean` |
+| **Deterministic app bundles** | `ApplicationBundle`, `ApplicationCache` | `ripht app pack --output app.bundle ./app` |
+
+---
+
+## Quick example: define a PHP runtime recipe
+
+Needs no PHP installed to construct or validate a recipe:
+
+```rust
+use ripht_build::{BuildSapi, PackageSourcePolicy, RuntimeRecipe};
+use ripht_runtime_manifest::{ExtensionInputs, RuntimeTargetTriple};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let target = RuntimeTargetTriple::new("aarch64-apple-darwin")?;
+    let extensions = ExtensionInputs {
+        baseline: vec!["curl".into(), "mbstring".into(), "pdo_sqlite".into()],
+        ..ExtensionInputs::new()
+    }
+    .resolve()?;
+
+    let recipe = RuntimeRecipe::builder("8.5.14", target, extensions)
+        .sapi(BuildSapi::Cli)
+        .sapi(BuildSapi::Embed)
+        .package("php")
+        .package_source_policy(PackageSourcePolicy::SourceOnly)
+        .build()?;
+
+    println!("PHP {} for {}", recipe.php_version(), recipe.target().triple());
+    Ok(())
+}
 ```
 
-API documentation: <https://docs.rs/ripht-build>.
+Full runnable example with lockfile generation: [`runtime_recipe.rs`](https://github.com/riphtstack/ripht/blob/main/crates/ripht/examples/runtime_recipe.rs). Custom extension guide: [Shipping →](https://github.com/riphtstack/ripht/blob/main/docs/shipping.md#php-with-your-own-extensions)
 
-## Requirements
+---
 
-Rust 1.96 or newer. MIT licensed (see `LICENSE`).
+## Features & platform support
+
+| Feature | Adds |
+| --- | --- |
+| `custom-build` | Importing `static-php-cli` `craft.yml` files and driving custom builds |
+| `cli` | Builds the `ripht-prefix` helper binary for staging finished static PHP builds |
+
+Building custom PHP runtimes requires **macOS or Linux**. Reading runtime stores and manifests works on **macOS, Linux, and Windows**.
+
+---
+
+## Install & license
+
+```sh
+cargo add ripht-build
+```
+
+Or via `ripht`:
+
+```sh
+cargo add ripht --features build
+```
+
+Rust 1.96+. MIT licensed (see [`LICENSE`](https://github.com/riphtstack/ripht/blob/main/LICENSE)).

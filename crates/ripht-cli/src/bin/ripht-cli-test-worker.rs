@@ -1,15 +1,14 @@
-//! A stand-in for the standard application worker that `ripht serve` and
-//! `ripht doctor` start from a runtime bundle, answering requests without PHP.
+//! Test-only worker stand-in used by `ripht-cli` integration tests to exercise
+//! `ripht serve` and `ripht doctor` without running real PHP.
 //!
-//! It decodes the standard initialization payload and loads the runtime
-//! generation it names, and it announces the fingerprint of the extensions the
-//! `ripht` binary enters its engine with, built by the same function. A host
-//! that sends any other payload, names a generation that does not load, or
-//! expects another extension set fails this worker's startup exactly as it
-//! would fail the real one.
+//! Speaks the same worker protocol as a real worker: reads
+//! [`ApplicationWorkerInit`], validates the named [`PhpBuild`], and reports the
+//! same extension fingerprint that `ripht` registers. Special test URIs control
+//! behavior: `/hang` sleeps 60 seconds, `/status-500` returns HTTP 500, and
+//! `/status-mismatch` reports a mismatched completion status (`201` vs `200`).
 //!
-//! It runs only as an executed worker, so commands that start it run with
-//! `RIPHT_TEST_EXEC_WORKERS` set.
+//! Runs only in `ProcessModel::Exec` mode (enabled in tests via
+//! `RIPHT_TEST_EXEC_WORKERS`) and rejects template mode.
 
 #[cfg(all(feature = "console", any(target_os = "linux", target_os = "macos")))]
 #[path = "../console.rs"]
@@ -134,7 +133,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// The fingerprint the `ripht` binary's own worker announces.
+/// Computes the exact extension fingerprint that `ripht`'s own worker announces.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn extension_fingerprint() -> Result<String, Box<dyn std::error::Error>> {
     Ok(ripht::advanced::extension::worker_fingerprint(
@@ -142,7 +141,8 @@ fn extension_fingerprint() -> Result<String, Box<dyn std::error::Error>> {
     ))
 }
 
-/// Elsewhere the `ripht` binary links no extensions into a worker.
+/// Returns an empty fingerprint on platforms where `ripht` links no extra
+/// worker extensions.
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn extension_fingerprint() -> Result<String, Box<dyn std::error::Error>> {
     Ok(String::new())

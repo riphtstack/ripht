@@ -1,4 +1,35 @@
-//! PHP application discovery and requests.
+//! Discover a Composer PHP project and run or serve it from Rust.
+//!
+//! [`App`] is the main starting point for working with a PHP application.
+//! Point [`App::discover`] at any directory inside a Composer project to locate
+//! `composer.json`, the web front controller (`public/index.php` by default),
+//! and any console script (`artisan`, `bin/console`, `console`, or `bin/app`).
+//!
+//! From an [`App`], you can:
+//! - Load `ripht.toml` and `RIPHT_*` overrides with [`App::load_config`].
+//! - Configure startup PHP INI directives with [`App::php_ini`].
+//! - Attach environment variables (`App::env_vars`), function tracing
+//!   (`App::trace`), or Rust functions and classes (`App::function`,
+//!   `App::class`).
+//! - Run in-process HTTP requests (`App::get`, `App::post`, `App::request`) or
+//!   console commands (`App::command`).
+//! - Index PHP source files without running PHP (`App::index`).
+//! - Serve the application over HTTP with a pool of worker processes
+//!   (`App::serve`, `App::pool`).
+//!
+//! ```rust,no_run
+//! # #[cfg(feature = "run")]
+//! # fn main() -> ripht::Result<()> {
+//! use ripht::App;
+//!
+//! let app = App::discover("hello")?.load_config()?;
+//! let response = app.get("/hello?name=Rust").send()?;
+//! println!("{} {}", response.status(), response.text());
+//! # Ok(())
+//! # }
+//! # #[cfg(not(feature = "run"))]
+//! # fn main() {}
+//! ```
 
 use std::path::Path;
 
@@ -25,7 +56,25 @@ mod index;
 #[cfg(all(feature = "ast", any(target_os = "linux", target_os = "macos")))]
 pub use index::IndexRefresh;
 
-/// A discovered PHP application and its request environment variables.
+/// A discovered Composer PHP application together with its runtime settings.
+///
+/// Build an `App` with [`App::discover`], then chain configuration methods
+/// before sending in-process requests or starting an HTTP server:
+///
+/// - [`App::load_config`] loads `ripht.toml` and `RIPHT_*` environment
+///   overrides.
+/// - [`App::php_ini`] adds startup INI entries applied before PHP boots.
+/// - `App::env_vars` and `App::trace` (with the `run` feature) attach default
+///   environment variables and function-call tracing.
+/// - `App::function` and `App::class` (with the `native-functions` feature)
+///   register Rust closures and classes callable from PHP.
+/// - `App::transform` (with the `transform` feature) rewrites or rejects each
+///   PHP file as PHP compiles it.
+/// - `App::extensions` and `App::serve` (with the `serve` feature) mount Rust
+///   extensions and start a multi-process HTTP server.
+///
+/// Cloning an `App` is cheap and shares its discovered project metadata and
+/// any registered Rust closures.
 #[derive(Clone, Debug)]
 pub struct App {
     project: ripht_app::App,
@@ -49,8 +98,8 @@ pub struct App {
     pub(crate) children: Option<crate::extension::floor::ForkBoot>,
 }
 
-/// The function that builds an application's extension set, once in the
-/// parent and once in each worker.
+/// Factory closure that builds an application's extension set once in the
+/// parent process and once in each worker process.
 #[cfg(feature = "serve")]
 #[derive(Clone)]
 pub(crate) struct Extensions(
@@ -78,7 +127,17 @@ impl std::fmt::Debug for Extensions {
 }
 
 impl App {
-    /// Discovers a Composer project at or above the supplied path.
+    /// Discovers a Composer PHP project at or above `path`.
+    ///
+    /// Walks upward from `path` until it finds `composer.json`, then records
+    /// the project's canonical root, autoload metadata, web entrypoint
+    /// (`public/index.php`), and console script (`artisan`, `bin/console`,
+    /// `console`, or `bin/app`, whichever exists first).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DiscoveryError`] if `path` does not exist, no `composer.json`
+    /// is found, or `composer.json` cannot be parsed.
     pub fn discover(path: impl AsRef<Path>) -> Result<Self, DiscoveryError> {
         Ok(Self {
             project: ripht_app::App::discover(path)?,
@@ -103,58 +162,86 @@ impl App {
         })
     }
 
-    /// Returns the application's canonical root directory.
+    /// Returns the application's canonical root directory (the directory
+    /// containing `composer.json`).
     pub fn root(&self) -> &Path {
         self.descriptor().root().path()
     }
 
-    /// Returns the parsed Composer project.
+    /// Returns the parsed `composer.json` metadata (package name, autoload
+    /// roots, and requirements).
     pub fn composer(&self) -> &ComposerProject {
         self.descriptor().composer()
     }
 
-    /// Returns the discovered web entrypoint.
+    /// Returns the discovered web entrypoint (`public/` and front controller),
+    /// or `None` if no conventional front controller was found.
     pub fn web(&self) -> Option<&WebEntrypoint> {
         self.descriptor().entrypoints().web()
     }
 
-    /// Returns the discovered console entrypoint.
+    /// Returns the discovered console script (`artisan`, `bin/console`,
+    /// `console`, or `bin/app`), or `None` if none exists.
     pub fn console(&self) -> Option<&ConsoleEntrypoint> {
         self.descriptor().entrypoints().console()
     }
 
-    /// Returns the application's discovery fingerprint.
+    /// Returns the deterministic fingerprint of the discovered project layout.
     pub fn fingerprint(&self) -> &DiscoveryFingerprint {
         self.descriptor().fingerprint()
     }
 
-    /// Returns the immutable discovered project metadata.
+    /// Returns the full immutable metadata produced by project discovery.
     pub fn descriptor(&self) -> &ProjectDescriptor {
         self.project.descriptor()
     }
 
-    /// Loads the application's `ripht.toml` and `RIPHT_*` settings, replacing any loaded before.
+    /// Loads `ripht.toml` from [`App::root`] and applies `RIPHT_*` environment
+    /// variable overrides, replacing any configuration loaded earlier.
+    ///
+    /// Call this before `get()`/`post()` or `serve()` when you want Ripht to
+    /// honor `[app] public`, `[app] front_controller`, `[php.ini]`, `[serve]`,
+    /// and `[serve.trace]` from `ripht.toml`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError`] if `ripht.toml` contains invalid TOML, an
+    /// unknown key, or an invalid override value.
     pub fn load_config(mut self) -> Result<Self, ConfigError> {
         self.config = Some(RiphtConfig::load(self.root())?);
         Ok(self)
     }
 
-    /// Returns the configuration loaded by [`App::load_config`].
+    /// Returns the configuration loaded by [`App::load_config`], or `None` if
+    /// configuration has not been loaded.
     pub fn config(&self) -> Option<&RiphtConfig> {
         self.config.as_ref()
     }
 
-    /// Sets a PHP INI entry the engine starts with, in-process and in every
-    /// served worker, replacing an entry for the same directive; a later call
-    /// wins.
+    /// Sets a PHP INI directive applied before PHP starts, both in-process and
+    /// in every served worker.
     ///
-    /// Entries apply before PHP starts, so `PHP_INI_SYSTEM` directives such as
-    /// `opcache.*` or `disable_functions` take effect. They win over php.ini,
-    /// `PHPRC`, `PHP_INI_SCAN_DIR` and the `[php.ini]` of the configuration
-    /// [`load_config`](Self::load_config) loads, before or after this call. A
-    /// directive PHP does not know fails the request or the server's startup
-    /// with an error naming it and `App::php_ini`. An application plan carries
-    /// them in its configuration, so building one needs `load_config`.
+    /// Because these entries are applied before engine startup, startup-only
+    /// (`PHP_INI_SYSTEM`) directives such as `opcache.*` and `disable_functions`
+    /// take effect. Entries added here override `php.ini`, `PHPRC`,
+    /// `PHP_INI_SCAN_DIR`, and `[php.ini]` from [`load_config`](Self::load_config)
+    /// regardless of call order. Calling `php_ini` twice for the same directive
+    /// keeps the later value.
+    ///
+    /// If PHP does not recognize a directive name, the first request or server
+    /// startup fails with an error naming both the directive and `App::php_ini`.
+    /// When converting an `App` into an `ApplicationPlan`, call
+    /// [`load_config`](Self::load_config) first so the plan has a configuration
+    /// object to carry these entries.
+    ///
+    /// ```rust,no_run
+    /// use ripht::App;
+    ///
+    /// let app = App::discover("hello")?
+    ///     .php_ini("memory_limit", "512M")
+    ///     .php_ini("opcache.enable", "1");
+    /// # Ok::<(), ripht::Error>(())
+    /// ```
     #[must_use]
     pub fn php_ini(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         let (name, value) = (name.into(), value.into());
@@ -165,29 +252,36 @@ impl App {
         self
     }
 
-    /// Sets environment variables for the application's PHP requests.
+    /// Attaches environment variables exposed to PHP via `getenv()` and `$_ENV`
+    /// for in-process requests and every served worker.
+    ///
+    /// Per-request `.env(name, value)` calls on [`AppWebRequest`] or
+    /// [`AppCommand`] override matching variables from this set for that
+    /// request only.
     #[cfg(feature = "run")]
     pub fn env_vars(mut self, env_vars: EnvVars) -> Self {
         self.env_vars = Some(env_vars);
         self
     }
 
-    /// Traces the PHP functions `patterns` select in this application's requests.
+    /// Enables PHP function-call tracing for requests executed through this
+    /// `App`.
     ///
-    /// Each `send()` and `output()` result carries the call tree in
-    /// `trace()`, and a served application publishes it as
-    /// `HostFact::RequestTrace`. Patterns select PHP's internal functions too,
-    /// such as `json_encode` or `PDO::query`. These patterns replace the
-    /// application's `[serve.trace]` configuration, even when empty, which
-    /// selects nothing. They apply to this application's requests only: a
-    /// selection set through
-    /// [`Engine::set_trace_patterns`](crate::Engine::set_trace_patterns) is in
-    /// place again after each one. A malformed pattern fails the request or
-    /// server that uses it with [`Error::Trace`](crate::Error::Trace).
+    /// Each in-process `send()` and `output()` returns the recorded call tree
+    /// in `ExecutionResult::trace()`, and a served application publishes it as
+    /// `HostFact::RequestTrace`. Patterns match both userland PHP functions and
+    /// built-in functions such as `json_encode` or `PDO::query`.
     ///
-    /// The tracer registers when PHP first starts in the process, so trace
-    /// before anything else runs PHP: `send()` and `output()` on an engine
-    /// already started without it return
+    /// Calling `trace` replaces any `[serve.trace]` patterns loaded from
+    /// `ripht.toml` — even when `patterns` is empty, which disables tracing for
+    /// this `App`. Any process-wide selection set directly through
+    /// [`Engine::set_trace_patterns`](crate::Engine::set_trace_patterns) is
+    /// restored after each request. A malformed pattern fails the request or
+    /// server startup with [`Error::Trace`](crate::Error::Trace).
+    ///
+    /// PHP's function-trace hook must be registered before PHP first starts in
+    /// the process. If another request already started PHP without tracing,
+    /// `send()` and `output()` return
     /// `Error::Trace(TraceError::NotRegistered)`.
     #[cfg(feature = "run")]
     pub fn trace(mut self, patterns: crate::execution::TracePatterns) -> Self {
@@ -195,30 +289,33 @@ impl App {
         self
     }
 
-    /// Registers the extensions this application serves with: Rust routes
-    /// mounted beside PHP, and, with `native-functions`, the native functions,
-    /// offload jobs and duplex endpoints its workers run.
+    /// Registers statically linked Rust extensions for [`App::serve`].
     ///
-    /// `build` runs once in the parent, which reads the routes and the worker
-    /// fingerprint, and once in every worker, which keeps its own set. In a
-    /// worker it runs after the worker recognizes its linked markers and clears
-    /// them, and before the app's environment variables are applied and the
-    /// worker handshake happens. It runs synchronously, before Tokio, while the
-    /// process is still single-threaded, so it must start no threads and write
-    /// nothing to stdout (use stderr for diagnostics). It must build the same
-    /// worker-side registrations from the same inputs each time: at the
-    /// handshake the parent compares the names and versions of the extensions
-    /// that run in the worker, plus the typed functions' and classes' signatures, and refuses
-    /// a worker whose set differs. Two different callbacks behind the same
-    /// descriptor compare equal. A second call replaces the first.
+    /// Extensions can mount Rust HTTP routes alongside PHP and, with the
+    /// `native-functions` feature, register native PHP functions, background
+    /// offload jobs, and duplex byte channels inside workers.
     ///
-    /// The extensions apply to [`App::serve`]: `send()` and `output()` on an
-    /// app with extensions return [`AppRequestError::ExtensionsNeedServe`],
-    /// and a bundled worker source refuses them with
-    /// [`ServeErrorKind::Extensions`](crate::ServeErrorKind::Extensions).
-    /// `run()` dispatches workers itself. With Tokio, build the same `App` in
-    /// synchronous `main` and return when `ripht::worker::dispatch_with(&app)?`
-    /// is `true`, before creating the runtime and calling `start()`.
+    /// `build` runs once in the parent server process (to collect HTTP routes
+    /// and compute the worker fingerprint) and once in each worker process
+    /// (to register worker-side capabilities). Inside a worker, `build` runs
+    /// synchronously before Tokio starts and while the process is still
+    /// single-threaded, so it must not spawn threads or write to stdout (write
+    /// diagnostics to stderr).
+    ///
+    /// `build` must produce the same worker-side registrations on every run:
+    /// during the worker handshake, the parent compares worker extension names,
+    /// versions, and typed function/class signatures, and refuses any worker
+    /// that does not match. Calling `extensions` a second time replaces the
+    /// earlier factory.
+    ///
+    /// Extensions work only with [`App::serve`] using linked workers:
+    /// - Calling `send()` or `output()` returns
+    ///   [`AppRequestError::ExtensionsNeedServe`].
+    /// - Using a separate bundled worker source fails with
+    ///   [`ServeErrorKind::Extensions`](crate::ServeErrorKind::Extensions).
+    /// - In an async binary with Tokio, build the same `App` in synchronous
+    ///   `main` and return early if [`crate::worker::dispatch_with`] returns
+    ///   `Ok(true)`, before creating the Tokio runtime.
     #[cfg(feature = "serve")]
     pub fn extensions<F>(mut self, build: F) -> Self
     where
@@ -231,15 +328,20 @@ impl App {
         self
     }
 
-    /// Configure single-use PHP children in linked workers. Paths resolve from the
-    /// app root. Register `RuntimeFloorExtension`. Use an absolute app root when
-    /// discovering the same app on re-exec, since a worker can change its working
-    /// directory. Call `worker::dispatch_with` before starting Tokio, or let
-    /// `AppServer::run` dispatch the worker and its children.
+    /// Configures single-use PHP child processes started via
+    /// `ripht_process_run` inside linked workers.
     ///
-    /// Use `ripht_process_reap` to wait for these children. Leave child status
-    /// collection to the runtime, including in signal handlers. On systems without
-    /// process descriptors, exclusive reaping keeps a pid reserved until cleanup.
+    /// Relative paths in `boot` resolve against [`App::root`]. Register
+    /// [`RuntimeFloorExtension`](crate::advanced::extension::RuntimeFloorExtension)
+    /// alongside this call so PHP can invoke `ripht_process_run`. Pass an
+    /// absolute path to [`App::discover`] when re-executing the same binary,
+    /// because a worker may change its working directory. In an async binary,
+    /// call [`crate::worker::dispatch_with`] before starting Tokio (or let
+    /// [`AppServer::run`](crate::AppServer::run) dispatch workers and children).
+    ///
+    /// Reap child processes from PHP with `ripht_process_reap` rather than
+    /// installing custom `SIGCHLD` or `waitpid` handlers, so the runtime can
+    /// track child exit status without racing PID reuse.
     #[cfg(all(feature = "serve", feature = "native-functions"))]
     #[must_use]
     pub fn children(mut self, boot: crate::extension::floor::ForkBoot) -> Self {

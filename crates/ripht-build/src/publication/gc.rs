@@ -1,21 +1,19 @@
-//! Garbage collection: retire, thaw, delete.
+//! Garbage collection of unused PHP runtime generations: retire, thaw, delete.
 //!
-//! A frozen generation cannot be deleted in place, because its directories are
-//! read-only. Collection makes the root writable for the rename to
-//! `generations/.retired-<id>-<n>`, then thaws the tree top-down and deletes it
-//! bottom-up. The rename stays inside `generations/`.
+//! Because frozen generations are read-only, collection takes an exclusive lock
+//! on each unused generation, renames it to `generations/.retired-<id>-<n>`,
+//! makes its tree writable top-down, and deletes its entries bottom-up.
 //!
-//! The exclusive `flock` on the candidate's inode is taken before the rename and
-//! held until the delete finishes, so a lease cannot be acquired on a generation
-//! that is being retired. A crash leaves the entry in one of these states, and the
-//! next collection finishes it under a fresh try-lock:
+//! Holding the exclusive lock until deletion completes prevents any worker from
+//! acquiring a lease mid-removal. If a crash interrupts collection, the next
+//! `gc` run finishes cleaning up the leftover entry:
 //!
-//! | crash point | state left |
+//! | Crash point | Leftover state |
 //! |---|---|
-//! | before the rename | `generations/<id>` with a writable root |
-//! | after the rename | `generations/.retired-<id>-<n>` with a writable root |
-//! | after the thaw | writable `generations/.retired-<id>-<n>` |
-//! | during the delete | partly emptied `generations/.retired-<id>-<n>` |
+//! | Before rename | `generations/<id>` with a writable root |
+//! | After rename | `generations/.retired-<id>-<n>` with a writable root |
+//! | After thaw | writable `generations/.retired-<id>-<n>` |
+//! | During delete | partially emptied `generations/.retired-<id>-<n>` |
 
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};

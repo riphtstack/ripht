@@ -1,19 +1,71 @@
 #![warn(missing_docs)]
 
-//! The PHP worker process that speaks the shared Ripht protocol.
+//! Internal PHP worker process that speaks Ripht's host-to-worker protocol.
 //!
-//! The crate consumes validated request frames, projects public SAPI request types, and
-//! maps response, control, and completion-report events into protocol frames.
-//! It also runs the worker itself — [`PhpWorker`] owns the handshake, the
-//! frame loop, the descriptor arrangement that keeps PHP output out of the
-//! protocol stream, and the request lifecycle around each execution.
+//! **Internal crate:** `ripht-php-worker` is an implementation detail of Ripht
+//! with no public stability guarantee. Application code should depend on the
+//! `ripht` crate instead.
 //!
-//! It owns no listener and no host policy: a worker is spawned by a host or
-//! forked from the host's template, reads frames on the descriptors it is
-//! given, and never decides routing, admission,
-//! or what a response means. What it does decide is everything a correct worker
-//! must do identically no matter who wrote it — which is why the loop lives
-//! here rather than being rewritten by each consumer.
+//! # Why Ripht runs separate worker processes
+//!
+//! Ripht links PHP in non-ZTS mode (no thread safety), so one process runs one
+//! PHP request at a time. To serve requests concurrently—the same way PHP-FPM
+//! runs a pool of children—the host runs a pool of worker processes. Each
+//! worker is the same executable re-launched with [`WORKER_ENV`] set, so a
+//! deployment still ships a single binary.
+//!
+//! # Keeping PHP output out of the protocol pipe
+//!
+//! Protocol messages are length-prefixed frames, so a single stray byte from
+//! PHP (`echo`, a C extension `printf`, or a startup warning) would corrupt
+//! the stream permanently.
+//!
+//! - **On Unix**, the host sends request frames on inherited `stdin` (`fd 0`),
+//!   reads response frames from inherited `stdout` (`fd 1`), and passes the
+//!   application's real stdout on `fd 3` ([`WORKER_APPLICATION_STDOUT_FD`]).
+//!   Before PHP boots, [`PhpWorker`] duplicates `fd 0` and `fd 1` onto private
+//!   close-on-exec descriptors for protocol framing, points `fd 0` at
+//!   `/dev/null`, moves `fd 3` onto `fd 1` for PHP's `STDOUT`, and leaves
+//!   `fd 2` as PHP's `STDERR`.
+//! - **On Windows**, the host passes dedicated named-pipe client handles in
+//!   `WORKER_CHANNEL_ENV`, so protocol frames never share `stdin`, `stdout`,
+//!   or `stderr` with PHP.
+//!
+//! # Main components
+//!
+//! - [`PhpWorker`] runs the full worker lifecycle: descriptor setup, optional
+//!   Unix template forking (shared OPcache across workers), handshake, request
+//!   loop, and clean shutdown.
+//! - [`execution_context`] validates an incoming [`PhpRequestFrame`] and turns
+//!   it into a [`ripht_php_sapi::ExecutionContext`] ready for PHP.
+//! - [`WorkerInput`] reads incoming requests, cancellation/deadline signals,
+//!   trace updates, and host call replies on a background thread.
+//! - [`WorkerResponseSession`] and [`WorkerResponseSink`] send PHP's headers,
+//!   body chunks, flushes, traces, and completion reports back to the host.
+//! - [`HostPort`] lets Rust native functions called from PHP ask the host for
+//!   actions or invoke named host callbacks while a request is running.
+//!
+//! # Example
+//!
+//! ```rust,no_run
+//! use ripht_php_sapi::Engine;
+//! use ripht_php_worker::{PhpWorker, WorkerEngine, WorkerRuntimeIdentity, is_worker_process};
+//!
+//! fn main() -> Result<(), Box<dyn std::error::Error>> {
+//!     if is_worker_process() {
+//!         PhpWorker::new(|_init: ()| -> Result<WorkerEngine, std::io::Error> {
+//!             Engine::start().map_err(std::io::Error::other)?;
+//!             let runtime = WorkerRuntimeIdentity::try_new("build-id", "8.5.14", Vec::new())
+//!                 .map_err(std::io::Error::other)?;
+//!             Ok(WorkerEngine::new(runtime))
+//!         })
+//!         .serve()?;
+//!         return Ok(());
+//!     }
+//!
+//!     Ok(())
+//! }
+//! ```
 
 mod host_mailbox;
 mod host_port;
@@ -49,11 +101,28 @@ pub use worker_response::{
     DEFAULT_RESPONSE_BUFFER_LIMIT, WorkerResponseError, WorkerResponseSession, WorkerResponseSink,
 };
 
-/// Converts a validated worker frame into a PHP execution context.
+/// Validates a request frame and turns it into an [`ExecutionContext`] for PHP.
 ///
-/// The worker canonicalizes and rechecks the script against the document root.
-/// As with PHP's path-based script API, the deployed application tree must not
-/// be writable by untrusted principals while a request is executing.
+/// Checks the HTTP method, URI, version-specific header rules (`Host`,
+/// authority, `Content-Length`, `Transfer-Encoding`, CGI header collisions),
+/// and verifies that the target `.php` script resolves inside the document
+/// root. When development-server metadata is attached, it matches `php -S`
+/// conventions for `PHP_SELF`, `QUERY_STRING`, case-insensitive `.php`
+/// extensions, and router scripts.
+///
+/// # Security note
+///
+/// The worker canonicalizes and checks the script path against the document
+/// root before execution. As with any path-based PHP SAPI, the deployed
+/// application directory must not be writable by untrusted users while
+/// requests are running.
+///
+/// # Errors
+///
+/// Returns [`RequestMapError`] when the frame violates HTTP rules, names a
+/// missing or non-PHP script, escapes the document root, or is rejected by the
+/// SAPI request builder. Call [`RequestMapError::classification`] to decide
+/// whether to answer with HTTP `400` or `500`.
 pub fn execution_context(frame: &PhpRequestFrame) -> Result<ExecutionContext, RequestMapError> {
     frame.validate()?;
 
@@ -150,8 +219,9 @@ fn canonical_document_root(document_root: &str) -> Result<PathBuf, RequestMapErr
     Ok(root)
 }
 
-/// The document root and the script inside it. php's development server runs
-/// a `.php` script in any letter case.
+/// Canonicalizes the document root and confirms the target script is a `.php`
+/// file inside it. When `any_case` is true (used by `php -S`), the `.php`
+/// extension is matched case-insensitively.
 fn canonical_paths(
     script: &str,
     document_root: &str,
@@ -175,9 +245,10 @@ fn canonical_paths(
     Ok((root, script))
 }
 
-/// The document root and a development-server script reached as php reaches
-/// it: its path lies under the root as written, and a link on the way may
-/// lead out of the root. php reads the extension from the requested name.
+/// Resolves a development-server script whose lexical path stays inside the
+/// document root even if a symlink along the path points outside it.
+///
+/// Matches `php -S`, which checks the `.php` extension on the requested name.
 fn linked_paths(script: &str, document_root: &str) -> Result<(PathBuf, PathBuf), RequestMapError> {
     let root = canonical_document_root(document_root)?;
     let requested = Path::new(script);
@@ -649,7 +720,8 @@ fn validate_content_length(values: &[String], body_length: usize) -> Result<(), 
     Ok(())
 }
 
-/// Failure to validate or map a PHP request frame.
+/// Failure while validating a [`PhpRequestFrame`] or converting it into an
+/// [`ExecutionContext`].
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum RequestMapError {
@@ -721,8 +793,9 @@ pub enum RequestMapError {
     DeclaredRequestTrailers,
     /// HTTP/1.x transfer framing was unsupported or malformed.
     ///
-    /// Frame v2 has decoded bytes but no proof for extension transfer codings,
-    /// so HTTP/1.1 accepts only a single `chunked` coding.
+    /// Decoded request bodies are already assembled by the host, so HTTP/1.1
+    /// accepts only a single `chunked` coding and HTTP/1.0 forbids
+    /// `Transfer-Encoding` altogether.
     #[error("request Transfer-Encoding is invalid")]
     InvalidTransferEncoding,
     /// Content-Length and Transfer-Encoding made request framing ambiguous.
@@ -801,7 +874,8 @@ pub enum RequestMapError {
     Sapi(WebRequestError),
 }
 
-/// Whether a request-mapping failure belongs to the client or server.
+/// Whether a [`RequestMapError`] is the client's fault (`400`) or the
+/// server's (`500`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum RequestMapErrorClass {
@@ -812,7 +886,8 @@ pub enum RequestMapErrorClass {
 }
 
 impl RequestMapError {
-    /// Classifies the failure for an HTTP worker response.
+    /// Classifies this error as a client error (`400`) or server error (`500`)
+    /// so the worker can send an HTTP status instead of crashing.
     pub fn classification(&self) -> RequestMapErrorClass {
         match self {
             Self::Method(_)

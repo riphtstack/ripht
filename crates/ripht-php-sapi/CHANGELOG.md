@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.0-beta.10] - 2026-12-26
+
+### Fixed
+
+- On Windows, a script, router or document root named by a `\\?\C:\` path runs:
+  PHP gets the path as `C:\`.
+
 ## [0.4.0-beta.9] - 2026-12-26
 
 ### Changed

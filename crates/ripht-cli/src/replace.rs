@@ -1,4 +1,5 @@
-//! Moving a finished file into place.
+//! Atomic file replacement helpers with Windows sharing-violation retries and
+//! Unix parent-directory fsync.
 
 use std::fs::File;
 use std::io;

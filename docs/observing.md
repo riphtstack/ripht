@@ -63,8 +63,9 @@ fn upstream_sampled(request: &axum::http::request::Parts) -> bool {
     request
         .headers
         .get("traceparent")
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.ends_with("-01"))
+        .and_then(|value| value.to_str().ok()?.split('-').nth(3))
+        .and_then(|flags| u8::from_str_radix(flags, 16).ok())
+        .is_some_and(|flags| flags & 1 == 1)
 }
 
 let sample = TraceSample::from_request(upstream_sampled);

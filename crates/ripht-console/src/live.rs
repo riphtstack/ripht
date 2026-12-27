@@ -1,5 +1,3 @@
-//! One owned, replaceable region on a commentary terminal.
-//!
 //! A long-running command has one commentary writer. It hands reports and
 //! permanent lines here; this type alone decides whether it can redraw a card
 //! in place or must append a pipe-safe transcript. An attended terminal gets the
@@ -22,6 +20,28 @@ const MIN_LIVE_WIDTH: usize = 20;
 /// Reports become one commentary card even when their elements originated on
 /// the answer stream: a live run has no answer stream, and every item describes
 /// what is happening and must stay ordered with the lifecycle output around it.
+///
+/// On an attended terminal wide enough to redraw in place, [`Self::replace`]
+/// updates the live card and [`Self::write_report`] / [`Self::write_line`]
+/// print permanent lines above it before redrawing the card underneath. On a
+/// pipe or narrow terminal, every update appends plain text once without cursor
+/// control escapes.
+///
+/// # Examples
+///
+/// ```rust,no_run
+/// use ripht_console::element::{Element, Tone};
+/// use ripht_console::live::LiveRegion;
+/// use ripht_console::report::Report;
+/// use ripht_console::theme::Brand;
+///
+/// let mut region = LiveRegion::commentary(Brand::default(), None);
+/// region.replace(&Report::new().noting(Element::status(Tone::Info, "starting")))?;
+/// region.write_line("worker 1 ready")?;
+/// region.finish(&Report::new().succeeding("stopped cleanly"))?;
+/// region.close()?;
+/// # Ok::<(), std::io::Error>(())
+/// ```
 pub struct LiveRegion {
     terminal: console::Term,
     viewport: Viewport,
@@ -290,6 +310,15 @@ impl Drop for LiveRegion {
 /// cursor or repaint the terminal the live card owns. Every non-printable byte
 /// becomes a visible `\xNN`/`\n`/`\t` so a line of captured output can never
 /// disturb the region drawing it.
+///
+/// # Examples
+///
+/// ```rust
+/// use ripht_console::live::printable;
+///
+/// assert_eq!(printable(b"ok\t\x1b[2J\nnext"), r"ok\t\x1b[2J\nnext");
+/// assert_eq!(printable(b"caf\xc3\xa9 \xff"), r"café \xff");
+/// ```
 pub fn printable(bytes: &[u8]) -> String {
     let mut escaped = String::with_capacity(bytes.len());
     let mut remaining = bytes;

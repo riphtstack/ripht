@@ -1,287 +1,121 @@
 # ripht-host
 
-`ripht-host` is the PHP-first host library: use it when embedding the host into another Rust binary. The `ripht` command, which inspects an immutable runtime bundle, validates an application's locked Composer platform through the selected runtime, and serves the application, is in [`ripht-cli`](https://docs.rs/ripht-cli); the commands below run it from the workspace root.
+[![Crates.io](https://img.shields.io/crates/v/ripht-host)](https://crates.io/crates/ripht-host)
+[![docs.rs](https://docs.rs/ripht-host/badge.svg)](https://docs.rs/ripht-host)
+![Status: Beta](https://img.shields.io/badge/status-beta-orange)
 
-The private `ripht-php-worker` bridge owns the framed worker protocol and request/response projection. Applications depend on the host surface; they do not need to implement the worker wire protocol.
+**The PHP-first HTTP host and isolated worker pool powering Ripht—safe static files, persistent non-blocking SSE, rolling worker reloads, and graceful shutdown as a library.**
 
-The crate is pre-1.0. The worker bridge remains an implementation-facing companion crate while the PHP host surface stabilizes.
+> Most applications should depend on [`ripht`](https://github.com/riphtstack/ripht) (which wraps this crate behind `App::serve`). Use `ripht-host` directly when you are embedding the host runtime or worker pool into your own Rust server. Pre-1.0 beta.
 
-Every Ripht crate is published at the same version and pins the others exactly. `ripht-host` itself links no PHP; its examples and tests do, through the `ripht-php-sapi` and `ripht-php-worker` dev-dependencies.
+---
 
-## API stability
+## How a request flows
 
-| Surface | Status |
-| --- | --- |
-| Static file serving + `ServeResolver` policy | Supported |
-| Worker pool, supervision, framed protocol | Alpha, may change |
-| `RuntimeAdapter` + `PhpResponseEvent` seam | Experimental |
-| Status route (`HostRouterConfig::status_route`) | Opt-in, off by default |
-
-## Choose the job
-
-```text
-HTTP request
-├─ static asset ───────► ServeResolver ──► static_response ──► client
-│
-└─ dynamic request ────► host_router ────► RuntimeAdapter::project
-                                                    │
-                                                    ▼
-                                             HostRuntime
-                                                    │
-                                                    ▼
-                                            worker process pool
+```mermaid
+flowchart LR
+    req["HTTP Request"] --> route{"Static file?"}
+    route -->|"yes (.br / .gz / .zst)"| static["Stream asset safely"]
+    route -->|"no (PHP route)"| pool["PHP worker pool (n workers)"]
+    pool --> response["Response / persistent SSE"]
+    pool --> facts["Access & trace facts"]
 ```
 
-Each worker keeps three OS streams distinct:
+Static requests never touch PHP. Dynamic requests run on a fixed pool of isolated PHP workers that restart automatically if one crashes.
 
-```text
-host stdout ── private inherited descriptor ──► PHP application stdout
-worker piped stdout ──────────────────────────► private response frames
-host stderr ──────────────────────────────────► PHP application stderr
-```
+---
 
-The host duplicates its current stdout for each spawn. The duplicate is
-close-on-exec in the parent, installed at the worker's fixed private descriptor
-only during `pre_exec`, and closed on every successful or failed spawn path.
+## Userland building blocks
 
-## Use the CLI
+### Serve static files safely
 
-The CLI assembles, inspects and serves a runtime bundle: `ripht build` composes
-one, and `ripht add STAGED_ARTIFACT --ripht WORKER` adds a staged PHP artifact
-with its worker. `ripht` accepts any bundle that satisfies the contract below,
-whichever tool produced it.
-
-```bash
-cargo run --locked -p ripht-cli --bin ripht -- builds --json --runtime-store .ripht/runtime/default
-```
-
-`builds` lists the PHP builds in the store; `--json` gives machine-readable output.
-
-```bash
-cargo run --locked -p ripht-cli --bin ripht -- doctor --runtime-store .ripht/runtime/default
-```
-
-```bash
-cargo run --locked -p ripht-cli --bin ripht -- serve . --runtime-store .ripht/runtime/default
-```
-
-Without a selected worker, the runtime store's immutable `current` generation is used; it must contain `ripht-runtime.json`, a worker, a PHP executable, and a validated embedded-PHP prefix containing `include/php/` (or the compatible `php/` layout) and `lib/libphp.a`. macOS additionally requires `bin/php-config` or a staged schema-6 `lib/ripht-link-plan.json`; Linux requires that canonical staged plan. On Windows, the store's default build is used: `ripht-runtime.json`, `worker.exe`, which also runs PHP, and a prefix containing `lib\php8embed.lib` and a staged link plan. When a plan is staged, `ripht-runtime.json` must record its digest and the digest must match.
-
-`doctor` checks the locked Composer platform through the bundle's PHP executable and executes a structural application probe through the same resolver and worker bridge used by `serve`. The default probe is `GET /`; use `--probe-path /health` to probe another origin-form path. Any completed PHP response is reported with its HTTP status, while execution, transport, timeout, abort, or cleanup failures fail the check. `serve` performs the same production Composer check before binding its listener.
-
-The CLI uses `public` as the document root and `index.php` as the front controller. `--document-root` is relative to the application root; `--entry-script` is relative to that document root:
-
-```bash
-cargo run --locked -p ripht-cli --bin ripht -- serve . --document-root web --entry-script app.php --runtime-store .ripht/runtime/default
-```
-
-The same `--document-root` and `--entry-script` flags apply to `doctor`; `--probe-path` changes only the diagnostic request. A completed PHP execution with a 4xx or 5xx status still passes the structural probe; the status is reported for application-level interpretation.
-
-### Read request logs
-
-`serve` writes diagnostics to stderr. `--log-format auto` uses compact, human-readable lines on a terminal and JSON lines when stderr is piped; choose `--log-format compact` or `--log-format json` explicitly. `--log-level` overrides `RUST_LOG`; otherwise `RUST_LOG` is used, with `info` as the default.
-
-```bash
-cargo run --locked -p ripht-cli --bin ripht -- serve . --runtime-store .ripht/runtime/default --log-format compact --log-level ripht=debug
-```
-
-Each completed request emits one `ripht.access` event named `request.complete`. It includes a host request ID, method, path without query or fragment, route kind, status, duration, response bytes, and outcome. PHP execution fields are added when the worker reports them; request and PHP message text is never logged.
-
-`response_bytes` counts body bytes pulled through Ripht's HTTP body boundary. It is not a socket-level byte counter. Outcomes distinguish normal completion, refusal, client close, sink failure, timeout, worker/projection failure, response-buffer exhaustion, cleanup failure, and host infrastructure failure.
-
-### Check the Composer platform
-
-When `composer.json` exists, Ripht requires `composer.lock` and runs Composer's lock-authoritative platform check. The default excludes development requirements; add `--dev` for a development check. `--composer-bin` overrides the Composer PHAR or script, otherwise Ripht resolves `composer` from `PATH`. The check never falls back to system PHP.
-
-```bash
-cargo run --locked -p ripht-cli --bin ripht -- ext check --runtime-store .ripht/runtime/default --app .
-```
-
-When `serve` fails its Composer preflight, compact and JSON diagnostics include a stable `reason_code` such as `composer_lock_missing`, `composer_not_found`, `composer_path_invalid`, `composer_spawn_failed`, `composer_exit_nonzero`, `composer_timeout`, or `composer_invalid_json`. Raw Composer stderr is not emitted by `serve`; use `ext check` or `doctor` for detailed diagnostics.
-
-Add `--json` after `list` or `check` for the versioned `ripht.cli` response envelope. The envelope contains `schema`, `schema_version`, `command`, `ok`, `data`, and `error`; failed checks return a nonzero exit status while keeping the diagnostic in JSON.
-
-```bash
-cargo run --locked -p ripht-cli --bin ripht -- ext check --runtime-store .ripht/runtime/default --app . --json
-```
-
-```bash
-cargo run --locked -p ripht-cli --bin ripht -- doctor --runtime-store .ripht/runtime/default --composer-bin /path/to/composer.phar
-```
-
-An application without `composer.json` reports Composer as `not_applicable` and can still pass the runtime, worker, and application-probe checks.
-
-### Serve static assets
-
-Use the resolver when the request should stay inside the public root. It handles front-controller fallthrough, hidden-file policy, symlink boundaries, ranges, validators, and precompressed representations.
+`ServeResolver` handles precompressed siblings (`.br`, `.gz`, `.zst`), range requests, conditional headers, blocks hidden files like `/.env`, and rejects symlinks escaping `public/`.
 
 ```rust,no_run
 use std::path::Path;
-
 use axum::http::{HeaderMap, Method};
 use ripht_host::{ResolverConfig, ServePlan, ServeRequest, ServeResolver, static_response};
 
-# async fn example() -> Result<(), Box<dyn std::error::Error>> {
-let resolver = ServeResolver::new(Path::new("."), &ResolverConfig::default())?;
-let request = ServeRequest::get("/assets/app.css").accept_encoding("br, gzip");
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let resolver = ServeResolver::new(Path::new("."), &ResolverConfig::default())?;
+    let request = ServeRequest::get("/app.css").accept_encoding("gzip");
 
-if let ServePlan::StaticFile(plan) = resolver.resolve(&request) {
-    let response = static_response(plan, &Method::GET, &HeaderMap::new()).await?;
-    println!("{}", response.status());
+    match resolver.resolve(&request) {
+        ServePlan::StaticFile(plan) => {
+            let response = static_response(plan, &Method::GET, &HeaderMap::new()).await?;
+            println!("served static: {}", response.status());
+        }
+        ServePlan::PhpFrontController(plan) => {
+            println!("forward to PHP: {}", plan.script_name);
+        }
+        other => println!("handled as: {other:?}"),
+    }
+    Ok(())
 }
-# Ok(())
-# }
 ```
 
-Run the complete version:
+### Size and protect your PHP worker pool
 
-```bash
-cargo run --example static_serve
-```
-
-Expected: `static serve ok`.
-
-### Host a worker-backed application
-
-`HostRuntime` starts exact worker processes; `host_router` maps dynamic requests into your `RuntimeAdapter`. The runnable example uses this same process boundary with an echo worker, so it executes no PHP. Building it still links PHP through the `ripht-php-worker` dev-dependency: set `RIPHT_PHP_SAPI_PREFIX` first, as for every example and test of this crate.
-
-```bash
-cargo run --example echo_host
-```
-
-In another terminal:
-
-```bash
-curl 'http://127.0.0.1:9095/hello?x=1'
-```
-
-```bash
-curl 'http://127.0.0.1:9095/_ripht/status'
-```
-
-Press Ctrl-C to drain the host and reap its workers.
-
-### Tune the worker pool
-
-Use `PoolConfig::builder` to make queueing and timeout policy explicit:
+Configure `n` isolated workers (sized to your CPU cores or workload), queue depth, request timeout, recycle threshold, restart policy, and optional RSS memory caps:
 
 ```rust,no_run
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroU64};
 use std::time::Duration;
-
 use ripht_host::{PoolConfig, RestartPolicy, WorkerCount, WorkerMemoryPolicy};
 
-let memory = WorkerMemoryPolicy::new(
-    std::num::NonZeroU64::new(256 * 1024 * 1024).expect("RSS limit"),
-    Duration::from_secs(1),
-)?;
-let config = PoolConfig::builder(WorkerCount::Fixed(NonZeroU32::new(8).expect("workers")))
-    .queue(NonZeroU32::new(32).expect("queue"))
-    .request_timeout(Duration::from_secs(30))
-    .max_requests(NonZeroU32::new(1_000).expect("max requests"))
-    .restart(RestartPolicy::OnCrash)
-    .worker_memory(memory)
-    .build()?;
-# Ok::<(), Box<dyn std::error::Error>>(())
-```
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let workers = WorkerCount::Fixed(NonZeroU32::new(4).expect("non-zero"));
+    let pool = PoolConfig::builder(workers)
+        .queue(NonZeroU32::new(64).expect("non-zero"))
+        .max_requests(NonZeroU32::new(500).expect("non-zero"))
+        .request_timeout(Duration::from_secs(30))
+        .restart(RestartPolicy::OnCrash)
+        .worker_memory(WorkerMemoryPolicy::new(
+            NonZeroU64::new(256 * 1024 * 1024).expect("non-zero"),
+            Duration::from_secs(1),
+        )?)
+        .build()?;
 
-Worker-memory supervision is disabled unless `.worker_memory(...)` is set. It
-samples each direct worker process's RSS as a soft policy. An idle worker at or
-above the limit is replaced immediately; an active worker at or above the
-limit finishes its request and is replaced after `RequestDone`. Three
-consecutive at-limit-or-above generations retire the slot instead of respawning
-it. One bounded sampler owns the process-inspection state and never blocks the
-supervisor's request or shutdown loop; overlapping samples are coalesced. Each
-ready generation is registered with its parent PID and a platform process-
-instance token. The token is checked before and after each memory read. A
-missing registration or unavailable identity evidence is retried or fails open;
-an identity mismatch is never rebound automatically. Repeated identical
-unavailable observations are diagnosed at debug level after their first
-warning. The metric is the platform's resident-memory value. RSS is not
-PHP's `memory_limit` and does not impose a hard operating-system memory ceiling.
-
-Run the policy example:
-
-```bash
-cargo run --example pool_tuning
-```
-
-Expected: `pool tuning ok`.
-
-## Host runtime
-
-`HostRuntime` owns the validated worker pool, exact child processes and generations, bounded admission, concurrent request dispatch, recycling, crash recovery, status, and deadline-driven shutdown. `host_router` owns resolver dispatch, capability-safe static responses, sanitized refusal responses, and dynamic worker admission. Applications implement `RuntimeAdapter<DynamicRequest>` to project the resolved PHP request with `project_request` or their own host-owned payload and consume validated `PhpResponseEvent` values.
-
-`HostRouterConfig` requires a nonzero dynamic request-body limit; there is no default request-body limit. Ordinary dynamic responses have a 128 MiB per-response cap, adjustable with `response_buffer_limit`. The router-wide aggregate budget defaults to that final per-response limit and can be overridden with `response_buffer_budget`; it measures logical body bytes retained by this `HostRouter`, fails fast with sanitized `503` responses when exhausted, and does not measure worker buffers, adapter retention, allocator capacity, process RSS, or another router's bodies. A non-`HEAD` response with a body-eligible `text/event-stream` content type uses the bounded streaming path and does not consume this ordinary-response budget; `HEAD`, `204`, `205`, and `304` responses retain their normal buffered/bodyless HTTP behavior. An optional, explicitly chosen absolute status path exposes sanitized JSON worker and queue state; no status route is installed by default.
-
-The library installs no signal handlers. SIGTERM-to-drain wiring — catching a signal and calling `HostControl`/`HostRuntime::shutdown` — is owned by the consuming host process.
-
-Worker processes inherit the host's stderr: worker diagnostics interleave the host's own stderr stream unframed. Route or capture at the process level if separation matters.
-
-`PoolConfig::builder` defaults a 30-second per-request timeout. This is a host-level deadline that fires regardless of PHP's `max_execution_time` — whichever limit is lower wins, and when the host deadline fires the request fails and the worker is recycled. Set it above your PHP limit if you want PHP's own timeout semantics to surface; when the host deadline fires the client sees `504`. Admission queueing is bounded (default 64 per pool); requests beyond the queue are refused with `503` rather than held.
-
-`ripht-php-worker` owns the concrete `PhpRequestFrame` projection and response-sink bridge. `ripht-php-sapi` owns the embedded PHP execution boundary. The host only coordinates those PHP-specific pieces with HTTP routing and worker lifecycle policy. Host callers use host-owned request and protocol error types; they do not import the private worker crate.
-
-The bundled `php_host` and `echo_host` examples keep their worker bootstrap in
-private fixture modules; application code uses the host-owned API surface.
-
-Callers must await `HostRuntime::shutdown` before dropping the runtime. Rust has no asynchronous `Drop`; dropping a shutdown future does not guarantee that child processes have been reaped.
-
-## Static requests
-
-`ServeResolver` opens and retains a capability to the public-root boundary, then returns an opaque `StaticPlan` for eligible files. `static_response` opens the selected representation beneath that capability, evaluates HTTP preconditions and byte ranges against the open file, and streams the body asynchronously in bounded chunks. Path replacement cannot redirect the open outside the public root.
-
-```rust,no_run
-use std::path::Path;
-
-use axum::http::{HeaderMap, Method};
-use ripht_host::{ResolverConfig, ServePlan, ServeRequest, ServeResolver, static_response};
-
-# async fn example() -> Result<(), Box<dyn std::error::Error>> {
-let resolver = ServeResolver::new(Path::new("."), &ResolverConfig::default())
-    .expect("project contains the configured public root and PHP entry point");
-let request = ServeRequest::get("/assets/app.css").accept_encoding("br, gzip;q=0.8");
-
-if let ServePlan::StaticFile(plan) = resolver.resolve(&request) {
-    let response = static_response(plan, &Method::GET, &HeaderMap::new()).await?;
-    assert!(response.status().is_success());
+    println!("configured queue limit: {}", pool.queue());
+    Ok(())
 }
-# Ok(())
-# }
 ```
 
-## Examples
+### Serving, persistent SSE, and rolling reloads
 
-Every example builds the `ripht-php-sapi` and `ripht-php-worker` dev-dependencies, which link PHP: set `RIPHT_PHP_SAPI_PREFIX` before running any of them.
+- **Worker-backed HTTP routing:** `host_router` and `HostRuntime` connect Axum routes to your PHP workers; see [`examples/echo_host.rs`](https://github.com/riphtstack/ripht/blob/main/crates/ripht-host/examples/echo_host.rs) for a complete server with `/_ripht/status` and graceful Ctrl-C shutdown.
+- **Persistent, non-blocking SSE:** `HeldStreams` keeps client event streams open in Rust after PHP authorizes them so workers return immediately. Guide: [Held streams →](https://github.com/riphtstack/ripht/blob/main/docs/serving.md#held-streams)
+- **Live reloads & events:** `RollRequest` replaces workers one by one with the listener open; with two or more workers, at least one keeps serving. `HostFact` publishes request completions, worker exits, and traces. Guide: [Seeing what PHP did →](https://github.com/riphtstack/ripht/blob/main/docs/observing.md)
 
-| Example | Use it for | Run |
-|---|---|---|
-| [`static_serve.rs`](examples/static_serve.rs) | Static assets, precompressed variants, and front-controller fallthrough | `cargo run --locked --example static_serve` |
-| [`echo_host.rs`](examples/echo_host.rs) | A worker-backed host, status endpoint, and graceful Ctrl-C shutdown | `cargo run --locked --example echo_host` |
-| [`php_host.rs`](examples/php_host.rs) | A whole PHP application from disk: static files, CodeIgniter-style auto-routing over plain controller classes kept outside the public root, and a single-file endpoint. Serves `examples/fixtures` unless given `--root`; add `--mode script-file` for the other serving shape | `cargo run --locked --example php_host` |
-| [`pool_tuning.rs`](examples/pool_tuning.rs) | Queue, timeout, recycling, RSS supervision, and validation policy | `cargo run --locked --example pool_tuning` |
+The library installs no `SIGINT`, `SIGTERM` or `SIGHUP` handler—wire Ctrl-C or `SIGTERM` to `ShutdownRequest` in your binary so child workers drain and exit cleanly.
 
-## Development
+---
 
-`ripht-host-smoke` is a protocol test fixture used by the integration tests and is excluded from the package.
+## Feature flags
 
-```bash
-cargo test --locked
-```
+| Feature | Default | Adds |
+| --- | --- | --- |
+| `http` | yes | HTTP routing, static assets, worker pool, held SSE, shutdown |
+| `runtime-bundle` | no | Loading validated PHP runtime bundles (implies `http`) |
+| `watch` | no | Filesystem change watching and batching |
 
-```bash
-cargo clippy --locked --all-targets --all-features -- -D warnings
-```
+Need only process supervision without HTTP? Disable default features (`default-features = false`) to use `process`, `managed_service`, `service_endpoint`, and `ProcessEventWait` without the HTTP dependencies. `managed_service` and `service_endpoint` are macOS and Linux only.
 
-```bash
-RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps
-```
+---
 
-```bash
-cargo check --locked --examples
-```
+## Runnable examples
+
+| Example | Command | Shows |
+| --- | --- | --- |
+| [`static_serve.rs`](https://github.com/riphtstack/ripht/blob/main/crates/ripht-host/examples/static_serve.rs) | `cargo run -p ripht-host --example static_serve` | Safe static asset delivery, gzip negotiation, PHP fallback |
+| [`pool_tuning.rs`](https://github.com/riphtstack/ripht/blob/main/crates/ripht-host/examples/pool_tuning.rs) | `cargo run -p ripht-host --example pool_tuning` | Worker pool policies and validation errors |
+| [`echo_host.rs`](https://github.com/riphtstack/ripht/blob/main/crates/ripht-host/examples/echo_host.rs) | `cargo run -p ripht-host --example echo_host` | Worker-backed HTTP host, status route, graceful shutdown |
+| [`php_host.rs`](https://github.com/riphtstack/ripht/blob/main/crates/ripht-host/examples/php_host.rs) | `cargo run -p ripht-host --example php_host` | Hosting a PHP application directly |
+| [`managed_service.rs`](https://github.com/riphtstack/ripht/blob/main/crates/ripht-host/examples/managed_service.rs) | `cargo run -p ripht-host --example managed_service` | Supervising a managed child service |
+
+---
 
 ## License
 
-`MIT AND PHP-3.01`: MIT (`LICENSE`) covers Ripht's own code, and the PHP
-License 3.01 (`LICENSE-PHP`) the code derived from php-src.
+`MIT AND PHP-3.01`. See [`LICENSE`](https://github.com/riphtstack/ripht/blob/main/LICENSE) and [`LICENSE-PHP`](https://github.com/riphtstack/ripht/blob/main/LICENSE-PHP).

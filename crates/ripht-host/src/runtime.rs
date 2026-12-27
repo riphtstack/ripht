@@ -1,8 +1,15 @@
-//! Worker process runtime.
+//! Worker process spawning, framed stdin/stdout IPC, HTTP serving, and
+//! [`RuntimeError`].
 //!
-//! Owns [`WorkerCommand`] spawning, the serialized framed stdin/stdout
-//! transport to child workers, [`serve_router`] for the HTTP listener, and
-//! the crate-wide [`RuntimeError`] taxonomy.
+//! - [`WorkerCommand`] defines the executable, arguments, clean environment,
+//!   working directory, runtime identity, and extension fingerprint used to
+//!   spawn each PHP worker slot.
+//! - [`WorkerRequestControl`] lets a [`RuntimeAdapter`](crate::RuntimeAdapter)
+//!   send cooperative abort/disconnect signals to a running PHP request.
+//! - [`serve_router`] serves an axum `Router` over TCP with `TCP_NODELAY` and
+//!   [`Connection`] metadata attached for PHP.
+//! - [`RuntimeError`] covers every worker startup, protocol, pool, timeout,
+//!   and cleanup error.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsString;
@@ -58,14 +65,20 @@ use ripht_php_protocol::{
     WorkerStartupFailed, encode_frame_with_limit,
 };
 
-/// Concrete command used to spawn an application worker.
+/// Executable, arguments, environment, and identity checks used to spawn one
+/// PHP worker process.
 ///
-/// [`HostRuntime::start`](crate::HostRuntime::start) takes exactly one
-/// command per worker slot: with
-/// [`WorkerCount::Fixed`](crate::WorkerCount::Fixed) the command count must
-/// equal the configured count, and with
-/// [`WorkerCount::Auto`](crate::WorkerCount::Auto) the command count itself
-/// becomes the worker count.
+/// Workers always start with a **cleared environment** so stray shell variables
+/// never leak into PHP; pass everything the worker needs (such as `PHPRC` for a
+/// custom `php.ini`) via [`Self::env`] or [`Self::overlay_envs`].
+///
+/// [`HostRuntime::start`](crate::HostRuntime::start) and
+/// [`ServerBuilder`](crate::ServerBuilder) expect one `WorkerCommand` per
+/// worker slot. Under [`WorkerCount::Fixed`](crate::WorkerCount::Fixed), the
+/// list length must match the fixed worker count; under
+/// [`WorkerCount::Auto`](crate::WorkerCount::Auto), the list length determines
+/// the worker count. To trace only part of a pool, call
+/// [`Self::function_tracing`] with `true` on only a subset of the commands.
 #[derive(Clone)]
 pub struct WorkerCommand {
     /// Worker executable.
@@ -1206,7 +1219,8 @@ async fn run_worker_input<W: AsyncWrite + Unpin>(
 }
 
 #[derive(Clone)]
-/// Request-bound sender for cooperative worker execution controls.
+/// Handle for sending cooperative cancel/disconnect notices to one in-flight
+/// PHP request (for example telling PHP the client disconnected on an SSE stream).
 pub struct WorkerRequestControl {
     request_id: u64,
     identity: WorkerIdentity,
@@ -2004,12 +2018,12 @@ async fn stop_deadline(deadline: &mut watch::Receiver<tokio::time::Instant>) {
     }
 }
 
-/// Serves an Axum router until the supplied shutdown signal resolves.
+/// Serves an axum `Router` on `listener` (with `TCP_NODELAY` and [`Connection`]
+/// metadata enabled for PHP) until `shutdown` resolves.
 ///
 /// # Errors
 ///
-/// - [`RuntimeError::Serve`] — the Axum server failed while accepting or
-///   serving connections.
+/// Returns [`RuntimeError::Serve`] if the underlying axum HTTP server fails.
 pub async fn serve_router(
     listener: TcpListener,
     router: Router,

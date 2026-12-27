@@ -1,3 +1,5 @@
+//! Content-based SHA-256 fingerprinting for discovered PHP projects.
+
 use std::fmt;
 use std::io::{self, Read};
 use std::path::{Component, Path};
@@ -10,11 +12,20 @@ const DISCOVERY_SCHEMA: &[u8] = b"ripht-app-discovery-v3";
 const HASH_BUFFER_SIZE: usize = 16 * 1024;
 const _: () = assert!(size_of::<usize>() <= size_of::<u64>());
 
-/// A location-independent SHA-256 fingerprint of project-discovery content.
+/// A SHA-256 digest of a discovered project's `composer.json` and entrypoints.
 ///
-/// The fingerprint includes the exact Composer manifest bytes, declared and
-/// resolved project-relative entrypoint paths, and entrypoint contents. It
-/// excludes the absolute project-root path.
+/// Use this fingerprint to detect when a project's manifest or entrypoint files
+/// have changed—for example, to invalidate cached metadata or trigger a reload.
+///
+/// The digest covers:
+/// - the exact bytes of `composer.json`,
+/// - the project-relative declared and resolved paths of any discovered
+///   console or web entrypoints, and
+/// - the byte contents of those entrypoint scripts.
+///
+/// It deliberately excludes the absolute path to the project directory, so two
+/// identical checkouts in different folders (or on different machines) produce
+/// the same fingerprint.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct DiscoveryFingerprint(String);
 
@@ -43,7 +54,7 @@ impl DiscoveryFingerprint {
         Self(format!("{:x}", digest.finalize()))
     }
 
-    /// Returns the lowercase SHA-256 content digest.
+    /// Returns the 64-character lowercase hexadecimal SHA-256 digest.
     pub fn as_str(&self) -> &str {
         &self.0
     }

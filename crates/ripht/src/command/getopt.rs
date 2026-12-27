@@ -121,20 +121,22 @@ const OPTIONS_8_4: &[Opt] = &[
     opt(REPEAT, Operand::Required, "repeat"),
 ];
 
-/// An option php would refuse, at the position php names.
+/// A CLI option error matching the exact argument and character positions
+/// reported by stock `php`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OptionError {
-    /// The argument's position, counting the program name as 0.
+    /// 1-based argument index (counting the executable name as `0`).
     pub argument: usize,
-    /// The byte's position in the argument, from 1.
+    /// 1-based byte offset of the offending option character within the argument.
     pub char: usize,
-    /// What was wrong with it.
+    /// Why `php` rejected the option.
     pub kind: OptionErrorKind,
 }
 
 impl OptionError {
-    /// php's message (`main/getopt.c` `php_opt_error`) as php writes it,
-    /// without its newline: the option's own byte, whatever it is.
+    /// Formats `php`'s exact diagnostic message (`main/getopt.c`
+    /// `php_opt_error`) without a trailing newline, preserving the raw option
+    /// byte even if it is not valid UTF-8.
     #[must_use]
     pub fn message(&self) -> Vec<u8> {
         let mut message =
@@ -160,16 +162,18 @@ impl std::fmt::Display for OptionError {
     }
 }
 
-/// Why php refused an option.
+/// Specific reason `php`'s option scanner rejected a CLI flag.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum OptionErrorKind {
-    /// No option has this character.
+    /// No `php` short option matches this byte.
     NotFound(u8),
-    /// The option needs an operand and none followed. For an unknown long
-    /// option php reports this with the character `-`.
+    /// The option requires an operand and none followed.
+    ///
+    /// Matching stock `php`, an unknown long option (such as `--bogus`) also
+    /// produces this variant with the offending byte at the current scan column.
     MissingOperand(u8),
-    /// `-:`, which php reads as an attempt at a flag named `:`.
+    /// `-:` was supplied, which `php` rejects as a colon in option flags.
     Colon,
 }
 

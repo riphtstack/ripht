@@ -1,22 +1,77 @@
 # ripht-terminal
 
-Backend-neutral terminal facts, events, and restoration.
+[![Crates.io](https://img.shields.io/crates/v/ripht-terminal)](https://crates.io/crates/ripht-terminal)
+[![docs.rs](https://docs.rs/ripht-terminal/badge.svg)](https://docs.rs/ripht-terminal)
+![Status: Beta](https://img.shields.io/badge/status-beta-orange)
 
-Terminal state is measured per descriptor. Rendering, prompts, themes, glyphs, and unattended-operation policy belong to the calling product.
+**Detect terminal size and color depth, read keyboard and mouse events, enter raw mode or alternate screen, and restore the terminal cleanly across macOS, Linux, and Windows.**
 
-The crate installs no signal handlers. Callers route catchable signals through a safe notification mechanism, such as `signal-hook`'s iterator or a self-pipe, and restore terminal state from normal thread context. Forced termination paths that run no destructors (`SIGKILL`, `std::process::abort`, `std::process::exit`) cannot restore terminal state.
+> Most applications depend on [`ripht`](https://github.com/riphtstack/ripht) (`terminal` feature) or [`ripht-console`](https://github.com/riphtstack/ripht/tree/main/crates/ripht-console). Pre-1.0 beta.
 
-Most applications depend on [`ripht`](https://docs.rs/ripht), which re-exports this crate's public surface behind its features.
+---
 
-## Install
+## Which crate do I need?
 
-```toml
-[dependencies]
-ripht-terminal = "=0.4.0-beta.9"
+| Goal | Use |
+| --- | --- |
+| Styled output, tables, trees, spinners, prompts, and `--json` | [`ripht-console`](https://github.com/riphtstack/ripht/tree/main/crates/ripht-console) |
+| Low-level terminal facts, raw mode, alt screen, and key/mouse input | `ripht-terminal` (this crate) |
+
+---
+
+## Core capabilities
+
+| API | What it does |
+| --- | --- |
+| `inspect_terminal` / `measure_color` | Measures whether a descriptor is a TTY, its rows/columns, color depth (`TrueColor`, `Ansi256`, `Ansi16`, `None`), and foreground status |
+| `RawMode` | Guard that enables raw input mode and restores terminal settings on drop (or retryable `restore()`) |
+| `AltScreen` | Guard for entering and cleanly leaving the alternate screen buffer |
+| `TerminalInput` / `TerminalOutput` | Keyboard and mouse event reading and bounded output draining |
+| `event_feed` | Channel pair (`EventSender` / `EventReceiver`) for passing terminal events between threads |
+
+---
+
+## Quick example
+
+```rust
+use ripht_terminal::{RawMode, TerminalFacts, inspect_terminal};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let facts = inspect_terminal(
+        std::io::stdout(),
+        std::env::var_os("TERM").as_deref(),
+        std::env::var_os("COLORTERM").as_deref(),
+        std::env::var_os("NO_COLOR").is_some(),
+    );
+
+    match facts {
+        TerminalFacts::Attached(info) => {
+            println!("color: {:?}, size: {:?}", info.color(), info.size());
+            let _raw = RawMode::enable()?;
+            // Terminal settings are restored automatically when `_raw` drops.
+        }
+        TerminalFacts::Redirected => println!("stdout is piped or redirected"),
+    }
+    Ok(())
+}
 ```
 
-API documentation: <https://docs.rs/ripht-terminal>.
+## Signals & clean shutdown
 
-## Requirements
+`ripht-terminal` installs **no global signal handlers** so it never fights your application. Route Ctrl-C or `SIGTERM` to normal thread code (for example via `signal-hook`) and let `RawMode` drop or call `restore()` there—forced exits like `SIGKILL` or `std::process::exit` skip destructors and cannot restore terminal state.
 
-Rust 1.96 or newer. MIT licensed (see `LICENSE`).
+---
+
+## Install & license
+
+```sh
+cargo add ripht-terminal
+```
+
+Or via `ripht`:
+
+```sh
+cargo add ripht --features terminal
+```
+
+Rust 1.96+. MIT licensed (see [`LICENSE`](https://github.com/riphtstack/ripht/blob/main/LICENSE)).

@@ -1,18 +1,18 @@
-//! The extension set the `ripht` binary enters its engine process with.
+//! Engine extensions registered by the `ripht` CLI binary.
 //!
-//! This is the one place the binary's engine extensions are listed. `main`
-//! enters [`EngineProcess`](ripht::advanced::extension::EngineProcess) with it
-//! before anything else, so a process spawned by `ripht_process_run` boots from
-//! the same set its parent registered.
+//! `main` passes [`engine_extensions`] into
+//! [`EngineProcess::enter`](ripht::advanced::extension::EngineProcess::enter)
+//! at startup so both the main process and any child spawned by
+//! `ripht_process_run` share the exact same extension set and fingerprint.
 
 use ripht::advanced::extension::RuntimeFloorExtension;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use ripht::advanced::extension::SignalEndpoint;
 use ripht::extension::{ExtensionError, ExtensionSet, RegisteredExtensions};
 
-/// Builds the engine extensions: the PHP-runtime floor, its `"signals"`
-/// endpoint on macOS and Linux, and the `"console"` endpoint when the `console`
-/// feature is on.
+/// Builds the CLI's registered extension set: [`RuntimeFloorExtension`], plus
+/// `SignalEndpoint` on macOS/Linux and `ConsoleEndpoint` when the `console`
+/// feature is enabled.
 pub(crate) fn engine_extensions() -> Result<RegisteredExtensions, ExtensionError> {
     let set = ExtensionSet::default().extension(RuntimeFloorExtension);
     #[cfg(any(target_os = "macos", target_os = "linux"))]

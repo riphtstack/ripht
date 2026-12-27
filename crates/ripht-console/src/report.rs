@@ -1,12 +1,8 @@
-//! What a caller hands back to be rendered.
+//! Command reports that keep machine-readable answers separate from progress and warnings.
 //!
-//! The stream split lives here, in the structure of the value, rather than in a flag each caller
-//! remembers to set. `with` adds the answer: the value a pipe receives. `noting` adds everything
-//! reported about producing it: progress, warnings, and confirmation that nothing was wrong.
-//!
-//! Because of that split, `a-tool check | grep` works while `a-tool check` alone still reports that it
-//! found nothing. One ordered list preserves the sequence in which the caller adds answers and
-//! commentary.
+//! Call `with` for the answer a pipe receives and `noting` for progress lines, warnings, and
+//! status notes. That split keeps `a-tool check | grep` clean while `a-tool check` still prints
+//! commentary in order.
 
 use crate::element::{Element, Tone};
 
@@ -78,8 +74,24 @@ pub enum Stream {
 /// with more of it: a heading, then the answer, then the verdict. Two lists cannot express that order,
 /// since whichever is written first ends up on the wrong side of what it describes.
 ///
-/// A caller never names a stream directly. `with` adds the answer and `noting` adds commentary, so the
-/// call site itself determines which stream an element belongs to.
+/// A caller never names a stream directly. [`Report::with`] adds the answer (stdout) and
+/// [`Report::noting`] adds commentary (stderr), so the call site itself determines which stream an
+/// element belongs to.
+///
+/// # Examples
+///
+/// ```rust
+/// use ripht_console::element::{Element, facts};
+/// use ripht_console::report::{Report, Stream};
+///
+/// let report = Report::new()
+///     .noting(Element::section("Runtime"))
+///     .with(facts(None, [("php", "8.5")]))
+///     .succeeding("ready");
+///
+/// let streams: Vec<Stream> = report.entries().iter().map(|(stream, _)| *stream).collect();
+/// assert_eq!(streams, vec![Stream::Commentary, Stream::Answer, Stream::Commentary]);
+/// ```
 #[derive(Clone, Debug, Default)]
 pub struct Report {
     entries: Vec<(Stream, Element)>,

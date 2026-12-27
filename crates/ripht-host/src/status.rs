@@ -1,4 +1,10 @@
-//! Immutable host status snapshots.
+//! Point-in-time status snapshots of the host's lifecycle, worker slots,
+//! request queue, held SSE streams, and trace demotions.
+//!
+//! Read the latest [`HostSnapshot`] without blocking worker dispatch via
+//! [`ServerControl::snapshot`](crate::ServerControl::snapshot), or poll for
+//! changes since a previous [`HostSnapshotCursor`] via
+//! [`ServerControl::snapshot_after`](crate::ServerControl::snapshot_after).
 
 use std::fmt;
 use std::hash::{Hash, Hasher};
@@ -147,7 +153,12 @@ impl HostSnapshotState {
     }
 }
 
-/// One complete immutable view of host lifecycle, workers, and queued work.
+/// Point-in-time snapshot of a running host's phase, worker slots, queue depth,
+/// held SSE streams, and counters.
+///
+/// Returned by [`ServerControl::snapshot`](crate::ServerControl::snapshot) and
+/// passed to custom [`StatusBody`](crate::StatusBody) renderers for health and
+/// monitoring pages.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct HostSnapshot {
@@ -234,23 +245,25 @@ impl HostSnapshot {
         self.background_failures
     }
 
-    /// Returns how many requests the host's sampling picked for a trace that
-    /// ran on a worker started without tracing, and so recorded none. Only a
-    /// pool with both kinds of worker demotes a request.
+    /// Returns how many sampled requests fell back to an untraced worker
+    /// because every traced worker was busy, and therefore recorded no trace.
+    ///
+    /// Only rises in pools with both traced and untraced workers. If this
+    /// counter keeps climbing, enable tracing on more worker slots.
     #[must_use]
     pub const fn trace_demoted(&self) -> u64 {
         self.trace_demoted
     }
 
-    /// Returns how many granted server-sent event streams are open, counting
-    /// those whose PHP is still writing.
+    /// Returns how many held Server-Sent Events streams are currently open
+    /// (including streams whose PHP script is still writing its initial body).
     #[must_use]
     pub const fn held_streams(&self) -> usize {
         self.held_streams
     }
 
-    /// Returns how many stream grants the host answered `503` because it
-    /// already held `max_streams` streams.
+    /// Returns how many `Ripht-Stream` grants were answered `503 Service Unavailable`
+    /// because the host already held `max_streams` concurrent streams.
     #[must_use]
     pub const fn held_stream_refused(&self) -> u64 {
         self.held_stream_refused

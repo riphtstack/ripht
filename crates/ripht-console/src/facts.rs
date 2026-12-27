@@ -1,11 +1,10 @@
-//! Terminal facts resolved from environment values someone else read.
-//!
 //! [`crate::terminal::Viewport::of`] reads the process environment every time it is called. That is fine
 //! on the thread that owns the environment and a data race anywhere else: `getenv` on one thread while
 //! another calls `setenv` is undefined behavior in the C library, and an embedded PHP engine calls
 //! `setenv` whenever a script calls `putenv()`. So a renderer on a foreign thread never reads the
-//! environment. The owning thread copies the values it needs into an [`EnvSnapshot`], and [`Facts`]
-//! resolves them here with the same rules the environment-reading path uses.
+//! environment. The owning thread copies the values it needs into an
+//! [`EnvSnapshot`](crate::facts::EnvSnapshot), and [`Facts`](crate::facts::Facts) resolves them here
+//! with the same rules the environment-reading path uses.
 
 use std::ffi::OsString;
 
@@ -14,9 +13,10 @@ use crate::theme::{Depth, Glyphs, Ground, depth_from, glyphs_from, ground_from};
 
 /// The environment variables a terminal's facts are resolved from, and the only ones a snapshot holds.
 ///
-/// `CI` is deliberately absent. anstream turns color on for a terminal whose `TERM` does not advertise
-/// color when `CI` is set (`anstream-1.0.0/src/auto.rs:211-214`); these facts leave color off there. A
-/// terminal session under a CI runner with a colorless `TERM` is the only case that differs.
+/// `CI` is intentionally omitted: even when `CI` is set, these facts leave color off if `TERM`
+/// does not advertise color. A terminal session under a CI runner with a colorless `TERM` is the
+/// only case that differs from `anstream`.
+// anstream-1.0.0/src/auto.rs:211-214 enables color on CI when TERM lacks color.
 pub const ENV_NAMES: [&str; 11] = [
     "TERM",
     "COLORTERM",
@@ -58,6 +58,33 @@ impl EnvSnapshot {
 }
 
 /// Everything a viewport needs about a terminal except its live width.
+///
+/// Build one via [`Facts::resolve`] from an [`EnvSnapshot`] captured on the
+/// thread that owns the environment, then turn it into a
+/// [`Viewport`](crate::terminal::Viewport) with
+/// [`Viewport::from_facts`](crate::terminal::Viewport::from_facts).
+///
+/// # Examples
+///
+/// ```rust
+/// use ripht_console::facts::{EnvSnapshot, Facts};
+/// use ripht_console::theme::{Depth, Glyphs, Ground};
+///
+/// let env = EnvSnapshot::from_lookup(|name| match name {
+///     "TERM" => Some("xterm-256color".into()),
+///     "LANG" => Some("en_US.UTF-8".into()),
+///     "COLORFGBG" => Some("0;15".into()),
+///     "COLUMNS" => Some("100".into()),
+///     _ => None,
+/// });
+///
+/// let facts = Facts::resolve(&env, true);
+/// assert_eq!(facts.depth, Depth::Indexed);
+/// assert_eq!(facts.glyphs, Glyphs::Unicode);
+/// assert_eq!(facts.ground, Ground::Light);
+/// assert!(facts.color);
+/// assert_eq!(facts.columns, Some(100));
+/// ```
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Facts {
     /// The color depth the terminal reports.
@@ -95,15 +122,14 @@ impl Facts {
     }
 }
 
-/// Whether to style output, with anstream's automatic precedence
-/// (`anstream-1.0.0/src/auto.rs:198-222`, `ColorChoice::Auto`), minus `CI` (see [`ENV_NAMES`]):
+/// Whether to style output, following `anstream`'s automatic precedence minus `CI` (see [`ENV_NAMES`]):
 ///
-/// 1. `NO_COLOR` non-empty → off (`auto.rs:205`; `anstyle-query-1.1.5/src/lib.rs:49`)
-/// 2. `CLICOLOR_FORCE` non-empty → on (`auto.rs:207`; `lib.rs:34`)
-/// 3. `CLICOLOR` set and `"0"` → off (`auto.rs:204,209`; `lib.rs:23`)
-/// 4. a terminal, and `TERM` supports color or `CLICOLOR` is set and not `"0"` → on
-///    (`auto.rs:203,211-214`; `lib.rs:55`)
+/// 1. `NO_COLOR` non-empty → off
+/// 2. `CLICOLOR_FORCE` non-empty → on
+/// 3. `CLICOLOR` set to `"0"` → off
+/// 4. a terminal, and `TERM` supports color or `CLICOLOR` is set to something other than `"0"` → on
 /// 5. otherwise off
+// Matches anstream-1.0.0/src/auto.rs:198-222 (ColorChoice::Auto) and anstyle-query-1.1.5/src/lib.rs:23-55.
 pub fn color_from(env: &EnvSnapshot, is_terminal: bool) -> bool {
     let clicolor = env.get("CLICOLOR").map(|value| value != "0");
 
@@ -118,12 +144,12 @@ pub fn color_from(env: &EnvSnapshot, is_terminal: bool) -> bool {
     }
 }
 
-/// `anstyle-query-1.1.5/src/lib.rs:55`, Unix branch: an unset or `dumb` `TERM` supports no color.
+// anstyle-query-1.1.5/src/lib.rs:55, Unix branch: unset or `dumb` TERM supports no color.
 fn term_supports_color(term: Option<&str>) -> bool {
     term.is_some_and(|term| term != "dumb")
 }
 
-/// `anstyle-query-1.1.5/src/lib.rs:137`: set and not empty.
+// anstyle-query-1.1.5/src/lib.rs:137: set and not empty.
 fn non_empty(value: Option<&str>) -> bool {
     value.is_some_and(|value| !value.is_empty())
 }

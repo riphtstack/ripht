@@ -1,3 +1,11 @@
+//! Verifying and installing the PHP build shipped alongside a `ripht` release.
+//!
+//! Release archives unpack with `bin/ripht` next to a `runtime/` directory
+//! containing the matching PHP build. On first use—when no default build is
+//! selected yet—[`install`] verifies that `runtime/` matches the running
+//! executable's SHA-256 digest and PHP version, installs it into the local
+//! build store, names it after its PHP version, and sets it as the default.
+
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -14,12 +22,14 @@ use crate::render_problem;
 pub(crate) type StoreError = BuildStoreError<PhpBuildError>;
 pub(crate) type Validator = fn(&Path) -> Result<(), PhpBuildError>;
 
-/// The structural check every generation must pass: it loads as a runtime bundle.
+/// Structural validation callback passed to [`BuildStore::open`]: confirms the
+/// build directory opens as a valid [`PhpBuild`].
 pub(crate) fn load_bundle(path: &Path) -> Result<(), PhpBuildError> {
     PhpBuild::open(path).map(|_| ())
 }
 
-/// Renders a store failure as the command's error, with its stable code.
+/// Formats a [`BuildStoreError`] as a CLI error (plain text or JSON) with its
+/// stable error code.
 pub(crate) fn store_failure(
     json: bool,
     label: &'static str,
@@ -92,16 +102,16 @@ pub(crate) fn install(
         .map_err(|error| failure(&error))
 }
 
-/// Whether the generation at `build` was staged by an older Ripht, whose link
-/// plan this Ripht refuses.
+/// Returns the schema error if `build` was staged by an older Ripht whose link
+/// plan schema is below [`LINK_PLAN_SCHEMA_VERSION`].
 pub(crate) fn made_by_older_ripht(build: &Path) -> Option<PhpBuildError> {
     PhpBuild::check_link_plan_schema(build).err().filter(|error| {
         matches!(error, PhpBuildError::UnsupportedLinkPlanSchema { found, .. } if *found < LINK_PLAN_SCHEMA_VERSION)
     })
 }
 
-/// Points `name` at `replacement` when the build holding it was made by an older
-/// Ripht, returning whether the default followed. Any other holder keeps the name.
+/// Reassigns `name` to `replacement` only if the build currently holding `name`
+/// was created by an older Ripht; otherwise returns `BuildNameTaken`.
 pub(crate) fn replace_older_build<V, E>(
     store: &BuildStore<V>,
     name: &BuildName,

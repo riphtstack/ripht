@@ -1,26 +1,34 @@
 # ripht-php-worker
 
-Worker-side bridge for Ripht's PHP host. This crate is internal to Ripht: its
-API carries no stability promise, and it is published because `ripht` depends
-on it for serving (the `serve` feature).
+[![Crates.io](https://img.shields.io/crates/v/ripht-php-worker)](https://crates.io/crates/ripht-php-worker)
+[![docs.rs](https://docs.rs/ripht-php-worker/badge.svg)](https://docs.rs/ripht-php-worker)
+![Status: Internal](https://img.shields.io/badge/status-internal-lightgrey)
 
-The crate owns the framed protocol, versioned PHP request payload, response
-sink, control messages, execution reports, and `HostPort`, the request-scoped
-port natives use to ask the host. `ripht-host` owns HTTP routing,
-worker supervision, admission, and public host-facing types. The worker bridge
-depends on `ripht-php-sapi`; it does not depend on the host.
+**Worker-side bridge connecting [`ripht-host`](https://github.com/riphtstack/ripht/tree/main/crates/ripht-host) to [`ripht-php-sapi`](https://github.com/riphtstack/ripht/tree/main/crates/ripht-php-sapi).**
 
-The wire protocol is an implementation detail shared between a host and the
-workers it spawns, not a surface anything else builds against. Every Ripht
-crate is published at the same version and pins the others exactly, so a host
-and its workers built from one release speak the same protocol.
+> **Internal crate — no stability promise.** Application code should depend on [`ripht`](https://github.com/riphtstack/ripht). This crate is published only because `ripht`'s `serve` feature depends on it; every Ripht crate in a release shares the exact same version so host and worker always speak the same protocol.
 
-## Verify
+---
 
-Building links PHP: set `RIPHT_PHP_SAPI_PREFIX` as the `ripht-php-sapi` README
-describes. From the workspace root:
+## Where it sits
 
-```text
+```mermaid
+flowchart LR
+    host["ripht-host (HTTP & pool)"] <-->|"wire protocol"| worker["ripht-php-worker (PhpWorker)"]
+    worker <-->|"in-process calls"| sapi["ripht-php-sapi (PHP)"]
+```
+
+- Owns the worker handshake, frame loop, request validation, response sink, completion reports, and `HostPort` (the request-scoped channel PHP natives use to call the host).
+- Keeps PHP application stdout (`fd 3`) and stderr (`fd 2`) isolated from the private protocol response stream (inherited stdout).
+- Holds no listener and no HTTP routing policy—those belong to `ripht-host`.
+
+---
+
+## Verify (workspace contributors)
+
+Building links PHP; configure a prefix with `ripht use 8.5` or `RIPHT_PHP_SAPI_PREFIX` (see [`ripht-php-sapi`'s guide](https://github.com/riphtstack/ripht/tree/main/crates/ripht-php-sapi#getting-a-php-prefix)):
+
+```sh
 cargo fmt --all -- --check
 cargo check -p ripht-php-worker --locked --all-targets
 cargo test -p ripht-php-worker --locked --all-targets -- --test-threads=1
@@ -28,10 +36,6 @@ cargo clippy -p ripht-php-worker --locked --all-targets --all-features -- -D war
 cargo doc -p ripht-php-worker --locked --no-deps
 ```
 
-The worker preserves its inherited stdout as a private response-frame stream,
-then restores PHP application stdout from fd 3. Application stderr stays on fd
-2. The host must install fd 3 before spawning a worker.
-
 ## License
 
-MIT (see `LICENSE`).
+Rust 1.96+. MIT licensed (see [`LICENSE`](https://github.com/riphtstack/ripht/blob/main/LICENSE)).

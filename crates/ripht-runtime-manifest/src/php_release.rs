@@ -1,3 +1,10 @@
+//! PHP version parsing and branch security-floor validation.
+//!
+//! Ripht links against non-thread-safe PHP 8.4, 8.5, or 8.6 builds at or above
+//! each branch's [`PHP_SECURITY_FLOOR`]. Use [`check_php_release`] to validate
+//! a version string on its own, or [`check_prefix_release`] to verify a full
+//! PHP installation prefix on disk.
+
 use std::cmp::Ordering;
 use std::fmt;
 use std::fs;
@@ -5,21 +12,45 @@ use std::path::{Path, PathBuf};
 
 use crate::build_contract::{PHP_VERSION_HEADER, php_include_dir, php_version_id};
 
-/// The first release of each supported PHP branch that carries every
-/// published security fix.
+/// Minimum accepted PHP version on each supported branch (`8.4`, `8.5`, `8.6`).
 ///
-/// A prefix, recipe, or artifact below its branch's entry is refused. Raise an
-/// entry the day its branch ships a newer release.
+/// Every entry is the first release on its branch carrying all published PHP
+/// security fixes. Any PHP prefix, build recipe, or artifact below its branch's
+/// floor is refused by [`check_php_release`] and [`check_prefix_release`].
+///
+/// ```rust
+/// use ripht_runtime_manifest::{PHP_SECURITY_FLOOR, security_floor};
+///
+/// for (branch, expected) in PHP_SECURITY_FLOOR {
+///     let floor = security_floor(branch).expect("supported branch");
+///     assert_eq!(floor.to_string(), expected);
+/// }
+/// ```
 pub const PHP_SECURITY_FLOOR: [(&str, &str); 3] =
     [("8.4", "8.4.29"), ("8.5", "8.5.14"), ("8.6", "8.6.1")];
-/// The lowest `PHP_VERSION_ID` whose layouts this workspace mirrors.
+/// Lowest `PHP_VERSION_ID` (`80400`, PHP 8.4.0) supported by Ripht's C FFI
+/// bindings.
 pub const PHP_MIN_VERSION_ID: u32 = 80_400;
-/// The first `PHP_VERSION_ID` past the supported branches.
+/// Exclusive upper bound on `PHP_VERSION_ID` (`80700`, PHP 8.7.0) past the
+/// supported branches.
 pub const PHP_VERSION_ID_CEILING: u32 = 80_700;
 
-/// A PHP release number, ordered the way php-src orders its tags.
+/// Parsed PHP release number, ordered the same way `php-src` orders release
+/// tags.
 ///
-/// `8.6.0alpha1 < 8.6.0beta3 < 8.6.0RC4 < 8.6.0 < 8.6.1`.
+/// Pre-releases sort before the general-availability release of the same patch
+/// version: `8.6.0alpha1 < 8.6.0beta3 < 8.6.0RC4 < 8.6.0 < 8.6.1`.
+///
+/// ```rust
+/// use ripht_runtime_manifest::PhpRelease;
+///
+/// let rc = PhpRelease::parse("8.6.0RC4").unwrap();
+/// let ga = PhpRelease::parse("8.6.0").unwrap();
+/// assert!(rc < ga);
+/// assert!(!rc.is_general_availability());
+/// assert!(ga.is_general_availability());
+/// assert_eq!(ga.version_id(), 80_600);
+/// ```
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct PhpRelease {
     major: u32,
@@ -37,9 +68,11 @@ enum Stage {
 }
 
 impl PhpRelease {
-    /// Parses a php-src release such as `8.5.12`, `8.6.0beta3` or `8.6.0RC4`.
+    /// Parses a PHP release tag such as `"8.5.14"`, `"8.6.0beta3"`, or
+    /// `"8.6.0RC4"`.
     ///
-    /// Development builds (`8.6.0-dev`) and other suffixes are not releases.
+    /// Returns `None` for branch-only strings (`"8.5"`), development builds
+    /// (`"8.6.0-dev"`), leading zeros, or unrecognized suffixes.
     pub fn parse(version: &str) -> Option<Self> {
         let mut parts = version.splitn(3, '.');
         let major = number(parts.next()?)?;
@@ -71,17 +104,19 @@ impl PhpRelease {
         })
     }
 
-    /// The release's branch, such as `8.5`.
+    /// Returns the `major.minor` branch string, such as `"8.5"`.
     pub fn branch(&self) -> String {
         format!("{}.{}", self.major, self.minor)
     }
 
-    /// The `PHP_VERSION_ID` php-src derives for this release.
+    /// Returns the numeric `PHP_VERSION_ID` value PHP defines for this release
+    /// (for example, `80514` for PHP 8.5.14).
     pub fn version_id(&self) -> u32 {
         self.major * 10_000 + self.minor * 100 + self.patch
     }
 
-    /// Whether this is a general-availability release rather than a pre-release.
+    /// Returns `true` for a general-availability release, or `false` for an
+    /// `alpha`, `beta`, or `RC` pre-release.
     pub fn is_general_availability(&self) -> bool {
         self.stage == Stage::General
     }
@@ -124,19 +159,20 @@ impl fmt::Display for PhpRelease {
     }
 }
 
-/// Why a PHP release may not be built, linked, or shipped.
+/// Error returned when a PHP version string cannot be built, linked, or shipped.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum PhpReleaseError {
-    /// The version string is not a php-src release number.
+    /// The version string is not a valid PHP release tag (for example, `"8.5"`
+    /// or `"8.6.0-dev"`).
     Unparsable(String),
-    /// The release belongs to a branch outside 8.4 through 8.6.
+    /// The release belongs to a PHP branch outside `8.4`, `8.5`, and `8.6`.
     UnsupportedBranch(PhpRelease),
-    /// The release predates its branch's [`PHP_SECURITY_FLOOR`] entry.
+    /// The release is older than its branch's [`PHP_SECURITY_FLOOR`].
     BelowSecurityFloor {
-        /// The refused release.
+        /// The rejected release.
         release: PhpRelease,
-        /// The first acceptable release of its branch.
+        /// The minimum accepted release on the same branch.
         floor: PhpRelease,
     },
 }
@@ -173,7 +209,8 @@ fn supported_branches() -> String {
         .join(", ")
 }
 
-/// The first acceptable release of `branch`, or `None` for an unsupported branch.
+/// Returns the minimum accepted release for a PHP branch (`"8.4"`, `"8.5"`, or
+/// `"8.6"`), or `None` for any unsupported branch.
 pub fn security_floor(branch: &str) -> Option<PhpRelease> {
     PHP_SECURITY_FLOOR
         .iter()
@@ -181,8 +218,36 @@ pub fn security_floor(branch: &str) -> Option<PhpRelease> {
         .and_then(|(_, floor)| PhpRelease::parse(floor))
 }
 
-/// Accepts `version` only when its branch is supported and it carries every
-/// published security fix.
+/// Validates that `version` is a supported PHP release at or above its branch's
+/// [`PHP_SECURITY_FLOOR`].
+///
+/// # Errors
+///
+/// - [`PhpReleaseError::Unparsable`] — `version` is not a full PHP release
+///   string (for example, `"8.5"` or `"8.5.0-dev"`).
+/// - [`PhpReleaseError::UnsupportedBranch`] — `version` is not on PHP 8.4, 8.5,
+///   or 8.6.
+/// - [`PhpReleaseError::BelowSecurityFloor`] — `version` predates the patched
+///   floor for its branch.
+///
+/// # Example
+///
+/// ```rust
+/// use ripht_runtime_manifest::{PhpReleaseError, check_php_release};
+///
+/// let ok = check_php_release("8.5.14")?;
+/// assert_eq!(ok.to_string(), "8.5.14");
+///
+/// assert!(matches!(
+///     check_php_release("8.5.13"),
+///     Err(PhpReleaseError::BelowSecurityFloor { .. })
+/// ));
+/// assert!(matches!(
+///     check_php_release("8.3.36"),
+///     Err(PhpReleaseError::UnsupportedBranch(_))
+/// ));
+/// # Ok::<(), PhpReleaseError>(())
+/// ```
 pub fn check_php_release(version: &str) -> Result<PhpRelease, PhpReleaseError> {
     let release =
         PhpRelease::parse(version).ok_or_else(|| PhpReleaseError::Unparsable(version.into()))?;
@@ -194,7 +259,9 @@ pub fn check_php_release(version: &str) -> Result<PhpRelease, PhpReleaseError> {
     Ok(release)
 }
 
-/// Returns the `PHP_VERSION` string declared by the prefix's `main/php_version.h`.
+/// Reads the `#define PHP_VERSION "..."` value from `prefix`'s
+/// `main/php_version.h`, returning `None` if the header is missing or
+/// unreadable.
 pub fn php_version(prefix: &Path) -> Option<String> {
     let text = fs::read_to_string(php_include_dir(prefix)?.join(PHP_VERSION_HEADER)).ok()?;
     text.lines().find_map(|line| {
@@ -204,22 +271,24 @@ pub fn php_version(prefix: &Path) -> Option<String> {
     })
 }
 
-/// Why a prefix's PHP may not be linked.
+/// Error returned when a PHP installation prefix on disk cannot be linked.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum PrefixReleaseError {
-    /// The prefix declares no readable `PHP_VERSION`.
+    /// The prefix's `main/php_version.h` does not declare a readable
+    /// `PHP_VERSION` string.
     VersionUnreadable(PathBuf),
-    /// The declared release is refused.
+    /// The declared PHP version failed [`check_php_release`].
     Release(PhpReleaseError),
-    /// The prefix was configured thread-safe.
+    /// One of the prefix's configuration headers defines `ZTS` (thread-safe
+    /// PHP); Ripht requires a non-thread-safe build.
     ThreadSafe(PathBuf),
-    /// `PHP_VERSION_ID`, which selects the mirrored layouts, names another
-    /// release than `PHP_VERSION`.
+    /// `PHP_VERSION_ID` in `main/php_version.h` does not match the numeric ID
+    /// implied by `PHP_VERSION`.
     VersionIdMismatch {
-        /// The declared `PHP_VERSION`.
+        /// The parsed `PHP_VERSION` string.
         release: PhpRelease,
-        /// The declared `PHP_VERSION_ID`, if any.
+        /// The `PHP_VERSION_ID` read from the header, if present.
         version_id: Option<u32>,
     },
 }
@@ -253,7 +322,19 @@ impl fmt::Display for PrefixReleaseError {
 
 impl std::error::Error for PrefixReleaseError {}
 
-/// Accepts a prefix whose PHP is a supported, patched, non-thread-safe release.
+/// Validates that `prefix` holds a supported, patched, non-thread-safe PHP
+/// build.
+///
+/// Checks `PHP_VERSION` against [`PHP_SECURITY_FLOOR`], verifies that
+/// `PHP_VERSION_ID` agrees with `PHP_VERSION`, and inspects each header in
+/// `config_headers` (relative to the prefix's PHP include directory) to ensure
+/// `ZTS` is not defined.
+///
+/// # Errors
+///
+/// Returns [`PrefixReleaseError`] when the version header is unreadable, the
+/// version is unsupported or below its security floor, `PHP_VERSION_ID`
+/// disagrees with `PHP_VERSION`, or any config header defines `ZTS`.
 pub fn check_prefix_release(
     prefix: &Path,
     config_headers: &[&str],

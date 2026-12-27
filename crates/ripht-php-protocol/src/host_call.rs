@@ -1,73 +1,101 @@
-//! Host calls: a native function blocked inside a request asks the host to run
-//! a named handler on a byte payload and answer with bytes.
+//! Wire types and size limits for worker-to-host custom handler calls.
 //!
-//! The frames that carry these types are
+//! While PHP is running inside a request, a registered Rust function can ask
+//! the parent host process to execute a named handler on a byte payload and
+//! return bytes. Those messages travel on
 //! [`WorkerResponseFrame::HostCall`](crate::WorkerResponseFrame::HostCall) and
 //! [`WorkerInputFrame::HostCallReply`](crate::WorkerInputFrame::HostCallReply).
-//! This module owns the result vocabulary and the size bounds; which names exist
-//! and what their payloads mean is the host's business.
+//!
+//! This module defines the reply enum ([`HostCallResult`]), stable error codes
+//! ([`HostCallFailure`]), and payload/frame size limits. Handler registration
+//! and payload semantics live in the host.
 
 use serde::{Deserialize, Serialize};
 
 use crate::frame::ProtocolError;
 
-/// Largest payload a host call or its reply carries, in bytes: 1 MiB.
+/// Maximum byte length of a host call's request or reply payload (1 MiB).
 ///
-/// Each side checks a payload against it before it writes and after it decodes.
+/// Both host and worker enforce this bound with [`validate_host_call_payload`]
+/// before encoding and after decoding.
 pub const HOST_CALL_PAYLOAD_LIMIT: usize = 1024 * 1024;
 
-/// Longest failure message a reply carries, in bytes; a longer one is cut.
+/// Maximum UTF-8 byte length of an error message inside
+/// [`HostCallResult::Failed`]; [`HostCallResult::failed`] truncates longer
+/// messages on a UTF-8 character boundary.
 pub const HOST_CALL_MESSAGE_LIMIT: usize = 1024;
 
-/// Largest encoded host call or host call reply frame.
+/// Maximum encoded byte length of a `HostCall` or `HostCallReply` JSON frame.
 ///
-/// Bytes travel as a JSON array of integers, at most four characters each, so a
-/// frame holds four times [`HOST_CALL_PAYLOAD_LIMIT`] plus its fixed fields. The
-/// host reads a frame under [`DEFAULT_FRAME_LIMIT`](crate::DEFAULT_FRAME_LIMIT)
-/// and refuses a decoded host call frame larger than this before handling it, so
-/// this bounds what is handled, not what is read.
+/// Because raw bytes serialize as JSON arrays of integers (`0`–`255`, up to
+/// four bytes per element as `"255,"`), this bound is
+/// `4 * HOST_CALL_PAYLOAD_LIMIT + 16 KiB` for envelope fields. The host reads
+/// frames up to [`DEFAULT_FRAME_LIMIT`](crate::DEFAULT_FRAME_LIMIT) and
+/// rejects decoded host-call frames larger than this before dispatching them.
 pub const HOST_CALL_FRAME_LIMIT: usize = 4 * HOST_CALL_PAYLOAD_LIMIT + 16 * 1024;
 
-/// Why a host call ended without a payload.
+/// Stable reason a host call failed instead of returning a byte payload.
 ///
-/// Names and numbers are a public contract: PHP sees the name at the start of
-/// the exception message and the number as its code, and a retired number is
-/// never reused. The table is documented in
-/// [Host calls](https://github.com/riphtstack/ripht/blob/main/docs/extending.md#host-calls).
+/// Both [`code`](Self::code) and [`number`](Self::number) are visible to PHP
+/// code: when a host call fails, the PHP exception message starts with the
+/// snake_case code name and its exception code (`$e->getCode()`) is the
+/// integer number. Retired numbers are never reused.
+///
+/// | Variant | Wire / PHP code | Exception number | Meaning |
+/// | --- | --- | ---: | --- |
+/// | [`UnknownCall`](Self::UnknownCall) | `unknown_call` | `1` | No handler is registered under that name. |
+/// | [`HandlerFailed`](Self::HandlerFailed) | `handler_failed` | `2` | The host handler returned an error. |
+/// | [`HandlerPanicked`](Self::HandlerPanicked) | `handler_panicked` | `3` | The host handler panicked. |
+/// | [`PayloadTooLarge`](Self::PayloadTooLarge) | `payload_too_large` | `4` | Request or reply payload exceeded [`HOST_CALL_PAYLOAD_LIMIT`]. |
+/// | [`InvalidName`](Self::InvalidName) | `invalid_name` | `5` | Handler name violated the host's naming rules. |
+/// | [`ExecutionTime`](Self::ExecutionTime) | `execution_time` | `6` | Remaining PHP `max_execution_time` was too short to send the call. |
+/// | [`Timeout`](Self::Timeout) | `timeout` | `7` | The call's `wait_ms` timeout elapsed and the handler was aborted. |
+/// | [`DeadlineExceeded`](Self::DeadlineExceeded) | `deadline_exceeded` | `8` | The enclosing HTTP request deadline elapsed. |
+/// | [`ClientClosed`](Self::ClientClosed) | `client_closed` | `9` | The HTTP client disconnected. |
+/// | [`HostAbort`](Self::HostAbort) | `host_abort` | `10` | The host cancelled the request. |
+/// | [`ShuttingDown`](Self::ShuttingDown) | `shutting_down` | `11` | The host is shutting down or closed the worker pipe. |
+/// | [`Busy`](Self::Busy) | `busy` | `12` | Another host call or host request is already in flight on this request. |
+/// | [`NoPort`](Self::NoPort) | `no_port` | `13` | No host IPC channel exists (for example, in-process or CLI execution). |
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HostCallFailure {
-    /// No handler is registered under the name.
+    /// No handler is registered under the requested name (`unknown_call`, `1`).
     UnknownCall,
-    /// The handler returned an error.
+    /// The registered host handler returned an error (`handler_failed`, `2`).
     HandlerFailed,
-    /// The handler panicked.
+    /// The registered host handler panicked (`handler_panicked`, `3`).
     HandlerPanicked,
-    /// A payload is longer than [`HOST_CALL_PAYLOAD_LIMIT`].
+    /// Request or reply payload exceeded [`HOST_CALL_PAYLOAD_LIMIT`]
+    /// (`payload_too_large`, `4`).
     PayloadTooLarge,
-    /// The name breaks the naming rule.
+    /// The requested handler name broke naming rules (`invalid_name`, `5`).
     InvalidName,
-    /// Too little `max_execution_time` was left to send the call.
+    /// Too little PHP `max_execution_time` remained to issue the call
+    /// (`execution_time`, `6`).
     ExecutionTime,
-    /// The call's own wait ran out, and the handler was aborted.
+    /// The call's own `wait_ms` timeout expired and the handler was aborted
+    /// (`timeout`, `7`).
     Timeout,
-    /// The request's deadline passed.
+    /// The enclosing HTTP request deadline expired (`deadline_exceeded`, `8`).
     DeadlineExceeded,
-    /// The client closed the connection.
+    /// The HTTP client closed the connection (`client_closed`, `9`).
     ClientClosed,
-    /// The host aborted the request.
+    /// The host explicitly aborted the request (`host_abort`, `10`).
     HostAbort,
-    /// The host is shutting down, or its stream to the worker ended.
+    /// The host is shutting down or closed the worker stream
+    /// (`shutting_down`, `11`).
     ShuttingDown,
-    /// Another host call or host request on the request is still waiting.
+    /// Another host call or host request is already awaiting a reply on this
+    /// request (`busy`, `12`).
     Busy,
-    /// The request has no host port, as under an in-process or CLI run.
+    /// Execution has no parent host channel, such as an in-process or CLI run
+    /// (`no_port`, `13`).
     NoPort,
 }
 
 impl HostCallFailure {
-    /// Returns the stable wire and PHP-visible name.
+    /// Returns the stable snake_case wire and PHP-visible error code string.
     #[must_use]
     pub const fn code(self) -> &'static str {
         match self {
@@ -87,7 +115,8 @@ impl HostCallFailure {
         }
     }
 
-    /// Returns the stable number PHP sees as the exception code.
+    /// Returns the stable numeric error code exposed to PHP as
+    /// `$exception->getCode()`.
     #[must_use]
     pub const fn number(self) -> i64 {
         match self {
@@ -108,27 +137,28 @@ impl HostCallFailure {
     }
 }
 
-/// How one host call ended.
+/// Outcome returned by the host in [`WorkerInputFrame::HostCallReply`](crate::WorkerInputFrame::HostCallReply).
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum HostCallResult {
-    /// The handler's bytes.
+    /// The handler succeeded and returned raw response bytes.
     Ok {
-        /// At most [`HOST_CALL_PAYLOAD_LIMIT`] bytes.
+        /// Handler output, at most [`HOST_CALL_PAYLOAD_LIMIT`] bytes.
         payload: Vec<u8>,
     },
-    /// The call ended without a payload.
+    /// The call failed without returning a payload.
     Failed {
-        /// Why.
+        /// Machine-readable failure classification.
         reason: HostCallFailure,
-        /// What happened, at most [`HOST_CALL_MESSAGE_LIMIT`] bytes.
+        /// Human-readable diagnostic text, at most [`HOST_CALL_MESSAGE_LIMIT`]
+        /// bytes.
         message: String,
     },
 }
 
 impl HostCallResult {
-    /// A failure whose message is cut to [`HOST_CALL_MESSAGE_LIMIT`] bytes on a
-    /// character boundary.
+    /// Builds [`HostCallResult::Failed`], truncating `message` to at most
+    /// [`HOST_CALL_MESSAGE_LIMIT`] bytes on a valid UTF-8 character boundary.
     #[must_use]
     pub fn failed(reason: HostCallFailure, message: impl Into<String>) -> Self {
         let mut message = message.into();
@@ -146,11 +176,12 @@ impl HostCallResult {
     }
 }
 
-/// Checks a host call payload against [`HOST_CALL_PAYLOAD_LIMIT`].
+/// Verifies that a host-call request or reply payload does not exceed
+/// [`HOST_CALL_PAYLOAD_LIMIT`].
 ///
 /// # Errors
 ///
-/// [`ProtocolError::PayloadTooLarge`] when `payload` is longer.
+/// Returns [`ProtocolError::PayloadTooLarge`] if `payload.len() > HOST_CALL_PAYLOAD_LIMIT`.
 pub fn validate_host_call_payload(payload: &[u8]) -> Result<(), ProtocolError> {
     if payload.len() > HOST_CALL_PAYLOAD_LIMIT {
         return Err(ProtocolError::PayloadTooLarge {

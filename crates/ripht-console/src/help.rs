@@ -1,5 +1,3 @@
-//! Styling for a tool's command help.
-//!
 //! The argument parser remains the source of truth for command structure,
 //! usage, and argument text. This module only applies the resolved terminal
 //! colors and glyphs to that text, keeping help in sync with the parser while
@@ -21,7 +19,26 @@ const GUTTER: &str = "  ";
 ///
 /// `program` is the binary's invoked name (for example `"ripht"`); a line that
 /// opens with it is the tool speaking as itself and takes the accent, the way a
-/// heading takes the mark.
+/// heading takes the mark. Existing indentation and column alignment from the
+/// argument parser are preserved verbatim.
+///
+/// # Examples
+///
+/// ```rust
+/// use ripht_console::help;
+/// use ripht_console::terminal::Viewport;
+/// use ripht_console::theme::{Brand, Depth, Glyphs, Ground, Theme};
+///
+/// let viewport = Viewport {
+///     theme: Theme::new(Depth::Basic, Glyphs::Ascii, Ground::Dark, Brand::default()),
+///     color: false,
+///     width: None,
+///     height: None,
+/// };
+///
+/// let styled = help::render("Usage: mytool\n\nCommands:\n  check  Verify setup", "mytool", viewport);
+/// assert_eq!(styled, "  Usage: mytool\n\n  Commands:\n    check  Verify setup\n");
+/// ```
 pub fn render(text: &str, program: &str, viewport: Viewport) -> String {
     let theme = viewport.theme;
     let mark = viewport.style(theme.mark());

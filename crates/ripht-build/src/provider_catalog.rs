@@ -1,4 +1,8 @@
-//! Reviewed Static PHP CLI provider identities.
+//! Embedded catalog of reviewed `static-php-cli` builds.
+//!
+//! [`reviewed_static_php_cli_provider`] looks up the pinned upstream repository,
+//! Git commit, `composer.lock` digest, license-export patch, `micro.sfx`
+//! runtime, and final executable SHA-256 for a supported macOS or Linux target.
 
 use std::collections::BTreeMap;
 
@@ -14,7 +18,8 @@ const PATCH_BYTES: &[u8] =
     include_bytes!("../provider-patches/static-php-cli-c81da11-license-resources.patch");
 const CATALOG_SCHEMA_VERSION: u32 = 1;
 
-/// One reviewed Static PHP CLI executable and its reproducible inputs.
+/// Catalog entry for one reviewed `static-php-cli` executable and every input
+/// needed to rebuild and verify it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ReviewedStaticPhpCliProvider {
     pin: ProviderPin,
@@ -110,7 +115,8 @@ impl ReviewedStaticPhpCliProvider {
     }
 }
 
-/// Returns the reviewed Static PHP CLI provider for an exact execution target.
+/// Looks up the reviewed `static-php-cli` catalog entry for `target`
+/// (macOS or Linux on `aarch64` or `x86_64`).
 pub fn reviewed_static_php_cli_provider(
     target: &RuntimeTargetTriple,
 ) -> Result<ReviewedStaticPhpCliProvider, ReviewedProviderError> {
@@ -269,7 +275,8 @@ struct TargetRecord {
     executable_sha256: String,
 }
 
-/// Failure to load a reviewed Static PHP CLI provider identity.
+/// Errors returned when loading a [`ReviewedStaticPhpCliProvider`] from the
+/// embedded catalog.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum ReviewedProviderError {

@@ -1,3 +1,8 @@
+//! Pure lifecycle state machine for a managed child service.
+//!
+//! Computes phase transitions, deadline tightening, and signal actions without
+//! performing I/O so every transition rule can be unit-tested deterministically.
+
 use tokio::time::Instant;
 
 use crate::process::{ProcessIdentity, ProcessSignal};

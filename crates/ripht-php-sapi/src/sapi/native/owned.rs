@@ -1,17 +1,9 @@
-//! Native functions whose handler is an owned Rust closure.
+//! Native PHP functions backed by owned Rust closures (`Send + Sync + 'static`).
 //!
-//! Every owned native registers the same C handler,
-//! `ripht_owned_trampoline` (`csrc/ripht_module.c`). After module startup the
-//! SAPI writes a pointer to each function's closure into one `reserved[]` slot
-//! of its `zend_internal_function`, and the trampoline reads it back from the
-//! active call frame:
-//!
-//! ```text
-//! PHP call -> ripht_owned_trampoline        EX(func)->reserved[slot]
-//!          -> ripht_owned_dispatch          the closure for this function
-//!          -> invoke / invoke_throwing      same containment as any native
-//!          -> ripht_bailout_resume          a latched fatal error, from C
-//! ```
+//! Each [`OwnedFunction`] registers behind a shared C trampoline that reads
+//! the closure pointer from PHP's per-function reserved slot and dispatches
+//! through [`invoke`](super::invoke) or [`invoke_throwing`](super::invoke_throwing)
+//! with full panic and bailout containment.
 
 use std::ffi::CStr;
 use std::fmt;
@@ -43,34 +35,28 @@ enum Closure {
     Throwing(Box<ThrowingHandler>),
 }
 
-/// A native PHP function whose handler is a closure the function owns.
+/// A native PHP function implemented by an owned Rust closure
+/// (`Fn(&Call) -> ... + Send + Sync + 'static`).
 ///
-/// Where a [`Function`] carries a bare `extern "C"` handler, this one carries
-/// any `Fn(&Call) -> …` that is `Send + Sync + 'static`, so the handler can
-/// hold values the host hands it. Register it with [`configure_owned`].
+/// Unlike [`Function`] (which requires a stateless `unsafe extern "C"`
+/// function), `OwnedFunction` lets your handler capture Rust state such as
+/// configuration, channels, or shared handles. Register standalone functions
+/// with [`configure_owned`], or attach them to a class with [`OwnedClass`] and
+/// [`configure_owned_classes`], before PHP starts.
 ///
-/// # Lifetime
+/// # Lifetime and panic containment
 ///
-/// The engine is process-wide and PHP keeps the function for the life of the
-/// process, so the closure, everything it captured, the name, and the arginfo
-/// live that long too: once configured, the SAPI keeps them until the process
-/// exits. Clones share one closure.
+/// Registered functions live for the lifetime of the PHP engine (until process
+/// exit); clones share the same underlying closure. Calls run inside
+/// [`invoke`](super::invoke) or [`invoke_throwing`](super::invoke_throwing):
+/// if the closure panics, the panic is contained — [`new`](Self::new) returns
+/// its fallback value, [`throwing`](Self::throwing) throws PHP `Error`
+/// (`"native function panicked"`), and subsequent requests keep working. Any
+/// captured state should remain valid after an interrupted call.
 ///
-/// # Calls
-///
-/// A call runs inside [`invoke`](super::invoke) or
-/// [`invoke_throwing`](super::invoke_throwing), with the same engine claim and
-/// panic containment as any native. A panic in the closure is contained: the
-/// [`new`](Self::new) form returns its fallback, the
-/// [`throwing`](Self::throwing) form throws `Error`, and the closure stays
-/// registered, so the next call runs it again. State it captured must stay
-/// usable after a call that panicked partway.
-///
-/// The closure is bound inside engine startup, before opcache runs an
-/// `opcache.preload` script, so a first-class callable a preload script
-/// creates refers to the bound function. A call made from preload itself is
-/// refused like any native's, because the engine reports ready only once
-/// startup returns: it returns `null` and raises nothing.
+/// A call made from an `opcache.preload` script is refused like any native's,
+/// because the engine reports ready only once startup returns: it returns
+/// `null` and raises nothing.
 #[derive(Clone)]
 pub struct OwnedFunction {
     name: &'static CStr,
@@ -95,30 +81,26 @@ impl fmt::Debug for OwnedFunction {
 }
 
 impl OwnedFunction {
-    /// A function whose closure answers an error with `fallback`, as
-    /// [`invoke`](super::invoke) does.
+    /// Creates a native PHP function whose closure returns `fallback` on
+    /// error, matching [`invoke`](super::invoke).
     ///
-    /// `arg_info` is the whole arginfo table: its return-type row first, then
-    /// one row per parameter. `num_args` is how many parameter rows follow the
-    /// return-type row, as on [`Function::new_unchecked`].
+    /// `arg_info` holds row 0 (return type + required argument count) followed
+    /// by `num_args` parameter rows.
     ///
     /// # Safety
     ///
-    /// `arg_info` must be Zend-compatible arginfo, which is the contract
-    /// [`Function::new_unchecked`] states for its `arg_info`: row 0 built by
-    /// [`ArgInfo::return_type`] or [`ArgInfo::return_type_nullable`], and every
-    /// later row by [`ArgInfo::required`] or [`ArgInfo::nullable`] with a name
-    /// pointing to a process-lifetime nul-terminated string. PHP reads each
-    /// parameter row's name as a C string, at registration on PHP 8.6 and on
-    /// named arguments, Reflection and error messages on every version. The
-    /// checks below cannot tell a return-type row from a parameter row.
+    /// `arg_info` must be valid Zend-compatible [`ArgInfo`] rows: row 0 built
+    /// with [`ArgInfo::return_type`], [`ArgInfo::return_type_nullable`], or
+    /// [`ArgInfo::constructor`], and every parameter row built with
+    /// [`ArgInfo::required`], [`ArgInfo::nullable`], [`ArgInfo::default_null`],
+    /// or [`ArgInfo::optional`] using process-lifetime nul-terminated names.
+    /// `new` can't tell a return-type row from a parameter row.
     ///
     /// # Errors
     ///
-    /// [`SapiError::InvalidNativeFunction`] for a name a PHP script could not declare
-    /// (see [`php_name_problem`](super::php_name_problem)), an `arg_info`
-    /// without its return-type row, or a `num_args` larger than the parameter
-    /// rows `arg_info` holds.
+    /// Returns [`SapiError::InvalidNativeFunction`] if `name` fails
+    /// [`php_name_problem`](super::php_name_problem), `arg_info` is empty, or
+    /// `num_args` exceeds the parameter rows in `arg_info`.
     pub unsafe fn new(
         name: &'static CStr,
         arg_info: &'static [ArgInfo],
@@ -140,18 +122,16 @@ impl OwnedFunction {
         )
     }
 
-    /// A function whose closure throws its errors as PHP exceptions, as
-    /// [`invoke_throwing`](super::invoke_throwing) does. `arg_info` and
-    /// `num_args` follow [`new`](Self::new).
+    /// Creates a native PHP function whose closure throws [`PhpException`] on
+    /// error, matching [`invoke_throwing`](super::invoke_throwing).
     ///
     /// # Safety
     ///
-    /// As [`new`](Self::new): `arg_info` must meet the arginfo contract of
-    /// [`Function::new_unchecked`].
+    /// Same `arg_info` contract as [`OwnedFunction::new`].
     ///
     /// # Errors
     ///
-    /// As [`new`](Self::new).
+    /// Same as [`OwnedFunction::new`].
     pub unsafe fn throwing(
         name: &'static CStr,
         arg_info: &'static [ArgInfo],
@@ -169,16 +149,17 @@ impl OwnedFunction {
         )
     }
 
-    /// Checks arity and parses scalar parameters with PHP's calling rules
-    /// before passing the call frame to a throwing closure.
+    /// Like [`OwnedFunction::throwing`], except PHP first checks argument
+    /// counts and coerces/validates scalar parameters using the calling file's
+    /// `strict_types` rules before invoking `handler`.
     ///
     /// # Safety
     ///
-    /// As [`Self::throwing`].
+    /// Same `arg_info` contract as [`OwnedFunction::new`].
     ///
     /// # Errors
     ///
-    /// As [`Self::throwing`].
+    /// Same as [`OwnedFunction::new`].
     pub unsafe fn throwing_parsed(
         name: &'static CStr,
         arg_info: &'static [ArgInfo],
@@ -258,7 +239,7 @@ impl OwnedFunction {
         })
     }
 
-    /// The name PHP registers the function under.
+    /// Returns the PHP function name this closure is registered under.
     pub fn name(&self) -> &'static CStr {
         self.name
     }
@@ -291,17 +272,17 @@ impl OwnedFunction {
     }
 }
 
-/// Configures the engine with native functions, some of them owned closures.
+/// Configures the PHP engine with static [`Function`] entries and owned
+/// [`OwnedFunction`] closures.
 ///
-/// [`configure`](super::configure) with `owned` added after `functions`. The
-/// name rules and the startup collision check described there cover both.
-/// Startup takes one of PHP's reserved function slots
-/// (`zend_get_resource_handle`) for these natives, as [`configure`](super::configure)
-/// describes.
+/// Must be called once before the first [`Engine::start`](crate::Engine::start)
+/// or script execution (replaces calling [`Engine::configure`](crate::Engine::configure)
+/// directly). Collision checks and reserved-slot rules follow
+/// [`configure`](super::configure).
 ///
 /// # Errors
 ///
-/// As [`configure`](super::configure).
+/// Same as [`configure`](super::configure).
 pub fn configure_owned(
     config: crate::SapiConfig,
     functions: &'static [Function],
@@ -310,17 +291,19 @@ pub fn configure_owned(
     configure_owned_classes(config, functions, owned, Vec::new())
 }
 
-/// [`configure_owned`] with owned classes, which MINIT registers after the
-/// classes of [`configure_classes`](super::configure_classes).
+/// Configures the PHP engine with static [`Function`] entries,
+/// [`OwnedFunction`] closures, and [`OwnedClass`] definitions.
 ///
-/// Their methods share the reserved function slot with the owned functions,
-/// so any owned class or function takes it. A class name PHP or an extension
-/// already declared fails startup with
+/// Must be called once before the first [`Engine::start`](crate::Engine::start)
+/// or script execution. Owned classes are registered during module startup
+/// after any classes configured via [`configure_classes`](super::configure_classes),
+/// and share the same reserved function slot as owned functions. Any class
+/// name already declared by PHP or an extension fails startup with
 /// [`SapiError::NativeClassCollision`].
 ///
 /// # Errors
 ///
-/// As [`configure`](super::configure).
+/// Same as [`configure`](super::configure).
 pub fn configure_owned_classes(
     config: crate::SapiConfig,
     functions: &'static [Function],

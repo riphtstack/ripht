@@ -1,10 +1,11 @@
-//! Windows console-mode state owned by the terminal session.
+//! Windows console-mode preservation and visible-window coordinate adjustment.
 //!
-//! Crossterm remains the Windows event backend and reads the process standard
-//! console handles. This adapter preserves one exact input-mode `DWORD`
-//! through a duplicated console-input handle, then narrowly corrects
-//! Crossterm's buffer-relative resize widths, heights, and mouse columns to
-//! the captured console window.
+//! `crossterm` reads Windows console input records from the process's standard
+//! handles. This adapter duplicates the console input handle so mode changes
+//! stay bound to the captured console buffer, saves and restores the exact
+//! Win32 input-mode `DWORD` without clobbering unrelated flags, and adjusts
+//! crossterm's buffer-relative resize sizes and mouse columns to the visible
+//! console window (`srWindow`).
 
 use std::io;
 use std::mem::MaybeUninit;
@@ -40,7 +41,8 @@ const CONOUT: [u16; 8] = [
     0,
 ];
 
-/// Returns whether Crossterm can inspect the process standard output console.
+/// Returns `true` when process standard output is attached to a Windows
+/// console buffer that `GetConsoleMode` can inspect.
 pub(crate) fn standard_output_is_console() -> bool {
     // SAFETY: GetStdHandle has no preconditions. GetConsoleMode only borrows
     // the returned process-table handle and writes to `mode` on success.
@@ -57,11 +59,10 @@ static FAIL_NEXT_SET_MODE: AtomicBool = AtomicBool::new(false);
 #[cfg(test)]
 static SET_MODE_ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
 
-/// One exact Windows console-input mode lease.
+/// Saved and active Win32 console input-mode state for one terminal session.
 ///
-/// The duplicated handle keeps mode transitions attached to the console input
-/// buffer captured during activation. Crossterm event reads continue to use
-/// the process standard handles.
+/// The duplicated `input` handle keeps `SetConsoleMode` attached to the console
+/// buffer captured at activation, even if standard handles are later swapped.
 pub(crate) struct WindowsInputMode {
     input: OwnedHandle,
     output: Option<OwnedHandle>,
@@ -71,7 +72,8 @@ pub(crate) struct WindowsInputMode {
 }
 
 impl WindowsInputMode {
-    /// Captures the current console input mode and applies the requested mode.
+    /// Captures the current console input mode and switches to raw (and
+    /// optionally window-event / mouse) mode.
     pub(crate) fn activate(window_events: bool, mouse: bool) -> io::Result<Self> {
         let input = duplicate_standard_input()?;
         let output = window_events.then(open_active_output).transpose()?;
@@ -89,7 +91,8 @@ impl WindowsInputMode {
         })
     }
 
-    /// Restores the captured mode. Failure leaves the lease active for retry.
+    /// Restores the saved console input mode; failure leaves the mode marked
+    /// active so restoration can be retried.
     pub(crate) fn restore(&mut self) -> io::Result<()> {
         if self.active {
             set_mode(&self.input, self.original_mode)?;
@@ -99,7 +102,7 @@ impl WindowsInputMode {
         Ok(())
     }
 
-    /// Reapplies the exact active mode after a successful restoration.
+    /// Reapplies the saved active console mode after a successful restore.
     pub(crate) fn reenter(&mut self) -> io::Result<()> {
         if !self.active {
             set_mode(&self.input, self.active_mode)?;
@@ -109,12 +112,13 @@ impl WindowsInputMode {
         Ok(())
     }
 
-    /// Returns whether this lease currently holds its active console mode.
+    /// Returns `true` while the active raw console mode is currently applied.
     pub(crate) fn is_active(&self) -> bool {
         self.active
     }
 
-    /// Corrects Crossterm's Windows buffer-relative event coordinates.
+    /// Adjusts crossterm's Windows buffer-relative resize and mouse coordinates
+    /// to the visible console window (`srWindow`).
     pub(crate) fn correct_event(&self, event: TerminalEvent) -> io::Result<TerminalEvent> {
         match event {
             TerminalEvent::Resize(_) => {

@@ -1,17 +1,28 @@
+//! Parsing `composer.json` for package metadata, autoload maps, vendor paths,
+//! and dependency requirements.
+
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
 use crate::{ComposerLocation, DiscoveryError, ProjectPath, Requirement, RequirementScope};
 
-/// One PSR-4 namespace-to-directory mapping.
+/// One PSR-4 namespace-to-directory mapping from `composer.json`.
+///
+/// For example, `"App\\": "src/"` produces a `Psr4Root` whose
+/// [`namespace`](Self::namespace) is `"App\\"` and whose [`path`](Self::path)
+/// points to `src/`. When a single namespace maps to an array of directories in
+/// `composer.json`, one `Psr4Root` is created per directory.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct Psr4Root {
     namespace: String,
     path: ProjectPath,
 }
 
-/// One PSR-0 namespace-to-directory mapping.
+/// One PSR-0 namespace-to-directory mapping from `composer.json`.
+///
+/// When a single namespace maps to an array of directories in `composer.json`,
+/// one `Psr0Root` is created per directory.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct Psr0Root {
     namespace: String,
@@ -19,30 +30,32 @@ pub struct Psr0Root {
 }
 
 impl Psr0Root {
-    /// Returns the namespace prefix.
+    /// Returns the namespace or class prefix as written in `composer.json`.
     pub fn namespace(&self) -> &str {
         &self.namespace
     }
 
-    /// Returns the mapped source path.
+    /// Returns the directory mapped to this prefix.
     pub fn path(&self) -> &ProjectPath {
         &self.path
     }
 }
 
 impl Psr4Root {
-    /// Returns the namespace prefix, including its declared trailing separator.
+    /// Returns the namespace prefix as written in `composer.json`, including
+    /// its trailing backslash (for example, `"App\\"`).
     pub fn namespace(&self) -> &str {
         &self.namespace
     }
 
-    /// Returns the mapped source path.
+    /// Returns the directory mapped to this namespace prefix.
     pub fn path(&self) -> &ProjectPath {
         &self.path
     }
 }
 
-/// Composer autoload source maps from one dependency scope.
+/// Autoload rules parsed from either `"autoload"` or `"autoload-dev"` in
+/// `composer.json`.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ComposerAutoload {
     psr0: Vec<Psr0Root>,
@@ -52,28 +65,32 @@ pub struct ComposerAutoload {
 }
 
 impl ComposerAutoload {
-    /// Returns the PSR-0 namespace roots.
+    /// Returns the `"psr-0"` namespace-to-directory mappings.
     pub fn psr0(&self) -> &[Psr0Root] {
         &self.psr0
     }
 
-    /// Returns the PSR-4 namespace roots.
+    /// Returns the `"psr-4"` namespace-to-directory mappings.
     pub fn psr4(&self) -> &[Psr4Root] {
         &self.psr4
     }
 
-    /// Returns the classmap source paths.
+    /// Returns the directories and files listed under `"classmap"`.
     pub fn classmap(&self) -> &[ProjectPath] {
         &self.classmap
     }
 
-    /// Returns the files Composer loads eagerly.
+    /// Returns the PHP files listed under `"files"` that Composer includes on
+    /// every request.
     pub fn files(&self) -> &[ProjectPath] {
         &self.files
     }
 }
 
-/// Parsed metadata from one Composer project.
+/// Parsed metadata from a project's `composer.json`.
+///
+/// Accessed via [`ProjectDescriptor::composer`](crate::ProjectDescriptor::composer)
+/// or parsed directly from a [`ComposerLocation`] with [`parse_composer`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ComposerProject {
     path: ProjectPath,
@@ -130,37 +147,42 @@ impl ComposerProject {
         ))
     }
 
-    /// Returns the selected `composer.json` path.
+    /// Returns the absolute path to the parsed `composer.json` file.
     pub fn path(&self) -> &Path {
         self.path.absolute()
     }
 
-    /// Returns the Composer package name when it is a string.
+    /// Returns the `"name"` field from `composer.json` (such as `"acme/app"`),
+    /// or `None` if omitted or not a string.
     pub fn package(&self) -> Option<&str> {
         self.package.as_deref()
     }
 
-    /// Returns Composer's configured vendor directory or `<root>/vendor`.
+    /// Returns the absolute vendor directory, honoring `"config.vendor-dir"`
+    /// when set and defaulting to `<project-root>/vendor`.
     pub fn vendor_directory(&self) -> &Path {
         &self.vendor_directory
     }
 
-    /// Returns production autoload source maps.
+    /// Returns the production `"autoload"` mappings.
     pub fn autoload(&self) -> &ComposerAutoload {
         &self.autoload
     }
 
-    /// Returns development autoload source maps.
+    /// Returns the development `"autoload-dev"` mappings.
     pub fn development_autoload(&self) -> &ComposerAutoload {
         &self.development_autoload
     }
 
-    /// Returns production and development package requirements.
+    /// Returns every string-valued requirement from `"require"` and
+    /// `"require-dev"`.
     pub fn requirements(&self) -> &[Requirement] {
         &self.requirements
     }
 
-    /// Returns whether a dependency set contains a package key.
+    /// Reports whether `package` appears as a key in `require`
+    /// ([`RequirementScope::Production`]) or `require-dev`
+    /// ([`RequirementScope::Development`]).
     pub fn declares_requirement(&self, package: &str, scope: RequirementScope) -> bool {
         self.requirement_names
             .iter()
@@ -168,7 +190,13 @@ impl ComposerProject {
     }
 }
 
-/// Parses a Composer manifest returned by an ancestor lookup.
+/// Reads and parses the `composer.json` file found by
+/// [`locate_composer_from`](crate::locate_composer_from).
+///
+/// # Errors
+///
+/// Returns [`DiscoveryError::ReadComposer`] if the file cannot be read, or
+/// [`DiscoveryError::InvalidComposer`] if its contents are not valid JSON.
 pub fn parse_composer(location: &ComposerLocation) -> Result<ComposerProject, DiscoveryError> {
     ComposerProject::read(location.root().path(), location.path().to_path_buf())
         .map(|(project, _)| project)

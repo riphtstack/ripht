@@ -1,15 +1,16 @@
-//! The children this process spawned through `ripht_process_run`, and the three
-//! natives that end them: `ripht_process_kill`, `ripht_process_reap`, and
+//! Process table and watchdog for PHP children spawned by `ripht_process_run`,
+//! backing `ripht_process_kill`, `ripht_process_reap`, and
 //! `ripht_process_hard_exit`.
 //!
-//! Linux uses process descriptors for managed children when available. Windows
-//! keeps each process handle until reap. The Unix fallback waits with WNOWAIT,
-//! then reaps under the table lock. The child must have one reaper so its pid
-//! stays reserved while the table can still signal it.
+//! On Linux, managed children are tracked through kernel `pidfd` descriptors
+//! when available; on Windows, through owned process `HANDLE`s; on macOS and
+//! older Linux kernels, through `waitid(..., WNOWAIT)` followed by a locked
+//! `waitpid(..., WNOHANG)`. Each child must have a single reaper so PID reuse
+//! can never redirect a kill signal to an unrelated process.
 //!
-//! Kill and reap accept only individual children in the table. The last
-//! [`REAPED_HISTORY`] reaped pids accept a second reap or kill as a no-op.
-//! Older pids return [`UNKNOWN_PROCESS`].
+//! Only PIDs spawned by `ripht_process_run` are accepted. The most recent
+//! [`REAPED_HISTORY`] reaped PIDs treat duplicate kills or reaps as no-ops; any
+//! unknown or evicted PID returns [`UNKNOWN_PROCESS`].
 
 use ripht_php_sapi::ExecutionControl;
 use std::collections::{BTreeMap, VecDeque};

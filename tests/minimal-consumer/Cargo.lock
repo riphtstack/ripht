@@ -1522,7 +1522,7 @@ dependencies = [
 
 [[package]]
 name = "ripht"
-version = "0.4.0-beta.9"
+version = "0.4.0-beta.10"
 dependencies = [
  "axum",
  "dunce",
@@ -1553,7 +1553,7 @@ dependencies = [
 
 [[package]]
 name = "ripht-app"
-version = "0.4.0-beta.9"
+version = "0.4.0-beta.10"
 dependencies = [
  "percent-encoding",
  "serde_json",
@@ -1565,7 +1565,7 @@ dependencies = [
 
 [[package]]
 name = "ripht-build"
-version = "0.4.0-beta.9"
+version = "0.4.0-beta.10"
 dependencies = [
  "ar_archive_writer",
  "cap-fs-ext",
@@ -1588,7 +1588,7 @@ dependencies = [
 
 [[package]]
 name = "ripht-console"
-version = "0.4.0-beta.9"
+version = "0.4.0-beta.10"
 dependencies = [
  "anstream",
  "anstyle",
@@ -1605,7 +1605,7 @@ dependencies = [
 
 [[package]]
 name = "ripht-host"
-version = "0.4.0-beta.9"
+version = "0.4.0-beta.10"
 dependencies = [
  "axum",
  "blake3",
@@ -1657,7 +1657,7 @@ dependencies = [
 
 [[package]]
 name = "ripht-php-ast"
-version = "0.4.0-beta.9"
+version = "0.4.0-beta.10"
 dependencies = [
  "blake3",
  "libc",
@@ -1677,7 +1677,7 @@ dependencies = [
 
 [[package]]
 name = "ripht-php-protocol"
-version = "0.4.0-beta.9"
+version = "0.4.0-beta.10"
 dependencies = [
  "http",
  "serde",
@@ -1686,7 +1686,7 @@ dependencies = [
 
 [[package]]
 name = "ripht-php-sapi"
-version = "0.4.0-beta.9"
+version = "0.4.0-beta.10"
 dependencies = [
  "bindgen",
  "cc",
@@ -1702,7 +1702,7 @@ dependencies = [
 
 [[package]]
 name = "ripht-php-worker"
-version = "0.4.0-beta.9"
+version = "0.4.0-beta.10"
 dependencies = [
  "axum",
  "dunce",
@@ -1720,7 +1720,7 @@ dependencies = [
 
 [[package]]
 name = "ripht-runtime-manifest"
-version = "0.4.0-beta.9"
+version = "0.4.0-beta.10"
 dependencies = [
  "cap-fs-ext",
  "cap-std",
@@ -1734,7 +1734,7 @@ dependencies = [
 
 [[package]]
 name = "ripht-terminal"
-version = "0.4.0-beta.9"
+version = "0.4.0-beta.10"
 dependencies = [
  "bitflags",
  "clack-crossterm",

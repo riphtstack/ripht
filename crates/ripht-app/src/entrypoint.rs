@@ -1,3 +1,6 @@
+//! Auto-detecting PHP web front controllers and console scripts from a
+//! project's directory layout.
+
 use std::fs::File;
 use std::io::{Read, Result as IoResult};
 use std::path::{Component, Path, PathBuf};
@@ -8,7 +11,16 @@ const SCRIPT_PROBE_BYTES: u64 = 256;
 const CONSOLE_CANDIDATES: &[&str] = &["artisan", "bin/console", "console", "bin/app"];
 const PUBLIC_ROOT_CANDIDATES: &[&str] = &["public", "web", "htdocs", "www"];
 
-/// Ordered structural rules for finding PHP entrypoints.
+/// Ordered list of candidate paths used to locate a project's console script
+/// and web front controller.
+///
+/// [`EntrypointPolicy::default`] checks common PHP project layouts in order:
+/// - Console scripts: `artisan`, `bin/console`, `console`, `bin/app`
+/// - Public web roots (containing `index.php`): `public`, `web`, `htdocs`, `www`
+///
+/// The first matching entry in each list wins. A candidate console file matches
+/// if it ends in `.php`, begins with `<?php`, or starts with a `#!` shebang
+/// containing `php`. Symlinks that resolve outside the project root are ignored.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EntrypointPolicy {
     console_candidates: Vec<PathBuf>,
@@ -16,7 +28,18 @@ pub struct EntrypointPolicy {
 }
 
 impl EntrypointPolicy {
-    /// Creates a policy from validated project-relative candidate paths.
+    /// Creates a custom discovery policy from project-relative candidate paths.
+    ///
+    /// Leading `./` components are stripped during validation.
+    ///
+    /// # Errors
+    ///
+    /// Returns:
+    /// - [`DiscoveryError::EntrypointPathContainsNul`] if any path contains `\0`,
+    /// - [`DiscoveryError::InvalidEntrypointPathEncoding`] if any path is not
+    ///   valid UTF-8, or
+    /// - [`DiscoveryError::InvalidProjectRelativePath`] if any path is empty,
+    ///   absolute, or contains `..`.
     pub fn try_new(
         console_candidates: Vec<PathBuf>,
         public_root_candidates: Vec<PathBuf>,
@@ -27,12 +50,12 @@ impl EntrypointPolicy {
         })
     }
 
-    /// Returns console candidates in discovery order.
+    /// Returns the candidate console script paths in the order they are checked.
     pub fn console_candidates(&self) -> &[PathBuf] {
         &self.console_candidates
     }
 
-    /// Returns public-root candidates in discovery order.
+    /// Returns the candidate public-directory paths in the order they are checked.
     pub fn public_root_candidates(&self) -> &[PathBuf] {
         &self.public_root_candidates
     }
@@ -47,23 +70,24 @@ impl Default for EntrypointPolicy {
     }
 }
 
-/// A structurally discovered PHP console script.
+/// A PHP CLI script detected inside a project (such as `artisan` or `bin/console`).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ConsoleEntrypoint {
     script: ProjectPath,
 }
 
 impl ConsoleEntrypoint {
-    /// Returns the discovered console script.
+    /// Returns the discovered console script path.
     ///
-    /// Validate the declared path again before executing it when the
-    /// application files can change.
+    /// When project files can change on disk after discovery, re-validate the
+    /// path before executing it.
     pub fn script(&self) -> &ProjectPath {
         &self.script
     }
 }
 
-/// A structurally discovered public root and front controller.
+/// A public web directory and its `index.php` front controller detected inside
+/// a project.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WebEntrypoint {
     public_root: ProjectPath,
@@ -71,21 +95,21 @@ pub struct WebEntrypoint {
 }
 
 impl WebEntrypoint {
-    /// Returns the discovered public root.
+    /// Returns the discovered public directory (for example, `public`).
     pub fn public_root(&self) -> &ProjectPath {
         &self.public_root
     }
 
-    /// Returns the discovered front controller.
+    /// Returns the discovered front controller (for example, `public/index.php`).
     ///
-    /// Validate the declared path again before executing it when the
-    /// application files can change.
+    /// When project files can change on disk after discovery, re-validate the
+    /// path before executing it.
     pub fn front_controller(&self) -> &ProjectPath {
         &self.front_controller
     }
 }
 
-/// The PHP entrypoints discovered from a project layout.
+/// The console and web PHP entrypoints found under a project root.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Entrypoints {
     console: Option<ConsoleEntrypoint>,
@@ -93,12 +117,15 @@ pub struct Entrypoints {
 }
 
 impl Entrypoints {
-    /// Returns the console entrypoint when a candidate is a PHP script.
+    /// Returns the first console candidate that exists inside the project root
+    /// and looks like a PHP script (`.php` extension, `<?php` opening tag, or
+    /// PHP `#!` shebang).
     pub fn console(&self) -> Option<&ConsoleEntrypoint> {
         self.console.as_ref()
     }
 
-    /// Returns the web entrypoint when a candidate contains `index.php`.
+    /// Returns the first public-directory candidate inside the project root
+    /// that contains an `index.php` file.
     pub fn web(&self) -> Option<&WebEntrypoint> {
         self.web.as_ref()
     }
@@ -121,7 +148,44 @@ impl Entrypoints {
     }
 }
 
-/// Discovers console and web entrypoints using caller-supplied structural rules.
+/// Scans `root` for console and web PHP entrypoints using `policy`.
+///
+/// Use this when you need custom candidate paths instead of the defaults applied
+/// by [`App::discover`](crate::App::discover).
+///
+/// # Examples
+///
+/// ```rust
+/// use std::fs;
+/// use std::path::Path;
+/// use ripht_app::{EntrypointPolicy, discover_entrypoints};
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let dir = tempfile::tempdir()?;
+/// fs::create_dir_all(dir.path().join("public"))?;
+/// fs::write(dir.path().join("public/index.php"), "<?php echo 'ok';")?;
+/// fs::create_dir_all(dir.path().join("bin"))?;
+/// fs::write(dir.path().join("bin/console"), "#!/usr/bin/env php\n<?php\n")?;
+///
+/// let found = discover_entrypoints(dir.path(), &EntrypointPolicy::default())?;
+/// assert_eq!(
+///     found.web().unwrap().front_controller().declared(),
+///     Path::new("public/index.php")
+/// );
+/// assert_eq!(
+///     found.console().unwrap().script().declared(),
+///     Path::new("bin/console")
+/// );
+/// # Ok(())
+/// # }
+/// ```
+///
+/// # Errors
+///
+/// Returns [`DiscoveryError::PathContainsNul`],
+/// [`DiscoveryError::ResolveProjectPath`], or
+/// [`DiscoveryError::ProjectPathNotDirectory`] if `root` is not an existing
+/// directory.
 pub fn discover_entrypoints(
     root: &Path,
     policy: &EntrypointPolicy,

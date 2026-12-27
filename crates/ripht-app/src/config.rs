@@ -1,4 +1,5 @@
-//! Typed application configuration and its source history.
+//! Typed `ripht.toml` configuration, `RIPHT_*` environment overrides, and
+//! per-setting source history.
 
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
@@ -16,62 +17,93 @@ mod selection;
 
 pub use selection::PhpSelection;
 
-/// One setting accepted by `ripht.toml`.
+/// Identifies one setting managed by [`RiphtConfig`].
+///
+/// Pass a `ConfigKey` to [`RiphtConfig::origin`] to inspect which layer
+/// supplied a setting's effective value and which layers it replaced.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[non_exhaustive]
 pub enum ConfigKey {
-    /// The public directory below the selected application root.
+    /// `[app] public` — public web directory relative to the app root
+    /// (default: `public`, env override: `RIPHT_APP_PUBLIC`).
     PublicRoot,
-    /// The PHP front controller below the public directory.
+    /// `[app] front_controller` — PHP front controller inside the public
+    /// directory (default: `<public>/index.php`, env override:
+    /// `RIPHT_APP_FRONT_CONTROLLER`).
     FrontController,
-    /// The runtime bundle directory.
+    /// `[runtime] store` — directory where the project stores PHP runtime
+    /// builds (default: `.ripht/runtime/default`, env override:
+    /// `RIPHT_RUNTIME_STORE`).
     BuildStore,
-    /// The PHP build pinned by the project.
+    /// `[php] build` — PHP build pinned by the project (default: none;
+    /// overridden via `RIPHT_PHP_BUILD` in [`PhpSelection::resolve`]).
     PhpBuild,
-    /// The listening address.
+    /// `[serve] address` — HTTP listening `host:port`
+    /// (default: `127.0.0.1:8747`, env override: `RIPHT_SERVE_ADDRESS`).
     Address,
-    /// The number of PHP workers.
+    /// `[serve] workers` — number of PHP worker processes (default: `1`,
+    /// env override: `RIPHT_SERVE_WORKERS`).
     Workers,
-    /// Ordered function patterns included in request traces.
+    /// `[serve.trace] include` — ordered function patterns included in request
+    /// traces (default: `[]`, env override: `RIPHT_SERVE_TRACE_INCLUDE` as a
+    /// JSON string array).
     TraceInclude,
-    /// Ordered function patterns excluded from request traces.
+    /// `[serve.trace] exclude` — ordered function patterns excluded from
+    /// request traces (default: `[]`, env override:
+    /// `RIPHT_SERVE_TRACE_EXCLUDE` as a JSON string array).
     TraceExclude,
-    /// How long a connection's pending write may go without completing.
+    /// `[serve] write_timeout` — how long a connection write may stay stalled
+    /// before being closed (default: unset, env override:
+    /// `RIPHT_SERVE_WRITE_TIMEOUT`, such as `"30s"`).
     WriteTimeout,
 }
 
-/// The layer that supplied a configuration setting.
+/// The precedence layer that supplied a configuration setting.
+///
+/// For standard settings, layers override one another in this order from
+/// lowest to highest priority:
+/// `Default` < `File` (`ripht.toml`) < `Environment` (`RIPHT_*`) < `Cli` < `Builder`.
+///
+/// For `[php.ini]` directives, `Cli` (`-d NAME=VALUE`) takes precedence over
+/// `Builder`, matching how `php -d` overrides INI settings.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ConfigSource {
-    /// Built-in setting.
+    /// Built-in default value.
     Default,
-    /// `ripht.toml` setting.
+    /// Value read from `ripht.toml`.
     File,
-    /// Named process environment setting.
+    /// Value read from a `RIPHT_*` environment variable.
     Environment,
     /// Explicit command-line flag.
     Cli,
-    /// Rust builder setting.
+    /// Value passed from Rust code via [`ConfigBuilder::overrides`] or
+    /// [`RiphtConfig::with_php_ini`].
     Builder,
 }
 
-/// A one-based source position in a TOML file.
+/// One-based line and column position of a key or value inside `ripht.toml`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SourceLocation {
-    /// One-based line number.
+    /// One-based line number in the TOML file.
     pub line: usize,
-    /// One-based column number.
+    /// One-based Unicode scalar column number on that line.
     pub column: usize,
 }
 
-/// A source without its potentially sensitive setting value.
+/// Describes where a setting came from without storing its value.
+///
+/// Keeping values out of `ConfigSourceSite` makes it safe to print or log
+/// provenance information without leaking sensitive settings. Formatting a
+/// `ConfigSourceSite` with [`fmt::Display`] produces a short human-readable
+/// label such as `"default"`, `"ripht.toml line 4"`, `"RIPHT_SERVE_WORKERS"`,
+/// `"command line"`, or `"Rust override"`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ConfigSourceSite {
-    /// The precedence layer.
+    /// The layer that supplied the setting.
     pub source: ConfigSource,
-    /// The file containing a TOML setting, if applicable.
+    /// Path to the `ripht.toml` file when `source` is [`ConfigSource::File`].
     pub file: Option<PathBuf>,
-    /// The position of a TOML setting, if available.
+    /// Line and column inside `file`, when known.
     pub location: Option<SourceLocation>,
     variable: Option<OsString>,
 }
@@ -127,7 +159,10 @@ impl fmt::Display for ConfigSourceSite {
     }
 }
 
-/// The winning source and every source it replaced, oldest first.
+/// Tracks which layer supplied a setting's active value and every earlier
+/// layer it replaced, oldest first.
+///
+/// Returned by [`RiphtConfig::origin`] and by [`RiphtConfig::php_ini`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ConfigOrigin {
     /// The source of the effective setting.
@@ -137,12 +172,12 @@ pub struct ConfigOrigin {
 }
 
 impl ConfigOrigin {
-    /// Returns the effective source.
+    /// Returns the layer that supplied the active value.
     pub fn winner(&self) -> &ConfigSourceSite {
         &self.winner
     }
 
-    /// Returns the sources replaced by later layers, oldest first.
+    /// Returns every layer replaced by a higher-precedence layer, oldest first.
     pub fn overridden(&self) -> &[ConfigSourceSite] {
         &self.overridden
     }
@@ -181,29 +216,44 @@ impl<T> Setting<T> {
     }
 }
 
-/// Explicit settings supplied by a command or a Rust builder.
+/// Explicit configuration overrides passed via [`ConfigBuilder::cli`] or
+/// [`ConfigBuilder::overrides`].
+///
+/// Leave fields as `None` (or empty for `php_ini`) to inherit lower layers.
+/// Setting both `front_controller` and `entry_script` in the same
+/// `ConfigOverrides` returns [`ConfigError::ConflictingScripts`].
+///
+/// Its [`fmt::Debug`] implementation reports only whether each field was set,
+/// never the raw values.
 #[non_exhaustive]
 #[derive(Clone, Default)]
 pub struct ConfigOverrides {
-    /// Application-root-relative public directory.
+    /// Public directory relative to the application root (for example, `public`).
     pub public_root: Option<PathBuf>,
-    /// Application-root-relative front controller.
+    /// Front controller relative to the application root (for example,
+    /// `public/index.php`). Cannot be combined with `entry_script` in the same
+    /// override layer.
     pub front_controller: Option<PathBuf>,
-    /// Script path relative to the public root, set by the `--entry-script` flag.
+    /// Front controller path relative to the active public root (for example,
+    /// `index.php`), corresponding to a `--entry-script` CLI flag. Cannot be
+    /// combined with `front_controller` in the same override layer.
     pub entry_script: Option<PathBuf>,
-    /// Runtime bundle directory, relative to the invocation directory when not absolute.
+    /// Runtime build store directory (relative to the invocation directory
+    /// unless absolute).
     pub runtime_store: Option<PathBuf>,
-    /// Listener address.
+    /// Listener `host:port` (for example, `"127.0.0.1:8747"`).
     pub address: Option<String>,
-    /// Worker count.
+    /// Number of PHP worker processes (must be at least `1`).
     pub workers: Option<u32>,
     /// Ordered function patterns included in request traces.
     pub trace_include: Option<Vec<String>>,
     /// Ordered function patterns excluded from request traces.
     pub trace_exclude: Option<Vec<String>>,
-    /// How long a connection's pending write may go without completing.
+    /// Maximum duration a connection write may remain stalled before closing
+    /// (must be nonzero and a whole number of milliseconds).
     pub write_timeout: Option<Duration>,
-    /// Engine-start INI entries, each replacing an entry for the same directive.
+    /// Startup PHP INI `(directive, value)` pairs. Later entries for the same
+    /// directive replace earlier ones; CLI entries win over Rust builder entries.
     pub php_ini: Vec<(String, String)>,
 }
 
@@ -225,97 +275,120 @@ impl fmt::Debug for ConfigOverrides {
     }
 }
 
-/// A rejected configuration document, value, or path.
+/// An error returned while locating, parsing, validating, or serializing
+/// `ripht.toml` configuration.
+///
+/// Every variant maps to a stable machine-readable code via
+/// [`ConfigError::code`] and avoids embedding potentially sensitive setting
+/// values in its error message.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum ConfigError {
-    /// The selected application root or invocation directory is unavailable.
+    /// The application root or invocation directory does not exist or is not a
+    /// directory.
     #[error("configuration directory cannot be resolved: {kind:?} ({reason})")]
     Directory {
-        /// Which directory failed.
+        /// Whether the application root or invocation directory failed.
         kind: ConfigDirectory,
-        /// Operating system error category, without a raw path.
+        /// The I/O error category, omitting raw paths.
         reason: io::ErrorKind,
     },
-    /// The selected configuration file cannot be read.
+    /// A `ripht.toml` file could not be read from disk.
     #[error("configuration file {file:?} cannot be read ({reason})")]
     ReadFile {
-        /// Selected file path.
+        /// Path to the unreadable configuration file.
         file: PathBuf,
-        /// Operating system error category.
+        /// The I/O error category.
         reason: io::ErrorKind,
     },
-    /// The TOML syntax is malformed.
+    /// `ripht.toml` contained a TOML syntax error.
     #[error("configuration file {file:?} has invalid TOML at {location:?}")]
     MalformedFile {
-        /// Configuration file being parsed.
+        /// Path to the malformed configuration file.
         file: PathBuf,
-        /// Position reported by the parser, if available.
+        /// Line and column where parsing failed, if available.
         location: Option<SourceLocation>,
     },
-    /// The file contains a section or key outside the v1 schema.
+    /// `ripht.toml` contained an unrecognized section or key.
+    ///
+    /// Unknown keys are rejected rather than silently ignored so typos fail
+    /// fast.
     #[error("configuration file {file:?} has an unknown section or key at {location:?}")]
     UnknownKey {
-        /// Configuration file being parsed.
+        /// Path to the configuration file.
         file: PathBuf,
-        /// Position of the unsupported key.
+        /// Line and column of the unknown key, if available.
         location: Option<SourceLocation>,
     },
-    /// The file contains a section that is not a TOML table.
+    /// A top-level section (`[app]`, `[php]`, `[runtime]`, `[serve]`) or
+    /// nested table (`[serve.trace]`, `[php.ini]`) was not written as a TOML
+    /// table.
     #[error("configuration section in {file:?} must be a table at {location:?}")]
     InvalidSection {
-        /// Configuration file being parsed.
+        /// Path to the configuration file.
         file: PathBuf,
-        /// Position of the section.
+        /// Line and column of the invalid section, if available.
         location: Option<SourceLocation>,
     },
-    /// A known setting has the wrong type or an invalid value.
+    /// A recognized setting had the wrong type or failed validation (for
+    /// example, `workers = 0`, an invalid `write_timeout` duration, or a
+    /// `public` path containing `..`).
     #[error("invalid configuration value for {key:?} from {site:?}")]
     InvalidValue {
-        /// The affected setting.
+        /// Which setting failed validation.
         key: ConfigKey,
-        /// The source without its value.
+        /// Where the invalid value came from, without exposing the value.
         site: ConfigSourceSite,
     },
-    /// A named environment setting was supplied more than once.
+    /// The same `RIPHT_*` environment variable appeared more than once in the
+    /// iterator passed to [`ConfigBuilder::environment`].
     #[error("environment setting for {key:?} was supplied more than once")]
     DuplicateEnvironment {
-        /// The repeated setting.
+        /// Which setting was duplicated.
         key: ConfigKey,
     },
-    /// The front controller does not lie inside the selected public directory.
+    /// The selected front controller does not live inside the selected public
+    /// directory.
     #[error("front controller must be inside the public directory: {front_controller:?}")]
     FrontControllerOutsidePublic {
-        /// Source of the selected front controller, without its value.
+        /// Where the front controller setting came from, without exposing its value.
         front_controller: ConfigSourceSite,
     },
-    /// Both script representations were set in one explicit layer.
+    /// Both `front_controller` and `entry_script` were set in the same
+    /// [`ConfigOverrides`] layer.
     #[error("front controller and entry script cannot be set in the same layer")]
     ConflictingScripts,
-    /// A `[php.ini]` value is not a TOML string.
+    /// A value under `[php.ini]` was written as a bare number, boolean, or
+    /// other non-string TOML type instead of a quoted string.
+    ///
+    /// `quoted` suggests the corrected TOML entry (for example,
+    /// `opcache.enable = "1"`).
     #[error(
         "configuration file {file:?}: [php.ini] {directive} must be a string at {location:?}; write {quoted}"
     )]
     PhpIniNotString {
-        /// Configuration file being parsed.
+        /// Path to the configuration file.
         file: PathBuf,
-        /// Position of the value.
+        /// Line and column of the non-string value, if available.
         location: Option<SourceLocation>,
-        /// The INI directive.
+        /// Full INI directive name (including dotted segments).
         directive: String,
-        /// The entry written with its value quoted.
+        /// Suggested entry with its value quoted as a TOML string.
         quoted: String,
     },
-    /// An absolute or non-UTF-8 runtime path cannot be serialized portably.
+    /// [`RiphtConfig::to_toml_string`] encountered an absolute, non-UTF-8, or
+    /// backslash-containing path that cannot be written as a portable
+    /// `ripht.toml`.
     #[error("configuration setting {key:?} cannot be serialized portably")]
     NotPortable {
-        /// The affected setting.
+        /// Which path setting could not be serialized portably.
         key: ConfigKey,
     },
 }
 
 impl ConfigError {
-    /// Every stable error code returned by this type.
+    /// Complete list of stable machine-readable codes returned by
+    /// [`ConfigError::code`].
     pub const ALL_CODES: &[&'static str] = &[
         "config_directory_unavailable",
         "config_file_unreadable",
@@ -330,7 +403,7 @@ impl ConfigError {
         "config_php_ini_not_string",
     ];
 
-    /// Returns the stable code used by Ripht diagnostics.
+    /// Returns a stable, snake_case diagnostic code for this error variant.
     pub fn code(&self) -> &'static str {
         match self {
             Self::Directory { .. } => "config_directory_unavailable",
@@ -348,16 +421,106 @@ impl ConfigError {
     }
 }
 
-/// A directory required to resolve configuration.
+/// Identifies which directory failed to resolve in [`ConfigError::Directory`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ConfigDirectory {
-    /// Selected application root.
+    /// The application root directory passed to [`ConfigBuilder::new`].
     Application,
-    /// Command invocation directory.
+    /// The command invocation directory passed to [`ConfigBuilder::new`].
     Invocation,
 }
 
-/// Immutable, validated configuration for one selected application root.
+/// Validated, immutable `ripht.toml` configuration for one PHP application,
+/// together with source history for every setting.
+///
+/// `RiphtConfig` holds Ripht's own serving and runtime settings—separate from
+/// the `.env` variables your PHP code reads with `getenv()` (see
+/// [`EnvVars`](crate::EnvVars)).
+///
+/// # Supported `ripht.toml` keys
+///
+/// | Key | Default | `RIPHT_*` env override | Purpose |
+/// |---|---|---|---|
+/// | `[app] public` | `public` | `RIPHT_APP_PUBLIC` | Directory HTTP requests are served from |
+/// | `[app] front_controller` | `public/index.php` | `RIPHT_APP_FRONT_CONTROLLER` | PHP script answering non-file requests (moves to `<public>/index.php` automatically if only `public` changes) |
+/// | `[php] build` | none | `RIPHT_PHP_BUILD` (via [`PhpSelection::resolve`]) | Pinned PHP build name or ID |
+/// | `[php.ini]` | none | — | Startup PHP INI directives (all values must be TOML strings) |
+/// | `[runtime] store` | `.ripht/runtime/default` | `RIPHT_RUNTIME_STORE` | Directory holding project PHP runtime builds |
+/// | `[serve] address` | `127.0.0.1:8747` | `RIPHT_SERVE_ADDRESS` | Listener `host:port` |
+/// | `[serve] workers` | `1` | `RIPHT_SERVE_WORKERS` | Number of PHP workers (must be >= 1) |
+/// | `[serve] write_timeout` | unset | `RIPHT_SERVE_WRITE_TIMEOUT` | Stalled connection write timeout (for example, `"30s"`) |
+/// | `[serve.trace] include` | `[]` | `RIPHT_SERVE_TRACE_INCLUDE` (JSON array) | Ordered function patterns included in request traces |
+/// | `[serve.trace] exclude` | `[]` | `RIPHT_SERVE_TRACE_EXCLUDE` (JSON array) | Ordered function patterns excluded from request traces |
+///
+/// Unknown sections or keys in `ripht.toml` return [`ConfigError::UnknownKey`].
+///
+/// # `[php.ini]` rules
+///
+/// Every value under `[php.ini]` must be a TOML string—write
+/// `memory_limit = "512M"` and `opcache.enable = "1"`, never bare numbers or
+/// booleans. Dotted directive names work unquoted. Entries apply before PHP
+/// starts (so startup-only directives like `opcache.*` and `disable_functions`
+/// take effect) and override `php.ini`, `PHPRC`, and `PHP_INI_SCAN_DIR`.
+/// Command-line `-d NAME=VALUE` entries ([`ConfigBuilder::cli`]) override both
+/// `[php.ini]` and Rust entries ([`ConfigBuilder::overrides`] /
+/// [`RiphtConfig::with_php_ini`]).
+///
+/// # Precedence and provenance
+///
+/// Standard settings layer in order: built-in defaults < `ripht.toml` <
+/// `RIPHT_*` environment variables < CLI flags < Rust overrides. Call
+/// [`origin`](Self::origin) to see which layer won and which layers it
+/// replaced. Its [`fmt::Debug`] output prints only provenance metadata, never
+/// raw setting values.
+///
+/// # Examples
+///
+/// ```rust
+/// use std::ffi::OsString;
+/// use std::fs;
+/// use std::path::Path;
+/// use std::time::Duration;
+/// use ripht_app::{ConfigBuilder, ConfigKey, ConfigSource};
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let dir = tempfile::tempdir()?;
+/// fs::write(
+///     dir.path().join("ripht.toml"),
+///     r#"
+/// [app]
+/// public = "web"
+///
+/// [serve]
+/// workers = 2
+/// write_timeout = "30s"
+///
+/// [php.ini]
+/// memory_limit = "512M"
+/// opcache.enable = "1"
+/// "#,
+/// )?;
+///
+/// let config = ConfigBuilder::new(dir.path(), dir.path())
+///     .environment([(OsString::from("RIPHT_SERVE_WORKERS"), OsString::from("4"))])
+///     .build()?;
+///
+/// assert_eq!(config.public_root(), Path::new("web"));
+/// assert_eq!(config.front_controller(), Path::new("web/index.php"));
+/// assert_eq!(config.workers().get(), 4);
+/// assert_eq!(config.write_timeout(), Some(Duration::from_secs(30)));
+///
+/// // Ask which layer won and what it replaced:
+/// let workers_origin = config.origin(ConfigKey::Workers);
+/// assert_eq!(workers_origin.winner().source, ConfigSource::Environment);
+/// assert_eq!(workers_origin.winner().to_string(), "RIPHT_SERVE_WORKERS");
+/// assert_eq!(workers_origin.overridden().len(), 2); // default, then ripht.toml
+///
+/// // Inspect startup [php.ini] directives:
+/// let ini: Vec<(&str, &str)> = config.php_ini().map(|(k, v, _)| (k, v)).collect();
+/// assert_eq!(ini, vec![("memory_limit", "512M"), ("opcache.enable", "1")]);
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Clone)]
 pub struct RiphtConfig {
     app_root: PathBuf,
@@ -401,7 +564,18 @@ impl fmt::Debug for RiphtConfig {
 }
 
 impl RiphtConfig {
-    /// Loads the application's file and the current Ripht environment settings.
+    /// Loads `ripht.toml` for `path` (searching upward through parent
+    /// directories up to the user's home directory) and applies any `RIPHT_*`
+    /// variables from the current process environment.
+    ///
+    /// For deterministic tests or explicit CLI/Rust overrides, use
+    /// [`RiphtConfig::builder`] or [`ConfigBuilder::new`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ConfigError`] if `path` cannot be resolved, `ripht.toml` is
+    /// unreadable or malformed, an unknown key is present, or any setting fails
+    /// validation.
     pub fn load(path: impl Into<PathBuf>) -> Result<Self, ConfigError> {
         Self::builder(path)
             .discover_ancestor_config(std::env::home_dir())
@@ -409,69 +583,81 @@ impl RiphtConfig {
             .build()
     }
 
-    /// Builds configuration for an application with explicit layers.
+    /// Starts a [`ConfigBuilder`] targeting `path`, using `"."` as the
+    /// invocation directory.
     pub fn builder(path: impl Into<PathBuf>) -> ConfigBuilder {
         ConfigBuilder::new(path, ".")
     }
 
-    /// Returns the canonical selected application root.
+    /// Returns the canonicalized application root directory.
     pub fn app_root(&self) -> &Path {
         &self.app_root
     }
 
-    /// Returns the configuration file loaded for this application.
+    /// Returns the path to the `ripht.toml` file that was loaded, or `None` if
+    /// no file was found.
     pub fn config_file(&self) -> Option<&Path> {
         self.config_file.as_deref()
     }
 
-    /// Returns the public directory relative to the application root.
+    /// Returns the public web directory relative to [`app_root`](Self::app_root)
+    /// (for example, `public`).
     pub fn public_root(&self) -> &Path {
         &self.public.value
     }
 
-    /// Returns the front controller relative to the application root.
+    /// Returns the PHP front controller path relative to
+    /// [`app_root`](Self::app_root) (for example, `public/index.php`).
     pub fn front_controller(&self) -> &Path {
         &self.front_controller.value
     }
 
-    /// Returns the runtime store relative to its source directory, or absolute.
+    /// Returns the resolved path to the runtime build store.
+    ///
+    /// If `[runtime] store` is relative, it is resolved against the directory
+    /// containing the `ripht.toml` file that set it, or against the invocation
+    /// directory otherwise.
     pub fn runtime_store_path(&self) -> &Path {
         &self.runtime_store_path
     }
 
-    /// Returns the listener address.
+    /// Returns the HTTP listener `host:port` string (default:
+    /// `"127.0.0.1:8747"`).
     pub fn address(&self) -> &str {
         &self.address.value
     }
 
-    /// Returns the nonzero worker count.
+    /// Returns the validated, nonzero PHP worker count (default: `1`).
     pub fn workers(&self) -> NonZeroU32 {
         self.workers.value
     }
 
-    /// Returns the ordered function patterns included in request traces.
+    /// Returns the ordered function-name patterns included in request traces.
     pub fn trace_includes(&self) -> &[String] {
         &self.trace_include.value
     }
 
-    /// Returns the ordered function patterns excluded from request traces.
+    /// Returns the ordered function-name patterns excluded from request traces.
     pub fn trace_excludes(&self) -> &[String] {
         &self.trace_exclude.value
     }
 
-    /// Returns how long a connection's pending write may go without
-    /// completing before the server closes it; unset unless configured.
+    /// Returns how long a connection's pending write may stay stalled before
+    /// the server closes it, or `None` when no timeout is configured.
     pub fn write_timeout(&self) -> Option<Duration> {
         self.write_timeout.value
     }
 
-    /// Returns the engine-start INI entries as directive, value and origin, in
-    /// the order each directive was first set.
+    /// Iterates over startup PHP INI entries as `(directive, value, origin)`,
+    /// in the order each directive was first introduced.
     ///
-    /// PHP reads them before it starts, after `php.ini`, `PHPRC` and
-    /// `PHP_INI_SCAN_DIR`, so they win over all three. A directive set in
-    /// `[php.ini]` is replaced by a Rust entry ([`ConfigBuilder::overrides`] or
-    /// [`with_php_ini`](Self::with_php_ini)), and both by a command-line entry
+    /// PHP applies these directives before startup—after `php.ini`, `PHPRC`,
+    /// and `PHP_INI_SCAN_DIR`—so startup-only directives like `opcache.*` and
+    /// `disable_functions` take effect and override external INI files.
+    ///
+    /// Precedence for the same directive is:
+    /// `[php.ini]` in `ripht.toml` < Rust overrides ([`ConfigBuilder::overrides`]
+    /// or [`with_php_ini`](Self::with_php_ini)) < CLI `-d NAME=VALUE`
     /// ([`ConfigBuilder::cli`]).
     pub fn php_ini(&self) -> impl Iterator<Item = (&str, &str, &ConfigOrigin)> {
         self.php_ini
@@ -479,9 +665,12 @@ impl RiphtConfig {
             .map(|(name, setting)| (name.as_str(), setting.value.as_str(), &setting.origin))
     }
 
-    /// Sets an engine-start INI entry as a Rust override: it replaces a
-    /// `[php.ini]` or earlier Rust entry for the same directive, and a
-    /// command-line entry keeps winning over it.
+    /// Sets a startup PHP INI directive as a Rust override
+    /// ([`ConfigSource::Builder`]).
+    ///
+    /// Replaces any `[php.ini]` or earlier Rust entry for `name`. If `name`
+    /// was already set by [`ConfigBuilder::cli`], the CLI value keeps winning
+    /// and this override is recorded in its [`ConfigOrigin::overridden`] list.
     #[must_use]
     pub fn with_php_ini(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         let name = name.into();
@@ -495,7 +684,7 @@ impl RiphtConfig {
         self
     }
 
-    /// Returns the winning source and overridden-source history for one setting.
+    /// Returns the winning source and overridden-layer history for `key`.
     pub fn origin(&self, key: ConfigKey) -> &ConfigOrigin {
         match key {
             ConfigKey::PublicRoot => &self.public.origin,
@@ -510,7 +699,14 @@ impl RiphtConfig {
         }
     }
 
-    /// Serializes only portable setting values, without roots or source metadata.
+    /// Serializes the active settings as a portable `ripht.toml` document,
+    /// excluding machine-specific root paths and source provenance.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError::NotPortable`] if `public`, `front_controller`,
+    /// or `runtime.store` is absolute, non-UTF-8, or contains Windows
+    /// backslashes or drive prefixes.
     pub fn to_toml_string(&self) -> Result<String, ConfigError> {
         let public = portable_path(&self.public.value, ConfigKey::PublicRoot)?;
         let front_controller =
@@ -559,7 +755,35 @@ impl RiphtConfig {
     }
 }
 
-/// Builds configuration through defaults, file, environment, CLI, and Rust overrides.
+/// Assembles a [`RiphtConfig`] from defaults, `ripht.toml`, `RIPHT_*`
+/// environment variables, CLI flags, and Rust overrides.
+///
+/// Nothing touches the process environment unless you pass
+/// `std::env::vars_os()` to [`environment`](Self::environment), making
+/// configuration resolution deterministic and easy to test.
+///
+/// # Examples
+///
+/// ```rust
+/// use ripht_app::{ConfigBuilder, ConfigKey, ConfigOverrides, ConfigSource};
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let dir = tempfile::tempdir()?;
+/// let mut overrides = ConfigOverrides::default();
+/// overrides.address = Some(String::from("0.0.0.0:9000"));
+/// overrides.workers = Some(8);
+///
+/// let config = ConfigBuilder::new(dir.path(), dir.path())
+///     .overrides(overrides)
+///     .build()?;
+///
+/// assert_eq!(config.address(), "0.0.0.0:9000");
+/// assert_eq!(config.workers().get(), 8);
+/// assert_eq!(config.origin(ConfigKey::Address).winner().source, ConfigSource::Builder);
+/// assert_eq!(config.origin(ConfigKey::PublicRoot).winner().source, ConfigSource::Default);
+/// # Ok(())
+/// # }
+/// ```
 pub struct ConfigBuilder {
     app_root: PathBuf,
     invocation_dir: PathBuf,
@@ -571,7 +795,11 @@ pub struct ConfigBuilder {
 }
 
 impl ConfigBuilder {
-    /// Selects the application root and the command invocation directory.
+    /// Creates a builder for the application at `app_root` invoked from
+    /// `invocation_dir`.
+    ///
+    /// Relative `app_root`, `config_file`, and `runtime_store` paths are
+    /// resolved against `invocation_dir`.
     pub fn new(app_root: impl Into<PathBuf>, invocation_dir: impl Into<PathBuf>) -> Self {
         Self {
             app_root: app_root.into(),
@@ -584,42 +812,83 @@ impl ConfigBuilder {
         }
     }
 
-    /// Selects a required file relative to the invocation directory; `None` discovers an optional file.
+    /// Selects an explicit `ripht.toml` path (resolved relative to
+    /// `invocation_dir` when relative).
+    ///
+    /// When `Some(path)` is supplied, the file must exist and be readable.
+    /// Pass `None` (the default) to look for an optional `ripht.toml` in the
+    /// application root (and optionally ancestor directories via
+    /// [`discover_ancestor_config`](Self::discover_ancestor_config)).
     pub fn config_file(mut self, path: Option<PathBuf>) -> Self {
         self.config_file = path;
         self
     }
 
-    /// Includes parent directories through `home` when the application is inside it.
+    /// Walks up parent directories looking for `ripht.toml`, stopping at
+    /// `home` when the application root lies inside `home`.
+    ///
+    /// If `home` is `None` or the application root is outside `home`, only
+    /// `<app_root>/ripht.toml` is checked. Ignored when an explicit
+    /// [`config_file`](Self::config_file) is set.
     pub fn discover_ancestor_config(mut self, home: Option<PathBuf>) -> Self {
         self.config_search_home = home;
         self
     }
 
-    /// Supplies the named process environment for deterministic resolution.
+    /// Supplies environment `(name, value)` pairs to read `RIPHT_*` overrides
+    /// from (such as `std::env::vars_os()` or a synthetic list in tests).
+    ///
+    /// Non-`RIPHT_*` variables are ignored. Passing the same `RIPHT_*` key
+    /// twice returns [`ConfigError::DuplicateEnvironment`].
     pub fn environment(mut self, values: impl IntoIterator<Item = (OsString, OsString)>) -> Self {
         self.environment = values.into_iter().collect();
         self
     }
 
-    /// Supplies only explicitly present command-line flags.
+    /// Supplies overrides parsed from command-line flags.
+    ///
+    /// Standard settings in `cli` override `ripht.toml` and `RIPHT_*`
+    /// environment variables, and are themselves overridden by
+    /// [`overrides`](Self::overrides). `cli.php_ini` entries (corresponding to
+    /// `-d NAME=VALUE`) override both `ripht.toml` and Rust builder entries.
     pub fn cli(mut self, overrides: ConfigOverrides) -> Self {
         self.cli = overrides;
         self
     }
 
-    /// Supplies the highest-precedence Rust settings.
+    /// Supplies programmatic Rust overrides.
+    ///
+    /// Highest-precedence layer for all settings except `php_ini`, where
+    /// [`cli`](Self::cli) takes precedence.
     pub fn overrides(mut self, overrides: ConfigOverrides) -> Self {
         self.builder = overrides;
         self
     }
 
-    /// Validates every layer and produces an immutable configuration.
+    /// Resolves and validates every layer, returning an immutable
+    /// [`RiphtConfig`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ConfigError`] if any directory cannot be resolved, a
+    /// configuration file is unreadable or invalid, an unknown key appears, or
+    /// any setting fails validation (including a front controller outside the
+    /// public directory).
     pub fn build(self) -> Result<RiphtConfig, ConfigError> {
         self.build_config(false)
     }
 
-    /// Reads the project PHP pin and runtime store settings for PHP CLI execution.
+    /// Resolves only `[php] build` and `[runtime] store` (plus
+    /// `RIPHT_RUNTIME_STORE` and `runtime_store` overrides), skipping web
+    /// serving settings and `[php.ini]`.
+    ///
+    /// Used by CLI script runners (`ripht run` / `php`) that need to select a
+    /// PHP build without inheriting web server or `[php.ini]` settings.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ConfigError`] if directories cannot be resolved or the
+    /// `[php]` / `[runtime]` sections are invalid.
     pub fn build_php_selection(mut self) -> Result<RiphtConfig, ConfigError> {
         self.environment
             .retain(|(key, _)| environment_key(key) == Some(ConfigKey::BuildStore));
@@ -1290,8 +1559,24 @@ fn environment_patterns(
     serde_json::from_str(&value).map_err(|_| invalid(key, source))
 }
 
-/// Reads a `ripht.toml` duration: a whole number of `ms`, `s`, `m` or `h`, as
-/// `30s`.
+/// Parses a `ripht.toml` duration string into a [`Duration`].
+///
+/// Accepts a non-negative integer immediately followed by `ms`, `s`, `m`, or
+/// `h` (for example, `"250ms"`, `"30s"`, `"5m"`, or `"1h"`). Returns `None`
+/// for unrecognized units, whitespace, negative numbers, or integer overflow.
+///
+/// # Examples
+///
+/// ```rust
+/// use std::time::Duration;
+/// use ripht_app::parse_duration;
+///
+/// assert_eq!(parse_duration("500ms"), Some(Duration::from_millis(500)));
+/// assert_eq!(parse_duration("30s"), Some(Duration::from_secs(30)));
+/// assert_eq!(parse_duration("2m"), Some(Duration::from_secs(120)));
+/// assert_eq!(parse_duration("1h"), Some(Duration::from_secs(3600)));
+/// assert_eq!(parse_duration("30"), None);
+/// ```
 pub fn parse_duration(value: &str) -> Option<Duration> {
     let digits = value.bytes().take_while(u8::is_ascii_digit).count();
     let (number, unit) = value.split_at(digits);

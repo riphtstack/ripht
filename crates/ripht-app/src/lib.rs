@@ -1,6 +1,88 @@
 #![warn(missing_docs)]
 
-//! PHP application discovery without starting the PHP engine.
+//! Discover PHP applications, load `ripht.toml` configuration, and layer `.env`
+//! variables—all in pure Rust, without starting a PHP runtime.
+//!
+//! If you are building a CLI tool, local dev server, or host around a PHP
+//! project, `ripht-app` handles everything you need to know about the project
+//! before PHP ever boots:
+//!
+//! | Need | Start here | What it does |
+//! |---|---|---|
+//! | Inspect a Composer project | [`App::discover`], [`discover_from`] | Walks up to `composer.json`, parses PSR-4 / PSR-0 / classmap / files autoload rules and requirements, detects web (`public/index.php`) and console (`artisan`, `bin/console`) entrypoints, and computes a [`DiscoveryFingerprint`]. |
+//! | Load `ripht.toml` settings | [`RiphtConfig`], [`ConfigBuilder`] | Merges defaults, `ripht.toml`, `RIPHT_*` env vars, CLI flags, and Rust overrides, plus `[php.ini]` startup directives—recording which layer won (`origin(key).winner()`) and every layer it replaced. |
+//! | Layer `.env` variables | [`EnvVars`], [`EnvVarsBuilder`] | Stacks `.env` files and named in-memory layers without modifying the parent process environment. Tracks override history, reports dotenv lint warnings, filters views for child processes ([`EnvVarsView`]), and redacts values in `Debug`. |
+//! | Scrub secrets from logs | [`Redactor`] | Flags sensitive variable names (`DB_PASSWORD`, `API_KEY`, ...) and redacts credentials in URLs, HTTP headers, and `key=value` lines. |
+//! | Pick a PHP build | [`PhpSelection::resolve`] | Resolves `RIPHT_PHP_BUILD`, `[php] build`, a per-user default, or the built-in PHP in precedence order. |
+//! | Bundle pre-flight facts | [`ApplicationPlan`] | Combines a [`ProjectDescriptor`], [`EnvVars`], [`RuntimeIdentity`], and optional [`RiphtConfig`] or [`SourceIdentity`] verified against the same canonical project root. |
+//!
+//! ## Two kinds of configuration
+//!
+//! Two kinds of settings meet in a Ripht app, and both can tell you which layer
+//! supplied any value:
+//!
+//! - **`ripht.toml` ([`RiphtConfig`])** configures Ripht itself: the public
+//!   directory (`[app] public`), front controller (`[app] front_controller`),
+//!   worker count (`[serve] workers`), listener address (`[serve] address`),
+//!   write timeout (`[serve] write_timeout`), trace filters (`[serve.trace]`),
+//!   runtime store (`[runtime] store`), pinned PHP build (`[php] build`), and
+//!   startup INI directives (`[php.ini]`).
+//! - **Environment variables ([`EnvVars`])** hold what your PHP code reads
+//!   with `getenv()` or `$_ENV`, assembled from `.env` files and named layers
+//!   without calling `std::env::set_var`.
+//!
+//! ## Quick start
+//!
+//! ```rust
+//! use std::ffi::OsString;
+//! use std::fs;
+//! use std::path::Path;
+//! use ripht_app::{App, ConfigBuilder, ConfigKey, EnvVars, Redactor};
+//!
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let dir = tempfile::tempdir()?;
+//! fs::write(
+//!     dir.path().join("composer.json"),
+//!     r#"{"name": "acme/storefront", "autoload": {"psr-4": {"App\\": "src/"}}}"#,
+//! )?;
+//! fs::create_dir_all(dir.path().join("public"))?;
+//! fs::write(dir.path().join("public/index.php"), "<?php echo 'hello';")?;
+//! fs::write(dir.path().join("ripht.toml"), "[serve]\nworkers = 2\n")?;
+//! fs::write(dir.path().join(".env"), "APP_ENV=local\nDB_PASSWORD=secret\n")?;
+//!
+//! // 1. Discover the Composer project and its entrypoints (no PHP required):
+//! let app = App::discover(dir.path())?;
+//! assert_eq!(app.descriptor().composer().package(), Some("acme/storefront"));
+//! assert_eq!(
+//!     app.descriptor().entrypoints().web().unwrap().front_controller().declared(),
+//!     Path::new("public/index.php")
+//! );
+//!
+//! // 2. Load ripht.toml with RIPHT_* overrides and check where a value came from:
+//! let config = ConfigBuilder::new(dir.path(), dir.path())
+//!     .environment([(OsString::from("RIPHT_SERVE_WORKERS"), OsString::from("4"))])
+//!     .build()?;
+//! assert_eq!(config.workers().get(), 4);
+//! assert_eq!(config.origin(ConfigKey::Workers).winner().to_string(), "RIPHT_SERVE_WORKERS");
+//!
+//! // 3. Layer .env + deployment overrides and inspect provenance:
+//! let env_vars = EnvVars::builder()
+//!     .dotenv(dir.path().join(".env"))
+//!     .values("deploy", [("APP_ENV", "production")])
+//!     .build()?;
+//! assert_eq!(env_vars.var("APP_ENV")?, "production");
+//! assert_eq!(env_vars.get("APP_ENV").unwrap().source().name(), "deploy");
+//!
+//! // 4. Redact secrets before logging:
+//! let redactor = Redactor::default();
+//! assert!(redactor.is_sensitive_key("DB_PASSWORD"));
+//! assert_eq!(
+//!     redactor.redact("mysql://root:secret@127.0.0.1/app"),
+//!     "mysql://<redacted>@127.0.0.1/app"
+//! );
+//! # Ok(())
+//! # }
+//! ```
 
 mod composer;
 mod config;
@@ -43,14 +125,62 @@ pub use project_path::ProjectPath;
 pub use redaction::Redactor;
 pub use requirement::{Requirement, RequirementScope};
 
-/// A discovered PHP application.
+/// Entry point for inspecting a Composer-based PHP application on disk.
+///
+/// Wraps a [`ProjectDescriptor`] discovered via [`App::discover`] and can be
+/// promoted into an [`ApplicationPlan`] with [`App::into_plan`] once you have
+/// resolved [`EnvVars`] and a [`RuntimeIdentity`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct App {
     descriptor: ProjectDescriptor,
 }
 
 impl App {
-    /// Discovers a Composer project at or above the supplied directory.
+    /// Finds a Composer project at or above `path` and parses its metadata and
+    /// PHP entrypoints without starting the PHP engine.
+    ///
+    /// Walks upward from `path` until it finds a `composer.json` file. When
+    /// `path` is relative, it is resolved against [`std::env::current_dir`];
+    /// when `path` is absolute, the process working directory is not queried.
+    ///
+    /// If you want to handle "no project found" without an error—or list
+    /// Composer projects in immediate subdirectories—use [`discover_from`].
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use std::fs;
+    /// use std::path::Path;
+    /// use ripht_app::App;
+    ///
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let dir = tempfile::tempdir()?;
+    /// fs::write(
+    ///     dir.path().join("composer.json"),
+    ///     r#"{"name": "acme/blog", "require": {"php": "^8.4"}}"#,
+    /// )?;
+    /// fs::create_dir_all(dir.path().join("public"))?;
+    /// fs::write(dir.path().join("public/index.php"), "<?php echo 'ok';")?;
+    ///
+    /// // Discovering from a subdirectory walks up to composer.json:
+    /// let app = App::discover(dir.path().join("public"))?;
+    /// let descriptor = app.descriptor();
+    ///
+    /// assert_eq!(descriptor.composer().package(), Some("acme/blog"));
+    /// assert_eq!(
+    ///     descriptor.entrypoints().web().unwrap().public_root().declared(),
+    ///     Path::new("public")
+    /// );
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DiscoveryError::ProjectNotFound`] if no `composer.json` exists
+    /// at or above `path`, or another [`DiscoveryError`] variant if `path`
+    /// cannot be resolved, is not a directory, or `composer.json` is unreadable
+    /// or invalid JSON.
     pub fn discover(path: impl AsRef<Path>) -> Result<Self, DiscoveryError> {
         Self::discover_with(path.as_ref(), std::env::current_dir)
     }
@@ -79,12 +209,18 @@ impl App {
         Ok(Self { descriptor })
     }
 
-    /// Returns the immutable discovered project metadata.
+    /// Returns the immutable [`ProjectDescriptor`] captured at discovery time
+    /// (canonical root, parsed `composer.json`, entrypoints, and content
+    /// fingerprint).
     pub fn descriptor(&self) -> &ProjectDescriptor {
         &self.descriptor
     }
 
-    /// Moves the discovered project into an immutable application plan.
+    /// Bundles this discovered project with resolved [`EnvVars`] and a
+    /// [`RuntimeIdentity`] into an [`ApplicationPlan`].
+    ///
+    /// Attach [`RiphtConfig`] or [`SourceIdentity`] afterward with
+    /// [`ApplicationPlan::with_config`] and [`ApplicationPlan::with_source`].
     pub fn into_plan(self, env_vars: EnvVars, runtime: RuntimeIdentity) -> ApplicationPlan {
         ApplicationPlan::new(self.descriptor, env_vars, runtime)
     }

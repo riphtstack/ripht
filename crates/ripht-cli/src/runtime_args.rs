@@ -1,3 +1,7 @@
+//! Clap argument definitions for Ripht's PHP build management subcommands:
+//! `ripht build`, `ripht use`, `ripht builds`, `ripht add`, `ripht remove`,
+//! `ripht clean`, and `ripht setup`.
+
 #![cfg_attr(
     not(any(target_os = "macos", target_os = "linux")),
     allow(dead_code, reason = "PHP build management requires macOS or Linux")
