@@ -210,6 +210,9 @@ impl EmbedApp {
     /// or its console script.
     fn entrypoint(&self, app: &App, left_out: &[String]) -> Result<String, EmbedAppError> {
         let embedded = |path: &&Path| !left_out.iter().any(|left_out| path.starts_with(left_out));
+        let nothing_to_run = || EmbedAppError::NothingToRun {
+            dir: self.dir.clone(),
+        };
         let found = app.descriptor().entrypoints();
         let front_controller = found.web().map(|web| web.front_controller().declared());
         let script = found.console().map(|console| console.script().declared());
@@ -218,15 +221,16 @@ impl EmbedApp {
             return Ok(entrypoint.to_string_lossy().into_owned());
         }
 
+        if !embedded(&Path::new("ripht.toml")) {
+            return Err(nothing_to_run());
+        }
         let config = ConfigBuilder::new(&self.dir, ".").build()?;
 
         Some(config.front_controller())
             .filter(embedded)
             .filter(|path| self.dir.join(path).is_file())
             .map(|path| path.to_string_lossy().into_owned())
-            .ok_or_else(|| EmbedAppError::NothingToRun {
-                dir: self.dir.clone(),
-            })
+            .ok_or_else(nothing_to_run)
     }
 }
 
@@ -517,6 +521,22 @@ mod tests {
         assert_eq!(
             embedded(&without_web).unwrap(),
             ["bin/console", "composer.json"]
+        );
+
+        let without_config = application(&["html/app.php"]);
+        write(
+            &without_config,
+            "ripht.toml",
+            "[app]\npublic = \"html\"\nfront_controller = \"html/app.php\"\n",
+        );
+        assert!(
+            embedded(
+                &EmbedApp::new(without_config.path())
+                    .exclude("public")
+                    .exclude("ripht.toml")
+            )
+            .unwrap_err()
+            .contains("has nothing to run")
         );
     }
 
