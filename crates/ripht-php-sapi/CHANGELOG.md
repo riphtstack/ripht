@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.4.0-beta.12] - 2026-12-27
 
 ### Removed
 
