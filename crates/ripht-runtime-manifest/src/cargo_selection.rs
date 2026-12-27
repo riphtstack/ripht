@@ -7,8 +7,9 @@ use std::path::{Path, PathBuf};
 
 use crate::{
     BuildId, BuildName, NAMES_FILE, PHP_PREFIX_ENV, PHP_VERSION_ENV, PHP_VERSION_SELECTORS,
-    PhpRelease, PrefixSelectionError, RECORD_BYTE_LIMIT, SELECTION_FILE, parse_build_names,
-    parse_build_selection, php_version, resolve_build_name,
+    PhpRelease, PhpReleaseError, PrefixReleaseError, PrefixSelectionError, PrefixValidationError,
+    RECORD_BYTE_LIMIT, SELECTION_FILE, parse_build_names, parse_build_selection, php_version,
+    resolve_build_name,
 };
 use toml_edit::{DocumentMut, Item};
 
@@ -97,6 +98,9 @@ pub fn prefix_diagnostic(
         }
     };
     let recovery = match (origin, target_os) {
+        (CargoPrefixOrigin::Managed, _) if below_security_floor(error) => format!(
+            "Update Ripht, then run `ripht use {branch}` in this project: each Ripht release installs its own PHP builds."
+        ),
         (_, "windows") => format!(
             "Run `ripht use {branch}` in this project to install and select a Windows PHP build, or set {PHP_PREFIX_ENV} to a staged Windows PHP prefix for the x86_64-pc-windows-msvc target, then retry Cargo."
         ),
@@ -111,6 +115,18 @@ pub fn prefix_diagnostic(
         ),
     };
     format!("{detail}\n{recovery}")
+}
+
+fn below_security_floor(error: &PrefixSelectionError) -> bool {
+    matches!(
+        error,
+        PrefixSelectionError::ExplicitInvalid {
+            cause: PrefixValidationError::PhpRelease(PrefixReleaseError::Release(
+                PhpReleaseError::BelowSecurityFloor { .. }
+            )),
+            ..
+        }
+    )
 }
 
 /// Explains why Cargo couldn't read a managed PHP selection.
