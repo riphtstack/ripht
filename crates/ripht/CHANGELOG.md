@@ -1,5 +1,17 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+- An executable can carry its PHP application. `ripht::build::embed_app` packs
+  a directory from `build.rs`, without its `vendor/bin`, and
+  `App::embedded(ripht::include_app!())` opens it on macOS and Linux. The first
+  start unpacks the files into the user's cache, and later starts reuse them.
+  `EmbeddedApp::cache_dir` picks another directory, and
+  `EmbeddedApp::verify_on_start` checks the files on each start. `App::embedded`
+  needs the `serve` feature, or `runtime-bundle` beside the default ones. On
+  Windows it returns an error.
+
 ## [0.4.0-beta.9] - 2026-12-26
 
 ### Added

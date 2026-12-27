@@ -126,6 +126,11 @@ harness = false
 required-features = ["serve"]
 
 [[test]]
+name = "embedded_app"
+path = "tests/embedded_app.rs"
+required-features = ["app", "run", "runtime-bundle"]
+
+[[test]]
 name = "engine_extension_serve"
 path = "tests/engine_extension_serve.rs"
 harness = false

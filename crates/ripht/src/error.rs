@@ -24,6 +24,10 @@ pub enum Error {
     #[cfg(all(feature = "app", feature = "run"))]
     #[error("{0}")]
     Request(#[from] crate::app::AppRequestError),
+    /// The application inside this executable could not be unpacked or verified.
+    #[cfg(all(feature = "app", feature = "run", feature = "runtime-bundle"))]
+    #[error("{0}")]
+    Embedded(#[from] crate::app::EmbeddedAppError),
     /// An embedded PHP worker could not start or execute its requests.
     #[cfg(feature = "serve")]
     #[error("{0}")]
@@ -92,6 +96,8 @@ impl Error {
             Self::Plan(_) => "app.invalid_plan",
             #[cfg(all(feature = "app", feature = "run"))]
             Self::Request(_) => "request.invalid",
+            #[cfg(all(feature = "app", feature = "run", feature = "runtime-bundle"))]
+            Self::Embedded(_) => "embedded_app.failed",
             #[cfg(feature = "serve")]
             Self::Worker(_) => "worker.failed",
             #[cfg(feature = "serve")]

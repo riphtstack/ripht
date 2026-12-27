@@ -19,6 +19,11 @@ mod request;
 #[cfg(feature = "run")]
 pub use request::{AppCommand, AppRequestError, AppWebRequest};
 
+#[cfg(all(feature = "run", feature = "runtime-bundle"))]
+pub use crate::embedded::{EmbeddedApp, EmbeddedAppError};
+#[cfg(all(feature = "run", feature = "runtime-bundle"))]
+pub use ripht_build::ApplicationBundleError;
+
 #[cfg(all(feature = "ast", any(target_os = "linux", target_os = "macos")))]
 mod index;
 
