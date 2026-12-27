@@ -69,8 +69,9 @@ impl std::error::Error for InvalidMethod {}
 /// Common HTTP request methods supported directly by [`WebRequest`].
 ///
 /// Requests constructed through [`WebRequest::from_http_parts`],
-/// [`from_http_parts`], or [`from_http_request`] also preserve arbitrary HTTP
-/// extension methods (such as WebDAV's `PROPFIND`) as raw strings.
+/// [`from_http_parts`], or [`from_http_request`] (enabled by the `http` feature)
+/// also preserve arbitrary HTTP extension methods (such as WebDAV's `PROPFIND`)
+/// as raw strings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Method {

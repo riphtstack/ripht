@@ -19,7 +19,7 @@ flowchart LR
 ```
 
 - Owns the worker handshake, frame loop, request validation, response sink, completion reports, and `HostPort` (the request-scoped channel PHP natives use to call the host).
-- Keeps PHP application stdout (`fd 3`) and stderr (`fd 2`) isolated from the private protocol response stream (inherited stdout).
+- On Unix, keeps PHP application stdout (`fd 3`) and stderr (`fd 2`) isolated from the private protocol response stream (inherited stdout); on Windows, protocol frames travel over dedicated named pipes (`WORKER_CHANNEL_ENV`).
 - Holds no listener and no HTTP routing policy—those belong to `ripht-host`.
 
 ---

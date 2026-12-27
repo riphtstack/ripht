@@ -28,7 +28,7 @@
 //!   `/dev/null`, moves `fd 3` onto `fd 1` for PHP's `STDOUT`, and leaves
 //!   `fd 2` as PHP's `STDERR`.
 //! - **On Windows**, the host passes dedicated named-pipe client handles in
-//!   `WORKER_CHANNEL_ENV`, so protocol frames never share `stdin`, `stdout`,
+//!   [`WORKER_CHANNEL_ENV`], so protocol frames never share `stdin`, `stdout`,
 //!   or `stderr` with PHP.
 //!
 //! # Main components

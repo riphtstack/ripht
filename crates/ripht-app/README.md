@@ -14,7 +14,7 @@
 
 | Capability | Main types | What you get |
 | --- | --- | --- |
-| **Composer project layout** | `App`, `ProjectDescriptor`, `ComposerProject` | Package name, PSR-0 / PSR-4 roots, and locked extension requirements |
+| **Composer project layout** | `App`, `ProjectDescriptor`, `ComposerProject` | Package name, PSR-0 / PSR-4 roots, and declared requirements from `composer.json` |
 | **Entrypoints** | `Entrypoints`, `WebEntrypoint`, `ConsoleEntrypoint` | `public/index.php` front controller and console script paths |
 | **`ripht.toml` configuration** | `ConfigBuilder`, `RiphtConfig`, `ConfigOrigin` | Typed settings plus which layer (default, file, env, override) won |
 | **Layered environment variables** | `EnvVars`, `EnvVarsBuilder`, `Redactor` | Ordered `.env`/override layers without mutating your process environment |
