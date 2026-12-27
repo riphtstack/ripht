@@ -230,6 +230,10 @@ name = "serve_functions"
 required-features = ["serve", "native-functions"]
 
 [[example]]
+name = "compile_transform"
+required-features = ["transform"]
+
+[[example]]
 name = "stream_disconnect"
 required-features = ["serve"]
 
