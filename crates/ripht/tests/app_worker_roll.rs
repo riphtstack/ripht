@@ -6,13 +6,12 @@
 //! through `AppServer::run`, so signals can be sent to it. A worker refuses to
 //! start while the file `FAIL_WHILE_ENV` names exists.
 
-#![cfg(any(target_os = "linux", target_os = "macos"))]
-
 use std::collections::BTreeSet;
 use std::error::Error;
 use std::fs;
 use std::net::SocketAddr;
 use std::path::Path;
+#[cfg(unix)]
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -87,12 +86,17 @@ async fn verify(root: &Path) -> Outcome {
     every_worker_is_replaced_while_requests_run(root).await?;
     a_busy_worker_finishes_its_request_before_it_is_replaced(root).await?;
     a_failed_replacement_ends_the_roll_and_the_old_workers_answer(root).await?;
-    for model in [ProcessModel::Fork, ProcessModel::Exec] {
+    for model in [
+        #[cfg(unix)]
+        ProcessModel::Fork,
+        ProcessModel::Exec,
+    ] {
         cached_code_changes_only_with_a_roll(root, model).await?;
     }
     a_change_under_a_watched_path_rolls_every_worker(root).await?;
     a_pool_behind_a_caller_owned_server_rolls(root).await?;
     php_startup_files_are_read_again_and_app_ini_is_kept(root).await?;
+    #[cfg(unix)]
     sighup_rolls_a_running_server_and_sigterm_still_drains(root).await?;
     eprintln!("app_worker_roll: passed");
 
@@ -416,12 +420,15 @@ async fn a_failed_replacement_ends_the_roll_and_the_old_workers_answer(root: &Pa
 
 async fn cached_code_changes_only_with_a_roll(root: &Path, model: ProcessModel) -> Outcome {
     write_version(root, "v1")?;
+    // Two workers where they share one OPcache, so an old one is always
+    // running while its neighbor is replaced.
+    let shares_opcache = cfg!(windows) || model != ProcessModel::Exec;
     let server = App::discover(root)?
         .php_ini("opcache.enable", "1")
         .php_ini("opcache.validate_timestamps", "0")
         .php_ini("opcache.file_update_protection", "0")
         .serve("127.0.0.1:0")
-        .workers(1)
+        .workers(if shares_opcache { 2 } else { 1 })
         .process_model(model)
         .start()
         .await?;
@@ -573,8 +580,10 @@ async fn php_startup_files_are_read_again_and_app_ini_is_kept(root: &Path) -> Ou
 }
 
 /// `AppServer::run` in a child process, killed if the test ends first.
+#[cfg(unix)]
 struct RunServer(Child);
 
+#[cfg(unix)]
 impl Drop for RunServer {
     fn drop(&mut self) {
         let _ = self.0.kill();
@@ -582,6 +591,7 @@ impl Drop for RunServer {
     }
 }
 
+#[cfg(unix)]
 impl RunServer {
     fn signal(&self, signal: libc::c_int) {
         let pid = libc::pid_t::try_from(self.0.id()).expect("pid fits");
@@ -590,6 +600,7 @@ impl RunServer {
     }
 }
 
+#[cfg(unix)]
 async fn sighup_rolls_a_running_server_and_sigterm_still_drains(root: &Path) -> Outcome {
     let (held, release) = (root.join("held"), root.join("release"));
     let address = TcpListener::bind("127.0.0.1:0").await?.local_addr()?;

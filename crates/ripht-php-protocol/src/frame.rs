@@ -172,6 +172,9 @@ pub const WORKER_APPLICATION_STDOUT_FD: i32 = 3;
 /// client ends of its request pipe and its response pipe, as
 /// `<requests>,<responses>` handle values in decimal.
 pub const WORKER_CHANNEL_ENV: &str = "RIPHT_WORKER_CHANNEL";
+/// Environment variable telling a Windows worker which roll of its pool it was
+/// started in, in decimal. Unset for the workers a pool starts with.
+pub const WORKER_ROLL_ENV: &str = "RIPHT_WORKER_ROLL";
 /// Private environment switch that starts a worker process as its pool's
 /// template; carries `1`.
 pub const WORKER_TEMPLATE_ENV: &str = "RIPHT_WORKER_TEMPLATE";

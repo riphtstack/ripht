@@ -1,5 +1,12 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+- On Windows, a worker roll starts the new workers on a fresh OPcache. With
+  `opcache.validate_timestamps=0` and two or more workers, a rolled server used
+  to keep serving the code it had cached.
+
 ## [0.4.0-beta.9] - 2026-12-26
 
 ### Added

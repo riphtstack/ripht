@@ -619,7 +619,7 @@ fn configure(
     #[cfg(windows)]
     let config = config.ini_default(
         "opcache.cache_id",
-        ripht::advanced::serve::opcache_cache_id("")?,
+        ripht::advanced::serve::opcache_cache_id("", 0)?,
     );
     Ok(config.function_tracing(trace_enabled))
 }

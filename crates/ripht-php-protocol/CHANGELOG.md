@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+- `WORKER_ROLL_ENV` names the variable that tells a Windows worker which roll
+  of its pool it was started in.
+
 ## [0.4.0-beta.9] - 2026-12-26
 
 ### Added

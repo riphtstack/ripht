@@ -258,10 +258,10 @@ A roll picks up what PHP reads when it starts:
 | Picked up | Not picked up; restart the server |
 |---|---|
 | `php.ini` found through `PHPRC` and the scan directory | `App::php_ini` and the `[php.ini]` table in `ripht.toml` |
-| on macOS and Linux, a fresh OPcache, preloading included | Rust code: the server keeps running the executable it started with |
+| a fresh OPcache, preloading included | Rust code: the server keeps running the executable it started with |
 | the realpath cache, so a release symlink swapped into place is seen | |
 
-With PHP's default `opcache.validate_timestamps=1`, an edited `.php` file shows up within about 2 seconds without a roll; set it to `0` in production and roll on deploy (on Windows, restart the server). Under `ProcessModel::Fork`, the roll first starts a new process to fork from and waits until it's ready; if that fails, no worker stops and the roll returns the error.
+With PHP's default `opcache.validate_timestamps=1`, an edited `.php` file shows up within about 2 seconds without a roll; set it to `0` in production and roll on deploy. Under `ProcessModel::Fork`, the roll first starts a new process to fork from and waits until it's ready; if that fails, no worker stops and the roll returns the error.
 
 In a Tokio program, `roll_workers` on the server's control rolls and returns what happened:
 
