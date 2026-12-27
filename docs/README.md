@@ -1,6 +1,6 @@
 # Ripht guides
 
-Every guide uses the `hello` app from the [README](../README.md#ripht). Pick the page for what you're doing.
+Every guide uses the `hello` app from the [Tutorial](tutorial.md). Pick the page for what you're doing.
 
 ## Start here
 

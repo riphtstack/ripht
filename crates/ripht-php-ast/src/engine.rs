@@ -33,8 +33,8 @@ use super::{SourceError, SourceFactPolicy};
 /// snippets and standalone files on every platform, and on macOS and Linux it indexes whole PHP
 /// directories in parallel while caching immutable `ProjectIndex` snapshots.
 ///
-/// Cloning a `SourceEngine` is cheap: clones share the same project cache and bounded Rayon
-/// worker pool.
+/// Cloning a `SourceEngine` is cheap: on macOS and Linux, clones share the same project cache and
+/// bounded Rayon worker pool.
 ///
 /// # Example
 ///

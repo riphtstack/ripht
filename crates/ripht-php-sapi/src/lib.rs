@@ -176,23 +176,24 @@
 //! )?;
 //! Engine::start()?;
 //!
-//! # unsafe extern "C" fn host_request(
-//! #     execute_data: *mut std::ffi::c_void,
-//! #     return_value: *mut native::ReturnValue,
-//! # ) {
-//! # unsafe {
-//! let _ = native::invoke(execute_data, return_value, PhpValue::Null, |call| {
-//!     let session = call
-//!         .begin_trace_session()
-//!         .map_err(|_| native::NativeError::Panic)?;
-//!     // ... execute the request's PHP work ...
-//!     let trace = call
-//!         .finish_trace_session(session)
-//!         .map_err(|_| native::NativeError::Panic)?;
-//!     Ok(PhpValue::Int(trace.calls() as i64))
-//! });
-//! # }
-//! # }
+//! unsafe extern "C" fn host_request(
+//!     execute_data: *mut std::ffi::c_void,
+//!     return_value: *mut native::ReturnValue,
+//! ) {
+//!     // SAFETY: PHP supplies valid pointers for the duration of this native call.
+//!     unsafe {
+//!         let _ = native::invoke(execute_data, return_value, PhpValue::Null, |call| {
+//!             let session = call
+//!                 .begin_trace_session()
+//!                 .map_err(|_| native::NativeError::Panic)?;
+//!             // ... execute the request's PHP work ...
+//!             let trace = call
+//!                 .finish_trace_session(session)
+//!                 .map_err(|_| native::NativeError::Panic)?;
+//!             Ok(PhpValue::Int(trace.calls() as i64))
+//!         });
+//!     }
+//! }
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!

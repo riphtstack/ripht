@@ -1,6 +1,101 @@
 # Tutorial
 
-This walk starts where the README's [Get started](../README.md#get-started) ends: a `hello-host` Cargo project, the four `hello` files under `hello-host/hello/`, and `cargo run` printing `200 {"hello":"Rust"}`. Each stop below changes one thing and shows what you should see.
+This walk builds a small `hello` app under `hello-host/hello/`, runs it from Rust, tests it, serves it, and deploys it. Install Ripht first from the [Install section](../README.md#install).
+
+## 0. Create the `hello` app and `hello-host` project
+
+Save these four files under `hello-host/hello/`:
+
+`hello/composer.json`:
+
+```json
+{
+    "name": "acme/hello"
+}
+```
+
+`hello/public/index.php`:
+
+```php
+<?php
+
+declare(strict_types=1);
+
+header('Content-Type: application/json');
+
+$environment = getenv('APP_ENV');
+if ($environment !== false) {
+    header("X-App-Env: {$environment}");
+}
+
+function greet(string $name): string
+{
+    return json_encode(['hello' => $name], flags: JSON_THROW_ON_ERROR);
+}
+
+$name = $_GET['name'] ?? 'world';
+if (isset($_GET['title']) && function_exists('slugify')) {
+    $name = slugify($_GET['title']);
+}
+
+echo greet($name), "\n";
+```
+
+`hello/public/clock.php`:
+
+```php
+<?php
+
+declare(strict_types=1);
+
+header('Content-Type: text/event-stream');
+
+for ($tick = 1; $tick <= 3; $tick++) {
+    echo 'data: ', date('H:i:s'), "\n\n";
+    flush();
+    sleep(1);
+}
+```
+
+`hello/bin/console`:
+
+```php
+<?php
+
+declare(strict_types=1);
+
+$input = file_get_contents('php://input');
+if ($input === '') {
+    $input = stream_get_contents(STDIN);
+}
+if ($input === false) {
+    exit(1);
+}
+
+$greeting = 'Hello, ' . trim($input);
+echo in_array('--loud', $argv, strict: true) ? strtoupper($greeting) : $greeting, "\n";
+```
+
+Now initialize the Rust project in `hello-host/`:
+
+```sh
+cd hello-host
+cargo init --name hello-host
+cargo add ripht --features serve,native-functions
+ripht use 8.5
+```
+
+Put this in `src/main.rs` and run `cargo run` — it prints `200 {"hello":"Rust"}`:
+
+```rust,no_run
+fn main() -> ripht::Result<()> {
+    let response = ripht::App::discover("hello")?.get("/hello?name=Rust").send()?;
+    print!("{} {}", response.status(), response.text());
+    Ok(())
+}
+```
+
+Each stop below changes one thing and shows what you should see.
 
 ## 1. Test the app from Rust
 
@@ -50,7 +145,18 @@ exit status 0
 
 ## 3. Serve it
 
-Use the server from the README's [Put it online](../README.md#put-it-online) as `src/main.rs`, run `cargo run`, and from a second terminal:
+Replace `src/main.rs` with:
+
+```rust,no_run
+fn main() -> ripht::Result<()> {
+    ripht::App::discover("hello")?
+        .serve("127.0.0.1:8747")
+        .workers(4)
+        .run()
+}
+```
+
+Run `cargo run`, and from a second terminal:
 
 ```sh
 curl 'http://127.0.0.1:8747/hello?name=Rust'

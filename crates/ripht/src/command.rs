@@ -1161,8 +1161,10 @@ impl CommandStartup {
     /// Configures the `cli` SAPI, enables CLI functions, keeps PHP's built-in
     /// `display_errors` / `log_errors` defaults below `php.ini`, ignores
     /// `php.ini` in the current working directory, sets a Unix `extension_dir`
-    /// default of `lib/php/extensions` relative to the executable's parent
-    /// directory, and applies `-c` / `-n` and each `-d` entry in order.
+    /// default of `lib/php/extensions` relative to the directory above the
+    /// executable's directory (for example, `<prefix>/lib/php/extensions` for
+    /// `<prefix>/bin/ripht`), and applies `-c` / `-n` and each `-d` entry in
+    /// order.
     ///
     /// # Errors
     ///

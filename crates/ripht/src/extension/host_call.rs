@@ -1,5 +1,6 @@
 //! Async host calls: PHP requests invoking shared Rust handlers on the HTTP
-//! server's Tokio runtime.
+//! server's Tokio runtime (requires both `serve` and `native-functions` on
+//! `ripht` for PHP workers to call them).
 //!
 //! While offload jobs and duplex channels run inside each PHP worker process, a
 //! host call runs once in the central HTTP server process—where state shared
@@ -42,7 +43,8 @@ use super::error::ExtensionError;
 use super::set::{ExtensionRegistry, RegisteredExtensions};
 
 /// Registry handle for async Rust handlers that run in the HTTP server process
-/// and are called from PHP via `Ripht\Host\Native\call`.
+/// and are called from PHP via `Ripht\Host\Native\call` (requires both `serve`
+/// and `native-functions` on `ripht`).
 ///
 /// Obtained from [`ExtensionRegistry::host_calls`] by an extension that
 /// declared [`Capability::HostCall`]. See [`HostCalls`] for the server-side

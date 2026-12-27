@@ -12,7 +12,7 @@ ripht use 8.4
 
 It downloads that build from the release, checks it against `SHA256SUMS`, and writes `ripht.toml` (`[php] build = "8.4.29"`) and `.cargo/config.toml` in your project, so `cargo build` links that PHP. `ripht builds` lists what's installed. To link a PHP build you made yourself, set `RIPHT_PHP_SAPI_PREFIX` to its install prefix; it wins over `ripht use`.
 
-The release's PHP builds carry the extensions most apps use: `bcmath`, `curl`, `gd`, `intl`, `mbstring`, `pdo_mysql`, `pdo_pgsql`, `pdo_sqlite`, `redis`, `sodium`, `zip` and more; `ripht ext list` prints them all. Ripht requires non-thread-safe PHP at or above its branch's security floor: 8.4.29, 8.5.14 or 8.6.1.
+The release's PHP builds carry the extensions most apps use: `bcmath`, `curl`, `gd`, `intl`, `mbstring`, `pdo_mysql`, `pdo_pgsql`, `pdo_sqlite`, `redis`, `sodium`, `zip` (not in the Windows PHP 8.6 build) and more; `ripht ext list` prints them all. Ripht requires non-thread-safe PHP at or above its branch's security floor: 8.4.29, 8.5.14 or 8.6.1.
 
 ## Build and stage
 
@@ -34,7 +34,7 @@ Release builds of Ripht target macOS and Linux with glibc, each on arm64 and x86
 
 ## Security updates
 
-A PHP security release reaches you as a Ripht release with new PHP builds. Install that release with the installer from [Get started](../README.md#get-started), with `tag` set to its tag. Then, in your project, select the patched version by its full number (`ripht use 8.5.14`, say: a branch name keeps the build you already have), run `ripht use` with no argument to check the version it prints, rebuild, and redeploy the executable.
+A PHP security release reaches you as a Ripht release with new PHP builds. Install that release (from [Releases](https://github.com/riphtstack/ripht/releases), or with the installer from [Install](../README.md#install) using `https://github.com/riphtstack/ripht/releases/download/$tag/install.sh`). Then, in your project, select the patched version by its full number (`ripht use 8.5.14`, say: a branch name keeps the build you already have), run `ripht use` with no argument to check the version it prints, rebuild, and redeploy the executable.
 
 Some Ripht releases can't use the PHP builds an older Ripht made. `ripht builds` marks those builds, and selecting one fails with the `ripht use` command that replaces it (add `--global` for your default build). `ripht setup`, `ripht use` and `ripht add` replace an older build with the same name on their own, and move the default along with it.
 
@@ -42,9 +42,10 @@ Some Ripht releases can't use the PHP builds an older Ripht made. `ripht builds`
 
 Ripht drives [static-php-cli](https://github.com/crazywhalecc/static-php-cli) to compile PHP with the extensions you choose:
 
-1. Check out static-php-cli at the commit your Ripht release pins, with `tag` set as in [Get started](../README.md#get-started). A CLI built from `main` uses [main's pin](https://github.com/riphtstack/ripht/blob/main/crates/ripht-build/src/spc-sha) instead.
+1. Check out static-php-cli at the commit your Ripht release pins (set `tag` to that release tag from [Releases](https://github.com/riphtstack/ripht/releases), `v` included). A CLI built from `main` uses [main's pin](https://github.com/riphtstack/ripht/blob/main/crates/ripht-build/src/spc-sha) instead.
 
    ```sh
+   tag='v<release>'
    git clone https://github.com/crazywhalecc/static-php-cli && git -C static-php-cli checkout "$(curl -fsSL https://raw.githubusercontent.com/riphtstack/ripht/$tag/crates/ripht-build/src/spc-sha)" && composer --working-dir=static-php-cli install --no-dev
    ```
 2. Build from static-php-cli's `craft.yml` and select the result:
