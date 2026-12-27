@@ -36,10 +36,12 @@
 #![deny(clippy::disallowed_macros)]
 
 use std::error::Error;
+use std::ffi::OsString;
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use clap::builder::{OsStringValueParser, TypedValueParser};
 use clap::error::ErrorKind;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -186,10 +188,10 @@ struct ServeArgs {
     #[arg(value_name = "APP", default_value = ".")]
     app: PathBuf,
     /// Document root relative to the application root.
-    #[arg(long, value_name = "DIR")]
+    #[arg(long, value_name = "DIR", value_parser = OsStringValueParser::new().map(slash_separated))]
     document_root: Option<PathBuf>,
     /// Front-controller script relative to the document root.
-    #[arg(long, value_name = "FILE")]
+    #[arg(long, value_name = "FILE", value_parser = OsStringValueParser::new().map(slash_separated))]
     entry_script: Option<PathBuf>,
     /// Runtime store containing `current`.
     #[arg(long, hide_short_help = true)]
@@ -224,6 +226,14 @@ struct ServeArgs {
     /// Tracing filter directive, overriding `RUST_LOG` when provided.
     #[arg(long, value_name = "DIRECTIVE")]
     log_level: Option<String>,
+}
+
+/// A path inside the application, whose configuration takes only `/`.
+fn slash_separated(path: OsString) -> PathBuf {
+    match path.to_str() {
+        Some(path) if cfg!(windows) => path.replace('\\', "/").into(),
+        _ => path.into(),
+    }
 }
 
 /// Parses a `-d NAME[=VALUE]` flag the same way `php` does (omitting `=VALUE`
@@ -305,10 +315,10 @@ struct DoctorArgs {
     #[arg(value_name = "APP", default_value = ".")]
     app: PathBuf,
     /// Document root relative to the application root.
-    #[arg(long, value_name = "DIR")]
+    #[arg(long, value_name = "DIR", value_parser = OsStringValueParser::new().map(slash_separated))]
     document_root: Option<PathBuf>,
     /// Front-controller script relative to the document root.
-    #[arg(long, value_name = "FILE")]
+    #[arg(long, value_name = "FILE", value_parser = OsStringValueParser::new().map(slash_separated))]
     entry_script: Option<PathBuf>,
     /// Origin-form path used for the application probe.
     #[arg(long, default_value = DEFAULT_PROBE_PATH, value_name = "PATH")]

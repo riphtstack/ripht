@@ -414,7 +414,25 @@ fn an_application_on_a_network_share_is_served() {
     };
     release.setup();
 
-    Server::start_in(&release, &share, CREATE_NEW_PROCESS_GROUP);
+    Server::start_in(&release, &share, &[], CREATE_NEW_PROCESS_GROUP);
+}
+
+#[test]
+fn the_app_s_paths_take_backslashes() {
+    let release = Release::new();
+    release.setup();
+
+    Server::start_in(
+        &release,
+        &release.app(),
+        &[
+            "--document-root",
+            r".\public\",
+            "--entry-script",
+            r".\index.php",
+        ],
+        CREATE_NEW_PROCESS_GROUP,
+    );
 }
 
 #[test]
@@ -564,10 +582,10 @@ struct Server {
 
 impl Server {
     fn start(release: &Release, flags: u32) -> Self {
-        Self::start_in(release, &release.app(), flags)
+        Self::start_in(release, &release.app(), &[], flags)
     }
 
-    fn start_in(release: &Release, app: &Path, flags: u32) -> Self {
+    fn start_in(release: &Release, app: &Path, options: &[&str], flags: u32) -> Self {
         let address = TcpListener::bind("127.0.0.1:0")
             .unwrap()
             .local_addr()
@@ -578,6 +596,7 @@ impl Server {
             .current_dir(app)
             .args(["serve", "--workers", "1", "--log-format", "json", "--addr"])
             .arg(address.to_string())
+            .args(options)
             .creation_flags(flags)
             .stdin(Stdio::null())
             .stdout(Stdio::null())

@@ -4,9 +4,11 @@
 
 ### Fixed
 
-- `ripht run -d`, `ripht serve -d` and `[php.ini]` values that start with `/` or
-  another symbol can hold `~`, `(` and `&`, as `php -d` allows. PHP used to stop
-  at that character and drop every directive after it.
+- `ripht run -d` keeps a path such as `/logs/a~1` whole, as `php -d` does. PHP
+  used to cut it at the `~` and drop every directive after it.
+- On Windows, `--document-root` and `--entry-script` accept `\`, as in
+  `.\public\`, which PowerShell's tab completion writes. `ripht serve` and
+  `ripht doctor` used to refuse it.
 - On Windows, `ripht serve` runs an application on a network share
   (`\\server\share`). Every request used to fail to open its script.
 - On Windows, the Composer check runs a `composer.bat` for an application on a
