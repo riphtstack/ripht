@@ -13,9 +13,9 @@ use super::LIMITS;
 
 /// Puts the PHP application in `dir` inside the executable being built.
 ///
-/// Call it from `build.rs`, and pass [`include_app!`](crate::include_app) to
-/// `App::embedded` in the program. The build script needs `ripht` with the
-/// `build` feature alone, which links no PHP:
+/// Call it from `build.rs`, and pass `ripht::include_app!` to `App::embedded`
+/// in the program. The build script needs `ripht` with the `build` feature
+/// alone, which links no PHP:
 ///
 /// ```toml
 /// [build-dependencies]
@@ -104,8 +104,7 @@ impl EmbedApp {
         self
     }
 
-    /// Writes the application where [`include_app!`](crate::include_app) reads
-    /// it.
+    /// Writes the application where `ripht::include_app!` reads it.
     ///
     /// # Errors
     ///
