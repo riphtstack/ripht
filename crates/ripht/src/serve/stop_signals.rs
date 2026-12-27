@@ -128,9 +128,22 @@ impl StopSignals {
                 _ = self.ctrl_c.recv() => StopSignal::Interrupt,
                 _ = self.ctrl_break.recv() => StopSignal::Interrupt,
             };
-            self.closing |= signal == StopSignal::Close;
+            if signal == StopSignal::Close {
+                self.closing = true;
+                hold_console_close();
+            }
             signal
         }
+    }
+}
+
+/// Keeps the program running after its server has stopped, for the rest of the
+/// 5 seconds Windows allows. Tokio holds a console close only while something
+/// listens for it, and the close can reach this process after its workers.
+#[cfg(windows)]
+fn hold_console_close() {
+    if let Ok(listener) = tokio::signal::windows::ctrl_close() {
+        std::mem::forget(listener);
     }
 }
 
