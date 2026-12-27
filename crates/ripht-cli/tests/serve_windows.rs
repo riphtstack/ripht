@@ -14,6 +14,7 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{Read, Write};
+use std::iter;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -308,7 +309,7 @@ fn the_requirements_check_runs_composer_however_it_is_installed() {
     let app = release.app();
     fs::write(app.join("composer.json"), "{}").unwrap();
     fs::write(app.join("composer.lock"), "{}").unwrap();
-    let phar = r#"<?php echo json_encode(["phar" => __FILE__, "directory" => getcwd()]);"#;
+    let phar = r#"<?php echo json_encode(["phar" => strtolower(__FILE__), "directory" => getcwd(), "lock" => file_exists("composer.lock")]);"#;
     let directory = |name: &str, files: &[(&str, &str)]| {
         let directory = release.root.path().join(name);
         fs::create_dir(&directory).unwrap();
@@ -325,35 +326,68 @@ fn the_requirements_check_runs_composer_however_it_is_installed() {
             ("composer.phar", phar),
         ],
     );
-    let batch = directory("batch", &[("composer.bat", "@echo {\"batch\": true}\r\n")]);
+    let batch = directory(
+        "batch",
+        &[(
+            "composer.bat",
+            "@set \"argument=%~1\"\r\n@echo {\"argument\": \"%argument:\\=/%\"}\r\n",
+        )],
+    );
     let nothing = directory("nothing", &[]);
-    let check = |path: &Path, arguments: &[&str]| {
+    let check = |app: &Path, path: &Path, arguments: &[&str]| {
         let output = release
             .command(Path::new(env!("CARGO_BIN_EXE_ripht")))
             .env("PATH", path)
-            .args(["ext", "check", "--json"])
+            .args(["ext", "check", "--json", "--app"])
+            .arg(app)
             .args(arguments)
             .output()
             .unwrap();
         json_report(&output, "ext.check", true)["data"]["composer"]["details"].clone()
     };
-    let ran = |phar: &Path| {
+    let ran = |app: &Path, phar: &Path| {
         serde_json::json!({
-            "phar": dunce::canonicalize(phar).unwrap(),
-            "directory": dunce::canonicalize(&app).unwrap(),
+            "phar": phar.to_str().unwrap().to_lowercase(),
+            "directory": app,
+            "lock": true,
         })
     };
-    let installed = installer.join("composer.phar");
+    let app = dunce::canonicalize(app).unwrap();
+    let installed = dunce::canonicalize(installer.join("composer.phar")).unwrap();
 
-    assert_eq!(check(&installer, &[]), ran(&installed));
-    assert_eq!(
-        check(&nothing, &["--composer-bin", installed.to_str().unwrap()]),
-        ran(&installed)
-    );
-    assert_eq!(check(&batch, &[]), serde_json::json!({"batch": true}));
+    for app in iter::once(app.clone()).chain(on_a_share(&app)) {
+        assert_eq!(check(&app, &installer, &[]), ran(&app, &installed));
+        assert_eq!(
+            check(
+                &app,
+                &nothing,
+                &["--composer-bin", installed.to_str().unwrap()]
+            ),
+            ran(&app, &installed)
+        );
+        assert_eq!(
+            check(&app, &batch, &[]),
+            serde_json::json!({
+                "argument": format!("--working-dir={}", app.display()).replace('\\', "/"),
+            })
+        );
 
-    fs::write(app.join("composer.phar"), phar).unwrap();
-    assert_eq!(check(&nothing, &[]), ran(&app.join("composer.phar")));
+        let local = app.join("composer.phar");
+        fs::write(&local, phar).unwrap();
+        assert_eq!(check(&app, &nothing, &[]), ran(&app, &local));
+        fs::remove_file(local).unwrap();
+    }
+
+    if let Some(installed) = on_a_share(&installed) {
+        assert_eq!(
+            check(
+                &app,
+                &nothing,
+                &["--composer-bin", installed.to_str().unwrap()]
+            ),
+            ran(&app, &installed)
+        );
+    }
 }
 
 #[test]
@@ -375,14 +409,9 @@ fn a_release_s_own_launcher_installs_its_build_on_first_use() {
 #[test]
 fn an_application_on_a_network_share_is_served() {
     let release = Release::new();
-    let app = fs::canonicalize(release.app()).unwrap();
-    let app = app.to_str().unwrap().trim_start_matches(r"\\?\");
-    // `\\localhost\C$` is drive C as a share, open to administrators only.
-    let share = PathBuf::from(format!(r"\\localhost\{}", app.replacen(':', "$", 1)));
-    if !share.is_dir() {
-        eprintln!("skipped: {} needs an administrator", share.display());
+    let Some(share) = on_a_share(&release.app()) else {
         return;
-    }
+    };
     release.setup();
 
     Server::start_in(&release, &share, CREATE_NEW_PROCESS_GROUP);
@@ -504,6 +533,24 @@ fn has_console() -> bool {
     let mut processes = [0_u32; 1];
     // SAFETY: the buffer holds the one entry the call is told it may write.
     unsafe { GetConsoleProcessList(processes.as_mut_ptr(), 1) != 0 }
+}
+
+/// `path` through `\\localhost\C$`, which is drive C as a share, open to
+/// administrators only.
+#[allow(
+    clippy::disallowed_macros,
+    reason = "Test reports a scenario this account cannot run"
+)]
+fn on_a_share(path: &Path) -> Option<PathBuf> {
+    let path = dunce::canonicalize(path).unwrap();
+    let path = path.to_str().unwrap().replacen(':', "$", 1);
+    let share = PathBuf::from(format!(r"\\localhost\{path}"));
+    if share.exists() {
+        return Some(share);
+    }
+
+    eprintln!("skipped: {} needs an administrator", share.display());
+    None
 }
 
 /// `ripht serve` of the release's application, killed by its exact PID when

@@ -116,7 +116,8 @@
 //! | `runtime` | — | PHP runtime identity, extension records, and license manifests. |
 //! | `serve` | `app`, `run`, `runtime`, `process`, `runtime-bundle`, `extension` | Multi-process HTTP server (`App::serve`, `AppServer`), worker pools, static files, Tower service, and held SSE streams. |
 //! | `native-functions` | `run`, `extension`, `process` | Typed `PhpFunction` / `PhpClass` / `PhpNamespace` closures (with `app`), `PhpValue`, `PhpException`, and the `ripht_*` runtime floor. |
-//! | `build` | `runtime` | Static PHP build recipes, build locks, build store, and application bundles. macOS and Linux only. |
+//! | `transform` | `app`, `run` | Edits to PHP files as PHP compiles them (`App::transform`). |
+//! | `build` | `runtime` | An app inside your executable (`embed_app`), static PHP build recipes, build locks, build store, and application bundles. macOS and Linux only. |
 //! | `terminal` | — | Raw terminal input, key/mouse events, and automatic terminal restoration. |
 //! | `watch` | — | Filesystem observation, change batching, and hot worker reload triggers. |
 //! | `full` | All public features | Used for `docs.rs` builds. |
@@ -171,8 +172,9 @@
 //!   `php.ini`. Updating Rust code, `App::php_ini`, or `[php.ini]` in
 //!   `ripht.toml` requires restarting the server (`SIGTERM` drains in-flight
 //!   requests first).
-//! - **App source stays outside the binary**: Ship your executable alongside
-//!   the PHP app directory or an application bundle.
+//! - **No app inside the binary on Windows**: On macOS and Linux,
+//!   `ripht::build::embed_app` packs the PHP app into your executable and
+//!   `App::embedded` opens it. On Windows, ship the app directory beside it.
 //! - **In-process deadlines check on output**: A served request timeout stops
 //!   and replaces the worker mid-execution; in-process `ExecutionOptions`
 //!   deadlines are checked when PHP writes output.
@@ -257,11 +259,11 @@
 )]
 #![cfg_attr(
     feature = "build",
-    doc = "| [`build`] | `build` | Static PHP build recipes, build locks, build store management, and application bundles. |"
+    doc = "| [`build`] | `build` | Apps embedded in the executable, static PHP build recipes, build locks, build store management, and application bundles. |"
 )]
 #![cfg_attr(
     not(feature = "build"),
-    doc = "| `build` | `build` | Static PHP build recipes, build locks, build store management, and application bundles. |"
+    doc = "| `build` | `build` | Apps embedded in the executable, static PHP build recipes, build locks, build store management, and application bundles. |"
 )]
 #![cfg_attr(
     feature = "serve",
@@ -560,6 +562,7 @@ pub mod runtime {
 #[cfg(feature = "build")]
 pub mod build {
     pub use crate::embedded::{EmbedApp, EmbedAppError, embed_app};
+    pub use ripht_app::{ConfigError, DiscoveryError};
 
     #[cfg(unix)]
     pub use ripht_build::{
@@ -734,6 +737,9 @@ pub mod advanced {
             ResponseSink, SapiConfig, SapiError, SinkResult, StreamingCallback,
             StreamingResponseSink, TraceError, TracePatterns, validate_ini_directive,
         };
+
+        #[doc(hidden)]
+        pub use ripht_php_sapi::php_path;
 
         /// Native PHP function registration through the host's SAPI config.
         #[cfg(feature = "native-functions")]

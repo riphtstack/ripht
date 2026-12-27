@@ -17,6 +17,7 @@ use std::time::Duration;
 
 use command_group::AsyncCommandGroup;
 use ripht::PhpBuild;
+use ripht::advanced::execution::php_path;
 use serde::Serialize;
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -134,8 +135,7 @@ pub(crate) fn check(
     composer_bin: Option<&Path>,
     dev: bool,
 ) -> ComposerReport {
-    // PHP can't open a script by a `\\?\` path.
-    let app = dunce::simplified(app);
+    let app = &*php_path(app);
     let composer_json = app.join("composer.json");
     if !composer_json.is_file() {
         return report(
@@ -178,6 +178,12 @@ pub(crate) fn check(
             };
         }
     };
+    if cfg!(windows) {
+        // `cmd.exe` runs `composer.bat` in the Windows directory when the app is on a share.
+        invocation
+            .args
+            .push(format!("--working-dir={}", app.display()));
+    }
     invocation
         .args
         .extend(["check-platform-reqs", "--lock", "--format=json"].map(str::to_owned));
@@ -442,7 +448,7 @@ fn invocation_for_path(
     } else {
         Ok(ComposerInvocation {
             program: ComposerProgram::RuntimePhp,
-            args: vec![path.to_string_lossy().into_owned()],
+            args: vec![php_path(&path).to_string_lossy().into_owned()],
         })
     }
 }
