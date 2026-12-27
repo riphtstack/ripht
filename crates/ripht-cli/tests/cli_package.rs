@@ -627,6 +627,53 @@ fn ext_check_runs_composer_through_the_runtime_php_artifact() {
     assert!(!dev_args.contains("--no-dev"));
 }
 
+/// Composer's own `composer` is an executable PHAR that names the `php` on
+/// `PATH`. A build without `phar` can't open it, so that `php` still runs it.
+#[cfg(unix)]
+#[test]
+fn ext_check_runs_composer_from_path_on_the_selected_build() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempdir().unwrap();
+    let app = temp.path().join("app");
+    fs::create_dir(&app).unwrap();
+    fs::write(app.join("composer.json"), "{}").unwrap();
+    fs::write(app.join("composer.lock"), "{}").unwrap();
+    let selected_output = temp.path().join("selected.json");
+    fs::write(&selected_output, r#""the selected build""#).unwrap();
+    let bin = temp.path().join("bin");
+    fs::create_dir(&bin).unwrap();
+    for (name, contents) in [
+        ("composer", "#!/usr/bin/env php\n"),
+        ("php", "#!/bin/sh\necho '\"php on PATH\"'\n"),
+    ] {
+        fs::write(bin.join(name), contents).unwrap();
+        fs::set_permissions(bin.join(name), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let php_that_ran_composer = |store: &str, baseline: &[&str]| {
+        let store = temp.path().join(store);
+        install_current_generation(&store, |root| write_bundle_with_baseline(root, baseline));
+        let output = support::ripht_command(temp.path())
+            .args(["ext", "check", "--json"])
+            .arg("--runtime-store")
+            .arg(&store)
+            .arg("--app")
+            .arg(&app)
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .env("RIPHT_TEST_PHP_ARGS", temp.path().join("php-args.log"))
+            .env("RIPHT_TEST_COMPOSER_OUTPUT", &selected_output)
+            .output()
+            .unwrap();
+        json_report(&output, "ext.check", true)["data"]["composer"]["details"].clone()
+    };
+
+    assert_eq!(
+        php_that_ran_composer("with-phar", &["phar"]),
+        "the selected build"
+    );
+    assert_eq!(php_that_ran_composer("without-phar", &[]), "php on PATH");
+}
+
 #[cfg(unix)]
 #[test]
 fn ext_check_without_composer_metadata_is_not_applicable() {

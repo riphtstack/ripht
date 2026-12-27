@@ -1,5 +1,15 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+- On Windows, `ripht serve`, `ripht doctor` and `ripht ext check` find Composer
+  as its Windows installer sets it up, and run a `composer.phar` from the
+  application or `--composer-bin`.
+- The Composer check compares the application with the PHP build Ripht serves
+  when `composer` on `PATH` or `--composer-bin` is an executable PHAR. It used
+  the `php` on `PATH`. A PHP build without the `phar` extension still does.
+
 ## [0.4.0-beta.9] - 2026-12-26
 
 ### Added

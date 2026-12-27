@@ -275,6 +275,63 @@ fn doctor_runs_the_build_ripht_php_build_names() {
     assert_eq!(report["data"]["application_probe"]["status"], 200);
 }
 
+/// Composer's Windows installer puts a `composer` shell script, which Windows
+/// can't run, beside `composer.bat` and `composer.phar`.
+#[test]
+fn the_requirements_check_runs_composer_however_it_is_installed() {
+    let release = Release::new();
+    release.setup();
+    let app = release.app();
+    fs::write(app.join("composer.json"), "{}").unwrap();
+    fs::write(app.join("composer.lock"), "{}").unwrap();
+    let phar = r#"<?php echo json_encode(["phar" => __FILE__, "directory" => getcwd()]);"#;
+    let directory = |name: &str, files: &[(&str, &str)]| {
+        let directory = release.root.path().join(name);
+        fs::create_dir(&directory).unwrap();
+        for (file, contents) in files {
+            fs::write(directory.join(file), contents).unwrap();
+        }
+        directory
+    };
+    let installer = directory(
+        "installer",
+        &[
+            ("composer", "#!/bin/sh\nexit 1\n"),
+            ("composer.bat", "@exit /b 1\r\n"),
+            ("composer.phar", phar),
+        ],
+    );
+    let batch = directory("batch", &[("composer.bat", "@echo {\"batch\": true}\r\n")]);
+    let nothing = directory("nothing", &[]);
+    let check = |path: &Path, arguments: &[&str]| {
+        let output = release
+            .command(Path::new(env!("CARGO_BIN_EXE_ripht")))
+            .env("PATH", path)
+            .args(["ext", "check", "--json"])
+            .args(arguments)
+            .output()
+            .unwrap();
+        json_report(&output, "ext.check", true)["data"]["composer"]["details"].clone()
+    };
+    let ran = |phar: &Path| {
+        serde_json::json!({
+            "phar": dunce::canonicalize(phar).unwrap(),
+            "directory": dunce::canonicalize(&app).unwrap(),
+        })
+    };
+    let installed = installer.join("composer.phar");
+
+    assert_eq!(check(&installer, &[]), ran(&installed));
+    assert_eq!(
+        check(&nothing, &["--composer-bin", installed.to_str().unwrap()]),
+        ran(&installed)
+    );
+    assert_eq!(check(&batch, &[]), serde_json::json!({"batch": true}));
+
+    fs::write(app.join("composer.phar"), phar).unwrap();
+    assert_eq!(check(&nothing, &[]), ran(&app.join("composer.phar")));
+}
+
 #[test]
 fn a_release_s_own_launcher_installs_its_build_on_first_use() {
     let release = Release::new();

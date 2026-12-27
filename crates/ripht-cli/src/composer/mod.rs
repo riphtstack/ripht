@@ -1,5 +1,6 @@
 use std::env;
-use std::fs;
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -14,6 +15,18 @@ use tokio::process::Command;
 const COMPOSER_TIMEOUT: Duration = Duration::from_secs(60);
 const COMPOSER_STDOUT_LIMIT: usize = 64 * 1024;
 const COMPOSER_STDERR_LIMIT: usize = 16 * 1024;
+/// Composer's file names on `PATH`. On Windows the PHAR comes first because
+/// Ripht's PHP runs it, while `composer.bat` runs the `php` on `PATH`.
+const COMPOSER_NAMES: &[&str] = if cfg!(windows) {
+    &[
+        "composer.phar",
+        "composer.exe",
+        "composer.bat",
+        "composer.cmd",
+    ]
+} else {
+    &["composer"]
+};
 
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -111,6 +124,8 @@ pub(crate) fn check(
     composer_bin: Option<&Path>,
     dev: bool,
 ) -> ComposerReport {
+    // PHP can't open a script by a `\\?\` path.
+    let app = dunce::simplified(app);
     let composer_json = app.join("composer.json");
     if !composer_json.is_file() {
         return report(
@@ -136,7 +151,7 @@ pub(crate) fn check(
         };
     }
 
-    let mut invocation = match resolve_composer(app, composer_bin) {
+    let mut invocation = match resolve_composer(app, bundle, composer_bin) {
         Ok(invocation) => invocation,
         Err((failure_code, error)) => {
             return ComposerReport {
@@ -348,6 +363,7 @@ async fn capture_bounded<R: AsyncRead + Unpin>(
 
 fn resolve_composer(
     app: &Path,
+    bundle: &PhpBuild,
     explicit: Option<&Path>,
 ) -> Result<ComposerInvocation, (ComposerFailureCode, String)> {
     if let Some(path) = explicit {
@@ -357,7 +373,7 @@ fn resolve_composer(
                 format!("failed to resolve Composer path: {error}"),
             )
         })?;
-        return invocation_for_path(absolute_path(&cwd, path))
+        return invocation_for_path(absolute_path(&cwd, path), bundle)
             .map_err(|error| (error.code(), error.to_string()));
     }
 
@@ -372,8 +388,14 @@ fn resolve_composer(
     let path = env::var_os("PATH")
         .into_iter()
         .flat_map(|paths| env::split_paths(&paths).collect::<Vec<_>>())
-        .map(|directory| directory.join("composer"))
-        .find(|path| is_executable_file(path))
+        .flat_map(|directory| COMPOSER_NAMES.iter().map(move |name| directory.join(name)))
+        .find(|path| {
+            if cfg!(windows) {
+                path.is_file()
+            } else {
+                is_executable_file(path)
+            }
+        })
         .ok_or_else(|| {
             (
                 ComposerFailureCode::NotFound,
@@ -381,23 +403,28 @@ fn resolve_composer(
                     .to_string(),
             )
         })?;
-    invocation_for_path(path).map_err(|error| (error.code(), error.to_string()))
+    invocation_for_path(path, bundle).map_err(|error| (error.code(), error.to_string()))
 }
 
-fn invocation_for_path(path: PathBuf) -> Result<ComposerInvocation, ComposerResolutionFailure> {
+fn invocation_for_path(
+    path: PathBuf,
+    bundle: &PhpBuild,
+) -> Result<ComposerInvocation, ComposerResolutionFailure> {
     if !path.is_file() {
         return Err(ComposerResolutionFailure::PathInvalid(format!(
             "Composer executable is not a file: {}",
             path.display()
         )));
     }
-    let path = fs::canonicalize(&path).map_err(|error| {
+    let path = dunce::canonicalize(&path).map_err(|error| {
         ComposerResolutionFailure::PathInvalid(format!(
             "failed to resolve Composer executable {}: {error}",
             path.display()
         ))
     })?;
-    if is_executable_file(&path) {
+    // The check compares the app with the PHP running Composer.
+    let selected_php_runs_it = is_php_script(&path) && has_phar(bundle);
+    if is_executable_file(&path) && !selected_php_runs_it {
         Ok(ComposerInvocation {
             program: ComposerProgram::Executable(path),
             args: Vec::new(),
@@ -448,14 +475,41 @@ fn is_executable_file(path: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::metadata(path)
+        path.metadata()
             .map(|metadata| metadata.permissions().mode() & 0o111 != 0)
             .unwrap_or(false)
     }
     #[cfg(not(unix))]
     {
-        true
+        path.extension().is_some_and(|extension| {
+            ["exe", "bat", "cmd"]
+                .iter()
+                .any(|program| extension.eq_ignore_ascii_case(program))
+        })
     }
+}
+
+/// Whether the file's first line names a `php` to run it.
+fn is_php_script(path: &Path) -> bool {
+    let mut line = Vec::new();
+    let read = File::open(path)
+        .and_then(|file| BufReader::new(file.take(256)).read_until(b'\n', &mut line));
+
+    read.is_ok()
+        && line.strip_prefix(b"#!").is_some_and(|interpreter| {
+            String::from_utf8_lossy(interpreter)
+                .split_whitespace()
+                .filter_map(|word| word.rsplit('/').next())
+                .any(|program| program.starts_with("php"))
+        })
+}
+
+fn has_phar(bundle: &PhpBuild) -> bool {
+    bundle
+        .metadata()
+        .extensions()
+        .iter()
+        .any(|extension| extension.name().as_str() == "phar")
 }
 
 fn absolute_path(cwd: &Path, path: &Path) -> PathBuf {
