@@ -340,9 +340,11 @@ impl App {
     ///
     /// Call it once per transform. They run in that order, each on the source
     /// the one before it left. They apply from the moment PHP starts, to
-    /// `send()`, `output()` and every served worker, and a process keeps the
-    /// first set it starts PHP with: a request of an app with other transforms
-    /// fails with [`TransformError::DifferentTransforms`].
+    /// `send()`, `output()`, every served worker and its PHP children, and a
+    /// process keeps the first set it starts PHP with: a request of an app with
+    /// other transforms fails with [`TransformError::DifferentTransforms`], and
+    /// one after anything else started PHP with
+    /// [`TransformError::PhpAlreadyStarted`].
     ///
     /// Workers run them from this program, not from a runtime bundle or an
     /// application plan, which refuse the app with
