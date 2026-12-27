@@ -4,7 +4,8 @@
  * private resource destructor that restores invocation-owned stdio before
  * resource shutdown, the internal classes the host configured, the host's
  * startup hook, the reserved function slot owned natives read their closures
- * from, and, before PHP 8.5, the SAPI name OPcache's startup reads.
+ * from, the compile transforms' part of the system id, and, before PHP 8.5, the
+ * SAPI name OPcache's startup reads.
  * `zend_observer_fcall_register()` may only be called from a module MINIT,
  * resource types belong to a module number, and internal classes are
  * registered only while modules start. In php-src
@@ -42,6 +43,7 @@ void ripht_cli_register_request_constants(void);
 void ripht_sapi_publish_php_binary(void);
 void ripht_install_fatal_response_status(void);
 void ripht_restore_fatal_response_status(void);
+void ripht_compile_transform_minit(void);
 
 /* Classes the host configured before startup (`native::configure_classes`
  * and owned classes). Internal classes may only be registered while modules
@@ -398,6 +400,7 @@ static PHP_MINIT_FUNCTION(ripht) {
      * `php_module_startup`; declining is silent here and reported to Rust
      * afterwards. */
     ripht_tracer_minit();
+    ripht_compile_transform_minit();
     /* A refused class is recorded, not returned as FAILURE: that would end the
      * process (see below), and a name collision is the host's error to report. */
     ripht_register_pending_classes();

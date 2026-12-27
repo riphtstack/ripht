@@ -28,6 +28,7 @@ use tracing::{error, info, trace};
 mod callbacks;
 #[cfg(test)]
 pub(crate) use callbacks::tests as callback_tests;
+mod compile_transform;
 pub mod config;
 mod executor;
 pub(crate) mod ffi;
@@ -38,6 +39,7 @@ pub(crate) mod response;
 pub(crate) mod server_context;
 pub(crate) mod server_vars;
 
+pub use compile_transform::{CompileTransform, Compiled};
 pub use config::{IniDirectiveError, SapiConfig, validate_ini_directive};
 pub use executor::{ExecutionError, Executor};
 pub use process_title::capture_process_title;

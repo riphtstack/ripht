@@ -14,6 +14,7 @@ use std::num::NonZeroU32;
 use thiserror::Error;
 
 use super::SapiError;
+use super::compile_transform::{CompileTransform, CompileTransforms};
 use super::ffi::{self, zend_function_entry};
 use super::native::Function as NativeFunction;
 use super::native::Handler as NativeHandler;
@@ -240,6 +241,7 @@ pub struct SapiConfig {
     /// Compile every script with extended statement information, which
     /// debuggers and profilers read, as `php -e` does. Default: `false`.
     pub extended_info: bool,
+    compile_transforms: CompileTransforms,
     native_functions: Vec<zend_function_entry>,
     owned_functions: Vec<OwnedFunction>,
     owned_classes: Vec<OwnedClass>,
@@ -272,6 +274,7 @@ impl Default for SapiConfig {
             session_upload_progress: false,
             cli_functions: false,
             extended_info: false,
+            compile_transforms: CompileTransforms::default(),
             native_functions: Vec::new(),
             owned_functions: Vec::new(),
             owned_classes: Vec::new(),
@@ -438,6 +441,21 @@ impl SapiConfig {
     #[must_use]
     pub fn extended_info(mut self, enabled: bool) -> Self {
         self.extended_info = enabled;
+        self
+    }
+
+    /// Runs `transform` on every PHP file before PHP compiles it.
+    ///
+    /// Call it once per transform. They run in that order, each on the source
+    /// the one before it returned. Without one, PHP's own compiler reads each
+    /// file directly.
+    #[must_use]
+    pub fn compile_transform(
+        mut self,
+        transform: impl CompileTransform + 'static,
+    ) -> Self {
+        self.compile_transforms
+            .push(transform);
         self
     }
 
@@ -673,6 +691,10 @@ impl SapiConfig {
             session_upload_progress: self.session_upload_progress,
             cli_functions: self.cli_functions,
             extended_info: self.extended_info,
+            compile_transform_identity: self
+                .compile_transforms
+                .identity(),
+            compile_transforms: self.compile_transforms,
             ignore_php_ini: self.ignore_php_ini,
             ignore_cwd_ini: self.ignore_cwd_ini,
             phpinfo_as_text: self.phpinfo_as_text,
@@ -762,6 +784,8 @@ pub(crate) struct ResolvedConfig {
     pub session_upload_progress: bool,
     pub cli_functions: bool,
     pub extended_info: bool,
+    pub compile_transforms: CompileTransforms,
+    pub compile_transform_identity: Option<String>,
     pub ignore_php_ini: bool,
     pub ignore_cwd_ini: bool,
     pub phpinfo_as_text: bool,

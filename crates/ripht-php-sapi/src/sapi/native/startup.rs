@@ -23,7 +23,8 @@ static STARTUP_HOOK: OnceLock<extern "C" fn()> = OnceLock::new();
 /// compiler globals and the function and class tables are live, no request
 /// exists, and nothing has executed PHP yet. It is the place to swap an engine
 /// function pointer such as `zend_compile_file`, keeping the previous value to
-/// call through.
+/// call through. To rewrite or reject PHP source, register a
+/// [`CompileTransform`](crate::CompileTransform) instead.
 ///
 /// Two engine facts bound what a hook installed here can do:
 ///

@@ -100,10 +100,11 @@ const REQUIRE_BINDGEN_ENV: &str = "RIPHT_REQUIRE_BINDGEN";
 /// error a hundred lines later. Tracked files also give per-file rebuild
 /// granularity — touching one shim function does not rerun the link plan's
 /// archive hashing — and let clang tooling see the sources.
-const SHIM_SOURCES: [&str; 6] = [
+const SHIM_SOURCES: [&str; 7] = [
     "csrc/ripht_sapi_shim.c",
     "csrc/ripht_bailout.c",
     "csrc/ripht_cli.c",
+    "csrc/ripht_compile_transform.c",
     "csrc/ripht_module.c",
     "csrc/ripht_throw.c",
     "csrc/ripht_tracer.c",

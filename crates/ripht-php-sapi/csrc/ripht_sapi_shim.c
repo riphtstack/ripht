@@ -608,6 +608,8 @@ void ripht_sapi_error_shim(int type, const char *format, ...) {
  * `ripht_sapi_ini_default`. */
 void ripht_sapi_apply_ini_defaults(HashTable *configuration_hash);
 
+void ripht_compile_transform_install(void);
+
 void ripht_sapi_ini_default(
     HashTable *configuration_hash,
     const char *key,
@@ -649,6 +651,10 @@ void ripht_sapi_ini_defaults(HashTable *configuration_hash) {
     );
 
     ripht_sapi_apply_ini_defaults(configuration_hash);
+
+    /* `php_module_startup` runs this callback, `php_init_config`'s, after
+     * `zend_startup` set `zend_compile_file` and before any module's MINIT. */
+    ripht_compile_transform_install();
 }
 
 /* The executable location as given, for `ripht_sapi_publish_php_binary`; a

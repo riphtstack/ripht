@@ -217,9 +217,9 @@ pub use adapters::{
 };
 
 pub use sapi::{
-    BufferedResponseSink, Engine, ExecutionError, Executor, IniDirectiveError,
-    SapiConfig, SapiError, StreamingResponseSink, capture_process_title,
-    native, validate_ini_directive,
+    BufferedResponseSink, CompileTransform, Compiled, Engine, ExecutionError,
+    Executor, IniDirectiveError, SapiConfig, SapiError, StreamingResponseSink,
+    capture_process_title, native, validate_ini_directive,
 };
 
 pub use execution::{

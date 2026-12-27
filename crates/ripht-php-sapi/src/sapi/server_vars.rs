@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::ffi::CString;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -21,6 +22,23 @@ pub(crate) fn path_bytes(path: &Path) -> Vec<u8> {
         path.to_string_lossy()
             .into_owned()
             .into_bytes()
+    }
+}
+
+/// The path a file name from PHP spells; the inverse of [`path_bytes`].
+pub(crate) fn path_from_bytes(bytes: &[u8]) -> Cow<'_, Path> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+
+        Cow::Borrowed(Path::new(std::ffi::OsStr::from_bytes(bytes)))
+    }
+    #[cfg(not(unix))]
+    {
+        match String::from_utf8_lossy(bytes) {
+            Cow::Borrowed(path) => Cow::Borrowed(Path::new(path)),
+            Cow::Owned(path) => Cow::Owned(path.into()),
+        }
     }
 }
 
