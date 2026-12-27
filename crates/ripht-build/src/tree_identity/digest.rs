@@ -1,5 +1,6 @@
-//! Streaming canonical tree digest. The byte layout is specified in the
-//! parent module documentation.
+//! Streaming SHA-256 hasher for the `ripht.tree.v1` canonical directory digest.
+//!
+//! See the parent module docs for the exact field encoding.
 
 use sha2::{Digest, Sha256};
 

@@ -1,8 +1,9 @@
-//! The request-scoped port a native function uses to ask the host for something.
+//! Request-scoped channel that lets Rust native functions call back to the
+//! host while PHP is running.
 //!
-//! [`HostPort`] is the public surface; the guarantees and limits are on its
-//! documentation. The rest is the transport it writes through
-//! ([`HostRequestWriter`]) and the constants and outcomes that bound a call.
+//! [`HostPort`] is the public API used inside native functions. It writes
+//! frames through [`HostRequestWriter`] and returns bounded [`HostCallOutcome`]
+//! values.
 
 use std::fmt;
 use std::sync::Arc;
@@ -17,23 +18,21 @@ use ripht_php_sapi::ExecutionControl;
 use crate::host_mailbox::{Answer, Mailbox};
 use crate::worker_response::WorkerResponseError;
 
-/// Timeout a native uses for a host request when the caller names none.
+/// Default wait timeout for a host call when the caller does not specify one.
 ///
-/// Longer than the host's own bound for answering a request (one second), so a
-/// host that is merely slow answers with its own deferral instead of the
-/// worker giving up first.
+/// Set higher than the host's own 1-second answer bound so a slow host replies
+/// with a deferral before the worker times out.
 pub const DEFAULT_HOST_CALL_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Longest wait [`HostPort::request`] honors; a longer `timeout` is clamped to
-/// this.
+/// Maximum wait duration honored by [`HostPort::request`] and
+/// [`HostPort::call`]; longer timeouts are clamped to this value.
 pub const MAX_HOST_CALL_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// How one [`HostPort::request`] ended; `R` is the answer the host sent.
+/// Result of a single [`HostPort::request`] call, where `R` is the host's
+/// reply type.
 ///
-/// The set is exhaustive on purpose: a caller that maps outcomes to what PHP
-/// sees should fail to compile when an outcome is added, not fall into a
-/// catch-all arm. The crate is a private workspace dependency, so nothing
-/// downstream needs the room `#[non_exhaustive]` would leave.
+/// Intentionally exhaustive so callers translating outcomes for PHP must handle
+/// every variant explicitly.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HostCallOutcome<R = HostDecision> {
     /// The host answered.
@@ -64,7 +63,7 @@ pub enum HostCallOutcome<R = HostDecision> {
 }
 
 impl<R> HostCallOutcome<R> {
-    /// Returns the stable name a native reports to PHP.
+    /// Returns the short snake_case code reported to PHP for this outcome.
     #[must_use]
     pub const fn code(&self) -> &'static str {
         match self {
@@ -111,10 +110,11 @@ pub(crate) trait HostFrameWriter: Send + Sync {
     ) -> Result<HostFrameWrite, WorkerResponseError>;
 }
 
-/// The response transport a request's host requests are written to.
+/// Handle to the current request's response pipe used by [`HostPort`] to write
+/// host-bound frames without interleaving them with PHP response frames.
 ///
-/// Taken from the request's [`WorkerResponseSession`](crate::WorkerResponseSession)
-/// so both write through the same lock.
+/// Obtained from [`WorkerResponseSession::host_request_writer`](crate::WorkerResponseSession::host_request_writer)
+/// so both sides share the same writer lock.
 #[derive(Clone)]
 pub struct HostRequestWriter {
     transport: Arc<dyn HostFrameWriter>,
@@ -142,56 +142,45 @@ struct PortInner {
     writer: HostRequestWriter,
 }
 
-/// A request's channel to the host, held by the natives that run inside it.
+/// Request-scoped channel that lets a Rust native function call back to the
+/// host while PHP is running.
 ///
-/// A native runs on the engine thread, in the middle of a request, and may need
-/// an answer the worker cannot give itself: the host's status, a graceful
-/// shutdown, a recycled worker. [`request`](Self::request) writes one
-/// [`WorkerResponseFrame::HostRequest`](crate::WorkerResponseFrame::HostRequest)
-/// to the response transport, blocks the calling thread until the host's
-/// [`WorkerInputFrame::HostReply`](crate::WorkerInputFrame::HostReply) arrives,
-/// and reports how the wait ended as a [`HostCallOutcome`].
+/// Native functions run synchronously on the PHP execution thread. When a
+/// native needs something only the host can provide—such as server status, a
+/// graceful shutdown, worker recycling, or a named host callback—it calls
+/// [`request`](Self::request) or [`call`](Self::call). The port writes one
+/// frame to the response pipe, sleeps on a condition variable until the host's
+/// reply arrives, and returns the result.
 ///
-/// Attached to the request through `ExecutionOptions::request_state` and
-/// read back by a native with `Call::request_state::<HostPort>()`. It is cheap
-/// to clone and belongs to one request: once the request completes, every clone
-/// reports [`HostCallOutcome::Unavailable`].
+/// Attached to each request through `ExecutionOptions::request_state` and read
+/// inside native functions with `Call::request_state::<HostPort>()`. Clones are
+/// cheap and bound to that single request: once the request completes, every
+/// clone returns [`HostCallOutcome::Unavailable`].
 ///
-/// # What the port guarantees
+/// # Guarantees
 ///
-/// - **The wait is bounded.** Every call carries a timeout, clamped to
-///   [`MAX_HOST_CALL_TIMEOUT`], and every wait also ends at the request's own
-///   deadline, on a client close, on a host abort, and when the host's stream
-///   ends. There is no unbounded path.
-/// - **A control signal wakes the wait.** The input reader notifies the wait
-///   after it applies each control frame, so a blocked native learns of an
-///   abort or a deadline in the time it takes a thread to wake, not on a poll
-///   interval.
-/// - **One call at a time.** A native runs on the engine thread, so a second
-///   concurrent call is refused with [`HostCallOutcome::Busy`], never queued.
-/// - **The request frame is written whole.** It is encoded into one buffer and
-///   written with one `write_all` while holding the lock the response frames
-///   use, so it falls between two response frames and never inside one, and it
-///   is written before the request's `RequestDone`, never after.
-/// - **A reply is never mistaken for another call's.** Each call carries an id,
-///   counting up from 1 within the request, and a reply for any other id,
-///   request, or worker generation is dropped.
+/// - **Bounded wait:** every call is bounded by its `timeout` (clamped to
+///   [`MAX_HOST_CALL_TIMEOUT`]) as well as the request's deadline, client
+///   disconnect, host abort, or closed pipe.
+/// - **Immediate wake-up on control signals:** the background reader wakes a
+///   blocked call right after applying a cancel, client-close, or deadline
+///   control frame—no polling loop.
+/// - **One call at a time:** a second concurrent call on the same request is
+///   rejected immediately with [`HostCallOutcome::Busy`].
+/// - **Atomic frame writes:** each frame is encoded into one buffer and written
+///   under the response session's lock, so it never splits a PHP response frame
+///   and never arrives after `RequestDone`.
+/// - **Matched replies:** each call gets a monotonic id starting at `1`; late
+///   replies for other call ids, requests, or worker generations are dropped.
 ///
-/// # What the port does not do
+/// # Limits
 ///
-/// It does not clamp the call to PHP's `max_execution_time`. PHP keeps counting
-/// while a native waits, and a worker whose native waits past
-/// `max_execution_time` plus the hard timeout is terminated by the engine with
-/// status 124. A caller therefore passes a `timeout` already reduced by the
-/// remaining execution time, which `Call::execution_time_remaining` in
-/// `ripht_php_sapi::native` reports. The port honors the `timeout` it is given.
-///
-/// It does not retry, and it cannot tell whether the host acted on a request
-/// whose wait ended without a reply: a timed-out `Drain` may still have been
-/// taken.
-///
-/// [`call`](Self::call) runs a named host handler the same way, under the same
-/// guarantees, and shares the request's one outstanding call and its call ids.
+/// - **Does not clamp to PHP's `max_execution_time`:** PHP's execution timer
+///   keeps ticking while a native waits, and exceeding `max_execution_time`
+///   plus the hard timeout exits the worker with status `124`. Pass a `timeout`
+///   bounded by `Call::execution_time_remaining()` from `ripht_php_sapi::native`.
+/// - **No automatic retries:** if a call times out, the host may still have
+///   processed the action (for example, a `Drain` request).
 #[derive(Clone)]
 pub struct HostPort {
     inner: Arc<PortInner>,
@@ -216,31 +205,27 @@ impl HostPort {
         }
     }
 
-    /// Asks the host to act and blocks until the call is over.
+    /// Sends a control request to the host and blocks until it finishes.
     ///
-    /// `timeout` is honored exactly, from the moment of the call, up to
-    /// [`MAX_HOST_CALL_TIMEOUT`]. A call that is already over when made (a
-    /// zero timeout, a control signal that arrived earlier, a closed stream)
-    /// writes nothing and reports why at once.
+    /// Waits at most `timeout` (clamped to [`MAX_HOST_CALL_TIMEOUT`]). If the
+    /// call is already settled before writing (for example a zero timeout, a
+    /// closed pipe, or an earlier abort), nothing is written to the host.
     ///
-    /// The wait ends with the first of these, highest precedence first: a
-    /// reply that has arrived ([`HostCallOutcome::Reply`]); the request having
-    /// ended ([`HostCallOutcome::Unavailable`]); the host's stream having
-    /// closed ([`HostCallOutcome::Shutdown`]); the request deadline
-    /// ([`HostCallOutcome::DeadlineExceeded`]); a client close
-    /// ([`HostCallOutcome::ClientClosed`]); a host abort
-    /// ([`HostCallOutcome::HostAbort`]); the timeout
-    /// ([`HostCallOutcome::TimedOut`]).
+    /// When multiple conditions hold at once, precedence is:
+    /// 1. [`HostCallOutcome::Reply`]
+    /// 2. [`HostCallOutcome::Unavailable`] (request ended)
+    /// 3. [`HostCallOutcome::Shutdown`] (host pipe closed)
+    /// 4. [`HostCallOutcome::DeadlineExceeded`]
+    /// 5. [`HostCallOutcome::ClientClosed`]
+    /// 6. [`HostCallOutcome::HostAbort`]
+    /// 7. [`HostCallOutcome::TimedOut`]
     ///
-    /// A call made while another is waiting returns [`HostCallOutcome::Busy`]
-    /// without writing anything, and a call whose frame cannot be written
-    /// returns [`HostCallOutcome::WriteFailed`] and poisons the response
-    /// session.
+    /// Returns [`HostCallOutcome::Busy`] if another call on this request is
+    /// still waiting, or [`HostCallOutcome::WriteFailed`] if writing the frame
+    /// fails (which also poisons the response session).
     ///
-    /// The calling thread holds the engine while it waits. A native that waits
-    /// must bound its wait by `Call::execution_time_remaining` in
-    /// `ripht_php_sapi::native`: PHP calls `_exit(124)` at `max_execution_time`
-    /// plus `hard_timeout`, and the port does not clamp. See [`HostPort`].
+    /// Bound `timeout` with `Call::execution_time_remaining()` so waiting does
+    /// not overrun PHP's `max_execution_time`.
     pub fn request(&self, kind: HostRequestKind, timeout: Duration) -> HostCallOutcome {
         let inner = &*self.inner;
 
@@ -254,23 +239,20 @@ impl HostPort {
         })
     }
 
-    /// Runs the host handler registered under `name` on `payload` and blocks
-    /// until the call is over.
+    /// Invokes a named handler registered on the host with `payload` and blocks
+    /// until the host replies or the wait ends.
     ///
-    /// The wait ends as a [`request`](Self::request) does, and `timeout` rides
-    /// the frame so the host stops the handler when the worker stops waiting.
-    /// A call that ends without the host's answer is a
-    /// [`HostCallResult::Failed`] naming why: `timeout`, `host_abort`,
-    /// `client_closed`, `deadline_exceeded`, `busy`, or `shutting_down` (the
-    /// host's stream ended, the frame could not be written, or the request has
-    /// ended). A payload longer than
-    /// [`HOST_CALL_PAYLOAD_LIMIT`](crate::HOST_CALL_PAYLOAD_LIMIT) fails
-    /// `payload_too_large` without writing anything, and so does a reply whose
-    /// payload is.
+    /// Shares the same per-request call slot, call ids, and wait guarantees as
+    /// [`request`](Self::request). The clamped `timeout` is sent in the frame
+    /// so the host cancels its handler if the worker stops waiting.
     ///
-    /// The port does not check `name`; the host answers a name it has no
-    /// handler for with `unknown_call`. It does not clamp to
-    /// `max_execution_time` either, as [`request`](Self::request) does not.
+    /// Payloads larger than [`HOST_CALL_PAYLOAD_LIMIT`](crate::HOST_CALL_PAYLOAD_LIMIT)
+    /// fail locally with `payload_too_large` without writing to the host; an
+    /// oversized reply fails the same way. Unknown handler names are answered
+    /// by the host with `unknown_call`.
+    ///
+    /// Like [`request`](Self::request), this does not clamp `timeout` to PHP's
+    /// `max_execution_time`.
     pub fn call(&self, name: &str, payload: &[u8], timeout: Duration) -> HostCallResult {
         if validate_host_call_payload(payload).is_err() {
             return payload_too_large("the call", payload.len());

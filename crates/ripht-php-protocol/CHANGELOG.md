@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.4.0-beta.10] - 2026-12-26
+
+### Added
+- `WORKER_ROLL_ENV` names the variable that tells a Windows worker which roll
+  of its pool it was started in.
+- `console_closing_event` names the event a Windows worker sets when the
+  console it shares with its host starts closing.
+
 ## [0.4.0-beta.9] - 2026-12-26
 
 ### Added

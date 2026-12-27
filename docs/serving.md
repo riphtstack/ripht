@@ -29,7 +29,7 @@ fn main() -> ripht::Result<()> {
 | `.trace_sample(s)` | every request | Which requests traced workers record (same section) |
 | `.write_timeout(d)` | off | A connection whose writes stay stuck for `d`, none completing, is closed. Any write that completes starts the clock over, and an idle connection is never touched. `write_timeout = "30s"` under `[serve]` in `ripht.toml` sets it too (`ms`, `s`, `m` or `h`); the method wins |
 
-A worker that crashes, from a segfault in PHP or a C extension, is replaced while the others keep serving. Ctrl-C or `SIGTERM` starts a graceful drain: the server stops taking requests, gives the ones in flight 5 seconds to finish, then stops the workers still busy, and exits within 10 seconds. A second signal stops at once. On Windows, Ctrl-C and Ctrl-Break drain the same way, and closing the console window stops the server at once: requests in flight end with a 502.
+A worker that crashes, from a segfault in PHP or a C extension, is replaced while the others keep serving. Ctrl-C or `SIGTERM` starts a graceful drain: the server stops taking requests, gives the ones in flight 5 seconds to finish, then stops the workers still busy, and exits within 10 seconds. A second signal stops at once. On Windows, Ctrl-C and Ctrl-Break drain the same way, and closing the console window gives them 3 seconds, since Windows ends the process after 5.
 
 A served response is buffered and sent when PHP finishes, except for the streams below. `fastcgi_finish_request()` sends it early while PHP keeps running in that worker, as under FPM.
 
@@ -258,10 +258,10 @@ A roll picks up what PHP reads when it starts:
 | Picked up | Not picked up; restart the server |
 |---|---|
 | `php.ini` found through `PHPRC` and the scan directory | `App::php_ini` and the `[php.ini]` table in `ripht.toml` |
-| on macOS and Linux, a fresh OPcache, preloading included | Rust code: the server keeps running the executable it started with |
+| a fresh OPcache, preloading included | Rust code: the server keeps running the executable it started with |
 | the realpath cache, so a release symlink swapped into place is seen | |
 
-With PHP's default `opcache.validate_timestamps=1`, an edited `.php` file shows up within about 2 seconds without a roll; set it to `0` in production and roll on deploy (on Windows, restart the server). Under `ProcessModel::Fork`, the roll first starts a new process to fork from and waits until it's ready; if that fails, no worker stops and the roll returns the error.
+With PHP's default `opcache.validate_timestamps=1`, an edited `.php` file shows up within about 2 seconds without a roll; set it to `0` in production and roll on deploy. Under `ProcessModel::Fork`, the roll first starts a new process to fork from and waits until it's ready; if that fails, no worker stops and the roll returns the error.
 
 In a Tokio program, `roll_workers` on the server's control rolls and returns what happened:
 

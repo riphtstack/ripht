@@ -1,59 +1,83 @@
-//! Validated serving and worker-pool policy.
+//! Configuration for request routing and the PHP worker pool.
 //!
-//! [`ResolverConfig`] describes static/PHP request-resolution policy consumed
-//! by `ServeResolver`. [`PoolConfig`], built through [`PoolConfigBuilder`],
-//! is the validated fixed-worker-pool policy consumed by `WorkerPool`.
+//! - [`ResolverConfig`] controls how incoming URLs map to static files under
+//!   `public/` versus PHP scripts, including precompressed `.br`/`.gz`/`.zst`
+//!   assets, hidden files, symlinks, byte ranges, and conditional requests.
+//! - [`PoolConfig`] (built via [`PoolConfigBuilder`]) controls the fixed pool
+//!   of PHP worker processes: how many workers run, how many requests queue
+//!   before answering `503`, how many requests each worker serves before
+//!   recycling, timeouts, memory limits, restart rules, and whether workers
+//!   start by forking or spawning fresh processes.
 
 use std::num::{NonZeroU32, NonZeroU64};
 use std::path::PathBuf;
 use std::time::Duration;
 
-/// Policy used to resolve an HTTP request to a static file or PHP script.
+/// Rules for mapping an HTTP request to a static file or a PHP script.
 ///
-/// [`Default`] produces the conventional front-controller layout:
+/// Consumed by [`ServeResolver::new`](crate::ServeResolver::new).
+/// [`Default::default`] gives the standard front-controller layout used by
+/// modern PHP applications: static files under `public/` are served directly
+/// for `GET` and `HEAD`, `.php` files under `public/` run as PHP, hidden path
+/// segments like `/.env` are refused, symlinks cannot escape `public/`, and
+/// any unmatched path falls back to `public/index.php`.
 ///
 /// | Field | Default |
 /// |---|---|
 /// | `public_root` | `public` |
 /// | `entry` | `public/index.php` |
 /// | `mode` | [`ServeMode::FrontController`] |
-/// | `index` | `index.php`, `index.html` |
-/// | `try_files` | `{path}`, `{path}/`, `{entry}` |
+/// | `index` | `["index.php", "index.html"]` |
+/// | `try_files` | `["{path}", "{path}/", "{entry}"]` |
 /// | `hidden_files` | [`HiddenFiles::Deny`] |
 /// | `symlinks` | [`SymlinkPolicy::DenyEscape`] |
 /// | `precompressed` | [`Br`](PrecompressedEncoding::Br), [`Gz`](PrecompressedEncoding::Gz), [`Zst`](PrecompressedEncoding::Zst) |
 /// | `range` | `true` |
 /// | `conditional` | `true` |
+///
+/// # Examples
+///
+/// ```
+/// use std::path::PathBuf;
+/// use ripht_host::{HiddenFiles, ResolverConfig, ServeMode};
+///
+/// let mut config = ResolverConfig::default();
+/// config.public_root = PathBuf::from("web");
+/// config.entry = PathBuf::from("web/index.php");
+/// config.mode = ServeMode::FrontController;
+/// config.hidden_files = HiddenFiles::Deny;
+/// ```
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResolverConfig {
-    /// Public directory relative to the project root.
+    /// Public web root directory, relative to the project root (default: `"public"`).
     pub public_root: PathBuf,
-    /// Front-controller script relative to the project root.
+    /// Front-controller PHP script, relative to the project root (default: `"public/index.php"`).
     pub entry: PathBuf,
-    /// PHP script resolution mode.
+    /// How request paths map to PHP scripts and static files.
     pub mode: ServeMode,
-    /// Directory index candidates in preference order.
+    /// Directory index filenames tried in order when a request targets a directory.
     pub index: Vec<String>,
-    /// Request-path candidates in preference order.
+    /// Ordered lookup templates (`"{path}"`, `"{path}/"`, `"{entry}"`, or `"/index.php"`),
+    /// equivalent to nginx's `try_files`.
     pub try_files: Vec<String>,
-    /// Hidden-file access policy.
+    /// Whether URL segments starting with `.` (such as `/.env`) are refused or allowed.
     pub hidden_files: HiddenFiles,
-    /// Symbolic-link access policy.
+    /// Whether symbolic links inside `public_root` are followed.
     pub symlinks: SymlinkPolicy,
-    /// Precompressed representations in server preference order.
+    /// Precompressed sibling files (`.br`, `.gz`, `.zst`) checked in server preference order
+    /// when the client sends `Accept-Encoding`.
     pub precompressed: Vec<PrecompressedEncoding>,
-    /// Whether byte-range requests are enabled.
+    /// Whether single byte-range (`Range` / `206 Partial Content`) static responses are enabled.
     pub range: bool,
-    /// Whether conditional requests are enabled.
+    /// Whether `ETag` / `Last-Modified` conditional requests (`304 Not Modified`, `412`) are enabled.
     pub conditional: bool,
-    /// php's development-server router, run first for every request in
-    /// [`ServeMode::DevelopmentServer`]: relative to the project root or
-    /// absolute, and free to lie outside the public root.
+    /// Optional router script run first for every request in [`ServeMode::DevelopmentServer`],
+    /// matching `php -S <addr> <router.php>`. May be relative to the project root or absolute,
+    /// and may live outside `public_root`.
     pub router: Option<PathBuf>,
-    /// The host php's development server names as `SERVER_NAME` in
-    /// [`ServeMode::DevelopmentServer`]: the `-S` host as given, whatever the
-    /// request's `Host`.
+    /// Fixed `SERVER_NAME` value exposed to PHP in [`ServeMode::DevelopmentServer`],
+    /// matching the host passed to `php -S` regardless of the request's `Host` header.
     pub server_name: Option<String>,
 }
 
@@ -85,60 +109,73 @@ impl Default for ResolverConfig {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-/// PHP script resolution strategy.
+/// Strategy for resolving URLs to static files and PHP scripts.
 pub enum ServeMode {
-    /// Route unresolved paths to one front-controller script.
+    /// Serve matching static files or `.php` files under `public_root`, and
+    /// route every other path to [`ResolverConfig::entry`] (`public/index.php`).
     FrontController,
-    /// Execute the PHP script named by the request path.
+    /// Execute only `.php` scripts that exist on disk under `public_root`
+    /// (with trailing `PATH_INFO` support) and return `404` for missing paths.
     ScriptFile,
-    /// Resolve as php's development server (`php -S`) does: the longest
-    /// existing prefix of the path, a directory's `index.php` then
-    /// `index.html`, the rest as `PATH_INFO`; a `.php` file in any case runs,
-    /// anything else is static, and nothing needs a front controller. A
-    /// configured [`router`](ResolverConfig::router) runs first. The hidden-file,
-    /// precompressed, range and conditional settings do not apply.
+    /// Emulate PHP's built-in development server (`php -S`).
     ///
-    /// With [`SymlinkPolicy::Allow`], a link inside the public root is
-    /// followed wherever it leads, out of the root included, as `php -S`
-    /// follows it; `..` in a request still never leaves the root. Not for
-    /// production.
+    /// Resolves the longest existing prefix of the request path, looks up
+    /// `index.php` then `index.html` inside directories, passes remaining
+    /// segments as `PATH_INFO`, runs any `.php` file (case-insensitively), and
+    /// serves everything else as a static file without requiring a front
+    /// controller. When [`ResolverConfig::router`] is set, the router runs
+    /// first for every request. Hidden-file, precompressed, range, and
+    /// conditional settings are ignored in this mode.
+    ///
+    /// Combined with [`SymlinkPolicy::Allow`], symlinks inside `public_root`
+    /// are followed even when they point outside `public_root` (matching
+    /// `php -S`); `..` segments in request paths still never escape. Not
+    /// intended for production.
     DevelopmentServer,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-/// Hidden-file access policy.
+/// Policy for URL path segments that start with `.` (such as `/.env` or `/.git`).
 pub enum HiddenFiles {
-    /// Reject request paths containing a hidden component.
+    /// Reject any request containing a hidden path segment with `403 Forbidden`.
     Deny,
-    /// Permit hidden path components inside the public boundary.
+    /// Allow hidden path segments inside `public_root`.
     Allow,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-/// Symbolic-link access policy.
+/// Policy for symbolic links encountered while resolving static files and scripts.
 pub enum SymlinkPolicy {
-    /// Reject all symbolic links.
+    /// Reject any path that traverses a symbolic link.
     Deny,
-    /// Permit links that remain inside the public boundary.
+    /// Follow symbolic links only when their resolved target stays inside `public_root`.
     DenyEscape,
-    /// Permit symbolic links accepted by the path boundary; under
-    /// [`ServeMode::DevelopmentServer`], links that leave it too.
+    /// Allow symbolic links accepted by the path check; in
+    /// [`ServeMode::DevelopmentServer`], links pointing outside `public_root`
+    /// are followed too.
     Allow,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-/// Supported precompressed representation.
+/// Precompressed static file encoding negotiated via `Accept-Encoding`.
+///
+/// When enabled in [`ResolverConfig::precompressed`], a request for `/app.css`
+/// serves `/app.css.br`, `/app.css.gz`, or `/app.css.zst` when that sibling
+/// file exists on disk and the client accepts the encoding.
 pub enum PrecompressedEncoding {
-    /// Brotli representation.
+    /// Brotli (`.br` sibling, `Content-Encoding: br`).
     Br,
-    /// Gzip representation.
+    /// Gzip (`.gz` sibling, `Content-Encoding: gzip`).
     Gz,
-    /// Zstandard representation.
+    /// Zstandard (`.zst` sibling, `Content-Encoding: zstd`).
     Zst,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-/// Validated fixed-worker-pool policy.
+/// Validated settings for the fixed pool of PHP worker processes.
+///
+/// Each PHP worker handles one request at a time in a fresh PHP request state,
+/// like PHP-FPM (`pm = static`). Construct through [`PoolConfig::builder`].
 pub struct PoolConfig {
     workers: WorkerCount,
     queue: NonZeroU32,
@@ -153,7 +190,7 @@ pub struct PoolConfig {
 }
 
 impl PoolConfig {
-    /// Starts a pool-policy builder for the given worker-count policy.
+    /// Starts building a [`PoolConfig`] for the given [`WorkerCount`].
     ///
     /// # Examples
     ///
@@ -162,24 +199,26 @@ impl PoolConfig {
     /// use std::time::Duration;
     /// use ripht_host::{PoolConfig, RestartPolicy, WorkerCount};
     ///
-    /// let config = PoolConfig::builder(WorkerCount::Fixed(NonZeroU32::MIN))
-    ///     .queue(NonZeroU32::new(32).unwrap())
-    ///     .request_timeout(Duration::from_secs(10))
+    /// let workers = NonZeroU32::new(4).expect("nonzero");
+    /// let config = PoolConfig::builder(WorkerCount::Fixed(workers))
+    ///     .queue(NonZeroU32::new(64).expect("nonzero"))
+    ///     .max_requests(NonZeroU32::new(500).expect("nonzero"))
+    ///     .request_timeout(Duration::from_secs(30))
     ///     .restart(RestartPolicy::OnCrash)
     ///     .build()?;
     ///
-    /// assert_eq!(config.request_timeout(), Duration::from_secs(10));
+    /// assert_eq!(config.request_timeout(), Duration::from_secs(30));
     /// # Ok::<(), ripht_host::PoolConfigError>(())
     /// ```
     pub fn builder(workers: WorkerCount) -> PoolConfigBuilder {
         PoolConfigBuilder::new(workers)
     }
 
-    /// Enables worker recycling after a nonzero idle interval.
+    /// Enables recycling workers that remain idle for at least `idle_timeout`.
     ///
     /// # Errors
     ///
-    /// - [`PoolConfigError::InvalidIdleTimeout`] — `idle_timeout` is zero.
+    /// Returns [`PoolConfigError::InvalidIdleTimeout`] if `idle_timeout` is zero.
     pub fn recycle_idle_after(mut self, idle_timeout: Duration) -> Result<Self, PoolConfigError> {
         if idle_timeout.is_zero() {
             return Err(PoolConfigError::InvalidIdleTimeout);
@@ -190,66 +229,81 @@ impl PoolConfig {
         Ok(self)
     }
 
-    /// Returns the configured worker-count policy.
+    /// Returns how many worker slots the pool runs.
     pub fn workers(&self) -> WorkerCount {
         self.workers
     }
 
-    /// Returns the bounded admission queue capacity.
+    /// Returns how many requests may wait when all workers are busy before
+    /// new requests receive `503 Service Unavailable`.
     pub fn queue(&self) -> NonZeroU32 {
         self.queue
     }
 
-    /// Returns the maximum requests served by one worker generation.
+    /// Returns how many requests one worker serves before it is recycled.
     pub fn max_requests(&self) -> NonZeroU32 {
         self.max_requests
     }
 
-    /// Returns the optional idle recycle interval.
+    /// Returns the idle-recycle duration, if enabled.
     pub fn idle_timeout(&self) -> Option<Duration> {
         self.idle_timeout
     }
 
-    /// Returns the optional direct-worker RSS supervision policy.
+    /// Returns the soft RSS memory limit policy for workers, if enabled.
     pub fn worker_memory(&self) -> Option<WorkerMemoryPolicy> {
         self.worker_memory
     }
 
     /// Returns the end-to-end request timeout.
+    ///
+    /// A request still running past this limit is stopped, its worker is
+    /// replaced, and the HTTP host answers `504 Gateway Timeout` if no headers
+    /// were sent yet (or closes an already-open SSE stream).
     pub fn request_timeout(&self) -> Duration {
         self.request_timeout
     }
 
-    /// Returns the worker handshake timeout.
+    /// Returns how long the host waits for a new worker process to complete
+    /// its startup handshake.
     pub fn startup_timeout(&self) -> Duration {
         self.startup_timeout
     }
 
-    /// Returns the grace period used to stop a worker process.
+    /// Returns how long the host waits for a stopping worker to exit cleanly
+    /// before terminating it forcefully.
     pub fn shutdown_grace(&self) -> Duration {
         self.shutdown_grace
     }
 
-    /// Returns the unexpected-exit restart policy.
+    /// Returns whether exited workers are automatically restarted.
     pub fn restart(&self) -> RestartPolicy {
         self.restart
     }
 
-    /// Returns how worker processes start.
+    /// Returns how worker processes are started ([`ProcessModel::Fork`] or [`ProcessModel::Exec`]).
     pub fn process_model(&self) -> ProcessModel {
         self.process_model
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-/// Builder for [`PoolConfig`] with validated construction.
+/// Builder for [`PoolConfig`].
 ///
-/// The worker-count policy is the only required input. Every other field
-/// starts from an explicit default: queue capacity 64, 500 requests per
-/// worker generation, no idle recycling, no worker-memory supervision, a
-/// 30-second request timeout, a 10-second startup timeout, a 10-second
-/// shutdown grace period, [`RestartPolicy::OnCrash`], and
-/// [`ProcessModel::default`].
+/// Only the worker count is required. Every other setting has a production
+/// default:
+///
+/// | Setting | Default |
+/// |---|---|
+/// | `queue` | `64` waiting requests (full queue returns `503`) |
+/// | `max_requests` | `500` requests per worker before recycling |
+/// | `idle_timeout` | off |
+/// | `worker_memory` | off |
+/// | `request_timeout` | `30s` (returns `504` before headers, cuts open streams) |
+/// | `startup_timeout` | `10s` |
+/// | `shutdown_grace` | `10s` |
+/// | `restart` | [`RestartPolicy::OnCrash`] |
+/// | `process_model` | [`ProcessModel::Fork`] on Unix, [`ProcessModel::Exec`] on Windows |
 pub struct PoolConfigBuilder {
     workers: WorkerCount,
     queue: NonZeroU32,
@@ -279,68 +333,79 @@ impl PoolConfigBuilder {
         }
     }
 
-    /// Sets the bounded admission queue capacity.
+    /// Sets how many requests may queue when all workers are busy (default `64`).
+    ///
+    /// Once the queue is full, additional dynamic requests fail immediately
+    /// with `503 Service Unavailable`.
     pub fn queue(mut self, queue: NonZeroU32) -> Self {
         self.queue = queue;
         self
     }
 
-    /// Sets the maximum requests served by one worker generation.
+    /// Sets how many requests one worker serves before being replaced with a
+    /// fresh worker (default `500`), matching PHP-FPM's `pm.max_requests`.
     pub fn max_requests(mut self, max_requests: NonZeroU32) -> Self {
         self.max_requests = max_requests;
         self
     }
 
-    /// Enables worker recycling after a nonzero idle interval.
+    /// Recycles a worker if it sits idle for `idle_timeout` (off by default).
     pub fn idle_timeout(mut self, idle_timeout: Duration) -> Self {
         self.idle_timeout = Some(idle_timeout);
         self
     }
 
-    /// Enables direct-worker RSS supervision with the supplied policy.
+    /// Enables soft RSS memory monitoring for workers (off by default).
     pub fn worker_memory(mut self, worker_memory: WorkerMemoryPolicy) -> Self {
         self.worker_memory = Some(worker_memory);
         self
     }
 
-    /// Sets the end-to-end request timeout.
+    /// Sets the maximum time a single PHP request may run (default `30s`),
+    /// matching PHP-FPM's `request_terminate_timeout`.
+    ///
+    /// When the timer expires, the host stops the worker and replaces it. The
+    /// client receives `504 Gateway Timeout` if headers have not been sent yet,
+    /// or the stream closes if an SSE response is already open.
     pub fn request_timeout(mut self, request_timeout: Duration) -> Self {
         self.request_timeout = request_timeout;
         self
     }
 
-    /// Sets the worker handshake timeout.
+    /// Sets how long a worker has to start up and complete its handshake (default `10s`).
     pub fn startup_timeout(mut self, startup_timeout: Duration) -> Self {
         self.startup_timeout = startup_timeout;
         self
     }
 
-    /// Sets the grace period used to stop a worker process.
+    /// Sets how long the host waits for a stopping worker to exit cleanly
+    /// before killing it (default `10s`).
     pub fn shutdown_grace(mut self, shutdown_grace: Duration) -> Self {
         self.shutdown_grace = shutdown_grace;
         self
     }
 
-    /// Sets the unexpected-exit restart policy.
+    /// Sets when exited workers are automatically restarted (default [`RestartPolicy::OnCrash`]).
     pub fn restart(mut self, restart: RestartPolicy) -> Self {
         self.restart = restart;
         self
     }
 
-    /// Sets how worker processes start.
+    /// Sets whether workers fork from a shared PHP template or spawn fresh
+    /// processes (default [`ProcessModel::Fork`] on Unix, [`ProcessModel::Exec`] on Windows).
     pub fn process_model(mut self, process_model: ProcessModel) -> Self {
         self.process_model = process_model;
         self
     }
 
-    /// Validates the accumulated policy and produces a [`PoolConfig`].
+    /// Validates all settings and returns a [`PoolConfig`].
     ///
     /// # Errors
     ///
-    /// - [`PoolConfigError::RequestTimeoutRequired`] — the request timeout is zero.
-    /// - [`PoolConfigError::StartupTimeoutRequired`] — the startup timeout is zero.
-    /// - [`PoolConfigError::InvalidIdleTimeout`] — an idle timeout was set to zero.
-    /// - [`PoolConfigError::ForkUnsupported`] — [`ProcessModel::Fork`] off Unix.
+    /// - [`PoolConfigError::RequestTimeoutRequired`] — `request_timeout` is zero.
+    /// - [`PoolConfigError::StartupTimeoutRequired`] — `startup_timeout` is zero.
+    /// - [`PoolConfigError::InvalidIdleTimeout`] — `idle_timeout` was set to zero.
+    /// - [`PoolConfigError::ForkUnsupported`] — [`ProcessModel::Fork`] was selected on Windows.
     pub fn build(self) -> Result<PoolConfig, PoolConfigError> {
         if self.request_timeout.is_zero() {
             return Err(PoolConfigError::RequestTimeoutRequired);
@@ -374,36 +439,56 @@ impl PoolConfigBuilder {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-/// Refusal returned while constructing a pool policy.
+/// Error returned by [`PoolConfigBuilder::build`] or [`PoolConfig::recycle_idle_after`].
 #[non_exhaustive]
 pub enum PoolConfigError {
-    /// The requested idle timeout is zero.
+    /// `idle_timeout` was set to zero.
     InvalidIdleTimeout,
-    /// The request timeout is zero.
+    /// `request_timeout` was set to zero.
     RequestTimeoutRequired,
-    /// The worker startup timeout is zero.
+    /// `startup_timeout` was set to zero.
     StartupTimeoutRequired,
-    /// [`ProcessModel::Fork`] was requested where processes cannot fork.
+    /// [`ProcessModel::Fork`] was requested on a platform that does not support `fork` (Windows).
     ForkUnsupported,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-/// Validated direct-worker RSS supervision policy.
+/// Soft resident-memory (RSS) limit for recycling leaky PHP workers.
+///
+/// The host samples each worker's RSS at [`Self::sample_interval`]. When a
+/// worker meets or exceeds [`Self::rss_limit_bytes`]:
+///
+/// - If it is idle, the host recycles it immediately.
+/// - If it is running a request, the host lets the request finish and recycles
+///   the worker afterward (never killing an in-flight request).
+/// - If the same slot hits the memory limit three consecutive times without
+///   returning a healthy sample, the pool retires the slot instead of
+///   recycling in a loop.
+///
+/// # Examples
+///
+/// ```
+/// use std::num::NonZeroU64;
+/// use std::time::Duration;
+/// use ripht_host::WorkerMemoryPolicy;
+///
+/// let limit = NonZeroU64::new(256 * 1024 * 1024).expect("256 MiB");
+/// let policy = WorkerMemoryPolicy::new(limit, Duration::from_secs(5))?;
+/// assert_eq!(policy.rss_limit_bytes(), limit);
+/// # Ok::<(), ripht_host::WorkerMemoryPolicyError>(())
+/// ```
 pub struct WorkerMemoryPolicy {
     rss_limit_bytes: NonZeroU64,
     sample_interval: Duration,
 }
 
 impl WorkerMemoryPolicy {
-    /// Creates a policy that samples the direct worker process RSS.
-    ///
-    /// The policy is soft: a worker at or above the limit while serving a
-    /// request is recycled only after the request reaches `RequestDone`.
+    /// Creates a soft worker memory limit checked every `sample_interval`.
     ///
     /// # Errors
     ///
-    /// - [`WorkerMemoryPolicyError::SampleIntervalRequired`] — the interval
-    ///   is zero.
+    /// Returns [`WorkerMemoryPolicyError::SampleIntervalRequired`] if
+    /// `sample_interval` is zero.
     pub fn new(
         rss_limit_bytes: NonZeroU64,
         sample_interval: Duration,
@@ -418,22 +503,22 @@ impl WorkerMemoryPolicy {
         })
     }
 
-    /// Returns the direct-worker RSS limit in bytes.
+    /// Returns the resident memory ceiling in bytes.
     pub fn rss_limit_bytes(self) -> NonZeroU64 {
         self.rss_limit_bytes
     }
 
-    /// Returns the sampling interval.
+    /// Returns how often worker memory is sampled.
     pub fn sample_interval(self) -> Duration {
         self.sample_interval
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-/// Refusal returned while constructing a worker-memory policy.
+/// Error returned by [`WorkerMemoryPolicy::new`].
 #[non_exhaustive]
 pub enum WorkerMemoryPolicyError {
-    /// The sampling interval is zero.
+    /// `sample_interval` was set to zero.
     SampleIntervalRequired,
 }
 
@@ -461,26 +546,31 @@ impl std::fmt::Display for PoolConfigError {
 impl std::error::Error for PoolConfigError {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-/// Configured worker-count policy.
+/// Number of PHP worker processes to run in the pool.
 pub enum WorkerCount {
-    /// Resolve the worker count from available parallelism.
+    /// Size the pool automatically (determined when the pool starts, e.g., from
+    /// the supplied command list or CPU parallelism).
     Auto,
-    /// Run exactly the specified nonzero number of workers.
+    /// Run an exact, fixed number of PHP worker processes (like PHP-FPM `pm = static`).
     Fixed(NonZeroU32),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-/// How a pool starts its worker processes.
+/// How the pool launches PHP worker processes.
 pub enum ProcessModel {
-    /// One template process per worker command starts PHP once and forks
-    /// every worker from it. Workers share OPcache's shared memory and what PHP
-    /// built at startup, so a replacement worker starts warm. Unix only.
+    /// Start one template process per distinct worker command, initialize PHP
+    /// once, and `fork` every worker from it.
+    ///
+    /// All forked workers share one OPcache memory segment and any preloaded
+    /// classes, so recycled or replacement workers start warm. Available on
+    /// macOS and Linux only.
     Fork,
-    /// Every worker is a new process that starts PHP itself.
+    /// Spawn a separate OS process for every worker, each initializing its own
+    /// PHP instance and OPcache. Supported on all platforms including Windows.
     Exec,
 }
 
-/// [`ProcessModel::Fork`] on Unix, [`ProcessModel::Exec`] elsewhere.
+/// Defaults to [`ProcessModel::Fork`] on Unix and [`ProcessModel::Exec`] on Windows.
 impl Default for ProcessModel {
     fn default() -> Self {
         if cfg!(unix) { Self::Fork } else { Self::Exec }
@@ -488,13 +578,15 @@ impl Default for ProcessModel {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-/// Policy for restarting an exited worker.
+/// Whether the pool spawns a replacement when a worker process exits.
 pub enum RestartPolicy {
-    /// Never restart after process exit.
+    /// Never spawn a replacement after a worker exits.
     Never,
-    /// Restart only after an unexpected exit.
+    /// Spawn a replacement only after an unexpected crash (such as a fatal
+    /// signal, segfault, or non-zero exit). Intentional recycles still restart.
     OnCrash,
-    /// Restart after clean and unexpected exits.
+    /// Spawn a replacement after both clean exits and crashes (except slots
+    /// retired by the memory circuit breaker).
     Always,
 }
 

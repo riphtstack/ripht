@@ -1,109 +1,124 @@
-//! Rust bindings to PHP's Server API (SAPI) for embedding PHP in Rust applications.
+//! Run PHP scripts directly inside a Rust process through PHP's embed SAPI.
 //!
-//! Execute PHP scripts from Rust with real request semantics: superglobals,
-//! headers, request bodies, INI control, streaming output, and native Rust
-//! functions callable from PHP. The engine binary is statically linked —
-//! no PHP installation provides *code* at runtime, though PHP still
-//! discovers a `php.ini` unless [`SapiConfig`]'s `ignore_php_ini` is set.
+//! This crate statically links a PHP engine into your Rust binary and lets you
+//! execute PHP scripts with full HTTP or CLI request semantics: `$_SERVER`,
+//! `$_GET`, `$_POST`, `$_COOKIE`, `php://input`, response headers, per-request
+//! INI overrides, streaming output, per-function tracing, and native Rust
+//! functions and classes callable from PHP. No external `php` binary or
+//! `libphp.so` is required at runtime, though PHP still reads a `php.ini` file
+//! unless [`SapiConfig::ignore_php_ini`] is enabled.
 //!
 //! # Quick start
 //!
-//! ```no_run
+//! ```rust,no_run
 //! use ripht_php_sapi::{Engine, WebRequest};
 //!
 //! let request = WebRequest::get()
 //!     .uri("/api/users?id=42")
+//!     .header("Accept", "application/json")
 //!     .build("/var/www/index.php")
 //!     .expect("valid request");
 //!
 //! let result = Engine::execute(request).expect("execution");
-//! println!("{}: {}", result.status(), result.text());
+//! println!("{} ({} errors): {}", result.status(), result.errors().count(), result.text());
 //! ```
 //!
-//! Execution starts the engine on demand, so the simple path above needs no
-//! explicit boot. Configuration and live lifecycle operations do not start it:
-//! configure before the first explicit start, executor acquisition, or
-//! execution, and call
-//! `Engine::start()?` before setting INI or trace patterns. See [`Engine`]
-//! for the full contract.
+//! Calling [`Engine::execute`] starts the PHP engine automatically on first use.
+//! Startup-only settings must be applied with [`Engine::configure`] before the
+//! first [`Engine::start`], [`Engine::executor`], or execution call. Runtime
+//! controls such as [`Engine::set_ini`] and [`Engine::set_trace_patterns`] do
+//! not boot PHP automatically — call `Engine::start()?` first.
 //!
-//! Building the crate needs a static PHP prefix
-//! (`RIPHT_PHP_SAPI_PREFIX`) — see the README's "Getting a PHP prefix".
-//! docs.rs builds work without one; compiling your project does not.
+//! PHP errors (notices, warnings, uncaught exceptions, fatal errors) come back
+//! inside [`ExecutionResult`] rather than returning a Rust `Err`. Check
+//! [`ExecutionResult::has_errors`], [`ExecutionResult::errors`], and
+//! [`ExecutionResult::exit_status`] to inspect them.
 //!
-//! # One engine, one caller at a time
+//! # Getting a PHP prefix
 //!
-//! The embedded PHP is non-ZTS: request state lives in process globals, so
-//! engine calls must never overlap and one request runs at a time.
+//! Compiling this crate requires a static PHP build prefix containing
+//! `lib/libphp.a` and `include/php/`. The easiest way to install and select one
+//! is `ripht use 8.5`, which downloads a managed prefix automatically. To point
+//! at a custom prefix instead, set `RIPHT_PHP_SAPI_PREFIX`. Documentation builds
+//! on docs.rs succeed without a prefix.
 //!
-//! Executions may use different threads one after another. Within one, every
-//! entry comes from the thread that started it, including the callbacks PHP
-//! makes while its script runs. What the engine refuses is two threads inside
-//! at once, or a callback arriving from a thread other than the one running PHP.
+//! # One request at a time
 //!
-//! | Rule | What enforces it |
+//! The embedded PHP build is non-thread-safe (non-ZTS): PHP keeps request state
+//! in process-wide globals, so only one PHP request can run in a process at any
+//! moment.
+//!
+//! Successive requests may run on different Rust threads one after another.
+//! While a single request is running, every call back into PHP — including
+//! native Rust callbacks and response flushes — must come from the thread
+//! running that request. If you need parallel PHP requests, run multiple worker
+//! processes.
+//!
+//! | Rule | What happens if broken |
 //! |---|---|
-//! | One thread inside the engine at a time | [`SapiError::WrongThread`] / [`ExecutionError::WrongThread`] |
-//! | A second execution cannot start while one is in flight | outer entries require an idle engine; from a request hook or native, [`SapiError::ReentrantCall`] / [`ExecutionError::ReentrantCall`], and while PHP runs (a flush hook, a streaming callback, a sink), [`SapiError::WrongThread`] |
-//! | Settings cannot change under a running script | INI and trace setters claim the engine like an execution |
-//! | PHP's callbacks arrive on the thread running it | the hand-off around script execution records that thread |
-//! | An idle engine accepts any thread | non-ZTS globals are process-wide, not thread-affine |
-//! | Shutdown is permanent for the process | [`Engine::shutdown`], then [`SapiError::ShutDown`] |
+//! | Only one thread may use PHP at a time | Returns [`SapiError::WrongThread`] or [`ExecutionError::WrongThread`] |
+//! | A new request cannot start while another request is running | From a request hook or native callback on the same thread: [`SapiError::ReentrantCall`] or [`ExecutionError::ReentrantCall`]. While PHP is actively executing a script (such as inside a flush or sink callback): [`SapiError::WrongThread`] |
+//! | INI and trace settings cannot change mid-script | [`Engine::set_ini`] and [`Engine::set_trace_patterns`] refuse calls while a script is running or another thread is inside the engine |
+//! | PHP callbacks must stay on the thread running PHP | Ripht records the active thread while PHP runs and rejects callbacks from any other thread with [`SapiError::WrongThread`] |
+//! | Between requests, any thread may run the next request | Each request refreshes PHP's stack bounds for the calling thread |
+//! | Shutdown is permanent for the process | After [`Engine::shutdown`], further calls return [`SapiError::ShutDown`] or [`ExecutionError::ShutDown`] |
 //!
-//! ## What the host must guarantee
+//! ## Host rule
 //!
-//! Ripht enforces the half it can observe: no two threads inside its own
-//! code. It does not drive PHP's scheduler and cannot see when PHP is
-//! running, so one rule is yours to keep:
+//! Ripht rejects overlapping calls into its own Rust code, but PHP runs in C
+//! while a script executes:
 //!
-//! > **A host must never execute PHP on two threads at the same time.**
+//! > **Never execute PHP on two threads at the same time in one process.**
 //!
-//! A single-threaded host satisfies this trivially, and so does a host that
-//! hands one request at a time to a pool of threads. A host that genuinely
-//! runs PHP in parallel cannot use a non-ZTS build at all, with or without
-//! this crate.
+//! A single-threaded program or a thread pool that serializes PHP executions
+//! satisfies this automatically.
 //!
-//! # When the engine ends the process, or refuses to continue
+//! # Process exits and safety limits
 //!
-//! - A request whose startup fails, such as a body parse that exhausts
-//!   `memory_limit`, is shut down once and then
-//!   [retires](Engine::is_retired) the engine: PHP may have published
-//!   request state it never finished initializing, so every later request and
-//!   setting returns [`SapiError::EngineRetired`]. Replace the process.
-//! - PHP ends the whole process with exit status 137 once a request crosses
-//!   its hard memory limit (`memory_hard_limit_percent`; by default twice
-//!   `memory_limit`, or `memory_limit` plus 1 GiB above 1 GiB). No Rust
-//!   destructor runs; a host that cannot lose its
-//!   process runs PHP in a worker process.
-//! - `ZEND_MM_MAX_ALLOCS` is a PHP test hook read on every request startup.
-//!   Leave it unset.
-//! - `session.upload_progress.enabled` is forced off (CVE-2026-115560) unless
-//!   [`SapiConfig::allow_session_upload_progress`] opts out.
+//! - **Failed request startup retires the engine**: If PHP cannot finish
+//!   starting a request (for example, parsing a POST body exceeds
+//!   `memory_limit`), Ripht shuts the failed request down and marks the engine
+//!   retired ([`Engine::is_retired`]). Every later request or setting returns
+//!   [`SapiError::EngineRetired`] because PHP may have left half-initialized
+//!   request state behind. Start a new process to recover.
+//! - **Hard memory limit exits with code 137**: When a request crosses PHP's
+//!   hard memory limit (`memory_hard_limit_percent`, by default twice
+//!   `memory_limit`, or `memory_limit` plus 1 GiB above 1 GiB), PHP terminates
+//!   the whole process immediately with exit status `137` without running Rust
+//!   destructors. Run PHP in a worker process if the host process must stay up.
+//! - **Leave `ZEND_MM_MAX_ALLOCS` unset**: PHP reads this internal test
+//!   environment variable on every request startup.
+//! - **Session upload progress is disabled by default**:
+//!   `session.upload_progress.enabled` is forced to `0` (CVE-2026-115560)
+//!   unless [`SapiConfig::allow_session_upload_progress`] opts back in.
 //!
-//! # Which execute method?
+//! # Choosing an execute method
 //!
-//! | You want | Call | Returns |
+//! | What you need | Method | Returns |
 //! |---|---|---|
-//! | The whole response, buffered | [`Engine::execute`] | [`ExecutionResult`] |
+//! | Full response buffered in memory | [`Engine::execute`] | [`ExecutionResult`] |
 //! | Output chunks as PHP writes them | [`Engine::execute_streaming`] | [`ExecutionResult`] |
 //! | Lifecycle callbacks (start, headers, output, finish) | [`Engine::execute_with_hooks`] | [`ExecutionResult`] |
-//! | Full host control: status/header/body events + outcome report | [`Engine::execute_with_sink`] | [`ExecutionReport`] |
-//! | Sink plus a deadline or host-side cancellation | [`Engine::execute_with_sink_and_options`] | [`ExecutionReport`] |
+//! | Streaming status, headers, and body into your own transport | [`Engine::execute_with_sink`] | [`ExecutionReport`] |
+//! | Streaming sink plus deadlines, cancellation, or native request state | [`Engine::execute_with_sink_and_options`] | [`ExecutionReport`] |
+//! | CLI commands (`php -r`, `-l`, `-i`, `-m`, `-v`, line loops) | [`Engine::execute_cli`] | [`ExecutionResult`] |
 //!
-//! `execute` buffers the entire body in memory with no size cap — switch to
-//! a sink or streaming for large or unbounded output.
+//! [`Engine::execute`] buffers the entire response body in memory with no size
+//! cap. Use [`Engine::execute_streaming`] or [`Engine::execute_with_sink`] for
+//! large or unbounded responses.
 //!
 //! # Function tracing
 //!
-//! [`SapiConfig::function_tracing`] asks the engine to register Ripht's
-//! per-function tracer at startup. It is **off by default and boot-time only**:
-//! the registration window is a module MINIT inside `php_module_startup`, so a
-//! process that starts without the capability cannot gain it later, and
-//! declining to register is the only genuinely free option. Configure it before
-//! the first explicit start, executor acquisition, or execution, because each
-//! consumes that startup window:
+//! Ripht can record which PHP functions a request called, how long each took,
+//! and optionally what argument and return types were seen — without Xdebug or
+//! any PHP extension.
 //!
-//! ```no_run
+//! Enable tracing at boot with [`SapiConfig::function_tracing`]. PHP only
+//! allows registering its function observer during module startup (MINIT), so
+//! this choice is **off by default and boot-time only**: configure it before
+//! the first start, executor acquisition, or execution:
+//!
+//! ```rust,no_run
 //! use ripht_php_sapi::{Engine, SapiConfig};
 //!
 //! Engine::configure(SapiConfig::new().function_tracing(true))?;
@@ -111,42 +126,46 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
-//! Startup fails with `InitializationFailed` if the capability is requested and
-//! nothing registers, rather than leaving an engine that silently traces
-//! nothing.
+//! If tracing is requested and PHP fails to register the observer, startup
+//! fails with [`SapiError::InitializationFailed`] rather than silently
+//! recording nothing.
 //!
-//! With the capability registered, *what* is traced is chosen at runtime and
-//! changes take effect on the next request — the engine re-decides selection
-//! once per distinct function per request, so nothing needs invalidating:
+//! Once started, choose which functions to trace at runtime with
+//! [`Engine::set_trace_patterns`] — changes take effect on the next request
+//! with no restart. Patterns match both your own code and PHP built-ins
+//! (`PDO::*`, `curl_*`):
 //!
-//! ```no_run
+//! ```rust,no_run
 //! use ripht_php_sapi::{Engine, TracePatterns};
 //!
 //! Engine::start()?;
 //! Engine::set_trace_patterns(
 //!     &TracePatterns::new()
 //!         .include("App\\*")
-//!         .include("Illuminate\\Database\\*")
-//!         .exclude("Illuminate\\Support\\Str::*"),
+//!         .include("PDO::*")
+//!         .exclude("App\\Internal\\*")
+//!         .capture_types(true),
 //! )?;
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
-//! The tree then arrives on [`ExecutionResult::trace`] and
-//! [`ExecutionReport::trace`]. [`Engine::set_trace_enabled`] pauses without
-//! discarding the selection, [`Engine::clear_trace_patterns`] stops, and
-//! [`Engine::trace_capability`] reports whether the engine can trace at all.
-//! Automatic execute sessions reserve at most 4,096 nodes by default; hosts can
-//! change that startup bound with [`SapiConfig::automatic_trace_node_limit`].
+//! Each completed request attaches its call tree to [`ExecutionResult::trace`]
+//! or [`ExecutionReport::trace`], with per-node start offsets via
+//! [`FunctionTrace::started_ns`] and [`FunctionTrace::started_unix_ns`], and
+//! optional argument/return type summaries when [`TracePatterns::capture_types`]
+//! is enabled. Use [`Engine::set_trace_enabled`] to pause without losing your
+//! patterns, [`Engine::clear_trace_patterns`] to stop, and
+//! [`Engine::trace_capability`] to check whether tracing was registered at
+//! startup. Automatic sessions reserve up to 4,096 nodes by default; adjust
+//! this with [`SapiConfig::automatic_trace_node_limit`].
 //!
-//! A host that serves several requests inside one long-lived PHP execution,
-//! such as a Fiber event loop, owns request boundaries itself. Configure
-//! [`SapiConfig::automatic_trace_sessions`] as `false`, then start and finish
-//! an opaque session token inside that host's request callback. Child Fibers
-//! inherit the active token; sibling root Fibers start unbound. Manual hosts
-//! choose their own bound through the callback-scoped [`native::Call`]:
+//! Long-lived PHP scripts that serve multiple requests inside one execution
+//! (for example, a Fiber event loop) can disable automatic sessions with
+//! [`SapiConfig::automatic_trace_sessions`] set to `false` and manage trace
+//! sessions manually through [`native::Call`]. Child Fibers inherit the active
+//! session token, while sibling root Fibers start unbound:
 //!
-//! ```no_run
+//! ```rust,no_run
 //! use ripht_php_sapi::native::{self, PhpValue};
 //! use ripht_php_sapi::{Engine, SapiConfig};
 //!
@@ -177,17 +196,26 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
+//! # Calling Rust from PHP
+//!
+//! The [`native`] module lets you register Rust functions
+//! ([`native::OwnedFunction`] or static [`native::Function`] tables) and final
+//! PHP classes ([`native::OwnedClass`] or [`native::Class`]) callable directly
+//! from PHP, complete with PHP type checking, exception throwing, and panic
+//! containment.
+//!
 //! # Feature flags
 //!
 //! | Feature | Default | Adds |
 //! |---|---|---|
 //! | `serde` | yes | `TryFrom<serde_json::Value>` for [`native::PhpValue`] |
-//! | `http` | yes | [`from_http_parts`] / [`from_http_request`] interop with the `http` crate |
-//! | `tracing` | no | instrumentation via the `tracing` crate |
+//! | `http` | yes | [`from_http_parts`] and [`from_http_request`] interop with the `http` crate |
+//! | `tracing` | no | Structured spans and events via the `tracing` crate |
 //!
 //! # Prelude
 //!
-//! `use ripht_php_sapi::prelude::*;` imports the types most programs touch.
+//! Import the most commonly used types in one line with
+//! `use ripht_php_sapi::prelude::*;`.
 
 #![warn(missing_docs)]
 #![allow(static_mut_refs)]
@@ -199,7 +227,9 @@ pub use ripht_runtime_manifest::{
     staged_link_plan, validate_runtime_prefix,
 };
 
+/// Request builders that turn HTTP or CLI inputs into an [`crate::ExecutionContext`].
 pub mod adapters;
+/// Request execution contexts, results, reports, streaming sinks, lifecycle hooks, and tracing.
 pub mod execution;
 
 mod sapi;
@@ -217,9 +247,9 @@ pub use adapters::{
 };
 
 pub use sapi::{
-    BufferedResponseSink, Engine, ExecutionError, Executor, IniDirectiveError,
-    SapiConfig, SapiError, StreamingResponseSink, capture_process_title,
-    native, validate_ini_directive,
+    BufferedResponseSink, CompileTransform, Compiled, Engine, ExecutionError,
+    Executor, IniDirectiveError, SapiConfig, SapiError, StreamingResponseSink,
+    capture_process_title, native, validate_ini_directive,
 };
 
 pub use execution::{
@@ -231,9 +261,10 @@ pub use execution::{
     TraceNode, TracePatterns, TypeSet, ValueKind,
 };
 
-/// The `PHP_VERSION_ID` of the PHP this crate links (`main/php_version.h` of the
-/// selected prefix): `80600` for PHP 8.6.0. A dependent crate can refuse the
-/// wrong PHP at compile time:
+/// Numeric `PHP_VERSION_ID` of the statically linked PHP build (for example,
+/// `80514` for PHP 8.5.14).
+///
+/// Dependent crates can enforce a minimum PHP version at compile time:
 ///
 /// ```
 /// const _: () = assert!(
@@ -241,14 +272,15 @@ pub use execution::{
 /// );
 /// ```
 ///
-/// A docs.rs build links no PHP, and there the value is 0.
+/// Equals `0` on docs.rs builds, which do not link PHP.
 pub const PHP_VERSION_ID: u32 = php_version::LINKED;
 
-/// The linked PHP's `PHP_VERSION`, such as `8.5.12`; empty in a docs.rs build,
-/// which links no PHP.
+/// Version string of the statically linked PHP build (for example, `"8.5.14"`).
+///
+/// Empty on docs.rs builds, which do not link PHP.
 pub const PHP_VERSION: &str = php_version::LINKED_VERSION;
 
-/// The types most programs touch, importable in one line.
+/// Commonly used types re-exported for convenient glob imports.
 ///
 /// ```
 /// use ripht_php_sapi::prelude::*;

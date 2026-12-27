@@ -1,8 +1,7 @@
-//! Tests that need an interruption point inside a collection or a lease.
+//! Crash-recovery and race tests for store garbage collection and leases.
 //!
-//! Interrupting a real operation is the only way to leave the store in the state
-//! a crash leaves it in, so these call the internal entry points that take a
-//! callback at each step.
+//! Uses internal step hooks to interrupt `gc` and `acquire_lease` between
+//! filesystem operations and verify recovery on the next call.
 
 use std::fs::{self, File};
 use std::io;

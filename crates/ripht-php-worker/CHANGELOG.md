@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.4.0-beta.10] - 2026-12-26
+
+### Changed
+- On Windows, `PhpWorker::drain_on_signal` also leaves a closing console to a
+  host that listens for it, so the request in flight can finish.
+
 ## [0.4.0-beta.9] - 2026-12-26
 
 ### Added

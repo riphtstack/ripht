@@ -2,75 +2,78 @@ use std::time::Duration;
 
 use super::{AbortReason, ExecutionMessage};
 
-/// What happened to a sink-executed request, from the host's point of view.
+/// Summary of a request executed with a streaming [`ResponseSink`](crate::ResponseSink).
 ///
-/// Returned by
-/// [`Engine::execute_with_sink`](crate::Engine::execute_with_sink)
-/// and its `_and_options` sibling. The response itself went to your
-/// [`ResponseSink`](crate::ResponseSink); this is the outcome.
+/// Returned by [`Engine::execute_with_sink`](crate::Engine::execute_with_sink)
+/// and [`Engine::execute_with_sink_and_options`](crate::Engine::execute_with_sink_and_options).
+/// Response headers and body bytes were streamed directly to your sink; this
+/// struct reports the final status, exit code, diagnostics, optional function
+/// trace, and lifecycle flags.
 ///
 /// # Reading the flags
 ///
-/// | Situation | `php_success` | `finalized_early` | `aborted` | `client_closed` | `timed_out` |
+/// | Scenario | `php_success` | `finalized_early` | `aborted` | `client_closed` | `timed_out` |
 /// |---|---|---|---|---|---|
-/// | Clean request | `true` | `false` | `false` | `false` | `false` |
-/// | Script called `fastcgi_finish_request()` then kept working | `true` | `true` | `false` | `false` | `false` |
-/// | Sink said the client left ([`SinkResult::Closed`](crate::SinkResult::Closed)) | either | either | `false` | `true` | `false` |
-/// | Host cancelled or deadline passed | either | either | `true` | `false` | deadline: `true` |
-/// | Script fatal / non-zero `exit()` | `false` | — | — | — | — |
+/// | Normal completion | `true` | `false` | `false` | `false` | `false` |
+/// | Script called `fastcgi_finish_request()` and kept working | `true` | `true` | `false` | `false` | `false` |
+/// | Sink returned [`SinkResult::Closed`](crate::SinkResult::Closed) or client closed | either | either | `false` | `true` | `false` |
+/// | Host cancelled or deadline passed | either | either | `true` | `false` | `true` on deadline |
+/// | Fatal error or non-zero `exit()` | `false` | — | — | — | — |
 ///
-/// The flags are independent facts, not exclusive states — a request can
-/// finish early *and* time out afterwards. A closed client is not an
-/// abort at the report level, though the sink itself still receives
-/// `abort(ClientClosed)`. When `aborted` is set, `abort_reason` names the
-/// cause (deadline takes precedence over host cancellation).
+/// Flags record independent facts rather than mutually exclusive states — for
+/// example, a request can finish early via `fastcgi_finish_request()` and still
+/// exceed its deadline during post-finish work. A closed client sets
+/// `client_closed` without setting `aborted` (though your sink still receives
+/// `abort(AbortReason::ClientClosed)`). When `aborted` is `true`,
+/// [`abort_reason`](Self::abort_reason) identifies the first cause (deadline
+/// takes precedence over host cancellation).
 #[non_exhaustive]
 #[derive(Debug, Clone)]
 pub struct ExecutionReport {
-    /// HTTP status the response carried (200 unless the script changed it).
+    /// Final HTTP status code (`200` unless the PHP script set another status,
+    /// or `500` on an uncaught fatal error before headers were sent).
     pub status_code: u16,
-    /// PHP's exit status: 0 for success, the `exit($n)` value otherwise.
+    /// PHP exit status: `0` for normal completion, the argument passed to
+    /// `exit($n)`, or `255` after a fatal error.
     pub exit_status: i32,
-    /// True when the script ran to completion with exit status 0.
+    /// `true` when PHP finished with exit status `0`.
     pub php_success: bool,
-    /// The script finalized its response early via
+    /// `true` when the PHP script ended the HTTP response early via
     /// `fastcgi_finish_request()`; see [`post_finish_duration`](Self::post_finish_duration).
     pub finalized_early: bool,
-    /// Response delivery stopped before a normal finish;
-    /// [`abort_reason`](Self::abort_reason) says why.
+    /// `true` when response delivery stopped early due to a sink abort, host
+    /// cancellation, or deadline; see [`abort_reason`](Self::abort_reason).
     pub aborted: bool,
-    /// The client is gone — reported by the sink or by
-    /// [`ExecutionControl::mark_client_closed`](crate::ExecutionControl::mark_client_closed).
-    /// Delivery stopped; a script whose response was still open stopped at
-    /// its next output unless it set `ignore_user_abort`.
+    /// `true` when the client disconnected (reported by
+    /// [`SinkResult::Closed`](crate::SinkResult::Closed) or
+    /// [`ExecutionControl::mark_client_closed`](crate::ExecutionControl::mark_client_closed)).
+    /// Delivery stops, and an open script also stops at its next output unless
+    /// it called `ignore_user_abort(true)`.
     pub client_closed: bool,
-    /// The request deadline passed. Deadlines are cooperative — the script
-    /// was not interrupted, but delivery stopped at the next output edge.
+    /// `true` when the request's cooperative deadline expired. Delivery stops
+    /// at the next output check; the PHP script itself is not preemptively
+    /// interrupted.
     pub timed_out: bool,
-    /// How long the script kept running after `fastcgi_finish_request()`;
-    /// `None` when the response was never finalized early.
+    /// Wall time PHP spent running after `fastcgi_finish_request()`, or `None`
+    /// if the response was not finalized early.
     pub post_finish_duration: Option<Duration>,
-    /// First cause of the abort when [`aborted`](Self::aborted) is set.
+    /// First cause of early termination when [`aborted`](Self::aborted) is
+    /// `true`.
     pub abort_reason: Option<AbortReason>,
-    /// Engine and script diagnostics (warnings, notices, `error_log()`
-    /// output) collected during the request.
+    /// PHP diagnostics (fatal errors, warnings, notices, and `error_log()`
+    /// output) captured during the request.
     pub messages: Vec<ExecutionMessage>,
-    /// The request's call tree, drained at teardown when the tracer is
-    /// registered.
+    /// Per-function call tree collected during the request when the engine was
+    /// started with [`SapiConfig::function_tracing`](crate::SapiConfig::function_tracing).
     ///
-    /// `Some` says the engine can trace, not that anything was traced: a
-    /// registered tracer attaches a tree to every request, empty when the
-    /// selection matched nothing. Read
-    /// [`nodes`](crate::FunctionTrace::nodes) for that question.
-    ///
-    /// A public field is safe here: the struct is `#[non_exhaustive]` and its
-    /// constructor is crate-private, so neither matching nor construction
-    /// breaks.
+    /// `Some` means tracing is enabled on the engine; the trace's
+    /// [`nodes()`](crate::FunctionTrace::nodes) slice is empty if no functions
+    /// matched the active [`TracePatterns`](crate::TracePatterns).
     pub trace: Option<super::FunctionTrace>,
 
-    /// SAPI callback sites whose bodies panicked during this request.
-    /// Empty for a clean request; non-empty means the response may be
-    /// partial even though the request completed.
+    /// SAPI callback names whose Rust bodies panicked during this request and
+    /// were contained before crossing back into C. Empty for a clean request;
+    /// non-empty means the delivered response may be incomplete.
     pub callback_panics: Vec<&'static str>,
 }
 

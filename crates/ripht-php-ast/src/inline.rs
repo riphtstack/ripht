@@ -1,3 +1,5 @@
+//! Helpers for inspecting inline PHP snippets such as REPL inputs.
+
 use std::borrow::Cow;
 use std::ops::Range;
 
@@ -10,10 +12,27 @@ use mago_syntax::parser::parse_file;
 const INLINE_PREFIX: &str = "<?php\n";
 const INLINE_NAME: &[u8] = b"ripht://inline.php";
 
-/// Returns the byte range of a final non-assignment expression in a PHP snippet.
+/// Finds the byte range of a trailing non-assignment expression in a PHP snippet.
 ///
-/// The returned range addresses the caller's original UTF-8 string. A missing
-/// semicolon is accepted without changing the range.
+/// This is useful in REPLs and interactive eval tools that want to rewrite the final expression
+/// into a `return ...;` statement to print its value. The input should omit the opening `<?php`
+/// tag; a missing trailing semicolon is accepted without changing the returned byte range.
+///
+/// Returns `None` if `source` has syntax errors, is empty, ends with a non-expression statement
+/// (such as `echo` or `class`), or ends with an assignment (such as `$x = 1`).
+///
+/// # Example
+///
+/// ```rust
+/// use ripht_php_ast::final_expression_range;
+///
+/// let snippet = "$x = 2; $x * 21";
+/// let range = final_expression_range(snippet).expect("trailing expression");
+/// assert_eq!(&snippet[range], "$x * 21");
+///
+/// // Trailing assignments are not treated as displayable expressions.
+/// assert_eq!(final_expression_range("$x = 42;"), None);
+/// ```
 pub fn final_expression_range(source: &str) -> Option<Range<usize>> {
     let arena = LocalArena::new();
 

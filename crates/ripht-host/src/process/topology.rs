@@ -1,3 +1,5 @@
+//! Reuse-safe process-tree snapshots and portable signaling.
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io;
@@ -8,18 +10,23 @@ use super::{
     ProcessIdentity, ProcessIdentityError, ProcessSample, ProcessSampler, descendant_pids,
 };
 
-/// A portable signal that Ripht may deliver to an exact owned process.
+/// Portable signal that can be delivered to an exact [`ProcessIdentity`].
+///
+/// On Unix, these map to `SIGTERM`, `SIGURG`, and `SIGKILL`. On Windows, only
+/// [`ProcessSignal::Kill`] (`TerminateProcess`) is supported.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ProcessSignal {
-    /// Ask the process to stop cleanly.
+    /// Request a clean, graceful shutdown (`SIGTERM` on Unix).
     Terminate,
-    /// Ask a native service to begin its graceful drain.
+    /// Signal a service root to start draining (`SIGURG` on Unix).
     Urgent,
-    /// Stop the process immediately.
+    /// Terminate the process immediately (`SIGKILL` on Unix,
+    /// `TerminateProcess` on Windows).
     Kill,
 }
 
-/// An exact process that refused a requested signal.
+/// Error returned when delivering a [`ProcessSignal`] to a specific
+/// [`ProcessIdentity`] failed.
 #[derive(Debug)]
 pub struct ProcessSignalError {
     identity: ProcessIdentity,
@@ -28,12 +35,12 @@ pub struct ProcessSignalError {
 }
 
 impl ProcessSignalError {
-    /// Returns the exact identity that refused the signal.
+    /// Returns the exact process identity that could not be signaled.
     pub fn identity(&self) -> ProcessIdentity {
         self.identity
     }
 
-    /// Returns the requested signal.
+    /// Returns the signal that was attempted.
     pub fn signal(&self) -> ProcessSignal {
         self.signal
     }
@@ -55,29 +62,32 @@ impl std::error::Error for ProcessSignalError {
     }
 }
 
-/// Why an owned process topology could not be captured or refreshed.
+/// Error returned when capturing, refreshing, or merging a [`ProcessTopology`].
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum ProcessTopologyError {
-    /// The root process no longer exists.
+    /// The requested root PID was not running when the snapshot was taken.
     RootMissing(u32),
-    /// An advertised process does not descend from the root.
+    /// One of the PIDs passed in `advertised` is not a descendant of
+    /// `root_pid`.
     NotDescendant {
-        /// Root process whose ownership was asserted.
+        /// Root PID whose tree was being captured.
         root_pid: u32,
-        /// Advertised process outside the root's tree.
+        /// PID that did not descend from `root_pid`.
         pid: u32,
     },
-    /// Two topology views do not describe the same exact root process.
+    /// [`ProcessTopology::merge`] was called with two topologies rooted at
+    /// different exact processes.
     RootMismatch {
-        /// Root already owned by the receiving topology.
+        /// Root identity of the destination topology.
         expected: ProcessIdentity,
-        /// Root carried by the topology being merged.
+        /// Root identity of the incoming topology.
         actual: ProcessIdentity,
     },
-    /// An advertised process disappeared during capture.
+    /// An advertised descendant exited before its [`ProcessIdentity`] could be
+    /// recorded.
     MemberMissing(u32),
-    /// Exact process identity was unavailable.
+    /// Reading or revalidating a process identity failed.
     Identity(ProcessIdentityError),
 }
 
@@ -120,10 +130,13 @@ impl From<ProcessIdentityError> for ProcessTopologyError {
     }
 }
 
-/// Exact identities belonging to one observed process tree.
+/// Snapshot of a root process and the exact [`ProcessIdentity`] of every
+/// descendant captured beneath it.
 ///
-/// The topology is evidence, not a broad PID selector. Every member is checked
-/// against its start token again before it is returned or signaled.
+/// Use `ProcessTopology` when you need to remember a worker tree and later
+/// check which members are still alive, sample resource usage, or signal every
+/// surviving member during teardown. Every lookup and signal revalidates each
+/// member's start token so a recycled PID is never signaled by mistake.
 #[derive(Clone, Debug)]
 pub struct ProcessTopology {
     root: ProcessIdentity,
@@ -131,12 +144,14 @@ pub struct ProcessTopology {
 }
 
 impl ProcessTopology {
-    /// Captures a root tree and validates every advertised PID as its descendant.
+    /// Captures `root_pid` and its live descendants while verifying that every
+    /// PID listed in `advertised` actually descends from `root_pid`.
     ///
     /// # Errors
     ///
-    /// Returns a typed ownership or identity error when the census cannot prove
-    /// the requested topology.
+    /// Returns [`ProcessTopologyError`] if `root_pid` is missing, any
+    /// `advertised` PID is outside the root's tree or exited during capture,
+    /// or process identity lookup fails.
     pub fn capture(
         root_pid: u32,
         advertised: &BTreeSet<u32>,
@@ -167,30 +182,35 @@ impl ProcessTopology {
         Ok(topology)
     }
 
-    /// Captures the root and every descendant visible in one census.
+    /// Captures `root_pid` together with all currently running descendant
+    /// processes.
     ///
     /// # Errors
     ///
-    /// Returns an exact-identity error when a visible process cannot be identified.
+    /// Returns [`ProcessTopologyError::RootMissing`] if `root_pid` is not
+    /// running, or [`ProcessTopologyError::Identity`] if an identity cannot be
+    /// read.
     pub fn capture_descendants(root_pid: u32) -> Result<Self, ProcessTopologyError> {
         Self::capture(root_pid, &BTreeSet::new())
     }
 
-    /// Returns the exact root identity.
+    /// Returns the exact [`ProcessIdentity`] of the tree's root process.
     pub fn root(&self) -> ProcessIdentity {
         self.root
     }
 
-    /// Reports whether a PID was captured as part of this topology.
+    /// Returns `true` if `pid` was recorded in this snapshot (without
+    /// re-checking whether it is still running).
     pub fn contains_captured(&self, pid: u32) -> bool {
         self.processes.contains_key(&pid)
     }
 
-    /// Reports whether a captured PID still names its exact process.
+    /// Returns `true` if `pid` is in this snapshot and the OS still has that
+    /// exact process instance running.
     ///
     /// # Errors
     ///
-    /// Returns an inspection error rather than treating uncertainty as exit.
+    /// Returns [`ProcessTopologyError::Identity`] if the OS cannot be queried.
     pub fn contains(&self, pid: u32) -> Result<bool, ProcessTopologyError> {
         let Some(identity) = self.processes.get(&pid) else {
             return Ok(false);
@@ -199,11 +219,13 @@ impl ProcessTopology {
         identity.is_current().map_err(Into::into)
     }
 
-    /// Merges identities captured by another view of the same root process.
+    /// Combines captured members from another `ProcessTopology` that shares
+    /// the same exact root process.
     ///
     /// # Errors
     ///
-    /// Refuses topologies with different exact root identities.
+    /// Returns [`ProcessTopologyError::RootMismatch`] if the two topologies
+    /// have different root identities.
     pub fn merge(&mut self, other: Self) -> Result<(), ProcessTopologyError> {
         if self.root != other.root {
             return Err(ProcessTopologyError::RootMismatch {
@@ -216,21 +238,25 @@ impl ProcessTopology {
         Ok(())
     }
 
-    /// Adds descendants that appeared after the original capture.
+    /// Scans the OS process table and adds any new descendants that spawned
+    /// under [`Self::root`] since the previous capture.
     ///
     /// # Errors
     ///
-    /// Returns an exact-identity error when a visible process cannot be identified.
+    /// Returns [`ProcessTopologyError::Identity`] if a visible descendant's
+    /// identity cannot be read.
     pub fn refresh_descendants(&mut self) -> Result<(), ProcessTopologyError> {
         let system = process_census();
         self.merge_descendants(&system, self.root.pid().get())
     }
 
-    /// Returns members whose PID still carries the captured start token.
+    /// Returns all captured members that are still alive with their original
+    /// start token.
     ///
     /// # Errors
     ///
-    /// Returns an inspection error instead of treating uncertainty as exit.
+    /// Returns [`ProcessTopologyError::Identity`] if revalidating a member
+    /// fails.
     pub fn matching(&self) -> Result<Vec<ProcessIdentity>, ProcessTopologyError> {
         self.processes
             .values()
@@ -243,11 +269,15 @@ impl ProcessTopology {
             .collect()
     }
 
-    /// Samples the current root tree through a reusable sampler.
+    /// Samples CPU, memory, and process count for the root tree using
+    /// `sampler`.
+    ///
+    /// Returns `Ok(None)` if the root process has exited or its PID was reused.
     ///
     /// # Errors
     ///
-    /// Returns an identity error rather than sampling a reused root PID.
+    /// Returns [`ProcessTopologyError::Identity`] if the root cannot be
+    /// revalidated.
     pub fn sample(
         &self,
         sampler: &mut ProcessSampler,
@@ -255,10 +285,17 @@ impl ProcessTopology {
         sampler.sample_tree(self.root).map_err(Into::into)
     }
 
-    /// Delivers a signal to every still-matching identity.
+    /// Sends `signal` to every captured member that is still running with its
+    /// original start token.
     ///
-    /// Every attempted member is independent; all failures are returned so a
-    /// caller can continue its teardown ladder without losing evidence.
+    /// Attempts every matching member independently and collects any
+    /// per-process signal failures into the returned `Vec`, so one failure
+    /// never aborts teardown of the rest of the tree.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessTopologyError::Identity`] if revalidating captured
+    /// members fails before signaling.
     pub fn signal_all(
         &self,
         signal: ProcessSignal,

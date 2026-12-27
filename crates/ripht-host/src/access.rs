@@ -1,8 +1,10 @@
-//! PHP-aware request access observation.
+//! Per-request access tracking for the HTTP host.
 //!
-//! The observer is deliberately private to the host. It records only bounded,
-//! request-safe metadata and waits for HTTP delivery, PHP cleanup, and host
-//! dispatch cleanup before emitting one structured completion event.
+//! Collects bounded, log-safe request metadata (method, sanitized path, route,
+//! status code, duration, bytes sent, and optional PHP execution report and
+//! call trace). Emits one [`RequestTrace`] (when tracing ran) followed by one
+//! [`RequestCompletion`] only after the HTTP body finishes, PHP cleanup
+//! completes, and supervisor dispatch cleanup finishes.
 
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};

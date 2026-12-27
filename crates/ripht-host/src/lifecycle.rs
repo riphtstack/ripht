@@ -1,37 +1,53 @@
-//! Monotonic lifecycle deadlines.
+//! Monotonic deadlines for worker startup, queueing, requests, and shutdown.
 //!
-//! [`PhaseDeadline`] pairs a [`TimeoutPhase`] with a monotonic expiry so the
-//! host can query remaining time and expiry per lifecycle phase.
+//! [`PhaseDeadline`] pairs a [`TimeoutPhase`] with an [`Instant`] so timeouts
+//! are never affected by wall-clock adjustments (such as NTP jumps) and
+//! overflow is reported cleanly via [`DeadlineError`].
 
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-/// Runtime phase governed by a monotonic deadline.
+/// Lifecycle phase tracked by a [`PhaseDeadline`].
 pub enum TimeoutPhase {
-    /// Worker spawn and handshake.
+    /// Worker process spawn and readiness handshake.
     Startup,
-    /// Waiting in the admission queue.
+    /// Waiting in the admission queue for an idle worker.
     Queue,
-    /// Worker request execution.
+    /// End-to-end execution of one PHP request.
     Request,
-    /// Worker or host shutdown.
+    /// Draining and stopping workers during shutdown.
     Shutdown,
 }
 
 #[derive(Clone, Copy, Debug)]
-/// Monotonic deadline associated with one lifecycle phase.
+/// Monotonic expiry timestamp tied to one [`TimeoutPhase`].
+///
+/// # Examples
+///
+/// ```
+/// use std::time::{Duration, Instant};
+/// use ripht_host::{PhaseDeadline, TimeoutPhase};
+///
+/// let start = Instant::now();
+/// let deadline = PhaseDeadline::after(TimeoutPhase::Request, start, Duration::from_secs(30))?;
+///
+/// assert_eq!(deadline.phase(), TimeoutPhase::Request);
+/// assert!(!deadline.is_expired(start));
+/// assert_eq!(deadline.remaining(start + Duration::from_secs(10)), Duration::from_secs(20));
+/// # Ok::<(), ripht_host::DeadlineError>(())
+/// ```
 pub struct PhaseDeadline {
     phase: TimeoutPhase,
     deadline: Instant,
 }
 
 impl PhaseDeadline {
-    /// Creates a deadline when the timeout fits the monotonic clock range.
+    /// Computes `started_at + timeout` for `phase`, failing cleanly on overflow.
     ///
     /// # Errors
     ///
-    /// - [`DeadlineError::Overflow`] — `started_at + timeout` exceeds the
-    ///   monotonic clock range.
+    /// Returns [`DeadlineError::Overflow`] if adding `timeout` exceeds the
+    /// platform's monotonic clock range.
     pub fn after(
         phase: TimeoutPhase,
         started_at: Instant,
@@ -44,27 +60,28 @@ impl PhaseDeadline {
         Ok(Self { phase, deadline })
     }
 
-    /// Returns the lifecycle phase governed by the deadline.
+    /// Returns which lifecycle phase this deadline governs.
     pub fn phase(self) -> TimeoutPhase {
         self.phase
     }
 
-    /// Returns the time remaining, saturating at zero after expiry.
+    /// Returns how much time remains until the deadline, or [`Duration::ZERO`]
+    /// once expired.
     pub fn remaining(self, now: Instant) -> Duration {
         self.deadline.saturating_duration_since(now)
     }
 
-    /// Reports whether the supplied instant reached the deadline.
+    /// Returns `true` if `now` has reached or passed the deadline.
     pub fn is_expired(self, now: Instant) -> bool {
         now >= self.deadline
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-/// Refusal returned while creating a phase deadline.
+/// Error returned when [`PhaseDeadline::after`] overflows the monotonic clock.
 #[non_exhaustive]
 pub enum DeadlineError {
-    /// Adding the timeout exceeded the monotonic clock range.
+    /// `started_at + timeout` exceeded the representable monotonic clock range.
     Overflow,
 }
 

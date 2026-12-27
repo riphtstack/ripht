@@ -6,144 +6,152 @@ use ripht_host::MountPrefixError;
 
 use super::descriptor::{Capability, ExtensionName, ExtensionVersion};
 
-/// Failures while describing, validating, or registering extensions.
+/// Error returned when validating an [`ExtensionName`], building an
+/// [`ExtensionSet`](super::ExtensionSet), or registering capabilities inside
+/// [`EngineExtension::register`](super::EngineExtension::register).
 ///
-/// Graph failures surface from [`ExtensionSet::build`](super::ExtensionSet::build)
-/// before any extension registers anything.
+/// Descriptor and dependency errors are returned by
+/// [`ExtensionSet::build`](super::ExtensionSet::build) before any extension's
+/// `register` method runs.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum ExtensionError {
-    /// An extension name broke the naming rule.
+    /// An [`ExtensionName`] broke the naming rule (1–64 lowercase ASCII letters,
+    /// digits, `-`, or `_`, starting with a letter).
     #[non_exhaustive]
     InvalidName {
-        /// The rejected text.
+        /// The rejected name string.
         name: String,
-        /// The rule that the text violated.
+        /// The naming rule that was violated.
         reason: String,
     },
-    /// Two extensions used one name.
+    /// Two extensions in the same [`ExtensionSet`](super::ExtensionSet) used
+    /// the same name.
     #[non_exhaustive]
     DuplicateName {
-        /// The repeated name.
+        /// The repeated extension name.
         extension: ExtensionName,
     },
-    /// An extension targets a registry API revision this build does not offer.
+    /// An extension targets a [`REGISTRY_API`](super::REGISTRY_API) revision
+    /// other than the one compiled into this build.
     #[non_exhaustive]
     IncompatibleRegistryApi {
-        /// The extension that declared the revision.
+        /// The extension with the mismatched revision.
         extension: ExtensionName,
-        /// The revision the extension targets.
+        /// The revision declared by the extension.
         declared: u32,
-        /// The revision this build offers.
+        /// The revision supported by this build.
         supported: u32,
     },
-    /// An extension declared a capability that has no registry yet.
+    /// An extension declared a reserved capability (`Commands` or `Build`) that
+    /// has no registry implementation.
     #[non_exhaustive]
     UnsupportedCapability {
-        /// The declaring extension.
+        /// The extension that declared the capability.
         extension: ExtensionName,
-        /// The reserved capability.
+        /// The unsupported capability.
         capability: Capability,
     },
-    /// An extension declared a capability whose Cargo feature is off.
+    /// An extension declared a capability whose Cargo feature (`serve` or
+    /// `native-functions`) is disabled in this build.
     #[non_exhaustive]
     CapabilityNotCompiled {
-        /// The declaring extension.
+        /// The extension that declared the capability.
         extension: ExtensionName,
-        /// The capability that this build lacks.
+        /// The uncompiled capability.
         capability: Capability,
     },
-    /// An extension requested a capability it did not declare.
+    /// An extension called a registry accessor for a capability it did not
+    /// declare on its [`ExtensionDescriptor`](super::ExtensionDescriptor).
     #[non_exhaustive]
     UndeclaredCapability {
-        /// The requesting extension.
+        /// The extension that attempted the registration.
         extension: ExtensionName,
-        /// The capability that was not declared.
+        /// The missing capability declaration.
         capability: Capability,
     },
-    /// A required extension is absent from the set.
+    /// A required extension was not added to the [`ExtensionSet`](super::ExtensionSet).
     #[non_exhaustive]
     MissingDependency {
-        /// The extension with the requirement.
+        /// The extension declaring the requirement.
         extension: ExtensionName,
-        /// The absent extension.
+        /// The missing dependency name.
         requires: ExtensionName,
     },
-    /// A required extension is present at an incompatible version.
+    /// A required extension is present, but its version does not satisfy the
+    /// required compatible series and minimum version.
     #[non_exhaustive]
     IncompatibleDependency {
-        /// The extension with the requirement.
+        /// The extension declaring the requirement.
         extension: ExtensionName,
-        /// The required extension.
+        /// The required dependency name.
         requires: ExtensionName,
-        /// The oldest acceptable version within the required compatible series.
+        /// The minimum compatible version required.
         minimum: ExtensionVersion,
-        /// The version present in the set.
+        /// The version actually present in the set.
         found: ExtensionVersion,
     },
-    /// Extensions require each other in a loop.
+    /// Two or more extensions depend on each other in a cycle.
     #[non_exhaustive]
     DependencyCycle {
-        /// The looping extensions, first name repeated at the end.
+        /// Extension names forming the cycle, with the starting name repeated at the end.
         path: Vec<ExtensionName>,
     },
-    /// Two extensions registered the same key in one capability.
+    /// Two registrations claimed the same route prefix, host call name, PHP
+    /// function name, offload job name, or duplex endpoint name.
     #[non_exhaustive]
     RegistrationConflict {
-        /// The extension whose registration was refused.
+        /// The extension whose registration was rejected.
         extension: ExtensionName,
-        /// The extension that registered the key first.
+        /// The extension that already registered `key`.
         owner: ExtensionName,
-        /// The capability both registered into.
+        /// The capability in which the conflict occurred.
         capability: Capability,
-        /// The contested key, such as a PHP function name or route prefix.
+        /// The conflicting key (route prefix, function name, call name, etc.).
         key: String,
     },
-    /// A registration broke a rule of its capability.
+    /// A registration violated a capability-specific rule (such as an invalid
+    /// name, a reserved PHP function name, or a mismatched arginfo table).
     #[non_exhaustive]
     InvalidRegistration {
-        /// The extension whose registration was refused.
+        /// The extension whose registration was rejected.
         extension: ExtensionName,
         /// The capability being registered into.
         capability: Capability,
-        /// The rule that the registration violated.
+        /// Description of the violated rule.
         reason: &'static str,
     },
-    /// A route prefix was not a valid mount prefix.
+    /// A URL prefix passed to `MountPrefix::new` was invalid.
     ///
-    /// Lets an extension write `MountPrefix::new("/x")?` inside `register`.
+    /// Exists so extensions can use `?` on `MountPrefix::new("/prefix")` inside
+    /// `register`.
     #[cfg(feature = "serve")]
     InvalidMountPrefix(MountPrefixError),
-    /// An extension refused to register, for a reason of its own.
+    /// Custom error returned by an extension via [`ExtensionError::rejected`]
+    /// to refuse registration.
     ///
-    /// [`ExtensionSet::build`](super::ExtensionSet::build) returns it wrapped in
-    /// [`ExtensionError::RegistrationFailed`].
+    /// [`ExtensionSet::build`](super::ExtensionSet::build) wraps this in
+    /// [`ExtensionError::RegistrationFailed`] with the extension's name.
     #[non_exhaustive]
     Rejected {
-        /// The extension's explanation.
+        /// The extension's explanation for refusing registration.
         reason: String,
     },
-    /// Wraps a failure that does not name its extension.
-    ///
-    /// [`ExtensionSet::build`](super::ExtensionSet::build) wraps only the
-    /// failures an extension can return without naming itself: [`Rejected`],
-    /// [`InvalidName`], and, with the `serve` feature, `InvalidMountPrefix`.
-    /// Every other failure already names the extension and keeps its own
-    /// [`code`](ExtensionError::code).
-    ///
-    /// [`Rejected`]: ExtensionError::Rejected
-    /// [`InvalidName`]: ExtensionError::InvalidName
+    /// Wraps an error returned inside `register` that did not already identify
+    /// which extension failed (`Rejected`, `InvalidName`, or
+    /// `InvalidMountPrefix`).
     #[non_exhaustive]
     RegistrationFailed {
-        /// The extension that failed.
+        /// The extension whose `register` call failed.
         extension: ExtensionName,
-        /// The failure it returned.
+        /// The underlying error returned by `register`.
         error: Box<ExtensionError>,
     },
 }
 
 impl ExtensionError {
-    /// Creates the failure an extension returns to refuse registration.
+    /// Creates a custom rejection error to return from
+    /// [`EngineExtension::register`](super::EngineExtension::register).
     #[must_use]
     pub fn rejected(reason: impl Into<String>) -> Self {
         Self::Rejected {
@@ -151,7 +159,8 @@ impl ExtensionError {
         }
     }
 
-    /// Returns a stable reason code for the failure category.
+    /// Returns a machine-readable error code identifying this failure variant
+    /// (for example, `"extension.registration_conflict"`).
     #[must_use]
     pub const fn code(&self) -> &'static str {
         match self {

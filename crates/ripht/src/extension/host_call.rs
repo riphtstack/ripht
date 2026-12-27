@@ -1,19 +1,34 @@
-//! The host call registry, and the native PHP calls it through.
+//! Async host calls: PHP requests invoking shared Rust handlers on the HTTP
+//! server's Tokio runtime.
 //!
-//! A host call is a name the worker's PHP calls with
-//! `Ripht\Host\Native\call($name, $payload, $timeout)`. The host runs the async
-//! handler registered under the name, in the host process, and PHP receives
-//! the bytes it returns. The registry maps names to handlers; what a payload
-//! means is the policy of the extension that registers it.
+//! While offload jobs and duplex channels run inside each PHP worker process, a
+//! host call runs once in the central HTTP server process—where state shared
+//! across every worker can live (connection pools, in-memory caches, counters,
+//! or credentials PHP code should never read directly).
 //!
-//! A name follows the extension-name rule, and belongs to the first extension
-//! that registers it; a later registration of it is a
-//! [`ExtensionError::RegistrationConflict`]. Host call names, offload job names
-//! and duplex endpoint names are separate namespaces.
+//! PHP invokes a registered handler through `Ripht\Host\Native\call`:
 //!
-//! The registry exists with the `serve` feature, because the host runs the
-//! handlers; the native registers in a worker built with `native-functions`
-//! whose set declares [`Capability::HostCall`].
+//! ```php
+//! Ripht\Host\Native\call(string $name, string $payload = '', ?float $timeout = null): string
+//! ```
+//!
+//! - **Payload limit:** Up to 1 MiB in each direction (request payload and
+//!   reply bytes).
+//! - **Timeouts:** PHP waits for the shortest of `$timeout` (default 5 seconds
+//!   when `null`), remaining `max_execution_time` minus 50 ms, and 60 seconds.
+//!   A negative, `NaN`, or infinite `$timeout` throws `\ValueError`. If PHP
+//!   stops waiting, the host drops the handler future at its next `.await`.
+//!   Move blocking work onto `tokio::task::spawn_blocking` so it does not stall
+//!   Tokio worker threads (note that a `spawn_blocking` task still runs to
+//!   completion after PHP stops waiting).
+//! - **Namespaces & ownership:** Call names follow the extension-name rule
+//!   (1–64 lowercase ASCII letters, digits, `-`, or `_`, starting with a
+//!   letter) and belong to the first extension that registers them. Host call
+//!   names, offload job names, and duplex endpoint names are separate
+//!   namespaces.
+//! - **Errors in PHP:** Failures throw `\RuntimeException` whose message starts
+//!   with the reason string and whose `getCode()` returns the fixed reason
+//!   number (1–13); see [`HostCallRegistry`] for the full error-code table.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -26,13 +41,85 @@ use super::descriptor::{Capability, ExtensionName, name_problem};
 use super::error::ExtensionError;
 use super::set::{ExtensionRegistry, RegisteredExtensions};
 
-/// Registers named handlers the host runs when the worker's PHP calls them.
+/// Registry handle for async Rust handlers that run in the HTTP server process
+/// and are called from PHP via `Ripht\Host\Native\call`.
 ///
-/// Obtained from [`ExtensionRegistry::host_calls`], which requires the
-/// extension to have declared [`Capability::HostCall`]. What a handler is
-/// promised is on [`HostCalls`]; what PHP sees, a `RuntimeException` whose
-/// message starts with the reason and whose code is its number, is in
-/// [Host calls](https://github.com/riphtstack/ripht/blob/main/docs/extending.md#host-calls).
+/// Obtained from [`ExtensionRegistry::host_calls`] by an extension that
+/// declared [`Capability::HostCall`]. See [`HostCalls`] for the server-side
+/// execution guarantees.
+///
+/// ```rust,no_run
+/// use std::sync::atomic::{AtomicU64, Ordering};
+///
+/// use ripht::App;
+/// use ripht::advanced::extension::{Bytes, HostCall};
+/// use ripht::extension::{
+///     Capability, EngineExtension, ExtensionDescriptor, ExtensionError, ExtensionName,
+///     ExtensionRegistry, ExtensionSet, ExtensionVersion,
+/// };
+///
+/// static VISITS: AtomicU64 = AtomicU64::new(0);
+///
+/// struct Visits;
+///
+/// impl EngineExtension for Visits {
+///     fn descriptor(&self) -> ExtensionDescriptor {
+///         let name = ExtensionName::new("visits").expect("valid name");
+///         ExtensionDescriptor::new(name, ExtensionVersion::new(1, 0, 0))
+///             .declares(Capability::HostCall)
+///     }
+///
+///     fn register(&self, registry: &mut ExtensionRegistry<'_>) -> Result<(), ExtensionError> {
+///         registry.host_calls()?.handler("visits", |_call: HostCall| async {
+///             let count = VISITS.fetch_add(1, Ordering::Relaxed) + 1;
+///             Ok(Bytes::from(count.to_string()))
+///         })
+///     }
+/// }
+///
+/// fn main() -> ripht::Result<()> {
+///     let app = App::discover("hello")?
+///         .extensions(|| ExtensionSet::default().extension(Visits).build());
+///     app.serve("127.0.0.1:8747").workers(4).run()
+/// }
+/// ```
+///
+/// # PHP signature, limits, and timeouts
+///
+/// ```php
+/// Ripht\Host\Native\call(string $name, string $payload = '', ?float $timeout = null): string
+/// ```
+///
+/// - **Payloads:** [`HostCall::payload`] receives the raw bytes PHP passed, up
+///   to **1 MiB** each way. Handler `Err(String)` messages are truncated to
+///   **1 KiB**.
+/// - **Timeouts:** PHP waits the shortest of `$timeout` (default `5.0` s when
+///   `null`), remaining `max_execution_time` minus `50 ms`, and `60.0` s.
+///   Negative, `NaN`, or infinite `$timeout` values throw `\ValueError`.
+/// - **Cancellation:** When PHP stops waiting, the server drops the handler
+///   future at its next `.await`. Offload blocking work to
+///   `tokio::task::spawn_blocking`.
+///
+/// # PHP `\RuntimeException` error codes
+///
+/// Failed calls throw `\RuntimeException` whose message begins with
+/// `<reason>: ...` and whose `getCode()` returns the stable code below:
+///
+/// | Code | Reason | When |
+/// |---|---|---|
+/// | `1` | `unknown_call` | No handler is registered under `$name` |
+/// | `2` | `handler_failed` | Handler returned `Err(msg)` (truncated to 1 KiB) |
+/// | `3` | `handler_panicked` | Handler panicked (worker stays alive) |
+/// | `4` | `payload_too_large` | Request or reply payload exceeds 1 MiB |
+/// | `5` | `invalid_name` | Name breaks the 1–64 byte lowercase ASCII / digit / `-` / `_` rule |
+/// | `6` | `execution_time` | 50 ms or less of `max_execution_time` remained (nothing sent) |
+/// | `7` | `timeout` | The call's own `$timeout` elapsed |
+/// | `8` | `deadline_exceeded` | The HTTP request deadline passed |
+/// | `9` | `client_closed` | The HTTP client disconnected |
+/// | `10` | `host_abort` | The server aborted the request |
+/// | `11` | `shutting_down` | The server is shutting down |
+/// | `12` | `busy` | This request already has a host call waiting |
+/// | `13` | `no_port` | PHP is running outside a served worker (no server to call) |
 pub struct HostCallRegistry<'registration> {
     extension: &'registration ExtensionName,
     registrations: &'registration mut HostCallRegistrations,
@@ -48,20 +135,17 @@ impl fmt::Debug for HostCallRegistry<'_> {
 }
 
 impl HostCallRegistry<'_> {
-    /// Serves `name` with `handler`.
+    /// Registers an async `handler` under `name`.
     ///
-    /// ```text
-    /// registry.host_calls()?.handler("thumbnail", |call: HostCall| async move {
-    ///     render_thumbnail(call.payload()).await.map_err(|error| error.to_string())
-    /// })
-    /// ```
+    /// Return `Ok(Bytes)` to send reply bytes (up to 1 MiB) back to PHP, or
+    /// `Err(String)` to throw `\RuntimeException` with code `2`
+    /// (`handler_failed`, truncated to 1 KiB).
     ///
     /// # Errors
     ///
-    /// Returns [`ExtensionError::InvalidRegistration`] when `name` breaks the
-    /// extension-name rule, with that rule's text as the reason, and
-    /// [`ExtensionError::RegistrationConflict`] when any extension, this one
-    /// included, already registered `name` as a host call.
+    /// Returns [`ExtensionError::InvalidRegistration`] if `name` breaks the
+    /// extension-name rule, or [`ExtensionError::RegistrationConflict`] if any
+    /// extension (including this one) already registered `name`.
     pub fn handler<F, Fut>(&mut self, name: &str, handler: F) -> Result<(), ExtensionError>
     where
         F: Fn(HostCall) -> Fut + Send + Sync + 'static,
@@ -101,10 +185,8 @@ pub(super) struct HostCallRegistrations {
 }
 
 impl ExtensionRegistry<'_> {
-    /// Returns the host call registry.
-    ///
-    /// The handle borrows the registry mutably, so it is taken one at a time,
-    /// as the other handles are.
+    /// Returns the [`HostCallRegistry`] for registering async server-side
+    /// handlers callable from PHP via `Ripht\Host\Native\call`.
     ///
     /// # Errors
     ///
@@ -122,12 +204,12 @@ impl ExtensionRegistry<'_> {
     }
 }
 
-/// Returns every host call handler `registered` collected.
+/// Returns all host-call handlers collected in `registered`.
 ///
-/// Use this when your application owns its `ServerBuilder`: pass the value to
+/// Use this when wiring a custom [`ripht_host::ServerBuilder`] directly via
 /// [`ServerBuilder::host_calls`](ripht_host::ServerBuilder::host_calls).
-/// `ServeBuilder::extensions`, `App::serve` and `App::pool` do that for the
-/// standard host.
+/// `App::serve`, `App::pool`, and `ServeBuilder::extensions` do this
+/// automatically.
 #[must_use]
 pub fn host_calls(registered: &RegisteredExtensions) -> HostCalls {
     registered.host_call_registrations().calls.clone()

@@ -1,4 +1,71 @@
-//! Kernel-backed process, signal, work, and deadline observation.
+//! Wait in one synchronous kernel call for work wakeups, `SIGINT`/`SIGTERM`,
+//! exact process exits, and deadlines (Linux `epoll` + `signalfd` + `pidfd`,
+//! macOS `kqueue`).
+//!
+//! Long-running PHP workers and queue supervisors often need to sleep with zero
+//! CPU until *any* of four things happens:
+//!
+//! 1. Another process or thread notifies them that new work is ready
+//!    ([`WakeSender::notify`] -> [`ProcessEvent::WorkReady`]).
+//! 2. `SIGINT` or `SIGTERM` arrives ([`ProcessEvent::SignalObserved`]).
+//! 3. A watched child or peer process exits ([`ProcessEvent::ProcessExited`]),
+//!    matched by exact [`ProcessIdentity`] so a recycled PID never fires a
+//!    false exit.
+//! 4. A scheduled deadline expires ([`ProcessEvent::DeadlineReached`]).
+//!
+//! # Fork lifecycle
+//!
+//! 1. Call [`wake_channel`] in the parent process *before* forking to create a
+//!    [`WakeSender`] / [`WakeReceiver`] pair. Producers keep or clone the
+//!    [`WakeSender`] (with [`WakeSender::try_clone`]); the forked consumer
+//!    inherits the [`WakeReceiver`].
+//! 2. In the newly forked child (while still single-threaded), call
+//!    [`ProcessEventWait::after_fork`] to claim the receiver and start
+//!    observing the signals selected in [`ProcessEventOptions`].
+//! 3. Call [`ProcessEventWait::wait_until`] in a loop. Whenever a batch
+//!    contains [`ProcessEvent::WorkReady`], call
+//!    [`ProcessEventWait::consume_work_notification`] *before* draining your
+//!    queue so wakeups published during draining are never lost.
+//!
+//! # Example
+//!
+//! ```rust,no_run
+//! use std::time::{Duration, Instant};
+//! use ripht_host::process::events::{
+//!     ProcessEvent, ProcessEventOptions, ProcessEventWait, wake_channel,
+//! };
+//!
+//! # fn example() -> Result<(), ripht_host::process::events::ProcessEventError> {
+//! // Step 1: create the wake channel before forking.
+//! let (sender, receiver) = wake_channel()?;
+//!
+//! // Step 2: in the consumer process (single-threaded after fork), claim it.
+//! let mut waiter = ProcessEventWait::after_fork(
+//!     receiver,
+//!     ProcessEventOptions::default(),
+//! )?;
+//!
+//! // Any producer holding a `WakeSender` wakes the waiter after writing work.
+//! sender.notify()?;
+//!
+//! // Step 3: wait for events up to an optional deadline.
+//! let batch = waiter.wait_until(Some(Instant::now() + Duration::from_secs(5)))?;
+//! for event in batch.into_events() {
+//!     match event {
+//!         ProcessEvent::WorkReady(token) => {
+//!             // Clear the notification BEFORE draining the queue.
+//!             waiter.consume_work_notification(token)?;
+//!             // ... drain work from your queue/database ...
+//!         }
+//!         ProcessEvent::SignalObserved(sig) => println!("got signal {sig:?}"),
+//!         ProcessEvent::ProcessExited { process, .. } => println!("{process} exited"),
+//!         ProcessEvent::WorkSourceClosed => break,
+//!         ProcessEvent::DeadlineReached => println!("timer ticked"),
+//!     }
+//! }
+//! # Ok(())
+//! # }
+//! ```
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -28,7 +95,12 @@ use linux::PlatformBackend;
 #[cfg(target_os = "macos")]
 use macos::PlatformBackend;
 
-/// Post-fork signal sources claimed by a process-event waiter.
+/// Selects which Unix signals (`SIGINT` and `SIGTERM`) a [`ProcessEventWait`]
+/// captures after fork.
+///
+/// [`Default`] enables both `SIGINT` and `SIGTERM`. Disable both to create a
+/// waiter that watches only wakeups, process exits, and deadlines without
+/// touching the process's signal mask or handlers.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ProcessEventOptions {
     interrupt: bool,
@@ -36,14 +108,14 @@ pub struct ProcessEventOptions {
 }
 
 impl ProcessEventOptions {
-    /// Chooses whether the waiter observes interrupt requests.
+    /// Sets whether the waiter observes `SIGINT` (`Ctrl-C`).
     #[must_use]
     pub const fn observe_interrupt(mut self, observe: bool) -> Self {
         self.interrupt = observe;
         self
     }
 
-    /// Chooses whether the waiter observes graceful termination requests.
+    /// Sets whether the waiter observes `SIGTERM`.
     #[must_use]
     pub const fn observe_terminate(mut self, observe: bool) -> Self {
         self.terminate = observe;
@@ -67,32 +139,44 @@ impl Default for ProcessEventOptions {
     }
 }
 
-/// Whether one wake notification was accepted by the bounded transport.
+/// Outcome of [`WakeSender::notify`].
+///
+/// Both variants indicate success: the consumer is guaranteed to wake up and
+/// see durable work you wrote before calling `notify()`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WakeStatus {
-    /// This call enqueued one notification byte.
+    /// Wrote a wake byte to the underlying Unix socket.
     ///
-    /// The receiver may already have been readable; this status does not represent a unique work
-    /// item or an unreadable-to-readable transition.
+    /// Note that earlier wake bytes may already be queued; this is a wake hint,
+    /// not a 1-to-1 counter of queued work items.
     Signaled,
-    /// The nonblocking transport was full, so an already-queued notification remains the wake hint.
+    /// The nonblocking socket buffer was already full, so a wake notification
+    /// is already queued for the consumer.
     ///
-    /// This is a successful notification outcome, not a transport failure. Durable work remains
-    /// the source of truth in both cases.
+    /// Treat this as success: once the consumer wakes and drains your durable
+    /// queue, it will see the work you just published.
     AlreadyPending,
 }
 
-/// The fork-shareable write capability for one work-notification channel.
+/// Write end of a [`wake_channel`] used by producers to wake a sleeping
+/// [`ProcessEventWait`].
+///
+/// Safe to clone across threads ([`WakeSender::try_clone`]) and inherit across
+/// `fork`. Always commit your work to your queue, database, or shared state
+/// *before* calling [`WakeSender::notify`]. When every `WakeSender` copy is
+/// dropped, the consumer receives [`ProcessEvent::WorkSourceClosed`].
 pub struct WakeSender {
     socket: Socket,
 }
 
 impl WakeSender {
-    /// Duplicates this sender without duplicating its peer receiver.
+    /// Creates a new [`WakeSender`] backed by a duplicated file descriptor for
+    /// the same wake channel, without affecting the [`WakeReceiver`].
     ///
     /// # Errors
     ///
-    /// Returns a kernel error when the descriptor cannot be duplicated.
+    /// Returns [`ProcessEventError::Kernel`] if the OS refuses to duplicate
+    /// the socket descriptor.
     pub fn try_clone(&self) -> Result<Self, ProcessEventError> {
         self.socket
             .try_clone()
@@ -103,12 +187,17 @@ impl WakeSender {
             })
     }
 
-    /// Publishes one work notification after the caller has made its durable work visible.
+    /// Wakes the consumer's [`ProcessEventWait`] after you have written durable
+    /// work to your queue or shared storage.
+    ///
+    /// Never blocks: if the socket buffer is full, returns
+    /// [`WakeStatus::AlreadyPending`] immediately.
     ///
     /// # Errors
     ///
-    /// Returns [`ProcessEventError::WakeReceiverClosed`] when the receiver is gone,
-    /// or a typed kernel error for another transport failure.
+    /// Returns [`ProcessEventError::WakeReceiverClosed`] if the consumer has
+    /// closed or exited, or [`ProcessEventError::Kernel`] for any other OS
+    /// socket error.
     pub fn notify(&self) -> Result<WakeStatus, ProcessEventError> {
         loop {
             match self.socket.send_with_flags(&[1], wake_send_flags()) {
@@ -140,7 +229,10 @@ impl WakeSender {
     }
 }
 
-/// The move-only read capability claimed by one post-fork waiter.
+/// Move-only read end of a [`wake_channel`], handed to
+/// [`ProcessEventWait::after_fork`] in the consumer process.
+///
+/// Only one consumer should own and wait on a `WakeReceiver`.
 pub struct WakeReceiver {
     socket: Socket,
 }
@@ -167,11 +259,17 @@ impl WakeReceiver {
     }
 }
 
-/// Creates the work-notification capabilities that must exist before a process fork.
+/// Creates a connected `(`[`WakeSender`]`, `[`WakeReceiver`]`)` pair over a
+/// nonblocking local Unix stream socket.
+///
+/// Call this before forking so producers keep the [`WakeSender`] and the
+/// consumer inherits the [`WakeReceiver`] to pass into
+/// [`ProcessEventWait::after_fork`].
 ///
 /// # Errors
 ///
-/// Returns a typed kernel error when the local socket pair cannot be created or configured.
+/// Returns [`ProcessEventError::Kernel`] if the OS cannot create or configure
+/// the Unix socket pair.
 pub fn wake_channel() -> Result<(WakeSender, WakeReceiver), ProcessEventError> {
     create_wake_channel(None)
 }
@@ -267,66 +365,94 @@ impl Ord for WaiterOwner {
     }
 }
 
-/// Opaque authority to consume one observed work-notification generation.
+/// Single-use token delivered inside [`ProcessEvent::WorkReady`] and passed
+/// back to [`ProcessEventWait::consume_work_notification`].
+///
+/// Forces callers to acknowledge and clear pending wake bytes *before*
+/// draining their work queue and calling [`ProcessEventWait::wait_until`]
+/// again, preventing missed wakeups.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct WorkToken {
     owner: WaiterOwner,
     generation: NonZeroU64,
 }
 
-/// Opaque identity for one exact-process registration.
+/// Handle returned by [`ProcessEventWait::watch`] identifying one active
+/// process-exit watch.
+///
+/// Pass this token to [`ProcessEventWait::unwatch`] to cancel the watch early,
+/// or compare it against [`ProcessEvent::ProcessExited::watch`] when the
+/// watched process exits.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct WatchToken {
     owner: WaiterOwner,
     generation: NonZeroU64,
 }
 
-/// One normalized fact from a kernel wait.
+/// A single event returned inside an [`EventBatch`] from
+/// [`ProcessEventWait::wait_until`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ProcessEvent {
-    /// Durable work is ready; the notification must be consumed before that work is drained.
+    /// One or more producers called [`WakeSender::notify`].
+    ///
+    /// Pass the contained [`WorkToken`] to
+    /// [`ProcessEventWait::consume_work_notification`] *before* draining your
+    /// durable work queue so wakeups sent while you drain are preserved.
     WorkReady(WorkToken),
-    /// At least one request for this standard signal was observed.
+    /// At least one `SIGINT` or `SIGTERM` arrived since the previous wait.
     SignalObserved(ObservedSignal),
-    /// One registered exact process exited without being reaped by this subsystem.
+    /// A process registered via [`ProcessEventWait::watch`] has exited.
+    ///
+    /// This watch is automatically retired after delivery. Note that observing
+    /// exit does *not* call `waitpid`; if the process is your child, you still
+    /// reap it separately.
     ProcessExited {
-        /// The registration that produced this one-shot fact.
+        /// Token originally returned by [`ProcessEventWait::watch`].
         watch: WatchToken,
-        /// The exact process instance that exited.
+        /// Exact [`ProcessIdentity`] of the process that exited.
         process: ProcessIdentity,
     },
-    /// Every writer for the work-notification source has closed.
+    /// Every [`WakeSender`] connected to this waiter's [`WakeReceiver`] has
+    /// been dropped.
     WorkSourceClosed,
-    /// The absolute deadline supplied to this wait was reached.
+    /// The optional deadline passed to [`ProcessEventWait::wait_until`] was
+    /// reached.
     DeadlineReached,
 }
 
-/// A nonempty, deterministically ordered set of facts from one wait turn.
+/// Non-empty, deduplicated list of [`ProcessEvent`]s returned by one
+/// [`ProcessEventWait::wait_until`] call.
+///
+/// Events are always emitted in a fixed canonical order:
+/// `WorkReady` -> `SignalObserved(Interrupt)` -> `SignalObserved(Terminate)` ->
+/// `ProcessExited` (sorted by [`WatchToken`]) -> `WorkSourceClosed` ->
+/// `DeadlineReached`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EventBatch {
     events: Vec<ProcessEvent>,
 }
 
 impl EventBatch {
-    /// Borrows the normalized facts in canonical order.
+    /// Returns the events in canonical order as a slice.
     pub fn as_slice(&self) -> &[ProcessEvent] {
         &self.events
     }
 
-    /// Consumes the batch and returns its normalized facts.
+    /// Consumes the batch and returns its underlying `Vec<ProcessEvent>`.
     pub fn into_events(self) -> Vec<ProcessEvent> {
         self.events
     }
 }
 
-/// The token family whose finite generation space was exhausted.
+/// Identifies which internal token counter reached `u64::MAX` in
+/// [`ProcessEventError::TokenExhausted`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TokenKind {
-    /// Process-event waiter identities.
+    /// Waiter identity counter.
     Waiter,
-    /// Exact-process watch registrations.
+    /// [`WatchToken`] generation counter.
     Watch,
-    /// Work-notification observations.
+    /// [`WorkToken`] generation counter.
     Work,
 }
 
@@ -340,32 +466,34 @@ impl fmt::Display for TokenKind {
     }
 }
 
-/// Kernel operation associated with a process-event transport failure.
+/// Kernel step that failed inside [`ProcessEventError::Kernel`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ProcessEventOperation {
-    /// Create the pre-fork wake channel.
+    /// Creating the Unix socket pair in [`wake_channel`].
     CreateWakeChannel,
-    /// Configure wake-channel descriptor behavior.
+    /// Configuring nonblocking and half-closed flags on the wake socket pair.
     ConfigureWakeChannel,
-    /// Duplicate a wake sender.
+    /// Duplicating the socket descriptor in [`WakeSender::try_clone`].
     CloneWakeSender,
-    /// Publish a wake notification.
+    /// Sending a wake byte in [`WakeSender::notify`].
     NotifyWake,
-    /// Create the post-fork platform wait set.
+    /// Creating the `epoll` (Linux) or `kqueue` (macOS) wait set.
     CreateWaitSet,
-    /// Claim process-local signal observation.
+    /// Configuring `signalfd` / `sigaction` / `EVFILT_SIGNAL` for selected
+    /// signals.
     RegisterSignals,
-    /// Register the work-notification receiver.
+    /// Adding the [`WakeReceiver`] descriptor to the wait set.
     RegisterWakeSource,
-    /// Remove the work-notification receiver after its writers close.
+    /// Removing the [`WakeReceiver`] descriptor after all senders closed.
     UnregisterWakeSource,
-    /// Register an exact-process watch.
+    /// Opening a `pidfd` or registering `EVFILT_PROC` for a watched process.
     RegisterProcess,
-    /// Remove an exact-process watch.
+    /// Removing an active process watch from `epoll` or `kqueue`.
     UnregisterProcess,
-    /// Block for kernel facts.
+    /// Waiting in `epoll_wait` or `kevent`.
     Wait,
-    /// Consume observed work notifications.
+    /// Draining queued wake bytes in
+    /// [`ProcessEventWait::consume_work_notification`].
     ConsumeWake,
 }
 
@@ -388,57 +516,69 @@ impl fmt::Display for ProcessEventOperation {
     }
 }
 
-/// Why a process-event operation failed.
+/// Error returned by [`wake_channel`], [`WakeSender`], or [`ProcessEventWait`].
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum ProcessEventError {
-    /// Exact process identity was unavailable.
+    /// Failed to read or validate a [`ProcessIdentity`].
     Identity(ProcessIdentityError),
-    /// The waiter was inherited by a different process.
+    /// The [`ProcessEventWait`] was used inside a different process after a
+    /// `fork`. Create a fresh waiter in the child instead.
     WrongProcess {
-        /// Exact process that created the waiter.
+        /// Exact process that created this waiter.
         owner: ProcessIdentity,
-        /// PID attempting to use the inherited waiter.
+        /// PID of the process attempting to call the inherited waiter.
         current: NonZeroU32,
     },
-    /// The waiter was called from a thread other than its creating thread.
+    /// The [`ProcessEventWait`] was used on a different thread than the one
+    /// that created it.
     WrongThread,
-    /// The work-notification receiver no longer exists.
+    /// The [`WakeReceiver`] has already been closed or its process exited.
     WakeReceiverClosed,
-    /// Another waiter already owns the selected process signals.
+    /// Another [`ProcessEventWait`] in this process already owns `SIGINT` /
+    /// `SIGTERM` observation.
     SignalAuthorityInUse,
-    /// The exact process disappeared before its watch could be established.
+    /// The process passed to [`ProcessEventWait::watch`] exited before the
+    /// kernel watch could be attached.
     ProcessGone(ProcessIdentity),
-    /// A different process instance replaced the requested identity during registration.
+    /// Another process reused the PID while [`ProcessEventWait::watch`] was
+    /// attaching to it.
     StaleProcessIdentity {
-        /// Exact identity requested by the caller.
+        /// Process identity requested by the caller.
         expected: ProcessIdentity,
-        /// Current identity now using the PID.
+        /// Different process instance now occupying that PID.
         actual: ProcessIdentity,
     },
-    /// The exact process is already registered with this waiter.
+    /// This exact process is already being watched by this waiter.
     AlreadyWatched(ProcessIdentity),
-    /// A watch token belongs to another waiter.
+    /// The [`WatchToken`] passed to [`ProcessEventWait::unwatch`] was created
+    /// by a different [`ProcessEventWait`].
     ForeignWatchToken,
-    /// A watch token no longer names a live registration.
+    /// The [`WatchToken`] was already unwatched or already fired
+    /// [`ProcessEvent::ProcessExited`].
     StaleWatchToken,
-    /// A work token belongs to another waiter.
+    /// The [`WorkToken`] passed to
+    /// [`ProcessEventWait::consume_work_notification`] was created by a
+    /// different [`ProcessEventWait`].
     ForeignWorkToken,
-    /// A work token no longer names the pending notification.
+    /// The [`WorkToken`] was already consumed or superseded.
     StaleWorkToken,
-    /// The prior work notification must be consumed before waiting again.
+    /// [`ProcessEventWait::wait_until`] was called before consuming the
+    /// [`WorkToken`] from the previous [`ProcessEvent::WorkReady`] event.
     WorkNotificationPending(WorkToken),
-    /// A finite opaque token generation was exhausted.
+    /// An internal `u64` token generation counter wrapped.
     TokenExhausted(TokenKind),
-    /// The deadline cannot be represented by the selected platform backend.
+    /// The deadline passed to [`ProcessEventWait::wait_until`] could not be
+    /// represented as an OS timeout (for example, overflows `timespec`).
     DeadlineOutOfRange,
-    /// This kernel cannot provide an exact, reuse-safe process watch.
+    /// The running kernel does not support exact process watches (for example,
+    /// a Linux kernel without `pidfd_open`).
     ExactProcessWatchUnsupported,
-    /// A platform operation failed.
+    /// An underlying OS system call failed.
     Kernel {
-        /// Operation that failed.
+        /// Which operation was being performed.
         operation: ProcessEventOperation,
-        /// Operating-system failure.
+        /// Underlying operating-system error.
         source: io::Error,
     },
 }
@@ -505,7 +645,18 @@ impl From<ProcessIdentityError> for ProcessEventError {
     }
 }
 
-/// One synchronous, thread-bound owner of the selected platform wait set.
+/// Synchronous, thread-bound event waiter backed by `epoll` (Linux) or
+/// `kqueue` (macOS).
+///
+/// Waits in one blocking kernel call for:
+///
+/// - wakeups sent via [`WakeSender::notify`],
+/// - `SIGINT` and/or `SIGTERM` (configured via [`ProcessEventOptions`]),
+/// - exact process exits registered with [`Self::watch`], and
+/// - an optional monotonic deadline passed to [`Self::wait_until`].
+///
+/// `ProcessEventWait` is `!Send` and `!Sync`: it must stay on the thread that
+/// created it and cannot be reused in a child process after another `fork`.
 pub struct ProcessEventWait {
     owner: WaiterOwner,
     owner_thread: ThreadId,
@@ -518,23 +669,31 @@ pub struct ProcessEventWait {
 }
 
 impl ProcessEventWait {
-    /// Claims one inherited wake receiver and process-local signal authority after fork.
+    /// Claims `wake` and sets up kernel observation for the signals enabled in
+    /// `options`.
     ///
-    /// The parent must be single-threaded when it forks. This must then be the newly forked
-    /// child's first operation, before the child is published as signalable or creates threads.
+    /// # Fork and signal rules
     ///
-    /// The waiter owns the selected process-wide `SIGINT` and `SIGTERM` dispositions for its
-    /// lifetime: macOS temporarily ignores them for kqueue observation, while Linux temporarily
-    /// installs their default dispositions and blocks them on this thread for signalfd. Every
-    /// thread created later inherits the selected mask. Join every such thread before dropping the
-    /// waiter so no thread retains signal state after the owner restores it. A child launched while
-    /// the waiter lives must reset the inherited dispositions and signal mask before `exec`.
-    ///
-    /// The returned waiter must remain on this thread and may not be used after another fork.
+    /// - The parent process must be **single-threaded** when it forks.
+    /// - Call `after_fork` as the forked child's first step, before spawning
+    ///   threads or publishing its PID for signals.
+    /// - While this waiter is alive, it temporarily owns the process-wide
+    ///   signal handling for the signals selected in `options`: on macOS it
+    ///   sets them to `SIG_IGN` so `kqueue` receives them; on Linux it sets
+    ///   them to `SIG_DFL` and blocks them on this thread for `signalfd`. Any
+    ///   threads spawned afterward inherit that signal mask, so join them
+    ///   before dropping the waiter, and reset signal handlers/masks in any
+    ///   grandchild before `exec`.
+    /// - Dropping the waiter restores the previous signal handlers and mask
+    ///   in the creating process.
     ///
     /// # Errors
     ///
-    /// Returns identity, signal-authority, or platform setup failures.
+    /// Returns [`ProcessEventError::SignalAuthorityInUse`] if another waiter
+    /// in this process already observes signals, [`ProcessEventError::Identity`]
+    /// if the current process identity is unavailable, or
+    /// [`ProcessEventError::Kernel`] if setting up `epoll`/`kqueue`/`signalfd`
+    /// fails.
     pub fn after_fork(
         wake: WakeReceiver,
         options: ProcessEventOptions,
@@ -565,16 +724,25 @@ impl ProcessEventWait {
         )
     }
 
-    /// Registers one exact process instance for one-shot exit observation.
+    /// Starts a one-shot exit watch for `process`, returning a [`WatchToken`].
     ///
-    /// On Linux, the initial PID association is distinguished at the platform start token's
-    /// clock-tick precision. A successful association then uses a pidfd to pin the exact kernel
-    /// process object for the lifetime of the watch.
+    /// When `process` exits, [`Self::wait_until`] delivers
+    /// [`ProcessEvent::ProcessExited`] and automatically retires the watch.
+    /// Watching a process never sends signals or calls `waitpid`.
+    ///
+    /// On Linux, `ProcessIdentity` is re-checked before and after `pidfd_open`
+    /// (at OS start-token precision), after which the `pidfd` pins that exact
+    /// kernel process object. On macOS, `EVFILT_PROC` (`NOTE_EXIT`) is
+    /// bracketed by identity validation before and after registration.
     ///
     /// # Errors
     ///
-    /// Returns a typed ownership, identity-race, duplicate-registration, token,
-    /// or platform failure. Registration never grants signal or reap authority.
+    /// Returns [`ProcessEventError::ProcessGone`] or
+    /// [`ProcessEventError::StaleProcessIdentity`] if the process exited or
+    /// its PID was reused, [`ProcessEventError::AlreadyWatched`] if it is
+    /// already watched, [`ProcessEventError::ExactProcessWatchUnsupported`] if
+    /// the kernel lacks `pidfd_open`, or a thread/process ownership or kernel
+    /// error.
     pub fn watch(&mut self, process: ProcessIdentity) -> Result<WatchToken, ProcessEventError> {
         self.assert_owner()?;
         if self.watches.values().any(|watched| *watched == process) {
@@ -592,11 +760,15 @@ impl ProcessEventWait {
         Ok(token)
     }
 
-    /// Removes one live exact-process watch without signaling or reaping it.
+    /// Cancels an active watch previously registered with [`Self::watch`].
+    ///
+    /// Does not signal or reap the watched process.
     ///
     /// # Errors
     ///
-    /// Returns a typed ownership, foreign/stale token, or platform failure.
+    /// Returns [`ProcessEventError::ForeignWatchToken`] if `token` came from
+    /// another waiter, [`ProcessEventError::StaleWatchToken`] if it was already
+    /// unwatched or fired, or a thread/process ownership or kernel error.
     pub fn unwatch(&mut self, token: WatchToken) -> Result<(), ProcessEventError> {
         self.assert_owner()?;
         let process = self.watched_process(&token)?;
@@ -606,13 +778,19 @@ impl ProcessEventWait {
         Ok(())
     }
 
-    /// Blocks until at least one normalized fact or the optional absolute deadline.
+    /// Blocks the current thread until at least one event arrives or `deadline`
+    /// passes (passing `None` waits indefinitely).
     ///
-    /// A prior [`ProcessEvent::WorkReady`] token must be consumed before the next wait.
+    /// If a previous call returned [`ProcessEvent::WorkReady`], you must pass
+    /// its [`WorkToken`] to [`Self::consume_work_notification`] before calling
+    /// `wait_until` again.
     ///
     /// # Errors
     ///
-    /// Returns a typed ownership, handshake, deadline, or platform failure.
+    /// Returns [`ProcessEventError::WorkNotificationPending`] if the prior
+    /// [`WorkToken`] has not been consumed yet,
+    /// [`ProcessEventError::DeadlineOutOfRange`] if `deadline` overflows the OS
+    /// timeout type, or an ownership/token/kernel error.
     pub fn wait_until(
         &mut self,
         deadline: Option<Instant>,
@@ -636,14 +814,19 @@ impl ProcessEventWait {
         }
     }
 
-    /// Clears the work notification represented by one current observation token.
+    /// Drains the queued wake bytes represented by `token` so subsequent
+    /// [`Self::wait_until`] calls can block cleanly.
     ///
-    /// Call this before draining the durable work published by producers, then drain that durable
-    /// source until it is empty before waiting again.
+    /// **Order matters**: call this *before* draining your durable work queue,
+    /// then drain the queue until empty before calling `wait_until` again. Any
+    /// [`WakeSender::notify`] that arrives while you are draining will leave a
+    /// fresh byte in the socket so the next `wait_until` wakes immediately.
     ///
     /// # Errors
     ///
-    /// Returns a typed ownership, foreign/stale token, or platform failure.
+    /// Returns [`ProcessEventError::ForeignWorkToken`] if `token` belongs to
+    /// another waiter, [`ProcessEventError::StaleWorkToken`] if it was already
+    /// consumed, or an ownership/kernel error.
     pub fn consume_work_notification(&mut self, token: WorkToken) -> Result<(), ProcessEventError> {
         self.assert_owner()?;
         if token.owner != self.owner {

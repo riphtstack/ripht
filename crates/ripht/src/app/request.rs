@@ -7,6 +7,8 @@ use std::sync::{Mutex, PoisonError};
 
 use crate::Engine;
 use crate::advanced::execution::SapiConfig;
+#[cfg(feature = "transform")]
+use crate::advanced::execution::SapiError;
 use crate::app::App;
 use crate::app::php_ini::{self, PhpIniEntry};
 use crate::execution::{
@@ -14,22 +16,154 @@ use crate::execution::{
 };
 use crate::run;
 
-/// The process has one PHP engine; this mirrors the INI entries it was
-/// configured with at an app's first request, which every later one needs.
-static ENGINE_INI: Mutex<Option<Vec<PhpIniEntry>>> = Mutex::new(None);
+/// The process has one PHP engine; this mirrors what an app's first request or
+/// a linked worker configured it with, which every later request needs.
+static ENGINE_SETUP: Mutex<Option<EngineSetup>> = Mutex::new(None);
+
+struct EngineSetup {
+    ini: Vec<PhpIniEntry>,
+    #[cfg(feature = "transform")]
+    transforms: Vec<String>,
+}
+
+impl EngineSetup {
+    fn of(
+        #[cfg_attr(not(feature = "transform"), allow(unused_variables))] app: Option<&App>,
+        ini: Vec<PhpIniEntry>,
+    ) -> Self {
+        Self {
+            ini,
+            #[cfg(feature = "transform")]
+            transforms: app.map_or_else(Vec::new, |app| {
+                crate::transform::identities(&app.transforms)
+            }),
+        }
+    }
+
+    /// `error` from configuring PHP with this setup, which names its transforms
+    /// when they are what PHP starts without.
+    fn unapplied(&self, error: crate::Error) -> crate::Error {
+        #[cfg(feature = "transform")]
+        if !self.transforms.is_empty() && already_configured(&error) {
+            return crate::TransformError::PhpAlreadyStarted.into();
+        }
+        error
+    }
+
+    fn ensure_same(&self, engine: &Self) -> crate::Result<()> {
+        if let Some(directive) = php_ini::first_difference(&self.ini, &engine.ini) {
+            return Err(AppRequestError::PhpIniConflict {
+                directive: directive.to_owned(),
+            }
+            .into());
+        }
+        #[cfg(feature = "transform")]
+        if self.transforms != engine.transforms {
+            return Err(crate::TransformError::DifferentTransforms {
+                engine: engine.transforms.clone(),
+                app: self.transforms.clone(),
+            }
+            .into());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "transform")]
+fn already_configured(error: &crate::Error) -> bool {
+    let error = match error {
+        crate::Error::Initialization(error) => error,
+        #[cfg(feature = "native-functions")]
+        crate::Error::Native(crate::PhpFunctionError::Engine(error)) => error,
+        _ => return false,
+    };
+    matches!(
+        error,
+        SapiError::AlreadyConfigured | SapiError::AlreadyInitialized
+    )
+}
+
+/// Configures PHP with `config` and the Rust functions and classes of `app`.
+/// Without a `config`, PHP keeps the one it has and must have the same
+/// functions and classes.
+fn configure_php(
+    #[cfg_attr(not(feature = "native-functions"), allow(unused_variables))] app: Option<&App>,
+    config: Option<SapiConfig>,
+) -> crate::Result<()> {
+    #[cfg(feature = "native-functions")]
+    {
+        let functions = app.map_or(&[][..], |app| &app.functions);
+        let classes = app.map_or(&[][..], |app| &app.classes);
+        match crate::php_function::configure(functions, classes, config) {
+            Err(crate::PhpFunctionError::Engine(error))
+                if functions.is_empty() && classes.is_empty() =>
+            {
+                return Err(error.into());
+            }
+            configured => configured?,
+        }
+    }
+    #[cfg(not(feature = "native-functions"))]
+    if let Some(config) = config {
+        Engine::configure(config)?;
+    }
+    Ok(())
+}
+
+/// Configures the PHP of a linked worker that serves `app`. When a request in
+/// this process already configured PHP, the worker serves with that PHP, which
+/// needs the same INI entries and transforms.
+#[cfg(feature = "serve")]
+pub(crate) fn configure_linked_worker(
+    app: Option<&App>,
+    ini: &[PhpIniEntry],
+    config: SapiConfig,
+) -> crate::Result<()> {
+    let setup = EngineSetup::of(app, ini.to_vec());
+    let mut applied = ENGINE_SETUP.lock().unwrap_or_else(PoisonError::into_inner);
+    let config = match applied.as_ref() {
+        None => Some(config),
+        Some(applied) => {
+            setup.ensure_same(applied)?;
+            None
+        }
+    };
+    configure_php(app, config).map_err(|error| setup.unapplied(error))?;
+    *applied = Some(setup);
+    Ok(())
+}
 
 impl App {
-    /// Builds a GET request to the application's front controller.
+    /// Builds an in-process HTTP `GET` request to the application's front controller.
+    ///
+    /// Targets `public/index.php` by default, or `[app] front_controller` from
+    /// `ripht.toml` when [`App::load_config`] has been called. Finish the
+    /// builder with [`AppWebRequest::send`].
+    ///
+    /// ```rust,no_run
+    /// use ripht::App;
+    ///
+    /// let response = App::discover("hello")?
+    ///     .get("/hello?name=Rust")
+    ///     .header("Accept", "application/json")
+    ///     .send()?;
+    /// assert_eq!(response.status(), 200);
+    /// # Ok::<(), ripht::Error>(())
+    /// ```
     pub fn get(&self, uri: impl Into<String>) -> AppWebRequest<'_> {
         self.request(Method::Get, uri)
     }
 
-    /// Builds a POST request to the application's front controller.
+    /// Builds an in-process HTTP `POST` request to the application's front controller.
+    ///
+    /// Attach a payload with [`AppWebRequest::body`] and
+    /// [`AppWebRequest::content_type`], then execute with [`AppWebRequest::send`].
     pub fn post(&self, uri: impl Into<String>) -> AppWebRequest<'_> {
         self.request(Method::Post, uri)
     }
 
-    /// Builds a request to the application's front controller.
+    /// Builds an in-process HTTP request with an explicit [`Method`] to the
+    /// application's front controller.
     pub fn request(&self, method: Method, uri: impl Into<String>) -> AppWebRequest<'_> {
         AppWebRequest {
             app: self,
@@ -37,7 +171,23 @@ impl App {
         }
     }
 
-    /// Builds a command for the application's console script.
+    /// Builds an in-process CLI invocation of the application's discovered
+    /// console script (`artisan`, `bin/console`, `console`, or `bin/app`).
+    ///
+    /// Each element of `args` is passed to PHP in `$argv`. Execute the
+    /// command with [`AppCommand::output`].
+    ///
+    /// ```rust,no_run
+    /// use ripht::App;
+    ///
+    /// let output = App::discover("hello")?
+    ///     .command(["--loud"])
+    ///     .input("Rust\n")
+    ///     .output()?;
+    /// print!("{}", output.text());
+    /// assert_eq!(output.exit_status(), 0);
+    /// # Ok::<(), ripht::Error>(())
+    /// ```
     pub fn command<I, A>(&self, args: I) -> AppCommand<'_>
     where
         I: IntoIterator<Item = A>,
@@ -75,8 +225,8 @@ impl App {
         Ok(())
     }
 
-    /// Runs one request with the application's INI entries, Rust functions and
-    /// classes, and trace selection.
+    /// Runs one request with the application's INI entries, transforms, Rust
+    /// functions and classes, and trace selection.
     fn execute(&self, mut context: ExecutionContext) -> crate::Result<ExecutionResult> {
         #[cfg(feature = "serve")]
         if self.needs_linked_extensions() {
@@ -89,40 +239,29 @@ impl App {
         run(context)
     }
 
-    /// Configures PHP with this application's INI entries, Rust functions and
-    /// classes, and tracer at its first request in the process; at a later one, requires
-    /// the INI entries PHP was configured with.
+    /// Configures PHP with this application's INI entries, transforms, Rust
+    /// functions and classes, and tracer at its first request in the process; at
+    /// a later one, requires the INI entries and transforms PHP was configured
+    /// with.
     fn configure_engine(&self) -> crate::Result<()> {
-        let ini = php_ini::entries(self.config.as_ref(), &self.php_ini);
-        let mut applied = ENGINE_INI.lock().unwrap_or_else(PoisonError::into_inner);
-        let configuring: &[PhpIniEntry] = match applied.as_deref() {
-            None => &ini,
-            Some(applied) => match php_ini::first_difference(&ini, applied) {
-                None => &[],
-                Some(directive) => {
-                    return Err(AppRequestError::PhpIniConflict {
-                        directive: directive.to_owned(),
-                    }
-                    .into());
-                }
-            },
+        let setup = EngineSetup::of(
+            Some(self),
+            php_ini::entries(self.config.as_ref(), &self.php_ini),
+        );
+        let mut applied = ENGINE_SETUP.lock().unwrap_or_else(PoisonError::into_inner);
+        let config = match applied.as_ref() {
+            None => self.engine_config(&setup.ini),
+            Some(applied) => {
+                setup.ensure_same(applied)?;
+                None
+            }
         };
         match &self.trace {
-            Some(_) => self.start_tracing(configuring)?,
-            #[cfg(feature = "native-functions")]
-            None => crate::php_function::configure(
-                &self.functions,
-                &self.classes,
-                (!configuring.is_empty()).then(|| php_ini::apply(SapiConfig::new(), configuring)),
-            )?,
-            #[cfg(not(feature = "native-functions"))]
-            None if !configuring.is_empty() => {
-                Engine::configure(php_ini::apply(SapiConfig::new(), configuring))?
-            }
-            #[cfg(not(feature = "native-functions"))]
-            None => {}
+            Some(_) => self.start_tracing(applied.is_none(), config),
+            None => configure_php(Some(self), config),
         }
-        let ini = applied.insert(ini);
+        .map_err(|error| setup.unapplied(error))?;
+        let ini = &applied.insert(setup).ini;
         if !ini.is_empty() {
             Engine::start()?;
             php_ini::check_known(ini)?;
@@ -130,16 +269,38 @@ impl App {
         Ok(())
     }
 
-    /// Starts PHP with the tracer registered, together with `ini` and this
-    /// application's Rust functions and classes when it has any.
-    fn start_tracing(&self, ini: &[PhpIniEntry]) -> crate::Result<()> {
-        let tracing = php_ini::apply(SapiConfig::new().function_tracing(true), ini);
+    /// PHP's configuration with `ini` and this application's transforms, or
+    /// `None` when it has neither.
+    fn engine_config(&self, ini: &[PhpIniEntry]) -> Option<SapiConfig> {
+        let configures = !ini.is_empty();
+        #[cfg(feature = "transform")]
+        let configures = configures || !self.transforms.is_empty();
+        configures.then(|| self.with_transforms(php_ini::apply(SapiConfig::new(), ini)))
+    }
+
+    /// `config` with this application's transforms.
+    pub(crate) fn with_transforms(&self, config: SapiConfig) -> SapiConfig {
+        #[cfg(feature = "transform")]
+        let config = crate::transform::apply(config, &self.transforms);
+        config
+    }
+
+    /// Starts PHP with the tracer registered, together with `config` and this
+    /// application's Rust functions and classes when it has any. After the
+    /// process's first app request PHP has its functions and classes already.
+    fn start_tracing(
+        &self,
+        #[cfg_attr(not(feature = "native-functions"), allow(unused_variables))] first_request: bool,
+        config: Option<SapiConfig>,
+    ) -> crate::Result<()> {
+        let required = config.is_some();
+        let tracing = config.unwrap_or_default().function_tracing(true);
         #[cfg(feature = "native-functions")]
         let tracing = if self.functions.is_empty() && self.classes.is_empty() {
             crate::php_function::configure(&[], &[], None)?;
             Some(tracing)
         } else {
-            crate::php_function::configure(&self.functions, &self.classes, Some(tracing))?;
+            configure_php(Some(self), first_request.then_some(tracing))?;
             None
         };
         #[cfg(not(feature = "native-functions"))]
@@ -147,9 +308,9 @@ impl App {
         if let Some(tracing) = tracing {
             // An engine configured or started earlier keeps its configuration;
             // the capability check below decides whether it can trace. The
-            // app's INI entries cannot apply to it.
+            // app's INI entries and transforms cannot apply to it.
             match Engine::configure(tracing) {
-                Err(error) if !ini.is_empty() => return Err(error.into()),
+                Err(error) if required => return Err(error.into()),
                 _ => {}
             }
         }
@@ -201,19 +362,29 @@ impl App {
     }
 }
 
-/// An HTTP request that executes an application's front controller.
+/// Builder for an in-process HTTP request to an [`App`]'s front controller.
+///
+/// Create one with [`App::get`], [`App::post`], or [`App::request`], chain any
+/// headers, cookies, body, or per-request overrides, and call
+/// [`send`](Self::send) to run PHP directly inside the current process.
+///
+/// PHP warnings, exceptions, and fatal errors are returned inside the
+/// [`ExecutionResult`] (`has_errors()`, `errors()`, `messages()`) rather than
+/// terminating your Rust process. Because Ripht links non-thread-safe PHP,
+/// only one request may execute per process at a time; concurrent calls from
+/// another thread return [`Error::ConcurrentEntry`](crate::Error::ConcurrentEntry).
 pub struct AppWebRequest<'app> {
     app: &'app App,
     request: WebRequest,
 }
 
 impl AppWebRequest<'_> {
-    /// Adds an HTTP header.
+    /// Adds an HTTP request header (exposed to PHP as `$_SERVER['HTTP_*']`).
     pub fn header(self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.configure(|request| request.header(name, value))
     }
 
-    /// Adds HTTP headers in iteration order.
+    /// Adds multiple HTTP request headers in iteration order.
     pub fn headers<I, K, V>(self, headers: I) -> Self
     where
         I: IntoIterator<Item = (K, V)>,
@@ -223,12 +394,12 @@ impl AppWebRequest<'_> {
         self.configure(|request| request.headers(headers))
     }
 
-    /// Adds a cookie.
+    /// Adds a cookie (exposed to PHP in `$_COOKIE`).
     pub fn cookie(self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.configure(|request| request.cookie(name, value))
     }
 
-    /// Adds cookies in iteration order.
+    /// Adds multiple cookies in iteration order.
     pub fn cookies<I, K, V>(self, cookies: I) -> Self
     where
         I: IntoIterator<Item = (K, V)>,
@@ -238,22 +409,25 @@ impl AppWebRequest<'_> {
         self.configure(|request| request.cookies(cookies))
     }
 
-    /// Sets the HTTP request body.
+    /// Sets the raw HTTP request body (read by PHP from `php://input` or
+    /// parsed into `$_POST` for form content types).
     pub fn body(self, body: impl Into<Vec<u8>>) -> Self {
         self.configure(|request| request.body(body))
     }
 
-    /// Sets the HTTP Content-Type header.
+    /// Sets the `Content-Type` request header (for example, `"application/json"`).
     pub fn content_type(self, content_type: impl Into<String>) -> Self {
         self.configure(|request| request.content_type(content_type))
     }
 
-    /// Sets a request environment variable.
+    /// Sets an environment variable for this request only, overriding any
+    /// matching variable attached with [`App::env_vars`].
     pub fn env(self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.configure(|request| request.env(name, value))
     }
 
-    /// Sets request environment variables.
+    /// Sets multiple per-request environment variables, overriding matching
+    /// variables from [`App::env_vars`].
     pub fn envs<I, K, V>(self, values: I) -> Self
     where
         I: IntoIterator<Item = (K, V)>,
@@ -263,22 +437,26 @@ impl AppWebRequest<'_> {
         self.configure(|request| request.envs(values))
     }
 
-    /// Sets a PHP INI value for this request.
+    /// Sets a per-request PHP INI override (`PHP_INI_USER` / `PHP_INI_ALL`).
+    ///
+    /// For startup-only (`PHP_INI_SYSTEM`) directives such as `opcache.*` or
+    /// `disable_functions`, use [`App::php_ini`] instead.
     pub fn ini(self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.configure(|request| request.ini(name, value))
     }
 
-    /// Sets the PHP server name.
+    /// Sets the `SERVER_NAME` value PHP sees in `$_SERVER`.
     pub fn server_name(self, name: impl Into<String>) -> Self {
         self.configure(|request| request.server_name(name))
     }
 
-    /// Sets whether PHP sees this request as HTTPS.
+    /// Controls whether PHP sees `$_SERVER['HTTPS'] = 'on'` for this request.
     pub fn https(self, enabled: bool) -> Self {
         self.configure(|request| request.https(enabled))
     }
 
-    /// Configures the underlying HTTP request.
+    /// Customizes the underlying [`WebRequest`] directly for settings without
+    /// a dedicated shorthand method on `AppWebRequest`.
     pub fn configure(self, configure: impl FnOnce(WebRequest) -> WebRequest) -> Self {
         Self {
             request: configure(self.request),
@@ -286,7 +464,22 @@ impl AppWebRequest<'_> {
         }
     }
 
-    /// Runs the front controller and buffers its response.
+    /// Executes the application's front controller in-process and buffers its
+    /// status, headers, body, and PHP diagnostic messages.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::Request`](crate::Error::Request) if the public directory or
+    ///   front controller cannot be resolved inside [`App::root`], an
+    ///   environment variable is not valid UTF-8, a startup INI directive is
+    ///   unknown or conflicts with an earlier app in the same process, or the
+    ///   app has extensions registered for `App::serve`.
+    /// - [`Error::ConcurrentEntry`](crate::Error::ConcurrentEntry) if another
+    ///   thread is currently inside PHP.
+    /// - [`Error::Trace`](crate::Error::Trace),
+    ///   [`Error::Initialization`](crate::Error::Initialization), or
+    ///   [`Error::Execution`](crate::Error::Execution) for tracing or SAPI
+    ///   failures.
     pub fn send(self) -> crate::Result<ExecutionResult> {
         let (public_directory, script) = match &self.app.config {
             Some(config) => (config.public_root(), config.front_controller()),
@@ -312,26 +505,39 @@ impl AppWebRequest<'_> {
     }
 }
 
-/// A command that executes an application's console script within PHP.
+/// Builder for an in-process CLI invocation of an [`App`]'s console script.
+///
+/// Create one with [`App::command`], optionally attach input bytes, environment
+/// variables, or per-request INI overrides, and run it with
+/// [`output`](Self::output).
+///
+/// Bytes passed to [`input`](Self::input) populate `php://input` (not the
+/// process's inherited `STDIN` descriptor). The returned [`ExecutionResult`]
+/// carries the buffered stdout bytes and the PHP exit code (`exit_status()`,
+/// or `255` after a fatal error).
 pub struct AppCommand<'app> {
     app: &'app App,
     request: CliRequest,
 }
 
 impl AppCommand<'_> {
-    /// Sets the bytes read from `php://input`.
+    /// Sets the bytes PHP reads from `php://input` during this command.
+    ///
+    /// Note that this does not feed the process's `STDIN` file descriptor.
     pub fn input(mut self, input: impl Into<Vec<u8>>) -> Self {
         self.request = self.request.input(input);
         self
     }
 
-    /// Sets a command environment variable.
+    /// Sets an environment variable for this command only, overriding any
+    /// matching variable attached with [`App::env_vars`].
     pub fn env(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.request = self.request.env(name, value);
         self
     }
 
-    /// Sets command environment variables.
+    /// Sets multiple per-command environment variables, overriding matching
+    /// variables from [`App::env_vars`].
     pub fn envs<I, K, V>(mut self, values: I) -> Self
     where
         I: IntoIterator<Item = (K, V)>,
@@ -342,13 +548,27 @@ impl AppCommand<'_> {
         self
     }
 
-    /// Sets a PHP INI value for this command.
+    /// Sets a per-command PHP INI override (`PHP_INI_USER` / `PHP_INI_ALL`).
     pub fn ini(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.request = self.request.ini(name, value);
         self
     }
 
-    /// Runs the console script and buffers its output.
+    /// Runs the discovered console script in-process and buffers its output
+    /// and exit status.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::Request`](crate::Error::Request) (with
+    ///   [`AppRequestError::MissingConsole`]) if no console script was found
+    ///   in the application, or if entrypoint resolution, UTF-8 env checks,
+    ///   or startup INI validation fail.
+    /// - [`Error::ConcurrentEntry`](crate::Error::ConcurrentEntry) if another
+    ///   thread is currently inside PHP.
+    /// - [`Error::Trace`](crate::Error::Trace),
+    ///   [`Error::Initialization`](crate::Error::Initialization), or
+    ///   [`Error::Execution`](crate::Error::Execution) for tracing or SAPI
+    ///   failures.
     pub fn output(self) -> crate::Result<ExecutionResult> {
         let console = self
             .app
@@ -363,41 +583,48 @@ impl AppCommand<'_> {
     }
 }
 
-/// A PHP application request that could not be built or executed.
+/// Reason an in-process [`App`] request or console command could not be prepared.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum AppRequestError {
-    /// An entrypoint or its public directory could not be resolved.
+    /// The front controller, console script, or public directory could not be
+    /// resolved inside [`App::root`].
     Entrypoint {
-        /// The requested application path.
+        /// The path Ripht tried to resolve.
         path: PathBuf,
-        /// The path error.
+        /// The underlying filesystem or containment error.
         source: io::Error,
     },
-    /// No console script was discovered in the application.
+    /// No console script (`artisan`, `bin/console`, `console`, or `bin/app`)
+    /// was found in the application directory.
     MissingConsole(PathBuf),
-    /// An application environment name cannot be represented by the SAPI.
+    /// An environment variable name is not valid UTF-8 and cannot be passed to PHP.
     EnvVarKey(OsString),
-    /// The named application environment value cannot be represented by the SAPI.
+    /// The value of the named environment variable is not valid UTF-8.
     EnvVarValue(String),
-    /// The web request could not be built.
+    /// Building the underlying [`WebRequest`] failed.
     Web(crate::execution::WebRequestError),
-    /// The CLI request could not be built.
+    /// Building the underlying [`CliRequest`] failed.
     Cli(crate::execution::CliRequestError),
-    /// The application has extensions, which apply to `App::serve` only.
+    /// The application has Rust extensions registered with `App::extensions`,
+    /// which only run under `App::serve`.
     #[cfg(feature = "serve")]
     ExtensionsNeedServe,
-    /// PHP does not know an engine-start INI directive.
+    /// PHP does not recognize a startup INI directive from `[php.ini]` or
+    /// [`App::php_ini`].
     UnknownIniDirective {
-        /// The directive.
+        /// The unrecognized PHP INI directive name.
         directive: String,
-        /// The setting that named it, such as `ripht.toml line 4` or `Rust override`.
+        /// Where the directive came from (for example, `ripht.toml line 4` or `App::php_ini`).
         origin: String,
     },
-    /// PHP in this process was configured at an earlier app request with other
-    /// engine-start INI entries.
+    /// The process's PHP engine was already started for an earlier app with
+    /// different startup INI directives (`[php.ini]` / [`App::php_ini`]).
+    ///
+    /// Because one process hosts one PHP engine, apps with different startup
+    /// INI settings must run in separate processes.
     PhpIniConflict {
-        /// The first directive whose entry differs.
+        /// The first directive whose startup value differs.
         directive: String,
     },
 }

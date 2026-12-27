@@ -1,3 +1,10 @@
+//! Build-agreement checks for `ripht doctor` and `ripht doctor --cargo`.
+//!
+//! Compares the PHP build used by `ripht run`, `ripht serve`, and Cargo
+//! (`.cargo/config.toml`, `RIPHT_PHP_SAPI_PREFIX`, `RIPHT_PHP_BUILD`,
+//! `RIPHT_PHP_PROJECT`, or the default store) so mismatches between CLI,
+//! server, and Rust native builds surface before serving or compiling.
+
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
@@ -182,7 +189,8 @@ fn differs_in_version(left: &BuildChoice, right: &BuildChoice) -> bool {
         .is_some_and(|(left, right)| left != right)
 }
 
-/// The PHP `ripht run` runs. On Windows that is the PHP built into Ripht.
+/// Reports the PHP build used by `ripht run` on Windows (always the PHP built
+/// into `ripht.exe`).
 #[cfg(windows)]
 fn run_choice(_config: &RiphtConfig) -> BuildChoice {
     BuildChoice::selected(ripht::execution::PHP_VERSION, None, "built into Ripht")

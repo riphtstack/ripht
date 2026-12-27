@@ -20,20 +20,24 @@ use super::offload::OffloadRegistrations;
 #[cfg(feature = "native-functions")]
 use super::php::PhpRegistrations;
 
-/// Statically linked Rust code that registers declared capabilities.
+/// A statically linked Rust extension that contributes routes, host calls,
+/// background jobs, duplex channels, or native PHP functions to a Ripht server.
 ///
-/// An extension runs in the process that links it, the host or the worker,
-/// with that process's privileges. It is not isolated from the application
-/// binary that links it.
+/// Implement this trait and register your extension via
+/// [`ExtensionSet::extension`]. Your code runs directly in the host and/or
+/// worker process that links it, with that process's privileges.
 pub trait EngineExtension: Send + Sync + 'static {
-    /// Describes the extension. Called once while the set is built.
+    /// Returns the extension's name, version, declared capabilities, and
+    /// dependencies. Called once during [`ExtensionSet::build`].
     fn descriptor(&self) -> ExtensionDescriptor;
 
-    /// Registers the capabilities the descriptor declared.
+    /// Registers the routes, handlers, jobs, endpoints, or PHP functions
+    /// matching the capabilities declared in [`descriptor`](Self::descriptor).
     ///
     /// # Errors
     ///
-    /// Returns an error to refuse registration; the whole build then fails.
+    /// Return an [`ExtensionError`] (such as [`ExtensionError::rejected`]) to
+    /// abort building the extension set.
     fn register(&self, registry: &mut ExtensionRegistry<'_>) -> Result<(), ExtensionError>;
 }
 
@@ -47,10 +51,13 @@ impl<T: EngineExtension + ?Sized> EngineExtension for Box<T> {
     }
 }
 
-/// Capability handles offered to one extension while it registers.
+/// Scoped registration handle passed to [`EngineExtension::register`].
 ///
-/// Only capabilities the extension declared are available. Each handle borrows
-/// the registry mutably, so an extension takes them one at a time.
+/// Access each declared capability through its accessor method (`host()`,
+/// `host_calls()`, `php()`, `offload()`, `duplex()`). Each accessor borrows the
+/// registry mutably, so extensions with multiple capabilities use them one
+/// after another. Requesting an undeclared capability fails with
+/// [`ExtensionError::UndeclaredCapability`].
 pub struct ExtensionRegistry<'registration> {
     extension: &'registration ExtensionName,
     declared: &'registration CapabilitySet,
@@ -72,13 +79,13 @@ impl fmt::Debug for ExtensionRegistry<'_> {
 }
 
 impl ExtensionRegistry<'_> {
-    /// Returns the extension that is registering.
+    /// Returns the name of the extension currently registering.
     #[must_use]
     pub fn extension(&self) -> &ExtensionName {
         self.extension
     }
 
-    /// Returns the capabilities the extension declared.
+    /// Returns the set of capabilities declared by the current extension.
     #[must_use]
     pub fn declared(&self) -> &CapabilitySet {
         self.declared
@@ -218,10 +225,12 @@ impl RegisteredExtensions {
     }
 }
 
-/// A validated set of extensions that already registered.
+/// An immutable, validated collection of registered extensions produced by
+/// [`ExtensionSet::build`].
 ///
-/// The value is immutable. Pass it to each entry point that consumes
-/// registrations; each entry point uses only its own capability categories.
+/// Pass the value (or return it from the closure given to `App::extensions`) to
+/// the server and worker entry points; each process consumes only the
+/// capabilities that belong to it.
 #[derive(Default)]
 pub struct RegisteredExtensions {
     descriptors: Vec<ExtensionDescriptor>,
@@ -242,32 +251,69 @@ impl fmt::Debug for RegisteredExtensions {
 }
 
 impl RegisteredExtensions {
-    /// Returns descriptors in registration order.
+    /// Returns extension descriptors in the order they were registered.
     ///
-    /// Order is dependency order: an extension follows every extension it
-    /// requires. Among extensions that are ready at the same time, the lowest
-    /// name registers first.
+    /// Every required dependency appears before the extensions that require it;
+    /// independent extensions are ordered alphabetically by name.
     #[must_use]
     pub fn descriptors(&self) -> &[ExtensionDescriptor] {
         &self.descriptors
     }
 
-    /// Reports whether no extension registered.
+    /// Returns `true` if no extensions were registered in this set.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.descriptors.is_empty()
     }
 }
 
-/// A collection of extensions awaiting validation.
+/// Builder that collects [`EngineExtension`]s, validates their descriptors and
+/// dependencies, and registers them into a [`RegisteredExtensions`].
 ///
 /// ```
-/// use ripht::extension::{ExtensionSet, RegisteredExtensions};
+/// use ripht::extension::{
+///     EngineExtension, ExtensionDescriptor, ExtensionError, ExtensionName,
+///     ExtensionRegistry, ExtensionSet, ExtensionVersion,
+/// };
 ///
-/// let registered: RegisteredExtensions = ExtensionSet::default().build()?;
+/// struct Base;
+/// impl EngineExtension for Base {
+///     fn descriptor(&self) -> ExtensionDescriptor {
+///         ExtensionDescriptor::new(
+///             ExtensionName::new("base").expect("valid name"),
+///             ExtensionVersion::new(1, 0, 0),
+///         )
+///     }
+///     fn register(&self, _registry: &mut ExtensionRegistry<'_>) -> Result<(), ExtensionError> {
+///         Ok(())
+///     }
+/// }
 ///
-/// assert!(registered.is_empty());
-/// # Ok::<(), ripht::extension::ExtensionError>(())
+/// struct Feature;
+/// impl EngineExtension for Feature {
+///     fn descriptor(&self) -> ExtensionDescriptor {
+///         ExtensionDescriptor::new(
+///             ExtensionName::new("feature").expect("valid name"),
+///             ExtensionVersion::new(1, 0, 0),
+///         )
+///         .requires(
+///             ExtensionName::new("base").expect("valid name"),
+///             ExtensionVersion::new(1, 0, 0),
+///         )
+///     }
+///     fn register(&self, _registry: &mut ExtensionRegistry<'_>) -> Result<(), ExtensionError> {
+///         Ok(())
+///     }
+/// }
+///
+/// let registered = ExtensionSet::default()
+///     .extension(Feature)
+///     .extension(Base)
+///     .build()?;
+///
+/// let names: Vec<_> = registered.descriptors().iter().map(|d| d.name().as_str()).collect();
+/// assert_eq!(names, ["base", "feature"]);
+/// # Ok::<(), ExtensionError>(())
 /// ```
 #[derive(Default)]
 pub struct ExtensionSet {
@@ -284,7 +330,11 @@ impl fmt::Debug for ExtensionSet {
 }
 
 impl ExtensionSet {
-    /// Adds one extension.
+    /// Adds an extension to the set.
+    ///
+    /// Order of calls does not affect validation or registration order:
+    /// [`build`](Self::build) sorts by dependency order, breaking ties
+    /// alphabetically by extension name.
     #[must_use]
     pub fn extension(mut self, extension: impl EngineExtension) -> Self {
         self.extensions.push(Box::new(extension));
@@ -292,20 +342,20 @@ impl ExtensionSet {
         self
     }
 
-    /// Validates the whole graph, then registers every extension in order.
+    /// Validates all descriptors and dependency relationships, then runs each
+    /// extension's [`EngineExtension::register`] in dependency order.
     ///
-    /// No extension registers anything unless validation of every descriptor
-    /// passes. Validation checks run over descriptors sorted by name, so the
-    /// reported failure does not depend on the order extensions were added.
+    /// No extension runs `register` unless every descriptor in the set passes
+    /// validation first.
     ///
     /// # Errors
     ///
-    /// Returns the first failure: a duplicate name, an incompatible registry
-    /// API, a reserved or uncompiled capability, a missing or incompatible
-    /// dependency, a dependency cycle, or an error returned by an extension.
-    /// An error an extension returns keeps its own [`code`](ExtensionError::code)
-    /// when it names the extension, and is wrapped in
-    /// [`ExtensionError::RegistrationFailed`] when it does not.
+    /// Returns an [`ExtensionError`] on duplicate extension names, incompatible
+    /// registry API revision, reserved or uncompiled capabilities, missing or
+    /// incompatible dependencies, dependency cycles, registration conflicts, or
+    /// an error returned by an extension's `register` method (errors that do
+    /// not already name the failing extension are wrapped in
+    /// [`ExtensionError::RegistrationFailed`]).
     pub fn build(self) -> Result<RegisteredExtensions, ExtensionError> {
         let mut entries: Vec<Entry> = self
             .extensions

@@ -88,11 +88,12 @@ pub(crate) fn render_progress(out: &mut String, message: &str, ratio: f64, viewp
     );
 }
 
-/// A single-line text input: `> label  valu|e` (the cursor sits between graphemes).
+/// A single-line text input: `> label  valu_e` (with the cursor at `cursor`).
 ///
-/// The caller gives the label, value, and a cursor character-index; the engine draws the brand prompt
-/// marker, masks the value grapheme-by-grapheme when `mask` is set (a password), and places the brand
-/// cursor glyph at the cursor index. Grapheme-aware so a multi-byte value's cursor lands correctly.
+/// The caller gives the label, value, and a Unicode scalar (code-point) cursor
+/// index; the engine draws the brand prompt marker, substitutes the mask glyph
+/// for each character when `mask` is set (for passwords), and inserts the brand
+/// cursor glyph at `cursor` (clamped to the end of `value`).
 pub(crate) fn render_input(
     out: &mut String,
     label: &str,

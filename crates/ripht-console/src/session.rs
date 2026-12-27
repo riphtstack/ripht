@@ -1,9 +1,7 @@
-//! The console render endpoint: one terminal session served over one duplex socket.
-//!
 //! PHP opens a duplex to this endpoint and speaks `[u32-BE len][body]` frames, each body one JSON
 //! value. The first frame PHP sends is the session config — `{"v":3,"mode":"inline"|"alt","brand":…}`,
 //! or `"capture"` with a size for a session that draws on no terminal (see `capture`) —
-//! and every frame after it is a `{v, elements}` render wire ([`wire::decode`]). This end answers with
+//! and every frame after it is a `{v, elements}` render wire ([`crate::wire::decode`]). This end answers with
 //! one ready frame once the terminal is set up, then one event frame per terminal input event, and a
 //! refusal frame if the session ends for a reason other than PHP closing it:
 //!
@@ -20,11 +18,12 @@
 //! ready, so terminal control is fixed at open and never rides the coalescing lane.
 //!
 //! Three threads, one terminal owner. Crossterm state is thread-bound, so the thread that calls
-//! [`session`] is the only one that touches the terminal: it enters raw mode (and the alternate screen),
-//! draws, reads input, and restores. It never writes the socket either — frames for PHP go onto a
-//! bounded `Outbox` that a writer thread drains — so a PHP that stops reading can never freeze the
-//! terminal. A reader thread only moves socket frames into a bounded channel. The terminal side is a
-//! [`SessionTerminal`] parameter so the whole protocol runs headless in tests.
+//! [`session`](crate::session::session) is the only one that touches the terminal: it enters raw mode
+//! (and the alternate screen), draws, reads input, and restores. It never writes the socket either —
+//! frames for PHP go onto a bounded `Outbox` that a writer thread drains — so a PHP that stops reading
+//! can never freeze the terminal. A reader thread only moves socket frames into a bounded channel. The
+//! terminal side is a [`SessionTerminal`](crate::session::SessionTerminal) parameter so the whole
+//! protocol runs headless in tests.
 //!
 //! Teardown is the terminal's `Drop`, never end-of-function cleanup, so ordinary return, error, and panic
 //! unwinding all restore it — alternate screen first, then raw mode. Only then does the refusal go out,
@@ -121,7 +120,19 @@ pub struct Config {
     pub env: EnvSnapshot,
 }
 
-/// Why a session ended other than by PHP closing it. The token is what PHP matches on.
+/// Why a session ended other than by PHP closing it.
+///
+/// Each variant maps to a stable snake_case string token via [`Self::token`]
+/// that PHP matches on when handling a refusal frame.
+///
+/// # Examples
+///
+/// ```rust
+/// use ripht_console::session::RefusalCode;
+///
+/// assert_eq!(RefusalCode::TerminalUnavailable.token(), "terminal_unavailable");
+/// assert_eq!(RefusalCode::PeerStalled.token(), "peer_stalled");
+/// ```
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum RefusalCode {

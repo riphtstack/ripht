@@ -1,331 +1,400 @@
-# Ripht
+<div align="center">
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://github.com/riphtstack/ripht/raw/HEAD/assets/hero-dark.svg?sanitize=true">
+  <source media="(prefers-color-scheme: light)" srcset="https://github.com/riphtstack/ripht/raw/HEAD/assets/hero-light.svg?sanitize=true">
+  <img alt="Ripht — PHP inside your Rust binary" src="https://github.com/riphtstack/ripht/raw/HEAD/assets/hero-light.svg?sanitize=true" width="100%">
+</picture>
+
+<br>
 
 [![CI](https://github.com/riphtstack/ripht/actions/workflows/ci.yml/badge.svg)](https://github.com/riphtstack/ripht/actions/workflows/ci.yml)
+[![Crates.io](https://img.shields.io/crates/v/ripht)](https://crates.io/crates/ripht)
+[![docs.rs](https://img.shields.io/docsrs/ripht)](https://docs.rs/ripht)
+![Status: Beta](https://img.shields.io/badge/status-beta-orange)
 
-**Ripht runs PHP inside your Rust binary.** Your PHP app keeps its Composer layout and its `public/index.php`. Around it you write ordinary Rust: tests that call it like a function, a server that runs it on a pool of PHP workers, functions PHP can call back into, and one executable that carries PHP to production.
+**[Install](#install)** · **[PHP included](#php-included--versions--extensions-out-of-the-box)** · **[Showcase](#six-things-you-can-build-today)** · **[What you delete](#what-you-delete-when-you-switch)** · **[API Docs](https://docs.rs/ripht)** · **[Crates](#crates--features)**
 
-Not writing Rust yet? The `ripht` command serves a Composer app on the same worker pool with no Rust at all: `ripht serve hello` ([Get started](#get-started)).
+</div>
 
-[Get started](#get-started) · [Guides](https://github.com/riphtstack/ripht/blob/main/docs/README.md) · [Tutorial](https://github.com/riphtstack/ripht/blob/main/docs/tutorial.md) · [API source](https://github.com/riphtstack/ripht/blob/main/crates/ripht/src/lib.rs)
+Your PHP app keeps its Composer layout and `public/index.php`. Ripht links PHP's embed SAPI directly into a Rust binary—giving you in-process tests, typed Rust classes inside PHP, held SSE streams, shared host state, and production call trees with nothing else to run. **Ripht is in beta** (pre-1.0), so public APIs can still change between releases.
 
-Ripht grew out of [`ripht-php-sapi`](https://crates.io/crates/ripht-php-sapi). That crate continues here as Ripht's embedding layer, and its original repository will be archived.
+---
 
-Every example on this page runs against one small Composer app named `hello`:
+## Install
 
-<details>
-<summary>The hello app (four files)</summary>
+Installers pull the latest release and set up `ripht` and a drop-in `php` in `~/.ripht/bin`, plus a default static PHP 8.5 build under `~/.ripht`.
 
-`hello/composer.json`:
+**macOS & Linux**
 
-```json
-{
-    "name": "acme/hello"
+```sh
+curl -fsSL https://github.com/riphtstack/ripht/releases/latest/download/install.sh | sh
+```
+
+**Windows (PowerShell)**
+
+```powershell
+irm https://github.com/riphtstack/ripht/releases/latest/download/install.ps1 | iex
+```
+
+**Run a PHP script or serve a Composer app** (no Rust required). Run the `PATH` line the installer prints, then:
+
+```sh
+ripht use 8.6          # downloads static PHP 8.6 on first use (no system PHP needed)
+ripht run script.php   # run any standalone PHP file (no Composer required; or use `php script.php`)
+ripht serve ./app      # serve a Composer app on a PHP worker pool at http://127.0.0.1:8747
+```
+
+`ripht serve` needs Composer installed and a `composer.lock` in the app. On Windows, `ripht use` selects the PHP that Cargo links; `ripht run`, `php` and `ripht serve` use the version built into `ripht.exe`.
+
+**Or add Ripht to a Rust project:**
+
+```sh
+cargo add ripht --features serve,native-functions
+ripht use 8.5
+```
+
+The installer and `ripht use` configure the managed static PHP prefix, so `cargo build` and `cargo install ripht-cli --version '>=0.4.0-beta.0'` find it. On Windows, run `ripht use 8.5` inside the Cargo project before building; before `cargo install`, run `ripht use 8.5 --global` and set `$env:RUSTFLAGS = '-C target-feature=+crt-static'`. Set `RIPHT_PHP_SAPI_PREFIX` only when you want to override that with your own custom static PHP build. Step-by-step walkthrough: [Tutorial →](https://github.com/riphtstack/ripht/blob/main/docs/tutorial.md)
+
+---
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://github.com/riphtstack/ripht/raw/HEAD/assets/architecture-dark.svg?sanitize=true">
+  <source media="(prefers-color-scheme: light)" srcset="https://github.com/riphtstack/ripht/raw/HEAD/assets/architecture-light.svg?sanitize=true">
+  <img alt="Before and after architecture: nginx or Apache, FastCGI, PHP-FPM, and separate PHP installs collapsed into one Ripht executable" src="https://github.com/riphtstack/ripht/raw/HEAD/assets/architecture-light.svg?sanitize=true" width="100%">
+</picture>
+
+## PHP included — versions & extensions out of the box
+
+- **Multiple PHP versions, auto-managed:** `ripht use 8.4`, `8.5`, or `8.6` downloads that prebuilt static PHP runtime on first use—no system PHP install needed—pins it in `ripht.toml`, and configures Cargo to link it (override with `RIPHT_PHP_SAPI_PREFIX` for a custom build).
+- **Common extensions built in:** Ships with `bcmath`, `curl`, `gd`, `intl`, `mbstring`, `pdo_mysql`, `pdo_pgsql`, `pdo_sqlite`, `redis`, `sodium`, `zip` (not in the Windows PHP 8.6 build), and more (`ripht ext list`). Need a custom extension set? Build one with `ripht build craft.yml`.
+- **Drop-in `php` command:** `php -r`, `php -S`, console scripts, and `ripht run --trace=...` all follow the version selected by `ripht use` on macOS and Linux. On Windows, `php.exe`, `ripht run` and `ripht serve` use the PHP built into `ripht.exe`.
+
+---
+
+## Six things you can build today
+
+### 1. Call your PHP app inside `cargo test`
+
+No Docker, no PHP-FPM, no port to bind. `send()` runs `public/index.php` inside the test process.
+
+```rust
+#[test]
+fn invoice_endpoint_returns_json() -> ripht::Result<()> {
+    let response = ripht::App::discover("app")?.get("/invoices/42").send()?;
+    assert_eq!(response.status(), 200);
+    assert!(response.text().contains("\"id\":42"));
+    Ok(())
 }
 ```
 
-`hello/public/index.php`:
+[Calling PHP from Rust →](https://github.com/riphtstack/ripht/blob/main/docs/calling-php.md)
+
+---
+
+### 2. Hand PHP a real Rust class
+
+Expose a Rust struct with typed constructors, methods, and static methods (`native-functions`). PHP calls `new Quote(...)`, `php_declaration()` returns a stub for your IDE, and Rust drops each value when PHP frees its object, at the end of the request at the latest.
+
+```rust,no_run
+use ripht::{App, PhpNamespace};
+
+struct Quote {
+    customer: String,
+    cents: i64,
+}
+
+fn main() -> ripht::Result<()> {
+    let quote = PhpNamespace::new("Acme\\Native")?
+        .class::<Quote>("Quote")?
+        .constructor(["customer"], |customer: &str| Quote {
+            customer: customer.to_owned(),
+            cents: 0,
+        })?
+        .method("addCents", ["amount"], |quote: &mut Quote, amount: i64| quote.cents += amount)?
+        .method("total", [], |quote: &Quote| format!("{}: {:.2}", quote.customer, quote.cents as f64 / 100.0))?
+        .static_method("currency", [], || "USD")?;
+
+    let app = App::discover("app")?.classes([quote])?;
+    let response = app.get("/quote").send()?;
+    print!("{}", response.text());
+    Ok(())
+}
+```
 
 ```php
 <?php
 
-declare(strict_types=1);
+use Acme\Native\Quote;
 
-header('Content-Type: application/json');
-
-$environment = getenv('APP_ENV');
-if ($environment !== false) {
-    header("X-App-Env: {$environment}");
-}
-
-function greet(string $name): string
-{
-    return json_encode(['hello' => $name], flags: JSON_THROW_ON_ERROR);
-}
-
-$name = $_GET['name'] ?? 'world';
-if (isset($_GET['title']) && function_exists('slugify')) {
-    $name = slugify($_GET['title']);
-}
-
-echo greet($name), "\n";
+$quote = new Quote('Cedar Cable');
+$quote->addCents(38_900);
+echo $quote->total(), ' ', Quote::currency(), "\n";
 ```
 
-`hello/public/clock.php`:
+Need a standalone function instead of a class? You can expose individual Rust closures directly into PHP too.
+[Rust functions and classes in PHP →](https://docs.rs/ripht/latest/ripht/struct.PhpClass.html) · [Runnable example (`php_classes.rs`) →](https://github.com/riphtstack/ripht/blob/main/crates/ripht/examples/php_classes.rs)
+
+---
+
+### 3. Move routes from PHP to Rust, one at a time
+
+One port, one binary, zero reverse-proxy rules. `.workers(4)` runs a fixed pool of isolated PHP worker processes that share OPcache and automatically replace a crashed worker. `.router(...)` lets you mount async Rust handlers or middleware right in front of that pool (`serve`).
+
+```mermaid
+flowchart LR
+    req["HTTP Request"] --> router{"Rust Router"}
+    router -->|"/api/search"| rust["Rust handler (async)"]
+    router -->|"everything else"| pool["PHP worker pool"]
+```
+
+```rust,no_run
+use ripht::App;
+use ripht::advanced::extension::routing;
+
+fn main() -> ripht::Result<()> {
+    App::discover("app")?
+        .serve("127.0.0.1:8747")
+        .workers(4)
+        // Intercept /api/search in Rust; every other path falls through to the PHP worker pool.
+        .router(|router| router.route("/api/search", routing::get(|| async { "fast path" })))
+        .run()
+}
+```
+
+Already running your own Axum server? You can mount Ripht's worker pool as a fallback behind your existing routes—see [PHP inside another server →](https://docs.rs/ripht/latest/ripht/struct.AppPool.html).
+
+---
+
+### 4. Persistent, non-blocking SSE streams
+
+With held streams (`serve`, `native-functions`), PHP authorizes the connection, names a channel, and returns immediately. The Rust host holds the persistent stream open without tying up a PHP worker—so any PHP worker (or Rust task) can emit events to that established connection whenever work happens, without maintaining the stream itself. Both `.workers(n)` and stream limits (`HeldStreams::default()`, 10,000 concurrent streams by default) are configurable.
+
+```mermaid
+sequenceDiagram
+    participant C as Client (EventSource)
+    participant R as Ripht Host (Rust)
+    participant P as PHP Worker
+    C->>R: GET /updates.php
+    R->>P: Dispatch request
+    P-->>R: 200 text/event-stream + Ripht-Stream: orders
+    Note over P: Script ends; worker takes the next request
+    R-->>C: Connection held open (non-blocking)
+    P->>R: publish('orders', $json, event: 'paid')
+    R-->>C: event: paid / data: {...}
+```
+
+```rust,no_run
+use ripht::{App, HeldStreams};
+
+fn main() -> ripht::Result<()> {
+    App::discover("app")?
+        .serve("127.0.0.1:8747")
+        .workers(4)
+        .held_streams(HeldStreams::default())
+        .run()
+}
+```
 
 ```php
-<?php
-
-declare(strict_types=1);
-
+<?php // public/updates.php — authorizes, grants, exits
 header('Content-Type: text/event-stream');
+header('Ripht-Stream: orders');
+echo "retry: 3000\n\n";
+```
 
-for ($tick = 1; $tick <= 3; $tick++) {
-    echo 'data: ', date('H:i:s'), "\n\n";
-    flush();
-    sleep(1);
+```php
+<?php // public/notify.php — fans out to every listener
+use function Ripht\Stream\Native\publish;
+$delivered = publish('orders', json_encode(['id' => 42]), event: 'paid');
+```
+
+**Publish from Rust too.** Inside a Tokio program, `.start().await?` returns a `server` handle you can publish through directly:
+
+```rust,no_run
+use std::error::Error;
+use ripht::{App, HeldStreams, ShutdownRequest, StreamMessage};
+
+fn main() -> Result<(), Box<dyn Error>> {
+    let app = App::discover("app")?;
+    // Worker processes re-run main(); hand them off before starting Tokio.
+    if ripht::worker::dispatch_with(&app)? {
+        return Ok(());
+    }
+    tokio::runtime::Runtime::new()?.block_on(async {
+        let server = app
+            .serve("127.0.0.1:8747")
+            .workers(4)
+            .held_streams(HeldStreams::default())
+            .start()
+            .await?;
+
+        let delivered = server
+            .streams()
+            .publish("orders", StreamMessage::new(r#"{"id":42}"#).event("paid"))?;
+        println!("sent to {delivered} listener(s)");
+
+        tokio::signal::ctrl_c().await?;
+        server.shutdown(ShutdownRequest::graceful().build()?).await?;
+        Ok(())
+    })
 }
 ```
 
-`hello/bin/console`:
+[Held streams →](https://github.com/riphtstack/ripht/blob/main/docs/serving.md#held-streams)
+
+---
+
+### 5. Share pools, caches, and secrets across every worker
+
+PHP workers stay isolated per process. A `Capability::HostCall` handler runs once in the Rust host process on Tokio (`serve`, `native-functions`), so every worker shares one connection pool, counter, or signing key PHP never reads.
+
+```rust,no_run
+use std::sync::atomic::{AtomicU64, Ordering};
+use ripht::App;
+use ripht::advanced::extension::{Bytes, HostCall};
+use ripht::extension::{
+    Capability, EngineExtension, ExtensionDescriptor, ExtensionError, ExtensionName,
+    ExtensionRegistry, ExtensionSet, ExtensionVersion,
+};
+
+// Shared state lives once in the Rust host process—every PHP worker hits this same value.
+// Swap AtomicU64 for a DB connection pool, cache, or signing key PHP never sees.
+static VISITS: AtomicU64 = AtomicU64::new(0);
+
+struct Visits;
+
+impl EngineExtension for Visits {
+    fn descriptor(&self) -> ExtensionDescriptor {
+        let name = ExtensionName::new("visits").expect("valid name");
+        // Declaring HostCall tells Ripht to wire the worker-to-host RPC bridge.
+        ExtensionDescriptor::new(name, ExtensionVersion::new(1, 0, 0)).declares(Capability::HostCall)
+    }
+
+    fn register(&self, registry: &mut ExtensionRegistry<'_>) -> Result<(), ExtensionError> {
+        // Runs asynchronously in the host process whenever PHP invokes call('visits').
+        registry.host_calls()?.handler("visits", |_call: HostCall| async {
+            let count = VISITS.fetch_add(1, Ordering::Relaxed) + 1;
+            Ok(Bytes::from(count.to_string()))
+        })
+    }
+}
+
+fn main() -> ripht::Result<()> {
+    // Register the same extension closure before run() so the host and every worker agree.
+    let app = App::discover("app")?.extensions(|| ExtensionSet::default().extension(Visits).build());
+    app.serve("127.0.0.1:8747").workers(4).run()
+}
+```
 
 ```php
 <?php
-
-declare(strict_types=1);
-
-$input = file_get_contents('php://input');
-if ($input === '') {
-    $input = stream_get_contents(STDIN);
-}
-if ($input === false) {
-    exit(1);
-}
-
-$greeting = 'Hello, ' . trim($input);
-echo in_array('--loud', $argv, strict: true) ? strtoupper($greeting) : $greeting, "\n";
+use function Ripht\Host\Native\call;
+echo call('visits'); // "1", "2", ... across all 4 workers
 ```
 
-`slugify()` is the one function the PHP never defines; [step 2](#hand-it-a-rust-function) hands it over from Rust.
+Need worker-local background work or raw streaming bytes? Extensions also register offload jobs and duplex sockets.
+[Host calls, offload jobs & duplex channels →](https://github.com/riphtstack/ripht/blob/main/docs/extending.md)
 
-</details>
+---
 
-Run each Rust block below as its own program, with `cargo run`; they all use the same `hello` app.
+### 6. Low-overhead production call trees
 
-## Call it from Rust
-
-A request to your PHP app can be a function call. Build it, send it, and read what PHP answered:
+Start the tracer on 1 of 4 workers and sample 1-in-10 requests. Untraced workers pay nothing; traced requests record microsecond call trees across PHP, built-ins, and your Rust code.
 
 ```rust,no_run
-fn main() -> ripht::Result<()> {
-    let app = ripht::App::discover("hello")?;
-    let response = app.get("/hello?name=Rust").send()?;
-    print!("{} {}", response.status(), response.text());
-    Ok(())
-}
-```
-
-```text
-200 {"hello":"Rust"}
-```
-
-`send()` ran `hello/public/index.php` inside this process, with PHP linked into the binary. The same three lines in a `cargo test` let you assert on your PHP app's responses with nothing else running. More in [Calling PHP from Rust](https://github.com/riphtstack/ripht/blob/main/docs/calling-php.md).
-
-## Hand it a Rust function
-
-Ever wanted to call a Rust function from PHP? With the `native-functions` feature, register a closure and PHP gets a function with its signature:
-
-```rust,no_run
-use ripht::{App, PhpFunction};
-
-fn main() -> ripht::Result<()> {
-    let slugify = PhpFunction::new("slugify", ["text"], |text: &str| {
-        text.split_whitespace().collect::<Vec<_>>().join("-").to_lowercase()
-    })?;
-    let app = App::discover("hello")?.function(slugify)?;
-    let response = app.get("/hello?title=Hello+Rust").send()?;
-    print!("{} {}", response.status(), response.text());
-    Ok(())
-}
-```
-
-```text
-200 {"hello":"hello-rust"}
-```
-
-The request carries a `title`, so `index.php` called `slugify()`. PHP sees `slugify(string $text): string` and checks its argument like any typed function. More in [Rust functions in PHP](https://github.com/riphtstack/ripht/blob/main/docs/rust-functions.md).
-
-## See what PHP did
-
-Give the same app trace patterns and the response carries the selected calls, with their timings:
-
-```rust,no_run
+use std::num::NonZeroU32;
 use ripht::execution::TracePatterns;
-use ripht::{App, PhpFunction};
+use ripht::{App, TraceSample};
 
 fn main() -> ripht::Result<()> {
-    let slugify = PhpFunction::new("slugify", ["text"], |text: &str| {
-        text.split_whitespace().collect::<Vec<_>>().join("-").to_lowercase()
-    })?;
-    let app = App::discover("hello")?
-        .function(slugify)?
-        .trace(TracePatterns::new().include("slugify").include("greet").include("json_*"));
-    let response = app.get("/hello?title=Hello+Rust").send()?;
-    for call in response.trace().into_iter().flat_map(|trace| trace.nodes()) {
-        println!("{}{} {} µs", "  ".repeat(call.depth as usize), call.name, call.elapsed_ns / 1_000);
-    }
-    Ok(())
+    let patterns = TracePatterns::new()
+        .include("App\\*")
+        .include("PDO::*")
+        .include("PDOStatement::*")
+        .include("Acme\\Native\\*")
+        .capture_types(true);
+
+    let one_in_ten = NonZeroU32::new(10).expect("non-zero");
+    App::discover("app")?
+        .trace(patterns)
+        .serve("127.0.0.1:8747")
+        .workers(4)
+        .traced_workers(1)
+        .trace_sample(TraceSample::one_in(one_in_ten))
+        .run()
 }
 ```
 
 Sample output:
 
 ```text
-slugify 7 µs
-greet 3 µs
-  json_encode 2 µs
+App\Checkout::submit 412 µs
+  PDO::prepare 18 µs
+  PDOStatement::execute 290 µs
+  Acme\Native\Quote::total 4 µs
 ```
 
-`slugify` ran in Rust, and it sits in PHP's call tree beside `greet`, with `json_encode` under the function that called it. Patterns select PHP's built-in functions too, so `PDO::*`, `PDOStatement::*` or `curl_*` show your app's database and HTTP calls the same way. More in [Seeing what PHP did](https://github.com/riphtstack/ripht/blob/main/docs/observing.md).
+You can also sample by incoming W3C `traceparent` header, export span timestamps, inspect observed argument and return kinds, or update trace patterns live without restarting.
+[Seeing what PHP did →](https://github.com/riphtstack/ripht/blob/main/docs/observing.md)
 
-## Put it online
+---
 
-With the `serve` feature, the same app serves HTTP. This is step 2's app, with its request replaced by `serve`:
+## More out of the box
 
-```rust,no_run
-use ripht::{App, PhpFunction};
+| Capability | What you get | Learn more |
+|---|---|---|
+| **Isolated PHP worker pool** | Fixed pool of `n` worker processes sharing OPcache under `Fork`, automatic crash replacement, request recycling, and `kill -HUP` rolling reloads that keep the listener open; with two or more workers, at least one keeps serving | [Serving & reloading →](https://github.com/riphtstack/ripht/blob/main/docs/serving.md#reloading-workers) |
+| **Terminal UI & prompts** | `ripht-console` + `ripht-terminal` provide themed tables, trees, spinners, progress bars, and interactive prompts with automatic plain-text/ASCII fallback down pipes and JSON output—usable from Rust or PHP via `ripht run` | [`ripht-console` gallery →](https://github.com/riphtstack/ripht/blob/main/crates/ripht-console/examples/gallery.rs) |
+| **Single-binary shipping** | `ripht use 8.4 && cargo build --release` links PHP statically against only system libraries—no PHP needed on the server | [Shipping →](https://github.com/riphtstack/ripht/blob/main/docs/shipping.md) |
+| **Parse PHP with no PHP installed** | With `cargo add ripht --no-default-features --features app,ast`, `App::discover("app")?.index()?` indexes classes, methods, functions, and references without linking PHP (macOS and Linux) | [Reading PHP source →](https://github.com/riphtstack/ripht/blob/main/docs/reading-source.md) |
 
-fn main() -> ripht::Result<()> {
-    let slugify = PhpFunction::new("slugify", ["text"], |text: &str| {
-        text.split_whitespace().collect::<Vec<_>>().join("-").to_lowercase()
-    })?;
-    let app = App::discover("hello")?.function(slugify)?;
-    app.serve("127.0.0.1:8747").workers(4).run()
-}
-```
+---
 
-Run it with `cargo run`, then from a second terminal:
+## What you delete when you switch
 
-```sh
-curl 'http://127.0.0.1:8747/hello?title=Hello+Rust'
-curl -N http://127.0.0.1:8747/clock.php
-```
-
-```text
-{"hello":"hello-rust"}
-data: 13:10:48
-data: 13:10:49
-data: 13:10:50
-```
-
-The clock's lines arrive one second apart, as PHP flushes them. This binary serves the app by itself: it listens on port 8747, runs one copy of itself that starts PHP and forks four workers from it, and replaces a worker that crashes. Ctrl-C starts a graceful drain: requests in flight get five seconds to finish before the server stops. In production a TLS proxy goes in front. If you run nginx and PHP-FPM today, [Migrating from nginx and PHP-FPM](https://github.com/riphtstack/ripht/blob/main/docs/migrating-from-nginx-fpm.md) maps each piece to what replaces it, and [Serving](https://github.com/riphtstack/ripht/blob/main/docs/serving.md) covers the worker settings.
-
-## Ship PHP with your server
-
-A release build links the PHP you select into the server executable. `ripht use 8.4` switches the project from 8.5 to PHP 8.4 (skip it to ship 8.5); then build the server from the previous step and stage it next to the app:
-
-```sh
-ripht use 8.4
-cargo build --release
-mkdir deploy && cp target/release/hello-host deploy/ && cp -R hello deploy/
-cd deploy && ./hello-host
-```
-
-`curl 'http://127.0.0.1:8747/hello?name=Rust'` answers `{"hello":"Rust"}` again. That executable is linked only against system libraries ([its size](https://github.com/riphtstack/ripht/blob/main/docs/shipping.md)), and `deploy/` is everything the server needs; an app with Composer packages carries its `vendor/` inside `hello/`. What could you take out of your server setup? More in [Shipping](https://github.com/riphtstack/ripht/blob/main/docs/shipping.md).
-
-## Make it your php
-
-The installer from [Get started](#get-started) also linked `php` to Ripht, in `~/.ripht/bin`, which its `export` line puts first on your `PATH`. Back in the project directory:
-
-```sh
-echo Rust | php hello/bin/console --loud
-```
-
-```text
-HELLO, RUST
-```
-
-On macOS and Linux, inside the project, `php` follows the PHP version `ripht use` selected, so `php -r`, `php -S` and your scripts run on the same branch as the binary you build. [Ripht as your php](https://github.com/riphtstack/ripht/blob/main/docs/php-command.md) covers the development server and tracing a script.
-
-## What else you can build
-
-**Rust routes beside PHP.** An extension mounts Rust handlers on the same listener as your PHP app. With one that mounts `/healthz`, Rust answers there and PHP answers everything else:
-
-```text
-$ curl http://127.0.0.1:8747/healthz
-ok
-$ curl 'http://127.0.0.1:8747/hello?name=Rust'
-{"hello":"Rust"}
-```
-
-**Rust jobs PHP can call.** An offload job is a Rust function your PHP calls by name; it runs on a thread pool beside the worker, and PHP reads the reply when it's ready. **Byte channels between PHP and Rust** go through duplex sockets. The `/healthz` server is in [Rust routes beside PHP](https://github.com/riphtstack/ripht/blob/main/docs/extending.md#rust-routes-beside-php), and jobs and channels follow it in [Extending the server](https://github.com/riphtstack/ripht/blob/main/docs/extending.md).
-
-**PHP inside your Rust server.** `App::pool()` starts the workers without a listener and hands your axum router a Tower service: Rust answers the routes it has, and PHP answers the rest, including a method a Rust path doesn't take. With [`AppServer::router`](https://github.com/riphtstack/ripht/blob/main/docs/extending.md#rust-in-front-of-php), Ripht keeps the listener and you add routes and layers in front of PHP. The pool is in [PHP inside another server](https://github.com/riphtstack/ripht/blob/main/docs/extending.md#php-inside-another-server).
-
-**State every worker shares.** A host call runs a Rust handler once, in the server process, for PHP in any worker: a connection pool, a cache, or a key PHP never sees. PHP gets the bytes back or an exception naming why not ([Host calls](https://github.com/riphtstack/ripht/blob/main/docs/extending.md#host-calls)).
-
-**Live updates without a worker per client.** PHP checks who may listen, names a channel and ends; the server holds the event stream open and writes what PHP or Rust publishes to it ([Held streams](https://github.com/riphtstack/ripht/blob/main/docs/serving.md#held-streams)).
-
-**Deploys without a restart.** `kill -HUP` replaces the workers one at a time with fresh PHP while every request still gets an answer ([Reloading workers](https://github.com/riphtstack/ripht/blob/main/docs/serving.md#reloading-workers)). HTTPS and HTTP/2 run without a proxy when you give the server a TLS acceptor ([Your own listener](https://github.com/riphtstack/ripht/blob/main/docs/serving.md#your-own-listener)).
-
-**Traces from production traffic.** One traced worker among untraced ones records a sample of requests, with each call's start time and the kinds of value it took and returned; the untraced workers pay nothing for it ([Trace part of the pool](https://github.com/riphtstack/ripht/blob/main/docs/observing.md#trace-part-of-the-pool)).
-
-**Read a PHP project without running it.** The source index parses your app's PHP with no PHP build at all, and reports what it declares and where names are used:
-
-```text
-greet() declared on line 12 of public/index.php
-greet call on line 22 of public/index.php
-```
-
-The program is in [Reading PHP source](https://github.com/riphtstack/ripht/blob/main/docs/reading-source.md). The [guides](https://github.com/riphtstack/ripht/blob/main/docs/README.md) also cover configuration and the server's event stream.
-
-## Get started
-
-Ripht's release builds run on macOS and on Linux with glibc, on arm64 and x86_64, and on Windows x86_64 ([its installer](#platform-limits-and-status)). Building with Ripht needs Rust 1.96 or later.
-
-1. Install the `ripht` CLI. Set `tag` to the newest tag on the [releases page](https://github.com/riphtstack/ripht/releases), `v` included, and keep this shell open for step 4. The script downloads PHP 8.5, checks it against `SHA256SUMS`, installs `ripht` and a `php` link in `~/.ripht/bin`, and prints `export PATH=~/.ripht/bin:$PATH`; run that line, and add it to your shell profile to keep it.
-
-   ```sh
-   tag='<latest>'
-   curl -fsSL "https://github.com/riphtstack/ripht/releases/download/$tag/install.sh" | sh
-   ```
-
-2. Make a directory for the app, save the four files of the `hello` app from the top of this page under `hello-host/hello/`, and pick PHP 8.5. Outside a Ripht, Composer or Cargo project, `ripht use` sets your default PHP build.
-
-   ```sh
-   mkdir hello-host && cd hello-host
-   ripht use 8.5
-   ```
-
-3. Serve it, no Rust needed. Composer writes the lock file Ripht checks, and `ripht serve` listens on port 8747:
-
-   ```sh
-   composer --working-dir=hello update
-   ripht serve hello
-   ```
-
-   From a second terminal, `curl 'http://127.0.0.1:8747/hello?name=Rust'` answers `{"hello":"Rust"}`. Stop the server with Ctrl-C.
-
-4. Now from Rust. Make the same directory a Cargo project, add Ripht with the features the examples use, and select PHP 8.5 for it:
-
-   ```sh
-   cargo init --name hello-host
-   cargo add "ripht@${tag#v}" --features serve,native-functions
-   ripht use 8.5
-   ```
-
-   Put the program from [Call it from Rust](#call-it-from-rust) in `src/main.rs` and run `cargo run`. It prints `200 {"hello":"Rust"}`.
-
-The [tutorial](https://github.com/riphtstack/ripht/blob/main/docs/tutorial.md) continues from there with a `cargo test`, the console script, the Rust server and a deploy, each with the output to expect.
-
-## The crates
-
-Depend on `ripht`; it re-exports what an app needs. The other crates are its parts, and each works on its own:
-
-| Crate | Use it for |
+| nginx / Apache / PHP-FPM | Ripht |
 |---|---|
-| [`ripht`](https://github.com/riphtstack/ripht/tree/main/crates/ripht) | The `App` facade: calling, serving, Rust functions, tracing, extensions |
-| [`ripht-php-sapi`](https://github.com/riphtstack/ripht/tree/main/crates/ripht-php-sapi) | Embedding PHP directly: requests, streaming responses, native functions |
-| [`ripht-host`](https://github.com/riphtstack/ripht/tree/main/crates/ripht-host) | The HTTP host, the worker pool and process events |
-| [`ripht-app`](https://github.com/riphtstack/ripht/tree/main/crates/ripht-app) | Composer discovery, `ripht.toml` and layered environment variables |
-| [`ripht-php-ast`](https://github.com/riphtstack/ripht/tree/main/crates/ripht-php-ast) | Reading PHP source: declarations and references |
-| [`ripht-cli`](https://github.com/riphtstack/ripht/tree/main/crates/ripht-cli) | The `ripht` command |
-| [`ripht-console`](https://github.com/riphtstack/ripht/tree/main/crates/ripht-console) and [`ripht-terminal`](https://github.com/riphtstack/ripht/tree/main/crates/ripht-terminal) | Terminal rendering, prompts and raw input, used by the `ripht` CLI and open to PHP through it |
+| `listen 8747;` + `try_files` | `app.serve("127.0.0.1:8747")` (discovers `public/index.php` from `composer.json`) |
+| `gzip_static` / brotli config | Serves precompressed `.br`, `.gz`, and `.zst` siblings automatically |
+| `pm = static`, `pm.max_children = n` | `.workers(n)` isolated PHP worker processes sized to CPU cores or workload, sharing OPcache under `Fork` |
+| `pm.max_requests`, `request_terminate_timeout` | `.max_requests(500)` and `.request_timeout(Duration::from_secs(30))` |
+| `systemctl reload php-fpm` | `kill -HUP` rolls workers one by one |
+| FastCGI socket + system PHP install | Direct worker bridge + statically linked PHP inside your binary |
 
-The rest, the worker bridge and the build tooling, are in [How Ripht works](https://github.com/riphtstack/ripht/blob/main/docs/how-it-works.md).
+Put a TLS-terminating proxy (Caddy, nginx, or a load balancer) in front, or pass a TLS `Acceptor` directly to Ripht.
+[Full nginx & PHP-FPM migration guide →](https://github.com/riphtstack/ripht/blob/main/docs/migrating-from-nginx-fpm.md)
 
-| `ripht` feature | Enables |
+---
+
+## Crates & features
+
+Depend on `ripht`; it re-exports everything an application needs behind feature flags.
+
+| Feature | Enables |
 |---|---|
-| `app`, `ast`, `env`, `run`, `runtime` (default) | Discovery, the source index, environment variables, running PHP |
-| `serve` | HTTP serving with a pool of PHP workers, and Rust routes beside PHP |
-| `native-functions` | Rust functions PHP can call, offload jobs and duplex sockets |
-| `full` | Everything public, on macOS and Linux |
+| `app`, `ast`, `env`, `run`, `runtime` *(default)* | Discovery, source indexing, layered env vars, embedded PHP execution |
+| `serve` | HTTP host, worker pool, static files, held SSE, Rust routes beside PHP |
+| `native-functions` | Rust functions & classes in PHP, offload jobs, duplex sockets, host calls |
+| `full` | All public capabilities (macOS and Linux) |
 
-## Platform, limits and status
+| Crate | Role |
+|---|---|
+| [`ripht`](https://github.com/riphtstack/ripht/tree/main/crates/ripht) | Public facade: `App`, serving, native functions/classes, tracing, extensions |
+| [`ripht-php-sapi`](https://github.com/riphtstack/ripht/tree/main/crates/ripht-php-sapi) | Low-level embed SAPI engine, requests, streaming, tracing |
+| [`ripht-host`](https://github.com/riphtstack/ripht/tree/main/crates/ripht-host) | HTTP host, worker pool, held streams, process events |
+| [`ripht-app`](https://github.com/riphtstack/ripht/tree/main/crates/ripht-app) | Composer discovery, `ripht.toml`, layered environment variables |
+| [`ripht-php-ast`](https://github.com/riphtstack/ripht/tree/main/crates/ripht-php-ast) | PHP source parser and reference index (no PHP required) |
+| [`ripht-cli`](https://github.com/riphtstack/ripht/tree/main/crates/ripht-cli) | The `ripht` and drop-in `php` commands |
+| [`ripht-console`](https://github.com/riphtstack/ripht/tree/main/crates/ripht-console) · [`ripht-terminal`](https://github.com/riphtstack/ripht/tree/main/crates/ripht-terminal) | Terminal rendering, prompts, and raw input |
 
-- Release builds: macOS and Linux with glibc, each on arm64 and x86_64, and Windows x86_64, where `ripht app`, `build`, `builds`, `add`, `remove`, `clean` and `spc` aren't available. On Windows, `irm https://github.com/riphtstack/ripht/releases/download/<tag>/install.ps1 | iex` installs `ripht.exe`, `php.exe` and the PHP build `ripht serve` runs, and `ripht use <version>` in a Rust project downloads that version's PHP build and sets up Cargo to link it.
-- PHP: non-thread-safe builds at or above 8.4.29, 8.5.14 or 8.6.1 on their branch.
-- Not yet: WebSockets, certificate management, and reloading Rust code without a restart. [Limits](https://github.com/riphtstack/ripht/blob/main/docs/limits.md) lists each with what to use instead.
+Internal bridge and build crates are mapped in [How Ripht works →](https://github.com/riphtstack/ripht/blob/main/docs/how-it-works.md).
 
-Ripht is new and in beta, and pre-1.0 releases can change the public API. The [releases page](https://github.com/riphtstack/ripht/releases) carries the CLI and the PHP builds for each release.
+---
 
-`ripht` and `ripht-host` are `MIT AND PHP-3.01`. `ripht-php-sapi` is `MIT AND PostgreSQL AND PHP-3.01`; the PostgreSQL terms are in its vendored [`ps_title.c`](https://github.com/riphtstack/ripht/blob/main/crates/ripht-php-sapi/csrc/vendor/php-8.5/ps_title.c). See [LICENSE](https://github.com/riphtstack/ripht/blob/main/LICENSE), [LICENSE-PHP](https://github.com/riphtstack/ripht/blob/main/LICENSE-PHP) and the crate manifests.
+## Platform, limits & license
+
+- **Targets:** Release builds ship for macOS and Linux (glibc) on arm64 and x86_64, and Windows x86_64 (`ripht app`, `build`, `builds`, `add`, `remove`, `clean`, and `spc` are macOS/Linux only).
+- **Requirements:** Rust 1.96+ to build. Non-thread-safe PHP at or above `8.4.29`, `8.5.14`, or `8.6.1` on its branch.
+- **Status & limits:** Pre-1.0 beta—public APIs may change. WebSockets, automatic TLS certificate management, and hot-reloading Rust code aren't built yet ([Limits →](https://github.com/riphtstack/ripht/blob/main/docs/limits.md)).
+- **License:** `ripht` and `ripht-host` are `MIT AND PHP-3.01`. `ripht-php-sapi` is `MIT AND PostgreSQL AND PHP-3.01` ([vendored `ps_title.c`](https://github.com/riphtstack/ripht/blob/main/crates/ripht-php-sapi/csrc/vendor/php-8.5/ps_title.c)). See [LICENSE](https://github.com/riphtstack/ripht/blob/main/LICENSE) and [LICENSE-PHP](https://github.com/riphtstack/ripht/blob/main/LICENSE-PHP).

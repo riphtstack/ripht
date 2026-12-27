@@ -1,33 +1,52 @@
+//! Locating a Composer project by walking up ancestor directories and
+//! listing nearby projects when none is found.
+
 use std::path::{Path, PathBuf};
 
 use crate::{DiscoveryError, ProjectDescriptor};
 
 const COMPOSER_FILE: &str = "composer.json";
 
-/// A canonical directory containing a Composer project.
+/// A canonicalized directory that serves as a PHP project's root.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct ProjectRoot(PathBuf);
 
 impl ProjectRoot {
-    /// Resolves and validates a project directory.
+    /// Canonicalizes `path` and verifies that it points to an existing directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DiscoveryError::PathContainsNul`],
+    /// [`DiscoveryError::ResolveProjectPath`], or
+    /// [`DiscoveryError::ProjectPathNotDirectory`] if `path` is invalid or does
+    /// not refer to a directory.
     pub fn try_from_path(path: &Path) -> Result<Self, DiscoveryError> {
         resolve_directory(path, DirectoryKind::Project).map(Self)
     }
 
-    /// Returns the canonical project path.
+    /// Returns the canonical directory path.
     pub fn path(&self) -> &Path {
         &self.0
     }
 }
 
-/// A Composer project immediately below an unresolved search directory.
+/// A Composer project found one directory below a search directory that had
+/// no `composer.json` of its own.
+///
+/// Returned by [`ProjectDiscovery::candidates`] so CLI tools can suggest
+/// nearby projects (for example, when someone runs a command from a workspace
+/// folder holding several apps).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProjectCandidate {
     root: ProjectRoot,
     composer: PathBuf,
 }
 
-/// A Composer manifest located while walking a canonical ancestor chain.
+/// The directory and file path of a `composer.json` found during an ancestor
+/// directory walk.
+///
+/// Returned by [`locate_composer_from`] and accepted by
+/// [`parse_composer`](crate::parse_composer).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ComposerLocation {
     root: ProjectRoot,
@@ -35,50 +54,59 @@ pub struct ComposerLocation {
 }
 
 impl ComposerLocation {
-    /// Returns the canonical directory containing the manifest path.
+    /// Returns the canonical directory containing `composer.json`.
     pub fn root(&self) -> &ProjectRoot {
         &self.root
     }
 
-    /// Returns the manifest path.
+    /// Returns the path to `composer.json`.
     pub fn path(&self) -> &Path {
         &self.path
     }
 }
 
-/// Which filesystem fact qualifies a Composer manifest during an ancestor walk.
+/// Controls what counts as a matching `composer.json` during
+/// [`locate_composer_from`].
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum ComposerManifestMatch {
-    /// Select only a regular file, following symlinks.
+    /// Match only a regular file (following symlinks). Directories named
+    /// `composer.json` are skipped.
     File,
-    /// Select the first existing filesystem entry, following symlinks.
+    /// Match the first existing filesystem entry named `composer.json`
+    /// (following symlinks), even if it is not a regular file.
     ExistingPath,
 }
 
 impl ProjectCandidate {
-    /// Returns the candidate's canonical root.
+    /// Returns the candidate project's canonical root directory.
     pub fn root(&self) -> &ProjectRoot {
         &self.root
     }
 
-    /// Returns the candidate's canonical Composer manifest path.
+    /// Returns the canonical path to the candidate's `composer.json`.
     pub fn composer_path(&self) -> &Path {
         &self.composer
     }
 }
 
-/// How a project was selected by discovery.
+/// Explains how [`discover_from`] chose its result.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum ProjectSelection {
-    /// A non-empty caller path selected this ancestor chain.
+    /// Found by walking up from an explicit path passed to [`discover_from`].
     Explicit,
-    /// The caller's current directory selected this ancestor chain.
+    /// Found by walking up from the caller's working directory.
     Ancestor,
-    /// No project was selected.
+    /// No `composer.json` was found at or above the search directory; check
+    /// [`ProjectDiscovery::candidates`] for projects in immediate subdirectories.
     None,
 }
 
-/// The result of a project search, including a successful no-project state.
+/// Outcome of searching for a Composer project with [`discover_from`].
+///
+/// Unlike [`App::discover`](crate::App::discover), `ProjectDiscovery` treats
+/// "no project found" as a normal result (`selection() == ProjectSelection::None`)
+/// and populates [`candidates`](Self::candidates) with any Composer projects
+/// found in immediate subdirectories.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProjectDiscovery {
     current_directory: PathBuf,
@@ -89,38 +117,56 @@ pub struct ProjectDiscovery {
 }
 
 impl ProjectDiscovery {
-    /// Returns the canonical current directory supplied to discovery.
+    /// Returns the canonical working directory passed to [`discover_from`].
     pub fn current_directory(&self) -> &Path {
         &self.current_directory
     }
 
-    /// Returns the canonical directory where the ancestor search started.
+    /// Returns the canonical directory where the upward search for
+    /// `composer.json` started.
     pub fn search_directory(&self) -> &Path {
         &self.search_directory
     }
 
-    /// Returns the selected project descriptor.
+    /// Returns the discovered project metadata, or `None` if no `composer.json`
+    /// existed in the search directory or its ancestors.
     pub fn project(&self) -> Option<&ProjectDescriptor> {
         self.project.as_ref()
     }
 
-    /// Returns how the project search selected its result.
+    /// Returns whether a project was found from an explicit path, from the
+    /// working directory's ancestors, or not at all.
     pub fn selection(&self) -> ProjectSelection {
         self.selection
     }
 
-    /// Returns sorted immediate-child project candidates when no project was selected.
+    /// Returns immediate subdirectories that contain a `composer.json`, sorted
+    /// by path. Empty when a project was already selected.
     pub fn candidates(&self) -> &[ProjectCandidate] {
         &self.candidates
     }
 
-    /// Moves the selected descriptor out without repeating discovery.
+    /// Consumes this discovery result and returns the [`ProjectDescriptor`]
+    /// without re-reading disk.
     pub fn into_project(self) -> Option<ProjectDescriptor> {
         self.project
     }
 }
 
-/// Searches a current directory or caller-supplied path for a Composer project.
+/// Searches for a Composer project starting from `input` (resolved relative to
+/// `current_directory`), or from `current_directory` when `input` is `None` or
+/// blank.
+///
+/// Walks upward through parent directories until it finds a `composer.json`
+/// file. If none exists, returns a [`ProjectDiscovery`] with
+/// [`ProjectSelection::None`] and any Composer projects found in immediate
+/// child directories.
+///
+/// # Errors
+///
+/// Returns a [`DiscoveryError`] if either directory cannot be resolved or is
+/// not a directory, if a path contains a NUL byte, or if a found
+/// `composer.json` cannot be read or parsed as JSON.
 pub fn discover_from(
     current_directory: &Path,
     input: Option<&Path>,
@@ -183,7 +229,18 @@ fn discover_canonical(
     })
 }
 
-/// Locates the first matching `composer.json` in a directory's ancestor chain.
+/// Walks upward from `directory` and returns the first `composer.json`
+/// matching `manifest_match`, without parsing the file.
+///
+/// Pass the returned [`ComposerLocation`] to [`parse_composer`](crate::parse_composer)
+/// when you want to read the manifest.
+///
+/// # Errors
+///
+/// Returns [`DiscoveryError::PathContainsNul`],
+/// [`DiscoveryError::ResolveProjectPath`], or
+/// [`DiscoveryError::ProjectPathNotDirectory`] if `directory` is not an
+/// existing directory.
 pub fn locate_composer_from(
     directory: &Path,
     manifest_match: ComposerManifestMatch,

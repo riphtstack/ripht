@@ -1,4 +1,13 @@
-//! Shared PHP build names and selection records.
+//! Installed PHP build names, content IDs, and selection records.
+//!
+//! Ripht stores downloaded and locally compiled PHP builds under its build
+//! store directory using two TOML files:
+//!
+//! - [`NAMES_FILE`] (`names.toml`) maps human-readable [`BuildName`] labels
+//!   (such as `"8.5.14"` or `"custom-8.4"`) to content-addressed [`BuildId`]
+//!   SHA-256 digests.
+//! - [`SELECTION_FILE`] (`selection.toml`) records the user's default
+//!   [`BuildSelection`] chosen by `ripht use --global`.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -9,22 +18,32 @@ use toml_edit::{DocumentMut, Item, value};
 
 use crate::PhpRelease;
 
-/// Build names and their immutable generations.
+/// File inside a build store mapping [`BuildName`] labels to [`BuildId`]
+/// hashes (`names.toml`).
 pub const NAMES_FILE: &str = "names.toml";
-/// The user's default PHP build.
+/// File inside a build store recording the user's default [`BuildSelection`]
+/// (`selection.toml`).
 pub const SELECTION_FILE: &str = "selection.toml";
-/// Maximum byte length of a build store record.
+/// Maximum byte size accepted when reading `names.toml` or `selection.toml`
+/// (256 KiB).
 pub const RECORD_BYTE_LIMIT: u64 = 256 * 1024;
 
-/// A map from PHP build names to immutable generation ids.
+/// Sorted map from installed PHP [`BuildName`] labels to content-addressed
+/// [`BuildId`] hashes.
 pub type BuildNames = BTreeMap<BuildName, BuildId>;
 
-/// A validated content identity for an immutable runtime generation.
+/// Validated lowercase 64-character SHA-256 hex digest identifying one
+/// installed PHP build generation in the build store.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct BuildId(String);
 
 impl BuildId {
-    /// Parses a lowercase SHA-256 generation identity.
+    /// Parses a 64-character lowercase SHA-256 hex digest.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BuildIdError`] if `value` is not exactly 64 lowercase hex
+    /// characters (`[0-9a-f]`).
     pub fn parse(value: impl Into<String>) -> Result<Self, BuildIdError> {
         let value = value.into();
 
@@ -39,7 +58,7 @@ impl BuildId {
         Ok(Self(value))
     }
 
-    /// Returns the lowercase SHA-256 identity.
+    /// Returns the lowercase SHA-256 hex digest string.
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -51,21 +70,45 @@ impl fmt::Display for BuildId {
     }
 }
 
-/// An invalid runtime generation identity.
+/// Error returned when a string is not a 64-character lowercase SHA-256 hex
+/// [`BuildId`].
 #[derive(Debug, Error)]
 #[error("runtime generation identity must be one lowercase SHA-256 value, got `{value}`")]
 pub struct BuildIdError {
     value: String,
 }
 
-/// A registered name for a PHP build.
+/// Validated label for an installed PHP build (such as `"8.5.14"`, `"8.5"`, or
+/// `"custom-redis"`).
+///
+/// Must start with an ASCII letter or digit, be at most 64 bytes long, and
+/// contain only ASCII letters, digits, `.`, `_`, or `-`. The name `"builtin"`
+/// is reserved for the `ripht` CLI's bundled PHP runtime.
+///
+/// ```rust
+/// use ripht_runtime_manifest::{BuildName, BuildNameError};
+///
+/// let name = BuildName::parse("8.5.14")?;
+/// assert_eq!(name.as_str(), "8.5.14");
+///
+/// assert_eq!(BuildName::parse("builtin"), Err(BuildNameError));
+/// assert_eq!(BuildName::parse("-bad"), Err(BuildNameError));
+/// # Ok::<(), BuildNameError>(())
+/// ```
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct BuildName(String);
 
 impl BuildName {
-    /// Parses up to 64 ASCII letters, digits, dots, dashes or underscores.
+    /// Parses a build name of 1..=64 ASCII letters, digits, `.`, `_`, or `-`.
     ///
-    /// The first character must be a letter or digit. `builtin` is reserved.
+    /// The first character must be an ASCII letter or digit, and `"builtin"`
+    /// is reserved.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BuildNameError`] if `value` is empty, longer than 64 bytes,
+    /// starts with punctuation, contains invalid characters, or equals
+    /// `"builtin"`.
     pub fn parse(value: impl AsRef<str>) -> Result<Self, BuildNameError> {
         let value = value.as_ref();
         if value == "builtin"
@@ -84,7 +127,7 @@ impl BuildName {
         Ok(Self(value.to_owned()))
     }
 
-    /// Returns the registered name.
+    /// Returns the build name as a string slice.
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -96,27 +139,33 @@ impl fmt::Display for BuildName {
     }
 }
 
-/// A build name that cannot be registered.
+/// Error returned by [`BuildName::parse`] when a PHP build name is empty,
+/// exceeds 64 bytes, starts with a non-alphanumeric character, contains
+/// characters outside `[A-Za-z0-9._-]`, or uses the reserved name `"builtin"`.
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
 #[error(
     "a PHP build name must start with a letter or digit and have at most 64 ASCII letters, digits, dots, dashes or underscores. builtin is reserved"
 )]
 pub struct BuildNameError;
 
-/// The default PHP build recorded in `selection.toml`.
+/// The user's default PHP build as stored in [`SELECTION_FILE`]
+/// (`selection.toml`).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BuildSelection {
-    /// Exact registered name, after resolving a PHP branch such as `8.5`.
+    /// Registered build name (for example, `"8.5.14"` after resolving a branch
+    /// selector like `"8.5"`).
     pub name: BuildName,
 
-    /// The selected generation's content id.
+    /// Content-addressed [`BuildId`] of the selected build generation.
     pub build_id: BuildId,
 }
 
-/// Parses a build store's name map.
+/// Parses a TOML document loaded from [`NAMES_FILE`] (`names.toml`).
 ///
 /// # Errors
-/// Returns an error if a name or generation id is invalid.
+///
+/// Returns an `io::Error` (`InvalidData`) if any key is not a valid
+/// [`BuildName`] or any value is not a valid [`BuildId`] string.
 pub fn parse_build_names(doc: &DocumentMut) -> io::Result<BuildNames> {
     doc.iter()
         .map(|(name, id)| {
@@ -130,10 +179,12 @@ pub fn parse_build_names(doc: &DocumentMut) -> io::Result<BuildNames> {
         .collect()
 }
 
-/// Parses the default PHP build record.
+/// Parses a TOML document loaded from [`SELECTION_FILE`] (`selection.toml`).
 ///
 /// # Errors
-/// Returns an error if the build name or generation id is invalid.
+///
+/// Returns an `io::Error` (`InvalidData`) if `name` or `generation` is missing
+/// or fails [`BuildName::parse`] / [`BuildId::parse`].
 pub fn parse_build_selection(doc: &DocumentMut) -> io::Result<BuildSelection> {
     let name = doc
         .get("name")
@@ -149,7 +200,8 @@ pub fn parse_build_selection(doc: &DocumentMut) -> io::Result<BuildSelection> {
     })
 }
 
-/// Writes a build store's name map in the form [`parse_build_names`] reads.
+/// Formats a [`BuildNames`] map as TOML suitable for [`NAMES_FILE`] and
+/// readable by [`parse_build_names`].
 pub fn format_build_names(names: &BuildNames) -> String {
     let mut doc = DocumentMut::new();
     for (name, id) in names {
@@ -158,7 +210,8 @@ pub fn format_build_names(names: &BuildNames) -> String {
     doc.to_string()
 }
 
-/// Writes the default PHP build record in the form [`parse_build_selection`] reads.
+/// Formats a [`BuildSelection`] as TOML suitable for [`SELECTION_FILE`] and
+/// readable by [`parse_build_selection`].
 pub fn format_build_selection(selection: &BuildSelection) -> String {
     let mut doc = DocumentMut::new();
     doc["name"] = value(selection.name.as_str());
@@ -170,7 +223,29 @@ fn invalid_record(reason: impl ToString) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, reason.to_string())
 }
 
-/// Resolves a registered name or the newest installed release on a PHP branch.
+/// Looks up `name` in `names`, matching an exact build name first and falling
+/// back to the newest installed PHP release on that branch (for example,
+/// resolving `"8.5"` to `"8.5.14"` when both `"8.5.14"` and `"8.5.15"` exist,
+/// picking `"8.5.15"`).
+///
+/// Returns `None` if neither an exact match nor a release on that branch is
+/// installed.
+///
+/// ```rust
+/// use ripht_runtime_manifest::{BuildId, BuildName, BuildNames, resolve_build_name};
+///
+/// let id_14 = BuildId::parse("a".repeat(64)).unwrap();
+/// let id_15 = BuildId::parse("b".repeat(64)).unwrap();
+/// let names = BuildNames::from([
+///     (BuildName::parse("8.5.14").unwrap(), id_14),
+///     (BuildName::parse("8.5.15").unwrap(), id_15.clone()),
+/// ]);
+///
+/// let branch = BuildName::parse("8.5").unwrap();
+/// let (matched, id) = resolve_build_name(&names, &branch).unwrap();
+/// assert_eq!(matched.as_str(), "8.5.15");
+/// assert_eq!(id, &id_15);
+/// ```
 pub fn resolve_build_name<'a>(
     names: &'a BuildNames,
     name: &BuildName,

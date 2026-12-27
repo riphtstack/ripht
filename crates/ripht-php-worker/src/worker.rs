@@ -1,35 +1,44 @@
-//! The worker process: handshake, request loop, and response completion.
+//! Worker process lifecycle: descriptor setup, handshake, request loop, and
+//! clean shutdown.
 //!
-//! A PHP worker is a child process that reads framed requests on stdin, runs
-//! each through the embedded engine, and writes framed responses back. Every
-//! consumer that spawns one needs the same loop, and the parts that differ
-//! between consumers are few enough to pass in.
+//! A PHP worker is a child process launched by the host. It reads framed
+//! requests, runs each one through the embedded PHP engine, and writes framed
+//! responses back.
 //!
-//! # What a consumer supplies
+//! # Descriptor separation
 //!
-//! Five things, because five things genuinely cannot be decided here:
+//! On Unix, the host launches the worker with:
+//! - `fd 0` (`stdin`) carrying incoming request frames,
+//! - `fd 1` (`stdout`) carrying outgoing response frames,
+//! - `fd 2` (`stderr`) carrying application stderr, and
+//! - `fd 3` ([`WORKER_APPLICATION_STDOUT_FD`]) carrying application stdout.
 //!
-//! - the **init payload** type, which the host defines and the worker only
-//!   forwards
-//! - the **bootstrap**, which owns engine startup — see below
-//! - the **shutdown relay source**, which reads the consumer's own shutdown
-//!   state
-//! - the **request execution scope**, when the consumer owns per-execution state
-//! - the **response buffer limit**, which has to agree with whatever limit the
-//!   consumer's HTTP layer enforces
+//! Before starting PHP, [`PhpWorker::serve`] duplicates `fd 0` and `fd 1` onto
+//! private close-on-exec descriptors, replaces `fd 0` with `/dev/null`, and
+//! moves `fd 3` onto `fd 1`. PHP and any child processes it spawns therefore
+//! see normal `STDIN`/`STDOUT`/`STDERR` and can never write stray bytes into
+//! the protocol pipe.
 //!
-//! # Why bootstrap owns startup rather than being called around it
+//! On Windows, the host passes dedicated named-pipe handles via
+//! `WORKER_CHANNEL_ENV`, leaving `stdin`, `stdout`, and `stderr` untouched.
 //!
-//! Engine startup is not a single call a caller can be scheduled around. A real
-//! consumer renders a `php.ini` before it, masks `PHPRC` and `PHP_INI_SCAN_DIR`
-//! *across* it, and then — after the engine is live — applies ini overrides,
-//! replaces the process environment, and publishes host facts the engine's
-//! native functions will read. So the bootstrap is handed the moment, not
-//! placed beside it: it receives the payload and returns a started engine.
+//! # Template mode vs. standalone workers
 //!
-//! It also returns the [`WorkerRuntimeIdentity`], because every input to that
-//! identity — build fingerprint, PHP version, extension manifest — is a
-//! consumer fact.
+//! On Unix, when the host starts the process with `WORKER_TEMPLATE_ENV=1`,
+//! [`PhpWorker::serve`] enters template mode: it runs the bootstrap callback
+//! once to start PHP (initializing shared OPcache memory), then forks each
+//! worker on demand from that single-threaded template. Each forked child
+//! enters the same request loop with its own request/response pipes.
+//!
+//! # What the caller supplies
+//!
+//! Callers customize [`PhpWorker`] with:
+//! - an **init payload** type deserialized from the host's startup frame,
+//! - a **bootstrap** closure that configures `php.ini`, starts [`Engine`],
+//!   registers native functions/extensions, and returns a [`WorkerEngine`],
+//! - optional **response buffer limit**, **extension fingerprint**,
+//!   **shutdown relay source**, **on-ready**, **request scope**, and
+//!   **after-request** hooks.
 
 use std::any::Any;
 use std::error::Error as StdError;
@@ -53,52 +62,54 @@ use ripht_php_protocol::{
     WorkerReady, WorkerRuntimeIdentity, WorkerStartupFailed, read_frame, write_frame,
 };
 
-/// Environment variable naming a process as a Ripht worker.
+/// Environment variable that marks a process as a Ripht worker.
 ///
-/// A worker is the same executable re-run with this set, rather than a separate
-/// binary, so a host ships one artifact. Gating on the environment rather than
-/// on `argv` keeps the signal invisible to whatever argument parsing the
-/// consumer already does.
+/// The host re-runs the same executable with this variable set rather than
+/// shipping a separate worker binary. Using an environment variable instead of
+/// a CLI flag keeps it out of the executable's normal argument parsing.
 pub use ripht_php_protocol::WORKER_ENV;
 
-/// The value [`WORKER_ENV`] carries, versioned with the wire protocol.
+/// Expected value of [`WORKER_ENV`], tied to the wire protocol version.
 ///
-/// Versioned so a host and a worker from different builds refuse each other at
-/// the environment rather than midway through a handshake.
+/// Matching on the versioned token lets mismatched host and worker binaries
+/// reject each other immediately instead of failing mid-handshake.
 pub use ripht_php_protocol::WORKER_TOKEN;
 
-/// Reports whether the host requested trace-observer registration for this
-/// worker process.
+/// Reports whether the host asked this worker to register PHP's function
+/// trace observer at engine startup.
 ///
-/// A bootstrap must consult this before its first [`Engine::start`]
-/// call and pass the result to
-/// [`ripht_php_sapi::SapiConfig::function_tracing`].
+/// Call this inside your bootstrap closure before [`Engine::start`] and pass
+/// the result to [`ripht_php_sapi::SapiConfig::function_tracing`].
 #[must_use]
 pub fn trace_observer_requested() -> bool {
     std::env::var_os(ripht_php_protocol::WORKER_TRACE_ENV)
         .is_some_and(|value| value == ripht_php_protocol::WORKER_TRACE_TOKEN)
 }
 
-/// Private descriptor carrying PHP application stdout into the worker.
+/// Fixed Unix file descriptor (`fd 3`) that carries application stdout into a
+/// worker process.
 ///
-/// The host installs this descriptor before spawning the worker. The worker
-/// moves it onto fd 1 after preserving the original stdout as its private
-/// response-frame stream.
+/// Before PHP starts, [`PhpWorker::serve`] duplicates inherited `fd 1` to a
+/// private descriptor for protocol frames and moves this descriptor onto
+/// `fd 1` so PHP's `STDOUT` writes go to the application stream instead of
+/// corrupting the protocol pipe.
 pub use ripht_php_protocol::WORKER_APPLICATION_STDOUT_FD;
 
-/// Whether this process was spawned to serve requests.
+/// Reports whether this process was launched by a Ripht host as a worker.
 ///
-/// Check this before any argument parsing and return straight into
-/// [`PhpWorker::serve`] when it holds.
+/// Call this at the very start of `main`, before parsing CLI arguments. When
+/// it returns `true`, run [`PhpWorker::serve`] and exit.
 #[must_use]
 pub fn is_worker_process() -> bool {
     std::env::var_os(WORKER_ENV).is_some_and(|value| value == WORKER_TOKEN)
 }
 
-/// The identity a started worker announces for its engine.
+/// Runtime identity returned by a worker's bootstrap closure after starting
+/// PHP via [`Engine::start`].
 ///
-/// Returned by the bootstrap once it has started the process-global engine
-/// through [`Engine::start`].
+/// The worker sends [`runtime`](Self::runtime) in its [`WorkerReady`]
+/// handshake so the host can verify that the worker's PHP build and extensions
+/// match what the host expects.
 #[non_exhaustive]
 pub struct WorkerEngine {
     /// What this worker reports about the runtime it is running.
@@ -106,14 +117,17 @@ pub struct WorkerEngine {
 }
 
 impl WorkerEngine {
-    /// An engine that announces `runtime`.
+    /// Creates a [`WorkerEngine`] announcing the given `runtime` identity.
     #[must_use]
     pub fn new(runtime: WorkerRuntimeIdentity) -> Self {
         Self { runtime }
     }
 }
 
-/// Why a worker stopped.
+/// Errors that terminate a [`PhpWorker`] process.
+///
+/// Malformed HTTP requests do not produce a `WorkerError`: the worker answers
+/// them with an HTTP `400` or `500` response and keeps serving.
 #[non_exhaustive]
 #[derive(Debug, Error)]
 pub enum WorkerError {
@@ -195,7 +209,10 @@ pub enum WorkerError {
     RequestScopePanic(String),
 }
 
-/// Drives one worker process from handshake to clean end of stream.
+/// Runs a single PHP worker process from startup handshake to clean EOF.
+///
+/// Configure the worker with its builder methods and call [`serve`](Self::serve)
+/// when [`is_worker_process`] returns `true`.
 pub struct PhpWorker<I, B> {
     bootstrap: B,
     drain_on_signal: bool,
@@ -228,7 +245,8 @@ where
     B: FnOnce(I) -> Result<WorkerEngine, E>,
     E: std::error::Error + Send + Sync + 'static,
 {
-    /// Creates a worker that starts its engine through `bootstrap`.
+    /// Creates a worker that initializes PHP by calling `bootstrap` with the
+    /// host's startup payload.
     pub fn new(bootstrap: B) -> Self {
         Self {
             bootstrap,
@@ -245,64 +263,69 @@ where
         }
     }
 
-    /// Keeps HTTP workers running while the host drains after SIGINT or SIGTERM,
-    /// or on Windows after Ctrl-C or Ctrl-Break.
+    /// Ignores shutdown signals in the worker so the host can drain in-flight
+    /// requests first.
+    ///
+    /// On Unix, installs no-op handlers for `SIGINT` and `SIGTERM`; on Windows,
+    /// intercepts `Ctrl-C` and `Ctrl-Break`, and holds a closing console for a
+    /// host that listens for it. Without such a host, the close ends the worker
+    /// at once.
     #[must_use]
     pub fn drain_on_signal(mut self, enabled: bool) -> Self {
         self.drain_on_signal = enabled;
         self
     }
 
-    /// Sets the largest ordinary response body held before it is sent.
+    /// Sets the maximum byte size buffered for an ordinary (non-streaming)
+    /// response body before it is sent to the host.
     ///
-    /// Match this to whatever limit the consumer's HTTP layer enforces. A
-    /// worker that buffers more than the host will accept produces a response
-    /// the host then refuses, which reads as a worker fault rather than a
-    /// configuration disagreement.
+    /// Match this to the host's HTTP response limit. If a worker buffers more
+    /// than the host accepts, the host rejects the response as a worker fault.
     #[must_use]
     pub fn response_buffer_limit(mut self, bytes: usize) -> Self {
         self.requests.buffer_limit = bytes;
         self
     }
 
-    /// Sets the fingerprint of the engine extensions linked into this worker.
+    /// Sets the opaque fingerprint of Rust extensions registered in this worker.
     ///
-    /// Reported as [`WorkerReady::extensions`] in the handshake. The string is
-    /// opaque to the worker: the consumer that spawned it defines the form and
-    /// compares it. The default, an empty string, announces a worker that links
-    /// no extensions.
+    /// Sent verbatim in [`WorkerReady::extensions`] so the host can confirm
+    /// the worker matches its own extension set. Defaults to an empty string.
     #[must_use]
     pub fn extension_fingerprint(mut self, fingerprint: impl Into<String>) -> Self {
         self.requests.extensions = fingerprint.into();
         self
     }
 
-    /// Runs once in the serving process after the ready handshake and before
-    /// the first request. A worker template never runs this callback.
+    /// Registers a callback that runs once after the worker sends its
+    /// [`WorkerReady`] frame and before it handles its first request.
+    ///
+    /// Never runs in the parent template process—only in each serving worker.
     #[must_use]
     pub fn on_ready(mut self, hook: impl FnOnce() + Send + Sync + 'static) -> Self {
         self.requests.on_ready = Some(Box::new(hook));
         self
     }
 
-    /// Runs `hook` after every request, before the host is told it is done.
+    /// Registers a cleanup hook that runs after every request and before the
+    /// worker sends `RequestDone` to the host.
     ///
-    /// Every ending — normal completion, a PHP fatal, a timeout, a host abort, a
-    /// closed client, or a request that could not be mapped — passes through
-    /// the hook before the completion that lets the host send the next
-    /// request, so state the hook clears can never reach request N+1. A hook
-    /// that panics ends the worker with [`WorkerError::AfterRequest`].
+    /// Runs regardless of how the request ended (normal completion, PHP fatal,
+    /// timeout, host abort, client disconnect, or unmappable request), so state
+    /// cleared by `hook` never leaks into the next request. If `hook` panics,
+    /// the worker stops with [`WorkerError::AfterRequest`].
     #[must_use]
     pub fn after_request(mut self, hook: impl Fn() + Send + Sync + 'static) -> Self {
         self.requests.after_request = Some(Box::new(hook));
         self
     }
 
-    /// Opens one consumer-owned execution scope immediately before PHP enters.
+    /// Opens a caller-owned scope guard immediately before each PHP execution.
     ///
-    /// The returned guard stays alive through PHP request shutdown and the
-    /// after-request hook, then drops before the worker accepts another request.
-    /// A factory error or panic ends the worker before PHP executes.
+    /// The returned value stays alive through PHP request shutdown and the
+    /// [`after_request`](Self::after_request) hook, then drops before the
+    /// worker accepts the next request. If `factory` returns an error or
+    /// panics, the worker stops before entering PHP.
     #[must_use]
     pub fn request_scope<F, S, ScopeError>(mut self, factory: F) -> Self
     where
@@ -318,10 +341,11 @@ where
         self
     }
 
-    /// Samples the consumer's shutdown state for each relay-capable frame.
+    /// Attaches a callback that reads the worker's local shutdown state for
+    /// each response frame that carries shutdown metadata.
     ///
-    /// A host learns that PHP asked to shut down from the response frames
-    /// themselves, so the sample has to be taken per frame rather than once.
+    /// Sampled on every `Head`, `ResponseEnd`, and `RequestDone` frame so a
+    /// shutdown requested from PHP reaches the host promptly.
     #[must_use]
     pub fn shutdown_relay_source(
         mut self,
@@ -331,18 +355,20 @@ where
         self
     }
 
-    /// Runs until the parent closes the request stream.
+    /// Runs the worker (or Unix template process) until the host closes the
+    /// request stream.
     ///
-    /// A process the host started as its pool's template starts PHP once
-    /// through the bootstrap and forks a worker for each fork it is sent; each
-    /// worker serves its requests from here, and the template returns once the
-    /// host closes its socket.
+    /// In template mode (`WORKER_TEMPLATE_ENV=1` on Unix), starts PHP once via
+    /// `bootstrap` and forks a worker whenever the host asks; each forked child
+    /// serves requests here while the template returns `Ok(())` once the host
+    /// closes the control socket.
     ///
     /// # Errors
     ///
-    /// Any handshake, bootstrap, protocol, or execution failure. A malformed
-    /// *request* is not one of these — it is answered with a status and the
-    /// worker stays available.
+    /// Returns [`WorkerError`] on signal-handler setup, descriptor separation,
+    /// handshake, bootstrap, protocol, hook, or PHP engine failures. Individual
+    /// malformed HTTP requests are answered with a `400` or `500` response
+    /// instead of returning an error.
     pub fn serve(self) -> Result<(), WorkerError> {
         if self.drain_on_signal {
             defer_shutdown_to_host().map_err(WorkerError::ShutdownSignals)?;
@@ -361,6 +387,10 @@ where
         }
         #[cfg(windows)]
         let (mut requests, responses) = take_frame_pipes().map_err(WorkerError::RequestStream)?;
+        #[cfg(windows)]
+        if self.drain_on_signal {
+            report_console_closing(&requests);
+        }
         #[cfg(unix)]
         let mut requests = request_stream().map_err(WorkerError::RequestStream)?;
         let init: WorkerInit<I> = read_frame(&mut requests)
@@ -536,11 +566,8 @@ impl RequestLoop {
     }
 }
 
-/// Runs the consumer's after-request hook, if one is set.
-///
-/// The loop is plain Rust with no PHP or C frame above it, so a panic here
-/// could not cross FFI; it is caught to turn it into a typed worker failure
-/// rather than an unwind out of [`PhpWorker::serve`].
+/// Runs the configured after-request hook, catching any panic so it becomes
+/// [`WorkerError::AfterRequest`] instead of unwinding out of [`PhpWorker::serve`].
 fn run_after_request(hook: Option<&(dyn Fn() + Send + Sync)>) -> Result<(), WorkerError> {
     let Some(hook) = hook else {
         return Ok(());
@@ -582,11 +609,12 @@ fn open_request_scope(
     }
 }
 
-/// Applies a host-sent selection, treating an empty one as "stop tracing".
+/// Applies a host-sent trace selection on the engine thread, disarming tracing
+/// when both `include` and `exclude` are empty.
 ///
-/// Empty is not the same as absent: handing an empty include list to the engine
-/// arms recording that then matches nothing, which costs the per-request
-/// selection work and reports an empty tree rather than no tree.
+/// Passing an empty include list directly to [`Engine::set_trace_patterns`]
+/// would keep tracing armed and produce empty trace trees on every request, so
+/// empty selections call [`Engine::clear_trace_patterns`] instead.
 fn apply_trace_selection(selection: TraceSelection) -> Result<(), ripht_php_sapi::TraceError> {
     if selection.include.is_empty() && selection.exclude.is_empty() {
         return Engine::clear_trace_patterns();
@@ -626,10 +654,9 @@ fn trace_selection_refusal(error: TraceError) -> ripht_php_protocol::TraceSelect
     }
 }
 
-/// A request the worker could not turn into an execution is answered, not fatal.
-///
-/// The alternative — propagating — kills the process over one bad request and
-/// takes every subsequent request in that worker's queue with it.
+/// Maps a [`RequestMapErrorClass`] to the HTTP status code sent back for an
+/// unmappable request (`400` or `500`) so one bad request does not kill the
+/// worker.
 fn mapping_status(class: RequestMapErrorClass) -> u16 {
     // Exhaustive on purpose. `RequestMapErrorClass` is `#[non_exhaustive]`, but
     // that binds other crates rather than this one, so a variant added later is
@@ -640,12 +667,11 @@ fn mapping_status(class: RequestMapErrorClass) -> u16 {
     }
 }
 
-/// Answers a request that could not be mapped, without running PHP.
+/// Emits a plain-text `400` or `500` response for a request that failed
+/// mapping before PHP ran.
 ///
-/// Reports whether the response reached the sink. The likely refusal is a
-/// buffer limit smaller than the body, which the sink does not record as a
-/// failure — so without this the response stays open and completion reports a
-/// protocol fault naming neither the limit nor the body.
+/// Returns `false` if the sink refused the response (for example when
+/// `response_buffer_limit` is smaller than the short error body).
 fn emit_mapping_response<W>(sink: &mut WorkerResponseSink<W>, status: u16) -> bool
 where
     W: Write + 'static,
@@ -665,15 +691,12 @@ where
         && sink.finish() == SinkResult::Continue
 }
 
-/// Reserves stdin for request frames and gives descriptor 0 `/dev/null`.
+/// Moves the host's request pipe off `fd 0` (`stdin`) onto a private
+/// close-on-exec file descriptor and replaces `fd 0` with `/dev/null`.
 ///
-/// The request frames arrive on the inherited stdin, and descriptor 0 is not
-/// private to the worker: under the `embed` SAPI name every request's `STDIN`
-/// constant is a plain `dup(0)`, which is not close-on-exec, so a script that
-/// reads `STDIN` races the input thread for frames, and a process a request
-/// spawns inherits a descriptor for the host's request pipe. The frames move to
-/// a close-on-exec duplicate that only the input thread reads, and descriptor 0
-/// becomes `/dev/null`, which is what a PHP request in a worker then sees.
+/// Under the `embed` SAPI, PHP's `STDIN` duplicates `fd 0` without
+/// `FD_CLOEXEC`. Moving the protocol stream off `fd 0` stops PHP scripts or
+/// child processes from reading or inheriting the host's request pipe.
 #[cfg(unix)]
 pub(crate) fn request_stream() -> io::Result<std::fs::File> {
     use std::os::fd::AsFd;
@@ -705,14 +728,12 @@ fn separate_input_stream(
     Ok(request_stream.into())
 }
 
-/// Takes over the request and response pipe client ends [`WORKER_CHANNEL_ENV`]
-/// names, which the host listed for this worker, and removes the variable.
+/// Takes ownership of the request and response named-pipe client handles listed
+/// in `WORKER_CHANNEL_ENV` on Windows and removes the environment variable.
 ///
-/// Frames never touch a standard handle: stdin is the host's `NUL`, so a script
-/// reading `STDIN` sees no frames, and stdout is the host's stdout. Each handle
-/// must be a pipe's client end, the two must differ, and both are made
-/// non-inheritable before either is used, so no process a request starts
-/// receives them.
+/// Validates that both handles are distinct named-pipe client ends and clears
+/// their inheritance flags so child processes spawned by PHP cannot inherit
+/// the protocol pipes. `stdin`, `stdout`, and `stderr` stay separate for PHP.
 #[cfg(windows)]
 fn take_frame_pipes() -> io::Result<(std::fs::File, std::fs::File)> {
     use std::os::windows::io::FromRawHandle;
@@ -788,10 +809,8 @@ fn take_frame_pipes() -> io::Result<(std::fs::File, std::fs::File)> {
     })
 }
 
-/// Removes [`WORKER_CHANNEL_ENV`] from the C runtime's environment, which PHP's
-/// `$_ENV` is built from, and from the process environment `getenv` and child
-/// processes read. The static C runtime Ripht links on Windows is the one PHP
-/// uses, and `_wputenv_s` with an empty value removes the variable from both.
+/// Removes `WORKER_CHANNEL_ENV` from both the Windows process environment and
+/// the static C runtime environment that PHP reads into `$_ENV`.
 #[cfg(windows)]
 fn remove_worker_channel_variable() {
     use std::os::windows::ffi::OsStrExt;
@@ -813,13 +832,13 @@ fn remove_worker_channel_variable() {
     }
 }
 
-/// Reserves stdout for protocol frames and restores application stdout.
+/// Moves the host's response pipe off `fd 1` (`stdout`) onto a private
+/// close-on-exec file descriptor and moves `fd 3`
+/// ([`WORKER_APPLICATION_STDOUT_FD`]) onto `fd 1` for PHP's `STDOUT`.
 ///
-/// PHP writes to stdout — `echo` before headers, an extension's `printf`, a
-/// startup warning — and the frame stream is length-prefixed, so one stray byte
-/// desynchronizes it permanently with no way to resynchronize. Duplicating the
-/// descriptor first means frames keep a private channel. The host-provided
-/// application descriptor then becomes fd 1 and is closed before PHP boots.
+/// Separating the streams prevents PHP `echo`, C extension `printf`, or
+/// startup warnings from injecting stray bytes into the length-prefixed
+/// protocol pipe.
 #[cfg(unix)]
 fn protocol_stream() -> io::Result<std::fs::File> {
     use std::os::fd::AsFd;
@@ -874,14 +893,11 @@ fn separate_output_streams(
     Ok(response_stream.into())
 }
 
-/// One writer, shared between the handshake and every response session.
+/// Cloneable handle to the worker's response pipe, shared across the startup
+/// handshake and each [`WorkerResponseSession`].
 ///
-/// Shared rather than handed over because each session needs it and `File` is
-/// not `Clone`. No lock of its own: [`ResponseSink`] carries no `Send` bound,
-/// so a sink cannot leave the thread that made it, and each session already
-/// holds its writer behind a mutex. A second lock here would guard a thread
-/// that cannot exist — and would not guard what matters anyway, since one
-/// frame is three writes and this would release between them.
+/// Serialization is handled by each session's writer mutex, and [`ResponseSink`]
+/// is not `Send`, so this wrapper needs no lock of its own.
 #[derive(Clone)]
 struct SharedOutput(Arc<std::fs::File>);
 
@@ -921,18 +937,74 @@ fn defer_shutdown_to_host() -> io::Result<()> {
     Ok(())
 }
 
-/// Leaves Ctrl-C and Ctrl-Break to the host: the worker shares the host's
-/// console, so both reach it as well. Console close, logoff and shutdown fall
-/// through to the default handler, which ends the worker at once, so Windows
-/// moves on to the host without waiting on the worker.
+/// The host's [`console_closing_event`](ripht_php_protocol::console_closing_event),
+/// once this worker has opened it. It mirrors the process's one console, whose
+/// handler takes no argument.
+#[cfg(windows)]
+static CONSOLE_CLOSING: std::sync::OnceLock<std::os::windows::io::OwnedHandle> =
+    std::sync::OnceLock::new();
+
+/// Has the console handler tell the host at the other end of `requests` that
+/// the console is closing. A host that doesn't listen has no such event, and
+/// then the close ends this worker at once.
+#[cfg(windows)]
+fn report_console_closing(requests: &std::fs::File) {
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+
+    use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
+    use windows_sys::Win32::System::Threading::{EVENT_MODIFY_STATE, OpenEventW};
+
+    let mut host = 0_u32;
+
+    // SAFETY: `requests` is an open pipe client end and `host` a valid out
+    // pointer.
+    if unsafe { GetNamedPipeServerProcessId(requests.as_raw_handle(), &raw mut host) } == 0 {
+        return;
+    }
+
+    let name: Vec<u16> = std::ffi::OsStr::new(&ripht_php_protocol::console_closing_event(host))
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+
+    // SAFETY: `name` is NUL-terminated and outlives the call.
+    let event = unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr()) };
+
+    if !event.is_null() {
+        // SAFETY: `OpenEventW` succeeded, so `event` is open and owned here.
+        let _ = CONSOLE_CLOSING.set(unsafe { OwnedHandle::from_raw_handle(event) });
+    }
+}
+
+/// Leaves Ctrl-C, Ctrl-Break and console close to the host: the worker shares
+/// the host's console, so all three reach it as well.
+///
+/// Returning from a console close ends the process, so the handler tells the
+/// host and sleeps; the host ends the worker once its request is done, and
+/// Windows does after 5 s. Without a host to tell, the close ends it at once.
 #[cfg(windows)]
 fn defer_shutdown_to_host() -> io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+
     use windows_sys::Win32::System::Console::{
-        CTRL_BREAK_EVENT, CTRL_C_EVENT, SetConsoleCtrlHandler,
+        CTRL_BREAK_EVENT, CTRL_C_EVENT, CTRL_CLOSE_EVENT, SetConsoleCtrlHandler,
     };
+    use windows_sys::Win32::System::Threading::{INFINITE, SetEvent, Sleep};
 
     /// Nothing here can panic: an unwind out of an `extern "system"` function aborts.
     unsafe extern "system" fn defer(event: u32) -> windows_sys::core::BOOL {
+        if event == CTRL_CLOSE_EVENT
+            && let Some(closing) = CONSOLE_CLOSING.get()
+        {
+            // SAFETY: the static keeps the event open. Windows runs this
+            // handler on a thread of its own, so PHP's keeps running.
+            unsafe {
+                SetEvent(closing.as_raw_handle());
+                Sleep(INFINITE);
+            }
+        }
+
         i32::from(event == CTRL_C_EVENT || event == CTRL_BREAK_EVENT)
     }
 

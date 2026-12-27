@@ -1,8 +1,9 @@
 //! `AppServer::run` on Windows. Ctrl-Break to its process group and Ctrl-C on
-//! its own console drain the request in flight, a second one stops at once, a
-//! script cannot send console events, and closing the console stops the server
-//! before Windows ends it. The workers of one server share one OPcache, and a
-//! server whose executable is a copy at another path starts beside it.
+//! its own console drain the request in flight, a second one stops at once, and
+//! a script cannot send console events. Closing the console drains the request
+//! in flight and leaves the program time for the code after `run`. The workers
+//! of one server share one OPcache, and a server whose executable is a copy at
+//! another path starts beside it.
 //!
 //! The binary is its own host and linked worker: `--serve <root> <address>`
 //! serves through `AppServer::run`, and `--send <pid> ctrl-c|close` attaches
@@ -42,6 +43,8 @@ mod windows {
     const DEADLINE: Duration = Duration::from_secs(30);
     /// Windows ends a process 5 s after its console closes.
     const CLOSE_BOUND: Duration = Duration::from_secs(4);
+    /// What the served program does after `run` returns takes this long.
+    const AFTER_RUN: Duration = Duration::from_millis(300);
     /// The status of a process Windows ended for a console event.
     const STATUS_CONTROL_C_EXIT: u32 = 0xC000_013A;
     /// The helper's exit code when the host's console has no window to close:
@@ -97,10 +100,16 @@ echo isset($_GET['seen']) ? implode(',', $others) : 'ready';
                     .with_ansi(false)
                     .with_env_filter("debug,hyper=info,h2=info,mio=info,tokio=info")
                     .init();
-                return Ok(ripht::App::discover(&args[2])?
+                let worker = ripht::advanced::serve::is_worker_process();
+                ripht::App::discover(&args[2])?
                     .serve(args[3].as_str())
                     .workers(2)
-                    .run()?);
+                    .run()?;
+                if !worker {
+                    thread::sleep(AFTER_RUN);
+                    fs::write(Path::new(&args[2]).join("finished"), "")?;
+                }
+                return Ok(());
             }
             Some("--send") => return send(args[2].parse()?, &args[3]),
             _ => {}
@@ -144,6 +153,11 @@ echo isset($_GET['seen']) ? implode(',', $others) : 'ready';
         scenario(
             "ctrl_c_on_its_console_drains_and_scripts_send_no_event",
             ctrl_c_on_its_console_drains_and_scripts_send_no_event,
+            project,
+        )?;
+        scenario(
+            "closing_the_console_answers_the_request_in_flight",
+            closing_the_console_answers_the_request_in_flight,
             project,
         )?;
         scenario(
@@ -218,12 +232,45 @@ echo isset($_GET['seen']) ? implode(',', $others) : 'ready';
         host.check(status.code() == Some(0), &format!("exit: {status:?}"))
     }
 
+    fn closing_the_console_answers_the_request_in_flight(project: &Path) -> Outcome {
+        let mut host = Host::start(project, CREATE_NEW_CONSOLE)?;
+        host.ready()?;
+        let held = host.hold("/?hold")?;
+        if !host.send("close")? {
+            host.check(
+                std::env::var_os("CI").is_none(),
+                "CI opens closable consoles",
+            )?;
+            eprintln!(
+                "app_server_windows: skipped closing: the host's console has no window to close"
+            );
+            return Ok(());
+        }
+        host.draining()?;
+        host.release()?;
+
+        let response = join(held)?;
+        host.check(
+            response == "held",
+            &format!("in-flight request: {response}"),
+        )?;
+        let status = host.exit_within(CLOSE_BOUND)?;
+        host.check(
+            status.code() == Some(0) && host.root.join("finished").is_file(),
+            &format!("exit before the code after run finished: {status:?}"),
+        )
+    }
+
     fn closing_the_console_stops_inside_the_bound(project: &Path) -> Outcome {
         let mut host = Host::start(project, CREATE_NEW_CONSOLE)?;
         host.ready()?;
         let held = host.hold("/?hold")?;
         let closed = Instant::now();
         if !host.send("close")? {
+            host.check(
+                std::env::var_os("CI").is_none(),
+                "CI opens closable consoles",
+            )?;
             eprintln!(
                 "app_server_windows: skipped closing: the host's console has no window to close"
             );
@@ -335,7 +382,7 @@ echo isset($_GET['seen']) ? implode(',', $others) : 'ready';
             let address = TcpListener::bind("127.0.0.1:0")?.local_addr()?;
             let root = project.join("app");
             let log = project.join(format!("host-{}.log", address.port()));
-            for marker in ["held", "release"] {
+            for marker in ["held", "release", "finished"] {
                 let _ = fs::remove_file(root.join(marker));
             }
             let child = Command::new(program)

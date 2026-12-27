@@ -1,16 +1,61 @@
 #![warn(missing_docs)]
 
-//! Backend-neutral terminal facts, events, and restoration.
+//! Low-level terminal detection, input events, and automatic state restoration.
 //!
-//! Terminal state is measured per descriptor. Rendering, prompts, themes,
-//! glyphs, and unattended-operation policy belong to the calling product.
+//! `ripht-terminal` gives you direct, cross-platform control over an attached
+//! terminal:
 //!
-//! The crate installs no signal handlers. Callers must route catchable signals
-//! through a safe notification mechanism, such as `signal-hook`'s iterator or
-//! a self-pipe, and restore terminal state from normal thread context. Terminal
-//! restoration locks and performs I/O, so it is not async-signal-safe. Forced
-//! termination paths that do not run destructors, including `SIGKILL`,
-//! `std::process::abort`, and `std::process::exit`, cannot restore terminal state.
+//! - **Inspect a stream** with [`inspect_terminal`] and [`measure_color`] to
+//!   check whether a descriptor is a real terminal or redirected to a pipe/file,
+//!   how many rows and columns it has, how much color it advertises, and (on
+//!   Unix) whether your process is in the foreground.
+//! - **Switch terminal modes safely** with [`RawMode`] and [`AltScreen`],
+//!   which restore the terminal automatically when dropped — including during
+//!   early returns and panics.
+//! - **Read normalized input** with [`TerminalInput`] and [`TerminalEvent`] so
+//!   keyboard, mouse, paste, focus, and resize events share one type across
+//!   Unix and Windows, with an external [`TerminalInputWaker`] to unblock waits
+//!   without polling.
+//! - **Write reliably to stdout** with [`TerminalOutput`], which finishes full
+//!   control sequences even if another part of the process put file descriptor
+//!   1 into non-blocking mode.
+//!
+//! # When to use `ripht-terminal` vs `ripht-console`
+//!
+//! - Use **`ripht-terminal`** when you are building a custom terminal loop or
+//!   only need raw terminal capabilities: TTY checks, window size, raw mode,
+//!   alternate screen, or raw key/mouse/resize events.
+//! - Use **`ripht-console`** when you want styled CLI output, themes, tables,
+//!   progress bars, interactive prompts, `--json` output, or live-updating
+//!   status cards. `ripht-console` sits on top of `ripht-terminal` and handles
+//!   layout, color fallback, and pipe-safe output for you.
+//!
+//! # Quick start
+//!
+//! ```rust
+//! use std::ffi::OsStr;
+//! use ripht_terminal::{ColorCapability, measure_color};
+//!
+//! let depth = measure_color(
+//!     Some(OsStr::new("xterm-256color")),
+//!     Some(OsStr::new("truecolor")),
+//!     false,
+//! );
+//! assert_eq!(depth, ColorCapability::TrueColor);
+//! ```
+//!
+//! # Signals and terminal restoration
+//!
+//! This crate does not install operating-system signal handlers. If your
+//! program catches signals such as `SIGINT`, `SIGTERM`, or `SIGTSTP`, forward
+//! the notification to a normal thread (for example using `signal-hook` or a
+//! self-pipe) and restore [`RawMode`], [`AltScreen`], or [`TerminalInput`]
+//! there. Restoring terminal state acquires locks and performs I/O, so it must
+//! never run directly inside an OS signal handler.
+//!
+//! Exits that skip Rust destructors — `SIGKILL`, [`std::process::abort`], and
+//! [`std::process::exit`] — cannot restore the terminal. Let guards drop
+//! normally before exiting.
 
 #[cfg(any(windows, test))]
 mod alt_code;

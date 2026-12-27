@@ -1,3 +1,6 @@
+//! Child-side credentials, synchronous RPC client, and blocking state observer
+//! for [`super::Endpoint`].
+
 use std::ffi::OsString;
 use std::fmt;
 use std::io::{Read, Write};
@@ -12,20 +15,26 @@ use super::protocol::{
     Response, ResponseResult, Snapshot, TOKEN_BYTES,
 };
 
-/// Child environment key carrying the loopback endpoint address.
+/// Environment variable carrying the loopback socket address of the
+/// [`super::Endpoint`] (for example, `127.0.0.1:54321`).
 pub const ENDPOINT_ADDRESS_ENV: &str = "RIPHT_MANAGED_SERVICE_ADDR";
-/// Child environment key carrying the one-generation authentication token.
+/// Environment variable carrying the 64-character lowercase hex authentication
+/// token for one service generation.
 pub const ENDPOINT_TOKEN_ENV: &str = "RIPHT_MANAGED_SERVICE_TOKEN";
-/// Child environment key carrying the nonzero service generation.
+/// Environment variable carrying the nonzero decimal generation number for the
+/// managed service.
 pub const ENDPOINT_GENERATION_ENV: &str = "RIPHT_MANAGED_SERVICE_GENERATION";
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_millis(250);
 
-/// Read-only changed-state observer for one managed-service generation.
+/// Blocking, read-only watcher used inside a child process to wait for
+/// supervisor lifecycle changes (such as a drain or stop request).
 ///
-/// An observer owns no lifecycle transition authority and does not occupy an
-/// attached-client slot. Each wait blocks at the endpoint until the actor's
-/// durable revision changes or the endpoint closes.
+/// Unlike [`Client`], an `Observer` cannot send lifecycle transitions and does
+/// not consume an attached-client slot on the endpoint. Each call to
+/// [`Observer::wait_for_change`] parks on the endpoint until the supervisor's
+/// [`Snapshot::revision`] advances past the revision you pass in, or until the
+/// endpoint closes.
 pub struct Observer {
     credentials: Credentials,
     identity: ClientIdentity,
@@ -34,11 +43,13 @@ pub struct Observer {
 }
 
 impl Observer {
-    /// Creates an observer for the current exact process.
+    /// Creates a new observer bound to the current process's exact
+    /// [`ProcessIdentity`].
     ///
     /// # Errors
     ///
-    /// Returns an exact-process identity failure.
+    /// Returns [`ClientError::Identity`] if the current process's identity
+    /// cannot be read from the operating system.
     pub fn new(credentials: Credentials) -> Result<Self, ClientError> {
         Ok(Self {
             credentials,
@@ -48,12 +59,17 @@ impl Observer {
         })
     }
 
-    /// Blocks until the durable lifecycle revision differs from `revision`.
+    /// Blocks until the supervisor's [`Snapshot::revision`] differs from
+    /// `revision`, returning the new [`Snapshot`].
+    ///
+    /// Retries once automatically on transient transport errors. Unlike
+    /// command calls on [`Client`], the read wait itself has no timeout so an
+    /// idle service does not wake up on a polling timer.
     ///
     /// # Errors
     ///
-    /// Returns bounded connection, authentication, framing, or endpoint
-    /// failures. The lifecycle wait itself has no cadence timeout.
+    /// Returns [`ClientError`] if connecting, authenticating, framing, or
+    /// server validation fails, or if the endpoint shuts down.
     pub fn wait_for_change(&mut self, revision: u64) -> Result<Snapshot, ClientError> {
         let sequence = self
             .sequence
@@ -80,7 +96,12 @@ impl Observer {
     }
 }
 
-/// Private launch facts for one managed-service generation.
+/// Loopback address, random token, and generation number that let a child
+/// process connect to its supervisor's [`super::Endpoint`].
+///
+/// [`fmt::Debug`] redacts the secret token (`"[REDACTED]"`). Pass credentials
+/// to a child via [`Self::apply_to_launch`] (or [`Self::environment`]) and
+/// read + clear them in the child with [`Self::consume_environment`].
 #[derive(Clone)]
 pub struct Credentials {
     pub(super) address: SocketAddr,
@@ -101,17 +122,20 @@ impl Credentials {
         }
     }
 
-    /// Returns the loopback endpoint address.
+    /// Returns the loopback address (`127.0.0.1:<port>`) where the endpoint is
+    /// listening.
     pub fn address(&self) -> SocketAddr {
         self.address
     }
 
-    /// Returns the service generation without exposing authentication material.
+    /// Returns the nonzero service generation number.
     pub fn generation(&self) -> NonZeroU64 {
         self.generation
     }
 
-    /// Adds private endpoint facts to a child launch description.
+    /// Adds the three endpoint environment variables
+    /// ([`ENDPOINT_ADDRESS_ENV`], [`ENDPOINT_TOKEN_ENV`], and
+    /// [`ENDPOINT_GENERATION_ENV`]) to a [`ProcessLaunchSpec`].
     #[must_use]
     pub fn apply_to_launch(&self, launch: ProcessLaunchSpec) -> ProcessLaunchSpec {
         launch
@@ -120,7 +144,8 @@ impl Credentials {
             .environment(ENDPOINT_GENERATION_ENV, self.generation.to_string())
     }
 
-    /// Returns child environment values for launch APIs not owned by Ripht.
+    /// Returns the three `(key, value)` environment pairs for spawning a child
+    /// through [`std::process::Command`] or another non-Ripht launcher.
     pub fn environment(&self) -> [(OsString, OsString); 3] {
         [
             (ENDPOINT_ADDRESS_ENV.into(), self.address.to_string().into()),
@@ -132,12 +157,22 @@ impl Credentials {
         ]
     }
 
-    /// Consumes endpoint facts from the current process environment.
+    /// Reads and immediately removes the three endpoint environment variables
+    /// from the current process so they cannot leak to grandchildren or PHP
+    /// `$_ENV` / `getenv()`.
+    ///
+    /// Returns `Ok(None)` when none of the three variables are set.
     ///
     /// # Safety
     ///
     /// The caller must ensure no other thread can read or mutate the process
     /// environment. Call this after `exec` and before creating threads.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError::InvalidEnvironment`] if only a subset of the
+    /// three variables is set, the address is not loopback, the token is not
+    /// 64 lowercase hex characters, or the generation is not a nonzero integer.
     pub unsafe fn consume_environment() -> Result<Option<Self>, ClientError> {
         let address = std::env::var(ENDPOINT_ADDRESS_ENV).ok();
         let token = std::env::var(ENDPOINT_TOKEN_ENV).ok();
@@ -192,7 +227,13 @@ impl fmt::Debug for Credentials {
     }
 }
 
-/// One sequential, reconnecting client for a post-fork child process.
+/// Synchronous RPC client used by a child process to report lifecycle updates
+/// to its supervisor's [`super::Endpoint`].
+///
+/// Each request carries the child's exact [`ProcessIdentity`] and a monotonic
+/// sequence number. If a transport error occurs mid-call, the client retries
+/// once with the same sequence number; the server deduplicates matching
+/// sequence numbers so retries never double-apply commands.
 pub struct Client {
     credentials: Credentials,
     identity: ClientIdentity,
@@ -202,12 +243,16 @@ pub struct Client {
 }
 
 impl Client {
-    /// Attaches the current exact process to one endpoint generation.
+    /// Attaches the current process to the endpoint under `role` (1–64
+    /// lowercase ASCII letters, digits, or `_`) and returns `(client, snapshot)`.
+    ///
+    /// A child must attach once before calling any other lifecycle method on
+    /// the endpoint.
     ///
     /// # Errors
     ///
-    /// Returns identity, transport, protocol, authentication, or lifecycle
-    /// failures. A bounded single reconnect reuses the same sequence.
+    /// Returns [`ClientError`] if identity lookup, connection, authentication,
+    /// role validation, or server admission fails.
     pub fn attach(
         credentials: Credentials,
         role: impl Into<String>,
@@ -225,19 +270,31 @@ impl Client {
         Ok((client, snapshot))
     }
 
-    /// Replaces the per-attempt read, write, and connect timeout.
+    /// Sets the per-attempt TCP connect, write, and read timeout (defaults to
+    /// 250 ms).
     #[must_use]
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self
     }
 
-    /// Reports successful startup.
+    /// Tells the supervisor that startup succeeded and the service is ready.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError`] on transport, framing, pending-command, or
+    /// server rejection failures.
     pub fn report_ready(&mut self) -> Result<Snapshot, ClientError> {
         self.send(Command::Ready)
     }
 
-    /// Reports a bounded one-line startup refusal.
+    /// Tells the supervisor that startup failed, with a single-line reason
+    /// (up to 512 bytes) and optional desired exit code.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError`] if `message` is empty/multiline/too long or if
+    /// the endpoint call fails.
     pub fn report_refused(
         &mut self,
         message: impl Into<String>,
@@ -249,20 +306,37 @@ impl Client {
         })
     }
 
-    /// Publishes the latest service health.
+    /// Reports the child's current [`Health`] status to the supervisor.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError`] if an unhealthy detail is invalid or if the
+    /// endpoint call fails.
     pub fn report_health(&mut self, health: Health) -> Result<Snapshot, ClientError> {
         self.send(Command::Health { health })
     }
 
-    /// Accepts responsibility for stopping after a requested drain.
+    /// Acknowledges a supervisor drain request and tells the supervisor the
+    /// child is handling its own shutdown.
     ///
-    /// The supervisor retains its forced-stop deadline but no longer sends the
-    /// soft stop signal.
+    /// Moves the service to [`super::Phase::Stopping`] and suppresses the
+    /// supervisor's soft stop signal while keeping any armed forced-kill
+    /// deadline in place.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError`] if the endpoint call fails.
     pub fn accept_stop(&mut self) -> Result<Snapshot, ClientError> {
         self.send(Command::AcceptStop)
     }
 
-    /// Requests drain with optional graceful-stop and forced-stop delays.
+    /// Requests graceful drain with optional escalation delays before graceful
+    /// stop (`stop_after`) and forced kill (`kill_after`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError::DurationOverflow`] if a delay exceeds `u64`
+    /// milliseconds, or another [`ClientError`] if the endpoint call fails.
     pub fn request_drain(
         &mut self,
         stop_after: Option<Duration>,
@@ -274,7 +348,13 @@ impl Client {
         })
     }
 
-    /// Requests graceful or immediate forced stop.
+    /// Requests a graceful stop (`forced = false`) or immediate `SIGKILL`
+    /// (`forced = true`), with an optional forced-kill fallback delay.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError::DurationOverflow`] if `kill_after` exceeds `u64`
+    /// milliseconds, or another [`ClientError`] if the endpoint call fails.
     pub fn request_stop(
         &mut self,
         forced: bool,
@@ -286,7 +366,12 @@ impl Client {
         })
     }
 
-    /// Reads the latest durable lifecycle snapshot.
+    /// Fetches the supervisor's latest [`Snapshot`] without mutating lifecycle
+    /// state.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError`] if the endpoint call fails.
     pub fn observe(&mut self) -> Result<Snapshot, ClientError> {
         self.send(Command::Observe)
     }
@@ -376,33 +461,39 @@ fn response_state(response: Response) -> Result<Snapshot, ClientError> {
     }
 }
 
-/// Why a child endpoint operation failed.
+/// Error returned by [`Credentials::consume_environment`], [`Client`], or
+/// [`Observer`].
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum ClientError {
-    /// The inherited launch facts were absent, partial, or malformed.
+    /// The endpoint environment variables were incomplete, malformed, or
+    /// pointed to a non-loopback address.
     InvalidEnvironment(&'static str),
-    /// The current exact process identity could not be read.
+    /// Could not read the current process's [`ProcessIdentity`].
     Identity(ProcessIdentityError),
-    /// A bounded loopback operation failed.
+    /// Connecting to, writing to, or reading from the loopback socket failed.
     Transport(std::io::Error),
-    /// A bounded Serde frame could not be encoded or decoded.
+    /// Serializing a request or deserializing a response frame failed.
     Encode(serde_json::Error),
-    /// A frame exceeded the fixed transport cap.
+    /// An outgoing or incoming JSON frame exceeded the 16 KiB limit.
     FrameTooLarge(usize),
-    /// Response version, generation, or sequence did not match the request.
+    /// The server's response did not match the request's protocol version,
+    /// generation, or sequence number.
     InvalidResponse,
-    /// A prior command has uncertain delivery and a different command was attempted.
+    /// The previous command failed with an uncertain transport error; retry
+    /// that exact command before sending a different one so sequence numbers
+    /// stay consistent.
     PendingCommand,
-    /// The per-process command sequence cannot advance.
+    /// The `u64` per-client request sequence counter reached `u64::MAX`.
     SequenceExhausted,
-    /// A duration cannot be projected into wire milliseconds.
+    /// A supplied [`Duration`] could not be represented as `u64` milliseconds
+    /// on the wire.
     DurationOverflow,
-    /// The authenticated endpoint refused the request.
+    /// The endpoint rejected the request with a structured error response.
     Remote {
-        /// Stable wire error code.
+        /// Wire error code name (such as `"NotAttached"` or `"Backpressure"`).
         code: String,
-        /// Bounded refusal detail.
+        /// Human-readable error explanation from the endpoint.
         message: String,
     },
 }

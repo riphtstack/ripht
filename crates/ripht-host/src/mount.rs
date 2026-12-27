@@ -1,9 +1,11 @@
-//! Extra routes served beside the PHP application.
+//! Serving Rust axum routes beside your PHP application on the same listener.
 //!
-//! A [`RouteMount`] pairs a validated [`MountPrefix`] with an axum router.
-//! [`ServerBuilder::mount`](crate::ServerBuilder::mount) validates every mount
-//! before the listener binds or any worker starts, so a bad mount is a typed
-//! error rather than a panic inside a running host.
+//! A [`RouteMount`] pairs a validated URL prefix ([`MountPrefix`]) with an
+//! axum `Router`. Requests matching the prefix go directly to Rust; everything
+//! else still routes to static files and PHP.
+//! [`ServerBuilder::mount`](crate::ServerBuilder::mount) checks every mount for
+//! overlaps and routing errors before binding the listener or starting any PHP
+//! worker.
 
 use std::any::Any;
 use std::error::Error;
@@ -12,23 +14,18 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use axum::Router;
 
-/// A validated URL path prefix that a [`RouteMount`] is served under.
+/// Validated URL path prefix under which a [`RouteMount`] is served (for example `"/healthz"` or `"/api/v1"`).
 ///
-/// A prefix starts with `/`, names at least one segment, has no empty segment
-/// and no trailing `/`, has no `.` or `..` segment, and every other byte is an
-/// RFC 3986 unreserved ASCII character (`A-Z a-z 0-9 - . _ ~`) or a `/` between
-/// segments.
+/// Rules enforced at construction:
 ///
-/// Conforming clients and proxies remove dot segments before they send a
-/// request, so a router mounted at `/a/./b` or `/..` names a path such a
-/// request cannot carry. A dot inside a longer segment (`/v1.2`, `/.well-known`, `/a..b`) is
-/// an ordinary character and stays valid.
+/// - Must start with `/` and include at least one path segment (`"/"` is rejected).
+/// - No trailing `/` and no empty `//` segments.
+/// - No `.` or `..` segments (dots inside longer names like `"/v1.2"` or `"/.well-known"` are allowed).
+/// - Only RFC 3986 unreserved ASCII characters (`A-Z`, `a-z`, `0-9`, `-`, `.`, `_`, `~`) and `/`.
+///   Router wildcards/params (`{`, `}`, `*`, `:`), queries (`?`), fragments (`#`),
+///   percent-escapes (`%`), whitespace, and non-ASCII characters are rejected.
 ///
-/// That is deliberately narrower than what axum tolerates. `{`, `}`, `*`, and
-/// `:` are router syntax, `?` and `#` cannot appear in a request path, and `%`
-/// and non-ASCII characters reach the router percent-encoded. Whitespace and
-/// control characters are refused with them, so a prefix is safe to embed in a
-/// route, a log line, and a redirect without further escaping.
+/// # Examples
 ///
 /// ```
 /// use ripht_host::MountPrefix;

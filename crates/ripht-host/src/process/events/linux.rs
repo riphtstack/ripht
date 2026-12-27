@@ -1,3 +1,6 @@
+//! Linux backend for [`super::ProcessEventWait`] built on `epoll`, `signalfd`,
+//! and `pidfd_open`.
+
 use std::collections::BTreeMap;
 use std::io::{self, Read};
 use std::mem::MaybeUninit;

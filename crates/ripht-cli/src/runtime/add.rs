@@ -1,3 +1,11 @@
+//! Installing local PHP builds (`ripht add`) and extracting verified tar
+//! archives for release PHP builds and Ripht source downloads.
+//!
+//! Supports installing from a build directory, a `.tar` / `.tar.gz` archive,
+//! or a staged PHP prefix paired with `--ripht <WORKER>`. Enforces extraction
+//! entry count, byte size, path traversal, duplicate path, and file mode
+//! limits when unpacking tarballs.
+
 use std::collections::BTreeSet;
 use std::error::Error;
 use std::fs::{self, File};

@@ -7,14 +7,46 @@ use super::descriptor::{Capability, ExtensionName};
 use super::error::ExtensionError;
 use super::set::{ExtensionRegistry, RegisteredExtensions};
 
-/// Adds routes to the HTTP host.
+/// Registry handle for mounting Axum HTTP routes under a URL prefix beside PHP.
 ///
-/// Obtained from [`ExtensionRegistry::host`], which requires the extension to
-/// have declared [`Capability::Host`]. Extension routes are served beside the
-/// PHP application. A prefix must not overlap a route the host already owns,
-/// such as its status path; `ServeBuilder::start` refuses an overlap with a
-/// typed error before any worker starts. [`Router`] is axum's router, so
-/// its version follows the `axum` release `ripht` depends on.
+/// Obtained from [`ExtensionRegistry::host`] by an extension that declared
+/// [`Capability::Host`]. Requests matching a mounted prefix are handled in Rust
+/// without touching a PHP worker; everything else still routes to PHP.
+///
+/// ```rust,no_run
+/// use ripht::App;
+/// use ripht::advanced::extension::{MountPrefix, Router, routing};
+/// use ripht::extension::{
+///     Capability, EngineExtension, ExtensionDescriptor, ExtensionError, ExtensionName,
+///     ExtensionRegistry, ExtensionSet, ExtensionVersion,
+/// };
+///
+/// struct Health;
+///
+/// impl EngineExtension for Health {
+///     fn descriptor(&self) -> ExtensionDescriptor {
+///         let name = ExtensionName::new("health").expect("valid name");
+///         ExtensionDescriptor::new(name, ExtensionVersion::new(1, 0, 0))
+///             .declares(Capability::Host)
+///     }
+///
+///     fn register(&self, registry: &mut ExtensionRegistry<'_>) -> Result<(), ExtensionError> {
+///         let router = Router::new().route("/", routing::get(|| async { "ok" }));
+///         registry.host()?.mount(MountPrefix::new("/healthz")?, router)
+///     }
+/// }
+///
+/// fn main() -> ripht::Result<()> {
+///     let app = App::discover("hello")?
+///         .extensions(|| ExtensionSet::default().extension(Health).build());
+///     app.serve("127.0.0.1:8747").workers(4).run()
+/// }
+/// ```
+///
+/// Mounted prefixes cannot overlap one another or the host's built-in status
+/// path; overlapping mounts fail server startup with
+/// [`ServeErrorKind::Extensions`](crate::ServeErrorKind::Extensions) before
+/// binding or spawning workers.
 pub struct HostRegistry<'registration> {
     extension: &'registration ExtensionName,
     registrations: &'registration mut HostRegistrations,
@@ -30,17 +62,13 @@ impl fmt::Debug for HostRegistry<'_> {
 }
 
 impl HostRegistry<'_> {
-    /// Serves `router` under `prefix`.
-    ///
-    /// `prefix` is a validated [`MountPrefix`], so a malformed one is refused
-    /// when it is built, not here.
+    /// Mounts `router` under the validated URL `prefix`.
     ///
     /// # Errors
     ///
-    /// Returns [`ExtensionError::RegistrationConflict`] when any earlier mount
-    /// has the same prefix or one that contains or is contained by it, whole
-    /// segments only. The conflict applies between any two mounts, whether they
-    /// come from one extension or from different ones.
+    /// Returns [`ExtensionError::RegistrationConflict`] if an earlier mount
+    /// (from this extension or another) has the same prefix or overlaps it at
+    /// path-segment boundaries (for example, `/api` and `/api/v1`).
     pub fn mount(&mut self, prefix: MountPrefix, router: Router) -> Result<(), ExtensionError> {
         if let Some(owner) = self.registrations.owner_of_overlap(&prefix) {
             return Err(ExtensionError::RegistrationConflict {
@@ -81,11 +109,7 @@ impl HostRegistrations {
 }
 
 impl ExtensionRegistry<'_> {
-    /// Returns the HTTP host route registry.
-    ///
-    /// The handle borrows the registry mutably, so it is taken one at a time:
-    /// an extension that also registers native functions takes
-    /// [`php`](Self::php) and this handle in sequence, not together.
+    /// Returns the [`HostRegistry`] for mounting Rust HTTP routes beside PHP.
     ///
     /// # Errors
     ///
@@ -114,13 +138,12 @@ impl RegisteredExtensions {
     }
 }
 
-/// Returns each route mount `registered` collected, in registration order.
+/// Returns all HTTP route mounts collected in `registered`, in registration
+/// order.
 ///
-/// Use this when your application owns its `ServerBuilder`: pass each value to
-/// [`ServerBuilder::mount`](ripht_host::ServerBuilder::mount). `ServeBuilder`
-/// does that for the standard host. Every prefix was already checked against the
-/// others during registration; the host still validates the whole set against
-/// its own routes when the server starts.
+/// Use this when building a custom [`ripht_host::ServerBuilder`] directly: pass
+/// each mount to [`ServerBuilder::mount`](ripht_host::ServerBuilder::mount).
+/// `App::serve` and `ServeBuilder::extensions` do this automatically.
 #[must_use]
 pub fn route_mounts(registered: &RegisteredExtensions) -> Vec<RouteMount> {
     registered.host_mounts()

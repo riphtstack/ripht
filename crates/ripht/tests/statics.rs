@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 const MIRRORS: &str = "mirrors";
 
 /// `(file, static or type, a phrase its comment must carry)`.
-const KEPT: [(&str, &str, &str); 43] = [
+const KEPT: [(&str, &str, &str); 44] = [
     // The engine: PHP keeps one engine per process.
     ("ripht-php-sapi/src/sapi/mod.rs", "PHP_INIT_RESULT", MIRRORS),
     ("ripht-php-sapi/src/sapi/mod.rs", "SAPI_CONFIG", MIRRORS),
@@ -66,7 +66,7 @@ const KEPT: [(&str, &str, &str); 43] = [
     ),
     ("ripht/src/extension/floor/process.rs", "ENTERED", MIRRORS),
     ("ripht/src/php_function.rs", "APP_REGISTRATION", MIRRORS),
-    ("ripht/src/app/request.rs", "ENGINE_INI", MIRRORS),
+    ("ripht/src/app/request.rs", "ENGINE_SETUP", MIRRORS),
     // The operating system: one signal disposition, child table, descriptor table, console,
     // terminal, and heap per process.
     ("ripht/src/extension/floor/signals.rs", "OWNER_PID", MIRRORS),
@@ -91,6 +91,7 @@ const KEPT: [(&str, &str, &str); 43] = [
     ("ripht/src/extension/floor/children.rs", "TABLE", MIRRORS),
     ("ripht/src/extension/floor/children.rs", "CHANGED", MIRRORS),
     ("ripht-php-worker/src/template.rs", "CHILD_EXITED", MIRRORS),
+    ("ripht-php-worker/src/worker.rs", "CONSOLE_CLOSING", MIRRORS),
     (
         "ripht/src/extension/floor/sys/unix.rs",
         "STD_FLAGS",

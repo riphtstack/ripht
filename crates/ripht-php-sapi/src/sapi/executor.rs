@@ -1,6 +1,8 @@
-//! Request execution engine.
+//! Request execution engine ([`Executor`] and [`ExecutionError`]).
 //!
-//! Manages the PHP request lifecycle: startup, script execution, and shutdown.
+//! Runs the PHP request lifecycle: `php_request_startup`, per-request INI
+//! overrides, script or CLI command execution, trace collection, and
+//! `php_request_shutdown`.
 
 use std::any::TypeId;
 use std::cell::RefCell;
@@ -24,123 +26,128 @@ use crate::execution::{
     SinkResult,
 };
 
-/// Errors that can occur during PHP script execution.
+/// Errors returned when a PHP script or CLI command cannot be started or
+/// executed.
+///
+/// PHP runtime errors, warnings, uncaught exceptions, and non-zero `exit()`
+/// codes are **not** returned as `ExecutionError` — they come back inside
+/// [`ExecutionResult`] or [`ExecutionReport`].
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum ExecutionError {
-    /// The request's own trace selection was refused, or the engine started
-    /// without function tracing.
+    /// Per-request [`ExecutionContext::trace_patterns`] was invalid, or the
+    /// engine booted without [`SapiConfig::function_tracing`](crate::SapiConfig::function_tracing).
     #[error(transparent)]
     Trace(crate::TraceError),
 
-    /// The script path contains a null byte or is otherwise unusable.
+    /// The script path contains a NUL byte or cannot be passed to PHP.
     #[error("Invalid path: {0}")]
     InvalidPath(String),
 
-    /// No file exists at the script path.
+    /// No file exists at the given script path.
     #[error("Script not found: {0}")]
     ScriptNotFound(std::path::PathBuf),
 
-    /// PHP engine configuration or initialization failed before the request began.
+    /// PHP engine startup failed before the request began.
     #[error(transparent)]
     Initialization(SapiError),
 
-    /// PHP could not start the request (engine-level failure).
+    /// PHP's `php_request_startup` returned failure and retired the engine
+    /// (see [`Engine::is_retired`](super::Engine::is_retired)).
     #[error("Request startup failed")]
     StartupFailed,
 
-    /// Process stdin could not be duplicated for a CLI source reader.
+    /// Host process stdin could not be duplicated for a CLI stdin command.
     #[error("Process stdin is unavailable")]
     InputUnavailable,
 
-    /// No interactive shell is available: PHP's readline extension provides
-    /// it, and finds the shell callbacks only in a binary that exports them.
+    /// PHP's interactive shell (`php -a`) is unavailable in this build (see
+    /// [`Engine::has_interactive_shell`](super::Engine::has_interactive_shell)).
     #[error("Interactive shell (-a) requires the readline extension.")]
     InteractiveShellUnavailable,
 
-    /// PHP command source preparation could not allocate a file handle.
+    /// PHP could not prepare an internal file handle for a CLI command.
     #[error("PHP command source could not be prepared")]
     CommandPreparationFailed,
 
-    /// A lint source file exists but could not be opened.
+    /// A CLI source file exists on disk but could not be opened for reading.
     #[error("Could not open input file: {}", .0.display())]
     SourceOpenFailed(std::path::PathBuf),
 
-    /// The supplied [`ExecutionControl`](crate::ExecutionControl) already
-    /// drove a request; controls are single-use.
+    /// The [`ExecutionControl`](crate::ExecutionControl) in
+    /// [`ExecutionOptions`] already drove an earlier request; create a fresh
+    /// control for each request.
     #[error("Execution control has already been used for a request")]
     ControlAlreadyUsed,
 
-    /// The engine was shut down for this process.
+    /// [`Engine::shutdown`](super::Engine::shutdown) already ran; non-ZTS PHP
+    /// cannot restart in the same process.
     #[error(
         "PHP engine has been shut down; the non-ZTS engine cannot restart in this process"
     )]
     ShutDown,
 
-    /// An execute was called from inside an engine call on the same thread.
+    /// Execution was started from inside an active engine call on the same
+    /// thread (such as a request hook, native callback, or startup hook).
     #[error(
         "engine call made from inside an engine call on this thread (a hook, native, or \
          startup hook); the non-ZTS engine cannot nest requests"
     )]
     ReentrantCall,
 
-    /// A request's startup failed earlier in this process; see
-    /// [`Engine::is_retired`](super::Engine::is_retired).
+    /// An earlier request failed during startup and retired the engine; start
+    /// a new process (see [`Engine::is_retired`](super::Engine::is_retired)).
     #[error(
         "PHP engine is retired: a request's startup failed in this process, so no further \
          request may run; start a new process"
     )]
     EngineRetired,
 
-    /// Another caller occupies the engine. Successive calls may use different
-    /// threads.
+    /// Another thread is currently using PHP, or an execute call arrived while
+    /// PHP was running a script.
     #[error(
         "PHP call attempted while another caller is inside the engine; non-ZTS PHP \
          permits one engine call at a time"
     )]
     WrongThread,
 
-    /// A `$_SERVER` variable PHP would read cut short: its name holds a NUL
-    /// byte, or it is one of the request fields PHP reads as a C string
-    /// (`REQUEST_METHOD`, `QUERY_STRING`, `CONTENT_TYPE`, `HTTP_COOKIE`) and
-    /// its value does. Any other value may hold a NUL.
+    /// A `$_SERVER` entry contains a NUL byte in its name or in a value PHP
+    /// reads as a C string (`REQUEST_METHOD`, `QUERY_STRING`, `CONTENT_TYPE`,
+    /// or `HTTP_COOKIE`).
     #[error(
         "server variable {name:?} holds a NUL byte where PHP reads a C string"
     )]
     InvalidServerVariable {
-        /// The variable's name.
+        /// Name of the rejected `$_SERVER` key.
         name: String,
     },
 
-    /// An environment variable whose name or value holds a NUL byte, which
-    /// PHP reads as its end: `getenv()` copies the value as a C string.
+    /// An environment variable name or value contains a NUL byte.
     #[error(
         "environment variable {name:?} holds a NUL byte where PHP reads a C string"
     )]
     InvalidEnvironmentVariable {
-        /// The variable's name.
+        /// Name of the rejected environment variable.
         name: String,
     },
 
-    /// A per-request INI override whose key or value holds a NUL byte, which
-    /// PHP's INI handlers read as its end; the request is refused rather than
-    /// run with the setting cut short or missing.
+    /// A per-request INI override key or value contains a NUL byte.
     #[error(
         "INI override {key:?} holds a NUL byte where PHP reads a C string; refusing to run \
          the script without it"
     )]
     InvalidIniOverride {
-        /// The INI key.
+        /// Key of the rejected INI override.
         key: String,
     },
 
-    /// A per-request INI override failed to apply; the request is refused
-    /// rather than run without it.
+    /// PHP rejected a per-request INI override (unknown directive or not
+    /// changeable per request); the script is not run without it.
     #[error(
         "INI override {key:?} could not be applied; refusing to run the script without it"
     )]
     IniOverrideFailed {
-        /// The INI key that failed to apply.
+        /// INI directive name that failed to apply.
         key: String,
     },
 }
@@ -157,12 +164,12 @@ impl From<SapiError> for ExecutionError {
     }
 }
 
-/// Execution surface of [`Engine`](super::Engine).
+/// Reusable handle to the initialized PHP engine exposing the same `execute*`
+/// methods as [`Engine`](super::Engine).
 ///
-/// Same execute methods as the namespace, with identical semantics — obtain
-/// one via [`Engine::executor`](super::Engine::executor) when you want to
-/// start the engine once and execute many times. The private marker keeps
-/// the type `!Send`/`!Sync` and un-constructible outside `executor()`.
+/// Obtain one via [`Engine::executor`](super::Engine::executor) when you want
+/// to start PHP once and run many requests on the current thread. `Executor`
+/// is `!Send` and `!Sync` to keep single-threaded usage explicit.
 pub struct Executor {
     _marker: std::marker::PhantomData<*mut ()>,
 }
@@ -180,7 +187,8 @@ impl Executor {
         })
     }
 
-    /// Buffered execution — see [`Engine::execute`](super::Engine::execute).
+    /// Executes a script and buffers the response. See
+    /// [`Engine::execute`](super::Engine::execute).
     pub fn execute(
         &self,
         ctx: ExecutionContext,
@@ -188,8 +196,8 @@ impl Executor {
         self.execute_with_hooks(ctx, NoOpHooks)
     }
 
-    /// Executes a PHP interpreter command whose source is not a normal script
-    /// request. The same request startup, INI, argv, and shutdown path applies.
+    /// Executes a PHP CLI command (`php -r`, `-l`, `-i`, `-m`, `-v`, etc.) and
+    /// buffers its output. See [`Engine::execute_cli`](super::Engine::execute_cli).
     pub fn execute_cli(
         &self,
         command: CliCommand,
@@ -197,7 +205,8 @@ impl Executor {
         self.run_cli(command, None)
     }
 
-    /// Streams CLI command output to `on_output` as PHP emits it.
+    /// Executes a PHP CLI command and streams output chunks to `on_output`.
+    /// See [`Engine::execute_cli_streaming`](super::Engine::execute_cli_streaming).
     pub fn execute_cli_streaming<F>(
         &self,
         command: CliCommand,
@@ -212,7 +221,9 @@ impl Executor {
         )
     }
 
-    /// Streams CLI command output to `on_output`, which may refuse a chunk.
+    /// Streams PHP CLI command output to `on_output`, allowing the callback to
+    /// stop delivery. See
+    /// [`Engine::execute_cli_streaming_fallible`](super::Engine::execute_cli_streaming_fallible).
     pub fn execute_cli_streaming_fallible<F>(
         &self,
         command: CliCommand,
@@ -359,7 +370,8 @@ impl Executor {
         }
     }
 
-    /// Streaming execution — see [`Engine::execute_streaming`](super::Engine::execute_streaming).
+    /// Executes a script and streams output chunks to `on_output`. See
+    /// [`Engine::execute_streaming`](super::Engine::execute_streaming).
     pub fn execute_streaming<F>(
         &self,
         ctx: ExecutionContext,
@@ -371,7 +383,8 @@ impl Executor {
         self.stream(ctx, Box::new(StreamingResponseSink::new(on_output)))
     }
 
-    /// Streaming execution whose callback may refuse a chunk — see
+    /// Streams script output to `on_output`, allowing the callback to stop
+    /// delivery. See
     /// [`Engine::execute_streaming_fallible`](super::Engine::execute_streaming_fallible).
     pub fn execute_streaming_fallible<F>(
         &self,
@@ -441,7 +454,8 @@ impl Executor {
         }
     }
 
-    /// Sink execution — see [`Engine::execute_with_sink`](super::Engine::execute_with_sink).
+    /// Executes a script and streams status, headers, and body into `sink`.
+    /// See [`Engine::execute_with_sink`](super::Engine::execute_with_sink).
     pub fn execute_with_sink<S>(
         &self,
         ctx: ExecutionContext,
@@ -457,7 +471,8 @@ impl Executor {
         )
     }
 
-    /// Sink execution with options — see [`Engine::execute_with_sink_and_options`](super::Engine::execute_with_sink_and_options).
+    /// Executes a script with a [`ResponseSink`] and [`ExecutionOptions`]. See
+    /// [`Engine::execute_with_sink_and_options`](super::Engine::execute_with_sink_and_options).
     pub fn execute_with_sink_and_options<S>(
         &self,
         mut ctx: ExecutionContext,
@@ -547,7 +562,8 @@ impl Executor {
         }
     }
 
-    /// Hook execution — see [`Engine::execute_with_hooks`](super::Engine::execute_with_hooks).
+    /// Executes a script with [`ExecutionHooks`]. See
+    /// [`Engine::execute_with_hooks`](super::Engine::execute_with_hooks).
     pub fn execute_with_hooks<H: ExecutionHooks + 'static>(
         &self,
         mut ctx: ExecutionContext,

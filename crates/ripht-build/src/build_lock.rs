@@ -1,4 +1,10 @@
-//! Immutable provider and artifact selections for one runtime build.
+//! Lockfile recording the exact inputs resolved for one static PHP build.
+//!
+//! Much like `composer.lock` pins every package resolved from `composer.json`,
+//! [`RuntimeBuildLock`] pins everything resolved from a [`RuntimeRecipe`]: the
+//! recipe hash, the exact `static-php-cli` build tool identity, the full set of
+//! compiled static PHP extensions (including transitive dependencies), and
+//! every source archive or binary package with its SHA-256 digest.
 
 use std::error::Error;
 
@@ -15,30 +21,31 @@ use thiserror::Error;
 use crate::recipe::SchemaJsonObject;
 use crate::{PackageSourcePolicy, RuntimeRecipe, RuntimeRecipeJsonError};
 
-/// Schema version for [`RuntimeBuildLock`].
+/// Schema version written into serialized [`RuntimeBuildLock`] JSON.
 pub const RESOLVED_BUILD_LOCK_SCHEMA_VERSION: u32 = 4;
 
-/// How one provider artifact was resolved.
+/// Whether a resolved build artifact came from source code or a prebuilt binary.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ResolvedArtifactKind {
-    /// Bytes are built from a source archive.
+    /// Compiled from a downloaded source archive or source checkout.
     Source,
-    /// Bytes are consumed from a provider binary package.
+    /// Reused from a prebuilt binary package.
     Binary,
 }
 
-/// Filesystem representation selected by the provider for one artifact.
+/// Whether a resolved artifact on disk is a single file or a directory tree.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ResolvedArtifactRepresentation {
-    /// One immutable regular file.
+    /// One regular file (such as a `.tar.xz` or `.tgz` archive).
     File,
-    /// One immutable directory tree with a deterministic replay archive.
+    /// A directory tree (such as a Git checkout), paired with a deterministic
+    /// tar replay digest.
     Directory,
 }
 
-/// One immutable artifact selection made before provider execution.
+/// One SHA-256-pinned source or binary artifact recorded in a [`RuntimeBuildLock`].
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct ResolvedArtifact {
     name: String,
@@ -79,7 +86,7 @@ impl<'de> Deserialize<'de> for ResolvedArtifact {
 }
 
 impl ResolvedArtifact {
-    /// Creates one digest-pinned regular-file artifact selection.
+    /// Creates a file-backed artifact pinned to a lowercase SHA-256 digest.
     pub fn new(
         name: impl Into<String>,
         kind: ResolvedArtifactKind,
@@ -96,7 +103,8 @@ impl ResolvedArtifact {
         )
     }
 
-    /// Creates one digest-pinned directory artifact with its replay archive identity.
+    /// Creates a directory-backed artifact pinned to both its tree digest and
+    /// its deterministic replay archive digest.
     pub fn new_directory(
         name: impl Into<String>,
         kind: ResolvedArtifactKind,
@@ -134,32 +142,33 @@ impl ResolvedArtifact {
         Ok(artifact)
     }
 
-    /// Returns the canonical provider artifact name.
+    /// Returns the artifact's canonical name (for example `"php-src"` or `"curl"`).
     pub fn name(&self) -> &str {
         &self.name
     }
 
-    /// Returns whether source or binary bytes were selected.
+    /// Returns whether this artifact was built from source or taken from a binary package.
     pub fn kind(&self) -> ResolvedArtifactKind {
         self.kind
     }
 
-    /// Returns whether the provider selected a file or directory tree.
+    /// Returns whether this artifact is stored as a single file or a directory tree.
     pub fn representation(&self) -> ResolvedArtifactRepresentation {
         self.representation
     }
 
-    /// Returns the exact provider-readable location.
+    /// Returns the URL or provider reference the artifact came from.
     pub fn location(&self) -> &str {
         &self.location
     }
 
-    /// Returns the lowercase SHA-256 digest of the file or canonical directory tree.
+    /// Returns the lowercase SHA-256 digest of the file or directory tree.
     pub fn sha256(&self) -> &str {
         &self.sha256
     }
 
-    /// Returns the deterministic replay-archive digest for a directory artifact.
+    /// Returns the deterministic tar archive SHA-256 for a directory artifact,
+    /// or `None` for a single-file artifact.
     pub fn replay_sha256(&self) -> Option<&str> {
         self.replay_sha256.as_deref()
     }
@@ -187,7 +196,11 @@ impl ResolvedArtifact {
     }
 }
 
-/// Exact provider and artifact selections for one canonical recipe.
+/// Resolved lockfile for one [`RuntimeRecipe`] build.
+///
+/// Records the SHA-256 of the recipe, the exact build tool (`ProviderPin`), the
+/// full set of compiled static PHP extensions (`BuiltExtensions`), and every
+/// downloaded source or binary [`ResolvedArtifact`] sorted by name.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct RuntimeBuildLock {
     schema_version: u32,
@@ -244,11 +257,11 @@ impl<'de> Deserialize<'de> for RuntimeBuildLock {
 }
 
 impl RuntimeBuildLock {
-    /// Creates a lock with an empty static extension closure and orders
-    /// resolved artifacts by canonical name.
+    /// Creates a build lock with no static extensions, sorting `artifacts` by name.
     ///
-    /// A recipe that requests any PHP extension needs the provider's closure
-    /// and is locked through [`Self::new_with_resolved_extensions`].
+    /// If `recipe` requests any PHP extensions, use
+    /// [`Self::new_with_resolved_extensions`] so the lock records the compiled
+    /// extension set.
     pub fn new(
         recipe: &RuntimeRecipe,
         provider: ProviderPin,
@@ -257,7 +270,8 @@ impl RuntimeBuildLock {
         Self::new_with_resolved_extensions(recipe, provider, BuiltExtensions::default(), artifacts)
     }
 
-    /// Creates a lock with the provider's exact static extension closure.
+    /// Creates a build lock recording the full set of compiled static PHP
+    /// extensions and sorting `artifacts` by name.
     pub fn new_with_resolved_extensions(
         recipe: &RuntimeRecipe,
         provider: ProviderPin,
@@ -284,7 +298,8 @@ impl RuntimeBuildLock {
         Ok(build_lock)
     }
 
-    /// Validates schema, identities, ordering, and artifact completeness.
+    /// Checks schema version, SHA-256 digests, sorted unique artifacts, and
+    /// that every third-party extension's artifact appears in this lock.
     pub fn validate(&self) -> Result<(), RuntimeBuildLockError> {
         if self.schema_version != RESOLVED_BUILD_LOCK_SCHEMA_VERSION {
             return Err(RuntimeBuildLockError::UnsupportedSchemaVersion {
@@ -324,7 +339,8 @@ impl RuntimeBuildLock {
         Ok(())
     }
 
-    /// Verifies that this lock belongs to the supplied recipe.
+    /// Checks that this lock matches `recipe`'s SHA-256, requested extensions,
+    /// source policy, and source overrides.
     pub fn validate_recipe(
         &self,
         recipe: &RuntimeRecipe,
@@ -343,13 +359,14 @@ impl RuntimeBuildLock {
         Ok(())
     }
 
-    /// Returns the SHA-256 identity of the canonical build-lock JSON.
+    /// Returns the lowercase SHA-256 hash of [`Self::to_json`].
     pub fn sha256(&self) -> Result<String, RuntimeBuildLockJsonError> {
         let json = self.to_json()?;
         Ok(format!("{:x}", sha2::Sha256::digest(json.as_bytes())))
     }
 
-    /// Verifies that a runtime profile was emitted from this resolved lock.
+    /// Checks that a runtime profile (`ripht-runtime.json`) matches this lock
+    /// and `recipe`.
     pub fn validate_runtime_profile(
         &self,
         recipe: &RuntimeRecipe,
@@ -389,13 +406,14 @@ impl RuntimeBuildLock {
         Ok(())
     }
 
-    /// Serializes the validated lock as deterministic pretty JSON.
+    /// Serializes this validated lock to deterministic pretty-printed JSON.
     pub fn to_json(&self) -> Result<String, RuntimeBuildLockJsonError> {
         self.validate()?;
         serde_json::to_string_pretty(self).map_err(RuntimeBuildLockJsonError::Json)
     }
 
-    /// Parses and validates deterministic build-lock JSON.
+    /// Parses build-lock JSON and rejects unknown fields, wrong schema versions,
+    /// or unsorted artifacts.
     pub fn from_json(input: &str) -> Result<Self, RuntimeBuildLockJsonError> {
         let mut envelope =
             SchemaJsonObject::from_json(input).map_err(RuntimeBuildLockJsonError::Json)?;
@@ -459,22 +477,23 @@ impl RuntimeBuildLock {
         Self::from_wire(wire).map_err(RuntimeBuildLockJsonError::Invalid)
     }
 
-    /// Returns the canonical recipe digest.
+    /// Returns the SHA-256 digest of the [`RuntimeRecipe`] this lock was built from.
     pub fn recipe_sha256(&self) -> &str {
         &self.recipe_sha256
     }
 
-    /// Returns the reviewed provider identity.
+    /// Returns the pinned build tool identity used for this build.
     pub fn provider(&self) -> &ProviderPin {
         &self.provider
     }
 
-    /// Returns the provider's exact static extension closure.
+    /// Returns all static PHP extensions compiled into the build, including
+    /// transitive extension dependencies.
     pub fn resolved_extensions(&self) -> &BuiltExtensions {
         &self.resolved_extensions
     }
 
-    /// Returns artifact selections in canonical order.
+    /// Returns the resolved source and binary artifacts in sorted name order.
     pub fn artifacts(&self) -> &[ResolvedArtifact] {
         &self.artifacts
     }
@@ -610,164 +629,164 @@ fn validate_sha256(field: &'static str, value: &str) -> Result<(), RuntimeBuildL
     Ok(())
 }
 
-/// Construction failure for a recipe-bound build lock.
+/// Errors returned when creating a [`RuntimeBuildLock`] for a recipe.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum RuntimeBuildLockCreateError {
-    /// The canonical recipe identity could not be produced.
+    /// The recipe could not be hashed.
     #[error("could not compute runtime recipe identity: {0}")]
     Recipe(#[source] RuntimeRecipeJsonError),
-    /// A resolved artifact violates the build-lock contract.
+    /// The lock data or artifacts failed validation.
     #[error(transparent)]
     Lock(RuntimeBuildLockError),
 }
 
-/// Invalid or noncanonical resolved build-lock data.
+/// Errors returned when validating [`RuntimeBuildLock`] or [`ResolvedArtifact`] data.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum RuntimeBuildLockError {
-    /// A required current-schema field is missing.
+    /// A required field is missing from the lock JSON.
     #[error("missing required runtime build-lock field {field}")]
     MissingField {
-        /// Missing field name.
+        /// Name of the missing field.
         field: &'static str,
     },
-    /// The provider pin is invalid.
+    /// The build-tool pin failed validation.
     #[error(transparent)]
     Provider(#[from] LicenseManifestError),
-    /// The lock schema is unsupported.
+    /// The lock JSON uses an unsupported schema version.
     #[error("unsupported runtime-build-lock schema version {found}; expected {expected}")]
     UnsupportedSchemaVersion {
-        /// Supported schema version.
+        /// Schema version this crate supports.
         expected: u32,
-        /// Version found in the lock.
+        /// Schema version found in the lock.
         found: u32,
     },
-    /// The recipe or artifact digest is not lowercase SHA-256.
+    /// A SHA-256 field is not 64 lowercase hexadecimal characters.
     #[error("{field} must be a lowercase SHA-256 digest")]
     InvalidSha256 {
-        /// Field containing the invalid digest.
+        /// Field containing the rejected digest.
         field: &'static str,
     },
-    /// No artifact selections were recorded.
+    /// The lock recorded no artifacts.
     #[error("runtime build lock has no resolved artifacts")]
     EmptyArtifacts,
-    /// The provider omitted an extension requested by the recipe.
+    /// A PHP extension requested by the recipe is missing from the compiled set.
     #[error("resolved static extensions omit recipe extension {extension:?}")]
     MissingRecipeExtension {
         /// Missing canonical extension name.
         extension: String,
     },
-    /// A resolved extension's sources disagree with the recipe: a requested
-    /// extension keeps its requested sources and every other extension is a
-    /// dependency.
+    /// A resolved extension's recorded sources do not match the recipe (requested
+    /// extensions keep their recipe sources; added dependencies use `Dependency`).
     #[error("resolved extension {extension:?} records sources that disagree with the recipe")]
     ExtensionSourcesMismatch {
-        /// Extension whose sources disagree.
+        /// Extension whose recorded sources disagree with the recipe.
         extension: String,
     },
-    /// A third-party extension names an artifact the lock does not contain.
+    /// A third-party extension references an artifact that is not listed in the lock.
     #[error("resolved extension {extension:?} names an artifact absent from the build lock")]
     ExtensionArtifactNotLocked {
-        /// Extension whose artifact is not locked.
+        /// Extension whose artifact is missing from the lock.
         extension: String,
     },
-    /// An artifact name is not canonical.
+    /// An artifact name contains invalid characters.
     #[error("invalid resolved artifact name {name:?}")]
     InvalidArtifactName {
         /// Rejected artifact name.
         name: String,
     },
-    /// An artifact location is empty, noncanonical, or contains control characters.
+    /// An artifact location is empty, has leading/trailing whitespace, or
+    /// contains control characters.
     #[error(
         "resolved artifact location must be nonempty and contain no surrounding whitespace or control characters"
     )]
     InvalidArtifactLocation,
-    /// A file artifact unexpectedly declares a replay archive digest.
+    /// A single-file artifact unexpectedly included a directory replay digest.
     #[error("file artifact {name:?} must not declare a replay archive digest")]
     UnexpectedReplayDigest {
-        /// Invalid artifact name.
+        /// Name of the file artifact.
         name: String,
     },
-    /// A directory artifact omits its deterministic replay archive digest.
+    /// A directory artifact omitted its deterministic tar replay digest.
     #[error("directory artifact {name:?} must declare a replay archive digest")]
     MissingReplayDigest {
-        /// Invalid artifact name.
+        /// Name of the directory artifact.
         name: String,
     },
-    /// One artifact name appears more than once.
+    /// Two artifacts in the lock share the same name.
     #[error("duplicate resolved artifact {name:?}")]
     DuplicateArtifact {
         /// Duplicated artifact name.
         name: String,
     },
-    /// Serialized artifacts are not in canonical order.
+    /// The artifact list is not sorted by name.
     #[error("resolved artifacts must be sorted by name")]
     ArtifactsNotSorted,
-    /// Source-only resolution selected a binary artifact.
+    /// A `SourceOnly` recipe resolved a prebuilt binary artifact.
     #[error("source-only recipe resolved binary artifact {name:?}")]
     BinaryForbidden {
-        /// Binary artifact selected in violation of policy.
+        /// Name of the binary artifact.
         name: String,
     },
-    /// A recipe source override has no resolved artifact.
+    /// A source override declared in the recipe is missing from the lock.
     #[error("source override {name:?} is absent from the resolved build lock")]
     MissingSourceOverride {
-        /// Missing artifact name.
+        /// Name of the missing override artifact.
         name: String,
     },
-    /// A recipe source override resolved as a binary artifact.
+    /// A recipe source override resolved as a binary instead of source.
     #[error("source override {name:?} did not resolve from source")]
     SourceOverrideKind {
-        /// Mismatched artifact name.
+        /// Name of the mismatched artifact.
         name: String,
     },
-    /// A recipe source override resolved as a directory instead of its supplied archive.
+    /// A recipe source override resolved as a directory instead of a regular archive file.
     #[error("source override {name:?} did not resolve as a regular file")]
     SourceOverrideRepresentation {
-        /// Mismatched artifact name.
+        /// Name of the mismatched artifact.
         name: String,
     },
-    /// A recipe source override resolved from another location.
+    /// A recipe source override resolved from a different URL or path than requested.
     #[error("source override {name:?} resolved from another location")]
     SourceOverrideLocation {
-        /// Mismatched artifact name.
+        /// Name of the mismatched artifact.
         name: String,
     },
-    /// A recipe source override resolved to other bytes.
+    /// A recipe source override resolved to a different SHA-256 digest than requested.
     #[error("source override {name:?} resolved to another digest")]
     SourceOverrideDigest {
-        /// Mismatched artifact name.
+        /// Name of the mismatched artifact.
         name: String,
     },
 }
 
-/// Serialization or validation failure for build-lock JSON.
+/// Errors returned when encoding or decoding [`RuntimeBuildLock`] JSON.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum RuntimeBuildLockJsonError {
-    /// JSON could not be encoded or decoded.
+    /// The input could not be parsed or serialized as JSON.
     #[error("invalid runtime-build-lock JSON: {0}")]
     Json(#[source] serde_json::Error),
-    /// Decoded JSON violates the build-lock contract.
+    /// The JSON decoded, but its values failed build-lock validation.
     #[error(transparent)]
     Invalid(#[from] RuntimeBuildLockError),
 }
 
-/// Failure to bind a resolved lock to the recipe supplied for execution.
+/// Errors returned when checking a [`RuntimeBuildLock`] against a [`RuntimeRecipe`].
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum RuntimeBuildLockRecipeError {
-    /// The canonical recipe identity could not be produced.
+    /// The recipe could not be hashed.
     Recipe(RuntimeRecipeJsonError),
-    /// The lock belongs to another recipe.
+    /// The lock's `recipe_sha256` does not match the supplied recipe.
     DigestMismatch {
-        /// Recipe digest recorded by the lock.
+        /// Recipe digest recorded in the lock.
         expected: String,
         /// Digest computed from the supplied recipe.
         found: String,
     },
-    /// The resolved artifacts violate the recipe's source policy or overrides.
+    /// The lock's extensions, source policy, or source overrides disagree with the recipe.
     Resolution(RuntimeBuildLockError),
 }
 
@@ -797,40 +816,41 @@ impl Error for RuntimeBuildLockRecipeError {
     }
 }
 
-/// Failure to bind emitted runtime metadata to its recipe and resolved lock.
+/// Errors returned when checking a `RuntimeProfileMetadata` against a
+/// [`RuntimeRecipe`] and [`RuntimeBuildLock`].
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum RuntimeBuildLockProfileError {
-    /// The lock does not belong to the supplied recipe.
+    /// The lock does not match the supplied recipe.
     #[error("runtime build lock does not match its recipe: {0}")]
     Recipe(#[source] RuntimeBuildLockRecipeError),
-    /// The canonical lock identity could not be produced.
+    /// The build lock could not be hashed.
     #[error("could not compute runtime build-lock identity: {0}")]
     Lock(#[source] RuntimeBuildLockJsonError),
-    /// The profile records another build-lock digest.
+    /// The runtime profile records a different `build_lock_sha256`.
     #[error("runtime profile records build lock {found}; expected {expected}")]
     DigestMismatch {
         /// Digest of this build lock.
         expected: String,
-        /// Digest recorded by the profile.
+        /// Digest recorded in the runtime profile.
         found: String,
     },
-    /// The emitted runtime target differs from the recipe target.
+    /// The runtime profile's target triple differs from the recipe.
     #[error("runtime profile target does not match the runtime recipe")]
     TargetMismatch,
-    /// The emitted provider name or version differs from the provider pin.
+    /// The runtime profile's build tool name or version differs from the lock.
     #[error("runtime profile provider does not match the resolved provider pin")]
     ProviderMismatch,
-    /// The emitted PHP version differs from the recipe.
+    /// The runtime profile's PHP version differs from the recipe.
     #[error("runtime profile PHP version does not match the runtime recipe")]
     PhpVersionMismatch,
-    /// The emitted thread model differs from the recipe.
+    /// The runtime profile's thread model differs from the recipe.
     #[error("runtime profile thread model does not match the runtime recipe")]
     ThreadModelMismatch,
-    /// The emitted extension set differs from the provider's resolved closure.
+    /// The runtime profile's extension list differs from the build lock.
     #[error("runtime profile extensions do not match the resolved build lock")]
     ExtensionsMismatch,
-    /// The emitted SAPI was not requested by the recipe.
+    /// The runtime profile's SAPI was not requested by the recipe.
     #[error("runtime profile SAPI does not match the runtime recipe")]
     SapiMismatch,
 }

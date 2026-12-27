@@ -1,8 +1,37 @@
+//! Rules controlling which project files are indexed and which structural facts are extracted.
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Component, Path};
 
-/// Caller-defined rules for finding PHP source beneath a project root.
+/// Controls which PHP files and directories are visited during project indexing.
+///
+/// Project traversal uses these explicit rules instead of reading `.gitignore`, so indexing
+/// behaves consistently whether or not a directory is a Git repository.
+///
+/// [`ProjectSourcePolicy::common()`] (also [`Default`]) indexes `.php` files, skips dot-prefixed
+/// hidden entries, and skips common dependency, build, cache, and editor directories (`vendor`,
+/// `.git`, `node_modules`, `target`, `dist`, `build`, `var`, `storage`, `cache`, `tmp`,
+/// `coverage`, `.idea`, `.vscode`, and similar).
+///
+/// # Example
+///
+/// ```rust
+/// use std::path::Path;
+/// use ripht_php_ast::ProjectSourcePolicy;
+///
+/// let policy = ProjectSourcePolicy::common()
+///     .including_extension("phtml")
+///     .ignoring("fixtures");
+///
+/// assert!(policy.includes_source_file(Path::new("src/App.php"), false));
+/// assert!(policy.includes_source_file(Path::new("views/home.phtml"), false));
+/// assert!(!policy.includes_source_file(Path::new("tests/fixtures/Sample.php"), false));
+///
+/// // By default, `vendor/` follows the `include_vendor` flag passed to `index()`.
+/// assert!(!policy.includes_source_file(Path::new("vendor/pkg/Lib.php"), false));
+/// assert!(policy.includes_source_file(Path::new("vendor/pkg/Lib.php"), true));
+/// ```
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProjectSourcePolicy {
     extensions: BTreeSet<OsString>,
@@ -12,7 +41,10 @@ pub struct ProjectSourcePolicy {
 }
 
 impl ProjectSourcePolicy {
-    /// Starts with no recognized source extensions or ignored components.
+    /// Creates an empty policy with no file extensions and no ignored directory names.
+    ///
+    /// Add at least one extension with [`including_extension`](Self::including_extension) before
+    /// indexing, otherwise no source files will match.
     pub fn empty() -> Self {
         Self {
             extensions: BTreeSet::new(),
@@ -22,7 +54,15 @@ impl ProjectSourcePolicy {
         }
     }
 
-    /// Starts with the common generated, dependency, cache, and editor directories.
+    /// Creates the default policy for typical PHP projects.
+    ///
+    /// Includes `.php` files, skips hidden (dot-prefixed) files and directories, and skips
+    /// common non-source directories such as `.git`, `vendor`, `node_modules`, `target`, `dist`,
+    /// `build`, `var`, `storage`, `cache`, `tmp`, `coverage`, `.phpunit.cache`, `.phpstan.cache`,
+    /// `.idea`, and `.vscode`.
+    ///
+    /// Unless overridden with [`ignoring`](Self::ignoring) or [`including`](Self::including),
+    /// `vendor` is controlled by the `include_vendor` argument passed to indexing calls.
     pub fn common() -> Self {
         Self {
             extensions: [OsString::from("php")].into_iter().collect(),
@@ -32,26 +72,33 @@ impl ProjectSourcePolicy {
         }
     }
 
-    /// Includes files whose final extension exactly matches `extension`.
+    /// Adds a file extension (without a leading dot, such as `"php"` or `"phtml"`) to the set of
+    /// indexed PHP source files.
     pub fn including_extension(mut self, extension: impl Into<OsString>) -> Self {
         self.extensions.insert(extension.into());
         self
     }
 
-    /// Removes an extension from the recognized source set.
+    /// Removes a file extension from the set of indexed PHP source files.
     pub fn excluding_extension(mut self, extension: impl AsRef<OsStr>) -> Self {
         self.extensions.remove(extension.as_ref());
         self
     }
 
-    /// Includes hidden entries unless their names are explicitly ignored.
+    /// Allows traversal into dot-prefixed hidden files and directories unless their name is
+    /// explicitly listed in the ignored set (for example, `.git` remains ignored under
+    /// [`common`](Self::common) unless you also call `.including(".git")`).
     pub fn including_hidden_entries(mut self) -> Self {
         self.include_hidden = true;
         self
     }
 
-    /// Excludes a file or directory name wherever it appears below the root.
-    /// For `vendor`, this overrides the query's `include_vendor` flag.
+    /// Skips any file or directory whose path component exactly equals `component`, at any depth
+    /// below the project root.
+    ///
+    /// Passing `"vendor"` forces `vendor/` to be skipped even when a query passes
+    /// `include_vendor = true`. If both `ignoring("vendor")` and `including("vendor")` are
+    /// called, the last call wins.
     pub fn ignoring(mut self, component: impl Into<OsString>) -> Self {
         let component = component.into();
         if component == OsStr::new("vendor") {
@@ -61,9 +108,12 @@ impl ProjectSourcePolicy {
         self
     }
 
-    /// Removes a name from the ignored-component set.
-    /// For `vendor`, this overrides the query's `include_vendor` flag.
-    /// The last explicit `including` or `ignoring` call takes precedence.
+    /// Removes `component` from the ignored-component set so files or directories with that name
+    /// can be traversed.
+    ///
+    /// Passing `"vendor"` forces `vendor/` to be included even when a query passes
+    /// `include_vendor = false`. If both `ignoring("vendor")` and `including("vendor")` are
+    /// called, the last call wins.
     pub fn including(mut self, component: impl AsRef<OsStr>) -> Self {
         if component.as_ref() == OsStr::new("vendor") {
             self.vendor_override = Some(true);
@@ -72,12 +122,17 @@ impl ProjectSourcePolicy {
         self
     }
 
-    /// Returns whether a relative directory may be traversed.
+    /// Returns `true` if `relative` is a safe relative directory path that this policy allows
+    /// indexing to enter.
+    ///
+    /// Returns `false` if any component is ignored, hidden (when hidden entries are excluded), or
+    /// non-relative (`..` or a root prefix).
     pub fn includes_directory(&self, relative: &Path, include_vendor: bool) -> bool {
         self.includes_path(relative, include_vendor)
     }
 
-    /// Returns whether a relative path names an included source file.
+    /// Returns `true` if `relative` has a recognized source extension and every path component is
+    /// permitted by this policy.
     pub fn includes_source_file(&self, relative: &Path, include_vendor: bool) -> bool {
         relative
             .extension()
@@ -134,7 +189,51 @@ impl Default for ProjectSourcePolicy {
     }
 }
 
-/// Caller-defined PHP framework conventions used to derive structural source facts.
+/// Caller-defined conventions for extracting extra [`SourceFactRecord`](crate::SourceFactRecord)
+/// entries from PHP attributes, methods, and dispatch tables.
+///
+/// By default (`SourceFactPolicy::default()`), every PHP `#[Attribute]` on classes, interfaces,
+/// traits, enums, functions, methods, properties, and parameters is recorded with
+/// `kind == "attribute"`. Configure a `SourceFactPolicy` on
+/// [`SourceEngineBuilder::fact_policy`](crate::SourceEngineBuilder::fact_policy) when your tool
+/// also wants Ripht to classify specific attributes or entrypoint signatures during parsing.
+///
+/// # Example
+///
+/// ```rust
+/// use ripht_php_ast::{SourceEngine, SourceFactPolicy};
+///
+/// let policy = SourceFactPolicy::default()
+///     .injection_attribute("Inject")
+///     .executable_method("handleRequest");
+///
+/// let engine = SourceEngine::builder().fact_policy(policy).build()?;
+/// let parsed = engine.parse(
+///     br#"<?php
+/// namespace App;
+///
+/// final class OrdersHandler {
+///     #[Inject]
+///     private OrderRepo $orders;
+///
+///     public function handleRequest(int $orderId): array {
+///         return [];
+///     }
+/// }
+/// "#,
+///     Some("src/OrdersHandler.php"),
+/// );
+///
+/// assert!(parsed.source_facts.iter().any(|f| {
+///     f.kind == "inject_property" && f.property.as_deref() == Some("$orders")
+/// }));
+/// assert!(parsed.source_facts.iter().any(|f| {
+///     f.kind == "executable_signature"
+///         && f.name == "handleRequest"
+///         && f.return_type.as_deref() == Some("array")
+/// }));
+/// # Ok::<(), ripht_php_ast::SourceError>(())
+/// ```
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct SourceFactPolicy {
     injection_attributes: BTreeSet<String>,
@@ -147,25 +246,43 @@ pub struct SourceFactPolicy {
 }
 
 impl SourceFactPolicy {
-    /// Classifies an attribute as property injection metadata.
+    /// Marks a PHP attribute name (full or short name) as property dependency injection.
+    ///
+    /// Properties carrying a matching attribute emit an additional
+    /// [`SourceFactRecord`](crate::SourceFactRecord) with `kind == "inject_property"`, including
+    /// the property type hint, visibility, `static`/`readonly` modifiers, and shape (`"plain"` or
+    /// `"hooked"`).
     pub fn injection_attribute(mut self, name: impl Into<String>) -> Self {
         self.injection_attributes.insert(name.into());
         self
     }
 
-    /// Classifies an attribute as parameter validation metadata.
+    /// Marks a PHP attribute name (full or short name) as parameter validation metadata.
+    ///
+    /// Function and method parameters carrying a matching attribute emit an additional
+    /// [`SourceFactRecord`](crate::SourceFactRecord) with `kind == "validate_parameter"` and the
+    /// parameter name and type hint.
     pub fn validation_attribute(mut self, name: impl Into<String>) -> Self {
         self.validation_attributes.insert(name.into());
         self
     }
 
-    /// Classifies a method name as an executable entrypoint signature.
+    /// Marks a method name (such as `"execute"` or `"handleRequest"`) as an executable
+    /// entrypoint.
+    ///
+    /// Matching methods emit a [`SourceFactRecord`](crate::SourceFactRecord) with
+    /// `kind == "executable_signature"` containing the method's parameter list and return type.
     pub fn executable_method(mut self, name: impl Into<String>) -> Self {
         self.executable_methods.insert(name.into());
         self
     }
 
-    /// Classifies an interface as dispatchable and optionally names its dispatch table property.
+    /// Marks an interface (full or short name) as a dispatchable contract whose implementing
+    /// classes expose callable verb methods through a dispatch table property.
+    ///
+    /// Pass `table_property` (without a leading `$`) to name the property holding the dispatch
+    /// table on implementing classes. Interfaces extending this interface also contribute their
+    /// declared property names as dispatch table properties.
     pub fn dispatchable_interface(
         mut self,
         name: impl Into<String>,
@@ -176,7 +293,13 @@ impl SourceFactPolicy {
         self
     }
 
-    /// Enables dispatch-table factory calls for classes ending in `class_suffix`.
+    /// Recognizes static factory calls like `DispatchTable::from([...])` when inspecting dispatch
+    /// table properties on classes implementing a
+    /// [`dispatchable_interface`](Self::dispatchable_interface).
+    ///
+    /// Matches any static call whose short class name ends with `class_suffix` and whose method
+    /// name equals `method`. First-class callable entries (`$this->method(...)`) found in the
+    /// factory's array arguments emit `kind == "dispatchable_verb_signature"` facts.
     pub fn table_factory(
         mut self,
         class_suffix: impl Into<String>,
@@ -187,7 +310,9 @@ impl SourceFactPolicy {
         self
     }
 
-    /// Enables dispatch-table assignments performed inside the named method.
+    /// Inspects `$this->tableProperty = ...` assignments inside `method` (for example,
+    /// `"__construct"`) in addition to PHP 8.4 property hooks when discovering dispatchable verb
+    /// methods.
     pub fn table_assignment_method(mut self, method: impl Into<String>) -> Self {
         self.table_assignment_method = Some(method.into());
         self

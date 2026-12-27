@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.4.0-beta.10] - 2026-12-26
+
+### Added
+- On Windows, `ConsoleClosing` reports that the console a host shares with its
+  workers is closing, while the host still has time to drain.
+
+### Fixed
+- On Windows, each worker roll starts its workers with a new `RIPHT_WORKER_ROLL`
+  value, so a server can give every roll its own OPcache.
+
 ## [0.4.0-beta.9] - 2026-12-26
 
 ### Added

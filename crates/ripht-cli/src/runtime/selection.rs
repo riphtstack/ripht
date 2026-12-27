@@ -1,3 +1,16 @@
+//! `ripht use` and `ripht remove` on macOS and Linux.
+//!
+//! - **`ripht use`** with no arguments reports the currently active PHP build
+//!   and where it came from (`RIPHT_PHP_BUILD`, project `ripht.toml`, global
+//!   default, or built-in).
+//! - **`ripht use <PHP>`** installs the requested release if missing (or
+//!   replaces a build staged by an older Ripht), probes its worker with
+//!   `run -n -r 'echo PHP_VERSION;'`, and pins `[php] build` in the project's
+//!   `ripht.toml` (also wiring `.cargo/config.toml` when inside a Cargo
+//!   workspace)—or updates the global default when `--global` is set.
+//! - **`ripht remove <NAME>`** refuses to remove a build pinned by the current
+//!   project or set as the global default.
+
 use std::error::Error;
 use std::fs::File;
 use std::io::{self, Read};

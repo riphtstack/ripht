@@ -1,4 +1,14 @@
-//! Bounded, nonblocking delivery of immutable host facts.
+//! Live event stream published by a running host.
+//!
+//! Subscribe through [`ServerControl::subscribe_facts`](crate::ServerControl::subscribe_facts)
+//! or [`HostRuntime::subscribe_facts`](crate::HostRuntime::subscribe_facts) to
+//! receive [`HostFact`] values as requests finish, PHP call trees arrive,
+//! workers change state or exit, and shutdown progresses.
+//!
+//! Publishing never blocks request handling. Each subscriber gets a bounded
+//! forward-only buffer (capacity [`HOST_FACT_CAPACITY`]): a subscriber that
+//! falls behind receives [`FactReceiveError::Lagged`] with the exact number of
+//! missed facts and can continue reading newer ones.
 
 use std::fmt;
 use std::num::{NonZeroU64, NonZeroUsize};
@@ -10,23 +20,22 @@ use crate::{
     RequestCompletion, RequestTrace, ShutdownPhase, WorkerExit, WorkerIdentity, WorkerStatus,
 };
 
-/// Number of facts retained by a host runtime for each forward-only subscription.
+/// Number of facts buffered for each subscriber on a host runtime (`256`).
 pub const HOST_FACT_CAPACITY: usize = 256;
 
 /// Largest exact power-of-two capacity accepted by [`fact_channel`].
 pub const MAX_FACT_CAPACITY: usize = 1_usize << (usize::BITS - 2);
 
-/// Invalid bounded fact-channel configuration.
+/// Error returned when [`fact_channel`] receives an unsupported buffer capacity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum FactChannelError {
-    /// Tokio rounds non-power-of-two capacities, so the requested bound would
-    /// not be the effective bound.
+    /// The requested capacity is not a power of two (Tokio would silently round it up).
     CapacityNotPowerOfTwo {
         /// Requested nonzero capacity.
         requested: NonZeroUsize,
     },
-    /// The requested capacity exceeds Tokio's panic-free supported range.
+    /// The requested capacity exceeds [`MAX_FACT_CAPACITY`].
     CapacityTooLarge {
         /// Requested nonzero capacity.
         requested: NonZeroUsize,
@@ -52,53 +61,99 @@ impl fmt::Display for FactChannelError {
 
 impl std::error::Error for FactChannelError {}
 
-/// One immutable observation published by a PHP host.
+/// One event published on the host's live observation stream.
+///
+/// Subscribe with [`ServerControl::subscribe_facts`](crate::ServerControl::subscribe_facts)
+/// to power structured access logs, metrics, or trace exporters without adding
+/// PHP extensions like Xdebug. When a request records a PHP function trace,
+/// [`HostFact::RequestTrace`] is published immediately before its matching
+/// [`HostFact::RequestCompleted`] with the same [`RequestId`](crate::RequestId).
+///
+/// # Examples
+///
+/// ```rust,no_run
+/// use ripht_host::{FactReceiveError, HostFact, ServerControl};
+///
+/// async fn log_events(control: ServerControl) {
+///     let mut facts = control.subscribe_facts();
+///     loop {
+///         match facts.receive().await {
+///             Ok(HostFact::RequestCompleted(req)) => {
+///                 println!(
+///                     "{} {} {} {} us",
+///                     req.method,
+///                     req.path,
+///                     req.status_code,
+///                     req.duration_ns / 1_000,
+///                 );
+///             }
+///             Ok(HostFact::RequestTrace(traced)) => {
+///                 let calls: Vec<&str> = traced
+///                     .trace
+///                     .nodes
+///                     .iter()
+///                     .map(|node| traced.trace.name_of(node))
+///                     .collect();
+///                 println!("  calls: {}", calls.join(", "));
+///             }
+///             Ok(_) => {}
+///             Err(FactReceiveError::Lagged { dropped }) => {
+///                 eprintln!("missed {dropped} host facts");
+///             }
+///             Err(FactReceiveError::Closed | FactReceiveError::Empty) | Err(_) => break,
+///         }
+///     }
+/// }
+/// ```
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[non_exhaustive]
 #[serde(tag = "kind", content = "fact", rename_all = "snake_case")]
 pub enum HostFact {
-    /// A request-correlated PHP call tree.
+    /// PHP function call tree recorded for one request. Emitted immediately
+    /// before the matching [`Self::RequestCompleted`].
     RequestTrace(RequestTrace),
-    /// Terminal request facts after response delivery and cleanup.
+    /// Final access-log summary for one HTTP request after response delivery
+    /// and worker cleanup complete.
     RequestCompleted(RequestCompletion),
-    /// The newest state of one fixed worker slot.
+    /// Updated status for one worker slot (for example `Starting` -> `Idle` -> `Leased`).
     WorkerChanged(WorkerStatus),
-    /// One exact worker process exit.
+    /// One worker process exited (cleanly, crashed, recycled, or retired).
     WorkerExited {
-        /// Exact worker identity observed before the process exited.
+        /// Slot, generation, and OS PID of the exited worker.
         identity: WorkerIdentity,
-        /// Host classification of the exit.
+        /// Why the worker exited.
         exit: WorkerExit,
     },
-    /// A changed host shutdown phase.
+    /// Host shutdown moved to a new [`ShutdownPhase`].
     ShutdownChanged(ShutdownPhase),
 }
 
-/// Result of one nonblocking publication.
+/// Outcome of calling [`FactPublisher::publish`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum FactPublishOutcome {
-    /// Every current subscriber can observe the fact unless it later falls behind.
+    /// At least one subscriber was attached when the fact was published.
     Delivered {
-        /// Number of subscribers present when the fact was published.
+        /// Number of subscribers that received the fact.
         receivers: NonZeroUsize,
     },
-    /// No subscriber was present, so the fact was discarded.
+    /// No subscribers were attached, so the fact was discarded immediately.
     NoSubscribers,
 }
 
-/// Reason a fact could not be returned.
+/// Reason a [`FactSubscriber`] could not return the next [`HostFact`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum FactReceiveError {
-    /// The subscriber fell behind and older facts were overwritten.
+    /// This subscriber fell behind and older unread facts were overwritten.
+    /// Keep calling [`FactSubscriber::receive`] to read newer facts.
     Lagged {
-        /// Exact number of facts overwritten for this subscriber.
+        /// Exact number of facts dropped for this subscriber.
         dropped: NonZeroU64,
     },
-    /// No retained fact is ready for a nonblocking receive.
+    /// No fact is currently buffered (returned only by [`FactSubscriber::try_receive`]).
     Empty,
-    /// Every publisher was dropped after retained facts were drained.
+    /// The host stopped and every [`FactPublisher`] was dropped after draining buffered facts.
     Closed,
 }
 
@@ -116,14 +171,14 @@ impl fmt::Display for FactReceiveError {
 
 impl std::error::Error for FactReceiveError {}
 
-/// Cloneable nonblocking publisher for an advanced host composition.
+/// Cloneable, non-blocking publisher for [`HostFact`] streams.
 #[derive(Clone, Debug)]
 pub struct FactPublisher {
     sender: broadcast::Sender<HostFact>,
 }
 
 impl FactPublisher {
-    /// Publishes one immutable fact without waiting for a subscriber.
+    /// Publishes one [`HostFact`] to all current subscribers without blocking.
     #[must_use]
     pub fn publish(&self, fact: HostFact) -> FactPublishOutcome {
         match self.sender.send(fact) {
@@ -135,7 +190,7 @@ impl FactPublisher {
         }
     }
 
-    /// Creates a forward-only subscription at the publisher's current position.
+    /// Creates a new [`FactSubscriber`] that receives facts published after this call.
     #[must_use]
     pub fn subscribe(&self) -> FactSubscriber {
         FactSubscriber {
@@ -144,43 +199,51 @@ impl FactPublisher {
     }
 }
 
-/// One forward-only bounded subscription to host facts.
+/// Forward-only subscription to a host's [`HostFact`] stream.
+///
+/// Created via [`ServerControl::subscribe_facts`](crate::ServerControl::subscribe_facts),
+/// [`RunningServer::take_startup_facts`](crate::RunningServer::take_startup_facts),
+/// or [`fact_channel`].
 #[derive(Debug)]
 pub struct FactSubscriber {
     receiver: broadcast::Receiver<HostFact>,
 }
 
 impl FactSubscriber {
-    /// Waits asynchronously for the next retained fact.
+    /// Waits asynchronously for the next [`HostFact`].
     ///
     /// # Errors
     ///
-    /// Returns Lagged after facts are overwritten and Closed after every
-    /// publisher is dropped and retained facts are drained.
+    /// - [`FactReceiveError::Lagged`] — older facts were overwritten because
+    ///   this subscriber fell behind; call `receive` again to keep reading.
+    /// - [`FactReceiveError::Closed`] — all publishers were dropped and all
+    ///   buffered facts have been drained.
     pub async fn receive(&mut self) -> Result<HostFact, FactReceiveError> {
         self.receiver.recv().await.map_err(map_receive_error)
     }
 
-    /// Waits synchronously for the next retained fact.
+    /// Waits synchronously for the next [`HostFact`] on a non-async thread.
     ///
-    /// This method panics when called from an asynchronous execution context.
-    /// Use receive from Tokio tasks.
+    /// Panics if called from inside a Tokio async runtime; use [`Self::receive`]
+    /// from async tasks instead.
     ///
     /// # Errors
     ///
-    /// Returns Lagged after facts are overwritten and Closed after every
-    /// publisher is dropped and retained facts are drained.
+    /// - [`FactReceiveError::Lagged`] — older facts were overwritten.
+    /// - [`FactReceiveError::Closed`] — all publishers were dropped and all
+    ///   buffered facts have been drained.
     pub fn blocking_receive(&mut self) -> Result<HostFact, FactReceiveError> {
         self.receiver.blocking_recv().map_err(map_receive_error)
     }
 
-    /// Attempts to receive one retained fact without waiting.
+    /// Returns the next buffered [`HostFact`] without waiting.
     ///
     /// # Errors
     ///
-    /// Returns Empty when no fact is ready, Lagged after facts are
-    /// overwritten, and Closed after every publisher is dropped and retained
-    /// facts are drained.
+    /// - [`FactReceiveError::Empty`] — no fact is currently queued.
+    /// - [`FactReceiveError::Lagged`] — older facts were overwritten.
+    /// - [`FactReceiveError::Closed`] — all publishers were dropped and all
+    ///   buffered facts have been drained.
     pub fn try_receive(&mut self) -> Result<HostFact, FactReceiveError> {
         self.receiver.try_recv().map_err(|error| match error {
             broadcast::error::TryRecvError::Empty => FactReceiveError::Empty,
@@ -193,16 +256,31 @@ impl FactSubscriber {
     }
 }
 
-/// Creates a bounded fact publisher and its first subscription.
+/// Creates a bounded [`HostFact`] broadcast channel with an exact power-of-two capacity.
 ///
-/// The channel retains each fact once and never coalesces. A slow subscriber
-/// observes exact loss through FactReceiveError::Lagged.
+/// Facts are never coalesced; a slow subscriber sees the exact count of dropped
+/// facts via [`FactReceiveError::Lagged`].
+///
+/// # Examples
+///
+/// ```
+/// use std::num::NonZeroUsize;
+/// use ripht_host::{HostFact, ShutdownPhase, fact_channel};
+///
+/// let (publisher, mut subscriber) = fact_channel(NonZeroUsize::new(16).expect("nonzero"))?;
+/// let _ = publisher.publish(HostFact::ShutdownChanged(ShutdownPhase::Draining));
+///
+/// assert_eq!(
+///     subscriber.try_receive()?,
+///     HostFact::ShutdownChanged(ShutdownPhase::Draining),
+/// );
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 ///
 /// # Errors
 ///
-/// Returns [`FactChannelError::CapacityNotPowerOfTwo`] instead of allowing
-/// Tokio to round the effective bound, or [`FactChannelError::CapacityTooLarge`]
-/// instead of allowing Tokio to panic.
+/// - [`FactChannelError::CapacityNotPowerOfTwo`] — `capacity` is not a power of two.
+/// - [`FactChannelError::CapacityTooLarge`] — `capacity` exceeds [`MAX_FACT_CAPACITY`].
 pub fn fact_channel(
     capacity: NonZeroUsize,
 ) -> Result<(FactPublisher, FactSubscriber), FactChannelError> {

@@ -1,36 +1,24 @@
-//! The Windows standard streams as reactor handles: a relay thread per stream
-//! bridges one end of a loopback pair to the process's real stdin, stdout, or
-//! stderr, and PHP holds the other end.
+//! Windows standard-stream relays bridging `stdin`, `stdout`, and `stderr` to
+//! IOCP-pollable loopback TCP sockets for `ripht_std_stream`.
 //!
 //! ```text
-//! PHP end ══ loopback TCP ══ relay end ── relay thread ── GetStdHandle(which)
+//! PHP handle <== loopback TCP ==> relay socket <-- relay thread --> GetStdHandle(which)
 //! ```
 //!
-//! A standard handle on Windows is a console, a pipe, or a file, and none of them
-//! can join the reactor's IOCP poller, so the handle PHP polls is a socket and a
-//! thread does the blocking half.
+//! Windows console, pipe, and file handles cannot register with the reactor's
+//! socket poller directly, so each adopted stream runs through a dedicated
+//! relay thread:
 //!
-//! - **stdout, stderr.** One writer thread per stream owns a FIFO of relay ends
-//!   and drains each to EOF before taking the next, so bytes keep their order
-//!   across re-adoptions. A console takes `WriteConsoleW` (UTF-8 converted to
-//!   UTF-16, an incomplete sequence carried to the next chunk, invalid bytes as
-//!   U+FFFD); a pipe or a file takes `WriteFile`, bytes unchanged. The console
-//!   output code page is never changed.
-//! - **Backpressure.** Every pair buffer is [`CHUNK`] bytes, the relay reads
-//!   [`CHUNK`] at a time, and one `send` on a standard-stream handle writes at most
-//!   [`CHUNK`] ([`capped`]). Windows accepts a whole 256 KiB send into a 16 KiB
-//!   send buffer, so the cap is what makes a large write fill up and park.
-//! - **stdin.** One reader thread, started by the first adoption and never
-//!   joined, reads with `ReadConsoleW` (UTF-16 converted to UTF-8) or `ReadFile`
-//!   and writes into the relay end currently attached, holding a chunk while none
-//!   is. At EOF, or at a console line starting with Ctrl+Z, it half-closes that
-//!   end and latches EOF, so every later adoption reads EOF at once.
-//! - **Ordering.** Each output stream counts the bytes its PHP ends accepted and
-//!   the bytes its relay delivered; [`std_barrier`] waits for the two to meet, so
-//!   a direct write to the same stream lands after them.
-//! - **Reset.** [`std_reset`] runs after the reactor closed every PHP end: it
-//!   detaches stdin and waits a bounded time for each output relay to drain its
-//!   ends and exit.
+//! - **stdout / stderr:** A writer thread drains queued relay sockets in FIFO
+//!   order using `WriteConsoleW` (streaming UTF-8 to UTF-16) for consoles or
+//!   `WriteFile` for pipes/files, with per-write capping at [`CHUNK`] (16 KiB)
+//!   to preserve backpressure.
+//! - **stdin:** A reader thread reads via `ReadConsoleW` or `ReadFile` and
+//!   forwards chunks to the currently attached relay socket, latching EOF (and
+//!   Ctrl+Z on console input).
+//! - **Ordering & reset:** [`std_barrier`] waits for accepted output bytes to
+//!   reach the OS handle; [`std_reset`] detaches stdin and waits up to 2 s for
+//!   output relays to drain after PHP ends close.
 
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};

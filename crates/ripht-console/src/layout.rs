@@ -1,20 +1,25 @@
-//! The layout container: children side by side or stacked, each drawn inside the box taffy's flexbox
-//! solver gives it.
+//! Flexbox row and column layout renderer powered by `taffy`.
+//!
+//! Each [`Element::Layout`](crate::element::Element::Layout) places its
+//! children side by side (`Direction::Row`) or stacked (`Direction::Column`),
+//! allocating display columns and lines according to each child's
+//! [`Size`](crate::element::Size):
 //!
 //! ```text
 //! render(direction, gap, children, viewport)
-//! -> taffy: one flex container, one leaf per child      grow -> flex share, fixed -> exact size,
-//!                                                       fit -> content size
-//!    leaf measure: draw the child at the offered width, count its lines
-//! -> each child drawn at its box                        lists window, text folds, the rest is cut
-//! -> a row joins the boxes line by line                 each line cut or padded to its box's width
-//!    a column stacks them
+//! -> taffy: one flex container, one leaf per child      Grow  -> proportional share
+//!                                                       Fixed -> exact columns/lines
+//!                                                       Fit   -> measured content size
+//!    leaf measure: render the child at the offered width and count its lines
+//! -> draw each child into its solved box                lists window, text folds, overflow clips
+//! -> Row joins boxes line by line with `gap` spaces     each slice clipped or padded to box width
+//!    Column stacks boxes with `gap` blank lines
 //! ```
 //!
-//! Every child is a leaf, a nested layout included: it is measured by drawing it, so taffy never
-//! needs the tree below it. Each drawing is kept ([`Measured`]) from counting the layout's lines
-//! through solving it, however often taffy asks, and the child's box shows it, cut when the box is
-//! shorter.
+//! Every child — including a nested layout — is measured as a single leaf by
+//! rendering it and caching the rendered output in [`Measured`]. That avoids
+//! re-rendering the same child across multiple `taffy` measurement passes and
+//! lets the final paint reuse any drawing that already fits its box.
 
 use std::collections::HashMap;
 

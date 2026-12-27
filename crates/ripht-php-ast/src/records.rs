@@ -1,24 +1,27 @@
-//! Serializable records used by the typed API and compatibility JSON protocol.
+//! Structured records, spans, diagnostics, and payloads returned from PHP parsing and indexing.
 
 use std::num::NonZeroU64;
 
 use serde::Serialize;
 use thiserror::Error;
 
-/// Current version of the public source-intelligence projection schema.
+/// Current version of the JSON/record schema returned in [`SourceMetadata::schema_version`].
 pub const SOURCE_SCHEMA_VERSION: u32 = 1;
 
-/// Severity assigned to a source diagnostic.
+/// Severity level for a [`DiagnosticRecord`].
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DiagnosticSeverity {
-    /// The diagnostic reports incomplete analysis or a non-error condition.
+    /// A warning or incomplete-analysis notice that does not fail the run.
     Warn,
-    /// The diagnostic reports a source failure.
+    /// A source error or failed check.
     Error,
 }
 
-/// A validated one-based line and column range.
+/// A validated one-based line and column range used by [`DiagnosticLocation`].
+///
+/// Both lines and columns start at `1`, and `(end_line, end_column)` is guaranteed to be greater
+/// than or equal to `(start_line, start_column)`.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 pub struct DiagnosticSpan {
     start_line: u32,
@@ -28,12 +31,13 @@ pub struct DiagnosticSpan {
 }
 
 impl DiagnosticSpan {
-    /// Creates a range whose end is not before its start.
+    /// Creates a validated one-based line/column range.
     ///
     /// # Errors
     ///
-    /// Returns [`DiagnosticLocationError`] when a line or column is zero, or when the end
-    /// position precedes the start position.
+    /// Returns [`DiagnosticLocationError::ZeroLine`] or [`DiagnosticLocationError::ZeroColumn`]
+    /// if any coordinate is `0`, or [`DiagnosticLocationError::EndBeforeStart`] if the end
+    /// position comes before the start position.
     pub fn new(
         start_line: u32,
         start_column: u32,
@@ -60,28 +64,29 @@ impl DiagnosticSpan {
         })
     }
 
-    /// Returns the one-based starting line.
+    /// Returns the one-based starting line number.
     pub fn start_line(&self) -> u32 {
         self.start_line
     }
 
-    /// Returns the one-based starting column.
+    /// Returns the one-based starting column number.
     pub fn start_column(&self) -> u32 {
         self.start_column
     }
 
-    /// Returns the one-based ending line.
+    /// Returns the one-based ending line number.
     pub fn end_line(&self) -> u32 {
         self.end_line
     }
 
-    /// Returns the one-based ending column.
+    /// Returns the one-based ending column number.
     pub fn end_column(&self) -> u32 {
         self.end_column
     }
 }
 
-/// A diagnostic's optional file and source range.
+/// Where a [`DiagnosticRecord`] points: the whole project, a source span, a file, or a span
+/// inside a file.
 #[derive(Clone, Debug, Default, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 pub struct DiagnosticLocation {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -91,12 +96,13 @@ pub struct DiagnosticLocation {
 }
 
 impl DiagnosticLocation {
-    /// Creates a project-level location.
+    /// Creates a project-wide location with no specific file or line range.
     pub fn project() -> Self {
         Self::default()
     }
 
-    /// Creates a source range without a file name.
+    /// Creates a location pointing to a line/column range without a file path (for inline
+    /// snippets).
     pub fn source(span: DiagnosticSpan) -> Self {
         Self {
             file: None,
@@ -104,20 +110,22 @@ impl DiagnosticLocation {
         }
     }
 
-    /// Creates a file location without a source range.
+    /// Creates a location pointing to an entire file without a specific line range.
     ///
     /// # Errors
     ///
-    /// Returns [`DiagnosticLocationError`] when `file` is empty or contains a NUL byte.
+    /// Returns [`DiagnosticLocationError::EmptyFile`] if `file` is empty, or
+    /// [`DiagnosticLocationError::FileContainsNul`] if `file` contains a NUL byte.
     pub fn file(file: impl Into<String>) -> Result<Self, DiagnosticLocationError> {
         Self::in_file(file, None)
     }
 
-    /// Creates a location in a file, optionally at an exact source range.
+    /// Creates a location pointing to `file`, optionally narrowed to `span`.
     ///
     /// # Errors
     ///
-    /// Returns [`DiagnosticLocationError`] when `file` is empty or contains a NUL byte.
+    /// Returns [`DiagnosticLocationError::EmptyFile`] if `file` is empty, or
+    /// [`DiagnosticLocationError::FileContainsNul`] if `file` contains a NUL byte.
     pub fn in_file(
         file: impl Into<String>,
         span: Option<DiagnosticSpan>,
@@ -138,39 +146,40 @@ impl DiagnosticLocation {
         })
     }
 
-    /// Returns the file name when this location identifies one.
+    /// Returns the file path when this location points to a file.
     pub fn file_name(&self) -> Option<&str> {
         self.file.as_deref()
     }
 
-    /// Returns the exact source range when this location identifies one.
+    /// Returns the line/column range when this location includes one.
     pub fn span(&self) -> Option<&DiagnosticSpan> {
         self.span.as_ref()
     }
 }
 
-/// Why a diagnostic source location could not be constructed.
+/// Validation errors returned when constructing [`DiagnosticSpan`] or [`DiagnosticLocation`].
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
 #[non_exhaustive]
 pub enum DiagnosticLocationError {
-    /// A file location contained an empty path.
+    /// The supplied file path was empty (`""`).
     #[error("diagnostic file path cannot be empty")]
     EmptyFile,
-    /// A file location contained a NUL byte.
+    /// The supplied file path contained an interior NUL byte.
     #[error("diagnostic file path cannot contain NUL")]
     FileContainsNul,
-    /// A source range used zero for a one-based line.
+    /// A line number was `0`; lines are one-based.
     #[error("diagnostic lines must be one-based")]
     ZeroLine,
-    /// A source range used zero for a one-based column.
+    /// A column number was `0`; columns are one-based.
     #[error("diagnostic columns must be one-based")]
     ZeroColumn,
-    /// A source range ended before it started.
+    /// The ending line/column preceded the starting line/column.
     #[error("diagnostic range end precedes its start")]
     EndBeforeStart,
 }
 
-/// Source generation and content identity attached to a diagnostic.
+/// Identifies which indexed snapshot (`generation` and `fingerprint`) a [`DiagnosticRecord`] was
+/// produced against.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 pub struct DiagnosticSource {
     generation: NonZeroU64,
@@ -178,12 +187,14 @@ pub struct DiagnosticSource {
 }
 
 impl DiagnosticSource {
-    /// Creates a source identity.
+    /// Creates a validated source identity from a project's generation number and content
+    /// fingerprint.
     ///
     /// # Errors
     ///
-    /// Returns [`DiagnosticRecordError`] when the generation is zero or the fingerprint is empty
-    /// or contains a NUL byte.
+    /// Returns [`DiagnosticRecordError::ZeroGeneration`] if `generation` is `0`, or
+    /// [`DiagnosticRecordError::Empty`] / [`DiagnosticRecordError::ContainsNul`] if `fingerprint`
+    /// is empty or contains a NUL byte.
     pub fn new(
         generation: u64,
         fingerprint: impl Into<String>,
@@ -200,18 +211,19 @@ impl DiagnosticSource {
         })
     }
 
-    /// Returns the source generation.
+    /// Returns the non-zero project generation number.
     pub fn generation(&self) -> u64 {
         self.generation.get()
     }
 
-    /// Returns the source content fingerprint.
+    /// Returns the snapshot content fingerprint.
     pub fn fingerprint(&self) -> &str {
         &self.fingerprint
     }
 }
 
-/// Analyzer identity and optional analyzer-specific identifiers.
+/// Identifies which tool or analyzer emitted a [`DiagnosticRecord`], along with its optional rule
+/// name and analyzer-specific identifier.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 pub struct DiagnosticProvenance {
     analyzer: String,
@@ -222,11 +234,11 @@ pub struct DiagnosticProvenance {
 }
 
 impl DiagnosticProvenance {
-    /// Creates analyzer provenance.
+    /// Creates provenance naming the tool or analyzer (for example, `"phpstan"` or `"my-lint"`).
     ///
     /// # Errors
     ///
-    /// Returns [`DiagnosticRecordError`] when the analyzer name is empty or contains a NUL byte.
+    /// Returns [`DiagnosticRecordError`] if `analyzer` is empty or contains a NUL byte.
     pub fn new(analyzer: impl Into<String>) -> Result<Self, DiagnosticRecordError> {
         let analyzer = analyzer.into();
 
@@ -239,11 +251,11 @@ impl DiagnosticProvenance {
         })
     }
 
-    /// Attaches an analyzer rule.
+    /// Attaches the analyzer rule name that triggered the diagnostic.
     ///
     /// # Errors
     ///
-    /// Returns [`DiagnosticRecordError`] when the rule is empty or contains a NUL byte.
+    /// Returns [`DiagnosticRecordError`] if `rule` is empty or contains a NUL byte.
     pub fn with_rule(mut self, rule: impl Into<String>) -> Result<Self, DiagnosticRecordError> {
         let rule = rule.into();
 
@@ -254,11 +266,11 @@ impl DiagnosticProvenance {
         Ok(self)
     }
 
-    /// Attaches an analyzer diagnostic identifier.
+    /// Attaches an analyzer-specific diagnostic identifier.
     ///
     /// # Errors
     ///
-    /// Returns [`DiagnosticRecordError`] when the identifier is empty or contains a NUL byte.
+    /// Returns [`DiagnosticRecordError`] if `identifier` is empty or contains a NUL byte.
     pub fn with_identifier(
         mut self,
         identifier: impl Into<String>,
@@ -277,18 +289,22 @@ impl DiagnosticProvenance {
         &self.analyzer
     }
 
-    /// Returns the analyzer rule when present.
+    /// Returns the rule name, if one was attached.
     pub fn rule(&self) -> Option<&str> {
         self.rule.as_deref()
     }
 
-    /// Returns the analyzer diagnostic identifier when present.
+    /// Returns the analyzer diagnostic identifier, if one was attached.
     pub fn identifier(&self) -> Option<&str> {
         self.identifier.as_deref()
     }
 }
 
-/// Analyzer-independent source diagnostic facts.
+/// A validated, tool-neutral diagnostic tied to a specific indexed snapshot.
+///
+/// Linters, static analyzers, and CI checks built on `ripht-php-ast` can construct
+/// `DiagnosticRecord` values so findings carry consistent codes, severities, one-based locations,
+/// analyzer provenance, and the exact project generation/fingerprint they were checked against.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct DiagnosticRecord {
     code: String,
@@ -300,12 +316,11 @@ pub struct DiagnosticRecord {
 }
 
 impl DiagnosticRecord {
-    /// Creates a diagnostic record from validated generic facts.
+    /// Creates a validated diagnostic record.
     ///
     /// # Errors
     ///
-    /// Returns [`DiagnosticRecordError`] when the code or message is empty or contains a NUL
-    /// byte.
+    /// Returns [`DiagnosticRecordError`] if `code` or `message` is empty or contains a NUL byte.
     pub fn new(
         code: impl Into<String>,
         severity: DiagnosticSeverity,
@@ -330,12 +345,12 @@ impl DiagnosticRecord {
         })
     }
 
-    /// Returns the stable diagnostic code.
+    /// Returns the machine-readable diagnostic code.
     pub fn code(&self) -> &str {
         &self.code
     }
 
-    /// Returns the diagnostic severity.
+    /// Returns whether this diagnostic is a warning or an error.
     pub fn severity(&self) -> DiagnosticSeverity {
         self.severity
     }
@@ -345,57 +360,59 @@ impl DiagnosticRecord {
         &self.message
     }
 
-    /// Returns the diagnostic location.
+    /// Returns the file and/or line range where the diagnostic applies.
     pub fn location(&self) -> &DiagnosticLocation {
         &self.location
     }
 
-    /// Returns the source generation and fingerprint.
+    /// Returns the project generation and fingerprint this diagnostic was checked against.
     pub fn source(&self) -> &DiagnosticSource {
         &self.source
     }
 
-    /// Returns the analyzer provenance.
+    /// Returns which analyzer and rule produced this diagnostic.
     pub fn provenance(&self) -> &DiagnosticProvenance {
         &self.provenance
     }
 }
 
-/// Why generic diagnostic facts could not be constructed.
+/// Validation errors returned when constructing [`DiagnosticRecord`], [`DiagnosticSource`], or
+/// [`DiagnosticProvenance`].
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
 #[non_exhaustive]
 pub enum DiagnosticRecordError {
-    /// A required diagnostic string was empty.
+    /// A required string field was empty (`""`).
     #[error("diagnostic {field} cannot be empty")]
     Empty {
-        /// Field containing the invalid value.
+        /// Which field was empty.
         field: DiagnosticRecordField,
     },
-    /// A diagnostic string contained a NUL byte.
+    /// A string field contained an interior NUL byte.
     #[error("diagnostic {field} cannot contain NUL")]
     ContainsNul {
-        /// Field containing the invalid value.
+        /// Which field contained a NUL byte.
         field: DiagnosticRecordField,
     },
-    /// A source generation was zero.
+    /// The supplied source generation was `0`; generations start at `1`.
     #[error("diagnostic source generation must be nonzero")]
     ZeroGeneration,
 }
 
-/// String field reported by [`DiagnosticRecordError`].
+/// Names the invalid string field in [`DiagnosticRecordError::Empty`] and
+/// [`DiagnosticRecordError::ContainsNul`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DiagnosticRecordField {
-    /// Stable diagnostic code.
+    /// Diagnostic code passed to [`DiagnosticRecord::new`].
     Code,
-    /// Human-readable diagnostic message.
+    /// Human-readable message passed to [`DiagnosticRecord::new`].
     Message,
-    /// Source content fingerprint.
+    /// Content fingerprint passed to [`DiagnosticSource::new`].
     Fingerprint,
-    /// Analyzer name.
+    /// Analyzer name passed to [`DiagnosticProvenance::new`].
     Analyzer,
-    /// Optional analyzer rule.
+    /// Rule name passed to [`DiagnosticProvenance::with_rule`].
     Rule,
-    /// Optional analyzer diagnostic identifier.
+    /// Analyzer identifier passed to [`DiagnosticProvenance::with_identifier`].
     Identifier,
 }
 
@@ -429,19 +446,20 @@ fn validate_required(
     Ok(())
 }
 
-/// Version and identity metadata shared by source-intelligence payloads.
+/// Schema version, project generation, and content hash included in every parse and query
+/// payload.
 #[derive(Clone, Debug, Serialize)]
 pub struct SourceMetadata {
-    /// Version of the stable projection schema.
+    /// Payload schema version (currently `1`).
     pub schema_version: u32,
-    /// Project generation, or `None` for a single-source parse.
+    /// Monotonic project generation number, or `None` for single-source/single-file parses.
     pub generation: Option<u64>,
-    /// Deterministic content and policy fingerprint.
+    /// BLAKE3 fingerprint of the parsed source bytes (or the whole project snapshot and policy).
     pub fingerprint: String,
 }
 
 impl SourceMetadata {
-    /// Creates metadata for a single-source parse.
+    /// Creates metadata for a single-source or single-file parse (`generation: None`).
     pub fn source(fingerprint: String) -> Self {
         Self {
             schema_version: SOURCE_SCHEMA_VERSION,
@@ -450,7 +468,7 @@ impl SourceMetadata {
         }
     }
 
-    /// Creates metadata for an immutable project generation.
+    /// Creates metadata for an indexed project snapshot at `generation`.
     pub fn project(generation: u64, fingerprint: String) -> Self {
         Self {
             schema_version: SOURCE_SCHEMA_VERSION,
@@ -460,111 +478,117 @@ impl SourceMetadata {
     }
 }
 
-/// Content identity for one project-relative PHP source file.
+/// The project-relative path and BLAKE3 content hash of one indexed PHP file.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct SourceFileIdentityRecord {
-    /// Project-relative source path.
+    /// Project-relative path (for example, `"src/OrderService.php"`).
     pub path: String,
-    /// BLAKE3 fingerprint of the exact source bytes.
+    /// Hex-encoded BLAKE3 hash of the raw file bytes.
     pub source_fingerprint: String,
 }
 
-/// The logical source file parsed by Mago.
+/// Metadata for a PHP file or inline snippet parsed by Mago.
 #[derive(Clone, Debug, Serialize)]
 pub struct SourceFileRecord {
-    /// Mago source identifier serialized as a decimal string.
+    /// Mago's internal numeric file identifier formatted as a decimal string.
     pub id: String,
-    /// Local, qualified, or logical name represented by this record.
+    /// File path or logical source name (for example, `"src/App.php"` or `"ripht://source.php"`).
     pub name: String,
-    /// Whether Ripht added PHP opening syntax before parsing.
+    /// `true` if `<?php\n` was prepended internally before parsing an inline snippet.
     pub wrapped: bool,
 }
 
-/// A byte-offset and line-column range in one PHP source file.
+/// A byte-offset and one-based line/column range in a PHP source file.
+///
+/// For wrapped inline snippets (where [`SourceFileRecord::wrapped`] is `true`), offsets and
+/// line/column coordinates are already mapped back to the caller's original input bytes.
 #[derive(Clone, Debug, Serialize)]
 pub struct SpanRecord {
-    /// Zero-based inclusive byte offset.
+    /// Zero-based inclusive byte offset from the start of the source.
     pub start_offset: u32,
-    /// Zero-based exclusive byte offset.
+    /// Zero-based exclusive byte offset from the start of the source.
     pub end_offset: u32,
-    /// One-based starting line.
+    /// One-based starting line number.
     pub start_line: u32,
-    /// One-based starting byte column.
+    /// One-based starting byte column within `start_line`.
     pub start_column: u32,
-    /// One-based ending line.
+    /// One-based ending line number.
     pub end_line: u32,
-    /// One-based ending byte column.
+    /// One-based ending byte column within `end_line`.
     pub end_column: u32,
 }
 
-/// One parser diagnostic and its source range.
+/// A PHP lexer error, syntax error, or per-file read error collected during parsing or indexing.
 #[derive(Clone, Debug, Serialize)]
 pub struct ParseErrorRecord {
-    /// Human-readable diagnostic or warning.
+    /// Human-readable error message from Mago or the filesystem scanner.
     pub message: String,
-    /// Exact source range for this record.
+    /// Source span where the error occurred (line 1, column 1 for whole-file read errors).
     pub span: SpanRecord,
-    /// Project-relative source path when the record belongs to an index.
+    /// Project-relative file path when the error came from a project index; `None` for
+    /// single-source parses.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub file: Option<String>,
 }
 
 impl ParseErrorRecord {
-    /// Associates this record with a project-relative source path.
+    /// Attaches a project-relative `file` path to this record.
     pub fn with_file(mut self, file: &str) -> Self {
         self.file = Some(file.to_string());
         self
     }
 }
 
-/// One lexer token and its source range.
+/// A single PHP lexer token and its location in source.
 #[derive(Clone, Debug, Serialize)]
 pub struct TokenRecord {
-    /// Stable projected kind name.
+    /// Mago lexer token kind name (for example, `"Variable"`, `"Identifier"`, or `"Semicolon"`).
     pub kind: String,
-    /// Token text decoded as UTF-8 with replacement characters for invalid bytes.
+    /// Token text decoded as UTF-8 (with U+FFFD replacement characters for invalid UTF-8 bytes).
     pub text: String,
-    /// Exact source range for this record.
+    /// Exact byte and line/column span of the token.
     pub span: SpanRecord,
-    /// Project-relative source path when the record belongs to an index.
+    /// Project-relative file path when the token came from a project index; `None` for
+    /// single-source parses.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub file: Option<String>,
 }
 
 impl TokenRecord {
-    /// Associates this record with a project-relative source path.
+    /// Attaches a project-relative `file` path to this record.
     pub fn with_file(mut self, file: &str) -> Self {
         self.file = Some(file.to_string());
         self
     }
 }
 
-/// A PHP declaration classification used by the Rust index API.
+/// Identifies the PHP construct represented by a [`DeclarationRecord`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum DeclarationKind {
-    /// Class declaration.
+    /// A `class` declaration (`"class"`).
     Class,
-    /// Interface declaration.
+    /// An `interface` declaration (`"interface"`).
     Interface,
-    /// Trait declaration.
+    /// A `trait` declaration (`"trait"`).
     Trait,
-    /// Enum declaration.
+    /// An `enum` declaration (`"enum"`).
     Enum,
-    /// Free function declaration.
+    /// A standalone `function` declaration (`"function"`).
     Function,
-    /// Constant declared outside a type.
+    /// A namespace or global `const` declaration (`"constant"`).
     Constant,
-    /// Constant declared on a type.
+    /// A `const` declared inside a class, interface, trait, or enum (`"class-constant"`).
     ClassConstant,
-    /// Method declaration.
+    /// A method declared inside a class, interface, trait, or enum (`"method"`).
     Method,
-    /// Property declaration.
+    /// A property declared inside a class, interface, trait, or enum (`"property"`).
     Property,
 }
 
 impl DeclarationKind {
-    /// Returns the spelling used in source records and JSON queries.
+    /// Returns the string spelling stored in [`DeclarationRecord::kind`] and matched by
+    /// [`DeclarationQuery::kind`](crate::DeclarationQuery::kind).
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Class => "class",
@@ -580,379 +604,427 @@ impl DeclarationKind {
     }
 }
 
-/// A projected PHP declaration.
+/// A declared PHP class, interface, trait, enum, function, constant, method, or property.
 #[derive(Clone, Debug, Serialize)]
 pub struct DeclarationRecord {
-    /// Stable projected kind name.
+    /// Declaration kind string matching [`DeclarationKind::as_str`] (for example, `"class"`,
+    /// `"function"`, or `"method"`).
     pub kind: &'static str,
-    /// Local, qualified, or logical name represented by this record.
+    /// Short name as declared (for example, `"Greeter"`, `"greet"`, or `"$count"`).
     pub name: String,
-    /// Declaring namespace without a leading separator.
+    /// Enclosing namespace without a leading `\`, or `None` in the global namespace.
     pub namespace: Option<String>,
-    /// Fully qualified declaring type when the record is a member.
+    /// Fully qualified enclosing type for methods, properties, and class constants (for example,
+    /// `"App\\Greeter"`), or `None` for top-level declarations.
     pub declaring_type: Option<String>,
-    /// Fully qualified declaration name.
+    /// Fully qualified name without a leading `\` (for example, `"App\\Greeter"` or
+    /// `"App\\Greeter::greet"`).
     pub fqn: String,
-    /// Exact source range for this record.
+    /// Span covering the full declaration.
     pub span: SpanRecord,
-    /// Exact source range containing the declared name.
+    /// Span covering only the declared identifier (or property variable).
     pub name_span: SpanRecord,
-    /// Project-relative source path when the record belongs to an index.
+    /// Project-relative file path when the record came from a project index; `None` for
+    /// single-source parses.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub file: Option<String>,
 }
 
 impl DeclarationRecord {
-    /// Associates this record with a project-relative source path.
+    /// Attaches a project-relative `file` path to this record.
     pub fn with_file(mut self, file: &str) -> Self {
         self.file = Some(file.to_string());
         self
     }
 }
 
-/// A projected class, interface, trait, or enum declaration.
+/// Detailed metadata for a PHP `class`, `interface`, `trait`, or `enum`.
+///
+/// Type names in `extends`, `implements`, `traits`, and `attributes` are resolved against the
+/// file's `namespace` and `use` imports (without a leading `\`). The `traits`, `attributes`,
+/// `methods`, `properties`, and `constants` lists are sorted alphabetically.
 #[derive(Clone, Debug, Serialize)]
 pub struct TypeRecord {
-    /// Stable projected kind name.
+    /// Type kind: `"class"`, `"interface"`, `"trait"`, or `"enum"`.
     pub kind: &'static str,
-    /// Local, qualified, or logical name represented by this record.
+    /// Short type name (for example, `"OrderService"`).
     pub name: String,
-    /// Declaring namespace without a leading separator.
+    /// Enclosing namespace without a leading `\`, or `None` in the global namespace.
     pub namespace: Option<String>,
-    /// Fully qualified declaration name.
+    /// Fully qualified type name without a leading `\` (for example, `"App\\OrderService"`).
     pub fqn: String,
-    /// Exact source range for this record.
+    /// Span covering the full type declaration.
     pub span: SpanRecord,
-    /// Exact source range containing the declared name.
+    /// Span covering only the type's identifier.
     pub name_span: SpanRecord,
-    /// Whether the type has the `abstract` modifier.
+    /// `true` if declared with the `abstract` modifier.
     pub is_abstract: bool,
-    /// Whether the type has the `final` modifier.
+    /// `true` if declared with the `final` modifier.
     pub is_final: bool,
-    /// Whether the declaration has the `readonly` modifier.
+    /// `true` if declared with the `readonly` modifier.
     pub is_readonly: bool,
-    /// Direct parent types.
+    /// Resolved fully qualified parent classes or parent interfaces directly listed in `extends`.
     pub extends: Vec<String>,
-    /// Directly implemented interfaces.
+    /// Resolved fully qualified interfaces directly listed in `implements`.
     pub implements: Vec<String>,
-    /// Traits used directly by the type.
+    /// Resolved fully qualified traits directly imported with `use` inside the type body.
     pub traits: Vec<String>,
-    /// Attributes attached directly to the declaration.
+    /// Resolved fully qualified PHP attributes attached directly to the type declaration.
     pub attributes: Vec<String>,
-    /// Methods declared directly by the type.
+    /// Names of methods declared directly on this type.
     pub methods: Vec<String>,
-    /// Properties declared directly by the type.
+    /// Names of properties declared directly on this type (including leading `$`, such as
+    /// `"$id"`).
     pub properties: Vec<String>,
-    /// Constants declared directly by the type.
+    /// Names of class constants declared directly on this type, plus enum case names for enums.
     pub constants: Vec<String>,
-    /// Project-relative path containing the type.
+    /// Project-relative file path when the record came from a project index; `None` for
+    /// single-source parses.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub relative_file: Option<String>,
 }
 
 impl TypeRecord {
-    /// Associates this type with a project-relative source path.
+    /// Attaches a project-relative `file` path to this record.
     pub fn with_relative_file(mut self, file: &str) -> Self {
         self.relative_file = Some(file.to_string());
         self
     }
 }
 
-/// A projected syntax node used by structural queries.
+/// A structural PHP syntax node collected for declarations, calls, and member accesses.
 #[derive(Clone, Debug, Serialize)]
 pub struct CodeNodeRecord {
-    /// Stable projected kind name.
+    /// Syntax node kind: `"class"`, `"interface"`, `"trait"`, `"enum"`, `"function"`, `"method"`,
+    /// `"function-call"`, `"method-call"`, `"null-safe-method-call"`, `"static-method-call"`,
+    /// `"property-access"`, `"null-safe-property-access"`, or `"class-constant-access"`.
     pub kind: &'static str,
-    /// Local, qualified, or logical name represented by this record.
+    /// Identifier name associated with the node (for example, `"greet"` or `"findByEmail"`).
     pub name: Option<String>,
-    /// Exact source range for this record.
+    /// Span covering the full syntax node.
     pub span: SpanRecord,
-    /// Fully qualified enclosing declaration context.
+    /// Fully qualified enclosing declaration (for example, `"App\\OrderService::create"`), or
+    /// `None` at file/namespace top level.
     pub context: Option<String>,
-    /// Project-relative source path when the record belongs to an index.
+    /// Project-relative file path when the record came from a project index; `None` for
+    /// single-source parses.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub file: Option<String>,
 }
 
 impl CodeNodeRecord {
-    /// Associates this record with a project-relative source path.
+    /// Attaches a project-relative `file` path to this record.
     pub fn with_file(mut self, file: &str) -> Self {
         self.file = Some(file.to_string());
         self
     }
 }
 
-/// A projected symbol or member reference.
+/// A syntactic occurrence of a variable, function call, method call, property access, or constant
+/// in PHP source.
+///
+/// References are purely syntactic: they record the written name, receiver expression text, and
+/// enclosing declaration without cross-file symbol resolution or type inference.
 #[derive(Clone, Debug, Serialize)]
 pub struct ReferenceRecord {
-    /// Stable projected kind name.
+    /// Reference kind: `"variable"`, `"function"`, `"method"` (`->` and `?->`),
+    /// `"static-method"`, `"constant"`, `"property"` (`->` and `?->`), or `"class-constant"`.
     pub kind: &'static str,
-    /// Local, qualified, or logical name represented by this record.
+    /// Referenced symbol or member name as written in source (for example, `"$email"`,
+    /// `"sprintf"`, `"findByEmail"`, or `"STATUS_OPEN"`).
     pub name: String,
-    /// Projected receiver for a member reference.
+    /// Source text of the object or class expression before `->`, `?->`, or `::` (for example,
+    /// `"$this"`, `"$repo"`, or `"Order"`), or `None` for bare variables, functions, and
+    /// constants.
     pub receiver: Option<String>,
-    /// Exact source range for this record.
+    /// Span of the referenced identifier or variable.
     pub span: SpanRecord,
-    /// Fully qualified enclosing declaration context.
+    /// Fully qualified enclosing declaration (for example, `"App\\AuthService::login"`), or
+    /// `None` at file/namespace top level.
     pub context: Option<String>,
-    /// Project-relative source path when the record belongs to an index.
+    /// Project-relative file path when the record came from a project index; `None` for
+    /// single-source parses.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub file: Option<String>,
 }
 
 impl ReferenceRecord {
-    /// Associates this record with a project-relative source path.
+    /// Attaches a project-relative `file` path to this record.
     pub fn with_file(mut self, file: &str) -> Self {
         self.file = Some(file.to_string());
         self
     }
 }
 
-/// One projected function or method parameter.
+/// One parameter in a method signature recorded on a [`SourceFactRecord`].
 #[derive(Clone, Debug, Serialize)]
 pub struct SignatureParameterRecord {
-    /// Local, qualified, or logical name represented by this record.
+    /// Parameter variable name including the leading `$` (for example, `"$orderId"`).
     pub name: String,
-    /// Exact source range for this record.
+    /// Span covering the full parameter declaration.
     pub span: SpanRecord,
-    /// Projected PHP type hint.
+    /// PHP type declaration as written in source (for example, `"?string"` or `"int|string"`),
+    /// or `None` when untyped.
     pub type_hint: Option<String>,
-    /// Whether the parameter accepts variadic arguments.
+    /// `true` if declared with `...` (variadic parameter).
     pub variadic: bool,
-    /// Whether the parameter is passed by reference.
+    /// `true` if declared with `&` (passed by reference).
     pub by_reference: bool,
-    /// Whether the parameter declares a default value.
+    /// `true` if the parameter has a default value expression.
     pub has_default: bool,
 }
 
-/// One structural fact classified by the caller-owned policy.
+/// A PHP attribute record or [`SourceFactPolicy`](crate::SourceFactPolicy)-classified structural
+/// fact.
+///
+/// Plain PHP `#[Attribute]` usages are always recorded with `kind == "attribute"`. Additional
+/// kinds (`"inject_property"`, `"validate_parameter"`, `"executable_signature"`, and
+/// `"dispatchable_verb_signature"`) are emitted when configured on
+/// [`SourceFactPolicy`](crate::SourceFactPolicy).
 #[derive(Clone, Debug, Serialize)]
 pub struct SourceFactRecord {
-    /// Stable projected kind name.
+    /// Fact kind: `"attribute"`, `"inject_property"`, `"validate_parameter"`,
+    /// `"executable_signature"`, or `"dispatchable_verb_signature"`.
     pub kind: &'static str,
-    /// Local, qualified, or logical name represented by this record.
+    /// Attribute name (for attribute/injection/validation facts) or method name (for signature
+    /// facts).
     pub name: String,
-    /// Exact source range for this record.
+    /// Source span of the attribute or method identifier.
     pub span: SpanRecord,
-    /// Kind of declaration or member described by the fact.
+    /// Kind of PHP symbol the fact attaches to: `"class"`, `"interface"`, `"trait"`, `"enum"`,
+    /// `"function"`, `"method"`, `"property"`, or `"parameter"`.
     pub target_kind: &'static str,
-    /// Fully qualified declaration or member described by the fact.
+    /// Fully qualified name of the target symbol (for example, `"App\\OrdersHandler::$orders"` or
+    /// `"App\\OrdersHandler::handleRequest"`).
     pub target_name: String,
-    /// Fully qualified declaring type when the record is a member.
+    /// Fully qualified declaring class, interface, trait, or enum when the target is a member or
+    /// method parameter.
     pub declaring_type: Option<String>,
-    /// Parameter name when the fact describes a parameter.
+    /// Parameter variable name (including `$`) when `target_kind == "parameter"`.
     pub parameter: Option<String>,
-    /// Property name when the fact describes a property.
+    /// Property variable name (including `$`) for `"inject_property"` facts.
     pub property: Option<String>,
-    /// Projected PHP type hint.
+    /// PHP type declaration as written in source for parameter and property facts.
     pub type_hint: Option<String>,
-    /// Projected return type for a callable fact.
+    /// Return type declaration as written in source for method signature facts.
     pub return_type: Option<String>,
-    /// Projected callable parameters.
+    /// Parameter list for `"executable_signature"` and `"dispatchable_verb_signature"` facts.
     pub parameters: Vec<SignatureParameterRecord>,
-    /// Declared member visibility.
+    /// Primary visibility modifier (`"public"`, `"protected"`, or `"private"`) for property
+    /// facts.
     pub visibility: Option<&'static str>,
-    /// Declared property read visibility.
+    /// Property read visibility (defaults to `"public"` when only asymmetric write visibility is
+    /// written).
     pub read_visibility: Option<&'static str>,
-    /// Declared property write visibility.
+    /// Asymmetric property write visibility (`"public(set)"`, `"protected(set)"`, or
+    /// `"private(set)"`), when present.
     pub write_visibility: Option<&'static str>,
-    /// Static modifier state when applicable.
+    /// Whether the target property has the `static` modifier (populated on `"inject_property"`).
     pub is_static: Option<bool>,
-    /// Whether the declaration has the `readonly` modifier.
+    /// Whether the target property has the `readonly` modifier (populated on
+    /// `"inject_property"`).
     pub is_readonly: Option<bool>,
-    /// Projected ordinary, hooked, or promoted property shape.
+    /// Property declaration form (`"plain"` or `"hooked"`) on `"inject_property"` facts.
     pub property_shape: Option<&'static str>,
-    /// Project-relative source path when the record belongs to an index.
+    /// Project-relative file path when the record came from a project index; `None` for
+    /// single-source parses.
     pub file: Option<String>,
 }
 
 impl SourceFactRecord {
-    /// Associates this record with a project-relative source path.
+    /// Attaches a project-relative `file` path to this record.
     pub fn with_file(mut self, file: &str) -> Self {
         self.file = Some(file.to_string());
         self
     }
 }
 
-/// The complete typed result of parsing one PHP source.
+/// The complete parsed result returned by [`SourceEngine::parse`](crate::SourceEngine::parse) and
+/// [`SourceEngine::parse_file`](crate::SourceEngine::parse_file).
 #[derive(Debug, Serialize)]
 pub struct ParsePayload {
-    /// Schema and immutable content identity metadata.
+    /// Schema version and BLAKE3 fingerprint of the parsed source bytes.
     #[serde(flatten)]
     pub meta: SourceMetadata,
-    /// Whether the operation produced a valid typed result.
+    /// Always `true` on a successful parse payload (even when PHP syntax errors were found).
     pub ok: bool,
-    /// Logical source file parsed by this operation.
+    /// Logical file metadata for the parsed PHP input.
     pub file: SourceFileRecord,
-    /// Whether Mago reported parser errors.
+    /// `true` if Mago reported any lexer or syntax errors.
     pub has_errors: bool,
-    /// Parser and filesystem diagnostics retained by the result.
+    /// Deduplicated lexer and parser errors found in the source.
     pub errors: Vec<ParseErrorRecord>,
-    /// Projected lexer tokens.
+    /// All lexer tokens in source order.
     pub tokens: Vec<TokenRecord>,
-    /// Projected declarations.
+    /// All declarations found in the source.
     pub declarations: Vec<DeclarationRecord>,
-    /// Projected PHP type declarations.
+    /// All classes, interfaces, traits, and enums found in the source.
     pub types: Vec<TypeRecord>,
-    /// Projected syntax nodes.
+    /// All structural syntax nodes collected from the source.
     pub nodes: Vec<CodeNodeRecord>,
-    /// Projected symbol references.
+    /// All syntactic symbol references collected from the source.
     pub references: Vec<ReferenceRecord>,
-    /// Caller-classified structural facts.
+    /// All PHP attribute records and [`SourceFactPolicy`](crate::SourceFactPolicy) facts.
     pub source_facts: Vec<SourceFactRecord>,
 }
 
-/// A JSON-compatible operation error.
+/// JSON error envelope returned by [`JsonSourceAdapter`](crate::JsonSourceAdapter),
+/// [`dispatch_query_json`](crate::dispatch_query_json), and [`error_json`](crate::error_json).
 #[derive(Debug, Serialize)]
 pub struct ErrorPayload {
-    /// Schema and immutable content identity metadata.
+    /// Schema version and error placeholder metadata.
     #[serde(flatten)]
     pub meta: SourceMetadata,
-    /// Whether the operation produced a valid typed result.
+    /// Always `false` for error envelopes.
     pub ok: bool,
-    /// Human-readable diagnostic or warning.
+    /// Human-readable description of what failed.
     pub message: String,
 }
 
-/// A summary of one immutable project index generation.
+/// High-level summary of an indexed project snapshot, returned by `ProjectIndex::summary` and
+/// `SourceEngine::index_project`.
 #[derive(Debug, Serialize)]
 pub struct ProjectIndexPayload {
-    /// Schema and immutable content identity metadata.
+    /// Schema version, project generation, and snapshot fingerprint.
     #[serde(flatten)]
     pub meta: SourceMetadata,
-    /// Whether the operation produced a valid typed result.
+    /// Always `true` on a successful summary payload.
     pub ok: bool,
-    /// Canonical project root.
+    /// Canonical project root directory path.
     pub root: String,
-    /// Content identities for all indexed files.
+    /// Project-relative path and BLAKE3 hash for every indexed PHP file.
     pub file_identities: Vec<SourceFileIdentityRecord>,
-    /// Logical files included in the result.
+    /// File metadata for every indexed PHP file.
     pub files: Vec<SourceFileRecord>,
-    /// Number of indexed source files.
+    /// Total number of indexed PHP files.
     pub file_count: usize,
-    /// Number of projected declarations.
+    /// Total number of indexed declarations.
     pub declaration_count: usize,
-    /// Number of projected PHP types.
+    /// Total number of indexed classes, interfaces, traits, and enums.
     pub type_count: usize,
-    /// Number of projected lexer tokens.
+    /// Total number of indexed lexer tokens.
     pub token_count: usize,
-    /// Number of projected syntax nodes.
+    /// Total number of indexed syntax nodes.
     pub node_count: usize,
-    /// Number of projected symbol references.
+    /// Total number of indexed syntactic symbol references.
     pub reference_count: usize,
-    /// Number of projected structural facts.
+    /// Total number of indexed attributes and source facts.
     pub source_fact_count: usize,
-    /// Parser and filesystem diagnostics retained by the result.
+    /// Parser, lexer, and per-file read errors recorded across the project.
     pub errors: Vec<ParseErrorRecord>,
 }
 
-/// Declarations matching one query in an immutable project generation.
+/// Result payload returned by declaration queries against a project snapshot.
 #[derive(Debug, Serialize)]
 pub struct DeclarationQueryPayload {
-    /// Schema and immutable content identity metadata.
+    /// Schema version, project generation, and snapshot fingerprint.
     #[serde(flatten)]
     pub meta: SourceMetadata,
-    /// Whether the operation produced a valid typed result.
+    /// Always `true` on a successful query payload.
     pub ok: bool,
-    /// Canonical project root.
+    /// Canonical project root directory path.
     pub root: String,
-    /// Projected declarations.
+    /// Declarations matching the query.
     pub declarations: Vec<DeclarationRecord>,
-    /// Parser and filesystem diagnostics retained by the result.
+    /// Parser, lexer, and per-file read errors recorded in the snapshot.
     pub errors: Vec<ParseErrorRecord>,
 }
 
-/// PHP types matching one query in an immutable project generation.
+/// Result payload returned by type queries against a project snapshot.
 #[derive(Debug, Serialize)]
 pub struct TypeQueryPayload {
-    /// Schema and immutable content identity metadata.
+    /// Schema version, project generation, and snapshot fingerprint.
     #[serde(flatten)]
     pub meta: SourceMetadata,
-    /// Whether the operation produced a valid typed result.
+    /// Always `true` on a successful query payload.
     pub ok: bool,
-    /// Canonical project root.
+    /// Canonical project root directory path.
     pub root: String,
-    /// Projected PHP type declarations.
+    /// Classes, interfaces, traits, and enums matching the query.
     pub types: Vec<TypeRecord>,
-    /// Non-fatal query warnings.
+    /// Non-fatal warnings emitted when `types` is empty and a relationship filter named a type
+    /// that was not indexed.
     pub warnings: Vec<TypeQueryWarningRecord>,
-    /// Parser and filesystem diagnostics retained by the result.
+    /// Parser, lexer, and per-file read errors recorded in the snapshot.
     pub errors: Vec<ParseErrorRecord>,
 }
 
-/// A warning produced when a type relationship target is absent.
+/// Warning emitted in [`TypeQueryPayload::warnings`] when a query returns no matches and a
+/// relationship filter (`extends`, `implements`, `trait`, or `attribute`) refers to a type not
+/// present in the index (for example, a vendor interface when `include_vendor` is `false`).
 #[derive(Debug, Serialize)]
 pub struct TypeQueryWarningRecord {
-    /// Stable machine-readable warning code.
+    /// Machine-readable warning code (currently `"type_target_not_indexed"`).
     pub code: &'static str,
-    /// Human-readable diagnostic or warning.
+    /// Human-readable warning message explaining which target was missing.
     pub message: String,
-    /// Query filter that referenced the missing target.
+    /// Query filter that named the unindexed type (`"extends"`, `"implements"`, `"trait"`, or
+    /// `"attribute"`).
     pub filter: &'static str,
-    /// Missing target supplied by the query.
+    /// The missing fully qualified type name from the query.
     pub target: String,
 }
 
-/// Lexer tokens matching one query in an immutable project generation.
+/// Result payload returned by lexer-token queries against a project snapshot.
 #[derive(Debug, Serialize)]
 pub struct TokenQueryPayload {
-    /// Schema and immutable content identity metadata.
+    /// Schema version, project generation, and snapshot fingerprint.
     #[serde(flatten)]
     pub meta: SourceMetadata,
-    /// Whether the operation produced a valid typed result.
+    /// Always `true` on a successful query payload.
     pub ok: bool,
-    /// Canonical project root.
+    /// Canonical project root directory path.
     pub root: String,
-    /// Projected lexer tokens.
+    /// Lexer tokens matching the query.
     pub tokens: Vec<TokenRecord>,
-    /// Parser and filesystem diagnostics retained by the result.
+    /// Parser, lexer, and per-file read errors recorded in the snapshot.
     pub errors: Vec<ParseErrorRecord>,
 }
 
-/// Syntax nodes matching one query in an immutable project generation.
+/// Result payload returned by syntax-node queries against a project snapshot.
 #[derive(Debug, Serialize)]
 pub struct NodeQueryPayload {
-    /// Schema and immutable content identity metadata.
+    /// Schema version, project generation, and snapshot fingerprint.
     #[serde(flatten)]
     pub meta: SourceMetadata,
-    /// Whether the operation produced a valid typed result.
+    /// Always `true` on a successful query payload.
     pub ok: bool,
-    /// Canonical project root.
+    /// Canonical project root directory path.
     pub root: String,
-    /// Projected syntax nodes.
+    /// Syntax nodes matching the query.
     pub nodes: Vec<CodeNodeRecord>,
-    /// Parser and filesystem diagnostics retained by the result.
+    /// Parser, lexer, and per-file read errors recorded in the snapshot.
     pub errors: Vec<ParseErrorRecord>,
 }
 
-/// Symbol references matching one query in an immutable project generation.
+/// Result payload returned by symbol-reference queries against a project snapshot.
 #[derive(Debug, Serialize)]
 pub struct ReferenceQueryPayload {
-    /// Schema and immutable content identity metadata.
+    /// Schema version, project generation, and snapshot fingerprint.
     #[serde(flatten)]
     pub meta: SourceMetadata,
-    /// Whether the operation produced a valid typed result.
+    /// Always `true` on a successful query payload.
     pub ok: bool,
-    /// Canonical project root.
+    /// Canonical project root directory path.
     pub root: String,
-    /// Projected symbol references.
+    /// Syntactic symbol references matching the query.
     pub references: Vec<ReferenceRecord>,
-    /// Parser and filesystem diagnostics retained by the result.
+    /// Parser, lexer, and per-file read errors recorded in the snapshot.
     pub errors: Vec<ParseErrorRecord>,
 }
 
-/// Structural facts matching one query in an immutable project generation.
+/// Result payload returned by source-fact queries against a project snapshot.
 #[derive(Debug, Serialize)]
 pub struct SourceFactQueryPayload {
-    /// Schema and immutable content identity metadata.
+    /// Schema version, project generation, and snapshot fingerprint.
     #[serde(flatten)]
     pub meta: SourceMetadata,
-    /// Whether the operation produced a valid typed result.
+    /// Always `true` on a successful query payload.
     pub ok: bool,
-    /// Canonical project root.
+    /// Canonical project root directory path.
     pub root: String,
-    /// Caller-classified structural facts.
+    /// Attribute records and custom source facts matching the query.
     pub source_facts: Vec<SourceFactRecord>,
-    /// Parser and filesystem diagnostics retained by the result.
+    /// Parser, lexer, and per-file read errors recorded in the snapshot.
     pub errors: Vec<ParseErrorRecord>,
 }

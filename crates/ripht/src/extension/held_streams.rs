@@ -1,10 +1,8 @@
-//! `Ripht\Stream\Native\publish`, the worker side of PHP publishing to held
-//! streams.
+//! Native PHP publishing (`Ripht\Stream\Native\publish`) for held SSE streams.
 //!
-//! The native sends the host call `ripht-stream-publish`, which the host
-//! answers from its stream hub with the number of streams the message reached.
-//! A server with held streams adds this extension to its linked workers' set,
-//! so the handshake fingerprint covers it.
+//! When a linked server enables [`HeldStreams`](crate::HeldStreams), Ripht
+//! automatically adds [`HeldStreamsExtension`] to its worker extension set so
+//! PHP scripts can publish messages to any open channel held by the server.
 
 use std::ffi::c_void;
 
@@ -20,24 +18,31 @@ use super::host_call::failure;
 use super::host_control::call_timeout;
 use super::set::{EngineExtension, ExtensionRegistry};
 
-/// Registers `Ripht\Stream\Native\publish`, which PHP publishes to held
-/// streams with.
+/// Registers `Ripht\Stream\Native\publish`, letting PHP scripts publish SSE
+/// messages to channels held by the server.
 ///
-/// ```text
-/// Ripht\Stream\Native\publish(string $channel, string $data, ?string $event = null, ?string $id = null): int
+/// ```php
+/// Ripht\Stream\Native\publish(
+///     string $channel,
+///     string $data,
+///     ?string $event = null,
+///     ?string $id = null,
+/// ): int
 /// ```
 ///
-/// It returns how many held streams the message reached; `0` means nobody
-/// holds the channel and the message is gone. A refusal (an invalid channel or
-/// message, or a full hub) throws `RuntimeException` as a host call does: the
-/// message starts with `handler_failed: ` and names the refusal. A process with
-/// no host, such as a CLI run or a queue worker, throws `no_port`.
+/// Returns how many open streams received the message (`0` if nobody is
+/// listening on `$channel`, in which case the message is discarded). Invalid
+/// channel names, oversized messages, or a full server buffer throw
+/// `\RuntimeException` with a message starting with `handler_failed: ...`.
+/// Calling `publish` outside a served HTTP worker (such as a CLI command)
+/// throws `\RuntimeException` with code `13` (`no_port`).
 ///
-/// `AppServer::held_streams` and `AppPool::held_streams` add it to their linked
-/// workers. Add it yourself only where Ripht doesn't, such as the engine of a
-/// command-line process, so the function exists there too. It is named
-/// `held-streams`, version `1.0.0`, and declares
-/// [`Capability::HostCall`](super::Capability::HostCall).
+/// [`AppServer::held_streams`](crate::AppServer::held_streams) and
+/// [`AppPool::held_streams`](crate::AppPool::held_streams) register this
+/// extension automatically on linked workers. Add it manually to an
+/// [`ExtensionSet`](super::ExtensionSet) only if you need the function defined
+/// in a custom or CLI engine process. Named `held-streams` (version `1.0.0`),
+/// declaring [`Capability::HostCall`](super::Capability::HostCall).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct HeldStreamsExtension;
 

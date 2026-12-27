@@ -1,21 +1,19 @@
-//! [`EngineProcess`]: the handle a binary's `main` takes before anything else, so
-//! the floor's process-wide state is wired in one known order.
+//! [`EngineProcess`]: process-wide startup and shutdown handle for binaries
+//! running PHP with [`RuntimeFloorExtension`](super::RuntimeFloorExtension).
+//!
+//! Typical startup sequence in `main`:
 //!
 //! ```text
 //! main
-//! -> EngineProcess::enter(set)          first call; a fork child boots here and exits
-//! -> fork_boot · fingerprint_secret     host policy, each set once
-//! -> start(config)                      natives + engine + SIGPIPE ignored
-//! -> observe_signals()                  optional: SIGINT/SIGTERM to PHP, then the exit
-//!    or observe_signals_within(bound)   the same with the host's own stop bound
-//!    or observe_signals_for_shutdown()  default drain and cleanup deadlines
-//!    or observe_signals_with_cleanup(drain, cleanup)
-//!                                      separate host drain and cleanup deadlines
-//! -> … run PHP …
-//! -> shutdown(grace)                    close every handle, join duplex handlers
+//! -> EngineProcess::enter(registered)    call first; forked PHP children boot and exit here
+//! -> fork_boot / fingerprint_secret      optional host policy (set once each)
+//! -> start(config)                       register natives, start PHP, ignore SIGPIPE on Unix
+//! -> observe_signals*()                  optional Unix SIGINT/SIGTERM delivery to PHP
+//! -> ... execute PHP ...
+//! -> shutdown(grace)                     close handles, restore stdio flags, join duplex handlers
 //! ```
 //!
-//! On Windows the handle has no signal observation; everything else is the same.
+//! On Windows, signal observation is omitted; all other steps are identical.
 
 use std::error::Error;
 use std::fmt;
@@ -42,40 +40,40 @@ use crate::extension::RegisteredExtensions;
 /// not called.
 const DROP_GRACE: Duration = Duration::from_secs(1);
 
-/// The first process signal and the absolute deadline fixed for its stop window.
+/// First received stop signal and the absolute deadline for cooperative
+/// shutdown before forced exit.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SignalStop {
-    /// The signal that started the stop.
+    /// The signal (`SIGINT` or `SIGTERM`) that triggered shutdown.
     pub signal: ObservedSignal,
-    /// The absolute deadline established when the signal was framed.
+    /// Absolute deadline by which cooperative shutdown must finish.
     pub deadline: Instant,
 }
 
-/// A signal-triggered host shutdown with separate absolute drain and cleanup
-/// deadlines.
+/// First received stop signal paired with separate absolute deadlines for
+/// draining in-flight work and running cleanup.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SignalShutdown {
-    /// The signal that started the shutdown.
+    /// The signal (`SIGINT` or `SIGTERM`) that triggered shutdown.
     pub signal: ObservedSignal,
-    /// The last instant admitted work may continue.
+    /// Deadline for admitted work to finish draining.
     pub drain_deadline: Instant,
-    /// The last instant shared by cleanup, joins, and reaping.
+    /// Deadline shared by cleanup, thread joins, and child reaping.
     pub cleanup_deadline: Instant,
 }
 
-/// Set by the first [`EngineProcess::enter`] that returns: it mirrors the engine,
-/// which runs once per process.
+/// Set by the first [`EngineProcess::enter`] that returns: mirrors the
+/// single-engine-per-process lifecycle.
 static ENTERED: AtomicBool = AtomicBool::new(false);
 
-/// The process that runs PHP with the runtime floor.
+/// Owns process-wide runtime floor state (handle reactor, offload pool, duplex
+/// endpoints, fork boot config, and HMAC secret) for a binary running PHP.
 ///
-/// [`enter`](Self::enter) must be the first call in `main`, before any thread is
-/// spawned: a process spawned by `ripht_process_run` is this same binary, and it
-/// boots as a fork child from inside `enter`. The handle owns the runtime floor
-/// the set registered — its reactor, offload pool, and duplex endpoints — and the
-/// rest of what the floor keeps per process (the fork boot, the fingerprint secret)
-/// is set through it once; [`shutdown`](Self::shutdown) (or `Drop`) closes what PHP
-/// left open.
+/// Call [`EngineProcess::enter`] at the very start of `main`, before spawning
+/// any threads: child processes launched by `ripht_process_run` re-execute this
+/// binary and boot inside `enter`. Call [`shutdown`](Self::shutdown) (or let
+/// `EngineProcess` drop) when finished to close handles, restore stdio flags,
+/// and wait for duplex handler threads to exit.
 #[derive(Debug)]
 pub struct EngineProcess {
     registered: RegisteredExtensions,
@@ -87,22 +85,20 @@ pub struct EngineProcess {
 }
 
 impl EngineProcess {
-    /// Enters the engine process with the extension set this binary links.
+    /// Initializes the runtime floor for this process using `registered`.
     ///
-    /// In a process spawned by `ripht_process_run` this boots the fork child and
-    /// exits with its PHP's status; it never returns. Otherwise the handle takes the
-    /// set's runtime floor, its duplex endpoints become openable and its offload jobs
-    /// callable, and `ripht_process_run` stops refusing `fork_entry_unwired`. A
-    /// second call is refused and its set dropped: the natives keep the first set's
-    /// floor.
-    ///
-    /// Call it first in `main`, before any thread exists: the fork child removes
-    /// its fork markers from the process environment here, and with another
-    /// thread already running it refuses to boot and exits.
+    /// Call this at the top of `main` before spawning any threads. If this
+    /// process was spawned as a PHP child by `ripht_process_run`, `enter` runs
+    /// the child script and exits the process without returning. The child
+    /// removes its fork markers from the process environment here, and with
+    /// another thread already running it refuses to boot and exits. Otherwise it
+    /// installs the duplex endpoints and offload jobs from `registered` and
+    /// enables `ripht_process_run`.
     ///
     /// # Errors
     ///
-    /// Returns [`EngineProcessError::AlreadyEntered`] on a second call.
+    /// Returns [`EngineProcessError::AlreadyEntered`] if called a second time
+    /// in the same process.
     pub fn enter(registered: RegisteredExtensions) -> Result<Self, EngineProcessError> {
         Self::enter_with(registered, true)
     }
@@ -118,12 +114,12 @@ impl EngineProcess {
     #[cfg(feature = "serve")]
     pub(crate) fn enter_child(
         mut registered: RegisteredExtensions,
+        config: SapiConfig,
         functions: Vec<ripht_php_sapi::native::OwnedFunction>,
         classes: Vec<ripht_php_sapi::native::OwnedClass>,
     ) -> ! {
         let floor = registered.take_floor();
-        let facts = floor.as_ref().map(Floor::facts).unwrap_or_default();
-        fork::run_child(registered, floor, &facts, functions, classes)
+        fork::run_child(registered, floor, config, functions, classes)
     }
 
     fn enter_with(
@@ -141,7 +137,7 @@ impl EngineProcess {
             .unwrap_or_else(|| Arc::new(SignalSubscribers::default()));
 
         if wire_fork && fork::is_fork_child() {
-            fork::run_child(registered, floor, &facts, Vec::new(), Vec::new());
+            fork::run_child(registered, floor, SapiConfig::new(), Vec::new(), Vec::new());
         }
 
         if ENTERED.swap(true, Ordering::AcqRel) {
@@ -166,15 +162,24 @@ impl EngineProcess {
         })
     }
 
-    /// Sets what a fork child boots with. Until it is set, `ripht_process_run`
-    /// refuses `fork_boot_unavailable`.
+    /// Configures how child processes spawned by `ripht_process_run` boot PHP.
+    ///
+    /// Until set, `ripht_process_run` refuses with `fork_boot_unavailable`.
     ///
     /// # Errors
     ///
-    /// Returns [`EngineProcessError::ForkBootAlreadySet`] on a second call and
-    /// [`EngineProcessError::AutoloadPath`] for an invalid child program or limit.
+    /// Returns [`EngineProcessError::ForkBootAlreadySet`] if already set,
+    /// [`EngineProcessError::ForkIniBound`] if the recorded PHP INI config
+    /// exceeds 2,048 bytes, [`EngineProcessError::ForkCompileTransforms`] if
+    /// PHP started with compile transforms, or
+    /// [`EngineProcessError::AutoloadPath`] if any path, entry name, or pool
+    /// limit in `boot` is invalid.
     pub fn fork_boot(&self, boot: ForkBoot) -> Result<(), EngineProcessError> {
         let boot = boot.resolve(Path::new("."), false)?;
+
+        if fork::recorded_compile_transforms(&self.facts.fork) {
+            return Err(EngineProcessError::ForkCompileTransforms);
+        }
 
         if !fork::recorded_ini_fits(&self.facts.fork) {
             return Err(EngineProcessError::ForkIniBound);
@@ -187,13 +192,16 @@ impl EngineProcess {
         Ok(())
     }
 
-    /// Installs the key the operation-fingerprint natives MAC with. Until one is
-    /// installed they refuse `secret_unavailable`. A fork child receives it over its
-    /// private channel, never through the environment.
+    /// Installs the process-local HMAC key used by `ripht_fingerprint_mint` and
+    /// `ripht_fingerprint_verify`.
+    ///
+    /// Until a secret is installed, both PHP functions fail closed with
+    /// `secret_unavailable`. Forked children receive the key over their private
+    /// socket preamble rather than through environment variables.
     ///
     /// # Errors
     ///
-    /// Returns [`EngineProcessError::Secret`] when a secret is already installed.
+    /// Returns [`EngineProcessError::Secret`] if a secret is already installed.
     pub fn fingerprint_secret(&self, secret: FingerprintSecret) -> Result<(), EngineProcessError> {
         self.facts
             .fingerprints
@@ -201,30 +209,32 @@ impl EngineProcess {
             .map_err(EngineProcessError::Secret)
     }
 
-    /// Registers the set's native functions with `config`, starts the engine, and
-    /// then, on Unix, ignores `SIGPIPE` process-wide.
+    /// Registers all native PHP functions from the entered extension set with
+    /// `config`, starts the embedded PHP engine, and ignores `SIGPIPE` on Unix.
     ///
-    /// The caller chooses the SAPI name: `cli` for a command, `embed` for a worker.
-    ///
-    /// A fork child starts with this config's INI entries, `ignore_php_ini`,
-    /// `ignore_cwd_ini` and `ini_path`, so it sees the same `auto_prepend_file`,
-    /// `memory_limit` and the rest as this process. It is always the `cli` SAPI and
-    /// has `max_execution_time` 0 at startup unless it is among the entries (a CLI
-    /// request still runs with 0). It also inherits `executable_location`,
-    /// `pretty_name` and `server_software`, and nothing a script changes later with
-    /// `ini_set`. When a fork boot is set and the entries and identity strings encode
-    /// to more than 2 KiB, this returns [`EngineProcessError::ForkIniBound`].
+    /// Pass `sapi_name("cli")` for CLI commands or `sapi_name("embed")` for
+    /// HTTP workers. Child processes spawned by `ripht_process_run` inherit
+    /// `config`'s INI entries, `php.ini` discovery flags, `executable_location`,
+    /// `pretty_name`, and `server_software` (encoded within 2,048 bytes).
     ///
     /// # Errors
     ///
-    /// Returns [`EngineProcessError::Engine`] when the engine is already configured
-    /// or does not start.
+    /// Returns [`EngineProcessError::ForkIniBound`] if a fork boot is set and
+    /// `config`'s inherited INI data exceeds 2,048 bytes,
+    /// [`EngineProcessError::ForkCompileTransforms`] if a fork boot is set and
+    /// `config` has compile transforms, or [`EngineProcessError::Engine`] if
+    /// PHP configuration or startup fails.
     pub fn start(&self, config: SapiConfig) -> Result<(), EngineProcessError> {
+        if fork::boot_is_set(&self.facts.fork) && config.compile_transform_identity().is_some() {
+            return Err(EngineProcessError::ForkCompileTransforms);
+        }
+
         self.start_with(config, Vec::new(), Vec::new())
     }
 
     /// [`start`](Self::start), with `owned` and `classes` registered beside the
-    /// set's native functions in the same configuration call.
+    /// set's native functions in the same configuration call. The children of a
+    /// linked worker register the compile transforms in `config` themselves.
     pub(crate) fn start_with(
         &self,
         config: SapiConfig,
@@ -247,61 +257,54 @@ impl EngineProcess {
         Ok(())
     }
 
-    /// How long PHP has to end its run after the first signal, unless the host
-    /// sets its own with [`observe_signals_within`](Self::observe_signals_within).
+    /// Default cooperative shutdown window (2 seconds) after the first signal
+    /// when calling [`observe_signals`](Self::observe_signals).
     pub const DEFAULT_STOP_BOUND: Duration = Duration::from_secs(2);
 
-    /// How long a signal-triggered host cleanup gets after admitted work ends,
-    /// unless the host supplies its own bound.
+    /// Default cleanup window (1 second) after draining ends when calling
+    /// [`observe_signals_for_shutdown`](Self::observe_signals_for_shutdown).
     pub const DEFAULT_CLEANUP_BOUND: Duration = Duration::from_secs(1);
 
-    /// The longest stop bound [`observe_signals_within`](Self::observe_signals_within)
-    /// accepts. Past an hour the forced exit no longer bounds a stop in any
-    /// useful sense, and the cap keeps the watcher's deadline arithmetic in range.
+    /// Maximum stop or cleanup bound (1 hour) accepted by signal observation
+    /// methods.
     pub const MAX_STOP_BOUND: Duration = Duration::from_secs(60 * 60);
 
-    /// Observes SIGINT and SIGTERM for the rest of the process's life, with
+    /// Installs Unix `SIGINT` and `SIGTERM` observation using
     /// [`DEFAULT_STOP_BOUND`](Self::DEFAULT_STOP_BOUND).
     ///
-    /// Call it after [`start`](Self::start), from a process that runs PHP on its
-    /// main thread, and [`settle`](SignalWatch::settle) the watch when the run
-    /// ends. The first signal is framed to PHP through the `"signals"` endpoint
-    /// ([`SignalEndpoint`](super::SignalEndpoint)); with no subscriber, on a
-    /// second signal, or when PHP has not ended its run within the stop bound,
-    /// the process releases the floor and exits by the signal at once. A script's
-    /// own `pcntl_signal` handler replaces Ripht's for its signal.
-    ///
-    /// A serve worker never calls this: its signals stay at their default
-    /// action.
+    /// Call after [`start`](Self::start) in CLI or standalone processes running
+    /// PHP on the main thread (HTTP serve workers leave default signal handling
+    /// intact). Forwarded signals arrive in PHP via [`SignalEndpoint`](super::SignalEndpoint);
+    /// if no subscriber is connected, a second signal arrives, or the stop
+    /// window expires, the process releases floor handles and exits by the
+    /// signal. Call [`SignalWatch::settle`] when PHP finishes.
     ///
     /// # Errors
     ///
-    /// Returns [`EngineProcessError::SignalsObserved`] on a second call and
-    /// [`EngineProcessError::Signals`] when the self-pipe, the watcher thread, or
-    /// a handler cannot be set up.
+    /// Returns [`EngineProcessError::SignalsObserved`] if already observing, or
+    /// [`EngineProcessError::Signals`] if pipe, thread, or handler setup fails.
     #[cfg(unix)]
     pub fn observe_signals(&self) -> Result<SignalWatch, EngineProcessError> {
         self.observe_signals_within(Self::DEFAULT_STOP_BOUND)
     }
 
-    /// Hands PHP this process's argument and environment area for
-    /// `cli_set_process_title()`, as php-cli does when it starts; the function
-    /// itself comes with
-    /// [`SapiConfig::cli_functions`](ripht_php_sapi::SapiConfig::cli_functions).
-    /// Returns whether the title can be set. Only the first call captures; the
-    /// change is process-wide and one-way.
+    /// Captures the process `argv`/`environ` memory region so PHP's
+    /// `cli_set_process_title()` can update the visible process title.
+    ///
+    /// Returns `Ok(true)` if title changes are supported on this platform. Only
+    /// the first call performs capture; subsequent calls are no-ops.
     ///
     /// # Errors
     ///
-    /// Returns [`EngineProcessError::OtherThreads`] when another thread runs,
-    /// since the capture replaces `environ`.
+    /// Returns [`EngineProcessError::OtherThreads`] if another thread is
+    /// already running (capture replaces `environ`).
     ///
     /// # Safety
     ///
-    /// On Linux the argument area the standard library reads becomes the
-    /// title buffer: [`std::env::args`] returns the title and empty strings
-    /// afterwards, and must not run on any thread while PHP may call
-    /// `cli_set_process_title()`. Read the arguments first.
+    /// On Linux, `argv` storage becomes the mutable process-title buffer: read
+    /// [`std::env::args`] **before** calling this, and do not read
+    /// `std::env::args` concurrently while PHP may call
+    /// `cli_set_process_title()`.
     pub unsafe fn capture_process_title(&self) -> Result<bool, EngineProcessError> {
         crate::process_env::while_single_threaded(|| {
             // SAFETY: only this thread runs, or the platform serializes
@@ -312,28 +315,24 @@ impl EngineProcess {
         .map_err(|error| EngineProcessError::OtherThreads(error.to_string()))
     }
 
-    /// Whether a forced exit after a signal writes
-    /// `ripht: SIGTERM, exiting without PHP shutdown` on stderr; on by default.
-    /// `php` ends silently on the signal, so a php-compatible command turns it
-    /// off.
+    /// Controls whether a forced signal exit prints
+    /// `ripht: SIGTERM, exiting without PHP shutdown` to stderr (default:
+    /// `true`). Turn off for drop-in `php` CLI compatibility.
     #[cfg(unix)]
     pub fn announce_forced_exit(&self, announce: bool) {
         signals::ANNOUNCE_FORCED_EXIT.store(announce, std::sync::atomic::Ordering::Release);
     }
 
-    /// Observes SIGINT and SIGTERM as [`observe_signals`](Self::observe_signals)
-    /// does, giving PHP `stop_bound` to end its run after the first signal
-    /// before the exit is forced. A second SIGTERM or SIGINT still forces it at
-    /// once. `observe_signals()` is `observe_signals_within(DEFAULT_STOP_BOUND)`.
-    /// The bound travels to the watcher thread when it starts; nothing changes
-    /// it afterwards.
+    /// Installs Unix `SIGINT` and `SIGTERM` observation with a custom
+    /// cooperative `stop_bound` before forced exit.
+    ///
+    /// A second signal still forces immediate exit.
     ///
     /// # Errors
     ///
-    /// Returns [`EngineProcessError::StopBound`] when `stop_bound` is zero or
-    /// longer than [`MAX_STOP_BOUND`](Self::MAX_STOP_BOUND), before anything is
-    /// installed, so a corrected call can follow; otherwise the errors of
-    /// [`observe_signals`](Self::observe_signals).
+    /// Returns [`EngineProcessError::StopBound`] if `stop_bound` is zero or
+    /// exceeds [`MAX_STOP_BOUND`](Self::MAX_STOP_BOUND) (without installing
+    /// handlers), or the errors of [`observe_signals`](Self::observe_signals).
     #[cfg(unix)]
     pub fn observe_signals_within(
         &self,
@@ -353,35 +352,34 @@ impl EngineProcess {
         })
     }
 
-    /// Observes SIGINT and SIGTERM with the default two-budget host shutdown:
-    /// two seconds for admitted work and one second for cleanup.
+    /// Installs Unix `SIGINT` and `SIGTERM` observation with separate default
+    /// drain (2 s) and cleanup (1 s) budgets.
     ///
-    /// This is
+    /// Equivalent to
     /// `observe_signals_with_cleanup(DEFAULT_STOP_BOUND, DEFAULT_CLEANUP_BOUND)`.
     ///
     /// # Errors
     ///
-    /// Errors match [`observe_signals`](Self::observe_signals).
+    /// Returns the errors of [`observe_signals`](Self::observe_signals).
     #[cfg(unix)]
     pub fn observe_signals_for_shutdown(&self) -> Result<SignalShutdownWatch, EngineProcessError> {
         self.observe_signals_with_cleanup(Self::DEFAULT_STOP_BOUND, Self::DEFAULT_CLEANUP_BOUND)
     }
 
-    /// Observes SIGINT and SIGTERM with separate drain and cleanup budgets.
+    /// Installs Unix `SIGINT` and `SIGTERM` observation with explicit
+    /// `stop_bound` (drain) and `cleanup_bound` (teardown) budgets.
     ///
-    /// The first framed signal fixes the drain deadline. The watcher initially
-    /// allows both complete budgets, so reaching the drain deadline does not skip
-    /// cleanup. When [`SignalShutdownWatch::settle`] is called, it fixes the
-    /// cleanup deadline at `min(now, drain_deadline) + cleanup_bound` and shortens
-    /// the watcher's forced-exit deadline to that instant. A second signal forces
-    /// the exit in either phase.
+    /// The first signal fixes the drain deadline. When
+    /// [`SignalShutdownWatch::settle`] is called after admitted work finishes,
+    /// the forced-exit deadline shortens to `min(now, drain_deadline) + cleanup_bound`.
+    /// A second signal forces immediate exit in either phase.
     ///
     /// # Errors
     ///
     /// Returns [`EngineProcessError::StopBound`] or
-    /// [`EngineProcessError::CleanupBound`] when the corresponding budget is zero
-    /// or longer than [`MAX_STOP_BOUND`](Self::MAX_STOP_BOUND), before signal
-    /// handlers are installed. Other errors match [`observe_signals`](Self::observe_signals).
+    /// [`EngineProcessError::CleanupBound`] if either budget is zero or exceeds
+    /// [`MAX_STOP_BOUND`](Self::MAX_STOP_BOUND), or the errors of
+    /// [`observe_signals`](Self::observe_signals).
     #[cfg(unix)]
     pub fn observe_signals_with_cleanup(
         &self,
@@ -404,28 +402,28 @@ impl EngineProcess {
         })
     }
 
-    /// The extension set this process entered with.
+    /// Returns the [`RegisteredExtensions`] this process entered with.
     #[must_use]
     pub fn registered(&self) -> &RegisteredExtensions {
         &self.registered
     }
 
-    /// Opens the process-event capability scope for one PHP execution.
+    /// Opens a Unix process-event capability scope for one PHP execution.
     ///
-    /// Keep the returned guard through request shutdown. Senders may use the
-    /// floor's captured runtime from any thread, including host threads that
-    /// never enter the engine; waiter operations remain bound to this calling
-    /// thread.
+    /// Hold the returned [`CapabilityScope`] until PHP request teardown
+    /// completes. Waiter operations stay bound to the calling thread; sender
+    /// notifications may be sent from any thread.
     ///
     /// # Errors
     ///
-    /// Returns the capability runtime's scope, identity, or exhaustion error.
+    /// Returns [`CapabilityError`] if a scope is already active or process
+    /// identity initialization fails.
     #[cfg(unix)]
     pub fn capability_scope(&self) -> Result<CapabilityScope, CapabilityError> {
         self.facts.capabilities.enter()
     }
 
-    /// What opens a capability scope around each request a worker serves.
+    /// Opens a capability scope around each request served by a worker.
     #[cfg(all(unix, feature = "serve"))]
     pub(crate) fn capability_scopes(
         &self,
@@ -434,15 +432,14 @@ impl EngineProcess {
         move || capabilities.enter()
     }
 
-    /// The runtime floor this process took from its set, when the set registered
-    /// one.
+    /// Returns the runtime floor owned by this process, if registered.
     #[cfg(feature = "serve")]
     pub(crate) fn floor(&self) -> Option<&Floor> {
         self.floor.as_ref()
     }
 
-    /// Closes every floor handle PHP left open, restores the standard descriptors'
-    /// original flags, and waits up to `grace` for duplex handlers to finish.
+    /// Closes open runtime floor handles, restores original standard-stream
+    /// flags, and waits up to `grace` for duplex handler threads to finish.
     pub fn shutdown(mut self, grace: Duration) {
         self.finished = true;
 
@@ -451,8 +448,8 @@ impl EngineProcess {
         }
     }
 
-    /// Closes every floor handle PHP left open, restores the standard descriptors'
-    /// original flags, and waits until `deadline` for duplex handlers to finish.
+    /// Closes open runtime floor handles, restores original standard-stream
+    /// flags, and waits until `deadline` for duplex handler threads to finish.
     pub fn shutdown_by(mut self, deadline: Instant) {
         self.finish(deadline);
     }
@@ -474,12 +471,17 @@ impl Drop for EngineProcess {
     }
 }
 
-/// What a fork child boots with: the Composer autoload file it requires before
-/// calling `\Ripht\Runtime\ForkChild::main()`.
+/// Boot configuration for single-use PHP child processes spawned via
+/// `ripht_process_run`.
 ///
-/// The path is host policy. It is never discovered by walking directories, and a
-/// relative path is made absolute against the working directory when it is set. On
-/// Windows a verbatim `\\?\` path is set in its plain form when one exists.
+/// Specifies the Composer autoloader path, an optional PHP bootstrap file, an
+/// optional static PHP entry method (`Namespace\Class::method`; defaults to
+/// `\Ripht\Runtime\ForkChild::main()`), concurrency cap (`max_active`), and
+/// optional pre-warmed spare children (`prespawn`).
+///
+/// Paths are resolved against the application root (or current working
+/// directory for standalone [`EngineProcess::fork_boot`]); combined path length
+/// cannot exceed 4,096 bytes.
 #[derive(Clone, Debug)]
 pub struct ForkBoot {
     pub(super) autoload: PathBuf,
@@ -490,7 +492,8 @@ pub struct ForkBoot {
 }
 
 impl ForkBoot {
-    /// A fork boot that requires `path`.
+    /// Creates a child boot configuration starting from the Composer autoload
+    /// file at `path` (default `max_active = 8`, `prespawn = 0`).
     pub fn autoload(path: impl Into<PathBuf>) -> Self {
         Self {
             autoload: path.into(),
@@ -501,29 +504,33 @@ impl ForkBoot {
         }
     }
 
-    /// Require a PHP file after loading the autoloader, before invoking the entry.
+    /// Requires a PHP bootstrap script after loading the autoloader and before
+    /// invoking the child entry method.
     #[must_use]
     pub fn bootstrap(mut self, path: impl Into<PathBuf>) -> Self {
         self.bootstrap = Some(path.into());
         self
     }
 
-    /// Invoke a public static method named as `Namespace\\Class::method`.
+    /// Sets the public static PHP method (`Namespace\Class::method`) invoked to
+    /// run each child task.
     #[must_use]
     pub fn entry(mut self, method: impl Into<String>) -> Self {
         self.entry = Some(method.into());
         self
     }
 
-    /// Keep this many booted single-use children in each linked worker.
-    /// Disabled by default. The count cannot exceed `max_active`.
+    /// Keeps `count` pre-booted single-use child processes warm in each linked
+    /// worker (default: `0`). Requires [`entry`](Self::entry) and cannot exceed
+    /// `max_active`.
     #[must_use]
     pub fn prespawn(mut self, count: usize) -> Self {
         self.prespawn = count;
         self
     }
 
-    /// The maximum number of simultaneous tasks in each worker. Defaults to eight.
+    /// Sets the maximum number of concurrent child tasks per worker (1–256,
+    /// default: `8`).
     #[must_use]
     pub fn max_active(mut self, limit: usize) -> Self {
         self.max_active = limit;
@@ -587,41 +594,45 @@ impl ForkBoot {
         format!("children:{:x}", hash.finalize())
     }
 
-    /// The autoload file.
+    /// Returns the configured Composer autoload file path.
     #[must_use]
     pub fn autoload_path(&self) -> &Path {
         &self.autoload
     }
 }
 
-/// Why an [`EngineProcess`] step failed.
+/// Error returned by [`EngineProcess`] startup, configuration, or signal
+/// observation methods.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum EngineProcessError {
-    /// [`EngineProcess::enter`] already ran in this process.
+    /// [`EngineProcess::enter`] was already called in this process.
     AlreadyEntered,
-    /// A fork boot is already set.
+    /// [`EngineProcess::fork_boot`] was already called in this process.
     ForkBootAlreadySet,
-    /// The host's INI and identity strings encode to more than 2 KiB, which a fork
-    /// child's preamble cannot carry. Raised by [`EngineProcess::start`] when a fork
-    /// boot is set and by [`EngineProcess::fork_boot`] when the engine config is
-    /// already recorded, so the failure is at startup and not at the first crossing.
+    /// Inherited PHP INI entries, identity strings, and the names and cache keys
+    /// of compile transforms encode to more than 2,048 bytes, exceeding the
+    /// child preamble limit.
     ForkIniBound,
-    /// The child boot path or entry settings are invalid.
+    /// The PHP children of a fork boot would compile their files without this
+    /// process's compile transforms.
+    ForkCompileTransforms,
+    /// One of the [`ForkBoot`] paths, entry names, or concurrency settings is invalid.
     AutoloadPath(String),
-    /// The fingerprint secret could not be installed.
+    /// Installing the HMAC fingerprint secret failed.
     Secret(SecretError),
-    /// The engine could not be configured or started.
+    /// Configuring or starting the embedded PHP engine failed.
     Engine(SapiError),
-    /// Signals are already observed in this process.
+    /// Signal observation was already started in this process.
     SignalsObserved,
-    /// Signal observation could not be set up.
+    /// Setting up the self-pipe, signal handlers, or watcher thread failed.
     Signals(std::io::Error),
-    /// The stop bound is zero or longer than [`EngineProcess::MAX_STOP_BOUND`].
+    /// The stop budget was zero or exceeded [`EngineProcess::MAX_STOP_BOUND`].
     StopBound(Duration),
-    /// The cleanup bound is zero or longer than [`EngineProcess::MAX_STOP_BOUND`].
+    /// The cleanup budget was zero or exceeded [`EngineProcess::MAX_STOP_BOUND`].
     CleanupBound(Duration),
-    /// Another thread ran, so a change to the whole process was refused.
+    /// Another thread was already running when a single-threaded process-wide
+    /// operation (such as capturing the process title) was attempted.
     OtherThreads(String),
 }
 
@@ -631,7 +642,10 @@ impl fmt::Display for EngineProcessError {
             Self::AlreadyEntered => formatter.write_str("the engine process was already entered"),
             Self::ForkBootAlreadySet => formatter.write_str("a fork boot is already set"),
             Self::ForkIniBound => formatter.write_str(
-                "fork_ini_bound: the INI entries and identity strings exceed 2048 bytes",
+                "fork_ini_bound: the INI entries, identity strings and compile transforms exceed 2048 bytes",
+            ),
+            Self::ForkCompileTransforms => formatter.write_str(
+                "a fork boot and compile transforms cannot be combined: the PHP children would compile without the transforms",
             ),
             Self::AutoloadPath(reason) => write!(formatter, "fork boot: {reason}"),
             Self::Secret(error) => write!(formatter, "fingerprint secret: {error}"),

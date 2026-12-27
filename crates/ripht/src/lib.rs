@@ -1,9 +1,318 @@
 #![warn(missing_docs)]
 
-//! The public Ripht facade.
+//! Run and serve PHP applications directly from Rust.
 //!
-//! Applications select the capabilities they need through features and use
-//! this crate without depending on Ripht's internal workspace topology.
+//! Ripht links PHP's embed SAPI (`8.4`, `8.5`, or `8.6`) statically into your
+//! Rust executable. You can run PHP requests and console commands in-process,
+//! serve a Composer application over HTTP with a pool of worker processes,
+//! expose Rust functions and classes directly to PHP with PHP's own type
+//! checking, or index PHP source files without linking PHP at all.
+//!
+//! # Quickstart
+//!
+//! Install the `ripht` CLI to select a prebuilt static PHP runtime for Cargo:
+//!
+//! ```sh
+//! # macOS and Linux
+//! curl -fsSL https://github.com/riphtstack/ripht/releases/latest/download/install.sh | sh
+//!
+//! # Windows (PowerShell)
+//! irm https://github.com/riphtstack/ripht/releases/latest/download/install.ps1 | iex
+//! ```
+//!
+//! Then add `ripht` to your Cargo project with the features you need:
+//!
+//! ```sh
+//! cargo add ripht --features serve,native-functions
+//! ```
+//!
+//! ## Call PHP in-process
+//!
+//! Discover a Composer project and send a request directly to its front
+//! controller (`public/index.php` by default) with no socket or FastCGI hop:
+//!
+//! ```rust,no_run
+//! # #[cfg(all(feature = "app", feature = "run"))]
+//! # fn main() -> ripht::Result<()> {
+//! use ripht::App;
+//!
+//! let app = App::discover("hello")?;
+//! let response = app
+//!     .get("/hello?name=Rust")
+//!     .header("Accept", "application/json")
+//!     .send()?;
+//!
+//! println!("{} {}", response.status(), response.text());
+//! # Ok(())
+//! # }
+//! # #[cfg(not(all(feature = "app", feature = "run")))]
+//! # fn main() {}
+//! ```
+//!
+//! ## Serve a PHP application over HTTP
+//!
+//! Start an HTTP server backed by a pool of PHP worker processes (requires the
+//! `serve` feature):
+//!
+//! ```rust,no_run
+//! # #[cfg(feature = "serve")]
+//! # fn main() -> ripht::Result<()> {
+//! use ripht::App;
+//!
+//! App::discover("hello")?
+//!     .load_config()?
+//!     .serve("127.0.0.1:8747")
+//!     .workers(4)
+//!     .run()
+//! # }
+//! # #[cfg(not(feature = "serve"))]
+//! # fn main() {}
+//! ```
+//!
+//! ## Expose a Rust function to PHP
+//!
+//! Register a typed Rust closure so PHP can call it like any built-in function,
+//! with PHP checking parameter types under the caller's `strict_types`
+//! (requires the `native-functions` feature):
+//!
+//! ```rust,no_run
+//! # #[cfg(all(feature = "app", feature = "native-functions"))]
+//! # fn main() -> ripht::Result<()> {
+//! use ripht::{App, PhpException, PhpFunction};
+//!
+//! let slugify = PhpFunction::new("slugify", ["text"], |text: &str| {
+//!     if text.trim().is_empty() {
+//!         return Err(PhpException::argument_value(1, "must not be empty"));
+//!     }
+//!     Ok(text
+//!         .split_whitespace()
+//!         .collect::<Vec<_>>()
+//!         .join("-")
+//!         .to_lowercase())
+//! })?;
+//!
+//! let app = App::discover("hello")?.function(slugify)?;
+//! let response = app.get("/hello?title=Hello+World").send()?;
+//! println!("{}", response.text());
+//! # Ok(())
+//! # }
+//! # #[cfg(not(all(feature = "app", feature = "native-functions")))]
+//! # fn main() {}
+//! ```
+//!
+//! # Feature flags
+//!
+//! Pick only the capabilities your program uses. Source-analysis tools can turn
+//! default features off and enable `app` + `ast` to compile without linking PHP
+//! at all.
+//!
+//! | Feature | Enables | Notes |
+//! |---|---|---|
+//! | `default` | `app`, `ast`, `env`, `run`, `runtime` | In-process PHP execution, Composer discovery, `ripht.toml`, env vars, and AST indexing. |
+//! | `app` | `env` | `App` discovery, `ripht.toml` loading, and project metadata. |
+//! | `ast` | — | PHP source parser and project index (`SourceEngine`, `ast`). Links no PHP. |
+//! | `env` | — | Source-tracked `EnvVars` and `.env` loading. Links no PHP. |
+//! | `run` | — | Static PHP engine (`Engine`), in-process web/CLI requests, PHP CLI parsing (`Command`), and function tracing. |
+//! | `runtime` | — | PHP runtime identity, extension records, and license manifests. |
+//! | `serve` | `app`, `run`, `runtime`, `process`, `runtime-bundle`, `extension` | Multi-process HTTP server (`App::serve`, `AppServer`), worker pools, static files, Tower service, and held SSE streams. |
+//! | `native-functions` | `run`, `extension`, `process` | Typed `PhpFunction` / `PhpClass` / `PhpNamespace` closures (with `app`), `PhpValue`, `PhpException`, and the `ripht_*` runtime floor. |
+//! | `build` | `runtime` | Static PHP build recipes, build locks, build store, and application bundles. macOS and Linux only. |
+//! | `terminal` | — | Raw terminal input, key/mouse events, and automatic terminal restoration. |
+//! | `watch` | — | Filesystem observation, change batching, and hot worker reload triggers. |
+//! | `full` | All public features | Used for `docs.rs` builds. |
+//!
+//! Additional lower-level features (`process`, `extension`, `runtime-bundle`,
+//! `build-contract`) are enabled automatically by the features above and can be
+//! selected individually when composing [`advanced`] APIs.
+//!
+//! # How it works
+//!
+//! - **Static PHP inside your executable**: Ripht links PHP's embed SAPI
+//!   (`libphp.a`, built via `static-php-cli` for PHP 8.4, 8.5, or 8.6) into
+//!   your binary. Your deployed executable carries PHP and its compiled-in
+//!   extensions and needs no system PHP installation. In-process requests call
+//!   PHP directly with no socket or FastCGI layer.
+//! - **One request per process (non-ZTS)**: Ripht links non-thread-safe PHP,
+//!   which avoids per-thread global lookup overhead and allows one active PHP
+//!   request per process at a time. A second thread calling in while PHP is
+//!   busy receives `Error::ConcurrentEntry` (so integration tests that run PHP
+//!   in-process should run with `cargo test -- --test-threads=1`).
+//! - **Multi-process worker pool with shared OPcache**: Serving an app runs a
+//!   pool of worker processes, similar to PHP-FPM. By default on macOS and
+//!   Linux (`ProcessModel::Fork`), `AppServer::run` re-executes your binary
+//!   once with a marker environment variable to configure PHP (with your INI
+//!   entries, Rust functions, and extensions), starts OPcache, and forks the
+//!   worker pool from that process so workers share compiled scripts. Under
+//!   `ProcessModel::Exec`, each worker starts PHP independently; on Windows,
+//!   workers start PHP independently and share one OPcache per server.
+//! - **Crash isolation and panic safety**: A crash in PHP or a C extension ends
+//!   only the process it occurs in; when serving, the host replaces the crashed
+//!   worker while the remaining workers keep handling traffic. Rust panics
+//!   never unwind across the C/PHP boundary: a panicking Rust function becomes
+//!   a thrown PHP `Error`, and a panic inside a Ripht callback is captured in
+//!   `ExecutionResult::callback_panics()`.
+//!
+//! # Platform support and current limits
+//!
+//! Ripht supports macOS, Linux, and Windows (`x86_64`), with a few boundaries
+//! to plan around:
+//!
+//! - **No WebSocket upgrade pass-through**: The HTTP server does not proxy
+//!   WebSocket upgrades from PHP. Use server-sent events with `HeldStreams` for
+//!   server-to-browser push without tying up workers, or duplex channels for
+//!   PHP-to-Rust messaging inside a worker.
+//! - **No built-in TLS certificate management**: Supply a TLS `Acceptor` over
+//!   your own listener, or terminate TLS at a reverse proxy in front of Ripht.
+//! - **Fixed worker pool size**: Configure `.workers(n)` for peak load and
+//!   recycle workers with `max_requests`; dynamic pool autoscaling is not
+//!   built in.
+//! - **Restart for Rust or startup-INI changes**: Rolling workers via `SIGHUP`
+//!   (or `ServerControl::roll_workers`) re-reads changed PHP files and
+//!   `php.ini`. Updating Rust code, `App::php_ini`, or `[php.ini]` in
+//!   `ripht.toml` requires restarting the server (`SIGTERM` drains in-flight
+//!   requests first).
+//! - **App source stays outside the binary**: Ship your executable alongside
+//!   the PHP app directory or an application bundle.
+//! - **In-process deadlines check on output**: A served request timeout stops
+//!   and replaces the worker mid-execution; in-process `ExecutionOptions`
+//!   deadlines are checked when PHP writes output.
+//! - **Proxy headers**: Behind a reverse proxy, `REMOTE_ADDR` is the proxy's
+//!   address and `HTTPS` is off unless your PHP application's trusted-proxy
+//!   settings handle forwarded headers.
+//! - **Source index scope**: The `ast` index reports parse errors and syntactic
+//!   declarations/references only, not full static type checking. Project
+//!   indexing (`App::index`) runs on macOS and Linux.
+//! - **No Swoole**: Shipped PHP builds exclude Swoole. Custom builds adding
+//!   Swoole are unsupported because its request shutdown leaks STDOUT/STDERR
+//!   handles and coroutine callbacks are refused.
+//! - **Windows differences**: The `build` feature and CLI build/bundle
+//!   subcommands (`ripht build`, `builds`, `add`, `remove`, `clean`, `app`,
+//!   `spc`) require macOS or Linux. Windows PHP builds omit `readline`,
+//!   `pcntl`, and `posix` (and Windows PHP 8.6 omits `zip`; use 8.4 or 8.5 if
+//!   you need `zip`). Windows has no `SIGHUP` (use `ServerControl::roll_workers`
+//!   or restart) and PHP's OPcache rejects `opcache.preload` on Windows.
+//!   `Call::execution_time_remaining` reads an armed `max_execution_time` limit
+//!   as zero on Windows. Each Windows `ripht.exe` runs the PHP version it was
+//!   compiled with (`ripht use` still selects the PHP version Cargo links).
+//!
+//! # Module map
+//!
+//! | Module | Feature | Purpose |
+//! |---|---|---|
+#![cfg_attr(
+    feature = "app",
+    doc = "| [`app`] | `app` | Discover Composer projects, configure `App`, and run in-process web or console requests. |"
+)]
+#![cfg_attr(
+    not(feature = "app"),
+    doc = "| `app` | `app` | Discover Composer projects, configure `App`, and run in-process web or console requests. |"
+)]
+#![cfg_attr(
+    feature = "app",
+    doc = "| [`config`] | `app` | Typed `ripht.toml` and `RIPHT_*` settings with per-key origin tracking. |"
+)]
+#![cfg_attr(
+    not(feature = "app"),
+    doc = "| `config` | `app` | Typed `ripht.toml` and `RIPHT_*` settings with per-key origin tracking. |"
+)]
+#![cfg_attr(
+    feature = "env",
+    doc = "| [`env_vars`] | `env` | Immutable, layered environment variables and `.env` parsing with source provenance. |"
+)]
+#![cfg_attr(
+    not(feature = "env"),
+    doc = "| `env_vars` | `env` | Immutable, layered environment variables and `.env` parsing with source provenance. |"
+)]
+#![cfg_attr(
+    feature = "ast",
+    doc = "| [`ast`] | `ast` | Parse PHP files and index classes, functions, types, references, and parse errors without linking PHP. |"
+)]
+#![cfg_attr(
+    not(feature = "ast"),
+    doc = "| `ast` | `ast` | Parse PHP files and index classes, functions, types, references, and parse errors without linking PHP. |"
+)]
+#![cfg_attr(
+    feature = "run",
+    doc = "| [`execution`] | `run` | Request builders, buffered results, headers, PHP error messages, and function-call traces. |"
+)]
+#![cfg_attr(
+    not(feature = "run"),
+    doc = "| `execution` | `run` | Request builders, buffered results, headers, PHP error messages, and function-call traces. |"
+)]
+#![cfg_attr(
+    feature = "run",
+    doc = "| [`command`] | `run` | Parse and run standard `php` CLI flags (`-r`, `-f`, `-d`, `-l`, `-S`, reflection, `--trace`). |"
+)]
+#![cfg_attr(
+    not(feature = "run"),
+    doc = "| `command` | `run` | Parse and run standard `php` CLI flags (`-r`, `-f`, `-d`, `-l`, `-S`, reflection, `--trace`). |"
+)]
+//! | [`alloc`] | always | Optional `#[global_allocator]` wrapper that tracks live Rust heap bytes and allocations. |
+#![cfg_attr(
+    feature = "runtime",
+    doc = "| [`runtime`] | `runtime` | PHP runtime profile metadata, compiled-in extension records, and license manifests. |"
+)]
+#![cfg_attr(
+    not(feature = "runtime"),
+    doc = "| `runtime` | `runtime` | PHP runtime profile metadata, compiled-in extension records, and license manifests. |"
+)]
+#![cfg_attr(
+    feature = "build",
+    doc = "| [`build`] | `build` | Static PHP build recipes, build locks, build store management, and application bundles. |"
+)]
+#![cfg_attr(
+    not(feature = "build"),
+    doc = "| `build` | `build` | Static PHP build recipes, build locks, build store management, and application bundles. |"
+)]
+#![cfg_attr(
+    feature = "serve",
+    doc = "| [`host`] | `serve` | Immutable request completions, traces, and worker lifecycle facts from a running HTTP server. |"
+)]
+#![cfg_attr(
+    not(feature = "serve"),
+    doc = "| `host` | `serve` | Immutable request completions, traces, and worker lifecycle facts from a running HTTP server. |"
+)]
+#![cfg_attr(
+    feature = "serve",
+    doc = "| [`tower`] | `serve` | Mount a PHP worker pool as a Tower service inside your own HTTP server. |"
+)]
+#![cfg_attr(
+    not(feature = "serve"),
+    doc = "| `tower` | `serve` | Mount a PHP worker pool as a Tower service inside your own HTTP server. |"
+)]
+#![cfg_attr(
+    feature = "serve",
+    doc = "| [`worker`] | `serve` | Linked worker dispatch (`dispatch`, `dispatch_with`) for binaries with an async `main`. |"
+)]
+#![cfg_attr(
+    not(feature = "serve"),
+    doc = "| `worker` | `serve` | Linked worker dispatch (`dispatch`, `dispatch_with`) for binaries with an async `main`. |"
+)]
+#![cfg_attr(
+    feature = "extension",
+    doc = "| [`extension`] | `extension` | Statically linked Rust extensions with declared capabilities and dependency ordering. |"
+)]
+#![cfg_attr(
+    not(feature = "extension"),
+    doc = "| `extension` | `extension` | Statically linked Rust extensions with declared capabilities and dependency ordering. |"
+)]
+#![cfg_attr(
+    feature = "process",
+    doc = "| [`process`] | `process` | Process identity, resource sampling, signaling, and kernel-backed process events. |"
+)]
+#![cfg_attr(
+    not(feature = "process"),
+    doc = "| `process` | `process` | Process identity, resource sampling, signaling, and kernel-backed process events. |"
+)]
+#![cfg_attr(
+    feature = "terminal",
+    doc = "| [`terminal`] | `terminal` | Raw terminal mode with automatic restoration, color detection, and key/mouse input events. |"
+)]
+#![cfg_attr(
+    not(feature = "terminal"),
+    doc = "| `terminal` | `terminal` | Raw terminal mode with automatic restoration, color detection, and key/mouse input events. |"
+)]
+//! | [`advanced`] | always | Lower-level engine, server, watch, native-FFI, and build-contract APIs for custom hosts. |
 
 #[cfg(all(feature = "build", not(any(target_os = "macos", target_os = "linux"))))]
 compile_error!("ripht's build feature requires macOS or Linux");
@@ -40,27 +349,43 @@ pub use ripht_app::EnvVars;
 #[cfg(feature = "app")]
 pub mod app;
 
-/// Typed application and host configuration with per-key provenance.
 #[cfg(feature = "app")]
 pub mod config {
+    //! Typed `ripht.toml` and `RIPHT_*` configuration with per-key origin tracking.
+    //!
+    //! Use [`RiphtConfig`](crate::RiphtConfig) (or [`App::load_config`](crate::App::load_config))
+    //! to read settings and inspect [`ConfigOrigin`] to see whether each key came
+    //! from a built-in default, `ripht.toml`, an environment variable, the CLI, or
+    //! Rust code.
+
     pub use ripht_app::{
         ConfigBuilder, ConfigDirectory, ConfigError, ConfigKey, ConfigOrigin, ConfigOverrides,
         ConfigSource, ConfigSourceSite, PhpSelection, SourceLocation, parse_duration,
     };
 }
 
-/// Stable immutable environment variables, provenance, and diagnostics.
 #[cfg(feature = "env")]
 pub mod env_vars {
+    //! Immutable, layered environment variables with source tracking and `.env` support.
+    //!
+    //! Build a variable set with [`EnvVars::builder`](crate::EnvVars::builder) and
+    //! pass it to PHP via `App::env_vars`. Each variable records which layer set it
+    //! and any earlier values it overrode.
+
     pub use ripht_app::{
         EnvVar, EnvVarInputError, EnvVarIssue, EnvVarIssueKind, EnvVarIssueSeverity, EnvVarKey,
         EnvVarSource, EnvVarValue, EnvVarsBuildError, VarError,
     };
 }
 
-/// Stable typed PHP source records and queries.
 #[cfg(feature = "ast")]
 pub mod ast {
+    //! Typed PHP source records, declarations, references, and project indexes.
+    //!
+    //! Parse single files or strings with [`SourceEngine`](crate::SourceEngine), or
+    //! index an entire Composer project with `App::index`. This module uses the
+    //! Mago parser and does not require a PHP build.
+
     pub use ripht_php_ast::{
         CodeNodeRecord, DeclarationKind, DeclarationQuery, DeclarationQueryPayload,
         DeclarationRecord, DiagnosticLocation, DiagnosticLocationError, DiagnosticProvenance,
@@ -79,7 +404,12 @@ pub mod ast {
 
 #[cfg(feature = "run")]
 pub mod execution {
-    //! Stable request, result, and execution-fact values.
+    //! Request builders, buffered results, PHP error messages, and call traces.
+    //!
+    //! For high-level Composer project requests, start with `App::get`,
+    //! `App::post`, or `App::command`. Use this module directly when building a
+    //! [`WebRequest`] or [`CliRequest`] for a standalone PHP script, inspecting
+    //! [`ExecutionResult`] headers and errors, or configuring [`TracePatterns`].
 
     pub use ripht_php_sapi::{
         AbortReason, CliCommand, CliLineAction, CliRequest, CliRequestError, ExecutionContext,
@@ -92,7 +422,6 @@ pub mod execution {
 
 pub mod alloc;
 
-/// PHP CLI command parsing with byte-preserving operands and program arguments.
 #[cfg(feature = "run")]
 pub mod command;
 
@@ -117,6 +446,12 @@ pub use php_function::{PhpFunction, PhpFunctionError, PhpNamespace};
 #[cfg(feature = "native-functions")]
 pub use ripht_php_sapi::native::{PhpException, PhpValue};
 
+#[cfg(feature = "transform")]
+mod transform;
+
+#[cfg(feature = "transform")]
+pub use transform::{Edit, Rejection, SourceFile, Transform, TransformError};
+
 #[cfg(feature = "serve")]
 mod serve;
 
@@ -134,15 +469,27 @@ pub use serve::{
     RunningServer, ServeError, ServeErrorKind, ServerControl, WorkerSource,
 };
 
-/// PHP routing on a caller-owned Tower server.
 #[cfg(feature = "serve")]
 pub mod tower {
+    //! Mount a PHP worker pool as a Tower service inside your own HTTP server.
+    //!
+    //! Pair [`PhpService`] with an [`AppPool`](crate::AppPool) (from `App::pool()`)
+    //! when you already own an Axum or Hyper server and want to route selected
+    //! paths to PHP workers.
+
     pub use ripht_host::{Connection, PhpService};
 }
 
-/// Linked worker dispatch for applications with an async entrypoint.
 #[cfg(feature = "serve")]
 pub mod worker {
+    //! Linked worker dispatch for binaries with an async entrypoint.
+    //!
+    //! When your program uses `#[tokio::main]` or builds its own Tokio runtime and
+    //! serves PHP with linked workers, call [`dispatch_with`] (or [`dispatch`]) in
+    //! synchronous `main` **before** starting Tokio. If the current process was
+    //! spawned as a PHP worker, dispatch runs the worker loop and returns
+    //! `Ok(true)` so `main` can exit immediately.
+
     pub use crate::serve::{dispatch, dispatch_with};
 }
 
@@ -155,17 +502,21 @@ pub use ripht_host::{
 #[cfg(feature = "runtime-bundle")]
 pub use ripht_host::{PhpBuild, PhpBuildError, WorkerBuild};
 
-/// Execute one PHP request and collect its buffered result.
+/// Executes one PHP request in-process and returns its buffered response.
 ///
-/// Configure the engine through [`Engine::configure`] before this call when
-/// custom startup settings are needed. Execution starts the engine on demand.
-/// For streaming output, lifecycle hooks, and response sinks, use the [`Engine`]
-/// namespace methods directly.
+/// If PHP has not started yet in this process, execution starts the engine
+/// automatically. Call [`Engine::configure`] before this function if you need
+/// custom startup settings. For streaming output, lifecycle hooks, or custom
+/// response sinks, use the methods on [`Engine`] directly.
 ///
 /// # Errors
 ///
-/// Returns [`Error::ConcurrentEntry`] when another caller is inside
-/// PHP. Other SAPI execution failures retain their typed source error.
+/// - [`Error::ConcurrentEntry`] if another thread is currently inside PHP.
+/// - [`Error::Reentrant`] if called recursively from inside a PHP callback or
+///   native function on the same thread.
+/// - [`Error::Retired`] if an earlier request's startup failed in this process.
+/// - [`Error::Initialization`] or [`Error::Execution`] for PHP startup or
+///   execution failures.
 #[cfg(feature = "run")]
 pub fn run(context: execution::ExecutionContext) -> Result<execution::ExecutionResult> {
     Engine::execute(context).map_err(Error::from)
@@ -173,7 +524,11 @@ pub fn run(context: execution::ExecutionContext) -> Result<execution::ExecutionR
 
 #[cfg(feature = "runtime")]
 pub mod runtime {
-    //! Stable provider-neutral PHP runtime identity and profile values.
+    //! PHP runtime identity, compiled-in extension records, and license manifests.
+    //!
+    //! Describes what a static PHP build contains — its PHP version, target
+    //! triple, SAPI, compiled extensions, artifact digests, and third-party
+    //! licenses — without depending on how the build was produced.
 
     pub use ripht_runtime_manifest::{
         ArtifactReference, ArtifactReferenceError, BuiltExtension, BuiltExtensions,
@@ -189,12 +544,15 @@ pub mod runtime {
     };
 }
 
-/// Provider-neutral inputs and immutable records for reproducible static PHP runtime construction.
+/// Static PHP build recipes, build locks, build store management, and application bundles.
 ///
-/// The application bundle values (`ApplicationBundle`, `ApplicationBundleBuilder`,
-/// `ApplicationBundleId`, `ApplicationManifest`, `ApplicationBundleLimits`) describe
-/// an application's file tree. They are unrelated to `ripht::PhpBuild`, which is a
-/// validated PHP runtime generation.
+/// Use this module on macOS and Linux to define reproducible PHP builds
+/// (`RuntimeRecipe`, `RuntimeBuildLock`), manage installed PHP builds
+/// (`BuildEntry`, `BuildSelector`), or pack and inspect application bundles
+/// (`ApplicationBundle`, `ApplicationBundleBuilder`, `ApplicationManifest`).
+///
+/// Application bundles package a PHP project's file tree and are separate from
+/// `ripht::PhpBuild`, which represents a validated PHP runtime build.
 #[cfg(feature = "build")]
 pub mod build {
     pub use crate::embedded::embed_app;
@@ -226,14 +584,18 @@ pub mod build {
 
 #[cfg(feature = "process")]
 pub mod process {
-    //! Stable process identity, observation, signaling, and Process Events.
+    //! Process identity, resource sampling, signaling, and kernel-backed process events.
     //!
-    //! Process Events is a kernel-backed way to wait on process exits, work
-    //! notifications, signals, and deadlines from one synchronous, thread-bound
-    //! owner ([`ProcessEventWait`]), woken across a fork by a shareable
-    //! [`WakeSender`]. Facts arrive as a nonempty [`EventBatch`] of
-    //! [`ProcessEvent`]s. It carries opaque tokens only — no raw file
-    //! descriptor, pid, or pointer crosses this surface.
+    //! Read live process identity and memory samples with [`ProcessIdentity`]
+    //! and [`ProcessSampler`], or send signals with [`ProcessSignal`].
+    #![cfg_attr(
+        any(target_os = "linux", target_os = "macos"),
+        doc = "\nOn macOS and Linux, Process Events waits synchronously on child process exits, work notifications, signals, and deadlines from one thread-bound [`ProcessEventWait`], woken across a fork by a shareable [`WakeSender`]. Events arrive as a nonempty [`EventBatch`] of [`ProcessEvent`] values using opaque tokens rather than raw file descriptors or PIDs."
+    )]
+    #![cfg_attr(
+        not(any(target_os = "linux", target_os = "macos")),
+        doc = "\nKernel-backed Process Events (`ProcessEventWait`, `WakeSender`, `EventBatch`, `ProcessEvent`) are available on macOS and Linux."
+    )]
 
     pub use ripht_host::process::{
         ObservedSignal, ProcessIdentity, ProcessIdentityError, ProcessSample, ProcessSampler,
@@ -250,7 +612,12 @@ pub mod process {
     };
 }
 
-/// Backend-neutral terminal facts, events, and restoration.
+/// Terminal facts, raw-mode input, and automatic terminal restoration.
+///
+/// Inspect attached terminal dimensions and color support with
+/// `inspect_terminal`, switch into raw mode with a `RawMode` guard that
+/// restores the terminal on drop, and read normalized keyboard and mouse
+/// events with `TerminalInput`.
 #[cfg(feature = "terminal")]
 pub mod terminal {
     pub use ripht_terminal::{
@@ -267,9 +634,14 @@ pub mod terminal {
     pub use ripht_terminal::{RawMode, TerminalControlError, TerminalInput, inspect_terminal};
 }
 
-/// Stable immutable facts observed by a PHP host.
 #[cfg(feature = "serve")]
 pub mod host {
+    //! Immutable request, trace, and worker lifecycle facts observed by a PHP host.
+    //!
+    //! Subscribe to a running server's [`FactSubscriber`] to receive [`HostFact`]
+    //! events as requests finish, traces are sampled, or workers start and exit,
+    //! or read a point-in-time [`HostSnapshot`] for health checks and metrics.
+
     pub use ripht_host::{
         ControlSnapshot, FactReceiveError, FactSubscriber, HostFact, HostSnapshot,
         HostSnapshotChange, HostSnapshotCursor, HostSnapshotState, HostSnapshotUnavailable,
@@ -288,9 +660,14 @@ pub mod host {
 #[cfg(feature = "extension")]
 pub mod extension;
 
-/// Lower-level capabilities for hosts that need to compose Ripht directly.
+/// Lower-level APIs for building custom PHP hosts, streaming sinks, and native bridges.
+///
+/// Most applications start with top-level types like `App`, `PhpFunction`, and
+/// `AppServer`. Reach into this module when you need direct control over
+/// `SapiConfig`, custom response sinks, raw native registration, filesystem
+/// watchers, worker pools, or static link plans.
 pub mod advanced {
-    /// Filesystem observation, batching, and content identity.
+    /// Filesystem watching, debounced change batches, and content fingerprints.
     #[cfg(feature = "watch")]
     pub mod watch {
         pub use ripht_host::watch::{
@@ -347,11 +724,11 @@ pub mod advanced {
     #[cfg(feature = "run")]
     pub mod execution {
         pub use ripht_php_sapi::{
-            AdapterError, BufferedResponseSink, ExecutionControl, ExecutionHooks, ExecutionOptions,
-            Executor, IniDirectiveError, MAX_TRACE_NODES, MAX_TRACE_PATTERNS, NoOpHooks,
-            OutputAction, PHP_VERSION_ID, PhpSapiAdapter, ResponseSink, SapiConfig, SapiError,
-            SinkResult, StreamingCallback, StreamingResponseSink, TraceError, TracePatterns,
-            validate_ini_directive,
+            AdapterError, BufferedResponseSink, CompileTransform, Compiled, ExecutionControl,
+            ExecutionHooks, ExecutionOptions, Executor, IniDirectiveError, MAX_TRACE_NODES,
+            MAX_TRACE_PATTERNS, NoOpHooks, OutputAction, PHP_VERSION_ID, PhpSapiAdapter,
+            ResponseSink, SapiConfig, SapiError, SinkResult, StreamingCallback,
+            StreamingResponseSink, TraceError, TracePatterns, validate_ini_directive,
         };
 
         /// Native PHP function registration through the host's SAPI config.
@@ -367,19 +744,16 @@ pub mod advanced {
         }
     }
 
-    /// Capability registries handed to extensions while they register.
+    /// Registry handles and helper functions used while registering extensions.
     ///
-    /// Holds the registry handles (`HostRegistry`, `PhpRegistry`,
-    /// `OffloadRegistry` with its `OffloadJob`, `DuplexRegistry` with the
-    /// `DuplexSocket` a handler receives, and `HostCallRegistry` with the
-    /// `HostCall` a handler receives), the
-    /// types extension routes, functions and host calls are written with
-    /// (`MountPrefix`, `Router`, `routing`, `Bytes`), the functions that give a
-    /// consumer that owns its worker or its `ServerBuilder` what the
-    /// registrations produced (`native_functions`, `owned_native_functions`,
-    /// `route_mounts`, `host_calls`, `worker_fingerprint`), and the
-    /// opt-in `HostControlExtension`, which gives PHP typed host controls, and
-    /// `HeldStreamsExtension`, which registers `Ripht\Stream\Native\publish`.
+    /// Includes the per-capability registries (`HostRegistry`, `PhpRegistry`,
+    /// `OffloadRegistry` + `OffloadJob`, `DuplexRegistry` + `DuplexSocket`, and
+    /// `HostCallRegistry` + `HostCall`), routing types (`MountPrefix`,
+    /// `Router`, `routing`, `Bytes`), extraction helpers for custom hosts and
+    /// workers (`native_functions`, `owned_native_functions`, `route_mounts`,
+    /// `host_calls`, `worker_fingerprint`), and the opt-in built-in extensions
+    /// `RuntimeFloorExtension`, `HostControlExtension`, and
+    /// `HeldStreamsExtension`.
     #[cfg(feature = "extension")]
     pub mod extension {
         #[cfg(feature = "serve")]
@@ -645,7 +1019,7 @@ pub mod advanced {
     }
 }
 
-/// Opt-in implementation APIs for native hosts that reach below the facade.
+/// Opt-in internal APIs for native hosts that need direct backend diagnostics.
 pub mod internals {
     /// Process-event implementation APIs behind the `private-process-events` feature.
     #[cfg(feature = "private-process-events")]

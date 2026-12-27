@@ -1,3 +1,10 @@
+//! Turning a finished `static-php-cli` source build into a linkable PHP prefix.
+//!
+//! [`stage_static_php_cli_prefix`] runs the four post-compile steps in order:
+//! reads `buildroot/build-manifest.json` and `downloads/.cache.json`, creates
+//! the [`RuntimeBuildLock`], hashes the host C compiler (and macOS SDK), and
+//! materializes the validated static PHP prefix with `lib/ripht-link-plan.json`.
+
 use std::path::Path;
 
 use ripht_runtime_manifest::ProviderPin;
@@ -10,15 +17,17 @@ use crate::{
     materialize_static_php_cli_prefix, read_static_php_cli_output, source_build_lock,
 };
 
-/// The materialized PHP prefix and the exact inputs used to produce it.
+/// A staged static PHP prefix paired with the [`RuntimeBuildLock`] built from
+/// the `static-php-cli` workspace.
 pub struct StagedStaticPhpCliPrefix {
-    /// Prefix carrying the validated static link plan.
+    /// Materialized static PHP prefix (`bin/`, `include/`, `lib/`, and link plan).
     pub prefix: StaticPhpCliPrefix,
-    /// Locked provider, artifacts, and PHP extensions.
+    /// Resolved lockfile recording the build tool, artifacts, and static extensions.
     pub build_lock: RuntimeBuildLock,
 }
 
-/// Stages a completed StaticPHP source build into a new prefix directory.
+/// Stages a completed `static-php-cli` source workspace into a new static PHP
+/// prefix at `destination` (which must not already exist).
 pub async fn stage_static_php_cli_prefix(
     recipe: &RuntimeRecipe,
     workspace: &Path,
@@ -37,19 +46,19 @@ pub async fn stage_static_php_cli_prefix(
     Ok(StagedStaticPhpCliPrefix { prefix, build_lock })
 }
 
-/// A completed StaticPHP workspace could not be staged.
+/// Errors returned when staging a finished `static-php-cli` workspace.
 #[derive(Debug, Error)]
 pub enum StaticPhpCliStageError {
-    /// StaticPHP did not produce the expected files and build metadata.
+    /// `static-php-cli` did not produce the expected build manifest or cache files.
     #[error(transparent)]
     Output(#[from] StaticPhpCliOutputReadError),
-    /// The build's output disagrees with its recipe or provider.
+    /// The build output disagreed with the recipe or build tool pin.
     #[error(transparent)]
     Lock(#[from] ProviderOutputError),
-    /// The platform's linker inputs could not be determined.
+    /// The host compiler or macOS SDK digests could not be collected.
     #[error(transparent)]
     Platform(#[from] StaticPhpCliPlatformError),
-    /// The prefix could not be written or validated.
+    /// The static PHP prefix could not be materialized or failed its runtime probe.
     #[error(transparent)]
     Prefix(#[from] StaticPhpCliPrefixError),
 }

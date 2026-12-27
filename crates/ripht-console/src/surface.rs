@@ -1,10 +1,8 @@
-//! The one place a render becomes bytes.
+//! Output surfaces for writing rendered answers to stdout and commentary to stderr.
 //!
-//! Two things are load-bearing here, and both are types rather than rules.
-//!
-//! **The two streams are different types.** [`Data`] owns the answer and
-//! [`Notes`] owns commentary. A command that hands both descriptors to another
-//! program gets neither.
+//! [`Data`](crate::surface::Data) writes the command's answer and
+//! [`Notes`](crate::surface::Notes) writes progress or warnings. A command that
+//! hands stdout and stderr directly to a child process receives neither.
 //!
 //! **Color is fixed per stream, decided once.** `anstream` already handles
 //! `NO_COLOR`, `CLICOLOR`, `CLICOLOR_FORCE`, `TERM=dumb`, redirection and
@@ -12,9 +10,9 @@
 //! The pure renderer receives the same stream-aware decision through its
 //! viewport, and `anstream` remains the final output guard.
 //!
-//! The brand is injected once, into [`Surfaces`], and carried into every
-//! per-stream [`Viewport`] the flush builds — this crate never holds a product
-//! identity of its own.
+//! The brand is injected once, into [`Surfaces`](crate::surface::Surfaces), and
+//! carried into every per-stream [`Viewport`](crate::terminal::Viewport) the
+//! flush builds — this crate never holds a product identity of its own.
 
 use std::io::Write;
 
@@ -26,9 +24,9 @@ use crate::theme::Brand;
 
 /// What a command is permitted to write to, given how it reports.
 ///
-/// A rendering leaf owns both streams; a passthrough leaf hands both descriptors
-/// to a child and owns neither. Deriving this from the command definition, rather
-/// than declaring it twice, keeps the two from disagreeing.
+/// A command that renders output owns both streams; a command that hands stdout
+/// and stderr directly to a child process owns neither. Deriving this from the
+/// command definition keeps the two from disagreeing.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OutputMode {
     /// Human output only.
@@ -151,6 +149,37 @@ impl Surfaces {
 /// JSON goes entirely to stdout: a machine consumer needs one document, not a
 /// document plus commentary. A human render splits between the two streams, so
 /// the answer still survives a pipe that drops the commentary.
+///
+/// # Errors
+///
+/// Returns any I/O error from writing or flushing the underlying stream.
+///
+/// # Examples
+///
+/// ```rust,no_run
+/// use ripht_console::Project;
+/// use ripht_console::element::{Element, Tone};
+/// use ripht_console::report::{Detail, Mode, Report};
+/// use ripht_console::schema::Schema;
+/// use ripht_console::surface::{OutputMode, Surfaces, emit};
+/// use ripht_console::theme::Brand;
+///
+/// struct Ready;
+///
+/// impl Project for Ready {
+///     fn schema(&self) -> Schema { Schema::new("mytool.ready", 1) }
+///     fn human(&self, _detail: Detail) -> Report {
+///         Report::new().succeeding("ready")
+///     }
+///     fn json(&self) -> serde_json::Value {
+///         serde_json::json!({ "ready": true })
+///     }
+/// }
+///
+/// let mut surfaces = Surfaces::of(OutputMode::HumanOrJson, Brand::default(), Some("MYTOOL_THEME"));
+/// emit(&Ready, Mode::Human, Detail::Default, &mut surfaces)?;
+/// # Ok::<(), std::io::Error>(())
+/// ```
 pub fn emit(
     report: &dyn Project,
     mode: Mode,

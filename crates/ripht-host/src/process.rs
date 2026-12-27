@@ -1,8 +1,45 @@
-//! Exact process identity and resource observation.
+//! Identify processes safely across PID reuse, sample CPU and memory usage,
+//! launch owned child processes, and wait on OS process events.
 //!
-//! A PID is display data, not authority. [`ProcessIdentity`] couples it to the
-//! opaque start token reported by the operating system, and every later read
-//! revalidates that pair before returning facts about the process tree.
+//! Operating systems recycle numeric PIDs after a process exits. Relying on a
+//! bare PID risks signaling or inspecting a completely unrelated process that
+//! happened to reuse the same number. This module solves that problem by
+//! pairing every PID with the OS start token in [`ProcessIdentity`] and
+//! re-checking both before reading metrics or delivering signals.
+//!
+//! Key building blocks:
+//!
+//! - [`ProcessIdentity`]: reuse-safe `(pid, start_token)` pair for one live
+//!   process instance.
+//! - [`ProcessSampler`] and [`ProcessSample`]: measure resident memory,
+//!   virtual memory, process count, and CPU usage across a process and all of
+//!   its descendants.
+//! - [`ProcessTopology`] and [`ProcessSignal`]: capture a process tree's exact
+//!   member identities and deliver portable signals only to members that still
+//!   match.
+//! - On Unix, `OwnedProcessRegistry` spawns children in their own session,
+//!   captures bounded stdout/stderr transcripts, and reports the result of
+//!   cleaning up the process group; `failure_conduit` provides a private datagram
+//!   channel for child failure reporting.
+//! - On Linux and macOS, `events` waits synchronously on kernel-backed wake
+//!   channels, `SIGINT`/`SIGTERM`, exact process exits, and deadlines, while
+//!   `capabilities` exposes those primitives to PHP callbacks via opaque string
+//!   handles.
+//!
+//! # Example: sampling the current process tree
+//!
+//! ```rust
+//! use ripht_host::process::{ProcessIdentity, ProcessSampler};
+//!
+//! let me = ProcessIdentity::current()?;
+//! let mut sampler = ProcessSampler::default();
+//!
+//! if let Some(sample) = sampler.sample_tree(me)? {
+//!     assert!(sample.process_count >= 1);
+//!     assert!(sample.rss_bytes > 0);
+//! }
+//! # Ok::<(), ripht_host::process::ProcessIdentityError>(())
+//! ```
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -51,16 +88,35 @@ pub fn lock_spawns() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// One process-directed signal observed by a process-event waiter.
+/// Process-directed Unix signal observed by a process-event waiter.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum ObservedSignal {
-    /// An interrupt request (`SIGINT`).
+    /// Interrupt signal (`SIGINT`, such as Ctrl-C).
     Interrupt,
-    /// A graceful termination request (`SIGTERM`).
+    /// Graceful termination signal (`SIGTERM`).
     Terminate,
 }
 
-/// One exact operating-system process instance.
+/// Reuse-safe identifier for one specific operating-system process instance.
+///
+/// Combines a nonzero PID with the opaque start token reported by the OS. Two
+/// `ProcessIdentity` values compare equal (`==`) only when both their PID and
+/// start token match (parent PID is ignored because processes can be reparented
+/// to init).
+///
+/// Call [`ProcessIdentity::is_current`] before acting on a stored identity to
+/// verify the original process is still alive and its PID has not been reused.
+///
+/// # Example
+///
+/// ```rust
+/// use ripht_host::process::ProcessIdentity;
+///
+/// let me = ProcessIdentity::current()?;
+/// assert_eq!(me.pid().get(), std::process::id());
+/// assert!(me.is_current()?);
+/// # Ok::<(), ripht_host::process::ProcessIdentityError>(())
+/// ```
 #[derive(Clone, Copy, Debug)]
 pub struct ProcessIdentity {
     pid: NonZeroU32,
@@ -84,14 +140,15 @@ impl Hash for ProcessIdentity {
 }
 
 impl ProcessIdentity {
-    /// Reads an exact identity for a live PID.
+    /// Looks up the live process at `pid` and returns its [`ProcessIdentity`],
+    /// or `Ok(None)` if no process with that PID currently exists.
     ///
     /// # Errors
     ///
-    /// Returns [`ProcessIdentityError::InvalidPid`] for zero,
-    /// [`ProcessIdentityError::IdentityUnavailable`] when the platform cannot
-    /// supply a reuse-safe start token, or [`ProcessIdentityError::Inspect`]
-    /// when the process may exist but cannot be inspected.
+    /// Returns [`ProcessIdentityError::InvalidPid`] if `pid == 0`,
+    /// [`ProcessIdentityError::IdentityUnavailable`] if the OS cannot supply a
+    /// start token for `pid`, or [`ProcessIdentityError::Inspect`] if the
+    /// process could not be queried.
     pub fn read(pid: u32) -> Result<Option<Self>, ProcessIdentityError> {
         let pid = NonZeroU32::new(pid).ok_or(ProcessIdentityError::InvalidPid(pid))?;
         let Some(info) = processkit::process_info(pid.get())
@@ -110,14 +167,16 @@ impl ProcessIdentity {
         }))
     }
 
-    /// Reconstitutes an observed PID/start-token pair for an exact operation.
+    /// Reconstructs a [`ProcessIdentity`] from a previously recorded `pid` and
+    /// `start_token` (for example, values read from IPC or a log record).
     ///
-    /// This value grants no authority by itself. An owning registry still
-    /// matches the complete identity before touching process state.
+    /// Does not check whether the process is still running and grants no
+    /// permission on its own; call [`Self::is_current`] or pass it to an
+    /// owning registry to verify it.
     ///
     /// # Errors
     ///
-    /// Returns [`ProcessIdentityError::InvalidPid`] for zero.
+    /// Returns [`ProcessIdentityError::InvalidPid`] if `pid == 0`.
     pub fn from_start_token(pid: u32, start_token: u64) -> Result<Self, ProcessIdentityError> {
         let pid = NonZeroU32::new(pid).ok_or(ProcessIdentityError::InvalidPid(pid))?;
 
@@ -128,38 +187,46 @@ impl ProcessIdentity {
         })
     }
 
-    /// Reads the current process's exact identity.
+    /// Returns the [`ProcessIdentity`] of the currently executing process.
     ///
     /// # Errors
     ///
-    /// Returns the same errors as [`Self::read`], plus
-    /// [`ProcessIdentityError::CurrentProcessMissing`] if the operating system
-    /// cannot find the calling process.
+    /// Returns the same errors as [`Self::read`], or
+    /// [`ProcessIdentityError::CurrentProcessMissing`] if the OS did not
+    /// return an entry for [`std::process::id`].
     pub fn current() -> Result<Self, ProcessIdentityError> {
         Self::read(std::process::id())?.ok_or(ProcessIdentityError::CurrentProcessMissing)
     }
 
-    /// Returns the observed PID.
+    /// Returns the nonzero numeric PID.
     pub fn pid(self) -> NonZeroU32 {
         self.pid
     }
 
-    /// Returns the observed parent PID when the platform supplied one.
+    /// Returns the parent PID observed when this identity was read, if
+    /// available.
     pub fn parent(self) -> Option<NonZeroU32> {
         self.parent
     }
 
-    /// Returns the opaque platform start token used only for equality.
+    /// Returns the opaque OS start token used to detect PID reuse.
+    ///
+    /// Treat this value as an opaque equality key rather than a wall-clock
+    /// timestamp; its units and epoch vary by operating system.
     pub fn start_token(self) -> u64 {
         self.start_token
     }
 
-    /// Reports whether the PID still names this exact process instance.
+    /// Checks whether the OS process table still contains this exact process
+    /// instance (matching both PID and start token).
+    ///
+    /// Returns `Ok(false)` if the process has exited or its PID was reused by
+    /// a different process.
     ///
     /// # Errors
     ///
-    /// Returns an inspection or identity-availability error rather than
-    /// treating uncertainty as process exit.
+    /// Returns [`ProcessIdentityError`] if the OS could not be queried, rather
+    /// than misreporting an inspection error as process exit.
     pub fn is_current(self) -> Result<bool, ProcessIdentityError> {
         Ok(Self::read(self.pid.get())?.is_some_and(|current| {
             current.pid == self.pid && current.start_token == self.start_token
@@ -173,17 +240,17 @@ impl fmt::Display for ProcessIdentity {
     }
 }
 
-/// Why exact process identity or sampling was unavailable.
+/// Error returned when reading or validating a [`ProcessIdentity`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum ProcessIdentityError {
-    /// Zero is not a process identifier.
+    /// Passed `0`, which is never a valid process identifier.
     InvalidPid(u32),
-    /// The current process was unexpectedly absent from the process table.
+    /// The OS process table did not contain the calling process.
     CurrentProcessMissing,
-    /// The platform found the process but supplied no reuse-safe start token.
+    /// The process exists, but the OS did not provide a reuse-safe start token.
     IdentityUnavailable(u32),
-    /// The operating system could not inspect a process that may still exist.
+    /// Querying the OS process table failed (for example, due to permissions).
     Inspect(String),
 }
 
@@ -205,20 +272,45 @@ impl fmt::Display for ProcessIdentityError {
 
 impl std::error::Error for ProcessIdentityError {}
 
-/// One resource reading for an exact process and its current descendants.
+/// Aggregated memory, CPU, and process count for one [`ProcessIdentity`] and
+/// all of its live child processes, returned by [`ProcessSampler::sample_tree`].
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ProcessSample {
-    /// Number of processes represented by this sample.
+    /// Total number of processes in the tree (the root plus its descendants,
+    /// excluding individual OS threads).
     pub process_count: usize,
-    /// Resident memory in bytes.
+    /// Combined resident set size (physical RAM) in bytes across the tree.
     pub rss_bytes: u64,
-    /// Virtual memory in bytes.
+    /// Combined virtual memory size in bytes across the tree.
     pub virtual_bytes: u64,
-    /// Combined processor utilization since the sampler's previous refresh.
+    /// Combined CPU percentage across the tree since the previous refresh of
+    /// the [`ProcessSampler`].
+    ///
+    /// Can exceed `100.0` on multi-core machines and is typically `0.0` on the
+    /// very first sample because CPU usage is computed as a delta between two
+    /// refreshes.
     pub cpu_percent: f64,
 }
 
-/// Reusable process table for exact process-tree resource samples.
+/// Reusable sampler that measures memory and CPU usage for a process and its
+/// descendants.
+///
+/// Keep one `ProcessSampler` alive across periodic reads so CPU percentages can
+/// be calculated from the delta between successive refreshes.
+///
+/// # Example
+///
+/// ```rust
+/// use ripht_host::process::{ProcessIdentity, ProcessSampler};
+///
+/// let identity = ProcessIdentity::current()?;
+/// let mut sampler = ProcessSampler::default();
+///
+/// let first = sampler.sample_tree(identity)?.expect("current process exists");
+/// assert!(first.process_count >= 1);
+/// assert!(first.rss_bytes > 0);
+/// # Ok::<(), ripht_host::process::ProcessIdentityError>(())
+/// ```
 pub struct ProcessSampler {
     system: System,
 }
@@ -232,16 +324,16 @@ impl Default for ProcessSampler {
 }
 
 impl ProcessSampler {
-    /// Samples one exact process and every descendant visible in the same census.
+    /// Measures `identity` together with every live descendant process found
+    /// in the same process-table scan.
     ///
-    /// `Ok(None)` means the identity is gone or its PID was reused. The first CPU
-    /// sample is normally zero because processor utilization is a delta between
-    /// refreshes.
+    /// Validates `identity` both before and after scanning so a PID reused
+    /// mid-scan returns `Ok(None)` instead of mixing another process's metrics.
+    /// Individual OS threads on Linux are excluded from `process_count`.
     ///
     /// # Errors
     ///
-    /// Returns identity inspection failures without converting uncertainty into
-    /// a false process-exit result.
+    /// Returns [`ProcessIdentityError`] if `identity` cannot be revalidated.
     pub fn sample_tree(
         &mut self,
         identity: ProcessIdentity,

@@ -1,3 +1,6 @@
+//! Out-of-band failure guard and cleanup-completion handle for a
+//! [`super::ManagedService`].
+
 use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
@@ -10,15 +13,18 @@ use crate::process::failure_conduit::FailureReceiver;
 
 use super::state::ServiceEvent;
 
-/// Why producer-tree cleanup could not be verified.
+/// Error reported when process-group cleanup for a managed service could not
+/// be verified.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub enum ManagedServiceCleanupError {
-    /// The registration disappeared without acknowledging a cleanup result.
+    /// The supervisor dropped its cleanup registration without reporting
+    /// success or failure.
     Abandoned,
-    /// Launch rollback failed before the actor could own the child.
+    /// Launch failed part-way through and rolling back the partially spawned
+    /// child could not be verified.
     LaunchRollbackUnverified,
-    /// Exact owned-process cleanup failed.
+    /// Process-group cleanup returned a [`ProcessRegistryError`].
     Operation(Arc<ProcessRegistryError>),
 }
 
@@ -50,24 +56,37 @@ impl From<ProcessRegistryError> for ManagedServiceCleanupError {
     }
 }
 
-/// One monitor's independent obligation to drain its exact managed service.
+/// Out-of-band trigger paired with [`super::ManagedServiceConfig::with_failure_guard`]
+/// that initiates bounded teardown when a separate failure monitor sees a
+/// child crash or failure packet.
 ///
-/// Reporting or dropping this guard bypasses the ordinary command mailbox.
-/// Its registration retains the failure endpoint through owned-tree cleanup.
+/// Unlike [`super::ManagedServiceController`] commands, signaling this guard
+/// bypasses the regular command queue so a full queue cannot block emergency
+/// shutdown. Calling [`Self::report`] (or dropping the guard) locks in the
+/// forced-kill deadline at `observed_at + kill_after`.
+///
+/// The guard also keeps the associated [`FailureReceiver`] alive until the
+/// entire child process group has been cleaned up, and lets callers await that
+/// cleanup through [`Self::subscribe_cleanup`].
 pub struct ManagedServiceFailureGuard {
     notification: Option<oneshot::Sender<Instant>>,
     cleanup: watch::Receiver<Option<Result<(), ManagedServiceCleanupError>>>,
 }
 
 impl ManagedServiceFailureGuard {
-    /// Freezes the first observed failure time; subsequent reports do nothing.
+    /// Records the first failure timestamp and triggers bounded drain on the
+    /// supervised service.
+    ///
+    /// Only the first call takes effect; later calls are ignored so the
+    /// forced-kill deadline cannot be pushed back.
     pub fn report(&mut self, observed_at: Instant) {
         if let Some(notification) = self.notification.take() {
             let _ = notification.send(observed_at);
         }
     }
 
-    /// Subscribes to launch rollback or exact managed-tree cleanup completion.
+    /// Returns a cloneable [`ManagedServiceCleanup`] handle that resolves once
+    /// launch rollback or full child process-group cleanup has been verified.
     pub fn subscribe_cleanup(&self) -> ManagedServiceCleanup {
         ManagedServiceCleanup {
             completed: self.cleanup.clone(),
@@ -81,18 +100,26 @@ impl Drop for ManagedServiceFailureGuard {
     }
 }
 
-/// Cloneable completion authority available before the child is launched.
+/// Cloneable handle for awaiting verified cleanup of a managed service's child
+/// process group.
+///
+/// Obtain one from [`ManagedServiceFailureGuard::subscribe_cleanup`] before
+/// launching the service so cleanup can be awaited even if launch fails or the
+/// supervisor task panics.
 #[derive(Clone)]
 pub struct ManagedServiceCleanup {
     completed: watch::Receiver<Option<Result<(), ManagedServiceCleanupError>>>,
 }
 
 impl ManagedServiceCleanup {
-    /// Waits for verified cleanup; loss of the owner is an error, not completion.
+    /// Waits until launch rollback or full process-group cleanup finishes.
     ///
     /// # Errors
     ///
-    /// Returns the cleanup failure or an abandoned-registration diagnostic.
+    /// Returns [`ManagedServiceCleanupError::Operation`] or
+    /// [`ManagedServiceCleanupError::LaunchRollbackUnverified`] if cleanup
+    /// failed, or [`ManagedServiceCleanupError::Abandoned`] if the supervisor
+    /// dropped without reporting an outcome.
     pub async fn wait(&mut self) -> Result<(), ManagedServiceCleanupError> {
         loop {
             if let Some(result) = self.completed.borrow_and_update().clone() {

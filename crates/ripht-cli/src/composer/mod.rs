@@ -1,3 +1,13 @@
+//! Runs `composer check-platform-reqs --lock --format=json` against the
+//! selected PHP build.
+//!
+//! Used by `ripht serve`, `ripht doctor`, and `ripht ext check` to verify that
+//! the chosen PHP version and extensions satisfy an application's
+//! `composer.lock` before serving traffic. Runs Composer in its own process
+//! group with bounded stdout/stderr capture and a 60-second timeout, preferring
+//! `--composer-bin`, then a local `composer.phar` (executed with the selected
+//! build's PHP), then `composer` on `PATH`.
+
 use std::env;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read};

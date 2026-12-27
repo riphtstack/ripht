@@ -18,6 +18,8 @@ Ripht is new. These are the things it doesn't do yet, and what to use meanwhile.
 | The `readline`, `pcntl` and `posix` extensions in the Windows PHP builds | the macOS or Linux build |
 | On Windows, replacing workers with `SIGHUP`: Windows has no such signal | `roll_workers` on the server's control ([Reloading workers](serving.md#reloading-workers)), or restart the server |
 | On Windows, `opcache.preload`: PHP's OPcache refuses it there | load the classes from the app's bootstrap |
+| Shared extensions (`extension=`, `zend_extension=`, `dl()`) in a server you compile yourself: the linker drops the PHP functions they call | `ripht run` and `ripht serve` load them on macOS and Linux when they're built for the same non-thread-safe PHP version. In your own server, export PHP's functions from its `build.rs` with `println!("cargo:rustc-link-arg-bins=-Wl,-export_dynamic");` (`--export-dynamic` on Linux), or compile the extension [into PHP](shipping.md#php-with-your-own-extensions) |
+| Shared extensions on Windows: their DLLs need `php8.dll`, which a static PHP doesn't have | the extensions already in the Windows PHP builds |
 | The client's address and scheme behind a proxy | `REMOTE_ADDR` is the proxy's address and `HTTPS` is off; use your framework's trusted-proxy setting ([On a public server](migrating-from-nginx-fpm.md#on-a-public-server)) |
 | Type checking or lint output from the source index | run PHPStan or Mago; the index reports parse errors only |
 

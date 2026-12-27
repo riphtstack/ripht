@@ -1,8 +1,8 @@
 //! `ripht setup --from` and `ripht serve` on Windows: setup publishes an unpacked
 //! release's PHP build into the store and links nothing, `ripht serve` and
 //! `ripht doctor` run the selected build's workers, Ctrl-Break drains a request
-//! in flight, a second Ctrl-C stops at once, and closing the console stops the
-//! server before Windows ends it.
+//! in flight, a second Ctrl-C stops at once, and closing the console drains
+//! too.
 //!
 //! The release's runtime is a fixture generation whose worker is this build's
 //! `ripht.exe`. Console events go only to a process group or console this test
@@ -24,8 +24,8 @@ use std::time::{Duration, Instant};
 use ripht::advanced::build::BuildStore;
 use ripht::execution::PHP_VERSION;
 use ripht_runtime_manifest::{
-    BuildId, BuildName, BuildSelection, NAMES_FILE, SELECTION_FILE, format_build_names,
-    format_build_selection,
+    BuildId, BuildName, BuildSelection, NAMES_FILE, PHP_SECURITY_FLOOR, SELECTION_FILE,
+    format_build_names, format_build_selection,
 };
 
 mod support;
@@ -38,8 +38,6 @@ use support::{
 const DEADLINE: Duration = Duration::from_secs(30);
 /// Windows ends a process 5 s after its console closes.
 const CLOSE_BOUND: Duration = Duration::from_secs(4);
-/// The status of a process Windows ended for a console event.
-const STATUS_CONTROL_C_EXIT: u32 = 0xC000_013A;
 const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
 const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -200,6 +198,32 @@ fn setup_publishes_the_release_and_links_nothing() {
 }
 
 #[test]
+fn setup_makes_its_build_the_default() {
+    let release = Release::new();
+    let other = release.root.path().join("other");
+    let launcher = release.release().join("bin").join("ripht.exe");
+    let (_, version) = PHP_SECURITY_FLOOR
+        .into_iter()
+        .find(|(_, version)| *version != PHP_VERSION)
+        .unwrap();
+    write_bundle_with_worker_binary(&other, &launcher, version);
+    let name = BuildName::parse(version).unwrap();
+    let store = release.store();
+    let id = store.install_named(&other, &name).unwrap().build_id;
+    store.select_named(&name, &id).unwrap();
+
+    let setup = release.setup();
+
+    assert_eq!(setup["data"]["selected"], true);
+    let doctor = json_report(&release.ripht(&["doctor", "--json"]), "doctor", true);
+    assert_eq!(
+        doctor["data"]["builds"]["serve"]["generation"],
+        setup["data"]["generation"]
+    );
+    assert_eq!(doctor["data"]["application_probe"]["status"], 200);
+}
+
+#[test]
 fn setup_beside_a_ripht_use_store_serves_its_own_build() {
     let release = Release::new();
     let cargo_build = release.write_use_store();
@@ -349,6 +373,21 @@ fn a_release_s_own_launcher_installs_its_build_on_first_use() {
 }
 
 #[test]
+fn an_application_on_a_network_share_is_served() {
+    let release = Release::new();
+    let app = fs::canonicalize(release.app()).unwrap();
+    let app = app.to_str().unwrap().trim_start_matches(r"\\?\");
+    // `\\localhost\C$` is drive C as a share, open to administrators only.
+    let share = PathBuf::from(format!(r"\\localhost\{}", app.replacen(':', "$", 1)));
+    if !share.is_dir() {
+        return;
+    }
+    release.setup();
+
+    Server::start_in(&release, &share, CREATE_NEW_PROCESS_GROUP);
+}
+
+#[test]
 fn ctrl_break_drains_the_request_in_flight() {
     if !has_console() {
         return;
@@ -397,33 +436,31 @@ fn a_second_ctrl_c_stops_at_once() {
     clippy::disallowed_macros,
     reason = "Test reports a scenario this console cannot run"
 )]
-fn closing_the_console_stops_before_windows_ends_the_server() {
+fn closing_the_console_answers_the_request_in_flight() {
     let release = Release::new();
     release.setup();
     let mut server = Server::start(&release, CREATE_NEW_CONSOLE);
     let held = server.hold();
-    let closed = Instant::now();
 
     if !server.send("close") {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "CI opens closable consoles"
+        );
         eprintln!("serve_windows: skipped closing: the server's console has no window to close");
         return;
     }
+    server.draining();
+    server.release();
 
-    let status = server.exit_within(DEADLINE);
-    let elapsed = closed.elapsed();
-    assert_ne!(
+    assert_eq!(
         held.join().unwrap().as_deref(),
         Ok("held"),
         "{}",
         server.log()
     );
-    assert_ne!(
-        status.code().map(i32::cast_unsigned),
-        Some(STATUS_CONTROL_C_EXIT),
-        "Windows ended the server: {}",
-        server.log()
-    );
-    assert!(elapsed < CLOSE_BOUND, "stopped after {elapsed:?}");
+    let status = server.exit_within(CLOSE_BOUND);
+    assert_eq!(status.code(), Some(0), "{}", server.log());
 }
 
 /// Attaches to the console of the process `RIPHT_TEST_CONSOLE_EVENT` names and
@@ -479,6 +516,10 @@ struct Server {
 
 impl Server {
     fn start(release: &Release, flags: u32) -> Self {
+        Self::start_in(release, &release.app(), flags)
+    }
+
+    fn start_in(release: &Release, app: &Path, flags: u32) -> Self {
         let address = TcpListener::bind("127.0.0.1:0")
             .unwrap()
             .local_addr()
@@ -486,6 +527,7 @@ impl Server {
         let log = release.root.path().join("serve.log");
         let child = release
             .command(Path::new(env!("CARGO_BIN_EXE_ripht")))
+            .current_dir(app)
             .args(["serve", "--workers", "1", "--log-format", "json", "--addr"])
             .arg(address.to_string())
             .creation_flags(flags)
@@ -497,7 +539,7 @@ impl Server {
         let mut server = Self {
             child,
             address,
-            app: release.app(),
+            app: app.to_path_buf(),
             log,
         };
         server.ready();

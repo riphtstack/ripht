@@ -1,8 +1,20 @@
-//! Request-target resolution.
+//! Mapping incoming HTTP URLs to static files or PHP scripts.
 //!
-//! [`ServeResolver`] maps a method, URI, and `Accept-Encoding` value onto a
-//! [`ServePlan`] — static file, PHP execution, redirect, or refusal — using
-//! boundary-checked paths and no response I/O.
+//! [`ServeResolver`] replaces nginx's `root`, `try_files`, `gzip_static`, and
+//! `location ~ \.php$` rules:
+//!
+//! - Existing non-PHP files under `public/` are served directly for `GET` and
+//!   `HEAD` (pass the resulting [`StaticPlan`] to [`static_response`](crate::static_response)).
+//!   When the client sends `Accept-Encoding`, precompressed siblings (`.br`,
+//!   `.gz`, `.zst`) are selected automatically.
+//! - Any `.php` file under `public/` runs as PHP, so keep user-uploaded files
+//!   outside `public/`.
+//! - Paths containing hidden segments (such as `/.env`) are rejected with
+//!   `403 Forbidden`, and symlinks pointing outside `public/` are blocked.
+//! - Unmatched paths fall back to the configured front controller
+//!   (`public/index.php`) in [`ServeMode::FrontController`] mode, return `404`
+//!   in [`ServeMode::ScriptFile`] mode, or follow `php -S` semantics in
+//!   [`ServeMode::DevelopmentServer`] mode.
 
 use std::borrow::Cow;
 use std::ffi::OsStr;
@@ -17,7 +29,28 @@ use strict_path::{PathBoundary, StrictPath, StrictPathError};
 use crate::config::{HiddenFiles, PrecompressedEncoding, ResolverConfig, ServeMode, SymlinkPolicy};
 
 #[derive(Clone)]
-/// Resolves HTTP request targets without performing response I/O.
+/// Decides whether an HTTP request serves a static file, runs a PHP script,
+/// redirects, or returns an error status.
+///
+/// Performs path validation and filesystem lookup only; it never reads file
+/// contents or runs PHP.
+///
+/// # Examples
+///
+/// ```rust,no_run
+/// use std::path::Path;
+/// use ripht_host::{ResolverConfig, ServePlan, ServeRequest, ServeResolver};
+///
+/// let resolver = ServeResolver::new(Path::new("."), &ResolverConfig::default())?;
+/// match resolver.resolve(&ServeRequest::get("/assets/app.css")) {
+///     ServePlan::StaticFile(plan) => { /* pass `plan` to `static_response` */ }
+///     ServePlan::PhpFrontController(plan) | ServePlan::PhpScriptFile(plan) => {
+///         println!("PHP script: {}", plan.script_name);
+///     }
+///     other => println!("other response: {other:?}"),
+/// }
+/// # Ok::<(), ripht_host::ResolverBuildError>(())
+/// ```
 pub struct ServeResolver {
     public_root: PathBoundary<PublicRoot>,
     public_dir: Arc<Dir>,
@@ -36,49 +69,54 @@ pub struct ServeResolver {
 pub struct PublicRoot;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-/// Request attributes used to select a serving plan.
+/// Minimal HTTP request inputs needed by [`ServeResolver::resolve`].
 pub struct ServeRequest {
-    /// HTTP method token.
+    /// HTTP method (`"GET"`, `"HEAD"`, `"POST"`, etc.).
     pub method: String,
-    /// Request target, including an optional query string.
+    /// Request target path and optional query string (for example `"/users?page=2"`).
     pub uri: String,
-    /// Combined `Accept-Encoding` field value, or an empty string when absent.
+    /// Combined `Accept-Encoding` header value (empty string when absent), used
+    /// to pick precompressed `.br`, `.gz`, or `.zst` static siblings.
     pub accept_encoding: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-/// A validated action selected for an HTTP request.
+/// Action selected by [`ServeResolver::resolve`] for one HTTP request.
 pub enum ServePlan {
-    /// Serve a static representation.
+    /// Serve a static file directly from disk via [`static_response`](crate::static_response).
     StaticFile(StaticPlan),
-    /// Execute the configured PHP front controller.
+    /// Run the configured PHP front controller (`public/index.php`).
     PhpFrontController(PhpPlan),
-    /// Execute the PHP script identified by the request path.
+    /// Run a specific `.php` script found under `public/` (or a `php -S` router).
     PhpScriptFile(PhpPlan),
-    /// Redirect the client to a canonical request target.
+    /// Redirect the client (for example `308` adding a trailing `/` to a directory).
     Redirect {
-        /// HTTP redirect status code.
+        /// HTTP redirect status code (such as `308`).
         status: u16,
-        /// Redirect target.
+        /// `Location` header value.
         location: String,
     },
-    /// No public resource matched the request.
+    /// No matching file or PHP script was found (`404 Not Found`).
     NotFound,
-    /// The target exists but does not accept the request method.
+    /// Target exists but does not support the HTTP method (`405 Method Not Allowed`).
     MethodNotAllowed {
-        /// Value for the response `Allow` header.
+        /// Value for the `Allow` response header (for example `"GET, HEAD"`).
         allow: &'static str,
     },
-    /// No acceptable static representation is available.
+    /// Client's `Accept-Encoding` rejected every available representation (`406 Not Acceptable`).
     NotAcceptable,
-    /// The request target is malformed.
+    /// Request target URI is malformed (`400 Bad Request`).
     BadRequest(String),
-    /// Host policy forbids access to the request target.
+    /// Blocked by policy such as hidden files (`/.env`) or escaping symlinks (`403 Forbidden`).
     Forbidden(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-/// An opaque, valid-by-construction static representation selection.
+/// Validated static file selection handed to [`static_response`](crate::static_response).
+///
+/// Holds the resolved file reference (including any selected `.br`, `.gz`, or
+/// `.zst` sibling), MIME type, and whether byte ranges and conditional
+/// `ETag`/`Last-Modified` headers are enabled.
 pub struct StaticPlan {
     source: StaticSource,
     mime: String,
@@ -159,21 +197,21 @@ impl StaticPlan {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-/// Filesystem and request variables for one PHP execution.
+/// Resolved script paths and CGI variables for executing one PHP request.
 pub struct PhpPlan {
-    /// Validated script path.
+    /// Filesystem path to the PHP script (`SCRIPT_FILENAME`).
     pub script_filename: ScriptPath,
-    /// URI-style script name exposed to PHP.
+    /// URL path of the PHP script (`SCRIPT_NAME`, for example `"/index.php"`).
     pub script_name: String,
-    /// Trailing path information following the script name.
+    /// Extra path segments after the `.php` filename (`PATH_INFO`), if any.
     pub path_info: String,
-    /// Validated document-root boundary.
+    /// Validated `public/` root directory (`DOCUMENT_ROOT`).
     pub document_root: PathBoundary<PublicRoot>,
-    /// Original request target.
+    /// Original request path and query string (`REQUEST_URI`).
     pub request_uri: String,
-    /// Query component without the leading question mark.
+    /// Query string without the leading `?` (`QUERY_STRING`).
     pub query_string: String,
-    /// Set when the plan serves as php's development server does.
+    /// Extra metadata present only in [`ServeMode::DevelopmentServer`] (`php -S`) mode.
     pub development: Option<DevelopmentPlan>,
 }
 

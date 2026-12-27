@@ -1,5 +1,5 @@
-//! The render-intent wire decoder: the versioned `{v, elements}` value PHP's `Wire::encode` produces,
-//! turned back into an [`Element`] tree the engine renders.
+//! Turns the versioned `{v, elements}` JSON envelope that PHP's `Wire::encode` produces
+//! back into an [`Element`](crate::element::Element) tree the engine renders.
 //!
 //! This is the Rust half of the wire contract — PHP `Ripht\Console\Render\Wire` is the encoder, and the
 //! field names here match it 1:1. Each element is read destructively and any leftover key is refused, so
@@ -17,10 +17,43 @@ use crate::element::{
 /// The wire envelope version this decoder accepts, matching PHP `Wire::VERSION`.
 pub const VERSION: u64 = 3;
 
-/// Decode a `{v, elements}` envelope into an [`Element`] tree.
+/// Decodes a `{v, elements}` envelope into an [`Element`] tree.
 ///
-/// A version the engine does not know is refused as a value (an `Err` the caller renders), so a wire
-/// from a newer encoder is reported rather than misread.
+/// Every element is normalized through flattening before it is returned so no
+/// raw newline or escape sequence can corrupt table or layout measurements.
+/// Unknown versions, unknown kinds, missing required fields, extra unknown
+/// fields, or values over the crate's resource limits return `Err(String)`
+/// instead of panicking so callers can render the error as a diagnostic.
+///
+/// # Errors
+///
+/// Returns a human-readable explanation when the JSON envelope does not match
+/// render wire version [`VERSION`].
+///
+/// # Examples
+///
+/// ```rust
+/// use ripht_console::human;
+/// use ripht_console::terminal::Viewport;
+/// use ripht_console::theme::{Brand, Depth, Glyphs, Ground, Theme};
+/// use ripht_console::wire;
+///
+/// let payload = serde_json::json!({
+///     "v": wire::VERSION,
+///     "elements": [
+///         { "kind": "status", "tone": "success", "subject": "checks passed", "detail": null, "emphasis": "marker" }
+///     ]
+/// });
+///
+/// let elements = wire::decode(payload).unwrap();
+/// let viewport = Viewport {
+///     theme: Theme::new(Depth::Basic, Glyphs::Ascii, Ground::Dark, Brand::default()),
+///     color: false,
+///     width: Some(60),
+///     height: None,
+/// };
+/// assert!(human::render(&elements, viewport).contains("checks passed"));
+/// ```
 pub fn decode(value: Value) -> Result<Vec<Element>, String> {
     let Value::Object(mut envelope) = value else {
         return Err("render wire must be an object".to_string());
@@ -166,8 +199,7 @@ fn element_at(value: Value, depth: usize) -> Result<Element, String> {
     Ok(element)
 }
 
-/// A `{text, muted}` pair — the wire's every user string travels as one so the engine can mute it.
-/// A text: `{text, muted}`, or `{spans: [{text, role}, …]}` for styled text.
+/// Decodes either plain/muted text (`{text, muted}`) or styled text (`{spans: [{text, role}, …]}`).
 fn text(value: Value) -> Result<Text, String> {
     let Value::Object(mut fields) = value else {
         return Err("render text must be an object".to_string());

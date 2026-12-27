@@ -1,3 +1,6 @@
+//! macOS backend for [`super::ProcessEventWait`] built on `kqueue`
+//! (`EVFILT_READ`, `EVFILT_SIGNAL`, and `EVFILT_PROC` `NOTE_EXIT`).
+
 use std::collections::BTreeMap;
 use std::io::{self, Read};
 use std::mem::MaybeUninit;

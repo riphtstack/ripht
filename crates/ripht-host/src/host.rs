@@ -1,8 +1,10 @@
-//! Concurrent host runtime.
+//! Concurrent PHP host runtime, worker-pool control, and response types.
 //!
-//! [`HostRuntime`] owns request admission, payload projection through
-//! [`RuntimeAdapter`], and the supervisor task that leases work to child
-//! workers. Submodules `slot` and `supervisor` hold the actor internals.
+//! [`HostRuntime`] ties together request routing ([`ServeResolver`]), bounded
+//! admission queueing, worker supervision, rolling reloads, held SSE streams,
+//! and live [`HostFact`](crate::HostFact) publishing. Most servers construct it
+//! indirectly through [`ServerBuilder`](crate::ServerBuilder), then interact
+//! with the running host through [`ServerControl`].
 
 use std::collections::BTreeMap;
 use std::marker::PhantomData;
@@ -33,87 +35,92 @@ use ripht_php_protocol::{
     validate_worker_request_size_with_limit,
 };
 
-/// PHP response shutdown state observed while a request is completing.
+/// Shutdown progress reported by a PHP worker while a request is finishing.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct PhpShutdownState {
-    /// Operator-provided shutdown reason.
+    /// Human-readable reason for the shutdown, if supplied.
     pub reason: Option<String>,
-    /// Process-local origin projected by the worker.
+    /// Origin of the shutdown notice reported by the worker.
     pub source: Option<String>,
-    /// Remaining duration until graceful cancellation begins.
+    /// Remaining nanoseconds until graceful cancellation begins.
     pub graceful_remaining_ns: Option<u64>,
-    /// Remaining duration until forced termination begins.
+    /// Remaining nanoseconds until forced termination begins.
     pub hard_remaining_ns: Option<u64>,
-    /// Whether active execution should be cancelled.
+    /// `true` when active PHP execution is being cancelled.
     pub cancel: bool,
-    /// Whether the process should be terminated immediately.
+    /// `true` when the worker must terminate immediately.
     pub force: bool,
 }
 
-/// PHP request abort classification.
+/// Reason a PHP response stopped before finishing normally.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[non_exhaustive]
 pub enum PhpAbortReason {
-    /// The client closed the response.
+    /// The HTTP client disconnected before the response finished.
     ClientClosed,
-    /// The response sink failed.
+    /// Writing response frames to the worker's output sink failed.
     SinkFailure,
-    /// The host cancelled request execution.
+    /// The host explicitly aborted the request (for example during shutdown).
     HostAbort,
-    /// The request deadline elapsed.
+    /// The request exceeded its configured timeout.
     DeadlineExceeded,
 }
 
-/// PHP execution message severity.
+/// Severity level of a PHP error, warning, or notice emitted during a request.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[non_exhaustive]
 pub enum PhpMessageLevel {
-    /// Emergency condition.
+    /// System is unusable.
     Emergency,
-    /// Immediate action required.
+    /// Action must be taken immediately.
     Alert,
     /// Critical condition.
     Critical,
-    /// Error condition.
+    /// Runtime error (such as a PHP fatal or uncaught exception).
     Error,
-    /// Warning condition.
+    /// Non-fatal PHP warning (`E_WARNING`).
     Warning,
-    /// Normal but significant message.
+    /// PHP notice (`E_NOTICE`).
     Notice,
     /// Informational message.
     Info,
-    /// Debug message.
+    /// Debug-level message.
     Debug,
 }
 
-/// One message emitted during PHP execution.
+/// One diagnostic message emitted by PHP while running a request.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct PhpExecutionMessage {
     /// Message severity.
     pub level: PhpMessageLevel,
-    /// Message text.
+    /// Message text emitted by PHP.
     pub message: String,
 }
 
-/// One observed call in a request's function-call tree.
+/// One recorded PHP function or method call inside a [`PhpTrace`].
+///
+/// The call's wall-clock start time is [`PhpTrace::started_unix_ns`] +
+/// [`Self::started_ns`], and its duration is [`Self::elapsed_ns`] (inclusive of
+/// child calls). The gap between one sibling's end and the next sibling's start
+/// shows untraced work between them, which is directly usable by span exporters.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[non_exhaustive]
 pub struct PhpTraceNode {
-    /// Index of the nearest recorded ancestor, or `None` at a root.
+    /// Index of the nearest recorded caller in [`PhpTrace::nodes`], or `None` for a root call.
     pub parent: Option<u32>,
-    /// Index into [`PhpTrace::names`].
+    /// Index into [`PhpTrace::names`] (use [`PhpTrace::name_of`] to look it up safely).
     pub name: u32,
-    /// Inclusive wall time.
+    /// Inclusive wall-clock duration in nanoseconds, including nested calls.
     pub elapsed_ns: u64,
-    /// Distance from a root, counting only recorded frames.
+    /// Nesting depth from a root call (`0` for a top-level recorded call).
     pub depth: u32,
-    /// Offset of the call's start from [`PhpTrace::started_unix_ns`].
+    /// Nanoseconds elapsed from [`PhpTrace::started_unix_ns`] when this call began.
     pub started_ns: u64,
 }
 
 impl PhpTraceNode {
-    /// A call starting `started_ns` after its trace began and lasting
-    /// `elapsed_ns`, under `parent`.
+    /// Creates a trace node starting `started_ns` after the trace began and
+    /// lasting `elapsed_ns`, under `parent`.
     #[must_use]
     pub fn new(
         parent: Option<u32>,
@@ -132,33 +139,53 @@ impl PhpTraceNode {
     }
 }
 
-/// A request's function-call tree, as the worker recorded it.
+/// Function-call tree recorded for one PHP request without needing Xdebug.
 ///
-/// Names are held once and indexed, matching how the engine interns them: a
-/// request can produce tens of thousands of calls across a few hundred distinct
-/// functions.
+/// Function names are stored once in [`Self::names`] and referenced by index
+/// from [`Self::nodes`] so large traces (tens of thousands of calls across a
+/// few hundred functions) stay compact. Use [`Self::name_of`] to resolve a
+/// node's name.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 #[non_exhaustive]
 pub struct PhpTrace {
-    /// Distinct function names.
+    /// Distinct PHP function and `Class::method` names recorded in this trace.
     pub names: Vec<String>,
-    /// Recorded calls in call order; a node's parent always precedes it.
+    /// Recorded calls in execution order; every node's parent appears before it.
     pub nodes: Vec<PhpTraceNode>,
-    /// Calls the worker could not record or had to trim. Zero means complete.
+    /// Number of calls skipped or trimmed due to trace limits (`0` means complete).
     pub dropped: u64,
-    /// Unix time in nanoseconds the nodes' `started_ns` count from; zero when
-    /// the worker's wall clock was unavailable.
+    /// Unix timestamp in nanoseconds when the trace started; `0` if the worker's
+    /// wall clock was unavailable.
     pub started_unix_ns: u64,
-    /// Argument and return types per function, when the selection captured
-    /// them (`TraceSelection::capture_types`).
+    /// Observed argument and return value types per function, populated when
+    /// [`TraceSelection::capture_types`] is enabled.
     pub types: Vec<TraceFunctionTypes>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-/// Function patterns selected across one host's worker pool.
+/// Include/exclude patterns deciding which PHP functions traced workers record.
 ///
-/// An empty include and exclude list clears tracing. The host assigns the
-/// monotonic generation used by the private worker protocol.
+/// Each pattern matches a PHP function name, a `Class::method` name, or a
+/// prefix ending in `*` (for example `"App\\*"`, `"PDO::*"`, `"curl_*"`).
+/// Excludes take precedence over includes, and an empty selection disables
+/// recording. Apply live without restarting workers via
+/// [`ServerControl::set_trace_selection`] or at startup via
+/// [`ServerBuilder::trace_selection`](crate::ServerBuilder::trace_selection).
+///
+/// # Examples
+///
+/// ```
+/// use ripht_host::TraceSelection;
+///
+/// let selection = TraceSelection::new(
+///     vec!["App\\*".into(), "PDO::*".into(), "curl_*".into()],
+///     vec!["App\\Internal\\*".into()],
+/// )
+/// .capture_types(true);
+///
+/// assert!(selection.captures_types());
+/// assert!(!selection.is_empty());
+/// ```
 pub struct TraceSelection {
     include: Vec<String>,
     exclude: Vec<String>,
@@ -166,7 +193,7 @@ pub struct TraceSelection {
 }
 
 impl TraceSelection {
-    /// Creates a selection from ordered include and exclude patterns.
+    /// Creates a trace selection from `include` and `exclude` function patterns.
     pub fn new(include: Vec<String>, exclude: Vec<String>) -> Self {
         Self {
             include,
@@ -175,33 +202,36 @@ impl TraceSelection {
         }
     }
 
-    /// Records argument and return types in each trace, in
+    /// Enables or disables recording argument and return types per function in
     /// [`PhpTrace::types`].
+    ///
+    /// Keeps the first eight argument positions (later arguments fold into the
+    /// eighth) and up to four observed object class names per position.
     #[must_use]
     pub fn capture_types(mut self, capture: bool) -> Self {
         self.capture_types = capture;
         self
     }
 
-    /// Whether traces record argument and return types.
+    /// Returns `true` if argument and return types are recorded.
     #[must_use]
     pub fn captures_types(&self) -> bool {
         self.capture_types
     }
 
-    /// Patterns selecting functions to observe.
+    /// Returns the function patterns selected for tracing.
     #[must_use]
     pub fn includes(&self) -> &[String] {
         &self.include
     }
 
-    /// Patterns overriding the include list.
+    /// Returns the function patterns excluded from tracing (takes precedence over includes).
     #[must_use]
     pub fn excludes(&self) -> &[String] {
         &self.exclude
     }
 
-    /// Reports whether applying this selection clears tracing.
+    /// Returns `true` when both include and exclude lists are empty (clears tracing).
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.include.is_empty() && self.exclude.is_empty()
@@ -278,76 +308,76 @@ impl PhpTrace {
     }
 }
 
-/// PHP execution outcome available after response delivery and cleanup.
+/// Summary of a PHP script's execution, attached to [`RequestCompletion::php`](crate::RequestCompletion::php).
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct PhpExecutionReport {
-    /// Final PHP response status.
+    /// Final HTTP status code produced by PHP.
     pub status_code: u16,
-    /// PHP script exit status.
+    /// Exit code passed to PHP `exit()`/`die()`, or `0` on normal completion.
     pub exit_status: i32,
-    /// Whether PHP execution completed successfully.
+    /// `true` if PHP finished without a fatal error or engine failure.
     pub php_success: bool,
-    /// Whether response delivery finalized before PHP cleanup.
+    /// `true` if the script called `fastcgi_finish_request()` to flush the HTTP
+    /// response early and keep running in the background.
     pub finalized_early: bool,
-    /// Whether request execution or response delivery aborted.
+    /// `true` if script execution or response streaming was aborted.
     pub aborted: bool,
-    /// Whether the client closed during the request.
+    /// `true` if the HTTP client disconnected during execution.
     pub client_closed: bool,
-    /// Whether the request deadline elapsed.
+    /// `true` if execution was cut off by the request timeout.
     pub timed_out: bool,
-    /// Nanoseconds spent executing after early response finalization.
+    /// Nanoseconds spent executing PHP after `fastcgi_finish_request()` flushed the response.
     pub post_finish_duration_ns: Option<u64>,
-    /// Request abort classification, when present.
+    /// Why execution or response delivery aborted, if it did.
     pub abort_reason: Option<PhpAbortReason>,
-    /// PHP execution messages in observation order.
+    /// PHP errors, warnings, and notices emitted during the request, in order.
     pub messages: Vec<PhpExecutionMessage>,
 }
 
-/// Validated PHP response event delivered to a request adapter.
+/// Validated event received from a PHP worker during one request.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub enum PhpResponseEvent {
-    /// Starts the HTTP response.
+    /// HTTP status code and response headers from PHP.
     Head {
         /// HTTP response status code.
         status: u16,
-        /// Ordered response headers.
+        /// Response headers in the order PHP emitted them.
         headers: Vec<(String, String)>,
-        /// Shutdown state observed by the worker, when present.
+        /// Shutdown notice relayed by the worker, if any.
         shutdown: Option<PhpShutdownState>,
     },
-    /// Carries one response-body chunk.
+    /// One chunk of response body bytes written by PHP.
     Body {
-        /// Response-body bytes.
+        /// Raw body bytes.
         bytes: Vec<u8>,
     },
-    /// Preserves a semantic response flush barrier.
+    /// Flush barrier triggered by PHP `flush()` on a streamed response.
     Flush,
-    /// Marks the end of HTTP response delivery.
+    /// End of the HTTP response body (PHP may continue running after `fastcgi_finish_request()`).
     ResponseEnd {
-        /// Shutdown state observed by the worker, when present.
+        /// Shutdown notice relayed by the worker, if any.
         shutdown: Option<PhpShutdownState>,
     },
-    /// A router declined the request before any response began; the host
-    /// answers it itself.
+    /// A development-server router script returned `false`, asking the host to
+    /// serve the target file or error page directly.
     RouterDeclined,
-    /// Stops response delivery before normal response completion.
+    /// Response delivery stopped early before finishing normally.
     ResponseAbort {
-        /// Reason response delivery stopped.
+        /// Why response delivery stopped.
         reason: PhpAbortReason,
     },
-    /// The request's function-call tree, when tracing recorded one.
+    /// Recorded PHP function-call tree for this request.
     ///
-    /// Arrives after the response frames and before `RequestDone`, so a
-    /// consumer has already finished with the response body.
+    /// Arrives after `ResponseEnd` or `ResponseAbort` and before `RequestDone`.
     Trace {
-        /// The recorded tree.
+        /// The recorded call tree.
         trace: PhpTrace,
     },
-    /// Marks completion of post-response PHP cleanup.
+    /// Final event emitted after PHP request shutdown (`RSHUTDOWN`) completes.
     RequestDone {
-        /// Serializable PHP execution outcome.
+        /// Execution summary for the request.
         report: PhpExecutionReport,
-        /// Shutdown state observed by the worker, when present.
+        /// Shutdown notice relayed by the worker, if any.
         shutdown: Option<PhpShutdownState>,
     },
 }
@@ -488,29 +518,26 @@ impl PhpExecutionReport {
     }
 }
 
-/// Advanced host seam: turns one PHP request into a worker payload and its
-/// validated PHP response events into a response.
+/// Converts one incoming request into a worker payload and consumes its
+/// [`PhpResponseEvent`] stream to build a response.
 ///
-/// One adapter instance handles one request (the factory you give
-/// [`host_router`](crate::host_router) is called per request). The host
-/// drives it in a fixed order:
+/// [`host_router`](crate::host_router) calls your adapter factory once per
+/// dynamic request. The host always drives the adapter in this order:
 ///
 /// ```text
-/// project(request) → payload            once
-/// [control(sender)]                     once, only if accepts_control()
-/// emit(&event)                          per validated event, in order
-/// finish() → response                   once, after RequestDone
+/// project(request) -> payload           once
+/// [control(sender)]                     once, only if accepts_control() is true
+/// emit(&event)                          once per validated PHP response event
+/// finish() -> response                  once, after RequestDone
 /// ```
 ///
-/// Events arriving at `emit` are already identity- and sequence-validated:
-/// `Head`, `Body`* (with `Flush` possibly interleaved), then
-/// `ResponseEnd` — the complete-the-HTTP-response signal while worker
-/// cleanup continues — or `ResponseAbort` on failure, then `RequestDone`.
-/// Handle the frames you care about and ignore the rest.
+/// Events passed to [`Self::emit`] have already been validated for identity and
+/// ordering: `Head`, zero or more `Body` / `Flush` events, `ResponseEnd` (or
+/// `ResponseAbort`), an optional `Trace`, and finally `RequestDone`. For
+/// standard PHP workers, `project` typically calls
+/// [`project_request`](crate::project_request).
 ///
 /// # Examples
-///
-/// An adapter that forwards the request as JSON and collects the body:
 ///
 /// ```no_run
 /// use ripht_host::{DynamicRequest, PhpResponseEvent, RuntimeAdapter, RuntimeError};
@@ -537,45 +564,49 @@ impl PhpExecutionReport {
 /// }
 /// ```
 pub trait RuntimeAdapter<Request>: Sized {
-    /// Serializable payload delivered to an application worker.
+    /// Serializable payload sent to the worker for one request.
     type Payload: Serialize;
-    /// Host-defined response produced after the complete PHP event sequence.
+    /// Output produced after PHP finishes the request.
     type Response;
 
-    /// Projects a host request into the worker payload.
+    /// Converts a host request into the payload sent to the worker.
     fn project(&mut self, request: Request) -> Result<Self::Payload, RuntimeError>;
 
-    /// Reports whether this adapter consumes a cooperative control handle.
+    /// Returns `true` if this adapter wants a [`WorkerRequestControl`] handle
+    /// to send cooperative abort/disconnect signals while PHP runs.
     fn accepts_control(&self) -> bool {
         false
     }
 
-    /// Receives a request-bound control sender when [`Self::accepts_control`] is true.
+    /// Receives the request's [`WorkerRequestControl`] handle when
+    /// [`Self::accepts_control`] returns `true`.
     fn control(&mut self, _control: WorkerRequestControl) -> Result<(), RuntimeError> {
         Ok(())
     }
 
-    /// Consumes one identity- and sequence-validated PHP response event.
+    /// Handles one validated [`PhpResponseEvent`] from the worker.
     fn emit(&mut self, event: &PhpResponseEvent) -> Result<(), RuntimeError>;
 
-    /// Finishes response projection after `RequestDone`.
+    /// Produces the final response after `RequestDone`.
     fn finish(self) -> Result<Self::Response, RuntimeError>;
 }
 
-/// Completed shutdown state and requests not dispatched before termination.
+/// Final result returned once a host finishes shutting down and reaping workers.
 #[derive(Clone, Debug)]
 pub struct ShutdownOutcome {
-    /// Final stopped control state.
+    /// Final [`ControlSnapshot`] in [`ShutdownPhase::Stopped`](crate::ShutdownPhase::Stopped).
     pub snapshot: ControlSnapshot,
-    /// Request identifiers abandoned by forced or deadline-driven termination.
+    /// IDs of queued requests that were abandoned because shutdown was forced
+    /// or hit its deadline.
     pub abandoned_request_ids: Vec<u64>,
 }
 
-/// Concurrent owner of request resolution, bounded admission, and worker actors.
+/// Running PHP worker pool with request routing, bounded queueing, and supervision.
 ///
-/// Dropping the final runtime and [`ServerControl`] handles requests best-effort
-/// forced cleanup on the active Tokio runtime. Call [`Self::shutdown`] when
-/// confirmed process reaping matters.
+/// Most callers build and manage this through [`ServerBuilder`](crate::ServerBuilder).
+/// Call [`Self::shutdown`] before exiting so every worker process is drained
+/// and reaped cleanly; dropping the last runtime and [`ServerControl`] handle
+/// triggers best-effort forced cleanup on Tokio instead.
 pub struct HostRuntime<I, P> {
     resolver: ServeResolver,
     admission: mpsc::UnboundedSender<AdmissionCommand<P>>,
@@ -591,13 +622,20 @@ pub struct HostRuntime<I, P> {
     _init: Arc<I>,
 }
 
-/// Cloneable host lifecycle, observation, and shutdown authority.
+/// Cloneable control handle for observing, reloading, tracing, and stopping a running host.
 ///
-/// This handle carries no request or worker payload type. It can be shared
-/// with code that observes or controls a running host without granting request
-/// dispatch authority. A control returned by [`crate::RunningServer`] also
-/// stops listener acceptance when shutdown begins. Dropping the final control
-/// and runtime handles requests best-effort forced cleanup from the supervisor.
+/// Obtain one from [`RunningServer::control`](crate::RunningServer::control),
+/// [`PhpPool::control`](crate::PhpPool::control), or [`HostRuntime::control`].
+/// Because it is non-generic, it can be passed freely to background tasks,
+/// signal handlers, admin endpoints, or telemetry subscribers.
+///
+/// With a `ServerControl` you can:
+///
+/// - Read a live status snapshot ([`Self::snapshot`], [`Self::snapshot_after`]).
+/// - Subscribe to request completions, PHP traces, and worker events ([`Self::subscribe_facts`]).
+/// - Roll every worker to a fresh PHP generation with the listener open ([`Self::roll_workers`]).
+/// - Update PHP function trace patterns live without restarting ([`Self::set_trace_selection`]).
+/// - Stop accepting traffic and drain or force-stop the pool ([`Self::request_shutdown`], [`Self::shutdown`], [`Self::wait_stopped`]).
 #[derive(Clone)]
 pub struct ServerControl {
     control: mpsc::Sender<ControlCommand>,
@@ -790,15 +828,15 @@ where
         Ok(runtime)
     }
 
-    /// Starts every configured slot and returns a subscriber that observes
-    /// startup facts.
+    /// Starts every configured worker slot and also returns a [`FactSubscriber`]
+    /// that captures worker startup events.
     ///
-    /// Later subscriptions created with Self::subscribe_facts begin at the
-    /// call and do not replay earlier facts.
+    /// Subscriptions created later with [`Self::subscribe_facts`] start at the
+    /// moment of subscription and do not replay startup events.
     ///
     /// # Errors
     ///
-    /// Returns the same startup failures as Self::start.
+    /// Returns the same startup failures as [`Self::start`].
     pub async fn start_with_facts(
         config: PoolConfig,
         commands: Vec<WorkerCommand>,

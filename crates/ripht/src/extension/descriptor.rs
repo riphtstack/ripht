@@ -11,27 +11,35 @@ const TOO_LONG: &str = "must be at most 64 bytes";
 
 const _: () = assert!(MAX_NAME_LENGTH == 64, "TOO_LONG spells out MAX_NAME_LENGTH");
 
-/// Registry API revision that [`ExtensionDescriptor::new`] targets.
+/// Registry API revision targeted by [`ExtensionDescriptor::new`].
 ///
-/// An extension whose descriptor targets a different revision is refused before
-/// any registration runs. An extension is linked statically against one
-/// `ripht`, so it can differ from this revision only through
-/// [`ExtensionDescriptor::targeting_registry_api`].
+/// [`ExtensionSet::build`](super::ExtensionSet::build) rejects any extension
+/// targeting a different revision before registration runs.
 pub const REGISTRY_API: u32 = 1;
 
-/// Stable identity of one extension.
+/// Validated identifier for a Ripht Rust extension.
 ///
-/// A name is 1 to 64 bytes of lowercase ASCII letters, digits, `-`, and `_`,
-/// and starts with a letter.
+/// Must be 1 to 64 bytes of lowercase ASCII letters (`a`–`z`), digits (`0`–`9`),
+/// `-`, and `_`, starting with a lowercase letter.
+///
+/// ```
+/// use ripht::extension::ExtensionName;
+///
+/// let name = ExtensionName::new("my-extension_1")?;
+/// assert_eq!(name.as_str(), "my-extension_1");
+/// assert!(ExtensionName::new("BadName").is_err());
+/// # Ok::<(), ripht::extension::ExtensionError>(())
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ExtensionName(String);
 
 impl ExtensionName {
-    /// Validates and wraps one extension name.
+    /// Validates and wraps an extension name.
     ///
     /// # Errors
     ///
-    /// Returns [`ExtensionError::InvalidName`] naming the violated rule.
+    /// Returns [`ExtensionError::InvalidName`] describing the rule that `name`
+    /// violated.
     pub fn new(name: impl Into<String>) -> Result<Self, ExtensionError> {
         let name = name.into();
 
@@ -44,7 +52,7 @@ impl ExtensionName {
         }
     }
 
-    /// Returns the validated name.
+    /// Returns the validated name string.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
@@ -88,26 +96,25 @@ pub(super) fn name_problem(name: &str) -> Option<&'static str> {
     None
 }
 
-/// Version of one extension.
+/// Semantic version of an [`EngineExtension`](super::EngineExtension).
 ///
-/// Compatibility follows Cargo's rule for `0.x` versions, without pinning the
-/// patch of a `0.0.x` version: a version satisfies a minimum when it is not
-/// older than the minimum and shares its compatible series. The series is the
-/// major version from `1.0.0` on and the major and minor version pair under
-/// `0.x`, so `1.9.0` satisfies `1.2.0`, `2.0.0` does not, `0.1.5` satisfies
-/// `0.1.0`, and `0.2.0` does not satisfy `0.1.9`.
+/// Compatibility matches Cargo's `^` rules for `0.x` and `>=1.0`: a version
+/// satisfies a `minimum` when it is `>= minimum` and stays within the same
+/// compatible series (same `major` for `1.0.0+`; same `major` and `minor` for
+/// `0.x`). For example, `1.9.0` satisfies `1.2.0`, `2.0.0` does not, `0.1.5`
+/// satisfies `0.1.0`, and `0.2.0` does not satisfy `0.1.9`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ExtensionVersion {
-    /// Incompatible-change counter.
+    /// Breaking-change version counter.
     pub major: u32,
-    /// Backward-compatible feature counter.
+    /// Backward-compatible feature version counter.
     pub minor: u32,
-    /// Backward-compatible fix counter.
+    /// Backward-compatible bug-fix version counter.
     pub patch: u32,
 }
 
 impl ExtensionVersion {
-    /// Creates a version from its three counters.
+    /// Creates a semantic version from `major`, `minor`, and `patch`.
     #[must_use]
     pub const fn new(major: u32, minor: u32, patch: u32) -> Self {
         Self {
@@ -117,10 +124,8 @@ impl ExtensionVersion {
         }
     }
 
-    /// Reports whether this version can stand in for `minimum`.
-    ///
-    /// True when both share a major version, both share a minor version if that
-    /// major version is `0`, and this version is not older than `minimum`.
+    /// Returns `true` when this version is compatible with and at least as new
+    /// as `minimum`.
     #[must_use]
     pub fn satisfies(self, minimum: Self) -> bool {
         let same_series =
@@ -136,41 +141,44 @@ impl fmt::Display for ExtensionVersion {
     }
 }
 
-/// One kind of host access an extension can declare.
+/// One category of server or worker functionality an extension declares.
 ///
-/// `Commands` and `Build` are reserved: no registry exists for them yet, so
-/// declaring either is refused with [`ExtensionError::UnsupportedCapability`].
+/// Declare every capability your extension registers via
+/// [`ExtensionDescriptor::declares`]. Calling a registry method for an
+/// undeclared capability returns [`ExtensionError::UndeclaredCapability`].
 ///
-/// Capabilities order by declaration: `Host`, `PhpNative`, `Commands`, `Build`,
-/// `Duplex`, `Offload`, `HostCall`.
-/// [`CapabilitySet::iter`] yields them in that order, and a new capability is
-/// appended after the last one, so an existing order never changes.
+/// `Commands` and `Build` are reserved and currently rejected with
+/// [`ExtensionError::UnsupportedCapability`].
+///
+/// Variants iterate in declaration order (`Host`, `PhpNative`, `Commands`,
+/// `Build`, `Duplex`, `Offload`, `HostCall`) from [`CapabilitySet::iter`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[non_exhaustive]
 pub enum Capability {
-    /// Adds routes to the HTTP host (requires the `serve` feature).
+    /// Mounts Axum HTTP routes under a URL prefix beside PHP (requires the
+    /// `serve` feature).
     Host,
-    /// Registers native PHP functions on the worker (requires the
+    /// Registers native PHP functions in each PHP worker (requires the
     /// `native-functions` feature).
     PhpNative,
-    /// Reserved for application command registration.
+    /// Reserved for CLI command registration.
     Commands,
-    /// Reserved for build-time registration.
+    /// Reserved for build-time hooks.
     Build,
-    /// Registers named duplex endpoints the worker's PHP can open (requires the
-    /// `native-functions` feature on Linux or macOS).
+    /// Registers named bidirectional byte channels PHP opens with
+    /// `ripht_duplex_open` (requires the `native-functions` feature).
     Duplex,
-    /// Registers named offload jobs the worker's PHP can call (requires the
-    /// `native-functions` feature).
+    /// Registers named worker-local background Rust jobs PHP calls with
+    /// `ripht_offload_call` (requires the `native-functions` feature).
     Offload,
-    /// Registers named async handlers in the host that the worker's PHP calls
-    /// with `Ripht\Host\Native\call` (requires the `serve` feature, and
-    /// `native-functions` in the worker).
+    /// Registers named async handlers running on the HTTP server's Tokio
+    /// runtime that PHP calls with `Ripht\Host\Native\call` (requires `serve`
+    /// in the host and `native-functions` in workers).
     HostCall,
 }
 
 impl Capability {
-    /// Returns the stable lowercase capability name.
+    /// Returns the lowercase machine-readable capability identifier.
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
@@ -191,18 +199,18 @@ impl fmt::Display for Capability {
     }
 }
 
-/// A set of declared capabilities without duplicates.
+/// Deduplicated set of [`Capability`] values declared by an extension.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct CapabilitySet(BTreeSet<Capability>);
 
 impl CapabilitySet {
-    /// Reports whether `capability` was declared.
+    /// Returns `true` if `capability` is in this set.
     #[must_use]
     pub fn contains(&self, capability: Capability) -> bool {
         self.0.contains(&capability)
     }
 
-    /// Iterates declared capabilities in [`Capability`] declaration order.
+    /// Iterates over the declared capabilities in [`Capability`] declaration order.
     pub fn iter(&self) -> impl Iterator<Item = Capability> + '_ {
         self.0.iter().copied()
     }
@@ -212,21 +220,20 @@ impl CapabilitySet {
     }
 }
 
-/// A dependency on another registered extension.
+/// A declared dependency on another extension in the same [`ExtensionSet`](super::ExtensionSet).
 ///
-/// The two fields carry no invariant beyond what [`ExtensionName`] already
-/// enforces, so they are public. The struct is non-exhaustive: read it, and add
-/// one through [`ExtensionDescriptor::requires`].
+/// Add requirements using [`ExtensionDescriptor::requires`].
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct ExtensionRequirement {
-    /// The required extension.
+    /// Name of the required extension.
     pub name: ExtensionName,
-    /// The oldest acceptable version within the required compatible series.
+    /// Minimum acceptable version within the required compatible series.
     pub minimum: ExtensionVersion,
 }
 
-/// What one extension is, what it needs, and what it may register.
+/// Metadata returned by [`EngineExtension::descriptor`](super::EngineExtension::descriptor):
+/// the extension's name, version, declared capabilities, and dependencies.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ExtensionDescriptor {
     name: ExtensionName,
@@ -237,7 +244,7 @@ pub struct ExtensionDescriptor {
 }
 
 impl ExtensionDescriptor {
-    /// Starts a descriptor that targets the current [`REGISTRY_API`].
+    /// Creates a descriptor targeting the current [`REGISTRY_API`].
     #[must_use]
     pub fn new(name: ExtensionName, version: ExtensionVersion) -> Self {
         Self {
@@ -249,7 +256,8 @@ impl ExtensionDescriptor {
         }
     }
 
-    /// Declares one capability the extension will register.
+    /// Declares a [`Capability`] that this extension will register inside
+    /// [`EngineExtension::register`](super::EngineExtension::register).
     #[must_use]
     pub fn declares(mut self, capability: Capability) -> Self {
         self.capabilities.insert(capability);
@@ -257,7 +265,11 @@ impl ExtensionDescriptor {
         self
     }
 
-    /// Requires another extension at `minimum` or a newer compatible version.
+    /// Declares a dependency on extension `name` at version `minimum` or a
+    /// newer compatible version.
+    ///
+    /// Required extensions are always registered before extensions that depend
+    /// on them.
     #[must_use]
     pub fn requires(mut self, name: ExtensionName, minimum: ExtensionVersion) -> Self {
         self.requirements
@@ -266,12 +278,10 @@ impl ExtensionDescriptor {
         self
     }
 
-    /// Overrides the registry API revision the extension was written against.
+    /// Overrides the registry API revision recorded on this descriptor.
     ///
-    /// The revision is the compatibility check described on [`REGISTRY_API`]. A
-    /// statically linked extension differs from the current revision only
-    /// through this setter, and
-    /// [`ExtensionSet::build`](super::ExtensionSet::build) refuses it then.
+    /// Primarily useful in tests; [`ExtensionSet::build`](super::ExtensionSet::build)
+    /// rejects any revision other than [`REGISTRY_API`].
     #[must_use]
     pub fn targeting_registry_api(mut self, revision: u32) -> Self {
         self.registry_api = revision;
@@ -279,31 +289,31 @@ impl ExtensionDescriptor {
         self
     }
 
-    /// Returns the extension name.
+    /// Returns the extension's validated name.
     #[must_use]
     pub fn name(&self) -> &ExtensionName {
         &self.name
     }
 
-    /// Returns the extension version.
+    /// Returns the extension's semantic version.
     #[must_use]
     pub fn version(&self) -> ExtensionVersion {
         self.version
     }
 
-    /// Returns the registry API revision the extension targets.
+    /// Returns the registry API revision this descriptor targets.
     #[must_use]
     pub fn registry_api(&self) -> u32 {
         self.registry_api
     }
 
-    /// Returns the declared capabilities.
+    /// Returns all capabilities declared by this extension.
     #[must_use]
     pub fn capabilities(&self) -> &CapabilitySet {
         &self.capabilities
     }
 
-    /// Returns the declared dependencies.
+    /// Returns all dependencies declared by this extension.
     #[must_use]
     pub fn requirements(&self) -> &[ExtensionRequirement] {
         &self.requirements

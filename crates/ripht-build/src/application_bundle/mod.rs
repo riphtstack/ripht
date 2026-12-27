@@ -1,12 +1,21 @@
-//! Deterministic application bundles and their content-addressed extraction.
+//! Packing a PHP application directory into one deterministic archive and
+//! unpacking it into a content-addressed local cache.
 //!
-//! The public documentation lives on [`ApplicationBundle`] (archive layout,
-//! identity, refusals) and [`ApplicationCache`] (extraction protocol, limits).
-//! This module owns the bundle values and errors; `stage` holds the stage
-//! directories, their sidecar locks, and the sweep; `trust` decides whether the
-//! cache root and its entries are private to the effective user; the canonical
-//! tree digest, ustar writer, and hostile-safe extractor come from
-//! `tree_identity`.
+//! This module powers `ripht app pack` and `ripht app unpack`:
+//!
+//! - [`ApplicationBundleBuilder`] packs an application directory (`public/`,
+//!   your PHP source, and `vendor/` after `composer install --no-dev`) into a
+//!   single uncompressed tar archive ([`ApplicationBundle`]).
+//! - [`ApplicationCache`] extracts a bundle once into `<cache>/<sha256>/` and
+//!   reuses that directory on later unpacks.
+//!
+//! An application bundle contains **only your PHP application files**, never
+//! the Ripht server executable. Ship the compiled server executable beside the
+//! bundle (or unpack the bundle on the server and run the executable next to it).
+//!
+//! See [`ApplicationBundle`] for the exact archive and manifest format, and
+//! [`ApplicationCache`] for extraction concurrency, ownership checks, and
+//! limits.
 
 mod builder;
 mod cache;
@@ -24,60 +33,47 @@ pub use error::ApplicationBundleError;
 pub use id::{ApplicationBundleId, ApplicationBundleIdError};
 pub use manifest::{APPLICATION_BUNDLE_SCHEMA, APPLICATION_MANIFEST_MEMBER, ApplicationManifest};
 
-/// An application bundle that was written: its identity and its manifest.
+/// Result of packing a PHP application directory with [`ApplicationBundleBuilder`].
 ///
-/// A bundle packs an application's file tree into one uncompressed archive. It
-/// is not a `ripht::PhpBuild`: that type is a validated PHP runtime
-/// generation (libphp, worker, and profile) owned by the host, while an
-/// application bundle carries the application's own files. The identities are
-/// separate types, [`ApplicationBundleId`] and
-/// [`BuildId`](crate::BuildId).
+/// An application bundle packages your PHP application's files (`public/`,
+/// source files, and `vendor/`) into one deterministic uncompressed tar
+/// archive—never the Ripht server executable. Ship the server executable beside
+/// the bundle, and unpack the bundle on the server with [`ApplicationCache`]
+/// (`ripht app unpack --cache DIR app.bundle`).
 ///
-/// # Archive
+/// Its content hash is an [`ApplicationBundleId`], distinct from
+/// [`BuildId`](crate::BuildId) (which identifies a compiled PHP runtime
+/// generation), so the two can never be mixed up.
 ///
-/// Uncompressed POSIX ustar. The first member is the manifest, a regular file
-/// named [`APPLICATION_MANIFEST_MEMBER`] with mode `0644`. The remaining members
-/// are the application tree, sorted by path bytes, byte-wise ascending. Every
-/// directory is an explicit entry (`typeflag '5'`, name with a trailing `/`,
-/// size 0, mode `0755`) and every file is `typeflag '0'` with mode `0755` when
-/// any execute bit is set and `0644` otherwise. Every header carries uid 0,
-/// gid 0, mtime 0, empty uname and gname, and zero device numbers. A path of at
-/// most 100 bytes uses the name field. A longer path is written only when a `/`
-/// splits it into a prefix of at most 155 bytes and a remainder of at most 100
-/// bytes; a path with no such `/`, including any path with a component longer
-/// than 100 bytes, is refused. Content is padded to a 512-byte boundary and the
-/// archive ends with two zero blocks.
+/// # Archive layout
 ///
-/// Two builds of the same tree and description are byte-identical whatever
-/// order the files were created in and whatever their timestamps, owners, or
-/// non-executable permission bits are.
+/// Uncompressed POSIX `ustar`:
+/// - First member: the JSON manifest at [`APPLICATION_MANIFEST_MEMBER`]
+///   (`ripht-bundle.json`), mode `0644`.
+/// - Remaining members: the application tree sorted byte-wise ascending by
+///   relative path. Directories are explicit `typeflag '5'` entries with mode
+///   `0755`; regular files are `typeflag '0'` with mode `0755` if executable
+///   and `0644` otherwise.
+/// - Every header zeroes `uid`, `gid`, `mtime`, `uname`, `gname`, and device
+///   numbers, so packing the same files twice always produces byte-identical
+///   output regardless of file timestamps or ownership.
+/// - Paths up to 100 bytes go in the `name` field; longer paths split at `/`
+///   into a prefix of at most 155 bytes and a name of at most 100 bytes. Paths
+///   that cannot split that way are refused instead of emitting PAX headers.
 ///
-/// # Identity
+/// # Identity and manifest
 ///
-/// The bundle identity is the SHA-256 of the archive bytes, manifest member
-/// included.
+/// [`Self::id`] is the lowercase SHA-256 of the complete archive bytes
+/// (including `ripht-bundle.json`).
 ///
-/// The manifest stores the canonical digest of the application tree. That
-/// digest is SHA-256 over `u64_be(13) || "ripht.tree.v1"` followed, for each
-/// tree entry in the sorted order above, by the kind byte (`d` or `f`), the path
-/// length as `u64` big endian, the UTF-8 path with `/` separators, one byte that
-/// is `0x01` for an executable file and `0x00` otherwise, the size as `u64` big
-/// endian (0 for directories), and the content bytes. The root directory is not
-/// an entry.
+/// [`ApplicationManifest::tree_sha256`] is the canonical SHA-256 of the
+/// application files alone (`ripht.tree.v1`), excluding `ripht-bundle.json`, so
+/// the extracted directory hashes directly to `tree_sha256`. The filename
+/// `ripht-bundle.json` (in any ASCII case) is reserved and rejected if it
+/// appears inside the application directory.
 ///
-/// The manifest is excluded from that digest by construction. The writer emits
-/// it directly into the archive and the digest pass never sees it, and the
-/// extractor returns its bytes instead of writing it. The extracted directory is
-/// therefore exactly the application tree, and its digest equals the manifest's.
-/// The manifest path is reserved: a tree with an entry at that path, in any
-/// ASCII case, cannot be bundled, and an archive with a second entry there is
-/// refused.
-///
-/// # Manifest
-///
-/// Canonical JSON in the field order below, indented by two spaces, with the
-/// extension names sorted and no trailing newline. Parsing accepts only that
-/// rendering.
+/// Manifest JSON is rendered with two-space indentation, sorted
+/// `php_extensions`, and no trailing newline:
 ///
 /// ```json
 /// {
@@ -91,32 +87,18 @@ pub use manifest::{APPLICATION_BUNDLE_SCHEMA, APPLICATION_MANIFEST_MEMBER, Appli
 /// }
 /// ```
 ///
-/// # Refusals
+/// # What is refused
 ///
-/// Only regular files and directories are bundled. Symlinks, hard links,
-/// devices, fifos, sockets, and sparse entries are refused, as are absolute
-/// paths, `.` and `..` components, backslashes, NUL bytes, and sibling names
-/// that differ only by ASCII case. Two limits of the format are refusals, not
-/// silent changes:
-///
-/// - Every path component must be ASCII. Other names are refused because no
-///   Unicode normalization is available to detect names that differ only by
-///   normalization form.
-/// - A path that does not fit the ustar name and prefix fields, as described in
-///   the archive layout above, is refused. Long names are not encoded as PAX
-///   records because the archive identity depends on the header format.
-///
-/// The [`ApplicationBundleLimits`] passed to the builder and the cache bound
-/// entry count, path depth, file size, and total size.
+/// Only regular files and directories with ASCII paths are allowed. Symlinks,
+/// hard links, devices, FIFOs, sockets, sparse files, absolute paths, `.` /
+/// `..` segments, backslashes, NUL bytes, non-ASCII names, and sibling names
+/// differing only by ASCII case are rejected. [`ApplicationBundleLimits`] caps
+/// entry count, depth, single-file size, and total size.
 ///
 /// # Platform
 ///
-/// Bundles are Unix only. Elsewhere every operation that touches the
-/// filesystem returns [`ApplicationBundleError::UnsupportedPlatform`].
-///
-/// Building reads every file twice, once for the tree digest the manifest
-/// records and once for the archive, and refuses a tree that changes between
-/// the two passes.
+/// Application bundles are Unix-only. On non-Unix platforms, filesystem
+/// operations return [`ApplicationBundleError::UnsupportedPlatform`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ApplicationBundle {
     id: ApplicationBundleId,
@@ -140,20 +122,20 @@ impl ApplicationBundle {
     }
 }
 
-/// Bounds enforced while building or extracting a bundle.
+/// Resource limits enforced while packing or extracting an [`ApplicationBundle`].
 ///
-/// There is deliberately no `Default`: the right bounds depend on the
-/// application. A Composer `vendor/` directory routinely holds tens of
-/// thousands of files.
+/// There is intentionally no `Default` because PHP projects vary widely—a
+/// Composer `vendor/` tree often holds tens of thousands of files. Choose
+/// bounds sized for your application.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ApplicationBundleLimits {
-    /// Most entries, counting directories and files.
+    /// Maximum number of entries (directories plus regular files).
     pub max_entries: usize,
-    /// Most path components in any entry path.
+    /// Maximum directory depth (number of `/` components in any path).
     pub max_depth: usize,
-    /// Largest single file, in bytes.
+    /// Maximum size of any single file, in bytes.
     pub max_file_bytes: u64,
-    /// Largest sum of file sizes, in bytes.
+    /// Maximum combined size of all files in the bundle, in bytes.
     pub max_total_bytes: u64,
 }
 

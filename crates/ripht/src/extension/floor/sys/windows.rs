@@ -1,22 +1,16 @@
-//! The Windows arm of the floor's platform seam: loopback TCP pairs and `socket2`
-//! socket calls. Every reason string here is part of the refusal values PHP reads.
+//! Windows implementation of the runtime floor's OS wrappers (peer-verified
+//! loopback TCP pairs and `socket2` socket calls). Error strings returned here
+//! surface as PHP refusal reasons.
 //!
-//! A pair is two ends of one loopback TCP connection. A listener bound to
-//! `127.0.0.1:0` exists only while [`pair`] runs, and the accepted end is kept only
-//! when its peer address is the connecting end's own address, so a stray local
-//! connection never becomes half of a pair. Both ends are non-inheritable and set
-//! `TCP_NODELAY`.
+//! Each socket pair connects over an ephemeral `127.0.0.1:0` listener, verifies
+//! that the accepted peer matches the connecting socket's local address, sets
+//! `TCP_NODELAY`, and marks both sockets non-inheritable.
 //!
-//! Measured on Windows (loopback TCP under `polling`'s IOCP backend): level
-//! readiness re-reports undrained data, a half-close and a clean close both read
-//! EOF, and closing an end that still holds unread data resets the peer (`10054`)
-//! instead of sending EOF. A refused loopback connect reports writable with its
-//! error after about 2 s; until then `peer_addr` already names the target, so a
-//! connect's outcome is read from `SO_ERROR` alone.
-//!
-//! A standard-stream handle is the PHP end of a relay pair
-//! ([`windows_std`](super::windows_std)): it reads like any socket, and one
-//! [`send`] on it writes at most one relay chunk.
+//! Under Windows IOCP (`polling`), level readiness re-reports undrained bytes,
+//! clean closes deliver EOF, closing with unread data resets the peer
+//! (`WSAECONNRESET` / `10054`), and outbound connect outcomes are read from
+//! `SO_ERROR` after writable readiness. Standard-stream handles are backed by
+//! loopback relay threads in [`windows_std`](super::windows_std).
 
 use std::io::{self, Read, Write};
 use std::mem::MaybeUninit;

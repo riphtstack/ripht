@@ -1,36 +1,35 @@
-//! The PHP-runtime floor: the 28 `ripht_*` natives a PHP runtime library runs on.
+//! Low-level native PHP runtime floor (`ripht_*` functions) for non-blocking
+//! I/O, worker-local offload jobs, duplex byte channels, forked PHP children,
+//! HMAC message fingerprinting, process memory inspection, and Unix signals.
 //!
-//! [`RuntimeFloorExtension`] registers them through the ordinary extension
-//! registry, as [`Capability::PhpNative`] functions, so a binary opts in by adding
-//! it to its [`ExtensionSet`](crate::extension::ExtensionSet) and a host's worker
-//! fingerprint covers it like any other native extension.
+//! [`RuntimeFloorExtension`] registers all 28 `ripht_*` functions through the
+//! standard extension registry as [`Capability::PhpNative`], so any app or
+//! worker opts in by adding it to its
+//! [`ExtensionSet`](crate::extension::ExtensionSet).
 //!
 //! ```text
-//! natives    the 28 registered functions and their arginfo
-//! reactor    the floor's fd reactor behind opaque integer handles
-//! protocol   the versioned values the natives answer with
-//! mac        operation fingerprint over an installed secret
-//! duplex     opens a registered duplex endpoint for PHP
-//! endpoint   a duplex endpoint's socket and its std and tokio forms
-//! memory     process resident set size and its peak
-//! offload    runs a registered offload job on the floor's thread pool
-//! fork       ripht_process_run's spawn and the child's boot
-//! children   the spawned children's table: kill, reap, hard exit
-//! signals    SIGINT/SIGTERM handler, watcher, forced exit, "signals" endpoint
-//! process    EngineProcess: the entry that wires all of the above
-//! sys        the platform seam every socket and descriptor call goes through
+//! natives    the 28 registered PHP functions and their Zend arginfo tables
+//! reactor    non-blocking fd/socket readiness poller behind opaque integer handles
+//! protocol   versioned PHP array value builders for events, ok replies, and refusals
+//! mac        HMAC-SHA256 message fingerprinting over a process-local secret
+//! duplex     opens registered duplex endpoints for PHP
+//! endpoint   DuplexSocket and its std/Tokio stream conversions
+//! memory     process RSS and peak RSS from the OS (plus optional Rust allocator stats)
+//! offload    worker-local thread pool for registered offload jobs
+//! fork       ripht_process_run child spawn, preamble transfer, and child boot
+//! children   spawned child tracking table: kill, reap, timeouts, and hard exit
+//! signals    Unix SIGINT/SIGTERM watcher, forced exit, and "signals" duplex endpoint
+//! process    EngineProcess: process-wide startup, fork dispatch, and shutdown handle
+//! sys        OS-specific socket, standard-stream, and thread-mask wrappers
 //! ```
 //!
-//! Every native answers with a value. A failure is a refusal value such as
-//! `unknown_handle`, `wrong_thread`, `secret_unavailable`, `unknown_endpoint`,
-//! `unknown_job`, or `fork_entry_unwired`; nothing throws across the boundary and
-//! no panic unwinds into PHP.
+//! Every `ripht_*` function returns an associative array value (`['ok' => true, ...]`
+//! on success, or `['protocol' => 1, 'kind' => 'refused', 'reason' => ...]`)
+//! rather than throwing PHP exceptions or unwinding Rust panics across FFI.
 //!
-//! `signals` exists on Unix only, where the process-event layer it builds on
-//! exists. Elsewhere the same 28 natives register, and the six `ripht_reactor_*`
-//! natives refuse `unsupported_platform`. `fork` and `children` run on every
-//! platform: a Unix child is tracked by its pid, a Windows child by its process
-//! handle.
+//! On Windows, the same 28 functions register; the six Unix-only
+//! `ripht_reactor_*` process-event functions return `unsupported_platform`.
+//! Child spawning, killing, and reaping work on macOS, Linux, and Windows.
 
 mod children;
 mod duplex;
@@ -206,30 +205,33 @@ impl Floor {
     }
 }
 
-/// Registers the PHP-runtime floor's native functions.
+/// Extension that registers Ripht's 28 low-level `ripht_*` runtime floor
+/// functions in PHP workers.
 ///
-/// Add it to an [`ExtensionSet`](crate::extension::ExtensionSet) in the process
-/// that runs PHP. Nothing registers it implicitly. It declares
-/// [`Capability::PhpNative`] and is named `ripht-runtime-floor`, version `1.1.0`.
+/// Required in your [`ExtensionSet`](crate::extension::ExtensionSet) whenever
+/// you use [`Capability::Offload`], [`Capability::Duplex`], forked PHP children
+/// (`App::children`), or PHP libraries built on Ripht's non-blocking I/O
+/// primitives. Named `ripht-runtime-floor` (version `1.1.0`), declaring
+/// [`Capability::PhpNative`].
 ///
-/// ```text
-/// ripht_fd_*            opaque-handle fd reactor: open, socketpair, arm,
-///                       disarm, poll, read, write, close
-/// ripht_offload_thread  CPU work on a Rust thread, completion on a handle
-/// ripht_std_stream      stdin, stdout, or stderr as a non-blocking handle
-/// ripht_reactor_*       process-event waits: wait, watch, unwatch, notify,
-///                       consume_work, close
-/// ripht_net_connect*    non-blocking outbound TCP connect
-/// ripht_process_run     Rust-owned fork of a PHP child
-/// ripht_process_kill    end a live spawned child
-/// ripht_process_reap    wait for a spawned child and reap it
-/// ripht_process_hard_exit
-///                       end this process without teardown
-/// ripht_duplex_open     a registered duplex endpoint as a handle
-/// ripht_fingerprint_*   mint and verify an operation fingerprint
-/// ripht_process_memory  process resident set size and its peak
-/// ripht_offload_call    a registered offload job, its reply on a handle
-/// ```
+/// # Registered function families
+///
+/// - `ripht_fd_*` — non-blocking handle reactor (`open`, `socketpair`, `arm`,
+///   `disarm`, `poll`, `read`, `write`, `close`, `shutdown_write`)
+/// - `ripht_std_stream` — non-blocking handle for stdin (`0`), stdout (`1`), or
+///   stderr (`2`)
+/// - `ripht_net_connect`, `ripht_net_connect_result` — non-blocking outbound TCP
+/// - `ripht_offload_call`, `ripht_offload_thread` — background Rust work on
+///   worker threads
+/// - `ripht_duplex_open` — open a registered bidirectional byte channel
+/// - `ripht_process_run`, `ripht_process_kill`, `ripht_process_reap`,
+///   `ripht_process_hard_exit` — managed PHP child processes
+/// - `ripht_reactor_*` — Unix process-event waits (`wait`, `watch`, `unwatch`,
+///   `notify`, `consume_work`, `close`)
+/// - `ripht_fingerprint_mint`, `ripht_fingerprint_verify` — HMAC-SHA256 message
+///   tags
+/// - `ripht_process_memory` — OS resident memory (RSS, peak RSS, and optional
+///   Rust heap counters)
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RuntimeFloorExtension;
 

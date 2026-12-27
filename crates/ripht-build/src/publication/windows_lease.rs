@@ -1,25 +1,20 @@
-//! Windows leases: share modes on the generation directory as a reader-writer lock.
+//! Windows generation leases using directory share modes (`FILE_SHARE_READ | FILE_SHARE_WRITE`).
 //!
-//! A lease is a handle on `generations/<id>` opened for reading, sharing read
-//! and write but not delete. A collection or a name removal opens the same
-//! directory for `DELETE`, which Windows refuses with `ERROR_SHARING_VIOLATION`
-//! while any lease is open, and while that open is held Windows refuses a new
-//! lease the same way. A lease also keeps the directory from being renamed or
-//! deleted. Another program's handle that reads the directory without sharing
-//! delete, such as Explorer's, keeps it in use the same way.
+//! A lease opens `generations/<id>` for reading without `FILE_SHARE_DELETE`.
+//! Garbage collection and name removal open the directory with `DELETE` access,
+//! which Windows refuses with `ERROR_SHARING_VIOLATION` while any lease (or
+//! another program such as Explorer) holds the folder open. A handle opened only
+//! for attributes takes no part in share checks, so a lease must open the
+//! directory for reading. Handles are not inheritable across child processes.
 //!
-//! A handle opened only for attributes takes no part in share checks, so a
-//! lease must open the directory for reading. Handles are not inheritable, so a
-//! child process never holds a lease.
+//! # Acquisition sequence
 //!
-//! # Acquisition
-//!
-//! 1. name the generation,
-//! 2. open `generations/<id>` without following a reparse point; a sharing
-//!    violation means a collector holds it, so the attempt is retried,
-//! 3. name the generation again and require the same one,
-//! 4. require that `generations/<id>` is still the held directory,
-//! 5. require the tree to be frozen, or the worker to be a frozen file.
+//! 1. resolves the target generation ID,
+//! 2. opens `generations/<id>` without following reparse points (retrying on
+//!    sharing violations),
+//! 3. re-resolves the target ID and requires a match,
+//! 4. confirms `generations/<id>` still refers to the open handle,
+//! 5. checks that the tree (or `worker.exe`) is frozen read-only.
 
 use std::ffi::OsStr;
 use std::fs::File;

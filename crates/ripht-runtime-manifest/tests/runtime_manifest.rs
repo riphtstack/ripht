@@ -10,10 +10,11 @@ use ripht_runtime_manifest::{
     GenerateError, LINK_OWNER_ENV, LINK_PLAN, LINK_PLAN_SCHEMA_VERSION,
     LINUX_REQUIRED_LINK_DIRECTIVES, LinkPlanInput, LinkPlanSchema, MACOS_REQUIRED_LINK_DIRECTIVES,
     PHP_CONFIG, PHP_PREFIX_ENV, PHP_VERSION_ENV, PHP_VERSION_SELECTORS, PhpConfigQueryError,
-    PhpRelease, PhpVersionSelectionError, PrefixCandidates, PrefixSelectionError,
-    PrefixValidationError, REQUIRED_PHP_HEADERS, StaticPhpLinkOwner, archive_name, cargo_plan,
-    cargo_plan_from_bytes, complete_generated_platform_directives, docs_rs_enabled,
-    fallback_prefixes, generate_link_plan as generate, inspect_link_plan, invalid_prefix_message,
+    PhpRelease, PhpVersionSelectionError, PrefixCandidates, PrefixReleaseError,
+    PrefixSelectionError, PrefixValidationError, REQUIRED_PHP_HEADERS, StaticPhpLinkOwner,
+    archive_name, cargo_plan, cargo_plan_from_bytes, check_php_release,
+    complete_generated_platform_directives, docs_rs_enabled, fallback_prefixes,
+    generate_link_plan as generate, inspect_link_plan, invalid_prefix_message,
     libphp_archives_cli_sapi, link_plan_input, link_plan_schema, missing_prefix_message,
     php_version_id, prefix_candidates, propagating_directive, query_libs, sapi_shim_defines,
     select_php_prefix, selected_prefix_message, validate_runtime_prefix,
@@ -57,10 +58,31 @@ fn cargo_recovery_uses_the_rejected_php_branch_when_known() {
     };
     let managed = prefix_diagnostic(&error, CargoPrefixOrigin::Managed, "linux", None);
     assert!(managed.contains("`ripht use 8.6`"));
+    assert!(!managed.contains("Update Ripht"));
 
     let error = PrefixSelectionError::NoUsableFallback { rejected: vec![] };
     let fallback = prefix_diagnostic(&error, CargoPrefixOrigin::Fallback, "linux", None);
     assert!(fallback.contains("`ripht use <version> --global`"));
+}
+
+#[test]
+fn a_php_below_its_security_floor_asks_for_a_newer_ripht_first() {
+    let error = PrefixSelectionError::ExplicitInvalid {
+        prefix: PathBuf::from("php"),
+        cause: PrefixValidationError::PhpRelease(PrefixReleaseError::Release(
+            check_php_release("8.5.0").unwrap_err(),
+        )),
+    };
+
+    for target_os in ["macos", "windows"] {
+        let message = prefix_diagnostic(&error, CargoPrefixOrigin::Managed, target_os, Some("8.5"));
+        assert!(
+            message.ends_with(
+                "Update Ripht, then run `ripht use 8.5` in this project: each Ripht release installs its own PHP builds."
+            ),
+            "{message}"
+        );
+    }
 }
 
 #[test]

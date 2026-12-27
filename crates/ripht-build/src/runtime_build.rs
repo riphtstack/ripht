@@ -1,36 +1,34 @@
-//! Assembly of a runtime generation from a finished provider run.
+//! Assembling a complete PHP runtime generation before installing it into a store.
 //!
-//! [`BuildAssembly`] names the inputs: a recipe, the directory a
-//! provider run wrote, the provider license export, an explicit worker
-//! executable, and a scratch directory. [`BuildAssembly::assemble`]
-//! validates the provider output, resolves the build lock, materializes and
-//! probes the static PHP prefix, and writes the complete generation tree into
-//! the scratch directory. [`BuildStore::build`](crate::BuildStore::build)
-//! then hands that tree to [`BuildStore::install`](crate::BuildStore::install).
-//! Windows assembles a generation only from a staged prefix artifact, with
-//! [`BuildTree::from_prefix_artifact`].
+//! A Ripht runtime generation directory holds everything needed to link and run
+//! one PHP version: `prefix/` (headers, `libphp.a`, and link plan), `worker`
+//! (`worker.exe` on Windows), `php` (on Unix), `notices/`, and four JSON
+//! manifests (`ripht-recipe.json`, `ripht-build-lock.json`, `ripht-runtime.json`,
+//! and `ripht-licenses.json`).
 //!
-//! Everything here happens outside the store. Assembly takes no store lock and
-//! does not create the store root, so `select`, `gc`, and `list` are not held up
-//! by a build that spends minutes probing a prefix; only the final copy into the
-//! store runs under the publisher lock.
+//! [`BuildAssembly::assemble`] builds that directory from a finished
+//! `static-php-cli` run, while [`BuildTree::from_prefix_artifact`] builds it
+//! from a pre-staged prefix artifact (the only path on Windows).
 //!
-//! # The worker
+//! All assembly happens in a private scratch directory outside [`BuildStore`](crate::BuildStore),
+//! without taking the store lock. That way long-running prefix probes do not
+//! block `select`, `gc`, or `list`; only the final copy into the store in
+//! [`BuildStore::install`](crate::BuildStore::install) holds the lock.
 //!
-//! The worker is a caller-supplied executable. Ripht produces none: a worker
-//! links the same `libphp.a` as the generation it ships in, and nothing in this
-//! workspace links a worker against a generation's own prefix. Assembly checks
-//! that the worker is a non-empty, executable, regular file and records its
-//! SHA-256 in the runtime profile. It does not check what the worker links or
-//! that it starts; a consumer's own validator (for example `PhpBuild::open`)
-//! checks the assembled tree when the store publishes it.
+//! # Worker executable
 //!
-//! # The runtime fingerprint
+//! The caller supplies the `worker` executable because it must already be
+//! linked against the same `libphp.a` that ships in the generation. Assembly
+//! checks that the worker is a non-empty regular executable file and records
+//! its SHA-256 in `ripht-runtime.json`. [`BuildTree::from_prefix_artifact`]
+//! also runs the copied worker to confirm its PHP version and loaded
+//! extensions.
 //!
-//! The profile's runtime fingerprint is `sha256:` followed by the build-lock
-//! digest. The standard worker entry point in the `ripht` facade takes its
-//! runtime identity from the generation's profile; a custom worker must report
-//! the same fingerprint.
+//! # Runtime fingerprint
+//!
+//! `ripht-runtime.json` sets its runtime fingerprint to `sha256:` followed by
+//! the build lock's SHA-256 digest. Standard Ripht workers read their runtime
+//! identity from that file; custom workers should report the same fingerprint.
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
@@ -111,51 +109,50 @@ struct StageMetadata<'a> {
     build_lock: &'a RawValue,
 }
 
-/// The inputs of one runtime generation build.
+/// Inputs needed to assemble one PHP runtime generation from a finished
+/// `static-php-cli` build.
 ///
-/// Every path names something that already exists and stays untouched:
-/// [`assemble`](Self::assemble) reads `provider_output`, `license_export`, and
-/// `worker`, and writes only inside a private directory it creates under
+/// Every input path must already exist and is treated as read-only:
+/// [`Self::assemble`] reads `provider_output`, `license_export`, and `worker`,
+/// and writes only inside a fresh `.ripht-build-*` scratch directory under
 /// `scratch`.
 #[cfg(unix)]
 #[derive(Clone, Copy, Debug)]
 pub struct BuildAssembly<'a> {
-    /// The recipe the provider output was produced for.
+    /// Recipe the `static-php-cli` run was built from.
     pub recipe: &'a RuntimeRecipe,
 
-    /// The pinned provider that produced the output; its pin is recorded in the
-    /// build lock.
+    /// Pinned `static-php-cli` executable that produced the output.
     pub provider: &'a StaticPhpCliProvider,
 
-    /// The compiler, SDK, and compiler runtime the provider run used.
+    /// Compiler, SDK, and runtime archive digests used during the build.
     pub platform: &'a StaticPhpCliPlatformInputs,
 
-    /// The directory the provider run wrote: `buildroot/`, `downloads/`, and
-    /// `source/php-src/`.
+    /// Workspace directory written by `static-php-cli` (`buildroot/`,
+    /// `downloads/`, and `source/php-src/`).
     pub provider_output: &'a Path,
 
-    /// The directory the provider's license export wrote.
+    /// Directory written by `static-php-cli dump-license`.
     pub license_export: &'a Path,
 
-    /// The worker executable the generation ships. Ripht does not produce one.
+    /// Pre-built Ripht worker executable linked against this PHP build.
     pub worker: &'a Path,
 
-    /// An existing directory outside the store with room for the assembled
-    /// generation. The build creates one `.ripht-build-*` directory inside it and
-    /// removes that directory when the assembled tree is dropped or the build
-    /// fails.
+    /// Existing scratch directory outside the store. Assembly creates a
+    /// temporary `.ripht-build-*` subdirectory here and deletes it when the
+    /// returned [`BuildTree`] drops or if assembly fails.
     pub scratch: &'a Path,
 
-    /// The bounds of the probe that runs the materialized `bin/php`.
+    /// Timeout and output limits for probing the staged `bin/php` binary.
     pub probe: StaticPhpCliProbeExecution,
 }
 
-/// A complete runtime generation tree that is not yet published.
+/// An assembled PHP runtime generation sitting in temporary scratch storage,
+/// ready to be passed to [`BuildStore::install`](crate::BuildStore::install).
 ///
-/// The tree lives in a private scratch directory that is removed when this
-/// value drops. A process killed before then leaves that directory, named
-/// `.ripht-build-*`, inside the caller's scratch location; it never leaves
-/// anything inside a store.
+/// Dropping this value deletes its temporary `.ripht-build-*` scratch directory.
+/// If the process is killed before drop, that directory remains in the caller's
+/// scratch location and never pollutes the build store.
 #[derive(Debug)]
 pub struct BuildTree {
     path: PathBuf,
@@ -164,14 +161,14 @@ pub struct BuildTree {
 }
 
 impl BuildTree {
-    /// Assembles a runtime generation from a trusted static PHP prefix artifact.
+    /// Assembles a runtime generation from a trusted, pre-staged static PHP
+    /// prefix artifact.
     ///
-    /// The artifact contains `ripht-recipe.json`, `stage.json`, the staged
-    /// `php/` prefix, and the raw `provider-licenses/` export. The prefix is
-    /// copied into private scratch and reopened against its recorded identity.
-    /// The worker is a Ripht CLI binary linked against this prefix. Validation
-    /// runs both copied executables to verify their PHP version and extensions;
-    /// supply binaries and artifacts from builds you trust.
+    /// Expects `artifact` to contain `ripht-recipe.json`, `stage.json`, the
+    /// staged `php/` prefix, and `provider-licenses/`. Copies the prefix into
+    /// `scratch`, verifies its recorded digests, and executes both `bin/php`
+    /// and the copied `worker` to verify their PHP version and loaded
+    /// extensions. Only pass artifacts and binaries from builds you trust.
     #[cfg(unix)]
     pub fn from_prefix_artifact(
         artifact: &Path,
@@ -223,14 +220,12 @@ impl BuildTree {
 
     /// Assembles a runtime generation from a trusted Windows PHP prefix artifact.
     ///
-    /// The artifact is the prefix root: `include\`, `lib\` with its link plan,
-    /// `ripht\ripht-recipe.json`, `ripht\build-lock.json`, and the raw
-    /// `provider-licenses\` export. `include\` and `lib\` are copied into
-    /// private scratch, and the link plan's source identity must name the
-    /// recipe's PHP version, the build lock, and its provider. The worker is a
-    /// Ripht CLI `.exe` linked against this prefix; validation runs the copied
-    /// worker to verify its PHP version and extensions. Supply binaries and
-    /// artifacts from builds you trust.
+    /// Expects `artifact` to contain `include\`, `lib\` (with its link plan),
+    /// `ripht\ripht-recipe.json`, `ripht\build-lock.json`, and
+    /// `provider-licenses\`. Copies `include\` and `lib\` into `scratch`,
+    /// checks the link plan against the recipe and build lock, and runs the
+    /// copied `worker` `.exe` to confirm its PHP version and loaded extensions.
+    /// Only pass artifacts and binaries from builds you trust.
     #[cfg(windows)]
     pub fn from_prefix_artifact(
         artifact: &Path,
@@ -283,20 +278,24 @@ impl BuildTree {
         Ok(tree)
     }
 
-    /// The generation tree to install: `prefix/`, `worker`, `notices/`, and the
-    /// four `ripht-*.json` files, with `php` beside the worker on Unix. A Windows
-    /// tree's worker is `worker.exe`, which is also its PHP binary.
+    /// Returns the assembled generation directory ready for
+    /// [`BuildStore::install`](crate::BuildStore::install).
+    ///
+    /// Contains `prefix/`, `worker` (`worker.exe` on Windows), `notices/`,
+    /// the four `ripht-*.json` manifests, and `php` on Unix.
     pub fn path(&self) -> &Path {
         &self.path
     }
 
-    /// The SHA-256 of the build lock the tree was assembled from.
+    /// Returns the SHA-256 digest of the [`RuntimeBuildLock`] for this tree.
     pub fn build_lock_sha256(&self) -> &str {
         &self.build_lock_sha256
     }
 }
 
-/// Why a generation tree could not be assembled. Nothing was published.
+/// Errors returned when a runtime generation tree cannot be assembled.
+///
+/// Any failure cleans up scratch storage and leaves the build store untouched.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum RuntimeAssemblyError {
@@ -484,22 +483,22 @@ pub enum RuntimeAssemblyError {
     },
 }
 
-/// Why [`BuildStore::build`](crate::BuildStore::build) failed.
+/// Errors returned by [`BuildStore::build`](crate::BuildStore::build).
 #[cfg(unix)]
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum RuntimeBuildError<E> {
-    /// The generation tree could not be assembled. The store was not touched.
+    /// Assembly failed before touching the store.
     #[error(transparent)]
     Assembly(#[from] RuntimeAssemblyError),
 
-    /// The assembled tree was refused or could not be published.
+    /// The assembled tree was rejected or could not be installed into the store.
     #[error(transparent)]
     Store(#[from] BuildStoreError<E>),
 }
 
 impl RuntimeAssemblyError {
-    /// Every stable error code returned by this type.
+    /// All stable `error.code` values that [`Self::code`] can return.
     pub const ALL_CODES: &[&'static str] = &[
         "license_invalid",
         "prefix_invalid",
@@ -509,7 +508,7 @@ impl RuntimeAssemblyError {
         "worker_invalid",
     ];
 
-    /// The stable snake_case code `ripht` emits as `error.code`.
+    /// Returns the stable `snake_case` error code emitted by `ripht` as `error.code`.
     pub fn code(&self) -> &'static str {
         match self {
             Self::Recipe(_) | Self::RecipeJson(_) => "recipe_invalid",
@@ -541,8 +540,8 @@ impl RuntimeAssemblyError {
 
 #[cfg(unix)]
 impl<E> RuntimeBuildError<E> {
-    /// The stable snake_case code `ripht` emits as `error.code`: the code of the
-    /// wrapped assembly or store failure.
+    /// Returns the stable `snake_case` error code of the underlying assembly or
+    /// store failure.
     pub fn code(&self) -> &'static str {
         match self {
             Self::Assembly(error) => error.code(),
@@ -553,13 +552,13 @@ impl<E> RuntimeBuildError<E> {
 
 #[cfg(unix)]
 impl BuildAssembly<'_> {
-    /// Assembles the generation tree in a private scratch directory.
+    /// Assembles the runtime generation tree inside a private scratch directory.
     ///
-    /// The steps are: check the worker, read and validate the provider output,
-    /// bind it into a build lock, materialize and probe the prefix, copy the
-    /// prefix's `bin/php` and the worker beside it, write the runtime profile,
-    /// ingest the licenses, and write the recipe, build lock, profile, and license
-    /// manifest. Any failure removes the scratch directory.
+    /// Validates the worker executable and `static-php-cli` output, creates the
+    /// [`RuntimeBuildLock`], materializes and probes the static PHP prefix,
+    /// copies `bin/php` and `worker`, ingests license notices, and writes the
+    /// recipe, build lock, runtime profile, and license manifest. Any error
+    /// deletes the scratch directory.
     pub fn assemble(&self) -> Result<BuildTree, RuntimeAssemblyError> {
         let worker = read_worker(self.worker)?;
 

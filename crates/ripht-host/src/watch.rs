@@ -1,4 +1,63 @@
-//! Filesystem observation and content identity for host applications.
+//! Watch project directories for file edits, debounce bursts of changes, and
+//! detect real content modifications.
+//!
+//! Development servers and reloaders often need to react when PHP source files
+//! or configuration files change on disk without triggering a dozen reloads
+//! for a single editor save. This module provides the four building blocks for
+//! that workflow (enabled via the `watch` Cargo feature):
+//!
+//! - [`FilesystemWatcher`]: wraps the OS filesystem notification backend (or a
+//!   content-comparing polling backend) and guarantees that
+//!   [`FilesystemWatcher::close`] waits for any in-flight callback before
+//!   returning.
+//! - [`WatchBatcher`]: coalesces rapid bursts of filesystem notifications into
+//!   a sorted, path-deduplicated [`WatchBatch`] using a trailing quiet window
+//!   capped by a hard maximum deadline.
+//! - [`ContentFingerprint`]: computes a BLAKE3 content hash (for files and
+//!   symlinks) or metadata snapshot so callers can ignore noisy OS events that
+//!   did not actually change file contents.
+//! - [`relative_watch_path`]: normalizes event paths relative to a watched
+//!   root directory while rejecting paths that escape above it.
+//!
+//! On Unix platforms, `DirectoryIdentity` and
+//! `FilesystemWatcher::watch_verified` additionally verify a directory's exact
+//! device and inode before and after registration to guard against symlink or
+//! rename races.
+//!
+//! # Example: debouncing a burst of edits
+//!
+//! ```rust
+//! use std::path::PathBuf;
+//! use std::time::{Duration, Instant};
+//! use ripht_host::watch::{WatchBatcher, WatchChange, WatchChangeKind};
+//!
+//! let mut batcher = WatchBatcher::with_windows(
+//!     Duration::from_millis(200),
+//!     Duration::from_secs(2),
+//! );
+//! let t0 = Instant::now();
+//!
+//! // Two rapid edits to the same file collapse to the latest change kind.
+//! batcher.record(PathBuf::from("src/Router.php"), WatchChangeKind::Created, t0);
+//! batcher.record(
+//!     PathBuf::from("src/Router.php"),
+//!     WatchChangeKind::Changed,
+//!     t0 + Duration::from_millis(50),
+//! );
+//!
+//! assert!(!batcher.is_due(t0 + Duration::from_millis(200)));
+//! assert!(batcher.is_due(t0 + Duration::from_millis(250)));
+//!
+//! let batch = batcher.finish();
+//! assert_eq!(
+//!     batch.events,
+//!     vec![WatchChange {
+//!         path: PathBuf::from("src/Router.php"),
+//!         kind: WatchChangeKind::Changed,
+//!     }]
+//! );
+//! assert!(!batch.rescan);
+//! ```
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -15,38 +74,48 @@ use std::os::unix::fs::MetadataExt;
 
 use notify::{Config, EventKind, PollWatcher, RecommendedWatcher, RecursiveMode, Watcher};
 
-/// The filesystem operation reported by a watcher backend.
+/// High-level filesystem operation reported by a [`FilesystemWatcher`] backend.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FilesystemKind {
-    /// A path appeared.
+    /// A file, directory, or symlink was created.
     Created,
-    /// A path's content or metadata changed.
+    /// A path's file content or metadata was modified.
     Changed,
-    /// A path's name changed.
+    /// A path was renamed or moved.
     Renamed,
-    /// A path disappeared.
+    /// A file, directory, or symlink was removed.
     Deleted,
-    /// A path was accessed without a reported mutation.
+    /// A path was read or opened without a reported modification.
     Accessed,
-    /// A descriptor opened for writing was closed; mutation is not guaranteed.
+    /// A file descriptor opened for writing was closed.
+    ///
+    /// Closing a writable descriptor does not guarantee bytes were modified.
     WriteClosed,
-    /// The backend could not classify the operation further.
+    /// An event the OS backend could not classify more specifically.
     Other,
 }
 
-/// An owned filesystem notification. A rescan can accompany any event kind.
+/// A raw filesystem notification delivered by [`FilesystemWatcher`].
+///
+/// Check [`rescan`](Self::rescan) on every event: OS watcher queues can
+/// overflow during large operations (such as switching Git branches) and set
+/// `rescan = true` on any event kind to signal that callers should re-scan the
+/// watched tree.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FilesystemEvent {
-    /// The backend's operation classification.
+    /// What kind of filesystem operation the backend reported.
     pub kind: FilesystemKind,
-    /// Paths supplied by the backend, relative or absolute as registered.
+    /// Paths involved in the event, as reported by the backend.
     pub paths: Vec<PathBuf>,
-    /// Whether the backend requires a full rescan.
+    /// `true` when the backend dropped events or cannot guarantee completeness
+    /// and the caller should perform a full directory rescan.
     pub rescan: bool,
 }
 
 impl FilesystemEvent {
-    /// Construct an owned event, including in tests and custom watch backends.
+    /// Creates an event with [`rescan`](Self::rescan) set to `false`.
+    ///
+    /// Useful in tests or when building custom watch pipelines.
     pub fn new(kind: FilesystemKind, paths: Vec<PathBuf>) -> Self {
         Self {
             kind,
@@ -55,7 +124,7 @@ impl FilesystemEvent {
         }
     }
 
-    /// Mark this event as requiring a full rescan.
+    /// Marks this event as requiring a full directory rescan.
     pub fn with_rescan(mut self) -> Self {
         self.rescan = true;
 
@@ -94,17 +163,20 @@ enum WatchErrorKind {
     DirectoryIdentity,
 }
 
-/// A watcher failure with the backend's affected paths retained.
+/// Error returned when creating, configuring, or receiving from a
+/// [`FilesystemWatcher`].
+///
+/// Retains any affected paths reported by the underlying watcher backend.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WatchError {
     kind: WatchErrorKind,
     message: String,
-    /// Paths associated with the failure, if the backend supplied them.
+    /// Paths associated with the error, when reported by the backend.
     pub paths: Vec<PathBuf>,
 }
 
 impl WatchError {
-    /// Construct a synthetic missing-path failure.
+    /// Creates a missing-path error for tests or synthetic watch pipelines.
     pub fn missing_path(paths: Vec<PathBuf>) -> Self {
         Self {
             kind: WatchErrorKind::MissingPath,
@@ -113,7 +185,7 @@ impl WatchError {
         }
     }
 
-    /// Construct a synthetic backend failure.
+    /// Creates a general watcher backend error for tests or custom adapters.
     pub fn other(message: impl Into<String>, paths: Vec<PathBuf>) -> Self {
         Self {
             kind: WatchErrorKind::Backend,
@@ -122,7 +194,8 @@ impl WatchError {
         }
     }
 
-    /// Whether the failure was a missing path or an I/O NotFound error.
+    /// Returns `true` if the error occurred because a watched path did not
+    /// exist (either `PathNotFound` or [`std::io::ErrorKind::NotFound`]).
     pub fn is_missing_path(&self) -> bool {
         self.kind == WatchErrorKind::MissingPath
     }
@@ -171,12 +244,12 @@ impl From<notify::Error> for WatchError {
     }
 }
 
-/// Whether a backend observes a directory recursively.
+/// Controls whether [`FilesystemWatcher::watch`] monitors subdirectories.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WatchMode {
-    /// Observe the path and all descendants.
+    /// Watch the registered directory and all nested subdirectories.
     Recursive,
-    /// Observe only the registered path.
+    /// Watch only the registered path itself, ignoring nested subdirectories.
     NonRecursive,
 }
 
@@ -213,7 +286,37 @@ impl Backend {
     }
 }
 
-/// A single-owner watcher. Close waits for callback delivery already in progress.
+/// Watches directories for filesystem changes and forwards events to a
+/// callback.
+///
+/// Use [`FilesystemWatcher::recommended`] for native OS notifications
+/// (`inotify`, `kqueue`/`FSEvents`, or `ReadDirectoryChangesW`), or
+/// [`FilesystemWatcher::polling`] for environments where native watchers are
+/// unreliable (such as networked filesystems or containers).
+///
+/// `FilesystemWatcher` is intentionally `!Send` and `!Sync` so one owner
+/// controls registration and teardown. Calling [`FilesystemWatcher::close`]
+/// (or dropping the watcher) disables future callbacks, waits for any
+/// callback currently running to finish, and releases the OS backend.
+///
+/// # Example
+///
+/// ```rust,no_run
+/// use std::path::Path;
+/// use ripht_host::watch::{FilesystemWatcher, WatchMode};
+///
+/// # fn example() -> Result<(), ripht_host::watch::WatchError> {
+/// let mut watcher = FilesystemWatcher::recommended(|event| {
+///     if let Ok(event) = event {
+///         println!("{:?}: {:?}", event.kind, event.paths);
+///     }
+/// })?;
+/// watcher.watch(Path::new("src"), WatchMode::Recursive)?;
+/// // ... run event loop ...
+/// watcher.close();
+/// # Ok(())
+/// # }
+/// ```
 pub struct FilesystemWatcher {
     backend: Option<Backend>,
     callback: CallbackGate,
@@ -221,7 +324,16 @@ pub struct FilesystemWatcher {
 }
 
 impl FilesystemWatcher {
-    /// Create the platform's recommended watcher backend.
+    /// Creates a watcher using the operating system's native notification
+    /// backend (`inotify` on Linux, `FSEvents` on macOS,
+    /// `ReadDirectoryChangesW` on Windows).
+    ///
+    /// Events and backend errors are delivered to `callback` on the backend's
+    /// background thread.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`WatchError`] if the OS watcher backend cannot be initialized.
     pub fn recommended(
         callback: impl FnMut(Result<FilesystemEvent, WatchError>) + Send + 'static,
     ) -> Result<Self, WatchError> {
@@ -238,7 +350,16 @@ impl FilesystemWatcher {
         })
     }
 
-    /// Create a content-comparing polling watcher for controlled environments.
+    /// Creates a polling watcher that checks watched paths every `interval`
+    /// and compares file contents to detect changes.
+    ///
+    /// Prefer [`Self::recommended`] for normal local development; use polling
+    /// on filesystems where native kernel events are not delivered (for
+    /// example, some virtualized or network mounts) or in deterministic tests.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`WatchError`] if the polling backend cannot be initialized.
     pub fn polling(
         interval: Duration,
         callback: impl FnMut(Result<FilesystemEvent, WatchError>) + Send + 'static,
@@ -258,7 +379,12 @@ impl FilesystemWatcher {
         })
     }
 
-    /// Register a path with the selected recursion mode.
+    /// Starts watching `path` with the requested [`WatchMode`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`WatchError`] if the watcher is already closed, the path
+    /// does not exist, or the OS backend refuses the registration.
     pub fn watch(&mut self, path: &Path, mode: WatchMode) -> Result<(), WatchError> {
         self.backend
             .as_mut()
@@ -267,7 +393,12 @@ impl FilesystemWatcher {
             .map_err(WatchError::from)
     }
 
-    /// Remove an existing registration.
+    /// Stops watching a previously registered `path`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`WatchError`] if the watcher is already closed or the path
+    /// is not currently registered.
     pub fn unwatch(&mut self, path: &Path) -> Result<(), WatchError> {
         self.backend
             .as_mut()
@@ -276,7 +407,17 @@ impl FilesystemWatcher {
             .map_err(WatchError::from)
     }
 
-    /// Register a canonical directory only while its device and inode remain exact.
+    /// Starts watching a canonical directory while verifying that its device
+    /// and inode still match `expected` both before and after registration.
+    ///
+    /// This prevents watching the wrong directory if the path is swapped for a
+    /// symlink or another directory while registration is in progress. If
+    /// verification fails, the watcher is closed before the error is returned.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`WatchError`] if the watcher is closed, registration fails,
+    /// or the directory's device/inode changed.
     #[cfg(unix)]
     pub fn watch_verified(
         &mut self,
@@ -310,7 +451,11 @@ impl FilesystemWatcher {
         result
     }
 
-    /// Disable callback delivery, wait for in-flight delivery, and release the backend.
+    /// Stops delivering events, waits for any in-flight callback to return,
+    /// and releases the underlying OS watcher backend.
+    ///
+    /// Calling `close` more than once is a no-op. Any subsequent call to
+    /// [`Self::watch`] or [`Self::unwatch`] returns an error.
     pub fn close(&mut self) {
         // The callback lock fences any delivery that began before close. Drop of
         // the Linux and polling backends does not wait for their worker threads.
@@ -345,7 +490,11 @@ fn event_handler(
     }
 }
 
-/// Device and inode identity of a canonical directory.
+/// Device and inode pair identifying one concrete directory on Unix.
+///
+/// Capture a directory's identity with [`DirectoryIdentity::capture`] before
+/// calling [`FilesystemWatcher::watch_verified`] to ensure the directory was
+/// not replaced or turned into a symlink during watcher registration.
 #[cfg(unix)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DirectoryIdentity {
@@ -355,7 +504,15 @@ pub struct DirectoryIdentity {
 
 #[cfg(unix)]
 impl DirectoryIdentity {
-    /// Capture a canonical directory's exact device and inode.
+    /// Records the device and inode of a real, canonical directory.
+    ///
+    /// Rejects non-directories, symlinks, and paths that are not already
+    /// canonical (for example, paths containing `..` or symlinked parents).
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`WatchError`] if the path cannot be inspected, is a symlink,
+    /// is not a directory, or differs from its canonicalized path.
     pub fn capture(path: &Path) -> Result<Self, WatchError> {
         let metadata = fs::symlink_metadata(path).map_err(|error| {
             WatchError::directory_identity(
@@ -392,7 +549,13 @@ impl DirectoryIdentity {
         })
     }
 
-    /// Reject a directory that changed, vanished, or became a symlink.
+    /// Checks that `path` still refers to the same canonical directory (same
+    /// device and inode, still not a symlink).
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`WatchError`] if the directory moved, vanished, was replaced,
+    /// or became a symlink.
     pub fn verify(self, path: &Path) -> Result<(), WatchError> {
         if Self::capture(path)? != self {
             return Err(WatchError::directory_identity(
@@ -405,7 +568,26 @@ impl DirectoryIdentity {
     }
 }
 
-/// Return a relative path only when every component remains below `root`.
+/// Converts an absolute or rooted event `path` into a clean relative path
+/// under `root`.
+///
+/// Removes `.` components and returns `None` if `path` is outside `root` or
+/// contains `..`, root, or prefix components after stripping `root`.
+///
+/// # Example
+///
+/// ```rust
+/// use std::path::{Path, PathBuf};
+/// use ripht_host::watch::relative_watch_path;
+///
+/// let root = Path::new("/srv/app");
+/// assert_eq!(
+///     relative_watch_path(root, Path::new("/srv/app/src/./Index.php")),
+///     Some(PathBuf::from("src/Index.php"))
+/// );
+/// assert_eq!(relative_watch_path(root, Path::new("/etc/passwd")), None);
+/// assert_eq!(relative_watch_path(root, Path::new("/srv/app/../secret")), None);
+/// ```
 pub fn relative_watch_path(root: &Path, path: &Path) -> Option<PathBuf> {
     let relative = path.strip_prefix(root).ok()?;
     let mut result = PathBuf::new();
@@ -421,36 +603,76 @@ pub fn relative_watch_path(root: &Path, path: &Path) -> Option<PathBuf> {
     Some(result)
 }
 
-/// An application-visible change after backend-specific classification.
+/// Normalized change kind stored inside a [`WatchChange`] and [`WatchBatch`].
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum WatchChangeKind {
-    /// A path appeared.
+    /// The path was created.
     Created,
-    /// A path changed.
+    /// The path's content or metadata changed.
     Changed,
-    /// A path disappeared.
+    /// The path was deleted.
     Deleted,
 }
 
-/// A relative path and its latest reported change.
+/// One deduplicated path change returned inside a [`WatchBatch`].
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct WatchChange {
-    /// The normalized path relative to the watched root.
+    /// Path relative to the watched root directory.
     pub path: PathBuf,
-    /// The latest operation reported for the path.
+    /// Most recent change kind recorded for this path during the batch window.
     pub kind: WatchChangeKind,
 }
 
-/// A deterministic set of changes, with an independent rescan request.
+/// Coalesced set of filesystem changes produced by [`WatchBatcher::finish`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WatchBatch {
-    /// Changes sorted by relative path.
+    /// Deduplicated path changes sorted lexicographically by [`WatchChange::path`].
     pub events: Vec<WatchChange>,
-    /// Whether the backend requested a full rescan.
+    /// `true` if any notification in the batch window requested a full rescan.
     pub rescan: bool,
 }
 
-/// Path-deduplicated trailing debounce with a hard deadline.
+/// Debounces bursts of filesystem events into deduplicated [`WatchBatch`]es.
+///
+/// Editors and build tools often write several files or perform write-and-rename
+/// sequences in quick succession. `WatchBatcher` waits for a trailing
+/// `quiet_window` of inactivity before reporting a batch, while enforcing a
+/// `hard_window` ceiling measured from the first event in the batch so
+/// continuous writes cannot delay delivery forever.
+///
+/// Within one batch, repeated events for the same path collapse to the latest
+/// [`WatchChangeKind`], and [`WatchBatcher::finish`] returns all paths in
+/// deterministic sorted order.
+///
+/// # Example
+///
+/// ```rust
+/// use std::path::PathBuf;
+/// use std::time::{Duration, Instant};
+/// use ripht_host::watch::{WatchBatcher, WatchChangeKind};
+///
+/// let start = Instant::now();
+/// let mut batcher = WatchBatcher::with_windows(
+///     Duration::from_millis(250),
+///     Duration::from_secs(2),
+/// );
+///
+/// batcher.record(PathBuf::from("b.php"), WatchChangeKind::Created, start);
+/// batcher.record(
+///     PathBuf::from("a.php"),
+///     WatchChangeKind::Changed,
+///     start + Duration::from_millis(100),
+/// );
+///
+/// // Quiet deadline is 250ms after the last event (start + 350ms).
+/// assert_eq!(batcher.next_deadline(), Some(start + Duration::from_millis(350)));
+/// assert!(batcher.is_due(start + Duration::from_millis(350)));
+///
+/// let batch = batcher.finish();
+/// assert_eq!(batch.events.len(), 2);
+/// assert_eq!(batch.events[0].path, PathBuf::from("a.php"));
+/// assert_eq!(batch.events[1].path, PathBuf::from("b.php"));
+/// ```
 #[derive(Debug)]
 pub struct WatchBatcher {
     events: BTreeMap<PathBuf, WatchChangeKind>,
@@ -462,7 +684,11 @@ pub struct WatchBatcher {
 }
 
 impl WatchBatcher {
-    /// Set the trailing quiet window and maximum window for each batch.
+    /// Creates a batcher with a trailing `quiet_window` and maximum
+    /// `hard_window` duration.
+    ///
+    /// Each event resets the quiet deadline to `arrival + quiet_window`,
+    /// clamped to `first_arrival + hard_window`.
     pub fn with_windows(quiet_window: Duration, hard_window: Duration) -> Self {
         Self {
             events: BTreeMap::new(),
@@ -474,32 +700,44 @@ impl WatchBatcher {
         }
     }
 
-    /// Replace any prior classification for the same relative path.
+    /// Records a change for `path` at `arrival`, replacing any earlier change
+    /// kind queued for the same path and extending the quiet deadline.
     pub fn record(&mut self, path: PathBuf, kind: WatchChangeKind, arrival: Instant) {
         self.events.insert(path, kind);
         self.extend_deadline(arrival);
     }
 
-    /// Queue a full rescan even when no path accompanies the notification.
+    /// Marks the current batch as requiring a full directory rescan and arms
+    /// or extends the batch deadline, even if no individual paths were recorded.
     pub fn request_rescan(&mut self, arrival: Instant) {
         self.rescan = true;
         self.extend_deadline(arrival);
     }
 
-    /// Extend a pending batch after a notification without a relevant path.
+    /// Extends the quiet deadline of an already-active batch without adding a
+    /// path.
+    ///
+    /// Does nothing if no paths or rescan requests are currently pending. Use
+    /// this when an ignored or pathless event arrives during an active burst
+    /// (for example, temporary files written by an editor).
     pub fn extend_pending(&mut self, arrival: Instant) {
         if !self.is_empty() {
             self.extend_deadline(arrival);
         }
     }
 
-    /// Whether the quiet or hard deadline has elapsed.
+    /// Returns `true` if a batch is pending and either its quiet deadline or
+    /// its hard deadline has been reached at `now`.
     pub fn is_due(&self, now: Instant) -> bool {
         self.quiet_deadline.is_some_and(|deadline| now >= deadline)
             || self.hard_deadline.is_some_and(|deadline| now >= deadline)
     }
 
-    /// The earlier of the quiet and hard deadlines, if work is pending.
+    /// Returns the next [`Instant`] at which [`Self::is_due`] will become
+    /// `true`, or `None` when the batcher is empty.
+    ///
+    /// Pass this to your event loop's sleep or wait call so the loop wakes
+    /// exactly when the batch is ready.
     pub fn next_deadline(&self) -> Option<Instant> {
         self.quiet_deadline
             .into_iter()
@@ -507,7 +745,8 @@ impl WatchBatcher {
             .min()
     }
 
-    /// Take the completed batch and reset its deadlines.
+    /// Drains all pending changes into a sorted [`WatchBatch`] and resets the
+    /// batcher to an empty state.
     pub fn finish(&mut self) -> WatchBatch {
         let events = std::mem::take(&mut self.events)
             .into_iter()
@@ -520,7 +759,8 @@ impl WatchBatcher {
         WatchBatch { events, rescan }
     }
 
-    /// Discard every pending path, rescan request, and deadline.
+    /// Drops all pending changes, clears any pending rescan flag, and disarms
+    /// the deadlines without returning a batch.
     pub fn clear(&mut self) {
         self.events.clear();
         self.quiet_deadline = None;
@@ -528,7 +768,8 @@ impl WatchBatcher {
         self.rescan = false;
     }
 
-    /// Whether no path or rescan request is pending.
+    /// Returns `true` when neither path changes nor a rescan request are
+    /// pending.
     pub fn is_empty(&self) -> bool {
         self.events.is_empty() && !self.rescan
     }
@@ -577,12 +818,23 @@ enum FingerprintValue {
     },
 }
 
-/// An opaque content identity suitable for comparing two observations.
+/// Snapshot of a path's content or metadata used to check whether a file
+/// actually changed between two observations.
+///
+/// Regular files are hashed with BLAKE3 (streamed in 64 KiB chunks), symlinks
+/// hash their link target, directories compare modification time and entry
+/// count, and missing paths produce a distinct missing fingerprint. Comparing
+/// two `ContentFingerprint` values with `==` lets reloaders skip spurious OS
+/// events where a file was touched or rewritten with identical bytes.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ContentFingerprint(FingerprintValue);
 
 impl ContentFingerprint {
-    /// Capture a path's content, link target, or filesystem metadata identity.
+    /// Reads `path` and computes its current [`ContentFingerprint`].
+    ///
+    /// Never fails: a missing path returns a distinct missing fingerprint, and
+    /// unreadable files or symlinks fall back to metadata (modification time
+    /// and byte length).
     pub fn capture(path: &Path) -> Self {
         let Ok(metadata) = path.symlink_metadata() else {
             return Self(FingerprintValue::Missing);

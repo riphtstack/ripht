@@ -1,9 +1,24 @@
-//! Web request builder for HTTP-style execution.
+//! [`WebRequest`] populates the CGI/1.1 inputs PHP derives its HTTP
+//! superglobals from: `$_SERVER`, `$_GET`, `$_COOKIE`, and `php://input`.
+//! `$_POST` is populated automatically by PHP when you pass a form or
+//! multipart `Content-Type` header.
 //!
-//! Provides the inputs PHP derives its superglobals from: server
-//! variables for `$_SERVER`/`$_GET`/`$_COOKIE`, and the request body for
-//! `php://input`. `$_POST` materializes only for form/multipart content
-//! types.
+//! # Examples
+//!
+//! ```rust,no_run
+//! use ripht_php_sapi::{Engine, WebRequest};
+//!
+//! let ctx = WebRequest::get()
+//!     .uri("/hello?name=Rust")
+//!     .header("Accept", "application/json")
+//!     .cookie("session", "abc123")
+//!     .env("APP_ENV", "preview")
+//!     .build("public/index.php")?;
+//!
+//! let result = Engine::execute(ctx)?;
+//! println!("{} {}", result.status(), result.text());
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
 
 use std::path::{Path, PathBuf};
 
@@ -13,15 +28,15 @@ use crate::sapi::ServerVars;
 #[cfg(feature = "tracing")]
 use tracing::debug;
 
-/// Errors from building a web request.
+/// Error returned when [`WebRequest`] cannot build an [`ExecutionContext`].
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum WebRequestError {
     /// No HTTP method was set on the request.
     MissingMethod,
-    /// The HTTP method string was not a valid method.
+    /// The HTTP method string could not be parsed.
     InvalidMethod(String),
-    /// The script path did not exist on disk.
+    /// No PHP script exists at the given path.
     ScriptNotFound(PathBuf),
 }
 
@@ -39,7 +54,7 @@ impl std::fmt::Display for WebRequestError {
 
 impl std::error::Error for WebRequestError {}
 
-/// Error from converting a string into a [`Method`].
+/// Error returned when a string cannot be parsed into a [`Method`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InvalidMethod(String);
 
@@ -51,11 +66,11 @@ impl std::fmt::Display for InvalidMethod {
 
 impl std::error::Error for InvalidMethod {}
 
-/// HTTP request method.
+/// Common HTTP request methods supported directly by [`WebRequest`].
 ///
-/// The builder surface covers the common methods; requests arriving through
-/// the `http` adapters carry extension methods (for example WebDAV's
-/// `PROPFIND`) as raw strings without needing a variant here.
+/// Requests constructed through [`WebRequest::from_http_parts`],
+/// [`from_http_parts`], or [`from_http_request`] also preserve arbitrary HTTP
+/// extension methods (such as WebDAV's `PROPFIND`) as raw strings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Method {
@@ -121,10 +136,13 @@ impl Method {
     }
 }
 
-/// Builder for web-style PHP requests.
+/// Builder for HTTP-style PHP requests.
 ///
-/// Use the `with_*` methods to configure headers, cookies, body, and server
-/// info, then call `build()` to create an [`ExecutionContext`].
+/// Start with a method constructor such as [`WebRequest::get`] or
+/// [`WebRequest::post`], chain methods like [`uri`](Self::uri),
+/// [`header`](Self::header), [`cookie`](Self::cookie), [`body`](Self::body),
+/// [`env`](Self::env), and [`ini`](Self::ini), then call [`build`](Self::build)
+/// with the path to your PHP script or front controller.
 #[derive(Debug, Clone)]
 pub struct WebRequest {
     https: bool,
@@ -228,16 +246,18 @@ impl WebRequest {
         Self::new(Method::Options)
     }
 
-    /// Sets the request URI; anything after `?` becomes `QUERY_STRING`.
+    /// Sets the request URI (`$_SERVER['REQUEST_URI']`). Anything after `?`
+    /// becomes `$_SERVER['QUERY_STRING']` and populates `$_GET`.
     #[must_use]
     pub fn uri(mut self, uri: impl Into<String>) -> Self {
         self.uri = Some(uri.into());
         self
     }
 
-    /// Adds a request header, surfaced to PHP as `HTTP_<NAME>` in `$_SERVER`.
+    /// Adds a request header, exposed to PHP as `$_SERVER['HTTP_<NAME>']`.
     ///
-    /// `Content-Type` and `Content-Length` map to `CONTENT_TYPE`/`CONTENT_LENGTH`.
+    /// `Content-Type` and `Content-Length` map to `CONTENT_TYPE` and
+    /// `CONTENT_LENGTH` following CGI/1.1 rules.
     #[must_use]
     pub fn header(
         mut self,
@@ -249,7 +269,8 @@ impl WebRequest {
         self
     }
 
-    /// Adds multiple request headers; see [`WebRequest::header`] for `$_SERVER` naming.
+    /// Adds multiple request headers. See [`WebRequest::header`] for
+    /// `$_SERVER` naming.
     #[must_use]
     pub fn headers<I, K, V>(mut self, iter: I) -> Self
     where
@@ -264,7 +285,8 @@ impl WebRequest {
         self
     }
 
-    /// Adds a cookie, delivered to PHP through the `Cookie` header and `$_COOKIE`.
+    /// Adds a cookie delivered to PHP through the `Cookie` header and
+    /// `$_COOKIE`.
     #[must_use]
     pub fn cookie(
         mut self,
@@ -276,7 +298,7 @@ impl WebRequest {
         self
     }
 
-    /// Adds multiple cookies; see [`WebRequest::cookie`].
+    /// Adds multiple cookies. See [`WebRequest::cookie`].
     #[must_use]
     pub fn cookies<I, K, V>(mut self, iter: I) -> Self
     where
@@ -291,98 +313,108 @@ impl WebRequest {
         self
     }
 
-    /// Sets the raw request body, replacing any previously set body.
+    /// Sets the raw request body read by PHP from `php://input`, replacing any
+    /// previously set body.
+    ///
+    /// To populate `$_POST`, also set [`content_type`](Self::content_type) to
+    /// `application/x-www-form-urlencoded` or `multipart/form-data`.
     #[must_use]
     pub fn body(mut self, bytes: impl Into<Vec<u8>>) -> Self {
         self.body = bytes.into();
         self
     }
 
-    /// Adds a `Content-Type` header; shorthand for [`WebRequest::header`].
+    /// Sets the `Content-Type` request header. Shorthand for
+    /// [`WebRequest::header`].
     #[must_use]
     pub fn content_type(self, ct: impl Into<String>) -> Self {
         self.header("Content-Type", ct)
     }
 
-    /// Adds a preassembled `Cookie` header string as an alternative to
-    /// individual [`WebRequest::cookie`] pairs.
+    /// Sets a preassembled `Cookie` header string instead of calling
+    /// [`WebRequest::cookie`] for each pair.
     #[must_use]
     pub fn raw_cookie_header(self, cookie_string: impl Into<String>) -> Self {
         self.header("Cookie", cookie_string)
     }
 
-    /// Sets `$_SERVER['SERVER_NAME']` (default `localhost`).
+    /// Sets `$_SERVER['SERVER_NAME']` (default: `"localhost"`).
     #[must_use]
     pub fn server_name(mut self, name: impl Into<String>) -> Self {
         self.server_name = name.into();
         self
     }
 
-    /// Sets `$_SERVER['SERVER_PORT']` (default `80`).
+    /// Sets `$_SERVER['SERVER_PORT']` (default: `80`).
     #[must_use]
     pub fn server_port(mut self, port: u16) -> Self {
         self.server_port = port;
         self
     }
 
-    /// Sets `$_SERVER['SERVER_PROTOCOL']` (default `HTTP/1.1`).
+    /// Sets `$_SERVER['SERVER_PROTOCOL']` (default: `"HTTP/1.1"`).
     #[must_use]
     pub fn server_protocol(mut self, proto: impl Into<String>) -> Self {
         self.server_protocol = proto.into();
         self
     }
 
-    /// Sets the client address reported as `$_SERVER['REMOTE_ADDR']`.
+    /// Sets the client address reported in `$_SERVER['REMOTE_ADDR']`
+    /// (default: `"127.0.0.1"`).
     #[must_use]
     pub fn remote_addr(mut self, addr: impl Into<String>) -> Self {
         self.remote_addr = addr.into();
         self
     }
 
-    /// Sets the client port reported as `$_SERVER['REMOTE_PORT']`.
+    /// Sets the client port reported in `$_SERVER['REMOTE_PORT']` (default: `0`).
     #[must_use]
     pub fn remote_port(mut self, port: u16) -> Self {
         self.remote_port = port;
         self
     }
 
-    /// Sets `$_SERVER['SERVER_ADDR']`.
+    /// Sets `$_SERVER['SERVER_ADDR']` (default: `"127.0.0.1"`).
     #[must_use]
     pub fn server_addr(mut self, addr: impl Into<String>) -> Self {
         self.server_addr = addr.into();
         self
     }
 
-    /// Marks the request as HTTPS: sets `$_SERVER['HTTPS']` and the request scheme.
+    /// Marks the request as HTTPS, setting `$_SERVER['HTTPS']` and
+    /// `$_SERVER['REQUEST_SCHEME']`.
     #[must_use]
     pub fn https(mut self, enabled: bool) -> Self {
         self.https = enabled;
         self
     }
 
-    /// Sets `$_SERVER['DOCUMENT_ROOT']`; defaults to the script's parent directory.
+    /// Sets `$_SERVER['DOCUMENT_ROOT']`. Defaults to the parent directory of
+    /// the script passed to [`build`](Self::build).
     #[must_use]
     pub fn document_root(mut self, path: impl Into<PathBuf>) -> Self {
         self.document_root = Some(path.into());
         self
     }
 
+    /// Overrides the URI-derived `$_SERVER['SCRIPT_NAME']` and
+    /// `$_SERVER['PHP_SELF']` values (useful for front controllers like
+    /// `/index.php`).
     #[must_use]
-    /// Overrides the URI-derived `SCRIPT_NAME` and `PHP_SELF` values.
     pub fn script_name(mut self, name: impl Into<String>) -> Self {
         self.script_name = Some(name.into());
         self
     }
 
     /// Sets `$_SERVER['PATH_INFO']`; `PATH_TRANSLATED` is derived from it and
-    /// the document root.
+    /// `DOCUMENT_ROOT`.
     #[must_use]
     pub fn path_info(mut self, path: impl Into<String>) -> Self {
         self.path_info = Some(path.into());
         self
     }
 
-    /// Adds an environment variable visible to the script.
+    /// Adds an environment variable visible to PHP via `getenv()` and `$_ENV`.
     #[must_use]
     pub fn env(
         mut self,
@@ -395,7 +427,7 @@ impl WebRequest {
         self
     }
 
-    /// Adds multiple environment variables; see [`WebRequest::env`].
+    /// Adds multiple environment variables. See [`WebRequest::env`].
     #[must_use]
     pub fn envs<I, K, V>(mut self, iter: I) -> Self
     where
@@ -411,7 +443,8 @@ impl WebRequest {
         self
     }
 
-    /// Adds a `php.ini` override applied for this request.
+    /// Adds a per-request `php.ini` override applied for this request and
+    /// restored afterwards.
     #[must_use]
     pub fn ini(
         mut self,
@@ -424,7 +457,7 @@ impl WebRequest {
         self
     }
 
-    /// Adds multiple `php.ini` overrides; see [`WebRequest::ini`].
+    /// Adds multiple per-request `php.ini` overrides. See [`WebRequest::ini`].
     #[must_use]
     pub fn ini_overrides<I, K, V>(mut self, iter: I) -> Self
     where
@@ -440,15 +473,18 @@ impl WebRequest {
         self
     }
 
-    /// Builds an [`ExecutionContext`] for running `script_path` as a web request.
+    /// Builds an [`ExecutionContext`] for running `script_path` as an HTTP
+    /// request.
     ///
-    /// Unset pieces get defaults: the URI falls back to `/<script filename>`,
-    /// the document root to the script's parent directory, and
-    /// `Content-Type`/`Content-Length` are filled in for a non-empty body.
+    /// Unset values get sensible defaults: the URI falls back to
+    /// `/<script filename>`, `DOCUMENT_ROOT` falls back to the script's parent
+    /// directory, and a non-empty body automatically gets a `Content-Length`
+    /// header.
     ///
-    /// A body without an explicit Content-Type is sent as
-    /// `application/octet-stream`, which PHP does **not** parse into
-    /// `$_POST` — set a form/multipart Content-Type when you want `$_POST`.
+    /// A body without an explicit `Content-Type` defaults to
+    /// `application/octet-stream`, which PHP does **not** parse into `$_POST`.
+    /// Call [`content_type`](Self::content_type) with a form or multipart type
+    /// when PHP should populate `$_POST`.
     ///
     /// # Errors
     ///
@@ -576,11 +612,14 @@ impl WebRequest {
 
 #[cfg(feature = "http")]
 impl WebRequest {
-    /// Creates a configurable web request from validated HTTP parts and body.
+    /// Creates a configurable [`WebRequest`] from [`http::request::Parts`] and
+    /// a body byte vector.
     ///
-    /// Header values that cannot be represented as text are omitted. Callers that
-    /// require rejection or byte-preserving behavior must validate headers
-    /// before calling this generic constructor.
+    /// Preserves arbitrary HTTP methods (including extension methods such as
+    /// `PROPFIND`) and lets you chain further overrides such as
+    /// [`script_name`](Self::script_name) or [`env`](Self::env) before calling
+    /// [`build`](Self::build). Header values that are not valid UTF-8 text are
+    /// skipped.
     #[must_use]
     pub fn from_http_parts(parts: http::request::Parts, body: Vec<u8>) -> Self {
         let mut request = Self {
@@ -618,16 +657,18 @@ fn parse_uri(uri: &str) -> (String, Option<String>) {
 mod http_compat {
     use super::*;
 
-    /// Converts an [`http::Request`] into an [`ExecutionContext`] for `script_path`.
+    /// Converts an [`http::Request`] directly into an [`ExecutionContext`] for
+    /// `script_path`.
     ///
-    /// The method (including extension methods such as `PROPFIND`) becomes
-    /// `REQUEST_METHOD`, the URI becomes `REQUEST_URI` with its query split
-    /// into `QUERY_STRING`, headers become `HTTP_*` server variables (values
-    /// that are not valid text are dropped), and the body becomes PHP input.
+    /// Maps the HTTP method (including extension methods like `PROPFIND`) to
+    /// `REQUEST_METHOD`, the URI and query to `REQUEST_URI` and `QUERY_STRING`,
+    /// text headers to `HTTP_*` server variables (non-UTF-8 header values are
+    /// skipped), and the body to `php://input`.
     ///
     /// # Errors
     ///
-    /// Returns [`WebRequestError::ScriptNotFound`] if `script_path` does not exist.
+    /// Returns [`WebRequestError::ScriptNotFound`] if `script_path` does not
+    /// exist.
     pub fn from_http_request<B: AsRef<[u8]>>(
         req: http::Request<B>,
         script_path: impl AsRef<Path>,
@@ -636,18 +677,18 @@ mod http_compat {
         from_http_parts(parts, body.as_ref().to_vec(), script_path)
     }
 
-    /// Converts pre-split [`http::request::Parts`] and a body into an
-    /// [`ExecutionContext`]; equivalent to [`WebRequest::from_http_parts`]
-    /// followed by [`WebRequest::build`]. See [`from_http_request`] for the
-    /// header and URI mapping.
+    /// Converts pre-split [`http::request::Parts`] and a body directly into an
+    /// [`ExecutionContext`].
     ///
-    /// Bodies without a Content-Type header become
-    /// `application/octet-stream` — PHP will not populate `$_POST` for
-    /// them.
+    /// Equivalent to calling [`WebRequest::from_http_parts`] followed by
+    /// [`WebRequest::build`]. See [`from_http_request`] for header and URI
+    /// mapping details. Bodies without a `Content-Type` header default to
+    /// `application/octet-stream`, which PHP does not parse into `$_POST`.
     ///
     /// # Errors
     ///
-    /// Returns [`WebRequestError::ScriptNotFound`] if `script_path` does not exist.
+    /// Returns [`WebRequestError::ScriptNotFound`] if `script_path` does not
+    /// exist.
     pub fn from_http_parts(
         parts: http::request::Parts,
         body: Vec<u8>,

@@ -1,3 +1,10 @@
+//! Unix escape-sequence input reporting modes.
+//!
+//! Tracks which optional reporting modes (mouse capture, focus events,
+//! bracketed paste, and progressive keyboard enhancements) have been sent to
+//! the terminal so [`UnixInputModes::restore`] disables them in exact reverse
+//! order and leaves any failed step retryable.
+
 use std::io::{self, Write};
 
 use crossterm::ExecutableCommand;
@@ -9,12 +16,15 @@ use crossterm::event::{
 
 use crate::{KeyboardEnhancementFlags, TerminalInputConfig, TerminalInputModes};
 
+/// Tracks active Unix input-reporting modes so restoration disables them in
+/// reverse activation order.
 pub(crate) struct UnixInputModes {
     keyboard: bool,
     modes: TerminalInputModes,
 }
 
 impl UnixInputModes {
+    /// Creates an empty tracker with no reporting modes enabled.
     pub(crate) fn new() -> Self {
         Self {
             keyboard: false,
@@ -22,6 +32,11 @@ impl UnixInputModes {
         }
     }
 
+    /// Emits escape sequences on `control` to enable every mode requested in
+    /// `config`.
+    ///
+    /// Each flag is recorded before its write so a partial failure still knows
+    /// which modes to disable during rollback.
     pub(crate) fn activate(
         &mut self,
         control: &mut dyn Write,
@@ -52,6 +67,8 @@ impl UnixInputModes {
         Ok(())
     }
 
+    /// Disables all active modes in reverse activation order, attempting every
+    /// step even if an earlier write fails and returning the first error.
     pub(crate) fn restore(&mut self, control: &mut dyn Write) -> io::Result<()> {
         let mut first_error = None;
 

@@ -1,4 +1,11 @@
-//! PHP build management commands.
+//! PHP build management commands on macOS and Linux: `ripht use`,
+//! `ripht builds`, `ripht add`, `ripht remove`, `ripht clean`, `ripht setup`,
+//! and `ripht build`.
+//!
+//! Each command opens a [`Session`] backed by the configured [`BuildStore`],
+//! performs the store operation, and renders either plain text or a
+//! `ripht.cli` `--json` response. `ripht setup` links `~/.ripht/bin/php` to
+//! `ripht` (or installs an unpacked release when `--from` is passed).
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -36,7 +43,8 @@ mod selection;
 
 pub(crate) use build::build;
 
-/// One invocation: its JSON command name, its output mode, and its store.
+/// State for one build-management CLI invocation: command label, `--json`
+/// output flag, resolved config, and open [`BuildStore`].
 pub(crate) struct Session {
     label: &'static str,
     json: bool,
@@ -130,8 +138,10 @@ struct PhpLink {
     created: bool,
 }
 
-/// Makes `directory/php` a symlink to this binary. A link that already
-/// resolves to it is kept; any other file there is refused and left alone.
+/// Creates `directory/php` as a symlink to this executable.
+///
+/// Keeps an existing symlink that already resolves to this binary; refuses and
+/// leaves untouched any other `php` binary or symlink already at that path.
 fn link_php(json: bool, label: &'static str, directory: &Path) -> Result<(), Box<dyn Error>> {
     let failed = |problem| render_problem(json, label, Some("link"), problem);
     let target = std::env::current_exe()

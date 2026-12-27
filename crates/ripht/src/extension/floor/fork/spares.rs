@@ -1,4 +1,8 @@
-//! One task per child. A spare's socket joins the request reactor only at lease.
+//! Pool of pre-booted single-use PHP child processes for linked workers.
+//!
+//! Each spare boots PHP, loads the autoloader and optional bootstrap script,
+//! signals readiness with `'R'`, and blocks waiting for a `'L'` lease byte. Its
+//! socket joins the request reactor only when leased to a PHP task.
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 #[cfg(windows)]

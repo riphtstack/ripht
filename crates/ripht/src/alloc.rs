@@ -1,10 +1,12 @@
-//! Counters for the Rust heap, read beside `ripht_process_memory`.
+//! Optional Rust heap counters reported alongside PHP's `ripht_process_memory`.
 //!
-//! Only a binary may name the process's `#[global_allocator]`, so Ripht cannot count
-//! Rust allocations on its own. A host that wants the figures wraps its allocator in
-//! [`CountingAllocator`], and [`counters`] then reads them:
+//! Because only the top-level binary crate can declare `#[global_allocator]`,
+//! Ripht cannot measure Rust heap allocations automatically. Wrap your
+//! binary's allocator in [`CountingAllocator`] so [`counters`] (and PHP's
+//! `ripht_process_memory()` when using the runtime floor) can report live Rust
+//! heap bytes, live allocation count, and cumulative bytes allocated:
 //!
-//! ```
+//! ```rust
 //! use std::alloc::System;
 //!
 //! use ripht::alloc::{CountingAllocator, counters};
@@ -20,8 +22,10 @@
 //! }
 //! ```
 //!
-//! Every call delegates to the inner allocator first and then, only when the inner
-//! call succeeded, updates three counters with relaxed atomics:
+//! # How accounting works
+//!
+//! Every call delegates to the inner allocator first and updates three relaxed
+//! atomic counters only when the inner call succeeds:
 //!
 //! ```text
 //!               live_bytes          live_allocations   total_allocated
@@ -31,43 +35,42 @@
 //! dealloc       - size              - 1                unchanged
 //! ```
 //!
-//! The counters are split into 16 shards, each on its own 128-byte line, and every
-//! thread updates the shard it was assigned on its first allocation. Threads that
-//! allocate at the same time therefore rarely write the same cache line. A block freed
-//! on another thread than the one that allocated it subtracts from the freeing
-//! thread's shard, so one shard's live figures may be negative; only their sum
-//! means anything.
+//! Counters are split across 16 cache-line-aligned shards (128 bytes each),
+//! with each thread pinned to one shard on its first allocation to minimize
+//! contention. Freeing a block on a different thread subtracts from the freeing
+//! thread's shard, so individual shards may go negative while their sum stays
+//! accurate.
 //!
-//! A reader holds no lock: [`counters`] sums the shards. The loads are separate, so a
-//! reading taken while other threads allocate may pair one update with the state
-//! before another. Each sum is clamped to what is true at every instant: live figures
-//! never below zero, and `total_allocated` never below `live_bytes`.
+//! [`counters`] sums all shards without taking a lock or allocating. Because
+//! shard loads are not globally atomic, concurrent reads clamp the summed
+//! snapshot to invariants that always hold (`live_bytes >= 0`,
+//! `live_allocations >= 0`, `total_allocated >= live_bytes`).
 //!
-//! The counters are readable once the wrapper has served its first allocation, which
-//! [`counters`] detects as a nonzero `total_allocated`. On Linux and macOS the Rust
-//! runtime allocates while it starts the main thread, before `main` runs, so a binary
-//! that installs the wrapper reads `Some` from the first statement of `main`. Windows
-//! starts the main thread without allocating, so there the first reading is `Some`
-//! once anything has allocated (`tests/alloc_counters_installed.rs`). A process
-//! without the wrapper reads `None`.
+//! [`counters`] returns `None` until the wrapper has served at least one
+//! allocation (including in any binary that does not install
+//! [`CountingAllocator`]). On Linux and macOS, the Rust runtime allocates while
+//! starting the main thread so `counters()` returns `Some` from the start of
+//! `main`; on Windows, it returns `Some` as soon as the program performs its
+//! first heap allocation.
 
 use std::alloc::{GlobalAlloc, Layout};
 use std::cell::Cell;
 use std::sync::atomic::{AtomicIsize, AtomicU64, AtomicUsize, Ordering};
 
-/// A global allocator that counts what the Rust heap holds and has handed out.
+/// A `#[global_allocator]` wrapper that counts live and cumulative Rust heap
+/// allocations.
 ///
-/// Install it in a binary with `#[global_allocator]`; see the [module docs](self).
-/// Every Rust allocation of the process then passes through it. Memory PHP takes for
-/// its own Zend heap and memory C libraries take from `malloc` directly stay outside
-/// the counters.
+/// Install it in your binary crate as shown in the [module documentation](self).
+/// Every Rust allocation passes through it; PHP's own Zend heap and direct C
+/// `malloc` allocations stay outside these counters.
 #[derive(Debug)]
 pub struct CountingAllocator<A> {
     inner: A,
 }
 
 impl<A> CountingAllocator<A> {
-    /// Wraps `inner`, the allocator every call is delegated to.
+    /// Wraps `inner`, forwarding every allocation, reallocation, and
+    /// deallocation directly to it.
     pub const fn new(inner: A) -> Self {
         Self { inner }
     }
@@ -113,23 +116,23 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for CountingAllocator<A> {
     }
 }
 
-/// One reading of the Rust heap counters.
+/// A point-in-time snapshot of Rust heap usage recorded by [`CountingAllocator`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct AllocCounters {
-    /// Bytes in allocations not yet freed, counted at their requested sizes.
+    /// Requested bytes across allocations that have not yet been freed.
     pub live_bytes: usize,
-    /// Allocations not yet freed. A resize keeps an allocation's count.
+    /// Number of allocations not yet freed (`realloc` leaves this count unchanged).
     pub live_allocations: usize,
-    /// Bytes handed out since the process started, never decreasing: each allocation
-    /// adds its size and each resize adds its new size.
+    /// Monotonically increasing total bytes returned by `alloc`, `alloc_zeroed`,
+    /// and `realloc` (counting each `realloc`'s new size) since process start.
     pub total_allocated: u64,
 }
 
-/// Reads the Rust heap counters, or `None` when the process's global allocator is not
-/// a [`CountingAllocator`].
+/// Reads the current Rust heap counters, or `None` if [`CountingAllocator`] is
+/// not installed (or has not yet served an allocation).
 ///
-/// The read takes no lock and allocates nothing.
+/// Lock-free and allocation-free.
 pub fn counters() -> Option<AllocCounters> {
     PROCESS.read()
 }

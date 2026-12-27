@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.4.0-beta.10] - 2026-12-26
+
+### Changed
+- When the PHP build Cargo would link is below its security floor, the error
+  says to update Ripht before running `ripht use`.
+
 ## [0.4.0-beta.9] - 2026-12-26
 
 ### Added

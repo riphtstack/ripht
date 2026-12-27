@@ -1,7 +1,8 @@
-//! Unit tests for tree identity, archive writing, and hostile extraction.
+//! Unit tests and golden hash vectors for `tree_identity` scanning, tar
+//! packing, and extraction.
 //!
-//! Golden vectors were computed by an independent implementation of the byte
-//! layouts in the parent module documentation, not by this module.
+//! Golden digests were calculated independently from the byte layout specified
+//! in `tree_identity/mod.rs`.
 
 use std::collections::BTreeSet;
 use std::ffi::OsStr;

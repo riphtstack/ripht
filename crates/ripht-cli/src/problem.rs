@@ -1,3 +1,11 @@
+//! Plain-language CLI error formatting for stderr, logs, and `--json` output.
+//!
+//! Translates internal Ripht library errors (`ConfigError`, `PhpBuildError`,
+//! `BuildStoreError`, etc.), clap usage errors, and external tool diagnostics
+//! (OS, PHP, static-php-cli, Composer, Cargo) into stable error codes, clear
+//! developer-facing messages, optional `next:` commands, and debug detail
+//! (shown when `RIPHT_DEBUG=1`).
+
 use std::borrow::Cow;
 use std::error::Error;
 use std::ffi::{OsStr, OsString};
@@ -358,23 +366,27 @@ impl Problem {
         Some(problem)
     }
 
-    /// A PHP build another Ripht staged, or `None` for any other error. One an
-    /// older Ripht made names the `ripht use` command, with `extra` arguments,
-    /// that replaces it; one a newer Ripht made asks for that Ripht.
+    /// Builds a user-facing error when a PHP build's link-plan schema comes
+    /// from another Ripht version, or returns `None` for any other error.
+    ///
+    /// For builds staged by an older Ripht, suggests the `ripht use <branch>`
+    /// command (plus `extra` flags such as `--global`) to replace it.
     pub(crate) fn other_ripht_build(error: &PhpBuildError, extra: &[&str]) -> Option<Self> {
         let PhpBuildError::UnsupportedLinkPlanSchema { php_version, .. } = error else {
             return None;
         };
         let code = error.code();
         if code == "runtime_built_by_newer_ripht" {
-            return Some(
-                Self::reported(
-                    code,
-                    format!("PHP {php_version} was made by a newer Ripht. Update Ripht to use it."),
-                )
-                .debug(error)
-                .next(["ripht", "builds"]),
-            );
+            let problem = Self::reported(
+                code,
+                format!("PHP {php_version} was made by a newer Ripht. Update Ripht to use it."),
+            )
+            .debug(error);
+            return Some(if cfg!(windows) {
+                problem
+            } else {
+                problem.next(["ripht", "builds"])
+            });
         }
         let branch = PhpRelease::parse(php_version)
             .map_or_else(|| php_version.clone(), |release| release.branch());
@@ -384,7 +396,7 @@ impl Problem {
                 format!("PHP {php_version} was made by an older Ripht."),
             )
             .debug(error)
-            .next(
+            .next_build(
                 ["ripht", "use", branch.as_str()]
                     .into_iter()
                     .chain(extra.iter().copied()),
@@ -395,6 +407,19 @@ impl Problem {
     pub(crate) fn debug(mut self, error: impl fmt::Display) -> Self {
         self.debug_detail = Some(error.to_string());
         self
+    }
+
+    /// Names the PHP build command to run next. Windows refuses those commands
+    /// and installs builds from the release.
+    pub(crate) fn next_build(
+        mut self,
+        arguments: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        if cfg!(windows) {
+            self.why = Some("Run `ripht setup --from <release-dir>` with the folder this Ripht was installed from.".to_owned());
+            return self;
+        }
+        self.next(arguments)
     }
 
     pub(crate) fn next(mut self, arguments: impl IntoIterator<Item = impl Into<String>>) -> Self {
@@ -426,13 +451,17 @@ impl Problem {
         let problem = match error {
             BuildStoreError::BuildNotFound { name } => {
                 Self::reported(code, format!("PHP build '{name}' is not installed."))
-                    .next(["ripht", "builds"])
+                    .next_build(["ripht", "builds"])
             }
             BuildStoreError::NoCurrentBuild
             | BuildStoreError::CurrentUnusable { .. }
-            | BuildStoreError::BuildMissing { .. } => problem.next(["ripht", "builds"]),
-            BuildStoreError::BuildChanged { name } => problem.next(["ripht", "use", name.as_str()]),
-            BuildStoreError::BuildIsDefault { .. } => problem.next(["ripht", "use", "--global"]),
+            | BuildStoreError::BuildMissing { .. } => problem.next_build(["ripht", "builds"]),
+            BuildStoreError::BuildChanged { name } => {
+                problem.next_build(["ripht", "use", name.as_str()])
+            }
+            BuildStoreError::BuildIsDefault { .. } => {
+                problem.next_build(["ripht", "use", "--global"])
+            }
             BuildStoreError::Storage(RuntimePublicationStoreError::Io { source, .. }) => {
                 problem.external(Source::Os, source)
             }
@@ -623,6 +652,7 @@ pub(crate) fn json_requested(arguments: &[OsString]) -> bool {
 #[cfg(test)]
 mod tests {
     use clap::Parser;
+    use ripht_runtime_manifest::BuildName;
 
     use super::*;
 
@@ -682,6 +712,26 @@ mod tests {
             let mut text = Vec::new();
             problem.write_to(&mut text, false).unwrap();
             assert!(!String::from_utf8(text).unwrap().contains("Usage:"));
+        }
+    }
+
+    #[test]
+    fn a_missing_build_names_a_command_this_platform_runs() {
+        let error = BuildStoreError::<PhpBuildError>::BuildNotFound {
+            name: BuildName::parse("8.5").unwrap(),
+        };
+
+        let problem = Problem::store(&error);
+
+        if cfg!(windows) {
+            assert_eq!(
+                problem.message(),
+                "PHP build '8.5' is not installed. Run `ripht setup --from <release-dir>` with the folder this Ripht was installed from."
+            );
+            assert!(problem.next.is_none());
+        } else {
+            assert_eq!(problem.message(), "PHP build '8.5' is not installed.");
+            assert_eq!(problem.next.unwrap().0, ["ripht", "builds"]);
         }
     }
 

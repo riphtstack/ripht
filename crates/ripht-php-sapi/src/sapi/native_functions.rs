@@ -1,19 +1,20 @@
 use super::ffi::{self, zend_function_entry};
 
-/// The functions Ripht registers itself, ending in the table's terminator.
+/// Built-in PHP functions Ripht registers by default (`fastcgi_finish_request`),
+/// terminated by a null-named entry.
 ///
-/// The table and its handlers live in C (`csrc/ripht_bailout.c`): a handler
-/// that ends output buffers runs user PHP, and its fatal errors must not cross
-/// a Rust frame.
+/// The C table lives in `csrc/ripht_bailout.c` so output-buffer teardown runs
+/// inside C and PHP fatal errors cannot unwind through Rust frames.
 pub fn entries() -> &'static [zend_function_entry] {
     // SAFETY: the C table is a process-lifetime static array that ends with
     // `ZEND_FE_END`.
     unsafe { terminated(ffi::ripht_builtin_function_entries()) }
 }
 
-/// php-cli's own functions, `dl`, `cli_set_process_title` and
-/// `cli_get_process_title`, ending in the table's terminator. The table lives
-/// in C (`csrc/ripht_cli.c`), beside php-src's ps_title.c.
+/// Optional `php-cli` functions (`dl`, `cli_set_process_title`,
+/// `cli_get_process_title`) enabled by
+/// [`SapiConfig::cli_functions`](crate::SapiConfig::cli_functions), terminated
+/// by a null-named entry.
 pub fn cli_entries() -> &'static [zend_function_entry] {
     // SAFETY: the C table is a process-lifetime static array that ends with
     // `ZEND_FE_END`.

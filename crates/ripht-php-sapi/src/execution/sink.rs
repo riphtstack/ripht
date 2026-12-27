@@ -1,77 +1,83 @@
 use super::ResponseHeader;
 
-/// What the engine should do after a sink callback.
+/// Instruction a [`ResponseSink`] returns after handling headers, a body
+/// chunk, a flush, or finish.
 ///
-/// | Return | Effect on the request |
+/// | Variant | Effect on response delivery |
 /// |---|---|
-/// | `Continue` | Keep delivering |
-/// | `Closed` | Treat the client as gone: delivery stops, the report records `client_closed` |
-/// | `Abort` | Delivery stops with [`AbortReason::SinkFailure`] recorded on the report |
+/// | [`Continue`](Self::Continue) | Keep delivering output normally |
+/// | [`Closed`](Self::Closed) | Client disconnected: stop delivery and set `client_closed` on [`ExecutionReport`](crate::ExecutionReport) |
+/// | [`Abort`](Self::Abort) | Sink error: stop delivery and record [`AbortReason::SinkFailure`] on [`ExecutionReport`](crate::ExecutionReport) |
 ///
-/// A CLI script stops after either, as php-cli does when a write to stdout
-/// fails: exit status 255 and `connection_status()` reporting the abort,
-/// unless the script called `ignore_user_abort(true)`, in which case it runs
-/// to its end with its later output discarded. A web script stops the same
-/// way, without the exit status, on `Closed` before its response finished, as
-/// php-fpm's does when its client is gone; after `Abort`, or once the response
-/// finished, it keeps running. The outcome lands in the [`ExecutionReport`].
-///
-/// [`ExecutionReport`]: crate::execution::ExecutionReport
+/// For CLI requests, returning either `Closed` or `Abort` stops the PHP script
+/// with exit status `255` and `connection_status()` reporting an abort (just
+/// like `php-cli` on a broken pipe), unless the script called
+/// `ignore_user_abort(true)`. For web requests, `Closed` while the response is
+/// still open stops the script the same way (matching PHP-FPM), whereas `Abort`
+/// or a disconnect after `fastcgi_finish_request()` lets the script finish
+/// while discarding further output.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SinkResult {
-    /// Keep delivering response data.
+    /// Continue delivering response data.
     Continue,
-    /// The receiving end is gone; stop delivery and stop the script, unless it
-    /// set `ignore_user_abort` or its web response already finished.
+    /// The client or reader disconnected; stop delivery and abort an open
+    /// script unless `ignore_user_abort(true)` is set.
     Closed,
-    /// The sink failed; stop delivery and record a sink failure.
+    /// The sink failed; stop delivery and record [`AbortReason::SinkFailure`].
     Abort,
 }
 
-/// Why response delivery stopped early.
+/// Cause recorded when response delivery stops early.
 ///
-/// Reported through [`ResponseSink::abort`] and
-/// [`ExecutionReport::abort_reason`](crate::execution::ExecutionReport::abort_reason).
+/// Passed to [`ResponseSink::abort`] and stored in
+/// [`ExecutionReport::abort_reason`](crate::ExecutionReport::abort_reason).
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AbortReason {
-    /// The sink reported the client disconnected ([`SinkResult::Closed`]).
+    /// The sink returned [`SinkResult::Closed`] or the host called
+    /// [`ExecutionControl::mark_client_closed`](crate::ExecutionControl::mark_client_closed).
     ClientClosed,
     /// The sink returned [`SinkResult::Abort`].
     SinkFailure,
     /// The host cancelled the request via
-    /// [`ExecutionControl::cancel`](crate::execution::ExecutionControl::cancel).
+    /// [`ExecutionControl::cancel`](crate::ExecutionControl::cancel).
     HostAbort,
-    /// The request deadline passed
-    /// ([`ExecutionOptions`](crate::execution::ExecutionOptions) — observed
-    /// at output edges, not preemptively).
+    /// The cooperative request deadline configured in
+    /// [`ExecutionOptions`](crate::ExecutionOptions) expired.
     DeadlineExceeded,
 }
 
-/// Receives the response as PHP produces it.
+/// Receives HTTP status, headers, and body chunks live as PHP produces them.
 ///
-/// The host-control counterpart to buffered execution: pass an
-/// implementation to
-/// [`Engine::execute_with_sink`](crate::Engine::execute_with_sink)
-/// and stream status, headers, and body straight to your transport.
+/// Implement this trait and pass it to
+/// [`Engine::execute_with_sink`](crate::Engine::execute_with_sink) or
+/// [`Engine::execute_with_sink_and_options`](crate::Engine::execute_with_sink_and_options)
+/// to stream responses straight into your own HTTP server, socket, or buffer
+/// without waiting for PHP to finish.
 ///
 /// # Call order
 ///
 /// ```text
-/// send_headers            once, before the first body byte reaches you
+/// send_headers            once, before the first body byte
 /// write                   zero or more times
 /// flush                   whenever PHP flushes (interleaved with write)
-/// finish                  once on success   ─┐ exactly one of these
-/// abort(reason)           once on failure   ─┘ ends delivery
+/// finish                  once on normal completion   ─┐ exactly one ends
+/// abort(reason)           once on early stop          ─┘ delivery
 /// ```
 ///
-/// `is_finished` is a query, not an event — the engine may consult it after
-/// delivery ends.
+/// `is_finished` is a read-only check that the engine may query after delivery
+/// ends.
+///
+/// Panics inside `send_headers`, `write`, or `flush` (which PHP calls directly)
+/// are contained before crossing back into C and recorded in
+/// [`ExecutionReport::callback_panics`](crate::ExecutionReport::callback_panics).
+/// Panics inside `finish` or `abort` during post-request finalization propagate
+/// to the caller once the engine is cleanly back between requests.
 ///
 /// # Examples
 ///
-/// A sink that counts body bytes and never interferes:
+/// A minimal sink that counts response body bytes:
 ///
 /// ```
 /// use ripht_php_sapi::{AbortReason, ResponseHeader, ResponseSink, SinkResult};
@@ -96,42 +102,37 @@ pub enum AbortReason {
 ///     fn is_finished(&self) -> bool { self.done }
 /// }
 /// ```
-///
-/// Panics in sink calls made while PHP runs (headers, writes, flushes)
-/// are contained and recorded on the report's `callback_panics`. Panics in
-/// the post-request calls (`finish`/`abort` during finalization) propagate
-/// to the caller — the engine has already been restored by then.
 pub trait ResponseSink {
-    /// Delivers the response status and complete header set, once, before
-    /// any body bytes.
+    /// Receives the HTTP status code and response headers once, before any
+    /// body chunk.
     fn send_headers(
         &mut self,
         status: u16,
         headers: &[ResponseHeader],
     ) -> SinkResult;
 
-    /// Delivers one chunk of body output.
+    /// Receives one chunk of response body bytes as PHP writes it.
     fn write(&mut self, bytes: &[u8]) -> SinkResult;
 
-    /// PHP flushed its output buffer; forward or ignore as your transport
-    /// needs.
+    /// Called when PHP flushes its output buffer (for example via `flush()`).
     fn flush(&mut self) -> SinkResult;
 
-    /// The response completed normally (including an early
-    /// `fastcgi_finish_request()` — the script may still be running).
+    /// Called once when response delivery completes normally, including when a
+    /// script calls `fastcgi_finish_request()` while continuing background work.
     fn finish(&mut self) -> SinkResult;
 
-    /// Delivery ended early; `reason` says why. Terminal — no further calls
-    /// deliver data.
+    /// Called once when delivery terminates early for `reason`. No further
+    /// body chunks are delivered afterwards.
     fn abort(&mut self, reason: AbortReason);
 
-    /// Whether this sink considers the response complete.
+    /// Returns `true` once this sink has finished its response.
     fn is_finished(&self) -> bool;
 
-    /// A [`ScriptRouter`](crate::ScriptRouter) declined the request and no
-    /// script runs after it: the host answers the request itself, so what
-    /// the router produced is not the response. Called before
-    /// [`finish`](Self::finish), right after the router returns; the default
-    /// does nothing.
+    /// Called right after a [`ScriptRouter`](crate::ScriptRouter) returns
+    /// `false` with [`then_script`](crate::ScriptRouter::then_script) disabled.
+    ///
+    /// Signals that the host should answer the request itself (for example by
+    /// serving a static file) rather than sending whatever the router emitted.
+    /// Runs before [`finish`](Self::finish); defaults to a no-op.
     fn decline(&mut self) {}
 }

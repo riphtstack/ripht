@@ -1,4 +1,14 @@
-//! Provider-independent PHP runtime construction inputs.
+//! Build specifications for static PHP runtimes.
+//!
+//! A [`RuntimeRecipe`] describes what a PHP build should contain—its PHP
+//! release, target platform, SAPIs (`cli` and `embed`), extensions, extra
+//! packages, `php.ini` paths, and any pinned source overrides—without tying the
+//! specification to a single machine or build tool.
+//!
+//! Ripht requires non-thread-safe PHP at or above each branch's security floor
+//! (for example `8.4.29`, `8.5.14`, or `8.6.1`). Recipe validation enforces
+//! that floor up front so unpatched PHP releases are rejected before any build
+//! starts.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -13,40 +23,45 @@ use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-/// Schema version for [`RuntimeRecipe`].
+/// Schema version written into serialized [`RuntimeRecipe`] JSON.
 pub const RUNTIME_RECIPE_SCHEMA_VERSION: u32 = 1;
 
-/// PHP SAPI requested from a runtime provider.
+/// Which PHP SAPI to compile into the runtime.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BuildSapi {
-    /// PHP command-line executable used for tooling and smoke probes.
+    /// Command-line `bin/php` binary, used for tooling and verifying loaded extensions.
     Cli,
-    /// Static embed SAPI linked into Ripht workers.
+    /// Static `libphp` embed library linked directly into Ripht server executables.
     Embed,
 }
 
-/// How a provider may satisfy native package inputs.
+/// Whether the build tool must compile native libraries from source or may reuse
+/// prebuilt binary packages.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PackageSourcePolicy {
-    /// Build every package from its reviewed source input.
+    /// Compile every package from source.
     SourceOnly,
-    /// Prefer a provider binary package during resolution.
+    /// Reuse a provider's prebuilt binary package when one exists for the target.
     ///
-    /// Execution still requires an immutable build lock containing the exact
-    /// source kind, location, and digest selected for every artifact.
+    /// Even with `PreferBinary`, the resulting [`RuntimeBuildLock`](crate::RuntimeBuildLock)
+    /// records the exact artifact kind, URL or source location, and SHA-256 digest
+    /// used in the build.
     PreferBinary,
 }
 
-/// Digest-pinned replacement for one provider artifact source.
+/// A SHA-256-pinned replacement source archive for one build artifact.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct SourceOverride {
     location: String,
     sha256: String,
 }
 
-/// Provider-neutral PHP configuration paths compiled into one runtime.
+/// Compiled-in `php.ini` search paths for a PHP build.
+///
+/// These correspond to PHP's `--with-config-file-path` and
+/// `--with-config-file-scan-dir` build options.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
 pub struct PhpConfigurationLayout {
     file_path: Option<String>,
@@ -76,12 +91,13 @@ impl<'de> Deserialize<'de> for PhpConfigurationLayout {
 }
 
 impl PhpConfigurationLayout {
-    /// Returns the compiled PHP configuration-file directory.
+    /// Returns the directory PHP searches for `php.ini` (`--with-config-file-path`).
     pub fn file_path(&self) -> Option<&str> {
         self.file_path.as_deref()
     }
 
-    /// Returns the compiled PHP configuration scan directory.
+    /// Returns the directory PHP scans for additional `.ini` files
+    /// (`--with-config-file-scan-dir`).
     pub fn scan_directory(&self) -> Option<&str> {
         self.scan_directory.as_deref()
     }
@@ -115,7 +131,7 @@ impl<'de> Deserialize<'de> for SourceOverride {
 }
 
 impl SourceOverride {
-    /// Creates a source override with an exact SHA-256 identity.
+    /// Creates a source override pinned to an exact lowercase SHA-256 digest.
     pub fn new(
         location: impl Into<String>,
         sha256: impl Into<String>,
@@ -128,12 +144,12 @@ impl SourceOverride {
         Ok(source)
     }
 
-    /// Returns the provider-readable source location.
+    /// Returns the URL or path where the replacement source archive lives.
     pub fn location(&self) -> &str {
         &self.location
     }
 
-    /// Returns the required lowercase SHA-256 digest.
+    /// Returns the expected lowercase 64-character SHA-256 digest.
     pub fn sha256(&self) -> &str {
         &self.sha256
     }
@@ -144,7 +160,43 @@ impl SourceOverride {
     }
 }
 
-/// Canonical provider-independent inputs for one PHP runtime build.
+/// Build specification for one static PHP runtime.
+///
+/// A recipe pins the PHP patch version, target triple, non-thread-safe thread
+/// model, requested SAPIs, extensions, extra packages, optional `php.ini`
+/// paths, and any source overrides. Lists are stored in sorted, deduplicated
+/// order so [`RuntimeRecipe::to_json`] and [`RuntimeRecipe::sha256`] are
+/// deterministic across machines.
+///
+/// # Example
+///
+/// ```rust
+/// use ripht_build::{BuildSapi, PackageSourcePolicy, RuntimeRecipe};
+/// use ripht_runtime_manifest::{ExtensionInputs, RuntimeTargetTriple};
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let target = RuntimeTargetTriple::new("x86_64-unknown-linux-gnu")?;
+/// let extensions = ExtensionInputs {
+///     baseline: vec!["curl".into(), "mbstring".into(), "pdo_pgsql".into()],
+///     ..ExtensionInputs::new()
+/// }
+/// .resolve()?;
+///
+/// let recipe = RuntimeRecipe::builder("8.4.29", target, extensions)
+///     .sapi(BuildSapi::Cli)
+///     .sapi(BuildSapi::Embed)
+///     .package_source_policy(PackageSourcePolicy::PreferBinary)
+///     .configuration_file_path("/etc/ripht/php")?
+///     .build()?;
+///
+/// let json = recipe.to_json()?;
+/// let round_trip = RuntimeRecipe::from_json(&json)?;
+/// assert_eq!(round_trip, recipe);
+/// assert_eq!(round_trip.php_version(), "8.4.29");
+/// assert_eq!(round_trip.php_configuration().file_path(), Some("/etc/ripht/php"));
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct RuntimeRecipe {
     schema_version: u32,
@@ -239,7 +291,13 @@ impl<'de> Deserialize<'de> for RuntimeRecipe {
 }
 
 impl RuntimeRecipe {
-    /// Starts a recipe for one PHP version and target.
+    /// Starts building a recipe for one PHP release, target platform, and
+    /// resolved extension set.
+    ///
+    /// The builder defaults to non-thread-safe PHP (`ThreadModel::Nts`) and
+    /// [`PackageSourcePolicy::SourceOnly`]. Add at least one SAPI (usually both
+    /// [`BuildSapi::Cli`] and [`BuildSapi::Embed`]) before calling
+    /// [`RuntimeRecipeBuilder::build`].
     pub fn builder(
         php_version: impl Into<String>,
         target: RuntimeTargetTriple,
@@ -258,13 +316,14 @@ impl RuntimeRecipe {
         }
     }
 
-    /// Returns deterministic pretty JSON for this validated recipe.
+    /// Serializes this validated recipe to deterministic pretty-printed JSON.
     pub fn to_json(&self) -> Result<String, RuntimeRecipeJsonError> {
         self.validate()?;
         serde_json::to_string_pretty(self).map_err(RuntimeRecipeJsonError::Json)
     }
 
-    /// Parses and validates deterministic recipe JSON.
+    /// Parses recipe JSON and rejects unknown fields, wrong schema versions, or
+    /// unsorted lists.
     pub fn from_json(input: &str) -> Result<Self, RuntimeRecipeJsonError> {
         let mut envelope =
             SchemaJsonObject::from_json(input).map_err(RuntimeRecipeJsonError::Json)?;
@@ -324,58 +383,60 @@ impl RuntimeRecipe {
         Self::from_wire(wire).map_err(RuntimeRecipeJsonError::Invalid)
     }
 
-    /// Returns the SHA-256 identity of the canonical JSON recipe.
+    /// Returns the lowercase SHA-256 hash of [`Self::to_json`].
     pub fn sha256(&self) -> Result<String, RuntimeRecipeJsonError> {
         let json = self.to_json()?;
         Ok(format!("{:x}", Sha256::digest(json.as_bytes())))
     }
 
-    /// Returns the requested PHP version.
+    /// Returns the requested PHP release (for example `"8.5.14"`).
     pub fn php_version(&self) -> &str {
         &self.php_version
     }
 
-    /// Returns the requested target.
+    /// Returns the target platform triple this PHP build runs on.
     pub fn target(&self) -> &RuntimeTargetTriple {
         &self.target
     }
 
-    /// Returns the required PHP thread model.
+    /// Returns the PHP thread model (always non-thread-safe for Ripht).
     pub fn thread_model(&self) -> ThreadModel {
         self.thread_model
     }
 
-    /// Returns requested SAPIs in canonical order.
+    /// Returns the requested SAPIs in sorted order.
     pub fn sapis(&self) -> &[BuildSapi] {
         &self.sapis
     }
 
-    /// Returns the requested PHP extensions with the inputs that asked for each.
+    /// Returns the requested PHP extensions along with what asked for each one.
     pub fn extensions(&self) -> &ResolvedExtensions {
         &self.extensions
     }
 
-    /// Returns provider packages in canonical order.
+    /// Returns extra native packages to install in sorted order.
     pub fn packages(&self) -> &[String] {
         &self.packages
     }
 
-    /// Returns the package-source selection policy.
+    /// Returns whether native packages must be compiled from source or may use
+    /// prebuilt binaries.
     pub fn package_source_policy(&self) -> PackageSourcePolicy {
         self.package_source_policy
     }
 
-    /// Returns provider-neutral PHP configuration paths.
+    /// Returns the compiled-in `php.ini` search paths.
     pub fn php_configuration(&self) -> &PhpConfigurationLayout {
         &self.php_configuration
     }
 
-    /// Returns caller-supplied artifact source overrides.
+    /// Returns any caller-supplied source archive overrides keyed by artifact name.
     pub fn source_overrides(&self) -> &BTreeMap<String, SourceOverride> {
         &self.source_overrides
     }
 
-    /// Validates canonical ordering and portable values.
+    /// Checks that the PHP version meets its security floor, at least one SAPI
+    /// is requested, and all lists are sorted and valid.
     pub fn validate(&self) -> Result<(), RuntimeRecipeError> {
         if self.schema_version != RUNTIME_RECIPE_SCHEMA_VERSION {
             return Err(RuntimeRecipeError::UnsupportedSchemaVersion {
@@ -505,7 +566,10 @@ where
     serde_json::from_str(value.get()).map_err(RuntimeRecipeJsonError::Json)
 }
 
-/// Canonical builder for [`RuntimeRecipe`].
+/// Builder for a validated [`RuntimeRecipe`].
+///
+/// Created by [`RuntimeRecipe::builder`]. Sets are sorted and deduplicated
+/// automatically when [`Self::build`] runs.
 #[derive(Debug)]
 pub struct RuntimeRecipeBuilder {
     php_version: String,
@@ -520,25 +584,26 @@ pub struct RuntimeRecipeBuilder {
 }
 
 impl RuntimeRecipeBuilder {
-    /// Requests one PHP SAPI.
+    /// Adds one PHP SAPI to build (typically [`BuildSapi::Cli`] and [`BuildSapi::Embed`]).
     pub fn sapi(mut self, sapi: BuildSapi) -> Self {
         self.sapis.insert(sapi);
         self
     }
 
-    /// Requests one provider package.
+    /// Adds an extra native library or package to include in the build.
     pub fn package(mut self, package: impl Into<String>) -> Self {
         self.packages.insert(package.into());
         self
     }
 
-    /// Selects how provider package inputs may be resolved.
+    /// Sets whether native packages must be compiled from source or may use
+    /// prebuilt binaries.
     pub fn package_source_policy(mut self, policy: PackageSourcePolicy) -> Self {
         self.package_source_policy = policy;
         self
     }
 
-    /// Sets the directory containing the compiled PHP configuration file.
+    /// Sets the compiled-in `php.ini` directory (`--with-config-file-path`).
     pub fn configuration_file_path(
         mut self,
         value: impl Into<String>,
@@ -554,7 +619,8 @@ impl RuntimeRecipeBuilder {
         Ok(self)
     }
 
-    /// Sets the directory PHP scans for additional configuration files.
+    /// Sets the compiled-in directory PHP scans for `.ini` files
+    /// (`--with-config-file-scan-dir`).
     pub fn configuration_scan_directory(
         mut self,
         value: impl Into<String>,
@@ -570,7 +636,8 @@ impl RuntimeRecipeBuilder {
         Ok(self)
     }
 
-    /// Overrides the source location for one provider artifact.
+    /// Pins a custom source archive URL or path and SHA-256 digest for one
+    /// artifact in the build.
     pub fn source_override(
         mut self,
         artifact: impl Into<String>,
@@ -588,7 +655,7 @@ impl RuntimeRecipeBuilder {
         Ok(self)
     }
 
-    /// Validates and creates the canonical recipe.
+    /// Validates all fields and returns the finished [`RuntimeRecipe`].
     pub fn build(self) -> Result<RuntimeRecipe, RuntimeRecipeError> {
         let recipe = RuntimeRecipe {
             schema_version: RUNTIME_RECIPE_SCHEMA_VERSION,
@@ -724,85 +791,86 @@ fn validate_sha256(field: &'static str, name: &str, value: &str) -> Result<(), R
     Ok(())
 }
 
-/// Invalid or noncanonical runtime-recipe data.
+/// Errors returned when constructing or validating a [`RuntimeRecipe`].
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum RuntimeRecipeError {
-    /// A required current-schema field is missing.
+    /// A required field is missing from the recipe JSON.
     #[error("missing required runtime recipe field {field}")]
     MissingField {
-        /// Missing field name.
+        /// Name of the missing field.
         field: &'static str,
     },
-    /// The runtime target triple is invalid.
+    /// The target platform triple is invalid.
     #[error(transparent)]
     InvalidTarget(#[from] RuntimeTargetTripleError),
-    /// The requested PHP version is not a portable provider version.
+    /// The PHP version string is not in `major.minor.patch` form (with optional
+    /// PHP prerelease suffix such as `8.6.0RC4`).
     #[error("invalid PHP version {value:?}")]
     InvalidPhpVersion {
-        /// Rejected value.
+        /// Rejected PHP version string.
         value: String,
     },
-    /// The PHP release is unsupported or predates its branch's security floor.
+    /// The PHP release is unsupported or older than its branch's security floor.
     #[error(transparent)]
     UnpatchedPhp(PhpReleaseError),
-    /// No SAPI was requested.
+    /// The recipe did not request any PHP SAPI.
     #[error("runtime recipe must request at least one SAPI")]
     MissingSapi,
-    /// A package, option, or source identifier is invalid.
+    /// A package or source-override name contains invalid characters.
     #[error("invalid {field} name {value:?}")]
     InvalidName {
-        /// Field containing the invalid name.
+        /// Recipe field containing the rejected name.
         field: &'static str,
         /// Rejected name.
         value: String,
     },
-    /// A map value is empty, contains NUL, or contains control characters.
+    /// A configuration path or override location is empty or contains control characters.
     #[error("invalid value for {field}.{name}")]
     InvalidValue {
-        /// Map containing the invalid value.
+        /// Recipe section containing the rejected value.
         field: &'static str,
-        /// Key whose value was invalid.
+        /// Field or key name whose value was rejected.
         name: String,
     },
-    /// A required source digest is not lowercase SHA-256.
+    /// A source override digest is not 64 lowercase hexadecimal characters.
     #[error("invalid SHA-256 value for {field}.{name}")]
     InvalidSha256 {
-        /// Map containing the invalid digest.
+        /// Recipe section containing the rejected digest.
         field: &'static str,
-        /// Key whose digest was invalid.
+        /// Key whose digest was rejected.
         name: String,
     },
-    /// One single-valued recipe setting was declared more than once.
+    /// A single-valued builder setting was provided more than once.
     #[error("duplicate runtime recipe setting {field}")]
     DuplicateSetting {
-        /// Repeated setting.
+        /// Setting that was specified twice.
         field: &'static str,
     },
-    /// Serialized values are duplicated or not sorted.
+    /// A list in the recipe is not sorted or contains duplicate entries.
     #[error("{field} must be sorted and unique")]
     NotCanonical {
-        /// Noncanonical field.
+        /// Field whose entries are unsorted or duplicated.
         field: &'static str,
     },
-    /// The recipe schema is unsupported.
+    /// The recipe JSON uses an unsupported schema version.
     #[error("unsupported runtime-recipe schema version {found}; expected {expected}")]
     UnsupportedSchemaVersion {
-        /// Supported schema version.
+        /// Schema version this crate supports.
         expected: u32,
-        /// Version found in the recipe.
+        /// Schema version found in the JSON.
         found: u32,
     },
 }
 
-/// Serialization or validation failure for runtime-recipe JSON.
+/// Errors returned when encoding or decoding [`RuntimeRecipe`] JSON.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum RuntimeRecipeJsonError {
-    /// JSON could not be encoded or decoded.
+    /// The input could not be parsed or serialized as JSON.
     #[error("invalid runtime-recipe JSON: {0}")]
     Json(#[source] serde_json::Error),
-    /// Decoded JSON violates the recipe contract.
+    /// The JSON decoded, but its values failed recipe validation.
     #[error(transparent)]
     Invalid(#[from] RuntimeRecipeError),
 }

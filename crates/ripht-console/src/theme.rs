@@ -1,5 +1,3 @@
-//! A tool's terminal identity, resolved for one terminal.
-//!
 //! **Most of this is fixed by the terminal, and the palette is built to fit
 //! inside that constraint.** Red, yellow, green and blue already mean error,
 //! warning, success and information to anyone who has used a shell, so the
@@ -8,7 +6,8 @@
 //! - **Semantics are never branded.** Success is green, a warning yellow, an
 //!   error red, a note blue. A reader never has to learn a tool's colors.
 //! - **The brand lives in the chrome** — the rule down the left, headings, and
-//!   the mark glyphs — and is injected as a [`Brand`], never hardcoded here.
+//!   the mark glyphs — and is injected as a [`Brand`](crate::theme::Brand),
+//!   never hardcoded here.
 //!
 //! Nothing here sets a background or a body color. A terminal's foreground is
 //! the reader's choice, and a tool that overrides it is unreadable on half the
@@ -68,6 +67,29 @@ impl Ink {
 /// [`Ink::Accent`] — given per ground and per color depth. The gray used for
 /// muted detail, the dim/bold fallback at low depth, and the conventional
 /// semantic colors are universal and are not part of a brand.
+///
+/// # Examples
+///
+/// Override only the fields your tool wants to customize, keeping the neutral
+/// defaults for everything else:
+///
+/// ```rust
+/// use ripht_console::theme::{Brand, Depth, Glyphs, Ground, Theme};
+///
+/// let brand = Brand {
+///     success: ("\u{2714}", "+"),
+///     chevron: ("\u{25b8}", ">"),
+///     ..Brand::default()
+/// };
+///
+/// let unicode = Theme::new(Depth::Full, Glyphs::Unicode, Ground::Dark, brand);
+/// let ascii = Theme::new(Depth::Basic, Glyphs::Ascii, Ground::Dark, brand);
+///
+/// assert_eq!(unicode.success_glyph(), "\u{2714}");
+/// assert_eq!(ascii.success_glyph(), "+");
+/// // Semantic colors stay engine-owned regardless of brand.
+/// assert_eq!(unicode.success(), Theme::default().success());
+/// ```
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Brand {
     /// Full-depth RGB for `[Rule, Mark, Accent]` on a dark ground.
@@ -176,6 +198,26 @@ pub enum Ground {
 }
 
 /// The palette and the glyph set, resolved for one terminal.
+///
+/// Construct a theme from the live terminal with [`Theme::detect`], or pin an
+/// explicit [`Depth`], [`Glyphs`], and [`Ground`] with [`Theme::new`] for
+/// deterministic output and tests.
+///
+/// # Examples
+///
+/// ```rust
+/// use ripht_console::theme::{Brand, Depth, Glyphs, Ground, Theme};
+///
+/// let full = Theme::new(Depth::Full, Glyphs::Unicode, Ground::Dark, Brand::default());
+/// let basic = Theme::new(Depth::Basic, Glyphs::Ascii, Ground::Dark, Brand::default());
+///
+/// assert_eq!(full.ellipsis(), "\u{2026}");
+/// assert_eq!(basic.ellipsis(), "...");
+/// // Body text always leaves the user's terminal foreground untouched.
+/// assert!(full.body().get_fg_color().is_none());
+/// // Basic depth drops chrome colors rather than colliding with semantic colors.
+/// assert!(basic.accent().get_fg_color().is_none());
+/// ```
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Theme {
     /// The resolved color depth.

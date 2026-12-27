@@ -1,38 +1,126 @@
 # ripht-cli
 
-The installed `ripht` command for PHP applications. This crate ships only the binary; the Rust API behind it is the [`ripht`](https://docs.rs/ripht) crate, and the [guides](https://github.com/riphtstack/ripht/blob/main/docs/php-command.md) cover the command in depth.
+[![Crates.io](https://img.shields.io/crates/v/ripht-cli)](https://crates.io/crates/ripht-cli)
+[![Status: Beta](https://img.shields.io/badge/status-beta-orange)](https://github.com/riphtstack/ripht)
 
-| Command | What it does |
-| --- | --- |
-| `ripht run` | Run PHP code or a PHP script, with php-cli's options (`-r`, `-d`, `-a`, …), or php's development server (`-S`) |
-| `ripht serve` | Serve a PHP application |
-| `ripht use` | Show or select the PHP build for this project |
-| `ripht builds`, `add`, `remove`, `clean` | List, install, remove and clean up PHP builds |
-| `ripht setup` | Set up the `php` command |
-| `ripht build`, `spc` | Build a PHP build with your extensions through static-php-cli |
-| `ripht app` | Pack or unpack a PHP application bundle |
-| `ripht ext` | List or check the PHP extensions in the selected build |
-| `ripht doctor` | Check that the app's PHP build meets its Composer requirements |
+**Run PHP scripts, switch PHP 8.4/8.5/8.6 builds on demand, trace slow calls, and serve Composer apps on a worker pool—with zero Rust and no system PHP install.**
 
-Run under the name `php` (`ripht setup` links one on macOS and Linux, `install.ps1` on Windows), it takes php-cli's arguments directly, so `php -v` and `php script.php` behave as php-cli does.
+This crate ships the `ripht` (and drop-in `php`) binary. Embedding PHP in Rust code? Start at the main [`ripht`](https://github.com/riphtstack/ripht) repository.
 
-`ripht run -S ADDR [-t ROOT] [ROUTER]` is php's development server on the Ripht host: it resolves requests as `php -S` does, runs `ROUTER` first when given, honors `PHP_CLI_SERVER_WORKERS`, and logs in php's format. `PHP_SAPI` is `cli`, not `cli-server`.
+> Ripht is in **beta** (pre-1.0). Commands and flags may evolve before 1.0.
 
-Release builds target macOS and Linux glibc, each on arm64 and x86_64, and Windows x86_64. On Windows, `ripht app`, `build`, `builds`, `add`, `remove`, `clean` and `spc` refuse with the `unsupported_platform` error.
+---
 
 ## Install
 
-Release tarballs for macOS and Linux hold `bin/ripht`, `bin/php -> ripht`, the PHP build `ripht serve` runs in `runtime/`, and the notices of everything linked into it. The Windows zips hold `bin/ripht.exe`, the same `runtime/`, and the notices; `install.ps1` installs that build with `ripht setup --from` and hard-links `php.exe` to `ripht.exe`.
+Each release installer sets up `ripht` and a drop-in `php` in `~/.ripht/bin`, plus a default static PHP 8.5 build under `~/.ripht`.
 
-`cargo install ripht-cli --version =0.4.0-beta.9` builds against a static PHP prefix you provide: set `RIPHT_PHP_SAPI_PREFIX` to it, as the [`ripht-php-sapi`](https://docs.rs/ripht-php-sapi) README describes.
+**macOS & Linux**
 
-## Features
+```sh
+curl -fsSL https://github.com/riphtstack/ripht/releases/latest/download/install.sh | sh
+```
 
-| Feature | Default | Effect |
-| --- | --- | --- |
-| `console` | yes | Registers the `"console"` duplex endpoint, so PHP under `ripht run` opens a [`ripht-console`](https://docs.rs/ripht-console) terminal session |
-| `test-support` | no | Test-only, for this crate's own tests: builds the test worker binaries. Never enable it in an installed `ripht` |
+**Windows (PowerShell)**
 
-## Requirements
+```powershell
+irm https://github.com/riphtstack/ripht/releases/latest/download/install.ps1 | iex
+```
 
-Rust 1.96 or newer to build. MIT licensed (see `LICENSE`).
+**Building from source:** Once Ripht's managed PHP is installed (or with `RIPHT_PHP_SAPI_PREFIX` pointing to your own static PHP build), install via Cargo:
+
+```sh
+cargo install ripht-cli --version '>=0.4.0-beta.0'
+```
+
+On Windows, first run `ripht use 8.5 --global` and set `$env:RUSTFLAGS = '-C target-feature=+crt-static'`.
+
+---
+
+## Four things you can do right now
+
+### 1. Run standalone PHP scripts or the dev server (no Composer needed)
+
+`ripht run` and the linked `php` command accept familiar PHP CLI flags (`-r`, `-d`, `-a`, `-S`):
+
+```sh
+ripht run script.php
+php -r 'echo PHP_SAPI, " ", PHP_VERSION, "\n";'
+php -S 127.0.0.1:8000 -t public
+```
+
+```text
+cli 8.5.14
+[Sun Dec 13 04:27:34 2026] PHP 8.5.14 Development Server (http://127.0.0.1:8000) started
+```
+
+### 2. Switch PHP versions and check extensions
+
+`ripht use` downloads the prebuilt static PHP runtime on first use, pins it in `ripht.toml`, and configures Cargo to link it automatically.
+
+```sh
+ripht use 8.6          # switches this project to PHP 8.6
+ripht ext list         # prints built-in extensions (curl, gd, intl, pdo_mysql, redis, ...)
+ripht doctor ./app     # checks your app's locked Composer requirements against this build
+```
+
+On Windows, `ripht use` selects the PHP that Cargo links; `ripht run`, `php` and `ripht serve` use the version built into `ripht.exe`.
+
+### 3. Serve a Composer app on a PHP worker pool
+
+No nginx, no Apache, and no PHP-FPM daemon to configure:
+
+```sh
+ripht serve ./app
+```
+
+Listens on `http://127.0.0.1:8747`, serves static files (including `.br`, `.gz`, and `.zst` variants), and routes requests across isolated PHP workers with shared OPcache. The app needs a `composer.lock`, and Composer has to be installed.
+
+### 4. Trace slow PHP calls straight from the terminal
+
+Pass `--trace` patterns before your script to see a microsecond call tree with zero extensions to install:
+
+```sh
+ripht run --trace=greet --trace='json_*' script.php
+```
+
+```text
+--- Function trace (2 selected calls) ---
+#0 [fiber 1, root] greet (26958 ns)
+  #1 [fiber 1, parent #0] json_encode (17542 ns)
+```
+
+Use `--trace-exclude` to skip noisy helpers. See [Seeing what PHP did →](https://github.com/riphtstack/ripht/blob/main/docs/observing.md).
+
+---
+
+## Custom PHP builds & app bundles
+
+- **Compile PHP with your own extensions:** `ripht build craft.yml --spc /path/to/static-php-cli --use` builds a reproducible static PHP runtime and selects it for your project.
+- **Pack an app directory into one archive:** `ripht app pack --output app.bundle ./app` and `ripht app unpack --cache DIR app.bundle`.
+
+---
+
+## Command reference
+
+| Command | What it does |
+| --- | --- |
+| `ripht run` | Run PHP code or scripts (`-r`, `-d`, `-a`), trace calls (`--trace`), or start the dev server (`-S`) |
+| `ripht serve` | Serve a Composer app on a PHP worker pool |
+| `ripht use` | Show or select the PHP build (`8.4`, `8.5`, `8.6`, or exact version) |
+| `ripht doctor` | Verify the selected PHP build matches an app's Composer lock file |
+| `ripht ext` | List built-in PHP extensions or check them against an app |
+| `ripht setup` | Configure the drop-in `php` link on macOS and Linux |
+| `ripht builds`, `add`, `remove`, `clean` | Manage installed PHP builds in the local store |
+| `ripht build`, `spc` | Build a custom static PHP runtime via `static-php-cli` |
+| `ripht app` | Pack or unpack deterministic PHP app bundles |
+
+Every command supports `--help`, and most support `--json` for scripting. Full walkthrough: [Ripht as your php →](https://github.com/riphtstack/ripht/blob/main/docs/php-command.md).
+
+---
+
+## Platform, features & license
+
+- **Targets:** macOS and Linux (glibc) on arm64 and x86_64, and Windows x86_64. On Windows, `php.exe`, `ripht run` and `ripht serve` use the PHP built into `ripht.exe`; `ripht app`, `build`, `builds`, `add`, `remove`, `clean`, and `spc` are macOS/Linux only.
+- **Features:** `console` (default) registers the `"console"` duplex endpoint so PHP scripts under `ripht run` can open a [`ripht-console`](https://github.com/riphtstack/ripht/tree/main/crates/ripht-console) terminal session. `test-support` is internal to this crate's tests.
+- **Requirements:** Rust 1.96+ to build from source. MIT licensed (see [`LICENSE`](https://github.com/riphtstack/ripht/blob/main/LICENSE)).

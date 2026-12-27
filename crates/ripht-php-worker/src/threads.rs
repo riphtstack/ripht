@@ -1,15 +1,20 @@
-//! Threads the worker starts beside PHP's own.
+//! Helper for spawning background worker threads with Unix signals masked.
+//!
+//! Background threads (the input reader and the Unix template lifeline watcher)
+//! block all asynchronous Unix signals so process-directed signals are always
+//! delivered to PHP's execution thread rather than swallowed by a helper thread.
 
 use std::io;
 use std::thread;
 
-/// Starts a thread that blocks every signal except the synchronous faults. The
-/// kernel gives a signal sent to the process to any thread that accepts it, so a
-/// request that blocks one, or reads it with `pcntl_sigwaitinfo`, would lose it
-/// to a thread that does not.
+/// Spawns a thread that blocks every Unix signal except synchronous hardware
+/// faults (`SIGBUS`, `SIGFPE`, `SIGILL`, `SIGSEGV`, `SIGSYS`, `SIGTRAP`).
 ///
-/// A thread inherits its creator's mask, so the caller's is replaced for the spawn
-/// and put back before this returns.
+/// Without masking, the kernel may route a process-level signal (`SIGTERM`,
+/// `SIGINT`, `SIGHUP`, etc.) to this helper thread instead of the PHP thread,
+/// breaking PHP signal handlers and `pcntl_sigwaitinfo`. Temporarily swaps the
+/// calling thread's signal mask across `spawn` so the new thread inherits the
+/// masked set, then restores the caller's original mask before returning.
 #[cfg(unix)]
 pub(crate) fn spawn_masked<T: Send + 'static>(
     builder: thread::Builder,
@@ -39,7 +44,7 @@ pub(crate) fn spawn_masked<T: Send + 'static>(
     spawned
 }
 
-/// Starts a thread; Windows has no signal mask to set.
+/// Spawns a background thread on Windows (where Unix signal masks do not apply).
 #[cfg(windows)]
 pub(crate) fn spawn_masked<T: Send + 'static>(
     builder: thread::Builder,

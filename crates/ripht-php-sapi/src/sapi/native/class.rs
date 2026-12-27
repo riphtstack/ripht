@@ -1,20 +1,25 @@
-//! Internal classes the host registers at engine startup.
+//! Registering final PHP classes implemented in Rust at engine startup.
 //!
-//! PHP sees a class (`Host\Registry::slot(...)`) that no PHP file declares: the
-//! binary defines it, and each method is a native handler. Every class is
-//! final and refuses dynamic properties and serialization. A class from
-//! [`configure_classes`] holds static methods only and is also abstract, so
-//! `new Host\Registry()` fails while static calls work. An [`OwnedClass`] with
-//! a constructor is instantiable: each object holds the one Rust value its
-//! constructor stored ([`Call::construct_this`]), drops it when PHP frees the
-//! object, and refuses `clone`. Internal classes can be registered only while
-//! modules start, so the host hands its classes over before the first start
-//! and Ripht's module MINIT (`csrc/ripht_module.c`) registers them.
+//! PHP code uses these classes just like built-in extension classes (for
+//! example `new App\Quote('Acme')` or `Host\Registry::slot(...)`) without any
+//! PHP class definition file. Every registered native class is `final` and
+//! refuses dynamic properties, cloning, and serialization:
 //!
-//! A class whose name PHP or an extension already declared is refused, and so
-//! is a name repeated in the table. `zend_register_internal_class_ex` would
-//! otherwise replace the existing entry in the class table without a word,
-//! swapping a core class such as `Exception` for the host's.
+//! - [`Class`] (registered with [`configure_classes`]): `final abstract` class
+//!   holding static C-ABI [`Function`] methods only (`new` is refused by PHP).
+//! - [`OwnedClass`] (registered with [`configure_owned_classes`](super::configure_owned_classes)):
+//!   methods are Rust closures ([`OwnedFunction`]). Adding a `__construct`
+//!   method makes the class instantiable — each PHP object holds one Rust
+//!   value stored by [`Call::construct_this`], borrowed by instance methods
+//!   via [`Call::this_state`], and dropped automatically when PHP frees the
+//!   object (by the end of the request at the latest). Without `__construct`,
+//!   the class holds static methods only and PHP refuses `new`.
+//!
+//! Classes are registered during PHP module startup (MINIT), so configure them
+//! before the first [`Engine::start`](crate::Engine::start) or execution. Any
+//! collision with an existing PHP or extension class fails startup with
+//! [`SapiError::NativeClassCollision`] instead of overwriting the existing
+//! class.
 
 use std::any::Any;
 use std::ffi::CStr;
@@ -41,26 +46,29 @@ const PUBLIC: EntryFlags = 1 << 0;
 /// `ZEND_ACC_PUBLIC | ZEND_ACC_STATIC` (`Zend/zend_compile.h`).
 const PUBLIC_STATIC: EntryFlags = PUBLIC | (1 << 4);
 
-/// A final internal class whose static methods are native handlers.
+/// A `final` PHP class whose public static methods are C-ABI [`Function`]
+/// handlers (no instances can be constructed with `new`).
 ///
-/// Build `methods` with [`Function::static_method_unchecked`] in a `static`
-/// table that ends with [`Function::end`]; PHP keeps pointers into it for the
-/// life of the process.
+/// Build `methods` in a `static` slice using
+/// [`Function::static_method_unchecked`], ending with [`Function::end`], and
+/// register with [`configure_classes`].
 #[derive(Clone, Copy, Debug)]
 pub struct Class {
-    /// The fully-qualified class name without a leading `\`, e.g. `Host\Registry`.
+    /// Fully-qualified PHP class name without a leading `\` (for example
+    /// `c"Host\\Registry"`).
     pub name: &'static CStr,
-    /// Its public static methods, ending with [`Function::end`].
+    /// Public static methods terminated by [`Function::end`].
     pub methods: &'static [Function],
 }
 
 impl Function {
-    /// A public static method entry for a class registered with
+    /// Creates a public static method entry for a [`Class`] registered with
     /// [`configure_classes`].
     ///
     /// # Safety
     ///
-    /// The same contract as [`Function::new_unchecked`].
+    /// Same requirements as [`Function::new_unchecked`]: `name` and `arg_info`
+    /// must remain valid for the life of the process.
     pub const unsafe fn static_method_unchecked(
         name: *const c_char,
         handler: super::Handler,
@@ -74,7 +82,7 @@ impl Function {
         function
     }
 
-    /// The terminator a class's method table ends with.
+    /// Terminator entry required at the end of a [`Class::methods`] table.
     pub const fn end() -> Self {
         Self {
             entry: zend_function_entry::end(),
@@ -82,18 +90,18 @@ impl Function {
     }
 }
 
-/// A final internal class whose methods are owned closures.
+/// A `final` PHP class whose methods are Rust closures ([`OwnedFunction`]).
 ///
-/// A class with a `__construct` method is instantiable, and each of its
-/// objects holds one Rust value: the constructor stores it with
-/// [`Call::construct_this`], every instance method borrows it with
-/// [`Call::this_state`], and PHP drops it when it frees the object, by the end
-/// of the request at the latest. A class without one holds static methods
-/// only and is abstract, as a [`Class`] is. Register classes with
-/// [`configure_owned_classes`](super::configure_owned_classes); the name
-/// rules and the startup collision check of [`configure_classes`] cover them.
+/// Add a `__construct` method with [`method`](Self::method) to make the class
+/// instantiable: the constructor stores one Rust value per PHP object via
+/// [`Call::construct_this`], instance methods borrow it via
+/// [`Call::this_state`], and PHP drops it when the object is freed (at request
+/// end at the latest). Without `__construct`, the class has only static
+/// methods and PHP refuses `new`. Every `OwnedClass` is `final` and refuses
+/// cloning, serialization, and dynamic properties.
 ///
-/// Clones share the closures.
+/// Register with [`configure_owned_classes`](super::configure_owned_classes)
+/// before PHP starts. Clones share the underlying closures.
 #[derive(Clone)]
 pub struct OwnedClass {
     name: &'static CStr,
@@ -111,12 +119,13 @@ impl fmt::Debug for OwnedClass {
 }
 
 impl OwnedClass {
-    /// A class named `name`, fully qualified without a leading `\`.
+    /// Starts building a native PHP class named `name` (fully qualified, no
+    /// leading `\`, such as `c"App\\Quote"`).
     ///
     /// # Errors
     ///
-    /// [`SapiError::InvalidNativeClass`] for a name a PHP script could not
-    /// declare, as [`configure_classes`] describes.
+    /// Returns [`SapiError::InvalidNativeClass`] if `name` is not a valid PHP
+    /// class name (see [`class_name_problem`]).
     pub fn new(name: &'static CStr) -> Result<Self, SapiError> {
         if let Some(reason) = class_name_problem(name.to_bytes()) {
             return Err(invalid_class(name, reason));
@@ -128,16 +137,18 @@ impl OwnedClass {
         })
     }
 
-    /// Adds `method` as a public instance method; name it `__construct` to
-    /// make it the constructor.
+    /// Adds `method` as a public instance method.
+    ///
+    /// Name the method `c"__construct"` (with row 0 built by
+    /// [`ArgInfo::constructor`](super::ArgInfo::constructor)) to make the
+    /// class instantiable with `new`.
     ///
     /// # Errors
     ///
-    /// [`SapiError::InvalidNativeClass`] for a method name another method
-    /// already has (ASCII case-insensitively), a name starting with `__` other
-    /// than `__construct`, since PHP reserves those for magic methods, and a
-    /// constructor whose arginfo declares a return type (build its row 0 with
-    /// [`ArgInfo::constructor`](super::ArgInfo::constructor)).
+    /// Returns [`SapiError::InvalidNativeClass`] if the method name duplicates
+    /// an earlier method (ASCII case-insensitively), starts with `__` other
+    /// than `__construct`, is not a valid PHP identifier, or declares a return
+    /// type on `__construct`.
     pub fn method(self, method: OwnedFunction) -> Result<Self, SapiError> {
         self.add(method, PUBLIC)
     }
@@ -146,7 +157,7 @@ impl OwnedClass {
     ///
     /// # Errors
     ///
-    /// As [`method`](Self::method), and for a static `__construct`.
+    /// Same as [`method`](Self::method), plus rejects a static `__construct`.
     pub fn static_method(
         self,
         method: OwnedFunction,
@@ -154,7 +165,7 @@ impl OwnedClass {
         self.add(method, PUBLIC_STATIC)
     }
 
-    /// The name PHP registers the class under.
+    /// Returns the fully-qualified PHP class name.
     pub fn name(&self) -> &'static CStr {
         self.name
     }
@@ -244,18 +255,19 @@ fn invalid_class(name: &CStr, reason: &'static str) -> SapiError {
 }
 
 impl Call<'_> {
-    /// Stores the Rust value of `$this`, an object of an instantiable
-    /// [`OwnedClass`]: the constructor's work.
+    /// Initializes the Rust state stored inside `$this` during an
+    /// instantiable [`OwnedClass`]'s `__construct` method.
     ///
-    /// `build` runs only while the object holds no value, and its `Err` throws
-    /// with nothing stored. A second constructor call on one object throws
-    /// `Error` (`Cannot call constructor twice`, PHP's own message) without
-    /// running `build`.
+    /// If `build` returns `Err`, the exception is thrown into PHP and no
+    /// object state is stored. Calling `__construct` a second time on an
+    /// already-initialized object throws `Error` (`Cannot call constructor
+    /// twice`) without running `build`.
     ///
     /// # Errors
     ///
-    /// Throws `Error` outside a method of an instantiable owned class, and as
-    /// above.
+    /// Returns a [`PhpException`] (`Error`) if called outside an instantiable
+    /// [`OwnedClass`] method, if `$this` was already initialized, or if
+    /// `build` returns an error.
     pub fn construct_this<S: Any>(
         &self,
         build: impl FnOnce() -> PhpResult<S>,
@@ -283,17 +295,17 @@ impl Call<'_> {
         Ok(())
     }
 
-    /// Borrows the Rust value the constructor stored in `$this`.
+    /// Borrows the Rust value stored in `$this` by [`Call::construct_this`].
     ///
-    /// The value lives until PHP frees the object, which the call frame keeps
-    /// alive, so the borrow ends with the call.
+    /// The borrow is valid for the duration of this method call. To mutate
+    /// per-object state across PHP method calls, wrap the stored value in
+    /// interior mutability (such as `RefCell<T>`).
     ///
     /// # Errors
     ///
-    /// Throws `Error` outside a method of an instantiable owned class, for an
-    /// object whose constructor stored nothing (`The … object has not been
-    /// correctly initialized by its constructor`, PHP's own wording), and when
-    /// the stored value is not an `S`.
+    /// Returns a [`PhpException`] (`Error`) if called outside an instantiable
+    /// [`OwnedClass`] method, if the constructor never stored a value, or if
+    /// the stored value has a different Rust type than `S`.
     pub fn this_state<S: Any>(&self) -> PhpResult<&S> {
         let slot = self.this_slot()?;
 
@@ -426,30 +438,26 @@ fn minit_classes() -> &'static [RawClass] {
     classes.0.as_slice()
 }
 
-/// Registers internal classes when the engine starts.
+/// Registers static-method [`Class`] tables to be declared during PHP module
+/// startup.
 ///
-/// Call once, before the first start, execution, or executor. The classes
-/// exist in every request for the life of the process.
+/// Call at most once before the first [`Engine::start`](crate::Engine::start),
+/// [`Engine::executor`](crate::Engine::executor), or script execution. The
+/// classes remain declared for every request in the process.
 ///
 /// # Errors
 ///
-/// - [`SapiError::InvalidNativeClass`] for a name a PHP script could not declare (see
-///   [`php_name_problem`](super::php_name_problem)) or whose short name is a
-///   reserved type or scope name such as `int` or `self`, a name repeated in
-///   `classes` (ASCII case-insensitively, as PHP keys classes), a method table
-///   without its [`Function::end`] terminator, a method not built with
-///   [`Function::static_method_unchecked`], or two methods sharing a name.
-/// - [`SapiError::AlreadyInitialized`] once engine startup has begun,
-///   including from inside a [`configure_startup`](super::configure_startup)
-///   hook.
+/// - [`SapiError::InvalidNativeClass`] if any class name is invalid (see
+///   [`class_name_problem`]) or repeated (ASCII case-insensitively), if a
+///   method table lacks [`Function::end`] or contains a non-static method, or
+///   if two methods on the same class share a name.
+/// - [`SapiError::AlreadyInitialized`] once engine startup has begun
+///   (including from inside a [`configure_startup`](super::configure_startup)
+///   hook).
 /// - [`SapiError::AlreadyConfigured`] on a second call.
 ///
-/// A name PHP or an extension already declared is caught when the engine
-/// starts, which then fails with [`SapiError::NativeClassCollision`]. The check
-/// sees the classes registered before Ripht's module MINIT runs: the core and
-/// every extension statically built into the binary, which is all of them in a
-/// static build. A Zend extension or `dl()` that declares a class later is
-/// not covered.
+/// Collisions with classes PHP or statically linked extensions already declare
+/// are caught at engine startup and return [`SapiError::NativeClassCollision`].
 pub fn configure_classes(classes: &'static [Class]) -> Result<(), SapiError> {
     validate(classes)?;
 
@@ -551,10 +559,18 @@ const RESERVED_CLASS_NAMES: [&str; 18] = [
     "string", "true", "void",
 ];
 
-/// Why a PHP script could not declare a class named `name` (fully qualified,
-/// no leading `\`): the reason [`php_name_problem`] gives, or a short name PHP
-/// reserves for a type or scope, such as `int` or `self`. `None` when the name
-/// is usable.
+/// Checks whether `name` (fully qualified without a leading `\`) is a valid
+/// PHP class name, returning the reason it is invalid or `None` if valid.
+///
+/// Applies [`php_name_problem`] and also rejects reserved PHP type/scope short
+/// names such as `int`, `string`, `self`, `static`, `parent`, and `readonly`.
+///
+/// ```
+/// use ripht_php_sapi::native::class_name_problem;
+///
+/// assert_eq!(class_name_problem(b"App\\Billing\\Invoice"), None);
+/// assert!(class_name_problem(b"App\\Int").is_some());
+/// ```
 pub fn class_name_problem(name: &[u8]) -> Option<&'static str> {
     php_name_problem(name).or_else(|| reserved_class_problem(name))
 }

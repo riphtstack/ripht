@@ -1,4 +1,13 @@
-//! The Cargo workspace settings that point Cargo at the project's PHP build.
+//! Wiring a Cargo workspace's `.cargo/config.toml` to the project's
+//! `ripht.toml` when running `ripht use`.
+//!
+//! Writes `[env] RIPHT_PHP_PROJECT = { value = "<relative path>", relative = true }`
+//! so Cargo's build scripts pick the same PHP build as `ripht run` and
+//! `ripht serve`. On Windows, also ensures
+//! `[target.x86_64-pc-windows-msvc] rustflags` enables
+//! `-C target-feature=+crt-static` to match Ripht's statically linked PHP
+//! prefix, and detects conflicting `build.rustflags` or string-formatted
+//! target rustflags in ancestor Cargo configs.
 
 use std::fs;
 use std::io;

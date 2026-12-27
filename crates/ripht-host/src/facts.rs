@@ -1,7 +1,14 @@
-//! Immutable host observation values.
+//! Request-completion records and PHP call traces emitted by the host.
 //!
-//! These values describe completed work. They carry no transport, callback,
-//! process-control, runtime, or subscription authority.
+//! Every HTTP request handled by [`host_router`](crate::host_router) produces
+//! one [`RequestCompletion`] (and, when function tracing recorded calls, one
+//! preceding [`RequestTrace`] sharing the same [`RequestId`]) on the host's
+//! [`HostFact`](crate::HostFact) event stream.
+//!
+//! These are plain, serializable data types suited for access logging,
+//! metrics, and OpenTelemetry-style span export. Request paths are stripped of
+//! query strings, fragments, and control characters so secrets in query
+//! parameters cannot leak into access logs.
 
 use std::fmt;
 use std::num::NonZeroU64;
@@ -10,13 +17,25 @@ use serde::{Deserialize, Serialize};
 
 use crate::{PhpExecutionReport, PhpTrace};
 
-/// Host-generated identity for one request.
+/// Nonzero, host-unique identifier assigned to one HTTP request.
+///
+/// Links a [`RequestTrace`] to its matching [`RequestCompletion`], and matches
+/// [`HostCall::request_id`](crate::HostCall::request_id) inside host-call
+/// handlers.
+///
+/// ```
+/// use ripht_host::RequestId;
+///
+/// assert!(RequestId::new(0).is_none());
+/// let id = RequestId::new(42).expect("nonzero");
+/// assert_eq!(id.get(), 42);
+/// ```
 #[derive(Clone, Copy, Debug, Deserialize, Hash, PartialEq, Eq, Serialize)]
 #[serde(transparent)]
 pub struct RequestId(NonZeroU64);
 
 impl RequestId {
-    /// Creates a request identity from a nonzero integer.
+    /// Creates a request ID from a nonzero integer, returning `None` for `0`.
     #[must_use]
     pub const fn new(value: u64) -> Option<Self> {
         match NonZeroU64::new(value) {
@@ -25,7 +44,7 @@ impl RequestId {
         }
     }
 
-    /// Returns the integer representation used by worker frames and logs.
+    /// Returns the raw nonzero integer ID used in worker frames and logs.
     #[must_use]
     pub const fn get(self) -> u64 {
         self.0.get()
@@ -50,37 +69,37 @@ impl fmt::Display for RequestId {
     }
 }
 
-/// Route selected for a completed request.
+/// How the host router handled a request.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[non_exhaustive]
 #[serde(rename_all = "snake_case")]
 pub enum RequestRoute {
-    /// A static file response.
+    /// Answered directly from disk as a static file.
     Static,
-    /// The host status response.
+    /// Answered by the built-in status endpoint configured via [`HostRouterConfig::status_route`](crate::HostRouterConfig::status_route).
     Status,
-    /// PHP front-controller execution.
+    /// Executed the configured PHP front controller (`public/index.php`).
     FrontController,
-    /// Direct PHP script-file execution.
+    /// Executed a `.php` file directly under `public/`.
     ScriptFile,
-    /// A canonical path redirect.
+    /// Answered with a redirect (such as adding a trailing slash to a directory).
     Redirect,
-    /// No route matched.
+    /// No static file or PHP route matched (`404`).
     NotFound,
-    /// The route rejected the request method.
+    /// The HTTP method was not allowed for the target (`405`).
     MethodNotAllowed,
-    /// The route could not satisfy content negotiation.
+    /// Client `Accept-Encoding` refused every available static representation (`406`).
     NotAcceptable,
-    /// The request target or body was invalid.
+    /// The request URL or body was malformed (`400`).
     BadRequest,
-    /// Route policy denied the request.
+    /// Blocked by host policy, such as a hidden file (`/.env`) or escaping symlink (`403`).
     Forbidden,
-    /// Routing ended before a more specific classification was available.
+    /// Request failed before routing finished (for example declared HTTP trailers).
     RequestError,
 }
 
 impl RequestRoute {
-    /// Returns the stable lowercase route name.
+    /// Returns the lowercase snake_case route name used in JSON access logs.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -109,37 +128,37 @@ impl fmt::Display for RequestRoute {
     }
 }
 
-/// Terminal outcome of a completed request.
+/// Final result of processing a request.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[non_exhaustive]
 #[serde(rename_all = "snake_case")]
 pub enum RequestOutcome {
-    /// Response delivery and host cleanup completed normally.
+    /// Response finished sending and worker cleanup succeeded normally.
     Completed,
-    /// Admission or request policy rejected the request.
+    /// Rejected before running PHP (for example queue full `503`, body too large, or policy denial).
     Rejected,
-    /// Host processing failed before a more specific outcome was available.
+    /// Internal host error before a more specific cause was recorded.
     ServerError,
-    /// The client closed before response delivery completed.
+    /// The HTTP client disconnected before the full response was delivered.
     ClientClosed,
-    /// The request deadline elapsed.
+    /// Request exceeded the configured request timeout (`504` before headers, or cut stream).
     Timeout,
-    /// Host shutdown or cancellation stopped the request.
+    /// Stopped by host shutdown or explicit request cancellation.
     Cancelled,
-    /// The response sink failed.
+    /// Writing response bytes to the worker sink failed.
     SinkFailure,
-    /// Worker execution or transport failed.
+    /// Worker process crashed, exited unexpectedly, or had a transport error.
     WorkerError,
-    /// Request or response projection failed.
+    /// Request or response framing/validation failed between host and worker.
     ProjectionError,
-    /// The configured response buffer was exhausted.
+    /// Response exceeded the host router's ordinary-response buffer limit or aggregate budget.
     ResponseBufferExhausted,
-    /// Owned request or worker cleanup failed.
+    /// Cleaning up or reaping the worker after the request failed.
     CleanupError,
 }
 
 impl RequestOutcome {
-    /// Returns the stable lowercase outcome name.
+    /// Returns the lowercase snake_case outcome name used in JSON access logs.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -179,44 +198,50 @@ impl fmt::Display for RequestOutcome {
     }
 }
 
-/// Immutable facts recorded after response delivery and host cleanup finish.
+/// Complete access-log record emitted after a request finishes sending and
+/// any PHP worker cleanup is done.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[non_exhaustive]
 pub struct RequestCompletion {
-    /// Host-generated request identity.
+    /// Unique identifier for this request.
     pub request_id: RequestId,
-    /// HTTP method as received by the host.
+    /// HTTP method (for example `"GET"`, `"POST"`).
     pub method: String,
-    /// Bounded request path with query, fragment, and controls removed.
+    /// Sanitized request path with query string, fragment, and control characters removed
+    /// (capped at 4 KiB).
     pub path: String,
-    /// Selected host route.
+    /// Which route handled the request (static file, PHP front controller, status, etc.).
     pub route: RequestRoute,
-    /// Final HTTP response status.
+    /// Final HTTP status code sent to the client.
     pub status_code: u16,
-    /// Host-observed request duration in nanoseconds.
+    /// Total end-to-end request duration observed by the host, in nanoseconds.
     pub duration_ns: u64,
-    /// Response body bytes observed by the host.
+    /// Total response body bytes written to the client.
     pub response_bytes: u64,
-    /// Whether the client closed before response delivery completed.
+    /// `true` if the client disconnected before receiving the full response.
     pub client_closed: bool,
-    /// Terminal host outcome.
+    /// Final host classification for how the request ended.
     pub outcome: RequestOutcome,
-    /// PHP completion facts for a dynamic request.
+    /// Detailed PHP execution report (exit status, `fastcgi_finish_request()` post-finish
+    /// duration, PHP warnings/errors) for dynamic requests; `None` for static or status requests.
     pub php: Option<PhpExecutionReport>,
 }
 
-/// One request-correlated PHP call tree.
+/// PHP function call tree correlated to one HTTP request.
+///
+/// Published as [`HostFact::RequestTrace`](crate::HostFact::RequestTrace)
+/// immediately before the matching [`RequestCompletion`].
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[non_exhaustive]
 pub struct RequestTrace {
-    /// Host-generated request identity.
+    /// Request identifier matching [`RequestCompletion::request_id`].
     pub request_id: RequestId,
-    /// Worker-recorded PHP call tree.
+    /// Recorded PHP call tree, timestamps, and optional argument/return types.
     pub trace: PhpTrace,
 }
 
 impl RequestTrace {
-    /// Correlates a worker-recorded PHP call tree with its host request.
+    /// Pairs a worker-recorded [`PhpTrace`] with its [`RequestId`].
     #[must_use]
     pub fn new(request_id: RequestId, trace: PhpTrace) -> Self {
         Self { request_id, trace }

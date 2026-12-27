@@ -1,24 +1,58 @@
+//! Backend-neutral terminal input and window-resize events.
+//!
+//! Every key press, mouse action, focus change, bracketed paste, and terminal
+//! resize read through [`TerminalInput`](crate::TerminalInput) is translated
+//! into the types in this module so callers never depend directly on a specific
+//! terminal backend's event types.
+
 use std::io;
 
-/// One input or resize event.
+/// One normalized terminal input or window-resize event.
+///
+/// Returned inside [`TerminalInputWait::Event`](crate::TerminalInputWait::Event)
+/// when reading from [`TerminalInput`](crate::TerminalInput), or sent across
+/// threads via [`event_feed`](crate::event_feed).
+///
+/// # Examples
+///
+/// ```rust
+/// use ripht_terminal::{
+///     TerminalEvent, TerminalKeyCode, TerminalKeyEvent, TerminalKeyEventKind,
+///     TerminalKeyEventState, TerminalKeyModifiers,
+/// };
+///
+/// let ctrl_c = TerminalEvent::Key(TerminalKeyEvent::new(
+///     TerminalKeyCode::Character('c'),
+///     TerminalKeyModifiers::CONTROL,
+///     TerminalKeyEventKind::Press,
+///     TerminalKeyEventState::empty(),
+/// ));
+///
+/// if let TerminalEvent::Key(key) = ctrl_c {
+///     assert_eq!(key.code(), TerminalKeyCode::Character('c'));
+///     assert!(key.modifiers().contains(TerminalKeyModifiers::CONTROL));
+/// }
+/// ```
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum TerminalEvent {
-    /// A normalized keyboard event.
+    /// A keyboard press, repeat, or release event.
     Key(TerminalKeyEvent),
-    /// A normalized mouse event.
+    /// A mouse button, drag, pointer move, or scroll-wheel event.
     Mouse(TerminalMouseEvent),
-    /// The terminal gained input focus.
+    /// The terminal window gained keyboard focus.
     FocusGained,
-    /// The terminal lost input focus.
+    /// The terminal window lost keyboard focus.
     FocusLost,
-    /// Text delivered as one bracketed paste.
+    /// Text delivered as a single bracketed-paste block instead of individual
+    /// keystrokes.
     Paste(String),
-    /// The terminal window changed size.
+    /// The terminal window was resized to new row and column dimensions.
     Resize(TerminalSize),
 }
 
-/// One normalized keyboard event.
+/// One normalized keyboard event carrying the key, modifiers, transition kind,
+/// and keypad/lock state.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct TerminalKeyEvent {
@@ -29,7 +63,8 @@ pub struct TerminalKeyEvent {
 }
 
 impl TerminalKeyEvent {
-    /// Creates a normalized keyboard event.
+    /// Creates a keyboard event from explicit key code, modifiers, kind, and
+    /// lock/keypad state.
     pub const fn new(
         code: TerminalKeyCode,
         modifiers: TerminalKeyModifiers,
@@ -44,40 +79,43 @@ impl TerminalKeyEvent {
         }
     }
 
-    /// Returns the key that changed state.
+    /// Returns the key that was pressed, repeated, or released.
     pub const fn code(self) -> TerminalKeyCode {
         self.code
     }
 
-    /// Returns active modifier keys.
+    /// Returns the modifier keys (`SHIFT`, `CONTROL`, `ALT`, etc.) held during
+    /// this key event.
     pub const fn modifiers(self) -> TerminalKeyModifiers {
         self.modifiers
     }
 
-    /// Returns whether the key was pressed, repeated, or released.
+    /// Returns whether this event is an initial press, a key repeat, or a
+    /// release.
     pub const fn kind(self) -> TerminalKeyEventKind {
         self.kind
     }
 
-    /// Returns additional keypad and lock-key state.
+    /// Returns extra keypad and lock-key flags reported with the event.
     pub const fn state(self) -> TerminalKeyEventState {
         self.state
     }
 }
 
-/// A normalized keyboard key.
+/// Which key triggered a [`TerminalKeyEvent`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum TerminalKeyCode {
-    /// One Unicode character.
+    /// A printable Unicode character (for example `'a'`, `'/'`, or `'é'`).
     Character(char),
-    /// One function key, such as F1.
+    /// A numbered function key (`1` for F1, `12` for F12, etc.).
     Function(u8),
-    /// A named editing or navigation key.
+    /// A named editing, navigation, or lock key such as Enter or Escape.
     Named(TerminalNamedKey),
-    /// A media-control key.
+    /// A media-control key such as Play, Pause, or Volume Up.
     Media(TerminalMediaKey),
-    /// A physical modifier key.
+    /// A standalone physical modifier key reported by enhanced keyboard
+    /// protocols.
     Modifier(TerminalModifierKey),
 }
 
@@ -107,13 +145,13 @@ pub enum TerminalNamedKey {
     PageDown,
     /// Tab.
     Tab,
-    /// Shift-Tab.
+    /// Shift+Tab (reverse tab).
     BackTab,
     /// Delete.
     Delete,
     /// Insert.
     Insert,
-    /// Null input.
+    /// Null character (`Ctrl+@` / `Ctrl+Space` on some terminals).
     Null,
     /// Escape.
     Escape,
@@ -125,15 +163,15 @@ pub enum TerminalNamedKey {
     NumLock,
     /// Print Screen.
     PrintScreen,
-    /// Pause.
+    /// Pause / Break.
     Pause,
-    /// Menu.
+    /// Context Menu key.
     Menu,
-    /// Keypad Begin.
+    /// Keypad Begin (center key on a numeric keypad when Num Lock is off).
     KeypadBegin,
 }
 
-/// Media-control keys exposed by terminal backends.
+/// Media-control keys reported by terminals that forward them.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum TerminalMediaKey {
@@ -145,7 +183,7 @@ pub enum TerminalMediaKey {
     PlayPause,
     /// Reverse playback.
     Reverse,
-    /// Stop.
+    /// Stop playback.
     Stop,
     /// Fast-forward.
     FastForward,
@@ -161,11 +199,12 @@ pub enum TerminalMediaKey {
     LowerVolume,
     /// Raise volume.
     RaiseVolume,
-    /// Mute volume.
+    /// Mute or unmute volume.
     MuteVolume,
 }
 
-/// Physical modifier keys exposed by enhanced keyboard protocols.
+/// Physical modifier keys reported when progressive keyboard enhancement is
+/// enabled.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum TerminalModifierKey {
@@ -193,57 +232,61 @@ pub enum TerminalModifierKey {
     RightHyper,
     /// Right Meta.
     RightMeta,
-    /// ISO level-three Shift.
+    /// ISO level-three Shift (AltGr).
     IsoLevel3Shift,
     /// ISO level-five Shift.
     IsoLevel5Shift,
 }
 
 bitflags::bitflags! {
-    /// Active modifiers for one key or mouse event.
+    /// Modifier keys held during a keyboard or mouse event.
     #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
     pub struct TerminalKeyModifiers: u8 {
-        /// Shift is active.
+        /// Shift is held.
         const SHIFT = 1 << 0;
-        /// Control is active.
+        /// Control is held.
         const CONTROL = 1 << 1;
-        /// Alt or Option is active.
+        /// Alt or Option is held.
         const ALT = 1 << 2;
-        /// Super, Command, or Windows is active.
+        /// Super, Command, or Windows key is held.
         const SUPER = 1 << 3;
-        /// Hyper is active.
+        /// Hyper is held.
         const HYPER = 1 << 4;
-        /// Meta is active.
+        /// Meta is held.
         const META = 1 << 5;
     }
 }
 
-/// The transition represented by a keyboard event.
+/// Whether a keyboard event is a press, an auto-repeat, or a release.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum TerminalKeyEventKind {
     /// Initial key press.
     Press,
-    /// Repeated key press.
+    /// Key held down and auto-repeating.
     Repeat,
-    /// Key release.
+    /// Key released (reported on Windows or when progressive keyboard
+    /// enhancements are active on Unix).
     Release,
 }
 
 bitflags::bitflags! {
-    /// Additional state reported with a keyboard event.
+    /// Extra keypad and lock-key flags reported alongside a keyboard event.
     #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
     pub struct TerminalKeyEventState: u8 {
-        /// The key originated on the keypad.
+        /// The key came from the numeric keypad.
         const KEYPAD = 1 << 0;
-        /// Caps Lock was active.
+        /// Caps Lock was active when the key was pressed.
         const CAPS_LOCK = 1 << 1;
-        /// Num Lock was active.
+        /// Num Lock was active when the key was pressed.
         const NUM_LOCK = 1 << 2;
     }
 }
 
-/// One normalized mouse event.
+/// One normalized mouse button, movement, or scroll-wheel event.
+///
+/// Coordinates are zero-based relative to the visible terminal window (top-left
+/// cell is `(0, 0)`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct TerminalMouseEvent {
@@ -254,7 +297,8 @@ pub struct TerminalMouseEvent {
 }
 
 impl TerminalMouseEvent {
-    /// Creates a normalized mouse event.
+    /// Creates a mouse event from its action, zero-based column and row, and
+    /// active keyboard modifiers.
     pub const fn new(
         kind: TerminalMouseEventKind,
         column: u16,
@@ -269,62 +313,62 @@ impl TerminalMouseEvent {
         }
     }
 
-    /// Returns the mouse action.
+    /// Returns which mouse button, movement, or scroll action occurred.
     pub const fn kind(self) -> TerminalMouseEventKind {
         self.kind
     }
 
-    /// Returns the zero-based column.
+    /// Returns the zero-based column within the visible terminal window.
     pub const fn column(self) -> u16 {
         self.column
     }
 
-    /// Returns the zero-based row.
+    /// Returns the zero-based row within the visible terminal window.
     pub const fn row(self) -> u16 {
         self.row
     }
 
-    /// Returns active modifier keys.
+    /// Returns keyboard modifiers held during the mouse event.
     pub const fn modifiers(self) -> TerminalKeyModifiers {
         self.modifiers
     }
 }
 
-/// A normalized mouse action.
+/// The action reported by a [`TerminalMouseEvent`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum TerminalMouseEventKind {
-    /// A button was pressed.
+    /// A mouse button was pressed down.
     Down(TerminalMouseButton),
-    /// A button was released.
+    /// A mouse button was released.
     Up(TerminalMouseButton),
-    /// The pointer moved while a button was pressed.
+    /// The pointer moved while a mouse button was held down.
     Drag(TerminalMouseButton),
-    /// The pointer moved without a button press.
+    /// The pointer moved with no mouse button held.
     Moved,
-    /// The wheel moved down.
+    /// The scroll wheel moved down.
     ScrollDown,
-    /// The wheel moved up.
+    /// The scroll wheel moved up.
     ScrollUp,
-    /// The wheel moved left.
+    /// The scroll wheel moved left.
     ScrollLeft,
-    /// The wheel moved right.
+    /// The scroll wheel moved right.
     ScrollRight,
 }
 
-/// A normalized mouse button.
+/// Which mouse button was pressed, released, or dragged.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum TerminalMouseButton {
-    /// Left button.
+    /// Primary (left) mouse button.
     Left,
-    /// Right button.
+    /// Secondary (right) mouse button.
     Right,
-    /// Middle button.
+    /// Middle (wheel click) mouse button.
     Middle,
 }
 
-/// Terminal window dimensions in character cells.
+/// Visible terminal window dimensions in character cells (`rows` x `columns`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct TerminalSize {
@@ -333,17 +377,17 @@ pub struct TerminalSize {
 }
 
 impl TerminalSize {
-    /// Creates terminal dimensions from rows and columns.
+    /// Creates terminal dimensions from visible `rows` and `columns`.
     pub const fn new(rows: u16, columns: u16) -> Self {
         Self { rows, columns }
     }
 
-    /// Returns visible rows.
+    /// Returns the number of visible rows (height in lines).
     pub const fn rows(self) -> u16 {
         self.rows
     }
 
-    /// Returns visible columns.
+    /// Returns the number of visible columns (width in character cells).
     pub const fn columns(self) -> u16 {
         self.columns
     }

@@ -1,26 +1,69 @@
+//! Secret detection and redaction for environment variable names, URLs, HTTP
+//! headers, and diagnostic log lines.
+
 use std::ffi::OsStr;
 use std::fmt;
 
-/// Generic secret redaction for diagnostics and environment reports.
+/// Scrubs credentials and secrets from diagnostic text and identifies
+/// sensitive environment variable names.
+///
+/// [`Redactor::default`] replaces redacted values with `"<redacted>"`. Use
+/// [`Redactor::new`] to pick a custom placeholder. Its [`fmt::Debug`]
+/// implementation always hides the replacement string.
+///
+/// # Examples
+///
+/// ```rust
+/// use ripht_app::Redactor;
+///
+/// let redactor = Redactor::default();
+///
+/// // Flag sensitive environment variable names before printing them:
+/// assert!(redactor.is_sensitive_key("DB_PASSWORD"));
+/// assert!(redactor.is_sensitive_key("STRIPE_API_KEY"));
+/// assert!(!redactor.is_sensitive_key("APP_ENV"));
+///
+/// // Scrub credentials from URLs, HTTP headers, and key=value text:
+/// assert_eq!(
+///     redactor.redact("postgres://app:hunter2@db.internal:5432/shop"),
+///     "postgres://<redacted>@db.internal:5432/shop"
+/// );
+/// assert_eq!(
+///     redactor.redact("Authorization: Bearer secret-jwt-token"),
+///     "Authorization: <redacted>"
+/// );
+/// assert_eq!(
+///     redactor.redact("user=alice&api_key=sk_live_123&mode=test"),
+///     "user=alice&api_key=<redacted>&mode=test"
+/// );
+/// ```
 #[derive(Clone, Eq, PartialEq)]
 pub struct Redactor {
     replacement: String,
 }
 
 impl Redactor {
-    /// Creates a redactor with a caller-selected replacement.
+    /// Creates a redactor that substitutes `replacement` for every redacted
+    /// secret.
     pub fn new(replacement: impl Into<String>) -> Self {
         Self {
             replacement: replacement.into(),
         }
     }
 
-    /// Returns the replacement written for secret values.
+    /// Returns the placeholder text written in place of redacted secrets.
     pub fn replacement(&self) -> &str {
         &self.replacement
     }
 
-    /// Reports whether an environment name contains a secret-bearing word.
+    /// Reports whether an environment variable name contains a secret-bearing
+    /// word.
+    ///
+    /// The name is split on non-alphanumeric separators (such as `_` and `-`)
+    /// and matched case-insensitively against: `key`, `apikey`, `token`,
+    /// `secret`, `password`, `pass`, `pwd`, `dsn`, `credential`,
+    /// `credentials`, `private`, `signature`, `auth`, `authorization`, and
+    /// `cookie`.
     pub fn is_sensitive_key(&self, key: impl AsRef<OsStr>) -> bool {
         key.as_ref()
             .as_encoded_bytes()
@@ -49,7 +92,17 @@ impl Redactor {
             })
     }
 
-    /// Redacts URL credentials, secret headers, and secret assignments.
+    /// Scrubs secrets from every line of `value`, preserving `\n` and `\r\n`
+    /// line endings.
+    ///
+    /// Redacts three patterns:
+    /// 1. **URL credentials**: `scheme://user:pass@host` becomes
+    ///    `scheme://<replacement>@host`.
+    /// 2. **Sensitive HTTP headers**: `Authorization`, `Proxy-Authorization`,
+    ///    `X-Api-Key`, `Cookie`, and `Set-Cookie`.
+    /// 3. **Key-value assignments**: `key=value` and `key: value` pairs (both
+    ///    quoted and unquoted, including PHP-style bracketed or percent-encoded
+    ///    keys such as `token[0]=...`) for common secret key names.
     pub fn redact(&self, value: &str) -> String {
         let mut output = String::with_capacity(value.len());
 

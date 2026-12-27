@@ -33,6 +33,7 @@ use std::process::ExitStatus;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use ripht_php_protocol::console_closing_event;
 use tokio::net::windows::named_pipe::{NamedPipeServer, PipeMode, ServerOptions};
 use tokio::sync::Notify;
 use windows_sys::Win32::Foundation::{
@@ -55,9 +56,9 @@ use windows_sys::Win32::System::JobObjects::{
     JobObjectExtendedLimitInformation, SetInformationJobObject,
 };
 use windows_sys::Win32::System::Threading::{
-    CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList,
-    EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess, GetExitCodeProcess,
-    InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
+    CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateEventW, CreateProcessW,
+    DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
+    GetExitCodeProcess, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
     PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST, PROCESS_INFORMATION,
     RegisterWaitForSingleObject, STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess,
     UnregisterWaitEx, UpdateProcThreadAttribute, WT_EXECUTEINWAITTHREAD, WT_EXECUTEONLYONCE,
@@ -261,7 +262,7 @@ fn open_client(name: &str, access: u32) -> io::Result<OwnedHandle> {
 /// Fields drop in order: the exit wait is unregistered first, then the job
 /// handle closes, which ends the worker and every process it started.
 pub(crate) struct JobProcess {
-    exit: ExitWait,
+    exit: HandleWait,
     _job: OwnedHandle,
     process: OwnedHandle,
     pid: u32,
@@ -370,7 +371,7 @@ impl JobProcess {
         drop(thread);
 
         // A failed registration drops `job`, which ends the process just started.
-        let exit = ExitWait::register(&process)?;
+        let exit = HandleWait::register(&process)?;
 
         Ok(Self {
             exit,
@@ -424,49 +425,84 @@ impl JobProcess {
 
     pub(crate) async fn wait(&self) -> io::Result<ExitStatus> {
         loop {
-            let notified = self.exit.signal.notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-
             if let Some(status) = self.try_wait()? {
                 return Ok(status);
             }
-            if self.exit.signal.exited.load(Ordering::Acquire) {
-                continue;
-            }
 
-            notified.await;
+            self.exit.signaled().await;
         }
     }
 }
 
-struct ExitSignal {
-    exited: AtomicBool,
+/// Hears from this process's workers that the console they share is closing.
+///
+/// Windows tells the processes on a console one at a time, so a host that
+/// waited for its own turn would hear only once its workers had ended.
+#[doc(hidden)]
+pub struct ConsoleClosing {
+    wait: HandleWait,
+    _event: OwnedHandle,
+}
+
+impl ConsoleClosing {
+    /// Creates the event the workers set. Call before any worker starts.
+    ///
+    /// # Errors
+    ///
+    /// The error Windows reported for the event or the wait on it.
+    pub fn listen() -> io::Result<Self> {
+        let name = wide(OsStr::new(&console_closing_event(std::process::id())));
+
+        // SAFETY: `name` is NUL-terminated and outlives the call; null
+        // attributes make the handle non-inheritable.
+        let handle = unsafe { CreateEventW(std::ptr::null(), 1, 0, name.as_ptr()) };
+
+        if handle.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+
+        // SAFETY: `CreateEventW` succeeded, so `handle` is open and owned here.
+        let event = unsafe { OwnedHandle::from_raw_handle(handle as RawHandle) };
+
+        Ok(Self {
+            wait: HandleWait::register(&event)?,
+            _event: event,
+        })
+    }
+
+    /// Returns once a worker has said the console is closing.
+    pub async fn heard(&self) {
+        self.wait.signaled().await;
+    }
+}
+
+struct HandleSignal {
+    signaled: AtomicBool,
     notify: Notify,
 }
 
-/// A thread-pool wait on a process handle that wakes [`JobProcess::wait`].
-struct ExitWait {
+/// A thread-pool wait on a process or event handle.
+struct HandleWait {
     wait: usize,
-    signal: Arc<ExitSignal>,
+    signal: Arc<HandleSignal>,
 }
 
-impl ExitWait {
-    fn register(process: &OwnedHandle) -> io::Result<Self> {
-        let signal = Arc::new(ExitSignal {
-            exited: AtomicBool::new(false),
+impl HandleWait {
+    fn register(handle: &OwnedHandle) -> io::Result<Self> {
+        let signal = Arc::new(HandleSignal {
+            signaled: AtomicBool::new(false),
             notify: Notify::new(),
         });
         let mut wait: HANDLE = std::ptr::null_mut();
 
-        // SAFETY: `process` is open; the context points at `signal`, which
-        // `ExitWait` keeps alive until `UnregisterWaitEx` has waited out every
+        // SAFETY: `handle` is open; the context points at `signal`, which
+        // `HandleWait` keeps alive until `UnregisterWaitEx` has waited out every
         // callback.
         let registered = unsafe {
             RegisterWaitForSingleObject(
                 &raw mut wait,
-                process.as_raw_handle(),
-                Some(process_exited),
+                handle.as_raw_handle(),
+                Some(handle_signaled),
                 Arc::as_ptr(&signal).cast::<c_void>(),
                 u32::MAX,
                 WT_EXECUTEONLYONCE | WT_EXECUTEINWAITTHREAD,
@@ -482,9 +518,19 @@ impl ExitWait {
             signal,
         })
     }
+
+    async fn signaled(&self) {
+        let notified = self.signal.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        if !self.signal.signaled.load(Ordering::Acquire) {
+            notified.await;
+        }
+    }
 }
 
-impl Drop for ExitWait {
+impl Drop for HandleWait {
     fn drop(&mut self) {
         // SAFETY: `wait` came from `RegisterWaitForSingleObject` and is
         // unregistered once. `INVALID_HANDLE_VALUE` makes the call return only
@@ -496,12 +542,12 @@ impl Drop for ExitWait {
 }
 
 /// Nothing here can panic: an unwind out of an `extern "system"` function aborts.
-unsafe extern "system" fn process_exited(context: *mut c_void, _timed_out: bool) {
-    // SAFETY: the context is the `ExitSignal` its `ExitWait` keeps alive until
+unsafe extern "system" fn handle_signaled(context: *mut c_void, _timed_out: bool) {
+    // SAFETY: the context is the `HandleSignal` its `HandleWait` keeps alive until
     // this callback can no longer run.
-    let signal = unsafe { &*context.cast::<ExitSignal>() };
+    let signal = unsafe { &*context.cast::<HandleSignal>() };
 
-    signal.exited.store(true, Ordering::Release);
+    signal.signaled.store(true, Ordering::Release);
     signal.notify.notify_waiters();
 }
 

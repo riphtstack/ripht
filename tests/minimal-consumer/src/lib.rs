@@ -145,6 +145,20 @@ pub fn execution_error_source(
     std::error::Error::source(error)
 }
 
+#[cfg(feature = "transform")]
+/// Refuses every PHP file through facade-owned paths only.
+pub fn refuse_every_file(
+    file: &ripht::SourceFile<'_>,
+) -> Result<Vec<ripht::Edit>, ripht::Rejection> {
+    Err(ripht::Rejection::at(file.line_of(0), "no PHP file is allowed"))
+}
+
+#[cfg(feature = "transform")]
+/// Adds a transform to an application without naming Mago or the SAPI crate.
+pub fn transformed(app: ripht::App, transform: impl ripht::Transform + 'static) -> ripht::App {
+    app.transform(transform)
+}
+
 #[cfg(feature = "runtime")]
 /// Accepts a provider-neutral runtime manifest.
 pub fn accepts_runtime(_: ripht::runtime::RuntimeProfileMetadata) {}

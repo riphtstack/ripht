@@ -14,12 +14,56 @@ use crate::php_function::{
     process_name,
 };
 
-/// A final PHP class whose objects each hold one Rust `T`.
+/// A `final` PHP class whose objects each own one Rust value `T`.
 ///
-/// The constructor creates the `T`; instance methods borrow it as `&T` or
-/// `&mut T`; Rust drops it when PHP frees the object, by the end of the
-/// request at the latest. PHP refuses to clone, serialize or extend the class,
-/// and its objects take no properties. Build one with [`PhpNamespace::class`].
+/// Build a class with [`PhpNamespace::class`], attach a constructor and
+/// instance or static methods, and register it on an [`App`] with
+/// [`App::class`] or [`App::classes`].
+///
+/// ```rust
+/// use ripht::PhpNamespace;
+///
+/// struct Wallet {
+///     owner: String,
+///     cents: i64,
+/// }
+///
+/// let php = PhpNamespace::new("Acme\\Billing\\Native")?;
+/// let wallet = php
+///     .class::<Wallet>("Wallet")?
+///     .constructor(["owner"], |owner: &str| Wallet {
+///         owner: owner.to_owned(),
+///         cents: 0,
+///     })?
+///     .method("addCents", ["amount"], |wallet: &mut Wallet, amount: i64| {
+///         wallet.cents += amount;
+///     })?
+///     .method("totalCents", [], |wallet: &Wallet| wallet.cents)?
+///     .method("ownerName", [], |wallet: &Wallet| wallet.owner.clone())?
+///     .static_method("defaultCurrency", [], || "USD")?;
+///
+/// assert_eq!(wallet.name(), "Acme\\Billing\\Native\\Wallet");
+/// assert!(wallet.php_declaration().contains("public function addCents(int $amount): void {}"));
+/// # Ok::<(), ripht::PhpFunctionError>(())
+/// ```
+///
+/// # Lifecycle and rules
+///
+/// - **Ownership and drop**: The constructor creates `T`. Instance methods
+///   borrow it as `&T` (read-only) or `&mut T` (mutable). Rust drops `T` when
+///   PHP frees the object, at the end of the request at the latest.
+/// - **Final, closed objects**: PHP refuses to extend the class, clone or
+///   serialize its instances, or assign dynamic properties.
+/// - **Static-only classes**: A class with only static methods needs no
+///   constructor, and PHP refuses `new` for it. A class with instance methods
+///   must declare a constructor before registration.
+/// - **Re-entrant borrows**: Calling a second method on the same object while
+///   a `&mut T` borrow is active throws a PHP `Error`.
+/// - **Arity**: Constructors, instance methods, and static methods accept up
+///   to 4 PHP parameters.
+/// - **Types, exceptions, and panics**: Parameter and return types, `strict_types`
+///   enforcement, [`PhpException`] returns, and panic-to-`Error` conversion
+///   work the same way as [`PhpFunction`].
 pub struct PhpClass<T> {
     class: NativeClass,
     _state: PhantomData<fn() -> T>,
@@ -55,8 +99,15 @@ pub(crate) enum MethodKind {
 }
 
 impl PhpNamespace {
-    /// Starts the final class `name` in this namespace, whose objects each
-    /// hold one `T`; `name` may not contain `\`.
+    /// Starts a new `final` PHP class named `name` inside this namespace,
+    /// where each PHP object holds one Rust value of type `T`.
+    ///
+    /// `name` must be a valid short PHP class identifier without backslashes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PhpFunctionError::Class`] if `name` contains `\` or is not a
+    /// valid PHP class name.
     pub fn class<T: 'static>(&self, name: &str) -> Result<PhpClass<T>, PhpFunctionError> {
         let qualified = self.qualify(name);
         if name.contains('\\') || native::class_name_problem(qualified.as_bytes()).is_some() {
@@ -73,13 +124,18 @@ impl PhpNamespace {
 }
 
 impl<T: 'static> PhpClass<T> {
-    /// Adds the constructor: a closure that takes the PHP arguments named
-    /// `names` and returns the object's `T`, or a `Result` with
-    /// [`PhpException`] as its error, which throws and leaves no object.
+    /// Adds the PHP `__construct` method for this class.
     ///
-    /// Argument types and `default_null` work as for [`PhpFunction::new`]. A
-    /// second constructor call on one object throws `Error` (`Cannot call
-    /// constructor twice`).
+    /// The closure accepts up to 4 typed PHP parameters (named by `names`) and
+    /// returns either `T` or `Result<T, PhpException>`. Returning `Err` throws
+    /// the exception in PHP and creates no object. Calling `__construct` a
+    /// second time on an existing instance throws a PHP `Error`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PhpFunctionError`] if `names` does not match the closure
+    /// parameter count, a parameter name is invalid or repeated, or a
+    /// constructor was already added.
     pub fn constructor<S, const N: usize>(
         self,
         names: [&str; N],
@@ -99,12 +155,19 @@ impl<T: 'static> PhpClass<T> {
         self.add(MethodKind::Constructor, function)
     }
 
-    /// Adds a public instance method: a closure whose first parameter is the
-    /// object's value, `&T` to read it or `&mut T` to change it, followed by
-    /// the PHP arguments named `names`.
+    /// Adds a public PHP instance method to this class.
     ///
-    /// Arguments and returns work as for [`PhpFunction::new`]; `name` may not
-    /// start with `__`.
+    /// The closure's first parameter borrows the object's Rust state as `&T`
+    /// (read-only) or `&mut T` (mutable), followed by up to 4 PHP parameters
+    /// named by `names`. Parameter and return types work the same way as
+    /// [`PhpFunction::new`]. `name` must be a valid PHP method identifier and
+    /// may not start with `__` (reserved for PHP magic methods).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PhpFunctionError`] if `name` is invalid or already declared
+    /// (case-insensitively), or if parameter names are invalid or do not match
+    /// the closure's parameter count.
     pub fn method<S, const N: usize>(
         self,
         name: &str,
@@ -123,8 +186,17 @@ impl<T: 'static> PhpClass<T> {
         self.add(MethodKind::Instance, function)
     }
 
-    /// Adds a public static method, a closure that takes no object, as
-    /// [`PhpFunction::new`] takes one.
+    /// Adds a public PHP `static` method to this class.
+    ///
+    /// The closure receives no object instance and accepts up to 4 PHP
+    /// parameters, just like [`PhpFunction::new`]. A class with only static
+    /// methods needs no [`constructor`](Self::constructor).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PhpFunctionError`] if `name` is invalid or already declared
+    /// (case-insensitively), or if parameter names are invalid or do not match
+    /// the closure's parameter count.
     pub fn static_method<S, const N: usize>(
         self,
         name: &str,
@@ -143,9 +215,18 @@ impl<T: 'static> PhpClass<T> {
         self.add(MethodKind::Static, function)
     }
 
-    /// Makes the named trailing nullable parameters of `method` optional with a
-    /// null default, as [`PhpFunction::default_null`] does; the constructor is
-    /// `__construct`.
+    /// Gives trailing nullable parameters of `method` a `= null` default in PHP.
+    ///
+    /// Pass `"__construct"` as `method` to set defaults on the constructor.
+    /// Every named parameter must accept `null` (such as `Option<T>` or
+    /// [`PhpValue`]) and all optional parameters must trail the required ones.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PhpFunctionError::Method`] if no method named `method` exists,
+    /// [`PhpFunctionError::DefaultNull`] if a parameter is unknown or not
+    /// nullable, or [`PhpFunctionError::DefaultOrder`] if a required parameter
+    /// follows an optional one.
     pub fn default_null<const N: usize>(
         mut self,
         method: &str,
@@ -163,18 +244,21 @@ impl<T: 'static> PhpClass<T> {
         Ok(self)
     }
 
-    /// The fully qualified PHP name, without a leading `\`.
+    /// Returns the fully qualified PHP class name without a leading `\`.
     pub fn name(&self) -> &str {
         &self.class.name
     }
 
-    /// The PHP stub declaration, with the short name:
+    /// Renders a PHP stub declaration for IDE completion or static analysis,
+    /// using the class's short name:
     ///
     /// ```php
-    /// final class Quote
+    /// final class Wallet
     /// {
-    ///     public function __construct(string $customer) {}
-    ///     public function total(): string {}
+    ///     public function __construct(string $owner) {}
+    ///     public function addCents(int $amount): void {}
+    ///     public function totalCents(): int {}
+    ///     public static function defaultCurrency(): string {}
     /// }
     /// ```
     pub fn php_declaration(&self) -> String {
@@ -264,8 +348,19 @@ impl NativeClass {
 }
 
 impl App {
-    /// Registers a PHP class for this application's engine, as
-    /// [`function`](Self::function) registers a function.
+    /// Registers a Rust-backed [`PhpClass`] with this application's PHP engine.
+    ///
+    /// Register every class before PHP first starts in the process (before the
+    /// first `send()`, `output()`, or `run()`). When serving with linked
+    /// workers, `AppServer::run` (or `ripht::worker::dispatch_with(&app)` in a
+    /// Tokio program) registers the same classes in every worker process.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PhpFunctionError::DuplicateClass`] if a class with the same
+    /// case-insensitive PHP name is already registered on this `App`, or
+    /// [`PhpFunctionError::MissingConstructor`] if the class declares instance
+    /// methods without a constructor.
     pub fn class<T>(self, class: PhpClass<T>) -> Result<Self, PhpFunctionError> {
         let mut app = self;
         let class = class.class;
@@ -286,8 +381,15 @@ impl App {
         Ok(app)
     }
 
-    /// Registers each class as [`class`](Self::class) does, stopping at the
-    /// first refusal.
+    /// Registers an iterator of [`PhpClass`] definitions (sharing the same
+    /// Rust state type `T`), stopping at the first error.
+    ///
+    /// To register classes with different Rust state types, chain
+    /// [`App::class`] calls.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first [`PhpFunctionError`] produced by [`App::class`].
     pub fn classes<T>(
         self,
         classes: impl IntoIterator<Item = PhpClass<T>>,
@@ -296,22 +398,33 @@ impl App {
     }
 }
 
+/// Implemented automatically for Rust closures that construct a [`PhpClass`] state `T`
+/// from up to 4 PHP arguments.
 // As for `Handler`: the signature marker makes Rust infer the arguments, and
 // the higher-ranked bound proves borrowed arguments valid for every call.
 pub trait Constructor<T, Signature>: Send + Sync + 'static {
+    /// Returns the PHP parameter types expected by this constructor.
     fn arguments(&self) -> Vec<ArgumentType>;
+    /// Reads arguments from `call` and constructs the object's Rust state.
     fn construct<'frame>(&self, call: &'frame Call<'frame>) -> PhpResult<T>;
 }
 
+/// Implemented automatically for Rust closures that borrow a [`PhpClass`] state
+/// as `&T` or `&mut T` and accept up to 4 PHP arguments.
 // The receiver in the signature marker tells `&T` and `&mut T` methods apart.
 pub trait Method<T, Signature>: Send + Sync + 'static {
+    /// Returns the PHP parameter types expected by this method.
     fn arguments(&self) -> Vec<ArgumentType>;
+    /// Returns the PHP return type produced by this method.
     fn returns(&self) -> NativeType;
+    /// Borrows `state`, reads arguments from `call`, and invokes the method.
     fn invoke<'frame>(&self, state: &RefCell<T>, call: &'frame Call<'frame>)
     -> PhpResult<PhpValue>;
 }
 
+/// Implemented for constructor return types (`T` and `Result<T, PhpException>`).
 pub trait Constructed<T> {
+    /// Converts the constructor return value into the stored state or a PHP exception.
     fn into_state(self) -> PhpResult<T>;
 }
 

@@ -1,47 +1,52 @@
-//! Windows Alt codes. Holding Alt and typing a character's code on the numpad (Alt+0233 for `é`)
-//! reaches a console program as the Alt key's release record carrying the character: the Alt press
-//! and the numpad digits make no events. So the program sees the character only as a release, and a
-//! reader that drops releases never sees it.
+//! Windows Alt-code synthesis for non-ASCII characters.
+//!
+//! Holding Alt and typing a character's decimal code on the numeric keypad
+//! (such as `Alt+0233` for `é`) reaches a Windows console program only as the
+//! Alt key's release record carrying that character — the Alt press and numpad
+//! digits produce no key events. A reader that ignores key releases would drop
+//! the character completely.
 //!
 //! ```text
-//! Press  'a' -> held {a}  -> passed through
-//! Release 'a' -> held {}  -> passed through (a key's release, ignored by readers of presses)
-//! Release 'é', nothing held -> reported as Press 'é'   the Alt code
+//! Press   'a'               -> held {'a'} -> passed through
+//! Release 'a'               -> held {}    -> passed through (normal release)
+//! Release 'é', nothing held -> reported as Press 'é' (synthesized Alt code)
 //! ```
 //!
-//! Only a non-ASCII character counts. An ASCII release with nothing held is more likely a key pressed
-//! before input was taken, or a letter whose Shift was let go first, than an Alt code, so an ASCII Alt
-//! code (Alt+64 for `@`) is not reported.
+//! Only non-ASCII releases qualify. An ASCII release with nothing held is far
+//! more likely a leftover key pressed before input started, or a letter whose
+//! Shift was released first, than an Alt code (so ASCII Alt codes like `Alt+64`
+//! for `@` are not synthesized).
 //!
-//! The held set forgets everything on a focus change, on [`AltCodes::reset`], and past
-//! [`MAX_HELD`] keys, because a key released while another window had focus never reports its release
-//! here. A character outside the Basic Multilingual Plane is never held: crossterm reports both of its
-//! records as presses.
+//! The held set clears on focus changes, on [`AltCodes::reset`], and past
+//! [`MAX_HELD`] keys so keys released in another window cannot stick. Characters
+//! outside the Basic Multilingual Plane (two UTF-16 code units) are never added
+//! to the held set because crossterm reports both of their records as presses.
 //!
-//! Limits:
-//! - A non-ASCII key whose press another reader took before this one started (a key let go just after a
-//!   prompt returned) is reported as a press here.
-//! - Unverified: on a dead-key layout (German `´` then `e`, French `¨` then `u`), if a classic console's
-//!   release record for the dead key carries the dead character, that release has nothing held and is
-//!   reported as a press, so a stray `´` or `¨` reaches the reader before the composed letter. Injected
-//!   records cannot show what a real keyboard sends; only typing on such a layout can.
+//! Known limits:
+//! - A non-ASCII key pressed before this reader opened and released right after
+//!   is reported as a press.
+//! - On dead-key layouts (such as German `´` then `e`), if a classic console's
+//!   release record for the dead key carries the dead character while nothing
+//!   is held, that dead character may be reported as a stray press before the
+//!   composed character.
 
 use std::collections::BTreeSet;
 
 use crate::event::{TerminalEvent, TerminalKeyCode, TerminalKeyEvent, TerminalKeyEventKind};
 
-/// More keys than a keyboard reports at once: past this, the held set has missed releases.
+/// Cap on tracked held keys: exceeding this means earlier releases were missed.
 const MAX_HELD: usize = 8;
 
-/// The character keys currently held, so a release with none held can be told apart from the
-/// release of a key whose press was seen.
+/// Tracks currently held character keys so a Windows Alt-code release (which
+/// arrives with no matching press) can be promoted to a key press.
 #[derive(Debug, Default)]
 pub(crate) struct AltCodes {
     held: BTreeSet<char>,
 }
 
 impl AltCodes {
-    /// `event`, or the press an Alt code's release stands for.
+    /// Returns `event` unchanged, or promotes a Windows Alt-code release into a
+    /// [`TerminalKeyEventKind::Press`].
     pub(crate) fn admit(&mut self, event: TerminalEvent) -> TerminalEvent {
         if matches!(event, TerminalEvent::FocusGained | TerminalEvent::FocusLost) {
             self.reset();

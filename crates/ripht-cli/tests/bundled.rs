@@ -226,6 +226,37 @@ fn setup_installs_the_release_and_reuses_its_launcher() {
 }
 
 #[test]
+fn setup_reinstalls_a_named_build_whose_files_are_gone() {
+    let release = Release::new(true);
+    let setup = [
+        "setup",
+        "--from",
+        release.root.path().to_str().unwrap(),
+        "--json",
+    ];
+    json_report(&release.run(&setup), "setup", true);
+    let store = release.store();
+    let lost = store.default_build().unwrap().unwrap().build_id;
+    let files = store.generation_path(&lost);
+    let writable = Command::new("chmod")
+        .args(["-R", "u+w"])
+        .arg(&files)
+        .status()
+        .unwrap();
+    assert!(writable.success());
+    fs::remove_dir_all(&files).unwrap();
+
+    let again = json_report(&release.run(&setup), "setup", true);
+
+    assert_eq!(again["data"]["replaced"], true, "{again}");
+    let php = release.home.join(".ripht/bin/php");
+    assert!(
+        String::from_utf8_lossy(&release.run_as(&php, &["-v"]).stdout)
+            .starts_with(&format!("PHP {PHP_VERSION}"))
+    );
+}
+
+#[test]
 fn setup_keeps_the_selected_build_and_an_unmanaged_php_command() {
     let release = Release::new(true);
     assert!(release.run(&["ext", "list"]).status.success());

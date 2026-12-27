@@ -57,6 +57,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         ("linked", "64M|1000"),
         ("extension", "64M|1000"),
         ("bundled", "64M|1000"),
+        ("linked-after-send", "64M|1000"),
     ];
     for (name, expected) in in_process {
         assert_eq!(run(project.path(), name)?, expected, "scenario {name}");
@@ -64,7 +65,12 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     for (name, needles) in [
         ("unknown", &["memory_limt", "App::php_ini"][..]),
+        ("php-already-started", &["error: PHP initialization"]),
         ("linked-unknown", &["memory_limt", "App::php_ini"]),
+        (
+            "linked-with-other-ini-after-send",
+            &["other INI entries", "\"memory_limit\""],
+        ),
         ("plan-without-config", &["configuration"]),
         (
             "earlier-bundle",
@@ -108,6 +114,10 @@ fn scenario(name: &str) -> Result<String, Box<dyn Error>> {
         "in-process" | "phprc" => Ok(body(&app.load_config()?)?),
         "rust-override" => body(&app.php_ini("memory_limit", "96M").load_config()?),
         "unknown" => body(&app.php_ini("memory_limt", "1G")),
+        "php-already-started" => {
+            ripht::Engine::start()?;
+            body(&app.load_config()?)
+        }
         "conflict" => {
             let first = app.load_config()?;
             let served = body(&first)?;
@@ -123,6 +133,17 @@ fn scenario(name: &str) -> Result<String, Box<dyn Error>> {
         }
         "linked" => serve(app.load_config()?),
         "linked-unknown" => serve(app.php_ini("memory_limt", "1G")),
+        // The request runs in the worker too, which executes the same `main`.
+        "linked-after-send" => {
+            let app = app.load_config()?;
+            body(&app)?;
+            serve(app)
+        }
+        "linked-with-other-ini-after-send" => {
+            let app = app.load_config()?;
+            body(&app)?;
+            serve(app.php_ini("memory_limit", "96M"))
+        }
         "extension" => serve(app.load_config()?.extensions(jobs)),
         "plan-without-config" => {
             let runtime = ripht::app::RuntimeIdentity::new(

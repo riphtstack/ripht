@@ -1,3 +1,6 @@
+//! Pre-flight application plans combining discovered project metadata,
+//! environment variables, PHP runtime identity, and optional configuration.
+
 use std::path::Path;
 
 use thiserror::Error;
@@ -6,7 +9,11 @@ use crate::{
     ConsoleEntrypoint, EnvVars, ProjectDescriptor, ProjectRoot, RiphtConfig, WebEntrypoint,
 };
 
-/// An immutable identity for the PHP runtime selected by a host.
+/// Identifies the PHP build selected to run an application.
+///
+/// Pairs a validated PHP version string (such as `"8.4.29"`, `"8.5"`, or
+/// `"8.6.0RC1"`) with a content digest (`sha256:<64 hex>` or
+/// `blake3:<64 hex>`).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RuntimeIdentity {
     php_version: String,
@@ -14,7 +21,18 @@ pub struct RuntimeIdentity {
 }
 
 impl RuntimeIdentity {
-    /// Validates the runtime version and fingerprint format.
+    /// Validates a PHP version string and content fingerprint.
+    ///
+    /// `php_version` must have two or three decimal components with a nonzero
+    /// major version (for example, `"8.4"`, `"8.5.14"`, or `"8.6.0beta3"`).
+    /// `fingerprint` must be `sha256:<64 hex chars>` or `blake3:<64 hex chars>`
+    /// and is normalized to lowercase.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PlanError::InvalidPhpVersion`] or
+    /// [`PlanError::InvalidRuntimeFingerprint`] if either argument does not
+    /// match the expected format.
     pub fn new(
         php_version: impl Into<String>,
         fingerprint: impl Into<String>,
@@ -37,18 +55,22 @@ impl RuntimeIdentity {
         })
     }
 
-    /// Returns the selected PHP version.
+    /// Returns the validated PHP version string (for example, `"8.4.29"`).
     pub fn php_version(&self) -> &str {
         &self.php_version
     }
 
-    /// Returns the runtime content fingerprint.
+    /// Returns the lowercase content fingerprint (for example,
+    /// `"sha256:..."` or `"blake3:..."`).
     pub fn fingerprint(&self) -> &str {
         &self.fingerprint
     }
 }
 
-/// An optional source-index identity captured for one project generation.
+/// Identifies a specific indexed snapshot of a project's PHP source tree.
+///
+/// Attach one to an [`ApplicationPlan`] via [`ApplicationPlan::with_source`]
+/// when a watcher or source indexer tracks file generations alongside the plan.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SourceIdentity {
     root: ProjectRoot,
@@ -57,7 +79,14 @@ pub struct SourceIdentity {
 }
 
 impl SourceIdentity {
-    /// Accepts an unprefixed BLAKE3 digest from a source index.
+    /// Creates a source identity from a raw 64-character hex BLAKE3 digest
+    /// (without the `"blake3:"` prefix) and a positive `generation` counter.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PlanError::InvalidSourceFingerprint`] if `digest` is not 64
+    /// hexadecimal characters, or [`PlanError::InvalidSourceGeneration`] if
+    /// `generation == 0`.
     pub fn from_blake3(
         root: ProjectRoot,
         digest: &str,
@@ -70,7 +99,13 @@ impl SourceIdentity {
         Self::new(root, format!("blake3:{digest}"), generation)
     }
 
-    /// Validates an indexed source identity's format without starting an indexer.
+    /// Validates a prefixed source fingerprint (`blake3:<64 hex>` or
+    /// `sha256:<64 hex>`) and a positive `generation` counter.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PlanError::InvalidSourceFingerprint`] or
+    /// [`PlanError::InvalidSourceGeneration`] on invalid input.
     pub fn new(
         root: ProjectRoot,
         fingerprint: impl Into<String>,
@@ -93,26 +128,57 @@ impl SourceIdentity {
         })
     }
 
-    /// Returns the canonical project root used by the source index.
+    /// Returns the canonical project root covered by this source snapshot.
     pub fn root(&self) -> &ProjectRoot {
         &self.root
     }
 
-    /// Returns the source-index fingerprint.
+    /// Returns the lowercase prefixed source digest (`blake3:...` or `sha256:...`).
     pub fn fingerprint(&self) -> &str {
         &self.fingerprint
     }
 
-    /// Returns the index generation.
+    /// Returns the positive generation counter (starting at `1`).
     pub fn generation(&self) -> u64 {
         self.generation
     }
 }
 
-/// A project-backed application's discovery-time facts before PHP starts.
+/// Everything known about a PHP application before starting the PHP engine.
 ///
-/// Entrypoint targets are filesystem snapshots. A host must validate a mutable
-/// path again before execution and construct a new plan after watch reload.
+/// An `ApplicationPlan` bundles a discovered [`ProjectDescriptor`], layered
+/// [`EnvVars`], and a [`RuntimeIdentity`], plus optional [`RiphtConfig`] and
+/// [`SourceIdentity`] checked against the exact same canonical project root.
+///
+/// Entrypoint paths inside the plan are snapshots from discovery time. If
+/// project files can change on disk (for example, during watch mode),
+/// re-validate mutable paths before execution and build a fresh plan on reload.
+///
+/// # Examples
+///
+/// ```rust
+/// use std::fs;
+/// use ripht_app::{App, ConfigBuilder, EnvVars, RuntimeIdentity};
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let dir = tempfile::tempdir()?;
+/// fs::write(dir.path().join("composer.json"), r#"{"name":"acme/shop"}"#)?;
+/// fs::create_dir_all(dir.path().join("public"))?;
+/// fs::write(dir.path().join("public/index.php"), "<?php echo 'ok';")?;
+///
+/// let app = App::discover(dir.path())?;
+/// let env_vars = EnvVars::builder()
+///     .values("defaults", [("APP_ENV", "production")])
+///     .build()?;
+/// let runtime = RuntimeIdentity::new("8.4.29", format!("sha256:{}", "a".repeat(64)))?;
+/// let config = ConfigBuilder::new(dir.path(), dir.path()).build()?;
+///
+/// let plan = app.into_plan(env_vars, runtime).with_config(config)?;
+/// assert_eq!(plan.require_web()?.public_root().declared().to_str(), Some("public"));
+/// assert_eq!(plan.env_vars().var("APP_ENV")?, "production");
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Clone, Debug)]
 pub struct ApplicationPlan {
     descriptor: ProjectDescriptor,
@@ -123,7 +189,8 @@ pub struct ApplicationPlan {
 }
 
 impl ApplicationPlan {
-    /// Captures validated project, environment-variable, and runtime facts.
+    /// Creates a new plan from discovered project metadata, resolved
+    /// environment variables, and the selected PHP runtime identity.
     pub fn new(descriptor: ProjectDescriptor, env_vars: EnvVars, runtime: RuntimeIdentity) -> Self {
         Self {
             descriptor,
@@ -134,7 +201,13 @@ impl ApplicationPlan {
         }
     }
 
-    /// Attaches a source-index identity for the same canonical project root.
+    /// Attaches a [`SourceIdentity`] for the same canonical project root.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PlanError::SourceAlreadyAttached`] if a source identity was
+    /// already attached, or [`PlanError::SourceRootMismatch`] if `source`
+    /// belongs to a different project directory.
     pub fn with_source(mut self, source: SourceIdentity) -> Result<Self, PlanError> {
         if self.source.is_some() {
             return Err(PlanError::SourceAlreadyAttached);
@@ -148,7 +221,13 @@ impl ApplicationPlan {
         Ok(self)
     }
 
-    /// Attaches configuration selected for this exact canonical project root.
+    /// Attaches a [`RiphtConfig`] loaded for the same canonical project root.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PlanError::ConfigAlreadyAttached`] if configuration was
+    /// already attached, or [`PlanError::ConfigRootMismatch`] if
+    /// `config.app_root()` does not match this plan's project root.
     pub fn with_config(mut self, config: RiphtConfig) -> Result<Self, PlanError> {
         if self.config.is_some() {
             return Err(PlanError::ConfigAlreadyAttached);
@@ -162,12 +241,12 @@ impl ApplicationPlan {
         Ok(self)
     }
 
-    /// Returns the discovered Composer project metadata.
+    /// Returns the discovered Composer project metadata and entrypoints.
     pub fn descriptor(&self) -> &ProjectDescriptor {
         &self.descriptor
     }
 
-    /// Returns the immutable effective environment variables and their provenance.
+    /// Returns the layered environment variables and their source history.
     pub fn env_vars(&self) -> &EnvVars {
         &self.env_vars
     }
@@ -177,17 +256,25 @@ impl ApplicationPlan {
         &self.runtime
     }
 
-    /// Returns a source-index identity when one was explicitly attached.
+    /// Returns the attached source-index identity, if one was provided via
+    /// [`with_source`](Self::with_source).
     pub fn source(&self) -> Option<&SourceIdentity> {
         self.source.as_ref()
     }
 
-    /// Returns the matching immutable configuration when explicitly attached.
+    /// Returns the attached `ripht.toml` configuration, if one was provided
+    /// via [`with_config`](Self::with_config).
     pub fn config(&self) -> Option<&RiphtConfig> {
         self.config.as_ref()
     }
 
-    /// Requires a structurally discovered console entrypoint.
+    /// Returns the discovered PHP console script, or an error if the project
+    /// does not have one.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PlanError::MissingConsoleEntrypoint`] when no console script
+    /// was discovered.
     pub fn require_console(&self) -> Result<&ConsoleEntrypoint, PlanError> {
         self.descriptor
             .entrypoints()
@@ -195,7 +282,13 @@ impl ApplicationPlan {
             .ok_or(PlanError::MissingConsoleEntrypoint)
     }
 
-    /// Requires a structurally discovered web front controller.
+    /// Returns the discovered web public directory and `index.php` front
+    /// controller, or an error if the project does not have one.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PlanError::MissingWebEntrypoint`] when no web entrypoint was
+    /// discovered.
     pub fn require_web(&self) -> Result<&WebEntrypoint, PlanError> {
         self.descriptor
             .entrypoints()
@@ -203,48 +296,54 @@ impl ApplicationPlan {
             .ok_or(PlanError::MissingWebEntrypoint)
     }
 
-    /// Returns the canonical project root.
+    /// Returns the canonical project root directory.
     pub fn root(&self) -> &Path {
         self.descriptor.root().path()
     }
 }
 
-/// A failed application-plan identity or mode requirement.
+/// An error returned when validating or assembling an [`ApplicationPlan`].
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
 #[non_exhaustive]
 pub enum PlanError {
-    /// The PHP version does not contain two or three decimal components.
+    /// The PHP version string was not two or three decimal components with a
+    /// nonzero major version (optionally followed by an `alpha`, `beta`, or
+    /// `RC` prerelease tag).
     #[error("PHP version must contain two or three decimal components")]
     InvalidPhpVersion,
-    /// The runtime fingerprint is not a supported content digest.
+    /// The runtime fingerprint was not `sha256:<64 hex>` or `blake3:<64 hex>`.
     #[error("runtime fingerprint must be sha256:<64 hex> or blake3:<64 hex>")]
     InvalidRuntimeFingerprint,
-    /// The source fingerprint is not a supported content digest.
+    /// The source fingerprint was not `blake3:<64 hex>` or `sha256:<64 hex>`.
     #[error("source fingerprint must be blake3:<64 hex> or sha256:<64 hex>")]
     InvalidSourceFingerprint,
-    /// A source-index generation must start at one.
+    /// The source-index generation was `0`; generations start at `1`.
     #[error("source generation must be positive")]
     InvalidSourceGeneration,
-    /// The source index belongs to a different project root.
+    /// The attached [`SourceIdentity`] points to a different project root than
+    /// the plan's [`ProjectDescriptor`].
     #[error("source index root does not match the application project root")]
     SourceRootMismatch,
-    /// The plan already has a source-index identity.
+    /// [`ApplicationPlan::with_source`] was called more than once.
     #[error("application plan already has a source index identity")]
     SourceAlreadyAttached,
-    /// The configuration belongs to a different canonical project root.
+    /// The attached [`RiphtConfig`] points to a different canonical project
+    /// root than the plan's [`ProjectDescriptor`].
     #[error("configuration root does not match the application project root")]
     ConfigRootMismatch,
-    /// The plan already has configuration attached.
+    /// [`ApplicationPlan::with_config`] was called more than once.
     #[error("application plan already has configuration")]
     ConfigAlreadyAttached,
-    /// The project has no discovered PHP console script.
+    /// [`ApplicationPlan::require_console`] was called on a project with no
+    /// discovered console script.
     #[error("project has no discovered PHP console entrypoint")]
     MissingConsoleEntrypoint,
-    /// The project has no discovered PHP web front controller.
+    /// [`ApplicationPlan::require_web`] was called on a project with no
+    /// discovered web front controller.
     #[error("project has no discovered PHP web entrypoint")]
     MissingWebEntrypoint,
-    /// Engine-start INI entries were given for a plan without configuration,
-    /// which is what carries them.
+    /// Startup PHP INI entries were supplied for a plan that has no
+    /// [`RiphtConfig`] attached to carry them.
     #[error("engine-start INI entries need the application's configuration loaded into the plan")]
     PhpIniWithoutConfig,
 }

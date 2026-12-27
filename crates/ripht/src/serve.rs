@@ -1,4 +1,11 @@
-//! Stable application serving over the generic host lifecycle.
+//! HTTP serving for PHP applications, worker pools, rolling reloads, and
+//! runtime-bundle hosting.
+//!
+//! Most applications serve through [`App::serve`](crate::App::serve)
+//! ([`AppServer`]) or embed PHP in an existing Axum/Tower server through
+//! [`App::pool`](crate::App::pool) ([`AppPool`]). Hosts that ship PHP runtime
+//! bundles separately from the server executable use [`serve`],
+//! [`serve_directory`], and [`ServeBuilder`].
 
 use std::error::Error;
 use std::fmt;
@@ -36,24 +43,29 @@ type RouterTransform = Box<dyn FnOnce(axum::Router) -> axum::Router + Send + 'st
 
 const DEFAULT_BODY_LIMIT: usize = 128 * 1024 * 1024;
 
-/// Begins serving one validated application with one validated runtime bundle.
+/// Starts configuring an HTTP server for a validated [`ApplicationPlan`] using
+/// a standalone [`PhpBuild`] runtime bundle.
 ///
-/// The returned builder performs no I/O. Set a listener address before
-/// startup; Ripht derives the standard worker initialization from the runtime
-/// bundle.
+/// Most applications use [`App::serve`](crate::App::serve) instead, which runs
+/// workers from the same binary. Use `serve` when your server binary ships PHP
+/// workers as a separate runtime bundle.
+///
+/// The returned [`ServeBuilder`] performs no I/O until [`ServeBuilder::start`]
+/// is called. Set a bind address or listener via [`ServeBuilder::bind`] or
+/// [`ServeBuilder::listener`] first.
 #[must_use]
 pub fn serve(application: ApplicationPlan, runtime: PhpBuild) -> ServeBuilder {
     ServeBuilder::new(ServeApplication::Plan(Box::new(application)), runtime)
 }
 
-/// Begins serving the PHP application in `root` with one validated runtime
-/// bundle, without a discovered application plan.
+/// Starts configuring an HTTP server for a PHP application directory using a
+/// standalone [`PhpBuild`] runtime bundle, without Composer discovery.
 ///
-/// Workers run in `root` and receive no application environment. Requests
-/// resolve through [`ResolverConfig::default`] until [`ServeBuilder::resolver`] replaces
-/// it, relative to `root`. No declared runtime identity exists to compare, so
-/// the bundle's own identity is the one workers must announce. Everything else
-/// matches [`serve`], including the standard worker initialization.
+/// Workers run with `root` as their working directory and receive no
+/// application environment variables. Requests resolve using
+/// [`ResolverConfig::default`] (relative to `root`) unless overridden with
+/// [`ServeBuilder::resolver`]. Worker validation checks against `runtime`'s own
+/// identity. Everything else matches [`serve`].
 #[must_use]
 pub fn serve_directory(root: impl Into<PathBuf>, runtime: PhpBuild) -> ServeBuilder {
     ServeBuilder::new(ServeApplication::Directory(root.into()), runtime)
@@ -74,7 +86,17 @@ impl ServeApplication {
     }
 }
 
-/// Progressive configuration for one PHP HTTP server.
+/// Builder for an HTTP server backed by a standalone [`PhpBuild`] runtime
+/// bundle.
+///
+/// Created by [`serve`] or [`serve_directory`]. Provides full access to
+/// [`PoolConfig`] (including memory ceilings and restart policies),
+/// [`ResolverConfig`], [`HostRouterConfig`], custom worker initialization via
+/// [`worker`](Self::worker), and extension mounts via
+/// [`extensions`](Self::extensions).
+///
+/// For single-binary apps where your own executable runs the PHP workers, use
+/// [`App::serve`](crate::App::serve) ([`AppServer`]) instead.
 pub struct ServeBuilder {
     application: ServeApplication,
     runtime: PhpBuild,
@@ -129,27 +151,26 @@ impl ServeBuilder {
         }
     }
 
-    /// Starts every worker's engine with `config`'s INI entries
-    /// ([`RiphtConfig::php_ini`]), replacing the entries of the application
-    /// plan's configuration.
+    /// Applies `config`'s PHP INI entries ([`RiphtConfig::php_ini`]) to every
+    /// worker at startup, replacing any entries from the application plan.
     ///
-    /// A worker refuses to start when PHP does not know one of the directives,
-    /// and the startup error names it and the setting it came from.
+    /// If PHP does not recognize a directive name, worker startup fails with an
+    /// error naming both the directive and its source.
     #[must_use]
     pub fn php_ini(mut self, config: &RiphtConfig) -> Self {
         self.php_ini = php_ini::entries(Some(config), &[]);
         self
     }
 
-    /// Whether a standard worker whose PHP forks children through
-    /// `ripht_process_run` can hand them its INI entries: with the worker's own
-    /// engine settings and `php_binary` as `PHP_BINARY`, they must encode to at
-    /// most 2,048 bytes, or the worker refuses to start.
+    /// Checks whether the worker's PHP INI entries and identity strings (with
+    /// optional `php_binary` as `PHP_BINARY`) fit within the 2,048-byte limit
+    /// passed to forked PHP children via `ripht_process_run`. A worker over the
+    /// limit refuses to start.
     ///
     /// # Errors
     ///
-    /// Returns [`ServeErrorKind::RuntimePathNotUtf8`] when the bundle's
-    /// `lib/php/extensions` or `php_binary` is not UTF-8.
+    /// Returns [`ServeErrorKind::RuntimePathNotUtf8`] if the bundle's
+    /// `lib/php/extensions` path or `php_binary` is not valid UTF-8.
     #[cfg(all(
         feature = "native-functions",
         any(target_os = "linux", target_os = "macos")
@@ -166,43 +187,50 @@ impl ServeBuilder {
         Ok(crate::extension::floor::fork_ini_fits(&config))
     }
 
-    /// Lets standard PHP workers finish requests when they receive SIGINT or SIGTERM.
+    /// Configures workers to finish their in-flight request when `SIGINT` or
+    /// `SIGTERM` arrives instead of exiting immediately.
     ///
-    /// The host must handle these signals and request shutdown.
+    /// The host process must handle those signals itself and trigger shutdown
+    /// through [`RunningServer::shutdown`] or [`ServerControl::request_shutdown`].
     #[must_use]
     pub fn drain_workers_on_signal(mut self) -> Self {
         self.drain_workers_on_signal = true;
         self
     }
 
-    /// Sets the resolver policy for an advanced host.
+    /// Overrides the static-file and PHP entrypoint resolution rules.
     #[must_use]
     pub fn resolver(mut self, resolver: ResolverConfig) -> Self {
         self.resolver = Some(resolver);
         self
     }
 
-    /// Sets the HTTP router policy for an advanced host.
+    /// Replaces the HTTP router configuration (body size limit, trusted
+    /// proxies, held streams).
     #[must_use]
     pub fn router(mut self, router: HostRouterConfig) -> Self {
         self.router = router;
         self
     }
 
-    /// Holds the server-sent event streams PHP grants, within `limits`, as
-    /// [`HostRouterConfig::held_streams`] describes; a later
-    /// [`router`](Self::router) call replaces the setting. A bundle's workers
-    /// hold streams without registering `Ripht\Stream\Native\publish`;
-    /// publish from Rust through [`RunningServer::streams`].
+    /// Enables persistent, non-blocking Server-Sent Events (SSE) held by the
+    /// server after PHP exits, within `limits` (see
+    /// [`HostRouterConfig::held_streams`]).
+    ///
+    /// A later [`router`](Self::router) call replaces this setting. Workers
+    /// launched from a standalone runtime bundle hold streams without
+    /// registering `Ripht\Stream\Native\publish`; publish to them from Rust
+    /// through [`RunningServer::streams`].
     #[must_use]
     pub fn held_streams(mut self, limits: HeldStreams) -> Self {
         self.router = self.router.held_streams(limits);
         self
     }
 
-    /// Applies a transformation to the HTTP router before binding.
+    /// Wraps or extends the Axum HTTP router with custom Rust routes or
+    /// middleware before the listener binds.
     ///
-    /// Only the last transformation is used.
+    /// Calling this more than once replaces the previous transform.
     #[must_use]
     pub fn router_transform(
         mut self,
@@ -212,11 +240,12 @@ impl ServeBuilder {
         self
     }
 
-    /// Supplies an advanced worker's initialization record.
+    /// Supplies a custom worker initialization payload instead of the default
+    /// [`ApplicationWorkerInit`].
     ///
-    /// The record replaces the standard [`ApplicationWorkerInit`], so the INI
-    /// entries from the plan's configuration or [`php_ini`](Self::php_ini) do
-    /// not reach these workers.
+    /// Because this replaces [`ApplicationWorkerInit`], INI entries from the
+    /// application plan or [`php_ini`](Self::php_ini) are not sent to workers
+    /// automatically.
     #[must_use]
     pub fn worker<I>(self, init: I) -> ConfiguredServeBuilder<I>
     where
@@ -228,87 +257,84 @@ impl ServeBuilder {
         }
     }
 
-    /// Selects the TCP address that will be bound before workers start.
+    /// Sets the TCP address to bind before workers start.
     #[must_use]
     pub fn bind(self, address: SocketAddr) -> Self {
         self.listener(address)
     }
 
-    /// Adopts the caller's bound standard or Tokio TCP listener.
+    /// Uses a caller-bound standard or Tokio TCP listener (or a [`SocketAddr`]).
     #[must_use]
     pub fn listener(mut self, listener: impl Into<ListenerSource>) -> Self {
         self.listener = Some(listener.into());
         self
     }
 
-    /// Runs a transport handshake before the listener serves HTTP.
+    /// Runs a transport handshake (such as TLS) on each accepted TCP connection
+    /// before HTTP parsing.
     #[must_use]
     pub fn acceptor(mut self, acceptor: impl Acceptor) -> Self {
         self.acceptor = Some(TransportAcceptor::new(acceptor));
         self
     }
 
-    /// Closes a connection once a write, flush or shutdown on it stays
-    /// pending for `timeout` with none completing, replacing the
-    /// application plan's `[serve] write_timeout`; off unless set. See
-    /// [`AppServer::write_timeout`] for what counts as a completed write and
-    /// the HTTP/2 limit.
+    /// Closes a client connection when a write, flush, or shutdown stays stuck
+    /// for `timeout` without completing, overriding `[serve] write_timeout`
+    /// from the application plan (off by default).
+    ///
+    /// See [`AppServer::write_timeout`] for completion semantics and HTTP/2
+    /// behavior.
     #[must_use]
     pub fn write_timeout(mut self, timeout: Duration) -> Self {
         self.write_timeout = Some(timeout);
         self
     }
 
-    /// Replaces the worker-pool policy.
+    /// Replaces the worker pool configuration (worker count, queue size,
+    /// timeouts, memory ceilings, restart policy, and process model).
     #[must_use]
     pub fn pool(mut self, pool: PoolConfig) -> Self {
         self.pool = pool;
         self
     }
 
-    /// Selects function traces before the listener accepts traffic.
+    /// Sets the initial PHP function-trace selection before the listener begins
+    /// accepting traffic.
     #[must_use]
     pub fn trace_selection(mut self, selection: TraceSelection) -> Self {
         self.trace_selection = Some(selection);
         self
     }
 
-    /// Whether workers install the function-trace observer, on by default. With it
-    /// off, workers run without per-call observer cost, and a trace selection —
-    /// here or later through [`ServerControl::set_trace_selection`] — records
-    /// nothing.
+    /// Controls whether workers install the PHP function-trace observer at
+    /// startup (default: `true`).
+    ///
+    /// Turning this off removes the ~2 ns per-call observer overhead; any
+    /// trace selection set here or via [`ServerControl::set_trace_selection`]
+    /// then records nothing.
     #[must_use]
     pub fn function_tracing(mut self, enabled: bool) -> Self {
         self.function_tracing = enabled;
         self
     }
 
-    /// Serves the routes that registered extensions mounted, runs their host
-    /// calls, and requires the worker to link their native functions.
+    /// Mounts HTTP routes and registers host-call handlers from `registered`,
+    /// and requires workers to link the matching worker-side extensions.
     ///
-    /// The host capability adds routes, and the host call capability adds the
-    /// handlers the workers' PHP calls. Native PHP functions register in the
-    /// worker process; pass the same registrations to
-    /// [`run_application_worker_with`]. Calling this again adds routes and host
-    /// calls and adds to the native-function extensions the workers must link.
+    /// - [`Capability::Host`](crate::extension::Capability::Host) mounts Rust
+    ///   routes beside PHP.
+    /// - [`Capability::HostCall`](crate::extension::Capability::HostCall)
+    ///   registers async host-side handlers callable from PHP.
+    /// - Worker-side capabilities (`PhpNative`, `Duplex`, `Offload`,
+    ///   `HostCall`) are verified via handshake fingerprint; pass the same
+    ///   `RegisteredExtensions` to [`run_application_worker_with`] in the
+    ///   worker binary. A mismatch causes startup to fail with
+    ///   [`ServeErrorKind::Host`] (wrapping `RuntimeError::ExtensionMismatch`).
     ///
-    /// The generic host validates the mounts when `start` runs, before it binds
-    /// the listener or spawns a worker. `start` fails with
-    /// [`ServeErrorKind::Extensions`], carrying the host's route-mount error as
-    /// its source, when mounts overlap each other or the host status path, or
-    /// when axum cannot nest a mounted router.
-    ///
-    /// Every worker must link exactly the extensions that declare
-    /// [`Capability::PhpNative`](crate::extension::Capability::PhpNative) across
-    /// all calls: the worker announces a fingerprint of them in its handshake,
-    /// and the host compares it byte for byte. A worker with an extension
-    /// missing or one more, or at another version, is stopped, and `start`
-    /// fails with [`ServeErrorKind::Host`] whose source chain holds
-    /// `RuntimeError::ExtensionMismatch`. An extension that declares only
-    /// [`Capability::Host`](crate::extension::Capability::Host) is not
-    /// compared, so the host may register routes the worker never links. Without
-    /// a call to this method the host expects a worker with no extensions, which
-    /// is what [`run_application_worker`] is.
+    /// Calling `extensions` multiple times merges mounts, host calls, and
+    /// expected worker fingerprints. Overlapping route prefixes fail
+    /// [`start`](Self::start) with [`ServeErrorKind::Extensions`] before
+    /// binding or spawning workers.
     #[must_use]
     pub fn extensions(mut self, registered: &RegisteredExtensions) -> Self {
         self.mounts.extend(registered.host_mounts());
@@ -319,27 +345,28 @@ impl ServeBuilder {
         self
     }
 
-    /// Starts a server whose bundled worker uses Ripht's standard application
-    /// bootstrap contract.
+    /// Binds the listener, starts the worker pool using [`ApplicationWorkerInit`],
+    /// and returns a [`RunningServer`] handle.
     ///
     /// # Errors
     ///
-    /// Returns a typed application, runtime, resolver, worker-command, or host
-    /// lifecycle failure.
+    /// Returns a [`ServeError`] if the listener address is missing, the runtime
+    /// bundle mismatches the application or linked PHP version, extension
+    /// routes conflict, or worker startup fails.
     pub async fn start(self) -> Result<RunningServer, ServeError> {
         self.start_inner(None).await
     }
 
-    /// Starts the server with a caller-controlled startup cancellation signal.
+    /// Starts the server with a cancellation watch channel that can abort
+    /// startup and reap any workers already spawned.
     ///
-    /// If sending `true` interrupts startup, its workers are reaped before the
-    /// interruption error is returned. A signal racing with successful startup
-    /// can return a running server. The caller must shut it down.
+    /// If cancellation races with startup completion, this may still return
+    /// `Ok(RunningServer)` which the caller must shut down.
     ///
     /// # Errors
     ///
-    /// Returns the same failures as [`Self::start`] and
-    /// [`ServeErrorKind::StartupInterrupted`] when cancelled.
+    /// Returns the errors of [`Self::start`], or
+    /// [`ServeErrorKind::StartupInterrupted`] if cancelled before ready.
     #[doc(hidden)]
     pub async fn start_with_cancellation(
         self,
@@ -357,15 +384,12 @@ impl ServeBuilder {
     }
 }
 
-/// The initialization payload the standard host sends and the standard worker
-/// reads: the runtime generation the worker validates itself against, and the
-/// INI entries its engine starts with.
+/// Initialization payload sent from [`ServeBuilder::start`] to a standalone
+/// runtime-bundle worker during the startup handshake.
 ///
-/// [`ServeBuilder::start`] sends it inside the worker protocol's init frame, and
-/// [`run_application_worker`], [`run_application_worker_with`], and
-/// `run_application_worker_in` decode it before announcing readiness. A worker
-/// that stands in for the standard one decodes this type, so a host that sends
-/// anything else fails that worker's startup the same way.
+/// Carries the runtime bundle root path and the startup PHP INI entries.
+/// Decoded automatically by [`run_application_worker`],
+/// [`run_application_worker_with`], and `run_application_worker_in`.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ApplicationWorkerInit {
     runtime_root: String,
@@ -384,56 +408,50 @@ impl ApplicationWorkerInit {
         })
     }
 
-    /// Returns the runtime generation root the worker loads its bundle from.
+    /// Returns the runtime bundle directory the worker validates and loads
+    /// PHP extensions from.
     #[must_use]
     pub fn runtime_root(&self) -> &Path {
         Path::new(&self.runtime_root)
     }
 }
 
-/// Runs the standard worker half of [`serve`].
+/// Runs a standalone runtime-bundle worker with no custom extensions.
 ///
-/// Call this from `main` before argument parsing and before any thread is
-/// spawned, when [`is_worker_process`] is true: it removes the worker markers
-/// from the process environment, so a process a request spawns is not a worker.
-/// Before announcing readiness to the host, the worker loads its runtime bundle
-/// with [`PhpBuild::open_in_worker`], which checks the bundle's manifests and
-/// layout but leaves the executable and archive digests to the host, and
-/// checks that it runs the bundle's worker executable and PHP version.
+/// Call this at the top of `main` (before argument parsing or spawning any
+/// threads) when [`is_worker_process`] returns `true`. It strips Ripht's
+/// worker environment markers so child processes spawned by PHP are not
+/// mistaken for workers, verifies the runtime bundle layout and PHP version via
+/// [`PhpBuild::open_in_worker`], starts the embedded PHP engine, and serves
+/// requests until the host closes the connection.
 ///
 /// # Errors
 ///
-/// Returns [`ApplicationWorkerErrorKind::Environment`], with the markers left
-/// in place, when another thread already runs; otherwise a typed SAPI
-/// configuration or worker lifecycle failure.
+/// Returns [`ApplicationWorkerErrorKind::Environment`] if another thread was
+/// already spawned before clearing the environment markers,
+/// [`ApplicationWorkerErrorKind::Configure`] on configuration errors, or
+/// [`ApplicationWorkerErrorKind::Worker`] on engine or protocol errors.
 pub fn run_application_worker() -> Result<(), ApplicationWorkerError> {
     run_application_worker_with(&RegisteredExtensions::default())
 }
 
-/// Runs the standard worker half of [`serve`] with registered extensions.
+/// Runs a standalone runtime-bundle worker with the given `extensions` linked.
 ///
-/// Native PHP functions from `extensions` are registered before the engine
-/// starts, `extension_dir` defaults to the runtime bundle's
-/// `lib/php/extensions`, and the worker announces a fingerprint of the extensions that declare
-/// [`Capability::PhpNative`](crate::extension::Capability::PhpNative) in its
-/// handshake. Build `extensions` with the same function the host binary uses, so
-/// both processes agree on what is linked: a host that expects a different set
-/// refuses this worker at startup. With no extension registered this behaves
-/// exactly like [`run_application_worker`], including its contract to be called
-/// before any thread is spawned.
+/// Call this at the top of `main` before spawning any threads when
+/// [`is_worker_process`] is `true`. Registers native PHP functions from
+/// `extensions`, defaults `extension_dir` to the bundle's `lib/php/extensions`,
+/// and announces the worker-side extension fingerprint during the handshake.
+/// Build `extensions` with the same code the server uses in
+/// [`ServeBuilder::extensions`] so both sides agree.
 ///
 /// # Errors
 ///
-/// Returns a typed SAPI configuration or worker lifecycle failure. Engine
-/// configuration and startup run inside the worker bootstrap, once the runtime
-/// bundle is known. A configuration failure, a bundle root whose
-/// `lib/php/extensions` path is not UTF-8 among them, is returned as
-/// [`ApplicationWorkerErrorKind::Configure`] with its cause as the source; a
-/// startup failure such as
-/// [`SapiError::NativeFunctionCollision`](ripht_php_sapi::SapiError::NativeFunctionCollision)
-/// is returned as [`ApplicationWorkerErrorKind::Worker`], with the SAPI error
-/// in the source chain. Either way the host sees the worker exit before it is
-/// ready.
+/// Returns [`ApplicationWorkerErrorKind::Environment`] if another thread is
+/// already running, [`ApplicationWorkerErrorKind::Configure`] for invalid
+/// engine/extension configuration (such as a non-UTF-8 extension directory), or
+/// [`ApplicationWorkerErrorKind::Worker`] for engine startup (for example
+/// [`SapiError::NativeFunctionCollision`](ripht_php_sapi::SapiError::NativeFunctionCollision))
+/// or worker protocol failures.
 pub fn run_application_worker_with(
     extensions: &RegisteredExtensions,
 ) -> Result<(), ApplicationWorkerError> {
@@ -481,39 +499,24 @@ pub fn run_application_worker_with(
         .map_err(ApplicationWorkerError::worker)
 }
 
-/// Runs the standard worker half of [`serve`] inside an entered
-/// [`EngineProcess`](crate::advanced::extension::EngineProcess).
+/// Runs a standalone runtime-bundle worker inside an entered
+/// [`EngineProcess`](crate::advanced::extension::EngineProcess) with runtime
+/// floor support (offload jobs, duplex channels, and forked PHP children).
 ///
-/// Enter the process first in `main`, before [`is_worker_process`]: a child that
-/// `ripht_process_run` spawns inherits this worker's environment, so it must be
-/// dispatched by `EngineProcess::enter` before the worker branch is reached.
-/// Spawn no thread between the two: this removes the worker markers from the
-/// process environment, so a process a request spawns is not a worker.
+/// Enter `EngineProcess::enter` at the very start of `main`—before checking
+/// [`is_worker_process`] and before spawning any threads—so forked PHP children
+/// are dispatched before worker mode is entered. Configure any fork boot and
+/// fingerprint secret on `process` before calling this.
 ///
-/// The worker bootstrap starts the engine through
-/// [`EngineProcess::start`](crate::advanced::extension::EngineProcess::start)
-/// with the `embed` SAPI name and `extension_dir` defaulting to the runtime
-/// bundle's `lib/php/extensions`, which registers the entered set's native
-/// functions and ignores `SIGPIPE`. The handshake announces a fingerprint of the
-/// entered set, so the host's [`ServeBuilder::extensions`] must name the same
-/// set. After every request, before the host is told it is done, the runtime
-/// floor's handles are closed, so a handle id one request opened is refused
-/// `unknown_handle` in the next.
-///
-/// Set the fork boot and fingerprint secret on `process` before calling this.
+/// After every HTTP request, all runtime-floor handles opened during that
+/// request are automatically closed so handle IDs never leak across requests.
 ///
 /// # Errors
 ///
-/// Returns [`ApplicationWorkerErrorKind::Environment`] when another thread
-/// already runs as the worker markers leave the environment,
-/// [`ApplicationWorkerErrorKind::Configure`] for a bundle root whose
-/// `lib/php/extensions` path is not UTF-8, and
-/// [`ApplicationWorkerErrorKind::Worker`] for every other failure: engine
-/// startup runs inside the worker bootstrap, so a start failure such as
-/// [`SapiError::NativeFunctionCollision`](ripht_php_sapi::SapiError::NativeFunctionCollision)
-/// or an engine already started in this process is in the source chain, and the
-/// host sees the worker exit before it is ready. A panic in the after-request
-/// reset ends the worker with the same kind.
+/// Returns [`ApplicationWorkerErrorKind::Environment`] if another thread is
+/// already running, [`ApplicationWorkerErrorKind::Configure`] for a non-UTF-8
+/// extension directory, or [`ApplicationWorkerErrorKind::Worker`] for engine
+/// startup or protocol errors.
 #[cfg(feature = "native-functions")]
 pub fn run_application_worker_in(
     process: &crate::extension::floor::EngineProcess,
@@ -521,11 +524,13 @@ pub fn run_application_worker_in(
     run_application_worker_in_with_php_binary(process, None)
 }
 
-/// Runs the application worker with an optional absolute path for PHP_BINARY.
+/// Runs a standalone runtime-bundle worker inside an entered
+/// [`EngineProcess`](crate::advanced::extension::EngineProcess), optionally
+/// setting `PHP_BINARY` to `php_binary`.
 ///
 /// # Errors
 ///
-/// Returns the worker bootstrap failures from [`run_application_worker_in`].
+/// Returns the same errors as [`run_application_worker_in`].
 #[cfg(feature = "native-functions")]
 pub fn run_application_worker_in_with_php_binary(
     process: &crate::extension::floor::EngineProcess,
@@ -615,20 +620,21 @@ fn bundled_worker_config(
 /// removes it with the other worker markers.
 const DEVELOPMENT_WORKER_ENV: &str = "RIPHT_DEVELOPMENT_WORKER";
 
-/// What a [`DevelopmentServer`] worker starts its engine with.
+/// Initialization payload sent to [`DevelopmentServer`] workers containing the
+/// CLI startup flags and `PHP_BINARY` path.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DevelopmentWorkerInit {
     startup: crate::command::CommandStartup,
     php_binary: PathBuf,
 }
 
-/// php's development server (`php -S`) on the Ripht host: `ripht run -S`.
+/// Built-in PHP development server (`php -S` / `ripht run -S`) running on the
+/// Ripht HTTP host.
 ///
-/// Requests resolve as php's server resolves them, with an optional router
-/// first; each worker starts its engine from the `ripht run` options that
-/// started the server and inherits the server's environment, and reports
-/// `SERVER_SOFTWARE` as `PHP/<version> (Development Server)`. Each request is
-/// logged on stderr in php's format.
+/// Resolves files and an optional PHP router script the same way `php -S` does,
+/// allows symlinks, inherits the server's environment, sets `SERVER_SOFTWARE`
+/// to `PHP/<version> (Development Server)`, and writes PHP request messages to
+/// stderr in `php -S` log format.
 #[derive(Clone, Debug)]
 pub struct DevelopmentServer {
     address: SocketAddr,
@@ -641,10 +647,11 @@ pub struct DevelopmentServer {
 }
 
 impl DevelopmentServer {
-    /// A server on `address` for `document_root`, one worker, no router.
-    /// `startup` and `php_binary` configure each worker's engine as
-    /// [`CommandStartup::sapi_config`](crate::command::CommandStartup::sapi_config)
-    /// configures it.
+    /// Creates a single-worker development server listening on `address` for
+    /// `document_root` with no router script.
+    ///
+    /// Each worker configures PHP using `startup` and `php_binary`, matching
+    /// [`CommandStartup::sapi_config`](crate::command::CommandStartup::sapi_config).
     #[must_use]
     pub fn new(
         address: SocketAddr,
@@ -669,51 +676,49 @@ impl DevelopmentServer {
         }
     }
 
-    /// Runs `router` first for every request; an absolute path, or one
-    /// relative to the document root.
+    /// Sets a PHP router script (absolute or relative to `document_root`) that
+    /// runs first for every request, matching `php -S host:port router.php`.
     #[must_use]
     pub fn router(mut self, router: impl Into<PathBuf>) -> Self {
         self.router = Some(router.into());
         self
     }
 
-    /// Expects workers that link `registered`'s native functions, as
-    /// [`ServeBuilder::extensions`] does; the workers register them from the
-    /// same set.
+    /// Requires workers to link the worker-side extensions in `registered`.
     #[must_use]
     pub fn extensions(mut self, registered: &RegisteredExtensions) -> Self {
         self.linked_natives.extend(registered.linked_natives());
         self
     }
 
-    /// The local time as php's development server writes it in its log:
-    /// `Tue Nov  3 08:23:01 2026`.
+    /// Formats the current local time in `php -S`'s log format (for example,
+    /// `Tue Nov  3 08:23:01 2026`).
     #[must_use]
     pub fn log_time() -> String {
         ripht_host::php_log_time()
     }
 
-    /// Names `host`, the `-S` host as given, as every request's
-    /// `SERVER_NAME`; otherwise it comes from the request.
+    /// Sets `$_SERVER['SERVER_NAME']` to `host` for every request (matching the
+    /// host given to `-S`); when unset, it comes from the incoming request.
     #[must_use]
     pub fn server_name(mut self, host: impl Into<String>) -> Self {
         self.server_name = Some(host.into());
         self
     }
 
-    /// Serves with `workers` PHP workers (`PHP_CLI_SERVER_WORKERS`).
+    /// Sets the number of PHP workers (analogous to `PHP_CLI_SERVER_WORKERS`).
     #[must_use]
     pub fn workers(mut self, workers: NonZeroU32) -> Self {
         self.workers = workers;
         self
     }
 
-    /// Binds the listener and starts the workers.
+    /// Binds `address` and starts the development server workers.
     ///
     /// # Errors
     ///
-    /// Returns a typed resolver, worker-command, or host lifecycle failure; a
-    /// router that is not an existing file is a resolver failure.
+    /// Returns a [`ServeError`] if `document_root` or `router` is invalid, or
+    /// if binding or worker startup fails.
     pub async fn start(self) -> Result<RunningServer, ServeError> {
         let mut resolver_config = ResolverConfig::default();
         resolver_config.public_root = PathBuf::from(".");
@@ -807,22 +812,25 @@ impl RuntimeAdapter<DynamicRequest> for DevelopmentPhpAdapter {
     }
 }
 
-/// Whether this process is a [`DevelopmentServer`] worker; check it after
-/// [`is_worker_process`] and before [`run_application_worker_in`].
+/// Returns `true` when this process was launched as a [`DevelopmentServer`]
+/// worker.
+///
+/// Check this after [`is_worker_process`] and before dispatching standard
+/// application workers.
 #[must_use]
 pub fn is_development_worker() -> bool {
     is_worker_process() && std::env::var_os(DEVELOPMENT_WORKER_ENV).is_some()
 }
 
 /// Runs a [`DevelopmentServer`] worker inside an entered
-/// [`EngineProcess`](crate::advanced::extension::EngineProcess), as
-/// [`run_application_worker_in`] runs an application worker: the same
-/// markers, registered extensions, capability scope and after-request reset,
-/// with the engine configured from the server's `ripht run` options.
+/// [`EngineProcess`](crate::advanced::extension::EngineProcess).
+///
+/// Mirrors [`run_application_worker_in`], applying the `ripht run -S` startup
+/// options received from the development server instead of a runtime bundle.
 ///
 /// # Errors
 ///
-/// As [`run_application_worker_in`].
+/// Returns the same errors as [`run_application_worker_in`].
 #[cfg(feature = "native-functions")]
 pub fn run_development_worker_in(
     process: &crate::extension::floor::EngineProcess,
@@ -885,7 +893,7 @@ pub fn run_development_worker_in(
 /// `sapi_windows_generate_ctrl_event` would Ctrl-C or Ctrl-Break the host too.
 /// It joins whatever `disable_functions` already holds: PHP resolves
 /// `${disable_functions}` to the value set before this entry. The worker's
-/// `opcache.cache_id` is its server's, from `opcache_cache_id`.
+/// `opcache.cache_id` is its server's and its roll's, from `opcache_cache_id`.
 pub(crate) fn worker_closing_entries(
     config: ripht_php_sapi::SapiConfig,
     #[cfg_attr(not(windows), allow(unused_variables))] settings: &WorkerSettings,
@@ -901,24 +909,27 @@ pub(crate) fn worker_closing_entries(
     config
 }
 
-/// An `opcache.cache_id` for this executable within `server`.
+/// An `opcache.cache_id` for this executable within `server`, as of its
+/// `roll`th roll.
 ///
 /// Windows maps one OPcache segment per id, and a process whose executable
 /// sits at another path dies attaching to another's: "Opcode handlers are
-/// unusable due to ASLR".
+/// unusable due to ASLR". A segment lives until its last process ends, so the
+/// workers a roll starts beside older ones need an id of their own.
 #[cfg(windows)]
 #[doc(hidden)]
-pub fn opcache_cache_id(server: &str) -> std::io::Result<String> {
+pub fn opcache_cache_id(server: &str, roll: u64) -> std::io::Result<String> {
     use std::hash::{Hash, Hasher};
 
     let mut hasher = std::hash::DefaultHasher::new();
     server.hash(&mut hasher);
+    roll.hash(&mut hasher);
     std::env::current_exe()?.hash(&mut hasher);
     Ok(format!("{:016x}", hasher.finish()))
 }
 
-/// Names one server to each of its workers, so they share one OPcache and no
-/// other server's workers attach to it.
+/// Names one server to each of its workers, so the workers of one roll share
+/// one OPcache and no other server's workers attach to it.
 #[cfg(windows)]
 fn one_server(commands: Vec<ripht_host::WorkerCommand>) -> Vec<ripht_host::WorkerCommand> {
     // It mirrors the operating system's one namespace of OPcache segment
@@ -966,8 +977,14 @@ fn take_worker_markers() -> Result<WorkerSettings, ApplicationWorkerError> {
         drain_on_signal: std::env::var_os(DRAIN_WORKER_ON_SIGNAL_ENV)
             .is_some_and(|value| value == "1"),
         #[cfg(windows)]
-        opcache_cache_id: opcache_cache_id(&std::env::var(SERVER_INSTANCE_ENV).unwrap_or_default())
-            .map_err(ApplicationWorkerError::configure)?,
+        opcache_cache_id: opcache_cache_id(
+            &std::env::var(SERVER_INSTANCE_ENV).unwrap_or_default(),
+            std::env::var(ripht_php_worker::WORKER_ROLL_ENV)
+                .ok()
+                .and_then(|roll| roll.parse().ok())
+                .unwrap_or_default(),
+        )
+        .map_err(ApplicationWorkerError::configure)?,
     };
     crate::process_env::remove_while_single_threaded(&[
         ripht_php_worker::WORKER_ENV,
@@ -977,8 +994,11 @@ fn take_worker_markers() -> Result<WorkerSettings, ApplicationWorkerError> {
     ])
     .map_err(ApplicationWorkerError::environment)?;
     #[cfg(windows)]
-    crate::process_env::remove_while_single_threaded(&[SERVER_INSTANCE_ENV])
-        .map_err(ApplicationWorkerError::environment)?;
+    crate::process_env::remove_while_single_threaded(&[
+        SERVER_INSTANCE_ENV,
+        ripht_php_worker::WORKER_ROLL_ENV,
+    ])
+    .map_err(ApplicationWorkerError::environment)?;
     Ok(settings)
 }
 
@@ -1005,13 +1025,14 @@ fn configure_worker_engine(
     ripht_php_sapi::Engine::configure(config)
 }
 
-/// Reports whether this process was launched as a Ripht worker.
+/// Returns `true` when this process was launched by a Ripht host as a PHP
+/// worker.
 #[must_use]
 pub fn is_worker_process() -> bool {
     ripht_php_worker::is_worker_process()
 }
 
-/// A serve builder with an explicit worker initialization contract.
+/// A [`ServeBuilder`] configured with a custom worker initialization type `I`.
 pub struct ConfiguredServeBuilder<I> {
     builder: ServeBuilder,
     init: I,
@@ -1021,15 +1042,16 @@ impl<I> ConfiguredServeBuilder<I>
 where
     I: Clone + Serialize + Send + Sync + 'static,
 {
-    /// Binds the listener, starts workers, installs trace selection, and then
-    /// begins accepting requests.
+    /// Binds the listener, starts all PHP workers, applies any trace selection,
+    /// and begins serving HTTP requests.
+    ///
+    /// Extension routes are validated before any worker starts. If startup
+    /// fails after workers were spawned, all spawned workers are reaped before
+    /// the error is returned.
     ///
     /// # Errors
     ///
-    /// Returns a typed application, runtime, resolver, worker-command, extension
-    /// route, or host lifecycle failure. The delegated host transaction reaps
-    /// every worker before returning a failure that follows worker startup;
-    /// extension routes are validated before any worker starts.
+    /// Returns a [`ServeError`] if validation, binding, or worker startup fails.
     pub async fn start(self) -> Result<RunningServer, ServeError> {
         self.start_inner(None).await
     }
@@ -1140,7 +1162,42 @@ where
     }
 }
 
-/// A running server started through the stable application facade.
+/// Handle to a running Ripht HTTP server, returned by [`AppServer::start`] or
+/// [`ServeBuilder::start`].
+///
+/// Use it to inspect the bound socket address ([`local_address`](Self::local_address)),
+/// publish to held SSE channels ([`streams`](Self::streams)), obtain a
+/// cloneable [`ServerControl`] handle for rolling reloads, metrics snapshots,
+/// and live event subscriptions ([`control`](Self::control)), and gracefully
+/// shut down the server ([`shutdown`](Self::shutdown)).
+///
+/// ```rust,no_run
+/// use std::error::Error;
+///
+/// use ripht::{App, HeldStreams, ShutdownRequest, StreamMessage};
+///
+/// fn main() -> Result<(), Box<dyn Error>> {
+///     let app = App::discover("hello")?;
+///     if ripht::worker::dispatch_with(&app)? {
+///         return Ok(());
+///     }
+///     tokio::runtime::Runtime::new()?.block_on(async {
+///         let server = app
+///             .serve("127.0.0.1:8747")
+///             .workers(2)
+///             .held_streams(HeldStreams::default())
+///             .start()
+///             .await?;
+///         println!("listening on {}", server.local_address());
+///         let _ = server
+///             .streams()
+///             .publish("updates", StreamMessage::new("ready").event("status"));
+///         tokio::signal::ctrl_c().await?;
+///         server.shutdown(ShutdownRequest::graceful().build()?).await?;
+///         Ok(())
+///     })
+/// }
+/// ```
 pub struct RunningServer {
     inner: ripht_host::RunningServer,
 }
@@ -1150,13 +1207,16 @@ impl RunningServer {
         Self { inner }
     }
 
-    /// Returns the address selected by the bound listener.
+    /// Returns the actual local address bound by the listener (especially
+    /// useful when binding port `0` in tests).
     #[must_use]
     pub fn local_address(&self) -> SocketAddr {
         self.inner.local_address()
     }
 
-    /// Returns observation and lifecycle authority without request payloads.
+    /// Returns a cloneable [`ServerControl`] handle for inspecting snapshots,
+    /// subscribing to live request/worker facts, updating trace patterns,
+    /// rolling workers, and requesting shutdown.
     #[must_use]
     pub fn control(&self) -> ServerControl {
         ServerControl {
@@ -1164,26 +1224,30 @@ impl RunningServer {
         }
     }
 
-    /// Returns the hub that publishes to this server's held streams.
+    /// Returns the [`StreamHub`](crate::StreamHub) used to publish SSE messages
+    /// to held streams from Rust.
     ///
-    /// Clones share the hub and may publish from any task. Until the server
-    /// holds streams (`held_streams` on the builder that started it), every
-    /// publish returns `0`.
+    /// Clones share the same hub and may publish from any task. If held streams
+    /// were not enabled via [`AppServer::held_streams`] (or
+    /// [`ServeBuilder::held_streams`]), publishing reaches no listeners and
+    /// returns `Ok(0)`.
     #[must_use]
     pub fn streams(&self) -> crate::StreamHub {
         self.inner.streams()
     }
 
-    /// Takes the subscriber that observed worker startup facts.
+    /// Takes the fact subscriber created before workers booted so you can
+    /// inspect startup events. Returns `None` if already taken.
     pub fn take_startup_facts(&mut self) -> Option<crate::host::FactSubscriber> {
         self.inner.take_startup_facts()
     }
 
-    /// Stops acceptance and waits for listener and worker cleanup.
+    /// Stops accepting new connections, drains or stops workers according to
+    /// `request`, and waits until every worker process has been reaped.
     ///
     /// # Errors
     ///
-    /// Returns the same stable failure family used by startup.
+    /// Returns a [`ServeError`] if shutdown or worker cleanup fails.
     pub async fn shutdown(
         self,
         request: crate::ShutdownRequest,
@@ -1191,45 +1255,60 @@ impl RunningServer {
         self.inner.shutdown(request).await.map_err(ServeError::host)
     }
 
-    /// Waits for shutdown requested through any control handle.
+    /// Waits until shutdown is requested through a [`ServerControl`] handle and
+    /// all workers have exited cleanly.
     ///
     /// # Errors
     ///
-    /// Returns the same stable failure family used by startup.
+    /// Returns a [`ServeError`] if waiting or worker cleanup fails.
     pub async fn wait(self) -> Result<crate::ShutdownOutcome, ServeError> {
         self.inner.wait().await.map_err(ServeError::host)
     }
 }
 
-/// Cloneable stable observation and shutdown authority.
+/// Cloneable control handle for a running Ripht HTTP server.
+///
+/// Obtained from [`RunningServer::control`]. Safe to clone and share across
+/// background Tokio tasks for live observability, rolling worker reloads,
+/// dynamic PHP trace filtering, and remote shutdown.
 #[derive(Clone)]
 pub struct ServerControl {
     inner: ripht_host::ServerControl,
 }
 
 impl ServerControl {
-    /// Subscribes to facts published after this call.
+    /// Subscribes to live server facts ([`HostFact`](crate::host::HostFact)):
+    /// request completions, PHP call traces, worker lifecycle changes, and
+    /// shutdown steps published after this call.
+    ///
+    /// The subscriber channel has bounded capacity; a slow consumer receives
+    /// [`FactReceiveError::Lagged`](crate::host::FactReceiveError::Lagged)
+    /// reporting how many events it missed and can keep reading.
     #[must_use]
     pub fn subscribe_facts(&self) -> crate::host::FactSubscriber {
         self.inner.subscribe_facts()
     }
 
-    /// Returns the latest complete immutable snapshot.
+    /// Returns a point-in-time snapshot of worker states, queue depth, held
+    /// stream counts, and `trace_demoted` counts.
     ///
     /// # Errors
     ///
-    /// Returns a typed reason when no complete snapshot is available.
+    /// Returns [`HostSnapshotUnavailable`](crate::host::HostSnapshotUnavailable)
+    /// if no complete snapshot is ready yet.
     pub fn snapshot(
         &self,
     ) -> Result<Arc<crate::host::HostSnapshot>, crate::host::HostSnapshotUnavailable> {
         self.inner.snapshot()
     }
 
-    /// Reports whether the latest snapshot is newer than `cursor`.
+    /// Checks whether a snapshot newer than `cursor` has been published,
+    /// avoiding redundant work when polling status endpoints.
     ///
     /// # Errors
     ///
-    /// Returns a typed unavailable, stale, or foreign-cursor reason.
+    /// Returns [`HostSnapshotUnavailable`](crate::host::HostSnapshotUnavailable)
+    /// if the snapshot is unavailable or `cursor` is stale or from another server.
     pub fn snapshot_after(
         &self,
         cursor: &crate::host::HostSnapshotCursor,
@@ -1237,19 +1316,40 @@ impl ServerControl {
         self.inner.snapshot_after(cursor)
     }
 
-    /// Replaces every PHP worker with a new generation while the listener
-    /// keeps accepting, and returns once every worker is replaced.
+    /// Replaces every PHP worker with a fresh process without dropping
+    /// connections or stopping the HTTP listener.
     ///
-    /// A busy worker finishes its request first. Forked workers fork from a
-    /// new template process, which starts PHP again and reads `PHPRC`, the
-    /// php.ini scan directory and preload afresh with an empty OPcache. INI
-    /// entries from `App::php_ini` and `[php.ini]` stay as the server started
-    /// with them, and so does the worker executable.
+    /// ```rust,no_run
+    /// use std::num::NonZeroU32;
+    ///
+    /// use ripht::{RollError, RollRequest, RunningServer};
+    ///
+    /// async fn deploy(server: &RunningServer) -> Result<(), RollError> {
+    ///     let two = NonZeroU32::new(2).expect("two is not zero");
+    ///     let outcome = server
+    ///         .control()
+    ///         .roll_workers(RollRequest::default().max_unavailable(two))
+    ///         .await?;
+    ///     println!("replaced {} workers in {:?}", outcome.replaced(), outcome.elapsed());
+    ///     Ok(())
+    /// }
+    /// ```
+    ///
+    /// Busy workers finish their active request before exiting. Under
+    /// [`ProcessModel::Fork`](crate::ProcessModel::Fork), a fresh template
+    /// process boots PHP first; if that fails, no existing worker is stopped.
+    ///
+    /// A roll picks up fresh `PHPRC` / `php.ini` files, a fresh OPcache
+    /// (including preloading on macOS/Linux), and a fresh realpath cache (for
+    /// swapped deploy symlinks). It does **not** reload `App::php_ini`,
+    /// `[php.ini]` from `ripht.toml`, or a newly compiled Rust executable—those
+    /// require restarting the server.
     ///
     /// # Errors
     ///
-    /// Returns [`crate::RollError`] when the server is shutting down or a
-    /// replacement fails to start; the remaining workers keep serving.
+    /// Returns [`RollError`](crate::RollError) if the server is already
+    /// shutting down or replacement workers fail to start (existing workers
+    /// continue serving).
     pub async fn roll_workers(
         &self,
         request: crate::RollRequest,
@@ -1257,11 +1357,16 @@ impl ServerControl {
         self.inner.roll_workers(request).await
     }
 
-    /// Applies a trace selection to every worker's next request.
+    /// Updates the PHP function-trace include/exclude patterns for future
+    /// requests without restarting workers.
+    ///
+    /// Only affects workers that started with the function-trace observer
+    /// enabled (see [`App::trace`](crate::App::trace) and
+    /// [`AppServer::traced_workers`]).
     ///
     /// # Errors
     ///
-    /// Returns the stable serve error when delivery or validation fails.
+    /// Returns a [`ServeError`] if pattern validation or delivery to workers fails.
     pub async fn set_trace_selection(&self, selection: TraceSelection) -> Result<u64, ServeError> {
         self.inner
             .set_trace_selection(selection)
@@ -1269,11 +1374,12 @@ impl ServerControl {
             .map_err(ServeError::host_runtime)
     }
 
-    /// Stops acceptance and begins or tightens shutdown.
+    /// Stops accepting new connections and starts (or tightens) shutdown
+    /// without waiting for workers to exit.
     ///
     /// # Errors
     ///
-    /// Returns the stable serve error when the supervisor refuses the request.
+    /// Returns a [`ServeError`] if the host supervisor cannot accept the request.
     pub async fn request_shutdown(
         &self,
         request: crate::ShutdownRequest,
@@ -1284,11 +1390,12 @@ impl ServerControl {
             .map_err(ServeError::host_runtime)
     }
 
-    /// Waits until all exact child processes are reaped.
+    /// Waits until every worker process spawned by this server has exited and
+    /// been reaped.
     ///
     /// # Errors
     ///
-    /// Returns the stable serve error when cleanup fails.
+    /// Returns a [`ServeError`] if cleanup fails.
     pub async fn wait_stopped(&self) -> Result<crate::ShutdownOutcome, ServeError> {
         self.inner
             .wait_stopped()
@@ -1296,11 +1403,12 @@ impl ServerControl {
             .map_err(ServeError::host_runtime)
     }
 
-    /// Stops acceptance, requests shutdown, and waits for exact worker cleanup.
+    /// Stops accepting new connections, initiates shutdown according to
+    /// `request`, and waits until every worker has exited cleanly.
     ///
     /// # Errors
     ///
-    /// Returns the stable serve error when shutdown or cleanup fails.
+    /// Returns a [`ServeError`] if shutdown or cleanup fails.
     pub async fn shutdown(
         &self,
         request: crate::ShutdownRequest,
@@ -1524,7 +1632,11 @@ fn worker_count(policy: WorkerCount) -> Result<usize, ServeError> {
     }
 }
 
-/// Failure to validate the application wrapper or start the delegated host.
+/// Error returned when configuring, starting, running, or shutting down a PHP
+/// HTTP server.
+///
+/// Match on [`ServeError::kind`] to handle specific failure categories without
+/// parsing error messages.
 #[derive(Debug)]
 pub struct ServeError {
     kind: ServeErrorKind,
@@ -1676,66 +1788,71 @@ impl ServeError {
         Self::with_source(ServeErrorKind::Host, error.to_string(), error)
     }
 
-    /// Returns the stable failure category.
+    /// Returns the failure category for programmatic matching.
     #[must_use]
     pub fn kind(&self) -> ServeErrorKind {
         self.kind
     }
 }
 
-/// Stable category for an application-serving failure.
+/// Failure categories for [`ServeError`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum ServeErrorKind {
-    /// The builder has no listener address.
+    /// No listen address or TCP listener was configured on [`ServeBuilder`].
     MissingBindAddress,
-    /// The listener address is not a numeric IP address and port.
+    /// The listen address string could not be parsed as a numeric `ip:port` [`SocketAddr`].
     Address,
-    /// A worker failed before announcing readiness.
+    /// A worker exited, timed out, wrote to stdout, or failed startup before
+    /// completing its handshake.
     WorkerNotReady,
-    /// Startup was cancelled and the workers were reaped.
+    /// Server startup was cancelled and spawned workers were reaped.
     StartupInterrupted,
-    /// Worker mode was entered without dispatching the worker.
+    /// A worker process reached server startup without calling worker dispatch first.
     WorkerDispatch,
-    /// One or more requests could not finish during shutdown.
+    /// One or more in-flight PHP requests did not finish before shutdown forced exit.
     RequestsAbandoned,
-    /// Blocking server startup was called inside Tokio.
+    /// [`AppServer::run`] was called from inside an active Tokio runtime (use
+    /// [`AppServer::start`] instead).
     NestedRuntime,
-    /// Worker pool settings are invalid.
+    /// Worker pool settings (such as zero workers, invalid `traced_workers`, or
+    /// `trace_sample` without trace patterns) are invalid.
     Pool,
-    /// The application plan has no required serving input.
+    /// The application plan is missing a required serving input (such as a web entrypoint).
     Application,
-    /// The selected runtime bundle does not match the application plan.
+    /// The runtime bundle's PHP version or fingerprint does not match the
+    /// application plan.
     RuntimeIdentityMismatch,
-    /// The runtime bundle records a PHP release other than the one this binary
-    /// links, compared as the whole `PHP_VERSION` string. `start` refuses the
-    /// bundle before any worker starts, and the standard worker refuses it
-    /// before announcing readiness; the message names both releases.
+    /// The runtime bundle's `PHP_VERSION` differs from the PHP version linked
+    /// into this binary.
     PhpVersionMismatch,
-    /// The runtime generation path cannot cross the worker protocol.
+    /// The runtime bundle directory path is not valid UTF-8 and cannot be sent
+    /// to workers.
     RuntimePathNotUtf8,
-    /// The application resolver could not be built.
+    /// The static-file and PHP entrypoint resolver could not be constructed
+    /// (for example, missing document root or router script).
     Resolver,
-    /// The validated runtime bundle could not produce a worker command.
+    /// The standalone [`PhpBuild`] bundle could not construct a worker command.
     PhpBuild,
-    /// Available parallelism could not be read for an automatic pool.
+    /// The OS did not report CPU parallelism for an automatic worker count.
     AvailableParallelism,
-    /// A host operation failed and its worker cleanup also failed.
+    /// A server operation failed and cleaning up its worker processes also failed.
     WorkerCleanup,
-    /// The generic host startup or lifecycle transaction failed.
+    /// An HTTP host or worker pool lifecycle error (including extension
+    /// fingerprint mismatches during worker handshake).
     Host,
-    /// The application's extensions were refused: the `App::extensions`
-    /// builder returned an error, registered routes overlap each other or the
-    /// host status path, axum cannot nest a mounted router, or the app's
-    /// extensions were given a bundled worker source.
+    /// Extension setup failed: the `App::extensions` builder returned an error,
+    /// mounted route prefixes overlap each other or the status path, Axum
+    /// rejected a nested router, or extensions were paired with a bundled
+    /// worker source.
     Extensions,
-    /// A path given to `AppServer::reload_on_change` could not be watched.
+    /// A path passed to `AppServer::reload_on_change` could not be watched.
     Watch,
 }
 
 impl ServeErrorKind {
-    /// Returns whether the runtime bundle could not produce a worker command;
-    /// every other kind fails validating the application or starting the host.
+    /// Returns `true` when the failure happened while preparing the worker
+    /// command from a runtime bundle (`PhpBuild` or `RuntimePathNotUtf8`).
     #[must_use]
     pub fn is_worker_command_failure(self) -> bool {
         match self {
@@ -1773,7 +1890,7 @@ impl Error for ServeError {
     }
 }
 
-/// Failure to configure or run the standard application worker.
+/// Error returned when configuring or running a PHP worker process.
 #[derive(Debug)]
 pub struct ApplicationWorkerError {
     kind: ApplicationWorkerErrorKind,
@@ -1822,23 +1939,24 @@ impl ApplicationWorkerError {
         }
     }
 
-    /// Returns the stable worker failure category.
+    /// Returns the failure category for programmatic matching.
     #[must_use]
     pub fn kind(&self) -> ApplicationWorkerErrorKind {
         self.kind
     }
 }
 
-/// Stable category for a standard application-worker failure.
+/// Failure categories for [`ApplicationWorkerError`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum ApplicationWorkerErrorKind {
-    /// The embedded PHP engine could not be configured.
+    /// Configuring the embedded PHP engine or extension set failed before startup.
     Configure,
-    /// The worker handshake, bootstrap, request loop, or response failed.
+    /// The worker handshake, bootstrap, request loop, or response write failed.
     Worker,
-    /// The worker markers could not leave the process environment: another
-    /// thread was running, so the worker was not started before any thread.
+    /// Another thread was already running when worker startup tried to remove
+    /// Ripht's worker environment markers. Call worker dispatch at the top of
+    /// `main` before spawning any threads or starting Tokio.
     Environment,
 }
 
@@ -1872,8 +1990,7 @@ enum ApplicationWorkerBootstrapError {
     WorkerEnvironment(crate::process_env::OtherThreads),
     RuntimeIdentity(ripht_php_worker::WorkerRuntimeIdentityError),
     Configure(ripht_php_sapi::SapiError),
-    #[cfg(feature = "native-functions")]
-    TypedRegistration(crate::PhpFunctionError),
+    App(crate::Error),
     EngineStartup(ripht_php_sapi::SapiError),
     EngineConfig(crate::command::CommandConfigError),
     PhpIni(crate::app::AppRequestError),
@@ -1898,8 +2015,7 @@ impl fmt::Display for ApplicationWorkerBootstrapError {
                 write!(formatter, "validating runtime identity: {error}")
             }
             Self::Configure(error) => write!(formatter, "configuring the PHP engine: {error}"),
-            #[cfg(feature = "native-functions")]
-            Self::TypedRegistration(error) => error.fmt(formatter),
+            Self::App(error) => error.fmt(formatter),
             Self::EngineStartup(error) => write!(formatter, "starting the PHP engine: {error}"),
             Self::EngineConfig(error) => write!(formatter, "configuring the PHP engine: {error}"),
             Self::PhpIni(error) => error.fmt(formatter),
@@ -1924,8 +2040,7 @@ impl Error for ApplicationWorkerBootstrapError {
             Self::WorkerEnvironment(error) => Some(error),
             Self::RuntimeIdentity(error) => Some(error),
             Self::Configure(error) => Some(error),
-            #[cfg(feature = "native-functions")]
-            Self::TypedRegistration(error) => Some(error),
+            Self::App(error) => Some(error),
             Self::EngineStartup(error) => Some(error),
             Self::EngineConfig(error) => Some(error),
             Self::PhpIni(error) => Some(error),

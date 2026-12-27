@@ -1,9 +1,128 @@
 #![warn(missing_docs)]
 
-//! Typed PHP source parsing, indexing, and queries without a PHP runtime.
+//! Parse PHP source code and index entire PHP projects from Rust without PHP installed.
 //!
-//! Parsing is portable. Descriptor-relative project indexing is available on macOS and Linux,
-//! where every traversed component can be opened without following symbolic links.
+//! `ripht-php-ast` uses [Mago](https://github.com/carthage-software/mago)'s PHP parser to inspect
+//! PHP files, code snippets, and full project directories with zero PHP binary or runtime
+//! dependencies. Use it to build linters, architecture checks in CI, code maps, documentation
+//! generators, or editor tools.
+//!
+//! # Quick start: parse a PHP snippet
+//!
+//! Create a [`SourceEngine`] and call [`SourceEngine::parse`] to inspect declarations, types,
+//! references, tokens, and parse errors in one pass:
+//!
+//! ```rust
+//! use ripht_php_ast::{DeclarationKind, SourceEngine};
+//!
+//! let engine = SourceEngine::builder().build()?;
+//! let parsed = engine.parse(
+//!     br#"<?php
+//! namespace App;
+//!
+//! final class Greeter {
+//!     public function greet(string $name): string {
+//!         return sprintf('Hello, %s', $name);
+//!     }
+//! }
+//! "#,
+//!     Some("src/Greeter.php"),
+//! );
+//!
+//! assert!(!parsed.has_errors);
+//! assert!(parsed.declarations.iter().any(|d| {
+//!     d.kind == DeclarationKind::Method.as_str() && d.fqn == "App\\Greeter::greet"
+//! }));
+//! assert!(parsed.references.iter().any(|r| {
+//!     r.kind == "function" && r.name == "sprintf"
+//! }));
+//! # Ok::<(), ripht_php_ast::SourceError>(())
+//! ```
+//!
+//! # What the parser and index extract
+//!
+//! Every parse ([`ParsePayload`]) and project snapshot (`ProjectIndex`, on macOS and Linux)
+//! collects the same structured records:
+//!
+//! - **Declarations** ([`DeclarationRecord`], [`DeclarationKind`], [`DeclarationQuery`]): classes,
+//!   interfaces, traits, enums, functions, constants, class constants, methods, and properties,
+//!   each with its namespace, fully qualified name, and line/column span.
+//! - **Types** ([`TypeRecord`], [`TypeQuery`]): `abstract`, `final`, and `readonly` modifiers,
+//!   parent classes/interfaces (`extends`), implemented interfaces (`implements`), used traits,
+//!   PHP attributes, and declared member names.
+//! - **References** ([`ReferenceRecord`], [`ReferenceQuery`]): every variable, function call,
+//!   method call, static method call, constant access, property access, and class constant access,
+//!   along with its receiver text (such as `$this` or `Order`) and enclosing declaration.
+//! - **Syntax nodes & tokens** ([`CodeNodeRecord`], [`NodeQuery`], [`TokenRecord`], [`TokenQuery`]):
+//!   structural AST nodes and raw lexer tokens with exact byte offsets and line/column spans.
+//! - **Attributes & conventions** ([`SourceFactRecord`], [`SourceFactPolicy`], [`SourceFactQuery`]):
+//!   PHP attributes on declarations and parameters, plus optional caller-configured patterns such
+//!   as injection attributes, validation attributes, and entrypoint method signatures.
+//! - **Parse errors** ([`ParseErrorRecord`]): lexer and parser errors per file. This crate does
+//!   not run type checking or lint rules of its own.
+//!
+//! # What is resolved vs. syntactic-only
+//!
+//! - **Resolved from source**: Declaration `fqn` values include their enclosing namespace and
+//!   declaring type. Type relationships on [`TypeRecord`] (`extends`, `implements`, `traits`, and
+//!   `attributes`) resolve short names against the file's `namespace` and `use` imports. When
+//!   querying a project index, [`TypeQuery::implements`] walks `implements` and `extends` chains
+//!   transitively across all indexed types.
+//! - **Syntactic only**: [`ReferenceRecord`] entries record what was written in source — for
+//!   example, that `greet` is called on line 22 inside `App\Controller::index`, or that
+//!   `$repo->findByEmail()` is called with receiver `$repo`. References do not resolve cross-file
+//!   call targets, infer variable types, or trace runtime indirection.
+//!
+//! # Indexing a whole PHP project
+//!
+//! On macOS and Linux, [`SourceEngine`] indexes every PHP file under a project root in parallel,
+//! caches immutable `ProjectIndex` snapshots, and skips `vendor/` by default so you can inspect a
+//! repository before running `composer install`. Calling `index` again while files are unchanged
+//! reuses the cached snapshot without reparsing.
+//!
+//! ```rust
+//! # #[cfg(any(target_os = "linux", target_os = "macos"))]
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! # let dir = tempfile::tempdir()?;
+//! # std::fs::create_dir_all(dir.path().join("src"))?;
+//! # std::fs::write(
+//! #     dir.path().join("src/Greeter.php"),
+//! #     "<?php\nnamespace App;\nfunction greet(string $name): string { return $name; }\n",
+//! # )?;
+//! # let project_root = dir.path();
+//! use ripht_php_ast::{DeclarationKind, ProjectSourcePolicy, SourceEngine};
+//!
+//! let engine = SourceEngine::builder()
+//!     .project_policy(ProjectSourcePolicy::common())
+//!     .build()?;
+//!
+//! let index = engine.index(project_root, false, None)?;
+//! let functions = index.declarations(DeclarationKind::Function);
+//!
+//! assert_eq!(functions.len(), 1);
+//! assert_eq!(functions[0].fqn, "App\\greet");
+//! assert_eq!(functions[0].file.as_deref(), Some("src/Greeter.php"));
+//! # Ok(())
+//! # }
+//! # #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+//! # fn main() {}
+//! ```
+//!
+//! # Platform support
+//!
+//! - **macOS, Linux, and Windows**: Single-file and in-memory parsing ([`SourceEngine::parse`],
+//!   [`SourceEngine::parse_file`]), inline expression detection ([`final_expression_range`]), and
+//!   all record/query types.
+//! - **macOS and Linux**: Whole-project indexing (`SourceEngine::index`, `ProjectIndex`,
+//!   `project_php_files`, `project_watch_directories`), where every directory component is opened
+//!   relative to an open directory descriptor without following symbolic links.
+//!
+//! # JSON adapter and REPL helper
+//!
+//! - Use [`JsonSourceAdapter`] or [`dispatch_query_json`] to accept tagged [`SourceRequest`] JSON
+//!   objects and return serialized query payloads.
+//! - Use [`final_expression_range`] to locate a trailing PHP expression in a snippet (for example,
+//!   when wrapping REPL input to `return` its last value).
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};

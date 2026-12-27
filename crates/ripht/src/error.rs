@@ -4,23 +4,29 @@ use ripht_php_sapi::{ExecutionError as SapiExecutionError, SapiError, TraceError
 #[cfg(feature = "run")]
 use crate::command::CommandExecutionError;
 
-/// A discovery, configuration, execution, or serving failure.
+/// Unified error type returned by top-level [`ripht`](crate) operations.
+///
+/// Wraps failures from Composer discovery, `ripht.toml` configuration,
+/// environment-variable loading, in-process PHP execution, native function/class
+/// registration, source indexing, and HTTP serving. Call [`Error::code`] for a
+/// stable dotted identifier suitable for logs or structured error payloads.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
-    /// Composer project discovery failed.
+    /// Composer project discovery failed (missing or unreadable `composer.json`).
     #[cfg(feature = "app")]
     #[error("{0}")]
     Discovery(#[from] ripht_app::DiscoveryError),
-    /// Application configuration could not be loaded.
+    /// Loading `ripht.toml` or `RIPHT_*` configuration overrides failed.
     #[cfg(feature = "app")]
     #[error("{0}")]
     Config(#[from] ripht_app::ConfigError),
-    /// An application plan could not be built.
+    /// Building an `ApplicationPlan` failed (for example, `App::php_ini` used
+    /// without `App::load_config`).
     #[cfg(feature = "app")]
     #[error("{0}")]
     Plan(#[from] ripht_app::PlanError),
-    /// An application request could not be prepared.
+    /// Preparing an in-process `App` web request or console command failed.
     #[cfg(all(feature = "app", feature = "run"))]
     #[error("{0}")]
     Request(#[from] crate::app::AppRequestError),
@@ -28,64 +34,75 @@ pub enum Error {
     #[cfg(all(feature = "app", feature = "run", feature = "runtime-bundle"))]
     #[error("{0}")]
     Embedded(#[from] crate::app::EmbeddedAppError),
-    /// An embedded PHP worker could not start or execute its requests.
+    /// A linked PHP worker process could not start or complete its worker loop.
     #[cfg(feature = "serve")]
     #[error("{0}")]
     Worker(#[from] crate::ApplicationWorkerError),
-    /// The PHP server could not start or finish shutdown.
+    /// Starting, running, or shutting down an HTTP server failed.
     #[cfg(feature = "serve")]
     #[error("{0}")]
     Serve(#[from] crate::ServeError),
-    /// Building the application's environment variables failed.
+    /// Building an `EnvVars` bundle (or reading a `.env` file) failed.
     #[cfg(feature = "env")]
     #[error("{0}")]
     EnvVars(#[from] ripht_app::EnvVarsBuildError),
-    /// An application environment variable could not be read as UTF-8.
+    /// An environment variable value could not be decoded as UTF-8.
     #[cfg(feature = "env")]
     #[error("{0}")]
     EnvVarValue(#[from] ripht_app::VarError),
-    /// An application native function could not be registered.
+    /// Building or registering a `PhpFunction`, `PhpClass`, or `PhpNamespace` failed.
     #[cfg(all(feature = "app", feature = "native-functions"))]
     #[error("{0}")]
     Native(#[from] crate::PhpFunctionError),
-    /// PHP source could not be indexed.
+    /// The application's transforms cannot apply to PHP in this process.
+    #[cfg(feature = "transform")]
+    #[error("{0}")]
+    Transform(#[from] crate::TransformError),
+    /// Parsing or indexing PHP source files failed.
     #[cfg(feature = "ast")]
     #[error("{0}")]
     Source(#[from] ripht_php_ast::SourceError),
-    /// Another caller currently occupies the non-ZTS PHP engine.
+    /// Another thread is already executing PHP in this process.
+    ///
+    /// Ripht links non-thread-safe PHP, so one process runs one PHP request at
+    /// a time. Run in-process Rust tests with `-- --test-threads=1`, or serve
+    /// concurrent traffic across worker processes with `App::serve`.
     #[cfg(feature = "run")]
     #[error("another caller is inside the PHP engine")]
     ConcurrentEntry,
-    /// A request's startup failed earlier in this process, so the engine runs
-    /// no further request; replace the process.
+    /// The process's PHP engine was retired after an earlier request failed
+    /// during startup and cannot run further requests; start a fresh process.
     #[cfg(feature = "run")]
     #[error("the PHP engine is retired: a request's startup failed in this process")]
     Retired,
-    /// An engine call was made from inside an engine call on the same thread,
-    /// such as a hook or a native.
+    /// A PHP engine API was called recursively from inside an active PHP
+    /// execution on the same thread (for example, inside a hook or native callback).
     #[cfg(feature = "run")]
     #[error("a PHP engine call was made from inside an engine call on this thread")]
     Reentrant,
-    /// PHP execution failed before an ordinary exit status was produced.
+    /// Running PHP failed before a normal HTTP status or CLI exit code was produced.
     #[cfg(feature = "run")]
     #[error("{0}")]
     Execution(#[source] SapiExecutionError),
-    /// PHP engine configuration or initialization failed.
+    /// Configuring or starting the embedded PHP SAPI engine failed.
     #[cfg(feature = "run")]
     #[error("{0}")]
     Initialization(#[source] SapiError),
-    /// PHP command preparation, execution, or output failed.
+    /// Preparing, running, or writing output for a parsed `Command` failed.
     #[cfg(feature = "run")]
     #[error("{0}")]
     Command(#[source] CommandExecutionError),
-    /// A trace selection was refused, or PHP started without function tracing.
+    /// A function-trace pattern was invalid, or PHP was already started without
+    /// tracing enabled.
     #[cfg(feature = "run")]
     #[error("{0}")]
     Trace(#[source] TraceError),
 }
 
 impl Error {
-    /// Return a stable reason code for the failure category.
+    /// Returns a stable, dotted machine-readable reason code for this error
+    /// category (for example, `"discovery.failed"`, `"request.invalid"`, or
+    /// `"execution.concurrent_entry"`).
     pub const fn code(&self) -> &'static str {
         match self {
             #[cfg(feature = "app")]
@@ -116,6 +133,8 @@ impl Error {
             _ => match *self {},
             #[cfg(all(feature = "app", feature = "native-functions"))]
             Self::Native(_) => "native.registration_failed",
+            #[cfg(feature = "transform")]
+            Self::Transform(_) => "transform.failed",
             #[cfg(feature = "ast")]
             Self::Source(_) => "source.index_failed",
             #[cfg(feature = "run")]

@@ -1,4 +1,5 @@
-//! The manifest that starts every application bundle.
+//! Manifest (`ripht-bundle.json`) stored as the first entry of every
+//! [`ApplicationBundle`](super::ApplicationBundle).
 
 use std::collections::BTreeSet;
 
@@ -10,25 +11,24 @@ use super::error::ApplicationBundleError;
 #[cfg(unix)]
 use super::id::is_lowercase_sha256;
 
-/// Schema tag written into every application bundle manifest.
+/// Schema version tag written into every `ripht-bundle.json` manifest.
 pub const APPLICATION_BUNDLE_SCHEMA: &str = "ripht.application-bundle.v1";
 
-/// Archive path of the manifest, the first member of every bundle.
+/// Archive entry name of the JSON manifest, always the first member of a bundle.
 ///
-/// The path is reserved: an application tree with a file of this name, in any
-/// ASCII case, cannot be bundled.
+/// Reserved: an application directory containing a file with this name (in any
+/// ASCII case) cannot be packed into a bundle.
 pub const APPLICATION_MANIFEST_MEMBER: &str = "ripht-bundle.json";
 
-/// Largest manifest an extractor reads, in bytes.
+/// Maximum manifest size accepted during extraction, in bytes.
 #[cfg(unix)]
 pub(super) const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 
-/// What a bundle says about its application tree.
+/// Metadata describing the PHP application inside an [`ApplicationBundle`](super::ApplicationBundle).
 ///
-/// The manifest is stored as canonical JSON: fields in the order below, two
-/// space indentation, extension names sorted. Its `tree_sha256` is the
-/// canonical tree digest of the application tree alone; the manifest member is
-/// never part of that tree.
+/// Stored as canonical two-space-indented JSON in [`APPLICATION_MANIFEST_MEMBER`].
+/// [`Self::tree_sha256`] hashes only the application files—never the manifest
+/// itself—so the unpacked directory hashes directly to `tree_sha256`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ApplicationManifest {
     tree_sha256: String,

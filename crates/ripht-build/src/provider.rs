@@ -1,4 +1,9 @@
-//! Pinned runtime-provider validation and command planning.
+//! Planning and running pinned `static-php-cli` commands without a shell.
+//!
+//! [`StaticPhpCliProvider`] verifies a `static-php-cli` executable against its
+//! SHA-256 [`ProviderPin`], renders a `craft.yml` from a [`RuntimeRecipe`],
+//! and builds [`ProviderCommandPlan`] invocations for building PHP, replaying
+//! an existing [`RuntimeBuildLock`], or exporting third-party license notices.
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
@@ -25,13 +30,13 @@ use crate::{
 
 const STATIC_PHP_CLI_PROVIDER: &str = "static-php-cli";
 
-/// A provider command bound to validated executable bytes, arguments, and environment entries.
+/// A `static-php-cli` command bound to verified executable bytes, arguments,
+/// and environment variables.
 ///
-/// Arguments remain distinct operating-system strings and execution never invokes a shell. Linux
-/// executes through a procfs path that names Ripht's retained descriptor. The same stable path is
-/// supplied as `argv[0]`, allowing a self-reading provider and its PHP subprocesses to reopen the
-/// exact file for the complete command tree. macOS revalidates the private staged pathname against
-/// the retained descriptor immediately before processkit launches it and fails if either changed.
+/// Commands are spawned directly without a shell. On Linux, the executable runs
+/// through `/proc/<pid>/fd/<n>` pointing to the verified open file descriptor;
+/// on macOS, the private staged path is re-checked against the open descriptor
+/// immediately before launch.
 #[derive(Clone, Debug)]
 pub struct ProviderCommandPlan {
     executable: PathBuf,
@@ -58,33 +63,34 @@ impl PartialEq for ProviderCommandPlan {
 impl Eq for ProviderCommandPlan {}
 
 impl ProviderCommandPlan {
-    /// Returns the identity an executor must revalidate immediately before invocation.
+    /// Returns the pinned `static-php-cli` identity verified before running.
     pub fn provider(&self) -> &ProviderPin {
         &self.provider
     }
 
-    /// Returns the directory in which the provider must run.
+    /// Returns the working directory where the command will run.
     pub fn current_directory(&self) -> &Path {
         &self.current_directory
     }
 
-    /// Returns arguments in their exact invocation order.
+    /// Returns the exact command-line arguments in invocation order.
     pub fn arguments(&self) -> &[OsString] {
         &self.arguments
     }
 
-    /// Returns the deterministic environment overlay in key order.
+    /// Returns the environment variables added for the command, sorted by key.
     pub fn environment(&self) -> &BTreeMap<OsString, OsString> {
         &self.environment
     }
 
-    /// Executes the provider file bound to this plan.
+    /// Runs the verified `static-php-cli` command under the timeouts and output
+    /// limits in `execution`.
     ///
     /// # Errors
     ///
-    /// Returns an error if the open executable no longer matches the provider identity, macOS can
-    /// no longer prove the private path names that open file, Linux cannot expose the retained
-    /// descriptor through procfs, or the bounded process runner fails.
+    /// Returns an error if the executable, working directory, staged `craft.yml`,
+    /// or staged source archive changed, or if launching or supervising the
+    /// process failed.
     pub async fn execute(
         &self,
         execution: &ProviderCommandExecution,
@@ -150,7 +156,8 @@ fn provider_process_command(executable: PathBuf) -> Command {
     command
 }
 
-/// Deadlines, cleanup, output, and cancellation policy for one provider command.
+/// Timeout, shutdown grace, output limit, and cancellation settings for
+/// [`ProviderCommandPlan::execute`].
 #[derive(Clone, Debug)]
 pub struct ProviderCommandExecution {
     timeout: Duration,
@@ -160,7 +167,8 @@ pub struct ProviderCommandExecution {
 }
 
 impl ProviderCommandExecution {
-    /// Creates a bounded provider-command execution policy.
+    /// Creates an execution policy with positive timeout, shutdown grace, and
+    /// captured-output byte limit.
     pub fn new(
         timeout: Duration,
         shutdown_grace: Duration,
@@ -186,60 +194,62 @@ impl ProviderCommandExecution {
         })
     }
 
-    /// Cancels the command tree when `cancellation` fires.
+    /// Attaches a cancellation token that stops the command and its child
+    /// processes when triggered.
     #[must_use]
     pub fn cancel_on(mut self, cancellation: ProviderCommandCancellation) -> Self {
         self.cancellation = Some(cancellation);
         self
     }
 
-    /// Returns the command deadline.
+    /// Returns the maximum wall-clock duration allowed for the command.
     pub fn timeout(&self) -> Duration {
         self.timeout
     }
 
-    /// Returns the TERM-to-KILL grace period.
+    /// Returns how long to wait after `SIGTERM` before forcing `SIGKILL`.
     pub fn shutdown_grace(&self) -> Duration {
         self.shutdown_grace
     }
 
-    /// Returns the maximum retained output size.
+    /// Returns the maximum number of stdout and stderr bytes kept in memory.
     pub fn output_limit_bytes(&self) -> usize {
         self.output_limit_bytes
     }
 }
 
-/// Cancellation authority for one provider command tree.
+/// Token used to cancel a running [`ProviderCommandPlan`] and all of its child
+/// processes.
 #[derive(Clone, Debug, Default)]
 pub struct ProviderCommandCancellation {
     inner: processkit::CancellationToken,
 }
 
 impl ProviderCommandCancellation {
-    /// Requests cancellation of the command and its descendants.
+    /// Signals the command and its child processes to stop.
     pub fn cancel(&self) {
         self.inner.cancel();
     }
 
-    /// Returns whether cancellation has been requested.
+    /// Returns `true` if [`Self::cancel`] has been called.
     pub fn is_cancelled(&self) -> bool {
         self.inner.is_cancelled()
     }
 }
 
-/// Stable outcome of one bounded provider command.
+/// How a [`ProviderCommandPlan::execute`] run ended.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum ProviderCommandOutcome {
-    /// The provider exited with this code.
+    /// The process exited normally with this status code.
     Exited(i32),
-    /// The provider was terminated by a signal.
+    /// The process was terminated by a signal.
     Signaled(Option<i32>),
-    /// The provider exceeded its command deadline.
+    /// The process hit [`ProviderCommandExecution::timeout`].
     TimedOut,
-    /// The provider exceeded an output-inactivity deadline.
+    /// The process produced no output before an inactivity deadline.
     InactivityTimedOut,
-    /// Processkit reported an outcome added after this Ripht version.
+    /// The process runner reported an outcome added after this version of Ripht.
     Unknown,
 }
 
@@ -255,7 +265,8 @@ impl ProviderCommandOutcome {
     }
 }
 
-/// Captured, bounded output from one provider command.
+/// Captured stdout, stderr, and exit outcome from running a
+/// [`ProviderCommandPlan`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProviderCommandOutput {
     stdout: Vec<u8>,
@@ -265,33 +276,34 @@ pub struct ProviderCommandOutput {
 }
 
 impl ProviderCommandOutput {
-    /// Returns raw provider stdout.
+    /// Returns the raw stdout bytes captured from the command.
     pub fn stdout(&self) -> &[u8] {
         &self.stdout
     }
 
-    /// Returns provider stderr.
+    /// Returns the UTF-8 stderr text captured from the command.
     pub fn stderr(&self) -> &str {
         &self.stderr
     }
 
-    /// Returns how the command ended.
+    /// Returns how the command terminated.
     pub fn outcome(&self) -> ProviderCommandOutcome {
         self.outcome
     }
 
-    /// Returns whether the configured buffer discarded output.
+    /// Returns `true` if output exceeded [`ProviderCommandExecution::output_limit_bytes`]
+    /// and was truncated.
     pub fn truncated(&self) -> bool {
         self.truncated
     }
 
-    /// Returns whether the provider exited successfully.
+    /// Returns `true` when the command exited with code `0`.
     pub fn is_success(&self) -> bool {
         self.outcome == ProviderCommandOutcome::Exited(0)
     }
 }
 
-/// Static PHP CLI inputs derived from one provider-independent runtime recipe.
+/// A rendered `craft.yml` and command plan produced from a [`RuntimeRecipe`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StaticPhpCliBuildPlan {
     craft: String,
@@ -301,28 +313,29 @@ pub struct StaticPhpCliBuildPlan {
 }
 
 impl StaticPhpCliBuildPlan {
-    /// Returns the exact `craft.yml` contents staged for execution.
+    /// Returns the generated `craft.yml` file contents.
     pub fn craft(&self) -> &str {
         &self.craft
     }
 
-    /// Returns the path at which the craft manifest must be staged.
+    /// Returns the filesystem path where `craft.yml` was staged.
     pub fn craft_path(&self) -> &Path {
         &self.craft_path
     }
 
-    /// Returns the shell-free Static PHP CLI craft invocation.
+    /// Returns the `static-php-cli craft` command ready for execution.
     pub fn command(&self) -> &ProviderCommandPlan {
         &self.command
     }
 
-    /// Returns validated provider-local URLs for digest-pinned source overrides.
+    /// Returns local `file://` URLs for any SHA-256-verified source override
+    /// archives staged for this plan.
     pub fn source_locations(&self) -> &BTreeMap<String, String> {
         &self.source_locations
     }
 }
 
-/// A Static PHP CLI executable whose file, target, and digest match one provider pin.
+/// A SHA-256-verified `static-php-cli` executable bound to one [`ProviderPin`].
 #[derive(Clone, Debug)]
 pub struct StaticPhpCliProvider {
     executable: Arc<StagedProviderExecutable>,
@@ -701,7 +714,8 @@ impl Drop for StagedCraftManifest {
 }
 
 impl StaticPhpCliProvider {
-    /// Validates and opens one pinned Static PHP CLI executable.
+    /// Opens a `static-php-cli` executable, stages a private copy, and verifies
+    /// its target platform and SHA-256 digest against `pin`.
     pub fn open(
         executable: impl AsRef<Path>,
         pin: ProviderPin,
@@ -728,22 +742,22 @@ impl StaticPhpCliProvider {
         })
     }
 
-    /// Returns the canonical executable path validated by [`Self::open`].
+    /// Returns the private staged path of the verified `static-php-cli` binary.
     pub fn executable(&self) -> &Path {
         &self.executable.path
     }
 
-    /// Returns the immutable provider identity.
+    /// Returns the [`ProviderPin`] this executable was verified against.
     pub fn pin(&self) -> &ProviderPin {
         &self.pin
     }
 
-    /// Revalidates the provider bytes before a plan is handed to an executor.
+    /// Re-hashes the staged executable to verify it still matches [`Self::pin`].
     pub fn validate(&self) -> Result<(), ProviderExecutableError> {
         validate_executable(&self.executable.path, &self.pin).map(|_| ())
     }
 
-    /// Plans installation of one provider build prerequisite.
+    /// Plans a `static-php-cli install-pkg` command for one build prerequisite.
     pub fn install_package_plan(
         &self,
         working_directory: impl Into<PathBuf>,
@@ -763,7 +777,7 @@ impl StaticPhpCliProvider {
         )
     }
 
-    /// Plans provider capability discovery into one caller-owned JSON file.
+    /// Plans a `static-php-cli dev:dump-capabilities` command writing JSON to `output`.
     pub fn capabilities_plan(
         &self,
         working_directory: impl Into<PathBuf>,
@@ -785,7 +799,8 @@ impl StaticPhpCliProvider {
         )
     }
 
-    /// Plans complete license export for the exact artifacts in a build lock.
+    /// Plans a `static-php-cli dump-license` command exporting notices for
+    /// every artifact in `build_lock`.
     pub fn license_plan(
         &self,
         build_lock: &RuntimeBuildLock,
@@ -818,7 +833,8 @@ impl StaticPhpCliProvider {
         )
     }
 
-    /// Builds a deterministic craft manifest and shell-free invocation from a recipe.
+    /// Renders `craft.yml` and builds a `static-php-cli craft` command plan for
+    /// `recipe` (when the recipe has no source overrides).
     pub fn plan(
         &self,
         recipe: &RuntimeRecipe,
@@ -836,7 +852,8 @@ impl StaticPhpCliProvider {
         self.build_plan(recipe, working_directory, craft_path, None, BTreeMap::new())
     }
 
-    /// Builds a plan after copying and validating every digest-pinned source override.
+    /// Stages and SHA-256-verifies each local source override archive in
+    /// `archives`, then builds a `static-php-cli craft` command plan.
     pub fn plan_with_source_archives(
         &self,
         recipe: &RuntimeRecipe,
@@ -856,10 +873,12 @@ impl StaticPhpCliProvider {
         )
     }
 
-    /// Builds an execution plan from every artifact pinned by an existing lock.
+    /// Builds an offline replay plan from local copies of every artifact pinned
+    /// in `build_lock`.
     ///
-    /// The supplied files are copied into private staging, verified against the
-    /// lock, and passed to Static PHP CLI as local provider overrides.
+    /// Each supplied file or directory is copied into private staging, verified
+    /// against `build_lock`'s digests, and passed to `static-php-cli` as local
+    /// overrides.
     pub fn replay_plan(
         &self,
         recipe: &RuntimeRecipe,
@@ -886,7 +905,8 @@ impl StaticPhpCliProvider {
         )
     }
 
-    /// Validates replay output against the exact artifact resolution in a lock.
+    /// Checks that a replay build produced the exact same extension set and
+    /// artifact digests as `expected`.
     pub fn validate_replay(
         &self,
         recipe: &RuntimeRecipe,
@@ -934,7 +954,8 @@ impl StaticPhpCliProvider {
         })
     }
 
-    /// Validates provider output identities and binds them into a build lock.
+    /// Validates `static-php-cli` output against `recipe` and seals it into a
+    /// [`RuntimeBuildLock`] bound to this provider's pin.
     pub fn build_lock(
         &self,
         recipe: &RuntimeRecipe,
@@ -1748,10 +1769,11 @@ fn file_url(path: &Path) -> Result<String, ProviderPlanError> {
     Ok(encoded)
 }
 
-/// Returns the Static PHP CLI execution target for this compiled host.
+/// Returns the host target triple `static-php-cli` executes on for this
+/// compiled binary (for example `aarch64-apple-darwin` or
+/// `x86_64-unknown-linux-gnu`).
 ///
-/// Linux provider execution follows the binary's compiled libc environment;
-/// a reviewed provider's runtime targets musl.
+/// On Linux, execution follows the binary's compiled libc (`gnu` or `musl`).
 pub fn static_php_cli_execution_target() -> Result<RuntimeTargetTriple, ProviderExecutableError> {
     let triple = match (
         std::env::consts::ARCH,
@@ -2447,13 +2469,13 @@ pub enum ProviderPlanError {
     },
 }
 
-/// Renders the Static PHP CLI craft manifest for `recipe` without a provider
-/// executable, for a provider that runs from its source tree.
+/// Renders a `static-php-cli` `craft.yml` manifest for `recipe` when running
+/// `static-php-cli` directly from its source checkout.
 ///
-/// Each digest-pinned source override is copied from `archives` into
-/// `staging`, an existing directory the caller keeps until the run ends,
-/// verified against the recipe's digest, and named in the manifest by its
-/// staged path.
+/// Any source override declared in `recipe` is copied from `archives` into the
+/// existing `staging` directory, verified against its SHA-256 digest, and
+/// referenced by its local `file://` URL in the returned YAML. Keep `staging`
+/// alive until the `static-php-cli` run finishes.
 pub fn render_static_php_cli_craft(
     recipe: &RuntimeRecipe,
     archives: &BTreeMap<String, PathBuf>,

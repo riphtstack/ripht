@@ -1,3 +1,5 @@
+//! Loopback TCP server for a single managed-service generation.
+
 use std::collections::HashMap;
 use std::fmt;
 use std::net::Ipv4Addr;
@@ -21,7 +23,12 @@ use super::protocol::{
 
 const DEFAULT_IO_TIMEOUT: Duration = Duration::from_millis(250);
 
-/// Bounds for one private managed-service endpoint.
+/// Connection, queue, and timeout limits for one [`Endpoint`].
+///
+/// [`Default`] sets `connection_limit = 32`, `observer_limit = 16`,
+/// `queue_capacity = 32`, `client_limit = 256`, and `io_timeout = 250ms`.
+/// `observer_limit` must stay strictly smaller than `connection_limit` so
+/// long-lived [`super::Observer`] waits can never crowd out lifecycle commands.
 #[derive(Clone, Copy, Debug)]
 pub struct EndpointConfig {
     connection_limit: NonZeroUsize,
@@ -44,35 +51,43 @@ impl Default for EndpointConfig {
 }
 
 impl EndpointConfig {
-    /// Sets the maximum concurrent authenticated or authenticating connections.
+    /// Sets the maximum number of simultaneous TCP connections (including
+    /// connections still authenticating and waiting observers).
     #[must_use]
     pub fn connection_limit(mut self, limit: NonZeroUsize) -> Self {
         self.connection_limit = limit;
         self
     }
 
-    /// Sets the maximum concurrent changed-state observers.
+    /// Sets the maximum number of simultaneous [`super::Observer::wait_for_change`]
+    /// connections. Must be strictly less than [`Self::connection_limit`].
     #[must_use]
     pub fn observer_limit(mut self, limit: NonZeroUsize) -> Self {
         self.observer_limit = limit;
         self
     }
 
-    /// Sets the bounded parsed-command queue capacity.
+    /// Sets how many parsed requests can queue for dispatch before new
+    /// requests receive a `Backpressure` error.
     #[must_use]
     pub fn queue_capacity(mut self, capacity: NonZeroUsize) -> Self {
         self.queue_capacity = capacity;
         self
     }
 
-    /// Sets the maximum retained exact child identities per generation.
+    /// Sets the maximum number of distinct attached child process identities
+    /// remembered for deduplication during one generation.
+    ///
+    /// When the table fills, entries for processes that have already exited
+    /// are reclaimed automatically.
     #[must_use]
     pub fn client_limit(mut self, limit: NonZeroUsize) -> Self {
         self.client_limit = limit;
         self
     }
 
-    /// Sets the per-stage connection I/O deadline.
+    /// Sets the timeout for each authentication, request-read, dispatch, and
+    /// response-write step on a connection.
     #[must_use]
     pub fn io_timeout(mut self, timeout: Duration) -> Self {
         self.io_timeout = timeout;
@@ -91,7 +106,13 @@ impl EndpointConfig {
     }
 }
 
-/// One loopback endpoint bound to one managed-service controller.
+/// Running loopback TCP endpoint attached to one
+/// [`ManagedServiceController`].
+///
+/// Accepts authenticated requests from [`super::Client`] and
+/// [`super::Observer`] processes on `127.0.0.1` and forwards lifecycle commands
+/// to the managed-service supervisor. Call [`Endpoint::shutdown`] to stop
+/// accepting connections and drain in-flight tasks cleanly.
 pub struct Endpoint {
     credentials: Credentials,
     activity: watch::Receiver<EndpointActivity>,
@@ -100,41 +121,48 @@ pub struct Endpoint {
     task: Option<JoinHandle<()>>,
 }
 
-/// Changed-only observation that a new generation-scoped client attached.
+/// Notification emitted on [`Endpoint::subscribe_activity`] whenever a new
+/// child process successfully attaches to the endpoint.
 ///
-/// The notification deliberately omits client-supplied identity and role.
-/// Consumers may use it as a wake to refresh independently authorized state,
-/// but it grants no process authority.
+/// Intentionally omits the client's PID and role so observers use it only as a
+/// wake signal to refresh state from an authoritative source.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct EndpointActivity {
     revision: u64,
 }
 
 impl EndpointActivity {
-    /// Returns the monotonic endpoint attachment revision.
+    /// Returns the monotonic attachment counter incremented on each new
+    /// client attachment.
     pub fn revision(self) -> u64 {
         self.revision
     }
 }
 
-/// Changed-only observation that an authenticated command was applied.
+/// Notification emitted on [`Endpoint::subscribe_command_activity`] whenever
+/// an authenticated, non-replayed mutating command (or attach) succeeds.
 ///
-/// Read-only observations and replayed command sequences do not publish this
-/// wake. Consumers may use it to refresh independently authorized metrics or
-/// resource state, but it grants no process authority.
+/// Read-only `observe` calls and duplicate sequence retries do not advance
+/// this counter.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct EndpointCommandActivity {
     revision: u64,
 }
 
 impl EndpointCommandActivity {
-    /// Returns the monotonic applied-command revision.
+    /// Returns the monotonic counter incremented each time an authenticated
+    /// command is applied.
     pub fn revision(self) -> u64 {
         self.revision
     }
 }
 
-/// A bound listener and token reserved before the managed child is launched.
+/// Bound loopback listener and random token created by [`Endpoint::reserve`]
+/// before spawning the managed child process.
+///
+/// Reserve first so you can inject [`Self::credentials`] into the child's
+/// launch environment, spawn the [`crate::managed_service::ManagedService`],
+/// and then call [`Self::start`] with the resulting controller.
 pub struct EndpointReservation {
     listener: TcpListener,
     credentials: Credentials,
@@ -142,16 +170,18 @@ pub struct EndpointReservation {
 }
 
 impl EndpointReservation {
-    /// Returns redacted child launch facts while retaining listener ownership.
+    /// Returns a clone of the [`Credentials`] to pass into the child process's
+    /// environment.
     pub fn credentials(&self) -> Credentials {
         self.credentials.clone()
     }
 
-    /// Starts dispatch after the matching managed-service controller exists.
+    /// Starts serving requests on the reserved listener using `controller`.
     ///
     /// # Errors
     ///
-    /// Refuses a controller from a different service generation.
+    /// Returns [`EndpointError::GenerationMismatch`] if `controller.generation()`
+    /// does not match the generation passed to [`Endpoint::reserve`].
     pub fn start(self, controller: ManagedServiceController) -> Result<Endpoint, EndpointError> {
         if controller.generation() != self.credentials.generation() {
             return Err(EndpointError::GenerationMismatch {
@@ -183,12 +213,19 @@ impl EndpointReservation {
 }
 
 impl Endpoint {
-    /// Reserves endpoint launch facts before a managed child is spawned.
+    /// Binds an ephemeral `127.0.0.1:0` TCP listener and generates a 32-byte
+    /// random authentication token for `generation` before the child is
+    /// spawned.
+    ///
+    /// Pass [`EndpointReservation::credentials`] into the child's
+    /// [`crate::process::ProcessLaunchSpec`], launch the managed service, and
+    /// then call [`EndpointReservation::start`].
     ///
     /// # Errors
     ///
-    /// Returns an invalid-capacity, loopback bind, address, or random-token
-    /// failure.
+    /// Returns [`EndpointError`] if `config` is invalid (for example,
+    /// `observer_limit >= connection_limit`), binding loopback fails, or OS
+    /// randomness is unavailable.
     pub async fn reserve(
         generation: NonZeroU64,
         config: EndpointConfig,
@@ -208,12 +245,16 @@ impl Endpoint {
         })
     }
 
-    /// Binds a token-authenticated endpoint to one service generation.
+    /// Convenience wrapper that reserves a listener and immediately starts
+    /// serving for an already-launched `controller`.
+    ///
+    /// When the child process needs the endpoint credentials in its startup
+    /// environment, use [`Self::reserve`] followed by
+    /// [`EndpointReservation::start`] instead.
     ///
     /// # Errors
     ///
-    /// Returns an invalid-capacity, loopback bind, address, or random-token
-    /// failure before any endpoint task is published.
+    /// Returns the same [`EndpointError`] variants as [`Self::reserve`].
     pub async fn bind(
         controller: ManagedServiceController,
         config: EndpointConfig,
@@ -223,22 +264,24 @@ impl Endpoint {
             .start(controller)
     }
 
-    /// Returns redacted, cloneable child launch facts.
+    /// Returns a clone of this endpoint's [`Credentials`].
     pub fn credentials(&self) -> Credentials {
         self.credentials.clone()
     }
 
-    /// Returns a changed-only subscription for successful new attachments.
+    /// Returns a watch channel updated each time a new child process attaches.
     pub fn subscribe_activity(&self) -> watch::Receiver<EndpointActivity> {
         self.activity.clone()
     }
 
-    /// Returns a changed-only subscription for applied authenticated commands.
+    /// Returns a watch channel updated each time an authenticated command is
+    /// applied.
     pub fn subscribe_command_activity(&self) -> watch::Receiver<EndpointCommandActivity> {
         self.commands.clone()
     }
 
-    /// Stops accepting connections and waits for bounded in-flight work.
+    /// Stops accepting new connections and waits for active connection and
+    /// dispatch tasks to finish.
     pub async fn shutdown(mut self) {
         self.shutdown.send_replace(true);
         if let Some(task) = self.task.take() {
@@ -253,28 +296,30 @@ impl Drop for Endpoint {
     }
 }
 
-/// Why endpoint construction failed.
+/// Error returned when reserving or starting an [`Endpoint`].
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum EndpointError {
-    /// The loopback listener could not bind.
+    /// Failed to bind a TCP listener on `127.0.0.1:0`.
     Bind(std::io::Error),
-    /// The bound loopback address could not be read.
+    /// Failed to query the assigned local socket address after binding.
     Address(std::io::Error),
-    /// A cryptographically random token could not be generated.
+    /// The operating system could not supply 32 random bytes for the token.
     Random(String),
-    /// Observer capacity left no connection slot for lifecycle control.
+    /// [`EndpointConfig::observer_limit`] was greater than or equal to
+    /// [`EndpointConfig::connection_limit`], leaving no slots for commands.
     ObserverLimit {
-        /// Maximum concurrent changed-state observers.
+        /// Configured observer limit.
         observer: NonZeroUsize,
-        /// Maximum concurrent endpoint connections.
+        /// Configured total connection limit.
         connections: NonZeroUsize,
     },
-    /// Reservation and actor generations did not match.
+    /// The controller passed to [`EndpointReservation::start`] belonged to a
+    /// different generation than the reservation.
     GenerationMismatch {
-        /// Generation fixed when the listener and token were reserved.
+        /// Generation number supplied to [`Endpoint::reserve`].
         reserved: NonZeroU64,
-        /// Generation owned by the supplied actor controller.
+        /// Generation number owned by the [`ManagedServiceController`].
         controller: NonZeroU64,
     },
 }

@@ -1,18 +1,17 @@
-//! The socket a duplex endpoint's handler receives, and its std and tokio forms.
+//! Socket type passed to [`DuplexRegistry::endpoint`](crate::extension::duplex::DuplexRegistry::endpoint)
+//! handlers, plus its blocking `std` and async Tokio stream wrappers.
 //!
 //! ```text
-//! DuplexSocket                     the endpoint's end, as the floor minted it
-//! -> into_std()    DuplexStdStream  blocking: UnixStream on Unix, TcpStream on Windows
-//! -> into_tokio()  DuplexStream     non-blocking, registered with the current tokio runtime
-//!    -> into_split()                DuplexReadHalf + DuplexWriteHalf, each Send + 'static
+//! DuplexSocket                     the Rust handler's end of the channel
+//! -> into_std()    DuplexStdStream blocking UnixStream (Unix) or TcpStream (Windows)
+//! -> into_tokio()  DuplexStream    non-blocking Tokio AsyncRead + AsyncWrite stream
+//!    -> into_split()               (DuplexReadHalf, DuplexWriteHalf), both Send + 'static
 //! ```
 //!
-//! One handler signature serves every platform: a handler written against
-//! [`DuplexSocket`] and either conversion compiles unchanged on Unix and Windows.
-//! The Unix socket is one end of an AF_UNIX socketpair; the Windows socket is one
-//! end of a loopback TCP connection whose peer address the floor verified. On
-//! Windows, an end closed with unread data resets the connection, so the peer's
-//! next read fails with a reset instead of reading end-of-file.
+//! Handlers written against [`DuplexSocket`] compile unchanged across Unix
+//! (`AF_UNIX` socketpair) and Windows (peer-verified loopback TCP). On Windows,
+//! closing a socket while unread data remains resets the connection instead of
+//! sending a clean EOF.
 
 use std::io;
 use std::pin::Pin;
@@ -22,11 +21,13 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use super::sys;
 
-/// The blocking std stream a [`DuplexSocket`] converts into.
+/// Blocking standard-library stream returned by [`DuplexSocket::into_std`]
+/// (`UnixStream` on Unix, `TcpStream` on Windows).
 #[cfg(unix)]
 pub type DuplexStdStream = std::os::unix::net::UnixStream;
 
-/// The blocking std stream a [`DuplexSocket`] converts into.
+/// Blocking standard-library stream returned by [`DuplexSocket::into_std`]
+/// (`UnixStream` on Unix, `TcpStream` on Windows).
 #[cfg(windows)]
 pub type DuplexStdStream = std::net::TcpStream;
 
@@ -36,21 +37,25 @@ type TokioStream = tokio::net::UnixStream;
 #[cfg(windows)]
 type TokioStream = tokio::net::TcpStream;
 
-/// The read half of a split [`DuplexStream`].
+/// Owned read half returned by [`DuplexStream::into_split`].
 #[cfg(unix)]
 pub type DuplexReadHalf = tokio::net::unix::OwnedReadHalf;
 
-/// The write half of a split [`DuplexStream`]. Shutting it down half-closes the
-/// socket: the peer reads end-of-file, and the read half keeps receiving.
+/// Owned write half returned by [`DuplexStream::into_split`].
+///
+/// Calling `shutdown()` half-closes the write direction so PHP reads EOF while
+/// this half's companion [`DuplexReadHalf`] can still read incoming bytes.
 #[cfg(unix)]
 pub type DuplexWriteHalf = tokio::net::unix::OwnedWriteHalf;
 
-/// The read half of a split [`DuplexStream`].
+/// Owned read half returned by [`DuplexStream::into_split`].
 #[cfg(windows)]
 pub type DuplexReadHalf = tokio::net::tcp::OwnedReadHalf;
 
-/// The write half of a split [`DuplexStream`]. Shutting it down half-closes the
-/// socket: the peer reads end-of-file, and the read half keeps receiving.
+/// Owned write half returned by [`DuplexStream::into_split`].
+///
+/// Calling `shutdown()` half-closes the write direction so PHP reads EOF while
+/// this half's companion [`DuplexReadHalf`] can still read incoming bytes.
 #[cfg(windows)]
 pub type DuplexWriteHalf = tokio::net::tcp::OwnedWriteHalf;
 
@@ -65,34 +70,36 @@ const _: () = {
     moves_into_a_task::<DuplexSocket>();
 };
 
-/// One end of a connected, full-duplex stream socket, owned outright.
+/// One end of a full-duplex byte channel handed to a registered Rust endpoint
+/// handler when PHP calls `ripht_duplex_open`.
 ///
-/// A duplex endpoint's handler receives the end PHP does not hold. Dropping it
-/// closes the socket, and PHP reads end-of-file. The socket is not inheritable
-/// by a spawned process.
+/// Convert it to a blocking [`DuplexStdStream`] via [`into_std`](Self::into_std)
+/// or an async [`DuplexStream`] via [`into_tokio`](Self::into_tokio). Dropping
+/// the socket closes the channel so PHP reads EOF. The socket is marked
+/// close-on-exec / non-inheritable so child processes do not inherit it.
 #[derive(Debug)]
 pub struct DuplexSocket(pub(super) sys::Owned);
 
 impl DuplexSocket {
-    /// Mints a connected pair of sockets, both in blocking mode, from the same
-    /// backend the floor opens endpoints with.
+    /// Creates a connected pair of blocking [`DuplexSocket`]s using the same
+    /// transport backend as `ripht_duplex_open` (handy for unit-testing
+    /// handlers).
     ///
     /// # Errors
     ///
-    /// Returns the operating system's error when the pair cannot be created.
+    /// Returns the OS error if creating the socket pair fails.
     pub fn pair() -> io::Result<(Self, Self)> {
         let (first, second) = sys::pair("duplex_socket_pair", false).map_err(io::Error::other)?;
 
         Ok((Self(first), Self(second)))
     }
 
-    /// Converts the socket into a std stream in **blocking** mode, whatever mode
-    /// it was in before.
+    /// Converts this socket into a blocking [`DuplexStdStream`].
     ///
     /// # Errors
     ///
-    /// Returns the operating system's error when the mode cannot be set; the
-    /// socket is closed then.
+    /// Returns the OS error if switching to blocking mode fails (closing the
+    /// socket).
     pub fn into_std(self) -> io::Result<DuplexStdStream> {
         let stream = DuplexStdStream::from(self.0);
 
@@ -101,18 +108,18 @@ impl DuplexSocket {
         Ok(stream)
     }
 
-    /// Converts the socket into a tokio stream: it is set non-blocking, then
-    /// registered with the current tokio runtime's I/O driver.
+    /// Converts this socket into a non-blocking [`DuplexStream`] registered
+    /// with the current Tokio runtime.
     ///
     /// # Panics
     ///
-    /// Panics when called outside a tokio runtime context, or inside one built
-    /// without its I/O driver.
+    /// Panics if called outside a Tokio runtime or inside one built without
+    /// `enable_io()`.
     ///
     /// # Errors
     ///
-    /// Returns the operating system's error when the mode cannot be set or the
-    /// registration fails; the socket is closed then.
+    /// Returns the OS error if setting non-blocking mode or registering with
+    /// Tokio fails (closing the socket).
     pub fn into_tokio(self) -> io::Result<DuplexStream> {
         let stream = DuplexStdStream::from(self.0);
 
@@ -122,17 +129,17 @@ impl DuplexSocket {
     }
 }
 
-/// A [`DuplexSocket`] registered with a tokio runtime.
+/// Async Tokio stream (`AsyncRead` + `AsyncWrite`) created by
+/// [`DuplexSocket::into_tokio`].
 ///
-/// Reads and writes delegate to the platform's tokio stream. `poll_shutdown`
-/// half-closes the socket: the peer reads end-of-file, and this side can still
-/// read what the peer sends afterwards.
+/// `AsyncWriteExt::shutdown` half-closes the write side so PHP reads EOF while
+/// reads from PHP continue.
 #[derive(Debug)]
 pub struct DuplexStream(TokioStream);
 
 impl DuplexStream {
-    /// Splits the stream into halves that can move into separate tasks. Dropping
-    /// or shutting down the write half half-closes the socket.
+    /// Splits this stream into independent [`DuplexReadHalf`] and
+    /// [`DuplexWriteHalf`] halves that can move into separate Tokio tasks.
     pub fn into_split(self) -> (DuplexReadHalf, DuplexWriteHalf) {
         self.0.into_split()
     }

@@ -1,3 +1,22 @@
+//! Turns PHP response output into protocol frames on the worker's response pipe.
+//!
+//! Each request creates one [`WorkerResponseSession`], hands its
+//! [`WorkerResponseSink`] to PHP via
+//! [`ripht_php_sapi::Engine::execute_with_sink_and_options`], and calls
+//! [`WorkerResponseSession::complete`] after PHP finishes request shutdown.
+//!
+//! - **Ordinary responses** buffer headers and body bytes up to
+//!   [`DEFAULT_RESPONSE_BUFFER_LIMIT`] (or a custom limit) and emit `Head`,
+//!   chunked `Body`, and `ResponseEnd` frames when PHP finishes.
+//! - **Server-Sent Events (`text/event-stream`)** switch automatically to
+//!   streaming mode: `Head`, `Body`, and `Flush` frames are written to the
+//!   host immediately as PHP outputs them.
+//! - **Development-server routers** that return `false` call
+//!   [`ResponseSink::decline`], dropping any buffered output and emitting
+//!   `RouterDeclined` so the host serves the static file directly.
+//! - **Function traces and completion reports** are sent after PHP cleanup as
+//!   an optional `Trace` frame followed by `RequestDone`.
+
 use std::io::{self, Write};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -17,7 +36,7 @@ use thiserror::Error;
 use crate::CompletedRequest;
 use crate::host_port::{HostFrameWrite, HostFrameWriter, HostRequestWriter};
 
-/// Default maximum body retained for an ordinary buffered response.
+/// Default maximum byte size buffered for an ordinary (non-streaming) response.
 pub use ripht_php_protocol::DEFAULT_RESPONSE_BUFFER_LIMIT;
 
 struct ResponseHead {
@@ -48,7 +67,9 @@ struct Shared<W> {
 
 type ShutdownRelaySource = dyn Fn() -> io::Result<Option<ShutdownRelay>> + Send + Sync;
 
-/// Request-scoped owner that emits the terminal report after PHP cleanup.
+/// Per-request owner of the response pipe that hands out the
+/// [`WorkerResponseSink`] and emits the final `Trace` and `RequestDone` frames
+/// after PHP finishes request shutdown.
 pub struct WorkerResponseSession<W> {
     shared: Arc<Shared<W>>,
     sink_available: bool,
@@ -58,12 +79,13 @@ impl<W> WorkerResponseSession<W>
 where
     W: Write + 'static,
 {
-    /// Creates a response session with the default ordinary-response buffer limit.
+    /// Creates a response session using [`DEFAULT_RESPONSE_BUFFER_LIMIT`].
     pub fn new(writer: W, request_id: u64, identity: WorkerIdentity) -> Self {
         Self::with_buffer_limit(writer, request_id, identity, DEFAULT_RESPONSE_BUFFER_LIMIT)
     }
 
-    /// Creates a response session with an explicit ordinary-response buffer limit.
+    /// Creates a response session that buffers at most `buffer_limit` bytes for
+    /// ordinary (non-streaming) responses.
     pub fn with_buffer_limit(
         writer: W,
         request_id: u64,
@@ -100,15 +122,14 @@ where
         }
     }
 
-    /// Samples process-local shutdown state for each relay-capable response frame.
+    /// Attaches a callback that reads local shutdown state for every `Head`,
+    /// `ResponseEnd`, and `RequestDone` frame.
     ///
-    /// The source is called independently for `Head`, `ResponseEnd`, and
-    /// `RequestDone`, allowing shutdown changes during PHP execution to reach
-    /// the host without sharing process-local monotonic timestamps.
-    ///
-    /// Configure it before [`host_request_writer`](Self::host_request_writer):
-    /// the writer shares the session's state, after which the source can no
-    /// longer be set.
+    /// Sampling per frame lets a shutdown initiated from PHP reach the host
+    /// during or right after the request. Must be called before
+    /// [`take_sink`](Self::take_sink) and
+    /// [`host_request_writer`](Self::host_request_writer); calling it later
+    /// returns [`WorkerResponseError::ShutdownRelaySourceAfterSink`].
     pub fn with_shutdown_relay_source(
         mut self,
         source: impl Fn() -> io::Result<Option<ShutdownRelay>> + Send + Sync + 'static,
@@ -123,9 +144,12 @@ where
         Ok(self)
     }
 
-    /// Takes the sole sink passed to `Engine::execute_with_sink_and_options`.
+    /// Takes the single [`WorkerResponseSink`] to pass to
+    /// [`ripht_php_sapi::Engine::execute_with_sink_and_options`].
     ///
-    /// Available before or after [`host_request_writer`](Self::host_request_writer).
+    /// May be called once per session, either before or after
+    /// [`host_request_writer`](Self::host_request_writer). A second call
+    /// returns [`WorkerResponseError::SinkAlreadyTaken`].
     pub fn take_sink(&mut self) -> Result<WorkerResponseSink<W>, WorkerResponseError> {
         if !self.sink_available {
             return Err(WorkerResponseError::SinkAlreadyTaken);
@@ -137,7 +161,12 @@ where
         })
     }
 
-    /// Emits `RequestDone` from the public SAPI report after PHP cleanup completes.
+    /// Emits any captured `Trace` frame followed by `RequestDone` after PHP
+    /// finishes executing and cleaning up the request.
+    ///
+    /// Requires the matching [`CompletedRequest`] token from
+    /// [`WorkerInput::complete`](crate::WorkerInput::complete) to guarantee the
+    /// input reader has released the request first.
     pub fn complete(
         self,
         mut report: ExecutionReport,
@@ -151,10 +180,11 @@ where
         self.complete_report(completed, trace, || worker_report(report))
     }
 
-    /// Emits `RequestDone` for a response completed before PHP execution began.
+    /// Emits `RequestDone` for a request answered before PHP ran (for example,
+    /// a `400` or `500` mapping error).
     ///
-    /// The caller must finish or abort the canonical response sink and release
-    /// the active input request before supplying its protocol report.
+    /// The caller must finish or abort the [`WorkerResponseSink`] and call
+    /// [`WorkerInput::complete`](crate::WorkerInput::complete) first.
     pub fn complete_without_execution(
         self,
         report: WorkerExecutionReport,
@@ -226,16 +256,15 @@ impl<W> WorkerResponseSession<W>
 where
     W: Write + Send + 'static,
 {
-    /// Returns the handle a request's [`HostPort`](crate::HostPort) writes
-    /// host requests and host calls through.
+    /// Returns a [`HostRequestWriter`] sharing this session's response pipe and
+    /// writer mutex, so [`HostPort`](crate::HostPort) frames are never
+    /// interleaved with PHP response frames.
     ///
-    /// It shares this session's writer and its lock, so a host request falls
-    /// between two response frames and never inside one. Attach it to the
-    /// request with
+    /// Attach it to the request with
     /// [`WorkerExecution::with_host_writer`](crate::WorkerExecution::with_host_writer).
-    ///
-    /// Call it after [`with_shutdown_relay_source`](Self::with_shutdown_relay_source):
-    /// once the session's state is shared, the source can no longer be set.
+    /// Call this after
+    /// [`with_shutdown_relay_source`](Self::with_shutdown_relay_source), since
+    /// sharing the session state prevents modifying the shutdown relay source.
     #[must_use]
     pub fn host_request_writer(&self) -> HostRequestWriter {
         HostRequestWriter::new(Arc::clone(&self.shared) as Arc<dyn HostFrameWriter>)
@@ -291,7 +320,12 @@ where
     }
 }
 
-/// Public SAPI sink that projects one response onto worker protocol frames.
+/// [`ResponseSink`] implementation that turns PHP response headers, body
+/// chunks, flushes, aborts, and router declines into worker protocol frames.
+///
+/// Ordinary responses are buffered up to the session's `buffer_limit` and
+/// flushed in chunked frames on [`ResponseSink::finish`]; `text/event-stream`
+/// responses stream `Head`, `Body`, and `Flush` frames immediately.
 pub struct WorkerResponseSink<W> {
     shared: Arc<Shared<W>>,
 }
@@ -690,15 +724,11 @@ fn worker_report(report: ExecutionReport) -> Result<WorkerExecutionReport, Worke
     })
 }
 
-/// Projects a call tree onto the wire, deduplicating names and bounding size.
+/// Encodes a captured PHP call tree into interned function names and wire
+/// trace nodes, returning `None` when nothing was traced so no `Trace` frame
+/// is emitted.
 ///
-/// Returns `None` when there is nothing to send, so a request that traced
-/// nothing costs no frame at all.
-///
-/// Carries whatever the engine produced. The engine caps the tree as it is
-/// built, so there is nothing left to trim here — a second bound on this side
-/// would be a second policy, and the first time either moved a request would be
-/// complete in-process and truncated on the wire.
+/// Sends every node the engine captured without imposing a second cap here.
 pub(crate) fn worker_trace(
     trace: &ripht_php_sapi::FunctionTrace,
 ) -> Option<(Vec<String>, Vec<WireTraceNode>)> {
@@ -739,8 +769,8 @@ pub(crate) fn worker_trace(
     ))
 }
 
-/// Projects a trace's type profile, naming each function by its index in
-/// `names` and adding the names no recorded node used.
+/// Converts a trace's per-function argument and return type sets into wire
+/// records, interning any function names not already present in `names`.
 fn worker_types(
     trace: &ripht_php_sapi::FunctionTrace,
     names: &mut Vec<String>,
@@ -823,7 +853,7 @@ fn worker_message(message: ExecutionMessage) -> WorkerExecutionMessage {
 
 #[non_exhaustive]
 #[derive(Debug, Error)]
-/// Failure while projecting a public SAPI response onto worker protocol frames.
+/// Failure while encoding or writing PHP response frames to the host.
 pub enum WorkerResponseError {
     /// The response writer failed outside protocol serialization.
     #[error("worker response writer failed: {0}")]

@@ -1,4 +1,20 @@
-//! Generic HTTP listener and worker-pool composition.
+//! Building and running a complete HTTP + PHP server or an embedded worker pool.
+//!
+//! [`ServerBuilder`] wires together:
+//!
+//! - a TCP listener or custom TLS [`Acceptor`](crate::Acceptor) (or no listener
+//!   via [`ServerBuilder::unbound`] + [`ServerBuilder::start_pool`]),
+//! - a PHP worker pool ([`PoolConfig`](crate::PoolConfig) + [`WorkerCommand`]s),
+//! - static/PHP URL resolution ([`ServeResolver`]) and HTTP router settings
+//!   ([`HostRouterConfig`]),
+//! - optional Rust routes mounted beside PHP ([`RouteMount`]), custom axum
+//!   layers ([`ServerBuilder::router_transform`]), shared-state [`HostCalls`],
+//!   function tracing ([`TraceSelection`], [`TraceSample`]), and stalled-write
+//!   timeouts ([`ServerBuilder::write_timeout`]).
+//!
+//! Calling [`ServerBuilder::start`] returns a [`RunningServer`] that exposes
+//! the bound address, [`ServerControl`], [`StreamHub`](crate::StreamHub), and
+//! graceful shutdown.
 
 use std::convert::Infallible;
 use std::error::Error;
@@ -118,7 +134,11 @@ where
     (task, authority)
 }
 
-/// Complete generic configuration for one PHP HTTP server.
+/// Builder for a complete HTTP + PHP server ([`Self::start`]) or a standalone
+/// PHP worker pool for your own axum server ([`Self::start_pool`]).
+///
+/// Validates route mounts, router transforms, and write timeouts *before*
+/// binding any socket or spawning any PHP worker process.
 #[must_use]
 pub struct ServerBuilder<I, F, A> {
     listener: Option<ListenerSource>,
@@ -146,7 +166,9 @@ where
     A::Payload: Serialize + Send + Sync + 'static,
     A::Response: Send + 'static,
 {
-    /// Creates a server from explicit host, worker, routing, and adapter inputs.
+    /// Starts building a server that binds `address` and serves static files
+    /// and PHP through `pool`, `commands`, `resolver`, `adapter_factory`, and
+    /// `router`.
     pub fn new(
         address: SocketAddr,
         pool: crate::PoolConfig,
@@ -159,7 +181,11 @@ where
         Self::unbound(pool, commands, init, resolver, adapter_factory, router).bind(address)
     }
 
-    /// Creates a builder for a PHP pool that the caller's HTTP server drives.
+    /// Starts building an unbound PHP worker pool without a TCP listener.
+    ///
+    /// Finish with [`Self::start_pool`] to embed [`PhpService`](crate::PhpService)
+    /// inside an existing axum or Tower server, or attach a listener with
+    /// [`Self::bind`] / [`Self::listener`] and call [`Self::start`].
     pub fn unbound(
         pool: crate::PoolConfig,
         commands: Vec<WorkerCommand>,
@@ -187,95 +213,103 @@ where
         }
     }
 
-    /// Sets the address the server binds before workers start.
+    /// Sets the TCP address to bind when [`Self::start`] runs.
     pub fn bind(self, address: SocketAddr) -> Self {
         self.listener(address)
     }
 
-    /// Uses the caller's bound socket or TCP address.
+    /// Supplies either a TCP address to bind or a listener socket you already
+    /// bound (such as port `0` or a systemd-inherited socket).
     pub fn listener(mut self, listener: impl Into<ListenerSource>) -> Self {
         self.listener = Some(listener.into());
         self
     }
 
-    /// Runs the acceptor on TCP connections before serving HTTP.
+    /// Wraps every accepted TCP connection with an [`Acceptor`](crate::Acceptor)
+    /// (for example TLS termination with `tokio-rustls`) before serving HTTP.
     pub fn acceptor(mut self, acceptor: impl Into<TransportAcceptor>) -> Self {
         self.acceptor = Some(acceptor.into());
         self
     }
 
-    /// Closes a connection once a write, flush or shutdown on its transport
-    /// stays pending for `timeout` with none completing; off unless set.
+    /// Closes a client connection when a write, flush, or socket shutdown
+    /// remains stuck for `timeout` without completing (disabled by default).
     ///
-    /// Any completed write, flush or shutdown restarts the timeout, and no
-    /// timer runs while nothing is pending, so an idle connection, or one
-    /// waiting on a slow response body, is never closed by it. With an
-    /// [`acceptor`](Self::acceptor), the transport is the acceptor's stream:
-    /// a TLS stream that buffers ciphertext counts as written when it accepts
-    /// the bytes, and a TLS flush still sending when `timeout` passes closes
-    /// too. An HTTP/2 connection closes with all of its streams; a stream or
-    /// connection held up by HTTP/2 flow control has no write pending, so it
-    /// is not detected. Writes complete in bursts as the kernel frees buffer
-    /// space, so a client reading slower than about one socket buffer per
-    /// `timeout` is closed as well. The close is logged at `info` with
-    /// `event = "connection.write_timeout"`.
+    /// Useful for reclaiming sockets and [`HeldStreams`](crate::HeldStreams)
+    /// slots from clients that stop reading without closing TCP. Any completed
+    /// write resets the timer, and idle connections with nothing to write are
+    /// never closed.
     ///
-    /// `start` refuses a zero timeout, or one past the monotonic clock range,
-    /// with [`ServeError::WriteTimeout`] before it binds the listener.
+    /// - Writes only stall after the client's and kernel's socket buffers fill;
+    ///   clients reading slower than roughly one socket buffer per `timeout`
+    ///   are also closed.
+    /// - With a TLS [`Self::acceptor`], a write counts as done when the TLS
+    ///   stream accepts the bytes, and a TLS flush still sending after
+    ///   `timeout` is closed too.
+    /// - An HTTP/2 connection closes along with all of its streams; streams
+    ///   paused by HTTP/2 flow control have no write pending on the socket and
+    ///   are not closed by this timer.
+    /// - Each timeout logs once at `info` with `event = "connection.write_timeout"`.
+    ///
+    /// [`Self::start`] rejects a zero duration or clock overflow with
+    /// [`ServeError::WriteTimeout`] before binding the listener.
     pub fn write_timeout(mut self, timeout: Duration) -> Self {
         self.write_timeout = Some(timeout);
         self
     }
 
-    /// Selects function traces before the listener accepts traffic.
+    /// Sets initial PHP function trace patterns before the server accepts its
+    /// first request.
+    ///
+    /// Patterns can later be changed live via
+    /// [`ServerControl::set_trace_selection`].
     pub fn trace_selection(mut self, selection: TraceSelection) -> Self {
         self.trace_selection = Some(selection);
 
         self
     }
 
-    /// Selects which requests traced workers record; every request unless
-    /// set. A request that isn't sampled runs untraced on any worker.
+    /// Chooses which requests traced workers record (every request by default).
+    ///
+    /// Unsampled requests run untraced on any available worker without waiting.
     pub fn trace_sample(mut self, sample: TraceSample) -> Self {
         self.trace_sample = sample;
 
         self
     }
 
-    /// Serves `mount` beside the PHP application.
+    /// Mounts a Rust axum [`RouteMount`] under its URL prefix beside PHP.
     ///
-    /// May be called any number of times; mounts apply in call order. `start`
-    /// refuses the whole set with [`ServeError::RouteMount`] before it binds the
-    /// listener or spawns a worker when two mounts overlap by whole leading
-    /// segments, when a mount overlaps the status path of the
-    /// [`HostRouterConfig`], or when axum panics while nesting a mount's router.
-    /// Mounts are applied to the router before any
-    /// [`router_transform`](Self::router_transform) runs, so a transform sees
-    /// every mounted route.
+    /// May be called multiple times. [`Self::start`] and [`Self::start_pool`]
+    /// validate every mount before binding or starting workers, returning
+    /// [`ServeError::RouteMount`] if two prefixes overlap, if a prefix overlaps
+    /// [`HostRouterConfig::status_path`], or if axum rejects nesting. Mounts
+    /// are attached before [`Self::router_transform`] runs.
     pub fn mount(mut self, mount: RouteMount) -> Self {
         self.mounts.push(mount);
 
         self
     }
 
-    /// Runs `calls` for the host calls the workers' PHP makes.
+    /// Registers async Rust [`HostCalls`] handlers callable from PHP scripts
+    /// running in any worker.
     ///
-    /// May be called any number of times; a name a later call registers
-    /// replaces the handler an earlier one did. Without a call every host call
-    /// is answered `unknown_call`. See [`HostCalls`] for what a handler is
-    /// promised.
+    /// May be called multiple times; later handlers with the same name replace
+    /// earlier ones. Unregistered names fail in PHP with `unknown_call`.
     pub fn host_calls(mut self, calls: HostCalls) -> Self {
         self.host_calls.extend(calls);
 
         self
     }
 
-    /// Applies an advanced Axum router transformation before serving.
+    /// Customizes the axum `Router` (adding routes or Tower middleware layers)
+    /// before the listener binds or PHP workers start.
     ///
-    /// Only one transformation is kept; a later call replaces an earlier one.
-    /// It receives the PHP fallback, configured status route, and mounted
-    /// routes before the listener binds or workers start. A panic returns
-    /// [`ServeError::RouterTransform`] when unwinding is enabled.
+    /// Only the last transformation is kept. The closure receives the router
+    /// with PHP as its fallback, the optional status route, and all
+    /// [`Self::mount`] routes already attached; middleware layers added here
+    /// wrap PHP responses too. If the closure panics (with unwinding enabled),
+    /// startup returns [`ServeError::RouterTransform`] before anything binds.
     pub fn router_transform<R>(mut self, transform: R) -> Self
     where
         R: FnOnce(Router) -> Router + Send + 'static,
@@ -515,7 +549,13 @@ where
     }
 }
 
-/// A running HTTP listener and its exact host-cleanup completion.
+/// Handle to a running HTTP + PHP server returned by [`ServerBuilder::start`].
+///
+/// Call [`Self::shutdown`] (or trigger shutdown through [`Self::control`] and
+/// await [`Self::wait`]) before exiting so in-flight PHP requests drain and
+/// every worker process is cleanly reaped. Dropping `RunningServer` without
+/// shutting down first immediately stops accepting connections and force-stops
+/// workers in the background.
 pub struct RunningServer {
     local_address: SocketAddr,
     control: ServerControl,

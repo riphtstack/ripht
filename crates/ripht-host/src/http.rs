@@ -1,8 +1,14 @@
-//! HTTP serving surface for the host.
+//! HTTP routing, static file serving, and PHP response streaming.
 //!
-//! Owns the production router ([`host_router`]), capability-safe static-file
-//! responses ([`static_response`]), and projection of worker response frames
-//! into buffered or streaming HTTP responses.
+//! - [`host_router`] builds an axum `Router` that serves static files directly
+//!   from disk and dispatches PHP requests to a [`HostRuntime`](crate::HostRuntime).
+//! - [`HostRouterConfig`] sets request/response size limits, an optional
+//!   status endpoint, and held Server-Sent Events streams.
+//! - [`static_response`] streams a resolved [`StaticPlan`] with `ETag`,
+//!   `Last-Modified`, byte ranges, and precompressed `.br`/`.gz`/`.zst`
+//!   support.
+//! - [`Connection`] carries client/local socket addresses and TLS status into
+//!   request handlers so PHP receives `REMOTE_ADDR`, `SERVER_PORT`, and `HTTPS`.
 
 use std::fmt;
 use std::fs::Metadata;
@@ -55,20 +61,36 @@ use ripht_php_protocol::{DEFAULT_RESPONSE_BUFFER_LIMIT, WorkerControlAction, Wor
 const STREAM_CHUNK_SIZE: usize = 64 * 1024;
 /// The response header that grants a held stream.
 const RIPHT_STREAM: &str = "ripht-stream";
-/// The router's default retained-response ceiling.
+/// Custom JSON renderer for the host's built-in status endpoint.
 ///
-/// Taken from the worker crate rather than restated. The two must agree — a
-/// router that buffers more than a worker will send, or less, turns one side's
-/// limit into the other's truncation — and a shared constant is the only way
-/// that agreement survives someone changing one of them.
-/// Renders the status document a host serves at its status path.
-///
-/// The engine owns the route and the engine's own default document. A host
-/// whose status shape is a product contract — one other implementations of the
-/// same product must match — supplies its own renderer instead.
+/// Passed to [`HostRouterConfig::status_body`] when you want the status route
+/// to return a custom JSON shape while still letting the host serve it without
+/// consuming a worker slot or admission permit.
 pub type StatusBody = Arc<dyn Fn(&HostSnapshot) -> serde_json::Value + Send + Sync>;
 
-/// Validated production router policy.
+/// HTTP router settings for [`host_router`] and [`ServerBuilder`](crate::ServerBuilder).
+///
+/// Controls:
+///
+/// - Maximum incoming request body size (required by [`Self::new`]).
+/// - Per-response and aggregate memory limits for buffered PHP responses
+///   (default 128 MiB).
+/// - Optional built-in status endpoint ([`Self::status_route`], [`Self::status_body`]).
+/// - Optional held Server-Sent Events streams ([`Self::held_streams`]).
+///
+/// # Examples
+///
+/// ```
+/// use std::num::NonZeroUsize;
+/// use ripht_host::{HeldStreams, HostRouterConfig};
+///
+/// let config = HostRouterConfig::new(NonZeroUsize::new(8 * 1024 * 1024).expect("8 MiB"))
+///     .status_route("/_ripht/status")?
+///     .held_streams(HeldStreams::default());
+///
+/// assert_eq!(config.status_path(), Some("/_ripht/status"));
+/// # Ok::<(), ripht_host::HostRouterConfigError>(())
+/// ```
 #[derive(Clone)]
 pub struct HostRouterConfig {
     body_limit: NonZeroUsize,
@@ -94,8 +116,8 @@ impl std::fmt::Debug for HostRouterConfig {
 }
 
 impl HostRouterConfig {
-    /// Creates router policy with a request-body limit and a 128 MiB logical
-    /// ordinary-response-byte limit and budget.
+    /// Creates router settings with a maximum request-body size (`body_limit`)
+    /// and a default 128 MiB limit and aggregate budget for buffered PHP responses.
     pub fn new(body_limit: NonZeroUsize) -> Self {
         Self {
             body_limit,
@@ -108,48 +130,46 @@ impl HostRouterConfig {
         }
     }
 
-    /// Sets the maximum logical body size for one ordinary dynamic response.
+    /// Sets the maximum buffered body size in bytes for a single non-streaming
+    /// PHP response (default 128 MiB).
+    ///
+    /// Responses with `Content-Type: text/event-stream` stream directly and are
+    /// not buffered against this limit.
     pub fn response_buffer_limit(mut self, limit: NonZeroUsize) -> Self {
         self.response_buffer_limit = limit;
         self
     }
 
-    /// Sets this router's aggregate logical ordinary-response-byte budget.
+    /// Sets the total byte budget shared across all concurrently buffered
+    /// non-streaming PHP responses handled by this router.
     ///
-    /// The budget covers logical body bytes retained by one router instance
-    /// across concurrent ordinary dynamic responses. It defaults to the final
-    /// value passed to [`Self::response_buffer_limit`]. It does not include
-    /// streamable responses, worker memory, or process memory outside the host's
-    /// retained ordinary response bodies.
+    /// Defaults to the value set by [`Self::response_buffer_limit`]. Does not
+    /// count SSE streams or memory inside PHP worker processes. Requests that
+    /// exceed the budget receive `503 Service Unavailable`.
     pub fn response_buffer_budget(mut self, budget: NonZeroUsize) -> Self {
         self.response_buffer_budget = Some(budget);
         self
     }
 
-    /// Holds server-sent event streams that PHP grants, within `limits`.
+    /// Enables held Server-Sent Events streams with the given [`HeldStreams`] limits.
     ///
-    /// PHP grants a hold by answering `200` with `Content-Type:
-    /// text/event-stream` and one `Ripht-Stream: <channel>` header. The host
-    /// sends PHP's body, frees the worker when the script ends, and keeps the
-    /// connection, writing every message published on the channel through the
-    /// runtime's [`StreamHub`]. Messages published after the host subscribes,
-    /// which it does when the response head arrives, are written after PHP's
-    /// body in publish order; one published before PHP's head left the worker
-    /// isn't.
+    /// A PHP script grants a held stream by responding `200 OK` with
+    /// `Content-Type: text/event-stream` and a single `Ripht-Stream: <channel>`
+    /// header. The host sends anything PHP echoed first, frees the PHP worker
+    /// as soon as the script exits, and keeps the HTTP connection open, writing
+    /// every event published on `<channel>` from PHP (`Ripht\Stream\Native\publish`)
+    /// or Rust ([`StreamHub::publish`](crate::StreamHub::publish)).
     ///
-    /// The header never reaches the client. A response holds nothing when it
-    /// carries two of them, a channel outside the channel rule, or a
-    /// `Content-Encoding` other than none or a single `identity`, since plain
-    /// SSE appended to encoded bytes can't be decoded; the host logs each at
-    /// `warn`. Any other status or content type, and `HEAD`, hold nothing
-    /// either. A held stream ends when its client leaves, when it falls `queue`
-    /// messages behind, on [`StreamHub::close`], and when the host starts
-    /// shutting down. A grant past `max_streams` is answered `503` with
-    /// `Retry-After` in place of PHP's response, and counted in
-    /// [`HostSnapshot::held_stream_refused`].
+    /// The `Ripht-Stream` header is always stripped before reaching the client.
+    /// A grant is ignored (logged at `warn`, treated as an ordinary SSE stream)
+    /// if the response has multiple `Ripht-Stream` headers, an invalid channel
+    /// name, or a `Content-Encoding` other than `identity`. Non-`200` statuses,
+    /// non-SSE content types, and `HEAD` requests are never held.
     ///
-    /// Without this the header is stripped and nothing is held. A runtime has
-    /// one hub: the first router built with this setting sets its limits.
+    /// When `max_streams` is already reached, the grant is replaced with
+    /// `503 Service Unavailable` and `Retry-After: 5`, and counted in
+    /// [`HostSnapshot::held_stream_refused`]. Without calling this method,
+    /// `Ripht-Stream` headers are stripped and nothing is held.
     #[must_use]
     pub fn held_streams(mut self, limits: HeldStreams) -> Self {
         self.held_streams = Some(limits);
@@ -157,20 +177,22 @@ impl HostRouterConfig {
         self
     }
 
-    /// Returns the status route path, when one is enabled.
+    /// Returns the configured status endpoint path, if enabled.
     #[must_use]
     pub fn status_path(&self) -> Option<&str> {
         self.status_path.as_deref()
     }
 
-    /// Enables a status route at one absolute, query-free origin path.
+    /// Exposes a JSON health/status endpoint at `path` (for example `"/_ripht/status"`).
+    ///
+    /// Answered directly by the host without taking a worker slot or queue
+    /// permit, so monitoring still gets a response when the PHP pool is busy.
     ///
     /// # Errors
     ///
-    /// - [`HostRouterConfigError::InvalidStatusPath`] — the path is not
-    ///   exactly one absolute origin path: it must start with a single `/`
-    ///   and carry no scheme, authority, query, fragment, whitespace, or
-    ///   router meta-characters (`{`, `}`, `*`, `:`).
+    /// Returns [`HostRouterConfigError::InvalidStatusPath`] if `path` is not a
+    /// single absolute origin path starting with `/` (no `//`, scheme, host,
+    /// query, fragment, whitespace, or router syntax `{`, `}`, `*`, `:`).
     pub fn status_route(mut self, path: impl Into<String>) -> Result<Self, HostRouterConfigError> {
         let path = path.into();
         let uri = path.parse::<Uri>().ok();
@@ -193,19 +215,11 @@ impl HostRouterConfig {
         Ok(self)
     }
 
-    /// Replaces the status document with one the host renders itself.
+    /// Replaces the default status JSON body with a custom renderer.
     ///
-    /// The route stays the engine's: it allocates the request id, observes the
-    /// request as [`RequestRoute::Status`], and answers without taking an
-    /// admission permit or dispatching to a worker, so status still reports
-    /// while the pool is saturated. Only the body is the host's.
-    ///
-    /// Without this the engine serves its own document, which describes engine
-    /// state — phase, queue depth, worker slots. A host whose status shape is
-    /// part of its product contract sets its own renderer here rather than
-    /// routing the path itself, which would leave the request unobserved.
-    ///
-    /// Has no effect unless [`Self::status_route`] enabled the route.
+    /// The endpoint still bypasses the worker pool and records completions as
+    /// [`RequestRoute::Status`]. Has no effect unless [`Self::status_route`] is
+    /// also set.
     #[must_use]
     pub fn status_body(
         mut self,
@@ -217,11 +231,11 @@ impl HostRouterConfig {
     }
 }
 
-/// Invalid production router policy.
+/// Error returned when [`HostRouterConfig`] receives an invalid setting.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum HostRouterConfigError {
-    /// Status path is not one absolute origin path.
+    /// Status path was not a single absolute origin path (for example `"/_ripht/status"`).
     InvalidStatusPath,
 }
 
@@ -233,29 +247,29 @@ impl fmt::Display for HostRouterConfigError {
 
 impl std::error::Error for HostRouterConfigError {}
 
-/// Dynamic PHP request selected by the host router.
+/// Incoming HTTP request resolved to a PHP script and ready for a [`RuntimeAdapter`].
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct DynamicRequest {
-    /// Validated PHP execution plan selected by the resolver.
+    /// Resolved PHP script path, `SCRIPT_NAME`, `PATH_INFO`, and document root.
     pub plan: PhpPlan,
-    /// HTTP method token.
+    /// HTTP method (`GET`, `POST`, etc.).
     pub method: Method,
-    /// HTTP protocol version observed by the listener.
+    /// HTTP protocol version (`HTTP/1.1`, `HTTP/2`, etc.).
     pub version: Version,
-    /// Authority from an absolute-form target or HTTP/2+ control field.
+    /// Authority from an absolute-form URI or HTTP/2 `:authority` pseudo-header.
     pub authority: Option<axum::http::uri::Authority>,
-    /// Scheme from an absolute-form target or HTTP/2+ control field.
+    /// Scheme from an absolute-form URI or HTTP/2 `:scheme` pseudo-header.
     pub target_scheme: Option<axum::http::uri::Scheme>,
-    /// Listener-observed network metadata.
+    /// Peer address, local address, and TLS flag for the accepted connection.
     pub connection: Option<crate::ConnectionMetadata>,
-    /// Resolver input path and query, excluding any target scheme or authority.
+    /// Path and query string as received (without scheme or authority).
     pub uri: String,
     /// Request path without query string.
     pub path: String,
-    /// Request headers.
+    /// Request headers (with hop-by-hop `Transfer-Encoding` already stripped).
     pub headers: HeaderMap,
-    /// Complete request body.
+    /// Buffered request body bytes.
     pub body: Bytes,
 }
 
@@ -372,27 +386,33 @@ impl Drop for ResponseBufferLease {
     }
 }
 
-/// Builds the production axum `Router`: static files served directly,
-/// dynamic requests dispatched to the worker pool through your adapter.
+/// Builds an axum `Router` that serves static files directly and dispatches
+/// PHP requests to `runtime` through `adapter_factory`.
 ///
-/// `adapter_factory` runs **once per dynamic request** to mint a fresh
-/// [`RuntimeAdapter`]. Refusals (missing files, bad requests, pool
-/// pressure) become sanitized HTTP error responses — queue-full maps to
-/// `503`, request timeout to `504`. Serve the returned router with
-/// [`serve_router`](crate::serve_router) or any axum server.
+/// `adapter_factory` runs once per dynamic request to create a fresh
+/// [`RuntimeAdapter`]. Ordinary PHP responses are buffered and sent with a
+/// `Content-Length` header once PHP finishes (or calls `fastcgi_finish_request()`).
+/// Responses with `Content-Type: text/event-stream` stream chunks as PHP
+/// calls `flush()`, and can be handed off to [`StreamHub`] when
+/// [`HostRouterConfig::held_streams`] is enabled.
+///
+/// Pool and routing errors map to clean HTTP status codes: full queue or
+/// draining -> `503`, request timeout -> `504`, oversized request body -> `413`,
+/// worker crash -> `502`. Serve the router with [`serve_router`](crate::serve_router)
+/// or any axum server using `into_make_service_with_connect_info::<Connection>()`.
 ///
 /// # Examples
 ///
 /// ```no_run
-/// use std::sync::Arc;
-/// use ripht_host::{host_router, HostRouterConfig};
+/// use std::num::NonZeroUsize;
+/// use ripht_host::{HostRouterConfig, host_router};
 /// # fn demo<I, P, A>(runtime: ripht_host::SharedHostRuntime<I, P>, factory: impl Fn() -> A + Clone + Send + Sync + 'static)
 /// # where I: Clone + serde::Serialize + Send + Sync + 'static, P: serde::Serialize + Send + Sync + 'static,
-/// #       A: ripht_host::RuntimeAdapter<ripht_host::DynamicRequest, Payload = P> + Send + 'static, A::Response: Send + 'static,
-/// #       axum::body::Body: From<A::Response> {
-/// let limit = std::num::NonZeroUsize::new(8 * 1024 * 1024).expect("nonzero");
+/// #       A: ripht_host::RuntimeAdapter<ripht_host::DynamicRequest, Payload = P> + Send + 'static, A::Response: Send + 'static {
+/// let limit = NonZeroUsize::new(8 * 1024 * 1024).expect("8 MiB");
 /// let config = HostRouterConfig::new(limit);
 /// let router = host_router(runtime, factory, config);
+/// # let _ = router;
 /// # }
 /// ```
 pub fn host_router<I, P, F, A>(
@@ -768,8 +788,8 @@ fn log_development_request(
     );
 }
 
-/// The local time as php's development server writes it, C's `ctime` without
-/// its newline: `Tue Nov  3 08:23:01 2026`.
+/// Formats the current local time the same way PHP's built-in development
+/// server writes request timestamps (for example `"Tue Nov  3 08:23:01 2026"`).
 pub fn php_log_time() -> String {
     #[cfg(unix)]
     {
@@ -1529,7 +1549,14 @@ fn runtime_io_error(error: RuntimeError) -> io::Error {
     io::Error::other(error)
 }
 
-/// Address and transport facts for one accepted HTTP connection.
+/// Peer address, local address, and TLS flag for one accepted HTTP connection.
+///
+/// Pass this as the axum `ConnectInfo` type
+/// (`router.into_make_service_with_connect_info::<Connection>()`) when serving
+/// [`PhpService`](crate::PhpService) or [`host_router`] inside your own axum
+/// server so PHP receives `$_SERVER['REMOTE_ADDR']`, `$_SERVER['SERVER_PORT']`,
+/// and `$_SERVER['HTTPS']`. Without it, every PHP request fails with a server
+/// error, because the worker refuses a request that has no connection metadata.
 #[derive(Clone, Copy, Debug)]
 #[non_exhaustive]
 pub struct Connection {
@@ -1539,7 +1566,7 @@ pub struct Connection {
 }
 
 impl Connection {
-    /// Describes the transport after accepting a connection.
+    /// Creates connection metadata for an accepted socket.
     #[must_use]
     pub fn new(remote_addr: SocketAddr, local_addr: SocketAddr, tls: bool) -> Self {
         Self::from_socket(remote_addr, Some(local_addr), tls)
@@ -1557,19 +1584,19 @@ impl Connection {
         }
     }
 
-    /// Returns the address of the TCP peer.
+    /// Returns the client's TCP socket address (`REMOTE_ADDR` / `REMOTE_PORT`).
     #[must_use]
     pub fn remote_addr(self) -> SocketAddr {
         self.remote_addr
     }
 
-    /// Returns the local address when it is available.
+    /// Returns the server's local socket address (`SERVER_PORT`), when available.
     #[must_use]
     pub fn local_addr(self) -> Option<SocketAddr> {
         self.local_addr
     }
 
-    /// Reports whether the connection received HTTP over TLS.
+    /// Returns `true` when the connection arrived over TLS (`HTTPS=on`).
     #[must_use]
     pub fn tls(self) -> bool {
         self.tls
@@ -1623,19 +1650,19 @@ fn suppress_head_body(is_head: bool, mut response: Response) -> Response {
     response
 }
 
-/// An operating-system failure encountered before a static response can start.
+/// Filesystem error encountered before a static file response could start streaming.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum StaticFileError {
-    /// The selected representation could not be opened.
+    /// Opening the selected file failed (for example missing or permission denied).
     Open(io::Error),
-    /// The blocking capability-open task did not complete.
+    /// The blocking thread-pool task that opened the file panicked or was cancelled.
     OpenTask(tokio::task::JoinError),
-    /// Metadata could not be read from the open representation.
+    /// Reading file metadata (size and modification time) failed.
     Metadata(io::Error),
-    /// The selected range offset could not be reached.
+    /// Seeking to the requested `Range` byte offset failed.
     Seek(io::Error),
-    /// The selected path no longer refers to a regular file.
+    /// The resolved path is no longer a regular file (for example replaced by a directory).
     NotAFile,
 }
 
@@ -1674,21 +1701,24 @@ impl StaticFileError {
     }
 }
 
-/// Opens and streams the static representation selected by a [`StaticPlan`],
-/// through the public-root capability unless the development server follows
-/// a link out of the root.
+/// Opens and streams the static file chosen by [`ServeResolver::resolve`](crate::ServeResolver::resolve).
+///
+/// Handles `HEAD` requests (headers without body), `ETag` and `Last-Modified`
+/// conditional checks (`304 Not Modified`, `412 Precondition Failed`), single
+/// byte ranges (`206 Partial Content`, `416 Range Not Satisfiable`), and
+/// `Content-Encoding` / `Vary: Accept-Encoding` headers for precompressed
+/// `.br`, `.gz`, and `.zst` siblings. Opens files relative to the `public/`
+/// directory handle so paths cannot escape via symlinks unless
+/// [`ServeMode::DevelopmentServer`](crate::ServeMode::DevelopmentServer) with
+/// [`SymlinkPolicy::Allow`] explicitly permits it.
 ///
 /// # Errors
 ///
-/// - [`StaticFileError::OpenTask`] — the blocking open task did not
-///   complete.
-/// - [`StaticFileError::Open`] — opening the file failed (includes
-///   not-found and permission-denied).
-/// - [`StaticFileError::Metadata`] — metadata could not be read from the
-///   open file.
-/// - [`StaticFileError::NotAFile`] — the opened path is no longer a regular
-///   file.
-/// - [`StaticFileError::Seek`] — seeking to the selected range offset failed.
+/// - [`StaticFileError::OpenTask`] — the blocking file-open task failed.
+/// - [`StaticFileError::Open`] — opening the file failed (not found, permission denied, etc.).
+/// - [`StaticFileError::Metadata`] — reading file metadata failed.
+/// - [`StaticFileError::NotAFile`] — the opened path is not a regular file.
+/// - [`StaticFileError::Seek`] — seeking to the requested byte range failed.
 pub async fn static_response(
     plan: StaticPlan,
     method: &Method,

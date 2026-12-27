@@ -10,6 +10,12 @@
 - Packing and extracting an application bundle opens each directory once. On
   macOS, extracting a tree of 6,800 files takes about a third of the time.
 
+## [0.4.0-beta.10] - 2026-12-26
+
+### Changed
+
+- Released at the workspace version; the public API is unchanged.
+
 ## [0.4.0-beta.9] - 2026-12-26
 
 ### Added

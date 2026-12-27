@@ -1,6 +1,14 @@
+//! Project paths paired with both their original declared form and resolved
+//! absolute path.
+
 use std::path::{Component, Path, PathBuf};
 
-/// The declared and absolute forms of an application path.
+/// A path inside a PHP project, keeping both its declared relative form and
+/// its resolved absolute path.
+///
+/// Keeping both forms lets tools display human-readable paths like
+/// `public/index.php` or `src/` while handing absolute paths to filesystem or
+/// PHP execution APIs.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct ProjectPath {
     declared: PathBuf,
@@ -23,15 +31,20 @@ impl ProjectPath {
         Self { declared, absolute }
     }
 
-    /// Returns the path as declared in `composer.json` or under the application root.
+    /// Returns the path as written in `composer.json` or relative to the
+    /// project root (for example, `src/` or `public/index.php`).
     pub fn declared(&self) -> &Path {
         &self.declared
     }
 
-    /// Returns the absolute path.
+    /// Returns the resolved absolute path on disk.
     ///
-    /// Composer paths are lexically normalized and may name missing paths or
-    /// locations outside the project. Entrypoints are canonical at discovery.
+    /// Autoload paths from `composer.json` are normalized lexically without
+    /// touching the filesystem, so they may point to directories that do not
+    /// exist yet or outside the project root. Discovered entrypoints
+    /// ([`ConsoleEntrypoint`](crate::ConsoleEntrypoint),
+    /// [`WebEntrypoint`](crate::WebEntrypoint)) are canonicalized at discovery
+    /// time.
     pub fn absolute(&self) -> &Path {
         &self.absolute
     }

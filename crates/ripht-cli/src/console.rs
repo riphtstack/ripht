@@ -1,12 +1,12 @@
-//! The `"console"` duplex endpoint, contributed to the engine by `ripht` itself.
+//! Registers the `"console"` duplex endpoint inside `ripht`.
 //!
-//! A plain PHP script under `ripht run` has no host of its own to register an endpoint, so the binary
-//! registers the console's: opening `"console"` from PHP runs [`ripht_console::session::console_session`]
-//! on the far end of the duplex, which owns the terminal for the session. The endpoint is inert in any
-//! process that never starts PHP (the `ripht serve` host), and a serve worker never reaches a terminal:
-//! its fd 0 is the request pipe, so the handler refuses `terminal_unavailable` before touching anything.
+//! When a PHP script running under `ripht run` opens the `"console"` duplex
+//! endpoint, Ripht connects it to [`ripht_console::session::console_session`]
+//! to render interactive terminal UI and prompts.
 //!
-//! Any other embedder registers the console exactly the same way — this type is the whole integration.
+//! In processes that never run PHP (such as the `ripht serve` host) the
+//! endpoint sits unused, and inside HTTP worker processes `stdin` is not a TTY
+//! so the handler returns `terminal_unavailable` without touching the terminal.
 
 use ripht::advanced::extension::DuplexSocket;
 use ripht::extension::{
@@ -14,10 +14,11 @@ use ripht::extension::{
     ExtensionRegistry, ExtensionVersion,
 };
 
-/// The endpoint name PHP opens: `Duplex::open($ctx, 'console', …)`.
+/// Endpoint name opened from PHP via `Duplex::open($ctx, 'console', ...)`.
 const ENDPOINT: &str = "console";
 
-/// Registers the console session handler as the `"console"` duplex endpoint.
+/// Engine extension that attaches [`ripht_console::session::console_session`]
+/// to the `"console"` duplex endpoint.
 pub(crate) struct ConsoleEndpoint;
 
 impl EngineExtension for ConsoleEndpoint {

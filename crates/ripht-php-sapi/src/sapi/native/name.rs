@@ -1,4 +1,5 @@
-//! The names a PHP script could declare, which native functions and classes must use.
+//! Validation helpers checking whether a byte string is a valid PHP identifier
+//! or fully-qualified function/class name.
 
 /// Words PHP's scanner reads as keywords in any case
 /// (`Zend/zend_language_scanner.l`). A script cannot declare a function or
@@ -86,9 +87,16 @@ const KEYWORDS: [&str; 78] = [
     "yield",
 ];
 
-/// Whether `name` is one PHP identifier:
-/// `[A-Za-z_\x80-\xff][A-Za-z0-9_\x80-\xff]*`, the shape of a parameter name or
-/// of one segment of a namespaced name.
+/// Returns `true` if `name` is a single valid PHP identifier
+/// (`[A-Za-z_\x80-\xff][A-Za-z0-9_\x80-\xff]*`), such as a parameter name or
+/// one namespace segment.
+///
+/// ```
+/// use ripht_php_sapi::native::is_php_identifier;
+///
+/// assert!(is_php_identifier(b"slugify"));
+/// assert!(!is_php_identifier(b"2fast"));
+/// ```
 pub fn is_php_identifier(name: &[u8]) -> bool {
     let start = |byte: &u8| {
         byte.is_ascii_alphabetic() || *byte == b'_' || *byte >= 0x80
@@ -103,14 +111,19 @@ pub fn is_php_identifier(name: &[u8]) -> bool {
         })
 }
 
-/// Why a PHP script could not declare a function or class named `name`, or
-/// `None` when it could. Natives follow the same rule, so every native name
-/// is one PHP code can reach the ordinary way.
+/// Validates a fully-qualified PHP function or class name (without a leading
+/// `\`), returning an explanation if invalid or `None` if valid.
 ///
-/// `name` is fully qualified without a leading `\`. Each `\`-separated
-/// segment must be a PHP identifier, the first must not be `namespace` (PHP
-/// reads `namespace\f` as relative to the current namespace), and the short
-/// name must not be a PHP keyword. Keywords may name the namespace segments.
+/// Every `\`-separated segment must pass [`is_php_identifier`], the leading
+/// segment cannot be `namespace`, and the final short name cannot be a PHP
+/// keyword (keywords are allowed in namespace segments).
+///
+/// ```
+/// use ripht_php_sapi::native::php_name_problem;
+///
+/// assert_eq!(php_name_problem(b"App\\Text\\slugify"), None);
+/// assert!(php_name_problem(b"App\\echo").is_some());
+/// ```
 pub fn php_name_problem(name: &[u8]) -> Option<&'static str> {
     if name.is_empty() {
         return Some("the name is empty");

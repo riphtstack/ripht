@@ -1,6 +1,11 @@
-//! `ripht use` on Windows: installs Ripht's Windows PHP build for Cargo to link and
-//! pins it, as `ripht use` does on macOS and Linux. `ripht run` keeps running the
-//! PHP built into `ripht.exe`.
+//! `ripht use` on Windows: downloads and pins Ripht's prebuilt Windows PHP
+//! prefix for Cargo to statically link.
+//!
+//! Unpacks the release prefix zip into the Windows prefix store, writes
+//! `[php] build` into the project's `ripht.toml`, and updates the Cargo
+//! workspace's `.cargo/config.toml` with `RIPHT_PHP_PROJECT` and
+//! `-C target-feature=+crt-static` (checking for conflicting `build.rustflags`
+//! first). `php` and `ripht run` continue using the PHP built into `ripht.exe`.
 
 use std::error::Error;
 use std::io::{self, Write};

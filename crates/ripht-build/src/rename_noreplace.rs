@@ -1,4 +1,8 @@
-//! Atomic directory rename that refuses to replace an existing destination.
+//! Atomic directory rename that fails instead of overwriting an existing target.
+//!
+//! Used by [`ApplicationCache`](crate::ApplicationCache) and static PHP prefix
+//! materialization so concurrent writers racing to publish the same hash never
+//! clobber each other.
 
 use std::ffi::CString;
 use std::io;

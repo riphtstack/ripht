@@ -1,4 +1,6 @@
-//! One nonduplicated file descriptor owns a process-associated receiver lease.
+//! Unlinked local-file lock used by recoverable wake channels so only one
+//! child process can hold a receiver at a time, while allowing a replacement
+//! child to claim it once the previous holder exits.
 
 use std::fs::File;
 use std::os::fd::AsRawFd;

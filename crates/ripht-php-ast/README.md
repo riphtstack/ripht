@@ -1,20 +1,88 @@
 # ripht-php-ast
 
-Typed PHP source parsing, indexing, and queries without a PHP runtime.
+[![Crates.io](https://img.shields.io/crates/v/ripht-php-ast)](https://crates.io/crates/ripht-php-ast)
+[![docs.rs](https://docs.rs/ripht-php-ast/badge.svg)](https://docs.rs/ripht-php-ast)
+![Status: Beta](https://img.shields.io/badge/status-beta-orange)
 
-Parsing is portable. Descriptor-relative project indexing is available on macOS and Linux, where every traversed component can be opened without following symbolic links.
+**Parse PHP files and index entire codebases from Rust with no PHP installed—powered by [Mago](https://github.com/carthage-software/mago)'s parser.**
 
-Most applications depend on [`ripht`](https://docs.rs/ripht), which re-exports this crate's public surface behind its features.
+Ideal for linters, codemods, dependency maps, docs generators, and CI checks that need fast, typed answers about PHP source without booting PHP.
+
+> Most applications depend on [`ripht`](https://github.com/riphtstack/ripht) (`ast` feature, enabled by default). Use `ripht-php-ast` directly for standalone static-analysis tools. Pre-1.0 beta.
+
+---
+
+## What you can query
+
+| Query | Returns |
+| --- | --- |
+| `DeclarationQuery` | Classes, interfaces, traits, enums, functions, constants, methods, and properties with FQN and spans |
+| `TypeQuery` | Class modifiers (`abstract`, `final`, `readonly`), `extends`, `implements`, and trait `use`s |
+| `ReferenceQuery` | Where functions, methods, constants, properties, and variables appear |
+| `TokenQuery` / `NodeQuery` | Lexer tokens and syntax tree nodes with exact byte/line spans |
+| `SourceFactQuery` | Structured facts extracted according to your `SourceFactPolicy` |
+| Parse errors | Per-file syntax diagnostics (`ParseErrorRecord`) |
+
+References are syntactic—they tell you where a name appears in code without resolving dynamic runtime dispatch across files.
+
+---
+
+## Quick examples
+
+### Parse a PHP snippet in memory (portable)
+
+```rust
+use ripht_php_ast::SourceEngine;
+
+fn main() {
+    let engine = SourceEngine::builder().build().expect("valid engine");
+    let source = b"<?php namespace Acme; function greet(string $name): string { return $name; }";
+    let parsed = engine.parse(source, Some("greet.php"));
+
+    for decl in &parsed.declarations {
+        println!("{} {} (line {})", decl.kind, decl.fqn, decl.span.start_line);
+    }
+}
+```
+
+### Index a full PHP project directory (macOS & Linux)
+
+`ProjectIndex` walks the repository safely without following symlinks outside the root, skips `vendor/` by default, and reuses cached parses for unchanged files:
+
+```rust
+use std::path::Path;
+use ripht_php_ast::{DeclarationQuery, SourceEngine};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let engine = SourceEngine::builder().build()?;
+    let index = engine.index(Path::new("."), false, None)?;
+    let classes = index.query_declarations(&DeclarationQuery {
+        kind: Some("class".to_string()),
+        ..DeclarationQuery::default()
+    });
+
+    println!("found {} classes", classes.declarations.len());
+    Ok(())
+}
+```
+
+Guide: [Reading PHP source →](https://github.com/riphtstack/ripht/blob/main/docs/reading-source.md) · Runnable example: [`inspect_source.rs`](https://github.com/riphtstack/ripht/blob/main/crates/ripht/examples/inspect_source.rs)
+
+---
 
 ## Install
 
-```toml
-[dependencies]
-ripht-php-ast = "=0.4.0-beta.9"
+```sh
+cargo add ripht-php-ast
 ```
 
-API documentation: <https://docs.rs/ripht-php-ast>.
+Or via `ripht` with zero PHP linked:
 
-## Requirements
+```sh
+cargo add ripht --no-default-features --features app,ast
+```
 
-Rust 1.96 or newer. MIT licensed (see `LICENSE`).
+## Platform & license
+
+- **Parsing** (`parse`, `parse_file`) works everywhere. **Project indexing** (`index`, `refresh_index`) runs on macOS and Linux.
+- Rust 1.96+. MIT licensed (see [`LICENSE`](https://github.com/riphtstack/ripht/blob/main/LICENSE)).

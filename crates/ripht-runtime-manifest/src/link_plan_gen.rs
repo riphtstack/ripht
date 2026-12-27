@@ -1,74 +1,60 @@
-//! Derives a link plan from a PHP prefix, without a build tool.
+//! Generates a schema-6 `ripht-link-plan.json` directly from a static PHP
+//! installation prefix.
 //!
-//! A prefix carries everything the plan describes: `bin/php-config` reports the
-//! libraries PHP was linked against, `lib/` holds the archives, and the target
-//! is Cargo's own. The rules below reproduce the canonical staged plan
-//! directive for directive, in order.
+//! - On macOS, [`generate`] turns `bin/php-config --libs` output plus the
+//!   prefix's `lib/*.a` files into link-plan JSON.
+//! - On Windows MSVC, [`generate_windows`] turns `spc spc-config --libs`
+//!   output plus `lib/*.lib` files into link-plan JSON.
 //!
-//! # The rules
+//! # macOS rules
 //!
 //! ```text
-//! rustc-link-search=native={prefix}/lib                  ← php-config --ldflags
-//! rustc-link-arg=-Wl,-force_load,{prefix}/lib/libphp.a   ← whole archive
+//! rustc-link-search=native={prefix}/lib                  ← library search path
+//! rustc-link-arg=-Wl,-force_load,{prefix}/lib/libphp.a   ← force-load PHP + extensions
 //! …php-config --libs, token by token:
 //!     -framework X  (two tokens) → rustc-link-lib=framework=X
-//!     -lstdc++                   → replaced by the macOS libc++ floor
+//!     -lstdc++                   → dropped; replaced by libc++ below
 //!     -pthread                   → rustc-link-arg=-pthread
 //!     -l<name>                   → rustc-link-lib=dylib=<name>
 //! missing macOS platform inputs  → libc++ + required system frameworks
-//! rustc-link-arg={prefix}/lib/libclang_rt*.a             ← compiler-rt, last
+//! rustc-link-arg={prefix}/lib/libclang_rt*.a             ← compiler-rt builtins, last
 //! ```
 //!
-//! **`libphp.a` is force-loaded** because PHP's extensions register themselves
-//! from constructors and module tables the linker would otherwise discard as
-//! unreferenced.
+//! - **`libphp.a` is force-loaded** so the linker keeps PHP extension module
+//!   tables and constructors that appear unreferenced from Rust code.
+//! - **The macOS platform floor is explicit.** `-lstdc++` is replaced by
+//!   `libc++` and any missing required Apple frameworks are added once each.
+//! - **`compiler-rt` is linked last.** `libphp.a` calls clang builtins
+//!   (`__chkstk_darwin`, `__clear_cache`, `__isPlatformVersionAtLeast`) that
+//!   `rustc` does not supply automatically.
+//! - **`dylib=` resolves static archives in `{prefix}/lib`.** For example,
+//!   `rustc-link-lib=dylib=z` against `-L native={prefix}/lib` finds `libz.a`
+//!   when no `libz.dylib` is present.
 //!
-//! **The macOS platform floor is explicit.** Fresh static builds can end in
-//! `-lstdc++` without naming libc++ or the frameworks their archives use.
-//! Modern macOS SDKs no longer ship libstdc++, so the legacy token is dropped
-//! and any missing verified platform directives are appended once.
+//! # Windows MSVC rules
 //!
-//! **compiler-rt is linked explicitly.** `libphp.a` references three builtins —
-//! `__chkstk_darwin`, `__clear_cache`, `__isPlatformVersionAtLeast` — that
-//! clang resolves from its own resource directory. When *Rust* drives the final
-//! link that directory is not on the command line, so the archive has to be
-//! named. Linked plainly rather than force-loaded, so only the needed objects
-//! are pulled in, and kept last to match the canonical staged plan.
-//!
-//! **`dylib=` links static archives.** `rustc-link-lib=dylib=z` against a
-//! search path of `{prefix}/lib` finds no `libz.dylib` and falls back to
-//! `libz.a`. That is how a static prefix resolves its dependencies, and it is
-//! why the mapping is not `static=` — the contract rejects that spelling
-//! outright.
-//!
-//! # Windows
-//!
-//! [`generate_windows`] translates `spc spc-config --libs` output instead,
-//! because a Windows prefix has no `php-config`:
+//! Windows prefixes do not ship `php-config`, so [`generate_windows`] maps
+//! `spc spc-config --libs` instead:
 //!
 //! ```text
 //! rustc-link-search=native={prefix}/lib
 //! …spc-config --libs, token by token:
-//!     /LIBPATH:"…"               → skipped; the search path above replaces it
+//!     /LIBPATH:"…"               → skipped; replaced by the search path above
 //!     X.lib in {prefix}/lib      → rustc-link-arg={prefix}/lib/X.lib
-//!                                  (X_a.lib instead when both exist)
+//!                                  (prefers X_a.lib over X.lib when both exist)
 //!     any other X.lib            → rustc-link-lib=dylib=x
-//! Windows floor + system libraries spc omits, once each
+//! Windows floor + system libraries omitted by spc, once each
 //! ```
 //!
-//! **The static library wins over an import stub.** spc can leave `X.lib`
-//! beside `X_a.lib`; the first may be a DLL import library, and linking it would
-//! make `ripht.exe` depend on a DLL the prefix does not ship.
+//! Preferring `X_a.lib` avoids accidentally linking a DLL import stub when a
+//! static library sits next to it. System library names are lowercased so they
+//! match [`WINDOWS_REQUIRED_LINK_DIRECTIVES`](crate::WINDOWS_REQUIRED_LINK_DIRECTIVES).
 //!
-//! **System libraries are lowercased.** MSVC resolves import libraries
-//! case-insensitively, and the floor is compared as exact strings.
+//! # Supported targets
 //!
-//! # Platform
-//!
-//! [`generate`] is macOS only. Every rule above was verified on macOS arm64 and nowhere else;
-//! Linux needs archive spellings the contract currently refuses. On any other
-//! target this refuses and says a plan file is required, because a wrong plan
-//! that happens to link is far worse than an honest refusal.
+//! [`generate`] supports macOS only; Linux builds require a staged
+//! `lib/ripht-link-plan.json` file. [`generate_windows`] supports Windows MSVC
+//! only.
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -81,29 +67,36 @@ use crate::build_contract::complete_generated_platform_directives;
 /// File name of the Windows embed SAPI library inside the prefix's `lib/`.
 const EMBED_LIBRARY: &str = "php8embed.lib";
 
-/// Why a plan could not be derived from a prefix.
+/// Error returned by [`generate`], [`generate_windows`], or [`archive_name`]
+/// when a schema-6 link plan cannot be derived from a prefix.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum GenerateError {
-    /// The target is not one whose linking rules have been verified.
+    /// `target_os` is not supported by [`generate`] (only `"macos"` is
+    /// supported).
     UnsupportedTarget {
         /// Cargo's `CARGO_CFG_TARGET_OS`.
         os: String,
     },
-    /// `php-config --libs` named nothing to link against.
+    /// `php-config --libs` or `spc spc-config --libs` produced no library
+    /// tokens.
     NoLibs(PathBuf),
-    /// A token in `php-config --libs` has no mapping.
+    /// A token in the library list has no known Cargo link-directive mapping.
     UnknownToken(String),
-    /// The prefix's `lib/` holds other than exactly one `libclang_rt*.a`.
+    /// `<prefix>/lib/` contains zero or more than one `libclang_rt*.a` file on
+    /// macOS.
     CompilerRt {
-        /// How many matched.
+        /// Number of matching `libclang_rt*.a` files found.
         found: usize,
     },
-    /// The prefix's `lib/` could not be read.
+    /// Reading `<prefix>/lib/` or hashing an archive failed, or an archive
+    /// filename is not valid UTF-8.
     Archives(String),
-    /// The Windows library list names no `php8embed.lib` present in the prefix.
+    /// `spc spc-config --libs` did not reference a `php8embed.lib` present in
+    /// `<prefix>/lib/`.
     NoEmbedLibrary,
-    /// Windows generation was asked for a target environment other than MSVC.
+    /// [`generate_windows`] was called with a `target_env` other than
+    /// `"msvc"`.
     UnsupportedWindowsEnv {
         /// Cargo's `CARGO_CFG_TARGET_ENV`.
         env: String,
@@ -156,13 +149,19 @@ impl std::fmt::Display for GenerateError {
     }
 }
 
-/// Derives a plan for `prefix` from its `php-config --libs` output, returning
-/// it as link plan JSON.
+/// Generates a schema-6 macOS link plan as JSON bytes from `prefix` and its
+/// `php-config --libs` output.
 ///
-/// Pure over its inputs: it reads the prefix's `lib/` listing and archive bytes
-/// and runs nothing; [`query_libs`](crate::query_libs) captures the output. The
-/// bytes are validated by the same `cargo_plan_from_bytes` a file-supplied plan
-/// goes through; nothing here is trusted on its own.
+/// Does not spawn any external processes — pass output captured via
+/// [`query_libs`](crate::query_libs). Reads `<prefix>/lib/*.a` to record each
+/// archive's SHA-256 digest and locate `libclang_rt*.a`. Callers validate the
+/// returned bytes with [`cargo_plan_from_bytes`](crate::cargo_plan_from_bytes).
+///
+/// # Errors
+///
+/// Returns [`GenerateError`] if `target_os != "macos"`, `php_config_libs` is
+/// empty or contains an unmapped flag, `libclang_rt*.a` is missing or
+/// ambiguous, or reading `<prefix>/lib/` fails.
 pub fn generate(
     target_os: &str,
     target_arch: &str,
@@ -279,12 +278,13 @@ fn read_lib(prefix: &Path) -> Result<Vec<String>, GenerateError> {
     Ok(names)
 }
 
-/// The archive an entry names, or `None` when the entry is not one.
+/// Returns `Some(filename)` when `entry` ends with `".a"` and is valid UTF-8,
+/// or `Ok(None)` for any other filename (even if non-UTF-8).
 ///
-/// The suffix is matched on the raw bytes so that an unrelated file with an
-/// undecodable name stays none of this module's business. An *archive* whose
-/// name will not decode is refused: it belongs in the plan, the plan is JSON,
-/// and skipping it would drop a linker input silently.
+/// # Errors
+///
+/// Returns [`GenerateError::Archives`] if `entry` ends with `".a"` but is not
+/// valid UTF-8, since static archives must be representable in JSON.
 pub fn archive_name(entry: &OsStr) -> Result<Option<String>, GenerateError> {
     suffixed_archive_name(entry, ".a")
 }
@@ -341,12 +341,19 @@ fn directives_digest(directives: &[String]) -> String {
     format!("{:x}", hasher.finalize())
 }
 
-/// Derives a Windows MSVC plan for `prefix` from `spc spc-config --libs`
-/// output, returning it as link plan JSON.
+/// Generates a schema-6 Windows MSVC link plan as JSON bytes from `prefix` and
+/// `spc spc-config --libs` output.
 ///
-/// Pure over its inputs: it reads the prefix's `lib/` listing and archive bytes
-/// and runs nothing. The bytes are validated by `cargo_plan_from_bytes` like
-/// any staged plan; nothing here is trusted on its own.
+/// Does not spawn any external processes. Reads `<prefix>/lib/*.lib` to record
+/// each library's SHA-256 digest and prefer static `X_a.lib` libraries over
+/// `X.lib` import stubs. Callers validate the returned bytes with
+/// [`cargo_plan_from_bytes`](crate::cargo_plan_from_bytes).
+///
+/// # Errors
+///
+/// Returns [`GenerateError`] if `target_env != "msvc"`, `spc_libs` is empty or
+/// contains an unrecognized token, `php8embed.lib` is missing, or reading
+/// `<prefix>/lib/` fails.
 pub fn generate_windows(
     target_arch: &str,
     target_env: &str,

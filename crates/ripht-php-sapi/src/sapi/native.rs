@@ -1,7 +1,44 @@
-//! Low-level native PHP function integration.
+//! Expose Rust code directly to PHP without writing a C PHP extension.
 //!
-//! Hosts can register native functions before PHP startup, while argument and
-//! return helpers keep the call-frame assumptions centralized in ripht.
+//! Register everything before the first [`crate::Engine::start`] or script
+//! execution:
+//!
+//! - **Owned closures** ([`OwnedFunction`](crate::native::OwnedFunction),
+//!   [`configure_owned`](crate::native::configure_owned)): register Rust
+//!   closures that can capture `Send + Sync + 'static` state.
+//! - **Final PHP classes** ([`OwnedClass`](crate::native::OwnedClass),
+//!   [`configure_owned_classes`](crate::native::configure_owned_classes), or
+//!   static-only [`Class`](crate::native::Class),
+//!   [`configure_classes`](crate::native::configure_classes)): expose
+//!   namespaced classes with static methods or instantiable objects holding
+//!   one Rust value per PHP object.
+//! - **Static C-ABI tables** ([`Function`](crate::native::Function),
+//!   [`configure`](crate::native::configure)): zero-overhead entries backed by
+//!   `unsafe extern "C"` handlers wrapped in [`invoke`](crate::native::invoke)
+//!   or [`invoke_throwing`](crate::native::invoke_throwing).
+//! - **Startup hooks** ([`configure_startup`](crate::native::configure_startup)):
+//!   run a one-time callback during PHP module startup (MINIT).
+//!
+//! # Argument types, return values, exceptions, and panics
+//!
+//! - Read PHP arguments with [`Call::typed_arg`](crate::native::Call::typed_arg)
+//!   and [`ZvalRef`](crate::native::ZvalRef) (`bool`, `int`, `float`, `bytes`,
+//!   `string`, or deep-copied [`PhpValue`](crate::native::PhpValue)).
+//! - Return scalars, raw-byte strings, lists
+//!   ([`PhpValue::List`](crate::native::PhpValue::List)), ordered associative
+//!   arrays ([`PhpValue::assoc`](crate::native::PhpValue::assoc)), or exact
+//!   `stdClass` data maps ([`PhpValue::map`](crate::native::PhpValue::map)).
+//! - Use [`invoke_throwing`](crate::native::invoke_throwing) or
+//!   [`OwnedFunction::throwing`](crate::native::OwnedFunction::throwing) to
+//!   return [`PhpResult`](crate::native::PhpResult)`<`[`PhpValue`](crate::native::PhpValue)`>`
+//!   and throw PHP `TypeError`, `ValueError`, `ArgumentCountError`, `Error`,
+//!   or any declared `Throwable` class via
+//!   [`PhpException`](crate::native::PhpException).
+//! - Panics inside Rust handlers never unwind across C frames: under
+//!   [`invoke_throwing`](crate::native::invoke_throwing) PHP receives an
+//!   `Error` with message `"native function panicked"`, and under
+//!   [`invoke`](crate::native::invoke) PHP receives your fallback value;
+//!   subsequent requests continue normally.
 
 use std::any::Any;
 use std::ffi::CStr;
@@ -34,16 +71,17 @@ pub(super) use owned::require_slot as require_native_slot;
 pub use owned::{OwnedFunction, configure_owned, configure_owned_classes};
 pub use startup::{class_declared, configure_startup};
 
-/// Raw C signature PHP calls for a native function.
+/// Raw C-ABI function signature PHP invokes for a native function or method.
 ///
-/// Write handlers with the safe callback wrapper ([`invoke`])
-/// rather than touching the raw pointers directly.
+/// Always implement handlers using [`invoke`] or [`invoke_throwing`] instead
+/// of dereferencing `execute_data` or `return_value` manually.
 pub type Handler = unsafe extern "C" fn(
     execute_data: *mut c_void,
     return_value: *mut ReturnValue,
 );
 
-/// PHP's return-value slot (a raw `zval`). Fill it through [`invoke`].
+/// PHP's return-value slot (`zval`), populated safely by [`invoke`] or
+/// [`invoke_throwing`].
 pub type ReturnValue = ffi::zval;
 
 const ARRAY_KEY_INDEX: u8 = 0;
@@ -51,100 +89,110 @@ const ARRAY_KEY_STRING: u8 = 1;
 const MAX_VALUE_DEPTH: usize = 128;
 const MAY_BE_ANY: u32 = (1 << (ffi::IS_RESOURCE + 1)) - (1 << ffi::IS_NULL);
 
-/// Result alias used throughout the native bridge.
+/// Result alias for fallible native-bridge argument reading and value
+/// conversion.
 pub type NativeResult<T> = Result<T, NativeError>;
 
 #[derive(Debug, Error)]
 #[non_exhaustive]
-/// Why a native-bridge operation failed.
+/// Error returned by native-bridge argument and value helpers.
 ///
-/// These surface inside native function handlers; converting one into a
-/// PHP-visible failure is the handler's choice through [`invoke`]'s fallback.
+/// Under [`invoke_throwing`] (or [`OwnedFunction::throwing`]), `NativeError`
+/// converts automatically into [`PhpException`] with `?`: type mismatches
+/// become `TypeError`, missing or mismatched argument counts become
+/// `ArgumentCountError`, invalid UTF-8 becomes `ValueError`, and other errors
+/// become `Error`. Under [`invoke`], errors write the fallback [`PhpValue`].
 pub enum NativeError {
-    /// PHP invoked the handler without a call frame (engine anomaly).
+    /// PHP invoked the handler with a null `execute_data` frame pointer.
     #[error("PHP did not provide an execute_data call frame")]
     MissingCallFrame,
-    /// PHP invoked the handler without a return-value slot.
+    /// PHP invoked the handler with a null `return_value` pointer.
     #[error("PHP did not provide a return_value slot")]
     MissingReturnValue,
-    /// The 1-based argument index is beyond what PHP passed.
+    /// Requested 1-based argument index exceeds the number of arguments PHP
+    /// passed.
     #[error("argument #{index} is missing")]
     MissingArgument {
-        /// The 1-based argument position that was requested.
+        /// 1-based argument position requested.
         index: usize,
     },
-    /// `expect_argc` mismatch.
+    /// PHP passed a different number of arguments than [`Call::expect_argc`]
+    /// required.
     #[error("expected {expected} argument(s), got {actual}")]
     ArgumentCountMismatch {
-        /// Arguments the handler required.
+        /// Argument count expected by the handler.
         expected: u32,
-        /// Arguments PHP actually passed.
+        /// Argument count PHP passed.
         actual: u32,
     },
-    /// A typed argument accessor met the wrong PHP type.
+    /// Argument `index` (1-based) had a different PHP type than
+    /// [`Call::typed_arg`] required.
     #[error("argument #{index} must be {expected}, got {actual}")]
     TypeMismatch {
-        /// The 1-based argument position.
+        /// 1-based argument position.
         index: usize,
-        /// The type the accessor required.
+        /// PHP type expected by the accessor.
         expected: &'static str,
-        /// The PHP type actually present.
+        /// PHP type actually passed.
         actual: &'static str,
     },
-    /// A typed value accessor met the wrong PHP type.
+    /// A [`ZvalRef`] accessor encountered an incompatible PHP type.
     #[error("PHP value must be {expected}, got {actual}")]
     ValueTypeMismatch {
-        /// The type the accessor required.
+        /// PHP type expected by the accessor.
         expected: &'static str,
-        /// The PHP type actually present.
+        /// PHP type actually present.
         actual: &'static str,
     },
-    /// `string()` on bytes that are not UTF-8 — use `bytes()` instead.
+    /// [`ZvalRef::string`] was called on a PHP string containing invalid UTF-8
+    /// (use [`ZvalRef::bytes`] for arbitrary binary PHP strings).
     #[error("PHP string is not valid UTF-8")]
     InvalidUtf8,
-    /// The zval type has no [`PhpValue`] mapping (non-stdClass objects,
-    /// resources, references-to-unsupported).
+    /// Value has no [`PhpValue`] representation (user-defined objects,
+    /// `stdClass` subclasses, closures, or PHP resources).
     #[error("PHP value type {actual} is not supported by this native bridge")]
     UnsupportedType {
-        /// The unsupported PHP type's name.
+        /// Name of the unsupported PHP type.
         actual: &'static str,
     },
-    /// Array nesting exceeded the bridge depth limit (guards against
-    /// cycles and runaway recursion).
+    /// Array or map nesting exceeded the bridge depth limit (guards against
+    /// circular PHP arrays).
     #[error("PHP array nesting exceeds the native bridge limit")]
     RecursionLimit,
-    /// The engine reported failure while iterating an array.
+    /// PHP reported an error while iterating an array argument.
     #[error("PHP array iteration failed")]
     ArrayIterationFailed,
-    /// The engine reported failure while building an array.
+    /// PHP reported an error while constructing a return array.
     #[error("PHP array write failed")]
     ArrayWriteFailed,
-    /// The engine reported failure while iterating an exact `stdClass` map.
+    /// PHP reported an error while iterating an exact `stdClass` map.
     #[error("PHP data-map iteration failed")]
     MapIterationFailed,
-    /// The engine reported failure while building an exact `stdClass` map.
+    /// PHP reported an error while constructing an exact `stdClass` map.
     #[error("PHP data-map write failed")]
     MapWriteFailed,
-    /// The handler closure panicked; the panic was contained.
+    /// The Rust handler closure panicked and was contained before returning to
+    /// PHP.
     #[error("native function panicked")]
     Panic,
-    /// The PHP engine could not grant callback-scoped access.
+    /// The PHP engine could not grant callback-scoped access (engine not
+    /// initialized, shut down, or called from the wrong thread).
     #[error("PHP engine is unavailable to the active native callback")]
     EngineUnavailable,
-    /// A fatal error already ended the script; the call ran nothing.
+    /// A PHP fatal error already terminated the script; nothing further ran.
     #[error("a fatal error already ended the script")]
     ScriptEnded,
 }
 
-/// A PHP array key: integer index or (byte) string.
+/// Key inside a [`PhpValue::Array`]: an integer index or a raw-byte string.
 ///
-/// `From` impls cover `u64`, `&str`, and `String`, so
-/// [`PhpValue::assoc`] accepts plain literals as keys.
+/// Implements `From<u64>`, `From<&str>`, and `From<String>`, so
+/// [`PhpValue::assoc`] accepts plain string or integer keys directly.
 #[derive(Clone, Debug, PartialEq)]
 pub enum PhpKey {
-    /// An integer key, like `$arr[3]`.
+    /// Integer array key (for example `$arr[3]`).
     Index(u64),
-    /// A string key (raw bytes — PHP strings are not required to be UTF-8).
+    /// String array key stored as raw bytes (PHP strings need not be UTF-8).
     String(Vec<u8>),
 }
 
@@ -166,43 +214,60 @@ impl From<u64> for PhpKey {
     }
 }
 
-/// A PHP value crossing the boundary as data — no JSON, no serialization.
+/// An owned PHP value converted directly across the Rust/PHP boundary without
+/// JSON or serialization overhead.
 ///
-/// | Variant | PHP side |
+/// | Variant | PHP equivalent |
 /// |---|---|
-/// | `Null` / `Bool` / `Int` / `Float` | the matching scalar |
-/// | `String` | a PHP string (raw bytes; embedded NULs fine) |
-/// | `List` | a packed array `[0 => .., 1 => ..]` |
-/// | `Array` | an ordered key/value array |
-/// | `Map` | an exact `stdClass` with byte-string property names |
+/// | [`Null`](Self::Null) / [`Bool`](Self::Bool) / [`Int`](Self::Int) / [`Float`](Self::Float) | Matching PHP scalar or `null` |
+/// | [`String`](Self::String) | PHP `string` (raw bytes; embedded NUL bytes allowed) |
+/// | [`List`](Self::List) | Packed list array (`[0 => ..., 1 => ...]`) |
+/// | [`Array`](Self::Array) | Ordered associative array preserving insertion order |
+/// | [`Map`](Self::Map) | Exact PHP `stdClass` object with byte-string property names |
 ///
-/// User-defined objects, `stdClass` subclasses, resources, and closures have
-/// no mapping — [`NativeError::UnsupportedType`] by design.
+/// User-defined objects, `stdClass` subclasses, closures, and PHP resources
+/// return [`NativeError::UnsupportedType`]. With the default `serde` feature
+/// enabled, `PhpValue::try_from(serde_json::Value)` converts JSON values
+/// directly (arrays become [`List`](Self::List) and objects become
+/// [`Array`](Self::Array)).
+///
+/// # Examples
+///
+/// ```
+/// use ripht_php_sapi::native::PhpValue;
+///
+/// let user = PhpValue::assoc([
+///     ("id", PhpValue::from(42_i64)),
+///     ("name", PhpValue::from("Ada")),
+///     ("tags", PhpValue::List(vec![PhpValue::from("admin")])),
+/// ]);
+/// assert!(matches!(user, PhpValue::Array(_)));
+/// ```
 #[derive(Clone, Debug, PartialEq)]
 pub enum PhpValue {
     /// PHP `null`.
     Null,
     /// PHP `bool`.
     Bool(bool),
-    /// PHP `int`.
+    /// PHP `int` (64-bit signed integer).
     Int(i64),
     /// PHP `float`.
     Float(f64),
-    /// PHP string as raw bytes.
+    /// PHP `string` stored as raw bytes.
     String(Vec<u8>),
-    /// Packed (sequential-integer-key) array.
+    /// Packed list PHP `array` (`array_is_list($v) === true`).
     List(Vec<PhpValue>),
-    /// Ordered key/value array; insertion order is preserved.
+    /// Ordered PHP `array` with mixed integer or string keys.
     Array(Vec<(PhpKey, PhpValue)>),
-    /// Ordered data map projected as exact PHP `stdClass`.
+    /// Ordered key-value map represented in PHP as an exact `stdClass` object.
     ///
-    /// Keys are raw string bytes. Integer keys are deliberately unavailable,
-    /// keeping this shape distinct from PHP arrays even when it is empty.
+    /// Keeps empty maps distinct from empty PHP arrays.
     Map(Vec<(Vec<u8>, PhpValue)>),
 }
 
 impl PhpValue {
-    /// Builds a [`PhpValue::Array`] from key/value pairs, preserving insertion order.
+    /// Builds an ordered associative PHP array ([`PhpValue::Array`]) from
+    /// key/value pairs.
     pub fn assoc(
         fields: impl IntoIterator<Item = (impl Into<PhpKey>, PhpValue)>,
     ) -> Self {
@@ -214,7 +279,8 @@ impl PhpValue {
         )
     }
 
-    /// Builds a [`PhpValue::Map`] from byte-string keys, preserving insertion order.
+    /// Builds an exact PHP `stdClass` data map ([`PhpValue::Map`]) from
+    /// byte-string property names and values.
     pub fn map(
         fields: impl IntoIterator<Item = (impl AsRef<[u8]>, PhpValue)>,
     ) -> Self {
@@ -226,7 +292,8 @@ impl PhpValue {
         )
     }
 
-    /// Builds a [`PhpValue::String`] from raw bytes (PHP strings are bytes, not UTF-8).
+    /// Builds a [`PhpValue::String`] from raw bytes (PHP strings need not be
+    /// UTF-8).
     pub fn string(value: impl Into<Vec<u8>>) -> Self {
         Self::String(value.into())
     }
@@ -332,63 +399,46 @@ impl TryFrom<serde_json::Value> for PhpValue {
 
 #[derive(Clone, Copy, Debug)]
 #[repr(transparent)]
-/// A registrable native function: name, handler, and arginfo, in the exact
-/// `#[repr(C)]` shape PHP's function table wants.
+/// A static PHP function-table entry (`zend_function_entry`) pairing a PHP
+/// function name, a C-ABI [`Handler`], and an [`ArgInfo`] table.
 ///
-/// Build entries in a `static` table and hand them to [`configure`] — PHP
-/// holds the pointers for the life of the process. A name that is already
-/// taken makes engine startup fail; see the name-collision notes on
-/// [`configure`].
+/// Store entries in a `static` slice and pass them to [`configure`]; PHP holds
+/// pointers into the table for the lifetime of the process. If you want to
+/// register Rust closures that capture state, use [`OwnedFunction`] and
+/// [`configure_owned`] instead.
 pub struct Function {
     entry: zend_function_entry,
 }
 
-/// Configures the engine with host-provided native PHP functions.
+/// Configures the PHP engine with a static table of native PHP functions.
 ///
-/// Ripht registers its compatibility functions first, then appends `functions`
-/// before PHP's function-table terminator. Both the function table and every
-/// pointer it contains must remain valid for the life of the process.
+/// Must be called once before the first [`Engine::start`](crate::Engine::start)
+/// or script execution (replaces calling [`Engine::configure`](crate::Engine::configure)
+/// directly). Ripht appends `functions` after its own built-in functions
+/// (listed by [`builtin_function_names`]). Both `functions` and every pointer
+/// inside it must remain valid for the life of the process.
 ///
-/// This is the explicit raw-native startup seam. Ordinary hosts should use
-/// [`Engine::configure`](crate::Engine::configure) instead.
+/// # Name collisions and reserved slots
 ///
-/// # Name collisions
+/// PHP registers a function table all-or-nothing. Ripht checks for duplicate
+/// names (ASCII case-insensitively) before startup and verifies after startup
+/// that no configured name collided with a PHP or extension function, failing
+/// startup with
+/// [`SapiError::NativeFunctionCollision`](crate::SapiError::NativeFunctionCollision)
+/// instead of silently dropping the table.
 ///
-/// PHP registers the whole table or none of it. A name that is already taken
-/// makes `zend_register_functions` unregister every function it had added from
-/// the table and fail, and `php_module_startup` ignores that failure, so a
-/// single collision would silently drop Ripht's own `fastcgi_finish_request`
-/// along with every host function. Ripht turns that into an error in two
-/// steps:
-///
-/// - Before PHP starts, the resolved table is checked against itself. Two
-///   names that differ at most in ASCII case fail with
-///   [`SapiError::NativeFunctionCollision`](crate::SapiError::NativeFunctionCollision),
-///   and so does a host `fastcgi_finish_request` while Ripht's own is enabled.
-/// - Once PHP has started, every configured name is looked up in the function
-///   table. A name registered under a different handler fails startup with the
-///   same error, and the engine is shut down again. A name that is absent
-///   is skipped, because `disable_functions` may remove a native on purpose;
-///   the check therefore reports nothing when `disable_functions` also removes
-///   the built-in that collided.
-///
-/// [`builtin_function_names`] lists the names Ripht registers itself. The names
-/// PHP and its extensions register are known only after startup, which is why
-/// the second step exists.
-///
-/// Each function registers behind a C trampoline that finds its handler in one
-/// of PHP's reserved function slots (`zend_get_resource_handle`), taken after
-/// the [`configure_startup`] hook has run. When none is left, startup fails with
-/// [`SapiError::NativeSlotUnavailable`](crate::SapiError::NativeSlotUnavailable)
-/// and the engine is shut down again. An empty table takes no slot.
+/// Each non-empty table claims one of PHP's reserved function slots
+/// (`zend_get_resource_handle`) so handlers run behind Ripht's C bailout
+/// trampoline; if no slot is free, startup fails with
+/// [`SapiError::NativeSlotUnavailable`](crate::SapiError::NativeSlotUnavailable).
 ///
 /// # Errors
 ///
 /// Returns [`SapiError::AlreadyInitialized`](crate::SapiError::AlreadyInitialized)
-/// after the first initialization attempt, whether it succeeded or failed, or
+/// after initialization was attempted, or
 /// [`SapiError::AlreadyConfigured`](crate::SapiError::AlreadyConfigured) if
-/// either configuration entry point was already called. A colliding table is
-/// not rejected here: the first explicit start or execution reports it.
+/// configuration was already applied. Name collisions and slot errors surface
+/// when the engine starts.
 pub fn configure(
     config: crate::SapiConfig,
     functions: &'static [Function],
@@ -396,16 +446,13 @@ pub fn configure(
     crate::Engine::configure_with_native_functions(config, functions)
 }
 
-/// The names of the functions Ripht registers itself.
+/// Lists the built-in PHP function names Ripht registers by default (such as
+/// `fastcgi_finish_request`).
 ///
-/// Ripht registers these while
-/// [`SapiConfig::fastcgi_finish_request_compatibility()`](crate::SapiConfig::fastcgi_finish_request_compatibility)
-/// is on, which is the default. The iterator yields them regardless of that
-/// flag.
-///
-/// This lists only what Ripht registers. PHP's and extensions' names are not
-/// known before startup, so a collision with them is caught by the startup
-/// check described on [`configure`] instead.
+/// Yields those names regardless of whether
+/// [`SapiConfig::fastcgi_finish_request_compatibility`](crate::SapiConfig::fastcgi_finish_request_compatibility)
+/// is enabled. Built-in functions provided by PHP itself or its extensions are
+/// checked during startup instead (see [`configure`]).
 pub fn builtin_function_names() -> impl Iterator<Item = &'static CStr> + Clone {
     native_functions::entries()
         .iter()
@@ -423,9 +470,9 @@ impl Function {
     /// # Safety
     ///
     /// `fname` must point to a process-lifetime nul-terminated string.
-    /// `arg_info` must point to process-lifetime Zend-compatible arginfo.
-    /// `handler` is called through Ripht's C trampoline with the call frame and
-    /// return slot PHP supplied, under the C calling convention its type names.
+    /// `arg_info` must point to process-lifetime Zend-compatible [`ArgInfo`]
+    /// rows (or null if no arginfo is provided). `handler` is invoked through
+    /// Ripht's C trampoline with PHP's active call frame and return-value slot.
     pub const unsafe fn new_unchecked(
         fname: *const c_char,
         handler: Handler,
@@ -449,27 +496,21 @@ impl Function {
         self.entry
     }
 
-    /// The declared argument count (`num_args`) recorded in this entry —
-    /// the arginfo parameter-row count, not Zend's required-argument
-    /// figure (that lives in arginfo row 0).
+    /// Returns the total declared parameter-row count (`num_args`) stored in
+    /// this entry (the minimum required argument count lives in [`ArgInfo`]
+    /// row 0).
     pub const fn required_num_args(&self) -> u32 {
         self.entry.num_args
     }
 
-    /// The name this entry registers the function under.
-    ///
-    /// Lets a host assert that its own name table and the entries it built from
-    /// that table still agree — the kind of index slip that otherwise registers
-    /// a handler under a neighbor's name and compiles cleanly.
+    /// Returns the raw nul-terminated C string pointer for the registered PHP
+    /// function name.
     pub const fn registered_name(&self) -> *const c_char {
         self.entry.fname
     }
 
-    /// The name this entry registers the function under, or `None` when the
-    /// entry carries no name.
-    ///
-    /// Lets a registry compare names without dereferencing the raw pointer
-    /// itself.
+    /// Returns the registered PHP function name as a `&'static CStr`, or
+    /// `None` for a table terminator entry ([`Function::end`]).
     pub const fn name(&self) -> Option<&'static CStr> {
         if self.entry.fname.is_null() {
             return None;
@@ -483,34 +524,35 @@ impl Function {
     }
 }
 
-/// PHP parameter/return type used in arginfo declarations.
+/// PHP parameter or return type used in [`ArgInfo`] signatures.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u32)]
 pub enum NativeType {
-    /// `mixed` — any value.
+    /// PHP `mixed` (any value).
     Mixed = 16,
-    /// `null`.
+    /// PHP `null`.
     Null = ffi::IS_NULL,
-    /// `bool`.
+    /// PHP `bool`.
     Bool = 18,
-    /// `int`.
+    /// PHP `int`.
     Int = ffi::IS_LONG,
-    /// `float`.
+    /// PHP `float`.
     Float = ffi::IS_DOUBLE,
-    /// `string`.
+    /// PHP `string`.
     String = ffi::IS_STRING,
-    /// `array`.
+    /// PHP `array`.
     Array = ffi::IS_ARRAY,
-    /// `object`.
+    /// PHP `object`.
     Object = ffi::IS_OBJECT,
-    /// `void`: a return type for a function with no result.
+    /// PHP `void` (return type only: no return value).
     Void = 14,
-    /// `never`: a return type only, for a function that does not return.
+    /// PHP `never` (return type only: never returns normally).
     Never = 17,
 }
 
-/// The engine's packed type descriptor inside an [`ArgInfo`] row. Built by
-/// the [`ArgInfo`] constructors; not used directly.
+/// Zend's packed type descriptor embedded inside each [`ArgInfo`] row.
+///
+/// Constructed automatically by [`ArgInfo`] helpers; not constructed directly.
 #[derive(Clone, Copy, Debug)]
 #[repr(C)]
 pub struct ZendType {
@@ -519,12 +561,29 @@ pub struct ZendType {
     _padding: u32,
 }
 
-/// One row of a function's arginfo table: the return-type row first, then
-/// one row per parameter.
+/// One row of a native PHP function's argument and return-type signature table.
 ///
-/// Rows are `#[repr(C)]` and must live in `static` tables — PHP keeps
-/// pointers to them for the life of the process. See
-/// `examples/native_function.rs` for the full registration shape.
+/// Row `0` declares the return type and required argument count
+/// ([`ArgInfo::return_type`], [`ArgInfo::return_type_nullable`], or
+/// [`ArgInfo::constructor`]), followed by one row per parameter
+/// ([`ArgInfo::required`], [`ArgInfo::nullable`], [`ArgInfo::default_null`],
+/// or [`ArgInfo::optional`]). Store the array in a `static` because PHP keeps
+/// pointers to it for the life of the process.
+///
+/// # Examples
+///
+/// Declaring `slugify(string $text, ?string $sep = null): string`:
+///
+/// ```
+/// use ripht_php_sapi::native::{ArgInfo, NativeType};
+///
+/// static SLUGIFY_ARGS: [ArgInfo; 3] = [
+///     ArgInfo::return_type(NativeType::String, 1),
+///     ArgInfo::required(c"text".as_ptr(), NativeType::String),
+///     ArgInfo::default_null(c"sep".as_ptr(), NativeType::String),
+/// ];
+/// # assert_eq!(SLUGIFY_ARGS.len(), 3);
+/// ```
 #[derive(Clone, Copy, Debug)]
 #[repr(C)]
 pub struct ArgInfo {
@@ -537,21 +596,13 @@ pub struct ArgInfo {
 unsafe impl Sync for ArgInfo {}
 
 impl ArgInfo {
-    /// Generates the return-type row of an arginfo table (row 0), with `null`
-    /// not allowed.
+    /// Builds row 0 (the return-type header) of an arginfo table for a
+    /// non-nullable return type.
     ///
-    /// `required_num_args` is how many leading parameters PHP will *insist* on;
-    /// calling with fewer raises `ArgumentCountError` before the handler runs.
-    /// It is not the total parameter count — that is the row count, recorded
-    /// separately as `num_args` on the function entry.
-    ///
-    /// # Why row 0 carries an argument count
-    ///
-    /// PHP overlays this row with `zend_internal_function_info`, whose first
-    /// field is `required_num_args` and occupies the same bytes as [`Self`]'s
-    /// `name`. Row 0 therefore has no name, and the slot is read as an integer
-    /// rather than dereferenced. `ZEND_BEGIN_ARG_INFO_EX` does the same thing
-    /// in C, casting the count straight into the pointer field.
+    /// `required_num_args` is the minimum number of arguments PHP requires at
+    /// call time (fewer raises `ArgumentCountError` before your Rust handler
+    /// runs). Total parameter count is passed separately as `num_args` on
+    /// [`Function::new_unchecked`] or [`OwnedFunction::new`].
     pub const fn return_type(
         native_type: NativeType,
         required_num_args: u32,
@@ -559,8 +610,9 @@ impl ArgInfo {
         Self::return_type_nullable(native_type, false, required_num_args)
     }
 
-    /// Generates the return-type row of an arginfo table, optionally allowing
-    /// `null`. See [`Self::return_type`] for what `required_num_args` means.
+    /// Builds row 0 (the return-type header) of an arginfo table, optionally
+    /// allowing `null` returns. See [`Self::return_type`] for
+    /// `required_num_args`.
     pub const fn return_type_nullable(
         native_type: NativeType,
         allow_null: bool,
@@ -579,9 +631,8 @@ impl ArgInfo {
         }
     }
 
-    /// Generates the return-type row of a constructor's arginfo table, which
-    /// declares no return type. See [`Self::return_type`] for what
-    /// `required_num_args` means.
+    /// Builds row 0 for a PHP `__construct` method (constructors declare no
+    /// return type in PHP). See [`Self::return_type`] for `required_num_args`.
     pub const fn constructor(required_num_args: u32) -> Self {
         Self {
             name: ptr::without_provenance(required_num_args as usize),
@@ -594,9 +645,10 @@ impl ArgInfo {
         }
     }
 
-    /// Generates a required-argument row named `name`, with `null` not allowed.
+    /// Builds a required, non-nullable parameter row named `name`.
     ///
-    /// `name` must point to a process-lifetime nul-terminated string; PHP keeps the pointer.
+    /// `name` must point to a process-lifetime nul-terminated C string (for
+    /// example `c"text".as_ptr()`).
     pub const fn required(
         name: *const c_char,
         native_type: NativeType,
@@ -604,9 +656,9 @@ impl ArgInfo {
         Self::nullable(name, native_type, false)
     }
 
-    /// Generates an argument row named `name`, optionally allowing `null`.
+    /// Builds a parameter row named `name` that optionally accepts `null`.
     ///
-    /// `name` must point to a process-lifetime nul-terminated string; PHP keeps the pointer.
+    /// `name` must point to a process-lifetime nul-terminated C string.
     pub const fn nullable(
         name: *const c_char,
         native_type: NativeType,
@@ -619,9 +671,10 @@ impl ArgInfo {
         }
     }
 
-    /// Generates a nullable argument row with a PHP `null` default.
+    /// Builds a nullable optional parameter row defaulting to PHP `null`
+    /// (for example `?string $sep = null`).
     ///
-    /// `name` must point to a process-lifetime nul-terminated string.
+    /// `name` must point to a process-lifetime nul-terminated C string.
     pub const fn default_null(
         name: *const c_char,
         native_type: NativeType,
@@ -632,12 +685,12 @@ impl ArgInfo {
         }
     }
 
-    /// Generates an optional argument row, with `null` not allowed, whose
-    /// default is the PHP constant expression `default`, such as `''` or `0`.
+    /// Builds a non-nullable optional parameter row whose default is the PHP
+    /// constant expression `default` (such as `c"''"` or `c"0"`).
     ///
-    /// PHP evaluates `default` when a call skips the argument by name, and
-    /// reflection reports it. `name` must point to a process-lifetime
-    /// nul-terminated string.
+    /// PHP evaluates `default` when callers skip the argument by name, and
+    /// Reflection reports it. `name` must point to a process-lifetime
+    /// nul-terminated C string.
     pub const fn optional(
         name: *const c_char,
         native_type: NativeType,
@@ -667,15 +720,14 @@ const fn type_mask(native_type: NativeType) -> u32 {
     }
 }
 
-/// The active native call: callback-scoped authority over PHP request state.
+/// Handle to the active PHP-to-Rust call frame, provided to handlers by
+/// [`invoke`], [`invoke_throwing`], [`OwnedFunction`], and [`OwnedClass`].
 ///
-/// Arguments are **1-based** ([`arg_value(1)`](Self::arg_value) is the
-/// first). Borrowed views ([`ZvalRef`]) live only as long as the call
-/// frame — nothing PHP owns escapes the callback.
+/// Arguments are **1-based** (`call.arg_value(1)` is the first argument). Any
+/// borrowed [`ZvalRef`] or `&[u8]` tied to `'frame` stays scoped to the
+/// callback so PHP-owned memory can never escape after the call returns.
 ///
-/// `Call` is intentionally neither `Send` nor `Sync`: it belongs to the thread
-/// PHP called it on, and the authority granted to one native callback cannot
-/// leave that callback or cross a thread boundary.
+/// `Call` is `!Send` and `!Sync` so it cannot move to another thread:
 ///
 /// ```compile_fail
 /// use ripht_php_sapi::native::Call;
@@ -815,27 +867,21 @@ impl<'frame> Call<'frame> {
             .ok()
     }
 
-    /// Finalizes the active request response without ending PHP execution.
+    /// Finalizes the active HTTP response while letting the PHP script keep
+    /// running (the Rust equivalent of calling `fastcgi_finish_request()`).
     ///
-    /// Returns `false` when no request response remains open. The callback
-    /// capability already holds the engine entry, so this operation cannot be
-    /// invoked from capability-free safe Rust.
+    /// Returns `false` if no open response can be finalized.
     pub fn finish_current_request(&self) -> bool {
         super::callbacks::finish_current_request()
     }
 
-    /// Borrows the request-scoped state the host attached with
+    /// Borrows request-scoped Rust state attached to this execution via
     /// [`ExecutionOptions::request_state`](crate::ExecutionOptions::request_state).
     ///
-    /// Returns `None` outside a request, when the host attached no state of
-    /// type `T`, and on every execute path that takes no
-    /// [`ExecutionOptions`](crate::ExecutionOptions) (`execute`,
-    /// `execute_streaming`, `execute_with_hooks`, and the CLI commands).
-    ///
-    /// The borrow ends with this call, so the reference cannot outlive the
-    /// native handler that asked for it. The request releases the state when
-    /// it ends, never earlier; `T::drop` must not panic (see
-    /// [`ExecutionOptions::request_state`](crate::ExecutionOptions::request_state)).
+    /// Returns `None` if no state of type `T` was attached, or when running on
+    /// an execute method that does not accept [`ExecutionOptions`](crate::ExecutionOptions).
+    /// The returned reference is tied to `&self` so it cannot outlive the
+    /// native call:
     ///
     /// ```compile_fail
     /// use std::ffi::c_void;
@@ -873,31 +919,21 @@ impl<'frame> Call<'frame> {
         unsafe { (*context).request_state::<T>() }
     }
 
-    /// How long PHP will let this request keep running, or `None` when it has
-    /// no time limit.
+    /// Returns how much time PHP's `max_execution_time` timer has left for the
+    /// active request, or `None` if execution time is unlimited.
     ///
-    /// This reads the timeout timer PHP actually armed, so it stays correct
-    /// after `set_time_limit`, `ini_set('max_execution_time')`, and a
-    /// per-request INI override, each of which restarts the limit from its new
-    /// value. `Some(Duration::ZERO)` means the limit has expired **or** that
-    /// this build's timer cannot be read; treat both as "do not wait".
+    /// Reflects live changes made by `set_time_limit()`, `ini_set()`, and
+    /// per-request INI overrides. `Some(Duration::ZERO)` means either the
+    /// limit expired or this platform (such as Windows) cannot read back the
+    /// timer — treat both as "do not block".
     ///
-    /// # A native that waits must clamp itself
+    /// # Bounding blocking waits in native functions
     ///
-    /// The SAPI does not bound a native's blocking. PHP keeps counting
-    /// `max_execution_time` while a native is parked, and once the limit has
-    /// passed by `hard_timeout` seconds more (default 2) the engine's timeout
-    /// handler calls `_exit(124)`, ending the whole process without unwinding.
-    /// A wait therefore must not exceed this value minus a margin; a wait
-    /// longer than the limit plus `hard_timeout` is not a late error but the
-    /// death of the worker.
-    ///
-    /// Where the platform arms the timer against wall-clock time (Apple
-    /// Silicon, Cygwin, PASE) the value falls while a native waits. Elsewhere
-    /// PHP counts process CPU time, a parked native consumes none of it, and
-    /// the value is only an upper bound on a safe wait. Windows PHP keeps no
-    /// timer it can read back, so an armed limit reads `Some(Duration::ZERO)`
-    /// there, and a wait bounded by it doesn't wait.
+    /// PHP continues counting `max_execution_time` while a native function
+    /// blocks; exceeding `max_execution_time + hard_timeout` (default 2 s)
+    /// causes PHP to terminate the process with `_exit(124)`. Clamp any
+    /// blocking wait inside a native function to stay below both this value
+    /// and [`ExecutionControl::deadline_remaining`](crate::ExecutionControl::deadline_remaining).
     pub fn execution_time_remaining(&self) -> Option<Duration> {
         let mut microseconds = 0_u64;
 
@@ -1724,9 +1760,12 @@ fn uninit_zval() -> ReturnValue {
     }
 }
 
+/// Allocates a PHP `zend_string` initialized with a copy of `value`.
+///
 /// # Safety
 ///
-/// Must be called while the PHP engine allocator is initialized.
+/// Must be called on the active engine thread while PHP's memory allocator is
+/// initialized.
 pub unsafe fn zend_string(value: &[u8]) -> *mut zend_string {
     // SAFETY: guaranteed by the caller.
     unsafe { ffi::zend_string_init_rust(value) }

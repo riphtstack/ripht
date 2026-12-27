@@ -11,6 +11,40 @@
   `EmbeddedApp::verify_on_start` checks the files on each start. `App::embedded`
   needs the `serve` feature, or `runtime-bundle` beside the default ones. On
   Windows it returns an error.
+- `App::transform` (feature `transform`, part of `full`) runs a Rust
+  `Transform` on each PHP file as PHP compiles it, in in-process requests,
+  linked workers and their PHP children. It gets the file as a `SourceFile` and
+  returns the `Edit`s to make, or a `Rejection` that PHP throws as a
+  `CompileError` at the line it names. Every line keeps its number. OPcache
+  stores the edited file, apart from those compiled under another
+  `Transform::cache_key`. A worker or a PHP child with other transforms than
+  its server is refused, and so is a request of an app with other transforms
+  than PHP started with. Runtime bundles and application plans refuse an app
+  that has any.
+- `EngineProcess` refuses `SapiConfig::compile_transform` together with a fork
+  boot (`EngineProcessError::ForkCompileTransforms`).
+
+### Fixed
+- An app without the `native-functions` feature can send a request before it
+  serves. Its workers used to stop with "PHP initialization was already
+  attempted".
+- When a request sent before serving started PHP with other INI entries than
+  the server's, the worker reports the first one that differs. It used to serve
+  with the request's.
+- An app without Rust functions or classes gets PHP's own error when PHP was
+  already configured or started. It used to say that the application functions
+  could not be registered.
+
+## [0.4.0-beta.10] - 2026-12-26
+
+### Changed
+- On Windows, closing the console gives the requests in flight 3 seconds to
+  finish before the server stops.
+
+### Fixed
+- On Windows, a worker roll starts the new workers on a fresh OPcache. With
+  `opcache.validate_timestamps=0` and two or more workers, a rolled server used
+  to keep serving the code it had cached.
 
 ## [0.4.0-beta.9] - 2026-12-26
 

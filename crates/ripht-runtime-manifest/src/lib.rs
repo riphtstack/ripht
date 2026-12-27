@@ -1,10 +1,60 @@
 #![warn(missing_docs)]
 
-//! Provider-neutral PHP runtime identity and static-link manifest validation.
+//! Validates static PHP builds, enforces PHP security floors, resolves
+//! extension lists, and reads or writes runtime manifests.
 //!
-//! This leaf crate defines the immutable runtime profile and the static PHP
-//! link-plan contract shared by builders, hosts, and final link owners. It
-//! does not initialize PHP, start workers, or depend on an async runtime.
+//! When Ripht builds a server binary, Cargo links PHP statically into the
+//! executable from a local PHP installation prefix. This crate provides the
+//! shared validation and metadata layer used by build scripts, `ripht` CLI
+//! commands, and hosts — without starting PHP, spawning worker processes, or
+//! requiring an async runtime.
+//!
+//! # What this crate covers
+//!
+//! - **PHP security floors** ([`PHP_SECURITY_FLOOR`], [`check_php_release`],
+//!   [`check_prefix_release`], [`PhpRelease`]): accepts only non-thread-safe
+//!   PHP builds on supported branches at or above their security floor
+//!   (`8.4.29`, `8.5.14`, `8.6.1`).
+//! - **Extension resolution** ([`ExtensionInputs`], [`ExtensionPreset`],
+//!   [`PhpExtensionName`], [`BuiltExtension`], [`BuiltExtensions`]): normalizes
+//!   and merges extensions requested by presets, Composer `ext-*` entries, and
+//!   explicit config into a deterministic sorted list.
+//! - **Static PHP prefixes and link plans** ([`select_php_prefix`],
+//!   [`validate_runtime_prefix`], [`inspect_link_plan`], [`LINK_PLAN`],
+//!   [`LINK_PLAN_SCHEMA_VERSION`]): checks `lib/libphp.a` (or
+//!   `lib/php8embed.lib` on Windows), required PHP headers, and schema-6
+//!   `lib/ripht-link-plan.json` linker directives.
+//! - **Installed build selection** ([`BuildName`], [`BuildId`],
+//!   [`BuildSelection`], [`cargo_selection`]): reads and writes `names.toml`
+//!   and `selection.toml` so Cargo and the `ripht` CLI agree on which PHP build
+//!   is active.
+//! - **Runtime profiles and license bundles** ([`RuntimeProfileMetadata`],
+//!   [`RuntimeLicenseManifest`], [`RuntimeTargetTriple`]): serializes and
+//!   verifies deterministic JSON metadata and license notice directories for a
+//!   built PHP runtime.
+//!
+//! # Example
+//!
+//! Check a PHP release against the security floor and resolve a project's
+//! extension list — no PHP installation required:
+//!
+//! ```rust
+//! use ripht_runtime_manifest::{ExtensionInputs, check_php_release};
+//!
+//! let release = check_php_release("8.5.14")?;
+//! assert_eq!(release.branch(), "8.5");
+//!
+//! let extensions = ExtensionInputs {
+//!     baseline: vec!["curl".into(), "PDO_MYSQL".into()],
+//!     composer_required: vec!["ext-mbstring".into(), "ext-pdo_mysql".into()],
+//!     explicit_additions: vec!["redis".into()],
+//! }
+//! .resolve()?;
+//!
+//! let names: Vec<&str> = extensions.iter().map(|ext| ext.name().as_str()).collect();
+//! assert_eq!(names, vec!["curl", "mbstring", "pdo_mysql", "redis"]);
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
 
 mod build_contract;
 mod build_selection;

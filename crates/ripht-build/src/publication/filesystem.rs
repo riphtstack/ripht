@@ -1,10 +1,9 @@
-//! Classifies the filesystem under a generation directory.
+//! Detecting whether a generation store lives on a local or network filesystem.
 //!
-//! `flock` on a directory is dependable on local filesystems. On network
-//! filesystems its behavior depends on the server and the client, so leases and
-//! collection refuse them.
-//!
-//! Windows refuses a path whose volume `GetDriveTypeW` reports as a remote drive.
+//! Generation leases and garbage collection rely on directory `flock` (Unix)
+//! or delete share modes (Windows), which behave unreliably on NFS, SMB, and
+//! other remote mounts. This module rejects known network filesystems before
+//! taking a lease or running `gc`.
 
 use std::fs::File;
 use std::io;
