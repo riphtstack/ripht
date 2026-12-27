@@ -1,5 +1,29 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+- `App::transform` (feature `transform`, part of `full`) runs a Rust
+  `Transform` on each PHP file as PHP compiles it, in in-process requests,
+  linked workers and their PHP children. It gets the file as a `SourceFile` and
+  returns the `Edit`s to make, or a `Rejection` that PHP throws as a
+  `CompileError` at the line it names. Every line keeps its number. OPcache
+  stores the edited file, apart from those compiled under another
+  `Transform::cache_key`. A worker or a PHP child with other transforms than
+  its server is refused, and so is a request of an app with other transforms
+  than PHP started with. Runtime bundles and application plans refuse an app
+  that has any.
+- `EngineProcess` refuses `SapiConfig::compile_transform` together with a fork
+  boot (`EngineProcessError::ForkCompileTransforms`).
+
+### Fixed
+- An app without the `native-functions` feature can send a request before it
+  serves. Its workers used to stop with "PHP initialization was already
+  attempted".
+- When a request sent before serving started PHP with other INI entries than
+  the server's, the worker reports the first one that differs. It used to serve
+  with the request's.
+
 ## [0.4.0-beta.10] - 2026-12-26
 
 ### Changed
