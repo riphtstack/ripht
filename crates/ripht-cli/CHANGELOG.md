@@ -6,6 +6,9 @@
 
 - On Windows, `ripht serve` runs an application on a network share
   (`\\server\share`). Every request used to fail to open its script.
+- On Windows, PHP under `ripht serve` opens relative paths, and `getcwd()`
+  returns `C:\app`. The working directory used to be a `\\?\C:\app` path, and
+  most of PHP's file functions refuse those.
 
 ## [0.4.0-beta.10] - 2026-12-26
 

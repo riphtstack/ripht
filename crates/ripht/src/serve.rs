@@ -1564,7 +1564,7 @@ fn worker_commands(
         function_tracing,
         || {
             runtime
-                .worker_command(application.root())
+                .worker_command(ripht_php_sapi::php_path(application.root()))
                 .map_err(ServeError::runtime_bundle)
         },
     )

@@ -26,9 +26,9 @@
 - An app without Rust functions or classes gets PHP's own error on each request
   when PHP was already configured or started. It used to say that the
   application functions could not be registered.
-- On Windows, PHP under `App::serve` opens relative paths, and `getcwd()`
-  returns `C:\app`. The working directory used to be a `\\?\C:\app` path, which
-  PHP refuses.
+- On Windows, served PHP opens relative paths, and `getcwd()` returns `C:\app`.
+  A worker's working directory used to be a `\\?\C:\app` path, and most of
+  PHP's file functions refuse those.
 - On Windows, an app or a PHP build on a network share works for PHP child
   processes and `extension_dir`: PHP gets `\\server\share`.
 - On Windows, `ripht_host_status`, `ripht_host_drain`,

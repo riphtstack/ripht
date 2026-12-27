@@ -78,7 +78,7 @@ if (isset($_GET['hold'])) {
     echo 'held';
     return;
 }
-echo 'ready';
+echo file_exists('public/index.php') ? 'ready' : 'no public/index.php in ' . getcwd();
 "#;
 
 /// An unpacked release: `bin\ripht.exe` and the `runtime\` built for it, a
