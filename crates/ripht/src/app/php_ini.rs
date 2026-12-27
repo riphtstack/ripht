@@ -4,7 +4,6 @@ use ripht_app::RiphtConfig;
 use ripht_php_sapi::{Engine, SapiConfig};
 
 use super::AppRequestError;
-use crate::command::define_value;
 
 /// One startup PHP INI entry together with the layer that defined it.
 #[derive(Clone, Debug)]
@@ -44,7 +43,7 @@ pub(crate) fn entries(config: Option<&RiphtConfig>, app: &[(String, String)]) ->
 /// Appends `entries` to `config` so they take precedence over earlier INI entries.
 pub(crate) fn apply(config: SapiConfig, entries: &[PhpIniEntry]) -> SapiConfig {
     entries.iter().fold(config, |config, entry| {
-        config.ini_entry(&entry.name, define_value(&entry.value))
+        config.ini_entry(&entry.name, &entry.value)
     })
 }
 

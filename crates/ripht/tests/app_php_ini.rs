@@ -52,7 +52,6 @@ fn main() -> Result<(), Box<dyn Error>> {
     let in_process = [
         ("in-process", "64M|1000"),
         ("rust-override", "96M|1000"),
-        ("path", "96M|1000|/logs/a~1 (x)"),
         ("phprc", "64M|1234"),
         ("conflict", "64M|1000;refused;64M|1000"),
         ("linked", "64M|1000"),
@@ -114,14 +113,6 @@ fn scenario(name: &str) -> Result<String, Box<dyn Error>> {
     match name {
         "in-process" | "phprc" => Ok(body(&app.load_config()?)?),
         "rust-override" => body(&app.php_ini("memory_limit", "96M").load_config()?),
-        "path" => {
-            let app = app
-                .php_ini("error_log", "/logs/a~1 (x)")
-                .php_ini("memory_limit", "96M");
-            let served = body(&app)?;
-            let log = ripht::Engine::get_ini("error_log").unwrap_or_default();
-            Ok(format!("{served}|{log}"))
-        }
         "unknown" => body(&app.php_ini("memory_limt", "1G")),
         "php-already-started" => {
             ripht::Engine::start()?;

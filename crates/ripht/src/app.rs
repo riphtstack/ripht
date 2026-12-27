@@ -260,9 +260,8 @@ impl App {
     /// regardless of call order. Calling `php_ini` twice for the same directive
     /// keeps the later value.
     ///
-    /// PHP reads `value` as `php -d` does. One that starts with a letter or a
-    /// digit can be an expression, such as `E_ALL & ~E_NOTICE`, so put a Windows
-    /// path that holds `~`, `(` or `&` in double quotes: `"\"C:\\Logs~1\\php.log\""`.
+    /// PHP reads `value` as it reads a line of `php.ini`, so put a path that
+    /// holds `~`, `(` or `&` in single quotes: `"'C:/Logs~1/php.log'"`.
     ///
     /// If PHP does not recognize a directive name, the first request or server
     /// startup fails with an error naming both the directive and `App::php_ini`.
