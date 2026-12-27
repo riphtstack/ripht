@@ -1,3 +1,5 @@
+//! Filter matching logic for declaration, type, token, node, reference, and source-fact queries.
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::records::{

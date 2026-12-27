@@ -1,4 +1,19 @@
-//! PHP-compatible execution through the Ripht facade.
+//! Drop-in `php` and `ripht run` execution: scripts, one-liners, linting,
+//! function tracing, and the `php -S` development server.
+//!
+//! When `ripht` is invoked as `php` (or `php8.5`, `php85`, etc.) or as
+//! `ripht run`, this module parses PHP's CLI flags directly through
+//! `ripht::command::Command` rather than clap, preserving `php`'s own `-h`
+//! usage output, exit codes, and diagnostics:
+//!
+//! - Scripts, `-r` one-liners, `-B`/`-R`/`-F`/`-E`, `-a` interactive shell,
+//!   `-l` syntax linting, and reflection flags run directly on the embedded
+//!   PHP engine.
+//! - `ripht run --trace=PATTERN` and `--trace-exclude=PATTERN` enable function
+//!   tracing and render the call tree to `stderr` after execution.
+//! - `php -S host:port [-t docroot] [router.php]` launches
+//!   `ripht::advanced::serve::DevelopmentServer` with stock `php -S` startup
+//!   checks, log format, `PHP_CLI_SERVER_WORKERS` support, and signal handling.
 
 use std::error::Error;
 use std::ffi::{OsStr, OsString};
@@ -59,7 +74,7 @@ pub(super) fn execute(
     )
 }
 
-/// How php-cli's arguments reached `ripht`.
+/// How PHP CLI arguments reached `ripht`: via `ripht run` or via a `php` symlink.
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Invocation<'a> {
     /// `ripht run ARGS`; `argv0` as invoked.
@@ -98,9 +113,10 @@ impl Invocation<'_> {
     }
 }
 
-/// Whether `argv0` names php: `php`, or `php` and a version such as `php8.5`
-/// or `php85`, in any case, since case-insensitive file systems run `PHP` as
-/// `php`. `phpunit` and `php-cgi` are not.
+/// Reports whether `argv0` looks like a PHP executable name (`php`, `php8.5`,
+/// `php85`, etc., case-insensitively and ignoring `.exe` on Windows).
+///
+/// Rejects tool names such as `phpunit`, `php-cgi`, `php8.5-fpm`, and `phpize`.
 pub(super) fn named_php(argv0: &OsStr) -> bool {
     let Some(name) = Path::new(argv0).file_name().and_then(OsStr::to_str) else {
         return false;
@@ -165,9 +181,9 @@ fn sibling_php(argv0: &OsStr, executable: &Path) -> Option<PathBuf> {
     .find(|candidate| std::fs::canonicalize(candidate).is_ok_and(|target| target == resolved))
 }
 
-/// `php -l a.php b.php`: php lints each script in a request of its own, says
-/// so for one it cannot open and goes on, and exits with the last failure it
-/// recorded: 255 for a script with errors, 1 for a missing one.
+/// Runs `php -l` across multiple files, executing each file in its own request,
+/// reporting unreadable files to `stderr`, and returning the last failure code
+/// (`255` for syntax errors, `1` for missing files).
 fn lint_each(
     paths: Vec<OsString>,
     working_dir: &Path,
@@ -202,8 +218,8 @@ fn lint_each(
     ))
 }
 
-/// php-cli's message for a script it cannot open (`cli_seek_file_begin`), the
-/// name written as given.
+/// Prints PHP CLI's standard `"Could not open input file: <name>"` message to
+/// `stderr` and returns exit code `1`.
 fn could_not_open(name: &[u8]) -> ExitCode {
     let mut stderr = io::stderr().lock();
     let _ = stderr.write_all(b"Could not open input file: ");
@@ -212,8 +228,8 @@ fn could_not_open(name: &[u8]) -> ExitCode {
     ExitCode::from(1)
 }
 
-/// Runs php-cli's `arguments`, as `php` would: its usage for `-h`, its own
-/// messages for refused options, and the program's exit status otherwise.
+/// Parses and runs PHP CLI `arguments`, matching `php`'s usage output, option
+/// errors, `-S` development server, `--trace` output, and exit status.
 pub(super) fn execute_arguments(
     arguments: &[OsString],
     invocation: Invocation<'_>,
@@ -383,10 +399,12 @@ pub(super) fn execute_arguments(
     Ok(ExitCode::from(command::exit_code(&result)))
 }
 
-/// php -S (`do_cli_server`, php-src `sapi/cli/php_cli_server.c`): php's
-/// development server on the Ripht host, until SIGINT or SIGTERM, or on Windows
-/// Ctrl-C, Ctrl-Break or console close. Its checks and messages come in php's
-/// order: the document root, the address, then the listener.
+/// Runs the `php -S` built-in development server on
+/// [`DevelopmentServer`](ripht::advanced::serve::DevelopmentServer) until
+/// `SIGINT`, `SIGTERM`, or Windows `Ctrl-C`/`Ctrl-Break`/console close.
+///
+/// Validates the document root, bind address, and optional router script in
+/// the same order and with the same error messages as stock `php -S`.
 #[allow(
     clippy::disallowed_macros,
     reason = "The development server writes PHP-compatible diagnostics"
@@ -570,8 +588,8 @@ fn server_port(port: &str) -> Option<u16> {
     }
 }
 
-/// A run that ended after SIGINT or SIGTERM. `main` exits by the signal once its
-/// engine process dropped.
+/// Marker error indicating the run ended due to `SIGINT` or `SIGTERM` so
+/// `main` can drop [`EngineProcess`] and re-exit with that signal.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[derive(Debug)]
 pub(super) struct SignalExit(pub(super) SignalStop);
@@ -586,19 +604,19 @@ impl fmt::Display for SignalExit {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 impl Error for SignalExit {}
 
-/// The fork boot for a script: the autoload file of the Composer project that
-/// holds it, found from the script's directory upward. A script outside any
-/// Composer project has none, and so does one whose manifest cannot be read or
-/// parsed, or whose autoload file does not exist yet (`composer install` never
-/// ran): the fork boot only matters to a script that forks, so none of these may
-/// stop a script that never does, and a child is never handed a path that is
-/// not there. Without a boot, `ripht_process_run` refuses `fork_boot_unavailable`.
+/// Discovers a script's Composer `vendor/autoload.php` for `ripht_process_run`
+/// child processes by walking up from the script's parent directory.
+///
+/// Returns `None` when outside a Composer project or before `composer install`
+/// has generated `vendor/autoload.php`, so ordinary scripts that never fork
+/// are unaffected; calling `ripht_process_run` without one returns
+/// `fork_boot_unavailable`.
 fn script_fork_boot(script: &Path) -> Option<ForkBoot> {
     directory_fork_boot(script.parent()?)
 }
 
-/// The fork boot for PHP running in `directory`: the autoload file of the
-/// Composer project that holds it, under the same rules as a script's.
+/// Discovers the Composer `vendor/autoload.php` governing `directory` for
+/// forked PHP children under the same rules as [`script_fork_boot`].
 pub(super) fn directory_fork_boot(directory: &Path) -> Option<ForkBoot> {
     let location = locate_composer_from(directory, ComposerManifestMatch::File).ok()??;
     let project = parse_composer(&location).ok()?;

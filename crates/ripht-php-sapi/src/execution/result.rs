@@ -1,25 +1,33 @@
 use super::header::ResponseHeader;
 use super::message::{ExecutionMessage, SyslogLevel};
 
-/// The completed response: status, headers, body, and diagnostics.
+/// Completed response from a PHP execution: HTTP status, headers, body, exit
+/// status, diagnostics, and optional function trace.
 ///
-/// Returned by [`execute`](crate::Engine::execute),
-/// [`execute_streaming`](crate::Engine::execute_streaming) (body
-/// **empty** — the chunks went to your callback), and
-/// [`execute_with_hooks`](crate::Engine::execute_with_hooks) (body
-/// empty for chunks your hook consumed with `OutputAction::Done`).
+/// Returned by [`Engine::execute`](crate::Engine::execute),
+/// [`Engine::execute_streaming`](crate::Engine::execute_streaming) (with an
+/// empty body because chunks were passed to your callback), and
+/// [`Engine::execute_with_hooks`](crate::Engine::execute_with_hooks) (body
+/// empty if your hook returned [`OutputAction::Done`](crate::OutputAction::Done)).
 ///
-/// A PHP-level failure is not a Rust error: check
-/// [`exit_status`](Self::exit_status) / [`has_errors`](Self::has_errors).
+/// # PHP errors return as values
 ///
-/// # The four body accessors
+/// A PHP fatal error, uncaught exception, or non-zero `exit()` does **not**
+/// return a Rust `Err` — it comes back inside `ExecutionResult`. An uncaught
+/// fatal changes an unsent `200` status to `500` (whether `display_errors` is
+/// on or off; if headers were already sent or the script chose another status,
+/// that status stays), sets [`exit_status`](Self::exit_status) to `255`, and
+/// records the error in [`errors`](Self::errors). To catch warnings in tests
+/// too, check `result.messages().any(|m| m.is_warning_or_worse())`.
 ///
-/// | Method | Returns | Cost |
+/// # Reading the response body
+///
+/// | Method | Returns | Behavior |
 /// |---|---|---|
-/// | [`body`](Self::body) | `&[u8]` | borrows the bytes |
-/// | [`into_body`](Self::into_body) | `Vec<u8>` | consumes the response |
-/// | [`text`](Self::text) | `String` | clones, lossy UTF-8 |
-/// | [`try_text`](Self::try_text) | `&str` | borrows, strict UTF-8 |
+/// | [`body`](Self::body) | `&[u8]` | borrows raw bytes with zero copy |
+/// | [`into_body`](Self::into_body) | `Vec<u8>` | moves the buffer out |
+/// | [`text`](Self::text) | `String` | owned lossy UTF-8 conversion |
+/// | [`try_text`](Self::try_text) | `Result<&str, Utf8Error>` | borrows strict UTF-8 |
 #[must_use]
 #[derive(Debug, Clone)]
 pub struct ExecutionResult {
@@ -29,19 +37,15 @@ pub struct ExecutionResult {
     headers: Vec<ResponseHeader>,
     messages: Vec<ExecutionMessage>,
     callback_panics: Vec<&'static str>,
-    /// The request's call tree, drained at teardown when the tracer is
-    /// registered.
-    ///
-    /// Private with accessors rather than a public field: `new` takes five
-    /// positional arguments and is not `#[non_exhaustive]`, so a public field
-    /// would break every caller. Same shape as `callback_panics`.
+    /// Per-function call tree drained at request teardown when tracing is registered.
     trace: Option<super::FunctionTrace>,
-    /// The request's router returned `false`.
+    /// Whether the request's router script returned `false`.
     router_declined: bool,
 }
 
 impl ExecutionResult {
-    /// Assembles a result; hosts normally receive one rather than build one.
+    /// Creates an [`ExecutionResult`] manually (mostly useful in tests; normal
+    /// callers receive results from [`Engine`](crate::Engine)).
     pub fn new(
         status: u16,
         exit_status: i32,
@@ -61,93 +65,104 @@ impl ExecutionResult {
         }
     }
 
-    /// Returns the response body as bytes.
+    /// Borrows the raw response body bytes.
     pub fn body(&self) -> &[u8] {
         &self.body
     }
 
-    /// Consumes the response and returns its body.
+    /// Consumes the result and returns the owned response body bytes.
     pub fn into_body(self) -> Vec<u8> {
         self.body
     }
 
-    /// The body as an owned `String`, invalid UTF-8 replaced.
+    /// Decodes the response body as UTF-8, replacing invalid byte sequences
+    /// with `U+FFFD`.
     pub fn text(&self) -> String {
         String::from_utf8_lossy(&self.body).into_owned()
     }
 
-    /// The body borrowed as `&str`; errors on invalid UTF-8.
+    /// Borrows the response body as strict UTF-8.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`std::str::Utf8Error`] if the body contains invalid UTF-8.
     pub fn try_text(&self) -> Result<&str, std::str::Utf8Error> {
         std::str::from_utf8(&self.body)
     }
 
-    /// HTTP status the script set (200 unless changed).
+    /// Returns the HTTP status code PHP produced (`200` by default, `500` on
+    /// an uncaught fatal error before headers were sent).
     pub fn status(&self) -> u16 {
         self.status
     }
 
-    /// PHP exit status: 0 for success, the `exit($n)` value or 255 for a
-    /// fatal error otherwise.
+    /// Returns PHP's exit status: `0` for normal completion, the value passed
+    /// to `exit($n)`, or `255` after a fatal error.
     pub fn exit_status(&self) -> i32 {
         self.exit_status
     }
 
-    /// Whether any diagnostic reached `Error` severity. `error_log()`
-    /// output does not count — it arrives at `Notice`.
+    /// Returns `true` if any captured diagnostic reached [`SyslogLevel::Error`]
+    /// severity or worse.
+    ///
+    /// Note that `error_log()` messages arrive at [`SyslogLevel::Notice`] and
+    /// do not make this return `true`.
     pub fn has_errors(&self) -> bool {
         self.messages
             .iter()
             .any(|m| m.is_error())
     }
 
-    /// Whether any diagnostic is exactly `level`.
+    /// Returns `true` if any captured diagnostic has exactly `level`.
     pub fn has_message_level(&self, level: SyslogLevel) -> bool {
         self.messages
             .iter()
             .any(|m| m.level == level)
     }
 
-    /// Diagnostics at `Error` severity or worse.
+    /// Iterates over captured diagnostics at [`SyslogLevel::Error`] severity
+    /// or worse.
     pub fn errors(&self) -> impl Iterator<Item = &ExecutionMessage> {
         self.messages
             .iter()
             .filter(|m| m.is_error())
     }
 
-    /// Every diagnostic captured during the request.
+    /// Iterates over every PHP diagnostic (errors, warnings, notices, and
+    /// `error_log()` calls) captured during the request.
     pub fn messages(&self) -> impl Iterator<Item = &ExecutionMessage> {
         self.messages.iter()
     }
 
-    /// SAPI callback sites whose bodies panicked during this request.
+    /// Lists SAPI callback names whose Rust bodies panicked during this
+    /// request and were contained before crossing back into C.
+    ///
     /// Empty for a clean request; non-empty means the response may be
-    /// partial even though the request completed.
+    /// incomplete.
     pub fn callback_panics(&self) -> &[&'static str] {
         &self.callback_panics
     }
 
-    /// The request's call tree, present whenever the tracer is registered.
+    /// Borrows the request's per-function call tree when the engine started
+    /// with [`SapiConfig::function_tracing`](crate::SapiConfig::function_tracing).
     ///
-    /// `Some` says the engine can trace, not that anything was traced: a
-    /// registered tracer attaches a tree to every request, empty when the
-    /// selection matched nothing. Read
-    /// [`nodes`](crate::FunctionTrace::nodes) for that question.
+    /// `Some` means tracing is enabled on the engine; its
+    /// [`nodes()`](crate::FunctionTrace::nodes) slice is empty if no called
+    /// functions matched your [`TracePatterns`](crate::TracePatterns).
     #[must_use]
     pub fn trace(&self) -> Option<&super::FunctionTrace> {
         self.trace.as_ref()
     }
 
-    /// Takes the call tree, leaving none behind.
+    /// Moves the call tree out of this result, leaving `None` behind.
     ///
-    /// A tree can hold tens of thousands of nodes; a host that forwards it
-    /// should move rather than clone.
+    /// Prefer moving over cloning when forwarding large traces.
     pub fn take_trace(&mut self) -> Option<super::FunctionTrace> {
         self.trace.take()
     }
 
-    /// Whether the request's [`ScriptRouter`](crate::ScriptRouter) returned
-    /// `false`. A host serves the file itself when the router's script did
-    /// not run after it.
+    /// Returns `true` when the request's [`ScriptRouter`](crate::ScriptRouter)
+    /// returned `false` to decline the request.
     pub fn router_declined(&self) -> bool {
         self.router_declined
     }
@@ -167,12 +182,12 @@ impl ExecutionResult {
         self.callback_panics = callback_panics;
     }
 
-    /// Every response header, in the order PHP sent them.
+    /// Iterates over all response headers in the order PHP sent them.
     pub fn headers(&self) -> impl Iterator<Item = &ResponseHeader> {
         self.headers.iter()
     }
 
-    /// First value for `name` (case-insensitive), if present.
+    /// Returns the first header value matching `name` (ASCII case-insensitive).
     pub fn header(&self, name: &str) -> Option<&str> {
         self.headers
             .iter()
@@ -183,7 +198,8 @@ impl ExecutionResult {
             .map(|h| h.value())
     }
 
-    /// All values for `name` (case-insensitive).
+    /// Iterates over all header values matching `name` (ASCII case-insensitive),
+    /// useful for multi-value headers such as `Set-Cookie`.
     pub fn header_values<'a>(
         &'a self,
         name: &'a str,
@@ -197,22 +213,22 @@ impl ExecutionResult {
             .map(|h| h.value())
     }
 
-    /// Status is 2xx.
+    /// Returns `true` when [`status`](Self::status) is in `200..300`.
     pub fn is_success(&self) -> bool {
         (200..300).contains(&self.status)
     }
 
-    /// Status is 3xx.
+    /// Returns `true` when [`status`](Self::status) is in `300..400`.
     pub fn is_redirect(&self) -> bool {
         (300..400).contains(&self.status)
     }
 
-    /// Status is 4xx.
+    /// Returns `true` when [`status`](Self::status) is in `400..500`.
     pub fn is_client_error(&self) -> bool {
         (400..500).contains(&self.status)
     }
 
-    /// Status is 5xx.
+    /// Returns `true` when [`status`](Self::status) is in `500..600`.
     pub fn is_server_error(&self) -> bool {
         (500..600).contains(&self.status)
     }
@@ -235,8 +251,8 @@ impl Default for ExecutionResult {
 
 #[cfg(feature = "http")]
 impl ExecutionResult {
-    /// Converts into an `http::Response`, carrying status, headers, and
-    /// body (`http` feature).
+    /// Converts this result into an [`http::Response<Vec<u8>>`] carrying the
+    /// HTTP status code, headers, and body bytes.
     pub fn into_http_response(self) -> http::Response<Vec<u8>> {
         let mut builder = http::Response::builder().status(self.status);
 

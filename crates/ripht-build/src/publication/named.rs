@@ -1,4 +1,8 @@
-//! Build names and the per-user default, written under the publication lock.
+//! Managing named PHP builds (`names.toml`) and the default selection
+//! (`selection.toml`) under the store's publication lock.
+//!
+//! Writes go to a temporary file, call `sync_all`, and atomically rename into
+//! place so readers always see either the previous record or the new one.
 
 #[cfg_attr(
     windows,

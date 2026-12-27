@@ -1,14 +1,16 @@
-//! Terminal output that survives a non-blocking descriptor.
+//! Unbuffered terminal stdout writer that survives non-blocking file descriptors.
 //!
-//! Standard output's open file description is shared with everything else in the process that holds
-//! fd 1, and any of them can set `O_NONBLOCK` on it — an embedded PHP script adopting its standard
-//! stream does exactly that. A plain `write_all` then fails with `WouldBlock` part-way through a
-//! sequence whenever the terminal is slow to drain, which corrupts the screen or, for a restoring
-//! sequence, strands the terminal. Everything written here resumes from the byte it reached and waits
-//! for the descriptor to become writable, within a fixed bound, instead.
+//! On Unix, every holder of file descriptor 1 shares the same open file
+//! description — if another component (such as an embedded PHP script working
+//! with `php://stdout`) sets `O_NONBLOCK` on stdout, a plain `write_all` fails
+//! with `WouldBlock` halfway through an escape sequence whenever the terminal
+//! buffer is full. That leaves corrupted output on screen or fails to restore
+//! the cursor or alternate screen.
 //!
-//! A Windows console handle has no non-blocking mode, so there a write is one plain `write_all` on
-//! standard output, flushed.
+//! [`TerminalOutput`] bypasses `std`'s line buffer on Unix and resumes short or
+//! `WouldBlock` writes from the exact byte reached, polling until stdout is
+//! writable again up to [`DRAIN_BOUND`]. On Windows, console handles do not
+//! have a non-blocking mode, so writes go straight to `stdout` and flush.
 
 use std::io::{self, Stdout, Write};
 #[cfg(unix)]
@@ -21,14 +23,16 @@ use crossterm::terminal::{Clear, ClearType};
 #[cfg(unix)]
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 
-/// How long one write may wait on a terminal that is not draining before it fails.
+/// Maximum time a single Unix write waits for a full terminal buffer to drain
+/// before failing with [`io::ErrorKind::TimedOut`].
 #[cfg(unix)]
 pub const DRAIN_BOUND: Duration = Duration::from_secs(1);
 
-/// Standard output, written unbuffered and resiliently.
+/// Unbuffered stdout writer for terminal control sequences and repaints.
 ///
-/// On Unix bytes go straight to fd 1 through `write_fully`; nothing is held in `std`'s line buffer,
-/// where a `WouldBlock` would lose track of how much had been written.
+/// Use [`TerminalOutput::default`] to open standard output. On Unix, bytes go
+/// directly to file descriptor 1 without `std`'s line buffer so a partial write
+/// or `WouldBlock` never loses track of how many bytes reached the terminal.
 pub struct TerminalOutput {
     stdout: Stdout,
 }
@@ -42,21 +46,23 @@ impl Default for TerminalOutput {
 }
 
 impl TerminalOutput {
-    /// Writes every byte of `bytes`, waiting out a full terminal for up to [`DRAIN_BOUND`].
+    /// Writes every byte of `bytes` to stdout, waiting up to [`DRAIN_BOUND`]
+    /// if a non-blocking terminal buffer is full.
     ///
     /// # Errors
     ///
-    /// Returns the write error, or `TimedOut` when the terminal did not drain within the bound.
+    /// Returns the underlying I/O error, or [`io::ErrorKind::TimedOut`] if the
+    /// terminal does not become writable within [`DRAIN_BOUND`].
     #[cfg(unix)]
     pub fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
         write_fully(&mut RawFd1(&self.stdout), bytes, DRAIN_BOUND)
     }
 
-    /// Writes every byte of `bytes` to standard output and flushes it.
+    /// Writes every byte of `bytes` to standard output and flushes immediately.
     ///
     /// # Errors
     ///
-    /// Returns the write or flush error.
+    /// Returns the underlying write or flush error.
     #[cfg(windows)]
     pub fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
         let mut stdout = self.stdout.lock();
@@ -64,29 +70,30 @@ impl TerminalOutput {
         stdout.flush()
     }
 
-    /// Hides the cursor.
+    /// Hides the terminal cursor.
     ///
     /// # Errors
     ///
-    /// See [`Self::write_all`].
+    /// Returns any error from [`Self::write_all`].
     pub fn hide_cursor(&mut self) -> io::Result<()> {
         self.queued(|bytes| crossterm::queue!(bytes, Hide))
     }
 
-    /// Shows the cursor.
+    /// Shows the terminal cursor.
     ///
     /// # Errors
     ///
-    /// See [`Self::write_all`].
+    /// Returns any error from [`Self::write_all`].
     pub fn show_cursor(&mut self) -> io::Result<()> {
         self.queued(|bytes| crossterm::queue!(bytes, Show))
     }
 
-    /// Clears the whole screen and moves the cursor home.
+    /// Clears the entire screen and moves the cursor to the top-left cell
+    /// `(0, 0)`.
     ///
     /// # Errors
     ///
-    /// See [`Self::write_all`].
+    /// Returns any error from [`Self::write_all`].
     pub fn clear_screen(&mut self) -> io::Result<()> {
         self.queued(|bytes| {
             crossterm::queue!(
@@ -97,12 +104,15 @@ impl TerminalOutput {
         })
     }
 
-    /// Moves up `rewind` lines, clears everything below the cursor, and writes `text` — one resilient
-    /// write, so a slow terminal can never show half a repaint's control sequences.
+    /// Moves the cursor up `rewind` lines, clears from the cursor to the bottom
+    /// of the screen, and writes `text` in a single resilient write.
+    ///
+    /// Batching the cursor movement, clear, and replacement text into one
+    /// buffer prevents a slow terminal from flashing half a repaint.
     ///
     /// # Errors
     ///
-    /// See [`Self::write_all`].
+    /// Returns any error from [`Self::write_all`].
     pub fn repaint(&mut self, rewind: usize, text: &str) -> io::Result<()> {
         self.queued(|bytes| {
             if rewind > 0 {

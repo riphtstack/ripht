@@ -1,4 +1,9 @@
-//! Static PHP CLI license-bundle ingestion.
+//! Importing third-party license notices exported by `static-php-cli dump-license`.
+//!
+//! [`ingest_static_php_cli_licenses`] checks `SUMMARY.json` and every
+//! `<artifact>_LICENSE.txt` file against the [`RuntimeBuildLock`], copies the
+//! verified notices into a clean `notices/` directory, and returns the
+//! validated `RuntimeLicenseManifest`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
@@ -44,11 +49,13 @@ const MAX_SUMMARY_ARTIFACTS: usize = 4_096;
 const MAX_NOTICE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_NOTICE_SET_BYTES: u64 = 256 * 1024 * 1024;
 
-/// Imports one Static PHP CLI license export into a validated notice bundle.
+/// Verifies and copies a `static-php-cli dump-license` export into a clean
+/// `notices/` directory and returns the validated `RuntimeLicenseManifest`.
 ///
 /// `provider_license_root` is the directory written by `dump-license`.
-/// `notices_root` must not exist. The imported directory contains only the
-/// notices named by the returned manifest.
+/// `notices_root` must not exist yet. Every artifact in `build_lock` must have
+/// a matching license entry and non-empty notice file; extra files, symlinks,
+/// and hard links are rejected.
 pub fn ingest_static_php_cli_licenses(
     build_lock: &RuntimeBuildLock,
     runtime_profile: &RuntimeProfileMetadata,
@@ -774,7 +781,7 @@ struct SummaryArtifact {
     _dumped_at: Option<IgnoredAny>,
 }
 
-/// Failure to bind and import one Static PHP CLI license export.
+/// Errors returned when validating or importing a `static-php-cli` license export.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum StaticPhpCliLicenseError {

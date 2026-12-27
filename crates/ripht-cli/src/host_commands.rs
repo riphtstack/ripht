@@ -1,5 +1,16 @@
-//! `ripht serve`, `ripht ext`, and `ripht doctor`: the commands that run an
-//! application on a runtime generation from the runtime store.
+//! Application host commands: `ripht serve`, `ripht ext`, and `ripht doctor`.
+//!
+//! - **`ripht serve`** checks Composer platform requirements, configures the
+//!   router, INI settings, and optional function tracing, starts a PHP worker
+//!   pool, rolls workers on `SIGUSR1` / `SIGHUP`, and drains cleanly on
+//!   `SIGINT` / `SIGTERM` (or escalates to a forced shutdown on a second signal).
+//! - **`ripht ext list` / `ripht ext check`** lists extensions compiled into
+//!   the selected PHP build or runs `composer check-platform-reqs --lock`.
+//! - **`ripht doctor`** verifies that `ripht run`, `ripht serve`, and Cargo
+//!   agree on the PHP build, checks Composer requirements, starts a scratch
+//!   server on loopback, sends a live HTTP `GET` probe, and confirms the
+//!   worker completes and shuts down cleanly. `ripht doctor --cargo` checks
+//!   only the PHP prefix Cargo will statically link.
 
 use std::error::Error;
 use std::fmt::Display;
@@ -41,23 +52,23 @@ use crate::{
 };
 use doctor_builds::DoctorBuilds;
 
-/// Largest request body this binary accepts.
+/// Maximum HTTP request body accepted by `ripht serve` (128 MiB).
 ///
-/// Distinct from the response ceiling despite sharing a value: this bounds
-/// what a client may upload, and the response limit bounds what PHP may
-/// return. Naming it keeps a change to one from silently tracking the other.
+/// Kept separate from the response buffer ceiling so upload and response
+/// limits can evolve independently.
 const REQUEST_BODY_LIMIT: usize = 128 * 1024 * 1024;
 const APPLICATION_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long a worker may take to become ready. The first start after a PHP
-/// build is installed is the slowest.
+/// Startup timeout for each worker process (the first launch after installing
+/// a build can be slow on macOS while the OS verifies the binary).
 const WORKER_STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
-/// One watchdog window over the probe host's own teardown.
+/// Duration of one watchdog window while `ripht doctor` shuts down its scratch
+/// server.
 const PROBE_CLEANUP_WATCHDOG: Duration = Duration::from_secs(5);
-/// Windows the probe spends on teardown: the first waits on the forced
-/// shutdown already in flight, the second on an escalated re-request.
+/// Number of watchdog windows `ripht doctor` waits for scratch-server cleanup:
+/// first on the initial forced shutdown, second on an escalated re-request.
 const PROBE_CLEANUP_WINDOWS: u32 = 2;
-/// Elapsed budget the probe actually enforces. Messages must name this, not a
-/// single window, or an operator reads a five-second limit that does not exist.
+/// Total cleanup time budget enforced by `ripht doctor` and reported in
+/// cleanup diagnostics.
 const PROBE_CLEANUP_BUDGET: Duration =
     match PROBE_CLEANUP_WATCHDOG.checked_mul(PROBE_CLEANUP_WINDOWS) {
         Some(budget) => budget,
@@ -601,7 +612,8 @@ pub(crate) fn run_doctor(
     Ok(())
 }
 
-/// Runs `ripht serve`, reporting a failure through the logger it installs.
+/// Runs `ripht serve`, logging any startup or runtime failure through the
+/// configured tracing subscriber.
 pub(crate) fn serve(
     args: ServeArgs,
     config_file: Option<&Path>,
@@ -866,8 +878,8 @@ fn run_serve(
     })
 }
 
-/// Replaces every worker one at a time in a task of its own, so a SIGINT or
-/// SIGTERM during the roll still drains.
+/// Replaces workers one at a time in a background task so a `SIGINT` or
+/// `SIGTERM` during a rolling reload still drains cleanly.
 fn roll_workers_in_background(control: &ServerControl) {
     let control = control.clone();
     tokio::spawn(async move {
@@ -892,14 +904,11 @@ fn roll_workers_in_background(control: &ServerControl) {
     });
 }
 
-/// The server `ripht serve` runs and `ripht doctor` probes: the application
-/// directory with its own resolver and INI entries, served by the runtime
-/// bundle's worker.
+/// Builds the [`ServeBuilder`] shared by `ripht serve` and `ripht doctor`.
 ///
-/// The worker must link exactly `extensions`, the set this binary entered its
-/// engine process with, so a bundle whose worker is this binary is the one that
-/// starts. The builder takes a clone of `bundle`; the caller keeps the original
-/// and with it the generation's lease.
+/// Requires workers to announce `extensions` so only a matching worker binary
+/// starts. Clones `bundle` for the builder while the caller keeps the original
+/// lease alive for the server's lifetime.
 fn application_server(
     app: &Path,
     bundle: &PhpBuild,
@@ -918,9 +927,8 @@ fn application_server(
         ))
 }
 
-/// Refuses INI entries the worker could not hand the children its PHP forks,
-/// for an application whose Composer autoload boots them. The bound is the
-/// macOS and Linux fork's.
+/// Verifies on Unix that `[php.ini]` entries fit within the 2,048-byte limit
+/// passed to forked PHP children when the app has a Composer autoload boot.
 #[cfg(unix)]
 fn check_fork_ini(
     app: &Path,

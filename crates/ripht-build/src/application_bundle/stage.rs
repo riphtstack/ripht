@@ -1,10 +1,10 @@
-//! Stage directories, their sidecar locks, and the sweep of dead stages.
+//! Temporary extraction stages (`.stage-*`), `flock` sidecar locks, and orphan
+//! cleanup for [`ApplicationCache`](super::ApplicationCache).
 //!
-//! A stage is `<root>/.stage-<name>` guarded by `<root>/.stage-<name>.lock`.
-//! The lock file is created and locked before the directory exists and is
-//! removed only after the directory is gone, so a live stage always has a lock
-//! file. `flock` is per open file description, so the sweep cannot take the lock
-//! of a live extractor, in this process or another.
+//! Each extraction writes into `<root>/.stage-<name>` protected by an exclusive
+//! `flock` on `<root>/.stage-<name>.lock`. Because `flock` is held per open
+//! file description, orphan cleanup skips live stages and removes only stages
+//! left behind by crashed or killed processes.
 
 use std::collections::BTreeSet;
 use std::fs::{self, DirBuilder, File, OpenOptions, TryLockError};

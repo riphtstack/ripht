@@ -1,15 +1,57 @@
 #![warn(missing_docs)]
 
-//! Reproducible construction of static PHP runtimes.
+//! Build custom static PHP runtimes, manage local PHP builds, and pack PHP apps.
 //!
-//! This crate owns construction inputs and provider execution, the
-//! content-addressed [`BuildStore`] of runtime generations, and the
-//! deterministic [`ApplicationBundle`] archive of an application's file tree
-//! with its content-addressed [`ApplicationCache`]. Product configuration
-//! remains with the consumer.
+//! `ripht-build` handles the three build-time and deployment tasks around a
+//! Ripht server:
 //!
-//! [`BuildStore::build`] turns a recipe and a finished provider run into a
-//! generation, with a caller-supplied worker executable. It runs no provider.
+//! 1. **Build custom static PHP runtimes** — Describe the PHP version, target
+//!    platform, SAPIs (`cli` and `embed`), and extensions in a [`RuntimeRecipe`],
+//!    pin every resolved source and binary input in a [`RuntimeBuildLock`], and
+//!    drive [`static-php-cli`](https://github.com/crazywhalecc/static-php-cli)
+//!    to compile a non-thread-safe static PHP prefix. With the `custom-build`
+//!    feature enabled, `import_static_php_cli_craft` reads an existing
+//!    `craft.yml` file and `StaticPhpCliSourceBuild` builds it from a pinned
+//!    `static-php-cli` checkout.
+//! 2. **Manage local PHP build generations** — Store immutable PHP runtimes in a
+//!    content-addressed [`BuildStore`], register human-readable names with
+//!    [`BuildName`], switch defaults or roll back during PHP security updates,
+//!    take [`BuildLease`] locks so running workers stay safe, and remove unused
+//!    builds with [`BuildStore::gc`].
+//! 3. **Pack PHP apps into single-file bundles** — Pack an application directory
+//!    (`public/`, source code, and `vendor/` after `composer install --no-dev`)
+//!    into a deterministic uncompressed tar archive with
+//!    [`ApplicationBundleBuilder`] and [`ApplicationBundle`], then unpack it
+//!    once per content hash in a private [`ApplicationCache`]. A bundle holds
+//!    only the PHP application files, not the Ripht server executable; ship the
+//!    executable beside it.
+//!
+//! # Example: creating a PHP runtime recipe
+//!
+//! ```rust
+//! use ripht_build::{BuildName, BuildSapi, PackageSourcePolicy, RuntimeRecipe};
+//! use ripht_runtime_manifest::{ExtensionInputs, RuntimeTargetTriple};
+//!
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let target = RuntimeTargetTriple::new("aarch64-apple-darwin")?;
+//! let extensions = ExtensionInputs {
+//!     baseline: vec!["curl".into(), "mbstring".into(), "pdo_sqlite".into()],
+//!     ..ExtensionInputs::new()
+//! }
+//! .resolve()?;
+//!
+//! let recipe = RuntimeRecipe::builder("8.5.14", target, extensions)
+//!     .sapi(BuildSapi::Cli)
+//!     .sapi(BuildSapi::Embed)
+//!     .package_source_policy(PackageSourcePolicy::SourceOnly)
+//!     .build()?;
+//!
+//! let name = BuildName::parse(recipe.php_version())?;
+//! assert_eq!(name.as_str(), "8.5.14");
+//! assert_eq!(recipe.sha256()?.len(), 64);
+//! # Ok(())
+//! # }
+//! ```
 
 mod application_bundle;
 mod build_lock;

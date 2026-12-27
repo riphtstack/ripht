@@ -1,4 +1,13 @@
-//! Static PHP CLI buildroot materialization.
+//! Materializing, verifying, and activating a static PHP install prefix from
+//! a `static-php-cli` buildroot.
+//!
+//! [`materialize_static_php_cli_prefix`] copies `bin/php`, `include/php`, and
+//! static `.a` archives from `workspace/buildroot` into a clean prefix
+//! directory, rewrites `bin/php-config` to be relocatable, probes `bin/php` to
+//! confirm the exact PHP version and loaded extensions, merges dependency
+//! archives as needed, and writes the validated `lib/ripht-link-plan.json`.
+//! [`activate_static_php_cli_prefix`] atomically swaps a materialized prefix
+//! into its target path with rollback support.
 
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
@@ -46,28 +55,30 @@ const DEFAULT_RUNTIME_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 const DEFAULT_RUNTIME_PROBE_SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 const DEFAULT_RUNTIME_PROBE_OUTPUT_LIMIT_BYTES: usize = 1024 * 1024;
 
-/// Toolchain inputs that cannot be inferred from an SPC buildroot.
+/// Platform toolchain digests recorded in `lib/ripht-link-plan.json` that
+/// cannot be read from the `static-php-cli` buildroot alone.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum StaticPhpCliPlatformInputs {
-    /// macOS compiler, SDK, and compiler-rt identities.
+    /// macOS compiler, SDK, and `libclang_rt.osx.a` archive digests.
     MacOs {
-        /// Exact compiler identity digest.
+        /// Lowercase SHA-256 digest of the C compiler binary.
         compiler_sha256: String,
-        /// Exact SDK identity digest.
+        /// Lowercase SHA-256 digest of the macOS SDK directory.
         sdk_sha256: String,
-        /// Compiler-rt archive selected by the reviewed compiler.
+        /// Path to `libclang_rt.osx.a` from the compiler's resource directory.
         compiler_rt: PathBuf,
-        /// Exact compiler-rt archive content digest.
+        /// Lowercase SHA-256 digest of `compiler_rt`.
         compiler_rt_sha256: String,
     },
-    /// Linux compiler identity. An SDK identity is not applicable.
+    /// Linux compiler digest (no separate platform SDK applies).
     Linux {
-        /// Exact compiler identity digest.
+        /// Lowercase SHA-256 digest of the C compiler binary.
         compiler_sha256: String,
     },
 }
 
-/// Deadline, cleanup, and output bounds for the staged PHP runtime probe.
+/// Timeout, shutdown grace, and captured-output byte limit for probing the
+/// staged `bin/php` binary.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct StaticPhpCliProbeExecution {
     timeout: Duration,
@@ -76,7 +87,7 @@ pub struct StaticPhpCliProbeExecution {
 }
 
 impl StaticPhpCliProbeExecution {
-    /// Creates a bounded runtime-probe policy.
+    /// Creates a bounded execution policy for running the staged `bin/php` probe.
     pub fn new(
         timeout: Duration,
         shutdown_grace: Duration,
@@ -102,17 +113,17 @@ impl StaticPhpCliProbeExecution {
         })
     }
 
-    /// Returns the runtime-probe deadline.
+    /// Returns the maximum wall-clock duration allowed for the `bin/php` probe.
     pub fn timeout(self) -> Duration {
         self.timeout
     }
 
-    /// Returns the TERM-to-KILL grace period.
+    /// Returns how long to wait after `SIGTERM` before sending `SIGKILL`.
     pub fn shutdown_grace(self) -> Duration {
         self.shutdown_grace
     }
 
-    /// Returns the maximum retained stdout and stderr bytes.
+    /// Returns the maximum stdout and stderr bytes retained from the probe.
     pub fn output_limit_bytes(self) -> usize {
         self.output_limit_bytes
     }
@@ -128,7 +139,8 @@ impl Default for StaticPhpCliProbeExecution {
     }
 }
 
-/// Identity of a materialized and validated static PHP prefix.
+/// A verified static PHP prefix directory (`bin/`, `include/`, `lib/`) along
+/// with its content digests and probed extension list.
 #[derive(Debug, Eq, PartialEq)]
 pub struct StaticPhpCliPrefix {
     path: PathBuf,
@@ -143,7 +155,8 @@ pub struct StaticPhpCliPrefix {
     loaded_extensions: BTreeSet<String>,
 }
 
-/// Portable content identity of a validated static PHP prefix.
+/// Serializable digest snapshot used to reopen and verify a
+/// [`StaticPhpCliPrefix`] later (for example inside `stage.json`).
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct StaticPhpCliPrefixIdentity {
@@ -396,11 +409,13 @@ fn open_static_php_cli_prefix(
     })
 }
 
-/// Materializes an SPC buildroot into a new validated static PHP prefix.
+/// Turns a finished `static-php-cli` buildroot into a new validated static PHP
+/// prefix at `destination`, including `lib/ripht-link-plan.json`.
 ///
-/// `destination` must not exist. Post-publication failures restore the exact
-/// materialized directory to its stage path. Concurrent replacement is retained
-/// and reported rather than deleted.
+/// `destination` must not already exist. If finalization fails after renaming
+/// into place, the directory is restored back to its temporary staging path;
+/// if another process concurrently replaced `destination`, that replacement is
+/// preserved and reported as an error rather than deleted.
 pub fn materialize_static_php_cli_prefix(
     recipe: &RuntimeRecipe,
     build_lock: &RuntimeBuildLock,
@@ -418,7 +433,8 @@ pub fn materialize_static_php_cli_prefix(
     )
 }
 
-/// Materializes an SPC buildroot with caller-supplied runtime-probe bounds.
+/// Same as [`materialize_static_php_cli_prefix`], using custom timeout and
+/// output bounds for the `bin/php` runtime probe.
 pub fn materialize_static_php_cli_prefix_with_execution(
     recipe: &RuntimeRecipe,
     build_lock: &RuntimeBuildLock,
@@ -604,11 +620,13 @@ pub fn materialize_static_php_cli_prefix_with_execution(
     })
 }
 
-/// Result of atomically selecting a materialized static PHP prefix.
+/// Handle for an uncommitted atomic swap of a static PHP prefix into its
+/// destination path.
 ///
-/// Dropping an uncommitted activation attempts to restore the prior selection and
-/// return the new prefix to its stage path. Call [`Self::abort`] when rollback
-/// failures must be reported to the caller.
+/// Verify the newly selected prefix with [`Self::validate_selected`], then
+/// call [`Self::retire_previous`] to commit and delete the old prefix backup.
+/// Calling [`Self::abort`] (or dropping this value uncommitted) restores the
+/// previous prefix and moves the new prefix back to its staging path.
 #[must_use = "the activation must be committed or explicitly aborted"]
 #[derive(Debug)]
 pub struct StaticPhpCliPrefixActivation {
@@ -784,11 +802,13 @@ impl StaticPhpCliPrefixBackup {
     }
 }
 
-/// Atomically selects a fully materialized static PHP prefix.
+/// Atomically moves a materialized [`StaticPhpCliPrefix`] into `destination`.
 ///
-/// The prefix is consumed so its validated directory identity cannot be reused.
-/// When a selected prefix already exists, it remains available through the returned
-/// activation until the caller explicitly retires it.
+/// Consumes `prefix` so its directory identity cannot be activated twice. If a
+/// prefix already exists at `destination`, it is moved aside into a
+/// [`StaticPhpCliPrefixBackup`] inside the returned
+/// [`StaticPhpCliPrefixActivation`] until you commit with
+/// [`StaticPhpCliPrefixActivation::retire_previous`].
 pub fn activate_static_php_cli_prefix(
     prefix: StaticPhpCliPrefix,
     destination: impl AsRef<Path>,
@@ -3467,7 +3487,7 @@ fn io_error(path: &Path, source: io::Error) -> StaticPhpCliPrefixError {
     }
 }
 
-/// Failure to atomically select or retire a static PHP prefix.
+/// Errors returned when activating, rolling back, or retiring a static PHP prefix.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum StaticPhpCliPrefixActivationError {
@@ -3519,7 +3539,8 @@ pub enum StaticPhpCliPrefixActivationError {
     },
 }
 
-/// Failure to materialize and validate an SPC buildroot.
+/// Errors returned when materializing or reopening a static PHP prefix from a
+/// `static-php-cli` buildroot.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum StaticPhpCliPrefixError {

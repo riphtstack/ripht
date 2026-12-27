@@ -1,19 +1,19 @@
-//! The content identity of an application bundle.
+//! Content-addressed SHA-256 identifier for an [`ApplicationBundle`](super::ApplicationBundle).
 
 use std::fmt;
 
 use thiserror::Error;
 
-/// A validated content identity for an application bundle.
+/// Lowercase 64-character SHA-256 hash of an uncompressed application bundle archive.
 ///
-/// The value is the lowercase SHA-256 of the uncompressed archive bytes. It is
-/// a different type from [`BuildId`](crate::BuildId),
-/// which names a PHP runtime generation, so one cannot stand in for the other.
+/// Kept as a separate type from [`BuildId`](crate::BuildId) (which identifies
+/// a PHP runtime generation) so application bundles and PHP runtimes cannot be
+/// confused at compile time.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct ApplicationBundleId(String);
 
 impl ApplicationBundleId {
-    /// Parses a lowercase SHA-256 bundle identity.
+    /// Parses a 64-character lowercase hex SHA-256 bundle identifier.
     pub fn parse(value: impl Into<String>) -> Result<Self, ApplicationBundleIdError> {
         let value = value.into();
 
@@ -24,7 +24,7 @@ impl ApplicationBundleId {
         Ok(Self(value))
     }
 
-    /// Returns the lowercase SHA-256 identity.
+    /// Returns the 64-character lowercase hex digest.
     pub fn as_str(&self) -> &str {
         &self.0
     }

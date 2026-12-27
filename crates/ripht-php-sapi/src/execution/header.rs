@@ -1,6 +1,7 @@
-/// HTTP response header
+/// A single HTTP response header sent by PHP (for example via `header()`).
 ///
-/// Malformed headers from PHP are silently dropped during parsing.
+/// Header lines emitted by PHP without a valid `Name: Value` shape are skipped
+/// during capture.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResponseHeader {
     name: String,
@@ -8,7 +9,7 @@ pub struct ResponseHeader {
 }
 
 impl ResponseHeader {
-    /// Builds a header from a name and value.
+    /// Creates a response header from a name and value.
     pub fn new(name: impl Into<String>, value: impl Into<String>) -> Self {
         Self {
             name: name.into(),
@@ -16,12 +17,13 @@ impl ResponseHeader {
         }
     }
 
-    /// Header name as sent (original casing).
+    /// Returns the header name with the casing PHP sent (for example
+    /// `"Content-Type"`).
     pub fn name(&self) -> &str {
         &self.name
     }
 
-    /// Header value.
+    /// Returns the header value with leading whitespace after `:` trimmed.
     pub fn value(&self) -> &str {
         &self.value
     }

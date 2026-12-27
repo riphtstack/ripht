@@ -1,4 +1,16 @@
-//! Accepts HTTP connections from caller-provided sockets and transports.
+//! TCP listener sources and pluggable TLS/transport acceptors.
+//!
+//! Pass a [`ListenerSource`] to [`ServerBuilder::listener`](crate::ServerBuilder::listener)
+//! to either bind a TCP address or adopt a socket you bound yourself (for
+//! example port `0` in tests or a socket inherited from systemd). Adopted
+//! listeners are marked `FD_CLOEXEC` on Unix so child PHP workers never inherit
+//! the listening socket.
+//!
+//! To serve HTTPS directly without a reverse proxy, implement [`Acceptor`]
+//! around your TLS library (such as `tokio-rustls`) and attach it via
+//! [`ServerBuilder::acceptor`](crate::ServerBuilder::acceptor). Up to 1,024
+//! handshakes run concurrently, and any handshake that takes longer than 10
+//! seconds closes its connection without stalling other clients.
 
 use std::{future::Future, io, net::SocketAddr, pin::Pin, sync::Arc, time::Duration};
 
@@ -18,14 +30,20 @@ use crate::{Connection, ServeError, runtime::NoDelayTcpListener};
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_HANDSHAKES: usize = 1024;
 
-/// A server's TCP address or a socket the caller has already bound.
+/// Where [`ServerBuilder`](crate::ServerBuilder) gets its TCP listener: either
+/// an address to bind during startup, or an already-bound socket.
+///
+/// Any listener accepts both HTTP/1.1 and HTTP/2 (when a client opens with
+/// HTTP/2 or negotiates `h2` over TLS ALPN). On Unix, adopted listeners are
+/// marked close-on-exec so PHP worker processes never inherit the socket.
 #[non_exhaustive]
 pub enum ListenerSource {
-    /// Bind TCP to this address during startup.
+    /// Bind a new TCP listener to this address when the server starts.
     Address(SocketAddr),
-    /// Adopt a standard TCP listener.
+    /// Adopt an already-bound [`std::net::TcpListener`] (for example bound on
+    /// port `0` or passed in by a service manager like systemd).
     Standard(std::net::TcpListener),
-    /// Adopt a Tokio TCP listener.
+    /// Adopt an already-bound Tokio [`TcpListener`].
     Tokio(TcpListener),
 }
 
@@ -80,18 +98,50 @@ fn adopt(listener: std::net::TcpListener) -> io::Result<(TcpListener, SocketAddr
     Ok((TcpListener::from_std(listener)?, address))
 }
 
-/// Turns an accepted TCP connection into an HTTP transport.
+/// Wraps each accepted TCP connection (for example with TLS) before HTTP runs on it.
 ///
-/// A TLS implementation supplies certificates and negotiates ALPN. Ripht
-/// accepts the returned stream after the handshake completes.
+/// Implement this trait and pass it to [`ServerBuilder::acceptor`](crate::ServerBuilder::acceptor)
+/// to terminate HTTPS directly inside your binary using any Tokio-compatible
+/// TLS crate (such as `tokio-rustls`). Configure ALPN protocols `h2` and
+/// `http/1.1` on your TLS server config to offer HTTP/2 over HTTPS.
+///
+/// Up to 1,024 handshakes run in parallel; any handshake still pending after
+/// 10 seconds is dropped without blocking other connections.
+///
+/// # Examples
+///
+/// ```
+/// use std::io;
+/// use ripht_host::Acceptor;
+/// use tokio::net::TcpStream;
+///
+/// struct PlainPassThrough;
+///
+/// impl Acceptor for PlainPassThrough {
+///     type Io = TcpStream;
+///
+///     async fn accept(&self, stream: TcpStream) -> io::Result<Self::Io> {
+///         Ok(stream)
+///     }
+///
+///     fn terminates_tls(&self) -> bool {
+///         false
+///     }
+/// }
+/// ```
 pub trait Acceptor: Send + Sync + 'static {
-    /// Stream containing plaintext HTTP after the acceptor finishes.
+    /// Plaintext async byte stream handed to the HTTP/1.1 + HTTP/2 server once
+    /// [`Self::accept`] succeeds.
     type Io: AsyncRead + AsyncWrite + Unpin + Send + 'static;
 
-    /// Accepts the connection or returns the error that closes it.
+    /// Performs the connection handshake (for example TLS accept) or returns an
+    /// error to close the connection.
     fn accept(&self, stream: TcpStream) -> impl Future<Output = io::Result<Self::Io>> + Send;
 
-    /// Reports whether connections accepted here use TLS.
+    /// Returns `true` when this acceptor terminates TLS.
+    ///
+    /// When `true`, [`Connection::tls`] is `true` and PHP receives
+    /// `$_SERVER['HTTPS'] = 'on'`.
     fn terminates_tls(&self) -> bool;
 }
 
@@ -114,14 +164,14 @@ impl<A: Acceptor> ErasedAcceptor for A {
     }
 }
 
-/// A caller's acceptor stored independently of its stream type.
+/// Type-erased wrapper around an [`Acceptor`] for [`ServerBuilder::acceptor`](crate::ServerBuilder::acceptor).
 pub struct TransportAcceptor {
     acceptor: Arc<dyn ErasedAcceptor>,
     tls: bool,
 }
 
 impl TransportAcceptor {
-    /// Prepares a caller-provided acceptor for a non-generic server builder.
+    /// Wraps any [`Acceptor`] so it can be stored on [`ServerBuilder`](crate::ServerBuilder).
     pub fn new(acceptor: impl Acceptor) -> Self {
         let tls = acceptor.terminates_tls();
         Self {

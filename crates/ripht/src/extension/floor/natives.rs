@@ -1,62 +1,43 @@
-//! The `ripht_*` native functions the runtime floor registers — 28 in all, across
-//! eleven families:
+//! The 28 `ripht_*` native PHP functions registered by
+//! [`RuntimeFloorExtension`](super::RuntimeFloorExtension), grouped into eleven
+//! families:
 //!
-//! - **fd reactor** (`ripht_fd_*`): the floor's readiness reactor over opaque
+//! - **fd reactor** (`ripht_fd_*`): non-blocking readiness poller over opaque
 //!   integer handles ([`super::reactor`]).
-//! - **std streaming** (`ripht_std_stream`): the request's DUP of a process standard
-//!   descriptor (stdin/stdout/stderr) as one of those opaque reactor handles, made on
-//!   the first ask and returned again until it is closed or the request ends, so
-//!   `Io` reads/writes stdin/stdout/stderr non-blocking and backpressured.
-//! - **offload** (`ripht_offload_thread`): hands CPU work to a Rust thread that
-//!   signals completion through a reactor-polled socketpair.
-//! - **net** (`ripht_net_connect`, `ripht_net_connect_result`): non-blocking
-//!   outbound connect, resolved through the reactor as an opaque handle.
-//! - **reactor capability** (`ripht_reactor_*`): version-stamped wrappers over the
-//!   process-events capability layer (opaque `String` handles), which already
-//!   refuses to hand PHP an fd/pid/pointer. A waiter is bound to the OS thread
-//!   that created it by construction, so the floor keeps no thread binding of its
-//!   own: every owned native captures the floor's capability runtime, whose
-//!   execution scope records its calling thread and keeps the waiter table behind
-//!   that check. Named from any other thread it is refused `wrong_thread`; sender
-//!   operations alone use the runtime's synchronized sender store. Nothing can
-//!   adopt a waiter onto another thread.
-//! - **Rust-owned forking** (`ripht_process_run`): re-execs `current_exe` as a fresh
-//!   sibling over an inherited socket, returning `{ok, handle, pid}` — PHP writes
-//!   the init frame over `handle`, parks on it, reads the reply, and reaps `pid`.
-//!   Until the engine entry wires the fork it refuses `fork_entry_unwired`.
-//! - **spawned children** (`ripht_process_kill`, `ripht_process_reap`,
-//!   `ripht_process_hard_exit`): a kill of and a reap of exactly one child
-//!   `ripht_process_run` spawned (by pid on Unix, by process handle on Windows),
-//!   refusing `unknown_process` for any other pid, and a self-kill that ends the
-//!   process without engine teardown ([`super::children`]).
-//! - **duplex** (`ripht_duplex_open`): opens a persistent bidirectional channel to a
-//!   NAMED Rust endpoint over one reactor handle, minting a socketpair and handing one
-//!   end to the endpoint's handler thread ([`super::duplex`]). The endpoint registry is
-//!   generic (name → handler, OPAQUE frame bytes); ripht never interprets a frame.
-//! - **operation fingerprint** (`ripht_fingerprint_*`): a per-message HMAC-SHA256 MAC
-//!   over a PHP-canonicalized wire body — mint returns `{ok, fp}` or refuses
-//!   `secret_unavailable`; verify constant-time compares and returns `{ok}`,
-//!   `fingerprint_invalid`, or `secret_unavailable` ([`super::mac`]).
-//! - **process memory** (`ripht_process_memory`): the process resident set size and
-//!   its peak in bytes, `{ok, rss, peak_rss}`, plus `rust_used`, `rust_allocations`,
-//!   and `rust_allocated_total` when the host binary installs
-//!   [`CountingAllocator`](crate::alloc::CountingAllocator), or the refusal
-//!   `rss_unavailable: <os error>` ([`super::memory`]).
-//! - **offload jobs** (`ripht_offload_call`): runs a NAMED Rust job on the floor's
-//!   thread pool with a copy of PHP's input and answers with a reactor handle the
-//!   one reply is read from ([`super::offload`]). The job registry is generic
-//!   (name → function, OPAQUE bytes in and out).
+//! - **standard streams** (`ripht_std_stream`): non-blocking reactor handle for
+//!   stdin (`0`), stdout (`1`), or stderr (`2`).
+//! - **offload thread** (`ripht_offload_thread`): CPU work on a detached Rust
+//!   thread completing through a pollable socketpair handle.
+//! - **outbound TCP** (`ripht_net_connect`, `ripht_net_connect_result`):
+//!   non-blocking TCP connect resolved through the reactor.
+//! - **process-events reactor** (`ripht_reactor_*`): Unix process-event waits
+//!   using opaque string tokens bound to the creating OS thread.
+//! - **forked PHP children** (`ripht_process_run`): re-executes the current
+//!   binary as a child PHP process over an inherited socket (`{ok, handle, pid}`).
+//! - **child control** (`ripht_process_kill`, `ripht_process_reap`,
+//!   `ripht_process_hard_exit`): kill/reap tracked children and immediate
+//!   self-termination without teardown ([`super::children`]).
+//! - **duplex channels** (`ripht_duplex_open`): opens a named bidirectional byte
+//!   channel to a registered Rust handler thread ([`super::duplex`]).
+//! - **HMAC fingerprinting** (`ripht_fingerprint_mint`, `ripht_fingerprint_verify`):
+//!   HMAC-SHA256 tag minting and constant-time verification over a process-local
+//!   secret ([`super::mac`]).
+//! - **process memory** (`ripht_process_memory`): OS resident memory (`rss`,
+//!   `peak_rss`, plus optional Rust allocator counters from
+//!   [`CountingAllocator`](crate::alloc::CountingAllocator)) ([`super::memory`]).
+//! - **offload jobs** (`ripht_offload_call`): runs a registered Rust function on
+//!   the worker-local thread pool and streams its status-prefixed reply back on
+//!   a reactor handle ([`super::offload`]).
 //!
-//! Every handler shares one shape: the body runs inside [`native::invoke`] (or the
-//! owned-native form of it), which contains any panic and writes a fallback value on
-//! failure. A failure is returned as a *refusal value*, not an error — the boundary
-//! never throws. All registration data ([`FUNCTIONS`] and every arginfo table) is
-//! `'static`, because PHP retains the name and arginfo pointers for the life of the
-//! process.
+//! Every handler runs inside [`native::invoke`] (or its owned-closure
+//! equivalent), catching panics and returning structured PHP array values
+//! (`['ok' => true, ...]` or `['protocol' => 1, 'kind' => 'refused', 'reason' => ...]`)
+//! without throwing exceptions across FFI. All names and Zend arginfo tables
+//! are `'static` for the process lifetime.
 //!
-//! The 25 natives that reach a floor part or process fact are owned natives
-//! ([`register`]): each closure captures the exact owner it uses. The other 3 stay
-//! plain `zif_` handlers in [`FUNCTIONS`].
+//! The 25 functions that access floor state are registered as closure-backed
+//! owned natives in [`register`]; the remaining 3 stateless functions are
+//! static entries in [`FUNCTIONS`].
 
 use std::ffi::{CStr, c_void};
 use std::hint::black_box;
@@ -87,9 +68,9 @@ use super::{Floor, ProcessFacts};
 use crate::extension::error::ExtensionError;
 use crate::extension::php::PhpRegistry;
 
-/// The floor's plain natives, in CONTRACT.md order: the ones that reach no floor
-/// part. All data is `'static`, as PHP retains the name and arginfo pointers for
-/// the life of the process.
+/// Static native PHP functions registered by the runtime floor that do not
+/// capture per-floor state (`ripht_process_kill`, `ripht_process_reap`, and
+/// `ripht_process_memory`).
 pub static FUNCTIONS: [Function; 3] = [
     // --- spawned children: kill and reap exactly one pid ripht_process_run
     //     spawned ---
@@ -970,9 +951,9 @@ fn offload_on(
 
 /// `ripht_net_connect(string $host, int $port, bool $tls): array` → `{ok, handle}`
 ///
-/// Connects outbound in Rust, registers the socket in the reactor, and returns an
-/// opaque handle (no raw fd to PHP) that behaves like a socketpair handle. TLS is
-/// refused for now (`tls_unsupported`); a bad port is refused (`bad_port`).
+/// Opens a non-blocking outbound TCP connection in Rust and returns an opaque
+/// reactor handle. TLS is not supported and is refused with `tls_unsupported`;
+/// an out-of-range port is refused with `bad_port`.
 fn net_connect(reactor: &Reactor, call: &Call<'_>) -> NativeResult<PhpValue> {
     let host = call.arg_value(1)?.string()?;
     let raw_port = call.arg_value(2)?.int()?;
@@ -1423,7 +1404,7 @@ mod tests {
         assert_eq!(report.lines().collect::<Vec<_>>(), expected, "{report}");
     }
 
-    /// CONTRACT.md's native set, transcribed in the order it lists them.
+    /// Expected registration order for all 28 runtime-floor native functions.
     const CONTRACT_ORDER: [&str; 28] = [
         "ripht_fd_open",
         "ripht_fd_socketpair",
@@ -1455,8 +1436,8 @@ mod tests {
         "ripht_offload_call",
     ];
 
-    /// The plain natives and the owned natives each register in CONTRACT.md order,
-    /// and together they are the whole contract.
+    /// Verifies that both static and closure-backed natives register in the
+    /// expected canonical order and cover all 28 runtime-floor functions.
     #[test]
     fn natives_register_in_contract_order() {
         let registered = ExtensionSet::default()

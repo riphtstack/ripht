@@ -1,3 +1,14 @@
+//! `ripht build`: compiles a custom PHP build from a static-php-cli `craft.yml`
+//! and links a matching `ripht` worker executable.
+//!
+//! Validates `craft.yml`, checks for Rust/Cargo (meeting MSRV), C toolchain
+//! (`xcrun` on macOS, `gcc` on Linux), Git, a supported static-php-cli
+//! checkout, and at least 4 GiB of scratch disk space. Downloads the matching
+//! Ripht Rust source archive, compiles PHP via `StaticPhpCliSourceBuild`,
+//! builds `ripht-cli` linked against the new PHP prefix, verifies the
+//! assembled build tree, installs it into the local build store, and optionally
+//! selects it when `--use` is passed.
+
 use std::env;
 use std::error::Error;
 use std::ffi::OsStr;

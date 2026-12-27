@@ -1,9 +1,16 @@
-//! Provider-neutral metadata for one PHP runtime profile.
+//! Metadata and extension resolution for a built PHP runtime.
 //!
-//! This module deliberately does not build or discover PHP. It describes the
-//! result that a runtime provider can hand to a host: an immutable PHP profile,
-//! its effective extensions, the worker and PHP executable artifacts that
-//! implement it, and the provider provenance needed to identify that profile.
+//! This module works purely on configuration and JSON metadata without
+//! building or running PHP:
+//!
+//! - [`ExtensionInputs`] and [`ExtensionPreset`] merge extension lists from
+//!   presets, Composer's `ext-*` requirements, and explicit config into a
+//!   sorted [`ResolvedExtensions`] list.
+//! - [`RuntimeTargetTriple`] parses and inspects Rust target triples such as
+//!   `"aarch64-apple-darwin"` or `"x86_64-unknown-linux-gnu"`.
+//! - [`RuntimeProfileMetadata`] serializes and validates the complete JSON
+//!   manifest for a built PHP runtime (PHP version, target, compiled
+//!   extensions, relative file paths, SHA-256 digests, and builder provenance).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
@@ -17,24 +24,24 @@ use crate::php_extension::{
     BuiltExtension, BuiltExtensionWire, BuiltExtensions, PhpExtensionName, PhpExtensionNameError,
 };
 
-/// Schema version for [`RuntimeProfileMetadata`].
+/// Current JSON schema version for [`RuntimeProfileMetadata`].
 pub const RUNTIME_PROFILE_METADATA_SCHEMA_VERSION: u32 = 5;
 
-/// The source that caused an extension to be present in a runtime profile.
+/// Explains why a PHP extension was included in a runtime build.
 ///
-/// Variant order is the serialized order of an extension's `sources` and is
-/// part of every runtime build-lock digest, so new variants are appended.
+/// Variant order matches the serialized order inside an extension's `sources`
+/// array and affects runtime build-lock digests.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExtensionSource {
-    /// Included by the provider's baseline profile.
+    /// Included by a starting baseline or [`ExtensionPreset`].
     Baseline,
-    /// Required by the application's Composer platform requirements.
+    /// Required by the project's `composer.json` (`ext-*` entries).
     Composer,
-    /// Requested explicitly by the host or project configuration.
+    /// Added explicitly by project or host configuration.
     Explicit,
-    /// Compiled only because another selected extension needs it. No input
-    /// requested it; the provider added it to the static closure.
+    /// Pulled in automatically because another selected extension depends on
+    /// it. Never requested directly in [`ExtensionInputs`].
     Dependency,
 }
 
@@ -49,21 +56,46 @@ impl fmt::Display for ExtensionSource {
     }
 }
 
-/// Raw extension selections supplied by the three independent sources.
+/// Unnormalized PHP extension lists collected from a baseline preset,
+/// Composer requirements, and explicit project additions.
 ///
-/// A closed set: the three sources are the serialized profile schema, so a new one is a schema change.
+/// Call [`ExtensionInputs::resolve`] to lowercase names, strip Composer's
+/// `ext-` prefix, deduplicate overlaps, and produce a deterministic sorted
+/// [`ResolvedExtensions`] list that tracks which sources asked for each
+/// extension.
+///
+/// ```rust
+/// use ripht_runtime_manifest::{ExtensionInputs, ExtensionSource};
+///
+/// let resolved = ExtensionInputs {
+///     baseline: vec!["curl".into(), "PDO_MYSQL".into()],
+///     composer_required: vec!["ext-mbstring".into(), "ext-pdo_mysql".into()],
+///     explicit_additions: vec!["redis".into(), "curl".into()],
+/// }
+/// .resolve()?;
+///
+/// let pdo = resolved.iter().find(|ext| ext.name() == "pdo_mysql").unwrap();
+/// assert_eq!(pdo.sources(), &[ExtensionSource::Baseline, ExtensionSource::Composer]);
+///
+/// let names: Vec<&str> = resolved.iter().map(|ext| ext.name().as_str()).collect();
+/// assert_eq!(names, vec!["curl", "mbstring", "pdo_mysql", "redis"]);
+/// # Ok::<(), ripht_runtime_manifest::ExtensionResolutionError>(())
+/// ```
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ExtensionInputs {
-    /// Extensions included by the selected provider baseline.
+    /// Extensions included by the starting baseline or [`ExtensionPreset`]
+    /// (bare names without `ext-`).
     pub baseline: Vec<String>,
-    /// Extensions required by Composer platform requirements.
+    /// Extensions required by `composer.json` (accepts both `ext-mbstring` and
+    /// `mbstring`).
     pub composer_required: Vec<String>,
-    /// Additional extensions requested explicitly by the project or host.
+    /// Additional extensions requested directly by project or host config
+    /// (bare names without `ext-`).
     pub explicit_additions: Vec<String>,
 }
 
 impl ExtensionInputs {
-    /// Creates empty extension inputs.
+    /// Creates an empty set of extension inputs.
     pub const fn new() -> Self {
         Self {
             baseline: Vec::new(),
@@ -72,13 +104,20 @@ impl ExtensionInputs {
         }
     }
 
-    /// Resolves, normalizes, de-duplicates, and sorts all extension names.
+    /// Normalizes, deduplicates, and sorts all requested extension names.
     ///
-    /// Names are case-insensitive at the input boundary. Composer's `ext-`
-    /// platform-package spelling is accepted and removed from the canonical
-    /// name; baseline and explicit configuration must use the bare name. The
-    /// returned collection is sorted lexicographically
-    /// by canonical extension name, with sources sorted by [`ExtensionSource`].
+    /// Trims surrounding whitespace and lowercases every input. Composer's
+    /// `ext-` prefix is stripped from [`composer_required`](Self::composer_required)
+    /// entries and rejected in [`baseline`](Self::baseline) and
+    /// [`explicit_additions`](Self::explicit_additions). Returns extensions
+    /// sorted alphabetically by canonical name, with each extension's
+    /// [`ExtensionSource`] list sorted in enum order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExtensionResolutionError::InvalidName`] if any input is empty,
+    /// uses `ext-` outside `composer_required`, or contains characters outside
+    /// `[a-z0-9_]`.
     pub fn resolve(&self) -> Result<ResolvedExtensions, ExtensionResolutionError> {
         let mut resolved = BTreeMap::<PhpExtensionName, BTreeSet<ExtensionSource>>::new();
 
@@ -105,25 +144,43 @@ impl ExtensionInputs {
     }
 }
 
-/// A named starting extension set a developer can pick instead of naming each
-/// extension. Presets mirror static-php-cli's distribution tiers; a preset fills
-/// the [`ExtensionInputs::baseline`], to which explicit additions may still be
-/// added. The exact per-tier lists are Ripht's own curated mapping — verify them
-/// against the pinned spc build before relying on a preset for a shipped runtime.
+/// Named starting PHP extension bundle, mirroring `static-php-cli`'s
+/// distribution tiers (`None`, `Basic`, `Common`, `Bulk`).
+///
+/// Pass a preset to [`ExtensionInputs::from_preset`] to populate
+/// [`ExtensionInputs::baseline`], then append any project-specific extensions
+/// to [`ExtensionInputs::explicit_additions`]. Each tier is a superset of the
+/// tier before it.
+///
+/// ```rust
+/// use ripht_runtime_manifest::{ExtensionInputs, ExtensionPreset};
+///
+/// let mut inputs = ExtensionInputs::from_preset(ExtensionPreset::Common);
+/// inputs.explicit_additions.push("redis".into());
+///
+/// let resolved = inputs.resolve()?;
+/// assert!(resolved.iter().any(|ext| ext.name() == "opcache"));
+/// assert!(resolved.iter().any(|ext| ext.name() == "redis"));
+/// # Ok::<(), ripht_runtime_manifest::ExtensionResolutionError>(())
+/// ```
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ExtensionPreset {
-    /// No extensions — a bare-core PHP build.
+    /// No extensions — bare PHP core only.
     None,
-    /// Core essentials for scripting and simple apps.
+    /// Core essentials (`ctype`, `filter`, `mbstring`, `openssl`, `pdo`,
+    /// `pdo_sqlite`, `sqlite3`, `tokenizer`).
     Basic,
-    /// The common web set (Basic plus HTTP, database, image, opcache, XML).
+    /// Typical web-app set: [`Basic`](Self::Basic) plus `bcmath`, `curl`,
+    /// `dom`, `fileinfo`, `gd`, `iconv`, `opcache`, `pdo_mysql`, `phar`,
+    /// `session`, `simplexml`, `sockets`, `xml`, and `zlib`.
     Common,
-    /// The broad set (Common plus intl, zip, sodium, redis, and more).
+    /// Broad set: [`Common`](Self::Common) plus `bz2`, `exif`, `ffi`, `gmp`,
+    /// `intl`, `readline`, `redis`, `sodium`, and `zip`.
     Bulk,
 }
 
 impl ExtensionPreset {
-    /// The canonical extension names this preset contributes.
+    /// Returns the sorted canonical extension names included in this preset.
     #[must_use]
     pub fn extensions(self) -> Vec<&'static str> {
         const BASIC: &[&str] = &[
@@ -173,8 +230,8 @@ impl ExtensionPreset {
 }
 
 impl ExtensionInputs {
-    /// Starts inputs from a preset baseline. Explicit additions can be pushed
-    /// onto [`ExtensionInputs::explicit_additions`] afterward.
+    /// Creates inputs with [`ExtensionInputs::baseline`] populated from
+    /// `preset` and empty `composer_required` and `explicit_additions` lists.
     #[must_use]
     pub fn from_preset(preset: ExtensionPreset) -> Self {
         Self {
@@ -184,10 +241,10 @@ impl ExtensionInputs {
     }
 }
 
-/// One requested extension name after source merging and canonicalization.
+/// One requested PHP extension after name normalization and source merging.
 ///
-/// This is a request, not a build result: it records which inputs asked for the
-/// extension. What a provider then compiled is a [`BuiltExtension`].
+/// Represents an extension *requested* before a build runs; for an extension
+/// actually compiled into a built PHP binary, see [`BuiltExtension`].
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct ResolvedExtension {
     name: PhpExtensionName,
@@ -212,12 +269,12 @@ impl<'de> Deserialize<'de> for ResolvedExtension {
 }
 
 impl ResolvedExtension {
-    /// Returns the canonical extension name.
+    /// Returns the canonical lowercase extension name.
     pub fn name(&self) -> &PhpExtensionName {
         &self.name
     }
 
-    /// Returns the sorted sources that selected this extension.
+    /// Returns the sorted list of input sources that requested this extension.
     pub fn sources(&self) -> &[ExtensionSource] {
         &self.sources
     }
@@ -256,7 +313,7 @@ impl ResolvedExtension {
     }
 }
 
-/// Deterministically ordered extensions requested by a runtime recipe.
+/// Alphabetically sorted, deduplicated PHP extensions requested for a build.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
 #[serde(transparent)]
 pub struct ResolvedExtensions(Vec<ResolvedExtension>);
@@ -278,22 +335,22 @@ impl<'de> Deserialize<'de> for ResolvedExtensions {
 }
 
 impl ResolvedExtensions {
-    /// Returns the number of resolved extensions.
+    /// Returns the number of requested extensions.
     pub fn len(&self) -> usize {
         self.0.len()
     }
 
-    /// Returns whether no extensions were selected.
+    /// Returns `true` if no extensions were requested.
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
 
-    /// Returns the resolved extensions in canonical order.
+    /// Returns the requested extensions sorted by canonical name.
     pub fn as_slice(&self) -> &[ResolvedExtension] {
         &self.0
     }
 
-    /// Returns an iterator over the resolved extensions in canonical order.
+    /// Iterates over the requested extensions sorted by canonical name.
     pub fn iter(&self) -> impl Iterator<Item = &ResolvedExtension> {
         self.0.iter()
     }
@@ -363,25 +420,28 @@ fn normalize_extension_name(
     })
 }
 
-/// Error returned when one input extension name is invalid.
+/// Error returned when an input extension name in [`ExtensionInputs`] is
+/// invalid.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum ExtensionNameError {
-    /// The input was empty or contained only whitespace/prefix text.
+    /// The input was empty or contained only whitespace (or only `"ext-"`).
     Empty {
-        /// Source containing the invalid name.
+        /// Which input list contained the invalid name.
         source: ExtensionSource,
     },
-    /// A non-Composer input used the Composer-only `ext-` prefix.
+    /// A [`baseline`](ExtensionInputs::baseline) or
+    /// [`explicit_additions`](ExtensionInputs::explicit_additions) entry used
+    /// Composer's `ext-` prefix.
     Prefixed {
-        /// Source containing the invalid name.
+        /// Which input list contained the invalid name.
         source: ExtensionSource,
     },
-    /// The name contains a character outside `[a-z0-9_]` after normalization.
+    /// The name contained a character outside `[a-z0-9_]` after lowercasing.
     InvalidCharacter {
-        /// Source containing the invalid name.
+        /// Which input list contained the invalid name.
         source: ExtensionSource,
-        /// Invalid character.
+        /// First invalid character encountered.
         character: char,
     },
 }
@@ -404,11 +464,11 @@ impl fmt::Display for ExtensionNameError {
 
 impl Error for ExtensionNameError {}
 
-/// Error returned while resolving extension inputs.
+/// Error returned by [`ExtensionInputs::resolve`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum ExtensionResolutionError {
-    /// One input name failed canonical validation.
+    /// One input extension name failed validation.
     InvalidName(ExtensionNameError),
 }
 
@@ -434,23 +494,47 @@ impl Error for ExtensionResolutionError {
     }
 }
 
-/// PHP SAPI represented by a runtime profile.
+/// PHP SAPI compiled into a Ripht runtime.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RuntimeSapi {
-    /// Statically embedded PHP SAPI used by Ripht workers.
+    /// Statically linked PHP `embed` SAPI used inside Ripht server and worker
+    /// binaries.
     Embed,
 }
 
-/// PHP thread model represented by a runtime profile.
+/// Threading model of a PHP build.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ThreadModel {
-    /// Non-ZTS PHP, isolated to one worker process/thread.
+    /// Non-thread-safe (NTS) PHP: one request runs at a time per process, and
+    /// concurrency comes from multiple worker processes.
     Nts,
 }
 
-/// Exact Rust-style target triple for a runtime or provider executable.
+/// Validated Rust target triple identifying the platform a PHP runtime or
+/// build tool runs on (such as `"aarch64-apple-darwin"`,
+/// `"x86_64-unknown-linux-gnu"`, or `"x86_64-pc-windows-msvc"`).
+///
+/// Must have at least three non-empty `-`-separated segments made of lowercase
+/// ASCII letters, digits, `_`, or `.`, with no surrounding whitespace.
+///
+/// ```rust
+/// use ripht_runtime_manifest::RuntimeTargetTriple;
+///
+/// let mac = RuntimeTargetTriple::new("aarch64-apple-darwin")?;
+/// assert_eq!(mac.arch(), "aarch64");
+/// assert_eq!(mac.os(), Some("macos"));
+/// assert_eq!(mac.environment(), None);
+///
+/// let win = RuntimeTargetTriple::new("x86_64-pc-windows-msvc")?;
+/// assert_eq!(win.arch(), "x86_64");
+/// assert_eq!(win.os(), Some("windows"));
+/// assert_eq!(win.environment(), Some("msvc"));
+///
+/// assert!(RuntimeTargetTriple::new("not-a-triple-with-UPPER").is_err());
+/// # Ok::<(), ripht_runtime_manifest::RuntimeTargetTripleError>(())
+/// ```
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct RuntimeTargetTriple {
     triple: String,
@@ -473,7 +557,14 @@ impl<'de> Deserialize<'de> for RuntimeTargetTriple {
 }
 
 impl RuntimeTargetTriple {
-    /// Creates a target identity from one exact Rust-style triple.
+    /// Parses and validates a Rust target triple (for example,
+    /// `"x86_64-unknown-linux-gnu"`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeTargetTripleError`] if `triple` has fewer than three
+    /// `-`-separated segments, empty segments, surrounding whitespace, NUL
+    /// bytes, or uppercase/unsupported characters.
     pub fn new(triple: impl Into<String>) -> Result<Self, RuntimeTargetTripleError> {
         let target = Self {
             triple: triple.into(),
@@ -482,17 +573,19 @@ impl RuntimeTargetTriple {
         Ok(target)
     }
 
-    /// Returns the exact target triple.
+    /// Returns the full target triple string.
     pub fn triple(&self) -> &str {
         &self.triple
     }
 
-    /// Returns the target architecture component.
+    /// Returns the leading CPU architecture segment (such as `"aarch64"` or
+    /// `"x86_64"`).
     pub fn arch(&self) -> &str {
         self.triple.split('-').next().unwrap_or_default()
     }
 
-    /// Returns Ripht's canonical target operating-system identifier.
+    /// Returns Ripht's normalized OS name (`"macos"`, `"linux"`, or
+    /// `"windows"`), or `None` for other operating systems.
     pub fn os(&self) -> Option<&'static str> {
         let components = self.triple.split('-');
         if components.clone().any(|component| component == "darwin") {
@@ -506,7 +599,8 @@ impl RuntimeTargetTriple {
         }
     }
 
-    /// Returns the target environment component when one is explicit.
+    /// Returns the ABI environment suffix (`"gnu"`, `"musl"`, or `"msvc"`)
+    /// when the triple ends with one.
     pub fn environment(&self) -> Option<&str> {
         self.triple
             .split('-')
@@ -534,10 +628,10 @@ impl RuntimeTargetTriple {
     }
 }
 
-/// Invalid or noncanonical Rust-style target triple.
+/// Error returned when a string is not a valid Rust target triple.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RuntimeTargetTripleError {
-    /// Rejected target triple.
+    /// The rejected target triple string.
     pub triple: String,
 }
 
@@ -549,19 +643,26 @@ impl fmt::Display for RuntimeTargetTripleError {
 
 impl Error for RuntimeTargetTripleError {}
 
-/// A safe relative reference to an artifact within a runtime bundle.
+/// Safe, normalized relative path to a file or directory inside a runtime
+/// bundle (using `/` separators, with no absolute root or `..` traversal).
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 pub struct ArtifactReference(String);
 
 impl ArtifactReference {
-    /// Creates an artifact reference, rejecting absolute and traversal paths.
+    /// Validates and normalizes a bundle-relative path, replacing `\` with `/`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ArtifactReferenceError`] if the path is empty, contains NUL
+    /// bytes, is absolute or drive-qualified, contains `..`, or has empty or
+    /// `.` segments.
     pub fn new(reference: impl Into<String>) -> Result<Self, ArtifactReferenceError> {
         let reference = reference.into().replace('\\', "/");
         validate_artifact_reference(&reference)?;
         Ok(Self(reference))
     }
 
-    /// Returns the normalized bundle-relative reference.
+    /// Returns the normalized `/`-separated relative path.
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -612,19 +713,21 @@ fn is_windows_drive_path(reference: &str) -> bool {
     bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
 }
 
-/// Error returned for an unsafe runtime-bundle artifact reference.
+/// Error returned when a runtime-bundle path is unsafe or non-canonical.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum ArtifactReferenceError {
-    /// The reference is empty.
+    /// The path is empty.
     Empty,
-    /// The reference contains a NUL byte.
+    /// The path contains a NUL byte.
     ContainsNul,
-    /// The reference is absolute or drive-qualified on Unix, Windows, or UNC path syntax.
+    /// The path is absolute (starts with `/`, a Windows drive letter, or UNC
+    /// syntax).
     Absolute,
-    /// The reference attempts to escape the runtime bundle.
+    /// The path contains a `..` segment that could escape the bundle root.
     Traversal,
-    /// The reference contains an empty or current-directory component.
+    /// The path contains an empty segment (`//`), `.` segment, or unnormalized
+    /// backslash when deserialized.
     NonCanonical,
 }
 
@@ -644,7 +747,8 @@ impl fmt::Display for ArtifactReferenceError {
 
 impl Error for ArtifactReferenceError {}
 
-/// Runtime artifacts addressed relative to one runtime bundle.
+/// Bundle-relative paths to the PHP prefix, worker binary, and PHP CLI binary
+/// inside a built runtime directory.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RuntimeArtifacts {
@@ -653,7 +757,8 @@ pub struct RuntimeArtifacts {
     php: ArtifactReference,
 }
 
-/// SHA-256 identities for the executable artifacts in one runtime bundle.
+/// Lowercase SHA-256 hex digests of the worker and PHP CLI binaries in a built
+/// runtime directory.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RuntimeArtifactDigests {
@@ -662,7 +767,13 @@ pub struct RuntimeArtifactDigests {
 }
 
 impl RuntimeArtifactDigests {
-    /// Creates validated executable digests.
+    /// Creates validated lowercase SHA-256 digests for the worker and PHP CLI
+    /// executables.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeProfileError::InvalidDigest`] if either digest is not
+    /// a 64-character lowercase hex string.
     pub fn new(
         worker: impl Into<String>,
         php: impl Into<String>,
@@ -675,12 +786,12 @@ impl RuntimeArtifactDigests {
         Ok(digests)
     }
 
-    /// Returns the worker executable digest.
+    /// Returns the lowercase SHA-256 hex digest of the worker binary.
     pub fn worker(&self) -> &str {
         &self.worker
     }
 
-    /// Returns the PHP CLI executable digest.
+    /// Returns the lowercase SHA-256 hex digest of the PHP CLI binary.
     pub fn php(&self) -> &str {
         &self.php
     }
@@ -693,7 +804,12 @@ impl RuntimeArtifactDigests {
 }
 
 impl RuntimeArtifacts {
-    /// Creates validated references for the PHP prefix, worker, and PHP executable.
+    /// Creates validated relative paths for the PHP installation prefix,
+    /// worker binary, and PHP CLI binary.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ArtifactReferenceError`] if any path is unsafe or invalid.
     pub fn new(
         prefix: impl Into<String>,
         worker: impl Into<String>,
@@ -706,17 +822,17 @@ impl RuntimeArtifacts {
         })
     }
 
-    /// Returns the bundle-relative PHP prefix reference.
+    /// Returns the bundle-relative path to the static PHP prefix directory.
     pub fn prefix(&self) -> &ArtifactReference {
         &self.prefix
     }
 
-    /// Returns the bundle-relative worker executable reference.
+    /// Returns the bundle-relative path to the worker executable.
     pub fn worker(&self) -> &ArtifactReference {
         &self.worker
     }
 
-    /// Returns the bundle-relative PHP executable reference.
+    /// Returns the bundle-relative path to the `php` CLI executable.
     pub fn php(&self) -> &ArtifactReference {
         &self.php
     }
@@ -732,7 +848,7 @@ impl RuntimeArtifacts {
     }
 }
 
-/// Provider and source identity for a runtime profile.
+/// Build-tool and source digests describing how a PHP runtime was built.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct RuntimeProvenance {
     provider: String,
@@ -768,7 +884,14 @@ impl<'de> Deserialize<'de> for RuntimeProvenance {
 }
 
 impl RuntimeProvenance {
-    /// Creates provider provenance without embedding machine-specific paths.
+    /// Creates provenance for a builder name (such as `"static-php-cli"`),
+    /// without storing machine-specific paths.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeProfileError::EmptyField`] or
+    /// [`RuntimeProfileError::ContainsNul`] if `provider` is blank or contains
+    /// a NUL byte.
     pub fn new(provider: impl Into<String>) -> Result<Self, RuntimeProfileError> {
         let provider = provider.into();
         validate_nonempty("provenance.provider", &provider)?;
@@ -780,7 +903,12 @@ impl RuntimeProvenance {
         })
     }
 
-    /// Sets the provider version.
+    /// Attaches the builder version string.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeProfileError`] if `version` is blank or contains a NUL
+    /// byte.
     pub fn with_provider_version(
         mut self,
         version: impl Into<String>,
@@ -791,7 +919,12 @@ impl RuntimeProvenance {
         Ok(self)
     }
 
-    /// Sets the source digest.
+    /// Attaches the PHP source digest.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeProfileError`] if `digest` is blank or contains a NUL
+    /// byte.
     pub fn with_source_digest(
         mut self,
         digest: impl Into<String>,
@@ -802,7 +935,12 @@ impl RuntimeProvenance {
         Ok(self)
     }
 
-    /// Sets the linker-plan digest.
+    /// Attaches the SHA-256 digest of the static-PHP link plan.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeProfileError`] if `digest` is blank or contains a NUL
+    /// byte.
     pub fn with_link_plan_digest(
         mut self,
         digest: impl Into<String>,
@@ -813,22 +951,22 @@ impl RuntimeProvenance {
         Ok(self)
     }
 
-    /// Returns the provider identifier.
+    /// Returns the builder identifier (for example, `"static-php-cli"`).
     pub fn provider(&self) -> &str {
         &self.provider
     }
 
-    /// Returns the optional provider version.
+    /// Returns the builder version string, if recorded.
     pub fn provider_version(&self) -> Option<&str> {
         self.provider_version.as_deref()
     }
 
-    /// Returns the optional source digest.
+    /// Returns the PHP source digest, if recorded.
     pub fn source_digest(&self) -> Option<&str> {
         self.source_digest.as_deref()
     }
 
-    /// Returns the optional linker-plan digest.
+    /// Returns the link-plan digest, if recorded.
     pub fn link_plan_digest(&self) -> Option<&str> {
         self.link_plan_digest.as_deref()
     }
@@ -848,7 +986,13 @@ impl RuntimeProvenance {
     }
 }
 
-/// Provider-neutral metadata for one immutable PHP runtime profile.
+/// Complete, validated JSON metadata describing one built PHP runtime.
+///
+/// Records the PHP version, target triple, SAPI, thread model, compiled
+/// extensions, relative paths and SHA-256 digests of the runtime files, and
+/// builder provenance. Use [`to_json`](Self::to_json) and
+/// [`from_json`](Self::from_json) for deterministic serialization and
+/// schema-version checking.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct RuntimeProfileMetadata {
     schema_version: u32,
@@ -891,7 +1035,12 @@ impl<'de> Deserialize<'de> for RuntimeProfileMetadata {
 }
 
 impl RuntimeProfileMetadata {
-    /// Creates validated metadata for one runtime profile.
+    /// Creates and validates metadata for a built PHP runtime.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeProfileError`] if any digest, target triple, extension
+    /// record, artifact path, or required string field fails validation.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         runtime_fingerprint: impl Into<String>,
@@ -922,7 +1071,12 @@ impl RuntimeProfileMetadata {
         Ok(metadata)
     }
 
-    /// Validates metadata obtained from a trusted or deserialized source.
+    /// Re-validates all schema version, digest, target, extension, and path
+    /// invariants.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeProfileError`] if any field fails validation.
     pub fn validate(&self) -> Result<(), RuntimeProfileError> {
         if self.schema_version != RUNTIME_PROFILE_METADATA_SCHEMA_VERSION {
             return Err(RuntimeProfileError::UnsupportedSchemaVersion {
@@ -943,13 +1097,29 @@ impl RuntimeProfileMetadata {
         Ok(())
     }
 
-    /// Serializes validated metadata as deterministic pretty JSON.
+    /// Validates and serializes this metadata as deterministic pretty-printed
+    /// JSON.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeProfileJsonError::Invalid`] if validation fails, or
+    /// [`RuntimeProfileJsonError::Json`] if JSON serialization fails.
     pub fn to_json(&self) -> Result<String, RuntimeProfileJsonError> {
         self.validate()?;
         serde_json::to_string_pretty(self).map_err(RuntimeProfileJsonError::Json)
     }
 
-    /// Deserializes and validates runtime metadata JSON.
+    /// Parses and validates runtime metadata from JSON.
+    ///
+    /// Checks `schema_version` against
+    /// [`RUNTIME_PROFILE_METADATA_SCHEMA_VERSION`] before validating fields,
+    /// and rejects unknown or duplicate JSON keys.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeProfileJsonError::Json`] for malformed JSON or unknown
+    /// fields, or [`RuntimeProfileJsonError::Invalid`] when `schema_version` or
+    /// any field value is rejected.
     pub fn from_json(input: &str) -> Result<Self, RuntimeProfileJsonError> {
         let mut envelope =
             SchemaJsonObject::from_json(input).map_err(RuntimeProfileJsonError::Json)?;
@@ -1012,52 +1182,52 @@ impl RuntimeProfileMetadata {
         Self::from_wire(wire).map_err(RuntimeProfileJsonError::Invalid)
     }
 
-    /// Returns the runtime fingerprint.
+    /// Returns the content fingerprint identifying this built runtime.
     pub fn runtime_fingerprint(&self) -> &str {
         &self.runtime_fingerprint
     }
 
-    /// Returns the canonical runtime-build-lock digest.
+    /// Returns the lowercase SHA-256 hex digest of the runtime build lock.
     pub fn build_lock_sha256(&self) -> &str {
         &self.build_lock_sha256
     }
 
-    /// Returns the PHP version identity.
+    /// Returns the compiled PHP version string (for example, `"8.5.14"`).
     pub fn php_version(&self) -> &str {
         &self.php_version
     }
 
-    /// Returns the SAPI identity.
+    /// Returns the compiled PHP SAPI.
     pub fn sapi(&self) -> RuntimeSapi {
         self.sapi
     }
 
-    /// Returns the PHP thread-model identity.
+    /// Returns the PHP threading model.
     pub fn thread_model(&self) -> ThreadModel {
         self.thread_model
     }
 
-    /// Returns the target identity.
+    /// Returns the platform target triple this runtime was built for.
     pub fn target(&self) -> &RuntimeTargetTriple {
         &self.target
     }
 
-    /// Returns the static extension closure the runtime was built with.
+    /// Returns all PHP extensions compiled into this runtime, sorted by name.
     pub fn extensions(&self) -> &BuiltExtensions {
         &self.extensions
     }
 
-    /// Returns the bundle-relative artifact references.
+    /// Returns the bundle-relative paths to the prefix, worker, and PHP CLI.
     pub fn artifacts(&self) -> &RuntimeArtifacts {
         &self.artifacts
     }
 
-    /// Returns SHA-256 identities for the executable artifacts.
+    /// Returns the SHA-256 digests of the worker and PHP CLI binaries.
     pub fn artifact_digests(&self) -> &RuntimeArtifactDigests {
         &self.artifact_digests
     }
 
-    /// Returns provider and source provenance.
+    /// Returns builder and source provenance for this runtime.
     pub fn provenance(&self) -> &RuntimeProvenance {
         &self.provenance
     }
@@ -1198,95 +1368,103 @@ fn validate_sha256(field: &'static str, value: &str) -> Result<(), RuntimeProfil
     Ok(())
 }
 
-/// Error returned when runtime profile metadata is invalid.
+/// Error returned when [`RuntimeProfileMetadata`] or one of its nested fields
+/// fails validation.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum RuntimeProfileError {
-    /// A required current-schema field is missing.
+    /// A required field is missing from the JSON object.
     MissingField {
-        /// Missing field name.
+        /// Name of the missing field.
         field: &'static str,
     },
     /// The runtime target triple is invalid.
     InvalidTarget(RuntimeTargetTripleError),
-    /// A required metadata field is empty.
+    /// A required string field is empty or whitespace-only.
     EmptyField {
-        /// Metadata field name.
+        /// Name of the empty field.
         field: &'static str,
     },
-    /// A metadata field contains a NUL byte.
+    /// A string field contains a NUL byte.
     ContainsNul {
-        /// Metadata field name.
+        /// Name of the field containing NUL.
         field: &'static str,
     },
-    /// A required SHA-256 digest is not lowercase hexadecimal.
+    /// A required SHA-256 digest is not a 64-character lowercase hex string.
     InvalidDigest {
-        /// Metadata field name.
+        /// Name of the digest field.
         field: &'static str,
     },
-    /// The serialized metadata uses an unsupported schema version.
+    /// The JSON uses a `schema_version` other than
+    /// [`RUNTIME_PROFILE_METADATA_SCHEMA_VERSION`].
     UnsupportedSchemaVersion {
-        /// Highest schema version understood by this crate.
+        /// Schema version expected by this crate.
         expected: u32,
-        /// Schema version in the input.
+        /// Schema version found in the input.
         found: u32,
     },
-    /// A source input contains an invalid extension name.
+    /// One extension name in [`ExtensionInputs`] failed validation.
     ExtensionResolution(ExtensionResolutionError),
-    /// A resolved extension entry is not canonical.
+    /// A serialized extension entry has a non-canonical name.
     InvalidResolvedExtension {
-        /// Position of the invalid extension in the serialized collection.
+        /// Zero-based index of the invalid entry in the JSON array.
         index: usize,
         /// Invalid extension name.
         name: String,
-        /// Canonical-name validation failure.
+        /// Why the name was rejected.
         error: PhpExtensionNameError,
     },
-    /// An extension has no source information.
+    /// An extension entry lists no sources.
     EmptyExtensionSources {
-        /// Extension name without the `ext-` prefix.
+        /// Canonical extension name.
         name: String,
     },
-    /// An extension's sources are unsorted or duplicated.
+    /// An extension entry's `sources` array is unsorted or has duplicates.
     UnsortedOrDuplicateSources {
-        /// Extension name without the `ext-` prefix.
+        /// Canonical extension name.
         name: String,
     },
-    /// A requested extension carries the provider-only `dependency` source.
+    /// A requested extension in [`ResolvedExtensions`] lists
+    /// [`ExtensionSource::Dependency`], which is valid only on built records.
     DependencyRequested {
-        /// Extension name without the `ext-` prefix.
+        /// Canonical extension name.
         name: String,
     },
-    /// A built extension is a dependency and also carries a requesting source.
+    /// A [`BuiltExtension`] lists [`ExtensionSource::Dependency`] alongside a
+    /// requesting source (`Baseline`, `Composer`, or `Explicit`).
     DependencyMixedWithRequest {
-        /// Extension name without the `ext-` prefix.
+        /// Canonical extension name.
         name: String,
     },
-    /// A built extension's origin disagrees with whether it has an artifact.
+    /// A [`BuiltExtension`]'s [`ExtensionOrigin`](crate::ExtensionOrigin)
+    /// disagrees with whether an [`ExtensionArtifact`](crate::ExtensionArtifact)
+    /// is present (`Builtin` must have `None`; `ThirdParty` must have `Some`).
     ExtensionOriginMismatch {
-        /// Extension name without the `ext-` prefix.
+        /// Canonical extension name.
         name: String,
     },
-    /// A built extension's version is empty, padded, or has control characters.
+    /// A [`BuiltExtension`]'s version string is empty, has surrounding
+    /// whitespace, or contains control characters.
     InvalidExtensionVersion {
-        /// Extension name without the `ext-` prefix.
+        /// Canonical extension name.
         name: String,
     },
-    /// An extension artifact location is empty, padded, or has control characters.
+    /// An [`ExtensionArtifact`](crate::ExtensionArtifact) location is empty,
+    /// has surrounding whitespace, or contains control characters.
     InvalidExtensionArtifactLocation,
-    /// Two extension entries have the same canonical name.
+    /// Two extension entries share the same canonical name.
     DuplicateExtension {
-        /// Extension name without the `ext-` prefix.
+        /// Duplicated extension name.
         name: String,
     },
-    /// Extension entries are not sorted by canonical name.
+    /// Extension entries are not sorted alphabetically by canonical name.
     ExtensionsNotSorted {
-        /// Name that appeared first.
+        /// Extension name that appeared first.
         previous: String,
-        /// Name that appeared after it.
+        /// Out-of-order extension name that appeared after it.
         current: String,
     },
-    /// An artifact reference is unsafe for a runtime bundle.
+    /// An artifact path is unsafe or non-canonical.
     InvalidArtifactReference(ArtifactReferenceError),
 }
 
@@ -1380,13 +1558,14 @@ impl From<ArtifactReferenceError> for RuntimeProfileError {
     }
 }
 
-/// Error returned while serializing or deserializing runtime profile JSON.
+/// Error returned by [`RuntimeProfileMetadata::to_json`] and
+/// [`RuntimeProfileMetadata::from_json`].
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum RuntimeProfileJsonError {
-    /// Serde JSON encoding or decoding failed.
+    /// JSON syntax, type, or unknown-field error from `serde_json`.
     Json(serde_json::Error),
-    /// JSON decoded, but the metadata violated a runtime-profile invariant.
+    /// JSON parsed, but the metadata failed validation.
     Invalid(RuntimeProfileError),
 }
 

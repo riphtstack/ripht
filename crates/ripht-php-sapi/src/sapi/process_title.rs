@@ -1,28 +1,26 @@
-//! The process title behind `cli_set_process_title()`.
+//! Process-title initialization for PHP's `cli_set_process_title()`.
 
 use std::sync::OnceLock;
 
 use super::ffi;
 
-/// Hands PHP this process's argument and environment area for
-/// `cli_set_process_title()`, as php-cli does when it starts. Returns whether
-/// the platform lets the title be set.
+/// Captures the process's `argv` and environment block so PHP's
+/// `cli_set_process_title()` and `cli_get_process_title()` can update the OS
+/// process title (when [`SapiConfig::cli_functions`](crate::SapiConfig::cli_functions)
+/// is enabled).
 ///
-/// The argument strings and the environment are copied first; the area they
-/// occupied becomes the title buffer, and `environ` points at the copy. Only
-/// the first call captures; later calls report the first one's result.
-/// Captures on macOS, Linux with glibc and Windows; elsewhere this returns
-/// `false`, and the title functions warn when called.
-///
-/// The change is process-wide and one-way.
+/// Copies the original argument strings and environment, repoints `environ` at
+/// the copy, and turns the original block into the process-title buffer. Runs
+/// once per process; later calls return the cached result. Supported on macOS,
+/// glibc Linux, and Windows; returns `false` on other platforms.
 ///
 /// # Safety
 ///
-/// No other thread may read or write the environment while this runs, since
-/// it replaces `environ`. On Linux the standard library reads the original
-/// argument area, which becomes the title buffer: [`std::env::args`] returns
-/// the title and empty strings afterwards, and must not run on any thread
-/// while PHP may call `cli_set_process_title()`.
+/// No other thread may read or modify environment variables while this runs
+/// because it replaces `environ`. On Linux, [`std::env::args`] reads from the
+/// original `argv` buffer that becomes the title area, so do not call
+/// [`std::env::args`] on any thread while PHP may call
+/// `cli_set_process_title()`.
 pub unsafe fn capture_process_title() -> bool {
     // The C side's capture happens once per process; this mirrors its result.
     static CAPTURED: OnceLock<bool> = OnceLock::new();

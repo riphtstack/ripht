@@ -1,3 +1,11 @@
+//! Downloading official PHP builds and Ripht source tarballs from Ripht's
+//! GitHub releases on macOS and Linux (arm64 and x86_64, glibc on Linux).
+//!
+//! When a requested PHP version matches the bundled build shipped beside the
+//! running `ripht` executable, installs that local build instead of hitting the
+//! network. Otherwise downloads and SHA-256 verifies the matching release
+//! archive through [`crate::release::Release`].
+
 use std::error::Error;
 use std::fs::File;
 use std::io::{self, Write};

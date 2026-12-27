@@ -1,14 +1,13 @@
-//! Request execution: contexts in, results and reports out.
-//!
-//! | You're looking for | Type |
+//! | What you need | Types |
 //! |---|---|
-//! | What to run and with what inputs | [`ExecutionContext`] (usually built via [`WebRequest`](crate::WebRequest)/[`CliRequest`](crate::CliRequest)) |
-//! | The buffered outcome | [`ExecutionResult`] |
-//! | The sink-execution outcome | [`ExecutionReport`] |
-//! | Streaming the response yourself | [`ResponseSink`], [`SinkResult`], [`AbortReason`] |
-//! | Lifecycle callbacks | [`ExecutionHooks`], [`OutputAction`] |
-//! | Deadlines and cancellation | [`ExecutionOptions`], [`ExecutionControl`] |
-//! | Diagnostics | [`ExecutionMessage`], [`SyslogLevel`] |
+//! | Inputs for one PHP run | [`ExecutionContext`] (usually built with [`WebRequest`] or [`CliRequest`]), [`ScriptRouter`] |
+//! | Buffered response and PHP errors | [`ExecutionResult`], [`ResponseHeader`] |
+//! | Outcome of a streamed/sink request | [`ExecutionReport`] |
+//! | Streaming headers and body into your own transport | [`ResponseSink`], [`SinkResult`], [`AbortReason`] |
+//! | Lifecycle callbacks around one request | [`ExecutionHooks`], [`OutputAction`], [`NoOpHooks`], [`StreamingCallback`] |
+//! | Cooperative deadlines, cancellation, and native request state | [`ExecutionOptions`], [`ExecutionControl`] |
+//! | PHP errors, warnings, notices, and `error_log()` output | [`ExecutionMessage`], [`SyslogLevel`] |
+//! | Per-function call trees and argument/return type profiles | [`TracePatterns`], [`FunctionTrace`], [`TraceNode`], [`FunctionTypes`], [`TypeSet`], [`ValueKind`], [`TraceContext`], [`TraceError`] |
 
 mod context;
 mod control;

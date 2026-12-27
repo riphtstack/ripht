@@ -1,23 +1,22 @@
-//! The signals a server process stops or rolls on.
+//! OS signal listeners for stopping or rolling a running HTTP server.
 
 use std::io;
 
-/// How a signal asks a running server to stop.
+/// An OS signal asking a running HTTP server to stop.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StopSignal {
-    /// SIGINT, Ctrl-C or Ctrl-Break: drain, then stop.
+    /// `SIGINT` on Unix, or `Ctrl-C` / `Ctrl-Break` on Windows: drain in-flight requests, then stop.
     Interrupt,
-    /// SIGTERM: drain, then stop.
+    /// `SIGTERM` on Unix: drain in-flight requests, then stop.
     #[cfg(unix)]
     Terminate,
-    /// The console is closing: stop at once, since Windows ends the process
-    /// 5 s after it says so.
+    /// Console window close on Windows: stop immediately within Windows' 5-second exit window.
     #[cfg(windows)]
     Close,
 }
 
 impl StopSignal {
-    /// Whether the server drains its requests before it stops.
+    /// Returns `true` when this signal starts a graceful drain before stopping workers.
     #[must_use]
     pub fn drains(self) -> bool {
         match self {
@@ -30,11 +29,11 @@ impl StopSignal {
     }
 }
 
-/// The signals a server process stops on: SIGINT and SIGTERM on Unix;
-/// Ctrl-C, Ctrl-Break and console close on Windows.
+/// Async listener for server shutdown signals (`SIGINT` and `SIGTERM` on Unix;
+/// `Ctrl-C`, `Ctrl-Break`, and console close on Windows).
 ///
-/// On Windows, creating it also clears an ignore-Ctrl-C attribute this process
-/// inherited from a parent that started it in a new process group.
+/// On Windows, constructing this clears any inherited ignore-`Ctrl-C` process
+/// flag so interactive interrupts still reach the server.
 pub struct StopSignals {
     #[cfg(unix)]
     interrupt: tokio::signal::unix::Signal,
@@ -49,11 +48,11 @@ pub struct StopSignals {
 }
 
 impl StopSignals {
-    /// Starts listening. Call inside a Tokio runtime.
+    /// Starts listening for shutdown signals inside an active Tokio runtime.
     ///
     /// # Errors
     ///
-    /// The error the operating system reported registering a handler.
+    /// Returns the OS error if registering a signal handler fails.
     #[cfg(unix)]
     pub fn new() -> io::Result<Self> {
         use tokio::signal::unix::{SignalKind, signal};
@@ -64,14 +63,15 @@ impl StopSignals {
         })
     }
 
-    /// Starts listening. Call inside a Tokio runtime.
+    /// Starts listening for Windows console control events inside an active Tokio runtime.
     ///
-    /// Tokio's handler holds a console close until this process exits, so the
-    /// stop that follows [`StopSignal::Close`] has Windows' 5 s to finish.
+    /// Tokio's handler holds console close until the process exits, giving the
+    /// forced stop triggered by [`StopSignal::Close`] Windows' 5-second shutdown
+    /// window to finish.
     ///
     /// # Errors
     ///
-    /// The error the operating system reported registering a handler.
+    /// Returns the OS error if clearing the `Ctrl-C` flag or registering a console handler fails.
     #[cfg(windows)]
     pub fn new() -> io::Result<Self> {
         use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
@@ -89,7 +89,7 @@ impl StopSignals {
         })
     }
 
-    /// Waits for the next signal.
+    /// Waits for the next shutdown signal.
     pub async fn recv(&mut self) -> StopSignal {
         #[cfg(unix)]
         {
@@ -111,19 +111,21 @@ impl StopSignals {
     }
 }
 
-/// SIGHUP, which asks a server to replace its workers. Windows has no
-/// counterpart, so there it never arrives.
+/// Async listener for `SIGHUP`, which triggers a zero-downtime worker reload on Unix.
+///
+/// Windows has no `SIGHUP` equivalent, so [`recv`](Self::recv) remains pending
+/// indefinitely there.
 pub struct RollSignal {
     #[cfg(unix)]
     hangup: tokio::signal::unix::Signal,
 }
 
 impl RollSignal {
-    /// Starts listening. Call inside a Tokio runtime.
+    /// Starts listening for `SIGHUP` inside an active Tokio runtime.
     ///
     /// # Errors
     ///
-    /// The error the operating system reported registering the handler.
+    /// Returns the OS error if registering the `SIGHUP` handler fails.
     pub fn new() -> io::Result<Self> {
         Ok(Self {
             #[cfg(unix)]
@@ -131,7 +133,7 @@ impl RollSignal {
         })
     }
 
-    /// Waits for the next SIGHUP.
+    /// Waits for the next `SIGHUP` signal.
     pub async fn recv(&mut self) {
         #[cfg(unix)]
         self.hangup.recv().await;

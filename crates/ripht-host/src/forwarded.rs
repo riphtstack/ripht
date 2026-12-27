@@ -1,50 +1,35 @@
-//! Projecting a request through a trusted reverse proxy.
+//! Trusted reverse-proxy header handling (`X-Forwarded-*`).
 //!
-//! A host behind nginx, Caddy, or a load balancer sees the proxy's address on
-//! every connection, and the client's real address only in headers the proxy
-//! added. Those headers are unauthenticated — a client can send them too — so
-//! honoring them is a decision about *who is speaking*, not about parsing.
+//! When Ripht sits behind nginx, Caddy, or a cloud load balancer, every TCP
+//! connection arrives from the proxy's IP address over plain HTTP, so PHP sees
+//! the proxy in `$_SERVER['REMOTE_ADDR']` and `HTTPS` off unless trusted
+//! forwarded headers are applied.
 //!
-//! Two gates, in this order:
+//! Because any untrusted client can send spoofed `X-Forwarded-*` headers,
+//! [`TrustedProxies`] enforces two strict gates before rewriting request
+//! metadata:
 //!
-//! 1. **The immediate peer must be a configured proxy.** Headers from anyone
-//!    else are ignored entirely, so a direct client cannot claim another
-//!    address by asking.
-//! 2. **Only the named headers are honored.** A proxy that sets three headers
-//!    should not have a fourth believed on its behalf, because the fourth is
-//!    whatever the client sent.
+//! 1. **The immediate TCP peer must be inside a configured [`ProxyNetwork`].**
+//!    Forwarded headers from any other peer are ignored completely.
+//! 2. **Only explicitly listed [`ForwardedHeader`]s are read.** A header not
+//!    listed is ignored even from a trusted peer, so a proxy that sets three
+//!    headers cannot have a client-supplied fourth header believed on its
+//!    behalf.
 //!
-//! Nothing here decides which headers a given proxy product sets. That is the
-//! deploying host's knowledge, and encoding it as a list of product names would
-//! mean tracking their behavior forever.
+//! # Deployment rule
 //!
-//! # What the second gate does not do
+//! Only list headers that your proxy unconditionally overwrites (or, for
+//! `X-Forwarded-For`, appends to). A header a proxy passes through untouched is
+//! client input arriving from a trusted IP address and cannot be distinguished
+//! from the proxy's own header.
 //!
-//! Naming a header says the deployment *intends* the proxy to own it. It cannot
-//! check that the proxy actually sets it. An nginx with no `proxy_set_header
-//! X-Forwarded-For` passes the client's own header through untouched, and this
-//! module honors it — the value is the client's, but it arrived from a trusted
-//! peer and is indistinguishable from the proxy's word.
+//! # Why `X-Forwarded-For` is walked from right to left
 //!
-//! So the guarantee is: **a header this module honors must be one the proxy
-//! overwrites unconditionally.** A header the proxy merely forwards is client
-//! input wearing the proxy's address. Only the deploying host can tell the two
-//! apart, which is why the list is configuration and not a product name.
-//!
-//! # Why the address list is read from the right
-//!
-//! `x-forwarded-for` accumulates left to right, oldest hop first, and the
-//! common proxy configurations *append* rather than replace — nginx's
-//! `$proxy_add_x_forwarded_for` joins the inbound value with `$remote_addr`.
-//! A client that sends its own `x-forwarded-for` therefore lands leftmost, in
-//! front of every address the infrastructure added.
-//!
-//! Reading the leftmost entry hands that client its own `REMOTE_ADDR`. This
-//! module instead walks from the right, discarding hops that are themselves
-//! trusted networks, and takes the first address that is not — the same rule as
-//! nginx's `real_ip_recursive` and RFC 7239. The rightmost entry was written by
-//! the nearest proxy and cannot be forged by the client; each one discarded
-//! after it was written by a peer already trusted to speak.
+//! Proxies append hops left to right (e.g. nginx's `$proxy_add_x_forwarded_for`),
+//! so a client-forged header always appears on the left. [`TrustedProxies::project`]
+//! walks from the rightmost hop, skips hops belonging to trusted networks, and
+//! selects the first untrusted IP address — matching nginx's `real_ip_recursive`
+//! and RFC 7239.
 
 use std::collections::BTreeSet;
 use std::net::{IpAddr, SocketAddr};
@@ -213,10 +198,31 @@ fn mask_v6(prefix: u8) -> u128 {
     }
 }
 
-/// Which peers may speak for their clients, and what they may say.
+/// Configured trusted reverse proxies and the `X-Forwarded-*` headers they are
+/// allowed to set.
 ///
-/// Empty networks means no peer is trusted, which is the safe default: a host
-/// that has not said who its proxies are gets the address it observed.
+/// [`Default::default`] trusts no peers and honors no headers, so PHP sees the
+/// direct TCP peer address and connection scheme.
+///
+/// # Examples
+///
+/// ```
+/// use std::net::IpAddr;
+/// use ripht_host::{ForwardedHeader, ProxyNetwork, TrustedProxies};
+///
+/// let loopback = ProxyNetwork::new("127.0.0.1".parse::<IpAddr>()?, 32)?;
+/// let proxies = TrustedProxies::new(
+///     [loopback],
+///     [
+///         ForwardedHeader::For,
+///         ForwardedHeader::Host,
+///         ForwardedHeader::Proto,
+///     ],
+/// );
+///
+/// assert!(!proxies.is_empty());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 #[derive(Clone, Debug, Default)]
 pub struct TrustedProxies {
     networks: Vec<ProxyNetwork>,

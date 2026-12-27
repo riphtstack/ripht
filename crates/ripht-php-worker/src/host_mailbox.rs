@@ -1,10 +1,11 @@
-//! The per-request reply slot a native function blocks on.
+//! Per-request reply slot shared between the background input reader thread and
+//! the synchronous PHP execution thread.
 //!
-//! One mailbox belongs to one request. Three parties touch it: the engine
-//! thread waits on it from inside a native, the input reader thread feeds it
-//! (a reply, a notification after each control frame, a close when the stream
-//! ends), and the request's completion ends it. The engine thread never polls:
-//! it sleeps on a condition variable and every event above wakes it.
+//! When a Rust native function calls [`HostPort::request`](crate::HostPort::request)
+//! or [`HostPort::call`](crate::HostPort::call), the engine thread sleeps on
+//! [`Mailbox`]'s condition variable instead of polling. The input reader wakes
+//! it whenever a host reply arrives, a control frame updates
+//! [`ExecutionControl`], the host pipe closes, or the request ends.
 
 use std::marker::PhantomData;
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};

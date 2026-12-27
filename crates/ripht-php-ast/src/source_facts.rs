@@ -1,3 +1,5 @@
+//! Extracts PHP attribute records and [`SourceFactPolicy`](super::SourceFactPolicy)-configured facts.
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use mago_span::{HasSpan, Span};

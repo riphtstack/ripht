@@ -1,19 +1,25 @@
-//! The worker template: starts PHP once and forks every worker from it.
+//! Unix worker template process: starts PHP once and forks workers from it.
 //!
-//! The host starts this process with [`WORKER_TEMPLATE_ENV`] set and a Unix
-//! socket on stdin. Everything PHP builds while it starts, OPcache's shared
-//! memory first among it, is then shared by every worker the template forks,
-//! the way php-fpm's master shares it with its children.
+//! When the host launches the executable with [`WORKER_TEMPLATE_ENV`] set to
+//! `"1"` and a Unix socket on `stdin`, this module boots PHP once through the
+//! caller's bootstrap closure and then loops waiting for fork commands from the
+//! host. Every forked worker inherits PHP's already-initialized state—including
+//! OPcache shared memory—so replacement workers start warm, just like PHP-FPM's
+//! master process forking children.
 //!
-//! Forking is sound only while this process runs one thread: a lock another
-//! thread held at fork stays held in the child forever. The template spawns no
-//! thread and checks the count before every fork.
+//! # Fork safety and descriptor cleanup
 //!
-//! A forked worker keeps descriptors 0 to 2, the two streams its fork carried,
-//! the read end of the template's lifeline, and what PHP opened while it
-//! started. It closes every other descriptor. The template never writes to the
-//! lifeline, so the read returns only when the template has exited, and the
-//! worker then ends itself: nothing else would.
+//! - **Single-threaded check:** calling `fork()` while another thread holds a
+//!   lock can deadlock the child, so the template spawns no threads and checks
+//!   the OS thread count before every fork.
+//! - **Pipe passing:** the host sends each new worker's request and response
+//!   pipes over the control socket via `SCM_RIGHTS`.
+//! - **Child hygiene:** each forked worker restores `SIGCHLD` to default,
+//!   keeps only `fd 0..=2`, its two pipes, PHP's startup descriptors, and the
+//!   read end of a lifeline pipe, and closes every other file descriptor.
+//! - **Orphan protection:** the template holds the write end of the lifeline
+//!   pipe without ever writing to it. If the template exits unexpectedly, the
+//!   child's lifeline thread hits EOF and terminates the worker with `SIGKILL`.
 
 use std::collections::{HashSet, VecDeque};
 use std::error::Error as StdError;

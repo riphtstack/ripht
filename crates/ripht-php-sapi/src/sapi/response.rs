@@ -1,4 +1,5 @@
-//! Ready-made [`ResponseSink`] implementations and the response state
+//! Built-in [`ResponseSink`] implementations ([`BufferedResponseSink`] and
+//! [`StreamingResponseSink`]) and the internal per-request response state
 //! machine.
 
 use crate::execution::{AbortReason, ResponseHeader, ResponseSink, SinkResult};
@@ -113,21 +114,23 @@ impl ResponseLifecycle {
     }
 }
 
-/// A [`ResponseSink`] that collects the body into memory.
+/// A [`ResponseSink`] that buffers the entire PHP response body in memory.
 ///
-/// This is what buffered execution uses internally. Note that
-/// [`execute_with_sink`](crate::Engine::execute_with_sink) consumes its
-/// sink by value and does not return it — to read collected output back
-/// after sink execution, wrap shared state (`Arc<Mutex<..>>`) in your own
-/// sink instead. Use this type directly when you drive it yourself.
+/// Used internally by [`Engine::execute`](crate::Engine::execute). Because
+/// [`Engine::execute_with_sink`](crate::Engine::execute_with_sink) consumes
+/// its sink by value, use a custom [`ResponseSink`] holding shared state (such
+/// as `Arc<Mutex<Vec<u8>>>`) if you need to read output back from
+/// `execute_with_sink`, or use [`BufferedResponseSink`] directly when driving
+/// the trait yourself.
 ///
-/// # `take_output` and `finish`
+/// # `finish` and `take_output`
 ///
-/// Output moves to a finalized buffer when the response finishes:
-/// `take_output()` returns the **finalized** body after `finish()` and the
-/// in-progress buffer before it. Post-finish writes are refused
-/// (`SinkResult::Closed`) and an abort clears the buffer — an aborted sink
-/// yields an empty take.
+/// Calling [`finish`](ResponseSink::finish) moves the accumulated bytes into a
+/// finalized buffer; [`take_output`](Self::take_output) drains the finalized
+/// buffer after `finish()` or the in-progress buffer before it. Writes after
+/// `finish()` return [`SinkResult::Closed`], and [`abort`](ResponseSink::abort)
+/// clears buffered bytes so a subsequent `take_output()` returns an empty
+/// vector.
 ///
 /// # Examples
 ///
@@ -147,7 +150,7 @@ pub struct BufferedResponseSink {
 }
 
 impl BufferedResponseSink {
-    /// Creates a sink whose buffer starts with `capacity` bytes reserved.
+    /// Creates an empty buffered sink with `capacity` bytes preallocated.
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
             output: Vec::with_capacity(capacity),
@@ -157,29 +160,30 @@ impl BufferedResponseSink {
         }
     }
 
-    /// Current buffer capacity in bytes.
+    /// Returns the allocated capacity of the in-progress buffer, in bytes.
     pub fn capacity(&self) -> usize {
         self.output.capacity()
     }
 
-    /// Bytes currently buffered (pre-finish buffer only).
+    /// Returns the number of bytes currently held in the pre-finish buffer.
     pub fn len(&self) -> usize {
         self.output.len()
     }
 
-    /// Whether the pre-finish buffer is empty.
+    /// Returns `true` if the pre-finish buffer contains no bytes.
     pub fn is_empty(&self) -> bool {
         self.output.is_empty()
     }
 
-    /// Reserves room for at least `additional` more bytes.
+    /// Reserves space for at least `additional` more bytes in the buffer.
     pub fn reserve(&mut self, additional: usize) {
         self.output
             .reserve(additional);
     }
 
-    /// Takes the body: the finalized output after `finish()`, the
-    /// in-progress buffer before it. Leaves the sink empty either way.
+    /// Drains and returns the buffered body (the finalized body after
+    /// [`finish`](ResponseSink::finish), or the in-progress buffer before it),
+    /// leaving the sink empty.
     pub fn take_output(&mut self) -> Vec<u8> {
         if self.finished {
             std::mem::take(&mut self.finalized_output)
@@ -238,12 +242,11 @@ impl StreamState {
     }
 }
 
-/// A [`ResponseSink`] that forwards each body chunk to a closure.
+/// A [`ResponseSink`] that passes each PHP output chunk to a closure as PHP
+/// writes it.
 ///
-/// The closure sees chunks in write order; headers, flushes, and
-/// completion are handled internally. This is what
-/// [`execute_streaming`](crate::Engine::execute_streaming) wraps around
-/// your callback.
+/// Headers, flushes, and completion are handled automatically. Used internally
+/// by [`Engine::execute_streaming`](crate::Engine::execute_streaming).
 pub struct StreamingResponseSink<F>
 where
     F: FnMut(&[u8]),
@@ -256,7 +259,8 @@ impl<F> StreamingResponseSink<F>
 where
     F: FnMut(&[u8]),
 {
-    /// Wraps `output`; it will be called once per body chunk.
+    /// Creates a streaming sink that invokes `output` for each body chunk PHP
+    /// writes.
     pub fn new(output: F) -> Self {
         Self {
             output,

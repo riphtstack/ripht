@@ -1,13 +1,13 @@
-//! Request builders that turn HTTP or CLI shapes into an
-//! [`ExecutionContext`].
-//!
-//! [`WebRequest`] simulates an HTTP request (method, URI, headers, body →
-//! `$_SERVER`, `$_GET`, `php://input`, ...). [`CliRequest`] mimics
-//! `php script.php args...` with byte-exact `$argv`. With the `http`
-//! feature, [`from_http_parts`]/[`from_http_request`] map real `http`-crate
-//! requests directly.
+//! [`WebRequest`] builds an HTTP request (method, URI, headers, cookies, and
+//! body mapped into `$_SERVER`, `$_GET`, `$_COOKIE`, `$_POST`, and
+//! `php://input`). [`CliRequest`] builds a command-line invocation matching
+//! `php script.php args...` with byte-exact `$argv`. With the `http` feature
+//! enabled, [`from_http_parts`] and [`from_http_request`] convert `http`-crate
+//! requests directly into an [`ExecutionContext`].
 
+/// Command-line request and PHP CLI command builders (`$argv`, `php://input`, `-r`, `-l`, `-i`).
 pub mod cli;
+/// HTTP request builders (`$_SERVER`, `$_GET`, `$_POST`, `$_COOKIE`, `php://input`) and `http`-crate helpers.
 pub mod web;
 
 use std::path::Path;
@@ -20,26 +20,26 @@ pub use web::{from_http_parts, from_http_request};
 
 use crate::ExecutionContext;
 
-/// Common error type for all SAPI adapters.
+/// Error returned when a request adapter cannot build an [`ExecutionContext`].
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum AdapterError {
-    /// Script file was not found.
+    /// No PHP script exists at the given path.
     ScriptNotFound(std::path::PathBuf),
-    /// Required configuration is missing.
+    /// A required request setting was omitted or left empty.
     MissingConfiguration(String),
-    /// Invalid configuration value.
+    /// A request setting failed validation.
     InvalidConfiguration {
-        /// Which field was invalid.
+        /// Name of the invalid setting.
         field: String,
-        /// The rejected value.
+        /// The rejected value formatted as text.
         value: String,
-        /// Why it was rejected.
+        /// Why the value was rejected.
         reason: String,
     },
-    /// Web-specific errors.
+    /// An error produced by [`WebRequest`].
     Web(WebRequestError),
-    /// CLI-specific errors.
+    /// An error produced by [`CliRequest`].
     Cli(CliRequestError),
 }
 
@@ -91,15 +91,15 @@ impl From<CliRequestError> for AdapterError {
     }
 }
 
-/// A request shape that builds into an [`ExecutionContext`].
+/// Converts a request builder into an [`ExecutionContext`] for a PHP script.
 ///
-/// [`WebRequest`] and [`CliRequest`] implement it, so generic host code can
-/// accept either through one bound. Custom adapters implement `build` and
-/// map their errors into [`AdapterError`].
+/// Both [`WebRequest`] and [`CliRequest`] implement this trait so generic code
+/// can accept either request style through a single bound. Custom adapters
+/// implement [`build`](Self::build) and map their errors into [`AdapterError`].
 ///
 /// # Examples
 ///
-/// ```no_run
+/// ```rust,no_run
 /// use ripht_php_sapi::{AdapterError, ExecutionContext, PhpSapiAdapter, WebRequest};
 ///
 /// fn prepare(adapter: impl PhpSapiAdapter) -> Result<ExecutionContext, AdapterError> {
@@ -110,23 +110,26 @@ impl From<CliRequestError> for AdapterError {
 /// # Ok::<(), AdapterError>(())
 /// ```
 pub trait PhpSapiAdapter {
-    /// Build an execution context from the configured adapter.
+    /// Validates the adapter settings and script path, then produces an
+    /// [`ExecutionContext`] ready for [`Engine::execute`](crate::Engine::execute).
     ///
-    /// This method consumes the adapter and produces an `ExecutionContext` ready
-    /// for execution. The script path is validated for existence, and all adapter
-    /// configuration is converted into the appropriate server variables, environment
-    /// variables, and execution parameters.
+    /// # Errors
     ///
+    /// Returns [`AdapterError::ScriptNotFound`] if `script_path` does not exist,
+    /// or another [`AdapterError`] variant if required request settings are
+    /// missing or invalid.
     fn build(
         self,
         script_path: impl AsRef<Path>,
     ) -> Result<ExecutionContext, AdapterError>;
 
-    /// Validate that a script path exists and is accessible.
+    /// Checks that `script_path` exists on disk and canonicalizes it when
+    /// possible, stripping Windows verbatim (`\\?\`) prefixes so PHP sees a
+    /// normal path in `__FILE__`.
     ///
-    /// This is a utility method that adapters can use for consistent path validation.
-    /// It converts the path to an absolute path when possible and checks for existence.
+    /// # Errors
     ///
+    /// Returns [`AdapterError::ScriptNotFound`] when `script_path` does not exist.
     fn validate_script_path(
         script_path: impl AsRef<Path>,
     ) -> Result<std::path::PathBuf, AdapterError>
@@ -147,10 +150,11 @@ pub trait PhpSapiAdapter {
         Ok(dunce::canonicalize(&path).unwrap_or(path))
     }
 
-    /// Validate a configuration field is not empty.
+    /// Checks that a string configuration field is not empty.
     ///
-    /// Utility method for validating string configuration fields.
+    /// # Errors
     ///
+    /// Returns [`AdapterError::MissingConfiguration`] when `value` is empty.
     fn validate_non_empty(
         field_name: &str,
         value: &str,
@@ -165,10 +169,12 @@ pub trait PhpSapiAdapter {
         }
     }
 
-    /// Validate a configuration field against a predicate.
+    /// Checks a configuration field against `predicate`.
     ///
-    /// Utility method for custom field validation.
+    /// # Errors
     ///
+    /// Returns [`AdapterError::InvalidConfiguration`] with `error_reason` when
+    /// `predicate(value)` returns `false`.
     fn validate_field<T, F>(
         field_name: &str,
         value: &T,

@@ -4,23 +4,59 @@ use crate::app::App;
 use crate::ast::ProjectIndex;
 use crate::{Result, SourceEngine};
 
-/// Whether to reuse a matching source snapshot or rebuild it from disk.
+/// Whether [`App::index_with`] reuses a cached source index or re-parses from disk.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum IndexRefresh {
-    /// Reuse the cached snapshot when its files and project descriptor match.
+    /// Reuse the cached index when the project's PHP files and descriptor are unchanged.
     #[default]
     Reuse,
-    /// Rebuild the snapshot even when the files are unchanged.
+    /// Re-parse every indexed PHP file from disk even when nothing changed.
     Rebuild,
 }
 
 impl App {
-    /// Indexes the project's PHP source with the default traversal policy.
+    /// Parses the project's PHP files into a [`ProjectIndex`] without running PHP.
+    ///
+    /// Indexes PHP files under [`App::root`] while skipping `vendor/`, so it
+    /// works even before `composer install`. The index records declarations
+    /// (classes, interfaces, traits, enums, functions, constants, methods, and
+    /// properties), type relationships, syntactic references, and parse errors.
+    /// Calling `index()` again reuses the cached snapshot while files are
+    /// unchanged; call [`App::index_with`] with [`IndexRefresh::Rebuild`] to
+    /// force a fresh parse.
+    ///
+    /// Available on macOS and Linux with the `ast` feature; does not require a
+    /// linked PHP build.
+    ///
+    /// ```rust,no_run
+    /// use ripht::App;
+    /// use ripht::ast::DeclarationKind;
+    ///
+    /// let index = App::discover("hello")?.index()?;
+    /// for func in index.declarations(DeclarationKind::Function) {
+    ///     println!("{}() at line {}", func.name, func.span.start_line);
+    /// }
+    /// # Ok::<(), ripht::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Source`](crate::Error::Source) if the project root
+    /// cannot be scanned or parsed.
     pub fn index(&self) -> Result<ProjectIndex> {
         self.index_with(IndexRefresh::Reuse)
     }
 
-    /// Indexes the project's PHP source with an explicit refresh policy.
+    /// Parses the project's PHP files into a [`ProjectIndex`] using an explicit
+    /// [`IndexRefresh`] policy.
+    ///
+    /// Pass [`IndexRefresh::Reuse`] to reuse an up-to-date cached snapshot, or
+    /// [`IndexRefresh::Rebuild`] to re-parse all project files from disk.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Source`](crate::Error::Source) if the project root
+    /// cannot be scanned or parsed.
     pub fn index_with(&self, refresh: IndexRefresh) -> Result<ProjectIndex> {
         let engine = {
             let mut cached = self.source.lock().unwrap_or_else(PoisonError::into_inner);

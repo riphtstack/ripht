@@ -1,3 +1,12 @@
+//! `ripht app pack` and `ripht app unpack`: portable PHP application bundles.
+//!
+//! On macOS and Linux, `ripht app pack` packages an application directory and
+//! its PHP entrypoint into a verified archive without clobbering an existing
+//! output file (staging outside the app directory if the output path sits
+//! inside it). `ripht app unpack` extracts that archive into a verified
+//! application cache directory and checks integrity when reusing an existing
+//! extraction.
+
 use std::path::PathBuf;
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]

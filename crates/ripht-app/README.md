@@ -1,20 +1,99 @@
 # ripht-app
 
-PHP application discovery without starting the PHP engine.
+[![Crates.io](https://img.shields.io/crates/v/ripht-app)](https://crates.io/crates/ripht-app)
+[![docs.rs](https://docs.rs/ripht-app/badge.svg)](https://docs.rs/ripht-app)
+![Status: Beta](https://img.shields.io/badge/status-beta-orange)
 
-It locates a project's Composer manifest, discovers its entrypoints, and records immutable project and environment-variable metadata, all without a PHP runtime.
+**Inspect any PHP/Composer project, load `ripht.toml` with source history, and resolve layered `.env` variables—with zero PHP runtime required.**
 
-Most applications depend on [`ripht`](https://docs.rs/ripht), which re-exports this crate's public surface behind its features.
+> Most applications depend on [`ripht`](https://github.com/riphtstack/ripht), which re-exports this crate by default (`app` and `env` features). Use `ripht-app` directly when building lightweight PHP developer tools that never run PHP. Pre-1.0 beta.
+
+---
+
+## What it discovers
+
+| Capability | Main types | What you get |
+| --- | --- | --- |
+| **Composer project layout** | `App`, `ProjectDescriptor`, `ComposerProject` | Package name, PSR-0 / PSR-4 roots, and locked extension requirements |
+| **Entrypoints** | `Entrypoints`, `WebEntrypoint`, `ConsoleEntrypoint` | `public/index.php` front controller and console script paths |
+| **`ripht.toml` configuration** | `ConfigBuilder`, `RiphtConfig`, `ConfigOrigin` | Typed settings plus which layer (default, file, env, override) won |
+| **Layered environment variables** | `EnvVars`, `EnvVarsBuilder`, `Redactor` | Ordered `.env`/override layers without mutating your process environment |
+
+---
+
+## Quick examples
+
+### Discover a Composer project
+
+```rust
+use ripht_app::App;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let app = App::discover(".")?;
+    let descriptor = app.descriptor();
+
+    println!("package: {}", descriptor.composer().package().unwrap_or("<unnamed>"));
+    if let Some(web) = descriptor.entrypoints().web() {
+        println!("public: {}", web.public_root().declared().display());
+    }
+    if let Some(console) = descriptor.entrypoints().console() {
+        println!("console: {}", console.script().declared().display());
+    }
+    Ok(())
+}
+```
+
+### Load `ripht.toml` and see where each setting came from
+
+```rust
+use ripht_app::{ConfigBuilder, ConfigKey};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let cwd = std::env::current_dir()?;
+    let config = ConfigBuilder::new(".", &cwd)
+        .environment(std::env::vars_os())
+        .build()?;
+
+    println!("public: {}", config.public_root().display());
+    println!("workers: {}", config.workers());
+    println!("workers came from: {:?}", config.origin(ConfigKey::Workers).winner().source);
+    Ok(())
+}
+```
+
+### Layer environment variables cleanly
+
+```rust
+use ripht_app::EnvVars;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let env = EnvVars::builder()
+        .values("defaults", [("APP_ENV", "local"), ("WORKERS", "2")])
+        .values("production", [("APP_ENV", "production")])
+        .build()?;
+
+    let mode = env.get("APP_ENV").expect("APP_ENV is set");
+    println!("APP_ENV={} (from {})", mode.value().as_os_str().to_string_lossy(), mode.source().name());
+    Ok(())
+}
+```
+
+Use `Redactor` when logging env keys so secrets never leak. Full config guide: [Configuration →](https://docs.rs/ripht-app)
+
+---
 
 ## Install
 
-```toml
-[dependencies]
-ripht-app = "=0.4.0-beta.9"
+```sh
+cargo add ripht-app
 ```
 
-API documentation: <https://docs.rs/ripht-app>.
+Or via the `ripht` facade with zero PHP linked:
 
-## Requirements
+```sh
+cargo add ripht --no-default-features --features app
+```
 
-Rust 1.96 or newer. MIT licensed (see `LICENSE`).
+## Requirements & license
+
+Rust 1.96+. MIT licensed (see [`LICENSE`](https://github.com/riphtstack/ripht/blob/main/LICENSE)).

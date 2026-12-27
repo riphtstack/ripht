@@ -1,9 +1,9 @@
-//! A host hook that runs once inside Ripht's module MINIT.
+//! Registering a one-time startup hook that runs inside PHP module startup
+//! (MINIT) before any PHP request executes.
 //!
-//! Some engine hooks can only be installed while modules start, or are
-//! simplest to install there: `zend_compile_file`, `zend_execute_ex`,
-//! observer registrations, `zend_error_cb`. A host installs them from Rust
-//! through this hook instead of carrying its own C shim and module.
+//! Use [`configure_startup`] to install low-level Zend hooks that must be set
+//! during module startup (such as `zend_compile_file`, `zend_execute_ex`,
+//! observer callbacks, or `zend_error_cb`) directly from Rust.
 
 use std::os::raw::c_char;
 use std::sync::OnceLock;
@@ -15,38 +15,29 @@ use crate::SapiError;
 /// takes no context.
 static STARTUP_HOOK: OnceLock<extern "C" fn()> = OnceLock::new();
 
-/// Runs `hook` once while the engine starts, inside Ripht's module MINIT and
-/// after the classes from [`configure_classes`](super::configure_classes) are
-/// registered.
+/// Registers a callback to run once during PHP module startup (MINIT), right
+/// after [`configure_classes`](super::configure_classes) classes are
+/// registered and before any PHP code runs.
 ///
-/// The hook runs on the starting thread with module startup in progress: the
-/// compiler globals and the function and class tables are live, no request
-/// exists, and nothing has executed PHP yet. It is the place to swap an engine
-/// function pointer such as `zend_compile_file`, keeping the previous value to
-/// call through.
+/// When `hook` runs on the startup thread, PHP's compiler globals and function
+/// and class tables are live, and no request has started yet. Keep two Zend
+/// engine details in mind when hooking compiler or executor pointers here:
 ///
-/// Two engine facts bound what a hook installed here can do:
+/// - **OPcache wraps `zend_compile_file` after MINIT** (in
+///   `accel_post_startup`) and calls your wrapper only on cache misses; a
+///   source transform still takes effect because OPcache caches the
+///   transformed script.
+/// - **Replacing `zend_execute_ex` disables OPcache JIT** for the process.
 ///
-/// - **Opcache wraps `zend_compile_file` after this hook**, in
-///   `accel_post_startup`, and calls the wrapper it found only on a cache miss.
-///   A host wrapper therefore sees each file when it is compiled, not each
-///   time it is included; a source transform still applies, because the cached
-///   script is the transformed one.
-/// - **Overriding `zend_execute_ex` disables the JIT**: opcache turns the JIT
-///   off when it finds `zend_execute_ex` replaced.
-///
-/// [`class_declared`] checks a class from inside the hook. Calling
-/// [`configure_classes`](super::configure_classes) or `configure_startup`
-/// from it fails with [`SapiError::AlreadyInitialized`]. The hook does not run
-/// when startup is already failing because a configured class collided with
-/// an existing one. A panic in the hook aborts the process, as any panic
-/// leaving an `extern "C"` function does; PHP cannot unwind it.
+/// Inside `hook`, use [`class_declared`] to inspect declared PHP classes. Do
+/// not unwind out of `hook` (a panic crossing `extern "C"` aborts the process),
+/// and do not call [`configure_classes`](super::configure_classes) or
+/// `configure_startup` from inside it.
 ///
 /// # Errors
 ///
-/// - [`SapiError::AlreadyInitialized`] once engine startup has begun,
-///   including from inside the hook itself.
-/// - [`SapiError::AlreadyConfigured`] on a second call.
+/// - [`SapiError::AlreadyInitialized`] once engine startup has begun.
+/// - [`SapiError::AlreadyConfigured`] if a startup hook was already registered.
 pub fn configure_startup(hook: extern "C" fn()) -> Result<(), SapiError> {
     if crate::sapi::engine_init_attempted() {
         return Err(SapiError::AlreadyInitialized);
@@ -63,22 +54,20 @@ extern "C" fn ripht_startup_hook() -> Option<extern "C" fn()> {
     STARTUP_HOOK.get().copied()
 }
 
-/// Whether PHP has a class named `name` (ASCII case-insensitive; a leading `\`
-/// is accepted), read from the compiler's class table.
+/// Returns `true` if PHP's class table currently contains a class named `name`
+/// (ASCII case-insensitive; a leading `\` is optional).
 ///
-/// From a startup hook this sees the core classes, every statically built
-/// extension's, and the host's own from
-/// [`configure_classes`](super::configure_classes). Inside a request it also
-/// sees the classes PHP code has declared so far.
-///
-/// Inside a native callback, use the safe [`Call::class_declared`] instead.
+/// Inside a [`configure_startup`] hook, this sees core PHP classes, statically
+/// linked extensions' classes, and native classes registered with
+/// [`configure_classes`](super::configure_classes). Inside a native callback,
+/// prefer the safe [`Call::class_declared`] method instead.
 ///
 /// # Safety
 ///
-/// Call only from a [`configure_startup`] hook or from inside a native
-/// callback (while an [`invoke`](super::invoke) or
-/// [`invoke_throwing`](super::invoke_throwing) closure runs). Anywhere else the
-/// class table may be unallocated, or being changed by PHP on another thread.
+/// Must be called only from a [`configure_startup`] hook or while holding an
+/// active native callback frame ([`invoke`](super::invoke) or
+/// [`invoke_throwing`](super::invoke_throwing)). Calling elsewhere can read an
+/// uninitialized or concurrently mutated class table.
 pub unsafe fn class_declared(name: &str) -> bool {
     let name = name
         .strip_prefix('\\')
@@ -93,10 +82,9 @@ pub unsafe fn class_declared(name: &str) -> bool {
 }
 
 impl Call<'_> {
-    /// Whether PHP has a class named `name` (ASCII case-insensitive; a leading
-    /// `\` is accepted): the core's, every extension's, the host's from
-    /// [`configure_classes`](super::configure_classes), and those PHP code has
-    /// declared so far in this request.
+    /// Returns `true` if a PHP class named `name` is currently declared (ASCII
+    /// case-insensitive; a leading `\` is optional), including core,
+    /// extension, native, and script-declared classes.
     pub fn class_declared(&self, name: &str) -> bool {
         // SAFETY: a `Call` exists only inside a native callback, which holds
         // the engine entry, so the class table is live and not being mutated.

@@ -1,4 +1,5 @@
-//! The project's `ripht.toml` and the Cargo settings `ripht use` writes beside it.
+//! Reading, locking, and atomically updating a project's `ripht.toml` and
+//! companion Cargo configuration written by `ripht use`.
 
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -9,9 +10,9 @@ use toml_edit::{DocumentMut, Item, Table, value};
 
 pub(crate) mod cargo;
 
-/// The settings file that pins this project's PHP build: the configuration file in
-/// use, or `ripht.toml` beside the nearest `composer.json` or `Cargo.toml` at or
-/// below the home directory.
+/// Finds the `ripht.toml` that pins this project's PHP build: the active
+/// config file if one was found, or `ripht.toml` beside the nearest
+/// `composer.json` or `Cargo.toml` up to the user's home directory.
 pub(crate) fn project_file(config: &ripht::RiphtConfig) -> Option<PathBuf> {
     if let Some(path) = config.config_file() {
         return Some(dunce::simplified(path).to_path_buf());
@@ -43,8 +44,8 @@ pub(crate) fn project_target(file: &Path) -> io::Result<PathBuf> {
     }
 }
 
-/// Locks the settings at `path` against other `ripht` commands until the returned
-/// file is dropped: exclusively to write them, shared to read them.
+/// Acquires an advisory lock on `path`'s parent directory (`write = true` for
+/// exclusive, `false` for shared) until the returned file handle is dropped.
 #[cfg(unix)]
 pub(crate) fn lock_project(path: &Path, write: bool) -> io::Result<File> {
     let directory = File::open(
@@ -59,10 +60,8 @@ pub(crate) fn lock_project(path: &Path, write: bool) -> io::Result<File> {
     Ok(directory)
 }
 
-/// Locks the settings at `path` against other `ripht` commands until the returned
-/// file is dropped: exclusively to write them, shared to read them. Windows locks
-/// are mandatory, so the lock is a file under Ripht's home, never the settings
-/// Cargo reads.
+/// Acquires a lock for `path` using a lock file under `RIPHT_HOME/locks/` so
+/// mandatory Windows locks never block Cargo from reading the config file.
 #[cfg(windows)]
 pub(crate) fn lock_project(path: &Path, write: bool) -> io::Result<File> {
     use sha2::{Digest, Sha256};
@@ -105,7 +104,7 @@ pub(crate) fn project_document(path: &Path) -> io::Result<(DocumentMut, Option<f
     }
 }
 
-/// Pins `name` as the project's PHP build in `[php] build`.
+/// Writes `[php] build = <name>` into `file` atomically under a project lock.
 pub(crate) fn set_project_build(file: &Path, name: &str) -> io::Result<()> {
     let target = project_target(file)?;
     let lock = lock_project(&target, true)?;
@@ -123,7 +122,7 @@ pub(crate) fn set_project_build(file: &Path, name: &str) -> io::Result<()> {
     write_project_document(&target, &config, permissions, &lock)
 }
 
-/// The project's pinned PHP build, from `[php] build`.
+/// Reads `[php] build` from `file` under a shared project lock.
 #[cfg(any(windows, test))]
 pub(crate) fn project_build(file: &Path) -> io::Result<Option<String>> {
     let target = project_target(file)?;

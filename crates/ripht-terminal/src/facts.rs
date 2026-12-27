@@ -1,3 +1,14 @@
+//! Point-in-time terminal inspection for a single descriptor or handle.
+//!
+//! Call [`inspect_terminal`] on a specific stream (such as stdout or stderr) to
+//! find out whether it is attached to a real terminal or redirected to a pipe
+//! or file, along with its window dimensions, color depth, and (on Unix)
+//! whether your process group currently owns the terminal foreground.
+//!
+//! Environment values (`TERM`, `COLORTERM`, `NO_COLOR`) are passed in
+//! explicitly instead of read from the process environment so callers control
+//! when and on which thread environment variables are accessed.
+
 use std::ffi::OsStr;
 use std::io::IsTerminal;
 use std::num::NonZeroI32;
@@ -15,26 +26,34 @@ use rustix::termios::tcgetpgrp;
 use crate::TerminalSize;
 
 /// Color depth advertised by the terminal environment.
+///
+/// Returned by [`measure_color`] and stored on [`AttachedTerminalFacts`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum ColorCapability {
-    /// Color is disabled or the destination is not a terminal.
+    /// Color is disabled (`NO_COLOR`, `TERM=dumb`, unset `TERM`) or the output
+    /// is redirected rather than attached to a terminal.
     None,
-    /// ANSI 16-color output.
+    /// Standard 16-color ANSI output.
     Ansi16,
-    /// ANSI 256-color output.
+    /// Indexed 256-color ANSI output (`TERM` contains `256color`).
     Ansi256,
-    /// 24-bit color output.
+    /// 24-bit RGB output (`COLORTERM` is `truecolor` or `24bit`).
     TrueColor,
 }
 
-/// A positive process-group identifier.
+/// A positive operating-system process-group identifier (PGID).
+///
+/// Used in [`ForegroundStatus`] on Unix to identify the current process group
+/// and the process group that owns the terminal foreground.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[repr(transparent)]
 pub struct ProcessGroupId(NonZeroI32);
 
 impl ProcessGroupId {
-    /// Creates an identifier from a positive operating-system value.
+    /// Creates a process-group identifier from a positive OS value.
+    ///
+    /// Returns `None` when `value` is zero or negative.
     pub const fn new(value: i32) -> Option<Self> {
         if value <= 0 {
             return None;
@@ -46,35 +65,42 @@ impl ProcessGroupId {
         }
     }
 
-    /// Returns the operating-system value.
+    /// Returns the raw positive operating-system process-group ID.
     pub const fn get(self) -> i32 {
         self.0.get()
     }
 }
 
-/// Foreground ownership measured for an attached terminal.
+/// Whether the current process owns the foreground of an attached terminal.
+///
+/// Checking foreground status before entering [`RawMode`](crate::RawMode) keeps
+/// a background job (such as `my-tool &`) from stealing keyboard input from the
+/// user's shell.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum ForegroundStatus {
     /// The current process group owns the terminal foreground.
     Foreground {
-        /// Current and foreground process group.
+        /// The process group that is both current and in the foreground.
         process_group: ProcessGroupId,
     },
-    /// Another process group owns the terminal foreground.
+    /// Another process group owns the terminal foreground (this process is in
+    /// the background).
     Background {
-        /// Current process group.
+        /// This process's own process group.
         process_group: ProcessGroupId,
-        /// Process group that owns the terminal foreground.
+        /// The process group that currently owns the terminal foreground.
         foreground_process_group: ProcessGroupId,
     },
-    /// The platform does not expose this measurement.
+    /// This platform does not have Unix foreground process groups (for example,
+    /// Windows consoles).
     Unsupported,
-    /// The platform supports the measurement, but this query failed.
+    /// This platform supports foreground queries, but querying this descriptor
+    /// failed.
     Unavailable,
 }
 
-/// Facts available for one attached terminal.
+/// Measurements collected for a descriptor that is attached to a terminal.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct AttachedTerminalFacts {
@@ -84,7 +110,9 @@ pub struct AttachedTerminalFacts {
 }
 
 impl AttachedTerminalFacts {
-    /// Creates facts for an attached terminal.
+    /// Creates terminal facts from explicit size, color, and foreground values.
+    ///
+    /// Useful in tests that need predictable terminal facts without a live TTY.
     pub const fn new(
         size: Option<TerminalSize>,
         color: ColorCapability,
@@ -97,39 +125,45 @@ impl AttachedTerminalFacts {
         }
     }
 
-    /// Returns the measured terminal dimensions.
+    /// Returns the terminal's current dimensions in rows and columns, if the
+    /// operating system reported them.
     pub const fn size(self) -> Option<TerminalSize> {
         self.size
     }
 
-    /// Returns the effective color depth.
+    /// Returns the resolved color depth for this terminal.
     pub const fn color(self) -> ColorCapability {
         self.color
     }
 
-    /// Returns foreground process-group state.
+    /// Returns whether this process currently owns the terminal foreground.
     pub const fn foreground(self) -> ForegroundStatus {
         self.foreground
     }
 }
 
-/// Facts measured for one descriptor at one point in time.
+/// Point-in-time terminal facts measured for a single file descriptor or handle.
+///
+/// Returned by [`inspect_terminal`]. Each stream is measured independently:
+/// stdout may be [`Redirected`](Self::Redirected) into a pipe while stderr is
+/// still [`Attached`](Self::Attached) to a terminal.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum TerminalFacts {
-    /// The descriptor or handle is redirected.
+    /// The descriptor or handle is redirected to a pipe, file, or null device.
     Redirected,
-    /// The descriptor or handle is attached to a terminal.
+    /// The descriptor or handle is attached to an interactive terminal.
     Attached(AttachedTerminalFacts),
 }
 
 impl TerminalFacts {
-    /// Returns whether the measured descriptor or handle is a terminal.
+    /// Returns `true` when the measured descriptor or handle is a terminal.
     pub const fn is_terminal(&self) -> bool {
         matches!(self, Self::Attached(_))
     }
 
-    /// Returns the measured terminal dimensions.
+    /// Returns the measured terminal dimensions, or `None` if redirected or
+    /// unavailable.
     pub const fn size(&self) -> Option<TerminalSize> {
         match self {
             Self::Redirected => None,
@@ -137,7 +171,8 @@ impl TerminalFacts {
         }
     }
 
-    /// Returns the effective color depth.
+    /// Returns the effective color depth, or [`ColorCapability::None`] when
+    /// redirected.
     pub const fn color(&self) -> ColorCapability {
         match self {
             Self::Redirected => ColorCapability::None,
@@ -145,7 +180,7 @@ impl TerminalFacts {
         }
     }
 
-    /// Returns foreground state when the descriptor is attached.
+    /// Returns foreground ownership when attached, or `None` when redirected.
     pub const fn foreground(&self) -> Option<ForegroundStatus> {
         match self {
             Self::Redirected => None,
@@ -154,11 +189,32 @@ impl TerminalFacts {
     }
 }
 
-/// Measures terminal state for one Unix descriptor.
+/// Inspects a single Unix file descriptor and reports its current terminal facts.
 ///
-/// `term`, `colorterm`, and `no_color` are explicit so callers decide where
-/// environment policy is read. A redirected descriptor reports no size,
-/// color, or foreground ownership.
+/// Pass `term`, `colorterm`, and `no_color` explicitly so your application
+/// decides where and when environment variables are read. A redirected
+/// descriptor returns [`TerminalFacts::Redirected`] with no size, no color, and
+/// no foreground status.
+///
+/// # Examples
+///
+/// ```rust
+/// use std::ffi::OsStr;
+/// use ripht_terminal::{ColorCapability, inspect_terminal};
+///
+/// let facts = inspect_terminal(
+///     std::io::stdout(),
+///     Some(OsStr::new("xterm-256color")),
+///     None,
+///     false,
+/// );
+///
+/// if facts.is_terminal() {
+///     assert_eq!(facts.color(), ColorCapability::Ansi256);
+/// } else {
+///     assert_eq!(facts.color(), ColorCapability::None);
+/// }
+/// ```
 #[cfg(unix)]
 pub fn inspect_terminal<Fd: AsFd>(
     fd: Fd,
@@ -193,10 +249,32 @@ pub fn inspect_terminal<Fd: AsFd>(
     ))
 }
 
-/// Measures terminal state for one Windows handle.
+/// Inspects a single Windows handle and reports its current terminal facts.
 ///
-/// `term`, `colorterm`, and `no_color` are explicit so callers decide where
-/// environment policy is read. A redirected handle reports no size or color.
+/// Pass `term`, `colorterm`, and `no_color` explicitly so your application
+/// decides where and when environment variables are read. A redirected handle
+/// returns [`TerminalFacts::Redirected`] with no size or color; attached
+/// Windows consoles report [`ForegroundStatus::Unsupported`].
+///
+/// # Examples
+///
+/// ```rust
+/// use std::ffi::OsStr;
+/// use ripht_terminal::{ColorCapability, inspect_terminal};
+///
+/// let facts = inspect_terminal(
+///     std::io::stdout(),
+///     Some(OsStr::new("xterm-256color")),
+///     None,
+///     false,
+/// );
+///
+/// if facts.is_terminal() {
+///     assert_eq!(facts.color(), ColorCapability::Ansi256);
+/// } else {
+///     assert_eq!(facts.color(), ColorCapability::None);
+/// }
+/// ```
 #[cfg(windows)]
 pub fn inspect_terminal<Handle: AsHandle>(
     handle: Handle,
@@ -220,7 +298,35 @@ pub fn inspect_terminal<Handle: AsHandle>(
     ))
 }
 
-/// Resolves color depth from terminal environment values.
+/// Resolves color depth from `TERM`, `COLORTERM`, and `NO_COLOR`.
+///
+/// Precedence:
+///
+/// 1. `no_color == true` or `TERM=dumb` -> [`ColorCapability::None`].
+/// 2. `COLORTERM` is `truecolor` or `24bit` (case-insensitive) -> [`ColorCapability::TrueColor`].
+/// 3. `TERM` contains `256color` -> [`ColorCapability::Ansi256`].
+/// 4. Any other non-empty `TERM` -> [`ColorCapability::Ansi16`].
+/// 5. Unset or empty `TERM` -> [`ColorCapability::None`].
+///
+/// # Examples
+///
+/// ```rust
+/// use std::ffi::OsStr;
+/// use ripht_terminal::{ColorCapability, measure_color};
+///
+/// assert_eq!(
+///     measure_color(Some(OsStr::new("xterm")), Some(OsStr::new("truecolor")), false),
+///     ColorCapability::TrueColor,
+/// );
+/// assert_eq!(
+///     measure_color(Some(OsStr::new("xterm-256color")), None, false),
+///     ColorCapability::Ansi256,
+/// );
+/// assert_eq!(
+///     measure_color(Some(OsStr::new("xterm-256color")), Some(OsStr::new("truecolor")), true),
+///     ColorCapability::None,
+/// );
+/// ```
 pub fn measure_color(
     term: Option<&OsStr>,
     colorterm: Option<&OsStr>,

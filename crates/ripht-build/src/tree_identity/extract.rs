@@ -1,8 +1,9 @@
-//! Hostile-safe archive extraction.
+//! Hardened tar extraction that rejects path traversal, unsafe entry types,
+//! oversized headers, and digest mismatches.
 //!
-//! The extractor walks `tar::Archive::entries` and validates every entry
-//! itself. It never calls `Archive::unpack` or `Entry::unpack_in`, because
-//! `unpack_in` silently skips entries whose path contains `..`.
+//! Iterates `tar::Archive::entries` directly instead of calling `Archive::unpack`
+//! or `Entry::unpack_in` (which silently skip `..` paths rather than rejecting
+//! them), and cleans up the destination directory on any error.
 
 use std::cell::Cell;
 use std::fs;

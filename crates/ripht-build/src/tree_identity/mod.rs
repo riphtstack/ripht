@@ -1,67 +1,53 @@
-//! Canonical tree identity, deterministic archives, and hostile-safe extraction.
+//! Deterministic directory hashing, tar packing, and safe extraction shared by
+//! [`BuildStore`](crate::BuildStore) and [`ApplicationBundle`](crate::ApplicationBundle).
 //!
-//! A tree is a set of directories and regular files. Three digests over
-//! file trees coexist in this crate and are not interchangeable:
+//! This crate uses three distinct directory digests for different jobs:
 //!
-//! - `spc_output::hash_directory_files` resolves symlinks and ignores
-//!   directories. It is pinned into the build lock and provider output checks.
-//! - `spc_prefix::sync_cap_tree` hashes the full file mode, so it changes when
-//!   a tree is frozen read-only. It is pinned into the prefix identity.
-//! - The digest in this module covers directories and the executable bit only,
-//!   so it is stable across freezing and across umask differences.
+//! - `spc_output::hash_directory_files` resolves symlinks and hashes file
+//!   contents only; used when locking downloaded `static-php-cli` sources.
+//! - `spc_prefix::sync_cap_tree` hashes full permission bits (so it changes
+//!   when a prefix is frozen read-only); used for prefix activation checks.
+//! - This module hashes directories and the executable bit only, so the digest
+//!   stays identical across read-only freezing and different `umask` settings.
 //!
 //! # Canonical tree digest (`tree_sha256`)
 //!
-//! SHA-256, lowercase hex, over this byte stream:
+//! Lowercase SHA-256 over:
 //!
 //! ```text
 //! u64_be(13) || "ripht.tree.v1"
-//! for each entry, sorted by relative path bytes (byte-wise, ascending):
+//! for each entry, sorted by relative path bytes (ascending):
 //!     kind        1 byte: 'd' (0x64) directory, 'f' (0x66) regular file
 //!     path_len    u64 big endian
 //!     path        UTF-8 relative path, '/' separated, no leading or trailing '/'
-//!     executable  1 byte: 0x01 when any of the mode bits 0o111 is set, else 0x00
-//!     size        u64 big endian; 0 for directories
-//!     content     `size` bytes; empty for directories
+//!     executable  1 byte: 0x01 if any 0o111 bit is set (or .exe on Windows), else 0x00
+//!     size        u64 big endian (0 for directories)
+//!     content     `size` bytes (empty for directories)
 //! ```
 //!
-//! The root directory is not an entry. Owner, group, timestamps, and every
-//! mode bit other than the executable bit are not hashed.
+//! The root directory itself is not included. Owners, timestamps, and
+//! non-executable permission bits are ignored. On Windows, `.exe` files (in
+//! any ASCII case) count as executable, so Windows and Unix digests are never
+//! compared across platforms.
 //!
-//! Windows has no executable bit: there `executable` is 0x01 for a regular file
-//! whose name ends in `.exe` in any ASCII case, and file attributes are not
-//! hashed. A digest taken on Windows is never compared with one taken on Unix.
+//! # Deterministic tar archives (`tar_sha256`)
 //!
-//! # Archive bytes (`tar_sha256`)
+//! Uncompressed POSIX `ustar` with entries in the same sorted order, mode
+//! `0755` for directories and executable files, `0644` for regular files, and
+//! zeroed uid/gid/mtime/owner/device fields. Paths over 100 bytes split at `/`
+//! into a prefix (at most 155 bytes) and name (at most 100 bytes); paths that
+//! cannot split are rejected.
 //!
-//! Uncompressed POSIX ustar. Entries appear in the same sorted order as the
-//! digest, directories are explicit entries (`typeflag '5'`, name with a
-//! trailing `/`, size 0, mode `0755`), and files are `typeflag '0'` with mode
-//! `0755` when executable and `0644` otherwise. Every header carries uid 0,
-//! gid 0, mtime 0, empty uname and gname, and zero device numbers. Paths up to
-//! 100 bytes use the name field. A longer path is written only when a `/` splits
-//! it into a prefix of at most 155 bytes and a remainder of at most 100 bytes;
-//! any other path is refused. Content is padded to a 512-byte boundary and the
-//! archive ends with two zero blocks. `tar_sha256` is SHA-256 over those bytes.
+//! An optional leading member (used for `ripht-bundle.json`) is written before
+//! the tree entries, excluded from `tree_sha256`, and returned directly to the
+//! caller during extraction rather than written into the destination directory.
 //!
-//! # Leading member
+//! # Safety refusals
 //!
-//! An archive may start with one leading member: a regular file at the archive
-//! root with mode `0644`, written before the first tree entry. It is outside the
-//! tree. The digest never sees it, `ScannedTree::write_archive` refuses a tree
-//! that has an entry at its path in any ASCII case, and the extractor returns its
-//! bytes instead of writing it to the destination, so the destination holds
-//! exactly the tree that the digest describes. The archive digest still covers
-//! the leading member's bytes. The application bundle keeps its manifest here.
-//!
-//! # Refusals
-//!
-//! Only regular files and directories are accepted. Symlinks, hardlinked
-//! files, devices, fifos, sockets, sparse entries, non-UTF-8 names, and
-//! non-ASCII names are refused, as are `.`, `..`, empty, backslash, and NUL
-//! components and sibling names that differ only by ASCII case. Non-ASCII
-//! names are refused because no Unicode normalization crate is a dependency,
-//! so an NFC/NFD collision cannot be detected.
+//! Only regular single-link files and directories with ASCII paths are allowed.
+//! Symlinks, hard links, devices, FIFOs, sockets, sparse files, `.` / `..`,
+//! backslashes, NUL bytes, non-ASCII names, and ASCII case collisions between
+//! siblings are rejected.
 
 mod archive;
 mod copy;

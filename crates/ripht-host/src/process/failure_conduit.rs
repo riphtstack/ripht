@@ -1,11 +1,47 @@
-//! A private, generation-scoped failure channel for a supervised process tree.
+//! Private Unix datagram channel for reporting fatal child errors back to a
+//! supervisor process.
 //!
-//! The parent binds before launch; the child connects before forking and shares
-//! one immutable sender with descendants. Every received datagram enables host
-//! shutdown: an authenticated code reports a failure, and malformed traffic
-//! reports channel corruption. This fail-closed rule makes a full send queue a
-//! coalesced failure, including when the queued packet is unauthenticated.
-//! Receiving never interprets datagram silence as peer closure.
+//! When a supervised child (or one of its forked workers) hits an unrecoverable
+//! error and needs the host to shut down its process tree immediately, stdout
+//! or an RPC queue might be blocked or full. This module creates a dedicated,
+//! token-authenticated Unix datagram socket in a private `0700` temporary
+//! directory for a single service generation:
+//!
+//! 1. **Supervisor** calls [`FailureListener::bind`] before spawning the child
+//!    and passes [`FailureListener::credentials`] into the child's startup
+//!    environment, then converts the listener into a Tokio [`FailureReceiver`]
+//!    with [`FailureListener::into_async`].
+//! 2. **Child** restores [`FailureCredentials::from_transport`] before forking
+//!    and connects once with [`FailureSender::connect`], sharing the immutable
+//!    sender across forked descendants.
+//! 3. Any child process can call [`FailureSender::report`] with a nonzero
+//!    error code without allocating, locking, or blocking.
+//!
+//! Fail-closed rule: every datagram received on [`FailureReceiver`] triggers
+//! shutdown — valid packets return [`FailureNotice::Reported`], and any
+//! malformed, truncated, oversized, or wrong-token packet returns
+//! [`FailureNotice::IntegrityFailure`]. Because even an unauthenticated packet
+//! triggers shutdown, a full socket buffer ([`FailureDelivery::AlreadyPending`])
+//! guarantees the supervisor will still see a failure.
+//!
+//! # Example
+//!
+//! ```rust,no_run
+//! use std::num::NonZeroU64;
+//! use ripht_host::process::failure_conduit::{
+//!     FailureListener, FailureNotice, FailureSender,
+//! };
+//!
+//! # async fn example() -> std::io::Result<()> {
+//! let listener = FailureListener::bind(NonZeroU64::new(1).unwrap())?;
+//! let sender = FailureSender::connect(listener.credentials())?;
+//! let receiver = listener.into_async()?;
+//!
+//! sender.report(42)?;
+//! assert_eq!(receiver.receive().await?, FailureNotice::Reported(42));
+//! # Ok(())
+//! # }
+//! ```
 
 use std::fmt;
 use std::io;
@@ -21,7 +57,13 @@ const MAGIC: [u8; 8] = *b"RIPHTF01";
 const TOKEN_BYTES: usize = 32;
 const PACKET_BYTES: usize = MAGIC.len() + 8 + TOKEN_BYTES + 1;
 
-/// Startup-only credentials. Never include these in PHP facts or diagnostics.
+/// Socket path, service generation, and 32-byte authentication token needed by
+/// a child process to connect a [`FailureSender`].
+///
+/// [`fmt::Debug`] intentionally omits the path and token so secrets cannot leak
+/// into logs or PHP diagnostics. Pass these values only through private
+/// startup transport (such as environment variables cleared before running
+/// user code).
 pub struct FailureCredentials {
     path: PathBuf,
     generation: NonZeroU64,
@@ -38,10 +80,17 @@ impl fmt::Debug for FailureCredentials {
 }
 
 impl FailureCredentials {
-    /// Restores private startup transport without opening any filesystem path.
+    /// Rebuilds [`FailureCredentials`] in the child process from an absolute
+    /// socket `path`, nonzero `generation`, and 64-character lowercase hex
+    /// `token` string.
+    ///
+    /// Does not touch the filesystem; call [`FailureSender::connect`] to open
+    /// the socket.
     ///
     /// # Errors
-    /// Refuses malformed tokens and relative or empty socket paths.
+    ///
+    /// Returns [`io::ErrorKind::InvalidInput`] if `path` is not absolute or
+    /// `token` is not 64 lowercase hexadecimal characters.
     pub fn from_transport(path: PathBuf, generation: NonZeroU64, token: &str) -> io::Result<Self> {
         if !path.is_absolute() || token.len() != TOKEN_BYTES * 2 {
             return Err(invalid_credentials());
@@ -63,17 +112,18 @@ impl FailureCredentials {
         })
     }
 
-    /// Returns the Rust-only launch path.
+    /// Returns the absolute filesystem path of the bound Unix datagram socket.
     pub fn path(&self) -> &Path {
         &self.path
     }
 
-    /// Returns the exact supervised generation.
+    /// Returns the nonzero service generation bound to these credentials.
     pub fn generation(&self) -> NonZeroU64 {
         self.generation
     }
 
-    /// Encodes the secret for Rust-only startup transport.
+    /// Encodes the 32-byte secret token as 64 lowercase hexadecimal characters
+    /// for passing into a child process at launch.
     pub fn token_hex(&self) -> String {
         const HEX: &[u8; 16] = b"0123456789abcdef";
 
@@ -113,11 +163,13 @@ fn hex_digit(byte: u8) -> Option<u8> {
     }
 }
 
-/// A parent-owned listener and its private directory.
+/// Supervisor-side Unix datagram socket and its private `0700` temp directory,
+/// bound before spawning the child process.
 ///
-/// Keep this value alive until the entire exact child tree has been cleaned up.
-/// The containing host must supervise its receive future, including panic and
-/// cancellation; dropping a listener is not a child-visible EOF notification.
+/// Convert this into a Tokio [`FailureReceiver`] with [`Self::into_async`] and
+/// keep the receiver alive until the entire child process group has exited
+/// (for example, by registering it with
+/// [`crate::managed_service::ManagedServiceConfig::with_failure_guard`]).
 pub struct FailureListener {
     socket: UnixDatagram,
     credentials: FailureCredentials,
@@ -125,10 +177,14 @@ pub struct FailureListener {
 }
 
 impl FailureListener {
-    /// Binds a nonblocking, close-on-exec socket before the child is launched.
+    /// Creates a private `0700` temporary directory, generates a 32-byte
+    /// random token, and binds a nonblocking close-on-exec Unix datagram
+    /// socket for `generation`.
     ///
     /// # Errors
-    /// Reports random generation, private directory, or socket setup failures.
+    ///
+    /// Returns an [`io::Error`] if creating the directory, setting
+    /// permissions, reading OS randomness, or binding the socket fails.
     pub fn bind(generation: NonZeroU64) -> io::Result<Self> {
         let directory = tempfile::Builder::new().prefix("rf-").tempdir()?;
 
@@ -154,15 +210,20 @@ impl FailureListener {
         })
     }
 
-    /// Returns credentials for the exact pending launch.
+    /// Returns the [`FailureCredentials`] to pass to the child process being
+    /// launched.
     pub fn credentials(&self) -> &FailureCredentials {
         &self.credentials
     }
 
-    /// Attaches the socket to the owning host's existing Tokio runtime.
+    /// Registers the bound datagram socket with the current Tokio runtime and
+    /// transfers ownership of the socket directory into a [`FailureReceiver`].
+    ///
+    /// Must be called from inside an active Tokio runtime.
     ///
     /// # Errors
-    /// Reports registration failures. Call within an entered Tokio runtime.
+    ///
+    /// Returns an [`io::Error`] if Tokio cannot register the socket.
     pub fn into_async(self) -> io::Result<FailureReceiver> {
         Ok(FailureReceiver {
             socket: tokio::net::UnixDatagram::from_std(self.socket)?,
@@ -172,16 +233,30 @@ impl FailureListener {
     }
 }
 
-/// One shutdown-enabling observation, without product-level reason policy.
+/// Event returned by [`FailureReceiver::receive`] or
+/// [`FailureReceiver::try_receive`].
+///
+/// Both variants indicate the supervisor should shut down the child tree.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FailureNotice {
-    /// Authenticated nonzero code; the host must validate its reason allowlist.
+    /// Valid authenticated packet carrying a nonzero application failure code.
+    ///
+    /// Validate the code against your host's known failure codes before
+    /// mapping it to a user-facing reason.
     Reported(u8),
-    /// Invalid framing, credentials, generation, or zero code.
+    /// Received a datagram with an invalid size, bad header/token, wrong
+    /// generation, or zero failure code.
     IntegrityFailure,
 }
 
-/// Runtime-attached receiver whose directory remains owned through cleanup.
+/// Async Tokio receiver for child failure datagrams, owning the socket's
+/// private temporary directory until dropped.
+///
+/// Because Unix datagram sockets are connectionless, silence on `receive()`
+/// does not tell you when a child exits — pair this with
+/// [`crate::managed_service::ManagedService`] and
+/// [`crate::managed_service::ManagedServiceConfig::with_failure_guard`] so
+/// the directory stays alive until full process-group cleanup completes.
 pub struct FailureReceiver {
     socket: tokio::net::UnixDatagram,
     expected: [u8; PACKET_BYTES],
@@ -189,10 +264,14 @@ pub struct FailureReceiver {
 }
 
 impl FailureReceiver {
-    /// Waits for one datagram; malformed traffic is an explicit failure fact.
+    /// Awaits the next datagram and authenticates it in constant time.
+    ///
+    /// Any valid packet returns [`FailureNotice::Reported`]; any malformed or
+    /// unauthenticated packet returns [`FailureNotice::IntegrityFailure`].
     ///
     /// # Errors
-    /// Reports receive errors that the host must turn into monitor failure.
+    ///
+    /// Returns an [`io::Error`] if reading from the socket fails.
     pub async fn receive(&self) -> io::Result<FailureNotice> {
         // An extra byte makes every oversized datagram distinguishable, even
         // when the OS truncates a much larger packet to this fixed buffer.
@@ -202,10 +281,14 @@ impl FailureReceiver {
         Ok(self.notice(&packet, count))
     }
 
-    /// Checks one queued report after exact producer-tree cleanup.
+    /// Nonblocking check for a queued datagram (typically called once more
+    /// after the child process tree has exited to catch last-moment reports).
+    ///
+    /// Returns `Ok(None)` when no datagram is queued.
     ///
     /// # Errors
-    /// Reports receive errors; only an empty queue returns `None`.
+    ///
+    /// Returns an [`io::Error`] for non-`WouldBlock` socket errors.
     pub fn try_receive(&self) -> io::Result<Option<FailureNotice>> {
         let mut packet = [0; PACKET_BYTES + 1];
         // SAFETY: the socket owns a nonblocking descriptor and packet is
@@ -255,26 +338,37 @@ impl FailureReceiver {
     }
 }
 
-/// Successful publication or coalescing with a queued shutdown-enabling packet.
+/// Outcome of [`FailureSender::report`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FailureDelivery {
-    /// The kernel accepted this complete datagram.
+    /// The kernel accepted the complete authenticated failure datagram.
     Delivered,
-    /// The full queue already contains a report or channel-integrity failure.
+    /// The socket buffer was full, meaning another shutdown-triggering
+    /// datagram is already queued for the supervisor to read.
     AlreadyPending,
 }
 
-/// An immutable sender shared by synchronous callbacks and fork descendants.
+/// Child-side datagram sender connected before forking and safe to share across
+/// forked descendants.
+///
+/// Holds a prebuilt packet template so [`FailureSender::report`] can fire a
+/// failure code with zero heap allocations and no mutexes.
 pub struct FailureSender {
     socket: UnixDatagram,
     packet: [u8; PACKET_BYTES],
 }
 
 impl FailureSender {
-    /// Connects before the process forks; no descriptor or path crosses PHP.
+    /// Opens a nonblocking Unix datagram socket connected to the supervisor's
+    /// [`FailureListener`] using `credentials`.
+    ///
+    /// Connect once during child startup before forking descendants, and do
+    /// not expose the socket path or descriptor to PHP code.
     ///
     /// # Errors
-    /// Reports missing peers and socket configuration failures.
+    ///
+    /// Returns an [`io::Error`] if creating, configuring, or connecting the
+    /// socket fails.
     pub fn connect(credentials: &FailureCredentials) -> io::Result<Self> {
         let socket = UnixDatagram::unbound()?;
 
@@ -287,10 +381,17 @@ impl FailureSender {
         })
     }
 
-    /// Sends one fixed-size failure code without allocation, mutex, or retry.
+    /// Sends a fixed-size authenticated failure packet with nonzero `code`,
+    /// without allocating, locking, or blocking.
+    ///
+    /// Returns [`FailureDelivery::AlreadyPending`] when the nonblocking socket
+    /// buffer is already full.
     ///
     /// # Errors
-    /// Refuses zero, interrupted or disconnected sends, and partial datagrams.
+    ///
+    /// Returns [`io::ErrorKind::InvalidInput`] if `code == 0`,
+    /// [`io::ErrorKind::WriteZero`] for a partial send, or any underlying
+    /// socket error (such as `ECONNREFUSED` or `EINTR`).
     pub fn report(&self, code: u8) -> io::Result<FailureDelivery> {
         if code == 0 {
             return Err(io::Error::new(

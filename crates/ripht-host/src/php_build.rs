@@ -1,4 +1,10 @@
-//! Loading and validating one immutable PHP runtime bundle.
+//! Loading, verifying, and leasing immutable PHP runtime bundles (`runtime-bundle` feature).
+//!
+//! A runtime bundle is a self-contained directory containing a static PHP
+//! prefix, a worker binary, manifests (`ripht-runtime.json`,
+//! `ripht-recipe.json`, `ripht-build-lock.json`, `ripht-licenses.json`), and
+//! SHA-256 digests. [`PhpBuild`] validates every manifest and digest before
+//! letting the host build a [`WorkerCommand`] or run PHP CLI commands from it.
 
 use std::convert::Infallible;
 use std::error::Error;
@@ -75,23 +81,18 @@ fn validate_runtime_target(actual: &str) -> Result<(), PhpBuildError> {
     })
 }
 
-/// A validated, immutable PHP runtime generation.
+/// A verified, immutable PHP runtime bundle directory.
 ///
-/// A bundle returned by [`PhpBuild::current`] holds a shared lease on
-/// its generation directory that keeps `BuildStore::gc` from retiring the
-/// generation while any clone of the bundle is alive: an `flock` on the
-/// directory's inode on Unix, and on Windows a handle on the directory that
-/// refuses delete sharing. Clones share one lease, and it is released when the
-/// last clone drops or the process exits. A bundle from [`PhpBuild::open`]
-/// names a path outside any store and holds no lease.
+/// Load a standalone directory with [`PhpBuild::open`], or open a managed store
+/// generation with [`PhpBuild::selected`], [`PhpBuild::named`],
+/// [`PhpBuild::by_id`], or [`PhpBuild::current`].
 ///
-/// The host process holds the lease for as long as it keeps the bundle, so it
-/// must keep the bundle alive for as long as it runs workers from it. Workers
-/// are child processes that reload the generation by path and rely on the host's
-/// lease. The lease is held on a close-on-exec descriptor or a handle that is
-/// not inheritable, so a worker never inherits it: a worker that outlives its
-/// host, for example after the host is killed, runs without a lease, and a
-/// later collection can retire the generation it was started from.
+/// Store-backed bundles hold a shared directory lease (`flock` on Unix,
+/// non-delete-sharing directory handle on Windows) that prevents garbage
+/// collection (`BuildStore::gc`) from deleting the generation while any clone
+/// of the `PhpBuild` is alive. Keep the `PhpBuild` alive in the host process
+/// for as long as workers started from it are running; worker child processes do
+/// not inherit the lease.
 #[derive(Clone, Debug)]
 pub struct PhpBuild {
     root: PathBuf,

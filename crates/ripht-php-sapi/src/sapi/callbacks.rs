@@ -1,23 +1,26 @@
-//! SAPI callback implementations for the Ripht PHP SAPI.
+//! C-ABI callbacks wired into PHP's `sapi_module_struct`.
 //!
-//! # Safety
+//! PHP invokes these functions during module startup and active requests to
+//! write output, send headers, read POST bodies and cookies, populate
+//! `$_SERVER`, log messages, and resolve `getenv()`.
 //!
-//! All callbacks share these invariants:
+//! # Safety invariants
 //!
-//! - **Threading**: NTS build only. One request executes at a time.
-//! - **Context lifetime**: `sapi_globals.server_context` is valid only during
-//!   request execution (between `php_request_startup` and `php_request_shutdown`).
-//! - **Panic safety**: Callbacks wrap Rust code in `catch_unwind` (via
-//!   [`contain_panic`]) to prevent unwinding across FFI. A contained panic is
-//!   recorded on the active [`ServerContext`] and the callback returns its
-//!   default value; hosts observe the recordings through
-//!   `ExecutionResult::callback_panics` and `ExecutionReport::callback_panics`.
-//! - **Pointer validity**: PHP-provided pointers are valid for the callback duration.
-//! - **Bailouts**: no callback calls PHP code that can raise a fatal error.
-//!   Headers are sent and output buffers ended by the C entries in
-//!   `csrc/ripht_bailout.c`, and server variables are registered through a
-//!   C call that latches a fatal error; the C entry re-raises it after the
-//!   callback returns.
+//! - **Single caller**: Non-ZTS PHP executes one request at a time.
+//! - **Context lifetime**: `sapi_globals.server_context` points to the boxed
+//!   [`ServerContext`] only between `php_request_startup` and
+//!   `php_request_shutdown`.
+//! - **Panic containment**: Every callback wraps its Rust body in
+//!   [`contain_panic`] (`catch_unwind`) so no panic crosses back into C. Any
+//!   contained panic is recorded on the active [`ServerContext`] and exposed
+//!   via [`ExecutionResult::callback_panics`](crate::ExecutionResult::callback_panics)
+//!   and [`ExecutionReport::callback_panics`](crate::ExecutionReport::callback_panics).
+//! - **Pointer lifetime**: Pointers supplied by PHP are borrowed only for the
+//!   duration of the callback.
+//! - **Bailout containment**: No Rust callback directly invokes a PHP function
+//!   that can `longjmp`. Output-buffer teardown, header sends, and `$_SERVER`
+//!   registration go through C shims in `csrc/ripht_bailout.c` that latch any
+//!   fatal error and re-raise it after Rust returns.
 
 #![allow(clippy::missing_safety_doc)]
 
@@ -139,6 +142,7 @@ pub extern "C" fn ripht_sapi_finish_request_end() -> c_int {
     }
 }
 
+/// SAPI `startup` callback invoked during `php_module_startup`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ripht_sapi_startup(
     _module: *mut ffi::sapi_module_struct,
@@ -146,6 +150,7 @@ pub unsafe extern "C" fn ripht_sapi_startup(
     ffi::SUCCESS
 }
 
+/// SAPI `shutdown` callback invoked during `php_module_shutdown`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ripht_sapi_shutdown(
     _module: *mut ffi::sapi_module_struct,
@@ -153,11 +158,13 @@ pub unsafe extern "C" fn ripht_sapi_shutdown(
     ffi::SUCCESS
 }
 
+/// SAPI `activate` callback invoked at the start of each PHP request.
 #[unsafe(no_mangle)]
 pub extern "C" fn ripht_sapi_activate() -> c_int {
     ffi::SUCCESS
 }
 
+/// SAPI `deactivate` callback invoked at the end of each PHP request.
 #[unsafe(no_mangle)]
 pub extern "C" fn ripht_sapi_deactivate() -> c_int {
     ffi::SUCCESS
@@ -230,6 +237,10 @@ pub unsafe extern "C" fn ripht_sapi_flush(_server_context: *mut c_void) {
     }
 }
 
+/// SAPI `header_handler` callback deciding whether PHP adds a response header.
+///
+/// Suppresses headers once headers are already finalized or during CLI
+/// requests (matching `php-cli`).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ripht_sapi_header_handler(
     _sapi_header: *mut ffi::sapi_header_struct,

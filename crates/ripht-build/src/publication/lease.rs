@@ -1,26 +1,21 @@
-//! Leases: a shared `flock` on the current generation's directory inode.
+//! Unix generation leases using a shared `flock` on the generation directory.
 //!
-//! The lock belongs to the open file description of a directory descriptor, so a
-//! second open of the same directory conflicts with it even inside one process.
-//! It follows the inode, so an in-place rename of the directory does not
-//! release it, and no lease file exists to unlink.
+//! Holding a shared `flock` on `generations/<id>` keeps [`BuildStore::gc`](super::store::BuildStore::gc)
+//! from retiring an in-use PHP build while allowing multiple workers to share
+//! the same generation. Because the lock is attached to the directory's inode
+//! rather than a separate lock file, it survives in-place renames and needs no
+//! cleanup when a process exits.
 //!
-//! # Acquisition
+//! # Acquisition sequence
 //!
-//! A generation can be retired between reading `current` and locking it, so each
-//! attempt is:
+//! To avoid racing a concurrent switch or garbage collection, each attempt:
 //!
-//! 1. read `current` as text and name the generation,
-//! 2. open `generations/<id>` without following a symbolic link,
-//! 3. `try_lock_shared`; `WouldBlock` means a collector holds the directory, so
-//!    the attempt is abandoned and retried,
-//! 4. read `current` again and require the same generation,
-//! 5. require that `generations/<id>` still resolves to the locked inode,
-//! 6. require the tree to be frozen.
-//!
-//! Steps 4 and 5 are what make the lease belong to the generation `current`
-//! names: a generation that was selected away from, or retired, after step 1 fails
-//! one of them and the attempt restarts.
+//! 1. reads the target generation ID,
+//! 2. opens `generations/<id>` without following symlinks,
+//! 3. calls `try_lock_shared` (retrying on `WouldBlock` if `gc` holds it),
+//! 4. re-reads the target generation ID and verifies it did not change,
+//! 5. checks that `generations/<id>` still refers to the locked inode,
+//! 6. verifies the generation tree (or worker executable) is frozen read-only.
 
 use std::ffi::OsStr;
 use std::fs::{self, File};

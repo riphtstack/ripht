@@ -1,5 +1,3 @@
-//! The terminal being drawn on, and how much room it leaves.
-//!
 //! One place determines how big a stream is, because the renderer is not the only caller: a scripting
 //! surface hands these same facts to PHP, and two measurements would drift the way two color decisions
 //! would.
@@ -20,6 +18,27 @@ use crate::theme::{Brand, Theme};
 ///
 /// Both belong to one destination. A width is a property of a stream, not of a process, so the two
 /// travel together and are resolved together.
+///
+/// Use [`Viewport::of`] to measure a real terminal stream, [`Viewport::from_facts`] when facts were
+/// already resolved on another thread, or construct a `Viewport` directly for deterministic tests.
+///
+/// # Examples
+///
+/// ```rust
+/// use ripht_console::terminal::Viewport;
+/// use ripht_console::theme::{Brand, Depth, Glyphs, Ground, Theme};
+///
+/// let viewport = Viewport {
+///     theme: Theme::new(Depth::Basic, Glyphs::Ascii, Ground::Dark, Brand::default()),
+///     color: false,
+///     width: Some(80),
+///     height: None,
+/// };
+///
+/// assert!(viewport.fits(80));
+/// assert!(!viewport.fits(81));
+/// assert_eq!(viewport.with_height(Some(24)).height, Some(24));
+/// ```
 #[derive(Clone, Copy, Debug)]
 pub struct Viewport {
     /// The resolved theme (carrying the injected brand).

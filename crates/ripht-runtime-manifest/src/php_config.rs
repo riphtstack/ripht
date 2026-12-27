@@ -1,12 +1,11 @@
-//! `php-config --libs`, run with a deadline, a capture limit and cleanup of
-//! what it started.
+//! Runs `bin/php-config --libs` with a 10-second timeout, a 1 MiB output cap,
+//! and process-group cleanup.
 //!
-//! The output is accepted only once stdout reached end of file and the process
-//! exited successfully, both within the deadline, and only as UTF-8. On Unix
-//! the query runs in its own process group, killed on every path while the
-//! exited child still holds its pid, so a descendant that stays in the group
-//! does not survive the query. A descendant that leaves the group (`setsid`) is
-//! out of reach, and so is the group when a signal ends the caller mid-query.
+//! Used on macOS when a static PHP prefix does not ship a staged
+//! `lib/ripht-link-plan.json`. Output is accepted only when stdout reaches EOF
+//! and the child exits with status 0 within the timeout, and decodes as UTF-8.
+//! On Unix the child runs in its own process group, which is sent `SIGKILL`
+//! before reaping so helper subshells do not outlive the query.
 
 use std::fmt;
 use std::io::{self, Read};
@@ -17,64 +16,65 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// Where a PHP prefix keeps `php-config`, relative to the prefix.
+/// Prefix-relative path to the `php-config` helper script (`"bin/php-config"`).
 pub const PHP_CONFIG: &str = "bin/php-config";
 
 const DEADLINE: Duration = Duration::from_secs(10);
 const CAPTURE_LIMIT: usize = 1024 * 1024;
 
-/// Why `php-config --libs` produced no accepted output.
+/// Error returned by [`query_libs`] when `php-config --libs` fails to produce
+/// valid output.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum PhpConfigQueryError {
-    /// The executable could not be started.
+    /// Failed to spawn the `php-config` executable.
     Spawn {
-        /// The `php-config` that was run.
+        /// Path to the `php-config` executable.
         path: PathBuf,
-        /// The operating-system error.
+        /// Underlying operating-system error.
         source: io::Error,
     },
-    /// Reading its stdout failed.
+    /// Failed while reading `php-config` stdout.
     Read {
-        /// The `php-config` that was run.
+        /// Path to the `php-config` executable.
         path: PathBuf,
-        /// The operating-system error.
+        /// Underlying operating-system error.
         source: io::Error,
     },
-    /// Waiting for it to exit failed.
+    /// Failed while waiting for the child process to exit.
     Wait {
-        /// The `php-config` that was run.
+        /// Path to the `php-config` executable.
         path: PathBuf,
-        /// The operating-system error.
+        /// Underlying operating-system error.
         source: io::Error,
     },
-    /// Stdout did not reach end of file, or the process did not exit, within
-    /// the deadline.
+    /// Stdout did not reach EOF or the process did not exit within the timeout
+    /// (10 seconds).
     TimedOut {
-        /// The `php-config` that was run.
+        /// Path to the `php-config` executable.
         path: PathBuf,
-        /// The deadline.
+        /// Elapsed timeout limit.
         deadline: Duration,
     },
-    /// Stdout carried more than the capture limit.
+    /// Stdout exceeded the 1 MiB capture limit.
     OutputTooLarge {
-        /// The `php-config` that was run.
+        /// Path to the `php-config` executable.
         path: PathBuf,
-        /// The most bytes accepted.
+        /// Maximum number of bytes accepted.
         limit: usize,
     },
-    /// The process exited unsuccessfully.
+    /// `php-config` exited with a non-zero status or signal.
     Failed {
-        /// The `php-config` that was run.
+        /// Path to the `php-config` executable.
         path: PathBuf,
-        /// Its exit status.
+        /// Process exit status.
         status: ExitStatus,
     },
-    /// Stdout is not UTF-8.
+    /// Stdout was not valid UTF-8.
     NotUtf8 {
-        /// The `php-config` that was run.
+        /// Path to the `php-config` executable.
         path: PathBuf,
-        /// The decoding error.
+        /// UTF-8 decoding error.
         source: FromUtf8Error,
     },
 }
@@ -137,13 +137,17 @@ impl std::error::Error for PhpConfigQueryError {
     }
 }
 
-/// Runs `php_config --libs` and returns its stdout.
+/// Runs `<php_config> --libs` (with stdin and stderr redirected to null) and
+/// returns its UTF-8 stdout.
+///
+/// Enforces a 10-second timeout and a 1 MiB output limit, terminating the
+/// child's process group on Unix before returning.
 ///
 /// # Errors
 ///
-/// Returns [`PhpConfigQueryError`] when the process cannot start, its stdout
-/// passes 1 MiB, it does not close stdout and exit within 10 seconds, it exits
-/// unsuccessfully, or its stdout is not UTF-8.
+/// Returns [`PhpConfigQueryError`] if spawning fails, stdout exceeds 1 MiB,
+/// stdout or exit does not finish within 10 seconds, the exit status is
+/// non-zero, or stdout is not valid UTF-8.
 pub fn query_libs(php_config: &Path) -> Result<String, PhpConfigQueryError> {
     Query::start(libs_command(php_config), CAPTURE_LIMIT)?.finish(DEADLINE)
 }

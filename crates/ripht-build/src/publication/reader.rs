@@ -1,9 +1,8 @@
-//! The non-mutating read path of [`BuildStore`](super::store::BuildStore).
+//! Lock-free read operations (`list` and `show`) for [`BuildStore`](super::store::BuildStore).
 //!
-//! Nothing here takes the publisher lock, recovers a transaction, deletes an
-//! orphan, or creates a directory, so every function works while a publisher
-//! holds the lock. A generation can be renamed or deleted between listing a
-//! directory and inspecting an entry; an entry that vanishes is left out.
+//! Read operations never acquire the publisher lock, recover transactions, or
+//! create directories, so they succeed while another process is installing a
+//! build. Entries removed concurrently during a scan are skipped cleanly.
 
 use std::ffi::OsStr;
 use std::fmt;

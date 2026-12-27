@@ -1,3 +1,5 @@
+//! Symlink-safe project scanning, parallel parsing, and immutable [`ProjectIndex`] snapshots.
+
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::ffi::{CStr, CString, OsString};
 use std::fs::File;
@@ -308,7 +310,47 @@ struct ProjectIdentity {
     generation: u64,
 }
 
-/// An immutable snapshot of one PHP project's indexed source.
+/// An immutable, cheap-to-clone snapshot of every indexed PHP file in a project.
+///
+/// Build a `ProjectIndex` with [`SourceEngine::index`](crate::SourceEngine::index) (or force a
+/// fresh scan with [`SourceEngine::refresh_index`](crate::SourceEngine::refresh_index)). Holding
+/// a `ProjectIndex` pins one consistent view of the codebase while subsequent edits create newer
+/// generations.
+///
+/// Every record inside the index carries its project-relative file path (such as
+/// `"src/Orders/OrderService.php"`), and all slices remain in deterministic path order.
+///
+/// Available on macOS and Linux.
+///
+/// # Example
+///
+/// ```rust
+/// # let dir = tempfile::tempdir()?;
+/// # std::fs::create_dir_all(dir.path().join("src"))?;
+/// # std::fs::write(
+/// #     dir.path().join("src/UserRepo.php"),
+/// #     "<?php\nnamespace App;\nfinal class UserRepo {\n    public function findByEmail(string $email): ?array { return null; }\n}\n",
+/// # )?;
+/// # let project_root = dir.path();
+/// use ripht_php_ast::{DeclarationKind, SourceEngine};
+///
+/// let engine = SourceEngine::builder().build()?;
+/// let index = engine.index(project_root, false, None)?;
+///
+/// assert_eq!(index.generation(), 1);
+/// assert_eq!(index.files().len(), 1);
+/// assert!(index.errors().is_empty());
+///
+/// let methods = index.declarations(DeclarationKind::Method);
+/// assert_eq!(methods.len(), 1);
+/// assert_eq!(methods[0].fqn, "App\\UserRepo::findByEmail");
+///
+/// // Calling `index` again while files are unchanged reuses the same snapshot.
+/// let cached = engine.index(project_root, false, None)?;
+/// assert_eq!(cached.generation(), index.generation());
+/// assert_eq!(cached.fingerprint(), index.fingerprint());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 #[derive(Clone, Debug)]
 pub struct ProjectIndex(Arc<ProjectIndexData>);
 
@@ -329,37 +371,43 @@ struct ProjectIndexData {
 }
 
 impl ProjectIndex {
-    /// Returns the canonical project root.
+    /// Returns the canonical UTF-8 project root directory path.
     pub fn root(&self) -> &str {
         &self.0.root
     }
 
-    /// Returns the source generation for this project identity within the engine.
+    /// Returns the monotonic generation number for this project inside the [`SourceEngine`](crate::SourceEngine).
+    ///
+    /// Starts at `1` and stays the same while the scanned PHP files, policy, and descriptor
+    /// fingerprint are unchanged. Increments whenever any indexed input changes.
     pub fn generation(&self) -> u64 {
         self.0.generation
     }
 
-    /// Returns the content fingerprint used for cache invalidation.
+    /// Returns the BLAKE3 fingerprint covering all scanned file hashes, scan errors, traversal
+    /// policy, fact policy, parser version, and descriptor fingerprint.
     pub fn fingerprint(&self) -> &str {
         &self.0.fingerprint
     }
 
-    /// Returns the indexed file identities.
+    /// Returns the project-relative path and BLAKE3 content hash for every indexed PHP file.
     pub fn file_identities(&self) -> &[SourceFileIdentityRecord] {
         &self.0.file_identities
     }
 
-    /// Returns the indexed source files.
+    /// Returns metadata for every PHP file parsed in this snapshot.
     pub fn files(&self) -> &[SourceFileRecord] {
         &self.0.files
     }
 
-    /// Returns the indexed declarations.
+    /// Returns all declarations across every indexed file (classes, interfaces, traits, enums,
+    /// functions, constants, class constants, methods, and properties).
     pub fn all_declarations(&self) -> &[DeclarationRecord] {
         &self.0.declarations
     }
 
-    /// Returns the declarations of one PHP kind.
+    /// Returns declarations matching a single [`DeclarationKind`](crate::DeclarationKind), such as
+    /// all classes or all functions in the project.
     pub fn declarations(&self, kind: crate::DeclarationKind) -> Vec<&DeclarationRecord> {
         self.all_declarations()
             .iter()
@@ -367,32 +415,35 @@ impl ProjectIndex {
             .collect()
     }
 
-    /// Returns the indexed PHP types.
+    /// Returns all indexed classes, interfaces, traits, and enums with their modifiers, parents,
+    /// interfaces, traits, attributes, and member lists.
     pub fn types(&self) -> &[TypeRecord] {
         &self.0.types
     }
 
-    /// Returns the indexed lexer tokens.
+    /// Returns all lexer tokens collected across every indexed file.
     pub fn tokens(&self) -> &[TokenRecord] {
         &self.0.tokens
     }
 
-    /// Returns the indexed syntax nodes.
+    /// Returns all structural syntax nodes collected across every indexed file.
     pub fn nodes(&self) -> &[CodeNodeRecord] {
         &self.0.nodes
     }
 
-    /// Returns the indexed symbol references.
+    /// Returns all syntactic symbol references (variables, calls, property/constant accesses)
+    /// collected across every indexed file.
     pub fn references(&self) -> &[ReferenceRecord] {
         &self.0.references
     }
 
-    /// Returns caller-classified structural facts.
+    /// Returns all PHP attribute records and [`SourceFactPolicy`](crate::SourceFactPolicy) facts
+    /// collected across every indexed file.
     pub fn source_facts(&self) -> &[SourceFactRecord] {
         &self.0.source_facts
     }
 
-    /// Returns parse errors collected from individual files.
+    /// Returns all parser, lexer, and per-file read errors recorded while building this snapshot.
     pub fn errors(&self) -> &[ParseErrorRecord] {
         &self.0.errors
     }
@@ -671,7 +722,20 @@ fn scan_project_files_with_hook(
     })
 }
 
-/// Enumerates PHP files with descriptor-relative, no-symlink traversal.
+/// Lists all PHP source files under `root` allowed by `policy`, sorted by path.
+///
+/// Every directory and file is opened relative to its parent directory descriptor with
+/// `O_NOFOLLOW`, so symbolic links are never traversed or read. Files that disappear mid-scan are
+/// skipped rather than failing the walk. Traversal uses `policy` explicitly and ignores
+/// `.gitignore`.
+///
+/// Available on macOS and Linux.
+///
+/// # Errors
+///
+/// Returns [`SourceError::InvalidRoot`] if `root` is empty, missing, or not a directory, or
+/// [`SourceError::Io`] / [`SourceError::NotRegularFile`] if opening a directory or source file
+/// fails.
 pub fn project_php_files(
     root: &Path,
     include_vendor: bool,
@@ -680,7 +744,18 @@ pub fn project_php_files(
     project_source_tree(root, include_vendor, policy).map(|tree| tree.php_files)
 }
 
-/// Enumerates directories a caller should watch for project-source changes.
+/// Lists all directories under `root` (including `root` itself) that a file watcher should
+/// monitor to detect changes affecting [`project_php_files`] or
+/// [`SourceEngine::index`](crate::SourceEngine::index).
+///
+/// Uses the exact same symlink-safe traversal and [`ProjectSourcePolicy`] rules as
+/// [`project_php_files`], so watched directories match indexed directories.
+///
+/// Available on macOS and Linux.
+///
+/// # Errors
+///
+/// Returns the same [`SourceError`] variants as [`project_php_files`].
 pub fn project_watch_directories(
     root: &Path,
     include_vendor: bool,

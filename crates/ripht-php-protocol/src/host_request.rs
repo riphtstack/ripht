@@ -1,12 +1,15 @@
-//! Host requests: what a worker's native function may ask of the host, and the
-//! typed answers the host may give.
+//! Wire types and size limits for built-in worker-to-host control requests.
 //!
-//! The frames that carry these types are
+//! While PHP is running inside a request, a registered native function can ask
+//! the parent host for status facts, to recycle the current worker after the
+//! request finishes, or to begin a graceful server drain. Those messages
+//! travel on
 //! [`WorkerResponseFrame::HostRequest`](crate::WorkerResponseFrame::HostRequest)
-//! and [`WorkerInputFrame::HostReply`](crate::WorkerInputFrame::HostReply). This
-//! module owns only the vocabulary and its size bounds; it holds no host
-//! policy. Nothing here names a process id, generation, slot, or cursor, so a
-//! decision can be shown to PHP without leaking host internals.
+//! and [`WorkerInputFrame::HostReply`](crate::WorkerInputFrame::HostReply).
+//!
+//! None of the response types carry internal host identifiers (PIDs, slot IDs,
+//! or generations), so a worker can expose [`HostDecision`] values directly to
+//! PHP without leaking process internals.
 
 use serde::{Deserialize, Serialize};
 
@@ -15,45 +18,43 @@ use crate::frame::{
     validate_frame_size_with_limit,
 };
 
-/// Largest `call_id` a host request may carry: 48 bits.
+/// Maximum `call_id` allowed on a host request or host call (`2^48 - 1`).
 ///
-/// PHP reads JSON integers as 64-bit values but only round-trips them exactly
-/// below 2^53, and turns anything above `PHP_INT_MAX` into a float. A worker
-/// that exposes a `call_id` to PHP therefore keeps it within 48 bits.
+/// Kept within 48 bits so workers can pass call IDs to PHP as signed 64-bit
+/// integers that round-trip cleanly through JSON without overflowing into
+/// floats (above `2^53`).
 pub const MAX_HOST_CALL_ID: u64 = (1 << 48) - 1;
 
-/// Maximum encoded worker-to-host host request frame.
+/// Maximum encoded byte length of a `HostRequest` frame (1 KiB).
 ///
-/// The frame holds only fixed-width fields, so its worst case is a few hundred
-/// bytes; the limit is far below [`DEFAULT_FRAME_LIMIT`](crate::DEFAULT_FRAME_LIMIT)
-/// so a host request can never be mistaken for a bulk transfer.
+/// Host requests contain only fixed-width fields, so capping them well below
+/// [`DEFAULT_FRAME_LIMIT`](crate::DEFAULT_FRAME_LIMIT) keeps control frames
+/// strictly bounded.
 pub const HOST_REQUEST_FRAME_LIMIT: usize = 1024;
 
-/// Maximum encoded host-to-worker host reply frame.
-///
-/// Sized for the largest decision, [`HostDecision::Status`], with headroom.
+/// Maximum encoded byte length of a `HostReply` frame (2 KiB), sized for
+/// [`HostDecision::Status`] with headroom.
 pub const HOST_REPLY_FRAME_LIMIT: usize = 2048;
 
-/// What a native function asks the host to do.
+/// Built-in control operation a worker's native function can ask the host to
+/// perform.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HostRequestKind {
-    /// Reads the host's current status facts.
+    /// Fetch the host's current status snapshot ([`HostStatusFacts`]).
     Status,
-    /// Starts a graceful, terminal shutdown of the host.
+    /// Start a graceful, terminal shutdown of the host.
     ///
-    /// A repeat while the host is already draining is answered
-    /// [`HostDecision::Accepted`], not refused.
+    /// Repeating `Drain` while the host is already draining returns
+    /// [`HostDecision::Accepted`].
     Drain,
-    /// Retires the worker generation that made the request.
-    ///
-    /// Addresses only the requesting worker's own identity. The pool starts a
-    /// replacement once the current request completes.
+    /// Retire the requesting worker after the active request completes so the
+    /// pool spawns a fresh replacement.
     RecycleWorker,
 }
 
 impl HostRequestKind {
-    /// Returns the stable wire and PHP-visible name.
+    /// Returns the snake_case wire and PHP-visible name for this request kind.
     #[must_use]
     pub const fn code(self) -> &'static str {
         match self {
@@ -64,24 +65,24 @@ impl HostRequestKind {
     }
 }
 
-/// Host shutdown progression, as reported in [`HostStatusFacts`].
+/// Lifecycle phase of the parent HTTP host, reported in [`HostStatusFacts`].
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HostPhase {
-    /// The host accepts new work.
+    /// Accepting and serving new requests normally.
     Running,
-    /// New work is refused while admitted work completes.
+    /// Refusing new requests while letting already-admitted requests finish.
     Draining,
-    /// Active requests are being canceled.
+    /// Actively cancelling in-flight requests after the graceful drain window.
     Cancelling,
-    /// Remaining workers are being terminated immediately.
+    /// Terminating remaining worker processes immediately.
     Forced,
-    /// All work and workers have stopped.
+    /// All requests and workers have stopped.
     Stopped,
 }
 
 impl HostPhase {
-    /// Returns the stable wire and PHP-visible name.
+    /// Returns the snake_case wire and PHP-visible phase name.
     #[must_use]
     pub const fn code(self) -> &'static str {
         match self {
@@ -94,60 +95,58 @@ impl HostPhase {
     }
 }
 
-/// Worker slots by observable state.
+/// Count of worker pool slots in each observable state.
 ///
-/// One field per host worker state, in the host's own order, so the counts sum
-/// to the number of worker slots.
+/// The sum of all fields equals the pool's configured slot count.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 pub struct HostWorkerCounts {
-    /// Generations that are spawning or handshaking.
+    /// Slots currently spawning a process or completing the startup handshake.
     pub starting: u32,
-    /// Workers that can accept a lease.
+    /// Ready workers waiting for a request.
     pub idle: u32,
-    /// Workers that own one request lease.
+    /// Workers currently executing a request.
     pub leased: u32,
-    /// Workers that finish admitted work but accept no new work.
+    /// Workers finishing their current request before retiring.
     pub draining: u32,
-    /// Worker processes that are being stopped.
+    /// Worker processes currently shutting down.
     pub stopping: u32,
-    /// Live workers that cannot accept work.
+    /// Running worker processes that cannot currently accept requests.
     pub unavailable: u32,
-    /// Slots with no live process that will not restart.
+    /// Slots with no live process that will not be restarted.
     pub dead: u32,
 }
 
-/// Host facts answering [`HostRequestKind::Status`].
+/// PHP-safe host status snapshot returned for [`HostRequestKind::Status`].
 ///
-/// A projection of the host's status for PHP: it carries no process id,
-/// generation, cursor, or slot identifier.
+/// Omits process IDs, slot numbers, and worker generation counters so PHP code
+/// can inspect pool health without seeing host internals.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct HostStatusFacts {
-    /// Shutdown progression.
+    /// Current host lifecycle phase.
     pub phase: HostPhase,
-    /// Whether the host currently admits new work.
+    /// Whether the host is currently admitting new HTTP requests.
     pub admits_work: bool,
-    /// Admitted requests awaiting a worker lease.
+    /// Number of admitted requests waiting for an idle worker.
     pub queued: u32,
-    /// Worker slots by state.
+    /// Worker pool slot counts grouped by state.
     pub workers: HostWorkerCounts,
-    /// Detached response-completion failures the host has observed.
+    /// Count of detached response-completion failures observed by the host.
     pub background_failures: u32,
 }
 
-/// Why the host could not answer yet.
+/// Transient reason the host could not answer a [`HostRequestKind`] right now.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HostDeferral {
-    /// The host had no capacity to act inside its bound; repeating the request
-    /// later may succeed.
+    /// The host hit a temporary capacity limit; retrying later may succeed.
     Busy,
-    /// The host's own bounded wait for the answer expired.
+    /// The host's internal wait limit expired before an answer was ready.
     TimedOut,
 }
 
 impl HostDeferral {
-    /// Returns the stable wire and PHP-visible name.
+    /// Returns the snake_case wire and PHP-visible deferral code.
     #[must_use]
     pub const fn code(self) -> &'static str {
         match self {
@@ -157,23 +156,22 @@ impl HostDeferral {
     }
 }
 
-/// Why the host declined a request.
+/// Permanent reason the host refused a [`HostRequestKind`].
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HostRefusal {
-    /// The request names a worker identity the host no longer holds.
+    /// The worker identity in the frame no longer matches an active lease.
     StaleIdentity,
-    /// The host has stopped, or is stopping in a way that leaves the request
-    /// nothing to act on.
+    /// The host is already stopped or too far into shutdown to act.
     ShuttingDown,
-    /// The host does not implement this request kind.
+    /// This host does not implement the requested operation.
     NotSupported,
-    /// Host policy declined the request for a reason it does not classify.
+    /// Host policy declined the request.
     Rejected,
 }
 
 impl HostRefusal {
-    /// Returns the stable wire and PHP-visible name.
+    /// Returns the snake_case wire and PHP-visible refusal code.
     #[must_use]
     pub const fn code(self) -> &'static str {
         match self {
@@ -185,31 +183,33 @@ impl HostRefusal {
     }
 }
 
-/// The host's answer to one host request.
+/// Host's reply to a [`WorkerResponseFrame::HostRequest`].
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum HostDecision {
-    /// The host took the action.
+    /// The host accepted and applied the requested action.
     Accepted,
-    /// The host could not answer in time; the request may be repeated.
+    /// The host could not answer in time; retrying later may succeed.
     Deferred {
-        /// Why the host deferred.
+        /// Why the host deferred the request.
         reason: HostDeferral,
     },
     /// The host declined the request.
     Refused {
-        /// Why the host refused.
+        /// Why the host refused the request.
         reason: HostRefusal,
     },
-    /// The host's status facts, answering [`HostRequestKind::Status`].
+    /// Snapshot of host health answering [`HostRequestKind::Status`].
     Status(HostStatusFacts),
 }
 
-/// Validates one host request against [`HOST_REQUEST_FRAME_LIMIT`].
+/// Checks that an encoded [`WorkerResponseFrame::HostRequest`] fits within
+/// [`HOST_REQUEST_FRAME_LIMIT`].
 ///
 /// # Errors
 ///
-/// - [`ProtocolError::FrameTooLarge`] — the encoded frame exceeds the limit.
+/// - [`ProtocolError::FrameTooLarge`] — the encoded JSON exceeds
+///   [`HOST_REQUEST_FRAME_LIMIT`].
 /// - [`ProtocolError::Json`] — JSON encoding failed while measuring the frame.
 pub fn validate_host_request_frame_size(
     request_id: u64,
@@ -228,11 +228,13 @@ pub fn validate_host_request_frame_size(
     )
 }
 
-/// Validates one host reply against [`HOST_REPLY_FRAME_LIMIT`].
+/// Checks that an encoded [`WorkerInputFrame::HostReply`] fits within
+/// [`HOST_REPLY_FRAME_LIMIT`].
 ///
 /// # Errors
 ///
-/// - [`ProtocolError::FrameTooLarge`] — the encoded frame exceeds the limit.
+/// - [`ProtocolError::FrameTooLarge`] — the encoded JSON exceeds
+///   [`HOST_REPLY_FRAME_LIMIT`].
 /// - [`ProtocolError::Json`] — JSON encoding failed while measuring the frame.
 pub fn validate_host_reply_frame_size(
     request_id: u64,

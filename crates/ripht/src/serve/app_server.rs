@@ -34,7 +34,13 @@ const LINKED_WORKER_ENV: &str = "RIPHT_LINKED_WORKER";
 /// `Ripht\Stream\Native\publish`.
 const HELD_STREAMS_WORKER_ENV: &str = "RIPHT_WORKER_HELD_STREAMS";
 
-/// A numeric IP address or a TCP socket the caller has bound.
+/// Where an HTTP server listens: a numeric IP/port string, a [`SocketAddr`],
+/// or an already-bound standard or Tokio TCP listener.
+///
+/// Passing your own listener lets tests bind port `0` or lets a supervisor like
+/// systemd hand in a pre-bound socket. Remember to bind the listener **after**
+/// [`crate::worker::dispatch_with`] so worker processes do not also try to bind
+/// the same port.
 pub struct ListenAddress(std::result::Result<ListenerSource, AddrParseError>);
 
 impl From<SocketAddr> for ListenAddress {
@@ -67,13 +73,18 @@ impl From<tokio::net::TcpListener> for ListenAddress {
     }
 }
 
-/// The executable that serves PHP requests.
+/// Which executable serves PHP requests in the worker pool.
+///
+/// Most applications use the default [`WorkerSource::Linked`], where your own
+/// compiled binary re-executes itself as the worker pool. Use
+/// [`WorkerSource::Build`] only when you ship a standalone PHP runtime bundle
+/// separately from the server binary.
 #[derive(Default)]
 pub enum WorkerSource {
-    /// Re-execute the current program and use its linked PHP.
+    /// Re-execute the current binary and run its statically linked PHP engine.
     #[default]
     Linked,
-    /// Use the verified worker executable included in this build.
+    /// Launch the verified worker executable from a standalone [`PhpBuild`] bundle.
     Build(Box<PhpBuild>),
 }
 
@@ -83,7 +94,104 @@ impl From<PhpBuild> for WorkerSource {
     }
 }
 
-/// Settings for an application's HTTP server.
+/// Configures and runs an HTTP server for a PHP [`App`], replacing nginx/Apache
+/// and PHP-FPM with a single binary.
+///
+/// Created by [`App::serve`]. The server serves static files directly from
+/// `public/` (with `.br`, `.gz`, and `.zst` precompressed siblings, byte
+/// ranges, and conditional requests) and sends PHP requests to a pool of worker
+/// processes.
+///
+/// ```rust,no_run
+/// use std::time::Duration;
+///
+/// fn main() -> ripht::Result<()> {
+///     ripht::App::discover("hello")?
+///         .serve("127.0.0.1:8747")
+///         .workers(4)
+///         .queue(64)
+///         .max_requests(500)
+///         .request_timeout(Duration::from_secs(30))
+///         .run()
+/// }
+/// ```
+///
+/// # Pool settings at a glance
+///
+/// | Setting | Default | What happens |
+/// |---|---|---|
+/// | [`workers(n)`](Self::workers) | `1` | Fixed pool of `n` PHP worker processes; each runs one request at a time |
+/// | [`queue(n)`](Self::queue) | `64` | Requests wait here when all workers are busy; a full queue returns `503` |
+/// | [`max_requests(n)`](Self::max_requests) | `500` | Replaces each worker with a fresh process after `n` requests |
+/// | [`request_timeout(d)`](Self::request_timeout) | `30 s` | Stops a request after `d` and replaces its worker (`504` if headers were not sent; cuts an open stream) |
+/// | [`process_model(m)`](Self::process_model) | `Fork` (`Exec` on Windows) | `Fork` forks workers from one template process with shared OPcache; `Exec` starts PHP separately per worker |
+/// | [`traced_workers(n)`](Self::traced_workers) | all workers when tracing | Enables the PHP call tracer on only `n` workers |
+/// | [`trace_sample(s)`](Self::trace_sample) | every request | Chooses which requests traced workers record |
+/// | [`write_timeout(d)`](Self::write_timeout) | off | Closes a client connection whose writes stay stuck for `d` |
+///
+/// Crashed workers (for example from a segfault in a C extension) are replaced
+/// automatically while the remaining workers keep serving.
+///
+/// # Clean requests, OPcache, static files, and `php.ini`
+///
+/// - **Clean state:** Every request starts with fresh globals, statics, and
+///   constants, just like PHP-FPM. With release PHP builds, OPcache stays warm
+///   across requests (shared across all workers under [`ProcessModel::Fork`]).
+/// - **Static files:** `GET` and `HEAD` requests for files under `public/` are
+///   served without invoking PHP. Hidden path segments (such as `/.env`) and
+///   symlinks escaping `public/` are refused. Any `.php` file under `public/`
+///   runs as PHP, so keep user uploads outside `public/`.
+/// - **`php.ini`:** Without a `php.ini`, Ripht enables `display_errors` and
+///   `log_errors` by default. For production, set `PHPRC=/path/to/php.ini`
+///   with `display_errors = Off` and `error_log = ...` (if you pass custom
+///   [`crate::EnvVars`], include `PHPRC` in it because custom env vars replace
+///   the inherited environment). Uncaught fatals turn an unsent `200` into
+///   `500` regardless of `display_errors`. Pin individual directives in code
+///   with [`App::php_ini`] or `[php.ini]` in `ripht.toml` (those override
+///   `php.ini`).
+///
+/// # Important: code before [`run`](Self::run) runs again in workers
+///
+/// Workers start by re-executing your binary from `main`. Anything before
+/// [`run`](Self::run) (or [`crate::worker::dispatch_with`]) also runs in worker
+/// startup so every worker builds the same [`App`], Rust functions, and
+/// extensions:
+///
+/// - **Log to stderr, never stdout.** A worker's stdout carries framed
+///   responses back to the server process.
+/// - **Keep pre-`run()` work cheap.** If you need expensive server-only startup
+///   (database pools, metrics servers, binding your own listener), use the
+///   async [`start`](Self::start) pattern and put server-only code after
+///   [`crate::worker::dispatch_with`].
+///
+/// # Migrating from nginx / Apache and PHP-FPM
+///
+/// | nginx / PHP-FPM | Ripht |
+/// |---|---|
+/// | `listen 8747;` | `app.serve("127.0.0.1:8747")` |
+/// | `root /srv/app/public;` + `try_files $uri /index.php?$query_string;` | Discovered from `composer.json` (`public/` and `public/index.php`), or overridden via `[app]` in `ripht.toml` + [`App::load_config`] |
+/// | `gzip_static on;` | Precompressed `.br`, `.gz`, and `.zst` siblings sent automatically |
+/// | `pm = static`, `pm.max_children = 4` | `.workers(4)` |
+/// | `pm.max_requests = 500` | `.max_requests(500)` |
+/// | `request_terminate_timeout = 30s` | `.request_timeout(Duration::from_secs(30))` |
+/// | `listen.backlog` | `.queue(n)` (full queue returns `503`) |
+/// | `php.ini` / `php_admin_value` | `PHPRC` env var / `[php.ini]` in `ripht.toml` or [`App::php_ini`] |
+/// | `systemctl reload php-fpm` | `kill -HUP` (Unix) or [`crate::ServerControl::roll_workers`] |
+/// | TLS termination | Reverse proxy (Caddy/nginx/ALB) setting `X-Forwarded-For` and `X-Forwarded-Proto` (configure trusted proxies in your PHP app and restrict direct access to Ripht's port), or terminate TLS directly with [`acceptor`](Self::acceptor) |
+///
+/// Session cookies, multipart uploads (`$_FILES`), `header()`, and
+/// `fastcgi_finish_request()` work as expected, with three small differences
+/// from PHP-FPM on client disconnects:
+///
+/// 1. Ripht detects a disconnected client immediately when
+///    `fastcgi_finish_request()` flushes buffered bytes (FPM only notices when
+///    its 8 KiB buffer fills or on `flush()`).
+/// 2. If the client already disconnected before `fastcgi_finish_request()` and
+///    the script is allowed to continue (nothing left to send or
+///    `ignore_user_abort(true)`), Ripht returns `false` (FPM returns `true`).
+/// 3. After `fastcgi_finish_request()` returns `true`, later output is
+///    discarded without aborting the script even without
+///    `ignore_user_abort(true)`.
 pub struct AppServer {
     app: App,
     address: ListenAddress,
@@ -96,7 +204,62 @@ pub struct AppServer {
     reload_paths: Vec<PathBuf>,
 }
 
-/// Settings for an application's worker pool on a caller-owned server.
+/// Configures a linked PHP worker pool to mount inside an existing Axum or
+/// Tower HTTP server.
+///
+/// Created by [`App::pool`]. Unlike [`AppServer`], `AppPool` does not bind a
+/// TCP socket; instead, [`start`](Self::start) returns a [`PhpPool`] whose
+/// [`service()`](PhpPool::service) you attach as the fallback of your own
+/// router.
+///
+/// ```rust,no_run
+/// use std::error::Error;
+///
+/// use ripht::advanced::extension::{Router, routing};
+/// use ripht::tower::Connection;
+/// use ripht::{App, ShutdownRequest};
+///
+/// fn main() -> Result<(), Box<dyn Error>> {
+///     let app = App::discover("hello")?;
+///     if ripht::worker::dispatch_with(&app)? {
+///         return Ok(());
+///     }
+///     tokio::runtime::Runtime::new()?.block_on(async {
+///         let pool = app.pool().workers(2).start().await?;
+///         let control = pool.control();
+///         let rust = Router::new().route("/api/health", routing::get(|| async { "ok" }));
+///         let routes = pool.service().fallback_for(rust);
+///
+///         let listener = tokio::net::TcpListener::bind("127.0.0.1:8747").await?;
+///         axum::serve(
+///             listener,
+///             routes.into_make_service_with_connect_info::<Connection>(),
+///         )
+///         .with_graceful_shutdown(async move {
+///             let _ = tokio::signal::ctrl_c().await;
+///             if let Ok(graceful) = ShutdownRequest::graceful().build() {
+///                 let _ = control.request_shutdown(graceful).await;
+///             }
+///         })
+///         .await?;
+///         pool.wait().await?;
+///         Ok(())
+///     })
+/// }
+/// ```
+///
+/// Key details when embedding PHP in your own Axum server:
+///
+/// - Call `pool.service().fallback_for(router)` **after** your last `.route(...)`.
+///   Any unmatched path—or a method a Rust route does not handle—falls through
+///   to PHP.
+/// - Serve with `.into_make_service_with_connect_info::<Connection>()` so PHP
+///   receives `REMOTE_ADDR` and `SERVER_PORT`.
+/// - Shut down in two steps: call `control.request_shutdown(...)` inside Axum's
+///   graceful-shutdown future so in-flight PHP requests drain while Axum stops
+///   accepting, then call `pool.wait().await?` so every worker exits cleanly.
+///   Dropping `PhpPool` without draining stops workers immediately and causes
+///   the service to answer `503`.
 #[must_use]
 pub struct AppPool {
     app: App,
@@ -116,7 +279,13 @@ struct PoolSettings {
 }
 
 impl App {
-    /// Serves this application on a numeric IP address or a caller-provided listener.
+    /// Builds an HTTP server for this PHP application on `address`.
+    ///
+    /// `address` accepts a numeric `"ip:port"` string (such as
+    /// `"127.0.0.1:8747"`), a [`SocketAddr`], or a bound standard or Tokio
+    /// `TcpListener`. Call [`AppServer::run`] from a synchronous `main`, or
+    /// [`AppServer::start`] inside an existing Tokio runtime after calling
+    /// [`crate::worker::dispatch_with`].
     pub fn serve(self, address: impl Into<ListenAddress>) -> AppServer {
         AppServer {
             app: self,
@@ -131,10 +300,12 @@ impl App {
         }
     }
 
-    /// Configures linked PHP workers for a caller-owned HTTP server.
+    /// Builds a PHP worker pool without binding a socket, for embedding PHP
+    /// inside an existing Axum or Tower server.
     ///
-    /// In synchronous `main`, dispatch linked workers before starting Tokio
-    /// with [`crate::worker::dispatch_with`].
+    /// In synchronous `main`, call [`crate::worker::dispatch_with`] before
+    /// starting Tokio so re-executed worker processes enter worker mode instead
+    /// of starting a second server.
     pub fn pool(self) -> AppPool {
         AppPool {
             app: self,
@@ -144,119 +315,216 @@ impl App {
 }
 
 impl AppServer {
-    /// Chooses the worker executable.
+    /// Selects which executable runs PHP workers (defaults to
+    /// [`WorkerSource::Linked`], re-executing the current binary).
     pub fn worker_source(mut self, source: impl Into<WorkerSource>) -> Self {
         self.source = source.into();
         self
     }
 
-    /// Sets how many PHP workers the server runs.
+    /// Sets the fixed number of PHP worker processes (default: `1`, or the
+    /// value loaded from `ripht.toml`).
+    ///
+    /// Each worker handles one PHP request at a time. Must be at least `1`.
     pub fn workers(mut self, workers: u32) -> Self {
         self.settings.workers = Some(workers);
         self
     }
 
-    /// Sets how many requests can wait for a PHP worker.
+    /// Sets how many requests may wait when every worker is busy (default: `64`).
+    ///
+    /// When the queue is full, new PHP requests immediately receive `503 Service
+    /// Unavailable`. Must be at least `1`.
     pub fn queue(mut self, queue: u32) -> Self {
         self.settings.queue = Some(queue);
         self
     }
 
-    /// Sets how many requests each worker serves before it is replaced.
+    /// Sets how many requests each worker handles before it is gracefully
+    /// replaced with a fresh process (default: `500`).
+    ///
+    /// Recycling bounds long-term memory growth in PHP code and C extensions.
+    /// Must be at least `1`.
     pub fn max_requests(mut self, max_requests: u32) -> Self {
         self.settings.max_requests = Some(max_requests);
         self
     }
 
-    /// Sets the deadline for a PHP request.
+    /// Sets the maximum time a single PHP request may run (default: 30 seconds).
+    ///
+    /// A request still running past this deadline is stopped and its worker is
+    /// replaced. Clients receive `504 Gateway Timeout` if no response headers
+    /// were sent yet, or an ended stream if streaming already began.
     pub fn request_timeout(mut self, timeout: Duration) -> Self {
         self.settings.request_timeout = Some(timeout);
         self
     }
 
-    /// Sets how worker processes start: forked from one process that started
-    /// PHP once, the default on macOS and Linux, or each started on its own.
+    /// Chooses how worker processes are started.
+    ///
+    /// - [`ProcessModel::Fork`] (default on macOS and Linux; unavailable on
+    ///   Windows): boots PHP once in a template process and forks workers from
+    ///   it so they share one OPcache.
+    /// - [`ProcessModel::Exec`] (default on Windows): starts each worker
+    ///   independently with its own PHP initialization.
     pub fn process_model(mut self, process_model: ProcessModel) -> Self {
         self.settings.process_model = process_model;
         self
     }
 
-    /// Starts only `count` of the workers with the function tracer, so the
-    /// rest pay nothing for it. Sampled requests prefer a traced worker and
-    /// the others an untraced one; neither waits for its kind. Needs a trace
-    /// selection ([`App::trace`] or `[serve.trace]` in `ripht.toml`) and a
-    /// count from one to the number of workers.
+    /// Enables the PHP function call tracer on only `count` workers so the
+    /// remaining workers pay zero per-call tracing overhead (~2 ns/call on
+    /// traced workers).
+    ///
+    /// Sampled requests prefer a traced worker and unsampled requests prefer an
+    /// untraced one, without either waiting for its preferred kind. Requires a
+    /// trace selection ([`App::trace`] or `[serve.trace]` in `ripht.toml`) and
+    /// `1 <= count <= workers`.
     pub fn traced_workers(mut self, count: u32) -> Self {
         self.settings.traced_workers = Some(count);
         self
     }
 
-    /// Chooses which requests traced workers record; every request unless
-    /// set. A sampled request that finds every traced worker busy runs
-    /// untraced rather than wait, and the server's snapshot counts it as
-    /// `trace_demoted`.
+    /// Selects which requests traced workers record (default: every request a
+    /// traced worker handles).
+    ///
+    /// Use [`TraceSample::one_in`] for fixed-rate sampling or
+    /// [`TraceSample::from_request`] to inspect headers such as `traceparent`.
+    /// If a sampled request arrives while all traced workers are busy, it runs
+    /// untraced rather than waiting and increments `trace_demoted` on the
+    /// server snapshot (`control.snapshot()?.trace_demoted()`).
     pub fn trace_sample(mut self, sample: TraceSample) -> Self {
         self.settings.trace_sample = Some(sample);
         self
     }
 
-    /// Holds the server-sent event streams PHP grants, within `limits`.
+    /// Enables persistent, non-blocking Server-Sent Events (SSE) held by the
+    /// Rust server after PHP exits, within `limits`.
     ///
-    /// A `200` `text/event-stream` response with one `Ripht-Stream: <channel>`
-    /// header frees its worker when the script ends and keeps the client
-    /// connected; the host writes what is published on the channel, from Rust
-    /// through `streams()` or from PHP through
-    /// `Ripht\Stream\Native\publish(string $channel, string $data, ?string $event = null, ?string $id = null): int`,
-    /// which returns how many streams the message reached and throws
-    /// `RuntimeException` as a host call does. With the `native-functions`
-    /// feature, linked workers register that function; a runtime bundle's
-    /// workers hold streams without it. See
-    /// [`HostRouterConfig::held_streams`] for which responses hold.
+    /// Ordinary `Content-Type: text/event-stream` responses tie up a PHP worker
+    /// for as long as the client stays connected. With held streams enabled,
+    /// PHP authorizes the connection, sends `Content-Type: text/event-stream`
+    /// plus `Ripht-Stream: <channel>` (optionally echoing initial SSE lines),
+    /// and returns immediately to free the worker. The server strips the
+    /// `Ripht-Stream` header, keeps the HTTP connection open, sends SSE
+    /// heartbeat comments every 15 seconds, and forwards messages published to
+    /// that channel from:
+    ///
+    /// - **PHP** (in any request on linked workers with `native-functions`):
+    ///   `Ripht\Stream\Native\publish(string $channel, string $data, ?string $event = null, ?string $id = null): int`
+    ///   (returns receiver count; throws `\RuntimeException` on error).
+    /// - **Rust** (from any task): [`RunningServer::streams`] (or
+    ///   [`PhpPool::streams`]).
+    ///
+    /// ```rust,no_run
+    /// use ripht::{App, HeldStreams};
+    ///
+    /// fn main() -> ripht::Result<()> {
+    ///     App::discover("hello")?
+    ///         .serve("127.0.0.1:8747")
+    ///         .workers(2)
+    ///         .held_streams(HeldStreams::default())
+    ///         .run()
+    /// }
+    /// ```
+    ///
+    /// Behavior and defaults:
+    ///
+    /// - Grants apply only to `200` `text/event-stream` non-`HEAD` responses
+    ///   without compression, with a single `Ripht-Stream` header naming a
+    ///   channel of 1–164 ASCII letters, digits, or `_ - = @ , . ;`.
+    /// - No history is kept: messages published with no listeners are dropped,
+    ///   and reconnecting clients with `Last-Event-ID` receive no replay.
+    /// - Default [`HeldStreams`] limits: `max_streams` = `10,000` (excess
+    ///   grants return `503` with `Retry-After: 5`), `queue` = `64` messages
+    ///   per stream (slow clients past the queue are disconnected),
+    ///   `max_message_bytes` = `64 KiB`, `max_buffered_bytes` = `256 MiB`.
+    /// - Pair with [`write_timeout`](Self::write_timeout) so stalled clients
+    ///   that stop reading eventually free their slot.
+    /// - Draining the server closes every held stream.
+    /// - See [`HostRouterConfig::held_streams`] for the complete grant rules.
     pub fn held_streams(mut self, limits: HeldStreams) -> Self {
         self.settings.held_streams = Some(limits);
         self
     }
 
-    /// Adds Rust routes or layers around the PHP router before binding.
+    /// Adds Rust routes or Axum/Tower middleware layers in front of PHP before
+    /// the server binds.
     ///
-    /// Only the last transformation is used.
+    /// Ripht passes you the [`Router`] it constructed—with PHP as the fallback
+    /// and any [`Capability::Host`](crate::extension::Capability::Host)
+    /// extension routes already mounted. Layers added here wrap PHP responses
+    /// too. Calling this more than once replaces the previous transform.
+    ///
+    /// ```rust,no_run
+    /// use ripht::App;
+    /// use ripht::advanced::extension::routing;
+    ///
+    /// fn main() -> ripht::Result<()> {
+    ///     App::discover("hello")?
+    ///         .serve("127.0.0.1:8747")
+    ///         .workers(4)
+    ///         .router(|php| php.route("/healthz", routing::get(|| async { "ok" })))
+    ///         .run()
+    /// }
+    /// ```
+    ///
+    /// If `transform` panics (under `panic = "unwind"`), startup returns the
+    /// panic message as an error before binding or spawning workers.
     pub fn router(mut self, transform: impl FnOnce(Router) -> Router + Send + 'static) -> Self {
         self.router_transform = Some(Box::new(transform));
         self
     }
 
-    /// Runs a transport handshake on each accepted TCP connection.
+    /// Runs a transport handshake (such as TLS via `tokio-rustls`) on every
+    /// accepted TCP connection before HTTP parsing.
+    ///
+    /// Up to 1,024 handshakes run concurrently with a 10-second timeout each.
+    /// When [`Acceptor::terminates_tls`] returns `true`, PHP receives
+    /// `$_SERVER['HTTPS'] = 'on'`. Include `"h2"` and `"http/1.1"` in your TLS
+    /// ALPN protocols to advertise HTTP/2 over HTTPS.
     pub fn acceptor(mut self, acceptor: impl Acceptor) -> Self {
         self.acceptor = Some(TransportAcceptor::new(acceptor));
         self
     }
 
-    /// Closes a connection once a write, flush or shutdown on it stays
-    /// pending for `timeout` with none completing; off unless set here or,
-    /// after [`App::load_config`], as `write_timeout` under `[serve]` in
-    /// `ripht.toml`. This setting wins over the file.
+    /// Closes a client connection when a write, flush, or shutdown stays stuck
+    /// for `timeout` without completing (off by default, unless `[serve]
+    /// write_timeout` is set in `ripht.toml` and loaded with
+    /// [`App::load_config`]; this method overrides the config file).
     ///
-    /// Any completed write restarts the timeout, and no timer runs while
-    /// nothing is pending, so an idle connection or a quiet held stream is
-    /// never closed by it. Behind an [`acceptor`](Self::acceptor), a write
-    /// completes when the acceptor's stream takes the bytes. An HTTP/2
-    /// connection closes with all of its streams; a stream or connection held
-    /// up by HTTP/2 flow control has no write pending, so it is not detected.
-    /// `start` refuses a zero timeout before it binds.
+    /// Any completed write resets the timer, and idle connections (including
+    /// quiet held streams) are never closed. Behind an
+    /// [`acceptor`](Self::acceptor), a write completes when the TLS wrapper
+    /// accepts the bytes. For HTTP/2, closing a stuck connection closes all of
+    /// its streams, and streams stalled purely by HTTP/2 flow control have no
+    /// pending socket write so they are not caught. Startup refuses a zero
+    /// timeout before binding.
     pub fn write_timeout(mut self, timeout: Duration) -> Self {
         self.write_timeout = Some(timeout);
         self
     }
 
-    /// Replaces every PHP worker when a file under one of `paths` changes;
-    /// a relative path is taken from the application root.
+    /// Watches `paths` (relative to the application root, or absolute) and
+    /// automatically rolls all PHP workers when files change during development.
     ///
-    /// Changes are gathered until 150 ms pass without one, or for at most 1 s,
-    /// then every worker is replaced at once, except that one old worker keeps
-    /// serving until a replacement is ready. A failed roll is logged through
-    /// `tracing`, and watching continues until the server stops. Which files
-    /// warrant a roll is the caller's choice: every change under `paths`
-    /// counts.
+    /// ```rust,no_run
+    /// use ripht::App;
+    ///
+    /// fn main() -> ripht::Result<()> {
+    ///     App::discover("hello")?
+    ///         .serve("127.0.0.1:8747")
+    ///         .workers(2)
+    ///         .reload_on_change(["public", "src"])
+    ///         .run()
+    /// }
+    /// ```
+    ///
+    /// File modifications (including metadata changes like `touch`, excluding
+    /// plain reads) are debounced for 150 ms of quiet time (up to 1 second
+    /// max), then every worker is replaced while keeping at least one old
+    /// worker serving until a replacement is ready. Roll errors are logged via
+    /// `tracing` and watching continues until shutdown.
     #[cfg(feature = "watch")]
     pub fn reload_on_change<P: Into<PathBuf>>(
         mut self,
@@ -266,17 +534,30 @@ impl AppServer {
         self
     }
 
-    /// Runs the worker or serves until shutdown, draining on SIGINT and
-    /// SIGTERM, or on Windows Ctrl-C and Ctrl-Break, and replacing every
-    /// worker on SIGHUP. A second signal during the drain stops at once, and
-    /// so does closing the console on Windows.
+    /// Runs the HTTP server until a shutdown signal arrives, or runs in worker
+    /// mode when spawned by the server process.
     ///
-    /// SIGHUP rolls one worker at a time, as
-    /// [`ServerControl::roll_workers`](crate::ServerControl::roll_workers)
-    /// with the default [`RollRequest`] does, and logs the outcome through
-    /// `tracing`; a SIGINT or SIGTERM during the roll still drains.
+    /// Call this from a synchronous `main` (before starting any Tokio runtime):
     ///
-    /// Call from ordinary `main`, before starting a Tokio runtime.
+    /// - **Graceful shutdown:** `SIGINT`/`SIGTERM` (Unix) or `Ctrl-C`/`Ctrl-Break`
+    ///   (Windows) stops accepting new connections, drains in-flight requests
+    ///   for up to 5 seconds, forces remaining workers to stop, and exits
+    ///   within 10 seconds. A second signal stops immediately. Closing the
+    ///   console window on Windows stops immediately (in-flight requests return
+    ///   `502`).
+    /// - **Zero-downtime reload:** On Unix, `SIGHUP` (`kill -HUP <pid>`) rolls
+    ///   workers one at a time via
+    ///   [`ServerControl::roll_workers`](crate::ServerControl::roll_workers) so PHP
+    ///   reloads `PHPRC` / `php.ini`, OPcache (including preloading), and the
+    ///   realpath cache without dropping connections. Rust code and
+    ///   `App::php_ini` / `[php.ini]` entries still require a server restart.
+    ///   `SIGINT` or `SIGTERM` during a roll still drains normally.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if called inside an existing Tokio runtime (use
+    /// [`start`](Self::start) instead), if binding or worker startup fails, or
+    /// if requests were abandoned during a forced shutdown.
     pub fn run(self) -> Result<()> {
         if is_linked_worker() || is_child() {
             return dispatch_with(&self.app).map(|_| ());
@@ -340,12 +621,40 @@ impl AppServer {
         })
     }
 
-    /// Starts the listener and the PHP worker pool in the parent process.
+    /// Starts the HTTP listener and PHP worker pool inside an existing Tokio
+    /// runtime and returns a [`RunningServer`] handle.
     ///
-    /// Call [`crate::worker::dispatch`] in synchronous `main` before creating
-    /// the runtime when the current program supplies the worker. When the app
-    /// registers native functions, classes or extensions, use
-    /// `ripht::worker::dispatch_with(&app)`.
+    /// Because linked workers start by re-executing your binary, call
+    /// [`crate::worker::dispatch_with`] in synchronous `main` **before**
+    /// creating the Tokio runtime:
+    ///
+    /// ```rust,no_run
+    /// use std::error::Error;
+    ///
+    /// use ripht::{App, ShutdownRequest};
+    ///
+    /// fn main() -> Result<(), Box<dyn Error>> {
+    ///     let app = App::discover("hello")?;
+    ///     if ripht::worker::dispatch_with(&app)? {
+    ///         return Ok(());
+    ///     }
+    ///     tokio::runtime::Runtime::new()?.block_on(async {
+    ///         let server = app.serve("127.0.0.1:8747").workers(2).start().await?;
+    ///         tokio::signal::ctrl_c().await?;
+    ///         server.shutdown(ShutdownRequest::graceful().build()?).await?;
+    ///         Ok(())
+    ///     })
+    /// }
+    /// ```
+    ///
+    /// Use [`crate::worker::dispatch`] instead only when your app registers no
+    /// Rust functions, classes, or extensions.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the listen address, pool settings, extensions, or
+    /// worker startup fail, or if called from a worker process that was not
+    /// dispatched first.
     pub async fn start(mut self) -> Result<RunningServer> {
         require_linked_parent()?;
         let pool = self.settings.pool(&self.app)?;
@@ -428,73 +737,81 @@ impl AppServer {
 }
 
 impl AppPool {
-    /// Sets the number of PHP workers.
+    /// Sets the fixed number of PHP worker processes (default: `1`, or the
+    /// value loaded from `ripht.toml`).
     pub fn workers(mut self, workers: u32) -> Self {
         self.settings.workers = Some(workers);
         self
     }
 
-    /// Sets how many requests can wait for PHP.
+    /// Sets how many requests may wait when every worker is busy (default: `64`).
+    ///
+    /// Requests arriving when the queue is full immediately receive `503`.
     pub fn queue(mut self, queue: u32) -> Self {
         self.settings.queue = Some(queue);
         self
     }
 
-    /// Sets how many requests each worker serves before replacement.
+    /// Sets how many requests each worker handles before replacement (default: `500`).
     pub fn max_requests(mut self, max_requests: u32) -> Self {
         self.settings.max_requests = Some(max_requests);
         self
     }
 
-    /// Sets the deadline for a PHP request.
+    /// Sets the maximum time a single PHP request may run (default: 30 seconds).
     pub fn request_timeout(mut self, timeout: Duration) -> Self {
         self.settings.request_timeout = Some(timeout);
         self
     }
 
-    /// Chooses how PHP workers start.
+    /// Chooses how PHP worker processes are started ([`ProcessModel::Fork`] on
+    /// macOS/Linux for shared OPcache, or [`ProcessModel::Exec`]).
     pub fn process_model(mut self, process_model: ProcessModel) -> Self {
         self.settings.process_model = process_model;
         self
     }
 
-    /// Starts only `count` of the workers with the function tracer, so the
-    /// rest pay nothing for it. Sampled requests prefer a traced worker and
-    /// the others an untraced one; neither waits for its kind. Needs a trace
-    /// selection ([`App::trace`] or `[serve.trace]` in `ripht.toml`) and a
-    /// count from one to the number of workers.
+    /// Enables the PHP function call tracer on only `count` workers so the rest
+    /// pay zero tracing overhead (~2 ns/call on traced workers).
+    ///
+    /// Requires a trace selection ([`App::trace`] or `[serve.trace]` in
+    /// `ripht.toml`) and `1 <= count <= workers`.
     pub fn traced_workers(mut self, count: u32) -> Self {
         self.settings.traced_workers = Some(count);
         self
     }
 
-    /// Chooses which requests traced workers record; every request unless
-    /// set. A sampled request that finds every traced worker busy runs
-    /// untraced rather than wait, and the server's snapshot counts it as
-    /// `trace_demoted`.
+    /// Selects which requests traced workers record (default: every request a
+    /// traced worker handles).
+    ///
+    /// Sampled requests arriving while all traced workers are busy run untraced
+    /// instead of waiting and increment `trace_demoted` on the pool snapshot.
     pub fn trace_sample(mut self, sample: TraceSample) -> Self {
         self.settings.trace_sample = Some(sample);
         self
     }
 
-    /// Holds the server-sent event streams PHP grants, within `limits`.
+    /// Enables persistent, non-blocking Server-Sent Events (SSE) held by the
+    /// server after PHP exits, within `limits`.
     ///
-    /// A `200` `text/event-stream` response with one `Ripht-Stream: <channel>`
-    /// header frees its worker when the script ends and keeps the client
-    /// connected; the host writes what is published on the channel, from Rust
-    /// through `streams()` or from PHP through
-    /// `Ripht\Stream\Native\publish(string $channel, string $data, ?string $event = null, ?string $id = null): int`,
-    /// which returns how many streams the message reached and throws
-    /// `RuntimeException` as a host call does. With the `native-functions`
-    /// feature, linked workers register that function; a runtime bundle's
-    /// workers hold streams without it. See
-    /// [`HostRouterConfig::held_streams`] for which responses hold.
+    /// Works identically to [`AppServer::held_streams`]; publish from Rust with
+    /// [`PhpPool::streams`] or from PHP with `Ripht\Stream\Native\publish`.
     pub fn held_streams(mut self, limits: HeldStreams) -> Self {
         self.settings.held_streams = Some(limits);
         self
     }
 
-    /// Starts PHP workers without binding a socket.
+    /// Starts the PHP worker pool without binding a TCP listener.
+    ///
+    /// Call [`crate::worker::dispatch_with`] in synchronous `main` before
+    /// creating the Tokio runtime. Attach the returned pool to your router with
+    /// `pool.service().fallback_for(router)` and drain via `pool.control()` +
+    /// `pool.wait().await`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if pool settings, extensions, or worker startup fail,
+    /// or if called from an undispatched worker process.
     pub async fn start(self) -> Result<PhpPool> {
         require_linked_parent()?;
         let pool = self.settings.pool(&self.app)?;
@@ -880,18 +1197,44 @@ fn is_linked_worker() -> bool {
         && std::env::var_os(LINKED_WORKER_ENV).is_some_and(|value| value == "1")
 }
 
-/// Runs this process as a linked worker when the host spawned it as one.
+/// Runs this process as a linked PHP worker when spawned by [`AppServer`] or
+/// [`AppPool`], for apps with no custom Rust functions, classes, or extensions.
 ///
-/// Call before creating any threads or a Tokio runtime. Returns `true` when
-/// this process has served its worker requests and `main` should return.
+/// Call this at the top of synchronous `main`, before spawning any threads or
+/// starting Tokio. Returns `Ok(true)` in a worker after it has finished serving
+/// requests (so `main` should return immediately), and `Ok(false)` in the
+/// parent server process.
+///
+/// If your app registers `App::function`, `App::class`,
+/// [`App::extensions`], or `App::children`, use [`dispatch_with`] instead so
+/// workers register the exact same set as the server.
+///
+/// # Errors
+///
+/// Returns an error if worker startup fails or another thread was already
+/// spawned before this call.
 pub fn dispatch() -> Result<bool> {
     dispatch_linked(None)
 }
 
-/// Dispatches a linked worker with the functions, classes and extensions
-/// registered on `app`.
+/// Runs this process as a linked PHP worker when spawned by [`AppServer`] or
+/// [`AppPool`], registering the Rust functions, classes, extensions, and child
+/// boot settings configured on `app`.
 ///
-/// Call in synchronous `main` before creating any threads or a Tokio runtime.
+/// Call this at the top of synchronous `main`, before spawning any threads,
+/// binding listeners, or starting Tokio. Returns `Ok(true)` in a worker after
+/// it has finished serving (return immediately from `main`), and `Ok(false)` in
+/// the parent process.
+///
+/// Because workers re-execute `main`, anything before this call runs in workers
+/// too: keep it cheap and write logs to stderr (stdout carries worker protocol
+/// frames).
+///
+/// # Errors
+///
+/// Returns an error if extension building, PHP engine startup, or worker
+/// execution fails, or if another thread already exists when removing worker
+/// environment markers.
 pub fn dispatch_with(app: &App) -> Result<bool> {
     dispatch_linked(Some(app))
 }

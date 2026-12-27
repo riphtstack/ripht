@@ -1,4 +1,9 @@
-//! Deterministic reconstruction of reviewed Static PHP CLI executables.
+//! Building and caching reviewed standalone `static-php-cli` executables.
+//!
+//! When Ripht drives a self-contained `static-php-cli` binary rather than a
+//! raw source checkout, this module reconstructs that binary deterministically
+//! from the pinned upstream Git commit, Ripht's reviewed patch, and the PHP
+//! `micro.sfx` runtime, then caches it by SHA-256 in [`ReviewedProviderCache`].
 
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
@@ -149,7 +154,8 @@ impl Drop for StagedToolExecutable {
     }
 }
 
-/// Exact local executables used to reconstruct a reviewed provider.
+/// Local build tools (`git`, `patch`, `composer`, `php`) required to assemble
+/// a reviewed `static-php-cli` binary from local inputs.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StaticPhpCliBootstrapTools {
     git: ValidatedTool,
@@ -159,11 +165,11 @@ pub struct StaticPhpCliBootstrapTools {
 }
 
 impl StaticPhpCliBootstrapTools {
-    /// Validates and content-binds every construction tool.
+    /// Verifies and captures private copies of `git`, `patch`, `composer`, and `php`.
     ///
     /// # Errors
     ///
-    /// Returns an error when a path is relative, missing, not a regular file,
+    /// Returns an error if any path is relative, missing, not a regular file,
     /// or not executable.
     pub fn new(
         git: impl AsRef<Path>,
@@ -180,7 +186,8 @@ impl StaticPhpCliBootstrapTools {
     }
 }
 
-/// Exact local executables used to acquire and reconstruct a reviewed provider.
+/// Local tools (`git`, `git-remote-https`, `patch`, `composer`, `php`, `curl`)
+/// required to download and build a reviewed `static-php-cli` binary.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ReviewedProviderAcquisitionTools {
     bootstrap: StaticPhpCliBootstrapTools,
@@ -189,7 +196,7 @@ pub struct ReviewedProviderAcquisitionTools {
 }
 
 impl ReviewedProviderAcquisitionTools {
-    /// Validates and content-binds every acquisition and construction tool.
+    /// Verifies and captures private copies of all six download and build tools.
     pub fn new(
         git: impl AsRef<Path>,
         git_remote_https: impl AsRef<Path>,
@@ -205,20 +212,20 @@ impl ReviewedProviderAcquisitionTools {
         })
     }
 
-    /// Returns the validated local construction tools.
+    /// Returns the local `git`, `patch`, `composer`, and `php` tools.
     pub fn bootstrap_tools(&self) -> &StaticPhpCliBootstrapTools {
         &self.bootstrap
     }
 }
 
-/// A directory that caches exact reviewed provider executables.
+/// Local cache directory storing reviewed `static-php-cli` executables by SHA-256.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ReviewedProviderCache {
     root: PathBuf,
 }
 
 impl ReviewedProviderCache {
-    /// Creates or opens a cache root without accepting a symbolic-link root.
+    /// Opens or creates the cache directory at `root`, rejecting symlinks.
     pub fn open(root: impl AsRef<Path>) -> Result<Self, StaticPhpCliBootstrapError> {
         let root = absolute_path(root.as_ref())?;
         match fs::symlink_metadata(&root) {
@@ -249,19 +256,20 @@ impl ReviewedProviderCache {
         Ok(Self { root })
     }
 
-    /// Returns the canonical cache root.
+    /// Returns the canonical path of the cache root.
     pub fn root(&self) -> &Path {
         &self.root
     }
 
-    /// Returns the path reserved for one exact provider executable digest.
+    /// Returns the cache file path reserved for `reviewed`'s executable SHA-256.
     pub fn provider_path(&self, reviewed: &ReviewedStaticPhpCliProvider) -> PathBuf {
         self.root
             .join(format!("provider-{}", reviewed.pin().executable_sha256()))
     }
 }
 
-/// Caller-owned local inputs for one reviewed provider reconstruction.
+/// Local source checkout, `micro.sfx` archive, and output path for building a
+/// reviewed `static-php-cli` executable offline.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StaticPhpCliBootstrapInputs {
     source_repository: PathBuf,
@@ -270,12 +278,13 @@ pub struct StaticPhpCliBootstrapInputs {
 }
 
 impl StaticPhpCliBootstrapInputs {
-    /// Captures local construction inputs and the output destination.
+    /// Validates that `source_repository` is an existing directory,
+    /// `micro_archive` is an existing file, and `output` has a file name.
     ///
     /// # Errors
     ///
-    /// Returns an error when an input is missing, has the wrong file type, or
-    /// the output has no file name.
+    /// Returns an error if an input is missing, has the wrong file type, or
+    /// `output` cannot name a file.
     pub fn new(
         source_repository: impl AsRef<Path>,
         micro_archive: impl AsRef<Path>,
@@ -299,23 +308,24 @@ impl StaticPhpCliBootstrapInputs {
         })
     }
 
-    /// Returns the reviewed source repository supplied by the caller.
+    /// Returns the local `static-php-cli` Git repository path.
     pub fn source_repository(&self) -> &Path {
         &self.source_repository
     }
 
-    /// Returns the exact caller-supplied micro archive.
+    /// Returns the local `micro.sfx` tarball path.
     pub fn micro_archive(&self) -> &Path {
         &self.micro_archive
     }
 
-    /// Returns the destination for the reviewed executable.
+    /// Returns the destination path for the built executable.
     pub fn output(&self) -> &Path {
         &self.output
     }
 }
 
-/// Deadlines, cleanup, output, and cancellation policy for one reconstruction.
+/// Per-command timeout, overall timeout, shutdown grace, output limit, and
+/// cancellation settings for building a reviewed `static-php-cli` binary.
 #[derive(Clone, Debug)]
 pub struct StaticPhpCliBootstrapExecution {
     command_timeout: Duration,
@@ -325,30 +335,31 @@ pub struct StaticPhpCliBootstrapExecution {
     cancellation: Option<StaticPhpCliBootstrapCancellation>,
 }
 
-/// Cancellation authority for one reviewed provider reconstruction.
+/// Token used to cancel a reviewed `static-php-cli` download or build.
 #[derive(Clone, Debug, Default)]
 pub struct StaticPhpCliBootstrapCancellation {
     inner: processkit::CancellationToken,
 }
 
 impl StaticPhpCliBootstrapCancellation {
-    /// Cancels the active command tree and prevents later commands from starting.
+    /// Cancels the active subprocess and prevents any later build steps from starting.
     pub fn cancel(&self) {
         self.inner.cancel();
     }
 
-    /// Returns whether cancellation has been requested.
+    /// Returns `true` if [`Self::cancel`] has been called.
     pub fn is_cancelled(&self) -> bool {
         self.inner.is_cancelled()
     }
 }
 
 impl StaticPhpCliBootstrapExecution {
-    /// Creates a bounded execution policy.
+    /// Creates a bounded execution policy for bootstrapping `static-php-cli`.
     ///
     /// # Errors
     ///
-    /// Returns an error for inconsistent deadlines or a zero output limit.
+    /// Returns an error if `command_timeout` exceeds `overall_timeout`, any
+    /// duration is zero, or `output_limit_bytes` is zero.
     pub fn new(
         command_timeout: Duration,
         overall_timeout: Duration,
@@ -378,58 +389,59 @@ impl StaticPhpCliBootstrapExecution {
         })
     }
 
-    /// Cancels the active command and its descendants when `cancellation` fires.
+    /// Attaches a cancellation token that stops running subprocesses when fired.
     #[must_use]
     pub fn cancel_on(mut self, cancellation: StaticPhpCliBootstrapCancellation) -> Self {
         self.cancellation = Some(cancellation);
         self
     }
 
-    /// Returns the maximum duration of one command.
+    /// Returns the maximum duration allowed for a single subprocess.
     pub fn command_timeout(&self) -> Duration {
         self.command_timeout
     }
 
-    /// Returns the monotonic budget checked across construction and publication.
+    /// Returns the total time budget across all build and publication steps.
     ///
-    /// Destination cleanup and rollback still complete after expiry so a timeout
-    /// cannot leave a partial publication selected.
+    /// Cleanup and rollback still finish after the budget expires so a timeout
+    /// never leaves a half-published binary behind.
     pub fn overall_timeout(&self) -> Duration {
         self.overall_timeout
     }
 
-    /// Returns the TERM-to-KILL grace for command trees.
+    /// Returns how long to wait after `SIGTERM` before sending `SIGKILL`.
     pub fn shutdown_grace(&self) -> Duration {
         self.shutdown_grace
     }
 
-    /// Returns the retained output limit.
+    /// Returns the maximum number of output bytes kept per subprocess.
     pub fn output_limit_bytes(&self) -> usize {
         self.output_limit_bytes
     }
 }
 
-/// Whether construction may replace an existing destination.
+/// Whether bootstrapping may overwrite an existing output binary.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ProviderExecutablePublication {
-    /// Create a new destination and refuse an existing path.
+    /// Create a new file and fail if the destination already exists.
     Create,
-    /// Replace one existing regular destination with rollback protection.
+    /// Atomically replace an existing regular file, rolling back on failure.
     Replace,
 }
 
-/// How a reviewed provider executable became available.
+/// Whether a reviewed `static-php-cli` binary was created, reused, or replaced.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ProviderExecutableDisposition {
-    /// A new destination was published.
+    /// Built and published at a new path.
     Created,
-    /// An existing reviewed executable was validated without rebuilding it.
+    /// Already existed with the expected SHA-256 and was reused without rebuilding.
     Reused,
-    /// An existing destination was explicitly replaced.
+    /// Replaced an existing file at the destination path.
     Replaced,
 }
 
-/// One published and digest-validated reviewed provider executable.
+/// A verified, published `static-php-cli` executable ready to open as a
+/// [`StaticPhpCliProvider`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StaticPhpCliBootstrapOutput {
     path: PathBuf,
@@ -438,40 +450,41 @@ pub struct StaticPhpCliBootstrapOutput {
 }
 
 impl StaticPhpCliBootstrapOutput {
-    /// Returns the published executable path.
+    /// Returns the path of the verified executable.
     pub fn path(&self) -> &Path {
         &self.path
     }
 
-    /// Returns the reviewed provider identity proven at publication.
+    /// Returns the [`ProviderPin`] verified at publication.
     pub fn pin(&self) -> &ProviderPin {
         &self.pin
     }
 
-    /// Returns whether construction created, reused, or replaced the output.
+    /// Returns whether the executable was created, reused, or replaced.
     pub fn disposition(&self) -> ProviderExecutableDisposition {
         self.disposition
     }
 
-    /// Opens the executable through Ripht's pinned provider boundary.
+    /// Opens the published binary as a [`StaticPhpCliProvider`].
     ///
     /// # Errors
     ///
-    /// Returns an error if the executable no longer matches the reviewed pin.
+    /// Returns an error if the binary on disk no longer matches [`Self::pin`].
     pub fn open_provider(&self) -> Result<StaticPhpCliProvider, crate::ProviderExecutableError> {
         StaticPhpCliProvider::open(&self.path, self.pin.clone())
     }
 }
 
-/// Reconstructs and atomically publishes one catalog-reviewed provider executable.
+/// Builds and atomically publishes a reviewed `static-php-cli` binary from
+/// caller-supplied local inputs (without network access).
 ///
-/// Acquisition stays with the caller. Use the reviewed catalog's source and
-/// micro URLs to acquire the two local inputs before calling this function.
+/// Download the repository and `micro.sfx` archive from the URLs on `reviewed`
+/// first, then pass them in `inputs`.
 ///
 /// # Errors
 ///
-/// Returns a typed error for invalid inputs, command failure, timeout,
-/// cancellation, digest mismatch, unsafe archive shape, or publication failure.
+/// Returns an error for missing inputs, subprocess failures, timeouts,
+/// cancellation, digest mismatches, malformed archives, or publication errors.
 pub async fn bootstrap_reviewed_static_php_cli_provider(
     reviewed: &ReviewedStaticPhpCliProvider,
     tools: &StaticPhpCliBootstrapTools,
@@ -492,11 +505,13 @@ pub async fn bootstrap_reviewed_static_php_cli_provider(
     .await
 }
 
-/// Validates and reuses a reviewed provider without rebuilding it.
+/// Verifies an existing reviewed `static-php-cli` binary at `output` and
+/// returns it for reuse without rebuilding.
 ///
 /// # Errors
 ///
-/// Returns an error when the output is missing, unsafe, or has the wrong digest.
+/// Returns an error if `output` is missing, not an executable regular file, or
+/// does not match `reviewed`'s SHA-256 digest.
 pub fn reuse_reviewed_static_php_cli_provider(
     reviewed: &ReviewedStaticPhpCliProvider,
     output: impl AsRef<Path>,
@@ -511,16 +526,18 @@ pub fn reuse_reviewed_static_php_cli_provider(
     })
 }
 
-/// Acquires, reconstructs, and caches one catalog-reviewed provider executable.
+/// Downloads (if not cached), builds, and caches a reviewed `static-php-cli`
+/// binary in `cache`.
 ///
-/// A valid digest-keyed cache entry performs no network work. Invalid entries and staging
-/// directories left by interrupted acquisitions are moved to unique quarantine names while the
-/// provider-specific cache lock is held.
+/// If a valid binary with the expected SHA-256 is already in `cache`, no
+/// network requests are made. Corrupted cache entries or leftover staging
+/// directories from interrupted runs are quarantined under the per-provider
+/// cache lock before rebuilding.
 ///
 /// # Errors
 ///
-/// Returns a typed error for an unsafe cache, concurrent acquisition, command failure, timeout,
-/// cancellation, digest mismatch, or failed atomic publication.
+/// Returns an error if the cache is invalid or busy, a download or build step
+/// fails or times out, a digest does not match, or atomic publication fails.
 pub async fn acquire_reviewed_static_php_cli_provider(
     reviewed: &ReviewedStaticPhpCliProvider,
     cache: &ReviewedProviderCache,

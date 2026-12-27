@@ -1,4 +1,10 @@
-//! Host projection into the shared PHP request frame.
+//! Converting an incoming HTTP [`DynamicRequest`] into the CGI-style payload
+//! sent to a PHP worker process.
+//!
+//! [`project_request`] packages the HTTP method, URI, query string, headers,
+//! body, client/server socket metadata, and resolved script paths into a
+//! [`PhpRequestPayload`] so PHP sees standard `$_SERVER`, `$_GET`, `$_POST`,
+//! `$_COOKIE`, and `$_FILES` superglobals.
 
 use std::fmt;
 
@@ -7,43 +13,47 @@ use crate::DynamicRequest;
 pub(crate) use ripht_php_protocol::{ConnectionMetadata, PhpRequestFrame, PhpRequestParts};
 use ripht_php_protocol::{PhpDevelopmentServer, PhpRequestRouter};
 
-/// Host-owned, wire-compatible PHP request payload.
+/// Serializable HTTP request payload sent from the host to a PHP worker.
+///
+/// Produced by [`project_request`] inside a [`RuntimeAdapter::project`](crate::RuntimeAdapter::project)
+/// implementation.
 #[derive(Clone, Debug, serde::Serialize)]
 #[serde(transparent)]
 pub struct PhpRequestPayload(PhpRequestFrame);
 
-/// Failure to project a resolved request into the PHP worker payload.
+/// Error returned by [`project_request`] when an HTTP request cannot be
+/// represented as a valid PHP worker request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum RequestProjectionError {
-    /// The payload schema is unsupported.
+    /// Request frame schema version is not supported by this host.
     Version {
-        /// Locally supported schema version.
+        /// Schema version expected by the host.
         expected: u32,
-        /// Schema version carried by the payload.
+        /// Schema version found on the frame.
         actual: u32,
     },
-    /// The HTTP version has no CGI protocol representation.
+    /// HTTP version cannot be formatted as a CGI `SERVER_PROTOCOL` token.
     UnsupportedHttpVersion,
-    /// The HTTP method token is invalid.
+    /// HTTP method token is invalid.
     InvalidMethod,
-    /// The request target is not a consistent origin-form URI.
+    /// Request target is not a valid origin-form URI.
     InvalidRequestUri,
-    /// The CGI HTTP protocol token is invalid.
+    /// CGI HTTP protocol string is invalid.
     InvalidProtocol,
-    /// The absolute-form request target uses an unsupported scheme.
+    /// Absolute-form request URI used a scheme other than `http` or `https`.
     InvalidTargetScheme,
-    /// The resolver-provided script name is not an absolute URI path.
+    /// Resolved `SCRIPT_NAME` is not an absolute URI path starting with `/`.
     InvalidScriptName,
-    /// The resolver-provided path info is not an absolute URI path.
+    /// Resolved `PATH_INFO` is not an absolute URI path starting with `/`.
     InvalidPathInfo,
-    /// A validated script path cannot be represented on the wire.
+    /// Resolved `SCRIPT_FILENAME` contains non-UTF-8 bytes.
     NonUtf8ScriptFilename,
-    /// A validated document root cannot be represented on the wire.
+    /// Resolved `DOCUMENT_ROOT` contains non-UTF-8 bytes.
     NonUtf8DocumentRoot,
-    /// A validated document-root boundary could not be projected.
+    /// Document-root path could not be converted for the worker payload.
     InvalidDocumentRootBoundary,
-    /// The private worker reported a newer request-validation failure.
+    /// Worker protocol reported an unrecognized request-validation error.
     Unclassified,
 }
 
@@ -128,7 +138,13 @@ fn development_server(
     })
 }
 
-/// Projects a resolved host request into the PHP worker payload.
+/// Converts a resolved [`DynamicRequest`] into a [`PhpRequestPayload`] for a
+/// PHP worker process.
+///
+/// # Errors
+///
+/// Returns [`RequestProjectionError`] if any URI component, HTTP version, or
+/// filesystem path cannot be encoded cleanly for PHP.
 pub fn project_request(
     request: DynamicRequest,
 ) -> Result<PhpRequestPayload, RequestProjectionError> {

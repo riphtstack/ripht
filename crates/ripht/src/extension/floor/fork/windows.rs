@@ -1,25 +1,20 @@
-//! The Windows arm of the fork: a `CreateProcessW` spawn whose child inherits its
-//! standard streams and one loopback socket and nothing else, and the child's side
-//! of taking that socket over.
+//! Windows child spawning (`CreateProcessW`) and inherited socket validation
+//! for `ripht_process_run`.
 //!
 //! ```text
-//! parent  Ripht's spawn lock
-//!         -> socket, NUL, stdout, stderr marked inheritable
-//!         -> CreateProcessW  bInheritHandles, HANDLE_LIST = those four
-//!         -> the four marked non-inheritable again
-//!         -> (pid, process HANDLE)
-//! child   SO_TYPE stream + loopback peer, else refused
-//!         -> socket made non-inheritable
-//!         -> preamble read under SO_RCVTIMEO
+//! parent  lock_spawns()
+//!         -> mark socket, NUL stdin, stdout, stderr inheritable
+//!         -> CreateProcessW with PROC_THREAD_ATTRIBUTE_HANDLE_LIST = [those 4]
+//!         -> clear inheritable flag on all 4 handles
+//!         -> return (pid, OwnedHandle)
+//! child   verify SO_TYPE == SOCK_STREAM and loopback peer
+//!         -> mark socket non-inheritable
+//!         -> read preamble under SO_RCVTIMEO
 //! ```
 //!
-//! `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` limits what the child inherits to the
-//! listed handles, so a handle another thread made inheritable never reaches it.
-//! Every listed handle must itself be inheritable while `CreateProcessW` runs, and
-//! a handle inheritable at that moment is visible to any list-less spawn running
-//! at the same time; `ripht_host::process::lock_spawns` serializes every Ripht
-//! spawn that lists handles, and the window closes as soon as `CreateProcessW`
-//! returns.
+//! `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` ensures no stray inheritable handles
+//! leak into the child, while `ripht_host::process::lock_spawns` serializes
+//! handle-inheritance toggles across Ripht spawns.
 
 use std::ffi::{OsStr, OsString, c_void};
 use std::io::{self, Read};

@@ -1,4 +1,10 @@
-//! Content-backed identities for static PHP platform inputs.
+//! Hashing the host C compiler, macOS SDK, and compiler runtime used when
+//! building a static PHP prefix.
+//!
+//! [`StaticPhpCliPlatformTools`] captures a private copy of the C compiler (and
+//! binds the macOS SDK directory on macOS). [`collect_static_php_cli_platform_inputs`]
+//! hashes those tools and locates `libclang_rt.osx.a` so the resulting
+//! [`StaticPhpCliPlatformInputs`] can be recorded in `lib/ripht-link-plan.json`.
 
 use std::ffi::OsString;
 use std::fmt;
@@ -31,7 +37,7 @@ const MAX_SDK_IDENTITY_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 const MAX_SDK_IDENTITY_ENTRIES: usize = 250_000;
 const MAX_COMPILER_RESOURCE_ENTRIES: usize = 4_096;
 
-/// Exact tools used to derive static PHP platform inputs.
+/// Host C compiler (and macOS SDK on macOS) captured for staging a static PHP prefix.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StaticPhpCliPlatformTools {
     kind: PlatformToolKind,
@@ -49,10 +55,11 @@ enum PlatformToolKind {
 }
 
 impl StaticPhpCliPlatformTools {
-    /// Captures the compiler and exact SDK for a macOS static PHP runtime.
+    /// Captures the C compiler and binds the macOS SDK directory for staging a
+    /// macOS static PHP prefix.
     ///
-    /// Returns an error when the compiler cannot be captured into private storage or the SDK is
-    /// not a stable directory.
+    /// Returns an error if `compiler` cannot be copied into private storage or
+    /// `sdk` is not a real directory.
     pub fn macos(
         compiler: impl AsRef<Path>,
         sdk: impl AsRef<Path>,
@@ -73,9 +80,9 @@ impl StaticPhpCliPlatformTools {
         })
     }
 
-    /// Creates the exact tool set for a Linux musl static PHP runtime.
+    /// Captures the C compiler for staging a Linux static PHP prefix.
     ///
-    /// Returns an error when the compiler cannot be captured into private storage.
+    /// Returns an error if `compiler` cannot be copied into private storage.
     pub fn linux(compiler: impl AsRef<Path>) -> Result<Self, StaticPhpCliPlatformError> {
         Ok(Self {
             kind: PlatformToolKind::Linux {
@@ -85,7 +92,8 @@ impl StaticPhpCliPlatformTools {
     }
 }
 
-/// Deadline, cleanup, and output limits for platform-tool inspection.
+/// Timeout, shutdown grace, and captured-output byte limit for running host
+/// build tools (`clang`, `xcrun`) while collecting platform digests.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StaticPhpCliPlatformExecution {
     timeout: Duration,
@@ -94,7 +102,7 @@ pub struct StaticPhpCliPlatformExecution {
 }
 
 impl StaticPhpCliPlatformExecution {
-    /// Creates bounded platform-tool execution policy.
+    /// Creates a bounded execution policy for running platform inspection commands.
     pub fn new(
         timeout: Duration,
         shutdown_grace: Duration,
@@ -120,39 +128,39 @@ impl StaticPhpCliPlatformExecution {
         })
     }
 
-    /// Returns the deadline for each platform-tool invocation.
+    /// Returns the maximum wall-clock duration allowed per tool command.
     pub fn timeout(&self) -> Duration {
         self.timeout
     }
 
-    /// Returns the TERM-to-KILL grace period for a platform-tool process tree.
+    /// Returns how long to wait after `SIGTERM` before sending `SIGKILL`.
     pub fn shutdown_grace(&self) -> Duration {
         self.shutdown_grace
     }
 
-    /// Returns the maximum retained output for one platform-tool invocation.
+    /// Returns the maximum stdout and stderr bytes retained per tool command.
     pub fn output_limit_bytes(&self) -> usize {
         self.output_limit_bytes
     }
 }
 
-/// Stable failure category for one platform-tool invocation.
+/// How a host build-tool command (`clang` or `xcrun`) failed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum StaticPhpCliPlatformCommandFailure {
-    /// The command exceeded its deadline.
+    /// The command exceeded its timeout.
     TimedOut,
-    /// The command exited with this nonzero code.
+    /// The command exited with a nonzero status code.
     Exited(i32),
     /// The command was terminated by a signal.
     Signaled(Option<i32>),
-    /// The executable disappeared before launch.
+    /// The tool binary was missing at launch time.
     NotFound,
-    /// The command failed for another reason.
+    /// The command failed for another process-runner reason.
     Failed,
 }
 
-/// Failure while deriving content-backed static PHP platform inputs.
+/// Errors returned while hashing the host compiler, macOS SDK, or `compiler-rt`.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum StaticPhpCliPlatformError {
@@ -263,7 +271,8 @@ pub enum StaticPhpCliPlatformError {
     },
 }
 
-/// Derives exact compiler, SDK, and compiler-rt inputs for one supported target.
+/// Collects the SHA-256 digests of the host C compiler (and, on macOS, the
+/// SDK directory and `libclang_rt.osx.a`) for `target`.
 pub async fn collect_static_php_cli_platform_inputs(
     target: &RuntimeTargetTriple,
     tools: &StaticPhpCliPlatformTools,
@@ -288,15 +297,17 @@ pub async fn collect_static_php_cli_platform_inputs(
     }
 }
 
-/// Resolves one tool from the active macOS developer directory through `xcrun`.
+/// Looks up a developer tool (such as `"clang"` or `"git"`) in the active
+/// macOS Xcode / Command Line Tools directory using `/usr/bin/xcrun -f`.
 ///
-/// The returned path is only a lookup result. Consumers must still capture or otherwise bind the
-/// executable before using it as a reproducible build input.
+/// The returned path is a lookup result only; capture it with
+/// [`CapturedBuildTool::capture`] or [`StaticPhpCliPlatformTools::macos`]
+/// before relying on it as a build input.
 ///
 /// # Errors
 ///
-/// Returns an error when `xcrun` fails, exceeds the execution policy, produces excessive output,
-/// or does not return an absolute path to a regular file.
+/// Returns an error if `xcrun` fails, times out, exceeds the output limit, or
+/// does not print an absolute path to a regular file.
 #[cfg(target_os = "macos")]
 pub async fn resolve_macos_developer_tool(
     tool: &'static str,
@@ -974,10 +985,12 @@ fn validate_sdk_symlink(
     Ok(())
 }
 
-/// Private, content-identified copy of one executable used during a build.
+/// A private, read-only copy of a host build executable (`clang`, etc.) with
+/// its SHA-256 digest recorded.
 ///
-/// The captured path remains valid while this value or one of its clones is alive. Call
-/// [`CapturedBuildTool::validate`] immediately before and after each execution.
+/// The temporary copy stays on disk while this handle or any clone is alive.
+/// Call [`Self::validate`] before and after invoking the executable to verify
+/// it was not tampered with.
 #[derive(Clone)]
 pub struct CapturedBuildTool {
     inner: Arc<StagedExecutableInner>,

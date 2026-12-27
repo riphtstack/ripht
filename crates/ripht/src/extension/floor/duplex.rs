@@ -1,39 +1,20 @@
-//! The duplex runtime: what `ripht_duplex_open(endpoint)` does.
+//! Runtime table and thread tracker for `ripht_duplex_open`.
 //!
-//! It mints a connected pair ([`Reactor::duplex_pair`]), registers the PHP end as an
-//! opaque reactor handle, and hands the OTHER end, a
-//! [`DuplexSocket`](super::DuplexSocket), to the NAMED endpoint's handler on its own
-//! OS thread. The pair is an AF_UNIX socketpair on Unix and a loopback TCP connection
-//! on Windows.
+//! When PHP opens a registered endpoint name, [`DuplexEndpoints::open`] creates
+//! a connected socket pair (`AF_UNIX` on Unix, peer-verified loopback TCP on
+//! Windows), registers the PHP end in [`Reactor`], and spawns the endpoint's
+//! Rust handler on a tracked OS thread with the other end ([`DuplexSocket`]).
 //!
-//! Endpoints carry OPAQUE `[u32-BE len][body]` frame bytes: ripht never interprets a
-//! frame's schema and never names a real endpoint. The handler runs OFF the PHP
-//! thread and never enters the PHP engine, so the occupancy model is untouched —
-//! exactly like the offload worker.
+//! Handlers run inside `catch_unwind` (under `panic = "unwind"`) so a panicking
+//! handler closes its socket (delivering EOF to PHP) without crashing the
+//! worker. Every handler thread's `JoinHandle` is tracked so shutdown can wait
+//! up to a bounded deadline ([`DuplexEndpoints::join_handlers_until`]).
 //!
-//! The endpoint table is the one the extensions registered through
-//! [`DuplexRegistry`](crate::extension::duplex::DuplexRegistry) while their set was
-//! built. The engine entry fills the floor's [`DuplexEndpoints`] with it once, before
-//! any PHP runs ([`DuplexEndpoints::fill`]); until then every open is refused
-//! `unknown_endpoint`.
-//!
-//! Each opened handler runs inside `catch_unwind`, so a panicking handler ends only
-//! its own thread: its socket end drops and the PHP side reads EOF. That containment
-//! holds under `panic = "unwind"`; a binary built with `panic = "abort"` loses it.
-//!
-//! Every handler thread's `JoinHandle` is kept, so shutdown can wait a bounded grace
-//! for handlers to finish ([`DuplexEndpoints::join_handlers`]) instead of abandoning
-//! them mid-frame.
-//!
-//! A handler that waits for the PHP side to finish must not rely on one blocking
-//! `recv` to report it: on macOS a thread blocked in `recv` on an AF_UNIX stream
-//! socket can miss the wakeup for a half-close that lands just after the peer's last
-//! bytes, although the end of stream is already readable (measured). Bound the read
-//! with a receive timeout and re-read on `WouldBlock`/`TimedOut`, keeping a partly
-//! read frame. On Windows a blocked `recv` sees the half-close, and a socket timeout
-//! is never set: a send it interrupts has already delivered its buffer. A handler
-//! there that needs a tick goes non-blocking and waits in `WSAPoll`, or uses
-//! `into_tokio`.
+//! On macOS, a blocking `recv` on an `AF_UNIX` stream socket can miss a peer
+//! half-close wakeup arriving right after the last bytes; handlers waiting for
+//! EOF should use a receive timeout or non-blocking polling (such as
+//! `DuplexSocket::into_tokio`). On Windows, avoid socket read/write timeouts
+//! and use non-blocking I/O or `into_tokio` when ticks are needed.
 
 use std::collections::BTreeMap;
 use std::io;

@@ -1,4 +1,5 @@
-//! Directory scanning through capability handles.
+//! Directory traversal using `cap-std` directory handles without following
+//! symlinks or reparse points.
 
 use std::ffi::{OsStr, OsString};
 use std::fs;

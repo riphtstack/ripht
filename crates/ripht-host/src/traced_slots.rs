@@ -1,11 +1,19 @@
-//! Which worker slots record traces, which requests are sampled, and which
-//! idle slot a request runs on.
+//! Request sampling and worker-slot routing for partial-pool PHP tracing.
 //!
-//! A slot traces when its worker command starts PHP with the function
-//! observer. When some slots trace and some don't, a sampled request prefers a
-//! traced slot and an unsampled one an untraced slot; either takes the other
-//! kind rather than wait. A sampled request that runs on an untraced slot is
-//! demoted: it records no trace, and the host snapshot counts it.
+//! Starting PHP with the function observer adds a tiny per-call overhead
+//! (~2 ns/call) to every PHP call in that worker, even when no patterns match.
+//! To keep most workers at zero overhead in production, enable
+//! [`WorkerCommand::function_tracing`] on only a subset of worker slots and
+//! choose which requests to sample with [`TraceSample`].
+//!
+//! When a pool has both traced and untraced workers:
+//!
+//! - Sampled requests prefer an idle traced worker.
+//! - Unsampled requests prefer an idle untraced worker.
+//! - Neither waits for its preferred kind when another worker is idle.
+//! - If a sampled request lands on an untraced worker because every traced
+//!   worker is busy, it runs untraced and increments
+//!   [`HostSnapshot::trace_demoted`](crate::HostSnapshot::trace_demoted).
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
@@ -15,10 +23,41 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::WorkerCommand;
 
-/// Which requests a traced worker records.
+/// Rule choosing which HTTP requests record a PHP function trace.
 ///
-/// The default samples every request. Sampling decides only whether a request
-/// records its trace; it never makes a request wait for a traced worker.
+/// Passed to [`ServerBuilder::trace_sample`](crate::ServerBuilder::trace_sample).
+/// Defaults to [`TraceSample::every`]. Sampling only decides whether a request
+/// records its trace and which idle worker it prefers; it never delays a
+/// request waiting for a traced worker.
+///
+/// # Examples
+///
+/// Sample 1 in 10 requests:
+///
+/// ```
+/// use std::num::NonZeroU32;
+/// use ripht_host::TraceSample;
+///
+/// let sample = TraceSample::one_in(NonZeroU32::new(10).expect("nonzero"));
+/// # let _ = sample;
+/// ```
+///
+/// Or follow an upstream W3C `traceparent` header's sampled flag:
+///
+/// ```
+/// use ripht_host::TraceSample;
+///
+/// fn upstream_sampled(request: &axum::http::request::Parts) -> bool {
+///     request
+///         .headers
+///         .get("traceparent")
+///         .and_then(|value| value.to_str().ok())
+///         .is_some_and(|value| value.ends_with("-01"))
+/// }
+///
+/// let sample = TraceSample::from_request(upstream_sampled);
+/// # let _ = sample;
+/// ```
 #[derive(Clone, Default)]
 pub struct TraceSample(Sampling);
 
@@ -34,14 +73,15 @@ enum Sampling {
 }
 
 impl TraceSample {
-    /// Samples every request.
+    /// Records a trace on every request handled by a traced worker (the default).
     #[must_use]
     pub fn every() -> Self {
         Self(Sampling::Every)
     }
 
-    /// Samples the first request and then every `n`th one after it. Clones
-    /// share one count, so a server and its copies sample together.
+    /// Records the first request and every `n`th request afterward.
+    ///
+    /// Clones share one atomic counter so the ratio holds across the whole server.
     #[must_use]
     pub fn one_in(n: NonZeroU32) -> Self {
         Self(Sampling::OneIn {
@@ -50,8 +90,9 @@ impl TraceSample {
         })
     }
 
-    /// Samples the requests `decide` returns true for, such as those whose
-    /// `traceparent` header has its sampled flag set.
+    /// Calls `decide` on each incoming request's headers/URI and traces when it
+    /// returns `true` (for example checking a W3C `traceparent` header or debug
+    /// query/cookie flag).
     #[must_use]
     pub fn from_request(decide: fn(&http::request::Parts) -> bool) -> Self {
         Self(Sampling::Request(decide))

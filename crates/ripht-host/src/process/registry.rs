@@ -1,3 +1,6 @@
+//! Unix child-process launcher, bounded stdout/stderr transcript capture, and
+//! verified process-group teardown for [`OwnedProcessRegistry`].
+
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::OsString;
 use std::fmt;
@@ -30,7 +33,12 @@ const MAX_TRANSCRIPT_BYTES: usize = 4 * 1024 * 1024;
 const CAPTURE_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
 const CAPTURE_CANCEL_TIMEOUT: Duration = Duration::from_millis(250);
 
-/// A typed child-process launch description.
+/// Builder describing how [`OwnedProcessRegistry::launch`] should start a child
+/// process (executable, arguments, working directory, extra environment
+/// variables, and whether to capture stdout/stderr).
+///
+/// [`fmt::Debug`] prints only environment variable *names* and omits their
+/// values so secrets passed to children do not leak into logs.
 #[derive(Clone)]
 pub struct ProcessLaunchSpec {
     program: OsString,
@@ -41,7 +49,8 @@ pub struct ProcessLaunchSpec {
 }
 
 impl ProcessLaunchSpec {
-    /// Creates a launch description for one executable.
+    /// Starts a launch specification for `program` with no arguments, inherited
+    /// working directory/environment, and output capture disabled.
     pub fn new(program: impl Into<OsString>) -> Self {
         Self {
             program: program.into(),
@@ -52,7 +61,7 @@ impl ProcessLaunchSpec {
         }
     }
 
-    /// Replaces the command arguments.
+    /// Replaces the argument list passed to `program`.
     #[must_use]
     pub fn arguments<I, S>(mut self, arguments: I) -> Self
     where
@@ -63,21 +72,21 @@ impl ProcessLaunchSpec {
         self
     }
 
-    /// Sets the child's working directory.
+    /// Sets the working directory in which the child process starts.
     #[must_use]
     pub fn current_dir(mut self, directory: impl Into<PathBuf>) -> Self {
         self.directory = Some(directory.into());
         self
     }
 
-    /// Sets one child-only environment value.
+    /// Sets or overrides one environment variable for the child process only.
     #[must_use]
     pub fn environment(mut self, name: impl Into<OsString>, value: impl Into<OsString>) -> Self {
         insert_environment(&mut self.environment, name.into(), value.into());
         self
     }
 
-    /// Overlays child-only environment values, replacing matching names.
+    /// Adds or overrides multiple child-only environment variables.
     #[must_use]
     pub fn environments<I, K, V>(mut self, values: I) -> Self
     where
@@ -92,7 +101,8 @@ impl ProcessLaunchSpec {
         self
     }
 
-    /// Chooses whether Ripht captures stdout and stderr.
+    /// Enables or disables bounded stdout and stderr transcript capture
+    /// (default: `false`, inheriting the parent's stdio).
     #[must_use]
     pub fn capture_output(mut self, capture: bool) -> Self {
         self.capture_output = capture;
@@ -124,7 +134,8 @@ impl fmt::Debug for ProcessLaunchSpec {
     }
 }
 
-/// The exact identity returned by a successful owned launch.
+/// Summary returned by [`OwnedProcessRegistry::launch`] for a newly started
+/// child process.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ProcessLaunch {
     identity: ProcessIdentity,
@@ -132,42 +143,48 @@ pub struct ProcessLaunch {
 }
 
 impl ProcessLaunch {
-    /// Returns the exact child identity.
+    /// Returns the launched child's reuse-safe [`ProcessIdentity`].
     pub fn identity(self) -> ProcessIdentity {
         self.identity
     }
 
-    /// Reports whether stdout and stderr are captured.
+    /// Returns `true` if stdout and stderr capture was enabled for this child.
     pub fn captured(self) -> bool {
         self.captured
     }
 }
 
-/// Which child stream produced one output record.
+/// Identifies whether a [`ProcessOutputLine`] came from stdout or stderr.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ProcessOutputStream {
-    /// Standard output.
+    /// Child's standard output (`fd 1`).
     Stdout,
-    /// Standard error.
+    /// Child's standard error (`fd 2`).
     Stderr,
 }
 
-/// How one captured output record ended.
+/// Line ending (or chunk boundary) observed at the end of a
+/// [`ProcessOutputLine`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ProcessOutputTerminator {
-    /// The stream ended without a terminator.
+    /// Stream reached EOF without a trailing newline or carriage return.
     None,
-    /// Line feed (`\n`).
+    /// Ended with a Unix line feed (`\n`).
     Lf,
-    /// Carriage return (`\r`).
+    /// Ended with a bare carriage return (`\r`, such as progress-bar output).
     Cr,
-    /// Carriage return followed by line feed (`\r\n`).
+    /// Ended with CRLF (`\r\n`).
     CrLf,
-    /// The content reached the bounded record size and continues separately.
+    /// Hit the 64 KiB per-record limit before seeing a line ending; remaining
+    /// bytes continue in subsequent records.
     Chunk,
 }
 
-/// One byte-preserving output record from an owned child.
+/// One captured output line (or 64 KiB chunk) from a child process launched
+/// with [`ProcessLaunchSpec::capture_output`].
+///
+/// Raw bytes are preserved verbatim without forcing UTF-8 conversion, and the
+/// original line terminator is stored separately in [`Self::terminator`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProcessOutputLine {
     sequence: u64,
@@ -178,33 +195,39 @@ pub struct ProcessOutputLine {
 }
 
 impl ProcessOutputLine {
-    /// Returns the per-child capture sequence.
+    /// Returns the 1-based monotonic capture sequence number for this child.
     pub fn sequence(&self) -> u64 {
         self.sequence
     }
 
-    /// Returns the source stream.
+    /// Returns whether this record came from stdout or stderr.
     pub fn stream(&self) -> ProcessOutputStream {
         self.stream
     }
 
-    /// Returns elapsed time since capture began.
+    /// Returns how long after capture started this record was recorded.
     pub fn elapsed(&self) -> Duration {
         self.elapsed
     }
 
-    /// Returns the exact captured bytes without a line terminator.
+    /// Returns the captured bytes excluding the trailing line terminator.
     pub fn bytes(&self) -> &[u8] {
         &self.bytes
     }
 
-    /// Returns the exact terminator observed after the content bytes.
+    /// Returns the line ending or chunk boundary observed after
+    /// [`Self::bytes`].
     pub fn terminator(&self) -> ProcessOutputTerminator {
         self.terminator
     }
 }
 
-/// A bounded output drain from one owned child.
+/// Bounded slice of captured stdout/stderr records drained by
+/// [`OwnedProcessRegistry::read_output`].
+///
+/// The internal transcript keeps up to 10,000 lines and 4 MiB per child;
+/// [`Self::dropped`] reports how many lines were discarded if output outpaced
+/// draining.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProcessOutputBatch {
     known: bool,
@@ -214,71 +237,79 @@ pub struct ProcessOutputBatch {
     more: bool,
 }
 
-/// Changed-only notification that captured child output advanced.
+/// Notification sent over [`OwnedProcessRegistry::subscribe_output`] whenever
+/// new stdout or stderr lines are recorded for a child process.
 ///
-/// The revision is observational. It grants no process authority and callers
-/// still drain bounded records through [`OwnedProcessRegistry::read_output`].
+/// Use this as a wake signal and then call [`OwnedProcessRegistry::read_output`]
+/// to drain the actual [`ProcessOutputLine`] records.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ProcessOutputActivity {
     revision: u64,
 }
 
 impl ProcessOutputActivity {
-    /// Returns the monotonic per-child output revision.
+    /// Returns the monotonic counter incremented each time a line is recorded
+    /// (or dropped when the buffer is full).
     pub fn revision(self) -> u64 {
         self.revision
     }
 }
 
 impl ProcessOutputBatch {
-    /// Reports whether Ripht owns this exact process identity.
+    /// Returns `true` if `identity` is currently tracked by this registry.
     pub fn known(&self) -> bool {
         self.known
     }
 
-    /// Reports whether the child was launched with capture enabled.
+    /// Returns `true` if this child was launched with output capture enabled.
     pub fn captured(&self) -> bool {
         self.captured
     }
 
-    /// Returns records removed from the transcript by this drain.
+    /// Returns the captured lines drained by this call.
     pub fn lines(&self) -> &[ProcessOutputLine] {
         &self.lines
     }
 
-    /// Returns the number of records refused after a transcript bound was met.
+    /// Returns the cumulative count of lines dropped because the 10,000-line
+    /// or 4 MiB transcript limit was full.
     pub fn dropped(&self) -> u64 {
         self.dropped
     }
 
-    /// Reports whether another drain can return retained records.
+    /// Returns `true` if more captured lines remain buffered and ready for
+    /// another [`OwnedProcessRegistry::read_output`] call.
     pub fn more(&self) -> bool {
         self.more
     }
 }
 
-/// One nonblocking wait result for an owned child.
+/// Status returned by [`OwnedProcessRegistry::poll`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ProcessWait {
-    /// The exact process identity is not in this registry.
+    /// The supplied [`ProcessIdentity`] is not owned by this registry (or was
+    /// already reaped and fully drained).
     Unknown,
-    /// The child has not exited.
+    /// The child process is still running.
     Running,
-    /// The child was reaped with its real status.
+    /// The child exited, its process group was verified stopped, and it was
+    /// reaped.
     Exited {
-        /// Normal process exit code, when one exists.
+        /// Exit code returned by the child, if it exited normally.
         code: Option<i32>,
-        /// Unix termination signal, when one exists.
+        /// Signal number that terminated the child, if killed by a signal.
         signal: Option<i32>,
     },
 }
 
-/// Result of signaling an exact owned process.
+/// Outcome of [`OwnedProcessRegistry::signal`] or
+/// [`OwnedProcessRegistry::signal_root`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ProcessSignalOutcome {
-    /// The captured identity no longer exists.
+    /// The process had already exited (or its PID was reused) before the
+    /// signal could be sent.
     Gone,
-    /// The signal was accepted by the operating system.
+    /// The OS accepted the signal delivery.
     Signaled,
 }
 
@@ -325,42 +356,45 @@ impl Future for RetainedCleanup {
     }
 }
 
-/// Why an owned-process operation failed.
+/// Error returned by [`OwnedProcessRegistry`] operations.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum ProcessRegistryError {
-    /// Exact process identity could not be read.
+    /// Reading or revalidating a [`ProcessIdentity`] failed.
     Identity(ProcessIdentityError),
-    /// The requested identity is not the current host or one of its children.
+    /// The supplied [`ProcessIdentity`] is neither the current process nor a
+    /// child launched by this registry.
     NotOwned(ProcessIdentity),
-    /// The operating system refused a launch.
+    /// Spawning the executable failed.
     Spawn {
-        /// Executable that could not be started.
+        /// Executable path or name passed to [`ProcessLaunchSpec::new`].
         program: OsString,
-        /// Operating-system failure.
+        /// Underlying OS spawn error.
         source: io::Error,
     },
-    /// Child output capture could not be established.
+    /// Setting up nonblocking stdout/stderr pipes or spawning output reader
+    /// threads failed.
     Capture(io::Error),
-    /// A child status could not be collected.
+    /// Checking or reaping a child's exit status failed.
     Wait {
-        /// Child PID.
+        /// PID of the child whose status could not be read.
         pid: u32,
-        /// Operating-system failure.
+        /// Underlying OS wait error.
         source: io::Error,
     },
-    /// An exact-PID signal failed after identity validation.
+    /// Signaling a specific PID failed after verifying its identity.
     ExactSignal(ProcessSignalError),
-    /// An owned process-group signal failed.
+    /// Signaling an owned child's Unix process group failed.
     GroupSignal {
-        /// Exact session leader identity.
+        /// Exact identity of the process-group leader.
         identity: ProcessIdentity,
-        /// Operating-system failure.
+        /// Underlying OS `kill(2)` error.
         source: io::Error,
     },
-    /// Owned producers could not be verified terminal before the cleanup deadline.
+    /// Verifying that all processes in an owned child's process group exited
+    /// failed or timed out.
     Cleanup(io::Error),
-    /// Shared registry state was poisoned by a panic.
+    /// An internal registry mutex was poisoned by a panic on another thread.
     Poisoned(&'static str),
 }
 
@@ -414,7 +448,49 @@ impl From<ProcessIdentityError> for ProcessRegistryError {
     }
 }
 
-/// Host-owned children plus their exact identity, output, status, and sampler.
+/// Launches and tracks child processes owned by the host, with bounded output
+/// capture, reuse-safe signaling, resource sampling, and verified process-group
+/// cleanup.
+///
+/// Every child launched through `OwnedProcessRegistry`:
+///
+/// - starts in its own Unix session (`setsid`) with default signal handlers
+///   restored and unrelated parent file descriptors closed on `exec`;
+/// - is tracked by its exact [`ProcessIdentity`] rather than a bare PID;
+/// - optionally streams stdout and stderr into a bounded in-memory transcript
+///   (up to 10,000 lines / 4 MiB) readable via [`Self::read_output`];
+/// - cleans up its entire process group when reaped or when the registry is
+///   dropped (handing off any stubborn children to a background retirement
+///   thread so `Drop` never blocks indefinitely).
+///
+/// # Example
+///
+/// ```rust,no_run
+/// use ripht_host::process::{OwnedProcessRegistry, ProcessLaunchSpec, ProcessWait};
+///
+/// # fn example() -> Result<(), ripht_host::process::ProcessRegistryError> {
+/// let registry = OwnedProcessRegistry::default();
+/// let launched = registry.launch(
+///     ProcessLaunchSpec::new("/bin/echo")
+///         .arguments(["ready"])
+///         .capture_output(true),
+/// )?;
+///
+/// loop {
+///     if let ProcessWait::Exited { code, .. } = registry.poll(launched.identity())? {
+///         println!("exited with {code:?}");
+///         break;
+///     }
+///     std::thread::sleep(std::time::Duration::from_millis(10));
+/// }
+///
+/// let batch = registry.read_output(launched.identity(), 100)?;
+/// for line in batch.lines() {
+///     println!("{:?}: {}", line.stream(), String::from_utf8_lossy(line.bytes()));
+/// }
+/// # Ok(())
+/// # }
+/// ```
 pub struct OwnedProcessRegistry {
     children: Mutex<HashMap<ProcessIdentity, Launched>>,
     sampler: Mutex<ProcessSampler>,
@@ -434,15 +510,19 @@ impl Default for OwnedProcessRegistry {
 }
 
 impl OwnedProcessRegistry {
-    /// Launches and takes ownership of one child process.
+    /// Spawns a child process from `specification`, starts it in its own Unix
+    /// session (`setsid`), resets inherited signal masks/handlers, closes
+    /// unrelated file descriptors on `exec`, and optionally starts stdout/stderr
+    /// capture.
     ///
-    /// On Unix the child becomes a session leader with inherited terminal
-    /// signals unblocked and reset before `exec`.
+    /// If reading the child's identity or starting output capture fails after
+    /// `spawn()`, the partially started child and its process group are cleaned
+    /// up before returning an error.
     ///
     /// # Errors
     ///
-    /// Returns a typed spawn, capture, identity, or registry error. A partial
-    /// launch receives bounded cleanup; unverifiable retirement is an error.
+    /// Returns [`ProcessRegistryError`] if spawning, identity inspection,
+    /// output capture, or cleanup fails.
     pub fn launch(
         &self,
         specification: ProcessLaunchSpec,
@@ -619,11 +699,14 @@ impl OwnedProcessRegistry {
         cleanup
     }
 
-    /// Resolves a PID only when it is the current host or a registered child.
+    /// Looks up the live [`ProcessIdentity`] for `pid`, returning `Ok(Some(_))`
+    /// only if `pid` is either the current host process or a live child
+    /// launched by this registry.
     ///
     /// # Errors
     ///
-    /// Returns identity or registry failures without granting PID-only authority.
+    /// Returns [`ProcessRegistryError`] if revalidating the identity fails or
+    /// the registry lock is poisoned.
     pub fn identity(&self, pid: u32) -> Result<Option<ProcessIdentity>, ProcessRegistryError> {
         if pid == std::process::id() {
             return Ok(Some(ProcessIdentity::current()?));
@@ -646,11 +729,14 @@ impl OwnedProcessRegistry {
         Ok(None)
     }
 
-    /// Samples an exact current-host or child identity and its descendants.
+    /// Measures memory, CPU, and process count for `identity` and all of its
+    /// descendants, verifying that `identity` belongs to this host or one of
+    /// its registered children.
     ///
     /// # Errors
     ///
-    /// Refuses identities outside this registry's authority.
+    /// Returns [`ProcessRegistryError::NotOwned`] if `identity` is not owned by
+    /// this registry, or an identity/lock error.
     pub fn sample(
         &self,
         identity: ProcessIdentity,
@@ -663,15 +749,17 @@ impl OwnedProcessRegistry {
             .map_err(Into::into)
     }
 
-    /// Signals an exact current-host or child identity.
+    /// Delivers `signal` to `identity` after verifying ownership and start
+    /// token.
     ///
-    /// Registered children receive the signal as a process group; the current
-    /// host receives it as one exact PID.
+    /// For registered children, the signal is sent to the child's entire Unix
+    /// process group (`kill(-pid, sig)`) so grandchildren receive it too. For
+    /// the current host process itself, only that single PID is signaled.
     ///
     /// # Errors
     ///
-    /// Refuses identities outside this registry's authority and reports signal
-    /// failures without widening the target.
+    /// Returns [`ProcessRegistryError::NotOwned`] if `identity` is not owned by
+    /// this registry, or a signal/identity error.
     pub fn signal(
         &self,
         identity: ProcessIdentity,
@@ -690,15 +778,17 @@ impl OwnedProcessRegistry {
         Ok(ProcessSignalOutcome::Signaled)
     }
 
-    /// Signals only the exact owned process root, never its process group.
+    /// Delivers `signal` to the root process of `identity` only (never to its
+    /// process group).
     ///
-    /// This is the narrow doorbell path for service-root reactors. Teardown
-    /// remains a tree operation through [`Self::signal`].
+    /// Use this when sending a wake/drain doorbell such as
+    /// [`ProcessSignal::Urgent`] to a service supervisor without hitting its
+    /// worker children. Use [`Self::signal`] for process-tree teardown.
     ///
     /// # Errors
     ///
-    /// Refuses identities outside this registry's authority and reports exact
-    /// identity or signal failures.
+    /// Returns [`ProcessRegistryError::NotOwned`] if `identity` is not owned by
+    /// this registry, or a signal/identity error.
     pub fn signal_root(
         &self,
         identity: ProcessIdentity,
@@ -714,11 +804,15 @@ impl OwnedProcessRegistry {
         Ok(ProcessSignalOutcome::Signaled)
     }
 
-    /// Drains at most `max` retained output records.
+    /// Drains up to `max` buffered stdout/stderr lines captured for `identity`.
+    ///
+    /// Once a child has exited and its last buffered line has been drained, its
+    /// entry is removed from the registry.
     ///
     /// # Errors
     ///
-    /// Returns a registry error when shared capture state is unavailable.
+    /// Returns [`ProcessRegistryError::Poisoned`] if the registry or transcript
+    /// lock was poisoned.
     pub fn read_output(
         &self,
         identity: ProcessIdentity,
@@ -760,15 +854,17 @@ impl OwnedProcessRegistry {
         })
     }
 
-    /// Subscribes to changed-only output activity for one captured child.
+    /// Returns a [`watch::Receiver`] notified whenever new stdout/stderr lines
+    /// are recorded for `identity`, or `Ok(None)` if `identity` is unknown or
+    /// was launched without output capture.
     ///
-    /// Returns `None` when the identity is unknown or output capture is disabled.
-    /// The receiver begins at the latest revision, so output written before
-    /// subscription remains visible through the normal bounded drain.
+    /// The watch starts at the latest revision; call [`Self::read_output`]
+    /// after subscribing to drain any lines captured beforehand.
     ///
     /// # Errors
     ///
-    /// Returns a registry error when shared child state is unavailable.
+    /// Returns [`ProcessRegistryError::Poisoned`] if the registry lock was
+    /// poisoned.
     pub fn subscribe_output(
         &self,
         identity: ProcessIdentity,
@@ -784,14 +880,19 @@ impl OwnedProcessRegistry {
             .map(Capture::subscribe))
     }
 
-    /// Polls one child and verifies owned producers have exited before reaping.
+    /// Checks whether `identity` has exited; once it exits, verifies its
+    /// entire Unix process group has stopped, stops output readers, and reaps
+    /// the child.
     ///
-    /// Terminal group cleanup may block for its bounded exit-observation budget.
+    /// Returns [`ProcessWait::Running`] immediately while the child is alive.
+    /// When the child has exited, process-group verification may block briefly
+    /// (up to the 2-second cleanup timeout) before returning
+    /// [`ProcessWait::Exited`].
     ///
     /// # Errors
     ///
-    /// Returns the operating-system wait or group-cleanup failure with the
-    /// owned child identity.
+    /// Returns [`ProcessRegistryError::Wait`] or [`ProcessRegistryError::Cleanup`]
+    /// if checking status or retiring the child's process group fails.
     pub fn poll(&self, identity: ProcessIdentity) -> Result<ProcessWait, ProcessRegistryError> {
         let mut children = self
             .children

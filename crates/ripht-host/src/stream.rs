@@ -1,9 +1,32 @@
-//! Held server-sent event streams.
+//! Long-lived Server-Sent Events (SSE) streams held by the server after PHP exits.
 //!
-//! PHP grants a hold by answering `200` with `Content-Type: text/event-stream`
-//! and one `Ripht-Stream: <channel>` header. The host sends PHP's body, keeps
-//! the connection after the script ends, and writes every message published on
-//! the channel through [`StreamHub`].
+//! An ordinary SSE response (`Content-Type: text/event-stream`) ties up one PHP
+//! worker process for as long as the client stays connected and is subject to
+//! the request timeout. A **held stream** avoids both: PHP authenticates the
+//! client, emits `Content-Type: text/event-stream` and `Ripht-Stream: <channel>`,
+//! echoes any initial events, and returns immediately. The host frees the PHP
+//! worker, keeps the HTTP connection open, and pushes every message published
+//! on `<channel>` from Rust ([`StreamHub::publish`]) or PHP
+//! (`Ripht\Stream\Native\publish`).
+//!
+//! Enable held streams with
+//! [`HostRouterConfig::held_streams`](crate::HostRouterConfig::held_streams)
+//! and [`HeldStreams`]. Without it, `Ripht-Stream` headers are stripped and
+//! nothing is held.
+//!
+//! # Key behaviors
+//!
+//! - **No replay or history**: messages published when nobody holds a channel
+//!   are dropped and `publish` returns `0`. Clients reconnecting with
+//!   `Last-Event-ID` do not receive past events automatically.
+//! - **15-second keepalive**: idle held streams receive an SSE comment (`:\n\n`)
+//!   every 15 seconds so reverse proxies do not time out the connection.
+//! - **Slow clients**: a stream that falls more than `queue` messages behind is
+//!   closed so it cannot slow down other subscribers. To also reclaim sockets
+//!   from clients that stop reading TCP altogether, set
+//!   [`ServerBuilder::write_timeout`](crate::ServerBuilder::write_timeout).
+//! - **Graceful shutdown**: every held stream closes automatically when the
+//!   host starts draining.
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
@@ -38,20 +61,34 @@ pub const PUBLISH_CALL: &str = "ripht-stream-publish";
 /// Marks an absent `event` or `id` in a publish payload.
 const ABSENT: u32 = u32::MAX;
 
-/// Limits for held streams, set with
+/// Capacity and memory limits for held Server-Sent Events streams, passed to
 /// [`HostRouterConfig::held_streams`](crate::HostRouterConfig::held_streams).
 ///
-/// | Limit | Default | |
+/// | Setting | Default | When exceeded |
 /// |---|---|---|
-/// | `max_streams` | 10 000 | streams held at once; a grant past it is answered `503` with `Retry-After` |
-/// | `queue` | 64 | messages one stream may fall behind before it is ended, 1 to 65 536 |
-/// | `max_message_bytes` | 64 KiB | a message's data |
-/// | `max_buffered_bytes` | 256 MiB | formatted messages the whole hub holds at once |
+/// | `max_streams` | `10,000` | New grant is answered `503` with `Retry-After: 5` and counted in [`HostSnapshot::held_stream_refused`](crate::HostSnapshot::held_stream_refused) |
+/// | `queue` | `64` messages (`1..=65,536`, rounded up to a power of two per channel) | Slow stream is closed so the browser reconnects |
+/// | `max_message_bytes` | `64 KiB` (data only, excluding `event`/`id`) | Publish fails with [`StreamError::InvalidMessage`] |
+/// | `max_buffered_bytes` | `256 MiB` total queued message bytes across the server | Publish fails with [`StreamError::Full`] and writes nothing |
 ///
-/// An idle held stream writes an SSE comment line every 15 seconds, so proxies
-/// don't close it; that interval is fixed. Each held stream costs a socket and
-/// a small task, so the process's open-file limit is the real ceiling on
-/// `max_streams`.
+/// Each active channel reserves its full `queue` slot ring up front (outside
+/// `max_buffered_bytes`), so keep `queue` modest. Each held stream uses a
+/// socket and a lightweight Tokio task, so the OS open-file descriptor limit is
+/// the practical upper bound on `max_streams`.
+///
+/// # Examples
+///
+/// ```
+/// use std::num::{NonZeroU32, NonZeroUsize};
+/// use ripht_host::HeldStreams;
+///
+/// let limits = HeldStreams::default()
+///     .max_streams(NonZeroUsize::new(2_000).expect("nonzero"))
+///     .queue(NonZeroU32::new(128).expect("nonzero"))?
+///     .max_message_bytes(NonZeroUsize::new(16 * 1024).expect("16 KiB"));
+/// # let _ = limits;
+/// # Ok::<(), ripht_host::HeldStreamsError>(())
+/// ```
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct HeldStreams {
     max_streams: usize,
@@ -128,9 +165,24 @@ impl fmt::Display for HeldStreamsError {
 
 impl std::error::Error for HeldStreamsError {}
 
-/// One message for the streams held on a channel.
+/// One Server-Sent Event published through [`StreamHub::publish`].
 ///
-/// It carries no SSE syntax: the host formats it once per publish.
+/// Supply plain data (no `data:` prefix needed); the host formats the SSE wire
+/// syntax once per publish, splitting CRLF, CR, and LF into separate `data:`
+/// lines.
+///
+/// # Examples
+///
+/// ```
+/// use ripht_host::StreamMessage;
+///
+/// let message = StreamMessage::new("paid")
+///     .event("invoice.updated")
+///     .id("42");
+///
+/// assert_eq!(message.event.as_deref(), Some("invoice.updated"));
+/// assert_eq!(message.id.as_deref(), Some("42"));
+/// ```
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct StreamMessage {
@@ -192,13 +244,28 @@ impl fmt::Display for StreamError {
 
 impl std::error::Error for StreamError {}
 
-/// The host's channels and the streams held on them.
+/// Central publish/close handle for a host's held Server-Sent Events channels.
 ///
-/// Clones share one hub, and any task in the process may publish through one.
-/// A hub keeps no history: a message published on a channel nobody holds is
-/// gone. A slow client is cut off, not slowed: a stream more than `queue`
-/// messages behind ends, its browser reconnects, and the messages in between
-/// are lost.
+/// Obtain one from [`RunningServer::streams`](crate::RunningServer::streams),
+/// [`PhpPool::streams`](crate::PhpPool::streams), or
+/// [`HostRuntime::streams`](crate::HostRuntime::streams). Clones share the same
+/// hub and can publish from any task in the process.
+///
+/// Channels hold no history: publishing to a channel with no listeners drops
+/// the message and returns `Ok(0)`. Slow listeners that fall more than `queue`
+/// messages behind are disconnected instead of slowing other clients.
+///
+/// # Examples
+///
+/// ```rust,no_run
+/// use ripht_host::{RunningServer, StreamError, StreamMessage};
+///
+/// fn notify_paid(server: &RunningServer) -> Result<usize, StreamError> {
+///     server
+///         .streams()
+///         .publish("updates", StreamMessage::new("paid").event("note"))
+/// }
+/// ```
 #[derive(Clone)]
 pub struct StreamHub {
     inner: Arc<Hub>,

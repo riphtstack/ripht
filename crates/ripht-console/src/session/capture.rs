@@ -1,4 +1,8 @@
-//! Capture mode: a session that draws on no terminal and sends each frame to PHP as text.
+//! Headless capture mode for deterministic session testing without a TTY.
+//!
+//! Instead of taking raw mode or drawing to a real terminal, capture mode holds
+//! the latest rendered element tree and answers explicit PHP control frames in
+//! exact arrival order:
 //!
 //! ```text
 //! PHP  -> config   {"v":3,"mode":"capture","columns":80,"rows":24,"brand":…,"env":…}
@@ -10,11 +14,10 @@
 //! PHP  -> flush    {"v":3,"flush":{"id":3}}                    -> {"event":{"kind":"frame","seq":3,"text":…}}
 //! ```
 //!
-//! Frames are handled one at a time, in the order PHP sent them, and nothing is drawn on a clock: a
-//! frame event is the render of everything sent before its flush, so a test waits on a `seq`, never on
-//! time. The render is the live session's (decode, layout, render) from fixed facts — no color, ASCII
-//! glyphs, the configured size. The environment and the process terminal are never read, and nothing
-//! is kept per frame: the text is sent and dropped.
+//! Nothing runs on a wall-clock timer: every `flush` renders everything sent
+//! before it with fixed ASCII/no-color facts at the configured size and tags
+//! the reply with the caller's `seq`, so tests synchronize on sequence numbers
+//! rather than sleeps. The process terminal and environment are never touched.
 
 use std::sync::mpsc::Receiver;
 

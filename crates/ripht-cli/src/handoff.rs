@@ -1,3 +1,21 @@
+//! Selecting and handing off execution to the active PHP build.
+//!
+//! On macOS and Linux, `php`, `ripht run`, `ripht serve`, and `ripht doctor`
+//! pick a PHP build using this precedence order:
+//! 1. `RIPHT_PHP_BUILD` environment variable (or `"builtin"` to force the PHP
+//!    linked into the running binary),
+//! 2. the current project's `ripht use` pin in `ripht.toml`,
+//! 3. your global default in the build store,
+//! 4. the PHP build bundled with this executable (installed on first app use).
+//!
+//! Because PHP is statically linked into each build's worker executable,
+//! [`enter`] runs while the process is still single-threaded and `execv`s into
+//! the selected build's `worker` binary, passing an open lease file descriptor
+//! via `RIPHT_LEASE_FD` so garbage collection cannot remove the build mid-run.
+//!
+//! On Windows, `php` and `ripht run` run the PHP built into `ripht.exe`, while
+//! [`enter`] leases the selected build for `ripht serve` and `ripht doctor`.
+
 use std::convert::Infallible;
 #[cfg(unix)]
 use std::ffi::CString;
@@ -24,7 +42,8 @@ use crate::{Cli, CommandKind, Problem, run};
 #[cfg(unix)]
 const LEASE_ENV: &str = "RIPHT_LEASE_FD";
 
-/// The PHP build `ripht serve` and `ripht doctor` run, leased for this process.
+/// Active lease for the selected PHP build used by `ripht serve`,
+/// `ripht doctor`, and Unix handed-off `ripht run` / `php` invocations.
 pub(crate) struct Worker {
     store: PathBuf,
     lease: BuildLease,
@@ -41,9 +60,11 @@ impl Worker {
         self.lease.build_id()
     }
 
-    /// The `PHP_BINARY` this build's PHP runs with: its `php` entry on macOS
-    /// and Linux. A Windows build's PHP binary is its worker, which takes Ripht's
-    /// arguments rather than php's, so there PHP names none.
+    /// Path reported as `PHP_BINARY` to PHP scripts.
+    ///
+    /// On macOS and Linux this is the build's `php` entry point. On Windows,
+    /// returns `None` because a stored build's worker binary speaks Ripht's
+    /// CLI rather than `php`'s flags.
     pub(crate) fn php_binary(&self) -> Option<&Path> {
         #[cfg(unix)]
         {
@@ -56,13 +77,14 @@ impl Worker {
     }
 }
 
-/// Selects the PHP build a command runs.
+/// Resolves the PHP build for `arguments` and either hands off to it or
+/// returns its active [`Worker`] lease.
 ///
-/// On macOS and Linux this runs before the engine starts, while the process is
-/// still single-threaded, and hands the process to the selected build's worker,
-/// which returns the leased build. On Windows the selected build is leased here
-/// for `ripht serve` and `ripht doctor`, whose workers it starts; `ripht run`
-/// runs the PHP built into this executable.
+/// On macOS and Linux, runs before PHP or any worker threads start: if the
+/// process is already running from a build store's `worker` binary, adopts its
+/// lease and returns `Ok(Some(worker))`; otherwise selects the build and
+/// replaces the process via `execv`. On Windows, returns a lease for
+/// `ripht serve` and `ripht doctor`, and `Ok(None)` for `ripht run`.
 pub(crate) fn enter(arguments: &[OsString]) -> Result<Option<Worker>, Box<Problem>> {
     #[cfg(unix)]
     let fork_child = std::env::var_os("RIPHT_FORK_CHILD").is_some_and(|value| value == "1");
@@ -168,7 +190,8 @@ pub(crate) fn enter(arguments: &[OsString]) -> Result<Option<Worker>, Box<Proble
     }
 }
 
-/// This process's executable, without a `\\?\` prefix on Windows.
+/// Returns the canonical path of the current executable, stripping any Windows
+/// `\\?\` verbatim prefix.
 pub(crate) fn running_executable() -> Result<PathBuf, Box<Problem>> {
     std::env::current_exe()
         .and_then(dunce::canonicalize)

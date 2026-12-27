@@ -1,4 +1,4 @@
-//! Content-addressed extraction of application bundles.
+//! Content-addressed local cache for unpacking [`ApplicationBundle`](super::ApplicationBundle) archives.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -12,71 +12,42 @@ use super::trust::open_trusted_entry;
 #[cfg(unix)]
 use cap_std::fs::Dir;
 
-/// A directory that holds extracted application bundles.
+/// Local directory cache that unpacks each [`ApplicationBundle`](super::ApplicationBundle)
+/// once into `<root>/<sha256>/` and reuses it on later calls.
 ///
-/// Each bundle is extracted once into `<root>/<identity>` and reused by every
-/// later caller.
+/// This is the extraction cache behind `ripht app unpack --cache DIR app.bundle`.
 ///
-/// # Extraction
+/// # How extraction works
 ///
-/// [`extract`](ApplicationCache::extract) writes into a private stage
-/// directory, `<root>/.stage-<name>`, guarded by a sidecar lock file,
-/// `<root>/.stage-<name>.lock`, that holds an exclusive `flock` for as long as
-/// the extractor lives. It then checks the extracted tree against the manifest:
-/// the canonical tree digest, the file count, and the entrypoint. Only then does
-/// it rename the stage to `<root>/<identity>` without replacing anything. An
-/// extractor that loses that race removes its own stage and reuses the winner's
-/// directory, so concurrent extractors of one bundle converge on one directory.
+/// [`Self::extract`] unpacks into a temporary `.stage-*` directory guarded by
+/// an `flock` sidecar lock file, verifies the extracted files against
+/// `ripht-bundle.json` (tree SHA-256, file count, and entrypoint), and then
+/// atomically renames the stage to `<root>/<id>` without overwriting an
+/// existing directory. If two processes unpack the same bundle concurrently,
+/// the loser deletes its temporary stage and reuses the winner's directory.
 ///
-/// A killed extractor leaves only its `.stage-*` directory and lock file, never
-/// a directory under the identity's name. The next extraction, or
-/// [`remove_orphaned_stages`](ApplicationCache::remove_orphaned_stages),
-/// removes it: a stage whose lock can be taken has no live owner. A stage whose
-/// lock is held is never touched.
+/// If a process is killed mid-extraction, only a `.stage-*` directory is left
+/// behind; the next extraction or [`Self::remove_orphaned_stages`] cleans up
+/// any stage whose lock is no longer held.
 ///
-/// A directory that already carries the identity's name is trusted and nothing
-/// is re-read unless the caller asks with [`verify`](ApplicationCache::verify).
-/// "Trusted" is conditional on the directory being private to the effective
-/// user; see the next section.
+/// # Private root requirement
 ///
-/// # The root must be private
+/// Because cache hits trust an existing `<root>/<id>` directory by name (and
+/// bundle SHA-256 hashes are public), the cache root must belong solely to the
+/// effective user:
+/// - [`Self::open`] creates missing roots with mode `0700` and rejects any
+///   root owned by another user or writable by group or others.
+/// - Every cache hit verifies the directory's owner, mode, and device/inode
+///   without following symlinks before serving it.
 ///
-/// A cache hit serves whatever directory carries the identity's name, and the
-/// identity is the public SHA-256 of the archive. On a root that another local
-/// user can write into, that user could plant `<root>/<identity>/` first and
-/// have the application they chose executed by the next caller. To close that:
+/// Give each OS user its own cache directory on a local filesystem.
 ///
-/// - [`open`](ApplicationCache::open) creates a missing root with mode `0700`
-///   and refuses an existing root, following symlinks, that is not owned by the
-///   effective user or that group or others can write
-///   ([`ApplicationBundleError::CacheRootUntrusted`]).
-/// - Every cache hit `lstat`s the entry, without following symlinks, opens it,
-///   and compares the open back against the `lstat` by device and inode
-///   before trusting it: owned by the effective user, writable by neither
-///   group nor others, and the same directory that was checked
-///   ([`ApplicationBundleError::CacheEntryUntrusted`],
-///   [`ApplicationBundleError::CacheEntryChanged`]).
+/// # Keep app state outside the cache
 ///
-/// Do not point two users at one root. Give each user a root under a directory
-/// only that user can enter, such as a per-user data directory.
-///
-/// # The extracted tree is writable
-///
-/// The extracted directory is not frozen. Application state written into it
-/// changes a content-addressed directory and makes `verify` fail. Keep state in
-/// a data directory outside the cache.
-///
-/// # Limits
-///
-/// - Stage locks are `flock` sidecar files. Network filesystems that do not
-///   implement `flock` faithfully are not detected; keep the cache root on a
-///   local filesystem.
-/// - Extraction does not `fsync`. A killed process never publishes a partial
-///   tree, but power loss after publication can leave truncated files under a
-///   final name; `verify` detects that.
-/// - The cache resolves no default location. The caller passes the root, or a
-///   preferred root and a fallback for
-///   [`open_with_fallback`](ApplicationCache::open_with_fallback).
+/// Extracted bundle directories remain writable, so do not point logs, caches,
+/// or uploads into them; modifying files inside `<root>/<id>` causes
+/// [`Self::verify`] to fail. Store writable application state in a separate
+/// data directory.
 #[derive(Clone, Debug)]
 pub struct ApplicationCache {
     root: PathBuf,

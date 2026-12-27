@@ -1,3 +1,14 @@
+//! Single-owner raw-mode guard with automatic restoration on drop.
+//!
+//! Normally a terminal buffers input line by line, echoes every keystroke, and
+//! translates `Ctrl+C` into a signal. Raw mode turns that off so interactive
+//! programs can read individual keypresses right away.
+//!
+//! Because a process shares one controlling terminal, [`RawMode`] holds a
+//! process-wide single-owner lease. Only one guard may own raw mode at a time,
+//! and dropping the guard always restores the terminal's original settings —
+//! even on early error returns or panic unwinding.
+
 use std::fmt;
 use std::io;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -9,7 +20,7 @@ const LEASE_IDLE: u8 = 0;
 const LEASE_OWNED: u8 = 1;
 const LEASE_POISONED: u8 = 2;
 
-/// It mirrors the process's one controlling terminal.
+/// Process-wide ownership state for the single controlling terminal.
 static TERMINAL_LEASE: AtomicU8 = AtomicU8::new(LEASE_IDLE);
 
 struct TerminalLease {
@@ -53,17 +64,20 @@ impl Drop for TerminalLease {
     }
 }
 
-/// Error while acquiring or changing owned terminal state.
+/// Error returned when acquiring, restoring, or re-entering [`RawMode`] or
+/// [`AltScreen`](crate::AltScreen).
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum TerminalControlError {
-    /// Another Ripht guard owns terminal state.
+    /// Another guard in this process already owns this terminal state.
     AlreadyOwned,
-    /// A prior guard was dropped without restoring terminal state.
+    /// An earlier guard failed to restore the terminal during `Drop`, leaving
+    /// its state uncertain.
     Poisoned,
-    /// Raw mode was already active outside the Ripht ownership lease.
+    /// Raw mode was already enabled outside `ripht-terminal` before this guard
+    /// tried to take ownership.
     ExternalRawMode,
-    /// The terminal backend rejected the operation.
+    /// The underlying operating-system or terminal backend call failed.
     Backend(io::Error),
 }
 
@@ -97,23 +111,51 @@ impl From<io::Error> for TerminalControlError {
     }
 }
 
-/// Owned cross-platform raw-mode restoration guard.
+/// Guard that enables terminal raw mode and restores it automatically on drop.
 ///
-/// Crossterm supplies portable raw-mode detection and Unix transitions.
-/// Windows transitions preserve and restore the exact console input-mode
-/// `DWORD` through a duplicated Win32 handle.
+/// While a `RawMode` guard is active, keypresses arrive immediately without
+/// waiting for Enter and without echoing to the screen. Dropping the guard
+/// restores the previous terminal mode during normal return, `?` error return,
+/// and panic unwinding.
 ///
-/// Dropping the guard restores terminal state during ordinary return, error
-/// return, and panic unwinding. Call [`Self::restore`] before suspension and
-/// [`Self::reenter`] after continuation. A failed explicit restoration remains
-/// retryable while the guard lives. An unrecovered drop poisons the process-wide
-/// terminal lease so another guard cannot overwrite uncertain state.
+/// Use [`Self::restore`] before suspending the process (for example on
+/// `SIGTSTP`) or spawning an interactive child process, then call
+/// [`Self::reenter`] once control returns. If an explicit [`Self::restore`]
+/// fails, the guard stays active so you can retry it. If restoration fails
+/// during [`Drop`], the process-wide lease becomes poisoned so later guards
+/// refuse to overwrite an uncertain terminal state.
 ///
-/// This guard installs no signal handlers. Signal handlers must notify normal
-/// thread context, where [`Self::restore`] can safely lock and perform I/O. Do
-/// not call restoration APIs directly from an asynchronous operating-system
-/// signal handler. `SIGKILL`, `std::process::abort`, `std::process::exit`, and
-/// other paths that skip destructors cannot restore terminal state.
+/// # Signals and abrupt exits
+///
+/// `RawMode` does not install OS signal handlers. Route catchable signals to a
+/// normal thread and call [`Self::restore`] (or drop the guard) there — never
+/// from inside an OS signal handler, because restoration locks and performs
+/// I/O. Paths that skip destructors (`SIGKILL`, [`std::process::abort`],
+/// [`std::process::exit`]) cannot restore the terminal.
+///
+/// # Platform details
+///
+/// On Unix, raw-mode transitions go through `crossterm`. On Windows, this guard
+/// duplicates the console input handle and saves/restores the exact Win32
+/// console input-mode `DWORD` so unrelated console flags stay intact.
+///
+/// # Examples
+///
+/// ```rust,no_run
+/// use ripht_terminal::{RawMode, TerminalControlError};
+///
+/// fn run_interactive() -> Result<(), TerminalControlError> {
+///     let mut raw = RawMode::enable()?;
+///     assert!(raw.is_active());
+///
+///     // Temporarily hand the terminal back to a child process or suspension.
+///     raw.restore()?;
+///     raw.reenter()?;
+///
+///     // Dropping `raw` restores cooked mode automatically.
+///     Ok(())
+/// }
+/// ```
 #[must_use = "dropping the guard immediately restores raw mode"]
 pub struct RawMode {
     lease: TerminalLease,
@@ -125,11 +167,15 @@ pub struct RawMode {
 }
 
 impl RawMode {
-    /// Captures terminal state and enables raw mode.
+    /// Saves the current terminal mode and turns raw mode on.
     ///
     /// # Errors
     ///
-    /// Returns a typed ownership, poison, external-mode, or backend error.
+    /// Returns [`TerminalControlError::AlreadyOwned`] if another guard holds
+    /// raw mode, [`TerminalControlError::Poisoned`] if an earlier guard failed
+    /// to restore on drop, [`TerminalControlError::ExternalRawMode`] if raw
+    /// mode is already active outside this crate, or
+    /// [`TerminalControlError::Backend`] on an OS error.
     pub fn enable() -> Result<Self, TerminalControlError> {
         Self::enable_with_input(false, false)
     }
@@ -174,7 +220,7 @@ impl RawMode {
         }
     }
 
-    /// Returns whether raw mode is currently active through this guard.
+    /// Returns `true` while raw mode is currently enabled through this guard.
     pub fn is_active(&self) -> bool {
         #[cfg(unix)]
         {
@@ -195,14 +241,16 @@ impl RawMode {
         self.mode.correct_event(event).map_err(Into::into)
     }
 
-    /// Restores captured terminal state.
+    /// Restores the saved terminal mode while keeping ownership of the lease.
     ///
-    /// A failed attempt leaves the guard active so the caller or [`Drop`] can
-    /// retry it.
+    /// Calling `restore` when raw mode is already restored is a no-op. If
+    /// restoration fails, the guard stays active so you (or [`Drop`]) can try
+    /// again.
     ///
     /// # Errors
     ///
-    /// Returns the terminal-control error when restoration fails.
+    /// Returns [`TerminalControlError::Backend`] when the OS fails to restore
+    /// the terminal mode.
     pub fn restore(&mut self) -> Result<(), TerminalControlError> {
         #[cfg(unix)]
         if self.active {
@@ -216,11 +264,15 @@ impl RawMode {
         Ok(())
     }
 
-    /// Reapplies raw mode after successful restoration.
+    /// Turns raw mode back on after a successful [`Self::restore`].
+    ///
+    /// Calling `reenter` when raw mode is already active is a no-op.
     ///
     /// # Errors
     ///
-    /// Returns the terminal-control error when raw mode cannot be reapplied.
+    /// Returns [`TerminalControlError::ExternalRawMode`] if something else
+    /// enabled raw mode while this guard was restored, or
+    /// [`TerminalControlError::Backend`] if enabling raw mode fails.
     pub fn reenter(&mut self) -> Result<(), TerminalControlError> {
         if !self.is_active() && crossterm::terminal::is_raw_mode_enabled()? {
             return Err(TerminalControlError::ExternalRawMode);

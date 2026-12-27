@@ -1,14 +1,14 @@
-//! Typed records for the PHP C extensions compiled into a static runtime.
+//! Validated names and build records for statically compiled PHP extensions.
 //!
-//! [`PhpExtensionName`] is the one validated spelling of an extension name.
-//! [`BuiltExtension`] is what a runtime provider reports for one extension in
-//! the static closure it compiled: why it is present, whether it is bundled with
-//! PHP or supplied by a separate artifact, its version, and the digest-pinned
-//! artifact when there is one.
+//! [`PhpExtensionName`] represents a canonical PHP extension name such as
+//! `"pdo_mysql"` or `"mbstring"`. [`BuiltExtension`] and [`BuiltExtensions`]
+//! record the extensions actually compiled into a static PHP build — whether
+//! each came from PHP's own source tree or a third-party package, why it was
+//! included, and (for third-party packages) the SHA-256 of the source archive.
 //!
-//! The requested selection carried by a runtime recipe stays a
-//! [`ResolvedExtensions`](crate::ResolvedExtensions); this module describes the
-//! result of building it.
+//! For the list of extensions *requested* before a build runs, see
+//! [`ExtensionInputs`](crate::ExtensionInputs) and
+//! [`ResolvedExtensions`](crate::ResolvedExtensions).
 
 use std::borrow::Borrow;
 use std::collections::BTreeSet;
@@ -20,23 +20,43 @@ use serde::{Deserialize, Serialize};
 
 use crate::runtime_profile::{ExtensionSource, RuntimeProfileError};
 
-/// Canonical PHP extension name: lowercase `[a-z0-9_]`, no `ext-` prefix.
+/// Canonical PHP extension name: lowercase ASCII `[a-z0-9_]` with no `ext-`
+/// prefix.
 ///
-/// This is the spelling PHP reports from `get_loaded_extensions()` after
-/// lowercasing, the spelling recorded in runtime profiles, and the spelling a
-/// worker announces on the wire. `ripht-php-protocol` keeps its own inline
-/// check because that crate has no manifest dependency; both accept exactly the
-/// same names.
+/// Matches the lowercase spelling PHP reports from `get_loaded_extensions()`
+/// (for example, `"mbstring"`, `"pdo_mysql"`, `"redis"`). To normalize mixed
+/// case or strip Composer's `ext-` prefix from user input, use
+/// [`ExtensionInputs::resolve`](crate::ExtensionInputs::resolve).
+///
+/// ```rust
+/// use ripht_runtime_manifest::{PhpExtensionName, PhpExtensionNameError};
+///
+/// let name = PhpExtensionName::new("pdo_mysql")?;
+/// assert_eq!(name.as_str(), "pdo_mysql");
+///
+/// assert_eq!(
+///     PhpExtensionName::new("ext-mbstring"),
+///     Err(PhpExtensionNameError::Prefixed)
+/// );
+/// assert_eq!(
+///     PhpExtensionName::new("PDO_MySQL"),
+///     Err(PhpExtensionNameError::InvalidCharacter { character: 'P' })
+/// );
+/// # Ok::<(), PhpExtensionNameError>(())
+/// ```
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(transparent)]
 pub struct PhpExtensionName(String);
 
 impl PhpExtensionName {
-    /// Validates one canonical extension name.
+    /// Validates a canonical extension name (`[a-z0-9_]`, no `ext-` prefix).
     ///
-    /// The name must already be lowercase; use
+    /// # Errors
+    ///
+    /// Returns [`PhpExtensionNameError`] if `name` is empty, starts with
+    /// `"ext-"`, or contains characters outside `[a-z0-9_]`. Use
     /// [`ExtensionInputs::resolve`](crate::ExtensionInputs::resolve) to
-    /// normalize names supplied by a person.
+    /// normalize human- or Composer-supplied names first.
     pub fn new(name: impl Into<String>) -> Result<Self, PhpExtensionNameError> {
         let name = name.into();
 
@@ -57,7 +77,7 @@ impl PhpExtensionName {
         Ok(Self(name))
     }
 
-    /// Returns the canonical name.
+    /// Returns the canonical extension name as a string slice.
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -114,11 +134,12 @@ impl PartialEq<&str> for PhpExtensionName {
 pub enum PhpExtensionNameError {
     /// The name is empty.
     Empty,
-    /// The name includes Composer's `ext-` platform-package prefix.
+    /// The name starts with Composer's `ext-` prefix instead of using the bare
+    /// extension name.
     Prefixed,
-    /// The name contains a character outside `[a-z0-9_]`.
+    /// The name contains a character outside lowercase ASCII `[a-z0-9_]`.
     InvalidCharacter {
-        /// First invalid character.
+        /// First invalid character encountered.
         character: char,
     },
 }
@@ -138,14 +159,16 @@ impl fmt::Display for PhpExtensionNameError {
 
 impl Error for PhpExtensionNameError {}
 
-/// Where a compiled extension's code comes from.
+/// Whether a compiled PHP extension came from `php-src` or a third-party
+/// package (such as PECL).
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExtensionOrigin {
-    /// Compiled from the PHP source tree; the provider records no artifact of
-    /// its own for it.
+    /// Bundled inside the PHP source tree (`php-src`); no separate source
+    /// artifact is recorded.
     Builtin,
-    /// Compiled from a separate provider artifact, recorded with its digest.
+    /// Built from a separate third-party archive recorded alongside its SHA-256
+    /// digest in [`ExtensionArtifact`].
     ThirdParty,
 }
 
@@ -158,7 +181,7 @@ impl fmt::Display for ExtensionOrigin {
     }
 }
 
-/// Digest-pinned provider artifact that supplies one third-party extension.
+/// SHA-256 digest and source location for a third-party PHP extension archive.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct ExtensionArtifact {
     sha256: String,
@@ -183,7 +206,15 @@ impl<'de> Deserialize<'de> for ExtensionArtifact {
 }
 
 impl ExtensionArtifact {
-    /// Creates an artifact reference from a lowercase SHA-256 and its location.
+    /// Creates a validated artifact record from a lowercase 64-character
+    /// SHA-256 hex digest and its source location.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeProfileError::InvalidDigest`] if `sha256` is not a
+    /// 64-character lowercase hex string, or
+    /// [`RuntimeProfileError::InvalidExtensionArtifactLocation`] if `location`
+    /// is empty, has surrounding whitespace, or contains control characters.
     pub fn new(
         sha256: impl Into<String>,
         location: impl Into<String>,
@@ -198,12 +229,12 @@ impl ExtensionArtifact {
         Ok(artifact)
     }
 
-    /// Returns the lowercase SHA-256 of the artifact bytes.
+    /// Returns the lowercase SHA-256 hex digest of the extension archive.
     pub fn sha256(&self) -> &str {
         &self.sha256
     }
 
-    /// Returns the provider-readable location the artifact was resolved from.
+    /// Returns the URL or builder-recorded location the archive came from.
     pub fn location(&self) -> &str {
         &self.location
     }
@@ -231,7 +262,7 @@ impl ExtensionArtifact {
     }
 }
 
-/// One extension in the static closure a provider compiled into a runtime.
+/// Record of one PHP extension compiled into a static PHP build.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct BuiltExtension {
     name: PhpExtensionName,
@@ -262,14 +293,17 @@ impl<'de> Deserialize<'de> for BuiltExtension {
 }
 
 impl BuiltExtension {
-    /// Records an extension compiled from the PHP source tree.
+    /// Creates a record for an extension bundled with the PHP source tree.
     ///
-    /// `version` is the version the caller assigns, or `None`. The Static PHP
-    /// CLI reader in `ripht-build` assigns the PHP version to every package the
-    /// provider output gives no artifact, inferring from that missing artifact
-    /// that the package is compiled from the PHP source tree; the inference is
-    /// unconfirmed for `igbinary` and other PECL packages. Sources are sorted and
-    /// de-duplicated.
+    /// `sources` are sorted and deduplicated automatically. Pass `version` when
+    /// the builder tracks a version string (typically the PHP release version),
+    /// or `None` when omitted.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeProfileError`] if `sources` is empty, mixes
+    /// [`ExtensionSource::Dependency`] with a requesting source, or `version`
+    /// is empty, padded with whitespace, or contains control characters.
     pub fn builtin(
         name: PhpExtensionName,
         sources: impl IntoIterator<Item = ExtensionSource>,
@@ -278,9 +312,15 @@ impl BuiltExtension {
         Self::checked(name, sources, ExtensionOrigin::Builtin, version, None)
     }
 
-    /// Records an extension compiled from its own provider artifact.
+    /// Creates a record for an extension compiled from a third-party archive.
     ///
-    /// Sources are sorted and de-duplicated.
+    /// `sources` are sorted and deduplicated automatically.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeProfileError`] if `sources` is empty, mixes
+    /// [`ExtensionSource::Dependency`] with a requesting source, `artifact` is
+    /// invalid, or `version` is empty, padded, or contains control characters.
     pub fn third_party(
         name: PhpExtensionName,
         sources: impl IntoIterator<Item = ExtensionSource>,
@@ -301,26 +341,29 @@ impl BuiltExtension {
         &self.name
     }
 
-    /// Returns the sorted sources that caused this extension to be built.
+    /// Returns the sorted list of sources that caused this extension to be
+    /// included in the build.
     pub fn sources(&self) -> &[ExtensionSource] {
         &self.sources
     }
 
-    /// Returns whether the extension is bundled with PHP or supplied separately.
+    /// Returns whether this extension came from PHP's source tree or a
+    /// third-party package.
     pub fn origin(&self) -> ExtensionOrigin {
         self.origin
     }
 
-    /// Returns the version stored for the extension, when there is one.
+    /// Returns the builder-recorded version for this extension, if present.
     ///
-    /// For a built-in extension this is a version the builder assigned, not one
-    /// the extension reported; for a third-party extension it is the version the
-    /// provider's download cache recorded for its artifact.
+    /// For built-in extensions this is the version assigned by the builder; for
+    /// third-party extensions it is the package version recorded alongside the
+    /// downloaded archive.
     pub fn version(&self) -> Option<&str> {
         self.version.as_deref()
     }
 
-    /// Returns the artifact that supplies a third-party extension.
+    /// Returns the digest-pinned archive record for a third-party extension, or
+    /// `None` for a built-in extension.
     pub fn artifact(&self) -> Option<&ExtensionArtifact> {
         self.artifact.as_ref()
     }
@@ -408,10 +451,11 @@ impl BuiltExtension {
     }
 }
 
-/// The static extension closure a provider compiled into one runtime.
+/// Sorted, duplicate-free set of PHP extensions compiled into a static PHP
+/// build.
 ///
-/// Sorted by canonical name with no duplicates, so equal closures serialize to
-/// equal bytes.
+/// Sorting by canonical name ensures identical extension sets serialize to
+/// identical JSON bytes.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
 #[serde(transparent)]
 pub struct BuiltExtensions(Vec<BuiltExtension>);
@@ -430,7 +474,12 @@ impl<'de> Deserialize<'de> for BuiltExtensions {
 }
 
 impl BuiltExtensions {
-    /// Sorts records by name and refuses a name that appears twice.
+    /// Sorts extension records by canonical name and rejects duplicate names.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeProfileError::DuplicateExtension`] if two records share
+    /// the same canonical name, or any validation error from a record.
     pub fn new(
         extensions: impl IntoIterator<Item = BuiltExtension>,
     ) -> Result<Self, RuntimeProfileError> {
@@ -445,22 +494,22 @@ impl BuiltExtensions {
         Ok(extensions)
     }
 
-    /// Returns the number of extensions.
+    /// Returns the number of compiled extensions.
     pub fn len(&self) -> usize {
         self.0.len()
     }
 
-    /// Returns whether the closure is empty.
+    /// Returns `true` if no extensions are recorded.
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
 
-    /// Returns the records in canonical order.
+    /// Returns the compiled extensions sorted by canonical name.
     pub fn as_slice(&self) -> &[BuiltExtension] {
         &self.0
     }
 
-    /// Returns an iterator over the records in canonical order.
+    /// Iterates over the compiled extensions sorted by canonical name.
     pub fn iter(&self) -> impl Iterator<Item = &BuiltExtension> {
         self.0.iter()
     }

@@ -1,7 +1,14 @@
-//! `ripht setup --from`: installs an unpacked release's PHP build as the build
-//! named for its PHP version. On macOS and Linux it also installs the release's
-//! launcher and `php` command; on Windows the installer links them once this
-//! succeeds.
+//! `ripht setup --from <DIR>`: installs an unpacked Ripht release.
+//!
+//! Verifies that the release's `runtime/` build matches `bin/ripht` (or
+//! `bin/ripht.exe`), publishes the PHP build into the served store under its
+//! PHP version name (preserving any existing custom build unless
+//! `--replace-existing` is passed or the existing build came from an older
+//! Ripht or the replaced launcher), and selects it as the default when none is
+//! set. On macOS and Linux, also atomically installs `ripht` and symlinks
+//! `php` into the target `bin/` directory (leaving any pre-existing non-Ripht
+//! `php` untouched). On Windows, the external installer places `ripht.exe` and
+//! `php.exe` after this command publishes the runtime.
 
 use std::error::Error;
 use std::fs;

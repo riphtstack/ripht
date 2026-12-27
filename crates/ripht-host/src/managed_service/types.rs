@@ -1,3 +1,6 @@
+//! Configuration, status snapshots, lifecycle enums, and error types for
+//! [`crate::managed_service`].
+
 use std::fmt;
 use std::future::Future;
 use std::num::{NonZeroU64, NonZeroUsize};
@@ -19,7 +22,10 @@ use super::failure_guard::{
     FailureRegistration, ManagedServiceCleanupError, ManagedServiceFailureGuard,
 };
 
-/// Configuration for one host-neutral managed child service.
+/// Launch settings and shutdown policy for one [`super::ManagedService`].
+///
+/// Built from a [`ProcessLaunchSpec`] and a nonzero generation number that
+/// distinguishes this run from earlier or later restarts of the same service.
 pub struct ManagedServiceConfig {
     pub(crate) launch: ProcessLaunchSpec,
     pub(crate) generation: NonZeroU64,
@@ -31,7 +37,13 @@ pub struct ManagedServiceConfig {
 }
 
 impl ManagedServiceConfig {
-    /// Creates a managed service with a bounded 32-command mailbox.
+    /// Creates a configuration for `launch` at `generation` with sensible
+    /// defaults:
+    ///
+    /// - command queue capacity of `32`
+    /// - no separate drain signal (`None`)
+    /// - graceful stop signal [`ProcessSignal::Terminate`] (`SIGTERM`)
+    /// - 5-second forced-kill deadline after a startup refusal
     pub fn new(launch: ProcessLaunchSpec, generation: NonZeroU64) -> Self {
         Self {
             launch,
@@ -44,39 +56,55 @@ impl ManagedServiceConfig {
         }
     }
 
-    /// Sets the bounded actor mailbox capacity.
+    /// Sets how many pending [`super::ManagedServiceController`] commands the
+    /// supervisor task can buffer before callers wait for backpressure.
     #[must_use]
     pub fn command_capacity(mut self, capacity: NonZeroUsize) -> Self {
         self.command_capacity = capacity;
         self
     }
 
-    /// Sets the optional signal delivered when drain begins.
+    /// Sets an optional Unix signal sent only to the root child process when
+    /// graceful drain begins (for example, [`ProcessSignal::Urgent`]).
+    ///
+    /// Defaults to `None`, which relies on an external coordination channel
+    /// such as [`crate::service_endpoint::Endpoint`] to notify the child.
     #[must_use]
     pub fn drain_signal(mut self, signal: Option<ProcessSignal>) -> Self {
         self.drain_signal = signal;
         self
     }
 
-    /// Sets the graceful stop signal delivered after drain or on stop.
+    /// Sets the graceful stop signal sent to the child's process group when
+    /// drain escalates or [`ManagedServiceStop::Graceful`] is requested.
+    ///
+    /// Defaults to [`ProcessSignal::Terminate`] (`SIGTERM`).
     #[must_use]
     pub fn stop_signal(mut self, signal: ProcessSignal) -> Self {
         self.stop_signal = signal;
         self
     }
 
-    /// Sets the forced-stop deadline used after startup refusal.
+    /// Sets how long to wait after the child reports a startup refusal before
+    /// force-killing its process group with `SIGKILL`.
+    ///
+    /// Defaults to 5 seconds. Pass `None` to wait without a forced-kill timer.
     #[must_use]
     pub fn refusal_kill_after(mut self, timeout: Option<Duration>) -> Self {
         self.refusal_kill_after = timeout;
         self
     }
 
-    /// Registers one prelaunch monitor outside the ordinary command mailbox.
+    /// Attaches a private [`FailureReceiver`] and returns a
+    /// [`ManagedServiceFailureGuard`] that lets a separate monitor task trigger
+    /// bounded teardown outside the regular command queue.
     ///
-    /// The endpoint remains owned until launch rollback or exact tree cleanup.
-    /// The guard freezes the hard budget at its first observation, including
-    /// observations made before the actor is launched.
+    /// Keeping `endpoint` registered here ensures the failure socket directory
+    /// stays alive until either launch rollback completes or the entire child
+    /// process group has exited. Calling [`ManagedServiceFailureGuard::report`]
+    /// (or dropping the guard) starts a drain with a forced-kill deadline of
+    /// `observed_at + kill_after`, even if the failure happens before
+    /// [`super::ManagedService::launch`] finishes.
     #[must_use]
     pub fn with_failure_guard(
         mut self,
@@ -91,161 +119,197 @@ impl ManagedServiceConfig {
     }
 }
 
-/// One drain request expressed as real deadlines relative to receipt.
+/// Graceful drain request with optional escalation deadlines measured from
+/// when the supervisor receives the request.
+///
+/// Sending a second drain request while already draining tightens either
+/// deadline if the new one is earlier, and never pushes an existing deadline
+/// later.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ManagedServiceDrain {
-    /// Delay before the actor escalates from drain to graceful stop.
+    /// How long to wait in [`ManagedServicePhase::Draining`] before sending the
+    /// configured graceful stop signal to the child's process group.
     pub stop_after: Option<Duration>,
-    /// Delay before the actor forces the exact process tree to stop.
+    /// Maximum time to wait before sending `SIGKILL` to the child's entire
+    /// process group.
     pub kill_after: Option<Duration>,
 }
 
-/// One explicit stop request.
+/// Explicit request to stop a running managed service.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ManagedServiceStop {
-    /// Delivers the configured stop signal and optionally forces later.
+    /// Sends the configured stop signal (`SIGTERM` by default) to the child's
+    /// process group and optionally schedules a `SIGKILL` fallback.
     Graceful {
-        /// Delay before forced stop; `None` leaves no deadline armed.
+        /// How long to wait before escalating to `SIGKILL`; `None` waits
+        /// indefinitely for the child to exit cleanly.
         kill_after: Option<Duration>,
     },
-    /// Forces the exact process tree immediately.
+    /// Immediately sends `SIGKILL` to the child's entire process group.
     Forced,
 }
 
-/// Lifecycle phase owned by the managed-service actor.
+/// Current lifecycle stage of a [`super::ManagedService`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ManagedServicePhase {
-    /// The child exists but has not reported readiness.
+    /// The child process has spawned and has not yet reported ready or refused.
     Booting,
-    /// The child accepted service work.
+    /// The child reported ready and is serving work.
     Ready,
-    /// New work is closed while existing work drains.
+    /// The service is finishing in-flight work before shutting down.
     Draining,
-    /// Process termination is underway by actor signal or child acceptance.
+    /// Termination is in progress (either via a stop signal or because the
+    /// child accepted shutdown).
     Stopping,
-    /// Requested teardown completed and the child was reaped.
+    /// A requested drain or stop finished and the child process was reaped.
     Stopped,
-    /// Startup or runtime ended without a successful requested stop.
+    /// The child refused startup, exited unexpectedly, or encountered a
+    /// supervision/cleanup failure.
     Failed,
 }
 
 impl ManagedServicePhase {
-    /// Reports whether no later lifecycle transition is possible.
+    /// Returns `true` for [`Self::Stopped`] and [`Self::Failed`], after which
+    /// no further lifecycle transitions can occur.
     pub fn is_terminal(self) -> bool {
         matches!(self, Self::Stopped | Self::Failed)
     }
 }
 
-/// A typed startup refusal from the child service.
+/// Reason a child service refused to start (for example, a missing config file
+/// or an address already in use).
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ManagedServiceRefusal {
-    /// Human-readable refusal detail.
+    /// Human-readable explanation of why startup was refused.
     pub message: String,
-    /// Product exit code requested by the child, when present.
+    /// Optional application exit code requested by the child process.
     pub exit_code: Option<u8>,
 }
 
-/// Startup readiness observed by the actor.
+/// Startup readiness reported for a [`super::ManagedService`].
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[non_exhaustive]
 #[serde(rename_all = "snake_case", tag = "kind", content = "value")]
 pub enum ManagedServiceReadiness {
-    /// No startup result has arrived.
+    /// Neither readiness nor refusal has been reported yet.
     Pending,
-    /// The child accepted service work.
+    /// Startup succeeded and the service is ready to handle work.
     Ready,
-    /// The child refused startup.
+    /// Startup was refused by the child service.
     Refused(ManagedServiceRefusal),
 }
 
-/// Latest service health reported by an authorized adapter.
+/// Most recent health status reported for a [`super::ManagedService`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ManagedServiceHealth {
-    /// No health report has arrived.
+    /// No health status has been reported yet.
     Unknown,
-    /// The child reports normal operation.
+    /// The service reports healthy operation.
     Healthy,
-    /// The child reports a bounded diagnostic reason for degraded operation.
+    /// The service reports degraded or unhealthy operation with a short
+    /// diagnostic message.
     Unhealthy(String),
 }
 
-/// Reaped operating-system exit facts.
+/// Operating-system exit status collected when the root child process was
+/// reaped.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ManagedServiceExit {
-    /// Normal exit code, when the platform supplied one.
+    /// Exit code returned by `main`/`exit`, if the child exited normally.
     pub code: Option<i32>,
-    /// Termination signal, when the platform supplied one.
+    /// Unix signal number that terminated the child, if killed by a signal.
     pub signal: Option<i32>,
 }
 
-/// Terminal meaning assigned by the single lifecycle owner.
+/// Final reason a [`super::ManagedService`] ended.
+///
+/// Present in [`ManagedServiceStatus::outcome`] once
+/// [`ManagedServicePhase::is_terminal`] is `true`.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[non_exhaustive]
 #[serde(rename_all = "snake_case", tag = "kind")]
 pub enum ManagedServiceOutcome {
-    /// A requested stop completed.
+    /// The service stopped in response to a drain or stop request.
     Stopped {
-        /// Reaped child status.
+        /// Reaped exit status of the root child process.
         exit: ManagedServiceExit,
-        /// Whether teardown reached forced process termination.
+        /// `true` if teardown escalated to `SIGKILL`.
         forced: bool,
     },
-    /// Startup refusal was preserved through final reap.
+    /// The child refused startup, and the refusal was preserved through final
+    /// process exit.
     Refused {
-        /// Child-provided refusal.
+        /// Refusal details reported by the child.
         refusal: ManagedServiceRefusal,
-        /// Reaped child status.
+        /// Reaped exit status of the root child process.
         exit: ManagedServiceExit,
     },
-    /// The child exited without a stop request.
+    /// The child exited on its own without a drain or stop request.
     Exited {
-        /// Reaped child status.
+        /// Reaped exit status of the root child process.
         exit: ManagedServiceExit,
     },
-    /// Lifecycle mechanics failed and owned-child drop performed the backstop cleanup.
+    /// Supervision or process-group cleanup failed; background cleanup still
+    /// runs to ensure no child processes leak.
     Failed {
-        /// Bounded failure detail.
+        /// Short description of the failure.
         message: String,
     },
 }
 
-/// Changed-only lifecycle snapshot published by the actor.
+/// Snapshot of a [`super::ManagedService`]'s current lifecycle state.
+///
+/// Published over [`super::ManagedService::status`] only when a state change
+/// occurs; repeated no-op commands leave [`revision`](Self::revision) unchanged.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ManagedServiceStatus {
-    /// Service generation fixed at construction.
+    /// Generation number assigned when this service was launched.
     pub generation: NonZeroU64,
-    /// Exact root process identity.
+    /// Exact PID and OS start token of the root child process.
     pub root: ProcessIdentity,
     /// Current lifecycle phase.
     pub phase: ManagedServicePhase,
-    /// Revision incremented only by effective state changes.
+    /// Monotonic counter incremented only when a snapshot field changes.
     pub revision: u64,
-    /// Startup readiness or refusal.
+    /// Current startup readiness or refusal state.
     pub readiness: ManagedServiceReadiness,
-    /// Latest accepted health report.
+    /// Most recently reported service health.
     pub health: ManagedServiceHealth,
-    /// Deadline for escalating drain into graceful stop.
+    /// Instant when drain will escalate to the configured graceful stop signal,
+    /// if armed.
     pub stop_deadline: Option<Instant>,
-    /// Deadline for forcing the exact process tree to stop.
+    /// Instant when the child's process group will be force-killed with
+    /// `SIGKILL`, if armed.
     pub kill_deadline: Option<Instant>,
-    /// Whether teardown has escalated to forced process termination.
+    /// `true` once teardown has escalated to `SIGKILL`.
     pub forced: bool,
-    /// Terminal outcome, present only in a terminal phase.
+    /// Final outcome, populated once [`phase`](Self::phase) is terminal.
     pub outcome: Option<ManagedServiceOutcome>,
 }
 
-/// Terminal lifecycle result plus any bounded captured output.
+/// Final result produced by [`super::ManagedServiceWait`] after the managed
+/// service finishes.
 #[derive(Debug)]
 pub struct ManagedServiceCompletion {
-    /// Final actor-owned status.
+    /// Final lifecycle snapshot recorded by the supervisor.
     pub status: ManagedServiceStatus,
-    /// Final bounded output drain, explicit about disabled capture or failure.
+    /// Any remaining captured stdout/stderr lines drained at shutdown.
+    ///
+    /// `Ok(None)` means output capture was disabled on [`ProcessLaunchSpec`];
+    /// `Err(_)` means final output collection failed (for example, because
+    /// process-group cleanup failed first).
     pub output: Result<Option<ProcessOutputBatch>, ManagedServiceControlError>,
-    /// Result of Ripht's first bounded retained cleanup recovery round.
+    /// Future resolving to the result of background process-group cleanup if
+    /// initial cleanup had to continue asynchronously.
     pub cleanup: ManagedServiceCleanupCompletion,
 }
 
-/// Result of the first retained cleanup recovery round after actor completion.
+/// Future returned in [`ManagedServiceCompletion::cleanup`] that resolves to
+/// the result of background process-group cleanup.
+///
+/// When immediate teardown already verified that every process in the child's
+/// group exited, awaiting this future returns `Ok(())` right away. Otherwise
+/// it waits for the background cleanup worker's first recovery round.
 #[derive(Debug)]
 pub struct ManagedServiceCleanupCompletion {
     pub(crate) retained: RetainedCleanup,
@@ -261,13 +325,14 @@ impl Future for ManagedServiceCleanupCompletion {
     }
 }
 
-/// Why managed-service construction failed.
+/// Error returned by [`super::ManagedService::launch`].
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum ManagedServiceLaunchError {
-    /// The process-event source could not be opened.
+    /// Could not register the Unix `SIGCHLD` listener with Tokio.
     ChildEvents(std::io::Error),
-    /// Exact owned-child launch failed.
+    /// Spawning the child process, reading its exact identity, or starting
+    /// output capture failed.
     Process(ProcessRegistryError),
 }
 
@@ -295,17 +360,19 @@ impl From<ProcessRegistryError> for ManagedServiceLaunchError {
     }
 }
 
-/// Why a typed controller command did not complete.
+/// Error returned when a [`super::ManagedServiceController`] command fails.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum ManagedServiceControlError {
-    /// The actor mailbox is closed.
+    /// The supervisor task has already exited and closed its command queue.
     Closed,
-    /// The actor ended before acknowledging an accepted command.
+    /// The supervisor task stopped after accepting the command but before
+    /// sending a reply.
     ResponseDropped,
-    /// A relative deadline cannot be represented by the monotonic clock.
+    /// Adding a relative timeout to the current monotonic clock overflowed
+    /// [`tokio::time::Instant`].
     DeadlineOverflow,
-    /// An exact lifecycle operation failed.
+    /// Signaling the child process or reading its captured output failed.
     Operation(String),
 }
 
@@ -326,11 +393,13 @@ impl fmt::Display for ManagedServiceControlError {
 
 impl std::error::Error for ManagedServiceControlError {}
 
-/// Why the completion future ended without a terminal actor result.
+/// Error returned when [`super::ManagedServiceWait`] cannot retrieve the
+/// service's completion record.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum ManagedServiceWaitError {
-    /// The actor task ended without publishing completion.
+    /// The supervisor task was cancelled or panicked before publishing its
+    /// [`ManagedServiceCompletion`].
     ActorDropped,
 }
 

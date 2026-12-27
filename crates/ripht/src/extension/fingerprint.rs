@@ -48,25 +48,24 @@ pub(crate) fn render(natives: &LinkedNatives) -> String {
         .join(ENTRY_SEPARATOR)
 }
 
-/// Returns the fingerprint of the extensions `registered` links into a worker.
+/// Returns the handshake fingerprint of all worker-side extensions in `registered`.
 ///
-/// Each extension that declares [`Capability::PhpNative`],
+/// Includes every extension declaring [`Capability::PhpNative`],
 /// [`Capability::Duplex`], [`Capability::Offload`], or [`Capability::HostCall`]
-/// is rendered as
-/// `name@major.minor.patch`; the entries are sorted by name and joined with `;`.
-/// The string is empty when no extension declares any of them. An extension that declares only
-/// [`Capability::Host`] is not listed, because a worker does not run it.
+/// formatted as `name@major.minor.patch`, sorted alphabetically and joined with
+/// `;`. Returns an empty string when none declare those capabilities.
+/// Extensions declaring only [`Capability::Host`] are omitted because workers
+/// do not execute HTTP routes.
 ///
-/// Use this when your application owns its worker or its host. On the worker,
-/// pass the string to `PhpWorker::extension_fingerprint`, which announces it in
-/// the handshake. On the host, pass the string built from the same extensions to
-/// `WorkerCommand::extension_fingerprint`, which refuses a worker whose
-/// announcement differs. `run_application_worker_with` and
-/// `ServeBuilder::extensions` do both for the standard worker and host.
+/// Use this when wiring a custom `PhpWorker` and `ServerBuilder` yourself: pass
+/// the value to `PhpWorker::extension_fingerprint` in the worker and to
+/// `WorkerCommand::extension_fingerprint` in the host so startup fails fast if
+/// the two sides ever drift out of sync. `App::serve`, `App::pool`,
+/// `ServeBuilder::extensions`, and `run_application_worker_with` handle this
+/// automatically.
 ///
-/// Treat the string as opaque and compare it byte for byte. Any entry a later
-/// release adds to it must be applied on both sides, so build it with this
-/// function rather than by hand.
+/// Treat the returned string as opaque and always construct it with this
+/// function on both sides rather than assembling it by hand.
 #[must_use]
 pub fn worker_fingerprint(registered: &RegisteredExtensions) -> String {
     render(&registered.linked_natives())

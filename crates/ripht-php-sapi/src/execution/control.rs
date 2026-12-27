@@ -6,16 +6,18 @@ use std::time::{Duration, Instant};
 
 use super::AbortReason;
 
-/// Shared handle for controlling a request from another thread.
+/// Shared handle for cancelling a running PHP request or marking its client
+/// disconnected from another thread.
 ///
-/// Wrap one in an `Arc`, hand it to
-/// [`ExecutionOptions::control`], keep a clone on the host side, and
-/// you can cancel the request or mark the client gone while PHP runs.
+/// Wrap one in an [`Arc`], pass it to [`ExecutionOptions::control`], and keep
+/// a clone in your host code. Calling [`cancel`](Self::cancel) or
+/// [`mark_client_closed`](Self::mark_client_closed) stops further response
+/// delivery the next time PHP writes or flushes output.
 ///
-/// Like deadlines, control signals are **cooperative**: the engine observes
-/// them at output edges, so they cut off delivery rather than interrupting
-/// a computing script. One control drives at most one request — reusing a
-/// claimed control fails the next execute call with
+/// Like deadlines, these signals are **cooperative**: PHP checks them when
+/// sending headers, writing output, or flushing — a silent CPU loop is not
+/// interrupted mid-computation. Each `ExecutionControl` is single-use: passing
+/// an already-used control to another request fails with
 /// [`ExecutionError::ControlAlreadyUsed`](crate::ExecutionError::ControlAlreadyUsed).
 ///
 /// # Examples
@@ -25,10 +27,11 @@ use super::AbortReason;
 /// use ripht_php_sapi::{ExecutionControl, ExecutionOptions};
 ///
 /// let control = Arc::new(ExecutionControl::default());
-/// let options = ExecutionOptions::default().control(Arc::clone(&control));
+/// let _options = ExecutionOptions::default().control(Arc::clone(&control));
 ///
-/// // ...from any thread, while the request runs:
+/// // From another thread while PHP runs:
 /// control.cancel();
+/// assert!(control.is_cancelled());
 /// ```
 #[derive(Debug, Default)]
 pub struct ExecutionControl {
@@ -40,7 +43,7 @@ pub struct ExecutionControl {
 }
 
 impl ExecutionControl {
-    /// Creates a control that already carries a deadline.
+    /// Creates a control preconfigured with a cooperative `deadline`.
     pub fn with_deadline(deadline: Instant) -> Self {
         Self {
             deadline: Mutex::new(Some(deadline)),
@@ -54,50 +57,63 @@ impl ExecutionControl {
             .is_ok()
     }
 
-    /// Asks the engine to stop delivering this request's response
-    /// ([`AbortReason::HostAbort`]). The script itself is not interrupted.
+    /// Stops delivering this request's response at the next output check
+    /// ([`AbortReason::HostAbort`]).
+    ///
+    /// Does not preemptively interrupt a PHP loop that is not writing output.
     pub fn cancel(&self) {
         self.cancelled
             .store(true, Ordering::SeqCst);
     }
 
-    /// Records that the client is gone; delivery stops at the next output
-    /// edge and the report sets `client_closed`. A script whose response is
-    /// still open stops there too, unless it set `ignore_user_abort`.
+    /// Marks the client as disconnected.
+    ///
+    /// Delivery stops at the next output check and
+    /// [`ExecutionReport::client_closed`](crate::ExecutionReport::client_closed)
+    /// is set. If the response is still open, PHP also stops the script there
+    /// unless it called `ignore_user_abort(true)`.
     pub fn mark_client_closed(&self) {
         self.client_closed
             .store(true, Ordering::SeqCst);
     }
 
-    /// Sets or replaces the deadline, even mid-request.
+    /// Sets or replaces the request deadline, including while the request is
+    /// already running.
     pub fn set_deadline(&self, deadline: Instant) {
         if let Ok(mut current) = self.deadline.lock() {
             *current = Some(deadline);
         }
     }
 
-    /// Whether [`cancel`](Self::cancel) has been called.
+    /// Returns `true` if [`cancel`](Self::cancel) was called.
     pub fn is_cancelled(&self) -> bool {
         self.cancelled
             .load(Ordering::SeqCst)
     }
 
-    /// Whether [`mark_client_closed`](Self::mark_client_closed) has been
-    /// called (or a sink returned `Closed`).
+    /// Returns `true` if [`mark_client_closed`](Self::mark_client_closed) was
+    /// called or the sink returned [`SinkResult::Closed`](crate::SinkResult::Closed).
     pub fn is_client_closed(&self) -> bool {
         self.client_closed
             .load(Ordering::SeqCst)
     }
 
-    /// Whether the deadline has already been observed as missed. Does not
-    /// re-check the clock — see [`deadline_exceeded`](Self::deadline_exceeded).
+    /// Returns `true` if the deadline has already been observed as expired.
+    ///
+    /// Does not check the clock again; call
+    /// [`deadline_exceeded`](Self::deadline_exceeded) to test against a current
+    /// [`Instant`].
     pub fn is_deadline_exceeded(&self) -> bool {
         self.deadline_exceeded
             .load(Ordering::SeqCst)
     }
 
-    /// Checks the deadline against `now`, **latching** the result: once this
-    /// returns `true`, the control stays deadline-exceeded permanently.
+    /// Checks whether `now` has reached or passed the deadline and latches the
+    /// result.
+    ///
+    /// Once this returns `true`, the control permanently reports
+    /// deadline-exceeded even if [`set_deadline`](Self::set_deadline) is called
+    /// later.
     pub fn deadline_exceeded(&self, now: Instant) -> bool {
         if self.is_deadline_exceeded() {
             return true;
@@ -121,16 +137,15 @@ impl ExecutionControl {
         true
     }
 
-    /// How long remains until the deadline, measured from `now`.
+    /// Returns the time remaining before the deadline relative to `now`,
+    /// without latching expiration.
     ///
-    /// Returns `None` when no deadline is set and `Some(Duration::ZERO)` once
-    /// it has passed or has already been latched as exceeded. It only reads:
-    /// unlike [`deadline_exceeded`](Self::deadline_exceeded) it never latches
-    /// anything, so a native that bounds a wait by it can call it repeatedly.
-    ///
-    /// A native that blocks must end its wait no later than this, in addition
-    /// to `max_execution_time` (see `Call::execution_time_remaining`); the
-    /// engine does not interrupt a parked native at either limit.
+    /// Returns `None` if no deadline is set and `Some(Duration::ZERO)` once
+    /// the deadline has passed or been latched. Safe to call repeatedly from a
+    /// blocking native function to bound a wait alongside
+    /// [`Call::execution_time_remaining`](crate::native::Call::execution_time_remaining),
+    /// because the engine does not interrupt a parked native when either limit
+    /// expires.
     pub fn deadline_remaining(&self, now: Instant) -> Option<Duration> {
         if self.is_deadline_exceeded() {
             return Some(Duration::ZERO);
@@ -144,8 +159,10 @@ impl ExecutionControl {
         Some(deadline.saturating_duration_since(now))
     }
 
-    /// The abort cause this control would report right now — deadline takes
-    /// precedence over cancellation; `None` when neither has fired.
+    /// Returns the [`AbortReason`] active on this control right now, if any.
+    ///
+    /// [`AbortReason::DeadlineExceeded`] takes precedence over
+    /// [`AbortReason::HostAbort`]. Returns `None` when neither has triggered.
     pub fn abort_reason(&self) -> Option<AbortReason> {
         if self.is_deadline_exceeded() {
             return Some(AbortReason::DeadlineExceeded);
@@ -203,18 +220,19 @@ impl fmt::Debug for RequestState {
     }
 }
 
-/// Per-request execution options: a deadline, a shared
-/// [`ExecutionControl`], and host state for natives.
+/// Per-request controls passed to
+/// [`Engine::execute_with_sink_and_options`](crate::Engine::execute_with_sink_and_options):
+/// a cooperative deadline, a shared [`ExecutionControl`], per-request state for
+/// native Rust callbacks, and per-request trace sampling.
 ///
-/// # Deadlines are cooperative, not preemptive
+/// # Deadlines are cooperative
 ///
-/// The engine observes the deadline at output edges — unbuffered writes,
-/// flushes, and header sends — and once more after the script returns. A
-/// CPU-bound script that emits no output runs to completion; the report then
-/// records `timed_out` and post-deadline output is suppressed, but nothing
-/// interrupts the computation itself. Hosts that need a hard wall-clock stop
-/// must supervise at the process level (for example `ripht-host`'s
-/// request timeout), with this deadline as the in-request delivery cutoff.
+/// Ripht checks the deadline whenever PHP sends headers, writes unbuffered
+/// output, or flushes, and once more when the script returns. A PHP loop that
+/// produces no output runs past the deadline until it writes or finishes; at
+/// that point [`ExecutionReport::timed_out`](crate::ExecutionReport::timed_out)
+/// is set and further output is dropped. For a hard wall-clock kill, enforce
+/// the timeout on a worker process outside this crate.
 #[derive(Debug, Clone, Default)]
 pub struct ExecutionOptions {
     deadline: Option<Instant>,
@@ -224,35 +242,29 @@ pub struct ExecutionOptions {
 }
 
 impl ExecutionOptions {
-    /// Adds or replaces the deadline.
+    /// Sets or replaces the cooperative request deadline.
     pub fn deadline(mut self, deadline: Instant) -> Self {
         self.deadline = Some(deadline);
         self
     }
 
-    /// Adds or replaces the shared control.
+    /// Attaches a shared [`ExecutionControl`] handle for cancelling the
+    /// request or signaling client disconnect from another thread.
     pub fn control(mut self, control: Arc<ExecutionControl>) -> Self {
         self.control = Some(control);
         self
     }
 
-    /// Attaches a value that natives of this request read through
-    /// [`Call::request_state`](crate::native::Call::request_state).
+    /// Attaches a request-scoped value that native Rust callbacks can borrow
+    /// through [`Call::request_state`](crate::native::Call::request_state).
     ///
-    /// State is keyed by its concrete type: one value per type, and attaching
-    /// a second `Arc<T>` replaces the first. It travels with the request and
-    /// is visible to no other request. The request releases its reference
-    /// after `php_request_shutdown`, never while a native can still read it;
-    /// the value itself drops with its last `Arc`, which is at that point
-    /// unless the host kept a clone.
+    /// Values are keyed by their concrete Rust type `T` — attaching a second
+    /// `Arc<T>` replaces the earlier one. The value is visible only to this
+    /// request and is released after `php_request_shutdown` completes, once no
+    /// native callback can still borrow it.
     ///
-    /// `T::drop` must not panic. The request's own release runs inside
-    /// request teardown: a panic there is contained on an early-error path and
-    /// otherwise reaches the caller of the execute method, with the engine
-    /// already back between requests.
-    ///
-    /// `T` must be `Send + Sync`: the host builds the state on one thread and
-    /// the thread running the execution reads it.
+    /// `T::drop` should not panic, and `T` must be `Send + Sync` so the host
+    /// can build options on one thread and execute PHP on another:
     ///
     /// ```compile_fail
     /// use std::rc::Rc;
@@ -269,10 +281,11 @@ impl ExecutionOptions {
         self
     }
 
-    /// Whether this request starts the engine's automatic trace session; on
-    /// by default. A host that samples its requests passes `false` for one it
-    /// leaves out, so the engine records nothing for it even when tracing is
-    /// on.
+    /// Controls whether this request starts an automatic trace session
+    /// (default: `true`).
+    ///
+    /// Pass `false` when sampling requests so unsampled requests record no
+    /// trace even on an engine with function tracing enabled.
     pub fn trace_session(mut self, trace: bool) -> Self {
         self.untraced = !trace;
         self

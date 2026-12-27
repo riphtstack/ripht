@@ -1,4 +1,9 @@
-//! Copies a scanned tree into an empty directory.
+//! Validated directory tree copy into an empty destination directory.
+//!
+//! Scans the source under configured limits first, rejecting symlinks, hard
+//! links, special files, and unsafe names before creating any destination file,
+//! and normalizes permissions (`0755` / `0644`) so the copy preserves the
+//! source's canonical tree hash.
 
 use std::fs;
 use std::io::{self, Read};

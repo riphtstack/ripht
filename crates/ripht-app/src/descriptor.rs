@@ -1,3 +1,5 @@
+//! Immutable project snapshot produced by Composer discovery.
+
 use std::path::PathBuf;
 
 use crate::DiscoveryError;
@@ -6,10 +8,21 @@ use crate::entrypoint::{EntrypointPolicy, Entrypoints, discover_from_root};
 use crate::fingerprint::DiscoveryFingerprint;
 use crate::project::ProjectRoot;
 
-/// An immutable snapshot of metadata discovered from a Composer project.
+/// Immutable metadata captured from a Composer project on disk.
 ///
-/// Resolved entrypoint targets describe the filesystem at discovery time.
-/// Hosts executing mutable declared paths must validate them again at use time.
+/// Produced by [`App::discover`](crate::App::discover) and
+/// [`discover_from`](crate::discover_from), a `ProjectDescriptor` bundles:
+/// - the canonical project root directory ([`root`](Self::root)),
+/// - parsed `composer.json` autoload maps and dependencies
+///   ([`composer`](Self::composer)),
+/// - auto-detected web and console PHP entrypoints
+///   ([`entrypoints`](Self::entrypoints)), and
+/// - a content fingerprint that changes when `composer.json` or an entrypoint
+///   script changes ([`fingerprint`](Self::fingerprint)).
+///
+/// Entrypoint paths reflect the filesystem at discovery time. If files on disk
+/// may change between discovery and execution (for example, during local
+/// development), re-validate the path before executing it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProjectDescriptor {
     root: ProjectRoot,
@@ -32,22 +45,28 @@ impl ProjectDescriptor {
         })
     }
 
-    /// Returns the canonical project root.
+    /// Returns the canonical directory containing `composer.json`.
     pub fn root(&self) -> &ProjectRoot {
         &self.root
     }
 
-    /// Returns the parsed Composer project.
+    /// Returns the parsed `composer.json` metadata, including autoload rules
+    /// and package requirements.
     pub fn composer(&self) -> &ComposerProject {
         &self.composer
     }
 
-    /// Returns structurally discovered PHP entrypoints.
+    /// Returns the console script and web front controller discovered under
+    /// the project root using the default [`EntrypointPolicy`].
     pub fn entrypoints(&self) -> &Entrypoints {
         &self.entrypoints
     }
 
-    /// Returns the location-independent fingerprint of discovery content.
+    /// Returns the SHA-256 fingerprint of `composer.json` and the discovered
+    /// entrypoints.
+    ///
+    /// Because the digest excludes the absolute directory path, identical
+    /// checkouts in different locations have the same fingerprint.
     pub fn fingerprint(&self) -> &DiscoveryFingerprint {
         &self.fingerprint
     }

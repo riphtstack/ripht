@@ -1,9 +1,11 @@
-//! Ownership and permission checks that decide whether a cache path is trusted.
+//! Ownership and permission checks keeping [`ApplicationCache`](super::ApplicationCache)
+//! private to the current OS user.
 //!
-//! A cache hit is trusted by name, so anyone who can write into the cache root
-//! can plant a directory under a bundle identity (the identity is the public
-//! SHA-256 of the archive) and have its files served. The checks here keep the
-//! root and every entry under it private to the effective user.
+//! Because cache hits trust `<root>/<sha256>` by directory name, a shared or
+//! group-writable cache directory would let another local user pre-plant files
+//! under a known bundle hash. These helpers enforce that both the cache root
+//! and every cached entry are owned by the effective UID, not writable by group
+//! or others, and unchanged between check and open.
 
 use std::fs::{self, Metadata};
 use std::os::unix::fs::MetadataExt as StdMetadataExt;

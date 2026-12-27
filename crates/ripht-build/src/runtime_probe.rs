@@ -1,5 +1,10 @@
-//! The runtime probe: the PHP it runs, and the check of what it reports against
-//! a recipe and its build lock.
+//! Verifying a built PHP binary against its [`RuntimeRecipe`] and [`RuntimeBuildLock`].
+//!
+//! Runs a one-line PHP script (`-n -r ...`, ignoring any local `php.ini`) that
+//! prints `PHP_VERSION`, `PHP_SAPI`, `PHP_ZTS`, and `get_loaded_extensions()`
+//! as JSON, then checks that the PHP binary is non-thread-safe, matches the
+//! recipe version, and loads the exact set of extensions recorded in the build
+//! lock plus PHP's built-in core modules.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -65,43 +70,44 @@ struct RuntimeProbe {
     functions: BTreeMap<String, bool>,
 }
 
-/// Why a probed PHP does not run as its recipe and build lock describe.
+/// Errors returned when a built PHP binary fails its runtime probe.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum RuntimeProbeError {
-    /// The probe's runtime could not be started.
+    /// The probe process could not be started.
     #[cfg(windows)]
     #[error("failed to execute staged PHP runtime probe: {0}")]
     Start(#[source] std::io::Error),
-    /// The bounded process runner could not complete the probe.
+    /// The process runner failed to finish running the probe.
     #[cfg(windows)]
     #[error("staged PHP runtime probe failed: {0}")]
     Execution(#[source] processkit::Error),
-    /// The probe emitted more bytes than its bound.
+    /// The probe printed more output than the configured byte limit.
     #[cfg(windows)]
     #[error("staged PHP runtime probe exceeded the {limit}-byte output limit")]
     OutputTooLarge {
-        /// Maximum retained output bytes.
+        /// Maximum captured output bytes.
         limit: usize,
     },
-    /// The probe failed, or reported another PHP version, SAPI or thread safety.
+    /// The probe exited with an error or reported the wrong PHP version, SAPI,
+    /// or thread-safety setting.
     #[error("invalid staged PHP runtime: {detail}")]
     Invalid {
-        /// Rejected runtime detail.
+        /// Explanation of what failed or differed.
         detail: String,
     },
-    /// The probed PHP omitted an extension from the build lock's static closure
-    /// or from the core extensions PHP itself registers.
+    /// The probed PHP binary did not load a required extension from the build
+    /// lock or PHP's built-in core set.
     #[error("staged PHP runtime omitted required extension {extension:?}")]
     MissingExtension {
-        /// Missing canonical extension name.
+        /// Canonical name of the missing extension.
         extension: String,
     },
-    /// The probed PHP reported an extension that is neither in the build lock's
-    /// static closure nor a core extension PHP itself registers.
+    /// The probed PHP binary loaded an extension that is neither in the build
+    /// lock nor in PHP's built-in core set.
     #[error("staged PHP runtime reported unexpected extension {extension:?}")]
     UnexpectedExtension {
-        /// Unexpected canonical extension name.
+        /// Canonical name of the unexpected extension.
         extension: String,
     },
 }

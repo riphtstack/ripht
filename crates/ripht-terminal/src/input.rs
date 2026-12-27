@@ -1,3 +1,14 @@
+//! Thread-bound interactive terminal input session with wake support.
+//!
+//! [`TerminalInput`] pairs [`RawMode`] with optional reporting modes (mouse,
+//! focus, bracketed paste, and progressive keyboard protocols) and reads
+//! normalized [`TerminalEvent`] values through [`TerminalInput::wait`].
+//!
+//! Other threads can wake a blocked [`TerminalInput::wait`] call immediately
+//! via [`TerminalInputWaker`] — for example when new output arrives over a
+//! socket or when a shutdown signal fires — so the event loop never has to spin
+//! on short polling timeouts.
+
 use std::fmt;
 use std::io::{self, IsTerminal, Write};
 use std::marker::PhantomData;
@@ -14,34 +25,42 @@ use crate::{RawMode, TerminalControlError, TerminalEvent};
 const INDEFINITE_WAIT: Duration = Duration::from_millis(u32::MAX as u64 - 1);
 
 bitflags::bitflags! {
-    /// Terminal input-reporting modes requested for one input session.
+    /// Optional terminal reporting modes enabled for a [`TerminalInput`] session.
     #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
     pub struct TerminalInputModes: u8 {
-        /// Report mouse buttons, motion, and wheel events.
+        /// Report mouse button presses, releases, drags, pointer motion, and
+        /// scroll-wheel events.
         const MOUSE = 1 << 0;
-        /// Report terminal focus changes.
+        /// Report terminal window focus gained and focus lost events.
         const FOCUS = 1 << 1;
-        /// Deliver pasted text as one bracketed-paste event.
+        /// Deliver pasted text as a single [`TerminalEvent::Paste`] instead of
+        /// individual keystrokes (Unix only).
         const BRACKETED_PASTE = 1 << 2;
     }
 }
 
 bitflags::bitflags! {
-    /// Progressive keyboard-reporting flags requested for one input session.
+    /// Progressive keyboard-protocol flags (Kitty keyboard protocol) for Unix
+    /// terminals that support them.
     #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
     pub struct KeyboardEnhancementFlags: u8 {
-        /// Report Escape distinctly from modified keys.
+        /// Distinguish Escape from Alt-modified and CSI-encoded keys.
         const DISAMBIGUATE_ESCAPE_CODES = 1 << 0;
-        /// Report press, repeat, and release event kinds.
+        /// Report key press, repeat, and release transitions separately.
         const REPORT_EVENT_TYPES = 1 << 1;
-        /// Report alternate key representations.
+        /// Report shifted and base-layout key representations alongside the
+        /// primary character.
         const REPORT_ALTERNATE_KEYS = 1 << 2;
-        /// Report every key through an escape sequence.
+        /// Report every key (including plain characters) as an escape sequence.
         const REPORT_ALL_KEYS_AS_ESCAPE_CODES = 1 << 3;
     }
 }
 
-/// Requested behavior for one owned terminal input session.
+/// Configuration passed to [`TerminalInput::open`] to choose which extra input
+/// reporting modes to enable alongside raw mode.
+///
+/// By default ([`TerminalInputConfig::default`]), only keyboard and window
+/// resize events are enabled.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct TerminalInputConfig {
@@ -50,114 +69,138 @@ pub struct TerminalInputConfig {
 }
 
 impl TerminalInputConfig {
-    /// Creates an input configuration from explicit mode sets.
+    /// Creates an input configuration from explicit mode and keyboard flag sets.
     pub const fn new(modes: TerminalInputModes, keyboard: KeyboardEnhancementFlags) -> Self {
         Self { modes, keyboard }
     }
 
-    /// Returns requested mouse, focus, and paste modes.
+    /// Returns the requested mouse, focus, and bracketed-paste modes.
     pub const fn modes(self) -> TerminalInputModes {
         self.modes
     }
 
-    /// Returns requested progressive keyboard flags.
+    /// Returns the requested progressive keyboard enhancement flags.
     pub const fn keyboard(self) -> KeyboardEnhancementFlags {
         self.keyboard
     }
 
-    /// Requests mouse button, motion, and wheel events.
+    /// Enables mouse button, motion, and wheel reporting.
     pub fn mouse_capture(mut self) -> Self {
         self.modes.insert(TerminalInputModes::MOUSE);
         self
     }
 
-    /// Requests terminal focus events.
+    /// Enables terminal focus gained/lost events.
     pub fn focus_events(mut self) -> Self {
         self.modes.insert(TerminalInputModes::FOCUS);
         self
     }
 
-    /// Requests bracketed-paste events.
+    /// Enables bracketed-paste events (Unix only; returns
+    /// [`TerminalInputError::Unsupported`] on Windows).
     pub fn bracketed_paste(mut self) -> Self {
         self.modes.insert(TerminalInputModes::BRACKETED_PASTE);
         self
     }
 
-    /// Requests progressive keyboard enhancements.
+    /// Sets progressive keyboard enhancement flags (Unix only; non-empty flags
+    /// return [`TerminalInputError::Unsupported`] on Windows).
     pub fn keyboard_enhancements(mut self, flags: KeyboardEnhancementFlags) -> Self {
         self.keyboard = flags;
         self
     }
 }
 
-/// A terminal input capability that is unavailable on the current platform.
+/// An input-reporting mode that cannot be enabled on the current operating
+/// system.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum UnsupportedInputMode {
-    /// Bracketed-paste events.
+    /// Bracketed-paste mode is not supported on Windows consoles.
     BracketedPaste,
-    /// Progressive keyboard enhancement.
+    /// Progressive keyboard enhancements are not supported on Windows consoles.
     KeyboardEnhancement,
 }
 
-/// Current lifecycle state of an owned terminal input session.
+/// Current lifecycle state of a [`TerminalInput`] session.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum TerminalInputState {
-    /// Raw mode and requested reporting modes are active.
+    /// Raw mode and all requested reporting modes are active and ready for
+    /// [`TerminalInput::wait`].
     Active,
-    /// Captured terminal state has been restored.
+    /// Saved terminal modes have been restored; call [`TerminalInput::resume`]
+    /// to re-enter raw input.
     Suspended,
-    /// A restoration stage failed and must be retried.
+    /// A restoration step failed; call [`TerminalInput::restore`] or
+    /// [`TerminalInput::suspend`] again to retry cleanup.
     RestorationPending,
 }
 
-/// Result of waiting for terminal input, an external wake, or a deadline.
+/// Outcome returned by [`TerminalInput::wait`].
 #[derive(Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum TerminalInputWait {
-    /// One normalized terminal event is ready.
+    /// One normalized keyboard, mouse, focus, paste, or resize event arrived.
     Event(TerminalEvent),
-    /// An external owner woke the input wait without inserting an event.
+    /// Another thread called [`TerminalInputWaker::wake`], or the OS wait was
+    /// interrupted by a signal.
     Woken,
-    /// The requested deadline elapsed.
+    /// The optional deadline passed before any event or wake arrived.
     Deadline,
 }
 
-/// Cloneable handle that wakes the terminal input owner's current or next wait.
+/// Thread-safe, cloneable handle that wakes a [`TerminalInput::wait`] call.
+///
+/// Obtain a waker with [`TerminalInput::waker`] and move it to any background
+/// thread (such as a socket reader or signal watcher) that needs to interrupt
+/// an idle terminal wait without injecting a fake keystroke.
 #[derive(Clone, Debug)]
 pub struct TerminalInputWaker(crossterm::event::PollWaker);
 
 impl TerminalInputWaker {
-    /// Wakes the terminal input wait without inserting a synthetic event.
+    /// Wakes the owning [`TerminalInput::wait`] call immediately, causing it to
+    /// return [`TerminalInputWait::Woken`].
+    ///
+    /// If the terminal thread is not currently inside `wait`, the next `wait`
+    /// call wakes immediately.
     ///
     /// # Errors
     ///
-    /// Returns the backend error when the platform wake primitive fails.
+    /// Returns [`TerminalInputError::Backend`] if the platform wake primitive
+    /// fails.
     pub fn wake(&self) -> Result<(), TerminalInputError> {
         self.0.wake().map_err(Into::into)
     }
 }
 
-/// Error while acquiring or operating a terminal input session.
+/// Error returned while opening, reading, suspending, or resuming
+/// [`TerminalInput`].
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum TerminalInputError {
-    /// Another Ripht guard owns terminal state.
+    /// Another [`RawMode`] or [`TerminalInput`] guard already owns raw mode in
+    /// this process.
     AlreadyOwned,
-    /// A prior guard was dropped without restoring terminal state.
+    /// A prior guard failed to restore terminal state during `Drop`, poisoning
+    /// the process-wide lease.
     Poisoned,
-    /// Raw mode was already active outside the Ripht ownership lease.
+    /// Raw mode was already enabled outside `ripht-terminal`.
     ExternalRawMode,
-    /// The control writer is redirected.
+    /// On Unix, enabling extra reporting modes requires a `control` writer
+    /// attached to a real terminal rather than a pipe or file.
     ControlNotTerminal,
-    /// Windows mouse input requires an attached process standard output.
+    /// On Windows, mouse capture requires process stdout to be an attached
+    /// console so coordinates can be mapped to the visible window.
     MouseOutputNotTerminal,
-    /// The requested mode is unsupported on this platform.
+    /// A requested mode in [`TerminalInputConfig`] is not supported on this
+    /// platform.
     Unsupported(UnsupportedInputMode),
-    /// The session cannot perform this operation in its current state.
+    /// The operation is not allowed in the session's current
+    /// [`TerminalInputState`] (for example calling `wait` while suspended, or
+    /// `resume` while restoration is pending).
     InvalidState(TerminalInputState),
-    /// The terminal backend rejected the operation.
+    /// The underlying operating-system or terminal backend call failed.
     Backend(io::Error),
 }
 
@@ -215,13 +258,50 @@ impl From<TerminalControlError> for TerminalInputError {
     }
 }
 
-/// One thread-bound terminal input session.
+/// Thread-bound interactive terminal input session.
 ///
-/// The session owns raw mode and every requested input-reporting mode. It must
-/// be read, suspended, resumed, restored, and dropped on its creating thread.
-/// On Windows, Crossterm reads the process standard input and output handles;
-/// both must remain stable while the session is active. Mouse parsing requires
-/// standard output to remain attached so buffer coordinates can be resolved.
+/// `TerminalInput` owns a [`RawMode`] guard plus every reporting mode requested
+/// in [`TerminalInputConfig`], and restores all of them automatically when
+/// dropped. Because underlying terminal input state is thread-bound, a
+/// `TerminalInput` is `!Send` and `!Sync`: open, read, suspend, resume, and
+/// drop it on the same thread. To wake [`Self::wait`] from another thread,
+/// clone a [`TerminalInputWaker`] via [`Self::waker`].
+///
+/// On Windows, the event backend reads the process's standard input and output
+/// handles, so both must remain stable while the session is active, and mouse
+/// capture requires standard output to stay attached to a console so buffer
+/// coordinates can be translated to visible window coordinates.
+///
+/// # Examples
+///
+/// ```rust,no_run
+/// use std::io;
+/// use std::time::{Duration, Instant};
+/// use ripht_terminal::{
+///     TerminalEvent, TerminalInput, TerminalInputConfig, TerminalInputError,
+///     TerminalInputWait, TerminalKeyCode, TerminalNamedKey,
+/// };
+///
+/// fn read_until_escape() -> Result<(), TerminalInputError> {
+///     let mut input = TerminalInput::open(TerminalInputConfig::default(), io::stdout())?;
+///     let _waker = input.waker(); // Share with another thread if you need external wakes.
+///
+///     loop {
+///         let deadline = Instant::now() + Duration::from_secs(1);
+///         match input.wait(Some(deadline))? {
+///             TerminalInputWait::Event(TerminalEvent::Key(key))
+///                 if key.code() == TerminalKeyCode::Named(TerminalNamedKey::Escape) =>
+///             {
+///                 break;
+///             }
+///             TerminalInputWait::Event(_) | TerminalInputWait::Woken | TerminalInputWait::Deadline => {}
+///             _ => {}
+///         }
+///     }
+///
+///     Ok(())
+/// }
+/// ```
 #[must_use = "dropping the session immediately restores terminal state"]
 pub struct TerminalInput {
     raw: RawMode,
@@ -239,15 +319,22 @@ pub struct TerminalInput {
 }
 
 impl TerminalInput {
-    /// Acquires terminal input and enables requested reporting modes.
+    /// Enables raw mode and any requested input-reporting modes for this
+    /// session.
+    ///
+    /// On Unix, `control` receives the escape sequences that enable and disable
+    /// extra reporting modes (typically `std::io::stdout()`). When extra modes
+    /// are requested, `control` must be attached to a terminal.
     ///
     /// # Errors
     ///
-    /// Returns an unsupported error for Windows paste or progressive keyboard
-    /// requests, [`TerminalInputError::ControlNotTerminal`] when Unix control
-    /// sequences would be written to a redirected destination,
-    /// [`TerminalInputError::MouseOutputNotTerminal`] when Windows mouse input
-    /// cannot inspect process standard output, or a terminal-control error.
+    /// Returns [`TerminalInputError::Unsupported`] for Windows bracketed-paste
+    /// or progressive keyboard requests,
+    /// [`TerminalInputError::ControlNotTerminal`] when Unix control sequences
+    /// would be written to a redirected writer,
+    /// [`TerminalInputError::MouseOutputNotTerminal`] when Windows mouse
+    /// capture cannot query process standard output, or a raw-mode/backend
+    /// error.
     pub fn open<W>(config: TerminalInputConfig, control: W) -> Result<Self, TerminalInputError>
     where
         W: IsTerminal + Write + 'static,
@@ -298,29 +385,35 @@ impl TerminalInput {
         Ok(input)
     }
 
-    /// Returns whether this session currently has raw input active.
+    /// Returns `true` when raw input and all requested reporting modes are
+    /// currently active.
     pub fn is_active(&self) -> bool {
         self.state == TerminalInputState::Active
     }
 
-    /// Returns the session lifecycle state.
+    /// Returns the session's current lifecycle state.
     pub const fn state(&self) -> TerminalInputState {
         self.state
     }
 
-    /// Returns a handle that wakes this input session's current or next wait.
+    /// Returns a cloneable, thread-safe handle that wakes [`Self::wait`].
     pub fn waker(&self) -> TerminalInputWaker {
         self.waker.clone()
     }
 
-    /// Waits for one normalized event, an external wake, or an optional deadline.
+    /// Blocks until a terminal event arrives, [`TerminalInputWaker::wake`] is
+    /// called, a signal interrupts the wait, or `deadline` passes.
     ///
-    /// On Windows, a character entered as an Alt code arrives as a press with no release.
+    /// Pass `None` to wait indefinitely until an event or external wake arrives.
+    /// On Windows, non-ASCII characters typed with numpad Alt codes arrive as a
+    /// [`TerminalKeyEventKind::Press`](crate::TerminalKeyEventKind::Press) with
+    /// no matching release.
     ///
     /// # Errors
     ///
-    /// Returns [`TerminalInputError::InvalidState`] unless the session is
-    /// active, or the backend polling, read, or coordinate-correction error.
+    /// Returns [`TerminalInputError::InvalidState`] if the session is suspended
+    /// or has pending restoration, or [`TerminalInputError::Backend`] if
+    /// polling, reading, or Windows coordinate adjustment fails.
     pub fn wait(
         &mut self,
         deadline: Option<Instant>,
@@ -378,20 +471,24 @@ impl TerminalInput {
         }
     }
 
-    /// Suspends input after restoring raw mode and reporting modes.
+    /// Restores reporting modes and raw mode so the process can suspend or hand
+    /// the terminal to a child process.
     ///
-    /// Failed stages remain retryable, and every stage is attempted even when
-    /// an earlier stage fails.
+    /// Every cleanup step is attempted even if an earlier step fails. On
+    /// failure, the session enters [`TerminalInputState::RestorationPending`]
+    /// so you can retry cleanup by calling `suspend` or [`Self::restore`]
+    /// again.
     ///
-    /// A caller that then stops itself raises `SIGTSTP` or `SIGSTOP` on the
-    /// calling thread (`raise`), not `kill(getpid(), …)`: a process-directed
-    /// stop can land on another thread while this one runs on into
-    /// [`resume`](Self::resume). A duplex handler's thread blocks `SIGTSTP`: unblock
-    /// it there before raising it, or raise `SIGSTOP`.
+    /// When suspending your own process on Unix after `suspend()`, raise
+    /// `SIGTSTP` or `SIGSTOP` on the calling thread (`raise`), not
+    /// `kill(getpid(), ...)`: a process-wide stop can be delivered to another
+    /// thread while this thread continues straight into [`Self::resume`]. If
+    /// the calling thread currently blocks `SIGTSTP`, unblock it first or raise
+    /// `SIGSTOP`.
     ///
     /// # Errors
     ///
-    /// Returns the first terminal-control error after attempting all cleanup.
+    /// Returns the first error encountered after attempting all cleanup steps.
     pub fn suspend(&mut self) -> Result<(), TerminalInputError> {
         if self.state == TerminalInputState::Suspended {
             return Ok(());
@@ -407,14 +504,15 @@ impl TerminalInput {
         result
     }
 
-    /// Explicitly restores captured terminal state.
+    /// Explicitly restores all terminal modes while keeping the session open
+    /// and resumable via [`Self::resume`].
     ///
-    /// The live session remains resumable through [`Self::resume`]. Dropping a
-    /// successfully restored session performs no additional terminal changes.
+    /// Dropping a session after `restore` succeeds performs no further terminal
+    /// I/O. Equivalent to [`Self::suspend`].
     ///
     /// # Errors
     ///
-    /// Returns the first terminal-control error after attempting all cleanup.
+    /// Returns the first error encountered after attempting all cleanup steps.
     pub fn restore(&mut self) -> Result<(), TerminalInputError> {
         self.suspend()
     }
@@ -433,12 +531,20 @@ impl TerminalInput {
             .map_or(Ok(()), Err)
     }
 
-    /// Resumes raw input and requested reporting modes.
+    /// Re-enables raw mode and requested reporting modes after a successful
+    /// [`Self::suspend`] or [`Self::restore`].
+    ///
+    /// If re-enabling a reporting mode fails on Unix, this method rolls back
+    /// the partial activation so the session returns to
+    /// [`TerminalInputState::Suspended`] (or
+    /// [`TerminalInputState::RestorationPending`] if rollback also fails).
     ///
     /// # Errors
     ///
-    /// Returns the terminal-control error after attempting to roll back a
-    /// partial activation.
+    /// Returns [`TerminalInputError::InvalidState`] if restoration is still
+    /// pending, [`TerminalInputError::ExternalRawMode`] if something else
+    /// enabled raw mode in the meantime, or [`TerminalInputError::Backend`] on
+    /// an OS or write error.
     pub fn resume(&mut self) -> Result<(), TerminalInputError> {
         if self.is_active() {
             return Ok(());

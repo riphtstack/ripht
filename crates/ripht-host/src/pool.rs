@@ -1,8 +1,11 @@
-//! Fixed worker-pool state machine.
+//! Fixed-size PHP worker pool state machine.
 //!
-//! [`WorkerPool`] owns bounded FIFO admission, per-slot [`WorkerState`]
-//! transitions, generation-checked leases, restart policy, and drain-aware
-//! shutdown progression. It performs no process or transport I/O.
+//! [`WorkerPool`] tracks each worker slot's [`WorkerState`], queues requests up
+//! to the configured limit when all workers are busy, decides when a worker is
+//! recycled or retired (after `max_requests`, idle timeout, soft memory limit,
+//! or a rolling reload), and coordinates graceful draining. It performs no
+//! process or socket I/O itself; [`HostRuntime`](crate::HostRuntime) drives it
+//! for you in normal servers.
 
 use std::collections::VecDeque;
 use std::num::{NonZeroU32, NonZeroU64};
@@ -17,28 +20,28 @@ use ripht_php_protocol::WorkerIdentity;
 const MAX_MEMORY_RECYCLES: u8 = 3;
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
-/// Observable state of one fixed worker slot.
+/// Lifecycle state of one PHP worker slot in the pool.
 #[non_exhaustive]
 #[serde(rename_all = "snake_case")]
 pub enum WorkerState {
-    /// A generation is spawning or handshaking.
+    /// Spawning a worker process and waiting for its startup handshake.
     Starting,
-    /// The worker can accept a lease.
+    /// Ready and waiting to handle the next PHP request.
     Idle,
-    /// The worker owns one request lease.
+    /// Currently executing one PHP request.
     Leased,
-    /// The worker may finish admitted work but accepts no new work.
+    /// Shutting down: may finish already-queued requests but accepts no new ones.
     Draining,
-    /// The worker process is being stopped.
+    /// Being stopped for recycling, rolling reload, or host shutdown.
     Stopping,
-    /// A live process remains owned but cannot accept work.
+    /// Worker process is still alive after a failed stop or spawn and cannot take requests.
     Unavailable,
-    /// The slot has no live process and will not restart.
+    /// No worker process is running in this slot and it will not restart.
     Dead,
 }
 
 impl WorkerState {
-    /// Returns the stable lowercase state name.
+    /// Returns the lowercase name used in status JSON and logs.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -54,20 +57,20 @@ impl WorkerState {
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
-/// Status snapshot for one fixed worker slot.
+/// Point-in-time status of one fixed worker slot, returned in [`HostSnapshot::workers`](crate::HostSnapshot::workers).
 #[non_exhaustive]
 pub struct WorkerStatus {
-    /// Stable zero-based slot identifier.
+    /// Zero-based index of this worker slot.
     pub slot_id: u32,
-    /// Nonzero process generation within the slot.
+    /// Monotonic generation counter incremented each time this slot spawns a new worker process.
     pub generation: NonZeroU64,
-    /// Live operating-system process identifier, when present.
+    /// OS process ID of the current worker process, if one is running.
     pub pid: Option<u32>,
-    /// Current slot state.
+    /// Current lifecycle state of this slot.
     pub state: WorkerState,
-    /// Requests completed across all slot generations.
+    /// Total PHP requests completed by this slot across all worker generations.
     pub request_count: u64,
-    /// Most recently leased request identifier.
+    /// ID of the most recent request leased to this slot, if any.
     pub last_request_id: Option<u64>,
 }
 
@@ -130,29 +133,29 @@ pub(crate) enum FailedSpawnOwnership {
     Retained(Option<WorkerIdentity>),
 }
 
-/// One admitted request and host-defined payload.
+/// One queued request waiting to be leased to an idle worker.
 pub struct Job<T> {
     /// Host-unique request identifier.
     pub request_id: u64,
-    /// Payload consumed by the worker transport.
+    /// Request payload handed to the worker transport.
     pub payload: T,
 }
 
-/// Exclusive assignment of one job to one worker generation.
+/// Exclusive assignment of one [`Job`] to one exact worker process generation.
 pub struct Lease<T> {
-    /// Exact worker identity owning the assignment.
+    /// Slot, generation, and PID of the worker executing this request.
     pub worker: WorkerIdentity,
     /// Assigned request.
     pub job: Job<T>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-/// Refusal returned by bounded admission.
+/// Reason [`WorkerPool::admit`] refused a new request (mapped to `503 Service Unavailable` by [`host_router`](crate::host_router)).
 #[non_exhaustive]
 pub enum AdmissionError {
-    /// Shutdown has stopped new admission.
+    /// The host is draining or shutting down and no longer accepts new requests.
     Draining,
-    /// The bounded queue has no remaining capacity.
+    /// All workers are busy and the bounded queue is full.
     QueueFull,
 }
 
@@ -223,62 +226,60 @@ impl std::fmt::Display for PoolError {
 impl std::error::Error for PoolError {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-/// Process action required after a request completes.
+/// What the host should do with a worker process after a request finishes.
 #[non_exhaustive]
 pub enum CompletionAction {
-    /// Lease another request using the same worker generation.
+    /// Keep the worker alive and lease the next request to it.
     Reuse,
-    /// Stop and replace the worker because a recycle policy fired.
+    /// Stop this worker and spawn a fresh replacement (for example `max_requests`
+    /// reached, soft memory limit exceeded, or a rolling reload).
     Recycle,
-    /// Stop and retire the worker because the memory circuit breaker fired;
-    /// no replacement is started.
+    /// Stop this worker and leave the slot dead without restarting (triggered
+    /// after three consecutive memory-limit recycles).
     Retire,
-    /// Stop the worker without replacement.
+    /// Stop this worker without spawning a replacement (for example during shutdown).
     Stop,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-/// Pool action required after a worker process exits.
+/// Whether the host should spawn a replacement after a worker process exits.
 pub enum ExitAction {
-    /// Spawn the specified next generation.
+    /// Spawn a new worker process assigned `generation`.
     Restart {
-        /// Nonzero generation assigned to the replacement process.
+        /// Next monotonic generation number for this slot.
         generation: NonZeroU64,
     },
-    /// Leave the slot dead.
+    /// Leave the slot [`WorkerState::Dead`] with no replacement.
     Stop,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
-/// Reason a worker process exited.
+/// Classification of why a worker process exited.
 #[non_exhaustive]
 #[serde(rename_all = "snake_case")]
 pub enum WorkerExit {
-    /// The worker exited normally without a recycle request.
+    /// The worker exited with status `0` without being asked to recycle.
     Clean,
-    /// The worker exited unexpectedly.
+    /// The worker crashed (non-zero exit, fatal signal, segfault, or hard memory limit).
     Crash,
-    /// The host intentionally stopped the worker for recycling.
+    /// The host stopped the worker to replace it with a fresh process.
     Recycle,
-    /// The host intentionally stopped the worker without replacement.
+    /// The host stopped the worker permanently (shutdown or memory circuit breaker).
     Retired,
 }
 
-/// Fixed worker-pool state machine with bounded FIFO admission.
+/// Fixed-size worker pool state machine with bounded FIFO queueing.
 ///
-/// Call sequence for one request:
+/// Typical lifecycle for one request:
 ///
-/// 1. [`Self::admit`] — queue the job. Valid while slots are still starting.
-/// 2. [`Self::mark_ready`] — record a slot handshake; the slot becomes idle.
-/// 3. [`Self::lease_next`] — assign the oldest queued job to an idle slot.
-/// 4. [`Self::complete`] — finish the lease; the returned
-///    [`CompletionAction`] says whether to reuse, recycle, retire, or stop
-///    the worker.
-/// 5. [`Self::worker_exited`] — record process exit; the returned
-///    [`ExitAction`] says whether to spawn the next generation.
-///
-/// [`Self::worker_exited`] is also valid at any other time the slot owns a
-/// live process — a crash does not wait for a lease to finish.
+/// 1. [`Self::admit`] — enqueue the request (fails with [`AdmissionError::QueueFull`]
+///    when the queue is full or [`AdmissionError::Draining`] during shutdown).
+/// 2. [`Self::mark_ready`] — mark a starting slot idle once its worker handshake succeeds.
+/// 3. [`Self::lease_next`] — hand the oldest queued request to an idle slot.
+/// 4. [`Self::complete`] — finish the request and inspect the returned
+///    [`CompletionAction`] (`Reuse`, `Recycle`, `Retire`, or `Stop`).
+/// 5. [`Self::worker_exited`] — record a worker process exit (at any time,
+///    including a mid-request crash) and inspect [`ExitAction`].
 pub struct WorkerPool<T> {
     config: PoolConfig,
     queue: VecDeque<Job<T>>,

@@ -1,18 +1,10 @@
-//! Core SAPI implementation and PHP lifecycle management.
+//! Core PHP SAPI lifecycle management, configuration, and execution entry
+//! points ([`Engine`], [`Executor`], [`SapiConfig`], and [`native`]).
 //!
-//! Handles module startup/shutdown (MINIT/MSHUTDOWN), callback registration,
-//! and provides the primary `Engine` interface for script execution.
-//!
-//! Adheres to the Common Gateway Interface (CGI) Version 1.1 specification for environment variable semantics.
-//!
-//! ## Specification Compliance
-//!
-//! This SAPI implements CGI/1.1 meta-variable conventions as defined in:
-//! - [RFC 3875 - The Common Gateway Interface (CGI) Version 1.1](https://datatracker.ietf.org/doc/html/rfc3875)
-//!
-//! Specifically:
-//! - Section 4.1: Request Meta-Variables
-//! - Section 4.1.4: `GATEWAY_INTERFACE` set to `CGI/1.1`
+//! Handles PHP module startup/shutdown (MINIT/MSHUTDOWN), SAPI callbacks,
+//! single-caller serialization for non-ZTS PHP, and CGI/1.1 meta-variables
+//! ([RFC 3875](https://datatracker.ietf.org/doc/html/rfc3875), including
+//! `GATEWAY_INTERFACE = CGI/1.1`).
 
 use std::ffi::{CStr, CString, OsString};
 use std::os::raw::c_int;
@@ -28,9 +20,11 @@ use tracing::{error, info, trace};
 mod callbacks;
 #[cfg(test)]
 pub(crate) use callbacks::tests as callback_tests;
+/// SAPI startup configuration ([`SapiConfig`]) and INI directive validation.
 pub mod config;
 mod executor;
 pub(crate) mod ffi;
+/// Registering native Rust functions, PHP classes, and startup hooks callable from PHP.
 pub mod native;
 pub(crate) mod native_functions;
 mod process_title;
@@ -547,150 +541,141 @@ unsafe fn foreign_native_function(
     None
 }
 
-/// Errors from SAPI initialization and configuration.
+/// Errors returned when configuring, starting, or tuning the PHP engine.
 #[derive(Debug, Clone, Error)]
 #[non_exhaustive]
 pub enum SapiError {
-    /// A live-engine operation ran before the engine started.
+    /// A runtime-only call (such as [`Engine::set_ini`] or
+    /// [`Engine::set_trace_patterns`]) ran before [`Engine::start`].
     #[error("PHP engine not initialized")]
     NotInitialized,
 
-    /// Engine startup failed; the message carries the stage that failed.
+    /// PHP module startup failed; the string names the stage that failed.
     #[error("PHP initialization failed: {0}")]
     InitializationFailed(String),
 
-    /// [`Engine::configure`] came after the first initialization attempt.
-    ///
-    /// Initialization is process-global and one-shot, so configuration closes
-    /// whether that attempt succeeds or fails.
+    /// [`Engine::configure`] was called after PHP initialization was already
+    /// attempted (whether startup succeeded or failed).
     #[error(
         "PHP initialization was already attempted — configure() must be called before start(), executor(), or execution"
     )]
     AlreadyInitialized,
 
-    /// [`Engine::configure`] was called twice.
+    /// [`Engine::configure`] was called more than once.
     #[error("SAPI already configured — configure() can only be called once")]
     AlreadyConfigured,
 
-    /// Configured SAPI name contains a null byte.
+    /// Configured [`SapiConfig::sapi_name`] contains a NUL byte.
     #[error("SAPI name contains null byte: {0:?}")]
     InvalidSapiName(String),
 
-    /// Configured pretty name contains a null byte.
+    /// Configured [`SapiConfig::pretty_name`] contains a NUL byte.
     #[error("pretty name contains null byte: {0:?}")]
     InvalidPrettyName(String),
 
-    /// Configured server-software string contains a null byte.
+    /// Configured [`SapiConfig::server_software`] contains a NUL byte.
     #[error("server software string contains null byte: {0:?}")]
     InvalidServerSoftware(String),
 
-    /// INI key contains a null byte.
+    /// An INI directive key contains a NUL byte.
     #[error("INI key contains null byte")]
     InvalidIniKey,
 
-    /// INI value contains a null byte.
+    /// An INI directive value contains a NUL byte.
     #[error("INI value contains null byte")]
     InvalidIniValue,
 
-    /// Module-level INI directive has an invalid key or value shape.
+    /// A startup INI directive failed syntax validation
+    /// ([`validate_ini_directive`]).
     #[error(transparent)]
     InvalidIniDirective(#[from] IniDirectiveError),
 
-    /// Configured `php.ini` path contains a null byte.
+    /// Configured [`SapiConfig::ini_path`] contains a NUL byte.
     #[error("INI path contains null byte")]
     InvalidIniPath,
 
-    /// Configured executable location contains a null byte.
+    /// Configured [`SapiConfig::executable_location`] contains a NUL byte.
     #[error("executable location contains null byte")]
     InvalidExecutableLocation,
 
-    /// Automatic execute-session tracing requested more nodes than the native
-    /// tracer can represent.
+    /// Configured [`SapiConfig::automatic_trace_node_limit`] exceeds
+    /// [`MAX_TRACE_NODES`](crate::MAX_TRACE_NODES).
     #[error(
         "automatic trace node limit {requested} exceeds the engine maximum {maximum}"
     )]
     AutomaticTraceNodeLimitExceedsMaximum {
-        /// Requested automatic per-session bound.
+        /// Requested per-session node limit.
         requested: u32,
-        /// Compiled native tracer ceiling.
+        /// Maximum limit supported by the compiled tracer.
         maximum: u32,
     },
 
-    /// A native function shares its name with another PHP function.
+    /// A registered native function shares a name (ASCII case-insensitively)
+    /// with another native function, Ripht's built-in
+    /// `fastcgi_finish_request`, or an existing PHP / extension function.
     ///
-    /// PHP registers a native table all or none: one name that is already
-    /// taken unregisters every function from that table, Ripht's own
-    /// `fastcgi_finish_request` included. Names differing only in ASCII case
-    /// share a name. Two raise sites produce this error. A duplicate inside the
-    /// caller's own table is raised while resolving the configuration, before
-    /// PHP starts. A name that PHP or one of its extensions already registered
-    /// is raised after module startup, once the table has been looked up.
+    /// PHP registers a function table all-or-nothing, so a collision would
+    /// silently unregister every native function in the table; Ripht rejects
+    /// it instead.
     #[error(
         "native function {name:?} shares a name with another PHP function; \
          PHP registers additional native functions all or none"
     )]
     NativeFunctionCollision {
-        /// The colliding name, as the configured table spells it.
+        /// The colliding function name as configured.
         name: String,
     },
 
-    /// A native function has a name a PHP script could not declare, or an
-    /// [`OwnedFunction`](crate::native::OwnedFunction) was built with
-    /// malformed arginfo; `reason` says how.
+    /// A native function has an invalid PHP name (see
+    /// [`native::php_name_problem`]) or an [`native::OwnedFunction`] was built
+    /// with invalid arginfo.
     #[error("native function {name:?} is invalid: {reason}")]
     InvalidNativeFunction {
         /// The function name, lossily decoded.
         name: String,
-        /// What is wrong with it.
+        /// Explanation of why the function was rejected.
         reason: &'static str,
     },
 
-    /// PHP had no reserved function slot left for native functions.
+    /// PHP had no free reserved function slot (`zend_get_resource_handle`) for
+    /// native Rust functions or methods.
     ///
-    /// Each [`OwnedFunction`](crate::native::OwnedFunction) finds its closure,
-    /// and each raw [`Function`](crate::native::Function) its handler, through
-    /// one `reserved[]` slot of PHP's internal function struct, and
-    /// `zend_get_resource_handle` hands out a fixed number of those
-    /// (`ZEND_MAX_RESERVED_RESOURCES`, 6) per process, shared with Zend
-    /// extensions and anything a startup hook claimed. Startup is refused
-    /// rather than leave the functions unbound, and the engine is shut down
-    /// again.
+    /// PHP provides a fixed pool of reserved slots per process shared with
+    /// Zend extensions. Startup fails and shuts PHP down rather than leaving
+    /// native functions unbound.
     #[error(
         "no reserved function slot is free for native functions: \
          zend_get_resource_handle() returned -1"
     )]
     NativeSlotUnavailable,
 
-    /// A table handed to
-    /// [`native::configure_classes`](crate::native::configure_classes) is
-    /// malformed; `reason` says how.
+    /// A native class passed to [`native::configure_classes`] or
+    /// [`native::OwnedClass`] is malformed (invalid name, duplicate method, or
+    /// missing table terminator).
     #[error("native class {name:?} is invalid: {reason}")]
     InvalidNativeClass {
-        /// The class name, as the table spells it.
+        /// The class name as configured.
         name: String,
-        /// What is wrong with it.
+        /// Explanation of why the class was rejected.
         reason: &'static str,
     },
 
-    /// A configured native class shares its name with a class PHP or an
-    /// extension already declared.
-    ///
-    /// Registering it would silently replace the existing class, so module
-    /// startup refuses it instead and the engine is shut down again.
+    /// A configured native class shares a name (ASCII case-insensitively) with
+    /// a class PHP or an extension already declared.
     #[error(
         "native class {name:?} shares a name with a class PHP already declares"
     )]
     NativeClassCollision {
-        /// The colliding name, as the table spells it.
+        /// The colliding class name as configured.
         name: String,
     },
 
-    /// PHP refused the INI change (unknown key or not runtime-changeable).
+    /// PHP rejected an INI change in [`Engine::set_ini`] (unknown directive or
+    /// not modifiable at runtime).
     #[error("Failed to set INI: {0}")]
     IniSetFailed(String),
 
-    /// The engine's linked PHP symbols are unavailable (build contract
-    /// violation — should not occur in a correctly built binary).
+    /// Linked PHP symbols were not available (build-contract violation).
     #[error(
         "PHP engine symbols unavailable. The crate statically links a PHP prefix at build \
          time (RIPHT_PHP_SAPI_PREFIX, containing lib/libphp.a, include/php/, and the \
@@ -698,35 +683,36 @@ pub enum SapiError {
     )]
     LibraryNotFound,
 
-    /// [`Engine::shutdown`] ran; the engine cannot restart in-process.
+    /// [`Engine::shutdown`] already ran; non-ZTS PHP cannot restart in the
+    /// same process.
     #[error(
         "PHP engine has been shut down; the non-ZTS engine cannot restart in this process"
     )]
     ShutDown,
 
-    /// A request's startup failed earlier in this process, so the engine runs no
-    /// further request. A host replaces the process.
+    /// An earlier request failed during `php_request_startup`, retiring the
+    /// engine for this process. Start a new process to continue running PHP.
     #[error(
         "PHP engine is retired: a request's startup failed in this process, so no further \
          request may run; start a new process"
     )]
     EngineRetired,
 
-    /// An execute was called from inside an engine call on the same thread
-    /// outside script execution, such as a request hook or a native, or a start
-    /// from a startup hook. The non-ZTS engine cannot nest requests. While PHP
-    /// runs, the same call is refused with [`SapiError::WrongThread`].
+    /// A new execution or startup call was made from inside an active engine
+    /// call on the same thread (such as a request hook, native function, or
+    /// startup hook). Non-ZTS PHP cannot nest requests.
     #[error(
         "engine call made from inside an engine call on this thread (a hook, native, or \
          startup hook); the non-ZTS engine cannot nest requests"
     )]
     ReentrantCall,
 
-    /// Another thread is inside the engine or running PHP — see the crate docs'
-    /// thread model.
+    /// Another thread is currently using PHP, or a call arrived while PHP was
+    /// executing a script.
     ///
-    /// Executions may use different threads one after another; within one,
-    /// PHP's callbacks must arrive on the thread running it.
+    /// Non-ZTS PHP runs one request at a time in a process; successive
+    /// requests may use different threads, and callbacks during a request must
+    /// stay on the thread running PHP.
     #[error(
         "PHP call attempted while another thread is inside the engine or running PHP. This \
          non-ZTS build keeps request state in process globals, so engine calls must not \
@@ -735,50 +721,45 @@ pub enum SapiError {
     WrongThread,
 }
 
-/// Namespace for the embedded PHP engine.
+/// Entry point for configuring, starting, executing scripts on, and shutting
+/// down the process-global PHP engine.
 ///
-/// The engine is a process-global singleton, so this is a namespace of
-/// associated functions rather than a value you hold. Call
-/// [`execute`](Self::execute) and friends directly for ordinary work; they
-/// start the engine on demand. The process-wide engine admits one caller at a
-/// time (see the crate docs'
-/// [thread model](crate#one-engine-one-caller-at-a-time)).
+/// Because non-ZTS PHP has one engine per process, `Engine` exposes associated
+/// functions rather than an owned instance. Only one caller can use PHP at a
+/// time (see the crate docs on
+/// [one request at a time](crate#one-request-at-a-time)). For help picking
+/// between buffered, streaming, hook, sink, and CLI execution, see
+/// [choosing an execute method](crate#choosing-an-execute-method).
 ///
-/// Pick an execute method with the crate docs'
-/// [decision table](crate#which-execute-method).
+/// # Startup and configuration order
 ///
-/// # Starting the engine
-///
-/// The execution methods ([`execute`](Self::execute) and family, and
-/// [`executor`](Self::executor)) start the engine on demand, so the simple path
-/// needs no explicit boot. The lifecycle methods do **not**: [`set_ini`](Self::set_ini),
-/// [`get_ini`](Self::get_ini), [`set_trace_patterns`](Self::set_trace_patterns),
-/// [`clear_trace_patterns`](Self::clear_trace_patterns), and
-/// [`set_trace_enabled`](Self::set_trace_enabled) require a prior
-/// [`start`](Self::start) and report [`SapiError::NotInitialized`] (or `None`
-/// for `get_ini`) otherwise. Live INI or trace tuning on a cold engine is a
-/// sequencing bug, so it is refused rather than silently booting. Configuration
-/// is different: apply it before the first `start`, `executor`, or execution. Use
-/// `configure(…)?; execute(…)?` for ordinary execution, or
-/// `configure(…)?; start()?` when a process must prove PHP is ready before it
-/// accepts work.
+/// - Call [`Engine::configure`] **before** the first [`start`](Self::start),
+///   [`executor`](Self::executor), or `execute*` call.
+/// - Execution methods ([`execute`](Self::execute), [`execute_streaming`](Self::execute_streaming),
+///   [`execute_with_sink`](Self::execute_with_sink), [`executor`](Self::executor),
+///   and siblings) start PHP automatically on first use.
+/// - Runtime tuning methods ([`set_ini`](Self::set_ini), [`get_ini`](Self::get_ini),
+///   [`set_trace_patterns`](Self::set_trace_patterns),
+///   [`clear_trace_patterns`](Self::clear_trace_patterns), and
+///   [`set_trace_enabled`](Self::set_trace_enabled)) do **not** start PHP on
+///   demand — call `Engine::start()?` first, or they return
+///   [`SapiError::NotInitialized`] (`None` for `get_ini`).
 pub struct Engine {
     _marker: std::marker::PhantomData<*mut ()>,
 }
 
 impl Engine {
-    /// Apply custom SAPI configuration before the first initialization attempt.
+    /// Applies startup [`SapiConfig`] before PHP initializes.
     ///
-    /// Must be called before PHP initialization is first attempted. Returns
-    /// [`SapiError::AlreadyInitialized`] after an initialization attempt,
-    /// whether it succeeded or failed, or [`SapiError::AlreadyConfigured`] if
-    /// `configure` was already called.
+    /// Call once from a single thread during process startup before any
+    /// [`start`](Self::start), [`executor`](Self::executor), or `execute*`
+    /// call.
     ///
-    /// Call this from a single thread during startup. `configure` is not
-    /// internally synchronized against `start`, `executor`, or the execution
-    /// methods: configuration racing any initialization path may be silently
-    /// ignored (the engine reads defaults before the config lands). This
-    /// matches the non-ZTS, single-threaded-init contract of the crate.
+    /// # Errors
+    ///
+    /// Returns [`SapiError::AlreadyInitialized`] if PHP initialization was
+    /// already attempted (whether it succeeded or failed), or
+    /// [`SapiError::AlreadyConfigured`] if `configure` was already called.
     pub fn configure(config: SapiConfig) -> Result<(), SapiError> {
         if PHP_INIT_RESULT
             .get()
@@ -798,46 +779,42 @@ impl Engine {
         Self::configure(config.with_native_functions(functions))
     }
 
-    /// Starts the process-global PHP engine, initializing it on the first call.
+    /// Starts the process-global PHP engine if it is not already running.
     ///
-    /// The engine is a process singleton: this is the one gate that brings it
-    /// up. `start` is idempotent against a healthy engine — a redundant call
-    /// observes the already-initialized engine and returns `Ok(())` — so
-    /// independent components may each call it defensively at startup. Set any
-    /// configuration through [`Engine::configure`] *before* the first
-    /// `start`, `executor`, or execution call. Execution APIs also start the
-    /// engine, so an explicit `start` is optional for ordinary execution. Call
-    /// it at a process boot boundary when PHP must be ready before the process
-    /// accepts work.
+    /// Safe to call repeatedly once healthy (subsequent calls return `Ok(())`).
+    /// Call [`Engine::configure`] beforehand if you need custom startup
+    /// settings. Ordinary script execution starts the engine automatically,
+    /// so calling `start()` explicitly is needed only when you want to verify
+    /// PHP startup up front or call [`set_ini`](Self::set_ini) /
+    /// [`set_trace_patterns`](Self::set_trace_patterns) before the first
+    /// request.
     ///
     /// # Errors
     ///
     /// Returns [`SapiError::ShutDown`] after [`Engine::shutdown`],
-    /// [`SapiError::EngineRetired`] after a failed request startup, and
-    /// [`SapiError::WrongThread`] when another execution currently occupies the
-    /// engine. From inside this thread's own engine call it returns `Ok(())`
-    /// once the engine is up, and [`SapiError::ReentrantCall`] from a startup
-    /// hook, which runs before it is. Initialization failures (for example a
-    /// native-function name collision) surface here with their original detail.
+    /// [`SapiError::EngineRetired`] after a failed request startup,
+    /// [`SapiError::WrongThread`] while another thread is using the engine,
+    /// [`SapiError::ReentrantCall`] if called from a startup hook, or the
+    /// startup failure (such as [`SapiError::NativeFunctionCollision`] or
+    /// [`SapiError::InitializationFailed`]).
     pub fn start() -> Result<(), SapiError> {
         Self::init(false)
     }
 
-    /// Starts the engine without ambient `PHPRC` or `PHP_INI_SCAN_DIR` selectors.
+    /// Starts the PHP engine while temporarily hiding `PHPRC` and
+    /// `PHP_INI_SCAN_DIR` from the process environment so host environment
+    /// variables cannot inject unexpected `.ini` files.
     ///
-    /// A configured [`SapiConfig::ini_path`] still applies. The process
-    /// environment is restored exactly after the first initialization attempt,
-    /// including a returned error or a Rust unwind. Later calls do not mask the
-    /// environment again: they reuse a healthy engine or return the cached
-    /// startup error.
+    /// An explicit [`SapiConfig::ini_path`] still applies. Both environment
+    /// variables are restored when the first initialization attempt finishes
+    /// (even on error or unwind). Later calls do not modify the environment.
     ///
     /// # Safety
     ///
-    /// The caller must guarantee exclusive access to the process environment
-    /// for the full duration of the first PHP initialization attempt. No other
-    /// thread may read or write environment variables while the mask is active.
-    /// PHP startup can terminate the process on a Zend bailout without an
-    /// installed bailout target; this method does not alter that PHP contract.
+    /// The caller must guarantee that no other thread reads or writes process
+    /// environment variables during the first initialization attempt. PHP
+    /// startup can terminate the process on an unguarded Zend bailout; this
+    /// function does not change that PHP behavior.
     pub unsafe fn start_with_isolated_ini() -> Result<(), SapiError> {
         Self::init(true)
     }
@@ -1119,15 +1096,14 @@ impl Engine {
         }
     }
 
-    /// Shuts down the PHP engine for the remainder of the process.
+    /// Permanently shuts down the PHP engine for this process.
     ///
-    /// Idempotent, and a no-op when the engine never initialized, failed to
-    /// initialize, is currently occupied by another execution, or is called
-    /// from inside this thread's own engine call (a hook or a native). After
-    /// shutdown, [`Engine::is_initialized`] returns `false`, execution
-    /// APIs fail with [`ExecutionError::ShutDown`], and
-    /// [`Engine::start`] fails with [`SapiError::ShutDown`] — the
-    /// non-ZTS engine cannot restart in-process.
+    /// Safe to call more than once; does nothing if the engine never started,
+    /// failed to start, is busy on another thread, or is called from inside a
+    /// hook or native callback. Once shut down, [`Engine::is_initialized`]
+    /// returns `false` and further [`Engine::start`] or `execute*` calls fail
+    /// with [`SapiError::ShutDown`] / [`ExecutionError::ShutDown`] because
+    /// non-ZTS PHP cannot restart in-process.
     pub fn shutdown() {
         if PHP_INIT_RESULT
             .get()
@@ -1154,24 +1130,20 @@ impl Engine {
         }
     }
 
-    /// Sets a PHP INI value on the engine's current INI state.
+    /// Changes a PHP INI setting on an already-started engine.
     ///
-    /// Requires a started engine ([`start`](Self::start)); unlike the execute
-    /// methods it does not start one on demand.
-    ///
-    /// PHP's modified-INI bookkeeping may restore the previous value when
-    /// a subsequent request shuts down — treat this as best-effort between
-    /// requests, and prefer per-request overrides
-    /// ([`ExecutionContext::ini`](crate::ExecutionContext)) for
-    /// request-scoped needs.
+    /// Requires a prior [`start`](Self::start); does not start PHP on demand.
+    /// Because PHP may restore modified INI entries when a later request shuts
+    /// down, prefer [`ExecutionContext::ini`] for per-request overrides or
+    /// [`SapiConfig::ini_entry`] for permanent startup overrides.
     ///
     /// # Errors
     ///
-    /// [`SapiError::NotInitialized`] before [`start`](Self::start);
-    /// [`SapiError::WrongThread`] while a script runs or another thread is
-    /// inside the engine; [`SapiError::InvalidIniKey`]/[`SapiError::InvalidIniValue`] for
-    /// embedded null bytes; [`SapiError::IniSetFailed`] when PHP refuses
-    /// the change (unknown key, or the entry is not changeable at runtime).
+    /// Returns [`SapiError::NotInitialized`] before [`start`](Self::start),
+    /// [`SapiError::WrongThread`] while a script runs or another thread holds
+    /// the engine, [`SapiError::InvalidIniKey`] or [`SapiError::InvalidIniValue`]
+    /// for embedded NUL bytes, or [`SapiError::IniSetFailed`] if PHP rejects
+    /// the directive.
     pub fn set_ini(
         key: impl Into<Vec<u8>>,
         value: impl Into<Vec<u8>>,
@@ -1220,9 +1192,10 @@ impl Engine {
         }
     }
 
-    /// Reads a PHP INI value; `None` when the key is unknown, the engine is not
-    /// started, or a script is running (a read then would race the script's
-    /// own changes).
+    /// Reads a PHP INI setting's current string value.
+    ///
+    /// Returns `None` if the key does not exist, the engine has not started,
+    /// or a PHP script is currently executing.
     pub fn get_ini(key: &str) -> Option<String> {
         // As an associated function this is reachable before the engine is
         // up; a `zend_ini_string` call then would read a dead engine, and
@@ -1248,39 +1221,40 @@ impl Engine {
         }
     }
 
-    /// Returns an [`Executor`] — the same execute methods, started once and then
-    /// reused across several calls.
-    ///
-    /// Like the execute methods, this starts the engine on demand, so it does
-    /// not report `NotInitialized`.
+    /// Starts the PHP engine if needed and returns a reusable [`Executor`]
+    /// handle exposing the same `execute*` methods.
     ///
     /// # Errors
     ///
-    /// [`SapiError::ShutDown`] after [`shutdown`](Self::shutdown), or
-    /// [`SapiError::WrongThread`] when another thread occupies the engine.
-    /// A startup failure surfaces here with its original detail.
+    /// Returns [`SapiError::ShutDown`] after [`shutdown`](Self::shutdown),
+    /// [`SapiError::EngineRetired`] if retired, [`SapiError::WrongThread`] if
+    /// another thread occupies the engine, or any initialization error.
     pub fn executor() -> Result<Executor, SapiError> {
         Executor::new()
     }
 
-    /// Runs a script and returns the complete, buffered response.
+    /// Executes a PHP script and buffers the entire response into an
+    /// [`ExecutionResult`].
     ///
-    /// The simple path: body, headers, status, and diagnostics land in one
-    /// [`ExecutionResult`]. The body is buffered without a size cap — use
-    /// [`execute_streaming`](Self::execute_streaming) or
-    /// [`execute_with_sink`](Self::execute_with_sink) for large output.
+    /// Starts PHP automatically on first use. For large or unbounded responses,
+    /// use [`execute_streaming`](Self::execute_streaming) or
+    /// [`execute_with_sink`](Self::execute_with_sink) so the body is not held
+    /// in memory.
+    ///
+    /// PHP-level failures (warnings, uncaught exceptions, fatal errors, or
+    /// non-zero `exit()`) return `Ok(result)` rather than `Err` — check
+    /// [`ExecutionResult::has_errors`] and [`ExecutionResult::exit_status`].
     ///
     /// # Errors
     ///
-    /// [`ExecutionError::ScriptNotFound`] / [`ExecutionError::InvalidPath`]
-    /// for bad script paths; [`ExecutionError::StartupFailed`] when the
-    /// engine cannot start the request;
-    /// [`ExecutionError::IniOverrideFailed`] when a per-request INI
-    /// override does not apply; [`ExecutionError::Initialization`] when the
-    /// engine cannot initialize; [`ExecutionError::ShutDown`] /
-    /// [`ExecutionError::WrongThread`] for engine-state problems. A PHP-level
-    /// failure (fatal error, non-zero `exit`) is **not** an `Err` — check the
-    /// result's `exit_status`.
+    /// Returns [`ExecutionError::ScriptNotFound`] or
+    /// [`ExecutionError::InvalidPath`] for an invalid script path,
+    /// [`ExecutionError::StartupFailed`] if PHP fails to start the request,
+    /// [`ExecutionError::IniOverrideFailed`] if a per-request INI override
+    /// fails, [`ExecutionError::Initialization`] if engine boot fails, or
+    /// [`ExecutionError::ShutDown`] / [`ExecutionError::EngineRetired`] /
+    /// [`ExecutionError::WrongThread`] / [`ExecutionError::ReentrantCall`] for
+    /// engine-state violations.
     pub fn execute(
         ctx: ExecutionContext,
     ) -> Result<ExecutionResult, ExecutionError> {
@@ -1289,10 +1263,18 @@ impl Engine {
             .execute(ctx)
     }
 
-    /// Runs an inline, stdin, lint, info, or modules PHP CLI command.
-    /// Construct the command with [`CliRequest`](crate::CliRequest).
-    /// A PHP syntax/runtime failure returns an [`ExecutionResult`] with a
-    /// nonzero exit status; source-preparation failures return an error.
+    /// Executes a PHP CLI command built with [`CliRequest`](crate::CliRequest)
+    /// (inline `-r`, stdin, lint `-l`, `-i`, `-m`, `-v`, line loops, and
+    /// siblings) and buffers its output.
+    ///
+    /// PHP syntax or runtime failures return `Ok(result)` with a non-zero
+    /// [`ExecutionResult::exit_status`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecutionError`] if the command's source file cannot be
+    /// opened, stdin is unavailable, the interactive shell is unavailable, or
+    /// the engine cannot start/run the request.
     pub fn execute_cli(
         command: crate::CliCommand,
     ) -> Result<ExecutionResult, ExecutionError> {
@@ -1301,8 +1283,12 @@ impl Engine {
             .execute_cli(command)
     }
 
-    /// Runs a PHP CLI command and calls `on_output` with each output chunk.
-    /// The returned [`ExecutionResult`] has an empty body.
+    /// Executes a PHP CLI command and invokes `on_output` for each output
+    /// chunk as PHP writes it. The returned [`ExecutionResult::body`] is empty.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`execute_cli`](Self::execute_cli).
     pub fn execute_cli_streaming<F>(
         command: crate::CliCommand,
         on_output: F,
@@ -1315,15 +1301,14 @@ impl Engine {
             .execute_cli_streaming(command, on_output)
     }
 
-    /// [`execute_cli_streaming`](Self::execute_cli_streaming) whose callback
-    /// says whether delivery goes on.
+    /// Streams a PHP CLI command's output to `on_output`, allowing the
+    /// callback to stop delivery by returning [`SinkResult::Closed`] or
+    /// [`SinkResult::Abort`].
     ///
-    /// [`SinkResult::Closed`] means the reader is gone, as a CLI's closed
-    /// stdout is: PHP stops the script as php-cli does on a failed write,
-    /// with exit status 255, unless it called `ignore_user_abort(true)`, in
-    /// which case it runs on with `connection_status()` reporting the abort
-    /// and its later output discarded. [`SinkResult::Abort`] ends delivery the
-    /// same way. A chunk refused this way is the last one the callback sees.
+    /// Returning `Closed` or `Abort` stops the PHP script with exit status
+    /// `255` (matching `php-cli` on a broken stdout pipe), unless the script
+    /// called `ignore_user_abort(true)`, in which case it runs to completion
+    /// with later output discarded.
     ///
     /// # Errors
     ///
@@ -1340,11 +1325,12 @@ impl Engine {
             .execute_cli_streaming_fallible(command, on_output)
     }
 
-    /// Runs a script, calling `on_output` with each chunk as PHP writes it.
+    /// Executes a PHP script and invokes `on_output` with each chunk of output
+    /// as PHP writes it.
     ///
-    /// The returned [`ExecutionResult`] carries status, headers, and
-    /// diagnostics; its body is empty because the chunks went to your
-    /// callback.
+    /// The returned [`ExecutionResult`] still contains status, headers,
+    /// diagnostics, and any function trace; its [`body`](ExecutionResult::body)
+    /// is empty because chunks were delivered to `on_output`.
     ///
     /// # Errors
     ///
@@ -1361,13 +1347,13 @@ impl Engine {
             .execute_streaming(ctx, on_output)
     }
 
-    /// [`execute_streaming`](Self::execute_streaming) whose callback says
-    /// whether delivery goes on.
+    /// Streams script output to `on_output`, allowing the callback to refuse
+    /// further chunks by returning [`SinkResult::Closed`] or
+    /// [`SinkResult::Abort`].
     ///
-    /// For a CLI context (one [`CliRequest`](crate::CliRequest) built), a
-    /// refused chunk stops the script as [`execute_cli_streaming_fallible`](Self::execute_cli_streaming_fallible)
-    /// describes. For a web context, PHP keeps running and its later output is
-    /// discarded, as for any closed client.
+    /// For CLI requests, a refused chunk stops the script just like
+    /// [`execute_cli_streaming_fallible`](Self::execute_cli_streaming_fallible).
+    /// For web requests, PHP keeps running with subsequent output discarded.
     ///
     /// # Errors
     ///
@@ -1384,12 +1370,12 @@ impl Engine {
             .execute_streaming_fallible(ctx, on_output)
     }
 
-    /// Runs a script with [`ExecutionHooks`] observing the lifecycle:
-    /// request start, headers, status, messages, output, finish.
+    /// Executes a PHP script with [`ExecutionHooks`] callbacks for request
+    /// start, flushes, headers, status, PHP messages, output, and completion.
     ///
-    /// Host-side hook panics tear the request down cleanly and propagate;
-    /// engine-driven callback panics are contained and recorded on the
-    /// result's `callback_panics`.
+    /// Panics in PHP-driven callbacks (`on_flush`) are contained and recorded
+    /// in [`ExecutionResult::callback_panics`]; panics in Rust-side hooks tear
+    /// down the request cleanly and propagate to the caller.
     ///
     /// # Errors
     ///
@@ -1403,13 +1389,9 @@ impl Engine {
             .execute_with_hooks(ctx, hooks)
     }
 
-    /// Runs a script, streaming the response into a [`ResponseSink`] and
-    /// returning an [`ExecutionReport`] describing the outcome.
-    ///
-    /// The host-grade path: your sink sees status, headers, body chunks,
-    /// flushes, and finish/abort in order; the report tells you what
-    /// happened (`php_success`, `timed_out`, `finalized_early`, ...). A sink
-    /// that refuses a call stops a CLI script, as [`SinkResult`] describes.
+    /// Executes a PHP script and streams status, headers, body chunks,
+    /// flushes, and completion/abort events directly into `sink`, returning an
+    /// [`ExecutionReport`].
     ///
     /// # Errors
     ///
@@ -1426,17 +1408,17 @@ impl Engine {
             .execute_with_sink(ctx, sink)
     }
 
-    /// [`execute_with_sink`](Self::execute_with_sink) plus
-    /// [`ExecutionOptions`]: a cooperative deadline, a shared
-    /// [`ExecutionControl`](crate::ExecutionControl) for host-side
-    /// cancellation, and request-scoped state for natives
-    /// ([`ExecutionOptions::request_state`]).
+    /// Executes a PHP script with a [`ResponseSink`] and per-request
+    /// [`ExecutionOptions`] (cooperative deadline, shared
+    /// [`ExecutionControl`](crate::ExecutionControl), request-scoped state for
+    /// native callbacks, and per-request trace sampling).
     ///
     /// # Errors
     ///
     /// Same as [`execute`](Self::execute), plus
-    /// [`ExecutionError::ControlAlreadyUsed`] when the options carry a
-    /// control that already drove a request.
+    /// [`ExecutionError::ControlAlreadyUsed`] if `options` reuses an
+    /// [`ExecutionControl`](crate::ExecutionControl) that already ran a
+    /// request.
     pub fn execute_with_sink_and_options<S>(
         ctx: ExecutionContext,
         sink: S,
@@ -1450,38 +1432,40 @@ impl Engine {
             .execute_with_sink_and_options(ctx, sink, options)
     }
 
-    /// Whether the engine registered the per-function tracer at startup.
+    /// Returns `true` if the per-function tracer was registered when the
+    /// engine booted ([`SapiConfig::function_tracing`]).
     ///
-    /// Boot-time and final: registration happens in a module MINIT, so a
-    /// process that started without it cannot gain it. See
-    /// [`SapiConfig::function_tracing`].
+    /// This cannot change after startup because PHP only allows registering
+    /// function observers during module MINIT.
     #[must_use]
     pub fn trace_capability() -> bool {
         // SAFETY: reads a C static int; valid before and after boot.
         unsafe { ffi::ripht_tracer_registered() != 0 }
     }
 
-    /// Replaces which functions are observed, taking effect on the next
-    /// request.
+    /// Replaces the engine's active [`TracePatterns`](crate::TracePatterns)
+    /// and enables recording for subsequent requests.
     ///
-    /// No restart is needed: the engine re-consults the selection once per
-    /// distinct function per request, so a changed pattern set simply applies.
+    /// Takes effect on the next request without restarting PHP. Requires
+    /// [`start`](Self::start) and [`SapiConfig::function_tracing`] enabled at
+    /// startup. If any pattern is rejected, the pattern table is cleared so a
+    /// partial filter never runs silently.
     ///
-    /// A refused pattern clears the whole set and returns `Err`, so a partial
-    /// selection can never take effect — half a trace filter is worse than
-    /// none, because it looks like it worked.
+    /// Use [`set_trace_enabled`](Self::set_trace_enabled) to pause tracing
+    /// while keeping your patterns, or
+    /// [`clear_trace_patterns`](Self::clear_trace_patterns) to clear them.
+    /// When called from a hook or native callback during a request that has
+    /// its own [`ExecutionContext::trace_patterns`], the new patterns apply
+    /// once that request finishes.
     ///
-    /// **This arms recording.** Setting patterns is the ordinary way to start
-    /// tracing, so it would be surprising for the call to succeed and record
-    /// nothing. Use [`Self::set_trace_enabled`] to pause without discarding the
-    /// selection, and [`Self::clear_trace_patterns`] to stop entirely.
+    /// # Errors
     ///
-    /// Requires a started engine ([`start`](Self::start)); it does not start one
-    /// on demand and errors before the engine is up.
-    ///
-    /// Called from a hook or native function of a request that carries its own
-    /// [`ExecutionContext::trace_patterns`](crate::ExecutionContext::trace_patterns),
-    /// this and the other trace settings take effect when that request ends.
+    /// Returns [`TraceError::NotRegistered`](crate::TraceError::NotRegistered)
+    /// if tracing was not registered at startup,
+    /// [`TraceError::InvalidPattern`](crate::TraceError::InvalidPattern) or
+    /// [`TraceError::TooManyPatterns`](crate::TraceError::TooManyPatterns) for
+    /// bad patterns, or [`TraceError::Engine`](crate::TraceError::Engine) if
+    /// the engine is not started or is busy.
     pub fn set_trace_patterns(
         patterns: &crate::TracePatterns,
     ) -> Result<(), crate::TraceError> {
@@ -1510,9 +1494,14 @@ impl Engine {
         Ok(())
     }
 
-    /// Stops observing anything, and disarms recording.
+    /// Clears all active trace patterns and disables recording.
     ///
-    /// Requires a started engine ([`start`](Self::start)).
+    /// Requires a started engine with [`SapiConfig::function_tracing`] enabled.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TraceError::NotRegistered`](crate::TraceError::NotRegistered)
+    /// or [`TraceError::Engine`](crate::TraceError::Engine).
     pub fn clear_trace_patterns() -> Result<(), crate::TraceError> {
         let _entry = Self::enter_settings()?;
         if !Self::trace_capability() {
@@ -1531,12 +1520,16 @@ impl Engine {
         Ok(())
     }
 
-    /// Arms or disarms recording without discarding the pattern set.
+    /// Enables or pauses trace recording without discarding patterns set by
+    /// [`set_trace_patterns`](Self::set_trace_patterns).
     ///
-    /// Read in the engine's init handler, so a disarmed tracer installs no
-    /// handlers at all rather than installing them and returning early.
+    /// While paused, PHP skips installing per-function observer handlers.
+    /// Requires a started engine with [`SapiConfig::function_tracing`] enabled.
     ///
-    /// Requires a started engine ([`start`](Self::start)).
+    /// # Errors
+    ///
+    /// Returns [`TraceError::NotRegistered`](crate::TraceError::NotRegistered)
+    /// or [`TraceError::Engine`](crate::TraceError::Engine).
     pub fn set_trace_enabled(enabled: bool) -> Result<(), crate::TraceError> {
         let _entry = Self::enter_settings()?;
         if !Self::trace_capability() {
@@ -1607,10 +1600,11 @@ impl Engine {
         Ok(())
     }
 
-    /// Whether a failed request startup retired the engine for this process.
+    /// Returns `true` if an earlier failed request startup retired the engine
+    /// for this process.
     ///
-    /// A retired engine refuses every request and setting with
-    /// [`SapiError::EngineRetired`]; a host replaces the process.
+    /// Once retired, every request and setting returns
+    /// [`SapiError::EngineRetired`]; start a new process to recover.
     pub fn is_retired() -> bool {
         ENGINE_RETIRED.load(Ordering::Acquire)
     }
@@ -1619,20 +1613,21 @@ impl Engine {
         ENGINE_RETIRED.store(true, Ordering::Release);
     }
 
-    /// Whether PHP's interactive shell (`php -a`) is available: the readline
-    /// extension installs it at startup into callbacks it finds by name, so it
-    /// exists only in an engine that has readline, running in a binary that
-    /// exports `php_cli_get_shell_callbacks`. False before startup.
+    /// Returns `true` if PHP's interactive shell (`php -a`) is available.
+    ///
+    /// Requires a started engine built with the `readline` extension in a
+    /// binary that exports `php_cli_get_shell_callbacks`. Always `false`
+    /// before startup.
     pub fn has_interactive_shell() -> bool {
         // SAFETY: reads a C static that only module startup writes.
         unsafe { ffi::ripht_sapi_has_interactive_shell() }
     }
 
-    /// True while the engine is initialized and not shut down.
+    /// Returns `true` if the PHP engine is started and neither shut down nor
+    /// retired.
     ///
-    /// This asks about the engine, not about the caller. Whether *this* thread
-    /// may enter right now is a separate question with its own answer, since a
-    /// host is free to move one execution between threads.
+    /// Reports process-wide engine state rather than whether the current
+    /// thread may enter right now.
     pub fn is_initialized() -> bool {
         PHP_INIT_RESULT
             .get()

@@ -1,6 +1,35 @@
-//! The installed Ripht command-line application.
+//! The `ripht` command-line executable.
 //!
-//! `ripht run` works on every platform. PHP build management requires macOS or Linux.
+//! `ripht` embeds PHP directly, so it serves as both an application host and a
+//! drop-in `php` command (when invoked as `php` via `ripht setup`, or through
+//! `ripht run`).
+//!
+//! # Commands
+//!
+//! - **Running PHP:** `php` / `ripht run` execute scripts, `-r` one-liners,
+//!   `-l` syntax checks, `--trace` function traces, and the `php -S`
+//!   development server.
+//! - **Serving apps:** `ripht serve` runs a Composer PHP application behind a
+//!   managed worker pool; `ripht doctor` checks build agreement, Composer
+//!   requirements, and a live probe request; `ripht ext list` and
+//!   `ripht ext check` inspect PHP extensions.
+//! - **Managing PHP builds:** `ripht use` selects a PHP branch, version, or
+//!   custom build for the current project or globally. On macOS and Linux,
+//!   `ripht builds`, `ripht add`, `ripht remove`, `ripht clean`, `ripht build`,
+//!   `ripht app`, `ripht setup`, and `ripht spc` manage installed builds,
+//!   custom static-php-cli builds, and application bundles. On Windows,
+//!   `ripht run` uses the PHP built into `ripht.exe`, `ripht setup --from`
+//!   installs an unpacked release build, and `ripht use` installs a PHP prefix
+//!   for Cargo.
+//!
+//! # Startup order
+//!
+//! The same binary plays three roles: the CLI frontend, a pool worker for
+//! `ripht serve` / `ripht doctor` / `php -S`, and a forked PHP child started by
+//! `ripht_process_run`. Before parsing normal CLI flags, `main` handles early
+//! pass-through commands (`--cargo` doctor, `spc`, `build`), resolves the
+//! selected PHP build via [`handoff::enter`], and enters [`EngineProcess`] so
+//! forked children and workers start cleanly without ever seeing CLI parsing.
 
 #![deny(clippy::disallowed_macros)]
 
@@ -46,8 +75,8 @@ use problem::{JsonProblem, Problem};
 
 const DEFAULT_PROBE_PATH: &str = "/";
 
-/// Counts the Rust heap so `ripht_process_memory` can report it beside the resident size.
-/// A static because `#[global_allocator]` takes nothing else.
+/// Counts Rust heap allocations so `ripht_process_memory()` can report Rust
+/// memory alongside process RSS. Must be a `static` for `#[global_allocator]`.
 #[global_allocator]
 static ALLOCATOR: ripht::alloc::CountingAllocator<std::alloc::System> =
     ripht::alloc::CountingAllocator::new(std::alloc::System);
@@ -195,7 +224,8 @@ struct ServeArgs {
     log_level: Option<String>,
 }
 
-/// One `-d NAME[=VALUE]`, read as php-cli reads it: no value means `1`.
+/// Parses a `-d NAME[=VALUE]` flag the same way `php` does (omitting `=VALUE`
+/// defaults to `"1"`).
 fn php_ini_define(define: &str) -> Result<(String, String), String> {
     let (name, value) = define.split_once('=').unwrap_or((define, "1"));
     if name.is_empty() {
@@ -319,14 +349,20 @@ impl std::fmt::Display for JsonAlreadyRendered {
 
 impl Error for JsonAlreadyRendered {}
 
-/// Enters the engine process before anything else: a process spawned by
-/// `ripht_process_run` is this binary, and it boots as a fork child from inside
-/// `EngineProcess::enter` without reaching argument parsing. A process a runtime
-/// bundle started as its worker is this binary too, and it serves requests
-/// without reaching argument parsing either. `process` drops at the end of
-/// `main`, closing every floor handle PHP left open and joining the duplex
-/// handlers before the exit code is returned. A run ended by SIGINT or SIGTERM
-/// exits by that signal after the drop.
+/// Entry point on macOS and Linux.
+///
+/// Before entering normal CLI dispatch:
+/// 1. Short-circuits `ripht doctor --cargo` so it never triggers PHP handoff.
+/// 2. Runs [`handoff::enter`] to `exec` into the selected PHP build's worker
+///    binary while the process is still single-threaded.
+/// 3. Passes `ripht spc` and `ripht build` through before starting the engine.
+/// 4. Calls [`EngineProcess::enter`], which immediately boots forked children
+///    spawned by `ripht_process_run` without reaching CLI parsing.
+/// 5. Enters [`serve_as_worker`] when launched as a host worker process.
+///
+/// Dropping `process` before returning closes any open runtime-floor handles
+/// and joins duplex endpoints. If a run stopped on `SIGINT` or `SIGTERM`, the
+/// process exits via that signal after cleanup.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn main() -> ExitCode {
     let arguments: Vec<_> = std::env::args_os().collect();
@@ -421,10 +457,12 @@ fn main() -> ExitCode {
     code
 }
 
-/// Enters the engine process with the floor, then serves as a worker or
-/// selects the PHP build `ripht serve` and `ripht doctor` run and runs the
-/// command, then drops the process, closing every floor handle PHP left open
-/// before the exit code is returned.
+/// Entry point on Windows.
+///
+/// Enters [`EngineProcess`] with the runtime floor, then either runs as a host
+/// worker or leases the selected PHP build for `ripht serve` and
+/// `ripht doctor` via [`handoff::enter`]. Drops `process` before returning so
+/// open floor handles are closed cleanly.
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn main() -> ExitCode {
     let process = match engine::engine_extensions()
@@ -470,8 +508,8 @@ fn main() -> ExitCode {
     code
 }
 
-/// Reports a PHP build that could not be selected, as `ripht doctor --json`'s
-/// response when that is the command.
+/// Reports a PHP build-selection failure before dispatch, formatting it as a
+/// `ripht.cli` JSON payload when the user ran `ripht doctor --json`.
 fn preflight_failed(arguments: &[std::ffi::OsString], problem: Problem) -> ExitCode {
     if let Ok(Cli {
         command: CommandKind::Doctor(args),
@@ -490,13 +528,12 @@ fn preflight_failed(arguments: &[std::ffi::OsString], problem: Problem) -> ExitC
     ExitCode::FAILURE
 }
 
-/// Serves requests as a worker, the half of `ripht serve`, `ripht doctor` and
-/// `ripht run -S` that runs PHP.
+/// Runs the worker half of `ripht serve`, `ripht doctor`, and `php -S`.
 ///
-/// The host starts the worker in the application root, so a request's
-/// `ripht_process_run` boots its child from that application's Composer
-/// autoload file when one exists. The fingerprint secret is minted here, once
-/// per worker, and every child it forks inherits it out of band.
+/// Because the host starts the worker in the application root, any child
+/// process spawned via `ripht_process_run` boots with the app's Composer
+/// `vendor/autoload.php` when present. Mints a per-worker ephemeral
+/// [`FingerprintSecret`] inherited by forked children out of band.
 fn serve_as_worker(
     process: &EngineProcess,
     php_binary: Option<&std::path::Path>,
@@ -524,9 +561,9 @@ impl CommandContext<'_> {
     }
 }
 
-/// `ripht run`, and `ripht` under a php name, take php-cli's arguments and
-/// read them as php does, which clap cannot: it would take `-h` and a leading
-/// `--` for itself.
+/// Dispatches CLI arguments, routing `php` invocations and `ripht run` directly
+/// to PHP's option parser so flags like `-h` and `--` follow `php` semantics
+/// rather than clap's.
 fn dispatch(
     arguments: &[std::ffi::OsString],
     context: CommandContext<'_>,
@@ -715,8 +752,9 @@ fn run(cli: Cli, context: CommandContext<'_>) -> Result<ExitCode, Box<dyn Error>
     }
 }
 
-/// `ripht setup --from`: installs the release's PHP build. The installer links
-/// `ripht.exe` and `php.exe` itself, so `ripht setup` links nothing here.
+/// Handles `ripht setup --from <DIR>` on Windows, installing the unpacked
+/// release's PHP build (the Windows installer places `ripht.exe` and `php.exe`
+/// itself).
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn setup_from_release(args: runtime_args::SetupArgs) -> Result<ExitCode, Box<dyn Error>> {
     let Some(source) = args.from.as_deref() else {
@@ -740,8 +778,8 @@ fn setup_from_release(args: runtime_args::SetupArgs) -> Result<ExitCode, Box<dyn
     setup::install(source, None, args.json, args.replace_existing).map(|()| ExitCode::SUCCESS)
 }
 
-/// The refusal of a command that needs a runtime generation, on a platform
-/// that has none; `label` is the command's `ripht.cli` JSON name.
+/// Builds the `unsupported_platform` JSON error for commands that are only
+/// available on macOS and Linux. `label` is the command's `ripht.cli` name.
 #[cfg(any(test, not(any(target_os = "macos", target_os = "linux"))))]
 fn unsupported_platform(label: &'static str) -> JsonProblem<'static> {
     JsonProblem::reported(
@@ -754,7 +792,8 @@ fn unsupported_platform(label: &'static str) -> JsonProblem<'static> {
     )
 }
 
-/// Renders [`unsupported_platform`] as the command's error, as JSON when `json`.
+/// Formats [`unsupported_platform`] as either stderr text or a JSON error
+/// response depending on `json`.
 #[cfg(any(test, not(any(target_os = "macos", target_os = "linux"))))]
 fn unsupported_command(json: bool, label: &'static str) -> Box<dyn Error> {
     let refusal = unsupported_platform(label);

@@ -1,41 +1,29 @@
-//! SIGINT and SIGTERM for a process that runs PHP on its main thread.
+//! Unix `SIGINT` and `SIGTERM` delivery and bounded forced exit for processes
+//! running PHP on the main thread.
 //!
-//! [`observe`] installs one `sigaction` handler for both signals and starts the
-//! `ripht-signals` watcher thread. The handler does the least a handler can: it
-//! records the first signal and writes one delivery byte to a self-pipe. Everything else
-//! happens on the watcher, which never waits on the thread running PHP.
+//! [`observe`] installs a minimal `sigaction` handler for `SIGINT` and `SIGTERM`
+//! that records the first signal and writes one byte to a self-pipe, while a
+//! dedicated `ripht-signals` watcher thread handles delivery and deadlines
+//! without ever blocking on the PHP thread:
 //!
 //! ```text
-//! kill -> on_signal -> self-pipe -> watcher
-//!         watcher, first signal, a "signals" subscriber   frame it, start the stop bound
-//!         watcher, first signal, no subscriber            forced exit
-//!         watcher, final stop-window tail                 release floor handles
-//!         watcher, second signal or the bound expired     forced exit
-//! main  -> SignalWatch::settle                            the signal, if one arrived
-//!       -> EngineProcess drop -> exit_by_signal           cooperative exit
+//! signal -> on_signal -> self-pipe -> watcher thread
+//!           first signal + "signals" subscriber  -> frame to PHP, start stop budget
+//!           first signal + no subscriber         -> release floor handles, forced exit
+//!           final tail of one-budget window      -> release floor handles
+//!           second signal or deadline expired    -> forced exit (re-raise SIG_DFL)
+//! main   -> SignalWatch::settle                  -> returns SignalStop if signaled
+//!        -> EngineProcess drop -> exit_by_signal -> clean cooperative signal exit
 //! ```
 //!
-//! One-budget observation reserves the last [`ONE_BUDGET_CLEANUP`] of the same
-//! absolute stop window to release floor handles and let handler threads restore
-//! resources; it adds no grace after the deadline. The forced exit then makes one
-//! non-blocking release attempt, restores the standard descriptors' flags, writes
-//! one line to stderr, and re-raises the signal with its default action. It never
-//! runs `exit`: atexit handlers and static destructors would run while PHP is still
-//! executing on the main thread. PHP shutdown functions, destructors, and output
-//! buffers do not run on this path.
+//! Forced exits restore standard-stream flags, optionally log one stderr line,
+//! and re-raise the signal with `SIG_DFL` (never calling `exit()`, which would
+//! run `atexit` handlers while PHP is still running on the main thread).
 //!
-//! The watcher blocks both signals, so one the script blocks on the main thread
-//! stays pending there. The main thread's mask is the script's own and no signal is
-//! ignored, so a process the script starts with `exec` or `proc_open` receives both
-//! signals with their default action; a caught signal's handler is reset by
-//! `execve`. A child the script forks with `pcntl_fork` shares the handler but not
-//! the watcher, so the handler gives such a child the default action.
-//!
-//! A script that installs its own handler with `pcntl_signal` replaces this one
-//! for that signal, and Ripht does not observe it. The `"signals"` endpoint
-//! reads both dispositions when PHP subscribes: when neither handler is Ripht's,
-//! it ends the subscription at once; when one is, it subscribes, and only that
-//! signal is ever framed.
+//! If a PHP script registers its own `pcntl_signal` handler for a signal, that
+//! replaces Ripht's handler for that signal. Subprocesses started via `exec` or
+//! `proc_open` inherit default signal dispositions, and `pcntl_fork` children
+//! revert to `SIG_DFL`.
 
 use std::io::{self, Read};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -63,9 +51,8 @@ use crate::extension::set::{EngineExtension, ExtensionRegistry};
 /// How long the forced exit sleeps between reactor lock attempts.
 const RESET_RETRY: Duration = Duration::from_millis(2);
 
-/// The tail of the one-budget stop window reserved for releasing floor handles
-/// and letting their handler threads restore process resources. This replaces
-/// the old grace that ran after the stop bound; the force deadline does not move.
+/// Tail of a one-budget stop window reserved for releasing floor handles and
+/// letting handler threads restore resources before the forced-exit deadline.
 const ONE_BUDGET_CLEANUP: Duration = Duration::from_millis(600);
 
 /// How much of [`ONE_BUDGET_CLEANUP`] may be spent acquiring the reactor lock.
@@ -1038,13 +1025,13 @@ fn write_notice(signal: ObservedSignal) {
     }
 }
 
-/// Ends the process by `signal` with its default action, so a shell sees
-/// `128 + n`. Falls back to `_exit(128 + n)` if the signal does not end it.
+/// Terminates the process via `signal`'s default OS disposition so parent
+/// shells observe exit status `128 + signo` (falling back to `_exit(128 + signo)`).
 ///
-/// Run it once the process has released what it holds: a binary's `main` calls
-/// it after its [`EngineProcess`](super::EngineProcess) dropped, with the
-/// signal [`SignalWatch::settle`] returned. No atexit handler or static
-/// destructor runs.
+/// Call this after [`EngineProcess`](super::EngineProcess) has been shut down
+/// or dropped, passing the signal returned by [`SignalWatch::settle`] or
+/// [`SignalShutdownWatch::settle`]. No `atexit` handlers or static destructors
+/// run.
 pub fn exit_by_signal(signal: ObservedSignal) -> ! {
     let signo = signal_number(signal);
 
@@ -1074,15 +1061,13 @@ fn watcher_is_live() -> bool {
         && unsafe { libc::getpid() } == OWNER_PID.load(Ordering::Relaxed)
 }
 
-/// Observation of SIGINT and SIGTERM, from
-/// [`EngineProcess::observe_signals`](super::EngineProcess::observe_signals).
+/// Guard representing active Unix `SIGINT`/`SIGTERM` observation returned by
+/// [`EngineProcess::observe_signals`](super::EngineProcess::observe_signals) or
+/// [`EngineProcess::observe_signals_within`](super::EngineProcess::observe_signals_within).
 ///
-/// While PHP runs, the first signal is framed to every `"signals"` subscriber;
-/// with none, or on a second signal, or when PHP has not ended its run within
-/// the host's stop bound, the process exits by the signal at once. When the run ends,
-/// [`settle`](Self::settle) says whether a signal arrived: if one did, the
-/// process's exit is the signal's whatever PHP returned, and `main` ends it with
-/// [`exit_by_signal`] after its engine process dropped.
+/// Call [`settle`](Self::settle) once PHP finishes executing. If it returns
+/// `Some(stop)`, shut down or drop [`EngineProcess`](super::EngineProcess) and
+/// finish the process with [`exit_by_signal`].
 #[derive(Debug)]
 #[must_use = "settle the watch when the run ends"]
 pub struct SignalWatch {
@@ -1090,8 +1075,9 @@ pub struct SignalWatch {
 }
 
 impl SignalWatch {
-    /// Ends the watch's cooperative window and returns the first signal and its
-    /// absolute stop deadline, if one arrived. A signal after this forces the exit.
+    /// Ends the cooperative signal window and returns the first signal and its
+    /// stop deadline, if one arrived. Any signal arriving after this forces
+    /// immediate exit.
     #[must_use]
     pub fn settle(self) -> Option<SignalStop> {
         let prior = transition(|state| (on_settle(state), state));
@@ -1106,8 +1092,10 @@ impl SignalWatch {
     }
 }
 
-/// Observation of a signal-triggered host shutdown with separate drain and
-/// cleanup budgets.
+/// Guard for Unix `SIGINT`/`SIGTERM` observation with separate drain and
+/// cleanup budgets, returned by
+/// [`EngineProcess::observe_signals_for_shutdown`](super::EngineProcess::observe_signals_for_shutdown)
+/// or [`EngineProcess::observe_signals_with_cleanup`](super::EngineProcess::observe_signals_with_cleanup).
 #[derive(Debug)]
 #[must_use = "settle the watch when admitted work ends"]
 pub struct SignalShutdownWatch {
@@ -1123,20 +1111,18 @@ impl SignalShutdownWatch {
         }
     }
 
-    /// Returns the first framed signal and its fixed drain deadline without
-    /// ending the drain window or changing either shutdown deadline.
+    /// Returns the first framed signal and its drain deadline without ending
+    /// the drain window or changing either deadline.
     #[must_use]
     pub fn observed_stop(&self) -> Option<SignalStop> {
         self.watch.timing.observed.get().copied()
     }
 
-    /// Starts cleanup and returns the absolute deadlines fixed by this signal.
+    /// Transitions from drain to cleanup and returns both absolute deadlines.
     ///
-    /// The drain deadline was fixed when the signal was framed. The cleanup
-    /// deadline is `min(now, drain_deadline) + cleanup_bound`, so an early drain
-    /// never donates time and a late settlement never extends the total bound.
-    /// The watcher forces the exit at the cleanup deadline, and still forces it
-    /// immediately on a second signal.
+    /// Sets the cleanup deadline to `min(now, drain_deadline) + cleanup_bound`
+    /// and notifies the watcher thread to force exit at that deadline (or
+    /// immediately on a second signal).
     #[must_use]
     pub fn settle(self) -> Option<SignalShutdown> {
         let signal = first_signal()?;
@@ -1176,18 +1162,18 @@ fn wake_deadline_change() {
     }
 }
 
-/// Registers the `"signals"` duplex endpoint.
+/// Extension that registers the `"signals"` duplex endpoint so PHP can receive
+/// Unix `SIGINT` and `SIGTERM` notifications cooperatively.
 ///
-/// A PHP runtime opens it to receive SIGINT and SIGTERM as frames while its run
-/// is live: `[u32-BE length]{"kind":"signal","signal":"interrupt"|"terminate"}`.
-/// Every subscription opens with one `[u32-BE length]{"kind":"subscribed"}`
-/// frame, written once the subscriber is registered; no signal frame precedes it.
-/// It frames nothing unless the process observes signals
-/// ([`EngineProcess::observe_signals`](super::EngineProcess::observe_signals));
-/// until then, and when the script's own `pcntl_signal` handlers own both
-/// signals, an open subscription ends at once and PHP reads end-of-file.
+/// When PHP opens `"signals"` via `ripht_duplex_open`, it receives length-prefixed
+/// JSON frames (`[u32-BE len][json]`): first `{"kind":"subscribed"}`, then
+/// `{"kind":"signal","signal":"interrupt"|"terminate"}` when a signal arrives.
+/// If signal observation was not enabled via
+/// [`EngineProcess::observe_signals`](super::EngineProcess::observe_signals)
+/// (or PHP overrode both handlers with `pcntl_signal`), opening the endpoint
+/// closes immediately with EOF.
 ///
-/// Named `ripht-signal-endpoint`, version `1.0.0`; declares
+/// Named `ripht-signal-endpoint` (version `1.0.0`); declares
 /// [`Capability::Duplex`] and requires `ripht-runtime-floor`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SignalEndpoint;

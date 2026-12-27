@@ -1,6 +1,6 @@
-//! The Unix arm of the floor's platform seam: AF_UNIX socketpairs, `nix`
-//! sockets, and `libc` descriptor calls. Every reason string here is part of the
-//! refusal values PHP reads.
+//! Unix implementation of the runtime floor's OS wrappers (`AF_UNIX`
+//! socketpairs, `nix` sockets, `libc` descriptor calls, and signal-masked
+//! thread spawning). Error strings returned here surface as PHP refusal reasons.
 
 use std::io;
 use std::net::SocketAddr;
@@ -275,8 +275,8 @@ pub(crate) fn suppress_sigpipe(fd: &OwnedFd) {
     let _ = fd;
 }
 
-/// Puts an owned socket into non-blocking mode, preserving its other open-file
-/// flags. Used so [`connect`] can return before the connection completes.
+/// Puts an owned descriptor into non-blocking mode while preserving its other
+/// open-file flags (used by [`connect_tcp`], [`pair`], and [`adopt_std`]).
 pub(crate) fn set_nonblocking(fd: &OwnedFd) -> Result<(), String> {
     use nix::fcntl::{FcntlArg, OFlag, fcntl};
 
@@ -301,26 +301,13 @@ pub(crate) fn set_cloexec(fd: &OwnedFd) -> Result<(), String> {
     Ok(())
 }
 
-/// Mints a `CLOEXEC` AF_UNIX stream socketpair — the one place the platform split
-/// for close-on-exec lives, so every reactor socketpair inherits it identically.
+/// Creates a close-on-exec `AF_UNIX` stream socketpair, optionally setting the
+/// first end non-blocking.
 ///
-/// `CLOEXEC` is the reason this helper exists: without it, a socketpair created here
-/// is a live fd at the moment a concurrent `ripht_process_run` fork+exec runs, and
-/// `execve` would carry the descriptor into the spawned child — breaking observable
-/// close (the peer never sees EOF) and leaking a channel across a process boundary.
-///
-/// On Linux the flag is set ATOMICALLY at creation via `SOCK_CLOEXEC`, so there is no
-/// window between `socketpair()` and a follow-up `fcntl` in which that fork+exec could
-/// race. On macOS/Darwin nix cfg-gates `SockFlag::SOCK_CLOEXEC` OFF (it is a
-/// Linux/BSD/Solaris type-flag only, verified against nix 0.31.3's `SockFlag`), so the
-/// atomic form does not compile there and the flag is applied with the [`set_cloexec`]
-/// fcntl right after creation — the same path [`spawn_socketpair`]'s parent end uses.
-///
-/// `first_nonblocking` additionally puts ONLY the first returned end into non-blocking
-/// mode. Non-blocking is not a race-sensitive property (no `execve` can inherit
-/// "blocking-ness"), so it is applied via [`set_nonblocking`] on both platforms rather
-/// than folded into the atomic flags — which also lets it target one end alone, since
-/// `socketpair()` applies its type-flags to both ends indivisibly.
+/// Linux sets `SOCK_CLOEXEC` atomically at creation; macOS applies
+/// [`set_cloexec`] immediately after `socketpair()` so concurrent child spawns
+/// do not inherit the descriptors. `first_nonblocking` sets `O_NONBLOCK` on
+/// only the first end via [`set_nonblocking`].
 fn cloexec_socketpair(label: &str, first_nonblocking: bool) -> Result<(OwnedFd, OwnedFd), String> {
     use nix::sys::socket::{AddressFamily, SockFlag, SockType, socketpair};
 

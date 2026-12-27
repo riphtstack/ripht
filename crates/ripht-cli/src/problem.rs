@@ -1,3 +1,11 @@
+//! Plain-language CLI error formatting for stderr, logs, and `--json` output.
+//!
+//! Translates internal Ripht library errors (`ConfigError`, `PhpBuildError`,
+//! `BuildStoreError`, etc.), clap usage errors, and external tool diagnostics
+//! (OS, PHP, static-php-cli, Composer, Cargo) into stable error codes, clear
+//! developer-facing messages, optional `next:` commands, and debug detail
+//! (shown when `RIPHT_DEBUG=1`).
+
 use std::borrow::Cow;
 use std::error::Error;
 use std::ffi::{OsStr, OsString};
@@ -358,9 +366,11 @@ impl Problem {
         Some(problem)
     }
 
-    /// A PHP build another Ripht staged, or `None` for any other error. One an
-    /// older Ripht made names the `ripht use` command, with `extra` arguments,
-    /// that replaces it; one a newer Ripht made asks for that Ripht.
+    /// Builds a user-facing error when a PHP build's link-plan schema comes
+    /// from another Ripht version, or returns `None` for any other error.
+    ///
+    /// For builds staged by an older Ripht, suggests the `ripht use <branch>`
+    /// command (plus `extra` flags such as `--global`) to replace it.
     pub(crate) fn other_ripht_build(error: &PhpBuildError, extra: &[&str]) -> Option<Self> {
         let PhpBuildError::UnsupportedLinkPlanSchema { php_version, .. } = error else {
             return None;

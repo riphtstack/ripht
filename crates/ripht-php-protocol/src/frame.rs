@@ -1,39 +1,42 @@
-//! The framed worker protocol: how the host and worker processes talk.
+//! Framed JSON protocol shared by `ripht-host` and `ripht-php-worker`.
 //!
 //! # Wire format
 //!
-//! Every frame is a 4-byte **big-endian u32 length prefix** followed by
-//! that many bytes of **JSON**, flushed per frame. Frames larger than
-//! [`DEFAULT_FRAME_LIMIT`] are refused on both sides. Enum frames carry a
-//! serde tag: `{"kind": "<snake_case variant>", ...}` — input kinds are
-//! `configure`, `request`, `control`, `host_reply`, and `host_call_reply`;
-//! response kinds are `trace_selection_refused`, `head`, `body`, `flush`,
-//! `response_end`, `router_declined`, `response_abort`, `trace`,
-//! `host_request`, `host_call`, and `request_done`.
+//! Every frame is a 4-byte **big-endian `u32` length prefix** followed by that
+//! many bytes of **UTF-8 JSON**, flushed after each frame. Frames larger than
+//! [`DEFAULT_FRAME_LIMIT`] (128 MiB) are rejected on both ends. Tagged enums
+//! serialize with `"kind": "<snake_case variant>"`:
 //!
-//! Two encoding facts trip non-Rust implementations:
+//! - Host -> worker (`WorkerInputFrame`): `configure`, `request`, `control`,
+//!   `host_reply`, `host_call_reply`.
+//! - Worker -> host (`WorkerResponseFrame`): `trace_selection_refused`, `head`,
+//!   `body`, `flush`, `response_end`, `router_declined`, `response_abort`,
+//!   `trace`, `host_request`, `host_call`, `request_done`.
 //!
-//! - **Body bytes are a JSON array of integers 0-255**, not a base64
-//!   string (that array is why
-//!   [`worker_body_frame_chunk_capacity_with_limit`] divides by four —
-//!   `"255,"` is four characters per byte in the worst case).
-//! - The worker preserves its inherited **stdout transport exclusively for
-//!   frames**, then restores process fd 1 from the private application-stdout
-//!   descriptor. One stray byte on the preserved transport corrupts framing
-//!   and fails the request. Diagnostics stay on **stderr**.
+//! Two details matter when writing or debugging a protocol peer:
+//!
+//! - **Body bytes serialize as a JSON array of integers (`0`–`255`)**, not
+//!   base64. In the worst case each byte encodes as four characters (`"255,"`),
+//!   which is why [`worker_body_frame_chunk_capacity_with_limit`] divides the
+//!   remaining frame budget by four.
+//! - **The inherited stdout pipe carries protocol frames only.** On startup,
+//!   the worker moves that pipe to a private descriptor and restores process
+//!   fd 1 from [`WORKER_APPLICATION_STDOUT_FD`]. Any stray byte written to the
+//!   frame pipe corrupts framing and fails the request. Diagnostics go to
+//!   `stderr`.
 //!
 //! # Handshake and request flow
 //!
 //! ```text
 //! host → worker   WorkerInit { protocol, slot_id, generation, payload }   (stdin)
-//! worker → host   WorkerReady { protocol, identity, runtime, extensions } (private response fd)
+//! worker → host   WorkerReady { protocol, identity, runtime, extensions } (response fd)
 //!                 or WorkerStartupFailed { protocol, identity, startup_failure }, then exit
 //! host → worker   WorkerInputFrame::Configure { generation, identity,
-//!                                               include, exclude }*
+//!                                               include, exclude, capture_types }*
 //! host → worker   WorkerInputFrame::Request { request_id, identity,
-//!                                             deadline_remaining_ns, payload }
-//! worker → host   WorkerResponseFrame::TraceSelectionRefused { .. }?       (private response fd)
-//! worker → host   WorkerResponseFrame::Head { status, headers, .. }        (private response fd)
+//!                                             deadline_remaining_ns, trace, payload }
+//! worker → host   WorkerResponseFrame::TraceSelectionRefused { .. }?       (response fd)
+//! worker → host   WorkerResponseFrame::Head { status, headers, .. }        (response fd)
 //!                 WorkerResponseFrame::Body { bytes, .. }*
 //!                 WorkerResponseFrame::ResponseEnd { .. }
 //!                 WorkerResponseFrame::Trace { .. }?
@@ -51,90 +54,73 @@
 //!                                                   call_id, result }
 //! ```
 //!
-//! `WorkerReady.protocol` must equal [`PROTOCOL_VERSION`] (a worker should
-//! refuse a mismatched `WorkerInit.protocol` too); identity
-//! (slot + generation + pid) rides every response frame and is validated
-//! against the lease. The host's response-sequence validator
-//! enforces optional refusal → Head → Body* → ResponseEnd → optional Trace →
-//! RequestDone ordering (`Flush` may interleave with `Body`;
-//! `ResponseAbort` replaces the response tail on failure).
+//! [`WorkerReady::protocol`] must match [`PROTOCOL_VERSION`], and every
+//! response frame carries [`WorkerIdentity`] (`slot_id`, `generation`, `pid`)
+//! checked against the active lease. Response frames follow
+//! `TraceSelectionRefused? -> Head -> (Body | Flush)* -> ResponseEnd -> Trace? -> RequestDone`
+//! (`RouterDeclined` replaces `Head..ResponseEnd` when a `php -S` router
+//! declines a request, and `ResponseAbort` terminates the response tail on
+//! failure).
 //!
-//! `WorkerReady.extensions` is the worker's canonical engine-extension
-//! fingerprint. The protocol crate treats it as an opaque string, empty when
-//! the worker links no extensions, and leaves its form and comparison to the
-//! host that spawned the worker.
+//! [`WorkerReady::extensions`] carries an opaque fingerprint of Ripht engine
+//! extensions linked into the worker (empty when none are linked); the host
+//! compares it against its own fingerprint and rejects mismatches.
 //!
-//! # Host requests
+//! # Mid-request host requests and host calls
 //!
-//! A native function running inside a request may ask the host for something
-//! while PHP is blocked on the answer. The worker writes a
-//! [`WorkerResponseFrame::HostRequest`] naming a [`HostRequestKind`] and a
-//! worker-chosen `call_id`; the host answers with one
-//! [`WorkerInputFrame::HostReply`] carrying the same `call_id` and a
-//! [`HostDecision`]. A `HostRequest` is not part of the response lifecycle:
-//! it may fall between any two response frames of its request, before
-//! `RequestDone`, and does not advance the sequence above. `call_id` stays
-//! within [`MAX_HOST_CALL_ID`](crate::MAX_HOST_CALL_ID) so a worker can expose
-//! it to PHP as an integer. Each frame has its own size limit, and the two are
-//! enforced in different places:
+//! While PHP is blocked inside a native Rust function, the worker may send a
+//! [`WorkerResponseFrame::HostRequest`] (answered by
+//! [`WorkerInputFrame::HostReply`]) or a [`WorkerResponseFrame::HostCall`]
+//! (answered by [`WorkerInputFrame::HostCallReply`]). Both sit outside the
+//! HTTP response state machine: they may appear between any two response
+//! frames before `RequestDone` and do not advance response ordering.
 //!
-//! - [`HOST_REQUEST_FRAME_LIMIT`](crate::HOST_REQUEST_FRAME_LIMIT): on the
-//!   write side by the worker before it writes a request, and on the read
-//!   side by the host, which refuses a longer request with
-//!   [`ProtocolError::FrameTooLarge`].
-//! - [`HOST_REPLY_FRAME_LIMIT`](crate::HOST_REPLY_FRAME_LIMIT): on the write
-//!   side by the host before it writes a reply. The worker's reader applies
-//!   only [`DEFAULT_FRAME_LIMIT`] to a reply.
+//! Both share a per-request `call_id` counter bounded by
+//! [`MAX_HOST_CALL_ID`](crate::MAX_HOST_CALL_ID) (so PHP can represent IDs as
+//! exact JSON integers) and allow at most one outstanding call at a time.
+//! Frame limits:
 //!
-//! A [`WorkerResponseFrame::HostCall`] asks the host to run the handler
-//! registered under `name` on `payload`, and is answered by one
-//! [`WorkerInputFrame::HostCallReply`] carrying a
-//! [`HostCallResult`](crate::HostCallResult). It shares the request's call ids
-//! and its one outstanding call with `HostRequest`, falls between response
-//! frames the same way, and is bounded by
-//! [`HOST_CALL_FRAME_LIMIT`](crate::HOST_CALL_FRAME_LIMIT) on both sides; each
-//! payload is bounded by [`HOST_CALL_PAYLOAD_LIMIT`](crate::HOST_CALL_PAYLOAD_LIMIT)
-//! before it is written and after it is decoded. `wait_ms` is how long the
-//! worker waits for the reply, so the host stops the handler when the worker
-//! stops waiting.
+//! - [`HOST_REQUEST_FRAME_LIMIT`](crate::HOST_REQUEST_FRAME_LIMIT) is enforced
+//!   on write by the worker and on read by the host.
+//! - [`HOST_REPLY_FRAME_LIMIT`](crate::HOST_REPLY_FRAME_LIMIT) is enforced on
+//!   write by the host (the worker reader applies [`DEFAULT_FRAME_LIMIT`]).
+//! - [`HOST_CALL_FRAME_LIMIT`](crate::HOST_CALL_FRAME_LIMIT) and
+//!   [`HOST_CALL_PAYLOAD_LIMIT`](crate::HOST_CALL_PAYLOAD_LIMIT) bound host
+//!   calls and their replies on both sides; `wait_ms` tells the host when to
+//!   cancel the handler if the worker stops waiting.
 //!
-//! A peer that does not implement a frame kind refuses it with
+//! A peer that does not implement a frame kind rejects it with
 //! [`ProtocolError::UnsupportedFrame`].
 //!
-//! # Worker templates
+//! # Fork-template workers
 //!
-//! A host may start one template process per worker command instead of one
-//! process per worker. The template is the same executable with
-//! [`WORKER_TEMPLATE_ENV`] set; its stdin is a Unix socket that carries both
-//! directions. It starts PHP once and forks every worker from that state, so
-//! the workers share what PHP built at startup, OPcache's shared memory first
-//! among it.
+//! Instead of spawning one process per worker, the host can launch a single
+//! template process with [`WORKER_TEMPLATE_ENV`] set and a Unix socket on
+//! `stdin`. The template initializes PHP once and forks workers from that
+//! state so they share OPcache memory:
 //!
 //! ```text
 //! host → template   TemplateInit { protocol, payload }
 //! template → host   TemplateEvent::Ready { protocol, pid }
 //!                   or TemplateEvent::StartupFailed { protocol, startup_failure }, then exit
-//! host → template   TemplateCommand::Fork { slot_id, generation }   (+ FORK_DESCRIPTORS by SCM_RIGHTS)
+//! host → template   TemplateCommand::Fork { slot_id, generation }   (+ FORK_DESCRIPTORS via SCM_RIGHTS)
 //! template → host   TemplateEvent::Forked { slot_id, generation, pid }
 //!                   or TemplateEvent::ForkFailed { slot_id, generation, error }
-//! worker → host     WorkerReady { protocol, identity, runtime, extensions } (response descriptor)
+//! worker → host     WorkerReady { protocol, identity, runtime, extensions } (response fd)
 //! host → template   TemplateCommand::Kill { pid }
-//! template → host   TemplateEvent::Exited { pid, status }                 (each forked worker, once)
+//! template → host   TemplateEvent::Exited { pid, status }                 (once per forked worker)
 //! ```
 //!
-//! A forked worker reads no `WorkerInit`: the fork names its slot and
-//! generation, and its request flow is the one above. The template kills only
-//! a worker it forked and has not reaped, so a recycled PID is never signaled.
-//! It exits when its socket closes, and a worker exits as soon as its template
-//! does.
+//! A forked worker skips `WorkerInit` (the fork message assigns its slot and
+//! generation) and immediately sends `WorkerReady` on its response pipe. The
+//! template only signals unreaped children it forked so recycled PIDs are
+//! never killed, and exits when its control socket closes.
 //!
-//! # Shutdown
+//! # Graceful shutdown
 //!
-//! Graceful stop is **stdin close**: the host closes the worker's stdin
-//! and expects it to exit on clean EOF; after the pool's shutdown grace it
-//! is SIGKILLed. No SIGTERM is ever sent to workers — a worker's read
-//! loop ending on EOF (as `examples/echo_host.rs` models) *is* the
-//! shutdown handler.
+//! Workers stop gracefully on **stdin EOF**: the host closes the worker's
+//! request pipe and waits for it to exit cleanly, sending `SIGKILL` only if
+//! the shutdown grace period expires. No `SIGTERM` is sent to workers.
 
 use std::fmt;
 use std::io::{self, Read, Write};
@@ -147,36 +133,43 @@ use serde::{Deserialize, Serialize};
 use crate::host_call::HostCallResult;
 use crate::host_request::{HostDecision, HostRequestKind};
 
-/// Current framed worker protocol version.
+/// Current worker protocol version (`11`).
 pub const PROTOCOL_VERSION: u32 = 11;
-/// Maximum encoded frame size accepted by the transport.
+/// Maximum encoded JSON frame size accepted by [`read_frame`] and
+/// [`write_frame`] (128 MiB).
 pub const DEFAULT_FRAME_LIMIT: usize = 128 * 1024 * 1024;
-/// Maximum encoded host-to-worker trace configuration.
+/// Maximum encoded size of a host-to-worker [`WorkerInputFrame::Configure`]
+/// trace-configuration frame (64 KiB).
 pub const TRACE_CONFIGURATION_FRAME_LIMIT: usize = 64 * 1024;
-/// Longest [`WorkerReady::extensions`] fingerprint, in bytes, that
-/// [`WorkerReady::validate`] accepts.
+/// Maximum byte length of [`WorkerReady::extensions`] accepted by
+/// [`WorkerReady::validate`] (4096 bytes).
 pub const MAX_EXTENSION_FINGERPRINT_LEN: usize = 4096;
-/// Default maximum body retained for an ordinary buffered response.
+/// Default maximum response body buffered in memory for non-streaming
+/// responses (matches [`DEFAULT_FRAME_LIMIT`]).
 pub const DEFAULT_RESPONSE_BUFFER_LIMIT: usize = DEFAULT_FRAME_LIMIT;
-/// Environment variable naming a process as a Ripht worker.
+/// Environment variable set by `ripht-host` to launch a binary in worker mode
+/// (`RIPHT_WORKER`).
 pub const WORKER_ENV: &str = "RIPHT_WORKER";
-/// Versioned value carried by [`WORKER_ENV`].
+/// Expected value of [`WORKER_ENV`] for protocol v11 (`"worker-v11"`).
 pub const WORKER_TOKEN: &str = "worker-v11";
-/// Private environment switch requesting worker trace-observer registration.
+/// Environment variable enabling PHP function-call trace observer registration
+/// inside a worker (`RIPHT_WORKER_FUNCTION_TRACING`).
 pub const WORKER_TRACE_ENV: &str = "RIPHT_WORKER_FUNCTION_TRACING";
-/// Exact value carried by [`WORKER_TRACE_ENV`] when tracing is armed.
+/// Exact value of [`WORKER_TRACE_ENV`] that arms trace observer registration
+/// (`"enabled"`).
 pub const WORKER_TRACE_TOKEN: &str = "enabled";
-/// Private descriptor carrying application stdout into a worker.
+/// File descriptor number carrying application stdout into a Unix worker
+/// (`fd 3`), restored onto fd 1 once the protocol frame pipe is relocated.
 pub const WORKER_APPLICATION_STDOUT_FD: i32 = 3;
-/// Environment variable naming a Windows worker's frame pipes: the inherited
-/// client ends of its request pipe and its response pipe, as
-/// `<requests>,<responses>` handle values in decimal.
+/// Environment variable on Windows carrying inherited decimal pipe handles
+/// `<requests>,<responses>` for a worker's frame pipes
+/// (`RIPHT_WORKER_CHANNEL`).
 pub const WORKER_CHANNEL_ENV: &str = "RIPHT_WORKER_CHANNEL";
-/// Private environment switch that starts a worker process as its pool's
-/// template; carries `1`.
+/// Environment variable set to `"1"` to start a worker binary as a Unix
+/// fork-template process (`RIPHT_WORKER_TEMPLATE`).
 pub const WORKER_TEMPLATE_ENV: &str = "RIPHT_WORKER_TEMPLATE";
-/// Descriptors a [`TemplateCommand::Fork`] carries: the worker's request
-/// stream read end, then its response stream write end.
+/// Number of file descriptors passed via `SCM_RIGHTS` with
+/// [`TemplateCommand::Fork`]: `[request_read_end, response_write_end]`.
 pub const FORK_DESCRIPTORS: usize = 2;
 
 struct EncodedLength(usize);
@@ -226,14 +219,14 @@ pub(crate) fn validate_frame_size_with_limit<T: Serialize + ?Sized>(
     Ok(())
 }
 
-/// Validates one borrowed body frame against an explicit transport bound.
+/// Validates that a [`WorkerResponseFrame::Body`] carrying `bytes` fits within
+/// `limit` encoded JSON bytes without allocating a copy of `bytes`.
 ///
 /// # Errors
 ///
 /// - [`ProtocolError::FrameTooLarge`] — the encoded body frame exceeds
 ///   `limit`.
-/// - [`ProtocolError::Json`] — JSON encoding failed while measuring the
-///   frame.
+/// - [`ProtocolError::Json`] — JSON encoding failed while measuring the frame.
 pub fn validate_worker_body_frame_size_with_limit(
     request_id: u64,
     identity: WorkerIdentity,
@@ -250,14 +243,16 @@ pub fn validate_worker_body_frame_size_with_limit(
     )
 }
 
-/// Returns a worst-case-safe raw body chunk capacity for an encoded frame bound.
+/// Computes the maximum raw body chunk length guaranteed to encode inside
+/// `limit` JSON bytes even if every byte is `255` (4 characters per byte in
+/// JSON).
 ///
 /// # Errors
 ///
-/// - [`ProtocolError::FrameTooLarge`] — `limit` cannot hold even an empty or
+/// - [`ProtocolError::FrameTooLarge`] — `limit` is too small for even a
 ///   one-byte body frame.
-/// - [`ProtocolError::Json`] — JSON encoding failed while measuring the
-///   frame envelope.
+/// - [`ProtocolError::Json`] — JSON encoding failed while measuring the frame
+///   envelope.
 pub fn worker_body_frame_chunk_capacity_with_limit(
     request_id: u64,
     identity: WorkerIdentity,
@@ -339,23 +334,29 @@ pub struct WorkerInit<T> {
     pub payload: T,
 }
 
-/// Immutable PHP runtime identity reported during worker startup.
+/// Immutable PHP runtime facts reported by a worker during startup.
 ///
-/// A static PHP worker cannot change its extension set after it is linked.
-/// Hosts may attach this identity to a worker command and reject a worker
-/// compiled from a different runtime profile.
+/// Because PHP and its extensions are statically linked into the worker binary,
+/// a worker's runtime never changes after launch. Hosts compare this against
+/// the expected runtime profile and reject mismatched workers.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct WorkerRuntimeIdentity {
-    /// Content identity of the runtime profile.
+    /// Content fingerprint of the built PHP runtime profile.
     fingerprint: String,
-    /// PHP version compiled into the worker.
+    /// PHP version compiled into the worker (for example, `"8.5.14"`).
     php_version: String,
-    /// Canonical loaded extension names.
+    /// Sorted, canonical lowercase PHP extension names (`[a-z0-9_]`, no `ext-`).
     extensions: Vec<String>,
 }
 
 impl WorkerRuntimeIdentity {
-    /// Creates a runtime identity from canonical, immutable profile facts.
+    /// Creates and validates a worker runtime identity.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WorkerRuntimeIdentityError`] if `fingerprint` or
+    /// `php_version` is empty or contains NUL, or if `extensions` contains
+    /// invalid, duplicate, or unsorted names.
     pub fn try_new(
         fingerprint: impl Into<String>,
         php_version: impl Into<String>,
@@ -923,7 +924,14 @@ impl<T> WorkerInputFrame<T> {
     }
 }
 
-/// Validates a serialized request payload against an explicit frame bound.
+/// Validates that a serialized [`WorkerInputFrame::Request`] wrapping
+/// `payload` (even with maximum-width ID and deadline fields) fits within
+/// `limit` bytes.
+///
+/// # Errors
+///
+/// - [`ProtocolError::FrameTooLarge`] — the encoded request exceeds `limit`.
+/// - [`ProtocolError::Json`] — JSON encoding failed while measuring the frame.
 pub fn validate_worker_request_size_with_limit<T: Serialize + ?Sized>(
     payload: &T,
     limit: usize,
@@ -938,32 +946,35 @@ pub fn validate_worker_request_size_with_limit<T: Serialize + ?Sized>(
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
-/// Relative shutdown state relayed across process-local monotonic clocks.
+/// Shutdown countdown and flags relayed from a worker back to the host using
+/// relative nanosecond durations (avoiding cross-process monotonic clock
+/// mismatch).
 pub struct ShutdownRelay {
-    /// Operator-provided shutdown reason.
+    /// Human-readable shutdown reason, if provided.
     pub reason: Option<String>,
-    /// Process-local origin projected by the worker.
+    /// Origin identifier reported by the worker, if set.
     #[serde(default)]
     pub source: Option<String>,
-    /// Remaining duration until cancellation begins.
+    /// Remaining nanoseconds until active requests are cancelled.
     pub graceful_remaining_ns: Option<u64>,
-    /// Remaining duration until forced termination begins.
+    /// Remaining nanoseconds until forced termination.
     pub hard_remaining_ns: Option<u64>,
     /// Whether active execution should be cancelled.
     pub cancel: bool,
-    /// Whether the process should be terminated immediately.
+    /// Whether the process should stop immediately.
     pub force: bool,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-/// Request abort classification projected without depending on SAPI types.
+/// Reason response streaming or PHP execution was aborted before normal
+/// completion.
 pub enum WorkerAbortReason {
-    /// Response delivery stopped because the client closed.
+    /// The HTTP client disconnected.
     ClientClosed,
-    /// Response delivery stopped because the sink failed.
+    /// Writing response bytes to the downstream sink failed.
     SinkFailure,
-    /// The host cancelled request execution.
+    /// The host explicitly cancelled the request.
     HostAbort,
     /// The request deadline elapsed.
     DeadlineExceeded,
@@ -971,7 +982,8 @@ pub enum WorkerAbortReason {
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-/// PHP message severity projected onto the worker wire.
+/// Syslog-style severity level of a PHP error or log message carried on the
+/// worker wire.
 pub enum WorkerMessageLevel {
     /// Emergency condition.
     Emergency,
@@ -992,36 +1004,39 @@ pub enum WorkerMessageLevel {
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
-/// One PHP execution message projected onto the worker wire.
+/// One PHP error or diagnostic message captured during request execution.
 pub struct WorkerExecutionMessage {
-    /// Message severity.
+    /// Severity level of the message.
     pub level: WorkerMessageLevel,
-    /// Message text.
+    /// Message text emitted by PHP.
     pub message: String,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
-/// Serializable completion report owned by the server protocol.
+/// Per-request execution summary sent in [`WorkerResponseFrame::RequestDone`]
+/// after PHP request shutdown finishes.
 pub struct WorkerExecutionReport {
-    /// Final PHP response status.
+    /// Final HTTP status code produced by PHP.
     pub status_code: u16,
-    /// PHP script exit status.
+    /// PHP script exit status (`0` on normal exit).
     pub exit_status: i32,
-    /// Whether PHP execution completed successfully.
+    /// Whether PHP execution finished without a fatal error.
     pub php_success: bool,
-    /// Whether response delivery finalized before PHP cleanup.
+    /// Whether the HTTP response finished before PHP cleanup ended (for
+    /// example, via `fastcgi_finish_request()`).
     pub finalized_early: bool,
-    /// Whether request execution or response delivery aborted.
+    /// Whether request execution or response streaming aborted before normal
+    /// completion.
     pub aborted: bool,
-    /// Whether the client closed during the request.
+    /// Whether the HTTP client closed the connection mid-request.
     pub client_closed: bool,
     /// Whether the request deadline elapsed.
     pub timed_out: bool,
-    /// Nanoseconds spent executing after early response finalization.
+    /// Nanoseconds PHP spent running after early response finalization.
     pub post_finish_duration_ns: Option<u64>,
-    /// Request abort classification, when present.
+    /// Why execution or response delivery aborted, when `aborted` is `true`.
     pub abort_reason: Option<WorkerAbortReason>,
-    /// PHP execution messages in observation order.
+    /// PHP messages captured during the request, in order.
     pub messages: Vec<WorkerExecutionMessage>,
 }
 
@@ -1064,23 +1079,21 @@ impl WorkerExecutionReport {
     }
 }
 
-/// One observed call on the wire.
+/// One recorded PHP function call inside [`WorkerResponseFrame::Trace`].
 ///
-/// `name` indexes the frame's name table rather than repeating the text.
-/// Deduplicating matters here: 3,600 nodes averaging a 40-byte name is ~145 KB
-/// inlined against ~16 KB as a table, and bodies already serialize as JSON
-/// integer arrays, so frames are not cheap.
+/// Function names are stored once in the frame's `names` table and referenced
+/// by index here to keep trace frames compact on the wire.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct WireTraceNode {
-    /// Index of the nearest recorded ancestor, or `None` at a root.
+    /// Index of the nearest recorded caller in `nodes`, or `None` at a root.
     pub parent: Option<u32>,
-    /// Index into the frame's `names`.
+    /// Index into [`WorkerResponseFrame::Trace`]'s `names` table.
     pub name: u32,
-    /// Inclusive wall time.
+    /// Inclusive wall-clock duration of the call in nanoseconds.
     pub elapsed_ns: u64,
-    /// Distance from a root, counting only recorded frames.
+    /// Call depth counting only recorded frames (`0` at a root).
     pub depth: u32,
-    /// Offset of the call's start from the trace's start.
+    /// Nanosecond offset from the trace's start (`started_unix_ns`).
     pub started_ns: u64,
 }
 

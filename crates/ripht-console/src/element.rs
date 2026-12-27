@@ -1,10 +1,7 @@
-//! The content model a tool's output — and every prompt's render-intent — is built from.
+//! Content elements (headings, facts, tables, statuses, and interactive prompts) without styling.
 //!
-//! Deliberately small. A caller states its content (a heading, facts, a table, a status) and never
-//! its appearance. Nothing here carries color, terminal width, or presence detection; that belongs to
-//! the renderer. Keeping the two apart lets one value render as styled text or as JSON without the
-//! caller writing both — and lets a PHP prompt emit an `Element` tree as a render-intent that the Rust
-//! engine turns into bytes.
+//! Callers describe *what* to display—never color, width, or TTY detection—so one value can render
+//! as styled terminal text or as JSON, and PHP prompts can send an `Element` tree for Rust to draw.
 //!
 //! The list of variants is meant to stay deliberate. When something does not fit, it is usually a
 //! table; `Child` exists only for subordinate body text under the element that names it.
@@ -79,7 +76,7 @@ pub struct RuleStatus {
     pub detail: Option<String>,
 }
 
-/// One visible row of a [`Element::Tree`] — the reducer flattens the tree (honoring the expanded set)
+/// One visible row of a [`Element::Tree`] — the interactive prompt loop flattens the tree (honoring the expanded set)
 /// into these; the engine draws the indent and the expand/leaf marker from `depth`/`expandable`/
 /// `expanded`.
 #[derive(Clone, Debug)]
@@ -342,6 +339,38 @@ impl From<String> for Text {
 /// [`Text`]). The constructors call it, but Rust cannot make an enum's public fields do the same — so
 /// the guarantee is applied where the element leaves for output, via `Element::flattened`, not where
 /// it is built. A struct literal written later is covered without its author knowing any of this.
+///
+/// # Examples
+///
+/// ```rust
+/// use ripht_console::element::{Column, Element, Text, Tone, facts};
+/// use ripht_console::human;
+/// use ripht_console::terminal::Viewport;
+/// use ripht_console::theme::{Brand, Depth, Glyphs, Ground, Theme};
+///
+/// let elements = vec![
+///     Element::section("Summary"),
+///     facts(None, [("php", "8.5.14"), ("mode", "embed")]),
+///     Element::Table {
+///         columns: vec![Column::new("check"), Column::aligned_end("ms")],
+///         rows: vec![vec![Text::new("opcache"), Text::new("2")]],
+///         hidden: 0,
+///     },
+///     Element::message(Tone::Warn, "1 extension outdated").hinting("ripht ext list"),
+/// ];
+///
+/// let viewport = Viewport {
+///     theme: Theme::new(Depth::Basic, Glyphs::Ascii, Ground::Dark, Brand::default()),
+///     color: false,
+///     width: Some(60),
+///     height: None,
+/// };
+///
+/// let out = human::render(&elements, viewport);
+/// assert!(out.contains("Summary"));
+/// assert!(out.contains("opcache"));
+/// assert!(out.contains("ripht ext list"));
+/// ```
 #[derive(Clone, Debug)]
 pub enum Element {
     /// A heading line.
@@ -426,7 +455,7 @@ pub enum Element {
     },
     /// A determinate progress bar: a message and a completion ratio.
     ///
-    /// The caller supplies only the ratio (reified state); the engine owns the bar width, the fill
+    /// The caller supplies only the ratio; the engine owns the bar width, the fill
     /// glyphs and their ASCII fallback, the accent, and the percentage readout.
     Progress {
         /// What is progressing.
@@ -436,7 +465,7 @@ pub enum Element {
     },
     /// A single-line text input: a label and the current value with a cursor.
     ///
-    /// The caller supplies the label, the value, and the cursor's character index (reified state);
+    /// The caller supplies the label, the value, and the cursor's character index;
     /// the engine owns the prompt marker, the cursor glyph and its placement, and — when `mask` is
     /// set — the mask glyph substituted for each character (a password field).
     InputField {
@@ -468,7 +497,7 @@ pub enum Element {
     ChoiceList {
         /// The prompt label.
         label: String,
-        /// The visible items (already narrowed by the reducer's filter).
+        /// The visible items (already narrowed by the prompt loop's filter).
         items: Vec<String>,
         /// The highlighted item, indexed into `items`.
         active: usize,
@@ -482,7 +511,7 @@ pub enum Element {
     MultiChoiceList {
         /// The prompt label.
         label: String,
-        /// The visible items (already narrowed by the reducer's filter).
+        /// The visible items (already narrowed by the prompt loop's filter).
         items: Vec<String>,
         /// The highlighted item, indexed into `items`.
         active: usize,
@@ -496,7 +525,7 @@ pub enum Element {
     NumberField {
         /// The prompt label.
         label: String,
-        /// The current value, as text (the reducer parses/steps it).
+        /// The current value, as text (the prompt loop parses/steps it).
         value: String,
         /// An optional lower bound, shown in the hint.
         min: Option<f64>,
@@ -505,7 +534,7 @@ pub enum Element {
         /// An optional step, shown in the hint.
         step: Option<f64>,
     },
-    /// A path input: a text field plus completion suggestions the reducer computed.
+    /// A path input: a text field plus completion suggestions computed by the caller.
     PathField {
         /// The prompt label.
         label: String,
@@ -516,7 +545,7 @@ pub enum Element {
         /// Completion suggestions to show beneath the field (reducer-computed).
         completions: Vec<String>,
     },
-    /// A navigable tree: the visible nodes (flattened by the reducer) and the active row.
+    /// A navigable tree: the visible nodes (flattened by the prompt loop) and the active row.
     ///
     /// The engine owns the indent, the expand/collapse and leaf markers, and the highlight; the
     /// reducer owns which nodes are visible (the expanded set) and the cursor.

@@ -1,41 +1,90 @@
 #![warn(missing_docs)]
 
-//! PHP-first HTTP host mechanics and the process layer beneath them.
+//! HTTP server, static file delivery, PHP worker pool, and process supervision
+//! for embedded PHP applications.
 //!
-//! This is a **library, not a runnable server** — you build a host process
-//! with it. `ripht-php-protocol` owns the framed wire contract,
-//! `ripht-php-worker` runs it, and `ripht-php-sapi` owns PHP execution.
+//! `ripht-host` is the library layer behind Ripht's HTTP server. It replaces
+//! the usual nginx + PHP-FPM + FastCGI stack inside one Rust binary: it
+//! listens for HTTP/1.1 and HTTP/2, serves static files directly from disk,
+//! runs PHP scripts in a pool of isolated worker processes, holds long-lived
+//! Server-Sent Events streams without tying up PHP workers, and publishes
+//! structured request completions and PHP function traces.
 //!
-//! # Features
+//! If you are building an application and want sensible defaults with minimal
+//! setup, start with the `ripht` crate (`App::serve`). Use `ripht-host`
+//! directly when you are embedding a custom host, wiring your own
+//! `RuntimeAdapter`, or using the standalone process-supervision modules.
 //!
-//! - `http` (default): the HTTP host — routing, static assets, the worker
-//!   pool, status, and shutdown.
-//! - `runtime-bundle`: loading a built runtime generation; implies `http`.
-//!   macOS, Linux, and Windows.
-//! - `watch`: filesystem change watching.
+//! # Crate features
 //!
-//! Without `http` the crate is the process layer alone: `process`,
-//! `child_output`, `managed_service`, `service_endpoint`, and `watch` (behind
-//! its own feature). None of those depend on an HTTP crate.
+//! - `http` (enabled by default): HTTP routing, static assets, worker-pool
+//!   supervision, rolling reloads, held SSE streams, host calls, and graceful
+//!   shutdown.
+//! - `runtime-bundle` (macOS, Linux, and Windows; implies `http`): loads and
+//!   verifies immutable PHP runtime bundles via `PhpBuild`.
+//! - `watch`: filesystem change watching via the `watch` module.
+//!
+//! With `default-features = false`, this crate compiles only the process layer
+//! ([`process`], and on Unix `child_output`, `managed_service`, and
+//! `service_endpoint`, plus `watch` behind its own feature) with no HTTP
+//! dependencies.
 #![cfg_attr(
     feature = "http",
     doc = r##"
-# Start with a job
+# How a request flows through the host
 
 ```text
 HTTP request
-  ├─ static asset ───────► ServeResolver ──► static_response ──► client
-  │
-  └─ dynamic request ────► host_router ────► RuntimeAdapter::project
+  ├─ mounted Rust route ──► RouteMount (axum Router) ──────────────► client
+  ├─ static file ─────────► ServeResolver ──► static_response ─────► client
+  └─ PHP script ──────────► host_router ────► RuntimeAdapter
                                                    │
                                                    ▼
-                                            HostRuntime
+                                              HostRuntime
                                                    │
                                                    ▼
-                                           worker process pool
+                                         fixed PHP worker pool
 ```
 
-The smallest useful integration is a resolver plus a static response:
+Each PHP worker runs one request at a time in a clean PHP request state
+(globals, statics, and `define()`d constants do not carry across requests),
+matching PHP-FPM. Under [`ProcessModel::Fork`] (the Unix default), workers
+fork from one template process that starts PHP once, so all workers share
+one warm OPcache. A worker that crashes is replaced automatically while the
+rest of the pool keeps serving.
+
+# Coming from nginx and PHP-FPM
+
+| nginx / PHP-FPM | `ripht-host` |
+|---|---|
+| `listen 8747;` | [`ServerBuilder::bind`] or [`ServerBuilder::listener`] |
+| `root /srv/app/public;` + `try_files` | [`ResolverConfig`] and [`ServeResolver`] |
+| `gzip_static on;` | Precompressed `.br`, `.gz`, and `.zst` siblings via [`PrecompressedEncoding`] |
+| `pm = static`, `pm.max_children = 4` | [`PoolConfig::builder`] with [`WorkerCount::Fixed`] |
+| `pm.max_requests = 500` | [`PoolConfigBuilder::max_requests`] (default `500`) |
+| `request_terminate_timeout = 30s` | [`PoolConfigBuilder::request_timeout`] (default `30s`; answers `504` on timeout) |
+| `listen.backlog` | [`PoolConfigBuilder::queue`] (default `64`; answers `503` when full) |
+| `systemctl reload php-fpm` | [`ServerControl::roll_workers`] with [`RollRequest`] |
+| `pm.status_path` / slowlog | [`HostRouterConfig::status_route`], [`ServerControl::snapshot`], [`HostFact`] |
+| TLS termination | [`Acceptor`] via [`ServerBuilder::acceptor`], or a reverse proxy with [`TrustedProxies`] |
+
+# Where to start
+
+- **Run a full HTTP + PHP server**: configure [`PoolConfig`],
+  [`ServeResolver`], and [`HostRouterConfig`], then build and start a
+  [`ServerBuilder`] to get a [`RunningServer`].
+- **Mount PHP inside your own axum server**: build an unbound
+  [`ServerBuilder::unbound`] and call [`ServerBuilder::start_pool`] to get a
+  [`PhpPool`] and Tower-compatible [`PhpService`].
+- **Serve static files directly**: resolve a [`ServeRequest`] with
+  [`ServeResolver`] and turn a [`ServePlan::StaticFile`] into an HTTP response
+  with [`static_response`].
+- **Push live updates over SSE**: enable [`HostRouterConfig::held_streams`]
+  with [`HeldStreams`] and publish messages through [`StreamHub`].
+- **Observe requests and PHP traces**: subscribe to [`HostFact`] events with
+  [`ServerControl::subscribe_facts`] or poll [`ServerControl::snapshot`].
+
+## Static file resolution example
 
 ```rust,no_run
 use std::path::Path;
@@ -57,21 +106,19 @@ if let ServePlan::StaticFile(plan) = resolver.resolve(&request) {
 # }
 ```
 
-For a worker-backed host, start with [`host_router`] and [`HostRuntime`].
-The complete runnable shape is [`examples/echo_host.rs`](https://github.com/jhavenz/ripht-host/blob/main/examples/echo_host.rs): it starts a real worker process, exposes `/_ripht/status`, and drains on Ctrl-C.
+For a complete worker-backed host with `/_ripht/status` and graceful
+shutdown, see [`examples/echo_host.rs`](https://github.com/riphtstack/ripht/blob/main/crates/ripht-host/examples/echo_host.rs).
+Other runnable examples in `crates/ripht-host/examples/` cover static asset
+delivery (`static_serve`), PHP worker serving (`php_host`), and pool tuning
+(`pool_tuning`).
 
-Runnable walkthroughs live in `examples/`: `static_serve` (asset delivery),
-`echo_host` (worker-backed host, status, and shutdown), and `pool_tuning`
-(production pool policy).
+# Shutdown and signal handling
 
-The library installs no signal handlers — SIGTERM-to-drain wiring
-belongs to your host process via [`ServerControl`] or
-[`HostRuntime::shutdown`]. Await `shutdown` before dropping the final handle;
-Rust has no async `Drop`, and dropping a shutdown future does not reap
-children.
-
-The host owns PHP request routing, worker lifecycle, static assets, and
-shutdown policy; the SAPI crate owns the embedded engine boundary.
+This crate does not install OS signal handlers. Wire `SIGINT`/`SIGTERM` (or
+`SIGHUP` for rolling worker reloads) in your binary and call
+[`RunningServer::shutdown`], [`PhpPool::shutdown`], or
+[`ServerControl::shutdown`] with a [`ShutdownRequest`]. Await shutdown before
+exiting so every worker process is cleanly drained and reaped.
 "##
 )]
 

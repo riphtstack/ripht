@@ -1,10 +1,27 @@
-//! Execution-scoped capabilities for synchronous host-provided PHP callbacks.
+//! String-handle bridge for exposing [`crate::process::events`] to synchronous
+//! PHP callbacks.
 //!
-//! Endpoints survive a single-threaded fork on the execution thread. Waiters never do:
-//! the first callback on the surviving execution thread drops inherited waiters before
-//! accessing a handle. Other threads access only senders.
-//! Senders alone use a synchronized execution store across threads. Eligible fork
-//! parents are single-threaded, outside callbacks, with that store unlocked.
+//! PHP scripts cannot hold Rust structs directly, so this module stores
+//! [`WakeSender`], [`WakeReceiver`], [`ProcessEventWait`], [`WatchToken`], and
+//! [`WorkToken`] values in an execution-scoped table and hands PHP opaque
+//! handle strings (such as `"pe1-s-..."`). Each handle encodes its kind,
+//! thread, execution scope, process identity, slot, and generation so stale,
+//! closed, cross-thread, or cross-process handles are rejected with a
+//! deterministic [`CapabilityError`] code.
+//!
+//! # Lifecycle and fork rules
+//!
+//! 1. Create one [`CapabilityRuntime`] per engine process (clone it for
+//!    background threads that only call sender methods like
+//!    [`CapabilityRuntime::notify`]).
+//! 2. Before running PHP on the execution thread, call
+//!    [`CapabilityRuntime::enter`] to obtain a [`CapabilityScope`] guard and
+//!    keep it alive until PHP request shutdown finishes.
+//! 3. Wake senders and receivers survive a single-threaded `fork` on the
+//!    execution thread; existing waiters do not (the first callback in the
+//!    child automatically drops inherited waiters before running). Fork parents
+//!    must be single-threaded and outside any capability callback so the
+//!    shared sender lock is never inherited locked.
 
 use std::fmt;
 use std::io::{Read, Write};
@@ -25,11 +42,14 @@ use super::events::{
     WakeReceiver, WakeSender, WakeStatus, WatchToken, WorkToken, wake_channel,
 };
 
-/// The process-event capabilities issued by one engine process.
+/// Registry backing the opaque string handles handed to PHP callbacks during
+/// one PHP execution.
 ///
-/// Clone it for senders used on other threads. A caller opens one
-/// [`CapabilityScope`] per PHP execution; receiver and waiter operations remain
-/// bound to that scope's thread.
+/// Open a [`CapabilityScope`] on the PHP execution thread with
+/// [`CapabilityRuntime::enter`]. You can clone `CapabilityRuntime` to call
+/// sender operations ([`Self::clone_sender`], [`Self::notify`], closing a
+/// sender) from other threads; receiver and waiter operations stay restricted
+/// to the execution thread that entered the scope.
 #[derive(Clone)]
 pub struct CapabilityRuntime {
     inner: Arc<Runtime>,
@@ -63,7 +83,8 @@ impl fmt::Debug for CapabilityRuntime {
     }
 }
 
-/// One deterministic bridge failure, independent of a PHP exception implementation.
+/// Structured error returned by [`CapabilityRuntime`] and [`CapabilityScope`]
+/// methods so host bridges can map failures cleanly to PHP exceptions.
 #[derive(Debug)]
 pub struct CapabilityError {
     reason: &'static str,
@@ -80,12 +101,15 @@ impl CapabilityError {
         }
     }
 
-    /// Returns the machine-readable failure code.
+    /// Returns the stable machine-readable error code (for example,
+    /// `"invalid_handle"`, `"stale_token"`, `"wrong_thread"`, or
+    /// `"receiver_in_use"`).
     pub const fn reason(&self) -> &'static str {
         self.reason
     }
 
-    /// Reports terminal receiver transfer even when waiter construction failed.
+    /// Returns `true` when [`CapabilityRuntime::after_fork`] already consumed
+    /// the receiver handle even though creating the waiter failed afterward.
     pub const fn receiver_consumed(&self) -> bool {
         self.receiver_consumed
     }
@@ -165,12 +189,16 @@ impl Drop for StateClaim<'_> {
     }
 }
 
-/// Owns every capability issued by one host PHP execution.
+/// Guard owning all process-event handles created during a single PHP
+/// execution.
 ///
-/// Keep this guard alive through PHP request shutdown. The PHP execution and any fork
-/// must enter on this thread. Senders may be used on any thread;
-/// receivers and waiters remain on this thread. Every fork parent must be single-threaded
-/// and outside a capability callback, so the shared sender store cannot be inherited locked.
+/// Created by [`CapabilityRuntime::enter`] on the PHP execution thread. Keep
+/// this guard alive until PHP request shutdown completes; dropping it closes
+/// every remaining sender, receiver, and waiter created in that execution.
+///
+/// `CapabilityScope` is `!Send` and `!Sync` because receiver and waiter tables
+/// belong strictly to the execution thread. Any fork must happen while the
+/// parent is single-threaded and outside any capability callback.
 #[must_use]
 pub struct CapabilityScope {
     runtime: CapabilityRuntime,
@@ -229,42 +257,59 @@ impl CapabilityScope {
         })
     }
 
-    /// Creates a wake channel owned by this execution.
+    /// Creates a pre-fork wake channel, returning `(sender_handle, receiver_handle)`.
     ///
     /// # Errors
-    /// Returns identity, kernel setup, or scope failures.
+    ///
+    /// Returns a [`CapabilityError`] if no scope is active or OS socket setup
+    /// fails.
     pub fn create_channel(&self) -> Result<(String, String), CapabilityError> {
         self.runtime.create_channel()
     }
 
-    /// Creates a recoverable wake channel owned by this execution.
+    /// Creates a pre-fork wake channel backed by a local file-lock lease so a
+    /// replacement child process can claim the receiver after the previous
+    /// child exits.
+    ///
+    /// Returns `(sender_handle, receiver_handle)`.
     ///
     /// # Errors
-    /// Returns identity, lease, kernel setup, or scope failures.
+    ///
+    /// Returns a [`CapabilityError`] if no scope is active, socket setup fails,
+    /// or the temp directory is not on a supported local filesystem.
     pub fn create_recoverable_channel(&self) -> Result<(String, String), CapabilityError> {
         self.runtime.create_recoverable_channel()
     }
 
-    /// Duplicates one sender for use on another thread.
+    /// Duplicates a sender handle for use on another thread or in another
+    /// component.
     ///
     /// # Errors
-    /// Returns invalid capability or kernel duplication failures.
+    ///
+    /// Returns a [`CapabilityError`] if `sender` is invalid/closed or OS
+    /// descriptor duplication fails.
     pub fn clone_sender(&self, sender: &str) -> Result<String, CapabilityError> {
         self.runtime.clone_sender(sender)
     }
 
-    /// Publishes a wake hint through a sender owned by this execution.
+    /// Sends a wake notification on `sender` after writing durable work.
     ///
     /// # Errors
-    /// Returns invalid capability, receiver closure, or kernel failures.
+    ///
+    /// Returns a [`CapabilityError`] if `sender` is invalid/closed, the
+    /// receiver has closed, or the OS socket send fails.
     pub fn notify(&self, sender: &str) -> Result<WakeStatus, CapabilityError> {
         self.runtime.notify(sender)
     }
 
-    /// Claims this execution's receiver after a single-threaded fork.
+    /// Claims `receiver` inside a forked child process and returns a new
+    /// waiter handle configured with `options`.
     ///
     /// # Errors
-    /// Returns ownership, duplicate claim, or waiter construction failures.
+    ///
+    /// Returns a [`CapabilityError`] if called in the parent process, if
+    /// another child already claimed `receiver`, or if setting up the OS wait
+    /// set fails.
     pub fn after_fork(
         &self,
         receiver: &str,
@@ -273,42 +318,59 @@ impl CapabilityScope {
         self.runtime.after_fork(receiver, options)
     }
 
-    /// Watches one exact process identity through this execution's waiter.
+    /// Registers an exact [`ProcessIdentity`] on `waiter` for one-shot exit
+    /// notification, returning a watch-token handle.
     ///
     /// # Errors
-    /// Returns capability, identity, duplicate watch, or platform failures.
+    ///
+    /// Returns a [`CapabilityError`] if `waiter` is invalid, `process` is
+    /// already gone/reused/watched, or OS watch registration fails.
     pub fn watch(&self, waiter: &str, process: ProcessIdentity) -> Result<String, CapabilityError> {
         self.runtime.watch(waiter, process)
     }
 
-    /// Removes a watch registered by this execution.
+    /// Cancels an active watch registration identified by `token` on `waiter`.
     ///
     /// # Errors
-    /// Returns ownership, stale token, or platform failures.
+    ///
+    /// Returns a [`CapabilityError`] if `waiter` or `token` is invalid,
+    /// foreign, or stale, or if OS unregistration fails.
     pub fn unwatch(&self, waiter: &str, token: &str) -> Result<(), CapabilityError> {
         self.runtime.unwatch(waiter, token)
     }
 
-    /// Waits for facts owned by this execution.
+    /// Blocks `waiter` for up to `timeout` nanoseconds (`None` waits
+    /// indefinitely) and returns the resulting [`Event`] batch.
     ///
     /// # Errors
-    /// Returns capability, timeout, work handshake, or platform failures.
+    ///
+    /// Returns a [`CapabilityError`] if `waiter` is invalid, `timeout` is
+    /// negative or overflows, a previous work token was not consumed yet, or
+    /// the OS wait fails.
     pub fn wait(&self, waiter: &str, timeout: Option<i64>) -> Result<Vec<Event>, CapabilityError> {
         self.runtime.wait(waiter, timeout)
     }
 
-    /// Consumes one work token owned by this execution's waiter.
+    /// Consumes a [`Event::WorkReady`] `token` on `waiter` before draining the
+    /// durable work source.
     ///
     /// # Errors
-    /// Returns ownership, stale token, or platform failures.
+    ///
+    /// Returns a [`CapabilityError`] if `waiter` or `token` is invalid,
+    /// foreign, or stale, or if draining the wake socket fails.
     pub fn consume_work(&self, waiter: &str, token: &str) -> Result<(), CapabilityError> {
         self.runtime.consume_work(waiter, token)
     }
 
-    /// Closes one capability owned by this execution.
+    /// Closes a live sender, receiver, or waiter handle.
+    ///
+    /// Closing an already-closed handle or passing a watch/work token returns
+    /// an error.
     ///
     /// # Errors
-    /// Returns malformed, stale, closed, foreign, or wrong-kind failures.
+    ///
+    /// Returns a [`CapabilityError`] if `capability` is malformed, closed,
+    /// stale, wrong-kind, or owned by another scope/thread/process.
     pub fn close(&self, capability: &str) -> Result<(), CapabilityError> {
         self.runtime.close(capability)
     }
@@ -345,7 +407,13 @@ impl Drop for CapabilityScope {
     }
 }
 
-/// Closes unpublished capabilities or an affected waiter if PHP return delivery fails.
+/// Rollback guard that automatically closes newly minted handles (or a mutated
+/// waiter) if converting the result into a PHP return value fails or unwinds.
+///
+/// Construct with [`DeliveryGuard::new`], register up to two handle IDs via
+/// [`Self::protect`] or [`Self::protect_owned`], and call [`Self::commit`]
+/// only after the PHP return value has been written. If dropped uncommitted,
+/// every protected handle is closed automatically.
 #[must_use]
 pub struct DeliveryGuard {
     runtime: CapabilityRuntime,
@@ -355,7 +423,7 @@ pub struct DeliveryGuard {
 }
 
 impl DeliveryGuard {
-    /// Creates an allocation-free rollback guard outside the native panic barrier.
+    /// Creates an empty rollback guard without heap allocation.
     pub fn new(runtime: &CapabilityRuntime) -> Self {
         Self {
             runtime: runtime.clone(),
@@ -365,17 +433,17 @@ impl DeliveryGuard {
         }
     }
 
-    /// Protects an existing capability before beginning a mutating operation.
+    /// Adds an existing handle ID to the rollback list before mutating it.
     pub fn protect(&mut self, id: &str) {
         self.protect_owned(id.to_owned());
     }
 
-    /// Moves a new capability into rollback ownership without allocating.
-    ///
-    /// Returns its index for subsequent borrowed serialization with [`Self::id`].
+    /// Moves a newly created handle ID into rollback protection without
+    /// cloning, returning its slot index (`0` or `1`) for [`Self::id`].
     ///
     /// # Panics
-    /// Panics if more than two capabilities are protected by one native operation.
+    ///
+    /// Panics if more than two handles are protected in the same guard.
     pub fn protect_owned(&mut self, id: String) -> usize {
         let index = self
             .ids
@@ -386,15 +454,17 @@ impl DeliveryGuard {
         index
     }
 
-    /// Borrows a protected capability for PHP serialization.
+    /// Borrows the handle ID stored at `index` (from [`Self::protect_owned`]).
     ///
     /// # Panics
-    /// Panics for an index not returned by [`Self::protect_owned`].
+    ///
+    /// Panics if `index` does not refer to a previously protected slot.
     pub fn id(&self, index: usize) -> &str {
         self.ids[index].as_deref().expect("protected capability")
     }
 
-    /// Retains capabilities after the complete PHP return value was delivered.
+    /// Disarms rollback after the return value has been delivered to PHP,
+    /// keeping the protected handles open.
     pub fn commit(mut self) {
         self.committed = true;
     }
@@ -410,26 +480,28 @@ impl Drop for DeliveryGuard {
     }
 }
 
-/// Owned facts that the host can convert to PHP arrays without exposing core tokens.
+/// String-handle equivalent of [`ProcessEvent`] returned by
+/// [`CapabilityRuntime::wait`] and [`CapabilityScope::wait`].
 #[derive(Debug)]
 pub enum Event {
-    /// Consume this work token before draining durable work.
+    /// A wake notification arrived; pass `token` to
+    /// [`CapabilityRuntime::consume_work`] before draining your durable queue.
     WorkReady {
-        /// Opaque authority for this one pending work notification.
+        /// Opaque handle identifying this pending work notification.
         token: String,
     },
-    /// One of the selected process signals was observed.
+    /// One of the configured signals (`SIGINT` or `SIGTERM`) arrived.
     SignalObserved(ObservedSignal),
-    /// An exact watched process exited; its registration is retired.
+    /// A watched process exited and its watch handle has been retired.
     ProcessExited {
-        /// Opaque token of the registration retired by this exit.
+        /// Opaque watch handle originally returned by [`CapabilityRuntime::watch`].
         watch: String,
-        /// Exact identity observed by that registration.
+        /// Exact [`ProcessIdentity`] of the process that exited.
         process: ProcessIdentity,
     },
-    /// All senders closed their endpoint copies.
+    /// Every sender handle for this channel has been closed.
     WorkSourceClosed,
-    /// The supplied relative timeout elapsed.
+    /// The relative timeout supplied to `wait` expired.
     DeadlineReached,
 }
 
@@ -682,7 +754,14 @@ impl SenderState {
 }
 
 impl CapabilityRuntime {
-    /// Opens one execution scope on the calling thread.
+    /// Opens an execution-scoped [`CapabilityScope`] on the calling thread.
+    ///
+    /// Only one scope may be active per [`CapabilityRuntime`] at a time.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`CapabilityError`] if a scope is already active, the current
+    /// process identity cannot be read, or the internal ID space is exhausted.
     pub fn enter(&self) -> Result<CapabilityScope, CapabilityError> {
         CapabilityScope::enter(self)
     }
@@ -851,10 +930,15 @@ impl CapabilityRuntime {
 }
 
 impl CapabilityRuntime {
-    /// Creates a wake channel before fork.
+    /// Creates a pre-fork wake channel, returning `(sender_handle, receiver_handle)`.
+    ///
+    /// The receiver handle can be claimed at most once by a forked child via
+    /// [`Self::after_fork`].
     ///
     /// # Errors
-    /// Returns scope, identity, or kernel setup failures.
+    ///
+    /// Returns a [`CapabilityError`] if called outside an active scope or if
+    /// OS socket setup fails.
     pub fn create_channel(&self) -> Result<(String, String), CapabilityError> {
         self.create_with_claim(
             || {
@@ -868,13 +952,19 @@ impl CapabilityRuntime {
         )
     }
 
-    /// Creates a channel whose receiver can be claimed by successive descendant processes.
+    /// Creates a pre-fork wake channel whose receiver is guarded by an
+    /// unlinked local file lock so successive replacement children can claim
+    /// it one at a time.
     ///
-    /// Every successful claim still consumes its local receiver. A single-threaded manager
-    /// retains its inherited copy for replacements; no receiver or lease descriptor is cloned.
+    /// Each child that calls [`Self::after_fork`] consumes its own local
+    /// receiver handle and holds the lock until its waiter drops or the child
+    /// exits, while the single-threaded parent keeps its inherited handle for
+    /// future replacements.
     ///
     /// # Errors
-    /// Returns scope, identity, wake setup, or unsupported/unavailable local lease failures.
+    ///
+    /// Returns a [`CapabilityError`] if no scope is active, wake socket setup
+    /// fails, or the system temp directory does not support local file locks.
     pub fn create_recoverable_channel(&self) -> Result<(String, String), CapabilityError> {
         self.create_with_claim(|| Lease::create().map(Claim::Recoverable), || {})
     }
@@ -907,10 +997,12 @@ impl CapabilityRuntime {
         })
     }
 
-    /// Duplicates this process's sender endpoint on any thread.
+    /// Duplicates a sender handle for use on any thread.
     ///
     /// # Errors
-    /// Returns invalid capability or kernel duplication failures.
+    ///
+    /// Returns a [`CapabilityError`] if `sender` is invalid/closed or OS
+    /// descriptor duplication fails.
     pub fn clone_sender(&self, sender: &str) -> Result<String, CapabilityError> {
         self.with_senders(|state| {
             let id = state.validate(sender)?;
@@ -919,10 +1011,14 @@ impl CapabilityRuntime {
         })
     }
 
-    /// Publishes a wake hint after the producer has published its durable work.
+    /// Sends a wake notification through `sender` after writing durable work.
+    ///
+    /// Safe to call from any thread sharing this [`CapabilityRuntime`].
     ///
     /// # Errors
-    /// Returns invalid capability, receiver closure, or kernel failures.
+    ///
+    /// Returns a [`CapabilityError`] if `sender` is invalid/closed, the
+    /// receiver has closed, or sending fails.
     pub fn notify(&self, sender: &str) -> Result<WakeStatus, CapabilityError> {
         self.with_senders(|state| {
             let id = state.validate(sender)?;
@@ -930,13 +1026,19 @@ impl CapabilityRuntime {
         })
     }
 
-    /// Claims the sole receiver in a descendant process.
+    /// Claims `receiver` inside a forked descendant process and returns a new
+    /// waiter handle.
     ///
-    /// Successful claim is terminal even if platform construction subsequently fails.
-    /// The parent must fork while single-threaded; the child must claim before starting threads.
+    /// Once claimed, the receiver handle is consumed even if constructing the
+    /// underlying [`ProcessEventWait`] fails afterward (check
+    /// [`CapabilityError::receiver_consumed`]). The parent must fork while
+    /// single-threaded, and the child must call this before spawning threads.
     ///
     /// # Errors
-    /// Returns ownership, duplicate claim, or core constructor failures.
+    ///
+    /// Returns a [`CapabilityError`] if called in the parent process, if
+    /// another child already owns the receiver, or if [`ProcessEventWait::after_fork`]
+    /// fails.
     pub fn after_fork(
         &self,
         receiver: &str,
@@ -1010,10 +1112,15 @@ impl CapabilityRuntime {
         })
     }
 
-    /// Watches one exact process identity without granting signal or reap authority.
+    /// Registers a one-shot exit watch for `process` on `waiter`, returning a
+    /// watch-token handle.
+    ///
+    /// Watching never grants permission to signal or reap the target process.
     ///
     /// # Errors
-    /// Returns capability, identity, duplicate watch, or platform failures.
+    ///
+    /// Returns a [`CapabilityError`] if `waiter` is invalid, `process` is
+    /// already gone/reused/watched, or OS watch setup fails.
     pub fn watch(&self, waiter: &str, process: ProcessIdentity) -> Result<String, CapabilityError> {
         self.with_state(|state| {
             let id = state.validate(waiter, Some(Kind::Waiter))?;
@@ -1047,10 +1154,12 @@ impl CapabilityRuntime {
         Ok(())
     }
 
-    /// Removes a live watch registration.
+    /// Cancels an active watch registration identified by `token` on `waiter`.
     ///
     /// # Errors
-    /// Returns ownership, stale token, or platform failures.
+    ///
+    /// Returns a [`CapabilityError`] if `waiter` or `token` is invalid,
+    /// foreign, or stale, or if OS unregistration fails.
     pub fn unwatch(&self, waiter: &str, token: &str) -> Result<(), CapabilityError> {
         self.with_state(|state| {
             let id = state.validate(waiter, Some(Kind::Waiter))?;
@@ -1088,10 +1197,14 @@ impl CapabilityRuntime {
             .transpose()
     }
 
-    /// Blocks for owned facts using a relative nanosecond timeout; `None` blocks indefinitely.
+    /// Blocks `waiter` for up to `timeout` nanoseconds (`None` waits
+    /// indefinitely) and returns the resulting [`Event`] list.
     ///
     /// # Errors
-    /// Returns capability, timeout, work handshake, or platform failures.
+    ///
+    /// Returns a [`CapabilityError`] if `waiter` is invalid, `timeout` is
+    /// negative or overflows, a previous work token was not consumed yet, or
+    /// the OS wait fails.
     pub fn wait(&self, waiter: &str, timeout: Option<i64>) -> Result<Vec<Event>, CapabilityError> {
         let deadline = Self::deadline(timeout, Instant::now())?;
         self.with_state(|state| {
@@ -1134,10 +1247,13 @@ impl CapabilityRuntime {
         })
     }
 
-    /// Consumes work readiness before PHP drains its durable work source.
+    /// Consumes a [`Event::WorkReady`] `token` on `waiter` before PHP drains
+    /// its durable work source.
     ///
     /// # Errors
-    /// Returns ownership, stale token, or platform failures.
+    ///
+    /// Returns a [`CapabilityError`] if `waiter` or `token` is invalid,
+    /// foreign, or stale, or if draining the wake socket fails.
     pub fn consume_work(&self, waiter: &str, token: &str) -> Result<(), CapabilityError> {
         self.with_state(|state| {
             let id = state.validate(waiter, Some(Kind::Waiter))?;
@@ -1158,10 +1274,15 @@ impl CapabilityRuntime {
         })
     }
 
-    /// Closes exactly one live endpoint or waiter; duplicate native close is an error.
+    /// Closes one live sender, receiver, or waiter handle.
+    ///
+    /// Closing the same handle twice or passing a watch/work token returns an
+    /// error.
     ///
     /// # Errors
-    /// Returns malformed, stale, closed, foreign, or wrong-kind capability failures.
+    ///
+    /// Returns a [`CapabilityError`] if `capability` is malformed, closed,
+    /// stale, wrong-kind, or owned by another scope/thread/process.
     pub fn close(&self, capability: &str) -> Result<(), CapabilityError> {
         if Id::parse(capability)?.kind == Kind::Sender {
             return self.with_senders(|state| {

@@ -28,87 +28,71 @@ const INTERNAL_ERROR: &str = "internal_error";
 /// `max_execution_time`.
 const EXECUTION_TIME_MARGIN: Duration = Duration::from_millis(50);
 
-/// Gives PHP typed controls over the host that serves it.
+/// Opt-in extension that exposes server status, graceful drain, and worker
+/// recycle controls to PHP scripts.
 ///
-/// Add it to an [`ExtensionSet`](super::ExtensionSet) in the worker to register
-/// three functions. Nothing registers it implicitly. It declares
-/// [`Capability::PhpNative`] and is named `ripht-host-control`, version
-/// `1.0.0`, so a host that lists it in `ServeBuilder::extensions` expects a
-/// worker that links it, and the handshake refuses a worker that does not.
+/// **Security warning:** Nothing authorizes these PHP functions. Once
+/// registered, any PHP script served by that worker can gracefully shut down
+/// the server. Register `HostControlExtension` only when you trust all PHP code
+/// running in the pool.
 ///
-/// ```text
-/// ripht_host_status(): array           what the host reports about itself
-/// ripht_host_drain(): array            start a graceful, terminal shutdown
-/// ripht_host_recycle_worker(): array   replace the worker serving this request
+/// Named `ripht-host-control` (version `1.0.0`) with [`Capability::PhpNative`].
+/// Register it in the same [`ExtensionSet`](super::ExtensionSet) on both the
+/// host and worker so the handshake fingerprints match.
+///
+/// # Registered PHP functions
+///
+/// ```php
+/// ripht_host_status(): array          // server phase, queue depth, worker counts
+/// ripht_host_drain(): array           // initiate graceful, terminal shutdown
+/// ripht_host_recycle_worker(): array  // replace this worker after the request ends
 /// ```
 ///
-/// Each function takes no arguments and returns an associative array with an
-/// `outcome` key. Every integer in an answer is a count that fits in 32 bits;
-/// no process id, worker generation, slot, or cursor ever reaches PHP.
+/// Every function takes zero arguments and returns an associative array with an
+/// `'outcome'` key—never throwing a PHP exception. Passing any argument returns
+/// `['outcome' => 'unavailable', 'reason' => 'internal_error']`. All returned
+/// counts fit in 32 bits; no PIDs, worker generations, slots, or internal
+/// cursors ever reach PHP.
 ///
-/// A call that passes any argument is refused before anything is sent: PHP sees
-/// no exception and receives `['outcome' => 'unavailable', 'reason' =>
-/// 'internal_error']`, the answer every native failure leaves.
+/// # Return shapes
 ///
-/// ```text
-/// ['outcome' => 'status', 'phase' => 'running', 'admits_work' => true,
-///  'queued' => 0,
-///  'workers' => ['starting' => 0, 'idle' => 1, 'leased' => 1, 'draining' => 0,
-///                'stopping' => 0, 'unavailable' => 0, 'dead' => 0],
-///  'background_failures' => 0]                  status only
-/// ['outcome' => 'accepted']                     drain and recycle only
-/// ['outcome' => 'deferred', 'reason' => 'busy']         the host may answer later
-/// ['outcome' => 'refused',  'reason' => 'shutting_down'] the host declined
-/// ['outcome' => 'unavailable', 'reason' => 'no_port']    nothing was asked
+/// ```php
+/// // ripht_host_status()
+/// [
+///     'outcome' => 'status',
+///     'phase' => 'running', // running | draining | cancelling | forced | stopped
+///     'admits_work' => true,
+///     'queued' => 0,
+///     'workers' => [
+///         'starting' => 0, 'idle' => 1, 'leased' => 1,
+///         'draining' => 0, 'stopping' => 0, 'unavailable' => 0, 'dead' => 0,
+///     ],
+///     'background_failures' => 0,
+/// ]
+///
+/// // ripht_host_drain() / ripht_host_recycle_worker()
+/// ['outcome' => 'accepted']
+///
+/// // Any of the three when deferred, refused, or unavailable:
+/// ['outcome' => 'deferred',    'reason' => 'busy']          // busy | timed_out
+/// ['outcome' => 'refused',     'reason' => 'shutting_down'] // stale_identity | shutting_down | not_supported | rejected
+/// ['outcome' => 'unavailable', 'reason' => 'no_port']       // no_port | execution_time | unexpected_reply | internal_error | timeout | host_abort | client_closed | deadline_exceeded | shutdown | write_failed | busy | unavailable
 /// ```
 ///
-/// - `phase` is `running`, `draining`, `cancelling`, `forced`, or `stopped`.
-/// - A deferral reason is `busy` or `timed_out`. A refusal reason is
-///   `stale_identity`, `shutting_down`, `not_supported`, or `rejected`.
-/// - An `unavailable` reason is `no_port` (the request has no host port),
-///   `execution_time` (see below), `unexpected_reply` (the host answered a
-///   request with a decision that does not belong to it), `internal_error` (the
-///   native failed before it had an answer), or the code of a call that ended
-///   without a reply: `timeout`, `host_abort`, `client_closed`,
-///   `deadline_exceeded`, `shutdown`, `write_failed`, `busy`, or `unavailable`.
+/// # Drain, recycle, and `max_execution_time`
 ///
-/// # Drain and recycle
-///
-/// `ripht_host_drain` starts a graceful, terminal shutdown: the listener stops
-/// accepting, admitted requests (including the one that asked) finish, and the
-/// host stops. A pool with a zero shutdown grace cancels immediately, the asking
-/// request included. A repeat returns the first outcome instead of starting a
-/// second shutdown.
-///
-/// Nothing authorizes a call. Once this extension is registered, any PHP request
-/// in that worker can drain the host, so register it only where all PHP code that
-/// runs in the worker is trusted.
-///
-/// `ripht_host_recycle_worker` targets only the worker running the calling
-/// request, never another. The request finishes on that worker, and the pool
-/// replaces it afterward, even under `RestartPolicy::Never`.
-///
-/// # Waiting and the PHP time limit
-///
-/// A call blocks the worker, with the engine held, until the host answers. It
-/// waits at most 5 seconds, and never past the request's remaining
-/// `max_execution_time` minus 50 milliseconds: PHP keeps counting while a
-/// native waits, and a wait that outlasts the limit and `hard_timeout` ends the
-/// whole worker process. When 50 milliseconds or less remains, the call returns
-/// `unavailable` with reason `execution_time` **without sending anything**, so a
-/// drain or a recycle never runs for a call whose answer could not be observed.
-/// A request with no time limit waits the full 5 seconds.
-///
-/// # Registry
-///
-/// The extension needs no worker-start or worker-shutdown hook. Its state is
-/// request-scoped: the worker attaches a `HostPort` to each request, and a
-/// native reads it through `Call::request_state`. It registers natives only, so
-/// it declares no other capability.
-///
-/// Exported from `ripht::advanced::extension`, not from the stable
-/// `ripht::extension` module, because its behavior is written against the worker
-/// crate's host port.
+/// - `ripht_host_drain()` stops accepting new requests, lets in-flight requests
+///   (including the caller) finish within the shutdown grace, and stops the
+///   server. Repeat calls return the original outcome rather than starting a
+///   second shutdown.
+/// - `ripht_host_recycle_worker()` marks only the current worker for
+///   replacement once this request completes (even under
+///   `RestartPolicy::Never`).
+/// - Each call blocks the worker for at most 5 seconds, clamped to the
+///   request's remaining `max_execution_time` minus 50 ms. If 50 ms or less
+///   remains, it returns `['outcome' => 'unavailable', 'reason' => 'execution_time']`
+///   **without sending the request** so a drain or recycle never executes
+///   unobserved.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct HostControlExtension;
 

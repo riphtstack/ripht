@@ -1,27 +1,18 @@
-//! The duplex endpoint registry.
+//! Bidirectional byte channels (`ripht_duplex_open`) between PHP and worker-side
+//! Rust handler threads.
 //!
-//! A duplex endpoint is a name the worker's PHP can open. Opening one gives PHP
-//! one end of a connected socket and hands the other end to the endpoint's
-//! handler, which runs on its own OS thread inside the worker and never enters
-//! the PHP engine. The bytes that cross the socket are opaque here: the
-//! registry maps a name to a handler and knows nothing of what either side
-//! says. Which endpoints exist, and what their frames mean, is the policy of
-//! the extensions that register them.
+//! When PHP opens a named duplex endpoint (`ripht_duplex_open('echo')`), Ripht
+//! creates a connected socket pair inside the worker process, gives PHP an
+//! opaque integer handle, and spawns the registered Rust handler on its own OS
+//! thread with the other end ([`DuplexSocket`]). The handler never enters the
+//! PHP engine, and Ripht treats the bytes flowing across the channel as opaque.
 //!
-//! An endpoint name follows the extension-name rule, 1 to 64 bytes of
-//! lowercase ASCII letters, digits, `-`, and `_`, starting with a letter, and
-//! a refusal reports the same rule text. A name belongs to the first extension
-//! that registers it in the set's registration order; a later registration of
-//! it, from any extension including the owner, is a
-//! [`ExtensionError::RegistrationConflict`], never a replacement. Registration
-//! order is deterministic, so the reported owner does not depend on the order
-//! extensions were added to the set.
-//!
-//! Endpoints are registered while the set builds, before any PHP runs, and the
-//! built set is immutable, so the endpoint table is fixed for the life of the
-//! process that built it. The registry exists wherever the `native-functions`
-//! feature is compiled; without it a `Duplex` declaration is
-//! [`ExtensionError::CapabilityNotCompiled`].
+//! Duplex endpoints require
+//! [`RuntimeFloorExtension`](crate::advanced::extension::RuntimeFloorExtension)
+//! in the same [`ExtensionSet`](super::ExtensionSet). Endpoint names follow the
+//! extension-name rule (1–64 lowercase ASCII letters, digits, `-`, or `_`,
+//! starting with a letter) and are distinct from offload job and host call
+//! namespaces.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -35,10 +26,52 @@ use super::set::ExtensionRegistry;
 /// A registered endpoint handler, shared by every endpoint opened with it.
 pub(crate) type DuplexHandler = Arc<dyn Fn(DuplexSocket) + Send + Sync + 'static>;
 
-/// Registers named duplex endpoints the worker's PHP can open.
+/// Registry handle for registering named duplex byte-channel endpoints that PHP
+/// can open with `ripht_duplex_open`.
 ///
-/// Obtained from [`ExtensionRegistry::duplex`], which requires the extension
-/// to have declared [`Capability::Duplex`].
+/// Obtained from [`ExtensionRegistry::duplex`] by an extension that declared
+/// [`Capability::Duplex`]. Pair with
+/// [`RuntimeFloorExtension`](crate::advanced::extension::RuntimeFloorExtension)
+/// in the same [`ExtensionSet`](super::ExtensionSet).
+///
+/// ```
+/// use std::io::{Read, Write};
+///
+/// use ripht::advanced::extension::{DuplexSocket, RuntimeFloorExtension};
+/// use ripht::extension::{
+///     Capability, EngineExtension, ExtensionDescriptor, ExtensionError, ExtensionName,
+///     ExtensionRegistry, ExtensionSet, ExtensionVersion,
+/// };
+///
+/// fn echo(socket: DuplexSocket) {
+///     let Ok(mut stream) = socket.into_std() else { return };
+///     let mut received = Vec::new();
+///     if stream.read_to_end(&mut received).is_ok() {
+///         let _ = stream.write_all(&received);
+///     }
+/// }
+///
+/// struct Echo;
+///
+/// impl EngineExtension for Echo {
+///     fn descriptor(&self) -> ExtensionDescriptor {
+///         let name = ExtensionName::new("echo").expect("valid name");
+///         ExtensionDescriptor::new(name, ExtensionVersion::new(1, 0, 0))
+///             .declares(Capability::Duplex)
+///     }
+///
+///     fn register(&self, registry: &mut ExtensionRegistry<'_>) -> Result<(), ExtensionError> {
+///         registry.duplex()?.endpoint("echo", echo)
+///     }
+/// }
+///
+/// let registered = ExtensionSet::default()
+///     .extension(RuntimeFloorExtension)
+///     .extension(Echo)
+///     .build()?;
+/// assert_eq!(registered.descriptors().len(), 2);
+/// # Ok::<(), ExtensionError>(())
+/// ```
 pub struct DuplexRegistry<'registration> {
     extension: &'registration ExtensionName,
     registrations: &'registration mut DuplexRegistrations,
@@ -54,16 +87,24 @@ impl fmt::Debug for DuplexRegistry<'_> {
 }
 
 impl DuplexRegistry<'_> {
-    /// Serves `name` with `handler`.
+    /// Registers `handler` under endpoint `name`.
     ///
-    /// The handler owns its end of the socket exclusively and runs on its own OS
-    /// thread inside the worker; it must not call into the PHP engine. It converts
-    /// the socket with [`DuplexSocket::into_std`] or [`DuplexSocket::into_tokio`].
-    /// Dropping the socket closes the endpoint, and PHP reads end-of-file.
+    /// Each time PHP calls `ripht_duplex_open(name)`, Ripht invokes `handler`
+    /// on a dedicated OS thread inside the worker with its [`DuplexSocket`] end
+    /// (convert via [`DuplexSocket::into_std`] or [`DuplexSocket::into_tokio`]).
+    /// Never call into the PHP engine from `handler`. Dropping the socket closes
+    /// the channel so PHP reads EOF.
     ///
-    /// On Unix the thread blocks every signal except the synchronous faults. A
-    /// process the handler starts inherits that mask, so `SIGTERM` and Ctrl-C do not
-    /// end it and a shell's `wait` can hang. Clear the mask in the child:
+    /// Captured state in `handler` lives for the process lifetime and is shared
+    /// across concurrent opens of `name`. A panic inside `handler` is caught on
+    /// that thread (closing its socket) while leaving `handler` registered, so
+    /// captured state must remain usable after a panic.
+    ///
+    /// **Spawning subprocesses on Unix:** Handler threads block all
+    /// asynchronous signals so PHP's signal handling stays predictable. Any
+    /// subprocess started via `std::process::Command` inherits that blocked
+    /// mask—meaning `SIGTERM` and `Ctrl-C` will not terminate it. Clear the
+    /// signal mask in `pre_exec`:
     ///
     /// ```
     /// # #[cfg(unix)]
@@ -88,20 +129,11 @@ impl DuplexRegistry<'_> {
     /// # fn main() {}
     /// ```
     ///
-    /// The handler may own values the host hands it: pass a closure that captures
-    /// them. Every endpoint opened under `name` calls that one closure, each on its
-    /// own thread, and the registry keeps it, with what it captured, for as long as
-    /// the extension set is installed: the life of the process, since the PHP engine
-    /// the endpoints serve is process-wide. A panic in the handler ends that
-    /// endpoint's thread and leaves the handler registered, so its captured state
-    /// must stay usable after a call that panics partway.
-    ///
     /// # Errors
     ///
-    /// Returns [`ExtensionError::InvalidRegistration`] when `name` breaks the
-    /// extension-name rule, with that rule's text as the reason, and
-    /// [`ExtensionError::RegistrationConflict`] when any extension, this one
-    /// included, already registered `name`.
+    /// Returns [`ExtensionError::InvalidRegistration`] if `name` breaks the
+    /// extension-name rule, or [`ExtensionError::RegistrationConflict`] if any
+    /// extension (including this one) already registered `name`.
     pub fn endpoint(
         &mut self,
         name: &str,
@@ -150,11 +182,8 @@ impl DuplexRegistrations {
 }
 
 impl ExtensionRegistry<'_> {
-    /// Returns the duplex endpoint registry.
-    ///
-    /// The handle borrows the registry mutably, so it is taken one at a time:
-    /// an extension that also registers native functions takes
-    /// [`php`](Self::php) and this handle in sequence, not together.
+    /// Returns the [`DuplexRegistry`] for registering named bidirectional byte
+    /// channels PHP opens with `ripht_duplex_open`.
     ///
     /// # Errors
     ///

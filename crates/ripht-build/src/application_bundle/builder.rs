@@ -1,4 +1,4 @@
-//! Building an application bundle from a directory.
+//! Packing a PHP application directory into a deterministic [`ApplicationBundle`].
 
 use std::collections::BTreeSet;
 use std::io::Write;
@@ -9,12 +9,45 @@ use ripht_runtime_manifest::PhpExtensionName;
 use super::error::ApplicationBundleError;
 use super::{ApplicationBundle, ApplicationBundleLimits};
 
-/// The plain-data description of one application bundle.
+/// Builder for packing a PHP application directory into a single deterministic
+/// [`ApplicationBundle`] archive.
 ///
-/// It names a directory, the entrypoint inside it, and the PHP extensions the
-/// application requires. Nothing is read until [`write_to`] runs.
+/// Holds the application root directory, relative PHP entrypoint (such as
+/// `"public/index.php"`), required PHP extensions, and size limits. Nothing is
+/// read from disk until [`Self::write_to`] is called.
 ///
-/// [`write_to`]: ApplicationBundleBuilder::write_to
+/// # Example
+///
+/// ```rust
+/// use std::fs;
+/// use ripht_build::{ApplicationBundleBuilder, ApplicationBundleLimits};
+/// use ripht_runtime_manifest::PhpExtensionName;
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let app_dir = tempfile::tempdir()?;
+/// fs::create_dir_all(app_dir.path().join("public"))?;
+/// fs::write(app_dir.path().join("public/index.php"), "<?php echo 'hello';\n")?;
+///
+/// let limits = ApplicationBundleLimits {
+///     max_entries: 1_000,
+///     max_depth: 16,
+///     max_file_bytes: 1024 * 1024,
+///     max_total_bytes: 16 * 1024 * 1024,
+/// };
+/// let builder = ApplicationBundleBuilder::new(app_dir.path(), "public/index.php", limits)
+///     .php_extensions([PhpExtensionName::new("mbstring")?]);
+///
+/// #[cfg(unix)]
+/// {
+///     let mut archive = Vec::new();
+///     let bundle = builder.write_to(&mut archive)?;
+///     assert_eq!(bundle.manifest().entrypoint(), "public/index.php");
+///     assert_eq!(bundle.manifest().file_count(), 1);
+///     assert!(!archive.is_empty());
+/// }
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Clone, Debug)]
 #[cfg_attr(
     not(unix),
@@ -28,10 +61,10 @@ pub struct ApplicationBundleBuilder {
 }
 
 impl ApplicationBundleBuilder {
-    /// Describes a bundle of the tree at `root`.
+    /// Creates a builder for packing the PHP application directory at `root`.
     ///
-    /// `entrypoint` is the `/`-separated relative path of the regular file that
-    /// starts the application, for example `public/index.php`.
+    /// `entrypoint` is the `/`-separated relative path to the PHP front
+    /// controller inside `root`, for example `"public/index.php"`.
     pub fn new(
         root: impl Into<PathBuf>,
         entrypoint: impl Into<String>,
@@ -45,7 +78,8 @@ impl ApplicationBundleBuilder {
         }
     }
 
-    /// Adds PHP extensions the application requires.
+    /// Records PHP extensions that the application requires in the bundle's
+    /// manifest.
     #[must_use]
     pub fn php_extensions(mut self, names: impl IntoIterator<Item = PhpExtensionName>) -> Self {
         self.php_extensions.extend(names);
@@ -53,22 +87,21 @@ impl ApplicationBundleBuilder {
         self
     }
 
-    /// Writes the bundle archive to `out` and returns its identity and manifest.
+    /// Streams the deterministic bundle archive to `out` and returns the
+    /// resulting [`ApplicationBundle`] identity and manifest.
     ///
-    /// The archive is streamed. Refusals found while scanning the tree write
-    /// nothing to `out`. After a `TreeChanged` refusal, or an I/O error while
-    /// reading the tree or writing `out`, `out` holds a partial archive that is
-    /// not a valid bundle: discard it.
+    /// Validation errors found while scanning the directory write nothing to
+    /// `out`. If a file changes mid-pack (`TreeChanged`) or an I/O error occurs
+    /// mid-stream, discard the partial bytes written to `out`.
     ///
     /// # Errors
     ///
     /// Returns [`ApplicationBundleError::InvalidEntrypoint`] or
-    /// [`ApplicationBundleError::EntrypointMissing`] when the entrypoint is not
-    /// a regular file in the tree, and [`ApplicationBundleError::Tree`] for
-    /// every refusal of the tree itself: unsupported entry kinds, hostile or
-    /// non-ASCII names, paths that do not fit the ustar name and prefix fields,
-    /// a file at the reserved manifest path, exceeded limits, and a tree that
-    /// changed while it was read.
+    /// [`ApplicationBundleError::EntrypointMissing`] if `entrypoint` is invalid
+    /// or missing, and [`ApplicationBundleError::Tree`] for symlinks, hard
+    /// links, non-ASCII names, paths too long for ustar, a reserved
+    /// `ripht-bundle.json` file in the tree, exceeded limits, or concurrent
+    /// edits.
     #[cfg(unix)]
     pub fn write_to<W: Write>(&self, out: W) -> Result<ApplicationBundle, ApplicationBundleError> {
         use crate::tree_identity::{LeadingMember, ScannedTree, validate_file_path};

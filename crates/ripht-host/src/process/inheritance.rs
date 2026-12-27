@@ -1,11 +1,13 @@
-//! Limits what a child process inherits to the descriptors it is given.
+//! Prevents spawned child processes from accidentally inheriting unrelated
+//! open file descriptors.
 //!
-//! On macOS an accepted socket, a socket and a pipe get close-on-exec from a
-//! second call after the one that creates them, and a child forked between
-//! the two inherits the descriptor and holds it, and the connection behind it,
-//! open for its whole life. A library or a `dup` can leave a descriptor without
-//! the flag on any Unix. Marking every descriptor above the child's own
-//! close-on-exec between fork and exec closes all of them at exec.
+//! On macOS, creating a socket or pipe and setting `FD_CLOEXEC` are two
+//! separate calls, so a concurrent `fork` in between can leak the descriptor
+//! into a child and keep a client connection open indefinitely. On any Unix,
+//! third-party libraries or `dup` calls can also leave descriptors without
+//! close-on-exec. [`ChildDescriptors`] snapshots descriptor storage before
+//! `fork` and marks every descriptor above the child's stdio close-on-exec
+//! right before `exec`, using only async-signal-safe system calls.
 
 use std::os::fd::RawFd;
 

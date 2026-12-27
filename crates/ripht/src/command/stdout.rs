@@ -1,17 +1,15 @@
-//! Standard output for a PHP command: each output chunk reaches fd 1 before PHP
-//! continues.
+//! Direct standard-output writer for CLI PHP commands.
 //!
-//! PHP output interleaves with writers that reach fd 1 without going through
-//! PHP's output layer — a native writing a handle over the standard stream, a
-//! child process on the inherited descriptor. `std`'s line-buffered `Stdout`
-//! would hold a partial line back and let those writers overtake it, so every
-//! chunk goes straight to the descriptor.
+//! Each PHP output chunk is delivered to fd 1 before PHP continues executing.
+//! PHP output can interleave with writers that bypass PHP's output layer —
+//! such as a native handle writing directly to standard output or a child
+//! process inheriting fd 1 — so skipping `std`'s line-buffered `Stdout` keeps
+//! partial lines from falling behind those writers.
 //!
-//! fd 1's open file description is shared with everything else holding it, and
-//! any of those holders can make it non-blocking; adopting the standard stream
-//! from PHP does exactly that. A write that meets `WouldBlock` resumes from the
-//! byte it reached once the descriptor is writable again, and fails only after
-//! [`STALL_BOUND`] passes without progress.
+//! Because fd 1's open file description is shared, another holder (including a
+//! PHP standard-stream handle) may switch it to non-blocking mode. On Linux and
+//! macOS, `WouldBlock` waits for writability and resumes from the byte reached,
+//! failing with `TimedOut` only after [`STALL_BOUND`] passes with zero progress.
 
 use std::io::{self, Write};
 

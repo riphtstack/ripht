@@ -1,24 +1,18 @@
-//! The offload job registry.
+//! Worker-local background Rust jobs (`ripht_offload_call`) invoked from PHP.
 //!
-//! An offload job is a name the worker's PHP can call with one input string and
-//! await one reply string. The call runs the job's Rust function on a pool thread
-//! inside the worker; the function never enters the PHP engine. The bytes in and
-//! out are opaque here: the registry maps a name to a function and knows nothing
-//! of what either carries. Which jobs exist, and what their inputs mean, is the
-//! policy of the extensions that register them.
+//! When PHP calls `ripht_offload_call('shout', $bytes)`, Ripht copies the input
+//! bytes, queues the named Rust function on a worker-local thread pool, and
+//! immediately returns a pollable handle (`ripht_fd_*`) for PHP to read the
+//! reply from. The reply starts with a single status byte: `0` followed by
+//! reply bytes (`Ok`), `1` followed by a UTF-8 error message (`Err`), or `2` if
+//! the job panicked.
 //!
-//! A job name follows the extension-name rule, 1 to 64 bytes of lowercase ASCII
-//! letters, digits, `-`, and `_`, starting with a letter, and a refusal reports
-//! the same rule text. A name belongs to the first extension that registers it in
-//! the set's registration order; a later registration of it, from any extension
-//! including the owner, is a [`ExtensionError::RegistrationConflict`], never a
-//! replacement. Job names and duplex endpoint names are separate namespaces, so
-//! one name may be both.
-//!
-//! Jobs are registered while the set builds, before any PHP runs, and the built
-//! set is immutable, so the job table is fixed for the life of the process that
-//! built it. The registry exists with the `native-functions` feature; without
-//! it an `Offload` declaration is [`ExtensionError::CapabilityNotCompiled`].
+//! Offload jobs run inside each PHP worker (never entering the PHP engine) and
+//! require
+//! [`RuntimeFloorExtension`](crate::advanced::extension::RuntimeFloorExtension)
+//! in the same [`ExtensionSet`](super::ExtensionSet). For work that needs state
+//! shared across all workers on the HTTP server's Tokio runtime, use
+//! [`Capability::HostCall`] instead.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -27,17 +21,17 @@ use super::descriptor::{Capability, ExtensionName, name_problem};
 use super::error::ExtensionError;
 use super::set::ExtensionRegistry;
 
-/// Runs one offload call: the input PHP passed, in; the reply bytes or an error
-/// message, out.
+/// Function pointer signature for a worker-local background offload job.
 ///
-/// The function runs on a pool thread inside the worker and must not call into
-/// the PHP engine. A returned error reaches PHP as a thrown
-/// `Ripht\Offload\JobFailed` carrying the message; a panic is contained on the
-/// pool thread and reaches PHP as a host fault.
+/// Receives a copy of the raw input bytes PHP passed to `ripht_offload_call`
+/// and returns reply bytes (`Ok`) or an error message (`Err`). Runs on a
+/// worker-local thread pool and must never call into the PHP engine. Panics are
+/// caught on the pool thread and reported back to PHP as status byte `2`.
 ///
-/// On Unix the pool thread blocks every signal except the synchronous faults. A
-/// process the function starts inherits that mask, so `SIGTERM` and Ctrl-C do not
-/// end it and a shell's `wait` can hang. Clear the mask in the child:
+/// **Spawning subprocesses on Unix:** Pool threads block all asynchronous
+/// signals so PHP's signal handling stays predictable. Clear the signal mask in
+/// `pre_exec` before launching a child process so `SIGTERM` and `Ctrl-C` still
+/// terminate it:
 ///
 /// ```
 /// # #[cfg(unix)]
@@ -63,10 +57,46 @@ use super::set::ExtensionRegistry;
 /// ```
 pub type OffloadJob = fn(&[u8]) -> Result<Vec<u8>, String>;
 
-/// Registers named offload jobs the worker's PHP can call.
+/// Registry handle for registering worker-local background Rust jobs that PHP
+/// calls with `ripht_offload_call`.
 ///
-/// Obtained from [`ExtensionRegistry::offload`], which requires the extension to
-/// have declared [`Capability::Offload`].
+/// Obtained from [`ExtensionRegistry::offload`] by an extension that declared
+/// [`Capability::Offload`]. Pair with
+/// [`RuntimeFloorExtension`](crate::advanced::extension::RuntimeFloorExtension)
+/// in the same [`ExtensionSet`](super::ExtensionSet).
+///
+/// ```
+/// use ripht::advanced::extension::RuntimeFloorExtension;
+/// use ripht::extension::{
+///     Capability, EngineExtension, ExtensionDescriptor, ExtensionError, ExtensionName,
+///     ExtensionRegistry, ExtensionSet, ExtensionVersion,
+/// };
+///
+/// fn shout(input: &[u8]) -> Result<Vec<u8>, String> {
+///     Ok(input.to_ascii_uppercase())
+/// }
+///
+/// struct Shout;
+///
+/// impl EngineExtension for Shout {
+///     fn descriptor(&self) -> ExtensionDescriptor {
+///         let name = ExtensionName::new("shout").expect("valid name");
+///         ExtensionDescriptor::new(name, ExtensionVersion::new(1, 0, 0))
+///             .declares(Capability::Offload)
+///     }
+///
+///     fn register(&self, registry: &mut ExtensionRegistry<'_>) -> Result<(), ExtensionError> {
+///         registry.offload()?.job("shout", shout)
+///     }
+/// }
+///
+/// let registered = ExtensionSet::default()
+///     .extension(RuntimeFloorExtension)
+///     .extension(Shout)
+///     .build()?;
+/// assert_eq!(registered.descriptors().len(), 2);
+/// # Ok::<(), ExtensionError>(())
+/// ```
 pub struct OffloadRegistry<'registration> {
     extension: &'registration ExtensionName,
     registrations: &'registration mut OffloadRegistrations,
@@ -82,14 +112,13 @@ impl fmt::Debug for OffloadRegistry<'_> {
 }
 
 impl OffloadRegistry<'_> {
-    /// Serves `name` with `job`.
+    /// Registers background job `job` under `name`.
     ///
     /// # Errors
     ///
-    /// Returns [`ExtensionError::InvalidRegistration`] when `name` breaks the
-    /// extension-name rule, with that rule's text as the reason, and
-    /// [`ExtensionError::RegistrationConflict`] when any extension, this one
-    /// included, already registered `name` as a job.
+    /// Returns [`ExtensionError::InvalidRegistration`] if `name` breaks the
+    /// extension-name rule, or [`ExtensionError::RegistrationConflict`] if any
+    /// extension (including this one) already registered `name`.
     pub fn job(&mut self, name: &str, job: OffloadJob) -> Result<(), ExtensionError> {
         if let Some(reason) = name_problem(name) {
             return Err(ExtensionError::InvalidRegistration {
@@ -133,11 +162,8 @@ impl OffloadRegistrations {
 }
 
 impl ExtensionRegistry<'_> {
-    /// Returns the offload job registry.
-    ///
-    /// The handle borrows the registry mutably, so it is taken one at a time: an
-    /// extension that also opens duplex endpoints takes [`duplex`](Self::duplex)
-    /// and this handle in sequence, not together.
+    /// Returns the [`OffloadRegistry`] for registering worker-local background
+    /// Rust jobs PHP calls with `ripht_offload_call`.
     ///
     /// # Errors
     ///

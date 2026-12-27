@@ -1,3 +1,7 @@
+//! Background retirement worker that retains custody of child processes and
+//! registries whose immediate cleanup timed out, retrying with exponential
+//! backoff until every owned process group is verified exited and reaped.
+
 use std::ops::{Deref, DerefMut};
 use std::sync::mpsc;
 

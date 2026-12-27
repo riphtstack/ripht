@@ -1,34 +1,35 @@
-/// PHP diagnostic severity, in syslog priority order (0 = worst).
+/// Severity of a PHP diagnostic message, ordered by syslog priority (`0` = most
+/// severe).
 ///
-/// One mapping surprises PHP developers: **`error_log()` output arrives at
-/// [`Notice`](Self::Notice)** — PHP logs it at syslog level 5, which is 6 on
-/// Windows (see [`ExecutionMessage::from_syslog`]) — so
-/// [`ExecutionMessage::is_error`] is `false` for it. Filter with
-/// [`is_warning_or_worse`](Self::is_warning_or_worse) or match levels
-/// yourself when triaging.
+/// Note that PHP's `error_log()` writes at [`SyslogLevel::Notice`] (syslog
+/// level 5 on Unix, 6 on Windows — see [`ExecutionMessage::from_syslog`]), so
+/// [`ExecutionMessage::is_error`] returns `false` for `error_log()` calls.
+/// Check [`ExecutionMessage::is_warning_or_worse`] or inspect `level` directly
+/// when triaging diagnostics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SyslogLevel {
-    /// Syslog 0 — unusable system.
+    /// Syslog `0` — system unusable.
     Emergency = 0,
-    /// Syslog 1 — immediate action required.
+    /// Syslog `1` — immediate action required.
     Alert = 1,
-    /// Syslog 2 — critical condition.
+    /// Syslog `2` — critical condition.
     Critical = 2,
-    /// Syslog 3 — PHP fatal and recoverable errors.
+    /// Syslog `3` — PHP fatal errors, uncaught exceptions, and recoverable errors.
     Error = 3,
-    /// Syslog 4 — PHP warnings.
+    /// Syslog `4` — PHP warnings.
     Warning = 4,
-    /// Syslog 5 — PHP notices and `error_log()` output.
+    /// Syslog `5` — PHP notices, deprecations, and `error_log()` output.
     Notice = 5,
-    /// Syslog 6 — informational.
+    /// Syslog `6` — informational message.
     Info = 6,
-    /// Syslog 7 — debug chatter.
+    /// Syslog `7` — debug message.
     Debug = 7,
 }
 
 impl SyslogLevel {
-    /// Maps a raw syslog integer; out-of-range values clamp to the nearest
-    /// end (`<0` → `Emergency`, `>7` → `Debug`).
+    /// Converts a raw syslog priority integer to [`SyslogLevel`], clamping
+    /// values below `0` to [`Emergency`](Self::Emergency) and above `7` to
+    /// [`Debug`](Self::Debug).
     pub fn from_raw(level: i32) -> Self {
         match level {
             0 => Self::Emergency,
@@ -44,7 +45,8 @@ impl SyslogLevel {
         }
     }
 
-    /// `Error` or more severe.
+    /// Returns `true` for [`Error`](Self::Error), [`Critical`](Self::Critical),
+    /// [`Alert`](Self::Alert), or [`Emergency`](Self::Emergency).
     pub fn is_error_or_worse(&self) -> bool {
         matches!(
             self,
@@ -52,12 +54,13 @@ impl SyslogLevel {
         )
     }
 
-    /// `Warning` or more severe.
+    /// Returns `true` for [`Warning`](Self::Warning) or any more severe level.
     pub fn is_warning_or_worse(&self) -> bool {
         self.is_error_or_worse() || matches!(self, Self::Warning)
     }
 
-    /// The syslog short name (`"err"`, `"warning"`, ...).
+    /// Returns the short syslog severity name (`"emerg"`, `"err"`,
+    /// `"warning"`, `"notice"`, and so on).
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Emergency => "emerg",
@@ -90,22 +93,24 @@ impl From<SyslogLevel> for i32 {
     }
 }
 
-/// One diagnostic captured during a request: errors, warnings, notices,
-/// and `error_log()` output.
+/// A single diagnostic emitted by PHP during a request (fatal errors,
+/// warnings, notices, deprecations, and `error_log()` calls).
 ///
-/// With the default INI (`display_errors=1`, `log_errors=1`) a PHP warning
-/// shows up **twice**: once in the response body and once here.
+/// With the default startup INI (`display_errors=1`, `log_errors=1`), a PHP
+/// warning appears both in the response body and in
+/// [`ExecutionResult::messages`](crate::ExecutionResult::messages).
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct ExecutionMessage {
-    /// The diagnostic text as PHP produced it.
+    /// Diagnostic text formatted by PHP.
     pub message: String,
-    /// Severity — see [`SyslogLevel`] for the `error_log()` caveat.
+    /// Severity level; note that `error_log()` output arrives as
+    /// [`SyslogLevel::Notice`].
     pub level: SyslogLevel,
 }
 
 impl ExecutionMessage {
-    /// Builds a message at `level`.
+    /// Creates a diagnostic message with the given severity `level`.
     pub fn new(level: SyslogLevel, message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
@@ -113,26 +118,30 @@ impl ExecutionMessage {
         }
     }
 
-    /// Builds a message from the level PHP passes the SAPI's `log_message` on
-    /// this platform: syslog's numbers, or on Windows those of PHP's
-    /// `win32/syslog.h`, where `LOG_ERR` is 4, `LOG_WARNING` 5, `LOG_NOTICE`,
-    /// `LOG_INFO` and `LOG_DEBUG` 6, and `LOG_EMERG`, `LOG_ALERT` and
-    /// `LOG_CRIT` 1.
+    /// Creates a message from the raw integer PHP passes to the SAPI
+    /// `log_message` callback on this platform.
+    ///
+    /// On Unix this is a standard syslog priority; on Windows it maps PHP's
+    /// `win32/syslog.h` constants (`LOG_ERR` = 4, `LOG_WARNING` = 5,
+    /// `LOG_NOTICE`/`LOG_INFO`/`LOG_DEBUG` = 6, `LOG_EMERG`/`LOG_ALERT`/`LOG_CRIT` = 1).
     pub fn from_syslog(syslog_level: i32, message: impl Into<String>) -> Self {
         Self::new(php_log_level(syslog_level), message)
     }
 
-    /// `Error` or more severe. `false` for `error_log()` output (Notice).
+    /// Returns `true` when [`level`](Self::level) is [`SyslogLevel::Error`] or
+    /// worse. Returns `false` for `error_log()` output (which arrives as
+    /// [`SyslogLevel::Notice`]).
     pub fn is_error(&self) -> bool {
         self.level.is_error_or_worse()
     }
 
-    /// Exactly `Warning`.
+    /// Returns `true` when [`level`](Self::level) is [`SyslogLevel::Warning`].
     pub fn is_warning(&self) -> bool {
         matches!(self.level, SyslogLevel::Warning)
     }
 
-    /// `Warning` or more severe.
+    /// Returns `true` when [`level`](Self::level) is [`SyslogLevel::Warning`]
+    /// or worse. Useful in tests to catch PHP warnings alongside fatal errors.
     pub fn is_warning_or_worse(&self) -> bool {
         self.level
             .is_warning_or_worse()

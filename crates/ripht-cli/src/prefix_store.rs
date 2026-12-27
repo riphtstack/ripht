@@ -1,6 +1,10 @@
-//! The PHP builds `ripht use` keeps on Windows for Cargo to link: each release's
-//! prefix zip, unpacked as `generations/<zip SHA-256>/prefix`, with the
-//! `names.toml` and `selection.toml` records Cargo's PHP selection reads.
+//! Local PHP prefix store used by `ripht use` on Windows for Cargo builds.
+//!
+//! Unpacks each Windows release prefix zip into
+//! `generations/<zip SHA-256>/prefix` with strict zip safety checks (path
+//! traversal, duplicate case-insensitive paths, Windows reserved device names,
+//! symlinks, and the 259-character Windows tool path limit), and maintains
+//! `names.toml` and `selection.toml` for Cargo's PHP prefix discovery.
 
 use std::collections::BTreeSet;
 use std::fs::{self, File};

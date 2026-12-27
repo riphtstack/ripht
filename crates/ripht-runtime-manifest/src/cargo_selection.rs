@@ -1,4 +1,20 @@
-//! PHP selection shared by Cargo and the CLI.
+//! Resolves which managed PHP build Cargo links against.
+//!
+//! When you run `ripht use 8.5` in a project, the CLI pins `[php] build` in
+//! `ripht.toml` and configures `.cargo/config.toml` so `cargo build` links
+//! that exact PHP build from Ripht's build store. Both `ripht-php-sapi`'s
+//! `build.rs` and `ripht doctor --cargo` call [`managed_php_prefix`] so Cargo
+//! and the CLI resolve the same build in the same order:
+//!
+//! 1. [`BUILD_ENV`] (`RIPHT_PHP_BUILD`) environment override
+//! 2. `[php] build` inside the `ripht.toml` named by [`PROJECT_ENV`]
+//!    (`RIPHT_PHP_PROJECT`)
+//! 3. The user's global default in `selection.toml` under the active build
+//!    store ([`STORE_ENV`], `[runtime] store`, [`HOME_ENV`], or `~/.ripht/builds`)
+//!
+//! Note that setting [`PHP_PREFIX_ENV`] (`RIPHT_PHP_SAPI_PREFIX`) bypasses
+//! managed build lookup entirely and points Cargo directly at a custom PHP
+//! installation prefix.
 
 use std::ffi::OsString;
 use std::fs::File;
@@ -12,47 +28,54 @@ use crate::{
 };
 use toml_edit::{DocumentMut, Item};
 
-/// Selects a PHP build.
+/// Environment variable naming a PHP build (name, branch, or SHA-256
+/// [`BuildId`]) for Cargo to link (`RIPHT_PHP_BUILD`).
 pub const BUILD_ENV: &str = "RIPHT_PHP_BUILD";
-/// Names the project settings Cargo reads.
+/// Environment variable pointing to the project's `ripht.toml` file
+/// (`RIPHT_PHP_PROJECT`).
 pub const PROJECT_ENV: &str = "RIPHT_PHP_PROJECT";
-/// Selects the directory containing installed PHP builds.
+/// Environment variable overriding the build-store directory that holds
+/// installed PHP builds (`RIPHT_RUNTIME_STORE`).
 pub const STORE_ENV: &str = "RIPHT_RUNTIME_STORE";
-/// Selects Ripht's home directory.
+/// Environment variable overriding Ripht's home directory, which defaults to
+/// `~/.ripht` (`RIPHT_HOME`).
 pub const HOME_ENV: &str = "RIPHT_HOME";
 
-/// The settings that chose the managed PHP build.
+/// Where [`managed_php_prefix`] found the selected PHP build.
 pub enum CargoPhpSource {
-    /// An explicit environment choice.
+    /// Selected via the [`BUILD_ENV`] (`RIPHT_PHP_BUILD`) environment variable.
     Environment,
-    /// The project settings supplied the pin.
+    /// Pinned via `[php] build` in the given project `ripht.toml` file.
     Project(PathBuf),
-    /// The user's default supplied the build.
+    /// Taken from the user's global default in `selection.toml`.
     Default,
 }
 
-/// The managed PHP build used by Cargo.
+/// Managed PHP installation prefix resolved for Cargo to link against.
 pub struct ManagedPhpPrefix {
-    /// The PHP installation Cargo links.
+    /// Path to the build's `prefix` directory (`.../generations/<id>/prefix`).
     pub prefix: PathBuf,
-    /// The immutable build id.
+    /// Content-addressed [`BuildId`] of the selected build generation.
     pub build_id: BuildId,
-    /// The origin of this choice.
+    /// Which configuration layer selected this build.
     pub source: CargoPhpSource,
 }
 
-/// Origin of the native PHP prefix checked by Cargo.
+/// How Cargo obtained the PHP prefix candidate that failed validation, used to
+/// tailor the recovery advice in [`prefix_diagnostic`].
 #[derive(Clone, Copy)]
 pub enum CargoPrefixOrigin {
-    /// A prefix provided directly in the environment.
+    /// Provided directly via [`PHP_PREFIX_ENV`] (`RIPHT_PHP_SAPI_PREFIX`).
     Explicit,
-    /// An installed PHP build in a managed store.
+    /// Resolved from Ripht's managed build store via [`managed_php_prefix`].
     Managed,
-    /// A legacy PHP version selector or the system fallback paths.
+    /// Resolved via [`PHP_VERSION_ENV`] or the default fallback search
+    /// directories.
     Fallback,
 }
 
-/// Explains a native PHP prefix rejection and gives the next step for Cargo users.
+/// Formats a user-facing Cargo build error explaining why PHP prefix selection
+/// failed and the exact command or environment fix to try next.
 pub fn prefix_diagnostic(
     error: &PrefixSelectionError,
     origin: CargoPrefixOrigin,
@@ -113,7 +136,8 @@ pub fn prefix_diagnostic(
     format!("{detail}\n{recovery}")
 }
 
-/// Explains why Cargo couldn't read a managed PHP selection.
+/// Formats a user-facing Cargo build error when [`managed_php_prefix`] fails
+/// to read or resolve the managed PHP selection.
 pub fn selection_diagnostic(error: &io::Error, target_os: &str) -> String {
     if target_os == "windows" {
         return format!(
@@ -125,10 +149,18 @@ pub fn selection_diagnostic(error: &io::Error, target_os: &str) -> String {
     )
 }
 
-/// Reads the managed PHP choice and reports each file it consults.
+/// Resolves the managed PHP build Cargo should link against, calling `watch`
+/// with every config or store file consulted (so a `build.rs` can emit
+/// `cargo::rerun-if-changed=` directives).
+///
+/// Returns `Ok(None)` when neither [`BUILD_ENV`], a project `[php] build` pin,
+/// nor a global `selection.toml` is configured.
 ///
 /// # Errors
-/// Returns an error if the settings are invalid or the requested build is missing.
+///
+/// Returns an `io::Error` if any path environment variable is relative, a
+/// config or build-store file is unreadable or malformed, `[php] build` is
+/// `"builtin"`, or the requested build is not installed.
 pub fn managed_php_prefix(
     home: Option<&Path>,
     env: impl Fn(&str) -> Option<OsString>,
@@ -270,10 +302,12 @@ fn store_path(
     Ok(root.map(|root| root.join("builds")))
 }
 
-/// Checks an environment-supplied path before resolving PHP builds.
+/// Validates that `path`, supplied via environment variable `variable`, is an
+/// absolute path before using it to locate PHP builds or project config.
 ///
 /// # Errors
-/// Returns an error if the path is relative.
+///
+/// Returns an `io::Error` (`InvalidInput`) if `path` is relative.
 pub fn absolute_path(variable: &str, path: PathBuf) -> io::Result<PathBuf> {
     if path.is_absolute() {
         Ok(path)

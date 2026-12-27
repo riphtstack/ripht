@@ -1,3 +1,13 @@
+//! Verifying and snapshotting a pinned `static-php-cli` Git checkout.
+//!
+//! To compile PHP with custom extensions, check out
+//! [`static-php-cli`](https://github.com/crazywhalecc/static-php-cli) at the
+//! commit returned by [`static_php_cli_source_commit`] and run
+//! `composer install --no-dev` inside it. [`StaticPhpCliSource::prepare`]
+//! verifies that `HEAD` matches the pinned commit, confirms the `git archive`
+//! SHA-256, checks `vendor/composer/installed.json` against `composer.lock`,
+//! and copies a clean snapshot into the build workspace.
+
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, Cursor, Read};
@@ -22,21 +32,36 @@ const VENDOR_LIMITS: TreeLimits = TreeLimits {
     max_total_bytes: 128 * 1024 * 1024,
 };
 
-/// The StaticPHP source commit supported by Ripht's custom PHP builds.
+/// Returns the 40-character Git commit of `static-php-cli` pinned by this
+/// Ripht release (stored in `crates/ripht-build/src/spc-sha`).
+///
+/// # Example
+///
+/// ```rust
+/// use ripht_build::static_php_cli_source_commit;
+///
+/// let commit = static_php_cli_source_commit();
+/// assert_eq!(commit.len(), 40);
+/// assert!(commit.bytes().all(|b| b.is_ascii_hexdigit()));
+/// ```
 pub fn static_php_cli_source_commit() -> &'static str {
     include_str!("spc-sha").trim()
 }
 
-/// A verified StaticPHP source export with its locked Composer dependencies.
+/// A verified `static-php-cli` source snapshot with locked Composer
+/// dependencies, ready for [`StaticPhpCliSourceBuild`](crate::StaticPhpCliSourceBuild).
 pub struct StaticPhpCliSource {
     directory: PathBuf,
     lock_sha256: String,
 }
 
 impl StaticPhpCliSource {
-    /// Verifies the pinned checkout and snapshots it inside a private build directory.
+    /// Verifies the pinned `static-php-cli` checkout and exports a clean
+    /// snapshot into `workspace/spc-source`.
     ///
-    /// `input` is the checkout directory or its `bin/spc` executable.
+    /// Pass either the checkout directory itself or its `bin/spc` path in
+    /// `input`. Checks `HEAD`, the `git archive` SHA-256, and that
+    /// `vendor/composer/installed.json` matches `composer.lock`.
     pub async fn prepare(input: &Path, workspace: &Path) -> Result<Self, StaticPhpCliSourceError> {
         let path = input
             .canonicalize()
@@ -92,12 +117,15 @@ impl StaticPhpCliSource {
         })
     }
 
-    /// The exported source directory, separate from the build's working directory.
+    /// Returns the exported `static-php-cli` source directory inside the
+    /// workspace.
     pub fn directory(&self) -> &Path {
         &self.directory
     }
 
-    /// Records the reported version, source identity, and Composer lock digest.
+    /// Builds a [`ProviderPin`] recording the reported `static-php-cli`
+    /// version, pinned Git commit, `composer.lock` SHA-256, and source archive
+    /// digest.
     pub fn provider_pin(&self, version: &str) -> Result<ProviderPin, StaticPhpCliSourceError> {
         Ok(ProviderPin::new(
             "static-php-cli",
@@ -195,7 +223,7 @@ fn hex_digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
-/// Ripht could not prepare the supported StaticPHP source checkout.
+/// Errors returned when verifying or snapshotting a `static-php-cli` checkout.
 #[derive(Debug, Error)]
 pub enum StaticPhpCliSourceError {
     /// The supplied path does not identify a Git checkout.

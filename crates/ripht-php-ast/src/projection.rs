@@ -1,3 +1,5 @@
+//! Walks Mago's syntax tree to collect structural syntax nodes and syntactic symbol references.
+
 use mago_span::{HasSpan, Span};
 use mago_syntax::cst::{
     ClassLikeConstantSelector, ClassLikeMemberSelector, DirectVariable, Expression, Function,

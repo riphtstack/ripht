@@ -13,18 +13,17 @@ use super::descriptor::{Capability, ExtensionName};
 use super::error::ExtensionError;
 use super::set::{ExtensionRegistry, RegisteredExtensions};
 
-/// Registers native PHP functions on the worker.
+/// Registry handle for adding low-level native PHP functions to workers.
 ///
-/// Obtained from [`ExtensionRegistry::php`], which requires the extension to
-/// have declared [`Capability::PhpNative`]. PHP compares function names without
-/// regard to ASCII case, so the registry does too, on the raw bytes of each
-/// name. [`Function`] belongs to `ripht-php-sapi`, so its shape follows that
-/// crate's releases.
+/// Obtained from [`ExtensionRegistry::php`] by an extension that declared
+/// [`Capability::PhpNative`]. For ordinary application code, `App::function`
+/// and `App::class` offer a higher-level safe API; use `PhpRegistry` when
+/// packaging reusable extensions or registering raw Zend [`Function`] entries
+/// and stateful closures.
 ///
-/// The registry refuses `fastcgi_finish_request` whatever the SAPI's
-/// `fastcgi_finish_request_compatibility` flag says. A consumer that owns its
-/// `SapiConfig` and turns that flag off registers a function of that name
-/// itself, through `native::configure`, outside the registry.
+/// Function names are compared ASCII case-insensitively, matching PHP's own
+/// function table. Built-in names reserved by Ripht (including
+/// `fastcgi_finish_request`) are always refused here.
 pub struct PhpRegistry<'registration> {
     extension: &'registration ExtensionName,
     registrations: &'registration mut PhpRegistrations,
@@ -40,22 +39,20 @@ impl fmt::Debug for PhpRegistry<'_> {
 }
 
 impl PhpRegistry<'_> {
-    /// Adds native functions.
+    /// Registers a static slice of native PHP [`Function`] definitions.
     ///
-    /// The name and arginfo of each entry, and its handler, must live for the
-    /// life of the process, as [`Function::new_unchecked`] requires: PHP keeps
-    /// pointers to them. Nothing is registered when any entry is refused.
+    /// Each function's name, arginfo table, and handler pointer must live for
+    /// `'static` because PHP retains pointers to them for the lifetime of the
+    /// process. Validation is all-or-nothing: if any entry is rejected, none
+    /// from `functions` are added.
     ///
     /// # Errors
     ///
-    /// Returns [`ExtensionError::InvalidRegistration`] for an unnamed entry, a
-    /// name a PHP script could not declare (see [`php_name_problem`]), a name Ripht
-    /// registers itself (see
-    /// [`builtin_function_names`]; refused even when the SAPI's
-    /// `fastcgi_finish_request_compatibility` flag is off), or a name repeated
-    /// within `functions`, and
-    /// [`ExtensionError::RegistrationConflict`] for a name another extension, or
-    /// this one in an earlier call, already registered.
+    /// Returns [`ExtensionError::InvalidRegistration`] if any entry has no
+    /// name, uses an invalid PHP identifier (see [`php_name_problem`]), uses a
+    /// Ripht-reserved name (see [`builtin_function_names`]), or repeats a name
+    /// within `functions`; returns [`ExtensionError::RegistrationConflict`] if
+    /// another registration already claimed the name.
     pub fn functions(&mut self, functions: &'static [Function]) -> Result<(), ExtensionError> {
         let mut added = Vec::with_capacity(functions.len());
         let mut seen = HashSet::with_capacity(functions.len());
@@ -80,46 +77,32 @@ impl PhpRegistry<'_> {
         Ok(())
     }
 
-    /// Adds one native function whose handler is a closure.
+    /// Registers a single native PHP function backed by a Rust closure that
+    /// returns `fallback` on error or panic.
     ///
-    /// The handler may own values the host hands it: pass a closure that
-    /// captures them. PHP calls it for every call of `name`, on the thread that
-    /// runs PHP, inside a [`Call`] that ends with the call. An `Err` from the
-    /// handler, or a panic, makes the call return `fallback`.
+    /// The closure runs on the PHP execution thread inside [`Call`] and may
+    /// capture state (kept alive for the process lifetime alongside PHP's
+    /// function table). Panics are caught and return `fallback`, so captured
+    /// state must remain usable if an earlier call panicked.
     ///
-    /// `arg_info` is the function's whole arginfo table: the return-type row
-    /// first, then one row per parameter. `num_args` is how many parameter rows
-    /// follow, as on [`Function::new_unchecked`].
-    ///
-    /// The registry keeps the closure, with what it captured, for as long as the
-    /// extension set is installed, and the engine keeps it for the life of the
-    /// process: PHP's function table is process-wide and never forgets a
-    /// function. A panic in the handler is contained as in any native and
-    /// leaves the closure registered, so its captured state must stay usable
-    /// after a call that panics partway. A fork child spawned by
-    /// `ripht_process_run` builds its own extension set, and with it its own
-    /// closure.
-    ///
-    /// Closure natives together take one of the six reserved function slots PHP
-    /// hands out per process (`zend_get_resource_handle`). When none is free at
-    /// startup, the engine refuses to start with
-    /// `SapiError::NativeSlotUnavailable`.
+    /// `arg_info` holds the return-type row at index `0` followed by `num_args`
+    /// parameter rows. All closure natives share one of PHP's six reserved
+    /// function slots (`zend_get_resource_handle`); engine startup fails with
+    /// `SapiError::NativeSlotUnavailable` if no slot is free.
     ///
     /// # Safety
     ///
-    /// `arg_info` must meet the arginfo contract of
-    /// [`Function::new_unchecked`], spelled out on
-    /// [`OwnedFunction::new`](ripht_php_sapi::native::OwnedFunction::new): row 0
-    /// a return-type row ([`ArgInfo::return_type`] or
-    /// [`ArgInfo::return_type_nullable`]), every later row a parameter row
-    /// ([`ArgInfo::required`] or [`ArgInfo::nullable`]) whose name points to a
-    /// process-lifetime nul-terminated string.
+    /// `arg_info` must satisfy [`OwnedFunction::new`]'s layout contract: row `0`
+    /// built with [`ArgInfo::return_type`] or [`ArgInfo::return_type_nullable`],
+    /// and every subsequent row built with [`ArgInfo::required`] or
+    /// [`ArgInfo::nullable`] pointing to `'static` NUL-terminated names.
     ///
     /// # Errors
     ///
-    /// As [`functions`](Self::functions), and
-    /// [`ExtensionError::InvalidRegistration`] when `arg_info` has no
-    /// return-type row or fewer parameter rows than `num_args`.
+    /// Returns the same validation and conflict errors as
+    /// [`functions`](Self::functions), plus
+    /// [`ExtensionError::InvalidRegistration`] if `arg_info` is missing its
+    /// return-type row or has fewer than `num_args` parameter rows.
     pub unsafe fn function(
         &mut self,
         name: &'static CStr,
@@ -138,19 +121,19 @@ impl PhpRegistry<'_> {
         Ok(())
     }
 
-    /// Adds one native function whose handler is a closure that throws its
-    /// errors as PHP exceptions.
+    /// Registers a single native PHP function backed by a Rust closure that
+    /// throws [`PhpException`](crate::PhpException) on `Err` (or PHP `Error` on
+    /// panic).
     ///
-    /// [`function`](Self::function) with a handler returning [`PhpResult`]: an
-    /// `Err` is thrown as the exception it describes, and a panic throws `Error`.
+    /// Same lifetime, slot, and safety rules as [`function`](Self::function).
     ///
     /// # Safety
     ///
-    /// As [`function`](Self::function).
+    /// Same `arg_info` layout contract as [`function`](Self::function).
     ///
     /// # Errors
     ///
-    /// As [`function`](Self::function).
+    /// Same validation and conflict errors as [`function`](Self::function).
     pub unsafe fn function_throwing(
         &mut self,
         name: &'static CStr,
@@ -239,11 +222,8 @@ impl PhpRegistrations {
 }
 
 impl ExtensionRegistry<'_> {
-    /// Returns the native PHP function registry.
-    ///
-    /// The handle borrows the registry mutably, so it is taken one at a time:
-    /// an extension that also mounts routes takes [`host`](Self::host) and this
-    /// handle in sequence, not together.
+    /// Returns the [`PhpRegistry`] for registering native PHP functions in
+    /// workers.
     ///
     /// # Errors
     ///
@@ -300,37 +280,24 @@ impl RegisteredExtensions {
     }
 }
 
-/// Returns every native function `registered` collected, in registration order.
+/// Returns all static native PHP [`Function`] definitions collected in
+/// `registered`, in registration order.
 ///
-/// Use this when you configure the SAPI yourself, for a worker your application
-/// owns; pass the slice to `ripht::advanced::execution::native::configure`
-/// before the engine starts. `run_application_worker_with` does that for the
-/// standard worker when the `serve` feature is on.
-///
-/// Functions registered with [`PhpRegistry::function`] or
-/// [`PhpRegistry::function_throwing`] are not in this slice:
-/// [`owned_native_functions`] returns them, for
-/// `ripht::advanced::execution::native::configure_owned`.
-///
-/// The registry never contains `fastcgi_finish_request`, and refuses that name
-/// from an extension, whatever the SAPI's `fastcgi_finish_request_compatibility`
-/// flag says. A consumer that owns its `SapiConfig` with the flag off registers
-/// a function of that name itself, outside the registry.
-///
-/// The slice is created on the first call for each `registered` value and then
-/// leaked, so it lives for the life of the process: `native::configure`
-/// requires `'static`. Later calls on the same value return the same slice.
+/// Use this when configuring a custom worker SAPI yourself through
+/// `ripht::advanced::execution::native::configure` (or `configure_owned`
+/// alongside [`owned_native_functions`]). The slice is leaked once per
+/// `RegisteredExtensions` value to satisfy PHP's `'static` pointer lifetime.
 #[must_use]
 pub fn native_functions(registered: &RegisteredExtensions) -> &'static [Function] {
     registered.native_functions()
 }
 
-/// Returns every closure native `registered` collected, in registration order.
+/// Returns all closure-backed [`OwnedFunction`] definitions collected in
+/// `registered`, in registration order.
 ///
-/// The counterpart of [`native_functions`] for functions registered with
-/// [`PhpRegistry::function`] and [`PhpRegistry::function_throwing`]. Pass both
-/// to `ripht::advanced::execution::native::configure_owned` before the engine
-/// starts. Each returned value shares its closure with the registry.
+/// Pass alongside [`native_functions`] to
+/// `ripht::advanced::execution::native::configure_owned` before starting the
+/// PHP engine.
 #[must_use]
 pub fn owned_native_functions(registered: &RegisteredExtensions) -> Vec<OwnedFunction> {
     registered.owned_native_functions().to_vec()

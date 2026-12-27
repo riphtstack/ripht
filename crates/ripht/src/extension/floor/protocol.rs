@@ -1,14 +1,10 @@
-//! The Rust half of the boundary value protocol.
+//! Versioned PHP array builders shared by the runtime floor's `ripht_*` native
+//! functions.
 //!
-//! Everything that crosses PHP↔Rust here is an inert, versioned projection: a
-//! `WaitIntent` in (arguments to the natives) and an `EventBatch` out (an
-//! associative array). A refusal is a *value* on the same channel — never an
-//! exception, never a panic. No live fd, pid, or pointer ever crosses; the only
-//! process-owned reference PHP holds is the capability layer's opaque,
-//! generation-stamped `String` token, which it round-trips verbatim.
-//!
-//! Ripht's other boundaries follow the same reified-value discipline: the worker
-//! protocol handshake and the host facts.
+//! Every call across the PHP/Rust boundary exchanges plain values (associative
+//! arrays with `'ok' => true` or `'kind' => 'refused'`), never raw file
+//! descriptors, pointers, exceptions, or panics. Process-event waiters and
+//! senders cross only as opaque, generation-stamped strings.
 
 use std::time::Duration;
 #[cfg(unix)]
@@ -20,9 +16,7 @@ use ripht_host::process::capabilities::Event;
 use ripht_host::process::events::ObservedSignal;
 use ripht_php_sapi::native::PhpValue;
 
-/// The crossing's schema version. PHP stamps every projection with it and
-/// refuses a batch that does not match, exactly as the worker handshake refuses
-/// a mismatched `PROTOCOL_VERSION`.
+/// Schema version stamped onto event batches and refusal arrays returned to PHP.
 pub const PROTOCOL_VERSION: i64 = 1;
 
 #[derive(Debug)]
@@ -41,21 +35,15 @@ impl Default for ProtocolClock {
     }
 }
 
-/// A monotonic nanosecond reading, comparable within this process only.
-///
-/// The reified-value spec requires cross-process deadlines to be minted from a
-/// source that cannot move backward; `Instant` is that source. This
-/// is a display/ordering field, not a wall-clock timestamp.
+/// Monotonic nanosecond offset since `clock` was created (comparable only
+/// within this process, not a wall-clock timestamp).
 #[cfg(unix)]
 pub fn now_ns(clock: &ProtocolClock) -> i64 {
     i64::try_from(clock.base.elapsed().as_nanos()).unwrap_or(i64::MAX)
 }
 
-/// Clamps a PHP-requested relative-ns timeout to the request's remaining
-/// execution budget. With `max_execution_time=0` the budget is `None` and the
-/// wait may block indefinitely; the clamp is kept so the same native stays safe
-/// if a budget is ever set (a wait outlasting the limit `_exit(124)`s the
-/// worker).
+/// Clamps a PHP-requested nanosecond wait timeout against the request's
+/// remaining `max_execution_time` budget so a blocking wait cannot outlive PHP.
 pub fn clamp_timeout(requested: Option<i64>, remaining: Option<Duration>) -> Option<i64> {
     let budget_ns = remaining.map(|d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX));
     match (requested, budget_ns) {
@@ -103,8 +91,7 @@ fn event_value(event: &Event) -> PhpValue {
     }
 }
 
-/// Projects the batch of events that woke the waiter into a versioned
-/// `EventBatch` value.
+/// Converts a slice of process-event facts into a versioned PHP event batch array.
 #[cfg(unix)]
 pub fn batch_value(clock: &ProtocolClock, events: &[Event]) -> PhpValue {
     PhpValue::assoc([
@@ -117,8 +104,7 @@ pub fn batch_value(clock: &ProtocolClock, events: &[Event]) -> PhpValue {
     ])
 }
 
-/// Projects a refusal into a value on the same channel as a batch. `reason` is
-/// the capability layer's stable machine code (`CapabilityError::reason`).
+/// Builds a versioned PHP refusal array (`['protocol' => 1, 'kind' => 'refused', 'reason' => reason]`).
 pub fn refused_value(reason: &str) -> PhpValue {
     PhpValue::assoc([
         ("protocol", PhpValue::from(PROTOCOL_VERSION)),
@@ -127,20 +113,20 @@ pub fn refused_value(reason: &str) -> PhpValue {
     ])
 }
 
-/// The refusal reason of a native whose mechanism this platform does not provide.
+/// Refusal reason returned on platforms that do not support a native's OS mechanism.
 #[cfg(any(windows, test))]
 pub(crate) const UNSUPPORTED_PLATFORM: &str = "unsupported_platform";
 
-/// The refusal reason `Native\Duplex::tryOpen` reads as an absent endpoint.
+/// Refusal reason returned when `ripht_duplex_open` names an unregistered endpoint.
 pub(crate) const UNKNOWN_ENDPOINT: &str = "unknown_endpoint";
 
-/// The answer of a native whose mechanism this platform does not provide.
+/// Builds the `unsupported_platform` refusal array.
 #[cfg(any(windows, test))]
 pub(crate) fn unsupported_platform() -> PhpValue {
     refused_value(UNSUPPORTED_PLATFORM)
 }
 
-/// A `{ok, ...}` value for the non-wait natives (`watch`/`notify`/…).
+/// Builds a PHP success array (`['ok' => true, ...]`) with additional fields.
 pub fn ok_value(pairs: impl IntoIterator<Item = (&'static str, PhpValue)>) -> PhpValue {
     let mut fields = vec![("ok", PhpValue::from(true))];
     fields.extend(pairs);

@@ -1,15 +1,13 @@
-//! Per-function tracing: patterns, and the call tree a request produces.
+//! Per-function tracing: pattern selection, call trees, timestamps, and
+//! optional argument/return type profiles without Xdebug.
 //!
-//! The engine asks Ripht once per distinct function per request whether to
-//! observe it, and caches the answer for the rest of that request. That makes
-//! selection cheap and — because the answer is re-made every request — lets a
-//! host change what it traces on a live process without a restart.
-//!
-//! What cannot change at runtime is whether the engine can trace at all:
-//! registration happens in a module MINIT inside `php_module_startup`. See
-//! [`SapiConfig::function_tracing`].
-//!
-//! [`SapiConfig::function_tracing`]: crate::SapiConfig::function_tracing
+//! Enable tracing at engine boot with
+//! [`SapiConfig::function_tracing`](crate::SapiConfig::function_tracing) (PHP
+//! only permits registering its function observer during module startup).
+//! Once booted, you can change which functions are traced between requests
+//! using [`Engine::set_trace_patterns`](crate::Engine::set_trace_patterns)
+//! without restarting: PHP evaluates your [`TracePatterns`] once per distinct
+//! function per request and caches the decision for the rest of that request.
 
 use std::collections::HashMap;
 #[cfg(feature = "tracer-test-hooks")]
@@ -29,20 +27,17 @@ mod limits {
     include!(concat!(env!("OUT_DIR"), "/trace_limits.rs"));
 }
 
-/// The most nodes one request's trace can hold.
+/// Maximum number of call nodes a single trace session can record.
 ///
-/// The same value the engine is compiled with — both come from the build
-/// script, so there is no second number to drift. Anything downstream that also
-/// bounds a trace should read this rather than choose its own: a smaller bound
-/// elsewhere means one request reporting two different truths about whether its
-/// tree is complete.
+/// Matches the limit compiled into the C tracer; requesting a larger bound via
+/// [`SapiConfig::automatic_trace_node_limit`](crate::SapiConfig::automatic_trace_node_limit)
+/// or [`Call::begin_trace_session_limited`] fails with an error.
 pub const MAX_TRACE_NODES: u32 = limits::MAX_TRACE_NODES;
 
-/// The most include or exclude patterns a selection can carry, each.
+/// Maximum number of include patterns or exclude patterns (each counted
+/// separately) allowed in one [`TracePatterns`] selection.
 ///
-/// Mirrors the ceiling the matcher enforces; `the_pattern_ceiling_matches_the_engine`
-/// asserts the two agree. Exceeding it is [`TraceError::TooManyPatterns`], which
-/// is a different problem from a pattern the engine could not parse.
+/// Exceeding this ceiling returns [`TraceError::TooManyPatterns`].
 pub const MAX_TRACE_PATTERNS: usize = 32;
 
 /// Bytes available to one parsed pattern segment, including its terminator.
@@ -70,49 +65,49 @@ impl Drop for NameLimit {
     }
 }
 
-/// One observed call.
+/// A single recorded PHP function or method call inside a [`FunctionTrace`].
 ///
-/// `parent` is the nearest *recorded* ancestor, not the true caller —
-/// unselected frames install no handlers, so the engine never mentions them,
-/// and a selected frame still goes unrecorded once the name table or the node
-/// arena fills. Recorded rather than selected is what keeps a tree contiguous
-/// across that second case: an unrecorded frame passes its own ancestor down,
-/// so a call beneath it joins the tree instead of becoming a root at non-zero
-/// depth.
+/// [`parent`](Self::parent) points to the nearest *recorded* ancestor rather
+/// than the raw PHP caller: unselected functions are skipped, and if the node
+/// arena or name table fills up, any recorded child beneath an unrecorded call
+/// still attaches to the nearest recorded ancestor so the tree stays valid.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TraceNode {
-    /// Index of the nearest recorded ancestor, or `None` at a root.
+    /// Index of the nearest recorded ancestor in [`FunctionTrace::nodes`], or
+    /// `None` for a root call.
     pub parent: Option<usize>,
-    /// `Class::method`, or the bare name for a plain function.
-    ///
-    /// Shared rather than owned. A request can produce tens of thousands of
-    /// nodes across a few hundred distinct functions, and the engine already
-    /// deduplicates them — allocating a `String` per node would reintroduce at
-    /// the boundary exactly the cost the C side is built to avoid.
+    /// Function name: `Class::method` for methods, or the plain function name
+    /// (shared across calls to the same function via `Arc<str>`).
     pub name: Arc<str>,
-    /// Inclusive wall time.
+    /// Inclusive wall-clock duration in nanoseconds, including nested calls.
     pub elapsed_ns: u64,
-    /// Distance from a root, counting only recorded frames, so it is always
-    /// exactly one past the parent's.
+    /// Nesting depth counting only recorded calls (`0` for root calls, always
+    /// `parent.depth + 1` for child calls).
     pub depth: u32,
-    /// Logical Zend Fiber that entered this call.
-    ///
-    /// A host running several requests on Fibers can correlate it with its own
-    /// task identifier at the Fiber's spawn point. It is intentionally an opaque process-
-    /// local number rather than a Zend pointer.
+    /// Opaque process-local identifier of the Zend Fiber that ran this call.
     pub fiber: u32,
 }
 
-/// The trace session and logical Fiber attached to the active PHP execution.
+/// Active trace session token and logical Zend Fiber identifier for the
+/// currently executing PHP stack, returned by [`Call::current_trace_context`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TraceContext {
-    /// Opaque token for the active session.
+    /// Opaque token identifying the active trace session.
     pub session: u64,
-    /// Process-local logical Fiber identifier for the active call stack.
+    /// Process-local logical Fiber identifier for the active PHP call stack.
     pub fiber: u32,
 }
 
-/// A request's call tree.
+/// Per-function call tree recorded during a single PHP request or manual trace
+/// session.
+///
+/// Retrieve it from [`ExecutionResult::trace`](crate::ExecutionResult::trace),
+/// [`ExecutionReport::trace`](crate::ExecutionReport::trace), or
+/// [`Call::finish_trace_session`]. Use [`nodes`](Self::nodes) for call names
+/// and inclusive durations, [`started_ns`](Self::started_ns) plus
+/// [`started_unix_ns`](Self::started_unix_ns) for absolute span timestamps,
+/// and [`types`](Self::types) for argument and return value profiles when
+/// [`TracePatterns::capture_types`] was enabled.
 #[derive(Clone, Debug, Default)]
 pub struct FunctionTrace {
     nodes: Vec<TraceNode>,
@@ -125,13 +120,20 @@ pub struct FunctionTrace {
 }
 
 impl FunctionTrace {
-    /// The recorded calls, in call order. A node's parent always precedes it.
+    /// Returns all recorded calls in call-entry order. Every node's parent
+    /// appears at a lower index than the node itself.
     #[must_use]
     pub fn nodes(&self) -> &[TraceNode] {
         &self.nodes
     }
 
-    /// Root-relative monotonic offset for one recorded node.
+    /// Returns the monotonic start offset in nanoseconds for `node_index`,
+    /// measured from when the trace started.
+    ///
+    /// Add this to [`started_unix_ns`](Self::started_unix_ns) to get the
+    /// Unix timestamp when the call began. Comparing one sibling's end
+    /// (`started_ns + elapsed_ns`) with the next sibling's `started_ns` shows
+    /// time spent between calls, which span exporters need.
     #[must_use]
     pub fn started_ns(&self, node_index: usize) -> Option<u64> {
         self.started_ns
@@ -139,56 +141,50 @@ impl FunctionTrace {
             .copied()
     }
 
-    /// Unix time in nanoseconds when the trace started, read with the same
-    /// start the node offsets count from; zero when the wall clock was
-    /// unavailable.
+    /// Returns the Unix wall-clock timestamp in nanoseconds when the trace
+    /// began (taken at the same instant [`started_ns`](Self::started_ns)
+    /// offsets count from), or `0` if the system clock was unavailable.
     #[must_use]
     pub fn started_unix_ns(&self) -> u64 {
         self.started_unix_ns
     }
 
-    /// What each recorded function was called with and returned, when the
-    /// selection set [`TracePatterns::capture_types`]; empty otherwise.
+    /// Returns per-function argument and return value type profiles when
+    /// [`TracePatterns::capture_types`] was enabled; empty otherwise.
     #[must_use]
     pub fn types(&self) -> &[FunctionTypes] {
         &self.types
     }
 
-    /// Selected calls the request made, including any the tracer could not
-    /// record.
+    /// Returns the total number of matched calls PHP executed, including any
+    /// calls that could not be stored (see [`dropped`](Self::dropped)).
     #[must_use]
     pub fn calls(&self) -> u64 {
         self.calls
     }
 
-    /// Selected calls that were **not** recorded — the node arena filled, the
-    /// depth cap was exceeded, or the name table filled.
-    ///
-    /// Reported rather than dropped in silence: a truncated tree that looks
-    /// complete is worse than one that says it is truncated.
+    /// Returns how many matched calls were not stored because the node limit,
+    /// nesting depth limit, or name table filled up.
     #[must_use]
     pub fn dropped(&self) -> u64 {
         self.dropped
     }
 
-    /// Whether anything was lost.
+    /// Returns `true` if any matched calls were omitted ([`dropped`](Self::dropped) `> 0`).
     #[must_use]
     pub fn is_truncated(&self) -> bool {
         self.dropped > 0
     }
 
-    /// Calls that ended without a recorded beginning.
-    ///
-    /// Always zero in a correct engine — the tracer accounts for every frame it
-    /// enters, including ones it could not record. A non-zero value means a
-    /// frame was closed by something that did not own it, which the tree's
-    /// shape would not reveal.
+    /// Returns the count of function exits observed without a matching entry.
+    /// Always `0` during normal execution.
     #[must_use]
     pub fn unbalanced(&self) -> u64 {
         self.unbalanced
     }
 
-    /// Indices of the nodes with no recorded ancestor.
+    /// Returns the indices in [`nodes`](Self::nodes) of all top-level calls
+    /// (`parent.is_none()`).
     #[must_use]
     pub fn roots(&self) -> Vec<usize> {
         self.nodes
@@ -345,19 +341,13 @@ impl FunctionTrace {
         }
     }
 
-    /// Groups the names of the first `count` nodes, so a projection can send a
-    /// table plus indices instead of repeating every name.
+    /// Deduplicates function names for the first `count` nodes into a compact
+    /// `(names, indices)` table.
     ///
-    /// Bounded rather than whole-tree because a consumer that only sends a
-    /// prefix should not ship names nothing in that prefix references. Returns
-    /// one entry per distinct *function* in first-appearance order, and one
-    /// index per included node into that table.
-    ///
-    /// Distinct functions, not distinct text: the engine interns on
-    /// `zend_function*`, so two closures — or one method inherited into two
-    /// classes — can occupy two entries carrying identical bytes. Keying on
-    /// the text instead would cost a string hash per node, which is the cost
-    /// the pointer key exists to avoid.
+    /// Useful when serializing or streaming a trace prefix so each function
+    /// name is sent once and each node references it by index. Entries appear
+    /// in first-seen order and are deduplicated by distinct PHP function
+    /// (so two closures with identical text can have distinct entries).
     #[must_use]
     pub fn interned(&self, count: usize) -> (Vec<Arc<str>>, Vec<u32>) {
         let count = count.min(self.nodes.len());
@@ -410,19 +400,23 @@ impl Drop for TraceSessionRelease {
 }
 
 impl<'frame> Call<'frame> {
-    /// Starts an interpreter-generic trace session on the active Fiber.
+    /// Starts a manual trace session attached to the active Zend Fiber,
+    /// reserving up to [`MAX_TRACE_NODES`] nodes.
     ///
-    /// The returned token is opaque. Finish it on the same engine thread with
-    /// [`Self::finish_trace_session`], or abandon it with
-    /// [`Self::discard_trace_session`] from an error path. A child Fiber created
-    /// while this session is active inherits it; a sibling root Fiber starts
-    /// unbound and needs its own token.
+    /// Intended for hosts that disable
+    /// [`SapiConfig::automatic_trace_sessions`](crate::SapiConfig::automatic_trace_sessions)
+    /// and manage per-request boundaries inside a long-lived PHP script (such
+    /// as a Fiber event loop). Finish the returned opaque token on the same
+    /// thread with [`finish_trace_session`](Self::finish_trace_session), or
+    /// abandon it on an error path with
+    /// [`discard_trace_session`](Self::discard_trace_session). Child Fibers
+    /// inherit the active session token; sibling root Fibers start unbound.
     ///
     /// # Errors
     ///
-    /// [`TraceError::NotRegistered`] when the process booted without tracing;
-    /// [`TraceError::SessionUnavailable`] when the Fiber already owns a session
-    /// or the bounded session arena could not be acquired.
+    /// Returns [`TraceError::NotRegistered`] if tracing was not enabled at
+    /// startup, or [`TraceError::SessionUnavailable`] if the active Fiber
+    /// already owns a session or the session buffer could not be allocated.
     pub fn begin_trace_session(&self) -> Result<u64, TraceError> {
         self.begin_trace_session_limited(
             NonZeroU32::new(MAX_TRACE_NODES)
@@ -430,17 +424,16 @@ impl<'frame> Call<'frame> {
         )
     }
 
-    /// Starts an interpreter-generic trace session with a host-selected node bound.
+    /// Starts a manual trace session capped at `max_nodes` recorded calls.
     ///
-    /// The native node, name, and arena allocations all derive from `max_nodes`, so
-    /// a host that can only present a small record does not capture a much larger
-    /// hidden tree first.
+    /// All internal session buffers scale to `max_nodes` rather than reserving
+    /// the full [`MAX_TRACE_NODES`].
     ///
     /// # Errors
     ///
-    /// [`TraceError::NodeLimitExceedsMaximum`] when the requested bound is larger
-    /// than the engine can represent; otherwise the same errors as
-    /// [`Self::begin_trace_session`].
+    /// Returns [`TraceError::NodeLimitExceedsMaximum`] if `max_nodes` exceeds
+    /// [`MAX_TRACE_NODES`], plus the same errors as
+    /// [`begin_trace_session`](Self::begin_trace_session).
     pub fn begin_trace_session_limited(
         &self,
         max_nodes: NonZeroU32,
@@ -463,16 +456,14 @@ impl<'frame> Call<'frame> {
         Ok(session)
     }
 
-    /// Copies and releases a trace session that has reached its host boundary.
-    ///
-    /// Finishing detaches every Fiber that inherited the token before the C-owned
-    /// storage is released, so a late Fiber cannot append to a freed or a
-    /// different request's trace.
+    /// Finishes `session`, detaches any Fibers that inherited it, copies the
+    /// recorded [`FunctionTrace`], and releases the session buffer.
     ///
     /// # Errors
     ///
-    /// [`TraceError::UnknownSession`] when the token was already finished,
-    /// released, or never belonged to this process.
+    /// Returns [`TraceError::NotRegistered`] if tracing was not enabled at
+    /// startup, or [`TraceError::UnknownSession`] if `session` was already
+    /// finished, discarded, or never existed.
     pub fn finish_trace_session(
         &self,
         session: u64,
@@ -486,10 +477,16 @@ impl<'frame> Call<'frame> {
             .ok_or(TraceError::UnknownSession(session))
     }
 
-    /// Closes and discards a trace session without producing a report.
+    /// Closes and discards `session` without building a [`FunctionTrace`].
     ///
-    /// Use this only on a host error path. Ordinary request completion should use
-    /// [`Self::finish_trace_session`] so the captured tree remains observable.
+    /// Use on error paths when you do not need the captured calls; normal
+    /// completion should call [`finish_trace_session`](Self::finish_trace_session).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TraceError::NotRegistered`] if tracing was not enabled at
+    /// startup, or [`TraceError::UnknownSession`] if `session` is invalid or
+    /// already closed.
     pub fn discard_trace_session(
         &self,
         session: u64,
@@ -509,10 +506,13 @@ impl<'frame> Call<'frame> {
         Ok(())
     }
 
-    /// Reports the trace context attached to the active Zend Fiber.
+    /// Returns the [`TraceContext`] (session token and logical Fiber ID) bound
+    /// to the currently running Zend Fiber, or `None` if no session is active.
     ///
-    /// Hosts running requests on Fibers use this only to bind their own task
-    /// identifier to a trace session. It never starts the engine or creates observer state.
+    /// # Errors
+    ///
+    /// Returns [`TraceError::NotRegistered`] if tracing was not enabled at
+    /// startup.
     pub fn current_trace_context(
         &self,
     ) -> Result<Option<TraceContext>, TraceError> {
@@ -544,23 +544,34 @@ fn validate_trace_node_limit(max_nodes: NonZeroU32) -> Result<(), TraceError> {
     Ok(())
 }
 
-/// Which functions to observe.
+/// Pattern filter selecting which PHP functions and methods to trace.
 ///
-/// A pattern is `Scope::method`, either half optional, either half allowed one
-/// trailing `*`. Written without `::` it addresses whatever names the function —
-/// the class for a method, the function itself otherwise — so `App\*` catches
-/// every method of every `App` class *and* a plain `app_helper()`.
+/// Each pattern is either a function name (`curl_*`), a class/namespace prefix
+/// (`App\*`), or `Class::method` (`PDO::*`), where either side may end with a
+/// single `*` wildcard. A pattern without `::` matches the class name for
+/// methods and the function name for plain functions; `::func` matches only a
+/// standalone function, never a method.
 ///
-/// **Exclude wins, and an empty include list selects nothing.** Selecting
-/// everything by default would make the first run against a real application
-/// produce a tree with one node per call, which is not usable.
+/// - **Excludes win over includes**, and an empty include list traces nothing.
+/// - **Matching is case-sensitive** (write names as they appear in PHP source).
+/// - **Built-in PHP functions are supported** (`PDO::query`, `curl_exec`,
+///   `json_*`), not just userland PHP code.
 ///
-/// **Matching is case-sensitive.** PHP class names are not, but every pattern
-/// comes from source its author is reading, and folding case would cost a
-/// per-character branch inside the engine's per-function budget.
+/// # Examples
 ///
-/// Internal functions are selectable too — `PDO::query` and `curl_exec` are
-/// what make this a tracer rather than a profiler.
+/// ```
+/// use ripht_php_sapi::TracePatterns;
+///
+/// let patterns = TracePatterns::new()
+///     .include("App\\*")
+///     .include("PDO::*")
+///     .include("curl_*")
+///     .exclude("App\\Internal\\*")
+///     .capture_types(true);
+///
+/// assert!(patterns.validate().is_ok());
+/// assert!(patterns.captures_types());
+/// ```
 #[derive(Clone, Debug, Default)]
 pub struct TracePatterns {
     include: Vec<String>,
@@ -569,13 +580,13 @@ pub struct TracePatterns {
 }
 
 impl TracePatterns {
-    /// An empty set, which selects nothing.
+    /// Creates an empty pattern set that records nothing.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Observes functions matching `pattern`.
+    /// Adds a pattern for functions or methods to record.
     #[must_use]
     pub fn include(mut self, pattern: impl Into<String>) -> Self {
         self.include
@@ -583,8 +594,8 @@ impl TracePatterns {
         self
     }
 
-    /// Never observes functions matching `pattern`, whatever the include list
-    /// says.
+    /// Adds a pattern for functions or methods to skip even if they match an
+    /// include pattern.
     #[must_use]
     pub fn exclude(mut self, pattern: impl Into<String>) -> Self {
         self.exclude
@@ -592,37 +603,45 @@ impl TracePatterns {
         self
     }
 
-    /// Records the kinds of value each selected function is called with and
-    /// returns, in [`FunctionTrace::types`]. Off by default; on, a call costs
-    /// about one more nanosecond, two when it passes an object.
+    /// Enables or disables recording the argument and return value types seen
+    /// by each matched function (available on [`FunctionTrace::types`]).
+    ///
+    /// Off by default. When enabled, Ripht aggregates value kinds and up to
+    /// four object class names per position across the request (first eight
+    /// argument positions kept; later arguments fold into the eighth). Adds
+    /// roughly 1 ns per call (about 2 ns when passing an object).
     #[must_use]
     pub fn capture_types(mut self, capture: bool) -> Self {
         self.capture_types = capture;
         self
     }
 
-    /// Whether this selection records argument and return types.
+    /// Returns `true` if argument and return type capture is enabled.
     #[must_use]
     pub fn captures_types(&self) -> bool {
         self.capture_types
     }
 
-    /// The include patterns, in the order they were added.
+    /// Returns the include patterns in the order they were added.
     #[must_use]
     pub fn includes(&self) -> &[String] {
         &self.include
     }
 
-    /// The exclude patterns, in the order they were added.
+    /// Returns the exclude patterns in the order they were added.
     #[must_use]
     pub fn excludes(&self) -> &[String] {
         &self.exclude
     }
 
-    /// Validates this selection without requiring a running PHP engine.
+    /// Checks every pattern against the engine's syntax and count limits
+    /// without needing a running PHP engine.
     ///
-    /// This applies the same grammar and per-list bounds as the engine matcher,
-    /// so a host can refuse invalid configuration before starting a worker.
+    /// # Errors
+    ///
+    /// Returns [`TraceError::InvalidPattern`] for an empty, over-long, or
+    /// NUL-containing pattern, or [`TraceError::TooManyPatterns`] if either
+    /// list exceeds [`MAX_TRACE_PATTERNS`].
     pub fn validate(&self) -> Result<(), TraceError> {
         validate_pattern_list(&self.include)?;
         validate_pattern_list(&self.exclude)
@@ -671,77 +690,79 @@ fn validate_pattern_segment(
     Ok(())
 }
 
-/// Why a tracing call was refused.
+/// Error returned when configuring patterns or managing a trace session fails.
 #[derive(Clone, Debug, Error)]
 #[non_exhaustive]
 pub enum TraceError {
-    /// The engine started without the tracing capability.
+    /// The engine booted without tracing registered.
     ///
-    /// Registration happens in a module MINIT, so this cannot be repaired in a
-    /// running process — see [`SapiConfig::function_tracing`].
-    ///
-    /// [`SapiConfig::function_tracing`]: crate::SapiConfig::function_tracing
+    /// Enable [`SapiConfig::function_tracing`](crate::SapiConfig::function_tracing)
+    /// before starting PHP; this cannot be turned on in an already-started
+    /// process.
     #[error(
         "function tracing was not registered at engine startup; \
          set SapiConfig::function_tracing before the first start or execution"
     )]
     NotRegistered,
 
-    /// A pattern was malformed, over-long, or contained an interior NUL.
+    /// A pattern was empty, exceeded the per-segment byte limit, or contained
+    /// a NUL byte.
     #[error("pattern rejected: {0:?}")]
     InvalidPattern(String),
 
-    /// More patterns than the engine's table holds.
+    /// More than [`MAX_TRACE_PATTERNS`] patterns were supplied in the include
+    /// or exclude list.
     #[error("too many patterns; the engine accepts at most {max} per list")]
     TooManyPatterns {
-        /// Capacity of one pattern list.
+        /// Maximum entries allowed per list.
         max: usize,
     },
 
-    /// A host requested a node bound larger than the compiled observer limit.
+    /// Requested per-session node limit exceeds [`MAX_TRACE_NODES`].
     #[error(
         "trace node limit {requested} exceeds the engine maximum {maximum}"
     )]
     NodeLimitExceedsMaximum {
-        /// Requested per-session bound.
+        /// Requested per-session limit.
         requested: u32,
-        /// Compiled engine ceiling.
+        /// Maximum limit supported by the engine.
         maximum: u32,
     },
 
-    /// The active Fiber already belongs to a session, or the tracer could not
-    /// allocate the bounded session arena.
+    /// The active Fiber already has a trace session, or the session buffer
+    /// could not be allocated.
     #[error("trace session unavailable on the active Fiber")]
     SessionUnavailable,
 
-    /// The host tried to finish a token that is absent or already finished.
+    /// The given session token is not currently active.
     #[error("trace session {0} is not active")]
     UnknownSession(u64),
 
-    /// The engine refused the call — wrong thread, or not yet started.
+    /// Underlying engine error (for example, engine not started or busy on
+    /// another thread).
     #[error(transparent)]
     Engine(#[from] crate::SapiError),
 }
 
-/// A kind of PHP value.
+/// PHP runtime value kind recorded by [`TracePatterns::capture_types`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum ValueKind {
-    /// `null`.
+    /// PHP `null`.
     Null,
-    /// `true` or `false`.
+    /// PHP `bool` (`true` or `false`).
     Bool,
-    /// An integer.
+    /// PHP `int`.
     Int,
-    /// A float.
+    /// PHP `float`.
     Float,
-    /// A string.
+    /// PHP `string`.
     String,
-    /// An array.
+    /// PHP `array`.
     Array,
-    /// An object; [`TypeSet::classes`] names its classes.
+    /// PHP object; [`TypeSet::classes`] lists up to four observed class names.
     Object,
-    /// A resource.
+    /// PHP `resource`.
     Resource,
 }
 
@@ -760,7 +781,8 @@ impl ValueKind {
     ];
 }
 
-/// The kinds of value seen at one argument position or as a return value.
+/// Summary of PHP value kinds (and up to four object classes) observed at one
+/// argument position or return slot across a trace.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TypeSet {
     kinds: Vec<ValueKind>,
@@ -769,26 +791,28 @@ pub struct TypeSet {
 }
 
 impl TypeSet {
-    /// The kinds seen, each once, in [`ValueKind`] order.
+    /// Returns the distinct value kinds observed, in [`ValueKind`] order.
     #[must_use]
     pub fn kinds(&self) -> &[ValueKind] {
         &self.kinds
     }
 
-    /// The classes of the objects seen, in the order first seen.
+    /// Returns the distinct object class names observed (up to four), in
+    /// first-seen order.
     #[must_use]
     pub fn classes(&self) -> &[Arc<str>] {
         &self.classes
     }
 
-    /// Whether more classes were seen than a position keeps.
+    /// Returns `true` if more than four distinct object classes were seen at
+    /// this position.
     #[must_use]
     pub fn overflowed(&self) -> bool {
         self.overflowed
     }
 
-    /// Whether nothing was seen: no call passed this position, or for a
-    /// return, every call threw.
+    /// Returns `true` if no values were recorded here (an argument never
+    /// passed, or a return slot for a function whose every call threw).
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.kinds.is_empty()
@@ -823,17 +847,19 @@ impl TypeSet {
     }
 }
 
-/// What one function was called with and returned across a trace.
+/// Aggregated argument and return value types observed for one PHP function
+/// across a [`FunctionTrace`].
 ///
-/// Aggregated per function, not per call. The first eight argument
-/// positions are kept, and arguments past them count toward the eighth.
+/// Populated when [`TracePatterns::capture_types`] is `true`. Keeps the first
+/// eight argument positions separately and folds any later arguments into the
+/// eighth.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FunctionTypes {
-    /// `Class::method`, or the bare name for a plain function.
+    /// `Class::method`, or the bare function name.
     pub name: Arc<str>,
-    /// One set per argument position, up to the last position any call passed.
+    /// Observed types per argument position, up to the highest position passed.
     pub arguments: Vec<TypeSet>,
-    /// What the function returned. Empty when every call threw.
+    /// Observed return types (empty if every call threw an exception).
     pub returns: TypeSet,
 }
 

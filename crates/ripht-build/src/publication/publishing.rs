@@ -1,14 +1,12 @@
-//! The publisher-backed operations of [`BuildStore`](super::store::BuildStore):
-//! installation and selection.
+//! Installing and activating PHP generations through [`BuildStore`](super::store::BuildStore).
 //!
-//! Both run the generation publisher and its transaction machinery. The store
-//! supplies the validator: the caller's structural check followed by the
-//! canonical tree digest, which becomes the generation id.
+//! Wraps [`BuildPublisher`](super::BuildPublisher) with the store's validator:
+//! first the caller's structural check, then the canonical `tree_sha256` hash
+//! that becomes the generation's [`BuildId`](super::BuildId).
 //!
-//! An installation that activates acquires the publisher strictly, which
-//! revalidates the current generation, because it replaces it. An installation
-//! that does not activate, and every selection, acquire it leniently, so a damaged
-//! `current` does not block the operations that repair it.
+//! Activating installs validate the outgoing `current` generation; non-activating
+//! installs and `select` skip outgoing validation so a damaged `current` link
+//! can be repaired.
 
 use std::fmt;
 use std::path::Path;

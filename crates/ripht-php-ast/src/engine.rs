@@ -1,3 +1,5 @@
+//! Core PHP parsing engine, builder configuration, project query methods, and JSON adapter.
+
 use std::path::Path;
 use std::sync::Arc;
 
@@ -25,11 +27,39 @@ use super::request::{
 };
 use super::{SourceError, SourceFactPolicy};
 
-/// A caller-owned PHP parser, project cache, and bounded worker pool.
+/// Parses PHP source code and indexes PHP projects without PHP installed.
 ///
-/// Construct a new engine in each process after `fork`. Direct parsing remains available on an
-/// inherited value, but project indexing returns [`SourceError::ForeignProcess`] before touching
-/// the inherited pool or cache.
+/// `SourceEngine` is the main entry point for reading PHP code from Rust. It parses in-memory
+/// snippets and standalone files on every platform, and on macOS and Linux it indexes whole PHP
+/// directories in parallel while caching immutable `ProjectIndex` snapshots.
+///
+/// Cloning a `SourceEngine` is cheap: clones share the same project cache and bounded Rayon
+/// worker pool.
+///
+/// # Example
+///
+/// ```rust
+/// use ripht_php_ast::SourceEngine;
+///
+/// let engine = SourceEngine::builder().build()?;
+/// let parsed = engine.parse(
+///     b"<?php\nfunction sum(int $a, int $b): int { return $a + $b; }\n",
+///     Some("math.php"),
+/// );
+///
+/// assert!(!parsed.has_errors);
+/// assert_eq!(parsed.declarations.len(), 1);
+/// assert_eq!(parsed.declarations[0].name, "sum");
+/// # Ok::<(), ripht_php_ast::SourceError>(())
+/// ```
+///
+/// # Forked worker processes
+///
+/// A `SourceEngine` owns a background Rayon thread pool and records the OS process ID that
+/// created it. After a Unix `fork`, construct a new `SourceEngine` in the child process instead
+/// of reusing an inherited one: direct [`parse`](Self::parse) and [`parse_file`](Self::parse_file)
+/// calls still work on an inherited engine, but project indexing immediately returns
+/// [`SourceError::ForeignProcess`] without touching the parent's pool or cache.
 #[derive(Clone, Debug)]
 pub struct SourceEngine {
     process_id: u32,
@@ -40,22 +70,55 @@ pub struct SourceEngine {
 }
 
 impl SourceEngine {
-    /// Starts configuring an engine with common project exclusions and no framework conventions.
+    /// Starts building a [`SourceEngine`] with default settings.
+    ///
+    /// Defaults skip common non-source directories (`vendor/`, `.git/`, `node_modules/`, caches,
+    /// and hidden paths), enable no custom [`SourceFactPolicy`] conventions, retain up to 8
+    /// cached project snapshots, and size the worker pool to available CPU parallelism.
     pub fn builder() -> SourceEngineBuilder {
         SourceEngineBuilder::default()
     }
 
-    /// Returns the process that constructed this engine.
+    /// Returns the OS process ID that created this engine.
     pub fn process_id(&self) -> u32 {
         self.process_id
     }
 
-    /// Reports whether project indexing may use this engine in the calling process.
+    /// Returns `true` if this engine was created by the current OS process.
+    ///
+    /// When `false` (for example, in a child process after `fork`), project indexing calls return
+    /// [`SourceError::ForeignProcess`].
     pub fn is_current_process(&self) -> bool {
         self.process_id == std::process::id()
     }
 
-    /// Parses PHP source bytes and maps every span back to the supplied bytes.
+    /// Parses PHP source bytes without PHP installed and returns declarations, types,
+    /// references, tokens, syntax nodes, source facts, and any parse errors.
+    ///
+    /// If `source` does not start with a PHP opening tag (`<?php`, `<?=`, or `<? `), the engine
+    /// prepends `<?php\n` internally before parsing, sets
+    /// [`SourceFileRecord::wrapped`](crate::SourceFileRecord::wrapped) to `true`, and maps every
+    /// byte offset and line/column span back to the original bytes in `source`.
+    ///
+    /// When `name` is `None` or blank, the engine uses the configured
+    /// [`default_source_name`](SourceEngineBuilder::default_source_name)
+    /// (`"ripht://source.php"` by default).
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use ripht_php_ast::SourceEngine;
+    ///
+    /// let engine = SourceEngine::builder().build()?;
+    ///
+    /// // Snippets without `<?php` are accepted and spans map back to your input.
+    /// let parsed = engine.parse(b"$total = computeTotal($items);", Some("snippet.php"));
+    ///
+    /// assert!(!parsed.has_errors);
+    /// assert!(parsed.file.wrapped);
+    /// assert!(parsed.references.iter().any(|r| r.kind == "function" && r.name == "computeTotal"));
+    /// # Ok::<(), ripht_php_ast::SourceError>(())
+    /// ```
     pub fn parse(&self, source: &[u8], name: Option<&str>) -> ParsePayload {
         let name = name
             .filter(|name| !name.trim().is_empty())
@@ -64,15 +127,35 @@ impl SourceEngine {
         super::parse_source_bytes(source, Some(name), self.fact_policy.as_ref())
     }
 
-    /// Parses one PHP file without starting a PHP runtime.
+    /// Reads and parses a single PHP file from disk without starting PHP or scanning surrounding
+    /// directories.
+    ///
+    /// Unlike [`parse`](Self::parse), file contents are parsed as-is without adding an opening
+    /// `<?php` tag.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SourceError::NonUtf8Path`] if `path` is not valid UTF-8, or
+    /// [`SourceError::SourceRead`] if the file cannot be read.
     pub fn parse_file(&self, path: &Path) -> Result<ParsePayload, SourceError> {
         super::parse_file_path(path, self.fact_policy.as_ref())
     }
 
-    /// Builds or reuses an immutable project index.
+    /// Indexes all PHP files under `root`, or returns a cached [`ProjectIndex`] when unchanged.
     ///
-    /// `descriptor_fingerprint` must be the current Composer or application-descriptor
-    /// fingerprint. Changing it invalidates a cached index even when PHP source is unchanged.
+    /// Set `include_vendor` to `false` to skip the `vendor/` directory (useful when inspecting a
+    /// project before running `composer install`, or to focus only on application code). Files
+    /// are filtered by the engine's [`ProjectSourcePolicy`].
+    ///
+    /// Pass `descriptor_fingerprint` when you want changes to external project metadata (such as
+    /// `composer.json` or an application descriptor) to invalidate the cached snapshot even when
+    /// PHP files themselves did not change.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SourceError::ForeignProcess`] if called after `fork` on an inherited engine,
+    /// [`SourceError::InvalidRoot`] if `root` cannot be resolved to a directory, or
+    /// [`SourceError::Io`] / [`SourceError::NonUtf8Path`] if directory traversal fails.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn index(
         &self,
@@ -85,7 +168,15 @@ impl SourceEngine {
             .index(root, include_vendor, descriptor_fingerprint, false)
     }
 
-    /// Rebuilds the project snapshot from its current files.
+    /// Re-reads and reparses all PHP files under `root`, bypassing any cached snapshot.
+    ///
+    /// If the scanned files and `descriptor_fingerprint` produce the same content hash as the
+    /// previous snapshot, the rebuilt [`ProjectIndex`] keeps the same
+    /// [`generation`](ProjectIndex::generation); otherwise the generation increments.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same [`SourceError`] variants as [`index`](Self::index).
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn refresh_index(
         &self,
@@ -103,7 +194,14 @@ impl SourceEngine {
         check_engine_process(self.process_id, std::process::id())
     }
 
-    /// Builds a JSON-compatible project summary.
+    /// Indexes `root` (reusing the cache when unchanged) and returns a serializable summary of
+    /// counts, indexed files, and parse errors.
+    ///
+    /// Equivalent to calling [`index`](Self::index) followed by [`ProjectIndex::summary`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the same [`SourceError`] variants as [`index`](Self::index).
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn index_project(
         &self,
@@ -116,7 +214,14 @@ impl SourceEngine {
             .summary())
     }
 
-    /// Finds declarations in an immutable project snapshot.
+    /// Indexes `root` (reusing the cache when unchanged) and returns declarations matching `query`.
+    ///
+    /// Equivalent to calling [`index`](Self::index) followed by
+    /// [`ProjectIndex::query_declarations`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the same [`SourceError`] variants as [`index`](Self::index).
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn query_declarations(
         &self,
@@ -130,7 +235,13 @@ impl SourceEngine {
             .query_declarations(query))
     }
 
-    /// Finds types in an immutable project snapshot.
+    /// Indexes `root` (reusing the cache when unchanged) and returns PHP types matching `query`.
+    ///
+    /// Equivalent to calling [`index`](Self::index) followed by [`ProjectIndex::query_types`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the same [`SourceError`] variants as [`index`](Self::index).
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn query_types(
         &self,
@@ -144,7 +255,13 @@ impl SourceEngine {
             .query_types(query))
     }
 
-    /// Finds lexer tokens in an immutable project snapshot.
+    /// Indexes `root` (reusing the cache when unchanged) and returns lexer tokens matching `query`.
+    ///
+    /// Equivalent to calling [`index`](Self::index) followed by [`ProjectIndex::query_tokens`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the same [`SourceError`] variants as [`index`](Self::index).
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn query_tokens(
         &self,
@@ -158,7 +275,13 @@ impl SourceEngine {
             .query_tokens(query))
     }
 
-    /// Finds syntax nodes in an immutable project snapshot.
+    /// Indexes `root` (reusing the cache when unchanged) and returns syntax nodes matching `query`.
+    ///
+    /// Equivalent to calling [`index`](Self::index) followed by [`ProjectIndex::query_nodes`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the same [`SourceError`] variants as [`index`](Self::index).
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn query_nodes(
         &self,
@@ -172,7 +295,15 @@ impl SourceEngine {
             .query_nodes(query))
     }
 
-    /// Finds symbol references in an immutable project snapshot.
+    /// Indexes `root` (reusing the cache when unchanged) and returns syntactic references
+    /// matching `query`.
+    ///
+    /// Equivalent to calling [`index`](Self::index) followed by
+    /// [`ProjectIndex::query_references`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the same [`SourceError`] variants as [`index`](Self::index).
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn query_references(
         &self,
@@ -186,7 +317,15 @@ impl SourceEngine {
             .query_references(query))
     }
 
-    /// Finds structural source facts in an immutable project snapshot.
+    /// Indexes `root` (reusing the cache when unchanged) and returns structural facts matching
+    /// `query`.
+    ///
+    /// Equivalent to calling [`index`](Self::index) followed by
+    /// [`ProjectIndex::query_source_facts`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the same [`SourceError`] variants as [`index`](Self::index).
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn query_source_facts(
         &self,
@@ -344,7 +483,8 @@ fn check_engine_process(created: u32, current: u32) -> Result<(), SourceError> {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 impl ProjectIndex {
-    /// Builds the compatibility summary for this exact immutable generation.
+    /// Builds a serializable [`ProjectIndexPayload`] summarizing file counts, record counts,
+    /// file hashes, and parse errors for this snapshot.
     pub fn summary(&self) -> ProjectIndexPayload {
         ProjectIndexPayload {
             meta: self.metadata(),
@@ -363,7 +503,7 @@ impl ProjectIndex {
         }
     }
 
-    /// Borrows declarations matching `query` from this exact generation.
+    /// Iterates over borrowed declarations matching `query` without cloning records.
     pub fn declarations_matching<'a>(
         &'a self,
         query: &'a DeclarationQuery,
@@ -373,7 +513,8 @@ impl ProjectIndex {
             .filter(|declaration| query.matches(declaration))
     }
 
-    /// Builds a declaration result from this exact generation.
+    /// Returns a serializable [`DeclarationQueryPayload`] containing all declarations matching
+    /// `query`.
     pub fn query_declarations(&self, query: &DeclarationQuery) -> DeclarationQueryPayload {
         DeclarationQueryPayload {
             meta: self.metadata(),
@@ -384,7 +525,10 @@ impl ProjectIndex {
         }
     }
 
-    /// Borrows types matching `query` from this exact generation.
+    /// Returns borrowed PHP type records matching `query` without cloning them.
+    ///
+    /// Relationship filters such as [`TypeQuery::implements`] walk `implements` and `extends`
+    /// chains across every type in this snapshot.
     pub fn types_matching(&self, query: &TypeQuery) -> Vec<&super::records::TypeRecord> {
         let types_by_fqn = self.types_by_fqn();
 
@@ -394,7 +538,12 @@ impl ProjectIndex {
             .collect()
     }
 
-    /// Builds a type result from this exact generation.
+    /// Returns a serializable [`TypeQueryPayload`] containing all PHP types matching `query`.
+    ///
+    /// When no types match and a relationship filter (`extends`, `implements`, `trait_name`, or
+    /// `attribute`) names a type that is not in this index (for example, an interface inside
+    /// `vendor/` when `include_vendor` is `false`), `warnings` includes a
+    /// [`TypeQueryWarningRecord`] explaining which target was missing.
     pub fn query_types(&self, query: &TypeQuery) -> TypeQueryPayload {
         let types_by_fqn = self.types_by_fqn();
         let types = self
@@ -419,7 +568,7 @@ impl ProjectIndex {
         }
     }
 
-    /// Borrows lexer tokens matching `query` from this exact generation.
+    /// Iterates over borrowed lexer tokens matching `query` without cloning records.
     pub fn tokens_matching<'a>(
         &'a self,
         query: &'a TokenQuery,
@@ -427,7 +576,7 @@ impl ProjectIndex {
         self.tokens().iter().filter(|token| query.matches(token))
     }
 
-    /// Builds a token result from this exact generation.
+    /// Returns a serializable [`TokenQueryPayload`] containing all lexer tokens matching `query`.
     pub fn query_tokens(&self, query: &TokenQuery) -> TokenQueryPayload {
         TokenQueryPayload {
             meta: self.metadata(),
@@ -438,7 +587,7 @@ impl ProjectIndex {
         }
     }
 
-    /// Borrows syntax nodes matching `query` from this exact generation.
+    /// Iterates over borrowed syntax nodes matching `query` without cloning records.
     pub fn nodes_matching<'a>(
         &'a self,
         query: &'a NodeQuery,
@@ -446,7 +595,7 @@ impl ProjectIndex {
         self.nodes().iter().filter(|node| query.matches(node))
     }
 
-    /// Builds a syntax-node result from this exact generation.
+    /// Returns a serializable [`NodeQueryPayload`] containing all syntax nodes matching `query`.
     pub fn query_nodes(&self, query: &NodeQuery) -> NodeQueryPayload {
         NodeQueryPayload {
             meta: self.metadata(),
@@ -457,7 +606,8 @@ impl ProjectIndex {
         }
     }
 
-    /// Borrows symbol references matching `query` from this exact generation.
+    /// Iterates over borrowed syntactic symbol references matching `query` without cloning
+    /// records.
     pub fn references_matching<'a>(
         &'a self,
         query: &'a ReferenceQuery,
@@ -467,7 +617,8 @@ impl ProjectIndex {
             .filter(|reference| query.matches(reference))
     }
 
-    /// Builds a symbol-reference result from this exact generation.
+    /// Returns a serializable [`ReferenceQueryPayload`] containing all syntactic symbol
+    /// references matching `query`.
     pub fn query_references(&self, query: &ReferenceQuery) -> ReferenceQueryPayload {
         ReferenceQueryPayload {
             meta: self.metadata(),
@@ -478,7 +629,7 @@ impl ProjectIndex {
         }
     }
 
-    /// Borrows structural facts matching `query` from this exact generation.
+    /// Iterates over borrowed structural source facts matching `query` without cloning records.
     pub fn source_facts_matching<'a>(
         &'a self,
         query: &'a SourceFactQuery,
@@ -488,7 +639,8 @@ impl ProjectIndex {
             .filter(|fact| query.matches(fact))
     }
 
-    /// Builds a structural-fact result from this exact generation.
+    /// Returns a serializable [`SourceFactQueryPayload`] containing all structural source facts
+    /// matching `query`.
     pub fn query_source_facts(&self, query: &SourceFactQuery) -> SourceFactQueryPayload {
         SourceFactQueryPayload {
             meta: self.metadata(),
@@ -511,24 +663,32 @@ impl ProjectIndex {
     }
 }
 
-/// JSON compatibility access to an explicitly owned source engine.
+/// Dispatches JSON-encoded [`SourceRequest`] queries against a borrowed [`SourceEngine`].
+///
+/// Use this adapter when driving `ripht-php-ast` over a JSON boundary (such as a CLI subcommand,
+/// language server, or IPC pipe) while still reusing the engine's cached project indexes.
 #[derive(Clone, Copy, Debug)]
 pub struct JsonSourceAdapter<'a> {
     engine: &'a SourceEngine,
 }
 
 impl<'a> JsonSourceAdapter<'a> {
-    /// Borrows the engine used for typed parsing and indexing.
+    /// Creates an adapter backed by `engine`.
     pub fn new(engine: &'a SourceEngine) -> Self {
         Self { engine }
     }
 
-    /// Executes the compatibility protocol with a generic error prefix.
+    /// Parses `request_json` as a [`SourceRequest`], runs it against the engine, and returns the
+    /// serialized JSON response.
+    ///
+    /// Malformed requests and runtime failures are returned as JSON [`ErrorPayload`] envelopes
+    /// with `"ok": false` rather than panicking.
     pub fn dispatch(self, request_json: &str) -> String {
         self.dispatch_named("source query", request_json)
     }
 
-    /// Executes the compatibility protocol with a caller-owned request label.
+    /// Same as [`dispatch`](Self::dispatch), but prefixes JSON parse error messages with `label`
+    /// (producing `"invalid <label> request: ..."`).
     pub fn dispatch_named(self, label: &str, request_json: &str) -> String {
         let request = match serde_json::from_str::<SourceRequest>(request_json) {
             Ok(request) => request,
@@ -542,7 +702,10 @@ impl<'a> JsonSourceAdapter<'a> {
     }
 }
 
-/// Construction options for an explicitly owned source engine.
+/// Configures and builds a [`SourceEngine`].
+///
+/// Start with [`SourceEngine::builder()`] (or [`SourceEngineBuilder::default()`]), adjust any
+/// options, and call [`build`](Self::build).
 #[derive(Clone, Debug)]
 pub struct SourceEngineBuilder {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -556,47 +719,62 @@ pub struct SourceEngineBuilder {
 }
 
 impl SourceEngineBuilder {
-    /// Sets the number of immutable project snapshots retained by the engine.
+    /// Sets the maximum number of full [`ProjectIndex`] snapshots kept in memory at once.
     ///
-    /// Lightweight generation identities use a separate bounded store so evicting a full
-    /// snapshot does not immediately reset an unchanged project's generation.
+    /// Defaults to `8`. Lightweight generation records are tracked in a separate bounded table so
+    /// evicting a full snapshot does not immediately reset an unchanged project's
+    /// [`generation`](ProjectIndex::generation).
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn cache_limit(mut self, limit: NonZeroUsize) -> Self {
         self.cache_limit = limit.get();
         self
     }
 
-    /// Sets the bounded Rayon worker count used by this engine.
+    /// Sets the number of Rayon worker threads used to parse PHP files in parallel during project
+    /// indexing.
     ///
-    /// If Rayon cannot construct the pool, the engine remains available and indexes serially.
+    /// Defaults to `std::thread::available_parallelism()`. If the OS refuses to spawn the thread
+    /// pool, the engine still builds and parses project files serially.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn worker_count(mut self, count: NonZeroUsize) -> Self {
         self.worker_count = count;
         self
     }
 
-    /// Sets the fallback name used when source bytes have no caller-supplied name.
+    /// Sets the logical file name used by [`SourceEngine::parse`] when the caller passes `None`
+    /// or a blank name.
+    ///
+    /// Defaults to `"ripht://source.php"`.
     pub fn default_source_name(mut self, name: impl Into<String>) -> Self {
         self.default_source_name = name.into();
         self
     }
 
-    /// Replaces the project traversal policy.
+    /// Sets the [`ProjectSourcePolicy`] controlling which extensions and directories are
+    /// traversed during project indexing.
+    ///
+    /// Defaults to [`ProjectSourcePolicy::common()`].
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn project_policy(mut self, policy: ProjectSourcePolicy) -> Self {
         self.project_policy = policy;
         self
     }
 
-    /// Replaces the framework-specific structural-fact policy.
+    /// Sets the [`SourceFactPolicy`] used to classify custom PHP attributes, executable methods,
+    /// and dispatchable interfaces into [`SourceFactRecord`](crate::SourceFactRecord) entries.
+    ///
+    /// Defaults to [`SourceFactPolicy::default()`] (no custom conventions; plain PHP attributes
+    /// are still recorded).
     pub fn fact_policy(mut self, policy: SourceFactPolicy) -> Self {
         self.fact_policy = policy;
         self
     }
 
-    /// Creates a source engine with an owned cache and a bounded worker pool when available.
+    /// Builds the configured [`SourceEngine`].
     ///
-    /// Call this after `fork` rather than using an engine inherited from the parent process.
+    /// On macOS and Linux this allocates the engine's project cache and bounded Rayon worker
+    /// pool. In a process created with `fork`, call this inside the child process rather than
+    /// reusing a parent engine.
     pub fn build(self) -> Result<SourceEngine, SourceError> {
         let fact_policy = Arc::new(self.fact_policy);
         #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -635,7 +813,10 @@ impl Default for SourceEngineBuilder {
     }
 }
 
-/// Runs one compatibility JSON query with a newly constructed engine.
+/// Runs a single JSON-encoded [`SourceRequest`] using a fresh default [`SourceEngine`].
+///
+/// For repeated queries against the same project, build one [`SourceEngine`] and reuse
+/// [`JsonSourceAdapter`] so cached project indexes are shared across requests.
 pub fn dispatch_query_json(request_json: &str) -> String {
     match SourceEngine::builder().build() {
         Ok(engine) => JsonSourceAdapter::new(&engine).dispatch(request_json),
@@ -643,7 +824,7 @@ pub fn dispatch_query_json(request_json: &str) -> String {
     }
 }
 
-/// Encodes a compatibility JSON error envelope.
+/// Encodes `message` as a JSON [`ErrorPayload`] with `"ok": false`.
 pub fn error_json(message: impl Into<String>) -> String {
     serde_json::to_string(&ErrorPayload {
         meta: SourceMetadata::source("error".to_string()),

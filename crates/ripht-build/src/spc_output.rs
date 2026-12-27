@@ -1,4 +1,9 @@
-//! Static PHP CLI output ingestion.
+//! Reading and hashing outputs from a finished `static-php-cli` workspace.
+//!
+//! [`read_static_php_cli_output`] inspects `buildroot/build-manifest.json` and
+//! `downloads/.cache.json`, verifies that the target, libc, PHP version, SAPIs,
+//! and static extensions match the [`RuntimeRecipe`], and hashes every
+//! downloaded archive or source directory to build a [`StaticPhpCliOutput`].
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
@@ -36,7 +41,9 @@ use crate::{
 
 const BUILD_MANIFEST_SCHEMA: u64 = 1;
 
-/// Reads resolved artifact identities from one completed Static PHP CLI workspace.
+/// Reads `buildroot/build-manifest.json` and `downloads/.cache.json` from a
+/// completed `static-php-cli` workspace, hashing every downloaded artifact and
+/// returning a validated [`StaticPhpCliOutput`].
 pub fn read_static_php_cli_output(
     recipe: &RuntimeRecipe,
     workspace: &Path,
@@ -1221,7 +1228,7 @@ fn io_error(
     }
 }
 
-/// Failure while reading immutable identities from Static PHP CLI output.
+/// Errors returned when reading or hashing a finished `static-php-cli` workspace.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum StaticPhpCliOutputReadError {

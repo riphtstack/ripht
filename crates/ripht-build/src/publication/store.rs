@@ -1,18 +1,24 @@
-//! `BuildStore`: content-addressed runtime generations with a read path,
-//! selection, installation, leases, and garbage collection.
+//! Local store of immutable PHP build generations ([`BuildStore`]).
 //!
-//! # Layout
+//! Each installed PHP build lives in its own frozen, read-only directory under
+//! `<root>/generations/<sha256>/`, named by the SHA-256 of its files. Human-
+//! readable names (`"8.5.14"`, `"custom-gd"`) live in `names.toml`, and the
+//! default build lives in `selection.toml`.
+//!
+//! # Store layout
 //!
 //! ```text
 //! <root>/
-//!   current                      symbolic link to generations/<id>
-//!   generations/<id>/            frozen, read-only runtime tree
-//!   generations/.retired-<id>-<n>/   generation being collected
+//!   current                          symlink to generations/<id> (Unix)
+//!   names.toml                       registered PHP build names -> generation ids
+//!   selection.toml                   default build name and generation id
+//!   generations/<id>/                frozen, read-only PHP runtime tree
+//!   generations/.retired-<id>-<n>/   generation being deleted by gc
 //!   staging/  transactions/  .publication.lock
 //! ```
 //!
-//! Windows keeps the same layout without `current`: the default is the
-//! registered name `selection.toml` records.
+//! Windows uses the same layout without the `current` symlink; the default
+//! build is tracked solely through `selection.toml`.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -58,7 +64,25 @@ pub(crate) const IDENTITY_LIMITS: TreeLimits = TreeLimits {
 /// The shortest selector, in hex characters.
 const SELECTOR_MINIMUM_LENGTH: usize = 12;
 
-/// A content id, or a unique prefix of one, naming a generation.
+/// A full 64-character [`BuildId`] or a unique prefix (at least 12 lowercase
+/// hex characters) used to pick a generation in [`BuildStore::show`] or
+/// [`BuildStore::select`].
+///
+/// # Example
+///
+/// ```rust
+/// use ripht_build::{BuildId, BuildName, BuildSelector};
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let id = BuildId::parse("a1b2c3d4e5f6".to_owned() + &"0".repeat(52))?;
+/// let selector = BuildSelector::parse("a1b2c3d4e5f6")?;
+/// assert!(selector.matches(&id));
+///
+/// let name = BuildName::parse("8.5.14")?;
+/// assert_eq!(name.as_str(), "8.5.14");
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BuildSelector(String);
 
@@ -724,100 +748,95 @@ impl<E> BuildStoreError<E> {
     }
 }
 
-/// A content-addressed store of runtime generations.
+/// A local, content-addressed store of static PHP runtime generations.
 ///
-/// `V` is the structural validator. It receives a runtime tree and returns
-/// `Ok(())` when the tree has the shape its consumer needs. It must not be
-/// relied on for identity: the store hashes every tree itself.
+/// `BuildStore` manages the PHP builds installed by `ripht setup`, `ripht use`,
+/// `ripht add`, and `ripht builds`. Each generation is frozen read-only under
+/// `<root>/generations/<sha256>/`, can be given a friendly [`BuildName`] (such
+/// as `"8.5.14"`), can be leased by running workers so [`Self::gc`] never
+/// deletes an in-use build, and can be swapped atomically during PHP security
+/// updates.
+///
+/// `V` is a caller-supplied structural validator `Fn(&Path) -> Result<(), E>`
+/// that checks whether a generation tree has the files the consumer expects.
+/// `BuildStore` always computes the content-addressed [`BuildId`] itself by
+/// hashing the tree.
+///
+/// # Example: opening a store and listing builds
+///
+/// ```rust
+/// use ripht_build::{BuildName, BuildStore, CurrentBuild, RuntimeVerification};
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let temp = tempfile::tempdir()?;
+/// let store = BuildStore::open(
+///     temp.path().join("runtimes"),
+///     |_tree| -> std::io::Result<()> { Ok(()) },
+/// )?;
+///
+/// let listing = store.list(RuntimeVerification::Structural)?;
+/// assert_eq!(listing.current, CurrentBuild::Absent);
+/// assert!(listing.builds.is_empty());
+///
+/// let version_name = BuildName::parse("8.5.14")?;
+/// assert_eq!(version_name.as_str(), "8.5.14");
+/// # Ok(())
+/// # }
+/// ```
+///
+/// # Security updates and build replacement
+///
+/// Branch names like `"8.5"` are shorthand that resolve to the newest installed
+/// patch on that branch when selecting or leasing. After a PHP security release,
+/// install the patched build and select it by its full version number (for
+/// example `"8.5.14"`). Calling [`Self::replace_name`] updates an existing
+/// build name to point at a newer generation and moves the default in
+/// `selection.toml` along with it if that name was the default.
 ///
 /// # Layout
 ///
 /// ```text
 /// <root>/
-///   current                          symbolic link to generations/<id>
-///   names.toml                      registered PHP build names and generation ids
-///   selection.toml                  default build name and generation id
+///   current                          symbolic link to generations/<id> (Unix)
+///   names.toml                       registered PHP build names and generation ids
+///   selection.toml                   default build name and generation id
 ///   generations/<id>/                frozen, read-only runtime tree
-///   generations/.retired-<id>-<n>/   generation being collected
+///   generations/.retired-<id>-<n>/   generation being deleted by gc
 ///   staging/  transactions/  .publication.lock
 /// ```
 ///
 /// # Identity
 ///
-/// The store computes each generation's id itself: the canonical tree digest
-/// (`tree_sha256`) of the complete tree, lowercase hex. The caller's validator
-/// checks structure only and returns nothing. A generation published through
-/// [`BuildPublisher`] with an identity-returning validator may carry
-/// a different id, because the publisher takes whatever identity the validator
-/// returns. [`BuildStore::list`] and [`BuildStore::show`] with
-/// [`RuntimeVerification::Full`] report the disagreement as
-/// [`BuildVerification::IdentityMismatch`], and
-/// [`BuildStore::select`] refuses such a generation.
+/// The store computes each generation's [`BuildId`] from the canonical tree
+/// digest (`tree_sha256`) of the complete tree in lowercase hex. A generation
+/// published directly through [`BuildPublisher`] with a different id is
+/// flagged as [`BuildVerification::IdentityMismatch`] under
+/// [`RuntimeVerification::Full`] and rejected by [`Self::select`].
 ///
-/// # Windows
+/// # Windows differences
 ///
-/// Windows has no mode bits, so its rules differ. A frozen generation is one
-/// whose every file carries `FILE_ATTRIBUTE_READONLY`; directories carry no
-/// frozen state. The digest counts a regular file as executable when its name
-/// ends in `.exe` in any ASCII case. A Windows id is therefore never compared
-/// with a Unix id. There is no `current` link, so [`BuildStore::select`] and an
-/// activating [`BuildStore::install`] return
-/// [`RuntimePublicationStoreError::UnsupportedPlatform`]; the default is set
-/// through [`BuildStore::select_named`], and [`BuildStore::acquire_lease`]
-/// leases that default. A lease is a handle on the generation directory that
-/// does not share delete; [`BuildStore::gc`] and [`BuildStore::remove_name`]
-/// open the directory for deletion, which Windows refuses while a lease, or
-/// another program that holds the folder open the same way, keeps it in use.
+/// Windows has no Unix permission bits or `current` symlink:
+/// - A generation is considered frozen when every file carries
+///   `FILE_ATTRIBUTE_READONLY`, and `.exe` files count as executable in the
+///   tree digest (so Windows and Unix [`BuildId`] values are never compared).
+/// - [`Self::select`] and an activating [`Self::install`] return
+///   [`RuntimePublicationStoreError::UnsupportedPlatform`]; use
+///   [`Self::select_named`] and [`Self::acquire_lease`] instead.
+/// - Leases open the generation directory without `FILE_SHARE_DELETE`, so
+///   Windows refuses to rename or delete an in-use build.
 ///
-/// # Reading
+/// # Locking, reads, and leases
 ///
-/// [`BuildStore::list`] and [`BuildStore::show`] never take the publisher
-/// lock, never run recovery, never delete an orphan stage, and never create a
-/// directory. They work while a publisher holds the lock. A `generations/`
-/// entry that is not frozen is reported as
-/// [`BuildState::Publishing`], and `.retired-*` entries are hidden.
-/// [`RuntimeVerification::Structural`] walks each tree without hashing it.
-/// [`RuntimeVerification::Full`] additionally runs the validator and re-hashes.
-///
-/// # Publisher lock
-///
-/// [`BuildStore::install`] takes an already-built directory and holds the
-/// publisher lock only while it copies that directory into a stage and publishes
-/// it. Constructing the directory, which can take minutes, happens outside the
-/// store and outside the lock, so [`BuildStore::select`] and
-/// [`BuildStore::gc`] are busy only for the copy.
-///
-/// [`BuildStore::install`] and [`BuildStore::select`] retry a contended
-/// lock with bounded backoff, so two callers racing to publish or activate the
-/// same generation converge on one that does the work and one that reuses the
-/// result, instead of the loser failing at once. [`BuildStore::gc`] takes one
-/// non-blocking attempt and fails fast instead: collection must not block
-/// behind an install or a select that can run for minutes while it copies a
-/// runtime tree. [`BuildStore::list`] and [`BuildStore::show`] never take
-/// the lock at all.
-///
-/// # Leases and collection
-///
-/// [`BuildStore::acquire_lease`] takes a shared `flock` on the current
-/// generation's directory inode, and [`BuildStore::gc`] tries an exclusive
-/// `flock` on each candidate's inode. Measured on macOS: a shared lock on a
-/// directory descriptor blocks an exclusive try-lock from a second open of the
-/// same directory, two shared locks coexist, the lock survives an in-place
-/// rename of the directory, an in-place rename of a read-only directory inside a
-/// writable parent succeeds, and a cross-parent rename of a read-only directory
-/// fails with `EACCES`. Linux is unmeasured. Retirement is therefore a rename
-/// inside `generations/`.
-///
-/// The lock lives on the open file description of a descriptor that std opens
-/// with `O_CLOEXEC`, so a child process never inherits it. A worker that outlives
-/// its leasing host, for example after `SIGKILL` of the host, runs without a
-/// lease, and a later collection can retire the generation it was started from.
-/// Leases and collection are refused on network filesystems, where `flock` on a
-/// directory is not reliable.
-///
-/// A lease needs only read access: `generations/` need not be writable for
-/// [`BuildStore::acquire_lease`], [`BuildStore::list`], or
-/// [`BuildStore::show`]. Collection, selection, and installation need it.
+/// - [`Self::list`] and [`Self::show`] never take the publisher lock or modify
+///   the store; they work even while another process is installing a build.
+/// - [`Self::install`] and [`Self::select`] retry a busy lock with bounded
+///   backoff so concurrent callers installing or selecting the same build
+///   converge cleanly. [`Self::gc`] fails fast when the lock is busy so
+///   cleanup never stalls behind a slow copy.
+/// - [`Self::acquire_lease`] holds a shared `flock` (on Unix) or non-delete
+///   handle (on Windows) on the generation directory so [`Self::gc`] skips
+///   builds that active workers are using. Leases and garbage collection
+///   require a local filesystem.
 ///
 /// [`BuildPublisher`]: super::BuildPublisher
 pub struct BuildStore<V> {

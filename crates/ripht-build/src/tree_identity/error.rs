@@ -1,4 +1,4 @@
-//! Typed refusals for tree scanning, archiving, and extraction.
+//! Error types returned when scanning, hashing, packing, or extracting a directory tree.
 
 use std::fmt;
 use std::io;
@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use thiserror::Error;
 
-/// Why a path or path component is refused.
+/// Reason a file or archive path was rejected during tree scanning or extraction.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum PathRefusal {
@@ -46,7 +46,8 @@ impl fmt::Display for PathRefusal {
     }
 }
 
-/// Kind of entry that is neither a regular file nor a directory.
+/// File or archive entry type that is neither a regular single-link file nor a
+/// directory.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum UnsupportedKind {
@@ -89,23 +90,24 @@ impl fmt::Display for UnsupportedKind {
     }
 }
 
-/// Which bound in `TreeLimits` an input exceeded.
+/// Which configured size or count limit was exceeded while scanning or
+/// extracting a tree.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum TreeLimit {
-    /// `max_entries`.
+    /// Maximum total entry count (`max_entries`).
     Entries,
-    /// `max_depth`.
+    /// Maximum directory nesting depth (`max_depth`).
     Depth,
-    /// `max_file_bytes`.
+    /// Maximum single-file size in bytes (`max_file_bytes`).
     FileBytes,
-    /// `max_total_bytes`.
+    /// Maximum combined file bytes (`max_total_bytes`).
     TotalBytes,
-    /// The bytes the archive itself may occupy: `max_total_bytes`, a fixed
-    /// allowance of framing per entry, and the leading member.
+    /// Maximum total archive stream bytes (`max_total_bytes` plus per-entry
+    /// tar framing and leading member allowance).
     ///
-    /// `tar` reads long-name and extended-header records into memory whole, so
-    /// the archive stream is capped before it reaches `tar`.
+    /// Caps the input stream before the tar parser can buffer oversized
+    /// long-name or PAX headers in memory.
     ArchiveBytes,
 }
 
@@ -121,13 +123,14 @@ impl fmt::Display for TreeLimit {
     }
 }
 
-/// Why a valid tree cannot be written as a ustar archive.
+/// Reason a valid directory entry cannot fit in a deterministic POSIX `ustar`
+/// archive header.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum UnarchivableReason {
-    /// The path cannot be split into a 155-byte prefix and a 100-byte name.
+    /// The path cannot be split into a ustar prefix (<= 155 bytes) and name (<= 100 bytes).
     PathTooLong,
-    /// The file is larger than the 11-digit octal size field can hold.
+    /// The file size exceeds the 11-digit octal limit (~8 GiB) of a ustar header.
     FileTooLarge,
 }
 
@@ -140,7 +143,8 @@ impl fmt::Display for UnarchivableReason {
     }
 }
 
-/// Failure while scanning, archiving, or extracting a tree.
+/// Errors returned while scanning, hashing, archiving, or extracting a
+/// directory tree.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum TreeIdentityError {

@@ -1,25 +1,23 @@
-//! The floor's platform seam: every socket, standard-stream, and descriptor call
-//! the reactor and the offload pool make, over one owned handle type.
+//! OS-specific socket, standard-stream, and thread-signal wrappers used by the
+//! runtime floor's reactor, duplex endpoints, and offload pool.
 //!
 //! ```text
 //! Owned             OwnedFd on Unix, OwnedSocket on Windows
-//! pair              a connected stream pair, neither end inheritable
-//! connect_tcp       a non-blocking outbound connect, possibly still in flight
-//! connect_outcome   how that connect ended, read after a writable wake
-//! recv · send       one read or one write; `std` marks a standard-stream handle
-//! shutdown_write    half-closes a socket's write side
-//! peer_closed       whether the other end hung up, without blocking
-//! adopt_std         stdin, stdout, or stderr as a non-blocking handle
-//! std_reset         puts the standard streams back as the process inherited them
-//! std_barrier       Windows: waits until a relay delivered what it accepted
-//! spawn_masked      starts a thread that blocks every signal but the synchronous faults
+//! pair              connected non-inheritable stream pair (AF_UNIX / loopback TCP)
+//! connect_tcp       non-blocking outbound TCP connect
+//! connect_outcome   pending SO_ERROR result after writable readiness
+//! recv / send       single non-blocking or blocking read/write (std marks stdio handles)
+//! shutdown_write    half-close socket write direction
+//! peer_closed       non-blocking check for remote hang-up
+//! adopt_std         wrap stdin/stdout/stderr as a pollable non-blocking handle
+//! std_reset         restore inherited standard-stream flags or drain Windows relays
+//! std_barrier       (Windows) wait for output relay to flush accepted bytes
+//! spawn_masked      spawn a thread blocking asynchronous signals (Unix)
 //! ```
 //!
-//! A reason string a call returns is the refusal value PHP reads. A Unix pair is an
-//! AF_UNIX socketpair; a Windows pair is a verified loopback TCP connection. A Unix
-//! standard-stream handle is a non-blocking duplicate of the descriptor; a Windows
-//! one is a pair end whose other end a relay thread bridges to the stream
-//! (`windows_std`).
+//! Error strings returned here surface directly as PHP refusal reasons. On
+//! Windows, standard streams are bridged through loopback relay threads in
+//! `windows_std`.
 
 #[cfg(unix)]
 pub(super) mod unix;

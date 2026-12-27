@@ -1,20 +1,32 @@
 # ripht-php-protocol
 
-The versioned wire contract shared by Ripht hosts and PHP workers.
+[![Crates.io](https://img.shields.io/crates/v/ripht-php-protocol)](https://crates.io/crates/ripht-php-protocol)
+[![docs.rs](https://docs.rs/ripht-php-protocol/badge.svg)](https://docs.rs/ripht-php-protocol)
+![Status: Internal](https://img.shields.io/badge/status-internal-lightgrey)
 
-It owns only versioned data and byte framing. It does not execute PHP, spawn workers, serve HTTP, or choose host policy.
+**Versioned binary wire format shared between Ripht's HTTP host and its PHP workers.**
 
-This crate is internal to Ripht. Its API carries no stability promise, and it is published only because the crates that depend on it are.
+> **Internal crate — no stability promise.** Application code should depend on [`ripht`](https://github.com/riphtstack/ripht). This crate is published only because `ripht-host` and `ripht-php-worker` depend on it.
 
-## Install
+---
 
-```toml
-[dependencies]
-ripht-php-protocol = "=0.4.0-beta.9"
+## What crosses the wire
+
+| Message family | Carries |
+| --- | --- |
+| **HTTP request frames** | Method, URI, headers, body, connection metadata, and script target |
+| **Streamed response chunks** | Status, headers, incremental body frames, and end-of-response signals |
+| **Worker-to-host calls** | Named RPC payloads, timeouts, and structured error codes for shared host state |
+| **Control & trace reports** | Shutdown/drain commands, completion facts, and captured function traces |
+
+This crate owns **only** versioned data types and byte framing—it does not execute PHP, spawn workers, serve HTTP, or depend on an async runtime.
+
+---
+
+## Install & license
+
+```sh
+cargo add ripht-php-protocol
 ```
 
-API documentation: <https://docs.rs/ripht-php-protocol>.
-
-## Requirements
-
-Rust 1.96 or newer. MIT licensed (see `LICENSE`).
+Rust 1.96+. MIT licensed (see [`LICENSE`](https://github.com/riphtstack/ripht/blob/main/LICENSE)).

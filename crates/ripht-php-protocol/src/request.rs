@@ -1,7 +1,11 @@
-//! Versioned PHP worker request payload.
+//! Versioned HTTP request payload sent from `ripht-host` to a PHP worker.
 //!
-//! [`PhpRequestFrame`] projects a resolved host request into the stable,
-//! independently versioned payload delivered to PHP workers.
+//! [`PhpRequestFrame`] bundles the HTTP request (method, version, URI,
+//! headers, body), the resolved PHP script paths (`SCRIPT_FILENAME`,
+//! `SCRIPT_NAME`, `PATH_INFO`, `DOCUMENT_ROOT`), optional connection metadata,
+//! and optional `php -S`-style development-server router settings into one
+//! independently versioned payload (currently version
+//! [`PHP_REQUEST_FRAME_VERSION`]).
 
 use std::fmt;
 use std::net::SocketAddr;
@@ -9,10 +13,10 @@ use std::net::SocketAddr;
 use http::{HeaderMap, Method, Uri, Version};
 use serde::{Deserialize, Serialize};
 
-/// Current schema version for PHP request payloads.
+/// Current schema version for [`PhpRequestFrame`] payloads (`3`).
 pub const PHP_REQUEST_FRAME_VERSION: u32 = 3;
 
-/// Network facts observed by the HTTP listener.
+/// Client and listener socket metadata observed on an incoming HTTP connection.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[non_exhaustive]
 pub struct ConnectionMetadata {
@@ -22,7 +26,8 @@ pub struct ConnectionMetadata {
 }
 
 impl ConnectionMetadata {
-    /// Creates connection metadata from listener-observed addresses.
+    /// Creates connection metadata from the remote peer address, local
+    /// listener address, and whether TLS was terminated on this connection.
     pub fn new(remote_addr: SocketAddr, local_addr: SocketAddr, tls: bool) -> Self {
         Self {
             remote_addr,
@@ -31,85 +36,96 @@ impl ConnectionMetadata {
         }
     }
 
-    /// Returns the connected peer address.
+    /// Returns the client's remote socket address (`REMOTE_ADDR` /
+    /// `REMOTE_PORT`).
     pub fn remote_addr(self) -> SocketAddr {
         self.remote_addr
     }
 
-    /// Returns the local listener address for this connection.
+    /// Returns the server's local socket address (`SERVER_ADDR` /
+    /// `SERVER_PORT`).
     pub fn local_addr(self) -> SocketAddr {
         self.local_addr
     }
 
-    /// Returns whether the listener terminated TLS.
+    /// Returns `true` if the listener terminated TLS for this connection.
     pub fn tls(self) -> bool {
         self.tls
     }
 }
 
-/// Inputs used to build a versioned PHP worker request payload.
+/// Borrowed HTTP and resolved-script fields passed to
+/// [`PhpRequestFrame::from_http_parts`].
 pub struct PhpRequestParts<'a> {
-    /// HTTP method.
+    /// HTTP request method (for example, `GET` or `POST`).
     pub method: Method,
-    /// HTTP protocol version.
+    /// HTTP protocol version (mapped to CGI `SERVER_PROTOCOL`).
     pub version: Version,
-    /// Origin-form request target.
+    /// Origin-form request target (`REQUEST_URI`, starting with `/`).
     pub request_uri: String,
-    /// Query string without the leading question mark.
+    /// Query string without a leading `?` (`QUERY_STRING`); must match the
+    /// query portion of `request_uri`.
     pub query_string: String,
-    /// Listener-observed request headers.
+    /// Incoming HTTP request headers.
     pub headers: &'a HeaderMap,
-    /// Request body bytes.
+    /// Raw request body bytes.
     pub body: &'a [u8],
-    /// Resolved PHP script filename.
+    /// Absolute filesystem path of the PHP script to execute
+    /// (`SCRIPT_FILENAME`).
     pub script_filename: String,
-    /// Resolved PHP script name.
+    /// URI path of the PHP script (`SCRIPT_NAME`, starting with `/`).
     pub script_name: String,
-    /// Resolved PHP path info.
+    /// Optional trailing URI path after the script (`PATH_INFO`, either empty
+    /// or starting with `/`).
     pub path_info: String,
-    /// Resolved document root.
+    /// Absolute filesystem path of the site's document root (`DOCUMENT_ROOT`).
     pub document_root: String,
-    /// Resolved authority, when present.
+    /// Request authority (`Host` / HTTP/2 `:authority`), when present.
     pub authority: Option<String>,
-    /// Resolved target scheme, when present.
+    /// Request URI scheme (`"http"` or `"https"`), when present.
     pub target_scheme: Option<String>,
-    /// Listener connection facts, when available.
+    /// Listener connection addresses and TLS flag, when available.
     pub connection: Option<ConnectionMetadata>,
-    /// Set when the request is served as php's development server serves it.
+    /// Development-server routing options (`php -S` compatibility), when
+    /// enabled.
     pub development_server: Option<PhpDevelopmentServer>,
 }
 
-/// A request served as php's development server (`php -S`) serves it:
-/// `PHP_SELF` carries the path info, and a router may run first.
+/// Settings for serving a request with PHP's built-in development server
+/// (`php -S`) semantics: `PHP_SELF` includes `PATH_INFO`, and an optional
+/// router script can run first.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 pub struct PhpDevelopmentServer {
-    /// The router, when the server was started with one.
+    /// Router script configuration when a router was supplied.
     pub router: Option<PhpRequestRouter>,
-    /// `SERVER_NAME`, the server's own host, when it names one.
+    /// Hostname reported as `SERVER_NAME`, when configured.
     #[serde(default)]
     pub server_name: Option<String>,
-    /// The script may be reached through a link that leads out of the
-    /// document root, as php's server allows; the worker then requires only
-    /// that the script's path lie under the root as written.
+    /// Allows a PHP script inside the document root to be a symlink pointing
+    /// outside the root, matching `php -S` behavior.
     #[serde(default)]
     pub links_leave_root: bool,
 }
 
-/// php's development-server router (`php -S ADDR ROUTER`) for one request.
+/// Router script settings (`php -S ADDR ROUTER`) for a single request.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct PhpRequestRouter {
-    /// Absolute path of the router script, which may lie outside the
-    /// document root.
+    /// Absolute path to the router script (may live outside `DOCUMENT_ROOT`).
     pub script: String,
-    /// Run the resolved PHP script when the router declines; otherwise the
-    /// host answers a declined request itself.
+    /// If `true`, execute the resolved PHP script when the router returns
+    /// `false`; if `false`, send [`WorkerResponseFrame::RouterDeclined`](crate::WorkerResponseFrame::RouterDeclined)
+    /// so the host serves the static file or fallback itself.
     pub then_script: bool,
-    /// The resolver found the request's target. php reports the router as
-    /// `SCRIPT_FILENAME` when it did not.
+    /// Whether the request URI resolved to an existing file on disk. When
+    /// `false`, PHP reports the router path as `SCRIPT_FILENAME`.
     pub target_found: bool,
 }
 
-/// Versioned worker payload containing HTTP and resolver facts for PHP mapping.
+/// Validated, versioned HTTP request payload delivered to a PHP worker.
+///
+/// Built on the host with [`PhpRequestFrame::from_http_parts`] and validated
+/// again on the worker with [`PhpRequestFrame::validate`] before mapping into
+/// PHP `$_SERVER` variables and request input.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct PhpRequestFrame {
     version: u32,
@@ -131,12 +147,18 @@ pub struct PhpRequestFrame {
 }
 
 impl PhpRequestFrame {
-    /// Builds the stable worker payload from validated HTTP and resolver facts.
+    /// Builds and validates a [`PhpRequestFrame`] from HTTP and script-routing
+    /// fields.
+    ///
+    /// Headers are sorted alphabetically by header name while preserving
+    /// insertion order for repeated header names (such as multiple `Cookie`
+    /// headers).
     ///
     /// # Errors
     ///
-    /// - [`PhpRequestFrameError::UnsupportedHttpVersion`] — the HTTP version
-    ///   has no CGI protocol name.
+    /// Returns [`PhpRequestFrameError::UnsupportedHttpVersion`] if
+    /// `parts.version` has no CGI `HTTP/x.y` name, or any validation error from
+    /// [`PhpRequestFrame::validate`].
     pub fn from_http_parts(parts: PhpRequestParts<'_>) -> Result<Self, PhpRequestFrameError> {
         let frame = Self {
             version: PHP_REQUEST_FRAME_VERSION,
@@ -159,24 +181,26 @@ impl PhpRequestFrame {
         Ok(frame)
     }
 
-    /// Validates the independently versioned payload schema.
+    /// Checks that this payload matches [`PHP_REQUEST_FRAME_VERSION`] and that
+    /// its HTTP and path fields are mutually consistent.
     ///
     /// # Errors
     ///
-    /// - [`PhpRequestFrameError::Version`] — the payload schema is not
+    /// - [`PhpRequestFrameError::Version`] — `version` is not
     ///   [`PHP_REQUEST_FRAME_VERSION`].
-    /// - [`PhpRequestFrameError::InvalidMethod`] — the method is not a valid
-    ///   HTTP token.
-    /// - [`PhpRequestFrameError::InvalidRequestUri`] — the target is not
-    ///   origin-form, or its query differs from `query_string`.
-    /// - [`PhpRequestFrameError::InvalidProtocol`] — the protocol token is
-    ///   not a known `HTTP/x.y` name.
-    /// - [`PhpRequestFrameError::InvalidTargetScheme`] — a target scheme is
-    ///   present and is neither `http` nor `https`.
-    /// - [`PhpRequestFrameError::InvalidScriptName`] — the script name is
-    ///   not an absolute URI path.
-    /// - [`PhpRequestFrameError::InvalidPathInfo`] — non-empty path info is
-    ///   not an absolute URI path.
+    /// - [`PhpRequestFrameError::InvalidMethod`] — `method` is not a valid HTTP
+    ///   method token.
+    /// - [`PhpRequestFrameError::InvalidRequestUri`] — `request_uri` is not an
+    ///   origin-form URI starting with `/`, or its query string disagrees with
+    ///   `query_string`.
+    /// - [`PhpRequestFrameError::InvalidProtocol`] — `protocol` is not one of
+    ///   `HTTP/0.9`, `HTTP/1.0`, `HTTP/1.1`, `HTTP/2.0`, or `HTTP/3.0`.
+    /// - [`PhpRequestFrameError::InvalidTargetScheme`] — `target_scheme` is
+    ///   `Some` with a value other than `"http"` or `"https"`.
+    /// - [`PhpRequestFrameError::InvalidScriptName`] — `script_name` does not
+    ///   start with `/` or contains `?` or `#`.
+    /// - [`PhpRequestFrameError::InvalidPathInfo`] — non-empty `path_info` does
+    ///   not start with `/` or contains `?` or `#`.
     pub fn validate(&self) -> Result<(), PhpRequestFrameError> {
         if self.version != PHP_REQUEST_FRAME_VERSION {
             return Err(PhpRequestFrameError::Version {
@@ -225,59 +249,61 @@ impl PhpRequestFrame {
     pub fn version(&self) -> u32 {
         self.version
     }
-    /// Returns the HTTP method token.
+    /// Returns the HTTP method string (such as `"GET"` or `"POST"`).
     pub fn method(&self) -> &str {
         &self.method
     }
-    /// Returns the CGI-style HTTP protocol token.
+    /// Returns the CGI `SERVER_PROTOCOL` string (such as `"HTTP/1.1"`).
     pub fn protocol(&self) -> &str {
         &self.protocol
     }
-    /// Returns the resolver-selected path and query.
+    /// Returns the origin-form `REQUEST_URI` (path and optional `?query`).
     pub fn request_uri(&self) -> &str {
         &self.request_uri
     }
-    /// Returns the query component without its leading question mark.
+    /// Returns `QUERY_STRING` without a leading `?`.
     pub fn query_string(&self) -> &str {
         &self.query_string
     }
-    /// Returns normalized names in lexical order with repeated values in insertion order.
+    /// Returns `(name, raw_bytes)` header pairs sorted by lowercase header name,
+    /// preserving insertion order for repeated names.
     pub fn headers(&self) -> &[(String, Vec<u8>)] {
         &self.headers
     }
-    /// Returns the complete request body.
+    /// Returns the raw request body bytes.
     pub fn body(&self) -> &[u8] {
         &self.body
     }
-    /// Returns the resolver-validated script filename.
+    /// Returns the absolute PHP script path (`SCRIPT_FILENAME`).
     pub fn script_filename(&self) -> &str {
         &self.script_filename
     }
-    /// Returns the resolver-selected URI script name.
+    /// Returns the URI script path (`SCRIPT_NAME`).
     pub fn script_name(&self) -> &str {
         &self.script_name
     }
-    /// Returns trailing path information.
+    /// Returns trailing `PATH_INFO` (empty when absent).
     pub fn path_info(&self) -> &str {
         &self.path_info
     }
-    /// Returns the resolver-validated document root.
+    /// Returns the absolute document root (`DOCUMENT_ROOT`).
     pub fn document_root(&self) -> &str {
         &self.document_root
     }
-    /// Returns authority from an absolute-form target or HTTP/2+ control field.
+    /// Returns the request authority from an absolute-form target or HTTP/2+
+    /// `:authority`, when present.
     pub fn authority(&self) -> Option<&str> {
         self.authority.as_deref()
     }
-    /// Returns scheme from an absolute-form target or HTTP/2+ control field.
+    /// Returns the request scheme (`"http"` or `"https"`), when present.
     pub fn target_scheme(&self) -> Option<&str> {
         self.target_scheme.as_deref()
     }
-    /// Returns how php's development server serves the request, when it does.
+    /// Returns the `php -S` development-server settings, when enabled.
     pub fn development_server(&self) -> Option<&PhpDevelopmentServer> {
         self.development_server.as_ref()
     }
-    /// Returns listener-observed connection metadata when available.
+    /// Returns listener connection metadata, when available.
     pub fn connection(&self) -> Option<ConnectionMetadata> {
         self.connection
     }
@@ -313,36 +339,37 @@ fn valid_uri_path(value: &str) -> bool {
     value.starts_with('/') && !value.contains(['?', '#'])
 }
 
-/// Failure to project a resolved request into the PHP worker payload.
+/// Error returned when building or validating a [`PhpRequestFrame`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum PhpRequestFrameError {
-    /// The payload schema is unsupported.
+    /// The payload's `version` does not equal [`PHP_REQUEST_FRAME_VERSION`].
     Version {
-        /// Locally supported schema version.
+        /// Schema version expected by this crate.
         expected: u32,
-        /// Schema version carried by the payload.
+        /// Schema version found in the payload.
         actual: u32,
     },
-    /// The HTTP version has no CGI protocol representation.
+    /// The `http::Version` has no standard `HTTP/x.y` CGI name.
     UnsupportedHttpVersion,
-    /// The HTTP method token is invalid.
+    /// `method` is not a valid HTTP method token.
     InvalidMethod,
-    /// The request target is not a consistent origin-form URI.
+    /// `request_uri` is not an origin-form URI starting with `/`, or its query
+    /// differs from `query_string`.
     InvalidRequestUri,
-    /// The CGI HTTP protocol token is invalid.
+    /// `protocol` is not a recognized `HTTP/x.y` string.
     InvalidProtocol,
-    /// The absolute-form request target uses an unsupported scheme.
+    /// `target_scheme` is neither `"http"` nor `"https"`.
     InvalidTargetScheme,
-    /// The resolver-provided script name is not an absolute URI path.
+    /// `script_name` does not start with `/` or contains `?` or `#`.
     InvalidScriptName,
-    /// The resolver-provided path info is not an absolute URI path.
+    /// Non-empty `path_info` does not start with `/` or contains `?` or `#`.
     InvalidPathInfo,
-    /// A validated script path cannot be represented on the wire.
+    /// The resolved script path is not valid UTF-8 and cannot be serialized.
     NonUtf8ScriptFilename,
-    /// A validated document root cannot be represented on the wire.
+    /// The document root path is not valid UTF-8 and cannot be serialized.
     NonUtf8DocumentRoot,
-    /// A validated document-root boundary could not be projected.
+    /// The resolved script path does not lie within the document root.
     InvalidDocumentRootBoundary,
 }
 

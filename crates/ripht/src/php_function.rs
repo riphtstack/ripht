@@ -17,7 +17,50 @@ use crate::php_class::NativeClass;
 pub(crate) type Callback =
     dyn for<'frame> Fn(&'frame Call<'frame>) -> PhpResult<PhpValue> + Send + Sync;
 
-/// A PHP function backed by an owned Rust closure.
+/// A typed PHP function backed by a Rust closure.
+///
+/// Build a function with [`PhpFunction::new`] (or [`PhpNamespace::function`]
+/// for a shared namespace prefix), optionally mark trailing nullable parameters
+/// optional with [`PhpFunction::default_null`], and register it on an [`App`]
+/// via [`App::function`] or [`App::functions`].
+///
+/// PHP checks arguments against the generated signature under the calling PHP
+/// file's `strict_types` setting before your closure runs. Closures accept up
+/// to 4 parameters:
+///
+/// | Rust parameter type | PHP parameter type |
+/// |---|---|
+/// | `bool`, `i64`, `f64` | `bool`, `int`, `float` |
+/// | `&str`, `String` | `string` (UTF-8, borrowed for the call or owned) |
+/// | `Option<T>` | `?T` (nullable) |
+/// | [`PhpValue`] | `mixed` |
+///
+/// Closures may return `bool`, `i64`, `f64`, `String`, `&'static str`,
+/// [`PhpValue`], `()`, or `Result<T, PhpException>` for any of those return
+/// types. Returning `Err(PhpException)` throws the corresponding PHP exception.
+/// If a closure panics, Ripht catches it before it reaches C and throws a PHP
+/// `Error` (`native function panicked`), leaving the engine ready for the next
+/// request.
+///
+/// ```rust
+/// use ripht::{PhpException, PhpFunction};
+///
+/// let slugify = PhpFunction::new("Acme\\Text\\slugify", ["text", "separator"], |text: &str, separator: Option<&str>| {
+///     if text.trim().is_empty() {
+///         return Err(PhpException::argument_value(1, "must not be empty"));
+///     }
+///     let sep = separator.unwrap_or("-");
+///     Ok(text.split_whitespace().collect::<Vec<_>>().join(sep).to_lowercase())
+/// })?
+/// .default_null(["separator"])?;
+///
+/// assert_eq!(slugify.namespace(), Some("Acme\\Text"));
+/// assert_eq!(
+///     slugify.php_declaration(),
+///     "function slugify(string $text, ?string $separator = null): string {}"
+/// );
+/// # Ok::<(), ripht::PhpFunctionError>(())
+/// ```
 #[derive(Clone)]
 pub struct PhpFunction {
     name: String,
@@ -34,6 +77,7 @@ struct Parameter {
     default_null: bool,
 }
 
+/// PHP type and nullability metadata for one native parameter.
 #[derive(Clone, Copy, Debug)]
 pub struct ArgumentType {
     native: NativeType,
@@ -51,14 +95,16 @@ impl fmt::Debug for PhpFunction {
 }
 
 impl PhpFunction {
-    /// Creates a PHP function with positional argument names and a Rust closure.
+    /// Creates a PHP function named `name` with positional PHP parameter names
+    /// `names` and a Rust closure `function`.
     ///
-    /// `name` may be namespaced, as in `Acme\Text\slugify`; one leading `\` is
-    /// dropped.
+    /// `name` may include a PHP namespace such as `Acme\Text\slugify`; a single
+    /// leading `\` is stripped. `names` must match the closure's parameter
+    /// count (up to 4 parameters), and every parameter name must be a valid,
+    /// distinct PHP identifier (not `"this"`).
     ///
-    /// String arguments may borrow PHP bytes as UTF-8 for the duration of the
-    /// call. The closure returns an owned value, `()`, or a `Result` with
-    /// [`PhpException`] as its error.
+    /// Borrowed `&str` arguments point into PHP's call frame and cannot escape
+    /// the closure:
     ///
     /// ```compile_fail
     /// use std::sync::Mutex;
@@ -68,6 +114,12 @@ impl PhpFunction {
     ///     *SAVED.lock().unwrap() = Some(name);
     /// });
     /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PhpFunctionError`] if `name` is not a valid PHP function name,
+    /// `names.len()` differs from the closure's parameter count, or any
+    /// parameter name is invalid or repeated.
     pub fn new<S, const N: usize>(
         name: impl Into<String>,
         names: [&str; N],
@@ -125,7 +177,18 @@ impl PhpFunction {
         })
     }
 
-    /// Makes the named trailing nullable parameters optional with a null default.
+    /// Makes the named trailing nullable parameters optional in PHP with a
+    /// `= null` default value.
+    ///
+    /// Every parameter in `names` must have a nullable Rust type (`Option<T>`
+    /// or [`PhpValue`]), and no required parameter may appear after an optional
+    /// one.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PhpFunctionError::DefaultNull`] if a name does not match a
+    /// nullable parameter, or [`PhpFunctionError::DefaultOrder`] if a required
+    /// parameter follows an optional one.
     pub fn default_null<const N: usize>(
         mut self,
         names: [&str; N],
@@ -147,19 +210,19 @@ impl PhpFunction {
         Ok(self)
     }
 
-    /// The fully qualified PHP name, without a leading `\`.
+    /// Returns the fully qualified PHP function name without a leading `\`.
     pub fn name(&self) -> &str {
         &self.name
     }
 
-    /// The namespace part of [`name`](Self::name), or `None` for a global
-    /// function.
+    /// Returns the namespace prefix of [`name`](Self::name), or `None` for a
+    /// global PHP function.
     pub fn namespace(&self) -> Option<&str> {
         self.name.rsplit_once('\\').map(|(namespace, _)| namespace)
     }
 
-    /// The PHP stub declaration, such as
-    /// `function slugify(string $text): string {}`, with the short name.
+    /// Renders a PHP stub declaration using the function's short name, such as
+    /// `function slugify(string $text): string {}`.
     pub fn php_declaration(&self) -> String {
         format!("function {} {{}}", self.signature())
     }
@@ -265,15 +328,31 @@ fn php_type(native: NativeType) -> &'static str {
     }
 }
 
-/// A PHP namespace whose functions are built with one validated prefix.
+/// A validated PHP namespace prefix used to build [`PhpFunction`] and
+/// [`PhpClass`](crate::PhpClass) definitions under one namespace.
+///
+/// ```rust
+/// use ripht::PhpNamespace;
+///
+/// let ns = PhpNamespace::new("Acme\\Math\\Native")?;
+/// let add = ns.function("add", ["a", "b"], |a: i64, b: i64| a + b)?;
+/// assert_eq!(add.name(), "Acme\\Math\\Native\\add");
+/// # Ok::<(), ripht::PhpFunctionError>(())
+/// ```
 #[derive(Clone, Debug)]
 pub struct PhpNamespace {
     name: String,
 }
 
 impl PhpNamespace {
-    /// Validates a namespace such as `Acme\Text\Native`; one leading `\` is
-    /// dropped.
+    /// Validates a PHP namespace such as `Acme\Text\Native`.
+    ///
+    /// A single leading `\` is stripped.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PhpFunctionError::Namespace`] if `name` is empty or contains
+    /// invalid PHP namespace segments.
     pub fn new(name: impl Into<String>) -> Result<Self, PhpFunctionError> {
         let mut name = name.into();
         if name.starts_with('\\') {
@@ -291,8 +370,14 @@ impl PhpNamespace {
         format!("{}\\{name}", self.name)
     }
 
-    /// Creates the function `name` in this namespace, as
-    /// [`PhpFunction::new`] does; `name` may not contain `\`.
+    /// Builds a [`PhpFunction`] named `name` inside this namespace.
+    ///
+    /// `name` must be a short PHP function name without backslashes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PhpFunctionError`] if `name` contains `\` or fails any
+    /// [`PhpFunction::new`] validation check.
     pub fn function<S, const N: usize>(
         &self,
         name: &str,
@@ -307,10 +392,19 @@ impl PhpNamespace {
 }
 
 impl App {
-    /// Registers a PHP function for this application's engine.
+    /// Registers a Rust-backed [`PhpFunction`] with this application's PHP engine.
     ///
-    /// PHP retains the first function registration for the process. Clones of
-    /// the application share the original closures.
+    /// Register all functions before PHP first starts in the process (before
+    /// the first `send()`, `output()`, or `run()`). PHP retains the first
+    /// process-wide registration; clones of this `App` share the registered
+    /// closures. When serving with linked workers, `AppServer::run` (or
+    /// `ripht::worker::dispatch_with(&app)` in a Tokio binary) registers the
+    /// same functions in every worker.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PhpFunctionError::Duplicate`] if this `App` already registers
+    /// a function with the same case-insensitive PHP name.
     pub fn function(self, function: PhpFunction) -> Result<Self, PhpFunctionError> {
         let mut app = self;
         if app
@@ -324,8 +418,12 @@ impl App {
         Ok(app)
     }
 
-    /// Registers each function as [`function`](Self::function) does, stopping
-    /// at the first refusal.
+    /// Registers an iterator of [`PhpFunction`] definitions, stopping at the
+    /// first error.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first [`PhpFunctionError`] produced by [`App::function`].
     pub fn functions(
         self,
         functions: impl IntoIterator<Item = PhpFunction>,
@@ -334,77 +432,77 @@ impl App {
     }
 }
 
-/// A typed PHP function could not be built or registered.
+/// Error returned when building or registering a [`PhpFunction`],
+/// [`PhpClass`](crate::PhpClass), or [`PhpNamespace`].
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum PhpFunctionError {
-    /// The PHP function name is invalid.
+    /// The PHP function name is empty or not a valid PHP identifier/qualified name.
     #[error("invalid PHP function name {0:?}")]
     Name(String),
-    /// The PHP namespace is invalid.
+    /// The PHP namespace is empty or contains invalid segments.
     #[error("invalid PHP namespace {0:?}")]
     Namespace(String),
-    /// A parameter name is invalid or repeated.
+    /// A parameter name is not a valid PHP identifier, is `"this"`, or appears twice.
     #[error("invalid or repeated PHP parameter {0:?}")]
     Parameter(String),
-    /// The provided names and the closure have different argument counts.
+    /// The parameter-name array length does not match the closure's argument count.
     #[error("received {names} argument names for a closure with {arguments} parameters")]
     Arity {
-        /// Number of names supplied.
+        /// Number of parameter names supplied.
         names: usize,
-        /// Number of arguments accepted by the closure.
+        /// Number of PHP arguments accepted by the closure.
         arguments: usize,
     },
-    /// The parameter is unknown or cannot receive PHP null.
+    /// A name passed to `default_null` does not match any nullable parameter.
     #[error("PHP parameter {0:?} must exist and accept null to have a null default")]
     DefaultNull(String),
-    /// A required parameter occurs after an optional one.
+    /// A required parameter appears after a parameter given a `null` default.
     #[error("keep the PHP parameters with defaults after the required parameters")]
     DefaultOrder,
-    /// The app already has a function with this case-insensitive PHP name.
+    /// This `App` already has a function with the same case-insensitive PHP name.
     #[error("PHP function `{0}` is registered twice")]
     Duplicate(String),
-    /// An extension of the app registers a native function with this
-    /// case-insensitive PHP name.
+    /// A statically linked extension already registers a PHP function with the
+    /// same case-insensitive name.
     #[error("PHP function `{function}` is also registered by extension `{extension}`")]
     ExtensionDuplicate {
-        /// The app function's PHP name.
+        /// The application function's PHP name.
         function: String,
-        /// The extension that registers the same name.
+        /// The extension that already registers the same name.
         extension: String,
     },
-    /// The PHP class name is invalid.
+    /// The PHP class name is invalid or contains a namespace separator.
     #[error("invalid PHP class name {0:?}")]
     Class(String),
-    /// The PHP method name is invalid or starts with `__`, which PHP reserves
-    /// for magic methods, or `default_null` names a method the class lacks.
+    /// The PHP method name is invalid, starts with `__` (reserved for PHP magic
+    /// methods), or was passed to `default_null` when the class has no such method.
     #[error("invalid PHP method name {0:?}")]
     Method(String),
-    /// The class already has a method, or a constructor, with this
+    /// The class already declares a method or constructor with the same
     /// case-insensitive name.
     #[error("PHP method `{class}::{method}` is declared twice")]
     DuplicateMethod {
-        /// The class's PHP name.
+        /// The fully qualified PHP class name.
         class: String,
         /// The repeated method name.
         method: String,
     },
-    /// The class has instance methods but no constructor to create the Rust
-    /// value they use.
+    /// The class declares instance methods without a constructor to create `T`.
     #[error("PHP class `{0}` has instance methods but no constructor")]
     MissingConstructor(String),
-    /// The app already has a class with this case-insensitive PHP name.
+    /// This `App` already has a class with the same case-insensitive PHP name.
     #[error("PHP class `{0}` is registered twice")]
     DuplicateClass(String),
-    /// The process already configured a different set of application functions
-    /// and classes.
+    /// PHP was already initialized in this process with a different set of
+    /// application functions or classes.
     #[error("PHP already has a different application function registration in this process")]
     DifferentRegistration,
-    /// The selected host cannot run this application's Rust functions and
-    /// classes.
+    /// The chosen serving mode or application plan cannot run Rust-backed
+    /// functions and classes; serve with linked workers instead.
     #[error("serve this app with a linked worker to run its Rust PHP functions and classes")]
     LinkedWorkerRequired,
-    /// Creating the process-wide PHP registration failed.
+    /// The embedded PHP engine rejected the native registration.
     #[error("PHP could not register the application functions: {0}")]
     Engine(#[from] SapiError),
 }
@@ -539,11 +637,16 @@ impl PhpFunction {
     }
 }
 
+/// Implemented automatically for Rust closures taking 0 to 4 typed PHP
+/// arguments and returning a supported PHP return value or `Result<T, PhpException>`.
 // The signature marker makes Rust infer A from Fn(A); the higher-ranked call
 // also proves that each borrowed argument is valid for every PHP call frame.
 pub trait Handler<Signature>: Send + Sync + 'static {
+    /// Returns the PHP parameter types accepted by this handler.
     fn arguments(&self) -> Vec<ArgumentType>;
+    /// Returns the PHP return type produced by this handler.
     fn returns(&self) -> NativeType;
+    /// Reads arguments from `call` and invokes the Rust closure.
     fn invoke<'frame>(&self, call: &'frame Call<'frame>) -> PhpResult<PhpValue>;
 }
 
