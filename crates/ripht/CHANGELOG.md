@@ -28,6 +28,9 @@
   boot (`EngineProcessError::ForkCompileTransforms`).
 
 ### Fixed
+- `App::php_ini` and `[php.ini]` values that start with `/` or another symbol can
+  hold `~`, `(` and `&`, as in `/logs/a~1`. PHP used to stop at that character
+  and drop every directive after it.
 - An app without the `native-functions` feature can send a request before it
   serves. Its workers used to stop with "PHP initialization was already
   attempted".

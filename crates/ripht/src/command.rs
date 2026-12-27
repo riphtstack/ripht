@@ -40,6 +40,7 @@
 mod getopt;
 mod stdout;
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::error::Error;
 use std::ffi::{OsStr, OsString};
@@ -1236,10 +1237,21 @@ impl CommandStartup {
             if key.is_empty() {
                 return Err(CommandConfigError::EmptyIniKey);
             }
-            config = config.ini_entry(key, value);
+            config = config.ini_entry(key, define_value(value));
         }
 
         Ok(config)
+    }
+}
+
+/// `value` as `php -d` writes it into its INI text: in quotes unless it starts
+/// with a letter, a digit or a quote, so that `/logs/a~1` isn't an expression.
+pub(crate) fn define_value(value: &str) -> Cow<'_, str> {
+    match value.bytes().next() {
+        Some(first) if !first.is_ascii_alphanumeric() && !matches!(first, b'"' | b'\'') => {
+            Cow::Owned(format!("\"{value}\""))
+        }
+        _ => Cow::Borrowed(value),
     }
 }
 

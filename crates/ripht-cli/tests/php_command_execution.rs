@@ -955,6 +955,14 @@ fn cli_functions_match_stock_php() {
             "-r",
             r#"var_dump(dl("ripht_missing.so"));"#,
         ],
+        &[
+            "-d",
+            "error_log=/logs/a~1 (x)",
+            "-d",
+            "memory_limit=77M",
+            "-r",
+            r#"var_dump(ini_get("error_log"), ini_get("memory_limit"));"#,
+        ],
         // A title long enough to reach the environment area, which moved to a copy.
         &[
             "-r",
