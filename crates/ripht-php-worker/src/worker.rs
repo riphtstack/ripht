@@ -938,7 +938,8 @@ fn defer_shutdown_to_host() -> io::Result<()> {
 }
 
 /// The host's [`console_closing_event`](ripht_php_protocol::console_closing_event),
-/// once this worker has opened it.
+/// once this worker has opened it. It mirrors the process's one console, whose
+/// handler takes no argument.
 #[cfg(windows)]
 static CONSOLE_CLOSING: std::sync::OnceLock<std::os::windows::io::OwnedHandle> =
     std::sync::OnceLock::new();
