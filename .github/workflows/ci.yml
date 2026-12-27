@@ -236,7 +236,7 @@ jobs:
 
       - name: Test the SAPI
         shell: pwsh
-        run: cargo test --locked -p ripht-php-sapi --no-fail-fast -- --test-threads=1
+        run: .github/scripts/windows-test.ps1 '-p ripht-php-sapi --no-fail-fast'
 
       - name: Lint the build crates
         shell: pwsh
@@ -244,7 +244,7 @@ jobs:
 
       - name: Test the build crates
         shell: pwsh
-        run: cargo test --locked -p ripht-build --features cli --no-fail-fast -- --test-threads=1; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; cargo test --locked -p ripht-runtime-manifest --no-fail-fast -- --test-threads=1
+        run: .github/scripts/windows-test.ps1 '-p ripht-build --features cli --no-fail-fast' '-p ripht-runtime-manifest --no-fail-fast'
 
       - name: Lint the host and worker
         shell: pwsh
@@ -252,7 +252,7 @@ jobs:
 
       - name: Test the host and worker
         shell: pwsh
-        run: cargo test --locked -p ripht-host --tests -- --test-threads=1; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; cargo test --locked -p ripht-host --features runtime-bundle --test '*' -- --test-threads=1; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; cargo test --locked -p ripht-php-worker -p ripht-php-protocol -- --test-threads=1
+        run: .github/scripts/windows-test.ps1 '-p ripht-host --tests' '-p ripht-host --features runtime-bundle --test *' '-p ripht-php-worker -p ripht-php-protocol'
 
       - name: Lint the server
         shell: pwsh
@@ -260,7 +260,7 @@ jobs:
 
       - name: Test the server
         shell: pwsh
-        run: cargo test --locked -p ripht --features serve --no-fail-fast -- --test-threads=1
+        run: .github/scripts/windows-test.ps1 '-p ripht --features serve --no-fail-fast' '-p ripht --features serve,watch --test app_worker_roll'
 
       - name: Lint the CLI
         shell: pwsh
@@ -268,7 +268,7 @@ jobs:
 
       - name: Test the CLI
         shell: pwsh
-        run: cargo test --locked -p ripht-cli --no-fail-fast -- --test-threads=1; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; cargo test --locked -p ripht-cli --features test-support --no-fail-fast -- --test-threads=1
+        run: .github/scripts/windows-test.ps1 '-p ripht-cli --no-fail-fast' '-p ripht-cli --features test-support --no-fail-fast'
 
   macos:
     # macOS prefixes come from the PHP prefix workflow only on a public repository.
