@@ -353,6 +353,28 @@ impl Server {
             .unwrap_or_else(|error| panic!("GET {path} is not JSON ({error}): {text}"))
     }
 
+    /// The request log events written up to and including the first finished request.
+    fn logged_request(&self) -> Vec<Value> {
+        let deadline = Instant::now() + REQUEST_BOUND;
+        let mut events = Vec::new();
+
+        loop {
+            let line = self
+                .stderr
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap_or_else(|_| panic!("ripht serve logged no finished request: {events:?}"));
+            let event = serde_json::from_str::<Value>(&line).unwrap_or(Value::Null);
+            let name = event["event"].as_str().unwrap_or_default().to_owned();
+
+            if name.starts_with("request.") {
+                events.push(event);
+            }
+            if name == "request.completed" {
+                return events;
+            }
+        }
+    }
+
     fn signal_group(&self, signal: libc::c_int) {
         assert_eq!(self.signal(true, signal), 0);
     }
@@ -1033,6 +1055,63 @@ fn serve_request_children_are_not_workers() {
     );
 
     server.stop();
+}
+
+/// A traced request logs its call tree, then the request itself without its
+/// query string, both under one request id.
+#[test]
+fn serve_logs_a_request_after_its_call_tree() {
+    let fixture = Fixture::new();
+    let server = Server::start_with(&fixture, &["--trace", "json_encode"]);
+    server.get_json("/?token=secret");
+
+    let events = server.logged_request();
+    let [traced, completed] = &events[..] else {
+        panic!("expected a call tree and a request: {events:?}");
+    };
+
+    assert_eq!(traced["target"], "ripht::trace");
+    assert_eq!(traced["calls"], 1, "{traced}");
+    assert!(
+        traced["tree"]
+            .as_str()
+            .expect("tree")
+            .contains("json_encode "),
+        "{traced}"
+    );
+    assert_eq!(completed["target"], "ripht::access");
+    assert_eq!(completed["request_id"], traced["request_id"]);
+    assert_eq!(completed["method"], "GET");
+    assert_eq!(completed["path"], "/");
+    assert_eq!(completed["status"], 200);
+    assert!(!completed.to_string().contains("secret"), "{completed}");
+
+    server.stop();
+}
+
+/// A request that finishes after SIGTERM is logged before `ripht serve` exits.
+#[test]
+fn serve_logs_a_request_that_finishes_during_shutdown() {
+    let fixture = Fixture::new();
+    let (started, release) = blocking_front_controller(&fixture);
+    let mut server = Server::start_with(&fixture, &["--workers", "1"]);
+    let held = server.request("/");
+    wait_for_marker(&started);
+
+    assert_eq!(server.signal(false, libc::SIGTERM), 0);
+    server.wait_for_listener_to_close(Instant::now() + Duration::from_secs(4));
+    fs::write(release, "").expect("release PHP");
+
+    assert_eq!(Server::read_response(held).0, 200);
+    assert!(
+        wait_bounded(&mut server.child)
+            .expect("ripht serve exits")
+            .success()
+    );
+
+    let events = server.logged_request();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0]["status"], 200);
 }
 
 /// The application's `[php.ini]` reaches the worker's engine, and a `-d` on the

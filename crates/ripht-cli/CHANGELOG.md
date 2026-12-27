@@ -1,5 +1,14 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- `ripht serve` logs each finished request (`ripht::access`), and with `--trace`
+  or `[serve.trace]` the request's call tree (`ripht::trace`) just before it. It
+  logged neither. `--log-level info,ripht::access=off` turns the request lines
+  off.
+
 ## [0.4.0-beta.11] - 2026-12-27
 
 ### Fixed

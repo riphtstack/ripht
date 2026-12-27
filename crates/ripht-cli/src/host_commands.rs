@@ -2,8 +2,9 @@
 //!
 //! - **`ripht serve`** checks Composer platform requirements, configures the
 //!   router, INI settings, and optional function tracing, starts a PHP worker
-//!   pool, rolls workers on `SIGUSR1` / `SIGHUP`, and drains cleanly on
-//!   `SIGINT` / `SIGTERM` (or escalates to a forced shutdown on a second signal).
+//!   pool, logs each request and traced call tree, rolls workers on
+//!   `SIGUSR1` / `SIGHUP`, and drains cleanly on `SIGINT` / `SIGTERM` (or
+//!   escalates to a forced shutdown on a second signal).
 //! - **`ripht ext list` / `ripht ext check`** lists extensions compiled into
 //!   the selected PHP build or runs `composer check-platform-reqs --lock`.
 //! - **`ripht doctor`** verifies that `ripht run`, `ripht serve`, and Cargo
@@ -46,6 +47,7 @@ use crate::locations::{config_builder, home_problem, served_store_path, settings
 use crate::problem::{Problem, Source, enabled};
 
 mod doctor_builds;
+mod request_log;
 use crate::{
     DoctorArgs, ExtArgs, ExtCommand, JsonAlreadyRendered, LogFormat, ServeArgs, composer,
     emit_json_response, render_problem,
@@ -756,7 +758,7 @@ fn run_serve(
         tokio::pin!(startup);
         let startup_error =
             |error: ServeError| Box::new(serve_problem(&error, bundle.metadata().php_version()));
-        let server = 'startup: {
+        let mut server = 'startup: {
             let signal = tokio::select! {
                 biased;
                 signal = signals.recv() => match signal {
@@ -787,6 +789,11 @@ fn run_serve(
         };
         let local_address = server.local_address();
         let control = server.control();
+        let (stop_log, log_stopped) = tokio::sync::oneshot::channel();
+        let facts = server
+            .take_startup_facts()
+            .expect("nothing else takes the startup facts");
+        let request_log = tokio::spawn(request_log::log_requests(facts, log_stopped));
         tracing::info!(
             target: "ripht::server",
             event = "server.ready",
@@ -833,8 +840,11 @@ fn run_serve(
                 "ripht forcing shutdown after a second signal"
             );
             completion.await
-        }
-        .map_err(|error| Box::new(serve_problem(&error, bundle.metadata().php_version())))?;
+        };
+        let _ = stop_log.send(());
+        let _ = request_log.await;
+        let outcome = outcome
+            .map_err(|error| Box::new(serve_problem(&error, bundle.metadata().php_version())))?;
 
         let abandoned = outcome.abandoned_request_ids.len();
         if abandoned != 0 {

@@ -457,6 +457,11 @@ fn ctrl_break_drains_the_request_in_flight() {
     );
     let status = server.exit_within(DEADLINE);
     assert_eq!(status.code(), Some(0), "{}", server.log());
+    assert!(
+        server.log().contains(r#""event":"request.completed""#),
+        "{}",
+        server.log()
+    );
 }
 
 #[test]
