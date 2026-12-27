@@ -41,6 +41,8 @@ pub struct App {
     pub(crate) functions: Vec<crate::PhpFunction>,
     #[cfg(feature = "native-functions")]
     pub(crate) classes: Vec<crate::php_class::NativeClass>,
+    #[cfg(feature = "transform")]
+    pub(crate) transforms: Vec<crate::transform::AppTransform>,
     #[cfg(feature = "serve")]
     pub(crate) extensions: Option<Extensions>,
     #[cfg(all(feature = "serve", feature = "native-functions"))]
@@ -92,6 +94,8 @@ impl App {
             functions: Vec::new(),
             #[cfg(feature = "native-functions")]
             classes: Vec::new(),
+            #[cfg(feature = "transform")]
+            transforms: Vec::new(),
             #[cfg(feature = "serve")]
             extensions: None,
             #[cfg(all(feature = "serve", feature = "native-functions"))]

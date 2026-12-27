@@ -443,6 +443,17 @@ fn run_minimal_consumer_matrix(workspace: &Path) -> DynResult<()> {
             ],
         ),
         (
+            "transform",
+            &["--no-default-features", "--features", "transform"],
+            &[
+                "ripht-php-ast",
+                "ripht-host",
+                "axum",
+                "ripht-php-worker",
+                "ripht-php-protocol",
+            ],
+        ),
+        (
             "runtime",
             &["--no-default-features", "--features", "runtime"],
             &[
@@ -755,6 +766,7 @@ fn assert_minimal_consumer_full_features(workspace: &Path, manifest: &Path) -> D
         "runtime",
         "process",
         "terminal",
+        "transform",
         "watch",
     ] {
         if !features.iter().any(|feature| feature == required) {

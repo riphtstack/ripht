@@ -44,6 +44,10 @@ pub enum Error {
     #[cfg(all(feature = "app", feature = "native-functions"))]
     #[error("{0}")]
     Native(#[from] crate::PhpFunctionError),
+    /// The application's transforms cannot apply to PHP in this process.
+    #[cfg(feature = "transform")]
+    #[error("{0}")]
+    Transform(#[from] crate::TransformError),
     /// PHP source could not be indexed.
     #[cfg(feature = "ast")]
     #[error("{0}")]
@@ -110,6 +114,8 @@ impl Error {
             _ => match *self {},
             #[cfg(all(feature = "app", feature = "native-functions"))]
             Self::Native(_) => "native.registration_failed",
+            #[cfg(feature = "transform")]
+            Self::Transform(_) => "transform.failed",
             #[cfg(feature = "ast")]
             Self::Source(_) => "source.index_failed",
             #[cfg(feature = "run")]

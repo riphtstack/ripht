@@ -14,9 +14,35 @@ use crate::execution::{
 };
 use crate::run;
 
-/// The process has one PHP engine; this mirrors the INI entries it was
-/// configured with at an app's first request, which every later one needs.
-static ENGINE_INI: Mutex<Option<Vec<PhpIniEntry>>> = Mutex::new(None);
+/// The process has one PHP engine; this mirrors what it was configured with at
+/// an app's first request, which every later one needs.
+static ENGINE_SETUP: Mutex<Option<EngineSetup>> = Mutex::new(None);
+
+struct EngineSetup {
+    ini: Vec<PhpIniEntry>,
+    #[cfg(feature = "transform")]
+    transforms: Vec<String>,
+}
+
+impl EngineSetup {
+    fn ensure_same(&self, engine: &Self) -> crate::Result<()> {
+        if let Some(directive) = php_ini::first_difference(&self.ini, &engine.ini) {
+            return Err(AppRequestError::PhpIniConflict {
+                directive: directive.to_owned(),
+            }
+            .into());
+        }
+        #[cfg(feature = "transform")]
+        if self.transforms != engine.transforms {
+            return Err(crate::TransformError::DifferentTransforms {
+                engine: engine.transforms.clone(),
+                app: self.transforms.clone(),
+            }
+            .into());
+        }
+        Ok(())
+    }
+}
 
 impl App {
     /// Builds a GET request to the application's front controller.
@@ -75,8 +101,8 @@ impl App {
         Ok(())
     }
 
-    /// Runs one request with the application's INI entries, Rust functions and
-    /// classes, and trace selection.
+    /// Runs one request with the application's INI entries, transforms, Rust
+    /// functions and classes, and trace selection.
     fn execute(&self, mut context: ExecutionContext) -> crate::Result<ExecutionResult> {
         #[cfg(feature = "serve")]
         if self.needs_linked_extensions() {
@@ -89,40 +115,36 @@ impl App {
         run(context)
     }
 
-    /// Configures PHP with this application's INI entries, Rust functions and
-    /// classes, and tracer at its first request in the process; at a later one, requires
-    /// the INI entries PHP was configured with.
+    /// Configures PHP with this application's INI entries, transforms, Rust
+    /// functions and classes, and tracer at its first request in the process; at
+    /// a later one, requires the INI entries and transforms PHP was configured
+    /// with.
     fn configure_engine(&self) -> crate::Result<()> {
-        let ini = php_ini::entries(self.config.as_ref(), &self.php_ini);
-        let mut applied = ENGINE_INI.lock().unwrap_or_else(PoisonError::into_inner);
-        let configuring: &[PhpIniEntry] = match applied.as_deref() {
-            None => &ini,
-            Some(applied) => match php_ini::first_difference(&ini, applied) {
-                None => &[],
-                Some(directive) => {
-                    return Err(AppRequestError::PhpIniConflict {
-                        directive: directive.to_owned(),
-                    }
-                    .into());
-                }
-            },
+        let setup = EngineSetup {
+            ini: php_ini::entries(self.config.as_ref(), &self.php_ini),
+            #[cfg(feature = "transform")]
+            transforms: crate::transform::identities(&self.transforms),
+        };
+        let mut applied = ENGINE_SETUP.lock().unwrap_or_else(PoisonError::into_inner);
+        let config = match applied.as_ref() {
+            None => self.engine_config(&setup.ini),
+            Some(applied) => {
+                setup.ensure_same(applied)?;
+                None
+            }
         };
         match &self.trace {
-            Some(_) => self.start_tracing(configuring)?,
+            Some(_) => self.start_tracing(config)?,
             #[cfg(feature = "native-functions")]
-            None => crate::php_function::configure(
-                &self.functions,
-                &self.classes,
-                (!configuring.is_empty()).then(|| php_ini::apply(SapiConfig::new(), configuring)),
-            )?,
+            None => crate::php_function::configure(&self.functions, &self.classes, config)?,
             #[cfg(not(feature = "native-functions"))]
-            None if !configuring.is_empty() => {
-                Engine::configure(php_ini::apply(SapiConfig::new(), configuring))?
+            None => {
+                if let Some(config) = config {
+                    Engine::configure(config)?;
+                }
             }
-            #[cfg(not(feature = "native-functions"))]
-            None => {}
         }
-        let ini = applied.insert(ini);
+        let ini = &applied.insert(setup).ini;
         if !ini.is_empty() {
             Engine::start()?;
             php_ini::check_known(ini)?;
@@ -130,10 +152,22 @@ impl App {
         Ok(())
     }
 
-    /// Starts PHP with the tracer registered, together with `ini` and this
+    /// PHP's configuration with `ini` and this application's transforms, or
+    /// `None` when it has neither.
+    fn engine_config(&self, ini: &[PhpIniEntry]) -> Option<SapiConfig> {
+        #[cfg(feature = "transform")]
+        if !self.transforms.is_empty() {
+            let config = php_ini::apply(SapiConfig::new(), ini);
+            return Some(crate::transform::apply(config, &self.transforms));
+        }
+        (!ini.is_empty()).then(|| php_ini::apply(SapiConfig::new(), ini))
+    }
+
+    /// Starts PHP with the tracer registered, together with `config` and this
     /// application's Rust functions and classes when it has any.
-    fn start_tracing(&self, ini: &[PhpIniEntry]) -> crate::Result<()> {
-        let tracing = php_ini::apply(SapiConfig::new().function_tracing(true), ini);
+    fn start_tracing(&self, config: Option<SapiConfig>) -> crate::Result<()> {
+        let required = config.is_some();
+        let tracing = config.unwrap_or_default().function_tracing(true);
         #[cfg(feature = "native-functions")]
         let tracing = if self.functions.is_empty() && self.classes.is_empty() {
             crate::php_function::configure(&[], &[], None)?;
@@ -147,9 +181,9 @@ impl App {
         if let Some(tracing) = tracing {
             // An engine configured or started earlier keeps its configuration;
             // the capability check below decides whether it can trace. The
-            // app's INI entries cannot apply to it.
+            // app's INI entries and transforms cannot apply to it.
             match Engine::configure(tracing) {
-                Err(error) if !ini.is_empty() => return Err(error.into()),
+                Err(error) if required => return Err(error.into()),
                 _ => {}
             }
         }
