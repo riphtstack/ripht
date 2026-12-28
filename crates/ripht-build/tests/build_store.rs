@@ -1736,6 +1736,52 @@ fn collection_removes_the_php_link_with_its_build() {
 }
 
 #[test]
+fn collection_records_a_php_link_it_cannot_remove_and_goes_on() {
+    let (_scratch, root, store, stale, current) = store_with_one_stale_build("locked-php-link");
+    for id in [&stale, &current] {
+        store.lease_build_worker(id).unwrap().php_entry().unwrap();
+    }
+    let link = root.join("php").join(stale.as_str());
+    fs::set_permissions(&link, fs::Permissions::from_mode(0o555)).unwrap();
+
+    let report = store.clean(BuildCleanMode::Apply).unwrap();
+    let again = store.clean(BuildCleanMode::Apply).unwrap();
+
+    assert_eq!(report.removed, [stale.clone()]);
+    assert_eq!(report.leftovers.len(), 1);
+    assert_eq!(report.leftovers[0].name, format!("php/{stale}"));
+    assert!(matches!(
+        &report.leftovers[0].outcome,
+        CleanLeftoverOutcome::NotRemoved { reason } if reason.contains("Permission denied")
+    ));
+    assert_eq!(again.leftovers, report.leftovers);
+
+    fs::set_permissions(&link, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(
+        store
+            .clean(BuildCleanMode::Apply)
+            .unwrap()
+            .leftovers
+            .is_empty()
+    );
+    assert_eq!(directory_names(&root.join("php")), [current.as_str()]);
+}
+
+#[test]
+fn a_php_folder_that_cannot_be_read_stops_a_collection_before_it_removes_builds() {
+    let (_scratch, root, store, stale, _) = store_with_one_stale_build("php-is-a-file");
+    fs::write(root.join("php"), "stray").unwrap();
+
+    let refused = store.clean(BuildCleanMode::Apply).unwrap_err();
+
+    assert!(
+        refused.to_string().contains("is not a directory"),
+        "{refused}"
+    );
+    assert!(store.build_path(&stale).is_dir());
+}
+
+#[test]
 fn an_interrupted_retirement_is_finished_by_the_next_collection() {
     for state in ["renamed", "thawed", "partly-deleted"] {
         let (scratch, root, store, stale, current) = store_with_one_stale_build(state);

@@ -195,9 +195,16 @@ fn gc_keep_reasons_have_stable_codes() {
 
 #[test]
 fn gc_leftover_outcomes_have_stable_codes() {
+    let refused = CleanLeftoverOutcome::NotRemoved {
+        reason: "Permission denied".to_owned(),
+    };
+
     assert_eq!(CleanLeftoverOutcome::Removed.code(), "removed");
     assert_eq!(CleanLeftoverOutcome::WouldRemove.code(), "would_remove");
     assert_eq!(CleanLeftoverOutcome::Leased.code(), "leased");
+    assert_eq!(refused.code(), "not_removed");
+    assert_eq!(CleanLeftoverOutcome::Leased.reason(), None);
+    assert_eq!(refused.reason(), Some("Permission denied"));
 }
 
 #[test]
