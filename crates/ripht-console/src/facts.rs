@@ -130,7 +130,7 @@ impl Facts {
 /// 4. a terminal, and `TERM` supports color or `CLICOLOR` is set to something other than `"0"` → on
 /// 5. otherwise off
 // Matches anstream-1.0.0/src/auto.rs:198-222 (ColorChoice::Auto) and anstyle-query-1.1.5/src/lib.rs:23-55.
-pub fn color_from(env: &EnvSnapshot, is_terminal: bool) -> bool {
+fn color_from(env: &EnvSnapshot, is_terminal: bool) -> bool {
     let clicolor = env.get("CLICOLOR").map(|value| value != "0");
 
     if non_empty(env.get("NO_COLOR")) {
