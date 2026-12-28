@@ -11,6 +11,16 @@ use crate::DynResult;
 
 const PIN_DIRECTORIES: [&str; 2] = [".github/php-prefix", ".github/windows-php"];
 const PINNED_WORKFLOWS: [&str; 2] = [".github/workflows/ci.yml", ".github/workflows/release.yml"];
+/// Files that keep the releases they name: history, captured output,
+/// measurements, and an example that tells two releases apart.
+const KEPT_FILES: [&str; 6] = [
+    ":!*CHANGELOG.md",
+    ":!*/fixtures/*",
+    ":!*.lock",
+    ":!docs/*",
+    ":!crates/ripht-cli/README.md",
+    ":!crates/ripht-runtime-manifest/src/build_selection.rs",
+];
 const RELEASES_URL: &str = "https://www.php.net/releases/index.php?json&version=";
 const PHP_SRC: &str = "https://github.com/php/php-src";
 
@@ -63,7 +73,7 @@ pub(crate) fn run(args: PhpSecurityFloor) -> DynResult<()> {
 }
 
 /// Raises the floor, every pin and each tracked file that names them to PHP's
-/// newest releases. Changelogs and captured fixtures keep the releases they name.
+/// newest releases, except in [`KEPT_FILES`].
 fn update(workspace: &Path, releases: Option<&Path>) -> DynResult<()> {
     let raises = pending_raises(workspace, releases)?;
     if raises.is_empty() {
@@ -75,9 +85,7 @@ fn update(workspace: &Path, releases: Option<&Path>) -> DynResult<()> {
     for old in raises.keys() {
         grep.args(["-e", old]);
     }
-    let output = grep
-        .args(["--", ".", ":!*CHANGELOG.md", ":!*/fixtures/*", ":!*.lock"])
-        .output()?;
+    let output = grep.args(["--", "."]).args(KEPT_FILES).output()?;
     if !output.status.success() {
         return Err(io::Error::other(format!(
             "git grep failed: {}",
@@ -102,9 +110,16 @@ fn pending_raises(
     let pins = tracked_pins(workspace)?;
     let named = named_releases(workspace, &pins)?;
     let mut raises = BTreeMap::new();
-    for (branch, _) in PHP_SECURITY_FLOOR {
+    for (branch, floor) in PHP_SECURITY_FLOOR {
+        let floor = PhpRelease::parse(floor).expect("floor release");
         let answer = announcement(branch, releases)?;
-        let Some(latest) = announced_release(&answer) else {
+        let Some(latest) = announced_release(&answer, branch) else {
+            if floor.is_general_availability() {
+                return Err(io::Error::other(format!(
+                    "php.net's answer names no release of PHP {branch}"
+                ))
+                .into());
+            }
             println!("{branch}: php.net announces no release; raise a pre-release pin by hand");
             continue;
         };
@@ -114,6 +129,11 @@ fn pending_raises(
             println!("{branch}: {latest} is the newest release");
             continue;
         }
+        // The raised floor refuses the releases it skips, and tests name some.
+        stale.extend(
+            (floor.version_id()..latest.version_id())
+                .filter_map(|id| PhpRelease::parse(&format!("{branch}.{}", id % 100))),
+        );
 
         let checksum = announced_checksum(&answer, latest).ok_or_else(|| {
             io::Error::other(format!(
@@ -183,15 +203,18 @@ fn raise(text: &str, raises: &BTreeMap<String, String>) -> String {
 }
 
 /// Replaces `old` where it stands alone: `8.5.1` is no part of `8.5.14`, nor
-/// `8.6.0` of `8.6.0RC4`.
+/// `8.6.0` of `8.6.0RC4`. Only a release may follow a letter, as in `php8.5.1`.
 fn replace_whole(line: &str, old: &str, new: &str) -> String {
+    let is_word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let is_release = old.contains('.');
     let mut replaced = String::with_capacity(line.len());
     let mut copied = 0;
     for (start, _) in line.match_indices(old) {
         let end = start + old.len();
-        let continues = line[..start].ends_with(|c: char| c.is_ascii_digit() || c == '.')
-            || line[end..].starts_with(|c: char| c.is_ascii_alphanumeric());
-        if !continues {
+        let continued = line[..start]
+            .ends_with(|c: char| c.is_ascii_digit() || c == '.' || (!is_release && is_word(c)))
+            || line[end..].starts_with(is_word);
+        if !continued {
             replaced.push_str(&line[copied..start]);
             replaced.push_str(new);
             copied = end;
@@ -227,7 +250,7 @@ fn branch_problems(branch: &str, latest: PhpRelease, pins: &[(PathBuf, String)])
 /// The newest release of `branch`: php.net's announced release once the branch
 /// is generally available, otherwise its newest php-src pre-release tag.
 fn latest_release(branch: &str, releases: Option<&Path>) -> DynResult<PhpRelease> {
-    if let Some(release) = announced_release(&announcement(branch, releases)?) {
+    if let Some(release) = announced_release(&announcement(branch, releases)?, branch) {
         return Ok(release);
     }
     let output = Command::new("git")
@@ -274,9 +297,11 @@ fn fetch(url: &str) -> DynResult<String> {
     Ok(String::from_utf8(output.stdout)?)
 }
 
-fn announced_release(json: &str) -> Option<PhpRelease> {
+/// The general release of `branch` that php.net's answer names.
+fn announced_release(json: &str, branch: &str) -> Option<PhpRelease> {
     let value: serde_json::Value = serde_json::from_str(json).ok()?;
     PhpRelease::parse(value.get("version")?.as_str()?)
+        .filter(|release| release.branch() == branch && release.is_general_availability())
 }
 
 /// The sha256 php.net announces for `release`'s `.tar.gz`, the archive recipes name.
@@ -288,7 +313,9 @@ fn announced_checksum(json: &str, release: PhpRelease) -> Option<String> {
         .as_array()?
         .iter()
         .find(|source| source["filename"] == archive.as_str())?;
-    Some(source.get("sha256")?.as_str()?.to_string())
+    let sha256 = source.get("sha256")?.as_str()?;
+    let whole = sha256.len() == 64 && sha256.chars().all(|c| c.is_ascii_hexdigit());
+    whole.then(|| sha256.to_string())
 }
 
 fn newest_tag(ls_remote: &str, branch: &str) -> Option<PhpRelease> {
@@ -364,11 +391,20 @@ mod tests {
     #[test]
     fn announced_release_reads_php_net_json() {
         assert_eq!(
-            announced_release(r#"{"announcement":true,"version":"8.5.12","date":"22 Oct 2026"}"#),
+            announced_release(
+                r#"{"announcement":true,"version":"8.5.12","date":"22 Oct 2026"}"#,
+                "8.5"
+            ),
             Some(release("8.5.12"))
         );
-        assert_eq!(announced_release(r#"{"error":"Unknown version"}"#), None);
-        assert_eq!(announced_release("not json"), None);
+        for unusable in [
+            r#"{"error":"Unknown version"}"#,
+            r#"{"version":"8.6.1"}"#,
+            r#"{"version":"8.5.12RC1"}"#,
+            "not json",
+        ] {
+            assert_eq!(announced_release(unusable, "8.5"), None, "{unusable}");
+        }
     }
 
     #[test]
@@ -466,17 +502,23 @@ f\trefs/tags/php-8.6.0-dev
 
     #[test]
     fn announced_checksum_is_the_gzip_archives() {
-        let answer = answer("8.5.3", &"b".repeat(64));
+        let sum = "b".repeat(64);
 
         assert_eq!(
-            announced_checksum(&answer, release("8.5.3")),
-            Some("b".repeat(64))
+            announced_checksum(&answer("8.5.3", &sum), release("8.5.3")),
+            Some(sum.clone())
         );
-        assert_eq!(announced_checksum(&answer, release("8.5.4")), None);
         assert_eq!(
-            announced_checksum(r#"{"version":"8.5.3"}"#, release("8.5.3")),
+            announced_checksum(&answer("8.5.3", &sum), release("8.5.4")),
             None
         );
+        for malformed in ["", &sum[1..], &"z".repeat(64)] {
+            assert_eq!(
+                announced_checksum(&answer("8.5.3", malformed), release("8.5.3")),
+                None,
+                "{malformed:?}"
+            );
+        }
     }
 
     #[test]
@@ -493,90 +535,138 @@ f\trefs/tags/php-8.6.0-dev
     }
 
     #[test]
+    fn only_whole_version_ids_are_raised() {
+        let raises = BTreeMap::from([
+            ("80502".to_string(), "80503".to_string()),
+            ("80_502".to_string(), "80_503".to_string()),
+        ]);
+
+        assert_eq!(
+            raise("80502 (80_502) f80502 X_80502 805021 80_502_1\n", &raises),
+            "80503 (80_503) f80502 X_80502 805021 80_502_1\n"
+        );
+    }
+
+    #[test]
     fn a_version_id_that_opens_a_branch_is_not_raised() {
         assert_eq!(version_ids(release("8.5.2")), ["80502", "80_502"]);
         assert!(version_ids(release("8.6.0")).is_empty());
     }
 
-    /// Every kind of file that names a release, each with `version` and `sha256`.
-    fn files(version: PhpRelease, sha256: &str) -> [(&'static str, String); 7] {
+    /// PHP 8.5's floor plus `patches`.
+    fn after_floor(patches: u32) -> PhpRelease {
+        let floor = security_floor("8.5").unwrap();
+        release(&format!("8.5.{}", floor.version_id() % 100 + patches))
+    }
+
+    /// A file of php.net's answers, where only PHP 8.5's differs from the floor.
+    fn answers(root: &Path, php_8_5: &str) -> PathBuf {
+        let answers = PHP_SECURITY_FLOOR.map(|(branch, floor)| match branch {
+            "8.5" => format!(r#""8.5":{php_8_5}"#),
+            _ => format!(r#""{branch}":{}"#, answer(floor, &"a".repeat(64))),
+        });
+        let file = root.join("releases.json");
+        fs::write(&file, format!("{{{}}}", answers.join(","))).unwrap();
+        file
+    }
+
+    /// Every kind of file that names a release, and whether an update raises it.
+    fn files(version: PhpRelease, sha256: &str) -> [(&'static str, String, bool); 10] {
         let recipe = format!(
             r#"{{"php_version":"{version}","source_overrides":{{"php-src":{{"location":"https://example.com/php-{version}.tar.gz","sha256":"{sha256}"}}}}}}"#
         );
-        let matrix = format!("php: [\"{version}\"]\n");
+        let craft = format!("php-version: \"{version}\"\n");
+        let id = format!("id == {}\n", version.version_id());
+        let named = format!("\"{version}\"\n");
         [
-            (".github/php-prefix/recipe.json", recipe.clone()),
+            (".github/workflows/ci.yml", named.clone(), true),
+            (".github/workflows/release.yml", named.clone(), true),
+            (".github/php-prefix/recipe.json", recipe.clone(), true),
+            (".github/windows-php/craft.yml", craft, true),
+            ("tests/version.rs", id, true),
+            ("tests/fixtures/lock.json", recipe, false),
+            ("CHANGELOG.md", named.clone(), false),
+            ("docs/shipping.md", named.clone(), false),
+            ("crates/ripht-cli/README.md", named.clone(), false),
             (
-                ".github/windows-php/craft.yml",
-                format!("php-version: \"{version}\"\n"),
+                "crates/ripht-runtime-manifest/src/build_selection.rs",
+                named,
+                false,
             ),
-            (".github/workflows/ci.yml", matrix.clone()),
-            (".github/workflows/release.yml", matrix.clone()),
-            (
-                "tests/version.rs",
-                format!("id == {}\n", version.version_id()),
-            ),
-            ("tests/fixtures/lock.json", recipe),
-            ("CHANGELOG.md", matrix),
         ]
+    }
+
+    fn workspace(version: PhpRelease) -> tempfile::TempDir {
+        let workspace = tempfile::tempdir().unwrap();
+        for (path, text, _) in files(version, &"a".repeat(64)) {
+            let path = workspace.path().join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+        for args in [["init", "--quiet"], ["add", "."]] {
+            let git = Command::new("git")
+                .current_dir(&workspace)
+                .args(args)
+                .status();
+            assert!(git.unwrap().success(), "git {args:?}");
+        }
+        workspace
     }
 
     #[test]
     fn an_update_raises_every_pin_and_leaves_history_alone() {
-        let workspace = tempfile::tempdir().unwrap();
-        let root = workspace.path();
-        let floor = security_floor("8.5").unwrap();
-        let next = release(&format!("8.5.{}", floor.version_id() % 100 + 1));
+        let (floor, next) = (after_floor(0), after_floor(1));
         let (old_sum, new_sum) = ("a".repeat(64), "b".repeat(64));
-        let before = files(floor, &old_sum);
-        let after = files(next, &new_sum);
-        for (path, text) in &before {
-            fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
-            fs::write(root.join(path), text).unwrap();
-        }
-        for args in [["init", "--quiet"], ["add", "."]] {
-            let git = Command::new("git").current_dir(root).args(args).status();
-            assert!(git.unwrap().success(), "git {args:?}");
-        }
-        let releases = root.join("releases.json");
-        let answers = PHP_SECURITY_FLOOR.map(|(branch, floor)| match branch {
-            "8.5" => format!(r#""8.5":{}"#, answer(&next.to_string(), &new_sum)),
-            _ => format!(r#""{branch}":{}"#, answer(floor, &old_sum)),
-        });
-        fs::write(&releases, format!("{{{}}}", answers.join(","))).unwrap();
+        let workspace = workspace(floor);
+        let root = workspace.path();
+        let releases = answers(root, &answer(&next.to_string(), &new_sum));
 
         update(root, Some(&releases)).unwrap();
 
-        for ((path, old), (_, new)) in before.iter().zip(&after) {
-            let keeps = path.contains("fixtures/") || path.ends_with("CHANGELOG.md");
-            let expected = if keeps { old } else { new };
+        let (before, after) = (files(floor, &old_sum), files(next, &new_sum));
+        for ((path, old, raised), (_, new, _)) in before.iter().zip(&after) {
             assert_eq!(
                 &fs::read_to_string(root.join(path)).unwrap(),
-                expected,
+                if *raised { new } else { old },
                 "{path}"
             );
         }
 
-        let (ci, stale_matrix) = &before[2];
+        let (ci, stale_matrix, _) = &before[0];
         fs::write(root.join(ci), stale_matrix).unwrap();
         update(root, Some(&releases)).unwrap();
-        assert_eq!(fs::read_to_string(root.join(ci)).unwrap(), after[2].1);
+        assert_eq!(fs::read_to_string(root.join(ci)).unwrap(), after[0].1);
     }
 
     #[test]
-    fn an_update_refuses_a_release_announced_without_a_checksum() {
-        let workspace = tempfile::tempdir().unwrap();
-        for directory in PIN_DIRECTORIES {
-            fs::create_dir_all(workspace.path().join(directory)).unwrap();
-        }
-        fs::create_dir_all(workspace.path().join(".github/workflows")).unwrap();
-        for workflow in PINNED_WORKFLOWS {
-            fs::write(workspace.path().join(workflow), "").unwrap();
-        }
-        let releases = workspace.path().join("releases.json");
-        fs::write(&releases, r#"{"8.4":{"version":"8.4.99"}}"#).unwrap();
+    fn a_release_the_raised_floor_refuses_is_raised_too() {
+        let workspace = workspace(after_floor(0));
+        let (skipped, latest) = (after_floor(1), after_floor(2));
+        let releases = answers(
+            workspace.path(),
+            &answer(&latest.to_string(), &"b".repeat(64)),
+        );
 
-        let error = update(workspace.path(), Some(&releases)).unwrap_err();
-        assert!(error.to_string().contains("php-8.4.99.tar.gz"), "{error}");
+        let raises = pending_raises(workspace.path(), Some(&releases)).unwrap();
+
+        assert_eq!(raises[&skipped.to_string()], latest.to_string());
+        assert!(!raises.contains_key(&latest.to_string()));
+    }
+
+    #[test]
+    fn an_update_refuses_an_answer_it_cannot_use() {
+        let workspace = workspace(after_floor(0));
+        for unusable in [
+            r#"{"error":"Unknown version"}"#.to_string(),
+            answer(&after_floor(1).to_string(), ""),
+        ] {
+            let releases = answers(workspace.path(), &unusable);
+            let error = update(workspace.path(), Some(&releases)).unwrap_err();
+            assert!(error.to_string().contains("8.5"), "{unusable}: {error}");
+        }
+
+        let recipe = workspace.path().join(".github/php-prefix/recipe.json");
+        let kept = recipe_pin(&fs::read_to_string(recipe).unwrap());
+        assert_eq!(kept, Some(after_floor(0).to_string()));
     }
 }
