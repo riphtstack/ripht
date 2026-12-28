@@ -231,6 +231,111 @@ fn an_install_waiting_for_a_killed_one_completes() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+#[ignore = "a child process the tests in this file start"]
+fn interrupted_install_process() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+    extern "C" fn interrupted(_: libc::c_int) {
+        INTERRUPTED.store(true, Ordering::Release);
+    }
+
+    // SAFETY: a zeroed `sigaction` is valid and asks for no restart of the call
+    // a signal interrupts; the handler only stores to an atomic.
+    let installing = unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = interrupted as *const () as libc::sighandler_t;
+        assert_eq!(
+            libc::sigaction(libc::SIGUSR1, &raw const action, std::ptr::null_mut()),
+            0
+        );
+        libc::pthread_self()
+    };
+    std::thread::spawn(move || {
+        io::stdin().read_line(&mut String::new()).unwrap();
+        // SAFETY: the test thread is alive: it waits for the store's lock.
+        assert_eq!(unsafe { libc::pthread_kill(installing, libc::SIGUSR1) }, 0);
+        while !INTERRUPTED.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        reply("interrupted");
+    });
+    let store = store(Path::new(&std::env::var_os(STORE).unwrap()));
+
+    match store.install(Path::new(&std::env::var_os(SOURCE).unwrap())) {
+        Ok(outcome) => reply(outcome.disposition.code()),
+        Err(error) => reply(&error.to_string()),
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn an_install_keeps_waiting_after_a_signal() {
+    let fixture = TestDirectory::new("interrupted-wait");
+    let root = fixture.join("builds");
+    let cedar = source(&fixture, "cedar");
+    let running = Installer::start_holding(&root, &cedar);
+    let mut waiting = ChildTest::start(
+        &std::env::current_exe().unwrap(),
+        "interrupted_install_process",
+        &[(STORE, &root), (SOURCE, &cedar)],
+    );
+    assert_eq!(waiting.reply_within(STILL_WAITING), None);
+
+    assert_eq!(waiting.ask("interrupt"), "interrupted");
+
+    assert_eq!(waiting.reply_within(STILL_WAITING), None);
+    assert_eq!(running.finish(), "published");
+    assert_eq!(waiting.next_reply(), "reused");
+    waiting.finish();
+}
+
+/// An install that the system ends when it writes a file of more than 100 bytes,
+/// which only the record of the change is.
+#[cfg(unix)]
+#[test]
+#[ignore = "a child process the tests in this file start"]
+fn install_process_with_a_file_size_limit() {
+    let store = store(Path::new(&std::env::var_os(STORE).unwrap()));
+    let limit = libc::rlimit {
+        rlim_cur: 100,
+        rlim_max: 100,
+    };
+    // SAFETY: both calls change this process alone; `limit` outlives its call.
+    unsafe {
+        libc::signal(libc::SIGXFSZ, libc::SIG_DFL);
+        assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &raw const limit), 0);
+    }
+
+    let outcome = store.install(Path::new(&std::env::var_os(SOURCE).unwrap()));
+
+    panic!("the install ended with {outcome:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn an_install_killed_while_it_records_its_change_blocks_nothing() {
+    use std::os::unix::process::ExitStatusExt;
+
+    let fixture = TestDirectory::new("killed-while-recording");
+    let root = fixture.join("builds");
+    let cedar = source(&fixture, "cedar");
+    let killed = ChildTest::start(
+        &std::env::current_exe().unwrap(),
+        "install_process_with_a_file_size_limit",
+        &[(STORE, &root), (SOURCE, &cedar)],
+    );
+    assert_eq!(killed.wait().signal(), Some(libc::SIGXFSZ));
+    assert_eq!(fs::read_dir(root.join("transactions")).unwrap().count(), 1);
+
+    let outcome = store(&root).install(&cedar).unwrap();
+
+    assert_eq!(outcome.disposition.code(), "published");
+    assert_eq!(fs::read_dir(root.join("transactions")).unwrap().count(), 0);
+}
+
 #[test]
 fn a_name_is_written_once_the_running_install_ends() {
     let fixture = TestDirectory::new("name-during-install");

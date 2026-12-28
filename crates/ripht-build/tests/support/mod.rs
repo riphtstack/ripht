@@ -11,7 +11,7 @@ use std::io::{self, BufRead, BufReader, Write};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -283,14 +283,20 @@ impl ChildTest {
         self.child.wait().unwrap();
     }
 
+    /// Waits for the process to end by itself, without a failure.
+    pub fn finish(self) {
+        let status = self.wait();
+
+        assert!(status.success(), "the child process failed: {status}");
+    }
+
     /// Waits for the process to end by itself.
-    pub fn finish(mut self) {
+    pub fn wait(mut self) -> ExitStatus {
         let deadline = Instant::now() + REPLY_DEADLINE;
 
         while Instant::now() < deadline {
             if let Some(status) = self.child.try_wait().unwrap() {
-                assert!(status.success(), "the child process failed: {status}");
-                return;
+                return status;
             }
             thread::sleep(Duration::from_millis(10));
         }
