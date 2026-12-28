@@ -761,7 +761,7 @@ impl ServeResolver {
             return Some(Located::Linked(path));
         }
         let relative = segments_to_relative(segments);
-        if self.symlinks == SymlinkPolicy::Deny && self.has_symlink_component(&relative) {
+        if self.refuses_link(&relative) {
             return None;
         }
         strict_public_path(&self.public_root, &relative)
@@ -807,12 +807,7 @@ impl ServeResolver {
             }
         });
         let source = match path {
-            Located::PublicRoot(path) => StaticSource::PublicRoot {
-                path,
-                public_dir: Arc::clone(&self.public_dir),
-                relative_path: segments_to_relative(segments),
-                symlinks: self.symlinks,
-            },
+            Located::PublicRoot(path) => self.public_source(path),
             Located::Linked(path) => StaticSource::Linked(path),
         };
         StaticPlan {
@@ -921,7 +916,7 @@ impl ServeResolver {
                 Err(plan) => return *plan,
             };
 
-            if self.symlinks == SymlinkPolicy::Deny && self.has_symlink_component(&relative) {
+            if self.refuses_link(&relative) {
                 return ServePlan::Forbidden("symlink path segments are denied".to_string());
             }
 
@@ -969,7 +964,7 @@ impl ServeResolver {
             Err(plan) => return Some(*plan),
         };
 
-        if self.symlinks == SymlinkPolicy::Deny && self.has_symlink_component(&relative) {
+        if self.refuses_link(&relative) {
             return Some(ServePlan::Forbidden(
                 "symlink path segments are denied".to_string(),
             ));
@@ -1021,7 +1016,7 @@ impl ServeResolver {
                 }
             };
 
-            if self.symlinks == SymlinkPolicy::Deny && self.has_symlink_component(&relative) {
+            if self.refuses_link(&relative) {
                 return ServePlan::Forbidden("symlink path segments are denied".to_string());
             }
 
@@ -1056,18 +1051,13 @@ impl ServeResolver {
         }
 
         let selection = self.precompressed_variant(&path, segments, &request.accept_encoding);
-        let Some((selected_path, relative_path, encoding)) = selection else {
+        let Some((selected_path, encoding)) = selection else {
             return ServePlan::NotAcceptable;
         };
 
         ServePlan::StaticFile(StaticPlan {
-            source: StaticSource::PublicRoot {
-                path: selected_path,
-                public_dir: Arc::clone(&self.public_dir),
-                relative_path,
-                symlinks: self.symlinks,
-            },
-            mime: mime_guess::from_path(segments_to_relative(segments))
+            source: self.public_source(selected_path),
+            mime: mime_guess::from_path(path.interop_path())
                 .first_or_octet_stream()
                 .essence_str()
                 .to_string(),
@@ -1078,10 +1068,37 @@ impl ServeResolver {
         })
     }
 
+    /// The source opens the path that was checked.
+    fn public_source(&self, path: StrictPath<PublicRoot>) -> StaticSource {
+        StaticSource::PublicRoot {
+            relative_path: self
+                .below_root(Path::new(path.interop_path()))
+                .to_path_buf(),
+            path,
+            public_dir: Arc::clone(&self.public_dir),
+            symlinks: self.symlinks,
+        }
+    }
+
+    /// `path` relative to the public root, or `path` itself when it lies outside.
+    fn below_root<'a>(&self, path: &'a Path) -> &'a Path {
+        path.strip_prefix(self.public_root.interop_path())
+            .unwrap_or(path)
+    }
+
     /// Decides how the file at `canonical` answers a request for `segments`. The
     /// canonical path names the file as the disk does, past links, letter case
     /// and Windows short names.
     fn file_access(&self, canonical: &Path, segments: &[String]) -> FileAccess {
+        // Past the number of links the system follows, a path comes back with
+        // links still in it.
+        if canonical
+            .strip_prefix(self.public_root.interop_path())
+            .is_ok_and(|relative| self.has_symlink_component(relative))
+        {
+            return FileAccess::Denied("path goes through too many symlinks");
+        }
+
         if self.is_hidden(canonical) {
             return FileAccess::Denied(HIDDEN_PATH);
         }
@@ -1104,9 +1121,8 @@ impl ServeResolver {
     /// itself may lie inside a hidden folder.
     fn is_hidden(&self, canonical: &Path) -> bool {
         self.hidden_files == HiddenFiles::Deny
-            && canonical
-                .strip_prefix(self.public_root.interop_path())
-                .unwrap_or(canonical)
+            && self
+                .below_root(canonical)
                 .components()
                 .any(|segment| segment.as_os_str().as_encoded_bytes().starts_with(b"."))
     }
@@ -1116,7 +1132,7 @@ impl ServeResolver {
         original: &StrictPath<PublicRoot>,
         segments: &[String],
         accept_encoding: &str,
-    ) -> Option<(StrictPath<PublicRoot>, PathBuf, Option<&'static str>)> {
+    ) -> Option<(StrictPath<PublicRoot>, Option<&'static str>)> {
         if !original.is_file() {
             return None;
         }
@@ -1144,26 +1160,26 @@ impl ServeResolver {
             };
 
             if path.is_file()
+                && !self.refuses_link(&relative)
                 && self.file_access(Path::new(path.interop_path()), &encoded_segments)
                     == FileAccess::Static
             {
-                variants.push((quality, preference, path, relative, representation.coding));
+                variants.push((quality, preference, path, representation.coding));
             }
         }
 
-        variants.sort_by_key(|(quality, preference, _, _, _)| {
-            (std::cmp::Reverse(*quality), *preference)
-        });
+        variants
+            .sort_by_key(|(quality, preference, _, _)| (std::cmp::Reverse(*quality), *preference));
 
-        if let Some((quality, _, path, relative, name)) = variants.into_iter().next()
+        if let Some((quality, _, path, name)) = variants.into_iter().next()
             && accepted.prefers_encoding(quality)
         {
-            return Some((path, relative, Some(name)));
+            return Some((path, Some(name)));
         }
 
         accepted
             .identity_acceptable()
-            .then(|| (original.clone(), segments_to_relative(segments), None))
+            .then(|| (original.clone(), None))
     }
 
     fn strict_existing(
@@ -1198,6 +1214,11 @@ impl ServeResolver {
             query_string: request_path.query_string.clone(),
             development: None,
         }
+    }
+
+    /// Whether links are denied and `relative` goes through one.
+    fn refuses_link(&self, relative: &Path) -> bool {
+        self.symlinks == SymlinkPolicy::Deny && self.has_symlink_component(relative)
     }
 
     fn has_symlink_component(&self, relative: &Path) -> bool {
@@ -2616,6 +2637,28 @@ mod tests {
 
         assert!(static_path(&plan).ends_with("public/site.css"));
         assert_eq!(plan.encoding, None);
+    }
+
+    #[test]
+    fn a_linked_precompressed_sibling_is_not_sent_when_links_are_denied() {
+        for (symlinks, encoding) in [
+            (SymlinkPolicy::Deny, None),
+            (SymlinkPolicy::DenyEscape, Some("br")),
+        ] {
+            let fixture = Fixture::with_config(ResolverConfig {
+                symlinks,
+                ..ResolverConfig::default()
+            });
+            let public = fixture.public();
+            fs::write(public.join("site.css"), "body{}").expect("css");
+            link_file("assets/app.css.br", &public.join("site.css.br"));
+
+            let request = ServeRequest::get("/site.css").accept_encoding("br");
+            let ServePlan::StaticFile(plan) = fixture.resolver.resolve(&request) else {
+                panic!("expected static file");
+            };
+            assert_eq!(plan.encoding, encoding, "{symlinks:?}");
+        }
     }
 
     #[test]

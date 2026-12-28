@@ -3135,6 +3135,108 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn an_absolute_link_inside_the_public_root_is_served() {
+        let fixture = Fixture::new();
+        let public = fixture._temp.path().join("public");
+        for suffix in ["", ".br"] {
+            std::os::unix::fs::symlink(
+                public.join(format!("assets/app.css{suffix}")),
+                public.join(format!("current.txt{suffix}")),
+            )
+            .expect("absolute link");
+        }
+
+        for (accept_encoding, content) in [("", "body{}"), ("br", "brotli")] {
+            let request = ServeRequest::get("/current.txt").accept_encoding(accept_encoding);
+            let ServePlan::StaticFile(plan) = fixture.resolver.resolve(&request) else {
+                panic!("expected static file");
+            };
+            let response = static_response(plan, &Method::GET, &HeaderMap::new())
+                .await
+                .expect("response");
+
+            // The type is that of the file the link leads to.
+            assert_eq!(response.headers()[CONTENT_TYPE], "text/css");
+            assert_eq!(body(response).await, content);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_development_server_follows_an_absolute_link_inside_the_public_root() {
+        let fixture = Fixture::new();
+        let public = fixture._temp.path().join("public");
+        std::os::unix::fs::symlink(public.join("assets/app.css"), public.join("current.txt"))
+            .expect("absolute link");
+        let config = ResolverConfig {
+            mode: crate::ServeMode::DevelopmentServer,
+            ..ResolverConfig::default()
+        };
+        let resolver = ServeResolver::new(fixture._temp.path(), &config).expect("resolver");
+
+        let ServePlan::StaticFile(plan) = resolver.resolve(&ServeRequest::get("/current.txt"))
+        else {
+            panic!("expected static file");
+        };
+        let response = static_response(plan, &Method::GET, &HeaderMap::new())
+            .await
+            .expect("response");
+
+        // `php -S` takes the type from the requested name.
+        assert_eq!(
+            response.headers()[CONTENT_TYPE],
+            "text/plain; charset=UTF-8"
+        );
+        assert_eq!(body(response).await, "body{}");
+    }
+
+    /// An operating system stops at a number of links, 32 on macOS, where other
+    /// lookups still go on.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_path_through_many_links_sends_the_file_that_was_checked() {
+        use std::os::unix::fs::symlink;
+
+        let fixture = Fixture::new();
+        let public = fixture._temp.path().join("public");
+        for folder in [".git/objects", ".git/pages", "pages", "real"] {
+            fs::create_dir_all(public.join(folder)).expect("folder");
+        }
+        fs::write(public.join("pages/index.html"), "public").expect("public page");
+        fs::write(public.join(".git/pages/index.html"), "hidden").expect("hidden page");
+        for (link, target) in [
+            ("self", "."),
+            ("objects", ".git/objects"),
+            // Taken as text, this names `pages`; followed, `.git/pages`.
+            ("wd", "objects/../pages"),
+            ("real/again", "../self/real"),
+            ("real/wd", "../.git/pages"),
+        ] {
+            symlink(target, public.join(link)).expect("folder link");
+        }
+
+        for links in 0..=45 {
+            for uri in [
+                format!("/{}wd/", "self/".repeat(links)),
+                format!("/{}wd/index.html", "self/".repeat(links)),
+                format!("/real/{}wd/", "again/".repeat(links)),
+                format!("/real/{}wd/index.html", "again/".repeat(links)),
+            ] {
+                let ServePlan::StaticFile(plan) =
+                    fixture.resolver.resolve(&ServeRequest::get(&uri))
+                else {
+                    continue;
+                };
+                let response = static_response(plan, &Method::GET, &HeaderMap::new()).await;
+                if let Ok(response) = response {
+                    assert_eq!(body(response).await, "public", "{links} links: {uri}");
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn replacement_symlink_cannot_escape_public_root() {
         for policy in [SymlinkPolicy::Deny, SymlinkPolicy::DenyEscape] {
             let fixture = Fixture::with_symlink_policy(policy);
