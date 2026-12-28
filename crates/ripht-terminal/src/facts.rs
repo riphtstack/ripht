@@ -36,9 +36,9 @@ pub enum ColorCapability {
     None,
     /// Standard 16-color ANSI output.
     Ansi16,
-    /// Indexed 256-color ANSI output (`TERM` contains `256color`).
+    /// Indexed 256-color ANSI output (`TERM` contains `256`).
     Ansi256,
-    /// 24-bit RGB output (`COLORTERM` is `truecolor` or `24bit`).
+    /// 24-bit RGB output (`COLORTERM` is `truecolor` or `24bit`, or `TERM` contains `direct`).
     TrueColor,
 }
 
@@ -303,8 +303,9 @@ pub fn inspect_terminal<Handle: AsHandle>(
 /// Precedence:
 ///
 /// 1. `no_color == true` or `TERM=dumb` -> [`ColorCapability::None`].
-/// 2. `COLORTERM` is `truecolor` or `24bit` (case-insensitive) -> [`ColorCapability::TrueColor`].
-/// 3. `TERM` contains `256color` -> [`ColorCapability::Ansi256`].
+/// 2. `COLORTERM` is `truecolor` or `24bit` (case-insensitive), or `TERM` contains `direct`
+///    (case-insensitive) -> [`ColorCapability::TrueColor`].
+/// 3. `TERM` contains `256` -> [`ColorCapability::Ansi256`].
 /// 4. Any other non-empty `TERM` -> [`ColorCapability::Ansi16`].
 /// 5. Unset or empty `TERM` -> [`ColorCapability::None`].
 ///
@@ -342,14 +343,18 @@ pub fn resolve_color(
         return ColorCapability::TrueColor;
     }
 
-    let term_is_nonempty = term.is_some_and(|value| !value.is_empty());
-    let term = term.and_then(OsStr::to_str).unwrap_or_default();
+    let term = term
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_ascii_lowercase();
 
-    if term.contains("256color") {
+    if term.contains("direct") {
+        ColorCapability::TrueColor
+    } else if term.contains("256") {
         ColorCapability::Ansi256
-    } else if term_is_nonempty {
-        ColorCapability::Ansi16
-    } else {
+    } else if term.is_empty() {
         ColorCapability::None
+    } else {
+        ColorCapability::Ansi16
     }
 }

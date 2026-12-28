@@ -341,6 +341,14 @@ fn color_measurement_is_explicit() {
         ColorCapability::Ansi256
     );
     assert_eq!(
+        resolve_color(Some(OsStr::new("xterm-direct")), None, false),
+        ColorCapability::TrueColor
+    );
+    assert_eq!(
+        resolve_color(Some(OsStr::new("PUTTY-256COLOR")), None, false),
+        ColorCapability::Ansi256
+    );
+    assert_eq!(
         resolve_color(
             Some(OsStr::new("xterm")),
             Some(OsStr::new("truecolor")),
