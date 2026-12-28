@@ -14,7 +14,7 @@
 
 | Job | Main types | CLI shortcut |
 | --- | --- | --- |
-| **Custom static PHP recipes** | `RuntimeRecipe`, `RuntimeBuildLock`, `StaticPhpCliProvider` | `ripht build craft.yml --spc /path/to/static-php-cli --use` |
+| **Custom static PHP recipes** | `RuntimeRecipe`, `RuntimeBuildLock`, `StaticPhpCliSourceBuild` | `ripht build craft.yml --spc /path/to/static-php-cli --use` |
 | **Content-addressed build store** | `BuildStore`, `BuildEntry`, `BuildSelection` | `ripht builds`, `ripht add`, `ripht remove`, `ripht clean` |
 | **Deterministic app bundles** | `ApplicationBundle`, `ApplicationCache` | `ripht app pack --output app.bundle ./app` |
 
