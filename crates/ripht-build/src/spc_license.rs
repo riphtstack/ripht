@@ -26,8 +26,8 @@ use cap_std::fs::{Dir, OpenOptions as CapOpenOptions};
 #[cfg(unix)]
 use cap_std::fs::{Metadata as CapMetadata, MetadataExt};
 use ripht_runtime_manifest::{
-    LicenseBundleError, LicenseManifestCreateError, RuntimeLicenseEntry, RuntimeLicenseManifest,
-    RuntimeProfileError, RuntimeProfileMetadata,
+    LicenseManifestCreateError, LicenseNoticesError, RuntimeLicenseEntry, RuntimeLicenseManifest,
+    RuntimeProfile, RuntimeProfileError,
 };
 use serde::de::{Error as _, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
@@ -58,7 +58,7 @@ const MAX_NOTICE_SET_BYTES: u64 = 256 * 1024 * 1024;
 /// and hard links are rejected.
 pub fn ingest_static_php_cli_licenses(
     build_lock: &RuntimeBuildLock,
-    runtime_profile: &RuntimeProfileMetadata,
+    runtime_profile: &RuntimeProfile,
     provider_license_root: &Path,
     notices_root: &Path,
 ) -> Result<RuntimeLicenseManifest, StaticPhpCliLicenseError> {
@@ -92,7 +92,7 @@ pub fn ingest_static_php_cli_licenses(
     validate_runtime_publication_inputs(build_lock, &manifest)?;
     validate_destination(&destination.directory, notices_root, &manifest)?;
     manifest
-        .validate_bundle(runtime_profile, notices_root)
+        .ensure_notices(runtime_profile, notices_root)
         .map_err(StaticPhpCliLicenseError::Bundle)?;
     destination.verify_binding()?;
     validate_destination(&destination.directory, notices_root, &manifest)?;
@@ -104,11 +104,11 @@ pub fn ingest_static_php_cli_licenses(
 
 fn validate_inputs(
     build_lock: &RuntimeBuildLock,
-    runtime_profile: &RuntimeProfileMetadata,
+    runtime_profile: &RuntimeProfile,
 ) -> Result<(), StaticPhpCliLicenseError> {
     build_lock.validate()?;
     runtime_profile
-        .validate()
+        .ensure_valid()
         .map_err(StaticPhpCliLicenseError::RuntimeProfile)?;
 
     let expected = build_lock.sha256()?;
@@ -902,7 +902,7 @@ pub enum StaticPhpCliLicenseError {
     PublicationInputs(#[from] RuntimePublicationInputsError),
     /// The clean notice bundle failed final validation.
     #[error("invalid imported runtime notice bundle: {0}")]
-    Bundle(#[source] LicenseBundleError),
+    Bundle(#[source] LicenseNoticesError),
     /// A filesystem operation failed.
     #[error("failed to {operation} {path}: {source}")]
     Io {

@@ -15,7 +15,7 @@ use std::fmt;
 
 use ripht_runtime_manifest::{
     PhpReleaseError, ResolvedExtensions, RuntimeTargetTriple, RuntimeTargetTripleError,
-    ThreadModel, check_php_release,
+    ThreadModel, ensure_php_release,
 };
 use serde::de::{self, Deserializer};
 use serde::{Deserialize, Serialize};
@@ -689,7 +689,7 @@ fn validate_version(value: &str) -> Result<(), RuntimeRecipeError> {
             value: value.to_string(),
         });
     }
-    check_php_release(value).map_err(RuntimeRecipeError::UnpatchedPhp)?;
+    ensure_php_release(value).map_err(RuntimeRecipeError::UnpatchedPhp)?;
     Ok(())
 }
 

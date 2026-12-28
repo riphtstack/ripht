@@ -36,8 +36,8 @@ use std::path::{Path, PathBuf};
 
 use ripht_runtime_manifest::{
     ArtifactReferenceError, LicenseManifestJsonError, RuntimeArtifactDigests, RuntimeArtifacts,
-    RuntimeProfileError, RuntimeProfileJsonError, RuntimeProfileMetadata, RuntimeProvenance,
-    RuntimeSapi,
+    RuntimeProfile, RuntimeProfileError, RuntimeProfileInput, RuntimeProfileJsonError,
+    RuntimeProvenance, RuntimeSapi,
 };
 #[cfg(unix)]
 use serde::Deserialize;
@@ -497,23 +497,23 @@ fn finish_generation(
     let (php_file, php_sha256) = write_php_entry(&tree, worker)?;
     write_file(&tree.join(WORKER_FILE), worker, 0o755)?;
 
-    let metadata = RuntimeProfileMetadata::new(
-        runtime_fingerprint(&build_lock_sha256),
-        &build_lock_sha256,
-        recipe.php_version(),
-        RuntimeSapi::Embed,
-        recipe.thread_model(),
-        recipe.target().clone(),
-        build_lock.resolved_extensions().clone(),
-        RuntimeArtifacts::new(PREFIX_DIRECTORY, WORKER_FILE, php_file)?,
-        RuntimeArtifactDigests::new(sha256_hex(worker), php_sha256)?,
-        RuntimeProvenance::new(build_lock.provider().provider())?
+    let metadata = RuntimeProfile::new(RuntimeProfileInput {
+        runtime_fingerprint: runtime_fingerprint(&build_lock_sha256).into(),
+        build_lock_sha256: (&build_lock_sha256).into(),
+        php_version: recipe.php_version().into(),
+        sapi: RuntimeSapi::Embed,
+        thread_model: recipe.thread_model(),
+        target: recipe.target().clone(),
+        extensions: build_lock.resolved_extensions().clone(),
+        artifacts: RuntimeArtifacts::new(PREFIX_DIRECTORY, WORKER_FILE, php_file)?,
+        artifact_digests: RuntimeArtifactDigests::new(sha256_hex(worker), php_sha256)?,
+        provenance: RuntimeProvenance::new(build_lock.provider().provider())?
             .with_provider_version(build_lock.provider().version())?
             .with_source_digest(source_digest)?
             .with_link_plan_digest(link_plan_digest)?,
-    )?;
+    })?;
 
-    build_lock.validate_runtime_profile(recipe, &metadata)?;
+    build_lock.ensure_runtime_profile(recipe, &metadata)?;
 
     let licenses = ingest_static_php_cli_licenses(
         build_lock,
@@ -588,7 +588,7 @@ fn validate_windows_prefix(
         path: prefix.to_path_buf(),
         detail,
     };
-    ripht_runtime_manifest::validate_runtime_prefix(
+    ripht_runtime_manifest::ensure_php_prefix(
         prefix,
         os,
         arch,

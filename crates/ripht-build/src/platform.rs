@@ -288,11 +288,11 @@ pub async fn collect_static_php_cli_platform_inputs(
         (Some("linux"), Some("gnu" | "musl"), PlatformToolKind::MacOs { .. })
         | (Some("macos"), None, PlatformToolKind::Linux { .. }) => {
             Err(StaticPhpCliPlatformError::ToolTargetMismatch {
-                target: target.triple().to_string(),
+                target: target.as_str().to_string(),
             })
         }
         _ => Err(StaticPhpCliPlatformError::UnsupportedTarget {
-            target: target.triple().to_string(),
+            target: target.as_str().to_string(),
         }),
     }
 }

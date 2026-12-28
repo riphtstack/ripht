@@ -151,8 +151,8 @@ pub fn source_build_lock(
     }
     if output.target != *recipe.target() {
         return Err(ProviderOutputError::TargetMismatch {
-            expected: recipe.target().triple().to_string(),
-            found: output.target.triple().to_string(),
+            expected: recipe.target().as_str().to_string(),
+            found: output.target.as_str().to_string(),
         });
     }
 

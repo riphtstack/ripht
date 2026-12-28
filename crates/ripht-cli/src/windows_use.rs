@@ -15,8 +15,8 @@ use std::process::ExitCode;
 use ripht::config::ConfigOverrides;
 use ripht_runtime_manifest::cargo_selection::BUILD_ENV;
 use ripht_runtime_manifest::{
-    BuildId, BuildName, BuildSelection, PhpRelease, php_version, query_libs, resolve_build_name,
-    validate_runtime_prefix,
+    BuildId, BuildName, BuildSelection, PhpRelease, ensure_php_prefix, php_version, query_libs,
+    resolve_build_name,
 };
 use serde::Serialize;
 
@@ -53,7 +53,7 @@ pub(crate) fn select(
     if args.global && args.options.runtime_store.is_some() {
         return Err(failed(Problem::reported(
             "global_runtime_store_conflict",
-            "Remove --runtime-store when using --global. Set RIPHT_RUNTIME_STORE or RIPHT_HOME to an absolute directory to change where Ripht keeps its global builds.",
+            "Remove --runtime-store when using --global. Set RIPHT_BUILD_STORE or RIPHT_HOME to an absolute directory to change where Ripht keeps its global builds.",
         )));
     }
     let (project, store_root) = if args.global {
@@ -95,7 +95,7 @@ pub(crate) fn select(
 
 /// Whether Cargo can link the PHP prefix: the check `ripht-php-sapi`'s build runs.
 fn can_link(prefix: &Path) -> Result<(), String> {
-    validate_runtime_prefix(prefix, "windows", "x86_64", "msvc", query_libs)
+    ensure_php_prefix(prefix, "windows", "x86_64", "msvc", query_libs)
 }
 
 struct UseCommand {

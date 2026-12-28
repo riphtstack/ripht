@@ -6,8 +6,8 @@ use ripht_build::{
 };
 use ripht_runtime_manifest::{
     BuiltExtensions, ExtensionInputs, ProviderPin, RuntimeArtifactDigests, RuntimeArtifacts,
-    RuntimeLicenseEntry, RuntimeLicenseManifest, RuntimeProfileMetadata, RuntimeProvenance,
-    RuntimeSapi, RuntimeTargetTriple, ThreadModel,
+    RuntimeLicenseEntry, RuntimeLicenseManifest, RuntimeProfile, RuntimeProfileInput,
+    RuntimeProvenance, RuntimeSapi, RuntimeTargetTriple, ThreadModel,
 };
 
 fn recipe() -> RuntimeRecipe {
@@ -42,22 +42,22 @@ fn artifact(name: &str, digest: char) -> ResolvedArtifact {
     .unwrap()
 }
 
-fn profile() -> RuntimeProfileMetadata {
-    RuntimeProfileMetadata::new(
-        "sha256:runtime",
-        "4".repeat(64),
-        "8.5.14",
-        RuntimeSapi::Embed,
-        ThreadModel::Nts,
-        RuntimeTargetTriple::new("aarch64-apple-darwin").unwrap(),
-        BuiltExtensions::default(),
-        RuntimeArtifacts::new("prefix", "worker", "php").unwrap(),
-        RuntimeArtifactDigests::new("5".repeat(64), "6".repeat(64)).unwrap(),
-        RuntimeProvenance::new("static-php-cli")
+fn profile() -> RuntimeProfile {
+    RuntimeProfile::new(RuntimeProfileInput {
+        runtime_fingerprint: "sha256:runtime".into(),
+        build_lock_sha256: "4".repeat(64).into(),
+        php_version: "8.5.14".into(),
+        sapi: RuntimeSapi::Embed,
+        thread_model: ThreadModel::Nts,
+        target: RuntimeTargetTriple::new("aarch64-apple-darwin").unwrap(),
+        extensions: BuiltExtensions::default(),
+        artifacts: RuntimeArtifacts::new("prefix", "worker", "php").unwrap(),
+        artifact_digests: RuntimeArtifactDigests::new("5".repeat(64), "6".repeat(64)).unwrap(),
+        provenance: RuntimeProvenance::new("static-php-cli")
             .unwrap()
             .with_provider_version("3.0.0-alpha.1+ripht.1")
             .unwrap(),
-    )
+    })
     .unwrap()
 }
 

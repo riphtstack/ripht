@@ -22,7 +22,7 @@ use ripht::PhpBuild;
 use ripht::advanced::build::{BuildLease, PhpRelease};
 use ripht::build::{BuildId, BuildName, BuildSelection};
 use ripht::config::PhpSelection;
-use ripht::runtime::RuntimeProfileMetadata;
+use ripht::runtime::RuntimeProfile;
 use serde::Serialize;
 use toml_edit::Item;
 
@@ -194,7 +194,7 @@ impl Session {
                 if self.config.as_ref().is_some_and(|config| !uses_global_runtime_store(config)) {
                     command.extend([
                         "env".to_owned(),
-                        format!("RIPHT_RUNTIME_STORE={}", self.store.root().display()),
+                        format!("RIPHT_BUILD_STORE={}", self.store.root().display()),
                     ]);
                 }
                 command.extend(["ripht", "use", "<name>", "--global"].map(str::to_owned));
@@ -270,10 +270,9 @@ impl Session {
             PhpSelection::GlobalDefault(lease) => (Some(lease), None, "global"),
         };
         let profile = lease.map(|lease| self.read_profile(lease)).transpose()?;
-        let version = profile.as_ref().map_or(
-            ripht::execution::PHP_VERSION,
-            RuntimeProfileMetadata::php_version,
-        );
+        let version = profile
+            .as_ref()
+            .map_or(ripht::execution::PHP_VERSION, RuntimeProfile::php_version);
         self.render_selection(version, lease, file, source, default.as_ref())
     }
 
@@ -283,7 +282,7 @@ impl Session {
             .map_err(|error| self.fail(&error))
     }
 
-    fn read_profile(&self, lease: &BuildLease) -> Result<RuntimeProfileMetadata, Box<dyn Error>> {
+    fn read_profile(&self, lease: &BuildLease) -> Result<RuntimeProfile, Box<dyn Error>> {
         const LIMIT: u64 = 1024 * 1024;
         let mut contents = String::new();
         File::open(lease.path().join("ripht-runtime.json"))
@@ -305,7 +304,7 @@ impl Session {
                 "The PHP build report is too large.".to_owned(),
             ));
         }
-        RuntimeProfileMetadata::from_json(&contents).map_err(|error| {
+        RuntimeProfile::from_json(&contents).map_err(|error| {
             self.problem(
                 None,
                 Problem::reported(

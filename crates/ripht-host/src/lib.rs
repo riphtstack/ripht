@@ -267,10 +267,10 @@ pub use ripht_php_protocol::{TraceFunctionTypes, TraceTypeSet, TraceValueKind};
 pub use ripht_runtime_manifest::{
     ArtifactReference, ArtifactReferenceError, BuiltExtension, BuiltExtensions, ExtensionArtifact,
     ExtensionInputs, ExtensionNameError, ExtensionOrigin, ExtensionResolutionError,
-    ExtensionSource, PhpExtensionName, PhpExtensionNameError,
-    RUNTIME_PROFILE_METADATA_SCHEMA_VERSION, ResolvedExtension, ResolvedExtensions,
-    RuntimeArtifactDigests, RuntimeArtifacts, RuntimeProfileError, RuntimeProfileJsonError,
-    RuntimeProfileMetadata, RuntimeProvenance, RuntimeSapi, RuntimeTargetTriple, ThreadModel,
+    ExtensionSource, PhpExtensionName, PhpExtensionNameError, RUNTIME_PROFILE_SCHEMA_VERSION,
+    ResolvedExtension, ResolvedExtensions, RuntimeArtifactDigests, RuntimeArtifacts,
+    RuntimeProfile, RuntimeProfileError, RuntimeProfileInput, RuntimeProfileJsonError,
+    RuntimeProvenance, RuntimeSapi, RuntimeTargetTriple, ThreadModel,
 };
 #[cfg(feature = "http")]
 pub use roll::{RollError, RollOutcome, RollRequest};

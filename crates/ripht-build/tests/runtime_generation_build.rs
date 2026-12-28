@@ -18,7 +18,7 @@ use ripht_build::{
     read_static_php_cli_output, source_build_lock,
 };
 use ripht_runtime_manifest::{
-    ExtensionInputs, ProviderPin, REQUIRED_PHP_HEADERS, RuntimeProfileMetadata, RuntimeTargetTriple,
+    ExtensionInputs, ProviderPin, REQUIRED_PHP_HEADERS, RuntimeProfile, RuntimeTargetTriple,
 };
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -100,10 +100,9 @@ fn the_profile_records_the_worker_the_lock_and_the_typed_extension_records() {
     let fixture = Fixture::new();
     let store = fixture.store();
     let root = store.generation_path(&fixture.install(&store).build_id);
-    let profile = RuntimeProfileMetadata::from_json(
-        &fs::read_to_string(root.join("ripht-runtime.json")).unwrap(),
-    )
-    .unwrap();
+    let profile =
+        RuntimeProfile::from_json(&fs::read_to_string(root.join("ripht-runtime.json")).unwrap())
+            .unwrap();
     let lock = RuntimeBuildLock::from_json(
         &fs::read_to_string(root.join("ripht-build-lock.json")).unwrap(),
     )
@@ -422,14 +421,14 @@ fn stage_artifact(root: &Path, workspace: &Path, artifact: &Path) {
 fn validate_generation(path: &Path) -> io::Result<()> {
     let invalid = |message: String| io::Error::new(io::ErrorKind::InvalidData, message);
     let text = |name: &str| fs::read_to_string(path.join(name));
-    let profile = RuntimeProfileMetadata::from_json(&text("ripht-runtime.json")?)
+    let profile = RuntimeProfile::from_json(&text("ripht-runtime.json")?)
         .map_err(|error| invalid(error.to_string()))?;
     let recipe = RuntimeRecipe::from_json(&text("ripht-recipe.json")?)
         .map_err(|error| invalid(error.to_string()))?;
     let lock = RuntimeBuildLock::from_json(&text("ripht-build-lock.json")?)
         .map_err(|error| invalid(error.to_string()))?;
 
-    lock.validate_runtime_profile(&recipe, &profile)
+    lock.ensure_runtime_profile(&recipe, &profile)
         .map_err(|error| invalid(error.to_string()))?;
     text("ripht-licenses.json")?;
 

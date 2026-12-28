@@ -71,7 +71,7 @@ const EMBED_LIBRARY: &str = "php8embed.lib";
 /// when a schema-6 link plan cannot be derived from a prefix.
 #[derive(Debug)]
 #[non_exhaustive]
-pub enum GenerateError {
+pub enum LinkPlanGenerateError {
     /// `target_os` is not supported by [`generate`] (only `"macos"` is
     /// supported).
     UnsupportedTarget {
@@ -103,7 +103,7 @@ pub enum GenerateError {
     },
 }
 
-impl std::fmt::Display for GenerateError {
+impl std::fmt::Display for LinkPlanGenerateError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::UnsupportedTarget { os } => write!(
@@ -149,6 +149,8 @@ impl std::fmt::Display for GenerateError {
     }
 }
 
+impl std::error::Error for LinkPlanGenerateError {}
+
 /// Generates a schema-6 macOS link plan as JSON bytes from `prefix` and its
 /// `php-config --libs` output.
 ///
@@ -159,7 +161,7 @@ impl std::fmt::Display for GenerateError {
 ///
 /// # Errors
 ///
-/// Returns [`GenerateError`] if `target_os != "macos"`, `php_config_libs` is
+/// Returns [`LinkPlanGenerateError`] if `target_os != "macos"`, `php_config_libs` is
 /// empty or contains an unmapped flag, `libclang_rt*.a` is missing or
 /// ambiguous, or reading `<prefix>/lib/` fails.
 pub fn generate(
@@ -168,9 +170,9 @@ pub fn generate(
     target_env: &str,
     prefix: &Path,
     php_config_libs: &str,
-) -> Result<Vec<u8>, GenerateError> {
+) -> Result<Vec<u8>, LinkPlanGenerateError> {
     if target_os != "macos" {
-        return Err(GenerateError::UnsupportedTarget {
+        return Err(LinkPlanGenerateError::UnsupportedTarget {
             os: target_os.to_string(),
         });
     }
@@ -200,7 +202,7 @@ pub fn generate(
 /// pointing back here. Empty output is refused for the same reason: the two
 /// directives above it are structural, so a plan derived from no libraries at
 /// all still passes the contract.
-fn directives(libs: &str, prefix: &Path) -> Result<Vec<String>, GenerateError> {
+fn directives(libs: &str, prefix: &Path) -> Result<Vec<String>, LinkPlanGenerateError> {
     let mut out = vec![
         "rustc-link-search=native={prefix}/lib".to_string(),
         "rustc-link-arg=-Wl,-force_load,{prefix}/lib/libphp.a".to_string(),
@@ -208,7 +210,7 @@ fn directives(libs: &str, prefix: &Path) -> Result<Vec<String>, GenerateError> {
 
     let tokens: Vec<&str> = libs.split_whitespace().collect();
     if tokens.is_empty() {
-        return Err(GenerateError::NoLibs(prefix.to_path_buf()));
+        return Err(LinkPlanGenerateError::NoLibs(prefix.to_path_buf()));
     }
 
     let mut index = 0;
@@ -218,7 +220,7 @@ fn directives(libs: &str, prefix: &Path) -> Result<Vec<String>, GenerateError> {
             "-framework" => {
                 let name = tokens
                     .get(index + 1)
-                    .ok_or_else(|| GenerateError::UnknownToken(token.to_string()))?;
+                    .ok_or_else(|| LinkPlanGenerateError::UnknownToken(token.to_string()))?;
                 out.push(format!("rustc-link-lib=framework={name}"));
                 index += 2;
             }
@@ -232,7 +234,7 @@ fn directives(libs: &str, prefix: &Path) -> Result<Vec<String>, GenerateError> {
                 out.push(format!("rustc-link-lib=dylib={}", &token[2..]));
                 index += 1;
             }
-            _ => return Err(GenerateError::UnknownToken(token.to_string())),
+            _ => return Err(LinkPlanGenerateError::UnknownToken(token.to_string())),
         }
     }
 
@@ -250,7 +252,7 @@ fn directives(libs: &str, prefix: &Path) -> Result<Vec<String>, GenerateError> {
 /// Neither zero nor several is answerable. Zero leaves the builtins unresolved,
 /// several leaves no basis for choosing, and both are the kind of guess that
 /// surfaces at link time in another crate.
-fn compiler_rt(prefix: &Path) -> Result<String, GenerateError> {
+fn compiler_rt(prefix: &Path) -> Result<String, LinkPlanGenerateError> {
     let mut found: Vec<String> = read_lib(prefix)?
         .into_iter()
         .filter(|name| name.starts_with("libclang_rt"))
@@ -260,16 +262,16 @@ fn compiler_rt(prefix: &Path) -> Result<String, GenerateError> {
         return Ok(found.remove(0));
     }
 
-    Err(GenerateError::CompilerRt { found: found.len() })
+    Err(LinkPlanGenerateError::CompilerRt { found: found.len() })
 }
 
-fn read_lib(prefix: &Path) -> Result<Vec<String>, GenerateError> {
+fn read_lib(prefix: &Path) -> Result<Vec<String>, LinkPlanGenerateError> {
     let mut names = Vec::new();
     let entries = std::fs::read_dir(prefix.join("lib"))
-        .map_err(|error| GenerateError::Archives(error.to_string()))?;
+        .map_err(|error| LinkPlanGenerateError::Archives(error.to_string()))?;
 
     for entry in entries {
-        let entry = entry.map_err(|error| GenerateError::Archives(error.to_string()))?;
+        let entry = entry.map_err(|error| LinkPlanGenerateError::Archives(error.to_string()))?;
         if let Some(name) = archive_name(&entry.file_name())? {
             names.push(name);
         }
@@ -283,14 +285,17 @@ fn read_lib(prefix: &Path) -> Result<Vec<String>, GenerateError> {
 ///
 /// # Errors
 ///
-/// Returns [`GenerateError::Archives`] if `entry` ends with `".a"` but is not
+/// Returns [`LinkPlanGenerateError::Archives`] if `entry` ends with `".a"` but is not
 /// valid UTF-8, since static archives must be representable in JSON.
-pub fn archive_name(entry: &OsStr) -> Result<Option<String>, GenerateError> {
+pub fn archive_name(entry: &OsStr) -> Result<Option<String>, LinkPlanGenerateError> {
     suffixed_archive_name(entry, ".a")
 }
 
 /// [`archive_name`] for a given archive suffix: `.a` on Unix, `.lib` for MSVC.
-fn suffixed_archive_name(entry: &OsStr, suffix: &str) -> Result<Option<String>, GenerateError> {
+fn suffixed_archive_name(
+    entry: &OsStr,
+    suffix: &str,
+) -> Result<Option<String>, LinkPlanGenerateError> {
     if !entry.as_encoded_bytes().ends_with(suffix.as_bytes()) {
         return Ok(None);
     }
@@ -299,7 +304,7 @@ fn suffixed_archive_name(entry: &OsStr, suffix: &str) -> Result<Option<String>, 
         .to_str()
         .map(|name| Some(name.to_string()))
         .ok_or_else(|| {
-            GenerateError::Archives(format!(
+            LinkPlanGenerateError::Archives(format!(
                 "{} is not valid UTF-8, and an archive that cannot be named \
                  cannot be declared in a plan",
                 entry.to_string_lossy()
@@ -312,7 +317,7 @@ fn suffixed_archive_name(entry: &OsStr, suffix: &str) -> Result<Option<String>, 
 /// All of them, not only the ones directives name: the archive list is also
 /// what the build script watches for changes, and a prefix whose contents moved
 /// without a rebuild is the failure this pins down.
-fn archives(prefix: &Path) -> Result<Vec<serde_json::Value>, GenerateError> {
+fn archives(prefix: &Path) -> Result<Vec<serde_json::Value>, LinkPlanGenerateError> {
     read_lib(prefix)?
         .iter()
         .map(|name| archive_record(prefix, name))
@@ -320,9 +325,9 @@ fn archives(prefix: &Path) -> Result<Vec<serde_json::Value>, GenerateError> {
 }
 
 /// One `lib/<name>` archive record with its digest.
-fn archive_record(prefix: &Path, name: &str) -> Result<serde_json::Value, GenerateError> {
+fn archive_record(prefix: &Path, name: &str) -> Result<serde_json::Value, LinkPlanGenerateError> {
     let bytes = std::fs::read(prefix.join("lib").join(name))
-        .map_err(|error| GenerateError::Archives(error.to_string()))?;
+        .map_err(|error| LinkPlanGenerateError::Archives(error.to_string()))?;
     Ok(json!({
         "path": format!("lib/{name}"),
         "sha256": format!("{:x}", Sha256::digest(&bytes)),
@@ -351,7 +356,7 @@ fn directives_digest(directives: &[String]) -> String {
 ///
 /// # Errors
 ///
-/// Returns [`GenerateError`] if `target_env != "msvc"`, `spc_libs` is empty or
+/// Returns [`LinkPlanGenerateError`] if `target_env != "msvc"`, `spc_libs` is empty or
 /// contains an unrecognized token, `php8embed.lib` is missing, or reading
 /// `<prefix>/lib/` fails.
 pub fn generate_windows(
@@ -359,16 +364,16 @@ pub fn generate_windows(
     target_env: &str,
     prefix: &Path,
     spc_libs: &str,
-) -> Result<Vec<u8>, GenerateError> {
+) -> Result<Vec<u8>, LinkPlanGenerateError> {
     if target_env != "msvc" {
-        return Err(GenerateError::UnsupportedWindowsEnv {
+        return Err(LinkPlanGenerateError::UnsupportedWindowsEnv {
             env: target_env.to_string(),
         });
     }
 
     let tokens = windows_tokens(spc_libs);
     if tokens.is_empty() {
-        return Err(GenerateError::NoLibs(prefix.to_path_buf()));
+        return Err(LinkPlanGenerateError::NoLibs(prefix.to_path_buf()));
     }
 
     let libraries = read_windows_lib(prefix)?;
@@ -383,7 +388,7 @@ pub fn generate_windows(
             continue;
         }
         let Some(stem) = msvc_library_stem(&token) else {
-            return Err(GenerateError::UnknownToken(token));
+            return Err(LinkPlanGenerateError::UnknownToken(token));
         };
 
         let static_first = [format!("{stem}_a.lib"), format!("{stem}.lib")];
@@ -405,7 +410,7 @@ pub fn generate_windows(
     }
 
     if !embed {
-        return Err(GenerateError::NoEmbedLibrary);
+        return Err(LinkPlanGenerateError::NoEmbedLibrary);
     }
     complete_generated_platform_directives("windows", &mut directives);
 
@@ -470,13 +475,13 @@ fn msvc_library_stem(token: &str) -> Option<&str> {
 }
 
 /// Every `lib/*.lib` in the prefix, sorted.
-fn read_windows_lib(prefix: &Path) -> Result<Vec<String>, GenerateError> {
+fn read_windows_lib(prefix: &Path) -> Result<Vec<String>, LinkPlanGenerateError> {
     let mut names = Vec::new();
     let entries = std::fs::read_dir(prefix.join("lib"))
-        .map_err(|error| GenerateError::Archives(error.to_string()))?;
+        .map_err(|error| LinkPlanGenerateError::Archives(error.to_string()))?;
 
     for entry in entries {
-        let entry = entry.map_err(|error| GenerateError::Archives(error.to_string()))?;
+        let entry = entry.map_err(|error| LinkPlanGenerateError::Archives(error.to_string()))?;
         if let Some(name) = suffixed_archive_name(&entry.file_name(), ".lib")? {
             names.push(name);
         }

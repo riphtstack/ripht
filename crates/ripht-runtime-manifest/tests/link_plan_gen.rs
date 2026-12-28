@@ -14,7 +14,7 @@ use std::path::Path;
 use std::path::PathBuf;
 
 use ripht_runtime_manifest::{
-    GenerateError, LINK_PLAN as CURRENT_LINK_PLAN, LINK_PLAN_SCHEMA_VERSION,
+    LINK_PLAN as CURRENT_LINK_PLAN, LINK_PLAN_SCHEMA_VERSION, LinkPlanGenerateError,
     WINDOWS_REQUIRED_LINK_DIRECTIVES, cargo_plan_from_bytes as validate_plan, generate_link_plan,
     generate_windows_link_plan,
 };
@@ -332,14 +332,14 @@ fn windows_generation_refuses_what_it_cannot_map() {
         )
         .expect_err("an unmapped token is refused");
         assert!(
-            matches!(&error, GenerateError::UnknownToken(found) if found == token),
+            matches!(&error, LinkPlanGenerateError::UnknownToken(found) if found == token),
             "{token}: {error}"
         );
     }
 
     assert!(matches!(
         generate_windows_link_plan("x86_64", "msvc", &prefix, "  "),
-        Err(GenerateError::NoLibs(_))
+        Err(LinkPlanGenerateError::NoLibs(_))
     ));
     let error = generate_windows_link_plan("x86_64", "msvc", &prefix, "libssl.lib kernel32.lib")
         .expect_err("a list without the embed library is refused");

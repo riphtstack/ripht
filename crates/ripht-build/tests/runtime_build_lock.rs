@@ -5,7 +5,7 @@ use ripht_build::{
 };
 use ripht_runtime_manifest::{
     BuiltExtension, BuiltExtensions, ExtensionInputs, ExtensionSource, PhpExtensionName,
-    ProviderPin, RuntimeArtifactDigests, RuntimeArtifacts, RuntimeProfileMetadata,
+    ProviderPin, RuntimeArtifactDigests, RuntimeArtifacts, RuntimeProfile, RuntimeProfileInput,
     RuntimeProvenance, RuntimeSapi, RuntimeTargetTriple, ThreadModel,
 };
 use sha2::{Digest, Sha256};
@@ -93,7 +93,7 @@ fn profile(
     build_lock_sha256: String,
     target: RuntimeTargetTriple,
     provider_name: &str,
-) -> RuntimeProfileMetadata {
+) -> RuntimeProfile {
     profile_with_extensions(
         recipe,
         build_lock_sha256,
@@ -109,22 +109,22 @@ fn profile_with_extensions(
     target: RuntimeTargetTriple,
     provider_name: &str,
     extensions: BuiltExtensions,
-) -> RuntimeProfileMetadata {
-    RuntimeProfileMetadata::new(
-        "sha256:runtime",
-        build_lock_sha256,
-        recipe.php_version(),
-        RuntimeSapi::Embed,
-        ThreadModel::Nts,
-        target,
-        extensions,
-        RuntimeArtifacts::new("prefix", "worker", "php").unwrap(),
-        RuntimeArtifactDigests::new("a".repeat(64), "b".repeat(64)).unwrap(),
-        RuntimeProvenance::new(provider_name)
+) -> RuntimeProfile {
+    RuntimeProfile::new(RuntimeProfileInput {
+        runtime_fingerprint: "sha256:runtime".into(),
+        build_lock_sha256: build_lock_sha256.into(),
+        php_version: recipe.php_version().into(),
+        sapi: RuntimeSapi::Embed,
+        thread_model: ThreadModel::Nts,
+        target: target,
+        extensions: extensions,
+        artifacts: RuntimeArtifacts::new("prefix", "worker", "php").unwrap(),
+        artifact_digests: RuntimeArtifactDigests::new("a".repeat(64), "b".repeat(64)).unwrap(),
+        provenance: RuntimeProvenance::new(provider_name)
             .unwrap()
             .with_provider_version("3.0.0-alpha.1+ripht.1")
             .unwrap(),
-    )
+    })
     .unwrap()
 }
 
@@ -423,7 +423,7 @@ fn lock_binds_the_emitted_runtime_profile() {
         "static-php-cli",
     );
     build_lock
-        .validate_runtime_profile(&recipe, &matching)
+        .ensure_runtime_profile(&recipe, &matching)
         .unwrap();
 
     let wrong_digest = profile(
@@ -434,7 +434,7 @@ fn lock_binds_the_emitted_runtime_profile() {
     );
     assert!(matches!(
         build_lock
-            .validate_runtime_profile(&recipe, &wrong_digest)
+            .ensure_runtime_profile(&recipe, &wrong_digest)
             .unwrap_err(),
         RuntimeBuildLockProfileError::DigestMismatch { .. }
     ));
@@ -446,14 +446,14 @@ fn lock_binds_the_emitted_runtime_profile() {
     );
     assert!(matches!(
         build_lock
-            .validate_runtime_profile(&recipe, &wrong_target)
+            .ensure_runtime_profile(&recipe, &wrong_target)
             .unwrap_err(),
         RuntimeBuildLockProfileError::TargetMismatch
     ));
     let wrong_provider = profile(&recipe, digest, recipe.target().clone(), "another-provider");
     assert!(matches!(
         build_lock
-            .validate_runtime_profile(&recipe, &wrong_provider)
+            .ensure_runtime_profile(&recipe, &wrong_provider)
             .unwrap_err(),
         RuntimeBuildLockProfileError::ProviderMismatch
     ));
@@ -461,10 +461,10 @@ fn lock_binds_the_emitted_runtime_profile() {
     let mut wrong_php_json: serde_json::Value =
         serde_json::from_str(&matching.to_json().unwrap()).unwrap();
     wrong_php_json["php_version"] = serde_json::json!("8.5.9");
-    let wrong_php = RuntimeProfileMetadata::from_json(&wrong_php_json.to_string()).unwrap();
+    let wrong_php = RuntimeProfile::from_json(&wrong_php_json.to_string()).unwrap();
     assert!(matches!(
         build_lock
-            .validate_runtime_profile(&recipe, &wrong_php)
+            .ensure_runtime_profile(&recipe, &wrong_php)
             .unwrap_err(),
         RuntimeBuildLockProfileError::PhpVersionMismatch
     ));
@@ -472,11 +472,10 @@ fn lock_binds_the_emitted_runtime_profile() {
     let mut wrong_extensions_json: serde_json::Value =
         serde_json::from_str(&matching.to_json().unwrap()).unwrap();
     wrong_extensions_json["extensions"] = serde_json::json!([]);
-    let wrong_extensions =
-        RuntimeProfileMetadata::from_json(&wrong_extensions_json.to_string()).unwrap();
+    let wrong_extensions = RuntimeProfile::from_json(&wrong_extensions_json.to_string()).unwrap();
     assert!(matches!(
         build_lock
-            .validate_runtime_profile(&recipe, &wrong_extensions)
+            .ensure_runtime_profile(&recipe, &wrong_extensions)
             .unwrap_err(),
         RuntimeBuildLockProfileError::ExtensionsMismatch
     ));
@@ -504,7 +503,7 @@ fn lock_binds_the_emitted_runtime_profile() {
     );
     assert!(matches!(
         cli_lock
-            .validate_runtime_profile(&cli_recipe, &cli_profile)
+            .ensure_runtime_profile(&cli_recipe, &cli_profile)
             .unwrap_err(),
         RuntimeBuildLockProfileError::SapiMismatch
     ));
@@ -563,7 +562,7 @@ fn lock_records_and_validates_the_provider_extension_closure() {
         resolved,
     );
     build_lock
-        .validate_runtime_profile(&recipe, &matching)
+        .ensure_runtime_profile(&recipe, &matching)
         .unwrap();
 
     let requested_only = profile(
@@ -574,7 +573,7 @@ fn lock_records_and_validates_the_provider_extension_closure() {
     );
     assert!(matches!(
         build_lock
-            .validate_runtime_profile(&recipe, &requested_only)
+            .ensure_runtime_profile(&recipe, &requested_only)
             .unwrap_err(),
         RuntimeBuildLockProfileError::ExtensionsMismatch
     ));

@@ -31,9 +31,9 @@ pub enum ConfigKey {
     /// directory (default: `<public>/index.php`, env override:
     /// `RIPHT_APP_FRONT_CONTROLLER`).
     FrontController,
-    /// `[runtime] store` — directory where the project stores PHP runtime
+    /// `[build] store` — directory where the project stores PHP runtime
     /// builds (default: `.ripht/runtime/default`, env override:
-    /// `RIPHT_RUNTIME_STORE`).
+    /// `RIPHT_BUILD_STORE`).
     BuildStore,
     /// `[php] build` — PHP build pinned by the project (default: none;
     /// overridden via `RIPHT_PHP_BUILD` in [`PhpSelection::resolve`]).
@@ -435,7 +435,7 @@ pub enum ConfigDirectory {
 /// | `[app] front_controller` | `public/index.php` | `RIPHT_APP_FRONT_CONTROLLER` | PHP script answering non-file requests (moves to `<public>/index.php` automatically if only `public` changes) |
 /// | `[php] build` | none | `RIPHT_PHP_BUILD` (via [`PhpSelection::resolve`]) | Pinned PHP build name or ID |
 /// | `[php.ini]` | none | — | Startup PHP INI directives (all values must be TOML strings) |
-/// | `[runtime] store` | `.ripht/runtime/default` | `RIPHT_RUNTIME_STORE` | Directory holding project PHP runtime builds |
+/// | `[build] store` | `.ripht/runtime/default` | `RIPHT_BUILD_STORE` | Directory holding project PHP runtime builds |
 /// | `[serve] address` | `127.0.0.1:8747` | `RIPHT_SERVE_ADDRESS` | Listener `host:port` |
 /// | `[serve] workers` | `1` | `RIPHT_SERVE_WORKERS` | Number of PHP workers (must be >= 1) |
 /// | `[serve] write_timeout` | unset | `RIPHT_SERVE_WRITE_TIMEOUT` | Stalled connection write timeout (for example, `"30s"`) |
@@ -604,7 +604,7 @@ impl RiphtConfig {
 
     /// Returns the resolved path to the runtime build store.
     ///
-    /// If `[runtime] store` is relative, it is resolved against the directory
+    /// If `[build] store` is relative, it is resolved against the directory
     /// containing the `ripht.toml` file that set it, or against the invocation
     /// directory otherwise.
     pub fn runtime_store_path(&self) -> &Path {
@@ -814,8 +814,8 @@ impl ConfigBuilder {
         self.build_config(false)
     }
 
-    /// Resolves only `[php] build` and `[runtime] store` (plus
-    /// `RIPHT_RUNTIME_STORE` and `runtime_store` overrides), skipping web
+    /// Resolves only `[php] build` and `[build] store` (plus
+    /// `RIPHT_BUILD_STORE` and `runtime_store` overrides), skipping web
     /// serving settings and `[php.ini]`.
     ///
     /// Used by CLI script runners (`ripht run` / `php`) that need to select a
@@ -1224,10 +1224,10 @@ fn parse_file(
         })?;
     let mut settings = Vec::new();
     for (section, item) in document.iter() {
-        if php_selection_only && !matches!(section, "php" | "runtime") {
+        if php_selection_only && !matches!(section, "php" | "build") {
             continue;
         }
-        if !matches!(section, "app" | "php" | "runtime" | "serve") {
+        if !matches!(section, "app" | "php" | "build" | "serve") {
             return Err(ConfigError::UnknownKey {
                 file: path.to_path_buf(),
                 location: key_location(document.as_table(), section, contents),
@@ -1287,7 +1287,7 @@ fn parse_section(
         let key = match (section, name) {
             ("app", "public") => ConfigKey::PublicRoot,
             ("app", "front_controller") => ConfigKey::FrontController,
-            ("runtime", "store") => ConfigKey::BuildStore,
+            ("build", "store") => ConfigKey::BuildStore,
             ("php", "build") => ConfigKey::PhpBuild,
             ("serve", "address") => ConfigKey::Address,
             ("serve", "workers") => ConfigKey::Workers,
@@ -1477,7 +1477,7 @@ fn environment_key(name: &OsStr) -> Option<ConfigKey> {
     match name.to_str()? {
         "RIPHT_APP_PUBLIC" => Some(ConfigKey::PublicRoot),
         "RIPHT_APP_FRONT_CONTROLLER" => Some(ConfigKey::FrontController),
-        "RIPHT_RUNTIME_STORE" => Some(ConfigKey::BuildStore),
+        "RIPHT_BUILD_STORE" => Some(ConfigKey::BuildStore),
         "RIPHT_SERVE_ADDRESS" => Some(ConfigKey::Address),
         "RIPHT_SERVE_WORKERS" => Some(ConfigKey::Workers),
         "RIPHT_SERVE_TRACE_INCLUDE" => Some(ConfigKey::TraceInclude),

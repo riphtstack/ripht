@@ -26,8 +26,7 @@ use cap_std::fs::{Dir, File, Metadata as CapMetadata, MetadataExt, OpenOptions};
 #[cfg(unix)]
 use crate::process::inheritance::ChildDescriptors;
 use crate::{
-    RuntimeError, RuntimeProfileJsonError, RuntimeProfileMetadata, RuntimeSapi, ThreadModel,
-    WorkerCommand,
+    RuntimeError, RuntimeProfile, RuntimeProfileJsonError, RuntimeSapi, ThreadModel, WorkerCommand,
 };
 use ripht_build::{
     BuildId, BuildLease, BuildName, BuildStore, BuildStoreError, RuntimeBuildLock,
@@ -36,10 +35,10 @@ use ripht_build::{
 };
 use ripht_php_protocol::{WORKER_ENV, WORKER_TOKEN};
 use ripht_runtime_manifest::{
-    LINK_PLAN_SCHEMA_VERSION, LicenseBundleError, LicenseManifestJsonError, LinkPlanSchema,
+    LINK_PLAN_SCHEMA_VERSION, LicenseManifestJsonError, LicenseNoticesError, LinkPlanSchema,
     PHP_CONFIG, REQUIRED_PHP_HEADERS as REQUIRED_PREFIX_FILES, RuntimeLicenseManifest,
-    ValidatedLinkPlan, inspect_link_plan_from_bytes, link_plan_schema, php_static_library,
-    query_libs, validate_runtime_prefix,
+    ValidatedLinkPlan, ensure_php_prefix, inspect_link_plan_from_bytes, link_plan_schema,
+    php_static_library, query_libs,
 };
 use sha2::{Digest, Sha256};
 
@@ -96,7 +95,7 @@ fn validate_runtime_target(actual: &str) -> Result<(), PhpBuildError> {
 #[derive(Clone, Debug)]
 pub struct PhpBuild {
     root: PathBuf,
-    metadata: RuntimeProfileMetadata,
+    metadata: RuntimeProfile,
     lease: Option<Arc<BuildLease>>,
 }
 
@@ -105,7 +104,7 @@ pub struct PhpBuild {
 #[derive(Clone, Debug)]
 pub struct WorkerBuild {
     root: PathBuf,
-    metadata: RuntimeProfileMetadata,
+    metadata: RuntimeProfile,
 }
 
 impl WorkerBuild {
@@ -115,7 +114,7 @@ impl WorkerBuild {
     }
 
     /// Returns the generation's runtime profile.
-    pub fn metadata(&self) -> &RuntimeProfileMetadata {
+    pub fn metadata(&self) -> &RuntimeProfile {
         &self.metadata
     }
 }
@@ -158,12 +157,9 @@ impl PhpBuild {
         }
         let directory = open_capability_directory(&root)?;
 
-        let metadata = RuntimeProfileMetadata::from_json(&read_manifest(
-            &root,
-            &directory,
-            RUNTIME_METADATA_FILE,
-        )?)
-        .map_err(PhpBuildError::Metadata)?;
+        let metadata =
+            RuntimeProfile::from_json(&read_manifest(&root, &directory, RUNTIME_METADATA_FILE)?)
+                .map_err(PhpBuildError::Metadata)?;
         check_link_plan_schema(&root, &directory, &metadata)?;
 
         let build_lock = validate_generation_manifests(&root, &directory, &metadata)?;
@@ -189,12 +185,9 @@ impl PhpBuild {
             source,
         })?;
         let directory = open_capability_directory(&root)?;
-        let metadata = RuntimeProfileMetadata::from_json(&read_manifest(
-            &root,
-            &directory,
-            RUNTIME_METADATA_FILE,
-        )?)
-        .map_err(PhpBuildError::Metadata)?;
+        let metadata =
+            RuntimeProfile::from_json(&read_manifest(&root, &directory, RUNTIME_METADATA_FILE)?)
+                .map_err(PhpBuildError::Metadata)?;
         check_link_plan_schema(&root, &directory, &metadata)
     }
 
@@ -271,7 +264,7 @@ impl PhpBuild {
     }
 
     /// Returns the validated runtime profile.
-    pub fn metadata(&self) -> &RuntimeProfileMetadata {
+    pub fn metadata(&self) -> &RuntimeProfile {
         &self.metadata
     }
 
@@ -360,7 +353,7 @@ impl PhpBuild {
             return Err(PhpBuildError::UnsupportedThreadModel);
         }
         let target = self.metadata.target();
-        validate_runtime_target(target.triple())?;
+        validate_runtime_target(target.as_str())?;
         let target_os = target.os().expect("the supported runtime target has an OS");
         let static_library = php_static_library(target_os);
 
@@ -468,7 +461,7 @@ impl PhpBuild {
             confine_file_if_present(&self.root, &prefix.join(PHP_CONFIG), "php-config")?;
         }
 
-        validate_runtime_prefix(
+        ensure_php_prefix(
             &prefix,
             target_os,
             target.arch(),
@@ -487,7 +480,7 @@ impl PhpBuild {
 fn validate_generation_manifests(
     root: &Path,
     directory: &Dir,
-    metadata: &RuntimeProfileMetadata,
+    metadata: &RuntimeProfile,
 ) -> Result<RuntimeBuildLock, PhpBuildError> {
     let recipe = RuntimeRecipe::from_json(&read_manifest(root, directory, RUNTIME_RECIPE_FILE)?)
         .map_err(PhpBuildError::Recipe)?;
@@ -499,7 +492,7 @@ fn validate_generation_manifests(
             .map_err(PhpBuildError::Licenses)?;
 
     build_lock
-        .validate_runtime_profile(&recipe, metadata)
+        .ensure_runtime_profile(&recipe, metadata)
         .map_err(PhpBuildError::BuildIdentity)?;
     validate_runtime_publication_inputs(&build_lock, &licenses)
         .map_err(PhpBuildError::PublicationIdentity)?;
@@ -507,7 +500,7 @@ fn validate_generation_manifests(
     let notices = root.join(RUNTIME_NOTICES_DIRECTORY);
     reject_symlink_components(root, &notices, RUNTIME_NOTICES_DIRECTORY)?;
     licenses
-        .validate_bundle(metadata, &notices)
+        .ensure_notices(metadata, &notices)
         .map_err(PhpBuildError::LicenseBundle)?;
 
     Ok(build_lock)
@@ -516,7 +509,7 @@ fn validate_generation_manifests(
 fn check_link_plan_schema(
     root: &Path,
     directory: &Dir,
-    metadata: &RuntimeProfileMetadata,
+    metadata: &RuntimeProfile,
 ) -> Result<(), PhpBuildError> {
     let relative =
         Path::new(metadata.artifacts().prefix().as_str()).join("lib/ripht-link-plan.json");
@@ -541,7 +534,7 @@ fn check_link_plan_schema(
 
 fn validate_link_plan_source(
     link_plan: &ValidatedLinkPlan,
-    metadata: &RuntimeProfileMetadata,
+    metadata: &RuntimeProfile,
     build_lock: &RuntimeBuildLock,
 ) -> Result<(), PhpBuildError> {
     let source = link_plan.source_inputs();
@@ -1037,7 +1030,7 @@ pub enum PhpBuildError {
     /// The build lock and license manifest identify different provider inputs.
     PublicationIdentity(RuntimePublicationInputsError),
     /// The runtime's notice directory does not match its license manifest.
-    LicenseBundle(LicenseBundleError),
+    LicenseBundle(LicenseNoticesError),
     /// A staged link plan does not identify the runtime inputs it accompanies.
     LinkPlanSourceMismatch {
         /// Link-plan source field that did not match.

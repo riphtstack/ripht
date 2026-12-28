@@ -43,7 +43,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .package_source_policy(PackageSourcePolicy::SourceOnly)
         .build()?;
 
-    println!("PHP {} for {}", recipe.php_version(), recipe.target().triple());
+    println!("PHP {} for {}", recipe.php_version(), recipe.target().as_str());
     Ok(())
 }
 ```

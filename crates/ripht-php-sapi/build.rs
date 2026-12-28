@@ -76,10 +76,10 @@ use ripht_runtime_manifest::{
     LINK_OWNER_ENV, LINK_PLAN, LinkPlanInput, PHP_8_5_VERSION_ID,
     PHP_8_6_VERSION_ID, PHP_CONFIG, PHP_PREFIX_ENV, PHP_VERSION_ENV,
     PHP_VERSION_HEADER, PhpPrefix, PrefixValidationError, StaticPhpLinkOwner,
-    check_prefix_release, derive_link_plan, docs_rs_enabled,
-    libphp_archives_cli_sapi, php_include_dir, php_static_library,
+    derive_link_plan, ensure_prefix_release, ensure_windows_crt_static,
+    is_docs_rs, libphp_contains_cli_sapi, php_include_dir, php_static_library,
     php_version_id, prefix_candidates, query_libs, sapi_shim_defines,
-    select_php_prefix, windows_crt_static_required,
+    select_php_prefix,
 };
 
 /// The most nodes one request's trace can hold.
@@ -161,7 +161,7 @@ fn main() {
     .unwrap_or_else(|error| panic!("{error}"));
     println!("cargo::metadata=link_owner={}", link_owner.metadata_value());
 
-    if docs_rs_enabled(
+    if is_docs_rs(
         env::var("DOCS_RS")
             .ok()
             .as_deref(),
@@ -237,7 +237,7 @@ fn require_windows_msvc_static_crt(target_env: &str) -> Result<(), String> {
         ));
     }
     let features = env::var("CARGO_CFG_TARGET_FEATURE").unwrap_or_default();
-    windows_crt_static_required(&features)
+    ensure_windows_crt_static(&features)
 }
 
 fn cargo_error(message: &str) {
@@ -271,7 +271,7 @@ fn emit_php_version_cfg(prefix: &Path) {
         );
     };
 
-    let release = check_prefix_release(
+    let release = ensure_prefix_release(
         prefix,
         &["main/php_config.h", "main/config.w32.h"],
     )
@@ -435,7 +435,7 @@ fn compile_sapi_shim(php_prefix: &Path) {
     // Such a libphp defines php-cli's shell callbacks itself; a second
     // definition would not link.
     if target_os != "windows"
-        && libphp_archives_cli_sapi(php_prefix).unwrap_or_else(|error| {
+        && libphp_contains_cli_sapi(php_prefix).unwrap_or_else(|error| {
             panic!("RIPHT_STATIC_PHP_ARCHIVE_UNREADABLE: {error}")
         })
     {

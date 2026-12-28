@@ -535,13 +535,13 @@ pub mod runtime {
     pub use ripht_runtime_manifest::{
         ArtifactReference, ArtifactReferenceError, BuiltExtension, BuiltExtensions,
         ExtensionArtifact, ExtensionInputs, ExtensionNameError, ExtensionOrigin,
-        ExtensionResolutionError, ExtensionSource, LicenseBundleError, LicenseManifestCreateError,
+        ExtensionResolutionError, ExtensionSource, LicenseManifestCreateError,
         LicenseManifestError, LicenseManifestJsonError, LicenseManifestProfileError,
-        PhpExtensionName, PhpExtensionNameError, ProviderPin,
-        RUNTIME_LICENSE_MANIFEST_SCHEMA_VERSION, RUNTIME_PROFILE_METADATA_SCHEMA_VERSION,
-        ResolvedExtension, ResolvedExtensions, RuntimeArtifactDigests, RuntimeArtifacts,
-        RuntimeLicenseEntry, RuntimeLicenseManifest, RuntimeProfileError, RuntimeProfileJsonError,
-        RuntimeProfileMetadata, RuntimeProvenance, RuntimeSapi, RuntimeTargetTriple,
+        LicenseNoticesError, PhpExtensionName, PhpExtensionNameError, ProviderPin,
+        RUNTIME_LICENSE_MANIFEST_SCHEMA_VERSION, RUNTIME_PROFILE_SCHEMA_VERSION, ResolvedExtension,
+        ResolvedExtensions, RuntimeArtifactDigests, RuntimeArtifacts, RuntimeLicenseEntry,
+        RuntimeLicenseManifest, RuntimeProfile, RuntimeProfileError, RuntimeProfileInput,
+        RuntimeProfileJsonError, RuntimeProvenance, RuntimeSapi, RuntimeTargetTriple,
         RuntimeTargetTripleError, ThreadModel,
     };
 }
@@ -871,21 +871,21 @@ pub mod advanced {
 
         #[cfg(any(feature = "build-contract", feature = "runtime-bundle"))]
         pub use ripht_runtime_manifest::{
-            GenerateError, LINK_OWNER_ENV, LINK_PLAN, LINK_PLAN_SCHEMA_VERSION,
-            LINUX_REQUIRED_LINK_DIRECTIVES, LinkPlanArchive, LinkPlanInput, LinkPlanOutput,
+            LINK_OWNER_ENV, LINK_PLAN, LINK_PLAN_SCHEMA_VERSION, LINUX_REQUIRED_LINK_DIRECTIVES,
+            LinkPlanArchive, LinkPlanGenerateError, LinkPlanInput, LinkPlanOutput,
             LinkPlanPlatformInputs, LinkPlanSchema, LinkPlanSourceInputs, LinkPlanTarget,
             MACOS_REQUIRED_LINK_DIRECTIVES, PHP_CONFIG, PHP_MIN_VERSION_ID, PHP_PREFIX_ENV,
             PHP_SECURITY_FLOOR, PHP_VERSION_ENV, PHP_VERSION_ID_CEILING, PHP_VERSION_SELECTORS,
             PhpConfigQueryError, PhpPrefix, PhpRelease, PhpReleaseError, PhpVersionSelectionError,
             PrefixCandidates, PrefixReleaseError, PrefixSelectionError, PrefixValidationError,
             REQUIRED_PHP_HEADERS, StagedLinkPlan, StaticPhpLinkOwner, ValidatedLinkPlan,
-            cargo_plan, cargo_plan_from_bytes, check_php_release, check_prefix_release,
-            complete_generated_platform_directives, derive_link_plan, docs_rs_enabled,
+            cargo_plan, cargo_plan_from_bytes, complete_generated_platform_directives,
+            derive_link_plan, ensure_php_prefix, ensure_php_release, ensure_prefix_release,
             fallback_prefixes, generate_link_plan, inspect_link_plan, inspect_link_plan_from_bytes,
-            invalid_prefix_message, link_plan_input, link_plan_schema, missing_prefix_message,
-            php_include_dir, php_version, prefix_candidates, query_libs, sapi_shim_defines,
-            security_floor, select_php_prefix, selected_prefix_message, staged_link_plan,
-            staged_link_plan_entry, validate_runtime_prefix,
+            invalid_prefix_message, is_docs_rs, link_plan_input, link_plan_schema,
+            missing_prefix_message, php_include_dir, php_version, prefix_candidates, query_libs,
+            sapi_shim_defines, security_floor, select_php_prefix, selected_prefix_message,
+            staged_link_plan, staged_link_plan_entry,
         };
     }
 

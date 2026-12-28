@@ -16,7 +16,7 @@ use std::time::Duration;
 use processkit::{
     CancellationToken, Command, JobRunner, Outcome, OutputBufferPolicy, ProcessRunner, StdioMode,
 };
-use ripht_runtime_manifest::{PhpReleaseError, check_php_release};
+use ripht_runtime_manifest::{PhpReleaseError, ensure_php_release};
 use serde_json::Value;
 use thiserror::Error;
 
@@ -74,7 +74,7 @@ impl StaticPhpCliSourceBuild<'_> {
         if php.trim().ends_with(":zts") {
             return Err(StaticPhpCliSourceBuildError::ThreadSafePhp);
         }
-        check_php_release(php.trim())?;
+        ensure_php_release(php.trim())?;
 
         let spc = self.source.directory().join("bin/spc");
         let mut command = interpreter.clone().arg(&spc);
@@ -182,7 +182,7 @@ impl StaticPhpCliSourceBuild<'_> {
             .cancel_grace(SHUTDOWN_GRACE)
             .cancel_on(cancellation.clone());
         if let Some(store) = self.store {
-            command = command.env("RIPHT_RUNTIME_STORE", store);
+            command = command.env("RIPHT_BUILD_STORE", store);
         }
         for (key, _) in std::env::vars_os() {
             if key.as_encoded_bytes().starts_with(b"SPC_")

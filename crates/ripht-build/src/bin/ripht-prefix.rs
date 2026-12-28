@@ -203,7 +203,7 @@ fn stage(args: StageArgs) -> Result<(), Box<dyn Error>> {
         _ => {
             return Err(format!(
                 "no static PHP prefix for target {}",
-                recipe.target().triple()
+                recipe.target().as_str()
             )
             .into());
         }

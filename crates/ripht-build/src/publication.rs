@@ -205,7 +205,7 @@ pub fn validate_runtime_publication_inputs(
     license_manifest: &RuntimeLicenseManifest,
 ) -> Result<(), RuntimePublicationInputsError> {
     build_lock.validate()?;
-    license_manifest.validate()?;
+    license_manifest.ensure_valid()?;
 
     if build_lock.provider() != license_manifest.provider() {
         return Err(RuntimePublicationInputsError::ProviderMismatch);

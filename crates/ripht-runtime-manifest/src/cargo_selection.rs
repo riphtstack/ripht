@@ -10,7 +10,7 @@
 //! 2. `[php] build` inside the `ripht.toml` named by [`PROJECT_ENV`]
 //!    (`RIPHT_PHP_PROJECT`)
 //! 3. The user's global default in `selection.toml` under the active build
-//!    store ([`STORE_ENV`], `[runtime] store`, [`HOME_ENV`], or `~/.ripht/builds`)
+//!    store ([`STORE_ENV`], `[build] store`, [`HOME_ENV`], or `~/.ripht/builds`)
 //!
 //! Note that setting [`PHP_PREFIX_ENV`] (`RIPHT_PHP_SAPI_PREFIX`) bypasses
 //! managed build lookup entirely and points Cargo directly at a custom PHP
@@ -36,8 +36,8 @@ pub const BUILD_ENV: &str = "RIPHT_PHP_BUILD";
 /// (`RIPHT_PHP_PROJECT`).
 pub const PROJECT_ENV: &str = "RIPHT_PHP_PROJECT";
 /// Environment variable overriding the build-store directory that holds
-/// installed PHP builds (`RIPHT_RUNTIME_STORE`).
-pub const STORE_ENV: &str = "RIPHT_RUNTIME_STORE";
+/// installed PHP builds (`RIPHT_BUILD_STORE`).
+pub const STORE_ENV: &str = "RIPHT_BUILD_STORE";
 /// Environment variable overriding Ripht's home directory, which defaults to
 /// `~/.ripht` (`RIPHT_HOME`).
 pub const HOME_ENV: &str = "RIPHT_HOME";
@@ -304,7 +304,7 @@ fn store_path(
     if let Some(config) = config {
         let path = project.expect("project configuration has a path");
         if let Some(value) =
-            project_setting(config, "runtime", "store").map_err(|error| at_path(path, error))?
+            project_setting(config, "build", "store").map_err(|error| at_path(path, error))?
         {
             let parent = path.parent().expect("project configuration has a parent");
             return Ok(Some(parent.join(value)));

@@ -506,7 +506,7 @@ fn expected_libc(recipe: &RuntimeRecipe) -> Option<&'static str> {
 }
 
 fn provider_platform(recipe: &RuntimeRecipe) -> Result<&'static str, StaticPhpCliOutputReadError> {
-    match recipe.target().triple() {
+    match recipe.target().as_str() {
         "aarch64-apple-darwin" => Ok("macos-aarch64"),
         "x86_64-apple-darwin" => Ok("macos-x86_64"),
         "aarch64-unknown-linux-gnu" | "aarch64-unknown-linux-musl" => Ok("linux-aarch64"),

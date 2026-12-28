@@ -3,8 +3,8 @@
 //! Static PHP builds link PHP together with C libraries and third-party
 //! extensions, each carrying its own license notice. [`RuntimeLicenseManifest`]
 //! binds a list of [`RuntimeLicenseEntry`] records and a [`ProviderPin`] to one
-//! [`RuntimeProfileMetadata`] via its SHA-256 digest, and
-//! [`RuntimeLicenseManifest::validate_bundle`] checks that a notices directory
+//! [`RuntimeProfile`] via its SHA-256 digest, and
+//! [`RuntimeLicenseManifest::ensure_notices`] checks that a notices directory
 //! on disk contains the exact non-empty, non-symlink files with matching
 //! SHA-256 digests.
 
@@ -24,7 +24,7 @@ use sha2::{Digest, Sha256};
 
 use crate::runtime_profile::SchemaJsonObject;
 use crate::{
-    ArtifactReference, ArtifactReferenceError, RuntimeProfileJsonError, RuntimeProfileMetadata,
+    ArtifactReference, ArtifactReferenceError, RuntimeProfile, RuntimeProfileJsonError,
     RuntimeTargetTriple,
 };
 
@@ -112,7 +112,7 @@ impl ProviderPin {
         validate_identity_text("provider.version", &self.version)?;
         self.execution_target.validate().map_err(|_| {
             LicenseManifestError::InvalidTargetTriple {
-                triple: self.execution_target.triple().to_string(),
+                triple: self.execution_target.as_str().to_string(),
             }
         })?;
         validate_sha256("provider.executable_sha256", &self.executable_sha256)
@@ -205,7 +205,7 @@ impl RuntimeLicenseEntry {
     }
 }
 
-/// Deterministic license manifest bound to one [`RuntimeProfileMetadata`].
+/// Deterministic license manifest bound to one [`RuntimeProfile`].
 ///
 /// Records the SHA-256 digest of the profile's canonical JSON, the pinned
 /// builder ([`ProviderPin`]), and the sorted list of
@@ -279,7 +279,7 @@ impl RuntimeLicenseManifest {
     /// [`LicenseManifestCreateError::Manifest`] if `artifacts` is empty or
     /// contains duplicate artifacts or notice paths.
     pub fn new(
-        runtime_profile: &RuntimeProfileMetadata,
+        runtime_profile: &RuntimeProfile,
         provider: ProviderPin,
         mut artifacts: Vec<RuntimeLicenseEntry>,
     ) -> Result<Self, LicenseManifestCreateError> {
@@ -293,7 +293,7 @@ impl RuntimeLicenseManifest {
             artifacts,
         };
         manifest
-            .validate()
+            .ensure_valid()
             .map_err(LicenseManifestCreateError::Manifest)?;
         Ok(manifest)
     }
@@ -304,7 +304,7 @@ impl RuntimeLicenseManifest {
     /// # Errors
     ///
     /// Returns [`LicenseManifestError`] if any check fails.
-    pub fn validate(&self) -> Result<(), LicenseManifestError> {
+    pub fn ensure_valid(&self) -> Result<(), LicenseManifestError> {
         if self.schema_version != RUNTIME_LICENSE_MANIFEST_SCHEMA_VERSION {
             return Err(LicenseManifestError::UnsupportedSchemaVersion {
                 expected: RUNTIME_LICENSE_MANIFEST_SCHEMA_VERSION,
@@ -355,7 +355,7 @@ impl RuntimeLicenseManifest {
     /// Returns [`LicenseManifestJsonError::Invalid`] if validation fails, or
     /// [`LicenseManifestJsonError::Json`] if JSON serialization fails.
     pub fn to_json(&self) -> Result<String, LicenseManifestJsonError> {
-        self.validate()?;
+        self.ensure_valid()?;
         serde_json::to_string_pretty(self).map_err(LicenseManifestJsonError::Json)
     }
 
@@ -400,7 +400,7 @@ impl RuntimeLicenseManifest {
     }
 
     /// Returns the lowercase SHA-256 hex digest of the bound
-    /// [`RuntimeProfileMetadata`]'s canonical JSON.
+    /// [`RuntimeProfile`]'s canonical JSON.
     pub fn runtime_profile_sha256(&self) -> &str {
         &self.runtime_profile_sha256
     }
@@ -413,9 +413,9 @@ impl RuntimeLicenseManifest {
     /// Returns [`LicenseManifestProfileError::RuntimeProfile`] if
     /// `runtime_profile` cannot be serialized, or
     /// [`LicenseManifestProfileError::DigestMismatch`] if the digests differ.
-    pub fn validate_runtime_profile(
+    pub fn ensure_runtime_profile(
         &self,
-        runtime_profile: &RuntimeProfileMetadata,
+        runtime_profile: &RuntimeProfile,
     ) -> Result<(), LicenseManifestProfileError> {
         let found = runtime_profile_sha256(runtime_profile)
             .map_err(LicenseManifestProfileError::RuntimeProfile)?;
@@ -443,16 +443,16 @@ impl RuntimeLicenseManifest {
     ///
     /// # Errors
     ///
-    /// Returns [`LicenseBundleError`] on any manifest, profile-binding,
+    /// Returns [`LicenseNoticesError`] on any manifest, profile-binding,
     /// directory-safety, missing/extra file, or digest-mismatch error.
-    pub fn validate_bundle(
+    pub fn ensure_notices(
         &self,
-        runtime_profile: &RuntimeProfileMetadata,
+        runtime_profile: &RuntimeProfile,
         notices_root: &Path,
-    ) -> Result<(), LicenseBundleError> {
-        self.validate().map_err(LicenseBundleError::Manifest)?;
-        self.validate_runtime_profile(runtime_profile)
-            .map_err(LicenseBundleError::RuntimeProfile)?;
+    ) -> Result<(), LicenseNoticesError> {
+        self.ensure_valid().map_err(LicenseNoticesError::Manifest)?;
+        self.ensure_runtime_profile(runtime_profile)
+            .map_err(LicenseNoticesError::RuntimeProfile)?;
 
         let expected: BTreeSet<PathBuf> = self
             .artifacts
@@ -461,10 +461,10 @@ impl RuntimeLicenseManifest {
             .collect();
         let actual = collect_notice_files(notices_root)?;
         if let Some(path) = expected.iter().find(|path| !actual.contains_key(*path)) {
-            return Err(LicenseBundleError::MissingNotice { path: path.clone() });
+            return Err(LicenseNoticesError::MissingNotice { path: path.clone() });
         }
         if let Some(path) = actual.keys().find(|path| !expected.contains(*path)) {
-            return Err(LicenseBundleError::ExtraNotice {
+            return Err(LicenseNoticesError::ExtraNotice {
                 path: (*path).clone(),
             });
         }
@@ -472,13 +472,13 @@ impl RuntimeLicenseManifest {
         for entry in &self.artifacts {
             let relative = PathBuf::from(entry.notice.as_str());
             let Some(observed) = actual.get(&relative) else {
-                return Err(LicenseBundleError::MissingNotice { path: relative });
+                return Err(LicenseNoticesError::MissingNotice { path: relative });
             };
             if observed.bytes == 0 {
-                return Err(LicenseBundleError::EmptyNotice { path: relative });
+                return Err(LicenseNoticesError::EmptyNotice { path: relative });
             }
             if observed.sha256 != entry.notice_sha256 {
-                return Err(LicenseBundleError::DigestMismatch {
+                return Err(LicenseNoticesError::DigestMismatch {
                     path: relative,
                     expected: entry.notice_sha256.clone(),
                     found: observed.sha256.clone(),
@@ -495,7 +495,7 @@ impl RuntimeLicenseManifest {
             provider: wire.provider,
             artifacts: wire.artifacts,
         };
-        manifest.validate()?;
+        manifest.ensure_valid()?;
         Ok(manifest)
     }
 
@@ -564,7 +564,7 @@ struct NoticeIdentity {
 
 fn collect_notice_files(
     root: &Path,
-) -> Result<BTreeMap<PathBuf, NoticeIdentity>, LicenseBundleError> {
+) -> Result<BTreeMap<PathBuf, NoticeIdentity>, LicenseNoticesError> {
     let root_directory = open_notice_root(root)?;
     let mut files = BTreeMap::new();
     let mut pending = vec![(root_directory, PathBuf::new())];
@@ -572,32 +572,33 @@ fn collect_notice_files(
     while let Some((directory, relative_directory)) = pending.pop() {
         let entries = directory
             .entries()
-            .map_err(|source| LicenseBundleError::ReadDirectory {
+            .map_err(|source| LicenseNoticesError::ReadDirectory {
                 path: relative_directory.clone(),
                 source,
             })?;
 
         for entry in entries {
-            let entry = entry.map_err(|source| LicenseBundleError::ReadDirectory {
+            let entry = entry.map_err(|source| LicenseNoticesError::ReadDirectory {
                 path: relative_directory.clone(),
                 source,
             })?;
             let name = entry.file_name();
             let relative = relative_directory.join(&name);
-            let file_type = entry
-                .file_type()
-                .map_err(|source| LicenseBundleError::ReadNotice {
-                    path: relative.clone(),
-                    source,
-                })?;
+            let file_type =
+                entry
+                    .file_type()
+                    .map_err(|source| LicenseNoticesError::ReadNotice {
+                        path: relative.clone(),
+                        source,
+                    })?;
 
             if file_type.is_symlink() {
-                return Err(LicenseBundleError::UnsafeNotice { path: relative });
+                return Err(LicenseNoticesError::UnsafeNotice { path: relative });
             }
 
             if file_type.is_dir() {
                 let child = directory.open_dir_nofollow(&name).map_err(|source| {
-                    LicenseBundleError::ReadNotice {
+                    LicenseNoticesError::ReadNotice {
                         path: relative.clone(),
                         source,
                     }
@@ -607,7 +608,7 @@ fn collect_notice_files(
             }
 
             if !file_type.is_file() {
-                return Err(LicenseBundleError::UnsafeNotice { path: relative });
+                return Err(LicenseNoticesError::UnsafeNotice { path: relative });
             }
 
             let identity = read_notice(&directory, &name, &relative)?;
@@ -618,20 +619,20 @@ fn collect_notice_files(
     Ok(files)
 }
 
-fn open_notice_root(root: &Path) -> Result<Dir, LicenseBundleError> {
+fn open_notice_root(root: &Path) -> Result<Dir, LicenseNoticesError> {
     if root.as_os_str().is_empty() {
-        return Err(LicenseBundleError::UnsafeRoot {
+        return Err(LicenseNoticesError::UnsafeRoot {
             path: root.to_path_buf(),
             source: None,
         });
     }
 
-    let start = notice_walk_start(root).ok_or_else(|| LicenseBundleError::UnsafeRoot {
+    let start = notice_walk_start(root).ok_or_else(|| LicenseNoticesError::UnsafeRoot {
         path: root.to_path_buf(),
         source: None,
     })?;
     let mut directory = Dir::open_ambient_dir(start, ambient_authority()).map_err(|source| {
-        LicenseBundleError::ReadDirectory {
+        LicenseNoticesError::ReadDirectory {
             path: root.to_path_buf(),
             source,
         }
@@ -644,14 +645,14 @@ fn open_notice_root(root: &Path) -> Result<Dir, LicenseBundleError> {
             Component::Prefix(_) if cfg!(windows) => {}
             Component::Normal(name) => {
                 directory = open_notice_component(&directory, name).map_err(|source| {
-                    LicenseBundleError::UnsafeRoot {
+                    LicenseNoticesError::UnsafeRoot {
                         path: root.to_path_buf(),
                         source: Some(source),
                     }
                 })?;
             }
             Component::ParentDir | Component::Prefix(_) => {
-                return Err(LicenseBundleError::UnsafeRoot {
+                return Err(LicenseNoticesError::UnsafeRoot {
                     path: root.to_path_buf(),
                     source: None,
                 });
@@ -730,24 +731,24 @@ fn read_notice(
     directory: &Dir,
     name: &std::ffi::OsStr,
     relative: &Path,
-) -> Result<NoticeIdentity, LicenseBundleError> {
+) -> Result<NoticeIdentity, LicenseNoticesError> {
     let mut options = OpenOptions::new();
     options.read(true).follow(FollowSymlinks::No);
     let mut file =
         directory
             .open_with(name, &options)
-            .map_err(|source| LicenseBundleError::ReadNotice {
+            .map_err(|source| LicenseNoticesError::ReadNotice {
                 path: relative.to_path_buf(),
                 source,
             })?;
     let metadata = file
         .metadata()
-        .map_err(|source| LicenseBundleError::ReadNotice {
+        .map_err(|source| LicenseNoticesError::ReadNotice {
             path: relative.to_path_buf(),
             source,
         })?;
     if !metadata.is_file() || metadata.file_type().is_symlink() {
-        return Err(LicenseBundleError::UnsafeNotice {
+        return Err(LicenseNoticesError::UnsafeNotice {
             path: relative.to_path_buf(),
         });
     }
@@ -758,7 +759,7 @@ fn read_notice(
     loop {
         let read = file
             .read(&mut buffer)
-            .map_err(|source| LicenseBundleError::ReadNotice {
+            .map_err(|source| LicenseNoticesError::ReadNotice {
                 path: relative.to_path_buf(),
                 source,
             })?;
@@ -768,7 +769,7 @@ fn read_notice(
         bytes =
             bytes
                 .checked_add(read as u64)
-                .ok_or_else(|| LicenseBundleError::NoticeTooLarge {
+                .ok_or_else(|| LicenseNoticesError::NoticeTooLarge {
                     path: relative.to_path_buf(),
                 })?;
         digest.update(&buffer[..read]);
@@ -781,7 +782,7 @@ fn read_notice(
 }
 
 fn runtime_profile_sha256(
-    runtime_profile: &RuntimeProfileMetadata,
+    runtime_profile: &RuntimeProfile,
 ) -> Result<String, RuntimeProfileJsonError> {
     let json = runtime_profile.to_json()?;
     Ok(format!("{:x}", Sha256::digest(json.as_bytes())))
@@ -961,7 +962,7 @@ impl From<ArtifactReferenceError> for LicenseManifestError {
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum LicenseManifestCreateError {
-    /// The supplied [`RuntimeProfileMetadata`] failed validation or JSON
+    /// The supplied [`RuntimeProfile`] failed validation or JSON
     /// serialization.
     RuntimeProfile(RuntimeProfileJsonError),
     /// The provider pin or artifact entries failed validation.
@@ -986,11 +987,11 @@ impl Error for LicenseManifestCreateError {
     }
 }
 
-/// Error returned by [`RuntimeLicenseManifest::validate_runtime_profile`].
+/// Error returned by [`RuntimeLicenseManifest::ensure_runtime_profile`].
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum LicenseManifestProfileError {
-    /// The supplied [`RuntimeProfileMetadata`] failed validation or JSON
+    /// The supplied [`RuntimeProfile`] failed validation or JSON
     /// serialization.
     RuntimeProfile(RuntimeProfileJsonError),
     /// The runtime profile's JSON digest does not match the digest recorded in
@@ -1059,13 +1060,13 @@ impl From<LicenseManifestError> for LicenseManifestJsonError {
     }
 }
 
-/// Error returned by [`RuntimeLicenseManifest::validate_bundle`].
+/// Error returned by [`RuntimeLicenseManifest::ensure_notices`].
 #[derive(Debug)]
 #[non_exhaustive]
-pub enum LicenseBundleError {
+pub enum LicenseNoticesError {
     /// The manifest itself failed validation.
     Manifest(LicenseManifestError),
-    /// The manifest does not match the supplied [`RuntimeProfileMetadata`].
+    /// The manifest does not match the supplied [`RuntimeProfile`].
     RuntimeProfile(LicenseManifestProfileError),
     /// The notices root directory is missing, contains `..`, traverses a
     /// symlink or reparse point, or is not a directory.
@@ -1127,7 +1128,7 @@ pub enum LicenseBundleError {
     },
 }
 
-impl fmt::Display for LicenseBundleError {
+impl fmt::Display for LicenseNoticesError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Manifest(error) => error.fmt(formatter),
@@ -1187,7 +1188,7 @@ impl fmt::Display for LicenseBundleError {
     }
 }
 
-impl Error for LicenseBundleError {
+impl Error for LicenseNoticesError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Manifest(error) => Some(error),

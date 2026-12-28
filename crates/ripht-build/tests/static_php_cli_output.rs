@@ -351,7 +351,7 @@ fn linux_gnu_provider_output_validates_a_musl_runtime_recipe() {
 
     let output = read_static_php_cli_output(&recipe, workspace.path()).unwrap();
 
-    assert_eq!(output.target().triple(), "x86_64-unknown-linux-musl");
+    assert_eq!(output.target().as_str(), "x86_64-unknown-linux-musl");
 }
 
 #[test]
@@ -378,7 +378,7 @@ fn a_linux_recipe_requires_the_libc_the_run_recorded() {
         fixture_for_target(workspace.path(), false, "linux-x86_64", libc);
         let result = read_static_php_cli_output(&recipe(triple), workspace.path());
         if accepted {
-            assert_eq!(result.unwrap().target().triple(), triple);
+            assert_eq!(result.unwrap().target().as_str(), triple);
         } else {
             assert!(
                 matches!(

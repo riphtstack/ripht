@@ -11,8 +11,8 @@ use ripht_build::{
     RuntimeGcOptions,
 };
 use ripht_host::{
-    HostRuntime, PhpBuild, PhpBuildError, PoolConfig, ProcessModel, ResolverConfig,
-    RuntimeProfileMetadata, ServeResolver, ShutdownRequest, WorkerCount,
+    HostRuntime, PhpBuild, PhpBuildError, PoolConfig, ProcessModel, ResolverConfig, RuntimeProfile,
+    ServeResolver, ShutdownRequest, WorkerCount,
 };
 use ripht_runtime_manifest::RuntimeLicenseManifest;
 use sha2::{Digest, Sha256};
@@ -27,7 +27,7 @@ use support::{
 
 fn replace_runtime_metadata(root: &Path, metadata: serde_json::Value) {
     let metadata = serde_json::to_string_pretty(&metadata).unwrap();
-    let runtime = RuntimeProfileMetadata::from_json(&metadata).unwrap();
+    let runtime = RuntimeProfile::from_json(&metadata).unwrap();
     let licenses_path = root.join("ripht-licenses.json");
     let licenses =
         RuntimeLicenseManifest::from_json(&fs::read_to_string(&licenses_path).unwrap()).unwrap();
@@ -79,7 +79,7 @@ fn a_gnu_host_accepts_a_musl_runtime_generation() {
     .unwrap();
 
     assert_eq!(
-        bundle.metadata().target().triple(),
+        bundle.metadata().target().as_str(),
         support::compatible_runtime_target_triple()
     );
     assert_eq!(link_plan["target"]["env"], "musl");
@@ -94,7 +94,7 @@ fn a_gnu_host_accepts_a_glibc_runtime_generation() {
 
     let bundle = PhpBuild::open(temp.path()).unwrap();
 
-    assert_eq!(bundle.metadata().target().triple(), target);
+    assert_eq!(bundle.metadata().target().as_str(), target);
 }
 
 #[test]

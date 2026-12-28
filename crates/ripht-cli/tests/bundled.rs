@@ -56,7 +56,7 @@ impl Release {
             .env("HOME", &self.home)
             .env_remove("RIPHT_HOME")
             .env_remove("RIPHT_PHP_BUILD")
-            .env_remove("RIPHT_RUNTIME_STORE")
+            .env_remove("RIPHT_BUILD_STORE")
             .args(args)
             .output()
             .unwrap()

@@ -1070,7 +1070,7 @@ fn validate_target(
     );
     if !valid {
         return Err(StaticPhpCliPrefixError::TargetMismatch {
-            target: recipe.target().triple().to_string(),
+            target: recipe.target().as_str().to_string(),
         });
     }
 

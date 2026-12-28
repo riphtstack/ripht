@@ -79,7 +79,7 @@ pub(crate) fn select(
             Some("config"),
             Problem::reported(
                 "global_runtime_store_conflict",
-                "Remove --runtime-store when using --global. Set RIPHT_RUNTIME_STORE or RIPHT_HOME to an absolute directory to change where Ripht keeps its global builds.",
+                "Remove --runtime-store when using --global. Set RIPHT_BUILD_STORE or RIPHT_HOME to an absolute directory to change where Ripht keeps its global builds.",
             ),
         ));
     }

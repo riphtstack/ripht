@@ -19,8 +19,8 @@ use ripht_build::{
 use ripht_runtime_manifest::{
     BuiltExtension, BuiltExtensions, ExtensionArtifact, ExtensionInputs, ExtensionOrigin,
     ExtensionSource, PhpExtensionName, ProviderPin, REQUIRED_PHP_HEADERS,
-    RUNTIME_PROFILE_METADATA_SCHEMA_VERSION, RuntimeArtifactDigests, RuntimeArtifacts,
-    RuntimeProfileError, RuntimeProfileJsonError, RuntimeProfileMetadata, RuntimeProvenance,
+    RUNTIME_PROFILE_SCHEMA_VERSION, RuntimeArtifactDigests, RuntimeArtifacts, RuntimeProfile,
+    RuntimeProfileError, RuntimeProfileInput, RuntimeProfileJsonError, RuntimeProvenance,
     RuntimeSapi, RuntimeTargetTriple, ThreadModel,
 };
 use serde_json::{Value, json};
@@ -424,25 +424,25 @@ fn a_profile_must_record_exactly_the_locked_closure() {
     let lock = lock_from(&output);
     let recipe = recipe();
     let profile = |extensions: BuiltExtensions| {
-        RuntimeProfileMetadata::new(
-            "sha256:runtime",
-            lock.sha256().unwrap(),
-            PHP_VERSION,
-            RuntimeSapi::Embed,
-            ThreadModel::Nts,
-            recipe.target().clone(),
-            extensions,
-            RuntimeArtifacts::new("prefix", "worker", "php").unwrap(),
-            RuntimeArtifactDigests::new("a".repeat(64), "b".repeat(64)).unwrap(),
-            RuntimeProvenance::new("static-php-cli")
+        RuntimeProfile::new(RuntimeProfileInput {
+            runtime_fingerprint: "sha256:runtime".into(),
+            build_lock_sha256: lock.sha256().unwrap().into(),
+            php_version: PHP_VERSION.into(),
+            sapi: RuntimeSapi::Embed,
+            thread_model: ThreadModel::Nts,
+            target: recipe.target().clone(),
+            extensions: extensions,
+            artifacts: RuntimeArtifacts::new("prefix", "worker", "php").unwrap(),
+            artifact_digests: RuntimeArtifactDigests::new("a".repeat(64), "b".repeat(64)).unwrap(),
+            provenance: RuntimeProvenance::new("static-php-cli")
                 .unwrap()
                 .with_provider_version(PROVIDER_VERSION)
                 .unwrap(),
-        )
+        })
         .unwrap()
     };
 
-    lock.validate_runtime_profile(&recipe, &profile(output.resolved_extensions().clone()))
+    lock.ensure_runtime_profile(&recipe, &profile(output.resolved_extensions().clone()))
         .unwrap();
 
     let other_version = BuiltExtensions::new(output.resolved_extensions().iter().map(|record| {
@@ -459,7 +459,7 @@ fn a_profile_must_record_exactly_the_locked_closure() {
     }))
     .unwrap();
     assert!(matches!(
-        lock.validate_runtime_profile(&recipe, &profile(other_version))
+        lock.ensure_runtime_profile(&recipe, &profile(other_version))
             .unwrap_err(),
         RuntimeBuildLockProfileError::ExtensionsMismatch
     ));
@@ -468,7 +468,7 @@ fn a_profile_must_record_exactly_the_locked_closure() {
 #[test]
 fn stale_schema_versions_are_refused_with_a_typed_error() {
     assert_eq!(RESOLVED_BUILD_LOCK_SCHEMA_VERSION, 4);
-    assert_eq!(RUNTIME_PROFILE_METADATA_SCHEMA_VERSION, 5);
+    assert_eq!(RUNTIME_PROFILE_SCHEMA_VERSION, 5);
 
     let workspace = tempdir().unwrap();
     write_workspace(workspace.path());
@@ -487,7 +487,7 @@ fn stale_schema_versions_are_refused_with_a_typed_error() {
 
     let stale_profile = r#"{"schema_version":4}"#;
     assert!(matches!(
-        RuntimeProfileMetadata::from_json(stale_profile).unwrap_err(),
+        RuntimeProfile::from_json(stale_profile).unwrap_err(),
         RuntimeProfileJsonError::Invalid(RuntimeProfileError::UnsupportedSchemaVersion {
             expected: 5,
             found: 4,

@@ -34,7 +34,7 @@ use ripht::config::ConfigOverrides;
 use ripht::extension::RegisteredExtensions;
 use ripht::host::{FactReceiveError, FactSubscriber, HostFact, RequestCompletion};
 use ripht::process::ObservedSignal;
-use ripht::runtime::{BuiltExtensions, RuntimeProfileMetadata};
+use ripht::runtime::{BuiltExtensions, RuntimeProfile};
 use ripht::{PhpBuild, PhpBuildError};
 use ripht::{RiphtConfig, RollRequest, ShutdownOutcome, ShutdownRequest, TraceSelection};
 use ripht::{ServeError, ServeErrorKind, ServerControl};
@@ -90,7 +90,7 @@ struct ComposerData<'a> {
 #[derive(Debug, Serialize)]
 struct DoctorData<'a> {
     builds: &'a DoctorBuilds,
-    runtime: &'a RuntimeProfileMetadata,
+    runtime: &'a RuntimeProfile,
     composer: &'a composer::ComposerReport,
     worker_startup: &'static str,
     worker_error: Option<&'a str>,
@@ -1420,7 +1420,7 @@ struct ProbeOutcome {
     cleanup: ProbeCleanup,
 }
 
-pub(crate) fn profile_message(profile: &RuntimeProfileMetadata) -> String {
+pub(crate) fn profile_message(profile: &RuntimeProfile) -> String {
     [
         format!(
             "PHP {} ({:?}, {:?})",
@@ -1428,7 +1428,7 @@ pub(crate) fn profile_message(profile: &RuntimeProfileMetadata) -> String {
             profile.sapi(),
             profile.thread_model()
         ),
-        format!("target: {}", profile.target().triple()),
+        format!("target: {}", profile.target().as_str()),
         format!("provider: {}", profile.provenance().provider()),
         format!("fingerprint: {}", profile.runtime_fingerprint()),
         format!(

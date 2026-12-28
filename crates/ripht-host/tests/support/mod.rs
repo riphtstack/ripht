@@ -20,8 +20,8 @@ use ripht_build::{
 use ripht_runtime_manifest::{
     BuiltExtension, BuiltExtensions, ExtensionInputs, LINK_PLAN_SCHEMA_VERSION, ProviderPin,
     RuntimeArtifactDigests, RuntimeArtifacts, RuntimeLicenseEntry, RuntimeLicenseManifest,
-    RuntimeProfileMetadata, RuntimeProvenance, RuntimeSapi, RuntimeTargetTriple, ThreadModel,
-    php_static_library,
+    RuntimeProfile, RuntimeProfileInput, RuntimeProvenance, RuntimeSapi, RuntimeTargetTriple,
+    ThreadModel, php_static_library,
 };
 use sha2::{Digest, Sha256};
 
@@ -164,24 +164,25 @@ fn metadata(
     provider: &ProviderPin,
     extensions: BuiltExtensions,
     worker_sha256: &str,
-) -> RuntimeProfileMetadata {
-    RuntimeProfileMetadata::new(
-        "sha256:runtime",
-        build_lock_sha256,
-        "8.5.14",
-        RuntimeSapi::Embed,
-        ThreadModel::Nts,
-        target,
-        extensions,
-        RuntimeArtifacts::new("prefix", WORKER, PHP).unwrap(),
-        RuntimeArtifactDigests::new(worker_sha256, php_sha256(worker_sha256)).unwrap(),
-        RuntimeProvenance::new(provider.provider())
+) -> RuntimeProfile {
+    RuntimeProfile::new(RuntimeProfileInput {
+        runtime_fingerprint: "sha256:runtime".into(),
+        build_lock_sha256: build_lock_sha256.into(),
+        php_version: "8.5.14".into(),
+        sapi: RuntimeSapi::Embed,
+        thread_model: ThreadModel::Nts,
+        target: target,
+        extensions: extensions,
+        artifacts: RuntimeArtifacts::new("prefix", WORKER, PHP).unwrap(),
+        artifact_digests: RuntimeArtifactDigests::new(worker_sha256, php_sha256(worker_sha256))
+            .unwrap(),
+        provenance: RuntimeProvenance::new(provider.provider())
             .unwrap()
             .with_provider_version(provider.version())
             .unwrap()
             .with_link_plan_digest(link_plan_digest)
             .unwrap(),
-    )
+    })
     .unwrap()
 }
 

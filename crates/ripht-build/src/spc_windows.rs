@@ -11,7 +11,8 @@ use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
 use ripht_runtime_manifest::{
-    GenerateError, LINK_PLAN, ProviderPin, generate_windows_link_plan, inspect_link_plan_from_bytes,
+    LINK_PLAN, LinkPlanGenerateError, ProviderPin, generate_windows_link_plan,
+    inspect_link_plan_from_bytes,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -44,7 +45,7 @@ pub fn record_static_php_cli_windows_provenance(
     provider: ProviderPin,
     spc_libs: &str,
 ) -> Result<RuntimeBuildLock, StaticPhpCliWindowsProvenanceError> {
-    let triple = recipe.target().triple();
+    let triple = recipe.target().as_str();
     if triple != WINDOWS_TARGET {
         return Err(StaticPhpCliWindowsProvenanceError::UnsupportedTarget {
             triple: triple.to_string(),
@@ -140,7 +141,7 @@ pub enum StaticPhpCliWindowsProvenanceError {
     },
     /// The link plan could not be generated from the prefix and `spc_libs`.
     #[error("cannot generate the Windows link plan: {0}")]
-    Generate(GenerateError),
+    Generate(LinkPlanGenerateError),
     /// The generated link plan fails the static-prefix contract.
     #[error("generated Windows link plan is invalid: {0}")]
     LinkPlan(String),

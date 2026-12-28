@@ -13,7 +13,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use clap::Args;
-use ripht_runtime_manifest::RuntimeProfileMetadata;
+use ripht_runtime_manifest::RuntimeProfile;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -371,9 +371,8 @@ fn check_runtime_profile(
     app: &Path,
     pin: &str,
 ) -> DynResult<()> {
-    let profile = RuntimeProfileMetadata::from_json(&fs::read_to_string(
-        runtime.join("ripht-runtime.json"),
-    )?)?;
+    let profile =
+        RuntimeProfile::from_json(&fs::read_to_string(runtime.join("ripht-runtime.json"))?)?;
     let printed = stdout(clean_cli(ripht, home).args(["ext", "list", "--json"]))?;
     let reply: Value = serde_json::from_str(&printed)?;
     if reply["data"]["extensions"] != serde_json::to_value(profile.extensions())? {

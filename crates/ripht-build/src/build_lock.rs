@@ -9,7 +9,7 @@
 use std::error::Error;
 
 use ripht_runtime_manifest::{
-    BuiltExtensions, ExtensionSource, LicenseManifestError, ProviderPin, RuntimeProfileMetadata,
+    BuiltExtensions, ExtensionSource, LicenseManifestError, ProviderPin, RuntimeProfile,
     RuntimeSapi, RuntimeTargetTriple,
 };
 use serde::de::{self, Deserializer};
@@ -356,10 +356,10 @@ impl RuntimeBuildLock {
 
     /// Checks that a runtime profile (`ripht-runtime.json`) matches this lock
     /// and `recipe`.
-    pub fn validate_runtime_profile(
+    pub fn ensure_runtime_profile(
         &self,
         recipe: &RuntimeRecipe,
-        profile: &RuntimeProfileMetadata,
+        profile: &RuntimeProfile,
     ) -> Result<(), RuntimeBuildLockProfileError> {
         self.validate_recipe(recipe)
             .map_err(RuntimeBuildLockProfileError::Recipe)?;
@@ -805,7 +805,7 @@ impl Error for RuntimeBuildLockRecipeError {
     }
 }
 
-/// Errors returned when checking a `RuntimeProfileMetadata` against a
+/// Errors returned when checking a `RuntimeProfile` against a
 /// [`RuntimeRecipe`] and [`RuntimeBuildLock`].
 #[derive(Debug, Error)]
 #[non_exhaustive]

@@ -9,7 +9,8 @@ use ripht_build::{
 };
 use ripht_runtime_manifest::{
     BuiltExtensions, ExtensionInputs, ProviderPin, RuntimeArtifactDigests, RuntimeArtifacts,
-    RuntimeProfileMetadata, RuntimeProvenance, RuntimeSapi, RuntimeTargetTriple, ThreadModel,
+    RuntimeProfile, RuntimeProfileInput, RuntimeProvenance, RuntimeSapi, RuntimeTargetTriple,
+    ThreadModel,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -19,7 +20,7 @@ const PROVIDER_VERSION: &str = "3.0.0-alpha1+ripht.1";
 struct Fixture {
     root: TempDir,
     build_lock: RuntimeBuildLock,
-    profile: RuntimeProfileMetadata,
+    profile: RuntimeProfile,
 }
 
 impl Fixture {
@@ -47,21 +48,21 @@ impl Fixture {
             vec![artifact("php-src", '2'), artifact("zlib", '3')],
         )
         .unwrap();
-        let profile = RuntimeProfileMetadata::new(
-            "sha256:runtime",
-            build_lock.sha256().unwrap(),
-            "8.5.14",
-            RuntimeSapi::Embed,
-            ThreadModel::Nts,
-            target,
-            BuiltExtensions::default(),
-            RuntimeArtifacts::new("prefix", "worker", "php").unwrap(),
-            RuntimeArtifactDigests::new("4".repeat(64), "5".repeat(64)).unwrap(),
-            RuntimeProvenance::new("static-php-cli")
+        let profile = RuntimeProfile::new(RuntimeProfileInput {
+            runtime_fingerprint: "sha256:runtime".into(),
+            build_lock_sha256: build_lock.sha256().unwrap().into(),
+            php_version: "8.5.14".into(),
+            sapi: RuntimeSapi::Embed,
+            thread_model: ThreadModel::Nts,
+            target: target,
+            extensions: BuiltExtensions::default(),
+            artifacts: RuntimeArtifacts::new("prefix", "worker", "php").unwrap(),
+            artifact_digests: RuntimeArtifactDigests::new("4".repeat(64), "5".repeat(64)).unwrap(),
+            provenance: RuntimeProvenance::new("static-php-cli")
                 .unwrap()
                 .with_provider_version(PROVIDER_VERSION)
                 .unwrap(),
-        )
+        })
         .unwrap();
         let root = tempfile::tempdir().unwrap();
         fs::create_dir(root.path().join("provider")).unwrap();
@@ -158,7 +159,7 @@ fn import_binds_sorted_artifacts_and_copies_only_verified_notices() {
         manifest.artifacts().len()
     );
     manifest
-        .validate_bundle(&fixture.profile, &fixture.destination())
+        .ensure_notices(&fixture.profile, &fixture.destination())
         .unwrap();
 }
 
@@ -346,21 +347,21 @@ fn import_rejects_hard_linked_summary_and_notices() {
 fn import_rejects_foreign_profile_and_existing_destination() {
     let fixture = Fixture::new();
     fixture.write_valid_export();
-    let foreign_profile = RuntimeProfileMetadata::new(
-        "sha256:runtime",
-        "f".repeat(64),
-        "8.5.14",
-        RuntimeSapi::Embed,
-        ThreadModel::Nts,
-        RuntimeTargetTriple::new(host_target()).unwrap(),
-        BuiltExtensions::default(),
-        RuntimeArtifacts::new("prefix", "worker", "php").unwrap(),
-        RuntimeArtifactDigests::new("4".repeat(64), "5".repeat(64)).unwrap(),
-        RuntimeProvenance::new("static-php-cli")
+    let foreign_profile = RuntimeProfile::new(RuntimeProfileInput {
+        runtime_fingerprint: "sha256:runtime".into(),
+        build_lock_sha256: "f".repeat(64).into(),
+        php_version: "8.5.14".into(),
+        sapi: RuntimeSapi::Embed,
+        thread_model: ThreadModel::Nts,
+        target: RuntimeTargetTriple::new(host_target()).unwrap(),
+        extensions: BuiltExtensions::default(),
+        artifacts: RuntimeArtifacts::new("prefix", "worker", "php").unwrap(),
+        artifact_digests: RuntimeArtifactDigests::new("4".repeat(64), "5".repeat(64)).unwrap(),
+        provenance: RuntimeProvenance::new("static-php-cli")
             .unwrap()
             .with_provider_version(PROVIDER_VERSION)
             .unwrap(),
-    )
+    })
     .unwrap();
     assert!(matches!(
         ingest_static_php_cli_licenses(

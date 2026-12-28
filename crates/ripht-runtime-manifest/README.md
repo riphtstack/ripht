@@ -15,8 +15,8 @@
 | Area | Main types | Purpose |
 | --- | --- | --- |
 | **Extension profiles** | `ExtensionInputs`, `BuiltExtensions`, `PhpExtensionName` | Deduplicates and normalizes baseline, Composer, and extra PHP extensions |
-| **Security floors** | `PHP_SECURITY_FLOOR`, `check_php_release` | Refuses PHP builds older than `8.4.29`, `8.5.14`, or `8.6.1` on their branch |
-| **Runtime identity** | `RuntimeProfileMetadata`, `RuntimeLicenseManifest` | Records target triple, SAPI, thread model, digests, and license notices |
+| **Security floors** | `PHP_SECURITY_FLOOR`, `ensure_php_release` | Refuses PHP builds older than `8.4.29`, `8.5.14`, or `8.6.1` on their branch |
+| **Runtime identity** | `RuntimeProfile`, `RuntimeLicenseManifest` | Records target triple, SAPI, thread model, digests, and license notices |
 | **Static link plans** | `ValidatedLinkPlan`, `LINK_PLAN_SCHEMA_VERSION` | Verifies the schema-6 `lib/ripht-link-plan.json` archive list before linking |
 
 ---

@@ -74,7 +74,7 @@ fn typed_configuration_is_available_from_the_facade() {
 #[cfg(feature = "runtime")]
 #[test]
 fn runtime_types_are_available_from_the_facade() {
-    fn accepts_manifest(_: ripht::runtime::RuntimeProfileMetadata) {}
+    fn accepts_manifest(_: ripht::runtime::RuntimeProfile) {}
     fn accepts_error(_: ripht::runtime::RuntimeProfileError) {}
 
     let _ = accepts_manifest;
@@ -271,7 +271,7 @@ fn bundle_types_are_available_from_the_advanced_modules() {
     fn accepts_bundle(_: ripht::PhpBuild) {}
     fn accepts_link_plan(_: ripht::advanced::build::LinkPlanOutput) {}
     fn accepts_bundle_support(
-        _: ripht::advanced::build::GenerateError,
+        _: ripht::advanced::build::LinkPlanGenerateError,
         _: ripht::advanced::runtime::WorkerCommand,
         _: ripht::advanced::runtime::RuntimeError,
         _: ripht::advanced::runtime::WorkerRuntimeIdentity,

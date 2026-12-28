@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use ripht::runtime::{
     BuiltExtensions, ExtensionInputs, ProviderPin, RuntimeArtifactDigests, RuntimeArtifacts,
-    RuntimeLicenseEntry, RuntimeLicenseManifest, RuntimeProfileMetadata, RuntimeProvenance,
-    RuntimeSapi, RuntimeTargetTriple, ThreadModel,
+    RuntimeLicenseEntry, RuntimeLicenseManifest, RuntimeProfile, RuntimeProfileInput,
+    RuntimeProvenance, RuntimeSapi, RuntimeTargetTriple, ThreadModel,
 };
 use ripht::{RunningServer, ServerControl, ShutdownPhase, ShutdownRequest};
 use ripht_build::{
@@ -223,20 +223,20 @@ pub fn write_runtime_bundle(root: &Path, worker_source: &Path) -> Result<String,
     )?;
     let link_plan_digest = sha256(&fs::read(link_plan_path)?);
     let fingerprint = format!("sha256:{}", sha256(&worker));
-    let metadata = RuntimeProfileMetadata::new(
-        &fingerprint,
-        &build_lock_sha256,
-        PHP_VERSION,
-        RuntimeSapi::Embed,
-        ThreadModel::Nts,
-        runtime_target,
-        BuiltExtensions::default(),
-        RuntimeArtifacts::new("prefix", WORKER, PHP)?,
-        RuntimeArtifactDigests::new(sha256(&worker), sha256(&php))?,
-        RuntimeProvenance::new(provider.provider())?
+    let metadata = RuntimeProfile::new(RuntimeProfileInput {
+        runtime_fingerprint: (&fingerprint).into(),
+        build_lock_sha256: (&build_lock_sha256).into(),
+        php_version: PHP_VERSION.into(),
+        sapi: RuntimeSapi::Embed,
+        thread_model: ThreadModel::Nts,
+        target: runtime_target,
+        extensions: BuiltExtensions::default(),
+        artifacts: RuntimeArtifacts::new("prefix", WORKER, PHP)?,
+        artifact_digests: RuntimeArtifactDigests::new(sha256(&worker), sha256(&php))?,
+        provenance: RuntimeProvenance::new(provider.provider())?
             .with_provider_version(provider.version())?
             .with_link_plan_digest(link_plan_digest)?,
-    )?;
+    })?;
     let notice = b"PHP fixture license\n";
     let notice_name = "php_LICENSE.txt";
     let licenses = RuntimeLicenseManifest::new(

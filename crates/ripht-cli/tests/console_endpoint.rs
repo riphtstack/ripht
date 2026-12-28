@@ -54,7 +54,7 @@ fn ripht_run(application: &Path) -> Value {
     let mut child = Command::new(env!("CARGO_BIN_EXE_ripht"))
         .env("RIPHT_HOME", application.join(".ripht-test-home"))
         .env_remove("RIPHT_PHP_BUILD")
-        .env_remove("RIPHT_RUNTIME_STORE")
+        .env_remove("RIPHT_BUILD_STORE")
         .env_remove("RIPHT_LEASE_FD")
         .arg("run")
         .arg(application.join("main.php"))
