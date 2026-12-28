@@ -20,7 +20,7 @@ use ripht::EnvVars;
 use ripht::PhpValue;
 use ripht::advanced::execution::native::{self, ArgInfo, Function, NativeType, ReturnValue};
 use ripht::advanced::extension::{Router, routing};
-use ripht::advanced::serve::ServeBuilder;
+use ripht::advanced::serve::PhpBuildServer;
 use ripht::advanced::serve::{
     HostRouterConfig, MountPrefix, PoolConfig, RouteMountError, WorkerCount,
 };
@@ -204,7 +204,7 @@ fn colliding_extensions() -> Result<RegisteredExtensions, ExtensionError> {
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
-    if ripht::advanced::serve::is_worker_process() {
+    if ripht::advanced::serve::worker::is_worker_process() {
         return run_worker();
     }
 
@@ -281,7 +281,7 @@ impl Fixture {
     }
 
     /// Starts a builder for the fixture application, bound to `address`.
-    fn builder(&self, address: SocketAddr) -> Result<ServeBuilder, Box<dyn Error>> {
+    fn builder(&self, address: SocketAddr) -> Result<PhpBuildServer, Box<dyn Error>> {
         self.builder_with_env_vars(address, [])
     }
 
@@ -291,7 +291,7 @@ impl Fixture {
         &self,
         address: SocketAddr,
         values: [(&str, &str); N],
-    ) -> Result<ServeBuilder, Box<dyn Error>> {
+    ) -> Result<PhpBuildServer, Box<dyn Error>> {
         let bundle = PhpBuild::open(&self.runtime_root)?;
         let runtime = RuntimeIdentity::new(PHP_VERSION, self.fingerprint.clone())?;
         let env_vars = EnvVars::builder().values("test", values);
@@ -411,7 +411,7 @@ async fn refuses_a_mount_on_the_status_path_before_the_listener_binds(
     let probe = TcpListener::bind(loopback())?;
     let builder = fixture
         .builder(probe.local_addr()?)?
-        .router(router)
+        .router_config(router)
         .extensions(&status);
 
     let error = refused(builder).await?;
@@ -569,7 +569,7 @@ async fn written(path: &Path) -> String {
 }
 
 /// Starts `builder` and returns the error that `start` reports.
-async fn refused(builder: ServeBuilder) -> Result<ServeError, Box<dyn Error>> {
+async fn refused(builder: PhpBuildServer) -> Result<ServeError, Box<dyn Error>> {
     match within(REFUSAL_BOUND, "a refused start", builder.start()).await? {
         Ok(_) => Err("start succeeded, but it should have failed".into()),
         Err(error) => Ok(error),

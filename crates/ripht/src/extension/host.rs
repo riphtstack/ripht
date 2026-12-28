@@ -144,7 +144,7 @@ impl RegisteredExtensions {
 ///
 /// Use this when building a custom [`ripht_host::ServerBuilder`] directly: pass
 /// each mount to [`ServerBuilder::mount`](ripht_host::ServerBuilder::mount).
-/// `App::serve` and `ServeBuilder::extensions` do this automatically.
+/// `App::serve` and `PhpBuildServer::extensions` do this automatically.
 #[must_use]
 pub fn route_mounts(registered: &RegisteredExtensions) -> Vec<RouteMount> {
     registered.host_mounts()

@@ -61,7 +61,7 @@ fn main() -> ripht::Result<()> {
     let app = App::discover("hello")?;
     app.serve("127.0.0.1:8747")
         .workers(4)
-        .router(|php| php.route("/healthz", routing::get(|| async { "ok" })))
+        .router_transform(|php| php.route("/healthz", routing::get(|| async { "ok" })))
         .run()
 }
 ```
@@ -383,4 +383,4 @@ Extensions apply to the served app: `send()` and `output()` on an app with exten
 
 ## Your own worker binary
 
-Some hosts ship PHP separately from the server. `ripht::advanced::serve::ServeBuilder` serves a PHP build bundle whose worker is a separate executable, with its own extension set. It's the path for hosts that ship PHP separately from the server; most apps want `App::serve`. `HostControlExtension`, which lets PHP read the server's status, drain it or recycle its worker, is tested on this path; register it only where you trust all the PHP the server runs. The [`serve_application` example](https://github.com/riphtstack/ripht/blob/main/crates/ripht/examples/serve_application.rs) shows the bundle path, and the [`engine_host_control` test](https://github.com/riphtstack/ripht/blob/main/crates/ripht/tests/engine_host_control.rs) registers `HostControlExtension`.
+Some hosts ship PHP separately from the server. `ripht::advanced::serve::PhpBuildServer` serves a PHP build bundle whose worker is a separate executable, with its own extension set. It's the path for hosts that ship PHP separately from the server; most apps want `App::serve`. `HostControlExtension`, which lets PHP read the server's status, drain it or recycle its worker, is tested on this path; register it only where you trust all the PHP the server runs. The [`serve_application` example](https://github.com/riphtstack/ripht/blob/main/crates/ripht/examples/serve_application.rs) shows the bundle path, and the [`engine_host_control` test](https://github.com/riphtstack/ripht/blob/main/crates/ripht/tests/engine_host_control.rs) registers `HostControlExtension`.

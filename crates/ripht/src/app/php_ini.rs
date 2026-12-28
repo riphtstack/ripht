@@ -81,7 +81,7 @@ pub(crate) fn check<E: Error + 'static>(
     started: &Result<(), E>,
 ) -> Result<(), RequestError> {
     match started {
-        Ok(()) => check_known(entries),
+        Ok(()) => ensure_known(entries),
         Err(error) => unreadable(entries, error).map_or(Ok(()), Err),
     }
 }
@@ -103,7 +103,7 @@ pub(crate) fn unreadable(
     })
 }
 
-fn check_known(entries: &[PhpIniEntry]) -> Result<(), RequestError> {
+fn ensure_known(entries: &[PhpIniEntry]) -> Result<(), RequestError> {
     match entries
         .iter()
         .find(|entry| Engine::get_ini(&entry.name).is_none())

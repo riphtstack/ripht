@@ -125,7 +125,7 @@ async fn verify(root: &Path) -> Result<(), Box<dyn Error>> {
 
     let server = App::discover(root)?
         .serve("127.0.0.1:0")
-        .router(|router| router.route("/rust", get(|| async { "rust route" })))
+        .router_transform(|router| router.route("/rust", get(|| async { "rust route" })))
         .start()
         .await?;
     let address = server.local_address();

@@ -250,11 +250,12 @@ fn child_main(args: &[String]) -> Result<(), Box<dyn Error>> {
     let serves_async = matches!(args[4].as_str(), "async" | "trace");
     #[cfg(feature = "native")]
     let app = {
-        let parameter = if args[4] == "mismatch" && ripht::advanced::serve::is_worker_process() {
-            "environment"
-        } else {
-            "mode"
-        };
+        let parameter =
+            if args[4] == "mismatch" && ripht::advanced::serve::worker::is_worker_process() {
+                "environment"
+            } else {
+                "mode"
+            };
         let visits = ripht::PhpNamespace::new("Greeter")?
             .class::<Visits>("Visits")?
             .constructor(["mode"], |mode: &str| Visits {

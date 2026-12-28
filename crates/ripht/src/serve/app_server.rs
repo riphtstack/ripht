@@ -175,7 +175,7 @@ impl From<PhpBuild> for WorkerSource {
 /// | `request_terminate_timeout = 30s` | `.request_timeout(Duration::from_secs(30))` |
 /// | `listen.backlog` | `.queue(n)` (full queue returns `503`) |
 /// | `php.ini` / `php_admin_value` | `PHPRC` env var / `[php.ini]` in `ripht.toml` or [`App::php_ini`] |
-/// | `systemctl reload php-fpm` | `kill -HUP` (Unix) or [`crate::ServerControl::roll_workers`] |
+/// | `systemctl reload php-fpm` | `kill -HUP` (Unix) or [`crate::HostControl::roll_workers`] |
 /// | TLS termination | Reverse proxy (Caddy/nginx/ALB) setting `X-Forwarded-For` and `X-Forwarded-Proto` (configure trusted proxies in your PHP app and restrict direct access to Ripht's port), or terminate TLS directly with [`acceptor`](Self::acceptor) |
 ///
 /// Session cookies, multipart uploads (`$_FILES`), `header()`, and
@@ -464,14 +464,17 @@ impl AppServer {
     ///     App::discover("hello")?
     ///         .serve("127.0.0.1:8747")
     ///         .workers(4)
-    ///         .router(|php| php.route("/healthz", routing::get(|| async { "ok" })))
+    ///         .router_transform(|php| php.route("/healthz", routing::get(|| async { "ok" })))
     ///         .run()
     /// }
     /// ```
     ///
     /// If `transform` panics (under `panic = "unwind"`), startup returns the
     /// panic message as an error before binding or spawning workers.
-    pub fn router(mut self, transform: impl FnOnce(Router) -> Router + Send + 'static) -> Self {
+    pub fn router_transform(
+        mut self,
+        transform: impl FnOnce(Router) -> Router + Send + 'static,
+    ) -> Self {
         self.router_transform = Some(Box::new(transform));
         self
     }
@@ -547,7 +550,7 @@ impl AppServer {
     ///   ends the process after 5.
     /// - **Zero-downtime reload:** On Unix, `SIGHUP` (`kill -HUP <pid>`) rolls
     ///   workers one at a time via
-    ///   [`ServerControl::roll_workers`](crate::ServerControl::roll_workers) so PHP
+    ///   [`HostControl::roll_workers`](crate::HostControl::roll_workers) so PHP
     ///   reloads `PHPRC` / `php.ini`, OPcache (including preloading), and the
     ///   realpath cache without dropping connections. Rust code and
     ///   `App::php_ini` / `[php.ini]` entries still require a server restart.
@@ -562,7 +565,7 @@ impl AppServer {
         if is_linked_worker() || is_child() {
             return dispatch_with(&self.app).map(|_| ());
         }
-        require_parent()?;
+        ensure_parent()?;
         if tokio::runtime::Handle::try_current().is_ok() {
             return Err(ServeError::without_source(
                 ServeErrorKind::NestedRuntime,
@@ -585,7 +588,7 @@ impl AppServer {
 
             let first = loop {
                 tokio::select! {
-                    outcome = &mut finished => return check_shutdown(outcome?),
+                    outcome = &mut finished => return ensure_clean_shutdown(outcome?),
                     signal = signals.recv() => break signal,
                     () = roll.recv() => roll_in_background(&control),
                 }
@@ -598,12 +601,12 @@ impl AppServer {
             );
             control.request_shutdown(first.shutdown_request()).await?;
             tokio::select! {
-                outcome = &mut finished => return check_shutdown(outcome?),
+                outcome = &mut finished => return ensure_clean_shutdown(outcome?),
                 _ = signals.recv() => {}
             }
             let forced = ShutdownRequest::forced(Some("second server signal".to_owned()));
             control.request_shutdown(forced).await?;
-            check_shutdown(finished.await?)
+            ensure_clean_shutdown(finished.await?)
         })
     }
 
@@ -642,7 +645,7 @@ impl AppServer {
     /// worker startup fail, or if called from a worker process that was not
     /// dispatched first.
     pub async fn start(mut self) -> Result<RunningServer> {
-        require_linked_parent()?;
+        ensure_linked_parent()?;
         let pool = self.settings.pool(&self.app)?;
         #[cfg(feature = "watch")]
         let reload = reload::Watch::start(
@@ -657,7 +660,7 @@ impl AppServer {
                 error,
             )
         })?;
-        let trace_selection = trace_selection(&self.app)?;
+        let trace_patterns = trace_patterns(&self.app)?;
         let write_timeout = self.write_timeout.or_else(|| {
             self.app
                 .config
@@ -667,7 +670,7 @@ impl AppServer {
 
         match self.source {
             WorkerSource::Linked => {
-                let mut server = linked_builder(&self.app, pool, trace_selection, &self.settings)?
+                let mut server = linked_builder(&self.app, pool, trace_patterns, &self.settings)?
                     .listener(listener);
                 if let Some(timeout) = write_timeout {
                     server = server.write_timeout(timeout);
@@ -704,7 +707,7 @@ impl AppServer {
                 server.router_transform = self.router_transform;
                 server.app_server = true;
                 server.php_ini = php_ini;
-                if let Some(selection) = trace_selection {
+                if let Some(selection) = trace_patterns {
                     server = server.function_tracing(true).trace_patterns(selection);
                 }
                 if let Some(limits) = self.settings.held_streams {
@@ -799,11 +802,11 @@ impl AppPool {
     /// Returns an error if pool settings, extensions, or worker startup fail,
     /// or if called from an undispatched worker process.
     pub async fn start(self) -> Result<PhpPool> {
-        require_linked_parent()?;
+        ensure_linked_parent()?;
         let pool = self.settings.pool(&self.app)?;
-        let trace_selection = trace_selection(&self.app)?;
+        let trace_patterns = trace_patterns(&self.app)?;
         Ok(
-            linked_builder(&self.app, pool, trace_selection, &self.settings)?
+            linked_builder(&self.app, pool, trace_patterns, &self.settings)?
                 .start_pool()
                 .await
                 .map_err(linked_start_error)?,
@@ -813,7 +816,7 @@ impl AppPool {
 
 /// Replaces every worker one at a time in a task of its own, so the caller
 /// keeps answering signals, and logs how the roll ended.
-fn roll_in_background(control: &super::ServerControl) {
+fn roll_in_background(control: &super::HostControl) {
     let control = control.clone();
     tokio::spawn(async move {
         match control.roll_workers(RollRequest::default()).await {
@@ -823,7 +826,7 @@ fn roll_in_background(control: &super::ServerControl) {
                 replaced = outcome.replaced(),
                 retired = outcome.retired(),
                 stopped_by_policy = outcome.stopped_by_policy(),
-                elapsed_ms = u64::try_from(outcome.elapsed().as_millis()).unwrap_or(u64::MAX),
+                duration_ms = u64::try_from(outcome.elapsed().as_millis()).unwrap_or(u64::MAX),
                 "replaced {} PHP workers",
                 outcome.replaced()
             ),
@@ -837,16 +840,16 @@ fn roll_in_background(control: &super::ServerControl) {
     });
 }
 
-fn require_linked_parent() -> Result<()> {
+fn ensure_linked_parent() -> Result<()> {
     if is_linked_worker() || is_child() {
         let message = "Call ripht::worker::dispatch_with(&app) (or dispatch() for an app \
             without functions, classes, transforms or extensions) in main before starting Tokio.";
         return Err(ServeError::without_source(ServeErrorKind::WorkerNotReady, message).into());
     }
-    require_parent()
+    ensure_parent()
 }
 
-fn trace_selection(app: &App) -> Result<Option<TracePatterns>> {
+fn trace_patterns(app: &App) -> Result<Option<TracePatterns>> {
     Ok(match &app.trace {
         Some(patterns) => {
             patterns.ensure_valid()?;
@@ -877,7 +880,7 @@ type LinkedBuilder =
 fn linked_builder(
     app: &App,
     pool: PoolConfig,
-    trace_selection: Option<TracePatterns>,
+    trace_patterns: Option<TracePatterns>,
     settings: &PoolSettings,
 ) -> Result<LinkedBuilder> {
     let config = project_resolver_config(app.config.as_ref(), app.web())?;
@@ -924,9 +927,9 @@ fn linked_builder(
     let fingerprint = linked_registration(Some(app), registered.as_ref())?.fingerprint;
     let count = super::worker_count(pool.workers())?;
     let commands = match settings.traced_workers {
-        None => vec![linked_command(trace_selection.is_some(), &fingerprint)?; count],
+        None => vec![linked_command(trace_patterns.is_some(), &fingerprint)?; count],
         Some(traced) => {
-            let traced = traced_worker_count(traced, count, trace_selection.is_some())?;
+            let traced = traced_worker_count(traced, count, trace_patterns.is_some())?;
             let mut commands = vec![linked_command(false, &fingerprint)?; count - traced];
             commands.extend(vec![linked_command(true, &fingerprint)?; traced]);
             commands
@@ -957,12 +960,12 @@ fn linked_builder(
         router,
     );
     if let Some(sample) = settings.trace_sample.clone() {
-        if trace_selection.is_none() {
-            return Err(no_trace_selection("trace_sample"));
+        if trace_patterns.is_none() {
+            return Err(missing_trace_patterns("trace_sample"));
         }
         server = server.trace_sample(sample);
     }
-    if let Some(selection) = trace_selection {
+    if let Some(selection) = trace_patterns {
         server = server.trace_patterns(selection);
     }
     if let Some(registered) = &registered {
@@ -1001,7 +1004,7 @@ impl PoolSettings {
 /// app's trace selection.
 fn traced_worker_count(traced: u32, workers: usize, selected: bool) -> Result<usize> {
     if !selected {
-        return Err(no_trace_selection("traced_workers"));
+        return Err(missing_trace_patterns("traced_workers"));
     }
     match usize::try_from(traced) {
         Ok(traced) if (1..=workers).contains(&traced) => Ok(traced),
@@ -1013,7 +1016,7 @@ fn traced_worker_count(traced: u32, workers: usize, selected: bool) -> Result<us
     }
 }
 
-fn no_trace_selection(setting: &str) -> crate::Error {
+fn missing_trace_patterns(setting: &str) -> crate::Error {
     ServeError::without_source(
         ServeErrorKind::Pool,
         format!(
@@ -1030,7 +1033,7 @@ fn nonzero(name: &str, value: u32) -> Result<super::NonZeroU32> {
     })
 }
 
-fn require_parent() -> Result<()> {
+fn ensure_parent() -> Result<()> {
     if super::is_worker_process() {
         return Err(ServeError::without_source(
             ServeErrorKind::WorkerDispatch,
@@ -1041,7 +1044,7 @@ fn require_parent() -> Result<()> {
     Ok(())
 }
 
-fn check_shutdown(outcome: crate::ShutdownOutcome) -> Result<()> {
+fn ensure_clean_shutdown(outcome: crate::ShutdownOutcome) -> Result<()> {
     if outcome.abandoned_request_ids.is_empty() {
         return Ok(());
     }
@@ -1537,7 +1540,7 @@ mod reload {
     };
     use tokio::sync::mpsc;
 
-    use super::super::{ServeError, ServeErrorKind, ServerControl, WorkerCount};
+    use super::super::{HostControl, ServeError, ServeErrorKind, WorkerCount};
     use crate::{Result, RollRequest};
 
     const QUIET_WINDOW: Duration = Duration::from_millis(150);
@@ -1596,7 +1599,7 @@ mod reload {
 
         /// Rolls the server's workers after each batch of changes until it
         /// stops.
-        pub(super) fn roll_on_change(self, control: ServerControl) {
+        pub(super) fn roll_on_change(self, control: HostControl) {
             if let Some(running) = self.running {
                 tokio::spawn(running.roll_on_change(control));
             }
@@ -1604,7 +1607,7 @@ mod reload {
     }
 
     impl Running {
-        async fn roll_on_change(mut self, control: ServerControl) {
+        async fn roll_on_change(mut self, control: HostControl) {
             let mut batcher = Batcher::with_windows(QUIET_WINDOW, LONGEST_BATCH);
             let stopped = control.wait_stopped();
             tokio::pin!(stopped);

@@ -649,9 +649,9 @@ const _: fn(
 
 #[cfg(feature = "serve")]
 const _: fn(
-    ripht::advanced::serve::ServeBuilder,
+    ripht::advanced::serve::PhpBuildServer,
     &ripht::extension::RegisteredExtensions,
-) -> ripht::advanced::serve::ServeBuilder = ripht::advanced::serve::ServeBuilder::extensions;
+) -> ripht::advanced::serve::PhpBuildServer = ripht::advanced::serve::PhpBuildServer::extensions;
 
 #[cfg(feature = "serve")]
 const _: fn(

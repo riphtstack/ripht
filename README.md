@@ -158,7 +158,7 @@ Need a standalone function instead of a class? You can expose individual Rust cl
 
 ### 3. Move routes from PHP to Rust, one at a time
 
-One port, one binary, zero reverse-proxy rules. `.workers(4)` runs a fixed pool of isolated PHP worker processes that share OPcache and automatically replace a crashed worker. `.router(...)` lets you mount async Rust handlers or middleware right in front of that pool (`serve`).
+One port, one binary, zero reverse-proxy rules. `.workers(4)` runs a fixed pool of isolated PHP worker processes that share OPcache and automatically replace a crashed worker. `.router_transform(...)` lets you mount async Rust handlers or middleware right in front of that pool (`serve`).
 
 ```mermaid
 flowchart LR
@@ -176,7 +176,7 @@ fn main() -> ripht::Result<()> {
         .serve("127.0.0.1:8747")
         .workers(4)
         // Intercept /api/search in Rust; every other path falls through to the PHP worker pool.
-        .router(|router| router.route("/api/search", routing::get(|| async { "fast path" })))
+        .router_transform(|router| router.route("/api/search", routing::get(|| async { "fast path" })))
         .run()
 }
 ```

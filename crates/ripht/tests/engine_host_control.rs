@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 use ripht::EnvVars;
 use ripht::advanced::extension::HostControlExtension;
 use ripht::advanced::runtime::RuntimeError;
-use ripht::advanced::serve::{PoolConfig, ServeBuilder, WorkerCount};
+use ripht::advanced::serve::{PhpBuildServer, PoolConfig, WorkerCount};
 use ripht::app::RuntimeIdentity;
 use ripht::extension::{
     Capability, Extension, ExtensionDescriptor, ExtensionError, ExtensionName, ExtensionRegistry,
@@ -104,7 +104,7 @@ fn hello() -> Result<RegisteredExtensions, ExtensionError> {
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
-    if ripht::advanced::serve::is_worker_process() {
+    if ripht::advanced::serve::worker::is_worker_process() {
         return run_worker();
     }
 
@@ -178,7 +178,7 @@ impl Fixture {
         pool: PoolConfig,
         mode: &str,
         pids: &PidDirectory,
-    ) -> Result<ServeBuilder, Box<dyn Error>> {
+    ) -> Result<PhpBuildServer, Box<dyn Error>> {
         let bundle = PhpBuild::open(&self.runtime_root)?;
         let runtime = RuntimeIdentity::new(PHP_VERSION, self.fingerprint.clone())?;
         let pids_text = pids.path().to_string_lossy().into_owned();

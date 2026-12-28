@@ -279,14 +279,14 @@ pub(super) fn execute_arguments(
     if let CommandAction::Serve {
         address,
         document_root,
-        router,
+        router_script,
         ..
     } = action
     {
         return serve_development(
             &address,
             document_root.as_deref(),
-            router.as_deref(),
+            router_script.as_deref(),
             startup,
             invocation.php_binary(php_binary)?,
             process,
@@ -480,7 +480,7 @@ fn serve_development(
         if !path.is_file() {
             return Ok(could_not_open(router.as_encoded_bytes()));
         }
-        server = server.router(path);
+        server = server.router_script(path);
     }
 
     let runtime = tokio::runtime::Builder::new_multi_thread()

@@ -29,7 +29,7 @@ const EARLIER_WORKER_ENV: &str = "ACME_EARLIER_WORKER";
 
 fn main() -> Result<(), Box<dyn Error>> {
     let args = std::env::args().collect::<Vec<_>>();
-    if args.len() == 1 && ripht::advanced::serve::is_worker_process() {
+    if args.len() == 1 && ripht::advanced::serve::worker::is_worker_process() {
         if std::env::var_os(EARLIER_WORKER_ENV).is_some() {
             eprintln!("Usage: ripht [OPTIONS] <COMMAND>");
             std::process::exit(2);

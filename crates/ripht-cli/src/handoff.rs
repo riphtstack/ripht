@@ -89,7 +89,7 @@ pub(crate) fn enter(arguments: &[OsString]) -> Result<Option<Worker>, Box<Proble
     #[cfg(unix)]
     let fork_child = std::env::var_os("RIPHT_FORK_CHILD").is_some_and(|value| value == "1");
     #[cfg(unix)]
-    let child = fork_child || ripht::advanced::serve::is_worker_process();
+    let child = fork_child || ripht::advanced::serve::worker::is_worker_process();
     #[cfg(unix)]
     let passed = take_descriptor(child);
     let executable = running_executable()?;

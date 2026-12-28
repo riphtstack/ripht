@@ -25,10 +25,10 @@ use std::time::{Duration, Instant};
 use ripht::advanced::build::BuildStoreError;
 use ripht::advanced::extension::SignalStop;
 use ripht::advanced::runtime::RuntimeError;
-use ripht::advanced::serve::ServeBuilder;
+use ripht::advanced::serve::PhpBuildServer;
 use ripht::advanced::serve::{
     HostRouterConfig, PoolConfig, ResolverConfig, RestartPolicy, RollSignal, ServePlan,
-    ServeRequest, ServeResolver, StopSignal, StopSignals, WorkerCount, serve_directory,
+    ServeRequest, ServeResolver, StopSignal, StopSignals, WorkerCount,
 };
 use ripht::config::ConfigOverrides;
 use ripht::extension::RegisteredExtensions;
@@ -36,8 +36,8 @@ use ripht::host::{FactReceiveError, FactSubscriber, HostFact, RequestCompletion}
 use ripht::process::ObservedSignal;
 use ripht::runtime::{BuiltExtensions, RuntimeProfile};
 use ripht::{Config, RollRequest, ShutdownOutcome, ShutdownRequest, TracePatterns};
+use ripht::{HostControl, ServeError, ServeErrorKind};
 use ripht::{PhpBuild, PhpBuildError};
-use ripht::{ServeError, ServeErrorKind, ServerControl};
 use serde::Serialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tracing_subscriber::EnvFilter;
@@ -864,7 +864,7 @@ fn run_serve(
 
 /// Replaces workers one at a time in a background task so a `SIGINT` or
 /// `SIGTERM` during a rolling reload still drains cleanly.
-fn roll_workers_in_background(control: &ServerControl) {
+fn roll_workers_in_background(control: &HostControl) {
     let control = control.clone();
     tokio::spawn(async move {
         match control.roll_workers(RollRequest::default()).await {
@@ -888,7 +888,7 @@ fn roll_workers_in_background(control: &ServerControl) {
     });
 }
 
-/// Builds the [`ServeBuilder`] shared by `ripht serve` and `ripht doctor`.
+/// Builds the [`PhpBuildServer`] shared by `ripht serve` and `ripht doctor`.
 ///
 /// Requires workers to announce `extensions` so only a matching worker binary
 /// starts. Clones `bundle` for the builder while the caller keeps the original
@@ -900,13 +900,13 @@ fn application_server(
     resolver: ResolverConfig,
     pool: PoolConfig,
     extensions: &RegisteredExtensions,
-) -> ServeBuilder {
-    serve_directory(app, bundle.clone())
+) -> PhpBuildServer {
+    PhpBuildServer::directory(app, bundle.clone())
         .php_ini(config)
         .pool(pool)
         .extensions(extensions)
         .resolver(resolver)
-        .router(HostRouterConfig::new(
+        .router_config(HostRouterConfig::new(
             NonZeroUsize::new(REQUEST_BODY_LIMIT).expect("nonzero body limit"),
         ))
 }
@@ -916,14 +916,14 @@ fn application_server(
 #[cfg(unix)]
 fn check_fork_ini(
     app: &Path,
-    server: &ServeBuilder,
+    server: &PhpBuildServer,
     worker: Option<&Worker>,
     selected: &str,
 ) -> Result<(), Box<Problem>> {
     if crate::run::directory_fork_boot(app).is_none() {
         return Ok(());
     }
-    match server.fork_ini_fits(worker.and_then(Worker::php_binary)) {
+    match server.fits_child_ini(worker.and_then(Worker::php_binary)) {
         Ok(true) => Ok(()),
         Ok(false) => Err(Box::new(Problem::reported(
             "serve_php_ini_too_long",
@@ -936,7 +936,7 @@ fn check_fork_ini(
 #[cfg(windows)]
 fn check_fork_ini(
     _app: &Path,
-    _server: &ServeBuilder,
+    _server: &PhpBuildServer,
     _worker: Option<&Worker>,
     _selected: &str,
 ) -> Result<(), Box<Problem>> {
@@ -1126,7 +1126,7 @@ fn serve_problem(error: &ServeError, selected: &str) -> Problem {
             "serve_resolver_invalid",
             "Check the public directory and the PHP entry script.",
         ),
-        ServeErrorKind::PhpBuild | ServeErrorKind::RuntimePathNotUtf8 => (
+        ServeErrorKind::PhpBuild | ServeErrorKind::PhpBuildPathNotUtf8 => (
             "serve_worker_unavailable",
             "Ripht couldn't open the executable for the selected PHP build.",
         ),
@@ -1333,7 +1333,7 @@ impl ProbeCleanup {
     }
 }
 
-async fn cleanup_probe_server(control: &ServerControl) -> Result<ProbeCleanup, String> {
+async fn cleanup_probe_server(control: &HostControl) -> Result<ProbeCleanup, String> {
     let started = tokio::time::Instant::now();
     let forced = ShutdownRequest::forced(Some("runtime doctor probe".to_string()));
 

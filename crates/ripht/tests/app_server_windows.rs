@@ -100,7 +100,7 @@ echo isset($_GET['seen']) ? implode(',', $others) : 'ready';
                     .with_ansi(false)
                     .with_env_filter("debug,hyper=info,h2=info,mio=info,tokio=info")
                     .init();
-                let worker = ripht::advanced::serve::is_worker_process();
+                let worker = ripht::advanced::serve::worker::is_worker_process();
                 ripht::App::discover(&args[2])?
                     .serve(args[3].as_str())
                     .workers(2)

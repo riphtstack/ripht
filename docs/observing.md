@@ -55,7 +55,7 @@ On a served app, `App::trace` applies in every worker, and each traced request a
 include = ["greet", "json_*"]
 ```
 
-`ServerControl::set_trace_patterns` changes the patterns for future requests, with no restart, on workers that started with tracing. To start a server with tracing on and nothing selected yet, use `App::trace(TracePatterns::new())`.
+`HostControl::set_trace_patterns` changes the patterns for future requests, with no restart, on workers that started with tracing. To start a server with tracing on and nothing selected yet, use `App::trace(TracePatterns::new())`.
 
 ## Trace part of the pool
 

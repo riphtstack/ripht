@@ -210,7 +210,7 @@ impl ExtensionRegistry<'_> {
 ///
 /// Use this when wiring a custom [`ripht_host::ServerBuilder`] directly via
 /// [`ServerBuilder::host_calls`](ripht_host::ServerBuilder::host_calls).
-/// `App::serve`, `App::pool`, and `ServeBuilder::extensions` do this
+/// `App::serve`, `App::pool`, and `PhpBuildServer::extensions` do this
 /// automatically.
 #[must_use]
 pub fn host_calls(registered: &RegisteredExtensions) -> HostCalls {

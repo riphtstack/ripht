@@ -168,7 +168,7 @@
 //!   recycle workers with `max_requests`; dynamic pool autoscaling is not
 //!   built in.
 //! - **Restart for Rust or startup-INI changes**: Rolling workers via `SIGHUP`
-//!   (or `ServerControl::roll_workers`) re-reads changed PHP files and
+//!   (or `HostControl::roll_workers`) re-reads changed PHP files and
 //!   `php.ini`. Updating Rust code, `App::php_ini`, or `[php.ini]` in
 //!   `ripht.toml` requires restarting the server (`SIGTERM` drains in-flight
 //!   requests first).
@@ -191,7 +191,7 @@
 //!   subcommands (`ripht build`, `builds`, `add`, `remove`, `clean`, `app`,
 //!   `spc`) require macOS or Linux. Windows PHP builds omit `readline`,
 //!   `pcntl`, and `posix` (and Windows PHP 8.6 omits `zip`; use 8.4 or 8.5 if
-//!   you need `zip`). Windows has no `SIGHUP` (use `ServerControl::roll_workers`
+//!   you need `zip`). Windows has no `SIGHUP` (use `HostControl::roll_workers`
 //!   or restart) and PHP's OPcache rejects `opcache.preload` on Windows. Each
 //!   Windows `ripht.exe` runs the PHP version it was compiled with (`ripht use`
 //!   still selects the PHP version Cargo links).
@@ -464,8 +464,8 @@ pub use ripht_host::{
 };
 #[cfg(feature = "serve")]
 pub use serve::{
-    AppPool, AppServer, ApplicationWorkerError, ApplicationWorkerErrorKind, ListenAddress,
-    RunningServer, ServeError, ServeErrorKind, ServerControl, WorkerSource,
+    AppPool, AppServer, ApplicationWorkerError, ApplicationWorkerErrorKind, HostControl,
+    ListenAddress, RunningServer, ServeError, ServeErrorKind, WorkerSource,
 };
 
 #[cfg(feature = "serve")]
@@ -892,9 +892,9 @@ pub mod advanced {
         #[doc(hidden)]
         pub use crate::serve::opcache_cache_id;
         pub use crate::serve::{
-            ApplicationWorkerInit, ConfiguredServeBuilder, DevelopmentServer,
-            DevelopmentWorkerInit, ServeBuilder, is_development_worker, is_worker_process,
-            run_application_worker, run_application_worker_with, serve, serve_directory,
+            ApplicationWorkerInit, ConfiguredPhpBuildServer, DevelopmentServer,
+            DevelopmentWorkerInit, PhpBuildServer, is_development_worker, run_application_worker,
+            run_application_worker_with, serve, serve_directory,
         };
         #[doc(hidden)]
         pub use crate::serve::{RollSignal, StopSignal, StopSignals};
@@ -955,6 +955,7 @@ pub mod advanced {
             pub use ripht_php_worker::{
                 DEFAULT_RESPONSE_BUFFER_LIMIT, PhpWorker, WORKER_ENV, WORKER_TOKEN, WorkerEngine,
                 WorkerError, WorkerInputError, WorkerResponseError, is_trace_observer_requested,
+                is_worker_process,
             };
         }
     }

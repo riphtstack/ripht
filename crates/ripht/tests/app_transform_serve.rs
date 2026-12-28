@@ -144,7 +144,7 @@ fn scenario(name: &str) -> Result<String, Box<dyn Error>> {
         "send-then-transform-with-a-function" => send_then_transform(app()?.function(visitor()?)?),
         "children" | "children-mismatch" => serve(app_with_children(HELLO)?, "/child"),
         "mismatch" => {
-            let greeting = match ripht::advanced::serve::is_worker_process() {
+            let greeting = match ripht::advanced::serve::worker::is_worker_process() {
                 true => "goodbye",
                 false => "hello",
             };
