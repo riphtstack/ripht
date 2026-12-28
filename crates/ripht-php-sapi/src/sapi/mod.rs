@@ -578,7 +578,8 @@ unsafe fn unreadable_ini_directive(
         .map(|directive| String::from_utf8_lossy(directive).into_owned())
 }
 
-/// The directive [`ripht_startup_ini_accepted`] refused the one startup for.
+/// The directive [`ripht_startup_ini_accepted`] refused startup for. It mirrors
+/// PHP's one module startup per process, whose C hook takes no context.
 static REFUSED_INI_DIRECTIVE: OnceLock<String> = OnceLock::new();
 
 /// Called by `csrc/ripht_module.c` inside `php_module_startup`, before opcache

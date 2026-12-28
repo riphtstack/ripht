@@ -1003,6 +1003,8 @@ impl<H: ExecutionHooks> SharedHooks<H> {
 /// Whether this thread's request follows one on another thread, or is the
 /// engine's first.
 fn engine_changed_thread() -> bool {
+    // The thread PHP's stack bounds describe; it mirrors the engine, which
+    // keeps one set of them per process.
     static LAST_THREAD: Mutex<Option<ThreadId>> = Mutex::new(None);
 
     let current = std::thread::current().id();

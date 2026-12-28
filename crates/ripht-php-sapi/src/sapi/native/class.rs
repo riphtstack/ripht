@@ -435,7 +435,7 @@ pub(crate) struct RawClass {
 // the class's name, and the method table `Class::raw` or `OwnedClass::raw`
 // leaked.
 unsafe impl Send for RawClass {}
-// SAFETY: as above.
+// SAFETY: as above: the data is `'static` and nothing writes through a pointer.
 unsafe impl Sync for RawClass {}
 
 fn configured_classes() -> &'static [RawClass] {
