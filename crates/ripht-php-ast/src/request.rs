@@ -149,7 +149,7 @@ pub enum SourceRequest {
 /// # let project_root = dir.path();
 /// use ripht_php_ast::{DeclarationKind, DeclarationQuery, SourceEngine, VendorScope};
 ///
-/// let engine = SourceEngine::builder().build()?;
+/// let engine = SourceEngine::builder().build();
 /// let index = engine.index(project_root, VendorScope::Exclude, None)?;
 ///
 /// let query = DeclarationQuery {
@@ -205,7 +205,7 @@ pub struct DeclarationQuery {
 /// # let project_root = dir.path();
 /// use ripht_php_ast::{SourceEngine, TypeKind, TypeQuery, VendorScope};
 ///
-/// let engine = SourceEngine::builder().build()?;
+/// let engine = SourceEngine::builder().build();
 /// let index = engine.index(project_root, VendorScope::Exclude, None)?;
 ///
 /// let query = TypeQuery {
@@ -324,7 +324,7 @@ pub struct NodeQuery {
 /// # let project_root = dir.path();
 /// use ripht_php_ast::{ReferenceKind, ReferenceQuery, SourceEngine, VendorScope};
 ///
-/// let engine = SourceEngine::builder().build()?;
+/// let engine = SourceEngine::builder().build();
 /// let index = engine.index(project_root, VendorScope::Exclude, None)?;
 ///
 /// let query = ReferenceQuery {

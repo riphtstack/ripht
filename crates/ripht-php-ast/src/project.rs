@@ -303,7 +303,7 @@ impl<T> RecentProjects<T> {
 /// # let project_root = dir.path();
 /// use ripht_php_ast::{DeclarationKind, SourceEngine, VendorScope};
 ///
-/// let engine = SourceEngine::builder().build()?;
+/// let engine = SourceEngine::builder().build();
 /// let index = engine.index(project_root, VendorScope::Exclude, None)?;
 ///
 /// assert_eq!(index.revision(), 1);

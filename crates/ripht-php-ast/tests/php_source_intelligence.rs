@@ -18,7 +18,6 @@ fn engine() -> SourceEngine {
     SourceEngine::builder()
         .worker_count(NonZeroUsize::new(2).expect("nonzero worker count"))
         .build()
-        .expect("build source engine")
 }
 
 #[test]
@@ -136,8 +135,7 @@ fn applies_caller_owned_path_and_framework_policy() {
         .worker_count(NonZeroUsize::MIN)
         .fact_policy(facts)
         .project_policy(paths)
-        .build()
-        .expect("build configured engine");
+        .build();
     let index = engine
         .index(project.path(), VendorScope::Exclude, None)
         .expect("index configured project");
@@ -209,8 +207,7 @@ fn explicit_vendor_policy_overrides_query_selection() {
         let engine = SourceEngine::builder()
             .worker_count(NonZeroUsize::MIN)
             .project_policy(policy)
-            .build()
-            .expect("build configured engine");
+            .build();
         let index = engine
             .index(project.path(), vendor_scope, None)
             .expect("index project");
@@ -341,8 +338,7 @@ fn policy_and_descriptor_fingerprints_partition_project_identity() {
 
     let engine = SourceEngine::builder()
         .worker_count(NonZeroUsize::MIN)
-        .build()
-        .expect("build engine");
+        .build();
     let first = engine
         .index(project.path(), VendorScope::Exclude, Some("composer-a"))
         .expect("index first project");
@@ -370,21 +366,18 @@ fn project_and_fact_policies_each_partition_project_identity() {
     let baseline = SourceEngine::builder()
         .worker_count(NonZeroUsize::MIN)
         .build()
-        .expect("build baseline engine")
         .index(project.path(), VendorScope::Exclude, None)
         .expect("index baseline");
     let project_policy = SourceEngine::builder()
         .worker_count(NonZeroUsize::MIN)
         .project_policy(ProjectSourcePolicy::common().ignoring("generated"))
         .build()
-        .expect("build project-policy engine")
         .index(project.path(), VendorScope::Exclude, None)
         .expect("index project policy");
     let fact_policy = SourceEngine::builder()
         .worker_count(NonZeroUsize::MIN)
         .fact_policy(SourceFactPolicy::default().executable_method("execute"))
         .build()
-        .expect("build fact-policy engine")
         .index(project.path(), VendorScope::Exclude, None)
         .expect("index fact policy");
 
@@ -412,14 +405,12 @@ fn policy_fingerprints_are_independent_of_builder_insertion_order() {
         .worker_count(NonZeroUsize::MIN)
         .fact_policy(first_policy)
         .build()
-        .expect("build first engine")
         .index(project.path(), VendorScope::Exclude, None)
         .expect("index first policy");
     let second = SourceEngine::builder()
         .worker_count(NonZeroUsize::MIN)
         .fact_policy(second_policy)
         .build()
-        .expect("build second engine")
         .index(project.path(), VendorScope::Exclude, None)
         .expect("index second policy");
 
@@ -431,8 +422,7 @@ fn reports_json_errors_and_uses_the_default_source_name() {
     let engine = SourceEngine::builder()
         .worker_count(NonZeroUsize::MIN)
         .default_source_name("consumer://inline.php")
-        .build()
-        .expect("build source engine");
+        .build();
     let malformed: Value = serde_json::from_str(&JsonSourceAdapter::new(&engine).dispatch("{"))
         .expect("decode error envelope");
     let parsed: Value = serde_json::from_str(
@@ -564,14 +554,12 @@ fn project_policy_controls_extensions_and_hidden_entries() {
         .worker_count(NonZeroUsize::MIN)
         .project_policy(ProjectSourcePolicy::empty())
         .build()
-        .expect("build empty-policy engine")
         .index(project.path(), VendorScope::Exclude, None)
         .expect("index with empty policy");
     let templates = SourceEngine::builder()
         .worker_count(NonZeroUsize::MIN)
         .project_policy(ProjectSourcePolicy::empty().including_extension("phtml"))
         .build()
-        .expect("build template engine")
         .index(project.path(), VendorScope::Exclude, None)
         .expect("index templates");
     let hidden = SourceEngine::builder()
@@ -582,7 +570,6 @@ fn project_policy_controls_extensions_and_hidden_entries() {
                 .including_hidden_entries(),
         )
         .build()
-        .expect("build hidden engine")
         .index(project.path(), VendorScope::Exclude, None)
         .expect("index hidden templates");
 

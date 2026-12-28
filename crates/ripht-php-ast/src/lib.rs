@@ -15,7 +15,7 @@
 //! ```rust
 //! use ripht_php_ast::{DeclarationKind, ReferenceKind, SourceEngine};
 //!
-//! let engine = SourceEngine::builder().build()?;
+//! let engine = SourceEngine::builder().build();
 //! let parsed = engine.parse(
 //!     br#"<?php
 //! namespace App;
@@ -36,7 +36,6 @@
 //! assert!(parsed.references.iter().any(|r| {
 //!     r.kind == ReferenceKind::Function && r.name == "sprintf"
 //! }));
-//! # Ok::<(), ripht_php_ast::SourceError>(())
 //! ```
 //!
 //! # What the parser and index extract
@@ -95,7 +94,7 @@
 //!
 //! let engine = SourceEngine::builder()
 //!     .project_policy(ProjectSourcePolicy::common())
-//!     .build()?;
+//!     .build();
 //!
 //! let index = engine.index(project_root, VendorScope::Exclude, None)?;
 //! let functions = index.declarations_of_kind(DeclarationKind::Function);

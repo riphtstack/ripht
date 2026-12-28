@@ -235,7 +235,7 @@ impl Default for ProjectSourcePolicy {
 ///     .injection_attribute("Inject")
 ///     .executable_method("handleRequest");
 ///
-/// let engine = SourceEngine::builder().fact_policy(policy).build()?;
+/// let engine = SourceEngine::builder().fact_policy(policy).build();
 /// let parsed = engine.parse(
 ///     br#"<?php
 /// namespace App;
@@ -260,7 +260,6 @@ impl Default for ProjectSourcePolicy {
 ///         && fact.name == "handleRequest"
 ///         && fact.return_type.as_deref() == Some("array")
 /// }));
-/// # Ok::<(), ripht_php_ast::SourceError>(())
 /// ```
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct SourceFactPolicy {

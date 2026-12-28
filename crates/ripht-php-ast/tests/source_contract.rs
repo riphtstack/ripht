@@ -17,7 +17,6 @@ fn engine() -> SourceEngine {
     SourceEngine::builder()
         .worker_count(NonZeroUsize::MIN)
         .build()
-        .expect("build source engine")
 }
 
 fn write_source(root: &Path, relative: &str, source: &str) {
@@ -181,8 +180,7 @@ fn promoted_constructor_parameters_are_properties() {
     let engine = SourceEngine::builder()
         .worker_count(NonZeroUsize::MIN)
         .fact_policy(SourceFactPolicy::default().injection_attribute("Inject"))
-        .build()
-        .expect("build source engine");
+        .build();
     let payload = engine.parse(
         br#"<?php
         class Model {
@@ -329,8 +327,7 @@ fn fact_names_match_the_class_an_import_names() {
         let engine = SourceEngine::builder()
             .worker_count(NonZeroUsize::MIN)
             .fact_policy(policy.table_factory("Map", "from"))
-            .build()
-            .expect("build source engine");
+            .build();
         engine
             .parse(source, Some("handler.php"))
             .source_facts
@@ -380,8 +377,7 @@ fn written_visibility_does_not_depend_on_modifier_order() {
     let engine = SourceEngine::builder()
         .worker_count(NonZeroUsize::MIN)
         .fact_policy(SourceFactPolicy::default().injection_attribute("Inject"))
-        .build()
-        .expect("build source engine");
+        .build();
     let payload = engine.parse(
         br#"<?php class Model {
             #[Inject] private(set) protected object $first;
@@ -657,8 +653,7 @@ fn caller_default_name_applies_only_when_name_is_missing_or_blank() {
     let engine = SourceEngine::builder()
         .worker_count(NonZeroUsize::MIN)
         .default_source_name("consumer://inline.php")
-        .build()
-        .expect("build source engine");
+        .build();
 
     assert_eq!(
         engine.parse(b"class A {}", None).file.name,
@@ -949,8 +944,7 @@ fn executable_method_classification_is_caller_defined() {
     let engine = SourceEngine::builder()
         .worker_count(NonZeroUsize::MIN)
         .fact_policy(SourceFactPolicy::default().executable_method("execute"))
-        .build()
-        .expect("build source engine");
+        .build();
     let payload = engine.parse(
         b"final class Work { public function execute(string $input): int {} public function __invoke(): void {} }",
         Some("work.php"),
@@ -995,8 +989,7 @@ fn configured_attribute_and_dispatch_facts_are_queryable() {
                 .dispatchable_interface("HandlerBoundary", Some("handlers".to_string()))
                 .table_factory("Map", "from"),
         )
-        .build()
-        .expect("build source engine");
+        .build();
 
     for kind in [
         SourceFactKind::InjectProperty,
@@ -1028,8 +1021,7 @@ fn constructor_style_table_assignment_is_caller_defined() {
                 .table_factory("Map", "from")
                 .table_assignment_method("configure"),
         )
-        .build()
-        .expect("build source engine");
+        .build();
     let payload = engine.parse(
         br#"interface HandlerBoundary {}
         final class HandlerMap {}

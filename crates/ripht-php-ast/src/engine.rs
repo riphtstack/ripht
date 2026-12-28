@@ -42,7 +42,7 @@ use super::{SourceError, SourceFactPolicy};
 /// ```rust
 /// use ripht_php_ast::SourceEngine;
 ///
-/// let engine = SourceEngine::builder().build()?;
+/// let engine = SourceEngine::builder().build();
 /// let parsed = engine.parse(
 ///     b"<?php\nfunction sum(int $a, int $b): int { return $a + $b; }\n",
 ///     Some("math.php"),
@@ -51,7 +51,6 @@ use super::{SourceError, SourceFactPolicy};
 /// assert!(!parsed.has_errors);
 /// assert_eq!(parsed.declarations.len(), 1);
 /// assert_eq!(parsed.declarations[0].name, "sum");
-/// # Ok::<(), ripht_php_ast::SourceError>(())
 /// ```
 ///
 /// # Forked worker processes
@@ -108,7 +107,7 @@ impl SourceEngine {
     /// ```rust
     /// use ripht_php_ast::{ReferenceKind, SourceEngine};
     ///
-    /// let engine = SourceEngine::builder().build()?;
+    /// let engine = SourceEngine::builder().build();
     ///
     /// // Snippets without `<?php` are accepted and spans map back to your input.
     /// let parsed = engine.parse(b"$total = computeTotal($items);", Some("snippet.php"));
@@ -118,7 +117,6 @@ impl SourceEngine {
     /// assert!(parsed.references.iter().any(|reference| {
     ///     reference.kind == ReferenceKind::Function && reference.name == "computeTotal"
     /// }));
-    /// # Ok::<(), ripht_php_ast::SourceError>(())
     /// ```
     pub fn parse(&self, source: &[u8], name: Option<&str>) -> ParsePayload {
         let name = name
@@ -760,7 +758,7 @@ impl SourceEngineBuilder {
     /// On macOS and Linux this allocates the engine's project cache and bounded Rayon worker
     /// pool. In a process created with `fork`, call this inside the child process rather than
     /// reusing a parent engine.
-    pub fn build(self) -> Result<SourceEngine, SourceError> {
+    pub fn build(self) -> SourceEngine {
         let fact_policy = Arc::new(self.fact_policy);
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         let project_cache = ProjectIndexCache::new(
@@ -770,13 +768,13 @@ impl SourceEngineBuilder {
             Arc::clone(&fact_policy),
         );
 
-        Ok(SourceEngine {
+        SourceEngine {
             process_id: std::process::id(),
             default_source_name: self.default_source_name,
             fact_policy,
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             project_cache,
-        })
+        }
     }
 }
 
@@ -862,9 +860,7 @@ mod tests {
 
     #[test]
     fn inherited_engine_rejects_indexing_before_project_cache_access() {
-        let mut engine = SourceEngine::builder()
-            .build()
-            .expect("build source engine");
+        let mut engine = SourceEngine::builder().build();
         engine.process_id = engine.process_id.wrapping_add(1);
 
         let error = engine
