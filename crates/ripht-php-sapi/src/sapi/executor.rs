@@ -808,14 +808,11 @@ impl Executor {
     /// (`ripht_sapi_change_ini_entry`) and fails the request with
     /// [`ExecutionError::IniOverrideFailed`].
     ///
-    /// The other C calls between `php_request_startup` and
-    /// `php_execute_script` (CLI stream/constant registration, argv
-    /// registration) can in principle raise one too. No `zend_try` target is
-    /// active above these frames — `php_request_startup` pops its own before
-    /// returning, and `php_execute_script` installs its own around script
-    /// execution — so a `zend_bailout` here cannot longjmp across the
-    /// executor's Rust frames; the failure mode is process-fatal, matching
-    /// embed-SAPI norms for out-of-memory during request setup.
+    /// `php_execute_script` and `ripht_sapi_execute_router` catch what a
+    /// script raises. The C calls before them (CLI stream, constant and argv
+    /// registration) run no script and can only run out of memory: PHP then
+    /// ends the process, as every SAPI does, because no `zend_try` is active
+    /// for the error to jump to.
     unsafe fn run_script(
         script_cstr: &CString,
         ctx_ptr: *mut ServerContext,
