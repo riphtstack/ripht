@@ -311,7 +311,7 @@ pub enum RouterDecline {
     NotFound,
 }
 
-/// The front controller's validated script and its URI-style name.
+/// The front controller's validated script and its `SCRIPT_NAME`.
 #[derive(Clone)]
 struct Entry {
     script: StrictPath<PublicRoot>,
@@ -1244,9 +1244,20 @@ fn validated_entry(
         });
     }
 
+    // PHP sees the configured name, even when it is a link.
+    let configured = resolve_project_path(project_root, &config.front_controller);
+    let named = configured
+        .strip_prefix(public_root_path)
+        .ok()
+        .filter(|path| {
+            path.components()
+                .all(|component| matches!(component, Component::Normal(_)))
+        })
+        .unwrap_or(&entry_relative);
+
     Ok(Entry {
         script,
-        script_name: format_script_name(&entry_relative),
+        script_name: format_script_name(named),
     })
 }
 
@@ -2820,9 +2831,14 @@ mod tests {
                 assert_eq!(plan.script_name, "/index.php", "{mode:?} {uri}");
                 assert!(plan.script_filename.as_path().ends_with(".app/front.php"));
             }
-            match mode {
-                ServeMode::ScriptFile => assert_eq!(php(get("/index.php/x")).path_info, "/x"),
-                _ => assert!(matches!(get("/foo"), ServePlan::PhpFrontController(_))),
+            match (mode, get("/foo")) {
+                (ServeMode::ScriptFile, _) => {
+                    assert_eq!(php(get("/index.php/x")).path_info, "/x");
+                }
+                (_, ServePlan::PhpFrontController(plan)) => {
+                    assert_eq!(plan.script_name, "/index.php");
+                }
+                (_, plan) => panic!("{plan:?}"),
             }
             for uri in ["/other.php", "/.app/other.php"] {
                 assert!(
@@ -2830,6 +2846,32 @@ mod tests {
                     "{mode:?} {uri}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn an_entry_script_configured_from_outside_the_public_root_is_named_by_its_file() {
+        let temp = TempDir::new().expect("tempdir");
+        fs::create_dir_all(temp.path().join("releases/5/public")).expect("release");
+        fs::write(temp.path().join("releases/5/public/index.php"), "<?php").expect("entry");
+        link_folder("releases/5", &temp.path().join("current"));
+
+        for front_controller in [
+            "releases/5/public/index.php",
+            "current/public/../public/index.php",
+        ] {
+            let config = ResolverConfig {
+                public_root: PathBuf::from("current/public"),
+                front_controller: PathBuf::from(front_controller),
+                ..ResolverConfig::default()
+            };
+            let resolver = ServeResolver::new(temp.path(), &config).expect("resolver");
+
+            let ServePlan::PhpFrontController(plan) = resolver.resolve(&ServeRequest::get("/foo"))
+            else {
+                panic!("expected the front controller");
+            };
+            assert_eq!(plan.script_name, "/index.php", "{front_controller}");
         }
     }
 
