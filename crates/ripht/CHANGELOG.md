@@ -59,6 +59,10 @@
 - From `ripht::ast`: `DiagnosticRecord` and the eight other `Diagnostic` types.
   From `ripht::advanced::ast`: `dispatch_query_json` and `error_json`. Use
   `JsonSourceAdapter::dispatch`.
+- Methods of `ApplicationPlan`, `ProjectRoot`, `ComposerProject`, `DotenvFile`
+  and `EntrypointPolicy` that `ripht-app`'s changelog lists, and methods of
+  `ProjectIndex`, `SourceEngine`, `SourceMetadata` and the source records that
+  `ripht-php-ast`'s changelog lists.
 - From `ripht::execution`: `TraceContext`. From `ripht::advanced::execution`:
   `AdapterError`, `Executor`, `PhpSapiAdapter`, `StreamingCallback`,
   `native::zend_string` and `native::ZendType`. `ripht-php-sapi`'s changelog
