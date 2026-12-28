@@ -709,16 +709,13 @@ fn declaration_query_filters_kind_name_fqn_and_file() {
 fn token_query_filters_kind_text_and_file() {
     let project = TempDir::new().expect("create project");
     write_source(project.path(), "src/Demo.php", "<?php final class Demo {}");
-    let index = engine()
-        .index(project.path(), VendorScope::Exclude, None)
-        .expect("index project");
-    let class = index
-        .tokens()
-        .iter()
-        .find(|token| token.text == "class")
-        .expect("class token");
+    write_source(
+        project.path(),
+        "src/Other.php",
+        "<?php final class Other {}",
+    );
     let query = TokenQuery {
-        kind: Some(class.kind.clone()),
+        kind: Some("Class".to_string()),
         text: Some("class".to_string()),
         file: Some("src/Demo.php".to_string()),
     };
@@ -728,6 +725,56 @@ fn token_query_filters_kind_text_and_file() {
         .expect("query tokens");
 
     assert_eq!(payload.tokens.len(), 1);
+    assert_eq!(payload.tokens[0].file.as_deref(), Some("src/Demo.php"));
+}
+
+#[test]
+fn a_token_query_names_the_files_that_no_longer_match_the_index() {
+    let project = TempDir::new().expect("create project");
+    for name in ["Changed", "Deleted", "Same"] {
+        write_source(
+            project.path(),
+            &format!("{name}.php"),
+            &format!("<?php final class {name} {{}}"),
+        );
+    }
+    let index = engine()
+        .index(project.path(), VendorScope::Exclude, None)
+        .expect("index project");
+    write_source(project.path(), "Changed.php", "<?php final class Other {}");
+    fs::remove_file(project.path().join("Deleted.php")).expect("delete source");
+
+    let payload = index
+        .query_tokens(&TokenQuery {
+            kind: Some("Class".to_string()),
+            ..TokenQuery::default()
+        })
+        .expect("query tokens");
+
+    let files = payload
+        .tokens
+        .iter()
+        .map(|token| token.file.as_deref())
+        .collect::<Vec<_>>();
+    let errors = payload
+        .errors
+        .iter()
+        .map(|error| (error.file.as_deref(), error.message.as_str()))
+        .collect::<Vec<_>>();
+    assert_eq!(files, [Some("Same.php")]);
+    assert_eq!(
+        errors,
+        [
+            (
+                Some("Changed.php"),
+                "the file changed after the project was indexed"
+            ),
+            (
+                Some("Deleted.php"),
+                "the file can't be read: No such file or directory (os error 2)"
+            ),
+        ]
+    );
 }
 
 #[test]

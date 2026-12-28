@@ -1,5 +1,7 @@
 //! Structured records, spans, and payloads returned from PHP parsing and indexing.
 
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 
 /// Current version of the JSON/record schema returned in [`SourceMetadata::schema_version`].
@@ -87,14 +89,14 @@ pub struct ParseErrorRecord {
     /// Project-relative file path when the error came from a project index; `None` for
     /// single-source parses.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub file: Option<String>,
+    pub file: Option<Arc<str>>,
 }
 
 impl ParseErrorRecord {
     /// Attaches a project-relative `file` path to this record.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    pub(crate) fn with_file(mut self, file: &str) -> Self {
-        self.file = Some(file.to_string());
+    pub(crate) fn with_file(mut self, file: &Arc<str>) -> Self {
+        self.file = Some(Arc::clone(file));
         self
     }
 }
@@ -111,14 +113,14 @@ pub struct TokenRecord {
     /// Project-relative file path when the token came from a project index; `None` for
     /// single-source parses.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub file: Option<String>,
+    pub file: Option<Arc<str>>,
 }
 
 impl TokenRecord {
     /// Attaches a project-relative `file` path to this record.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    pub(crate) fn with_file(mut self, file: &str) -> Self {
-        self.file = Some(file.to_string());
+    pub(crate) fn with_file(mut self, file: &Arc<str>) -> Self {
+        self.file = Some(Arc::clone(file));
         self
     }
 }
@@ -502,14 +504,14 @@ pub struct DeclarationRecord {
     /// Project-relative file path when the record came from a project index; `None` for
     /// single-source parses.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub file: Option<String>,
+    pub file: Option<Arc<str>>,
 }
 
 impl DeclarationRecord {
     /// Attaches a project-relative `file` path to this record.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    pub(crate) fn with_file(mut self, file: &str) -> Self {
-        self.file = Some(file.to_string());
+    pub(crate) fn with_file(mut self, file: &Arc<str>) -> Self {
+        self.file = Some(Arc::clone(file));
         self
     }
 }
@@ -557,14 +559,14 @@ pub struct TypeRecord {
     /// Project-relative file path when the record came from a project index; `None` for
     /// single-source parses.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub file: Option<String>,
+    pub file: Option<Arc<str>>,
 }
 
 impl TypeRecord {
     /// Attaches a project-relative `file` path to this record.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    pub(crate) fn with_file(mut self, file: &str) -> Self {
-        self.file = Some(file.to_string());
+    pub(crate) fn with_file(mut self, file: &Arc<str>) -> Self {
+        self.file = Some(Arc::clone(file));
         self
     }
 }
@@ -584,14 +586,14 @@ pub struct CodeNodeRecord {
     /// Project-relative file path when the record came from a project index; `None` for
     /// single-source parses.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub file: Option<String>,
+    pub file: Option<Arc<str>>,
 }
 
 impl CodeNodeRecord {
     /// Attaches a project-relative `file` path to this record.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    pub(crate) fn with_file(mut self, file: &str) -> Self {
-        self.file = Some(file.to_string());
+    pub(crate) fn with_file(mut self, file: &Arc<str>) -> Self {
+        self.file = Some(Arc::clone(file));
         self
     }
 }
@@ -620,14 +622,14 @@ pub struct ReferenceRecord {
     /// Project-relative file path when the record came from a project index; `None` for
     /// single-source parses.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub file: Option<String>,
+    pub file: Option<Arc<str>>,
 }
 
 impl ReferenceRecord {
     /// Attaches a project-relative `file` path to this record.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    pub(crate) fn with_file(mut self, file: &str) -> Self {
-        self.file = Some(file.to_string());
+    pub(crate) fn with_file(mut self, file: &Arc<str>) -> Self {
+        self.file = Some(Arc::clone(file));
         self
     }
 }
@@ -705,14 +707,14 @@ pub struct SourceFactRecord {
     /// Project-relative file path when the record came from a project index; `None` for
     /// single-source parses.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub file: Option<String>,
+    pub file: Option<Arc<str>>,
 }
 
 impl SourceFactRecord {
     /// Attaches a project-relative `file` path to this record.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    pub(crate) fn with_file(mut self, file: &str) -> Self {
-        self.file = Some(file.to_string());
+    pub(crate) fn with_file(mut self, file: &Arc<str>) -> Self {
+        self.file = Some(Arc::clone(file));
         self
     }
 }
@@ -776,8 +778,6 @@ pub struct ProjectIndexPayload {
     pub declaration_count: usize,
     /// Total number of indexed classes, interfaces, traits, and enums.
     pub type_count: usize,
-    /// Total number of indexed lexer tokens.
-    pub token_count: usize,
     /// Total number of indexed syntax nodes.
     pub node_count: usize,
     /// Total number of indexed syntactic symbol references.

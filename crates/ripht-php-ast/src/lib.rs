@@ -135,6 +135,7 @@ use mago_syntax::cst::Program;
 use mago_syntax::lexer::Lexer;
 use mago_syntax::parser::parse_file;
 use mago_syntax::settings::LexerSettings;
+use mago_syntax::token::Token;
 use mago_syntax_core::input::Input;
 use serde::Serialize;
 
@@ -180,14 +181,10 @@ const MAGO_VERSION: &str = "1.43.0";
 
 struct AnalysisSource {
     file: File,
-    map: SourceMap,
-}
-
-struct SourceMap {
-    original: Vec<u8>,
+    /// Offsets in the caller's source at which a line starts.
     lines: Vec<u32>,
+    /// Length of the `<?php\n` put before a snippet; `0` for a whole file.
     prefix_len: u32,
-    wrapped: bool,
 }
 
 fn parse_source_bytes(
@@ -199,13 +196,7 @@ fn parse_source_bytes(
         .filter(|name| !name.trim().is_empty())
         .unwrap_or(DEFAULT_INLINE_NAME);
 
-    let (source, map) = SourceMap::inline(source);
-
-    let file = File::ephemeral(Cow::Owned(name.as_bytes().to_vec()), Cow::Owned(source));
-
-    let source = AnalysisSource { file, map };
-
-    parse_file_payload_record(&source, fact_policy)
+    parse_payload(&AnalysisSource::inline(name, source), fact_policy)
 }
 
 pub(crate) fn source_bytes(
@@ -259,65 +250,79 @@ fn parse_file_path(
         path: path.to_path_buf(),
         source,
     })?;
-    let file = File::ephemeral(Cow::Owned(name.as_bytes().to_vec()), Cow::Owned(contents));
 
-    let source = AnalysisSource {
-        map: SourceMap::file(&file),
-        file,
-    };
-
-    Ok(parse_file_payload_record(&source, fact_policy))
+    Ok(parse_payload(
+        &AnalysisSource::new(name, contents, 0),
+        fact_policy,
+    ))
 }
 
+/// Parses a file without its tokens, which an index leaves out.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn parse_project_file_payload(
+fn parse_project_file(
     relative: &str,
     contents: Vec<u8>,
     fact_policy: &SourceFactPolicy,
 ) -> ParsePayload {
-    let source = AnalysisSource {
-        map: SourceMap::new(contents.clone(), 0, false),
-        file: File::ephemeral(
-            Cow::Owned(relative.as_bytes().to_vec()),
-            Cow::Owned(contents),
-        ),
-    };
+    let source = AnalysisSource::new(relative, contents, 0);
+    let lexer_errors = lex(&source, |_, _| {});
 
-    parse_file_payload_record(&source, fact_policy)
+    parse_without_tokens(&source, lexer_errors, fact_policy)
 }
 
-fn parse_file_payload_record(
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn project_file_tokens(relative: &str, contents: Vec<u8>, query: &TokenQuery) -> Vec<TokenRecord> {
+    let source = AnalysisSource::new(relative, contents, 0);
+    let relative = std::sync::Arc::from(relative);
+    let mut tokens = Vec::new();
+    lex(&source, |token, span| {
+        if query.matches(token.kind, &String::from_utf8_lossy(token.value)) {
+            tokens.push(token_record(&source, token, span).with_file(&relative));
+        }
+    });
+
+    tokens
+}
+
+fn parse_payload(source: &AnalysisSource, fact_policy: &SourceFactPolicy) -> ParsePayload {
+    let mut tokens = Vec::new();
+    let lexer_errors = lex(source, |token, span| {
+        tokens.push(token_record(source, token, span));
+    });
+
+    ParsePayload {
+        tokens,
+        ..parse_without_tokens(source, lexer_errors, fact_policy)
+    }
+}
+
+fn parse_without_tokens(
     source: &AnalysisSource,
+    lexer_errors: Vec<ParseErrorRecord>,
     fact_policy: &SourceFactPolicy,
 ) -> ParsePayload {
     let arena = LocalArena::new();
-
     let file = &source.file;
-
     let program = parse_file(&arena, file);
-
-    let (tokens, lexer_errors) = collect_tokens(source);
-
     let errors = dedupe_errors(
         collect_errors(source, program)
             .into_iter()
             .chain(lexer_errors)
             .collect(),
     );
-
     let collected = collector::collect(source, program, fact_policy);
 
     ParsePayload {
-        meta: SourceMetadata::source(source_fingerprint(source.map.original.as_slice())),
+        meta: SourceMetadata::source(source_fingerprint(source.original())),
         ok: true,
         file: SourceFileRecord {
             id: file.id.as_u64().to_string(),
             name: String::from_utf8_lossy(&file.name).into_owned(),
-            wrapped: source.map.wrapped,
+            wrapped: source.is_wrapped(),
         },
         has_errors: program.has_errors() || !errors.is_empty(),
         errors,
-        tokens,
+        tokens: Vec::new(),
         declarations: collected.declarations,
         types: collected.types,
         nodes: collected.nodes,
@@ -335,44 +340,45 @@ where
     })
 }
 
-impl SourceMap {
-    fn inline(source: &[u8]) -> (Vec<u8>, Self) {
+impl AnalysisSource {
+    fn inline(name: &str, source: &[u8]) -> Self {
         if is_whole_file(source) {
-            return (source.to_vec(), Self::new(source.to_vec(), 0, false));
+            return Self::new(name, source.to_vec(), 0);
         }
 
         let mut wrapped = INLINE_PREFIX.as_bytes().to_vec();
         wrapped.extend_from_slice(source);
 
-        (
-            wrapped,
-            Self::new(source.to_vec(), INLINE_PREFIX.len() as u32, true),
-        )
+        Self::new(name, wrapped, INLINE_PREFIX.len() as u32)
     }
 
-    fn file(file: &File) -> Self {
-        Self::new(file.contents.as_ref().to_vec(), 0, false)
-    }
-
-    fn new(original: Vec<u8>, prefix_len: u32, wrapped: bool) -> Self {
+    fn new(name: &str, contents: Vec<u8>, prefix_len: u32) -> Self {
         let mut lines = vec![0];
 
-        for (offset, byte) in original.iter().enumerate() {
+        for (offset, byte) in contents[prefix_len as usize..].iter().enumerate() {
             if *byte == b'\n' {
                 lines.push((offset + 1) as u32);
             }
         }
 
         Self {
-            original,
+            file: File::ephemeral(Cow::Owned(name.as_bytes().to_vec()), Cow::Owned(contents)),
             lines,
             prefix_len,
-            wrapped,
         }
     }
 
+    /// The caller's source, without the opening tag put before a snippet.
+    fn original(&self) -> &[u8] {
+        &self.file.contents[self.prefix_len as usize..]
+    }
+
+    fn is_wrapped(&self) -> bool {
+        self.prefix_len > 0
+    }
+
     fn contains_source_span(&self, span: Span) -> bool {
-        !self.wrapped || span.end.offset > self.prefix_len
+        span.end.offset > self.prefix_len || !self.is_wrapped()
     }
 
     fn span_record(&self, span: Span) -> SpanRecord {
@@ -391,15 +397,11 @@ impl SourceMap {
     }
 
     fn source_offset(&self, parsed_offset: u32) -> u32 {
-        if self.wrapped {
-            parsed_offset.saturating_sub(self.prefix_len)
-        } else {
-            parsed_offset
-        }
+        parsed_offset.saturating_sub(self.prefix_len)
     }
 
     fn line_number(&self, offset: u32) -> u32 {
-        let offset = offset.min(self.original.len() as u32);
+        let offset = offset.min(self.original().len() as u32);
 
         self.lines
             .binary_search(&offset)
@@ -407,7 +409,7 @@ impl SourceMap {
     }
 
     fn column_number(&self, offset: u32) -> u32 {
-        let offset = offset.min(self.original.len() as u32);
+        let offset = offset.min(self.original().len() as u32);
         let line = self.line_number(offset) as usize;
 
         offset - self.lines[line]
@@ -421,11 +423,11 @@ impl SourceMap {
         let start = self.source_offset(span.start.offset) as usize;
         let end = self.source_offset(span.end.offset) as usize;
 
-        if start > end || end > self.original.len() {
+        if start > end || end > self.original().len() {
             return None;
         }
 
-        Some(String::from_utf8_lossy(&self.original[start..end]).into_owned())
+        Some(String::from_utf8_lossy(&self.original()[start..end]).into_owned())
     }
 }
 
@@ -470,17 +472,20 @@ fn collect_errors(source: &AnalysisSource, program: &Program<'_>) -> Vec<ParseEr
         .iter()
         .map(|error| ParseErrorRecord {
             message: error.to_string(),
-            span: source.map.span_record(error.span()),
+            span: source.span_record(error.span()),
             file: None,
         })
         .collect()
 }
 
-fn collect_tokens(source: &AnalysisSource) -> (Vec<TokenRecord>, Vec<ParseErrorRecord>) {
+/// Calls `on_token` for each token of the caller's source and returns the lexer's errors.
+fn lex(
+    source: &AnalysisSource,
+    mut on_token: impl FnMut(&Token<'_>, Span),
+) -> Vec<ParseErrorRecord> {
     let file = &source.file;
     let input = Input::new(file.id, file.contents.as_ref());
     let mut lexer = Lexer::new(input, LexerSettings::default());
-    let mut tokens = Vec::new();
     let mut errors = Vec::new();
 
     while let Some(token) = lexer.advance() {
@@ -489,7 +494,7 @@ fn collect_tokens(source: &AnalysisSource) -> (Vec<TokenRecord>, Vec<ParseErrorR
             Err(error) => {
                 errors.push(ParseErrorRecord {
                     message: error.to_string(),
-                    span: source.map.span_record(error.span()),
+                    span: source.span_record(error.span()),
                     file: None,
                 });
 
@@ -498,19 +503,21 @@ fn collect_tokens(source: &AnalysisSource) -> (Vec<TokenRecord>, Vec<ParseErrorR
         };
 
         let span = token.span_for(file.id);
-        if !source.map.contains_source_span(span) {
-            continue;
+        if source.contains_source_span(span) {
+            on_token(&token, span);
         }
-
-        tokens.push(TokenRecord {
-            kind: token.kind.to_string(),
-            text: String::from_utf8_lossy(token.value).into_owned(),
-            span: source.map.span_record(span),
-            file: None,
-        });
     }
 
-    (tokens, errors)
+    errors
+}
+
+fn token_record(source: &AnalysisSource, token: &Token<'_>, span: Span) -> TokenRecord {
+    TokenRecord {
+        kind: token.kind.to_string(),
+        text: String::from_utf8_lossy(token.value).into_owned(),
+        span: source.span_record(span),
+        file: None,
+    }
 }
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]

@@ -2,8 +2,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use mago_syntax::token::TokenKind;
+
 use super::records::{
-    CodeNodeRecord, DeclarationRecord, ReferenceRecord, SourceFactRecord, TokenRecord, TypeRecord,
+    CodeNodeRecord, DeclarationRecord, ReferenceRecord, SourceFactRecord, TypeRecord,
 };
 use super::request::{
     DeclarationQuery, NodeQuery, ReferenceQuery, SourceFactQuery, TokenQuery, TypeQuery,
@@ -137,15 +139,13 @@ fn reaches_any<'a>(
 }
 
 impl TokenQuery {
-    pub(crate) fn matches(&self, token: &TokenRecord) -> bool {
-        self.kind.as_deref().is_none_or(|kind| token.kind == kind)
-            && self.text.as_deref().is_none_or(|text| token.text == text)
-            && self.file.as_deref().is_none_or(|file| {
-                token
-                    .file
-                    .as_deref()
-                    .is_some_and(|token_file| token_file == file)
-            })
+    /// `file` isn't compared here: it decides which files are read.
+    pub(crate) fn matches(&self, kind: TokenKind, text: &str) -> bool {
+        self.text.as_deref().is_none_or(|wanted| wanted == text)
+            && self
+                .kind
+                .as_deref()
+                .is_none_or(|wanted| wanted == kind.to_string())
     }
 }
 

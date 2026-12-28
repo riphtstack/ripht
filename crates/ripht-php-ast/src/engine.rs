@@ -271,9 +271,8 @@ impl SourceEngine {
         descriptor_fingerprint: Option<&str>,
         query: &TokenQuery,
     ) -> Result<TokenQueryPayload, SourceError> {
-        Ok(self
-            .index(root, vendor_scope, descriptor_fingerprint)?
-            .query_tokens(query))
+        self.index(root, vendor_scope, descriptor_fingerprint)?
+            .query_tokens(query)
     }
 
     /// Indexes `root` (reusing the cache when unchanged) and returns syntax nodes matching `query`.
@@ -495,7 +494,6 @@ impl ProjectIndex {
             file_count: self.files().len(),
             declaration_count: self.declarations().len(),
             type_count: self.types().len(),
-            token_count: self.tokens().len(),
             node_count: self.nodes().len(),
             reference_count: self.references().len(),
             source_fact_count: self.source_facts().len(),
@@ -556,23 +554,27 @@ impl ProjectIndex {
         }
     }
 
-    /// Iterates over borrowed lexer tokens matching `query` without cloning records.
-    pub fn tokens_matching<'a>(
-        &'a self,
-        query: &'a TokenQuery,
-    ) -> impl Iterator<Item = &'a super::records::TokenRecord> + 'a {
-        self.tokens().iter().filter(|token| query.matches(token))
-    }
+    /// Reads the indexed files again and returns a serializable [`TokenQueryPayload`] with all lexer
+    /// tokens matching `query`. The index itself keeps no tokens, because they take several times
+    /// the memory of everything else in it.
+    ///
+    /// A file that changed after it was indexed, or can't be read any more, is listed in
+    /// [`TokenQueryPayload::errors`] and contributes no tokens. [`TokenQuery::file`] limits the
+    /// reading to one file.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SourceError::Io`] if the project root can't be opened.
+    pub fn query_tokens(&self, query: &TokenQuery) -> Result<TokenQueryPayload, SourceError> {
+        let (tokens, unread) = self.read_tokens(query)?;
 
-    /// Returns a serializable [`TokenQueryPayload`] containing all lexer tokens matching `query`.
-    pub fn query_tokens(&self, query: &TokenQuery) -> TokenQueryPayload {
-        TokenQueryPayload {
+        Ok(TokenQueryPayload {
             meta: self.metadata(),
             ok: true,
             root: self.root().to_string(),
-            tokens: self.tokens_matching(query).cloned().collect(),
-            errors: self.errors().to_vec(),
-        }
+            tokens,
+            errors: self.errors().iter().cloned().chain(unread).collect(),
+        })
     }
 
     /// Iterates over borrowed syntax nodes matching `query` without cloning records.

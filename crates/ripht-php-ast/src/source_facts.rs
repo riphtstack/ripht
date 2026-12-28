@@ -110,7 +110,7 @@ impl FactCollector<'_> {
                 return_type: method
                     .return_type_hint
                     .as_ref()
-                    .and_then(|hint| self.source.map.source_text(hint.hint.span())),
+                    .and_then(|hint| self.source.source_text(hint.hint.span())),
                 parameters: signature_parameters(self.source, method),
                 ..self.fact(kind, name, method.name.span(), target)
             };
@@ -202,7 +202,7 @@ impl FactCollector<'_> {
         SourceFactRecord {
             kind,
             name,
-            span: self.source.map.span_record(span),
+            span: self.source.span_record(span),
             target_kind: target.kind,
             target_name: target.name.to_string(),
             declaring_type: target.declaring_type.map(ToString::to_string),
@@ -222,7 +222,7 @@ impl FactCollector<'_> {
     }
 
     fn hint_text(&self, hint: Option<&Hint<'_>>) -> Option<String> {
-        hint.and_then(|hint| self.source.map.source_text(hint.span()))
+        hint.and_then(|hint| self.source.source_text(hint.span()))
     }
 
     fn dispatch_table_properties(&self, syntax: &TypeSyntax<'_, '_>) -> BTreeSet<String> {
@@ -600,11 +600,11 @@ fn signature_parameters(
         .iter()
         .map(|parameter| SignatureParameterRecord {
             name: String::from_utf8_lossy(parameter.variable.name).into_owned(),
-            span: source.map.span_record(parameter.span()),
+            span: source.span_record(parameter.span()),
             type_hint: parameter
                 .hint
                 .as_ref()
-                .and_then(|hint| source.map.source_text(hint.span())),
+                .and_then(|hint| source.source_text(hint.span())),
             variadic: parameter.is_variadic(),
             by_reference: parameter.is_reference(),
             has_default: parameter.default_value.is_some(),

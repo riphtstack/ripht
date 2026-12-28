@@ -21,8 +21,10 @@ use super::records::{
     SourceFactRecord, SourceFileIdentityRecord, SourceFileRecord, SpanRecord, TokenRecord,
     TypeRecord, VendorScope,
 };
-use super::{MAGO_VERSION, ProjectSourcePolicy, SourceError, SourceFactPolicy};
-use super::{parse_project_file_payload, source_fingerprint};
+use super::{
+    MAGO_VERSION, ProjectSourcePolicy, SourceError, SourceFactPolicy, TokenQuery,
+    parse_project_file, project_file_tokens, source_fingerprint,
+};
 
 #[derive(Clone, Debug)]
 pub(crate) struct ProjectIndexCache {
@@ -66,9 +68,10 @@ impl ProjectIndexCache {
 
         Self {
             state: Arc::new(Mutex::new(ProjectCacheState {
-                indexes: RecentProjects::new(limit),
-                revisions: RecentProjects::new(limit.saturating_mul(8).max(64)),
+                projects: Vec::new(),
                 next_revision: 1,
+                index_limit: limit,
+                project_limit: limit.saturating_mul(8).max(64),
             })),
             gates: Arc::new(Mutex::new(HashMap::new())),
             pool: pool_factory(worker_count.get())
@@ -88,6 +91,10 @@ impl ProjectIndexCache {
         rebuild: bool,
     ) -> Result<ProjectIndex, SourceError> {
         let root = normalize_root(root)?;
+        let root_name = root.path.to_str().ok_or_else(|| SourceError::NonUtf8Path {
+            path: root.path.clone(),
+            description: "project root",
+        })?;
         let key = ProjectKey {
             root: root.path.clone(),
             vendor_scope,
@@ -96,41 +103,84 @@ impl ProjectIndexCache {
         let _guard = gate.lock().map_err(|_| SourceError::CachePoisoned {
             resource: "project index gate",
         })?;
-        let scan = scan_project_files(
-            &root,
-            vendor_scope,
-            &self.project_policy,
-            &self.request_fingerprint(project_descriptor_fingerprint),
-        )?;
+        let sources = ProjectSources::list(&root, vendor_scope, &self.project_policy)?;
+        let request_fingerprint =
+            self.request_fingerprint(vendor_scope, project_descriptor_fingerprint);
 
-        let revision = {
-            let mut state = self.state()?;
-            let revision = state.revision_for(&key, &scan.fingerprint)?;
-            let unchanged = state
-                .indexes
-                .take(&key)
-                .filter(|index| !rebuild && index.fingerprint() == scan.fingerprint);
+        let mut known = self.state()?.take(&key);
+        let cached = known
+            .as_mut()
+            .and_then(|project| project.index.take())
+            .filter(|_| !rebuild);
 
-            if let Some(index) = unchanged {
-                state.indexes.put(key, index.clone());
+        if let Some(index) = cached {
+            let (identities, errors) =
+                sources.read(self.pool(), |path, contents| SourceFileIdentityRecord {
+                    path: path.to_string(),
+                    source_fingerprint: source_fingerprint(&contents),
+                });
+
+            if project_fingerprint(&request_fingerprint, &identities, &errors)
+                == index.fingerprint()
+            {
+                self.state()?.keep(key, index.clone());
 
                 return Ok(index);
             }
+        }
 
-            revision
-        };
-
-        let index = build_project_index(
-            &root,
-            revision,
-            scan,
-            self.pool.as_deref().map(Deref::deref),
-            self.fact_policy.as_ref(),
-        )?;
-
-        self.state()?.indexes.put(key, index.clone());
+        let index = self.parse(root_name, &sources, &request_fingerprint, known)?;
+        self.state()?.keep(key, index.clone());
 
         Ok(index)
+    }
+
+    fn parse(
+        &self,
+        root: &str,
+        sources: &ProjectSources,
+        request_fingerprint: &str,
+        known: Option<KnownProject>,
+    ) -> Result<ProjectIndex, SourceError> {
+        let (files, errors) = sources.read(self.pool(), |path, contents| ParsedFile {
+            path: path.to_string(),
+            payload: parse_project_file(path, contents, &self.fact_policy),
+        });
+        let file_identities = files
+            .iter()
+            .map(|file| SourceFileIdentityRecord {
+                path: file.path.clone(),
+                source_fingerprint: file.payload.meta.fingerprint.clone(),
+            })
+            .collect::<Vec<_>>();
+        let fingerprint = project_fingerprint(request_fingerprint, &file_identities, &errors);
+        let revision = match known {
+            Some(project) if project.fingerprint == fingerprint => project.revision,
+            _ => self.state()?.new_revision(root)?,
+        };
+
+        let mut index = ProjectIndexInner {
+            root: root.to_string(),
+            file_identities,
+            revision,
+            fingerprint,
+            files: Vec::with_capacity(files.len()),
+            declarations: Vec::with_capacity(total(&files, |file| file.declarations.len())),
+            types: Vec::with_capacity(total(&files, |file| file.types.len())),
+            nodes: Vec::with_capacity(total(&files, |file| file.nodes.len())),
+            references: Vec::with_capacity(total(&files, |file| file.references.len())),
+            source_facts: Vec::with_capacity(total(&files, |file| file.source_facts.len())),
+            errors,
+        };
+        for file in files {
+            index.add(file);
+        }
+
+        Ok(ProjectIndex(Arc::new(index)))
+    }
+
+    fn pool(&self) -> Option<&ThreadPool> {
+        self.pool.as_deref().map(Deref::deref)
     }
 
     fn state(&self) -> Result<MutexGuard<'_, ProjectCacheState>, SourceError> {
@@ -139,8 +189,14 @@ impl ProjectIndexCache {
         })
     }
 
-    fn request_fingerprint(&self, project_descriptor_fingerprint: Option<&str>) -> String {
+    fn request_fingerprint(
+        &self,
+        vendor_scope: VendorScope,
+        project_descriptor_fingerprint: Option<&str>,
+    ) -> String {
         let mut hasher = blake3::Hasher::new();
+        hasher.update(b"vendor\0");
+        hasher.update(&[u8::from(vendor_scope.includes_vendor())]);
         hasher.update(self.policy_fingerprint.as_bytes());
         hasher.update(&[0]);
         hasher.update(b"project-descriptor\0");
@@ -204,78 +260,59 @@ impl Drop for ProcessThreadPool {
 
 #[derive(Debug)]
 struct ProjectCacheState {
-    indexes: RecentProjects<ProjectIndex>,
-    /// Holds more projects than `indexes`, so that one whose index was dropped keeps its revision.
-    revisions: RecentProjects<ProjectRevision>,
+    /// Least recently used first.
+    projects: Vec<KnownProject>,
     next_revision: u64,
+    index_limit: usize,
+    project_limit: usize,
+}
+
+#[derive(Debug)]
+struct KnownProject {
+    key: ProjectKey,
+    fingerprint: String,
+    revision: u64,
+    /// Only the `index_limit` projects used last keep theirs.
+    index: Option<ProjectIndex>,
 }
 
 impl ProjectCacheState {
-    fn revision_for(&mut self, key: &ProjectKey, fingerprint: &str) -> Result<u64, SourceError> {
-        let known = self
-            .revisions
-            .take(key)
-            .filter(|revision| revision.fingerprint == fingerprint);
-        let revision = match known {
-            Some(revision) => revision,
-            None => {
-                let number = self.next_revision;
-                self.next_revision =
-                    number
-                        .checked_add(1)
-                        .ok_or_else(|| SourceError::RevisionOverflow {
-                            root: key.root.clone(),
-                        })?;
+    fn take(&mut self, key: &ProjectKey) -> Option<KnownProject> {
+        let position = self
+            .projects
+            .iter()
+            .position(|project| project.key == *key)?;
 
-                ProjectRevision {
-                    fingerprint: fingerprint.to_string(),
-                    number,
-                }
-            }
-        };
-        let number = revision.number;
-        self.revisions.put(key.clone(), revision);
-
-        Ok(number)
+        Some(self.projects.remove(position))
     }
-}
 
-#[derive(Debug)]
-struct ProjectRevision {
-    fingerprint: String,
-    number: u64,
-}
+    fn keep(&mut self, key: ProjectKey, index: ProjectIndex) {
+        self.projects.push(KnownProject {
+            key,
+            fingerprint: index.fingerprint().to_string(),
+            revision: index.revision(),
+            index: Some(index),
+        });
 
-/// One value for each of the `limit` projects used last.
-#[derive(Debug)]
-struct RecentProjects<T> {
-    /// Least recently used first.
-    entries: Vec<(ProjectKey, T)>,
-    limit: usize,
-}
+        let surplus = self.projects.len().saturating_sub(self.project_limit);
+        self.projects.drain(..surplus);
 
-impl<T> RecentProjects<T> {
-    fn new(limit: usize) -> Self {
-        Self {
-            entries: Vec::new(),
-            limit,
+        let without_index = self.projects.len().saturating_sub(self.index_limit);
+        for project in &mut self.projects[..without_index] {
+            project.index = None;
         }
     }
 
-    fn take(&mut self, key: &ProjectKey) -> Option<T> {
-        let position = self
-            .entries
-            .iter()
-            .position(|(project, _)| project == key)?;
+    fn new_revision(&mut self, root: &str) -> Result<u64, SourceError> {
+        let revision = self.next_revision;
+        self.next_revision =
+            revision
+                .checked_add(1)
+                .ok_or_else(|| SourceError::RevisionOverflow {
+                    root: PathBuf::from(root),
+                })?;
 
-        Some(self.entries.remove(position).1)
-    }
-
-    fn put(&mut self, key: ProjectKey, value: T) {
-        self.entries.push((key, value));
-
-        let surplus = self.entries.len().saturating_sub(self.limit);
-        self.entries.drain(..surplus);
+        Ok(revision)
     }
 }
 
@@ -287,7 +324,9 @@ impl<T> RecentProjects<T> {
 /// revisions.
 ///
 /// Every record inside the index carries its project-relative file path (such as
-/// `"src/Orders/OrderService.php"`), and all slices remain in deterministic path order.
+/// `"src/Orders/OrderService.php"`), and all slices remain in deterministic path order. Lexer
+/// tokens are the one thing the index leaves out: [`query_tokens`](Self::query_tokens) reads them
+/// from the files.
 ///
 /// Available on macOS and Linux.
 ///
@@ -332,7 +371,6 @@ struct ProjectIndexInner {
     files: Vec<SourceFileRecord>,
     declarations: Vec<DeclarationRecord>,
     types: Vec<TypeRecord>,
-    tokens: Vec<TokenRecord>,
     nodes: Vec<CodeNodeRecord>,
     references: Vec<ReferenceRecord>,
     source_facts: Vec<SourceFactRecord>,
@@ -392,11 +430,6 @@ impl ProjectIndex {
         &self.0.types
     }
 
-    /// Returns all lexer tokens collected across every indexed file.
-    pub fn tokens(&self) -> &[TokenRecord] {
-        &self.0.tokens
-    }
-
     /// Returns all structural syntax nodes collected across every indexed file.
     pub fn nodes(&self) -> &[CodeNodeRecord] {
         &self.0.nodes
@@ -418,19 +451,165 @@ impl ProjectIndex {
     pub fn errors(&self) -> &[ParseErrorRecord] {
         &self.0.errors
     }
+
+    /// Reads the indexed files again for the tokens matching `query`, with an error for each file
+    /// whose tokens can't be those of this index.
+    pub(crate) fn read_tokens(
+        &self,
+        query: &TokenQuery,
+    ) -> Result<(Vec<TokenRecord>, Vec<ParseErrorRecord>), SourceError> {
+        let root = Path::new(self.root());
+        let directory =
+            Dir::open_ambient_dir(root, ambient_authority()).map_err(|source| SourceError::Io {
+                operation: "failed to open project root",
+                path: root.to_path_buf(),
+                source,
+            })?;
+        let mut tokens = Vec::new();
+        let mut errors = Vec::new();
+
+        for file in self.file_identities() {
+            if query.file.as_ref().is_some_and(|path| *path != file.path) {
+                continue;
+            }
+
+            let path = Path::new(&file.path);
+            match read_project_file(&directory, path) {
+                Ok(contents) if source_fingerprint(&contents) == file.source_fingerprint => {
+                    tokens.extend(project_file_tokens(&file.path, contents, query));
+                }
+                Ok(_) => errors.push(file_error(
+                    path,
+                    "the file changed after the project was indexed".to_string(),
+                )),
+                Err(error) => errors.push(unreadable_file(path, &error)),
+            }
+        }
+
+        Ok((tokens, errors))
+    }
+}
+
+impl ProjectIndexInner {
+    fn add(&mut self, file: ParsedFile) {
+        let ParsedFile { path, payload } = file;
+        let path = Arc::from(path);
+
+        self.files.push(payload.file);
+        self.errors.extend(
+            payload
+                .errors
+                .into_iter()
+                .map(|error| error.with_file(&path)),
+        );
+        self.declarations.extend(
+            payload
+                .declarations
+                .into_iter()
+                .map(|declaration| declaration.with_file(&path)),
+        );
+        self.types.extend(
+            payload
+                .types
+                .into_iter()
+                .map(|record| record.with_file(&path)),
+        );
+        self.nodes
+            .extend(payload.nodes.into_iter().map(|node| node.with_file(&path)));
+        self.references.extend(
+            payload
+                .references
+                .into_iter()
+                .map(|reference| reference.with_file(&path)),
+        );
+        self.source_facts.extend(
+            payload
+                .source_facts
+                .into_iter()
+                .map(|fact| fact.with_file(&path)),
+        );
+    }
 }
 
 #[derive(Debug)]
-struct ProjectFile {
-    identity: SourceFileIdentityRecord,
-    contents: Vec<u8>,
+struct ParsedFile {
+    path: String,
+    payload: ParsePayload,
 }
 
-#[derive(Debug)]
-struct ProjectScan {
-    files: Vec<ProjectFile>,
-    fingerprint: String,
+fn total(files: &[ParsedFile], count: impl Fn(&ParsePayload) -> usize) -> usize {
+    files.iter().map(|file| count(&file.payload)).sum()
+}
+
+/// The PHP files an index is built from, by path below the root.
+struct ProjectSources {
+    directory: Dir,
+    paths: Vec<String>,
     errors: Vec<ParseErrorRecord>,
+}
+
+impl ProjectSources {
+    fn list(
+        root: &CanonicalRoot,
+        vendor_scope: VendorScope,
+        policy: &ProjectSourcePolicy,
+    ) -> Result<Self, SourceError> {
+        let (directory, tree) = SourceTree::read(root, vendor_scope, policy)?;
+        let mut paths = Vec::with_capacity(tree.php_files.len());
+        let mut errors = tree.errors;
+
+        for path in tree.php_files {
+            match path.into_os_string().into_string() {
+                Ok(path) => paths.push(path),
+                Err(path) => errors.push(file_error(
+                    Path::new(&path),
+                    "the file name isn't UTF-8".to_string(),
+                )),
+            }
+        }
+
+        Ok(Self {
+            directory,
+            paths,
+            errors,
+        })
+    }
+
+    /// Calls `each` with the path and contents of every file. Each file's contents are freed before
+    /// the thread reads its next one. The results are in path order.
+    fn read<T: Send>(
+        &self,
+        pool: Option<&ThreadPool>,
+        each: impl Fn(&str, Vec<u8>) -> T + Sync,
+    ) -> (Vec<T>, Vec<ParseErrorRecord>) {
+        let read = |relative: &String| {
+            let path = Path::new(relative);
+
+            match read_project_file(&self.directory, path) {
+                Ok(contents) => Some(Ok(each(relative, contents))),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                Err(error) => Some(Err(unreadable_file(path, &error))),
+            }
+        };
+        let results = match pool {
+            Some(pool) if self.paths.len() > 1 => {
+                pool.install(|| self.paths.par_iter().filter_map(read).collect::<Vec<_>>())
+            }
+            _ => self.paths.iter().filter_map(read).collect(),
+        };
+
+        let mut files = Vec::with_capacity(results.len());
+        let mut errors = self.errors.clone();
+        for result in results {
+            match result {
+                Ok(file) => files.push(file),
+                Err(error) => errors.push(error),
+            }
+        }
+        errors.sort_by(|left, right| left.file.cmp(&right.file));
+
+        (files, errors)
+    }
 }
 
 #[derive(Debug)]
@@ -562,13 +741,6 @@ fn read_project_file(root: &Dir, relative: &Path) -> io::Result<Vec<u8>> {
     Ok(contents)
 }
 
-#[derive(Debug)]
-struct IndexedFilePayload {
-    ordinal: usize,
-    relative: String,
-    payload: ParsePayload,
-}
-
 fn absolute_root(root: &Path) -> Result<PathBuf, SourceError> {
     if root.is_absolute() {
         return Ok(root.to_path_buf());
@@ -615,55 +787,6 @@ fn normalize_root(root: &Path) -> Result<CanonicalRoot, SourceError> {
         device: metadata.dev(),
         inode: metadata.ino(),
         path,
-    })
-}
-
-fn scan_project_files(
-    root: &CanonicalRoot,
-    vendor_scope: VendorScope,
-    policy: &ProjectSourcePolicy,
-    policy_fingerprint: &str,
-) -> Result<ProjectScan, SourceError> {
-    let (directory, tree) = SourceTree::read(root, vendor_scope, policy)?;
-    let mut files = Vec::new();
-    let mut errors = tree.errors;
-
-    for relative in tree.php_files {
-        let Some(path) = relative.to_str() else {
-            errors.push(file_error(
-                &relative,
-                "the file name isn't UTF-8".to_string(),
-            ));
-
-            continue;
-        };
-
-        match read_project_file(&directory, &relative) {
-            Ok(contents) => files.push(ProjectFile {
-                identity: SourceFileIdentityRecord {
-                    path: path.to_string(),
-                    source_fingerprint: source_fingerprint(&contents),
-                },
-                contents,
-            }),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => {
-                errors.push(file_error(
-                    &relative,
-                    format!("the file can't be read: {error}"),
-                ));
-            }
-        }
-    }
-
-    errors.sort_by(|left, right| left.file.cmp(&right.file));
-
-    let fingerprint = project_fingerprint(&files, &errors, vendor_scope, policy_fingerprint);
-
-    Ok(ProjectScan {
-        files,
-        fingerprint,
-        errors,
     })
 }
 
@@ -748,167 +871,20 @@ fn open_project_root(root: &CanonicalRoot) -> Result<Dir, SourceError> {
     Ok(directory)
 }
 
-fn build_project_index(
-    root: &CanonicalRoot,
-    revision: u64,
-    scan: ProjectScan,
-    pool: Option<&ThreadPool>,
-    fact_policy: &SourceFactPolicy,
-) -> Result<ProjectIndex, SourceError> {
-    let root = root
-        .path
-        .to_str()
-        .ok_or_else(|| SourceError::NonUtf8Path {
-            path: root.path.clone(),
-            description: "project root",
-        })?
-        .to_string();
-    let mut indexed = ProjectIndexInner {
-        root,
-        file_identities: scan
-            .files
-            .iter()
-            .map(|file| file.identity.clone())
-            .collect(),
-        revision,
-        fingerprint: scan.fingerprint,
-        files: Vec::new(),
-        declarations: Vec::new(),
-        types: Vec::new(),
-        tokens: Vec::new(),
-        nodes: Vec::new(),
-        references: Vec::new(),
-        source_facts: Vec::new(),
-        errors: scan.errors,
-    };
-
-    for file in parse_project_files(scan.files, pool, fact_policy) {
-        merge_file_payload(&mut indexed, file);
-    }
-
-    Ok(ProjectIndex(Arc::new(indexed)))
-}
-
-fn parse_project_files(
-    files: Vec<ProjectFile>,
-    pool: Option<&ThreadPool>,
-    fact_policy: &SourceFactPolicy,
-) -> Vec<IndexedFilePayload> {
-    if files.len() < 2 {
-        return files
-            .into_iter()
-            .enumerate()
-            .map(|file| parse_indexed_project_file(file, fact_policy))
-            .collect();
-    }
-
-    let Some(pool) = pool else {
-        return files
-            .into_iter()
-            .enumerate()
-            .map(|file| parse_indexed_project_file(file, fact_policy))
-            .collect();
-    };
-
-    let mut results = pool.install(|| {
-        files
-            .into_par_iter()
-            .enumerate()
-            .map(|file| parse_indexed_project_file(file, fact_policy))
-            .collect::<Vec<_>>()
-    });
-
-    results.sort_by_key(|file| file.ordinal);
-    results
-}
-
-fn parse_indexed_project_file(
-    (ordinal, file): (usize, ProjectFile),
-    fact_policy: &SourceFactPolicy,
-) -> IndexedFilePayload {
-    let relative = file.identity.path;
-    let payload = parse_project_file_payload(&relative, file.contents, fact_policy);
-
-    IndexedFilePayload {
-        ordinal,
-        relative,
-        payload,
-    }
-}
-
-fn merge_file_payload(indexed: &mut ProjectIndexInner, file: IndexedFilePayload) {
-    let relative = file.relative;
-    let payload = file.payload;
-
-    indexed.files.push(payload.file);
-
-    indexed.errors.extend(
-        payload
-            .errors
-            .into_iter()
-            .map(|error| error.with_file(&relative)),
-    );
-
-    indexed.tokens.extend(
-        payload
-            .tokens
-            .into_iter()
-            .map(|token| token.with_file(&relative)),
-    );
-
-    indexed.declarations.extend(
-        payload
-            .declarations
-            .into_iter()
-            .map(|declaration| declaration.with_file(&relative)),
-    );
-
-    indexed.types.extend(
-        payload
-            .types
-            .into_iter()
-            .map(|type_record| type_record.with_file(&relative)),
-    );
-
-    indexed.nodes.extend(
-        payload
-            .nodes
-            .into_iter()
-            .map(|node| node.with_file(&relative)),
-    );
-
-    indexed.references.extend(
-        payload
-            .references
-            .into_iter()
-            .map(|reference| reference.with_file(&relative)),
-    );
-
-    indexed.source_facts.extend(
-        payload
-            .source_facts
-            .into_iter()
-            .map(|source_fact| source_fact.with_file(&relative)),
-    );
-}
-
 fn project_fingerprint(
-    files: &[ProjectFile],
+    request_fingerprint: &str,
+    files: &[SourceFileIdentityRecord],
     errors: &[ParseErrorRecord],
-    vendor_scope: VendorScope,
-    policy_fingerprint: &str,
 ) -> String {
     let mut hasher = blake3::Hasher::new();
 
-    hasher.update(b"vendor\0");
-    hasher.update(&[u8::from(vendor_scope.includes_vendor())]);
-    hasher.update(policy_fingerprint.as_bytes());
+    hasher.update(request_fingerprint.as_bytes());
     hasher.update(&[0]);
 
     for file in files {
-        hasher.update(file.identity.path.as_bytes());
+        hasher.update(file.path.as_bytes());
         hasher.update(&[0]);
-        hasher.update(file.identity.source_fingerprint.as_bytes());
+        hasher.update(file.source_fingerprint.as_bytes());
         hasher.update(&[0]);
     }
 
@@ -943,6 +919,10 @@ fn analysis_policy_fingerprint(
     hasher.finalize().to_hex().to_string()
 }
 
+fn unreadable_file(path: &Path, error: &io::Error) -> ParseErrorRecord {
+    file_error(path, format!("the file can't be read: {error}"))
+}
+
 fn file_error(path: &Path, message: String) -> ParseErrorRecord {
     ParseErrorRecord {
         message,
@@ -954,7 +934,7 @@ fn file_error(path: &Path, message: String) -> ParseErrorRecord {
             end_line: 1,
             end_column: 1,
         },
-        file: Some(path.to_string_lossy().into_owned()),
+        file: Some(path.to_string_lossy().into()),
     }
 }
 
@@ -1121,8 +1101,9 @@ mod tests {
         assert_eq!(rebuilt.revision(), 1);
         assert_eq!(rebuilt.fingerprint(), initial.fingerprint());
         let state = cache.state().expect("lock cache");
-        assert_eq!(state.indexes.entries.len(), 1);
-        assert_eq!(state.revisions.entries.len(), 2);
+        assert_eq!(state.projects.len(), 2);
+        assert!(state.projects[0].index.is_none());
+        assert!(state.projects[1].index.is_some());
     }
 
     #[test]
@@ -1161,7 +1142,7 @@ mod tests {
         write_source(&second, "Second.php", "<?php final class Second {}");
         write_source(&third, "Third.php", "<?php final class Third {}");
         let cache = cache(1);
-        cache.state().expect("lock cache").revisions.limit = 2;
+        cache.state().expect("lock cache").project_limit = 2;
 
         let held = cache
             .index(first.path(), VendorScope::Exclude, None, false)
@@ -1182,8 +1163,9 @@ mod tests {
             .expect("reindex evicted project");
 
         let state = cache.state().expect("lock cache");
-        assert_eq!(state.indexes.entries.len(), 1);
-        assert_eq!(state.revisions.entries.len(), 2);
+        assert_eq!(state.projects.len(), 2);
+        assert!(state.projects[0].index.is_none());
+        assert!(state.projects[1].index.is_some());
         assert!(rebuilt.revision() > held.revision());
     }
 

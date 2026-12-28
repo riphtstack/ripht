@@ -446,8 +446,8 @@ impl<'a> Collector<'a> {
             name: syntax.name.clone(),
             namespace: self.names.namespace.clone(),
             fqn: syntax.fqn.clone(),
-            span: self.source.map.span_record(syntax.span),
-            name_span: self.source.map.span_record(syntax.name_span),
+            span: self.source.span_record(syntax.span),
+            name_span: self.source.span_record(syntax.name_span),
             is_abstract: syntax.modifiers.iter().any(Modifier::is_abstract),
             is_final: syntax.modifiers.iter().any(Modifier::is_final),
             is_readonly: syntax.modifiers.iter().any(Modifier::is_readonly),
@@ -565,21 +565,21 @@ impl<'a> Collector<'a> {
             name,
             namespace: self.names.namespace.clone(),
             declaring_type: None,
-            span: self.source.map.span_record(span),
-            name_span: self.source.map.span_record(name_span),
+            span: self.source.span_record(span),
+            name_span: self.source.span_record(name_span),
             file: None,
         }
     }
 
     fn push_node(&mut self, kind: CodeNodeKind, name: Option<String>, span: Span) {
-        if !self.source.map.contains_source_span(span) {
+        if !self.source.contains_source_span(span) {
             return;
         }
 
         self.nodes.push(CodeNodeRecord {
             kind,
             name,
-            span: self.source.map.span_record(span),
+            span: self.source.span_record(span),
             context: self.enclosing(),
             file: None,
         });
@@ -592,15 +592,15 @@ impl<'a> Collector<'a> {
         span: Span,
         receiver: Option<Span>,
     ) {
-        if !self.source.map.contains_source_span(span) {
+        if !self.source.contains_source_span(span) {
             return;
         }
 
         self.references.push(ReferenceRecord {
             kind,
             name,
-            receiver: receiver.and_then(|span| self.source.map.source_text(span)),
-            span: self.source.map.span_record(span),
+            receiver: receiver.and_then(|span| self.source.source_text(span)),
+            span: self.source.span_record(span),
             context: self.enclosing(),
             file: None,
         });
