@@ -4,7 +4,7 @@
 [![docs.rs](https://docs.rs/ripht-console/badge.svg)](https://docs.rs/ripht-console)
 ![Status: Beta](https://img.shields.io/badge/status-beta-orange)
 
-**Produce your command's output once—`ripht-console` renders styled colors and glyphs on a terminal, or plain ASCII down a pipe.**
+**Produce your command's output once—`ripht-console` renders styled colors and glyphs on a terminal, or plain text down a pipe.**
 
 No duplicate print statements per format and no drift between terminal and piped output. Inject your own `Brand` colors and glyphs without forking the renderer.
 
@@ -18,8 +18,10 @@ No duplicate print statements per format and no drift between terminal and piped
 flowchart LR
     val["Your command data"] --> decide{"Output target"}
     decide -->|"interactive TTY"| tty["Styled colors & glyphs"]
-    decide -->|"piped / NO_COLOR"| plain["Clean plain / ASCII text"]
+    decide -->|"piped / NO_COLOR"| plain["Plain text, no color"]
 ```
+
+The glyphs follow the locale either way: ASCII when `LC_ALL`, `LC_CTYPE` or `LANG` names one that isn't UTF-8, Unicode otherwise.
 
 ---
 
@@ -29,7 +31,7 @@ See every table, tree, status badge, spinner, and progress bar animate in your o
 
 ```sh
 cargo run -p ripht-console --example gallery
-cargo run -p ripht-console --example gallery -- ascii   # force plain no-color fallback
+cargo run -p ripht-console --example gallery -- ascii   # force ASCII glyphs and no color
 ```
 
 ---
@@ -71,8 +73,6 @@ fn main() {
     print!("{}", human::render(&elements, viewport));
 }
 ```
-
-**Using PHP?** Scripts run under `ripht run` (with its default `console` feature enabled) can open the `"console"` duplex endpoint to render through this exact terminal engine.
 
 ---
 

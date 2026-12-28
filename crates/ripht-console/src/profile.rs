@@ -144,9 +144,10 @@ fn is_color_enabled(env: &EnvSnapshot, is_terminal: bool) -> bool {
     }
 }
 
-// anstyle-query-1.1.5/src/lib.rs:55, Unix branch: unset or `dumb` TERM supports no color.
+// anstyle-query-1.1.5/src/lib.rs:55: `dumb` supports no color, and neither does an unset TERM outside
+// Windows, whose consoles set none.
 fn term_supports_color(term: Option<&str>) -> bool {
-    term.is_some_and(|term| term != "dumb")
+    term.map_or(cfg!(windows), |term| term != "dumb")
 }
 
 // anstyle-query-1.1.5/src/lib.rs:137: set and not empty.
@@ -262,7 +263,7 @@ mod tests {
         let terminal_rows: &[(&[(&str, &str)], bool)] = &[
             (&[("TERM", "xterm")], true),
             (&[("TERM", "dumb")], false),
-            (&[], false),
+            (&[], cfg!(windows)),
             (&[("TERM", "dumb"), ("CLICOLOR", "1")], true),
             (&[("TERM", "xterm"), ("CLICOLOR", "0")], false),
             (&[("TERM", "xterm"), ("NO_COLOR", "1")], false),
