@@ -34,11 +34,9 @@
 //! the remainder over as `PATH_INFO`, which suits one-file-per-endpoint code
 //! and cannot reach a controller that is not a file under the public root.
 
-use std::fs::{File, OpenOptions};
-use std::io::Write;
 use std::num::{NonZeroU32, NonZeroUsize};
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use ripht_host::{
@@ -125,9 +123,7 @@ struct DemoInit {
     application: String,
 }
 
-struct PhpAdapter {
-    report_file: Option<ReportFile>,
-}
+struct PhpAdapter;
 
 impl RuntimeAdapter<DynamicRequest> for PhpAdapter {
     type Payload = PhpRequestPayload;
@@ -137,13 +133,7 @@ impl RuntimeAdapter<DynamicRequest> for PhpAdapter {
         project_request(request).map_err(Into::into)
     }
 
-    fn emit(&mut self, frame: &PhpResponseEvent) -> Result<(), RuntimeError> {
-        if let (Some(report_file), PhpResponseEvent::RequestDone { .. }) =
-            (&self.report_file, frame)
-        {
-            report_file.append(frame)?;
-        }
-
+    fn emit(&mut self, _event: &PhpResponseEvent) -> Result<(), RuntimeError> {
         Ok(())
     }
 
@@ -158,7 +148,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let mut address = "127.0.0.1:9088".to_string();
-    let mut report_file = None;
     let mut root = PathBuf::from(DEFAULT_ROOT);
     let mut mode = ServeMode::FrontController;
     let mut args = std::env::args().skip(1);
@@ -178,18 +167,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
             }
-            "--report-file" => {
-                report_file = Some(PathBuf::from(value(&mut args, "--report-file")?));
-            }
             _ => return Err(format!("unknown argument: {argument}").into()),
         }
     }
-    let report_file = report_file.map(ReportFile::open).transpose()?;
 
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
-        .block_on(serve(address, root, mode, report_file))
+        .block_on(serve(address, root, mode))
 }
 
 /// The fixture application, resolved against this crate rather than the
@@ -198,9 +183,8 @@ const DEFAULT_ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/fixtur
 
 /// Takes a flag's value, refusing to accept the next flag as one.
 ///
-/// `--root --report-file out.jsonl` is refused rather than taking
-/// `--report-file` as the document root and serving a directory that does not
-/// exist.
+/// `--root --mode script-file` is refused rather than taking `--mode` as the
+/// document root and serving a directory that does not exist.
 fn value(
     args: &mut impl Iterator<Item = String>,
     flag: &str,
@@ -216,7 +200,6 @@ async fn serve(
     address: String,
     root: PathBuf,
     mode: ServeMode,
-    report_file: Option<ReportFile>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut resolver_config = ResolverConfig::default();
     resolver_config.mode = mode;
@@ -244,9 +227,7 @@ async fn serve(
     );
     let router = host_router(
         Arc::clone(&runtime),
-        move || PhpAdapter {
-            report_file: report_file.clone(),
-        },
+        || PhpAdapter,
         HostRouterConfig::new(NonZeroUsize::new(128 * 1024 * 1024).ok_or("body limit")?),
     );
     let listener = tokio::net::TcpListener::bind(&address).await?;
@@ -290,83 +271,4 @@ async fn serve(
     serve_result?;
     shutdown_result?;
     Ok(())
-}
-
-#[derive(Clone)]
-struct ReportFile(Arc<Mutex<File>>);
-
-impl ReportFile {
-    fn open(path: impl AsRef<Path>) -> std::io::Result<Self> {
-        let file = OpenOptions::new().create(true).append(true).open(path)?;
-
-        Ok(Self(Arc::new(Mutex::new(file))))
-    }
-
-    fn append(&self, event: &PhpResponseEvent) -> Result<(), RuntimeError> {
-        let mut file = self
-            .0
-            .lock()
-            .map_err(|_| RuntimeError::Io(std::io::Error::other("report file lock poisoned")))?;
-
-        serde_json::to_writer(&mut *file, event)
-            .map_err(|error| RuntimeError::Io(std::io::Error::other(error)))?;
-        file.write_all(b"\n")?;
-        file.flush()?;
-
-        Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use ripht_host::{PhpExecutionReport, PhpResponseEvent, RuntimeAdapter};
-    use tempfile::tempdir;
-
-    use super::*;
-
-    #[test]
-    fn report_file_contains_only_request_done_frames() -> Result<(), Box<dyn std::error::Error>> {
-        let temp = tempdir()?;
-        let path = temp.path().join("request-done.jsonl");
-        let mut adapter = PhpAdapter {
-            report_file: Some(ReportFile::open(&path)?),
-        };
-        adapter.emit(&PhpResponseEvent::Body {
-            bytes: b"before".to_vec(),
-        })?;
-        let report = PhpExecutionReport {
-            status_code: 204,
-            exit_status: 0,
-            php_success: true,
-            finalized_early: false,
-            aborted: false,
-            client_closed: false,
-            timed_out: false,
-            post_finish_duration_ns: None,
-            abort_reason: None,
-            messages: Vec::new(),
-        };
-        adapter.emit(&PhpResponseEvent::RequestDone {
-            report,
-            shutdown: None,
-        })?;
-
-        let contents = std::fs::read_to_string(path)?;
-        let lines = contents.lines().collect::<Vec<_>>();
-        assert_eq!(lines.len(), 1);
-
-        let frame = serde_json::from_str::<PhpResponseEvent>(lines[0])?;
-        assert!(matches!(
-            frame,
-            PhpResponseEvent::RequestDone {
-                report: PhpExecutionReport {
-                    status_code: 204,
-                    ..
-                },
-                ..
-            }
-        ));
-
-        Ok(())
-    }
 }

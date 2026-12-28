@@ -55,7 +55,6 @@ cargo_metadata = "0.23"
 command-group = { version = "5.0.1", features = ["with-tokio"] }
 console = "0.16"
 clap = { version = "4.5", features = ["derive"] }
-ctrlc = "3.5"
 crossterm = { package = "clack-crossterm", version = "=0.30.0", default-features = false, features = ["bracketed-paste", "events", "poll-waker", "windows"] }
 dunce = "1.0.5"
 flate2 = "1.1.2"
@@ -67,7 +66,6 @@ http-body = "1.0"
 http-body-util = "0.1"
 http-range = "0.1"
 httpdate = "1.0"
-httparse = "1.10"
 libc = "0.2"
 mime = "0.3"
 mime_guess = "2.0"
