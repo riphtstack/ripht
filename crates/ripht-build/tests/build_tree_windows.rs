@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 use ripht_build::{
     BuildSapi, BuildTree, BuildTreeError, PackageSourcePolicy, RuntimeBuildLock, RuntimeRecipe,
-    static_php_cli::{self, WindowsProvenanceError},
+    static_php_cli,
 };
 use ripht_runtime_manifest::{
     ExtensionInputs, LINK_PLAN, ProviderPin, REQUIRED_PHP_HEADERS, RuntimeTargetTriple,
