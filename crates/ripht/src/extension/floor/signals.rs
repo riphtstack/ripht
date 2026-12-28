@@ -9,7 +9,7 @@
 //! ```text
 //! signal -> on_signal -> self-pipe -> watcher thread
 //!           first signal + "signals" subscriber  -> frame to PHP, start stop budget
-//!           first signal + no subscriber         -> release floor handles, forced exit
+//!           first signal + no subscriber         -> release floor handles, end handlers, forced exit
 //!           final tail of one-budget window      -> release floor handles
 //!           second signal or deadline expired    -> forced exit (re-raise SIG_DFL)
 //! main   -> SignalWatch::settle                  -> returns SignalStop if signaled
@@ -51,8 +51,9 @@ use crate::extension::set::{Extension, ExtensionRegistry};
 /// How long the forced exit sleeps between reactor lock attempts.
 const RESET_RETRY: Duration = Duration::from_millis(2);
 
-/// Tail of a one-budget stop window reserved for releasing floor handles and
-/// letting handler threads restore resources before the forced-exit deadline.
+/// How long duplex handler threads may take to restore what they hold, such as
+/// the terminal, once the floor's handles are released: the tail of a one-budget
+/// stop window, and the longest a forced exit before its deadline waits.
 const ONE_BUDGET_CLEANUP: Duration = Duration::from_millis(600);
 
 /// How much of [`ONE_BUDGET_CLEANUP`] may be spent acquiring the reactor lock.
@@ -721,6 +722,11 @@ fn watch(
                     Event::ForceExpired
                 };
                 let action = transition(|state| on_event(state, event));
+                if action == Action::Force {
+                    // The handlers had the time before this deadline to end.
+                    let signal = first_signal().unwrap_or(ObservedSignal::Interrupt);
+                    forced_exit(signal, held, Duration::ZERO);
+                }
                 let reset_deadline =
                     cleanup_reset_deadline(cleanup_bound, timing.force_deadline(), Instant::now());
 
@@ -809,7 +815,7 @@ fn act(
 
     match action {
         Action::Nothing => false,
-        Action::Force => forced_exit(signal, held),
+        Action::Force => forced_exit(signal, held, ONE_BUDGET_CLEANUP),
         Action::BeginCleanup => {
             release(held, cleanup_reset_deadline, Duration::ZERO);
 
@@ -942,9 +948,10 @@ fn release(held: &Held, reset_deadline: Option<Instant>, join: Duration) {
 }
 
 /// The forced exit: [`release`], one line on stderr, then the signal's default
-/// action.
-fn forced_exit(signal: ObservedSignal, held: &Held) -> ! {
-    release(held, None, Duration::ZERO);
+/// action. Duplex handlers get up to `join` to restore what they hold, such as the
+/// terminal. The process ends as soon as they have, and at once without any.
+fn forced_exit(signal: ObservedSignal, held: &Held, join: Duration) -> ! {
+    release(held, None, join);
     write_notice(signal);
     exit_by_signal(signal)
 }
