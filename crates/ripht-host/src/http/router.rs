@@ -12,8 +12,9 @@ use super::*;
 ///
 /// Pool and routing errors map to clean HTTP status codes: full queue or
 /// draining -> `503`, request timeout -> `504`, oversized request body -> `413`,
-/// stalled request body -> `408`, worker crash -> `502`. Serve the router with [`serve_router`](crate::serve_router)
-/// or any axum server using `into_make_service_with_connect_info::<Connection>()`.
+/// stalled request body -> `408`, worker crash -> `502`. Serve the router with
+/// [`serve_router`](crate::serve_router) or any axum server using
+/// `into_make_service_with_connect_info::<Connection>()`.
 ///
 /// # Examples
 ///
@@ -326,7 +327,7 @@ where
                     observer.mark_dispatch_terminal(None);
                     runtime_error_response(error)
                 });
-            // The queue is over: a worker has the body.
+            // A worker has the body now.
             drop(lease);
             match dispatch {
                 Ok(dispatch) => {
