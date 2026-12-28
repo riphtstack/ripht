@@ -28,10 +28,10 @@ use serde::Serialize;
 use tempfile::NamedTempFile;
 
 use crate::bundled::{
-    StoreError, Validator, ensure_php_build, executable_digest, made_by_older_ripht, store_failure,
-    verify,
+    StoreError, Validator, ensure_php_build, executable_digest, store_failure, verify,
 };
 use crate::locations::{SERVED_STORE_DIR, home_problem, ripht_home};
+use crate::older_ripht::older_php_version;
 use crate::problem::{CliProblemCode, CommandName, Problem, ProblemPhase};
 use crate::{emit_json_response, render_problem, write_stdout};
 
@@ -125,7 +125,7 @@ impl Release<'_> {
             BuildStore::open(self.home.join(SERVED_STORE_DIR), validator).map_err(store_error)?;
         let published = match store.lease_named(name) {
             Ok(existing) => {
-                let older_schema = made_by_older_ripht(existing.path()).is_some();
+                let is_older = matches!(older_php_version(existing.path()), Ok(Some(_)));
                 let existing_build = PhpBuild::open(existing.path());
                 let already_installed = existing_build
                     .as_ref()
@@ -136,9 +136,7 @@ impl Release<'_> {
                             build.metadata().artifact_digests().worker() == previous
                         })
                     });
-                if !already_installed
-                    && (self.replace_existing || older_schema || replaces_launcher)
-                {
+                if !already_installed && (self.replace_existing || is_older || replaces_launcher) {
                     self.replace(&store, name, existing.build_id())?
                 } else {
                     Published {

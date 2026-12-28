@@ -28,15 +28,15 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use clap::Parser;
-use ripht::PhpBuild;
 use ripht::advanced::build::{BuildLease, BuildStore, BuildStoreError};
 use ripht::config::{ConfigOverrides, PhpSelection};
 use ripht_runtime_manifest::{BuildId, BuildName};
 
-use crate::host::resolve_config;
+use crate::host::{php_build_problem, resolve_config};
 use crate::locations::{
     resolve_php_config, served_store_path_if_available, uses_global_build_store,
 };
+use crate::older_ripht::{older_php_version, php_branch};
 use crate::problem::CliProblemCode;
 use crate::{Cli, CommandKind, Problem, run};
 
@@ -139,13 +139,7 @@ pub(crate) fn enter(arguments: &[OsString]) -> Result<Option<LeasedBuild>, Box<P
         resolve_php_config(Path::new("."), config_file, overrides)
             .map_err(|error| invalid_php_config(error.as_ref()))?
     };
-    let selection = select_php(&config)?;
-    let replace_with: &[&str] = match &selection {
-        PhpSelection::GlobalDefault(_) if uses_global_build_store(&config) => &["--global"],
-        _ => &[],
-    };
-    let environment = matches!(selection, PhpSelection::Environment(_));
-    let lease = match selection {
+    let lease = match select_php(&config)? {
         PhpSelection::FallbackBuiltin if app.is_some() => {
             let Some(lease) = crate::bundled::install(&executable, &config, announce)? else {
                 return Ok(None);
@@ -157,15 +151,6 @@ pub(crate) fn enter(arguments: &[OsString]) -> Result<Option<LeasedBuild>, Box<P
         | PhpSelection::Project { build: lease, .. }
         | PhpSelection::GlobalDefault(lease) => lease,
     };
-
-    if let Err(error) = PhpBuild::ensure_link_plan_schema(lease.path()) {
-        let problem = match Problem::other_ripht_build(&error, replace_with) {
-            Some(problem) if environment => problem.next_build(["ripht", "builds"]),
-            Some(problem) => problem,
-            None => crate::host::php_build_problem(&error),
-        };
-        return Err(Box::new(problem));
-    }
 
     #[cfg(unix)]
     {
@@ -205,6 +190,8 @@ pub(crate) fn running_executable() -> Result<PathBuf, Box<Problem>> {
         })
 }
 
+/// Leases the PHP build `config` and `RIPHT_PHP_BUILD` select, and refuses one
+/// another Ripht made.
 pub(crate) fn select_php(config: &ripht::Config) -> Result<PhpSelection<BuildLease>, Box<Problem>> {
     let choice = std::env::var_os("RIPHT_PHP_BUILD");
     if choice.as_deref().is_some_and(|value| value == "builtin") {
@@ -214,7 +201,7 @@ pub(crate) fn select_php(config: &ripht::Config) -> Result<PhpSelection<BuildLea
         .map_err(|error| Box::new(crate::locations::home_problem(&error)))?
         .map(open_store)
         .transpose()?;
-    PhpSelection::resolve(
+    let selection = PhpSelection::resolve(
         config,
         choice.as_deref(),
         |name| {
@@ -240,7 +227,34 @@ pub(crate) fn select_php(config: &ripht::Config) -> Result<PhpSelection<BuildLea
             Some(store) => store.lease_default_worker().map_err(unavailable_build),
             None => Ok(None),
         },
-    )
+    )?;
+    ensure_not_older(&selection, uses_global_build_store(config))?;
+    Ok(selection)
+}
+
+fn ensure_not_older(
+    selection: &PhpSelection<BuildLease>,
+    has_global_store: bool,
+) -> Result<(), Box<Problem>> {
+    let lease = match selection {
+        PhpSelection::ExplicitBuiltin | PhpSelection::FallbackBuiltin => return Ok(()),
+        PhpSelection::Environment(lease)
+        | PhpSelection::Project { build: lease, .. }
+        | PhpSelection::GlobalDefault(lease) => lease,
+    };
+    let Some(php_version) =
+        older_php_version(lease.path()).map_err(|error| Box::new(php_build_problem(&error)))?
+    else {
+        return Ok(());
+    };
+    let problem = Problem::older_build(&php_version);
+    Err(Box::new(match selection {
+        PhpSelection::Environment(_) => problem.next_build(["ripht", "builds"]),
+        PhpSelection::GlobalDefault(_) if has_global_store => {
+            problem.next_build(["ripht", "use", &php_branch(&php_version), "--global"])
+        }
+        _ => problem,
+    }))
 }
 
 #[cfg(unix)]

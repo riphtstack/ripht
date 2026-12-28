@@ -10,12 +10,13 @@ use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use ripht::advanced::build::{BuildLease, BuildStore, BuildStoreError, LINK_PLAN_SCHEMA_VERSION};
+use ripht::advanced::build::{BuildLease, BuildStore, BuildStoreError};
 use ripht::{Config, PhpBuild, PhpBuildError};
 use ripht_runtime_manifest::{BuildId, BuildName};
 use sha2::{Digest, Sha256};
 
 use crate::locations::served_store_path_if_available;
+use crate::older_ripht::older_php_version;
 use crate::problem::{CliProblemCode, Problem};
 use crate::render_problem;
 
@@ -100,14 +101,6 @@ pub(crate) fn install(
         .map_err(|error| failure(&error))
 }
 
-/// Returns the schema error if `build` was staged by an older Ripht whose link
-/// plan schema is below [`LINK_PLAN_SCHEMA_VERSION`].
-pub(crate) fn made_by_older_ripht(build: &Path) -> Option<PhpBuildError> {
-    PhpBuild::ensure_link_plan_schema(build).err().filter(|error| {
-        matches!(error, PhpBuildError::UnsupportedLinkPlanSchema { found, .. } if *found < LINK_PLAN_SCHEMA_VERSION)
-    })
-}
-
 /// Reassigns `name` to `replacement` only if the build currently holding `name`
 /// was created by an older Ripht; otherwise returns `BuildNameTaken`.
 pub(crate) fn replace_older_build<V, E>(
@@ -120,7 +113,7 @@ where
     E: std::fmt::Display,
 {
     match store.named_builds()?.get(name) {
-        Some(held) if made_by_older_ripht(&store.build_path(held)).is_some() => {
+        Some(held) if matches!(older_php_version(&store.build_path(held)), Ok(Some(_))) => {
             store.replace_name(name, held, replacement)
         }
         _ => Err(BuildStoreError::BuildNameTaken { name: name.clone() }),

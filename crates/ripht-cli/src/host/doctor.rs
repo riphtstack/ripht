@@ -160,12 +160,7 @@ pub(crate) fn run(
     build: Option<&LeasedBuild>,
 ) -> Result<(), Box<dyn Error>> {
     let failed = |phase, problem: Problem| {
-        render_problem(
-            args.json,
-            CommandName::Doctor,
-            Some(phase),
-            problem.with_code(CliProblemCode::PreflightFailed),
-        )
+        render_problem(args.json, CommandName::Doctor, Some(phase), problem)
     };
     let app = args.app.canonicalize().map_err(|error| {
         failed(

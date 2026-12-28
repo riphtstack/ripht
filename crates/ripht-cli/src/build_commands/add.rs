@@ -21,6 +21,7 @@ use tempfile::TempDir;
 
 use super::{Session, StoreError};
 use crate::host::php_build_problem;
+use crate::older_ripht::older_php_version;
 use crate::problem::{CliProblemCode, Problem, ProblemCode, Source};
 
 impl Session {
@@ -76,6 +77,9 @@ impl Session {
         source: &Path,
         version: Option<&str>,
     ) -> Result<(BuildPublicationOutcome, BuildName), Box<dyn Error>> {
+        if let Ok(Some(php_version)) = older_php_version(source) {
+            return Err(self.problem(None, Problem::older_build(&php_version)));
+        }
         let bundle = PhpBuild::open(source).map_err(|error| {
             self.problem(
                 None,

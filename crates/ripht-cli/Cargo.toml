@@ -25,6 +25,7 @@ dunce.workspace = true
 # Also the decoder behind zip's deflate support, which names no backend of its own.
 flate2.workspace = true
 http.workspace = true
+object.workspace = true
 ripht = { workspace = true, features = ["app", "native"] }
 ripht-console = { workspace = true, optional = true }
 ripht-php-protocol = { workspace = true, optional = true }

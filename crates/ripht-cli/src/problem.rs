@@ -19,10 +19,13 @@ use serde::Serialize;
 use ripht::PhpBuildError;
 #[cfg(unix)]
 use ripht::advanced::build::BuildTreeError;
-use ripht::advanced::build::{BuildPublicationStoreError, BuildStoreError, PhpRelease};
+use ripht::advanced::build::{
+    BuildPublicationStoreError, BuildStoreError, LINK_PLAN_SCHEMA_VERSION,
+};
 use ripht::config::ConfigError;
 
 use crate::Cli;
+use crate::older_ripht::php_branch;
 
 #[cfg(test)]
 const LIBRARY_CODES: &[&[&str]] = &[
@@ -293,6 +296,7 @@ pub(crate) enum CliProblemCode {
     AppFailed,
     ApplicationPathInvalid,
     ApplicationUnavailable,
+    BuildFromOlderRipht,
     BuildInUse,
     BuildInvalid,
     BuildLoadFailed,
@@ -341,7 +345,6 @@ pub(crate) enum CliProblemCode {
     PhpProbeFailed,
     PhpStartupFailed,
     PhpVersionMismatch,
-    PreflightFailed,
     ProbePathInvalid,
     SelectorInvalid,
     ServeApplicationInvalid,
@@ -381,6 +384,7 @@ impl CliProblemCode {
             Self::AppFailed => "app_failed",
             Self::ApplicationPathInvalid => "application_path_invalid",
             Self::ApplicationUnavailable => "application_unavailable",
+            Self::BuildFromOlderRipht => "build_from_older_ripht",
             Self::BuildInUse => "build_in_use",
             Self::BuildInvalid => "build_invalid",
             Self::BuildLoadFailed => "build_load_failed",
@@ -429,7 +433,6 @@ impl CliProblemCode {
             Self::PhpProbeFailed => "php_probe_failed",
             Self::PhpStartupFailed => "php_startup_failed",
             Self::PhpVersionMismatch => "php_version_mismatch",
-            Self::PreflightFailed => "preflight_failed",
             Self::ProbePathInvalid => "probe_path_invalid",
             Self::SelectorInvalid => "selector_invalid",
             Self::ServeApplicationInvalid => "serve_application_invalid",
@@ -469,6 +472,7 @@ impl CliProblemCode {
         Self::AppFailed,
         Self::ApplicationPathInvalid,
         Self::ApplicationUnavailable,
+        Self::BuildFromOlderRipht,
         Self::BuildInUse,
         Self::BuildInvalid,
         Self::BuildLoadFailed,
@@ -517,7 +521,6 @@ impl CliProblemCode {
         Self::PhpProbeFailed,
         Self::PhpStartupFailed,
         Self::PhpVersionMismatch,
-        Self::PreflightFailed,
         Self::ProbePathInvalid,
         Self::SelectorInvalid,
         Self::ServeApplicationInvalid,
@@ -734,8 +737,15 @@ impl Problem {
                 PhpBuildError::Lease(source) => {
                     problem = Self::store(source).with_code(ProblemCode::Library(code));
                 }
-                PhpBuildError::UnsupportedLinkPlanSchema { .. } => {
-                    problem = Self::other_ripht_build(bundle, &[])?;
+                PhpBuildError::UnsupportedLinkPlanSchema {
+                    php_version, found, ..
+                } => {
+                    problem = if *found < LINK_PLAN_SCHEMA_VERSION {
+                        Self::older_build(php_version)
+                    } else {
+                        Self::newer_build(php_version, code)
+                    }
+                    .debug(error);
                 }
                 _ => {}
             }
@@ -743,42 +753,25 @@ impl Problem {
         Some(problem)
     }
 
-    /// Builds a user-facing error when a PHP build's link-plan schema comes
-    /// from another Ripht version, or returns `None` for any other error.
-    ///
-    /// For builds staged by an older Ripht, suggests the `ripht use <branch>`
-    /// command (plus `extra` flags such as `--global`) to replace it.
-    pub(crate) fn other_ripht_build(error: &PhpBuildError, extra: &[&str]) -> Option<Self> {
-        let PhpBuildError::UnsupportedLinkPlanSchema { php_version, .. } = error else {
-            return None;
-        };
-        let code = error.code();
-        if code == "build_from_newer_ripht" {
-            let problem = Self::reported(
-                ProblemCode::Library(code),
-                format!("PHP {php_version} was made by a newer Ripht. Update Ripht to use it."),
-            )
-            .debug(error);
-            return Some(if cfg!(windows) {
-                problem
-            } else {
-                problem.next(["ripht", "builds"])
-            });
-        }
-        let branch = PhpRelease::parse(php_version)
-            .map_or_else(|| php_version.clone(), |release| release.branch());
-        Some(
-            Self::reported(
-                ProblemCode::Library(code),
-                format!("PHP {php_version} was made by an older Ripht."),
-            )
-            .debug(error)
-            .next_build(
-                ["ripht", "use", branch.as_str()]
-                    .into_iter()
-                    .chain(extra.iter().copied()),
-            ),
+    /// Refuses a build an older Ripht made, with the command that replaces it.
+    pub(crate) fn older_build(php_version: &str) -> Self {
+        Self::reported(
+            CliProblemCode::BuildFromOlderRipht,
+            format!("PHP {php_version} was made by an older Ripht."),
         )
+        .next_build(["ripht", "use", &php_branch(php_version)])
+    }
+
+    fn newer_build(php_version: &str, code: &'static str) -> Self {
+        let problem = Self::reported(
+            ProblemCode::Library(code),
+            format!("PHP {php_version} was made by a newer Ripht. Update Ripht to use it."),
+        );
+        if cfg!(windows) {
+            problem
+        } else {
+            problem.next(["ripht", "builds"])
+        }
     }
 
     pub(crate) fn debug(mut self, error: impl fmt::Display) -> Self {

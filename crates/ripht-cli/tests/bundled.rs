@@ -8,9 +8,10 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+use object::{Object, ObjectSection};
 use ripht::execution::PHP_VERSION;
 use ripht::{
-    advanced::build::BuildStore,
+    advanced::build::{BuildStore, PhpRelease},
     build::{BuildId, BuildName},
 };
 
@@ -66,18 +67,34 @@ impl Release {
         self.run_as(&self.launcher, args)
     }
 
-    /// Installs a build of this release's PHP as an older Ripht staged it, names
+    /// Installs a build of this release's PHP that an older Ripht made, names
     /// it `name`, and makes it the default.
     fn install_older_default(&self, name: &str) -> BuildId {
-        self.install_default_under_schema(name, 5)
+        self.install_default(name, &self.older_build(Older::Unmarked))
     }
 
-    fn install_default_under_schema(&self, name: &str, schema: u32) -> BuildId {
-        let staged = self.root.path().join(format!("schema-{schema}"));
-        write_bundle_with_worker_binary(&staged, &self.launcher, PHP_VERSION);
-        stage_under_schema(&staged, schema);
+    /// A build of this release's PHP that `older` tells from one of this Ripht.
+    fn older_build(&self, older: Older) -> PathBuf {
+        let staged = self.root.path().join("older");
+        let worker = match older {
+            Older::LinkPlan => self.launcher.clone(),
+            Older::Unmarked => env!("CARGO_BIN_EXE_ripht-cli-test-worker").into(),
+            Older::Version => {
+                let worker = self.root.path().join("older-ripht");
+                fs::write(&worker, with_version_zero(&self.launcher)).unwrap();
+                worker
+            }
+        };
+        write_bundle_with_worker_binary(&staged, &worker, PHP_VERSION);
+        if let Older::LinkPlan = older {
+            stage_under_schema(&staged, 5);
+        }
+        staged
+    }
+
+    fn install_default(&self, name: &str, staged: &Path) -> BuildId {
         let store = self.store();
-        let id = store.install(&staged).unwrap().build_id;
+        let id = store.install(staged).unwrap().build_id;
         let name = BuildName::parse(name).unwrap();
         store.name_build(&name, &id).unwrap();
         store.select_named(&name, &id).unwrap();
@@ -91,6 +108,33 @@ impl Release {
         )
         .unwrap()
     }
+}
+
+/// How a build shows that an older Ripht made it.
+#[derive(Clone, Copy, Debug)]
+enum Older {
+    /// Its link plan has an older schema.
+    LinkPlan,
+    /// Its executable holds no Ripht version.
+    Unmarked,
+    /// Its executable holds a lower Ripht version.
+    Version,
+}
+
+/// `ripht`'s bytes with every digit of the version it holds set to zero.
+fn with_version_zero(ripht: &Path) -> Vec<u8> {
+    let mut bytes = fs::read(ripht).unwrap();
+    let (start, size) = object::File::parse(&*bytes)
+        .unwrap()
+        .section_by_name(".ripht")
+        .and_then(|section| section.file_range())
+        .expect("ripht holds its version");
+    let version = &mut bytes[start as usize..(start + size) as usize];
+    assert_eq!(version, env!("CARGO_PKG_VERSION").as_bytes());
+    for digit in version.iter_mut().filter(|byte| byte.is_ascii_digit()) {
+        *digit = b'0';
+    }
+    bytes
 }
 
 type AnyStore = BuildStore<fn(&Path) -> Result<(), std::io::Error>>;
@@ -124,52 +168,82 @@ fn setup_replaces_an_older_default_of_the_same_php_and_moves_it() {
 
 #[test]
 fn an_older_default_is_refused_with_the_command_that_replaces_it() {
-    let release = Release::new(true);
-    release.install_older_default("legacy");
-    let branch = ripht::advanced::build::PhpRelease::parse(PHP_VERSION)
-        .unwrap()
-        .branch();
+    let branch = PhpRelease::parse(PHP_VERSION).unwrap().branch();
+    for older in [Older::LinkPlan, Older::Unmarked, Older::Version] {
+        let release = Release::new(true);
+        release.install_default("custom", &release.older_build(older));
 
-    let refused = release.run(&["run", "-r", "echo 'ran';"]);
+        let refused = release.run(&["run", "-r", "echo 'ran';"]);
 
-    let stderr = String::from_utf8_lossy(&refused.stderr);
-    assert!(!refused.status.success());
-    assert!(refused.stdout.is_empty(), "{stderr}");
-    assert!(stderr.contains("was made by an older Ripht"), "{stderr}");
-    assert!(
-        stderr.contains(&format!("ripht use {branch} --global")),
-        "{stderr}"
-    );
+        assert_eq!(refused.status.code(), Some(1), "{older:?}");
+        assert_eq!(String::from_utf8_lossy(&refused.stdout), "", "{older:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&refused.stderr),
+            format!(
+                "error: PHP {PHP_VERSION} was made by an older Ripht.\n  next: ripht use {branch} --global\n"
+            ),
+            "{older:?}"
+        );
+    }
 }
 
 #[test]
-fn an_older_build_under_another_name_is_refused_with_the_command_for_its_php() {
+fn every_command_reports_an_older_build_the_same_way() {
     let release = Release::new(true);
-    release.install_older_default("legacy");
-    let branch = ripht::advanced::build::PhpRelease::parse(PHP_VERSION)
-        .unwrap()
-        .branch();
+    release.install_older_default("custom");
+    let branch = PhpRelease::parse(PHP_VERSION).unwrap().branch();
+    let older = release.root.path().join("older");
+    let older = older.to_str().unwrap();
+
+    for (arguments, command, next) in [
+        (&["use", "--json"][..], "use", &["--global"][..]),
+        (
+            &["use", "custom", "--global", "--json"],
+            "use",
+            &["--global"],
+        ),
+        (&["use", "custom", "--json"], "use", &[]),
+        (&["add", older, "--json"], "add", &[]),
+        (&["doctor", "--json"], "doctor", &["--global"]),
+        (&["ext", "list", "--json"], "ext.list", &["--global"]),
+    ] {
+        let report = json_report(&release.run(arguments), command, false);
+
+        let error = &report["error"];
+        assert_eq!(error["code"], "build_from_older_ripht", "{arguments:?}");
+        assert_eq!(
+            error["message"],
+            format!("PHP {PHP_VERSION} was made by an older Ripht."),
+            "{arguments:?}"
+        );
+        let next = [&["ripht", "use", &branch], next].concat();
+        assert_eq!(error["next"], serde_json::json!(next), "{arguments:?}");
+    }
+}
+
+#[test]
+fn the_build_list_names_the_command_that_replaces_an_older_build() {
+    let release = Release::new(true);
+    release.install_older_default("custom");
+    let branch = PhpRelease::parse(PHP_VERSION).unwrap().branch();
 
     let listed = release.run(&["builds"]);
-    let selected = release.run(&["use", "legacy", "--global", "--json"]);
 
-    let listed = String::from_utf8_lossy(&listed.stdout);
-    assert!(
-        listed.contains(&format!("'ripht use {branch}'")),
-        "{listed}"
-    );
-    let report = json_report(&selected, "use", false);
-    assert_eq!(report["error"]["code"], "build_from_older_ripht");
     assert_eq!(
-        report["error"]["next"],
-        serde_json::json!(["ripht", "use", branch, "--global"])
+        String::from_utf8_lossy(&listed.stdout),
+        format!(
+            "custom (default, made by an older Ripht)\nReplace a build made by an older Ripht with 'ripht use {branch}'.\n"
+        )
     );
 }
 
 #[test]
 fn a_default_made_by_a_newer_ripht_is_refused_without_a_replacement() {
     let release = Release::new(true);
-    release.install_default_under_schema(PHP_VERSION, 99);
+    let staged = release.root.path().join("newer");
+    write_bundle_with_worker_binary(&staged, &release.launcher, PHP_VERSION);
+    stage_under_schema(&staged, 99);
+    release.install_default(PHP_VERSION, &staged);
 
     let refused = release.run(&["run", "-r", "echo 'ran';"]);
 

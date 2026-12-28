@@ -15,10 +15,9 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use ripht::Config;
-use ripht::PhpBuildError;
 use ripht::advanced::build::{
     BuildCleanMode, BuildPublicationDisposition, BuildPublicationOutcome, BuildStore,
-    BuildVerificationMode, PhpRelease,
+    BuildVerificationMode,
 };
 use ripht::build::{
     BuildCleanReport, BuildEntry, BuildId, BuildName, BuildSelection, BuildStoreListing,
@@ -28,11 +27,12 @@ use ripht::config::ConfigOverrides;
 use serde::Serialize;
 
 use crate::build_args::{BuildOptions, SetupArgs, UseArgs};
-use crate::bundled::{StoreError, Validator, ensure_php_build, made_by_older_ripht, store_failure};
+use crate::bundled::{StoreError, Validator, ensure_php_build, store_failure};
 use crate::locations::{
     build_store_path, global_build_store_path, home_problem, resolve_php_config, ripht_home,
     settings_problem,
 };
+use crate::older_ripht::{older_php_version, php_branch};
 use crate::problem::{
     CliProblemCode, CommandName, JsonProblem, Problem, ProblemCode, ProblemPhase,
 };
@@ -346,9 +346,10 @@ impl Session {
         let older = names
             .iter()
             .filter_map(|(name, id)| {
-                made_by_older_ripht(&self.store.build_path(id)).map(|error| (name, error))
+                let php_version = older_php_version(&self.store.build_path(id)).ok()??;
+                Some((name, php_version))
             })
-            .collect::<std::collections::BTreeMap<_, _>>();
+            .collect::<BTreeMap<_, _>>();
         let mut text = if names.is_empty() {
             "No PHP builds installed.".to_owned()
         } else {
@@ -368,13 +369,10 @@ impl Session {
                 .collect::<Vec<_>>()
                 .join("\n")
         };
-        if let Some(PhpBuildError::UnsupportedLinkPlanSchema { php_version, .. }) =
-            older.values().next()
-        {
-            let version = PhpRelease::parse(php_version)
-                .map_or_else(|| php_version.clone(), |release| release.branch());
+        if let Some(php_version) = older.values().next() {
             text.push_str(&format!(
-                "\nReplace a build made by an older Ripht with 'ripht use {version}'."
+                "\nReplace a build made by an older Ripht with 'ripht use {}'.",
+                php_branch(php_version)
             ));
         }
         if verify {
@@ -528,7 +526,7 @@ impl<'a> BuildListReport<'a> {
     fn new(
         listing: &'a BuildStoreListing,
         names: &'a BTreeMap<BuildName, BuildId>,
-        older: &std::collections::BTreeMap<&BuildName, PhpBuildError>,
+        older: &BTreeMap<&BuildName, String>,
         default: Option<&'a BuildSelection>,
     ) -> Self {
         Self {

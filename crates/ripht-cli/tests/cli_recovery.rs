@@ -3,7 +3,9 @@
     any(target_os = "macos", target_os = "linux")
 ))]
 
-use std::{fs, io::pipe, path::Path};
+use std::fs;
+use std::io::{Write, pipe};
+use std::path::Path;
 
 use ripht::build::BuildName;
 use ripht::execution::PHP_VERSION;
@@ -320,7 +322,7 @@ fn a_same_schema_release_upgrade_refreshes_the_installed_worker() {
     let installed = home.join("bin");
     fs::create_dir_all(&installed).unwrap();
     let old_launcher = installed.join("ripht");
-    fs::copy(env!("CARGO_BIN_EXE_ripht-cli-test-worker"), &old_launcher).unwrap();
+    write_other_ripht(&old_launcher);
     let store = home.join("builds");
     let old = install_unselected_build(&store, |bundle| {
         write_bundle_with_worker_binary(bundle, &old_launcher, PHP_VERSION);
@@ -357,12 +359,10 @@ fn setup_keeps_a_custom_build_until_replacement_is_requested() {
     let root = tempdir().unwrap();
     let home = root.path().join("home");
     let store = home.join("builds");
+    let custom = root.path().join("custom-ripht");
+    write_other_ripht(&custom);
     let old = install_unselected_build(&store, |bundle| {
-        write_bundle_with_worker_binary(
-            bundle,
-            Path::new(env!("CARGO_BIN_EXE_ripht-cli-test-worker")),
-            PHP_VERSION,
-        );
+        write_bundle_with_worker_binary(bundle, &custom, PHP_VERSION);
     });
     let builds = open_store(&store).unwrap();
     let name = BuildName::parse(PHP_VERSION).unwrap();
@@ -400,4 +400,11 @@ fn setup_keeps_a_custom_build_until_replacement_is_requested() {
     let retried = json_report(&setup(&["--replace-existing"]), "setup", true);
     assert_eq!(retried["data"]["replaced"], false, "{retried}");
     assert_eq!(retried["data"]["kept_existing"], false, "{retried}");
+}
+
+/// A different executable of this Ripht version. Nothing starts it.
+fn write_other_ripht(path: &Path) {
+    fs::copy(LAUNCHER, path).unwrap();
+    let mut file = fs::File::options().append(true).open(path).unwrap();
+    file.write_all(&[0]).unwrap();
 }

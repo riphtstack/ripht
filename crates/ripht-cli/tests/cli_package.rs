@@ -451,7 +451,7 @@ fn unknown_config_key_fails_before_runtime_loading_without_echoing_its_value() {
 
 #[cfg(unix)]
 #[test]
-fn doctor_json_reports_preflight_failures_as_json() {
+fn doctor_json_names_why_no_php_build_is_ready() {
     let temp = tempdir().unwrap();
     let app = temp.path().join("app");
     fs::create_dir_all(&app).unwrap();
@@ -470,7 +470,7 @@ fn doctor_json_reports_preflight_failures_as_json() {
     assert!(!output.status.success());
     let report = json_report(&output, "doctor", false);
     assert!(report["data"].is_null());
-    assert_eq!(report["error"]["code"], "preflight_failed");
+    assert_eq!(report["error"]["code"], "build_load_failed");
     assert_eq!(report["error"]["phase"], "build");
     assert!(!report["error"]["message"].as_str().unwrap().is_empty());
 }

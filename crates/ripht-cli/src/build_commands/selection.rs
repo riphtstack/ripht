@@ -29,6 +29,7 @@ use toml_edit::Item;
 use super::{RemovedBuildReport, Session, StoreError};
 use crate::host::php_build_problem;
 use crate::locations::uses_global_build_store;
+use crate::older_ripht::{older_php_version, php_branch};
 use crate::problem::{CliProblemCode, Problem, ProblemCode, Source};
 use crate::project::{
     cargo, lock_project, project_document, project_file, project_target, set_project_build,
@@ -61,12 +62,14 @@ impl Session {
         };
         let name = self.parse_name(requested)?;
         let lease = match self.store.lease_named(&name) {
-            Ok(lease) if let Some(older) = crate::bundled::made_by_older_ripht(lease.path()) => {
+            Ok(lease) if let Ok(Some(php_version)) = older_php_version(lease.path()) => {
                 drop(lease);
                 if !self.install_requested_php(requested)? {
-                    let extra: &[&str] = if global { &["--global"] } else { &[] };
-                    let problem = Problem::other_ripht_build(&older, extra)
-                        .expect("an older build's schema error");
+                    let mut problem = Problem::older_build(&php_version);
+                    if global {
+                        let branch = php_branch(&php_version);
+                        problem = problem.next_build(["ripht", "use", &branch, "--global"]);
+                    }
                     return Err(self.problem(None, problem));
                 }
                 self.store

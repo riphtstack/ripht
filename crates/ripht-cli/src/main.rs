@@ -61,6 +61,7 @@ mod engine;
 mod handoff;
 mod host;
 mod locations;
+mod older_ripht;
 #[cfg(any(windows, test))]
 mod prefix_store;
 mod problem;
@@ -75,7 +76,9 @@ mod spc;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod windows_use;
 
-use problem::{CliProblemCode, CommandName, JsonProblem, Problem, ProblemPhase};
+#[cfg(any(test, not(any(target_os = "macos", target_os = "linux"))))]
+use problem::CliProblemCode;
+use problem::{CommandName, JsonProblem, Problem, ProblemPhase};
 
 const DEFAULT_PROBE_PATH: &str = "/";
 /// Time limit for a program that may be starting for the first time, when macOS
@@ -555,7 +558,7 @@ fn preflight_failed(arguments: &[std::ffi::OsString], problem: Problem) -> ExitC
             true,
             CommandName::Doctor,
             Some(ProblemPhase::Build),
-            problem.with_code(CliProblemCode::PreflightFailed),
+            problem,
         )));
     }
     problem.print_stderr();
