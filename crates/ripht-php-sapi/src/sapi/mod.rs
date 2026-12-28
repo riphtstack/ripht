@@ -1030,9 +1030,15 @@ impl Engine {
                     #[cfg(feature = "tracing")]
                     error!("SAPI module startup failed");
 
+                    let refused = REFUSED_INI_DIRECTIVE.get().cloned();
+                    if refused.is_some() {
+                        // Ripht refused the entry after the modules started, so
+                        // teardown runs MSHUTDOWN and closes their files.
+                        ffi::php_module_shutdown();
+                    }
                     ffi::sapi_shutdown();
 
-                    Err(REFUSED_INI_DIRECTIVE.get().cloned().map_or_else(
+                    Err(refused.map_or_else(
                         || {
                             SapiError::InitializationFailed(
                                 "SAPI module initialization failed".to_string(),

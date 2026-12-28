@@ -242,6 +242,13 @@ fn run(test: &str, cases: &[Case], ignore_ini_errors: bool) {
     }
 }
 
+#[cfg(unix)]
+fn open_files() -> usize {
+    std::fs::read_dir("/dev/fd")
+        .expect("list the open files")
+        .count()
+}
+
 /// Starts PHP with the case's entries over a php.ini and a default that set the
 /// same directives, so PHP knows each name whether or not it reads the entry.
 fn check(case: &Case, ignore_ini_errors: bool) {
@@ -273,8 +280,19 @@ fn check(case: &Case, ignore_ini_errors: bool) {
         })
         .ini_entry("max_input_vars", "77");
     Engine::configure(config).expect("configure precedes the first start()");
+    #[cfg(unix)]
+    let open_before = open_files();
 
     let started = Engine::start();
+
+    #[cfg(unix)]
+    if started.is_err() {
+        assert_eq!(
+            open_files(),
+            open_before,
+            "files a refused start leaves open"
+        );
+    }
 
     match case.outcome {
         Outcome::RefusesDirective(directive) => assert!(
