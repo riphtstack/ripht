@@ -98,21 +98,21 @@ pub struct FilesystemEvent {
 }
 
 impl FilesystemEvent {
-    /// Creates an event with [`rescan`](Self::rescan) set to `false`.
+    /// Creates an event with [`needs_rescan`](Self::needs_rescan) set to `false`.
     ///
     /// Useful in tests or when building custom watch pipelines.
     pub fn new(kind: FilesystemEventKind, paths: Vec<PathBuf>) -> Self {
         Self {
             kind,
             paths,
-            rescan: false,
+            needs_rescan: false,
         }
     }
 }
 
 impl From<notify::Event> for FilesystemEvent {
     fn from(event: notify::Event) -> Self {
-        let rescan = event.need_rescan();
+        let needs_rescan = event.need_rescan();
         let kind = match event.kind {
             EventKind::Create(_) => FilesystemEventKind::Created,
             EventKind::Modify(notify::event::ModifyKind::Name(_)) => FilesystemEventKind::Renamed,
@@ -128,7 +128,7 @@ impl From<notify::Event> for FilesystemEvent {
         Self {
             kind,
             paths: event.paths,
-            rescan,
+            needs_rescan,
         }
     }
 }
@@ -503,7 +503,7 @@ impl Batcher {
     /// Marks the current batch as requiring a full directory rescan and arms
     /// or extends the batch deadline, even if no individual paths were recorded.
     pub fn request_rescan(&mut self, arrival: Instant) {
-        self.needs_rescan = true;
+        self.rescan = true;
         self.extend_deadline(arrival);
     }
 
@@ -533,7 +533,7 @@ impl Batcher {
             .into_iter()
             .map(|(path, kind)| Change { path, kind })
             .collect();
-        let rescan = std::mem::take(&mut self.needs_rescan);
+        let rescan = std::mem::take(&mut self.rescan);
         self.quiet_deadline = None;
         self.hard_deadline = None;
 
@@ -546,7 +546,7 @@ impl Batcher {
     /// Returns `true` when neither path changes nor a rescan request are
     /// pending.
     pub fn is_empty(&self) -> bool {
-        self.events.is_empty() && !self.needs_rescan
+        self.events.is_empty() && !self.rescan
     }
 
     fn extend_deadline(&mut self, arrival: Instant) {
@@ -657,7 +657,7 @@ mod tests {
         assert_eq!(
             batcher.finish(),
             Batch {
-                events: vec![
+                changes: vec![
                     Change {
                         path: PathBuf::from("a.php"),
                         kind: ChangeKind::Created,
@@ -667,7 +667,7 @@ mod tests {
                         kind: ChangeKind::Changed,
                     },
                 ],
-                rescan: true,
+                needs_rescan: true,
             }
         );
         assert!(batcher.is_empty());
