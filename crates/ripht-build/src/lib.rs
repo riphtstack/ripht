@@ -115,10 +115,9 @@ pub use application_bundle::{
     ExtractedApplication, ExtractionDisposition,
 };
 pub use build_lock::{
-    RESOLVED_BUILD_LOCK_SCHEMA_VERSION, ResolvedArtifact, ResolvedArtifactKind,
-    ResolvedArtifactRepresentation, RuntimeBuildLock, RuntimeBuildLockCreateError,
-    RuntimeBuildLockError, RuntimeBuildLockJsonError, RuntimeBuildLockProfileError,
-    RuntimeBuildLockRecipeError,
+    RESOLVED_BUILD_LOCK_SCHEMA_VERSION, ResolvedArtifact, ResolvedArtifactKind, RuntimeBuildLock,
+    RuntimeBuildLockCreateError, RuntimeBuildLockError, RuntimeBuildLockJsonError,
+    RuntimeBuildLockProfileError, RuntimeBuildLockRecipeError,
 };
 #[cfg(feature = "custom-build")]
 pub use craft::{CraftImportError, ImportedCraft, import_static_php_cli_craft};

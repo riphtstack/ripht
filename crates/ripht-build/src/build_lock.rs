@@ -37,7 +37,7 @@ pub enum ResolvedArtifactKind {
 /// Whether a resolved artifact on disk is a single file or a directory tree.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum ResolvedArtifactRepresentation {
+enum ResolvedArtifactRepresentation {
     /// One regular file (such as a `.tar.xz` or `.tgz` archive).
     File,
     /// A directory tree (such as a Git checkout), paired with a deterministic
@@ -152,11 +152,6 @@ impl ResolvedArtifact {
         self.kind
     }
 
-    /// Returns whether this artifact is stored as a single file or a directory tree.
-    pub fn representation(&self) -> ResolvedArtifactRepresentation {
-        self.representation
-    }
-
     /// Returns the URL or provider reference the artifact came from.
     pub fn location(&self) -> &str {
         &self.location
@@ -165,12 +160,6 @@ impl ResolvedArtifact {
     /// Returns the lowercase SHA-256 digest of the file or directory tree.
     pub fn sha256(&self) -> &str {
         &self.sha256
-    }
-
-    /// Returns the deterministic tar archive SHA-256 for a directory artifact,
-    /// or `None` for a single-file artifact.
-    pub fn replay_sha256(&self) -> Option<&str> {
-        self.replay_sha256.as_deref()
     }
 
     fn validate(&self) -> Result<(), RuntimeBuildLockError> {

@@ -225,7 +225,6 @@ pub fn runtime_error_source(
 pub fn accepts_runtime_build(
     _: ripht::build::RuntimeRecipe,
     _: ripht::build::RuntimeBuildLock,
-    _: ripht::build::ResolvedArtifactRepresentation,
     _: ripht::advanced::build::StaticPhpCliPlatformInputs,
 ) {
     let _ = (
