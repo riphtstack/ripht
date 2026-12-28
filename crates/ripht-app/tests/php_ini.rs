@@ -87,6 +87,51 @@ fn php_ini_refuses_a_number_or_boolean_showing_the_quoted_form() {
 }
 
 #[test]
+fn a_refused_php_ini_value_is_shown_only_when_it_holds_no_text() {
+    let root = tempfile::tempdir().expect("root");
+    let path = root.path().join("ripht.toml");
+    let hidden = [
+        "[php.ini]\n\"session.save_path\" = [\"tcp://user:48291@redis\"]",
+        "[php.ini]\nsession.save_path = [[\"tcp://user:48291@redis\"], 1]",
+        "[php.ini]\nsession.save_path = [48291]",
+        "[php.ini]\nx = [{ password = \"48291\" }]",
+        "[php.ini]\nx = { y = [\"48291\"] }",
+        "[[php.ini.x]]\npassword = \"48291\"",
+        "[[php.ini.session.x]]\ny = 48291",
+        "[php.ini]\nredis.password.old = 48291",
+        "[php.ini]\nredis = { password = 48291 }",
+        "[php.ini.redis]\npassword = 48291.5",
+        "[php.ini]\nredis.token = 4829-10-01",
+        "[php]\nini = { redis = { token = 4829-10-01T10:00:00Z } }",
+    ];
+    for written in hidden {
+        fs::write(&path, written).expect("config");
+
+        let error = ConfigBuilder::new(root.path(), root.path())
+            .build()
+            .expect_err(written);
+        let shown = format!("{error} {error:?}");
+
+        assert_eq!(error.code(), "config_php_ini_not_string", "{written}");
+        assert!(!shown.contains("4829"), "{shown}");
+        assert!(error.to_string().contains(" = \"...\""), "{error}");
+    }
+
+    for (written, quoted) in [
+        ("precision = 2.5", "precision = \"2.5\""),
+        ("x.start = 2026-01-31", "x.start = \"2026-01-31\""),
+    ] {
+        fs::write(&path, format!("[php.ini]\n{written}\n")).expect("config");
+
+        let error = ConfigBuilder::new(root.path(), root.path())
+            .build()
+            .expect_err(written);
+
+        assert!(error.to_string().contains(quoted), "{error}");
+    }
+}
+
+#[test]
 fn command_line_entries_win_over_rust_and_file_entries() {
     let root = tempfile::tempdir().expect("root");
     fs::write(

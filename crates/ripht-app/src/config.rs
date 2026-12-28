@@ -405,8 +405,9 @@ pub enum ConfigError {
         location: Option<SourceLocation>,
         /// Full INI directive name (including dotted segments).
         directive: String,
-        /// Suggested entry with its value quoted as a TOML string. The value of
-        /// a directive whose name marks a secret is written as `"..."`.
+        /// Suggested entry with its value quoted as a TOML string. An array, and
+        /// the value of a directive whose name marks a secret, is written as
+        /// `"..."`.
         quoted: String,
     },
 }
@@ -1481,13 +1482,13 @@ fn parse_php_ini_table(
             .map(|span| locate(contents, span.start));
         let directive = segments.join(".");
         let Some(value) = item.as_str() else {
-            let written = if Redactor::default().is_sensitive_key(&directive) {
-                "...".to_string()
-            } else {
-                item.as_value().map_or_else(
-                    || item.to_string(),
-                    |value| value.clone().decorated("", "").to_string(),
-                )
+            let written = match item.as_value() {
+                Some(value)
+                    if !value.is_array() && !Redactor::default().is_sensitive_key(&directive) =>
+                {
+                    value.clone().decorated("", "").to_string()
+                }
+                _ => "...".to_string(),
             };
             let key = segments
                 .iter()
