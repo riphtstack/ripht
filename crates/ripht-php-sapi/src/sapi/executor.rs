@@ -287,9 +287,6 @@ impl Executor {
 
             Self::apply_ini_overrides(&*ctx_ptr)?;
             Self::register_cli_file_handles();
-            // As php-cli: the exit status starts at 0, and only `exit()`, a
-            // fatal error, or a failed lint sets it.
-            ffi::ripht_sapi_reset_exit_status();
             ffi::ripht_sapi_set_skip_shebang(1);
             ffi::ripht_sapi_disable_script_chdir();
 
@@ -455,7 +452,6 @@ impl Executor {
 
             Self::apply_ini_overrides(&*ctx_ptr)?;
             Self::register_cli_file_handles();
-            ffi::ripht_sapi_reset_exit_status();
             Self::run_script(&script_cstr, ctx_ptr)?;
 
             let (mut server_ctx, exit_status) = guard.finish();
@@ -553,7 +549,6 @@ impl Executor {
 
             Self::apply_ini_overrides(&*ctx_ptr)?;
             Self::register_cli_file_handles();
-            ffi::ripht_sapi_reset_exit_status();
 
             #[cfg(feature = "tracing")]
             trace!("Executing script");
@@ -645,7 +640,6 @@ impl Executor {
 
             Self::apply_ini_overrides(&*ctx_ptr)?;
             Self::register_cli_file_handles();
-            ffi::ripht_sapi_reset_exit_status();
 
             hooks
                 .borrow_mut()
@@ -996,6 +990,10 @@ impl RequestGuard {
             // bounds must describe this thread before it.
             ffi::ripht_sapi_refresh_stack_limits();
             ffi::ripht_bailout_clear();
+            // As php-cli: the exit status starts at 0 before request startup,
+            // and only `exit()`, a fatal error, a failed lint or a closed
+            // stdout sets it.
+            ffi::ripht_sapi_reset_exit_status();
             let resolved = super::RESOLVED_CONFIG.get();
             let automatic_trace_sessions =
                 resolved.is_none_or(|config| config.automatic_trace_sessions);
