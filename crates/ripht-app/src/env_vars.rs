@@ -827,7 +827,11 @@ impl DotenvValue {
 /// The `NAME` of a `${NAME}` that `text` starts with.
 fn reference_name(text: &[u8]) -> Option<&str> {
     let text = text.strip_prefix(b"${")?;
-    let length = text.iter().position(|byte| *byte == b'}')?;
+    // Stops at `$` too, so a long row of unclosed `${` isn't searched to its end for each one.
+    let length = text.iter().position(|byte| matches!(byte, b'}' | b'$'))?;
+    if text[length] == b'$' {
+        return None;
+    }
 
     std::str::from_utf8(&text[..length]).ok()
 }
@@ -940,7 +944,7 @@ pub enum EnvVarInputError {
     },
     /// A line of a `.env` file has no valid variable name.
     #[error(
-        "{} (line {line}): a line must be NAME=value, with a name of letters, digits, _ and .",
+        "{} (line {line}): expected NAME=value, where NAME uses only letters, digits, '_', and '.'",
         path.display()
     )]
     InvalidDotenvName {
@@ -950,7 +954,10 @@ pub enum EnvVarInputError {
         line: u32,
     },
     /// A value in a `.env` file can't be read.
-    #[error("{} (line {line}): {} {problem}", path.display(), key.as_os_str().display())]
+    ///
+    /// The message leaves the name out, because a line of an unquoted secret
+    /// that contains `=` reads as a name too.
+    #[error("{} (line {line}): {problem}", path.display())]
     InvalidDotenvValue {
         /// Path to the `.env` file.
         path: PathBuf,
@@ -968,25 +975,25 @@ pub enum EnvVarInputError {
 #[non_exhaustive]
 pub enum DotenvProblem {
     /// A value without quotes contains a space.
-    #[error("has a space in its value, which needs quotes")]
+    #[error("the value has a space and needs quotes")]
     SpaceWithoutQuotes,
     /// Something other than a comment follows the closing quote.
-    #[error("has text after its closing quote")]
+    #[error("the value has text after its closing quote")]
     TextAfterQuote,
     /// The file ends before the closing quote.
-    #[error("has no closing quote")]
+    #[error("the value has no closing quote")]
     MissingQuote,
     /// A backslash in double quotes is followed by a character that needs none.
     #[error(
-        r"has a backslash in double quotes that starts no escape; write \\, or use single quotes"
+        r"the value has an unknown escape sequence in double quotes; write \\, or use single quotes"
     )]
     UnknownEscape,
     /// The value contains an embedded NUL (`\0`) byte.
-    #[error("has a NUL byte in its value")]
+    #[error("the value has a NUL byte")]
     NulByte,
     /// The value is not valid UTF-8, which environment variables on Windows
     /// must be.
-    #[error("has a value that isn't UTF-8")]
+    #[error("the value isn't UTF-8")]
     NotUtf8,
 }
 

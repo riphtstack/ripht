@@ -100,14 +100,14 @@ pub enum SourceError {
     },
 
     /// The revision counter of the engine reached `u64::MAX`.
-    #[error("no revision number is left for {}", root.display())]
+    #[error("reached the maximum revision number for {}", root.display())]
     RevisionOverflow {
         /// Canonical root of the project that needed a new revision.
         root: PathBuf,
     },
 
-    /// The project root could not be opened or listed. A folder or file below it that can't be read
-    /// is listed in `ProjectIndex::errors()` instead.
+    /// The project root could not be opened or listed. A directory or file below it that can't be
+    /// read is listed in `ProjectIndex::errors()` instead.
     #[error("{operation} {}: {source}", path.display())]
     Io {
         /// Short description of the failing filesystem step.

@@ -95,11 +95,13 @@ fn class_names_resolve_as_in_php() {
         br#"<?php
         namespace App\Http;
         use App\Foo;
-        use App\{Mark, Tag as Label};
+        use App\{Mark, Tag as Label, function Helper, const LIMIT};
         class A extends foo {}
         class B extends namespace\Base {}
         class C extends NAMESPACE\Base {}
         class D extends \App\Base {}
+        class F extends Helper {}
+        class G extends LIMIT {}
         #[LABEL]
         class E implements mark {}
         "#,
@@ -118,7 +120,9 @@ fn class_names_resolve_as_in_php() {
             "App\\Foo",
             "App\\Http\\Base",
             "App\\Http\\Base",
-            "App\\Base"
+            "App\\Base",
+            "App\\Http\\Helper",
+            "App\\Http\\LIMIT"
         ]
     );
     assert_eq!(last.implements, ["App\\Mark"]);
@@ -373,7 +377,7 @@ fn fact_names_match_the_class_an_import_names() {
 }
 
 #[test]
-fn written_visibility_does_not_depend_on_modifier_order() {
+fn a_property_has_the_visibility_php_gives_it_in_any_modifier_order() {
     let engine = SourceEngine::builder()
         .worker_count(NonZeroUsize::MIN)
         .fact_policy(SourceFactPolicy::default().injection_attribute("Inject"))
@@ -382,6 +386,7 @@ fn written_visibility_does_not_depend_on_modifier_order() {
         br#"<?php class Model {
             #[Inject] private(set) protected object $first;
             #[Inject] protected private(set) object $second;
+            #[Inject] private(set) object $third;
         }"#,
         Some("model.php"),
     );
@@ -389,10 +394,17 @@ fn written_visibility_does_not_depend_on_modifier_order() {
         .source_facts
         .iter()
         .filter(|fact| fact.kind == SourceFactKind::InjectProperty)
-        .map(|fact| fact.visibility)
+        .map(|fact| (fact.visibility, fact.read_visibility))
         .collect::<Vec<_>>();
 
-    assert_eq!(visibility, [Some(Visibility::Protected); 2]);
+    assert_eq!(
+        visibility,
+        [
+            (Some(Visibility::Protected), Some(Visibility::Protected)),
+            (Some(Visibility::Protected), Some(Visibility::Protected)),
+            (None, Some(Visibility::Public)),
+        ]
+    );
 }
 
 #[test]
@@ -492,8 +504,8 @@ fn json_requests_name_an_unknown_field_and_list_the_known_ones() {
 #[test]
 fn a_whole_file_parses_the_same_from_memory_and_from_disk() {
     let engine = engine();
-    let folder = TempDir::new().expect("folder");
-    let file = folder.path().join("page.php");
+    let directory = TempDir::new().expect("directory");
+    let file = directory.path().join("page.php");
     let whole_files = [
         "\u{feff}<?php function page() {}",
         "#!/usr/bin/env php\n<?php function page() {}",
@@ -771,7 +783,7 @@ fn a_token_query_names_the_files_that_no_longer_match_the_index() {
             ),
             (
                 Some("Deleted.php"),
-                "the file can't be read: No such file or directory (os error 2)"
+                "cannot read file: No such file or directory (os error 2)"
             ),
         ]
     );

@@ -102,6 +102,13 @@ impl SourceEngine {
     /// [`default_source_name`](SourceEngineBuilder::default_source_name)
     /// (`"ripht://source.php"` by default).
     ///
+    /// # Stack size
+    ///
+    /// The source is parsed on the calling thread. One expression of more than about 10,000
+    /// operators, such as `1 . 1 . 1`, needs more than the 2 MiB of stack a Rust thread gets by
+    /// default, and a stack overflow ends the process. Parse source you don't trust on a thread
+    /// with a larger stack. Project indexing uses its own threads of 16 MiB.
+    ///
     /// # Example
     ///
     /// ```rust
@@ -130,7 +137,8 @@ impl SourceEngine {
     /// directories.
     ///
     /// Unlike [`parse`](Self::parse), file contents are parsed as-is without adding an opening
-    /// `<?php` tag.
+    /// `<?php` tag. The file is parsed on the calling thread too, so its stack limits how long an
+    /// expression can be.
     ///
     /// # Errors
     ///
@@ -155,7 +163,7 @@ impl SourceEngine {
     /// Returns [`SourceError::ForeignProcess`] if called after `fork` on an inherited engine,
     /// [`SourceError::InvalidRoot`] if `root` cannot be resolved to a directory,
     /// [`SourceError::Io`] if it cannot be read, or [`SourceError::NonUtf8Path`] if its path is not
-    /// UTF-8. A folder or file below `root` that cannot be read is listed in
+    /// UTF-8. A directory or file below `root` that cannot be read is listed in
     /// [`ProjectIndex::errors`], and the rest of the project is indexed.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn index(
@@ -502,16 +510,6 @@ impl ProjectIndex {
         }
     }
 
-    /// Iterates over borrowed declarations matching `query` without cloning records.
-    pub fn declarations_matching<'a>(
-        &'a self,
-        query: &'a DeclarationQuery,
-    ) -> impl Iterator<Item = &'a super::records::DeclarationRecord> + 'a {
-        self.declarations()
-            .iter()
-            .filter(|declaration| query.matches(declaration))
-    }
-
     /// Returns a serializable [`DeclarationQueryPayload`] containing all declarations matching
     /// `query`.
     pub fn query_declarations(&self, query: &DeclarationQuery) -> DeclarationQueryPayload {
@@ -519,7 +517,12 @@ impl ProjectIndex {
             meta: self.metadata(),
             ok: true,
             root: self.root().to_string(),
-            declarations: self.declarations_matching(query).cloned().collect(),
+            declarations: self
+                .declarations()
+                .iter()
+                .filter(|record| query.matches(record))
+                .cloned()
+                .collect(),
             errors: self.errors().to_vec(),
         }
     }
@@ -581,34 +584,20 @@ impl ProjectIndex {
         })
     }
 
-    /// Iterates over borrowed syntax nodes matching `query` without cloning records.
-    pub fn nodes_matching<'a>(
-        &'a self,
-        query: &'a NodeQuery,
-    ) -> impl Iterator<Item = &'a super::records::CodeNodeRecord> + 'a {
-        self.nodes().iter().filter(|node| query.matches(node))
-    }
-
     /// Returns a serializable [`NodeQueryPayload`] containing all syntax nodes matching `query`.
     pub fn query_nodes(&self, query: &NodeQuery) -> NodeQueryPayload {
         NodeQueryPayload {
             meta: self.metadata(),
             ok: true,
             root: self.root().to_string(),
-            nodes: self.nodes_matching(query).cloned().collect(),
+            nodes: self
+                .nodes()
+                .iter()
+                .filter(|record| query.matches(record))
+                .cloned()
+                .collect(),
             errors: self.errors().to_vec(),
         }
-    }
-
-    /// Iterates over borrowed syntactic symbol references matching `query` without cloning
-    /// records.
-    pub fn references_matching<'a>(
-        &'a self,
-        query: &'a ReferenceQuery,
-    ) -> impl Iterator<Item = &'a super::records::ReferenceRecord> + 'a {
-        self.references()
-            .iter()
-            .filter(|reference| query.matches(reference))
     }
 
     /// Returns a serializable [`ReferenceQueryPayload`] containing all syntactic symbol
@@ -618,19 +607,14 @@ impl ProjectIndex {
             meta: self.metadata(),
             ok: true,
             root: self.root().to_string(),
-            references: self.references_matching(query).cloned().collect(),
+            references: self
+                .references()
+                .iter()
+                .filter(|record| query.matches(record))
+                .cloned()
+                .collect(),
             errors: self.errors().to_vec(),
         }
-    }
-
-    /// Iterates over borrowed structural source facts matching `query` without cloning records.
-    pub fn source_facts_matching<'a>(
-        &'a self,
-        query: &'a SourceFactQuery,
-    ) -> impl Iterator<Item = &'a super::records::SourceFactRecord> + 'a {
-        self.source_facts()
-            .iter()
-            .filter(|fact| query.matches(fact))
     }
 
     /// Returns a serializable [`SourceFactQueryPayload`] containing all structural source facts
@@ -640,7 +624,12 @@ impl ProjectIndex {
             meta: self.metadata(),
             ok: true,
             root: self.root().to_string(),
-            source_facts: self.source_facts_matching(query).cloned().collect(),
+            source_facts: self
+                .source_facts()
+                .iter()
+                .filter(|record| query.matches(record))
+                .cloned()
+                .collect(),
             errors: self.errors().to_vec(),
         }
     }
@@ -716,7 +705,7 @@ impl SourceEngineBuilder {
     /// indexing.
     ///
     /// Defaults to `std::thread::available_parallelism()`. If the OS refuses to spawn the thread
-    /// pool, the engine still builds and parses project files serially.
+    /// pool, the engine still builds and parses project files serially on the calling thread.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn worker_count(mut self, count: NonZeroUsize) -> Self {
         self.worker_count = count;

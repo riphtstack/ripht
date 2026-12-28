@@ -964,7 +964,9 @@ fn config_problem(error: &ConfigError, mut problem: Problem) -> Problem {
     }
 
     let mut what = format!("{error}.");
-    what[..1].make_ascii_uppercase();
+    if let Some(first) = what.get_mut(..1) {
+        first.make_ascii_uppercase();
+    }
     problem.what = what.into();
     problem
 }

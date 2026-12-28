@@ -224,26 +224,26 @@ fn explicit_vendor_policy_overrides_query_selection() {
 }
 
 #[test]
-fn build_and_cache_folders_are_skipped_only_directly_below_the_root() {
+fn build_and_cache_directories_are_skipped_only_directly_below_the_root() {
     let included = |policy: &ProjectSourcePolicy, path: &str| {
         policy.includes_source_file(Path::new(path), VendorScope::Exclude)
     };
     let common = ProjectSourcePolicy::common();
 
-    for folder in [
+    for directory in [
         "build", "cache", "coverage", "dist", "storage", "target", "tmp", "var",
     ] {
-        let below_root = format!("{folder}/Store.php");
-        let deeper = format!("src/{folder}/Store.php");
+        let below_root = format!("{directory}/Store.php");
+        let deeper = format!("src/{directory}/Store.php");
 
         assert!(!included(&common, &below_root), "{below_root}");
         assert!(included(&common, &deeper), "{deeper}");
         assert!(
-            included(&common.clone().including(folder), &below_root),
+            included(&common.clone().including(directory), &below_root),
             "{below_root}"
         );
         assert!(
-            !included(&common.clone().ignoring(folder), &deeper),
+            !included(&common.clone().ignoring(directory), &deeper),
             "{deeper}"
         );
     }
@@ -258,12 +258,15 @@ fn build_and_cache_folders_are_skipped_only_directly_below_the_root() {
 }
 
 #[test]
-fn a_folder_that_cant_be_read_is_an_error_beside_the_rest_of_the_index() {
+fn whatever_cant_be_read_is_an_error_beside_the_rest_of_the_index() {
     let project = TempDir::new().expect("create project");
     let locked = project.path().join("data");
+    let locked_file = project.path().join("Locked.php");
     fs::write(project.path().join("App.php"), "<?php final class App {}").expect("write source");
-    fs::create_dir(&locked).expect("create folder");
-    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).expect("lock folder");
+    fs::write(&locked_file, "<?php final class Locked {}").expect("write source");
+    fs::set_permissions(&locked_file, fs::Permissions::from_mode(0o000)).expect("lock file");
+    fs::create_dir(&locked).expect("create directory");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).expect("lock directory");
 
     let index = engine().index(project.path(), VendorScope::Exclude, None);
     let files = project_php_files(
@@ -271,30 +274,45 @@ fn a_folder_that_cant_be_read_is_an_error_beside_the_rest_of_the_index() {
         VendorScope::Exclude,
         &ProjectSourcePolicy::common(),
     );
-    let folders = project_watch_directories(
+    let directories = project_watch_directories(
         project.path(),
         VendorScope::Exclude,
         &ProjectSourcePolicy::common(),
     );
-    fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).expect("unlock folder");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).expect("unlock directory");
 
     let index = index.expect("index the readable files");
+    let errors = index
+        .errors()
+        .iter()
+        .map(|error| (error.file.as_deref(), error.message.as_str()))
+        .collect::<Vec<_>>();
     assert_eq!(index.types().len(), 1);
-    assert_eq!(index.errors().len(), 1);
-    assert_eq!(index.errors()[0].file.as_deref(), Some("data"));
     assert_eq!(
-        index.errors()[0].message,
-        "the folder can't be read: Permission denied (os error 13)"
+        errors,
+        [
+            (
+                Some("Locked.php"),
+                "cannot read file: Permission denied (os error 13)"
+            ),
+            (
+                Some("data"),
+                "cannot read directory: Permission denied (os error 13)"
+            ),
+        ]
     );
-    assert_eq!(files.expect("list files"), [project.path().join("App.php")]);
     assert_eq!(
-        folders.expect("list folders"),
+        files.expect("list files"),
+        [project.path().join("App.php"), locked_file]
+    );
+    assert_eq!(
+        directories.expect("list directories"),
         BTreeSet::from([project.path().to_path_buf()])
     );
 }
 
 #[test]
-fn a_project_below_a_folder_that_cant_be_listed_is_indexed() {
+fn a_project_below_a_directory_that_cant_be_listed_is_indexed() {
     let home = TempDir::new().expect("create home");
     let project = home.path().join("app");
     fs::create_dir(&project).expect("create project");
@@ -305,6 +323,28 @@ fn a_project_below_a_folder_that_cant_be_listed_is_indexed() {
     fs::set_permissions(home.path(), fs::Permissions::from_mode(0o700)).expect("unlock home");
 
     assert_eq!(index.expect("index the project").types().len(), 1);
+}
+
+#[test]
+fn a_long_expression_is_indexed_when_the_caller_has_a_small_stack() {
+    let project = TempDir::new().expect("create project");
+    let long = format!("<?php $text = 'a'{};", " . 'a'".repeat(20_000));
+
+    for name in ["one.php", "two.php"] {
+        fs::write(project.path().join(name), &long).expect("write source");
+
+        let root = project.path().to_path_buf();
+        let index = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || engine().index(&root, VendorScope::Exclude, None))
+            .expect("start thread")
+            .join()
+            .expect("join thread")
+            .expect("index project");
+
+        assert!(index.errors().is_empty(), "{:?}", index.errors());
+        assert!(index.files().iter().any(|file| file.name == name));
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -520,8 +560,9 @@ fn one_snapshot_serves_multiple_queries_from_one_revision() {
     assert_eq!(methods.declarations[0].name, "run");
     assert_eq!(
         index
-            .declarations_matching(&DeclarationQuery::default())
-            .count(),
+            .query_declarations(&DeclarationQuery::default())
+            .declarations
+            .len(),
         2
     );
     assert!(

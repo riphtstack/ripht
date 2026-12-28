@@ -615,18 +615,20 @@ fn signature_parameters(
 fn visibility(modifiers: &Sequence<'_, Modifier<'_>>) -> Option<Visibility> {
     modifiers
         .get_first_read_visibility()
-        .and_then(visibility_of)
+        .and_then(|modifier| match modifier {
+            Modifier::Public(_) => Some(Visibility::Public),
+            Modifier::Protected(_) => Some(Visibility::Protected),
+            Modifier::Private(_) => Some(Visibility::Private),
+            _ => None,
+        })
 }
 
 fn read_visibility(modifiers: &Sequence<'_, Modifier<'_>>) -> Option<Visibility> {
-    modifiers
-        .get_first_read_visibility()
-        .and_then(visibility_of)
-        .or_else(|| {
-            modifiers
-                .get_first_write_visibility()
-                .map(|_| Visibility::Public)
-        })
+    visibility(modifiers).or_else(|| {
+        modifiers
+            .get_first_write_visibility()
+            .map(|_| Visibility::Public)
+    })
 }
 
 fn write_visibility(modifiers: &Sequence<'_, Modifier<'_>>) -> Option<WriteVisibility> {
@@ -638,13 +640,4 @@ fn write_visibility(modifiers: &Sequence<'_, Modifier<'_>>) -> Option<WriteVisib
             Modifier::PrivateSet(_) => Some(WriteVisibility::PrivateSet),
             _ => None,
         })
-}
-
-fn visibility_of(modifier: &Modifier<'_>) -> Option<Visibility> {
-    match modifier {
-        Modifier::Public(_) => Some(Visibility::Public),
-        Modifier::Protected(_) => Some(Visibility::Protected),
-        Modifier::Private(_) => Some(Visibility::Private),
-        _ => None,
-    }
 }

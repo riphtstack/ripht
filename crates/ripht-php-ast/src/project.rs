@@ -26,6 +26,10 @@ use super::{
     parse_project_file, project_file_tokens, source_fingerprint,
 };
 
+/// Reading `1 . 1 . 1` calls a function per operator, so a file with a long expression needs more
+/// than the 2 MiB a thread gets by default.
+const PARSER_STACK_BYTES: usize = 16 << 20;
+
 #[derive(Clone, Debug)]
 pub(crate) struct ProjectIndexCache {
     state: Arc<Mutex<ProjectCacheState>>,
@@ -52,6 +56,7 @@ impl ProjectIndexCache {
         Self::new_with_pool_factory(limit, worker_count, project_policy, fact_policy, |count| {
             rayon::ThreadPoolBuilder::new()
                 .num_threads(count)
+                .stack_size(PARSER_STACK_BYTES)
                 .build()
                 .ok()
         })
@@ -447,7 +452,7 @@ impl ProjectIndex {
         &self.0.source_facts
     }
 
-    /// Returns every lexer and parser error, and every file and folder that could not be read.
+    /// Returns every lexer and parser error, and every file and directory that could not be read.
     pub fn errors(&self) -> &[ParseErrorRecord] {
         &self.0.errors
     }
@@ -592,10 +597,10 @@ impl ProjectSources {
             }
         };
         let results = match pool {
-            Some(pool) if self.paths.len() > 1 => {
+            Some(pool) => {
                 pool.install(|| self.paths.par_iter().filter_map(read).collect::<Vec<_>>())
             }
-            _ => self.paths.iter().filter_map(read).collect(),
+            None => self.paths.iter().filter_map(read).collect(),
         };
 
         let mut files = Vec::with_capacity(results.len());
@@ -619,11 +624,11 @@ struct CanonicalRoot {
     inode: u64,
 }
 
-/// The folders and PHP files a [`ProjectSourcePolicy`] lets through, relative to the root.
+/// The directories and PHP files a [`ProjectSourcePolicy`] lets through, relative to the root.
 struct SourceTree<'a> {
     vendor_scope: VendorScope,
     policy: &'a ProjectSourcePolicy,
-    folders: Vec<PathBuf>,
+    directories: Vec<PathBuf>,
     php_files: Vec<PathBuf>,
     errors: Vec<ParseErrorRecord>,
 }
@@ -638,7 +643,7 @@ impl<'a> SourceTree<'a> {
         let mut tree = Self {
             vendor_scope,
             policy,
-            folders: Vec::new(),
+            directories: Vec::new(),
             php_files: Vec::new(),
             errors: Vec::new(),
         };
@@ -653,16 +658,16 @@ impl<'a> SourceTree<'a> {
         Ok((directory, tree))
     }
 
-    fn walk(&mut self, directory: &Dir, folder: &Path) -> io::Result<()> {
-        for (name, file_type) in folder_entries(directory)? {
-            self.visit(directory, folder, &name, file_type);
+    fn walk(&mut self, directory: &Dir, path: &Path) -> io::Result<()> {
+        for (name, file_type) in directory_entries(directory)? {
+            self.visit(directory, path, &name, file_type);
         }
 
         Ok(())
     }
 
-    fn visit(&mut self, directory: &Dir, folder: &Path, name: &OsStr, file_type: FileType) {
-        let path = folder.join(name);
+    fn visit(&mut self, directory: &Dir, parent: &Path, name: &OsStr, file_type: FileType) {
+        let path = parent.join(name);
 
         if file_type.is_file() {
             if self.policy.includes_source_file(&path, self.vendor_scope) {
@@ -681,26 +686,25 @@ impl<'a> SourceTree<'a> {
             .and_then(|child| self.walk(&child, &path));
 
         match walked {
-            Ok(()) => self.folders.push(path),
+            Ok(()) => self.directories.push(path),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => self.errors.push(file_error(
-                &path,
-                format!("the folder can't be read: {error}"),
-            )),
+            Err(error) => self
+                .errors
+                .push(file_error(&path, format!("cannot read directory: {error}"))),
         }
     }
 }
 
 /// The entries of `directory` by name. The listing is closed when this returns, so a deep project
-/// holds one open folder per level.
-fn folder_entries(directory: &Dir) -> io::Result<Vec<(OsString, FileType)>> {
+/// holds one open directory per level.
+fn directory_entries(directory: &Dir) -> io::Result<Vec<(OsString, FileType)>> {
     let mut entries = Vec::new();
 
     for entry in directory.entries()? {
         let entry = entry?;
         let mut file_type = entry.file_type()?;
 
-        // Some filesystems leave the type out of a folder's listing.
+        // Some filesystems leave the type out of a directory's listing.
         if !file_type.is_dir() && !file_type.is_file() && !file_type.is_symlink() {
             file_type = match entry.metadata() {
                 Ok(metadata) => metadata.file_type(),
@@ -719,10 +723,10 @@ fn folder_entries(directory: &Dir) -> io::Result<Vec<(OsString, FileType)>> {
 
 /// Reads one file below `root`. No part of its path may be a symlink.
 fn read_project_file(root: &Dir, relative: &Path) -> io::Result<Vec<u8>> {
-    let mut folder = None;
+    let mut directory = None;
 
     for name in relative.parent().into_iter().flat_map(Path::components) {
-        folder = Some(folder.as_ref().unwrap_or(root).open_dir_nofollow(name)?);
+        directory = Some(directory.as_ref().unwrap_or(root).open_dir_nofollow(name)?);
     }
 
     let name = relative.file_name().unwrap_or_default();
@@ -730,9 +734,12 @@ fn read_project_file(root: &Dir, relative: &Path) -> io::Result<Vec<u8>> {
     // Opening a pipe without `nonblock` waits for a program to write to it.
     options.read(true).follow(FollowSymlinks::No).nonblock(true);
 
-    let mut file = folder.as_ref().unwrap_or(root).open_with(name, &options)?;
+    let mut file = directory
+        .as_ref()
+        .unwrap_or(root)
+        .open_with(name, &options)?;
     if !file.metadata()?.is_file() {
-        return Err(io::Error::other("it isn't a regular file"));
+        return Err(io::Error::other("not a regular file"));
     }
 
     let mut contents = Vec::new();
@@ -792,7 +799,7 @@ fn normalize_root(root: &Path) -> Result<CanonicalRoot, SourceError> {
 
 /// Lists all PHP source files under `root` allowed by `policy`, sorted by path.
 ///
-/// Symlinks are never followed and never listed. A folder that can't be read is left out;
+/// Symlinks are never followed and never listed. A directory that can't be read is left out;
 /// [`SourceEngine::index`](crate::SourceEngine::index) lists it in [`ProjectIndex::errors`].
 /// Traversal uses `policy` explicitly and ignores `.gitignore`.
 ///
@@ -836,17 +843,17 @@ pub fn project_watch_directories(
 ) -> Result<BTreeSet<PathBuf>, SourceError> {
     let (_, tree) = SourceTree::read(&normalize_root(root)?, vendor_scope, policy)?;
     let root = absolute_root(root)?;
-    let mut folders = tree
-        .folders
+    let mut directories = tree
+        .directories
         .iter()
         .map(|relative| root.join(relative))
         .collect::<BTreeSet<_>>();
-    folders.insert(root);
+    directories.insert(root);
 
-    Ok(folders)
+    Ok(directories)
 }
 
-/// Opens the root once by its whole path, because a folder above it may refuse to be listed. The
+/// Opens the root once by its whole path, because a directory above it may refuse to be listed. The
 /// device and inode show whether something else took its place since [`normalize_root`].
 fn open_project_root(root: &CanonicalRoot) -> Result<Dir, SourceError> {
     let open = || {
@@ -920,7 +927,7 @@ fn analysis_policy_fingerprint(
 }
 
 fn unreadable_file(path: &Path, error: &io::Error) -> ParseErrorRecord {
-    file_error(path, format!("the file can't be read: {error}"))
+    file_error(path, format!("cannot read file: {error}"))
 }
 
 fn file_error(path: &Path, message: String) -> ParseErrorRecord {
@@ -943,6 +950,7 @@ mod tests {
     use std::fs;
     use std::num::NonZeroUsize;
     use std::path::{Path, PathBuf};
+    use std::process::Command;
     use std::sync::{Arc, Barrier};
     use std::thread;
 
@@ -1035,15 +1043,19 @@ mod tests {
 
     #[test]
     fn the_least_recently_used_index_leaves_the_cache() {
-        let folder = TempDir::new().expect("create folder");
+        let directory = TempDir::new().expect("create directory");
         for project in ["a", "b", "c"] {
-            write_source(&folder, &format!("{project}/App.php"), "<?php class App {}");
+            write_source(
+                &directory,
+                &format!("{project}/App.php"),
+                "<?php class App {}",
+            );
         }
         let cache = cache(2);
         let index = |project| {
             cache
                 .index(
-                    &folder.path().join(project),
+                    &directory.path().join(project),
                     VendorScope::Exclude,
                     None,
                     false,
@@ -1307,14 +1319,14 @@ mod tests {
         SourceTree {
             vendor_scope: VendorScope::Exclude,
             policy,
-            folders: Vec::new(),
+            directories: Vec::new(),
             php_files: Vec::new(),
             errors: Vec::new(),
         }
     }
 
     #[test]
-    fn a_folder_replaced_by_a_symlink_is_an_error() {
+    fn a_directory_replaced_by_a_symlink_is_an_error() {
         use std::os::unix::fs::symlink;
 
         let root = TempDir::new().expect("create project root");
@@ -1323,41 +1335,67 @@ mod tests {
         write_source(&outside, "Outside.php", "<?php final class Outside {}");
         let directory =
             Dir::open_ambient_dir(root.path(), ambient_authority()).expect("open project root");
-        let [(name, file_type)] = folder_entries(&directory)
+        let [(name, file_type)] = directory_entries(&directory)
             .expect("list project root")
             .try_into()
             .expect("one entry");
-        fs::rename(root.path().join("src"), root.path().join("kept")).expect("keep folder");
-        symlink(outside.path(), root.path().join("src")).expect("replace folder");
+        fs::rename(root.path().join("src"), root.path().join("kept")).expect("keep directory");
+        symlink(outside.path(), root.path().join("src")).expect("replace directory");
         let policy = ProjectSourcePolicy::default();
         let mut tree = source_tree(&policy);
 
         tree.visit(&directory, Path::new(""), &name, file_type);
 
         assert!(tree.php_files.is_empty());
-        assert!(tree.folders.is_empty());
+        assert!(tree.directories.is_empty());
         assert_eq!(tree.errors.len(), 1);
         assert_eq!(tree.errors[0].file.as_deref(), Some("src"));
     }
 
     #[test]
-    fn a_folder_deleted_after_it_was_listed_is_left_out() {
+    fn a_directory_deleted_after_it_was_listed_is_left_out() {
         let root = TempDir::new().expect("create project root");
         write_source(&root, "src/App.php", "<?php final class App {}");
         let directory =
             Dir::open_ambient_dir(root.path(), ambient_authority()).expect("open project root");
-        let [(name, file_type)] = folder_entries(&directory)
+        let [(name, file_type)] = directory_entries(&directory)
             .expect("list project root")
             .try_into()
             .expect("one entry");
-        fs::remove_dir_all(root.path().join("src")).expect("delete folder");
+        fs::remove_dir_all(root.path().join("src")).expect("delete directory");
         let policy = ProjectSourcePolicy::default();
         let mut tree = source_tree(&policy);
 
         tree.visit(&directory, Path::new(""), &name, file_type);
 
-        assert!(tree.folders.is_empty());
+        assert!(tree.directories.is_empty());
         assert!(tree.errors.is_empty());
+    }
+
+    #[test]
+    fn a_file_deleted_or_replaced_after_it_was_listed_is_not_read() {
+        let root = TempDir::new().expect("create project root");
+        for name in ["App.php", "Deleted.php", "Pipe.php"] {
+            write_source(&root, name, "<?php");
+        }
+        let sources = ProjectSources::list(
+            &normalize_root(root.path()).expect("project root"),
+            VendorScope::Exclude,
+            &ProjectSourcePolicy::default(),
+        )
+        .expect("list project");
+        fs::remove_file(root.path().join("Deleted.php")).expect("delete file");
+        let pipe = root.path().join("Pipe.php");
+        fs::remove_file(&pipe).expect("delete file");
+        let created = Command::new("mkfifo").arg(&pipe).status();
+        assert!(created.expect("run mkfifo").success());
+
+        let (read, errors) = sources.read(None, |path, _| path.to_string());
+
+        assert_eq!(read, ["App.php"]);
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].file.as_deref(), Some("Pipe.php"));
+        assert_eq!(errors[0].message, "cannot read file: not a regular file");
     }
 
     #[test]
@@ -1366,9 +1404,9 @@ mod tests {
 
         let root = TempDir::new().expect("create project root");
         write_source(&root, "src/App.php", "<?php final class App {}");
-        symlink("src", root.path().join("folder")).expect("link folder");
+        symlink("src", root.path().join("linked")).expect("link directory");
         symlink("App.php", root.path().join("src/Linked.php")).expect("link file");
-        fs::create_dir(root.path().join("src/Folder.php")).expect("create folder");
+        fs::create_dir(root.path().join("src/Directory.php")).expect("create directory");
         let directory =
             Dir::open_ambient_dir(root.path(), ambient_authority()).expect("open project root");
         let read = |relative| read_project_file(&directory, Path::new(relative));
@@ -1377,9 +1415,9 @@ mod tests {
             read("src/App.php").expect("read file"),
             b"<?php final class App {}"
         );
-        assert!(read("folder/App.php").is_err());
+        assert!(read("linked/App.php").is_err());
         assert!(read("src/Linked.php").is_err());
-        assert!(read("src/Folder.php").is_err());
+        assert!(read("src/Directory.php").is_err());
         assert_eq!(
             read("src/Deleted.php").expect_err("missing file").kind(),
             io::ErrorKind::NotFound
@@ -1500,20 +1538,20 @@ mod tests {
     }
 
     #[test]
-    fn a_folder_that_becomes_unreadable_changes_the_fingerprint() {
+    fn a_directory_that_becomes_unreadable_changes_the_fingerprint() {
         use std::os::unix::fs::PermissionsExt;
 
         let root = TempDir::new().expect("create project root");
         let locked = root.path().join("data");
         write_source(&root, "src/App.php", "<?php final class App {}");
-        fs::create_dir(&locked).expect("create folder");
+        fs::create_dir(&locked).expect("create directory");
         let cache = cache(8);
         let index = || cache.index(root.path(), VendorScope::Exclude, None, false);
 
         let readable = index().expect("index project");
-        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).expect("lock folder");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).expect("lock directory");
         let unreadable = index();
-        fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).expect("unlock folder");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).expect("unlock directory");
 
         assert_ne!(
             readable.fingerprint(),

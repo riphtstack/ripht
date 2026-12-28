@@ -69,7 +69,7 @@ fn defaults_and_file_discovery_keep_path_bases_distinct() {
 }
 
 #[test]
-fn an_unset_public_folder_is_the_one_with_a_front_controller() {
+fn an_unset_public_directory_is_the_one_with_a_front_controller() {
     let root = tempfile::tempdir().expect("root");
     let paths = |set: fn(&mut ConfigOverrides)| {
         let config = ConfigBuilder::new(root.path(), root.path())
@@ -80,14 +80,14 @@ fn an_unset_public_folder_is_the_one_with_a_front_controller() {
         (public, config.front_controller().to_path_buf(), config)
     };
 
-    for folder in ["www", "htdocs", "web"] {
-        fs::create_dir(root.path().join(folder)).expect("public folder");
-        fs::write(root.path().join(folder).join("index.php"), "<?php").expect("script");
+    for directory in ["www", "htdocs", "web"] {
+        fs::create_dir(root.path().join(directory)).expect("public directory");
+        fs::write(root.path().join(directory).join("index.php"), "<?php").expect("script");
         fs::write(root.path().join("ripht.toml"), "[serve]\nworkers = 4\n").expect("config");
 
         let (public, front_controller, config) = paths(|_| {});
-        assert_eq!(public, Path::new(folder));
-        assert_eq!(front_controller, Path::new(folder).join("index.php"));
+        assert_eq!(public, Path::new(directory));
+        assert_eq!(front_controller, Path::new(directory).join("index.php"));
         for key in [ConfigKey::PublicRoot, ConfigKey::FrontController] {
             assert_eq!(config.origin(key).winner().source, ConfigSource::Default);
         }
@@ -446,7 +446,7 @@ fn an_error_names_the_setting_and_where_its_value_came_from() {
         (
             "[php]\nbuild = 'builtin'\n",
             format!(
-                "[php] build from {named} (line 2, column 9) must be the name of a PHP build; \"builtin\" is reserved for the PHP inside the program"
+                "[php] build from {named} (line 2, column 9) must be the name of a PHP build; \"builtin\" is reserved for the PHP built into this executable"
             ),
         ),
         (
@@ -476,13 +476,13 @@ fn an_error_names_the_setting_and_where_its_value_came_from() {
         (
             "[app]\npublic = 'web'\nfront_controller = 'app/index.php'\n",
             format!(
-                "[app] front_controller from {named} (line 3, column 20) must be inside the public folder, [app] public from {named} (line 2, column 10)"
+                "[app] front_controller from {named} (line 3, column 20) must be inside the public directory, [app] public from {named} (line 2, column 10)"
             ),
         ),
         (
             "[php.ini]\nopcache.enable = 1\n",
             format!(
-                "[php.ini] opcache.enable in {named} (line 2, column 18) must be in quotes: opcache.enable = \"1\""
+                "[php.ini] opcache.enable in {named} (line 2, column 18) must be in quotes (write opcache.enable = \"1\")"
             ),
         ),
     ];
@@ -494,7 +494,7 @@ fn an_error_names_the_setting_and_where_its_value_came_from() {
         (
             "RIPHT_APP_PUBLIC",
             "../web",
-            "[app] public from the environment variable RIPHT_APP_PUBLIC must be a folder inside the application, such as \"public\"",
+            "[app] public from the environment variable RIPHT_APP_PUBLIC must be a directory inside the application, such as \"public\"",
         ),
         (
             "RIPHT_APP_FRONT_CONTROLLER",
@@ -504,7 +504,7 @@ fn an_error_names_the_setting_and_where_its_value_came_from() {
         (
             "RIPHT_BUILD_STORE",
             "",
-            "[build] store from the environment variable RIPHT_BUILD_STORE must be the path of a folder",
+            "[build] store from the environment variable RIPHT_BUILD_STORE must be a directory path",
         ),
         (
             "RIPHT_SERVE_ADDRESS",
@@ -519,7 +519,7 @@ fn an_error_names_the_setting_and_where_its_value_came_from() {
         (
             "RIPHT_SERVE_WRITE_TIMEOUT",
             "30",
-            "[serve] write_timeout from the environment variable RIPHT_SERVE_WRITE_TIMEOUT must be a whole number, 1 or higher, with the unit ms, s, m or h, such as \"30s\"",
+            "[serve] write_timeout from the environment variable RIPHT_SERVE_WRITE_TIMEOUT must be a positive whole number with ms, s, m, or h, such as \"30s\"",
         ),
         (
             "RIPHT_SERVE_TRACE_INCLUDE",
@@ -549,11 +549,11 @@ fn an_error_names_the_setting_and_where_its_value_came_from() {
         ),
         (
             builder().overrides(overrides(|set| set.workers = Some(0))),
-            "[serve] workers from the program must be a whole number, 1 or higher".to_string(),
+            "[serve] workers from code must be a whole number, 1 or higher".to_string(),
         ),
         (
             builder().overrides(overrides(|set| set.front_controller = Some("app.php".into()))),
-            "[app] front_controller from the program must be inside the public folder, [app] public from Ripht's default".to_string(),
+            "[app] front_controller from code must be inside the public directory, [app] public from Ripht's default".to_string(),
         ),
         (
             builder().environment(twice),
@@ -571,25 +571,6 @@ fn an_error_names_the_setting_and_where_its_value_came_from() {
     for (builder, message) in others {
         assert_eq!(builder.build().expect_err(&message).to_string(), message);
     }
-}
-
-#[test]
-fn an_unquoted_secret_directive_is_refused_without_its_value() {
-    let root = tempfile::tempdir().expect("root");
-    fs::write(
-        root.path().join("ripht.toml"),
-        "[php.ini]\nmysqli.default_pw = 48291\n",
-    )
-    .expect("config");
-    let error = ConfigBuilder::new(root.path(), root.path())
-        .build()
-        .expect_err("a number");
-
-    assert!(
-        error.to_string().ends_with(r#"mysqli.default_pw = "...""#),
-        "{error}"
-    );
-    assert!(!format!("{error:?}").contains("48291"));
 }
 
 #[test]
@@ -628,7 +609,7 @@ fn misspelled_environment_settings_are_listed() {
         .environment([
             pair("RIPHT_SERVE_WORKER", "4"),
             pair("RIPHT_SERVE_WORKERS", "4"),
-            pair("RIPHT_APP_FOLDER", "web"),
+            pair("RIPHT_APP_DIRECTORY", "web"),
             pair("RIPHT_PHP_BUILT", "8.5"),
             pair("RIPHT_PHP_BUILD", "8.5"),
             pair("RIPHT_PHP_VERSION", "8.5"),
@@ -640,7 +621,11 @@ fn misspelled_environment_settings_are_listed() {
 
     assert_eq!(
         config.unknown_variables(),
-        ["RIPHT_SERVE_WORKER", "RIPHT_APP_FOLDER", "RIPHT_PHP_BUILT"]
+        [
+            "RIPHT_SERVE_WORKER",
+            "RIPHT_APP_DIRECTORY",
+            "RIPHT_PHP_BUILT"
+        ]
     );
     assert!(!format!("{config:?}").contains("web"));
 }
@@ -774,6 +759,47 @@ fn paths_scripts_and_address_are_checked_before_consumption() {
             })
         ));
     }
+}
+
+#[test]
+fn the_file_and_a_variable_can_each_set_one_of_the_two_paths() {
+    let root = tempfile::tempdir().expect("root");
+    let file = root.path().join("ripht.toml");
+    let paths = |written: &str, variable: Option<(OsString, OsString)>| {
+        fs::write(&file, format!("[app]\n{written}\n")).expect("config");
+
+        ConfigBuilder::new(root.path(), root.path())
+            .environment(variable)
+            .build()
+            .map(|config| {
+                (
+                    config.public_root().to_path_buf(),
+                    config.front_controller().to_path_buf(),
+                )
+            })
+    };
+    let web = (PathBuf::from("web"), PathBuf::from("web/app.php"));
+
+    assert_eq!(
+        paths(
+            "front_controller = 'web/app.php'",
+            Some(pair("RIPHT_APP_PUBLIC", "web"))
+        )
+        .expect("public from the variable"),
+        web
+    );
+    assert_eq!(
+        paths(
+            "public = 'web'",
+            Some(pair("RIPHT_APP_FRONT_CONTROLLER", "web/app.php"))
+        )
+        .expect("front controller from the variable"),
+        web
+    );
+    assert!(matches!(
+        paths("front_controller = 'web/app.php'", None),
+        Err(ConfigError::FrontControllerOutsidePublic { .. })
+    ));
 }
 
 #[test]

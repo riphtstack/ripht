@@ -101,7 +101,7 @@ pub struct SourceLocation {
 /// provenance information without leaking sensitive settings. Formatting a
 /// `ConfigSourceSite` with [`fmt::Display`] produces a short human-readable
 /// label such as `"default"`, `"ripht.toml line 4"`, `"RIPHT_SERVE_WORKERS"`,
-/// `"command line"`, or `"program"`.
+/// `"command line"`, or `"code"`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ConfigSourceSite {
     /// The layer that supplied the setting.
@@ -147,8 +147,10 @@ impl ConfigSourceSite {
                 format!("the environment variable {}", name.to_string_lossy())
             }
             (ConfigSource::Default, ..) => "Ripht's default".to_string(),
-            (ConfigSource::Cli | ConfigSource::Builder, ..) => format!("the {self}"),
-            (ConfigSource::File | ConfigSource::Environment, ..) => self.to_string(),
+            (ConfigSource::Cli, ..) => "the command line".to_string(),
+            (ConfigSource::File | ConfigSource::Environment | ConfigSource::Builder, ..) => {
+                self.to_string()
+            }
         }
     }
 }
@@ -180,7 +182,7 @@ impl fmt::Display for ConfigSourceSite {
                 None => f.write_str("process environment"),
             },
             ConfigSource::Cli => f.write_str("command line"),
-            ConfigSource::Builder => f.write_str("program"),
+            ConfigSource::Builder => f.write_str("code"),
         }
     }
 }
@@ -380,7 +382,7 @@ pub enum ConfigError {
     /// The selected front controller does not live inside the selected public
     /// directory.
     #[error(
-        "{} from {} must be inside the public folder, {} from {}",
+        "{} from {} must be inside the public directory, {} from {}",
         ConfigKey::FrontController,
         front_controller.described(),
         ConfigKey::PublicRoot,
@@ -397,7 +399,7 @@ pub enum ConfigError {
     ///
     /// `quoted` suggests the corrected TOML entry (for example,
     /// `opcache.enable = "1"`).
-    #[error("[php.ini] {directive} in {} must be in quotes: {quoted}", place(file, *location))]
+    #[error("[php.ini] {directive} in {} must be in quotes (write {quoted})", place(file, *location))]
     PhpIniNotString {
         /// Path to the configuration file.
         file: PathBuf,
@@ -405,8 +407,9 @@ pub enum ConfigError {
         location: Option<SourceLocation>,
         /// Full INI directive name (including dotted segments).
         directive: String,
-        /// Suggested entry with its value quoted as a TOML string. The value of
-        /// a directive whose name marks a secret is written as `"..."`.
+        /// Suggested entry with its value quoted as a TOML string. An array, and
+        /// the value of a directive whose name marks a secret, is written as
+        /// `"..."`.
         quoted: String,
     },
 }
@@ -462,13 +465,13 @@ impl ConfigKey {
     /// What the setting takes, for the message about a value it refuses.
     fn accepts(self) -> &'static str {
         match self {
-            Self::PublicRoot => r#"a folder inside the application, such as "public""#,
+            Self::PublicRoot => r#"a directory inside the application, such as "public""#,
             Self::FrontController => {
                 r#"a PHP file inside the application, such as "public/index.php""#
             }
-            Self::BuildStore => "the path of a folder",
+            Self::BuildStore => "a directory path",
             Self::PhpBuild => {
-                r#"the name of a PHP build; "builtin" is reserved for the PHP inside the program"#
+                r#"the name of a PHP build; "builtin" is reserved for the PHP built into this executable"#
             }
             Self::Address => {
                 r#"an IP address or "localhost" with a port, such as "127.0.0.1:8747""#
@@ -477,9 +480,7 @@ impl ConfigKey {
             Self::TraceInclude | Self::TraceExclude => {
                 r#"a list of names in quotes, such as ["strlen"]"#
             }
-            Self::WriteTimeout => {
-                r#"a whole number, 1 or higher, with the unit ms, s, m or h, such as "30s""#
-            }
+            Self::WriteTimeout => r#"a positive whole number with ms, s, m, or h, such as "30s""#,
         }
     }
 }
@@ -691,7 +692,7 @@ impl Config {
         &self.front_controller.value
     }
 
-    /// Returns the resolved path to the runtime build store.
+    /// Returns the resolved path to the build store.
     ///
     /// If `[build] store` is relative, it is resolved against the directory
     /// containing the `ripht.toml` file that set it, or against the invocation
@@ -959,7 +960,10 @@ impl ConfigBuilder {
             })?;
             let file = parse_file(&contents, path, php_selection_only)?;
             settings.apply_file(file, path)?;
-            settings.ensure_valid_paths()?;
+            // A path the file leaves out can still come from a variable, a flag or code.
+            if !settings.public.is_default() && !settings.front_controller.is_default() {
+                settings.ensure_valid_paths()?;
+            }
         }
 
         let unknown_variables = self
@@ -1481,13 +1485,13 @@ fn parse_php_ini_table(
             .map(|span| locate(contents, span.start));
         let directive = segments.join(".");
         let Some(value) = item.as_str() else {
-            let written = if Redactor::default().is_sensitive_key(&directive) {
-                "...".to_string()
-            } else {
-                item.as_value().map_or_else(
-                    || item.to_string(),
-                    |value| value.clone().decorated("", "").to_string(),
-                )
+            let written = match item.as_value() {
+                Some(value)
+                    if !value.is_array() && !Redactor::default().is_sensitive_key(&directive) =>
+                {
+                    value.clone().decorated("", "").to_string()
+                }
+                _ => "...".to_string(),
             };
             let key = segments
                 .iter()
