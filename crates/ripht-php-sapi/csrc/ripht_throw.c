@@ -20,8 +20,7 @@
  * the engine would drop a new exception (Zend/zend_exceptions.c), so these
  * functions throw nothing and say so.
  *
- * Each returns a `RIPHT_THROW_*` status, mirrored in
- * `src/sapi/native/exception.rs`. Messages arrive as pointer and length and are
+ * Each returns a `RIPHT_THROW_*` status, mirrored in `src/sapi/ffi.rs`. Messages arrive as pointer and length and are
  * formatted with `%.*s`, so Rust never allocates a C string; PHP's formatter
  * stops at an embedded nul. */
 
@@ -48,6 +47,11 @@
 /* The named class's constructor raised a fatal error; the bailout is latched
  * (`ripht_bailout.h`). Rust reads it as nothing raised. */
 #define RIPHT_THROW_BAILED 6
+
+/* The class `ripht_throw_message` throws. */
+#define RIPHT_THROW_KIND_TYPE_ERROR 0
+#define RIPHT_THROW_KIND_VALUE_ERROR 1
+#define RIPHT_THROW_KIND_ERROR 2
 
 /* Clamps a Rust length to the `int` precision `%.*s` takes. */
 static int ripht_throw_len(size_t len) {
@@ -186,13 +190,15 @@ int ripht_throw_missing_argument(uint32_t arg_num, zend_long code) {
     return ripht_throw_for_argument(zend_ce_argument_count_error, arg_num, code, "not passed", 10);
 }
 
-/* `TypeError`, `ValueError`, or `Error` (`kind` 0, 1, 2) with `message`. */
+/* The class `kind` (`RIPHT_THROW_KIND_*`) names, with `message`. */
 int ripht_throw_message(int kind, const char *message, size_t len, zend_long code) {
     if (ripht_throw_blocked()) {
         return RIPHT_THROW_NOT_RAISED;
     }
 
-    zend_class_entry *ce = kind == 0 ? zend_ce_type_error : kind == 1 ? zend_ce_value_error : zend_ce_error;
+    zend_class_entry *ce = kind == RIPHT_THROW_KIND_TYPE_ERROR ? zend_ce_type_error
+        : kind == RIPHT_THROW_KIND_VALUE_ERROR ? zend_ce_value_error
+                                               : zend_ce_error;
     zend_throw_exception_ex(ce, code, "%.*s", ripht_throw_len(len), message);
 
     return RIPHT_THROW_RAISED;
