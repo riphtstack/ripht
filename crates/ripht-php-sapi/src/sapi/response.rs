@@ -4,20 +4,7 @@
 
 use crate::execution::{AbortReason, ResponseHeader, ResponseSink, SinkResult};
 
-/// The one-way response state machine every request moves through.
-///
-/// ```text
-/// open ──finish/finish_early──► finished     (terminal)
-///   │──abort(reason)──────────► aborted      (terminal)
-///   └──mark_client_closed─────► client-gone  (terminal)
-/// ```
-///
-/// Terminal states are mutually exclusive and first-wins: once any is set,
-/// the other transitions return `false` and writes/flushes stop
-/// (`can_write`/`can_flush`/`can_finish` all require the open state). The
-/// fields here are the source of truth behind every `ExecutionReport` flag:
-/// `finalized_early` records *which* finish happened, `abort_reason`
-/// records *why* an abort happened.
+/// One-way delivery outcome for a single PHP request.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum DeliveryPhase {
     #[default]
@@ -29,6 +16,17 @@ enum DeliveryPhase {
     ClientClosed,
 }
 
+/// The one-way response state machine every request moves through.
+///
+/// ```text
+/// open ──finish/finish_early──► finished     (terminal)
+///   │──abort(reason)──────────► aborted      (terminal)
+///   └──mark_client_closed─────► client-gone  (terminal)
+/// ```
+///
+/// Terminal states are mutually exclusive and first-wins: once any is set,
+/// later transitions return `false` and writes/flushes stop (`can_write`,
+/// `can_flush`, and `can_finish` all require the open state).
 #[derive(Debug, Default)]
 pub(crate) struct ResponseLifecycle {
     headers_finalized: bool,

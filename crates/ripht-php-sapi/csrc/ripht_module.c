@@ -46,7 +46,7 @@ void ripht_install_fatal_response_status(void);
 void ripht_restore_fatal_response_status(void);
 void ripht_compile_transform_minit(void);
 
-/* Classes the host configured before startup (`native::configure_classes`
+/* Classes the host configured before startup (`native::Registrations::classes`
  * and owned classes). Internal classes may only be registered while modules
  * start, so MINIT is the window. The layout matches `RawClass` in
  * `src/sapi/native/class.rs`, and the table and every pointer in it have
@@ -227,7 +227,7 @@ zif_handler ripht_owned_trampoline_handler(void) {
     return ripht_owned_trampoline;
 }
 
-/* A raw native's Rust handler (`native::Handler`), stored in the slot. */
+/* A raw native's Rust handler (`native::Callback`), stored in the slot. */
 typedef void (*ripht_raw_handler)(zend_execute_data *execute_data, zval *return_value);
 
 /* The `zif_handler` of every raw native: the Rust handler from the slot, then

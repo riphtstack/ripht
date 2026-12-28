@@ -831,7 +831,7 @@ impl<E> BuildStoreError<E> {
 /// - A generation is considered frozen when every file carries
 ///   `FILE_ATTRIBUTE_READONLY`, and `.exe` files count as executable in the
 ///   tree digest (so Windows and Unix [`BuildId`] values are never compared).
-/// - [`Self::select`] and [`Self::install_and_activate`] return
+/// - [`Self::select`] and `Self::install_and_activate` return
 ///   [`BuildPublicationStoreError::UnsupportedPlatform`] on Windows; use
 ///   [`Self::select_named`] and [`Self::lease_current`] instead.
 /// - Leases open the generation directory without `FILE_SHARE_DELETE`, so

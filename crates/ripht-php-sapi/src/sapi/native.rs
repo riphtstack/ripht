@@ -121,12 +121,37 @@ impl Registrations {
     /// Validates all registrations and configures the PHP engine once before
     /// startup.
     ///
+    /// Ripht appends static functions after its own built-in functions (listed
+    /// by [`builtin_function_names`]). Any static table and every pointer inside
+    /// it must remain valid for the life of the process.
+    ///
+    /// # Name collisions and reserved slots
+    ///
+    /// PHP registers a function table all-or-nothing. Ripht checks for
+    /// duplicate names (ASCII case-insensitively) before startup and verifies
+    /// after startup that no configured name collided with a PHP or extension
+    /// function, failing startup with [`SapiError::NativeFunctionCollision`]
+    /// instead of silently dropping the table.
+    ///
+    /// Each non-empty table claims one of PHP's reserved function slots
+    /// (`zend_get_resource_handle`) so handlers run behind Ripht's C bailout
+    /// trampoline; if no slot is free, startup fails with
+    /// [`SapiError::NativeSlotUnavailable`].
+    ///
     /// # Errors
     ///
-    /// - [`SapiError::InvalidNativeClass`] — a static [`Class`] name or method
-    ///   table is invalid.
-    /// - [`SapiError::AlreadyInitialized`] — engine startup has already begun.
+    /// - [`SapiError::InvalidNativeClass`] — a static [`Class`] name is invalid
+    ///   (see [`class_name_problem`]) or repeated (ASCII case-insensitively), a
+    ///   method table lacks [`Function::end`] or contains a non-static method,
+    ///   or two methods on the same class share a name.
+    /// - [`SapiError::AlreadyInitialized`] — engine startup has already begun
+    ///   (including from inside a [`configure_startup`] hook).
     /// - [`SapiError::AlreadyConfigured`] — the engine was already configured.
+    ///
+    /// Collisions with functions or classes PHP or statically linked extensions
+    /// already declare are caught at engine startup and return
+    /// [`SapiError::NativeFunctionCollision`] or
+    /// [`SapiError::NativeClassCollision`].
     pub fn configure(
         self,
         config: crate::SapiConfig,
@@ -493,42 +518,13 @@ pub struct Function {
     entry: zend_function_entry,
 }
 
-/// Configures the PHP engine with a static table of native PHP functions.
-///
-/// Must be called once before the first [`Engine::start`](crate::Engine::start)
-/// or script execution (replaces calling [`Engine::configure`](crate::Engine::configure)
-/// directly). Ripht appends `functions` after its own built-in functions
-/// (listed by [`builtin_function_names`]). Both `functions` and every pointer
-/// inside it must remain valid for the life of the process.
-///
-/// # Name collisions and reserved slots
-///
-/// PHP registers a function table all-or-nothing. Ripht checks for duplicate
-/// names (ASCII case-insensitively) before startup and verifies after startup
-/// that no configured name collided with a PHP or extension function, failing
-/// startup with
-/// [`SapiError::NativeFunctionCollision`](crate::SapiError::NativeFunctionCollision)
-/// instead of silently dropping the table.
-///
-/// Each non-empty table claims one of PHP's reserved function slots
-/// (`zend_get_resource_handle`) so handlers run behind Ripht's C bailout
-/// trampoline; if no slot is free, startup fails with
-/// [`SapiError::NativeSlotUnavailable`](crate::SapiError::NativeSlotUnavailable).
-///
-/// # Errors
-///
-/// Returns [`SapiError::AlreadyInitialized`](crate::SapiError::AlreadyInitialized)
-/// after initialization was attempted, or
-/// [`SapiError::AlreadyConfigured`](crate::SapiError::AlreadyConfigured) if
-/// configuration was already applied. Name collisions and slot errors surface
-/// when the engine starts.
 /// Lists the built-in PHP function names Ripht registers by default (such as
 /// `fastcgi_finish_request`).
 ///
 /// Yields those names regardless of whether
 /// [`SapiConfig::fastcgi_finish_request_compatibility`](crate::SapiConfig::fastcgi_finish_request_compatibility)
 /// is enabled. Built-in functions provided by PHP itself or its extensions are
-/// checked during startup instead (see [`configure`]).
+/// checked during startup instead (see [`Registrations::configure`]).
 pub fn builtin_function_names() -> impl Iterator<Item = &'static CStr> + Clone {
     native_functions::entries()
         .iter()

@@ -294,7 +294,7 @@ pub enum BuildPublicationStoreError {
         reason: String,
     },
 
-    /// Runtime generation switching needs relative symbolic links.
+    /// PHP build switching needs relative symbolic links.
     #[error("PHP build publication requires Unix symbolic-link support")]
     UnsupportedPlatform,
 

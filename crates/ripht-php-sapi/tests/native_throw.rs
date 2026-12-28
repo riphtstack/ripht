@@ -29,7 +29,7 @@ unsafe extern "C" {
 }
 
 /// What each failed call reported back to Rust:
-/// `raised fell_back: Display`.
+/// `raised is_fallback: Display`.
 static REPORTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 fn report(outcome: Result<(), PhpException>) {

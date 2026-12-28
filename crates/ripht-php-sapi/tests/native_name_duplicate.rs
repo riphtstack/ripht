@@ -5,7 +5,7 @@
 //! the first `start()`, and PHP boots once per process.
 //!
 //! This is the resolve-time raise site, reached through the public path
-//! `native::configure` then `start`. `SapiConfig::resolve` runs inside
+//! `native::Registrations::configure` then `start`. `SapiConfig::resolve` runs inside
 //! the first `start`, ahead of `sapi_startup`, so the refusal never
 //! depends on PHP's function table. PHP would key both names to one entry and
 //! drop the whole table, Ripht's own `fastcgi_finish_request` included.

@@ -2037,7 +2037,7 @@ mod tests {
     /// `extension_fingerprint`. Version-first decoding rejects it by version
     /// before checking the handshake fields.
     #[test]
-    fn a_v6_ready_payload_decodes_and_is_refused_by_version() {
+    fn a_v6_ready_payload_is_refused_by_version() {
         let v6 = serde_json::json!({
             "protocol": 6,
             "identity": {"slot_id": 1, "generation": 3, "pid": 42},

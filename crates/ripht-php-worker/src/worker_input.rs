@@ -380,7 +380,7 @@ fn apply_frame<T>(
                 .map_err(|_| WorkerInputError::ExecutionReceiverClosed)
         }
         WorkerInputFrame::ConfigureTrace {
-            revision: generation,
+            revision,
             include,
             exclude,
             capture_types,
@@ -388,11 +388,11 @@ fn apply_frame<T>(
         } => {
             let mut registry = lock_registry(registry)?;
 
-            // Older or repeated generations are ignored, so a resend cannot
+            // Older or repeated revisions are ignored, so a resend cannot
             // roll the selection backwards. Compared against the watermark, not
             // against what is still pending: an applied selection is no longer
-            // pending, and forgetting it would make every generation look new.
-            if registry.trace_revision.is_none_or(|seen| generation > seen) {
+            // pending, and forgetting it would make every revision look new.
+            if registry.trace_revision.is_none_or(|seen| revision > seen) {
                 let mut patterns = TracePatterns::new().capture_types(capture_types);
                 for pattern in include {
                     patterns = patterns.include(pattern);
@@ -400,11 +400,8 @@ fn apply_frame<T>(
                 for pattern in exclude {
                     patterns = patterns.exclude(pattern);
                 }
-                registry.trace_revision = Some(generation);
-                registry.pending_trace = Some(TraceUpdate {
-                    revision: generation,
-                    patterns,
-                });
+                registry.trace_revision = Some(revision);
+                registry.pending_trace = Some(TraceUpdate { revision, patterns });
             }
             Ok(())
         }

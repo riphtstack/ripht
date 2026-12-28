@@ -50,6 +50,9 @@
   `HostTargetError`, `import_craft`, `ImportedCraft`, `CraftImportError`,
   `render_craft`, `CraftRenderError`, `WindowsProvenanceError`,
   `record_windows_provenance`.
+- Error type renames in `static_php_cli`: `ProviderPlanError` ->
+  `CraftRenderError`, `ProviderExecutableError` -> `HostTargetError`, and
+  `ProviderOutputError` -> `OutputError`.
 - User-facing `"StaticPHP"` / `"Static PHP CLI"` / `"SPC"` strings ->
   `"static-php-cli"`; `"runtime generation"` / `"generation selector"` /
   `"runtime store"` -> `"PHP build"` / `"build selector"` / `"build store"`.
@@ -65,13 +68,13 @@
   `StaticPhpCliBootstrapCancellation`, `StaticPhpCliBootstrapError`,
   `StaticPhpCliBootstrapExecution`, `StaticPhpCliBootstrapInputs`,
   `StaticPhpCliBootstrapOutput`, `StaticPhpCliBootstrapTools` and
-  `StaticPhpCliCommandFailure`. `StaticPhpCliSourceBuild`, with the
+  `StaticPhpCliCommandFailure`. `static_php_cli::SourceBuild`, with the
   `custom-build` feature, builds PHP from a static-php-cli checkout.
 - Running a static-php-cli executable: `StaticPhpCliProvider`,
   `StaticPhpCliBuildPlan`, `ProviderCommandPlan`, `ProviderCommandCancellation`,
   `ProviderCommandExecution`, `ProviderCommandExecutionError`,
   `ProviderCommandOutcome`, `ProviderCommandOutput`, `CapturedBuildTool` and
-  `resolve_macos_developer_tool`. Use `StaticPhpCliSourceBuild`.
+  `resolve_macos_developer_tool`. Use `static_php_cli::SourceBuild`.
 - Assembling a build from static-php-cli's output: `BuildAssembly`,
   `BuildStore::build` and `RuntimeBuildError`. Use
   `BuildTree::from_prefix_artifact`, then `BuildStore::install`.
@@ -84,7 +87,7 @@
 - Custom limits for running a prefix's PHP: `StaticPhpCliProbeExecution`,
   `StaticPhpCliPrefix::open_with_execution` and
   `materialize_static_php_cli_prefix_with_execution`. Use
-  `StaticPhpCliPrefix::open` and `materialize_static_php_cli_prefix`, which
+  `static_php_cli::Prefix::open` and `static_php_cli::materialize_prefix`, which
   allow 15 seconds and 1 MiB of output.
 - `ResolvedArtifact::representation`, `ResolvedArtifact::replay_sha256` and
   `ResolvedArtifactRepresentation`. A build lock's JSON holds both fields.

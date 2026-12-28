@@ -27,8 +27,8 @@
   `"config_scripts_conflict"`; use app-relative `front_controller`.
 
 - `ApplicationPlan::new`. Use `App::into_plan`.
-- `ProjectRoot::try_from_path`. `App::discover` and `App::at` return the root in
-  `App::descriptor`.
+- `ProjectRoot::try_from_path`. `Project::discover` and `Project::at` return
+  the project root.
 - `ComposerProject::declares_requirement`. Search
   `ComposerProject::requirements`.
 - `DotenvFile::source`, `DotenvFile::is_required`,

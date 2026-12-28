@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking:** `RIPHT_RUNTIME_STORE` -> `RIPHT_BUILD_STORE` and `[runtime]
+  store` -> `[build] store`.
+- **Breaking:** Error codes renamed from `runtime_*` to `build_*`
+  (`build_not_found`, `build_identity_mismatch`, `build_invalid`,
+  `build_not_ready`, `build_tree_invalid`, `build_failed`,
+  `build_file_unavailable`, `build_manifest_invalid`, `build_licenses_invalid`,
+  `build_link_plan_invalid`, `build_from_older_ripht`, `build_from_newer_ripht`,
+  `build_artifact_invalid`, `build_lease_failed`, `build_changed`,
+  `build_target_mismatch`, `build_host_unsupported`, `build_php_unsupported`,
+  `build_worker_failed`).
+
 ### Fixed
 
 - `ripht use` waits up to 30 seconds for a new PHP build's first start, since

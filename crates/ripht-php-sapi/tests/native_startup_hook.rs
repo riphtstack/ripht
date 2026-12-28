@@ -120,7 +120,7 @@ fn record_startup_view() {
         .classes(&CLASSES)
         .configure(ripht_php_sapi::SapiConfig::new());
     seen.push(format!(
-        "configure_classes={}",
+        "registrations_configure={}",
         matches!(classes, Err(SapiError::AlreadyInitialized))
     ));
     let startup = native::configure_startup(install_counting_compile);
@@ -166,7 +166,7 @@ fn the_startup_hook_installs_an_engine_hook_from_rust() {
             "Ripht\\Hooked=true",
             "\\ArrayObject=true",
             "No\\Such=false",
-            "configure_classes=true",
+            "registrations_configure=true",
             "configure_startup=true",
         ],
         "the hook sees its own classes and finds the startup seams closed"

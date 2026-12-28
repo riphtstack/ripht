@@ -2408,7 +2408,7 @@ fn execute_with_hooks_reports_fatal_script_failure() {
 // `exit(0)` and `die('message')` unwind the script, so `php_execute_script`
 // returns false for them while the exit status stays 0. PHP CLI, CGI and FPM
 // all discard that return value; success here must follow the exit status.
-fn execute_with_sink_reports_exit_zero_as_php_success() {
+fn execute_with_sink_reports_exit_zero_as_succeeded() {
     Engine::start().expect("engine failed to start");
     let script_path = php_script_path("shutdown_behavior.php");
     let events = Arc::new(Mutex::new(Vec::<SinkEvent>::new()));
@@ -3614,8 +3614,8 @@ static ENGINE_CASES: &[support::Case] = &[
         execute_with_hooks_reports_fatal_script_failure,
     ),
     (
-        "execute_with_sink_reports_exit_zero_as_php_success",
-        execute_with_sink_reports_exit_zero_as_php_success,
+        "execute_with_sink_reports_exit_zero_as_succeeded",
+        execute_with_sink_reports_exit_zero_as_succeeded,
     ),
     (
         "execute_with_hooks_reports_die_message_as_script_success",

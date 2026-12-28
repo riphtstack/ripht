@@ -68,6 +68,9 @@
   -> `native`, `WatchChangeKind` -> `ChangeKind`, `WatchChange` -> `Change`,
   `WatchBatch` -> `Batch` (`events` -> `changes`, `rescan` -> `needs_rescan`),
   and `WatchBatcher` -> `Batcher`.
+- **Breaking:** Re-exported `ripht-build` and `ripht-runtime-manifest` build
+  store, profile, and error names; `PhpBuildError` codes renamed from
+  `runtime_*` to `build_*`.
 - Split `runtime.rs` into `runtime/{mod,command,child,serve,error,tests}.rs` and
   `http.rs` into `http/{mod,config,router,connection,static_files,tests}.rs`.
 
@@ -75,15 +78,15 @@
 
 - `PhpShutdownState`, and the `shutdown` field of `PhpResponseEvent::Head`,
   `ResponseEnd` and `RequestDone`, which leaves `ResponseEnd` with no fields.
-  `ServerControl::snapshot` reports a shutdown's phase.
+  `HostControl::snapshot` reports a shutdown's phase.
 - `ExtensionPreset`. List the extensions in `ExtensionInputs::baseline`.
 - `RuntimeError::{InvalidRuntimeProfile, MissingChild, NoIdleWorker,
   NoQueuedRequest, StartupCleanup}`, which nothing returned.
   `RuntimeError::Cleanup` reports a worker that could not be stopped after a
   failure.
-- `WorkerPool`, `Job`, `Lease`, `CompletionAction`, `ExitAction` and
-  `HostControl`. `HostRuntime` runs the pool, `HostRuntime::dispatch` sends it a
-  request, and `ServerControl::shutdown` stops it.
+- `WorkerPool`, `Job`, `Lease`, `CompletionAction`, and `ExitAction`.
+  `HostRuntime` runs the pool, `HostRuntime::dispatch` sends it a request, and
+  `HostControl::shutdown` stops it.
 - `HostRuntime::subscribe_facts`, `snapshot_after`, `request_shutdown` and
   `wait_stopped`. Call them on `HostRuntime::control`.
 - `PhaseDeadline`, `DeadlineError`, `TimeoutPhase::Queue` and

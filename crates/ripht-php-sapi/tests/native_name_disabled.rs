@@ -3,7 +3,7 @@
 //! Its own test binary: registering host natives requires `SapiConfig` before
 //! the first `start()`, and PHP boots once per process.
 //!
-//! This proves the skip documented on `native::configure`: the startup check
+//! This proves the skip documented on `native::Registrations::configure`: the startup check
 //! looks each configured name up after registration, finds nothing for a
 //! function PHP disabled, and treats that as the host's choice. Ripht's own
 //! `fastcgi_finish_request` shares the table and must survive the same

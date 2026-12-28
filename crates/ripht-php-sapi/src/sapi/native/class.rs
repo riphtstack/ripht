@@ -438,25 +438,8 @@ fn minit_classes() -> &'static [RawClass] {
     classes.0.as_slice()
 }
 
-/// Registers static-method [`Class`] tables to be declared during PHP module
-/// startup.
-///
-/// Call at most once before the first [`Engine::start`](crate::Engine::start)
-/// or script execution. The classes remain declared for every request in the process.
-///
-/// # Errors
-///
-/// - [`SapiError::InvalidNativeClass`] if any class name is invalid (see
-///   [`class_name_problem`]) or repeated (ASCII case-insensitively), if a
-///   method table lacks [`Function::end`] or contains a non-static method, or
-///   if two methods on the same class share a name.
-/// - [`SapiError::AlreadyInitialized`] once engine startup has begun
-///   (including from inside a [`configure_startup`](super::configure_startup)
-///   hook).
-/// - [`SapiError::AlreadyConfigured`] on a second call.
-///
-/// Collisions with classes PHP or statically linked extensions already declare
-/// are caught at engine startup and return [`SapiError::NativeClassCollision`].
+/// Validates static-method [`Class`] tables before registration via
+/// [`Registrations::configure`](super::Registrations::configure).
 pub(super) fn ensure_valid(classes: &[Class]) -> Result<(), SapiError> {
     validate(classes)
 }

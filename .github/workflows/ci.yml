@@ -124,7 +124,7 @@ jobs:
           for example in php_functions php_classes engine_ini serve_functions compile_transform stream_disconnect request_ends worker_churn; do
             cargo run --locked -p ripht --features full --example "$example"
           done
-          for example in basic_execution cli_script config_and_ini early_finish function_tracing hooks http_interop native_function post_json sink_and_control streaming_output tracing_demo; do
+          for example in basic_execution cli_script config_and_ini early_finish function_tracing hooks http_interop native_function post_json sink_and_control streaming_output sapi_tracing_logs; do
             cargo run --locked -p ripht-php-sapi --features tracing --example "$example"
           done
 
@@ -261,11 +261,11 @@ jobs:
 
       - name: Lint the host and worker
         shell: pwsh
-        run: cargo clippy --locked -p ripht-host -p ripht-php-worker -p ripht-php-protocol --all-targets -- -D warnings; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; cargo clippy --locked -p ripht-host --all-targets --features runtime-bundle -- -D warnings
+        run: cargo clippy --locked -p ripht-host -p ripht-php-worker -p ripht-php-protocol --all-targets -- -D warnings; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; cargo clippy --locked -p ripht-host --all-targets --features php-build -- -D warnings
 
       - name: Test the host and worker
         shell: pwsh
-        run: .github/scripts/windows-test.ps1 '-p ripht-host --tests' '-p ripht-host --features runtime-bundle --test *' '-p ripht-php-worker -p ripht-php-protocol'
+        run: .github/scripts/windows-test.ps1 '-p ripht-host --tests' '-p ripht-host --features php-build --test *' '-p ripht-php-worker -p ripht-php-protocol'
 
       - name: Lint the server
         shell: pwsh
@@ -334,7 +334,7 @@ jobs:
           for example in php_functions php_classes engine_ini serve_functions compile_transform stream_disconnect request_ends worker_churn; do
             cargo run --locked -p ripht --features full --example "$example"
           done
-          for example in basic_execution cli_script config_and_ini early_finish function_tracing hooks http_interop native_function post_json sink_and_control streaming_output tracing_demo; do
+          for example in basic_execution cli_script config_and_ini early_finish function_tracing hooks http_interop native_function post_json sink_and_control streaming_output sapi_tracing_logs; do
             cargo run --locked -p ripht-php-sapi --features tracing --example "$example"
           done
 

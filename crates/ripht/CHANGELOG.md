@@ -60,7 +60,13 @@
     `ripht::advanced::managed_service`; `service_endpoint` v3 renames
     (`ENDPOINT_RUN_ID_ENV`, public `ErrorCode`, `Client::request_stop(Stop)`);
     `child_output::{CancelSignal, OutputWait}`.
-  - `PhpBuildError` codes renamed from `runtime_*` to `build_*`.
+  - `PhpBuildError` codes renamed from `runtime_*` to `build_*`:
+    `build_file_unavailable`, `build_manifest_invalid`,
+    `build_identity_mismatch`, `build_licenses_invalid`,
+    `build_link_plan_invalid`, `build_from_older_ripht`,
+    `build_from_newer_ripht`, `build_artifact_invalid`, `build_lease_failed`,
+    `build_changed`, `build_target_mismatch`, `build_host_unsupported`,
+    `build_php_unsupported`, `build_worker_failed`.
 - Runtime manifest and build store renames:
   - `RIPHT_RUNTIME_STORE` / `[runtime] store` -> `RIPHT_BUILD_STORE` /
     `[build] store`.
@@ -101,15 +107,18 @@
     `BuildPublicationStoreError`, `BuildVerificationMode`,
     `BuildSelectDisposition`, `BuildSelectOutcome`, `BuildTreeError`,
     `ensure_build_publication_inputs`), and error codes `runtime_*` ->
-    `build_*`.
-  - Surviving `static-php-cli` APIs re-exported under `ripht::build::static_php_cli`
-    (with the repeated `StaticPhpCli` prefix dropped).
+    `build_*` (`build_not_found`, `build_identity_mismatch`, `build_invalid`,
+    `build_not_ready`, `build_tree_invalid`, `build_failed`).
+  - Surviving `static-php-cli` APIs re-exported under
+    `ripht::advanced::build::static_php_cli` (with the repeated `StaticPhpCli`
+    prefix dropped), including `ProviderPlanError` -> `CraftRenderError`,
+    `ProviderExecutableError` -> `HostTargetError`, and `ProviderOutputError`
+    -> `OutputError`.
 - Engine and worker renames:
   - `ripht-php-sapi` feature `serde` -> `serde-json`.
   - `ExecutionControl::{is_cancelled, deadline_exceeded}` -> `{is_canceled,
     expire_if_past}`; `ExecutionReport::php_success` -> `succeeded`;
-    `ExecutionResult::router_declined` -> `is_router_declined`;
-    `ScriptRouter::then_script` -> `runs_script_on_decline`.
+    `ExecutionResult::router_declined` -> `is_router_declined`.
   - `TracePatterns::validate` -> `ensure_valid`; `TypeSet::overflowed` ->
     `is_overflowed`; `Engine::trace_capability` -> `can_trace_functions`;
     `validate_ini_directive` -> `ensure_valid_ini_directive`;
@@ -119,9 +128,14 @@
     `class_declared` -> `is_class_declared`;
     `PhpException::{raised, fell_back}` -> `{is_raised, is_fallback}`.
   - Replaced `native::{configure, configure_owned, configure_classes,
-    configure_owned_classes}` with `native::Registrations`.
+    configure_owned_classes}` with `native::Registrations`. A static
+    `native::Class` table can no longer be combined with `ripht::App` because
+    `Registrations::configure` configures the engine and `App` does that
+    itself; register classes with `App`'s `PhpClass` instead.
   - Removed `Default` for `WebRequest` and `WebRequestError::MissingMethod`.
-  - `HostCallOutcome` -> `HostOutcome`; `HostRequestWriter` -> `HostWriter`;
+  - `ConnectionMetadata::tls` -> `is_tls`; `WorkerError::AfterRequest` ->
+    `AfterRequestPanic`; `WorkerProtocolError::TraceSelectionGeneration` ->
+    `TraceSelectionRevision`; PHP receives shutdown phase `"canceling"`;
     `trace_observer_requested` -> `is_trace_observer_requested`.
 
 ### Removed
@@ -158,7 +172,7 @@
 - Custom limits for running a prefix's PHP, from `ripht::advanced::build`:
   `StaticPhpCliProbeExecution`, `StaticPhpCliPrefix::open_with_execution` and
   `materialize_static_php_cli_prefix_with_execution`. Use
-  `StaticPhpCliPrefix::open` and `materialize_static_php_cli_prefix`.
+  `static_php_cli::Prefix::open` and `static_php_cli::materialize_prefix`.
 - Extension presets, from `ripht::runtime`: `ExtensionPreset` and
   `ExtensionInputs::from_preset`. List the extensions in
   `ExtensionInputs::baseline`.
