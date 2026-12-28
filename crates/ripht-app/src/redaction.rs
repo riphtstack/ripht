@@ -105,8 +105,8 @@ impl Redactor {
     /// - PHP `serialize` output
     /// - a name and a value listed side by side, as in
     ///   `["Authorization", "Bearer ..."]` or `--password ...`
-    /// - a name that goes on after the sensitive word with a dot or a space, as
-    ///   in `credentials.code=...`
+    /// - a name that goes on after the sensitive word with a dot, a space or
+    ///   other punctuation, as in `credentials.code=...`
     pub fn redact(&self, value: &str) -> String {
         let mut output = String::with_capacity(value.len());
 

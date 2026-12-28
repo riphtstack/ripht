@@ -650,6 +650,10 @@ fn redaction_hides_secrets_and_keeps_the_rest_of_the_line() {
             r#"{"env":"DB_PASSWORD=abc\nMAIL_PASSWORD=\"two hunter2\" APP=x"}"#,
             r#"{"env":"DB_PASSWORD=<redacted> APP=x"}"#,
         ),
+        (
+            r#"{"env":"A_TOKEN=abc\nB=1\nC_SECRET='two hunter2' D=x"}"#,
+            r#"{"env":"A_TOKEN=<redacted> D=x"}"#,
+        ),
     ];
     let wrong = lines
         .iter()
