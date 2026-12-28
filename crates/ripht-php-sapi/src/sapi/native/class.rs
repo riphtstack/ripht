@@ -441,9 +441,8 @@ fn minit_classes() -> &'static [RawClass] {
 /// Registers static-method [`Class`] tables to be declared during PHP module
 /// startup.
 ///
-/// Call at most once before the first [`Engine::start`](crate::Engine::start),
-/// [`Engine::executor`](crate::Engine::executor), or script execution. The
-/// classes remain declared for every request in the process.
+/// Call at most once before the first [`Engine::start`](crate::Engine::start)
+/// or script execution. The classes remain declared for every request in the process.
 ///
 /// # Errors
 ///

@@ -94,10 +94,9 @@ pub fn validate_ini_directive(
 /// Startup configuration for the embedded PHP engine.
 ///
 /// Pass to [`Engine::configure`](crate::Engine::configure) before the first
-/// [`Engine::start`](crate::Engine::start),
-/// [`Engine::executor`](crate::Engine::executor), or `execute*` call. All
-/// fields here are read once during PHP module startup. If you skip
-/// `Engine::configure`, Ripht uses [`SapiConfig::default`].
+/// [`Engine::start`](crate::Engine::start) or `execute*` call. All fields here
+/// are read once during PHP module startup. If you skip `Engine::configure`,
+/// Ripht uses [`SapiConfig::default`].
 ///
 /// # Default INI entries (override `php.ini`)
 ///
@@ -397,9 +396,8 @@ impl SapiConfig {
 
     /// Registers the per-function tracer at module startup when `true`.
     ///
-    /// Must be configured before the first [`Engine::start`](crate::Engine::start),
-    /// [`Engine::executor`](crate::Engine::executor), or execution call. See
-    /// [`SapiConfig::function_tracing`].
+    /// Must be configured before the first [`Engine::start`](crate::Engine::start)
+    /// or execution call. See [`SapiConfig::function_tracing`].
     #[must_use]
     pub fn function_tracing(mut self, enabled: bool) -> Self {
         self.function_tracing = enabled;

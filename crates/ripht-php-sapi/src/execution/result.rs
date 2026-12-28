@@ -102,10 +102,10 @@ impl ExecutionResult {
         self.exit_status
     }
 
-    /// Returns `true` if any captured diagnostic reached [`SyslogLevel::Error`]
+    /// Returns `true` if any captured diagnostic reached [`SyslogLevel::Error`](crate::SyslogLevel::Error)
     /// severity or worse.
     ///
-    /// Note that `error_log()` messages arrive at [`SyslogLevel::Notice`] and
+    /// Note that `error_log()` messages arrive at [`SyslogLevel::Notice`](crate::SyslogLevel::Notice) and
     /// do not make this return `true`.
     pub fn has_errors(&self) -> bool {
         self.messages
@@ -113,7 +113,7 @@ impl ExecutionResult {
             .any(|m| m.is_error())
     }
 
-    /// Iterates over captured diagnostics at [`SyslogLevel::Error`] severity
+    /// Iterates over captured diagnostics at [`SyslogLevel::Error`](crate::SyslogLevel::Error) severity
     /// or worse.
     pub fn errors(&self) -> impl Iterator<Item = &ExecutionMessage> {
         self.messages
