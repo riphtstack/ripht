@@ -1,9 +1,9 @@
 //! Importing third-party license notices exported by `static-php-cli dump-license`.
 //!
 //! [`ingest_static_php_cli_licenses`] checks `SUMMARY.json` and every
-//! `<artifact>_LICENSE.txt` file against the [`RuntimeBuildLock`], copies the
-//! verified notices into a clean `notices/` directory, and returns the
-//! validated `RuntimeLicenseManifest`.
+//! artifact's notice files against the [`RuntimeBuildLock`], writes one
+//! verified notice for each artifact into a clean `notices/` directory, and
+//! returns the validated `RuntimeLicenseManifest`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
@@ -54,8 +54,8 @@ const MAX_NOTICE_SET_BYTES: u64 = 256 * 1024 * 1024;
 ///
 /// `provider_license_root` is the directory written by `dump-license`.
 /// `notices_root` must not exist yet. Every artifact in `build_lock` must have
-/// a matching license entry and non-empty notice file; extra files, symlinks,
-/// and hard links are rejected.
+/// a matching license entry and non-empty notice files, which are joined when
+/// there are several; extra files, symlinks, and hard links are rejected.
 pub fn ingest_static_php_cli_licenses(
     build_lock: &RuntimeBuildLock,
     runtime_profile: &RuntimeProfile,
@@ -81,10 +81,15 @@ pub fn ingest_static_php_cli_licenses(
         })?;
     let licenses = validate_summary(build_lock, summary.artifacts)?;
 
-    validate_provider_directory(&provider, provider_license_root, licenses.keys())?;
-    let notices = open_notices(&provider, provider_license_root, licenses)?;
+    let notices = provider_notices(&provider, provider_license_root, licenses)?;
     let mut destination = create_destination(notices_root)?;
-    let entries = copy_notices(&destination.directory, notices_root, notices)?;
+    let entries = copy_notices(
+        &provider,
+        provider_license_root,
+        &destination.directory,
+        notices_root,
+        notices,
+    )?;
     let manifest =
         RuntimeLicenseManifest::new(runtime_profile, build_lock.provider().clone(), entries)
             .map_err(StaticPhpCliLicenseError::Manifest)?;
@@ -162,15 +167,70 @@ fn validate_summary(
     Ok(licenses)
 }
 
-fn validate_provider_directory<'a>(
+/// The notice files static-php-cli wrote for one artifact, in index order.
+struct ProviderNotices {
+    artifact: String,
+    license: String,
+    files: Vec<String>,
+}
+
+/// Names the notice files of every artifact in `licenses`.
+///
+/// static-php-cli writes `<artifact>_LICENSE.txt`, or `<artifact>_LICENSE_0.txt`,
+/// `_1` and so on for an artifact with several. A missing or unexpected file is
+/// refused.
+fn provider_notices(
     directory: &Dir,
     root: &Path,
-    artifacts: impl Iterator<Item = &'a String>,
-) -> Result<(), StaticPhpCliLicenseError> {
-    let expected = artifacts
-        .map(|artifact| format!("{artifact}_LICENSE.txt"))
-        .collect::<BTreeSet<_>>();
-    let mut observed = BTreeSet::new();
+    licenses: BTreeMap<String, String>,
+) -> Result<Vec<ProviderNotices>, StaticPhpCliLicenseError> {
+    let mut names = provider_file_names(directory, root)?;
+    let mut notices = Vec::with_capacity(licenses.len());
+
+    for (artifact, license) in licenses {
+        let single = notice_name(&artifact);
+        let files = if names.remove(&single) {
+            vec![single]
+        } else {
+            let indexed = |index| format!("{artifact}_LICENSE_{index}.txt");
+            let files = (0..)
+                .map(indexed)
+                .take_while(|name| names.remove(name))
+                .collect::<Vec<_>>();
+            let missing = match files.len() {
+                0 => Some(single),
+                1 => Some(indexed(1)),
+                _ => None,
+            };
+            if let Some(name) = missing {
+                return Err(StaticPhpCliLicenseError::MissingNotice {
+                    path: root.join(name),
+                });
+            }
+
+            files
+        };
+        notices.push(ProviderNotices {
+            artifact,
+            license,
+            files,
+        });
+    }
+
+    match names.pop_first() {
+        Some(name) => Err(StaticPhpCliLicenseError::UnexpectedProviderFile {
+            path: root.join(name),
+        }),
+        None => Ok(notices),
+    }
+}
+
+/// The names of the export's files, without `SUMMARY.json`.
+fn provider_file_names(
+    directory: &Dir,
+    root: &Path,
+) -> Result<BTreeSet<String>, StaticPhpCliLicenseError> {
+    let mut names = BTreeSet::new();
     let entries = directory
         .entries()
         .map_err(|source| io_error("read", root, source))?;
@@ -189,71 +249,16 @@ fn validate_provider_directory<'a>(
         if file_type.is_symlink() || !file_type.is_file() {
             return Err(StaticPhpCliLicenseError::UnsafeProviderPath { path });
         }
-        if name == SUMMARY_FILE {
-            continue;
+        if name != SUMMARY_FILE {
+            names.insert(name);
         }
-        if is_indexed_notice(&name) {
-            return Err(StaticPhpCliLicenseError::MultipleNoticesUnsupported { path });
-        }
-        if !expected.contains(&name) {
-            return Err(StaticPhpCliLicenseError::UnexpectedProviderFile { path });
-        }
-        observed.insert(name);
     }
 
-    if let Some(name) = expected.difference(&observed).next() {
-        return Err(StaticPhpCliLicenseError::MissingNotice {
-            path: root.join(name),
-        });
-    }
-
-    Ok(())
+    Ok(names)
 }
 
-fn is_indexed_notice(name: &str) -> bool {
-    let Some((_, suffix)) = name.rsplit_once("_LICENSE_") else {
-        return false;
-    };
-
-    suffix
-        .strip_suffix(".txt")
-        .is_some_and(|index| !index.is_empty() && index.bytes().all(|byte| byte.is_ascii_digit()))
-}
-
-fn open_notices(
-    directory: &Dir,
-    root: &Path,
-    licenses: BTreeMap<String, String>,
-) -> Result<Vec<OpenedNotice>, StaticPhpCliLicenseError> {
-    licenses
-        .into_iter()
-        .map(|(artifact, license)| {
-            let filename = format!("{artifact}_LICENSE.txt");
-            let path = root.join(&filename);
-            let (file, snapshot) = open_verified_file(directory, filename.as_ref(), &path)?;
-            let metadata = file
-                .metadata()
-                .map_err(|source| io_error("inspect", &path, source))?;
-            if metadata.len() == 0 {
-                return Err(StaticPhpCliLicenseError::EmptyNotice { path });
-            }
-            if metadata.len() > MAX_NOTICE_BYTES {
-                return Err(StaticPhpCliLicenseError::NoticeTooLarge { path });
-            }
-
-            Ok(OpenedNotice {
-                directory: directory
-                    .try_clone()
-                    .map_err(|source| io_error("clone directory", root, source))?,
-                file,
-                path,
-                snapshot,
-                license,
-                artifact,
-                filename,
-            })
-        })
-        .collect()
+fn notice_name(artifact: &str) -> String {
+    format!("{artifact}_LICENSE.txt")
 }
 
 fn create_destination(root: &Path) -> Result<DestinationGuard, StaticPhpCliLicenseError> {
@@ -293,67 +298,56 @@ fn create_destination(root: &Path) -> Result<DestinationGuard, StaticPhpCliLicen
     }
 }
 
+/// Writes one notice file for each artifact, joining the ones it has several of.
 fn copy_notices(
+    provider: &Dir,
+    provider_path: &Path,
     destination: &Dir,
     destination_path: &Path,
-    notices: Vec<OpenedNotice>,
+    notices: Vec<ProviderNotices>,
 ) -> Result<Vec<RuntimeLicenseEntry>, StaticPhpCliLicenseError> {
     let mut entries = Vec::with_capacity(notices.len());
     let mut total_bytes = 0_u64;
-    for mut notice in notices {
-        let path = destination_path.join(&notice.filename);
+
+    for notice in notices {
+        let mut text = Vec::new();
+        for file in notice.files {
+            let path = provider_path.join(&file);
+            let part = read_verified_file(provider, file.as_ref(), &path, MAX_NOTICE_BYTES)?;
+            if part.is_empty() {
+                return Err(StaticPhpCliLicenseError::EmptyNotice { path });
+            }
+            if !text.is_empty() {
+                text.push(b'\n');
+            }
+            text.extend(part);
+        }
+        total_bytes = add_notice_bytes(total_bytes, text.len() as u64, MAX_NOTICE_SET_BYTES)?;
+
+        let filename = notice_name(&notice.artifact);
+        let path = destination_path.join(&filename);
         let mut options = CapOpenOptions::new();
         options
             .create_new(true)
             .write(true)
             .follow(FollowSymlinks::No);
         let mut output = destination
-            .open_with(&notice.filename, &options)
+            .open_with(&filename, &options)
             .map(cap_std::fs::File::into_std)
             .map_err(|source| io_error("create", &path, source))?;
-        let mut digest = Sha256::new();
-        let mut bytes = 0_u64;
-        let mut buffer = [0_u8; 16 * 1024];
-
-        loop {
-            let read = notice
-                .file
-                .read(&mut buffer)
-                .map_err(|source| io_error("read", notice.path(), source))?;
-            if read == 0 {
-                break;
-            }
-            output
-                .write_all(&buffer[..read])
-                .map_err(|source| io_error("write", &path, source))?;
-            digest.update(&buffer[..read]);
-            bytes = bytes
-                .checked_add(read as u64)
-                .ok_or_else(|| StaticPhpCliLicenseError::NoticeTooLarge { path: path.clone() })?;
-            if bytes > MAX_NOTICE_BYTES {
-                return Err(StaticPhpCliLicenseError::NoticeTooLarge { path });
-            }
-        }
-
-        if bytes == 0 {
-            return Err(StaticPhpCliLicenseError::EmptyNotice {
-                path: notice.path().to_path_buf(),
-            });
-        }
-
+        output
+            .write_all(&text)
+            .map_err(|source| io_error("write", &path, source))?;
         output
             .sync_all()
             .map_err(|source| io_error("sync", &path, source))?;
-        notice.verify_unchanged()?;
-
-        total_bytes = add_notice_bytes(total_bytes, bytes, MAX_NOTICE_SET_BYTES)?;
 
         entries.push(
             RuntimeLicenseEntry::new(
                 notice.artifact,
                 notice.license,
-                notice.filename,
-                format!("{:x}", digest.finalize()),
+                filename,
+                format!("{:x}", Sha256::digest(&text)),
             )
             .map_err(|source| {
                 StaticPhpCliLicenseError::Manifest(LicenseManifestCreateError::Manifest(source))
@@ -466,7 +460,7 @@ fn read_verified_file(
 ) -> Result<Vec<u8>, StaticPhpCliLicenseError> {
     let (mut file, before) = open_verified_file(directory, name, path)?;
     if before.length > max_bytes {
-        return Err(StaticPhpCliLicenseError::SummaryTooLarge {
+        return Err(StaticPhpCliLicenseError::FileTooLarge {
             path: path.to_path_buf(),
             limit: max_bytes,
         });
@@ -478,7 +472,7 @@ fn read_verified_file(
         .read_to_end(&mut bytes)
         .map_err(|source| io_error("read", path, source))?;
     if bytes.len() as u64 > max_bytes {
-        return Err(StaticPhpCliLicenseError::SummaryTooLarge {
+        return Err(StaticPhpCliLicenseError::FileTooLarge {
             path: path.to_path_buf(),
             limit: max_bytes,
         });
@@ -647,39 +641,6 @@ fn io_error(operation: &'static str, path: &Path, source: io::Error) -> StaticPh
     }
 }
 
-struct OpenedNotice {
-    directory: Dir,
-    file: File,
-    path: PathBuf,
-    snapshot: FileSnapshot,
-    license: String,
-    artifact: String,
-    filename: String,
-}
-
-impl OpenedNotice {
-    fn path(&self) -> &Path {
-        &self.path
-    }
-
-    fn verify_unchanged(&self) -> Result<(), StaticPhpCliLicenseError> {
-        let name =
-            self.path
-                .file_name()
-                .ok_or_else(|| StaticPhpCliLicenseError::UnsafeProviderPath {
-                    path: self.path.clone(),
-                })?;
-
-        verify_opened_file(
-            &self.directory,
-            name,
-            &self.path,
-            &self.file,
-            &self.snapshot,
-        )
-    }
-}
-
 struct DestinationGuard {
     directory: Dir,
     parent: Dir,
@@ -814,10 +775,10 @@ pub enum StaticPhpCliLicenseError {
         #[source]
         source: serde_json::Error,
     },
-    /// The provider summary exceeds the supported input bound.
-    #[error("static-php-cli license summary exceeds {limit} bytes: {path}")]
-    SummaryTooLarge {
-        /// Oversized summary path.
+    /// The provider summary or a notice exceeds the supported input bound.
+    #[error("static-php-cli license file exceeds {limit} bytes: {path}")]
+    FileTooLarge {
+        /// Oversized file path.
         path: PathBuf,
         /// Maximum accepted byte length.
         limit: u64,
@@ -852,12 +813,6 @@ pub enum StaticPhpCliLicenseError {
         /// Unexpected file path.
         path: PathBuf,
     },
-    /// `static-php-cli` emitted multiple notice files for one artifact.
-    #[error("multiple notice files are unsupported: {path}")]
-    MultipleNoticesUnsupported {
-        /// Indexed notice path.
-        path: PathBuf,
-    },
     /// A provider path is a symlink, special file, or changed while opening.
     #[error("unsafe static-php-cli license path {path}")]
     UnsafeProviderPath {
@@ -874,12 +829,6 @@ pub enum StaticPhpCliLicenseError {
     #[error("static-php-cli notice is empty: {path}")]
     EmptyNotice {
         /// Empty notice path.
-        path: PathBuf,
-    },
-    /// A notice exceeds the supported input bound.
-    #[error("static-php-cli notice is too large: {path}")]
-    NoticeTooLarge {
-        /// Oversized notice path.
         path: PathBuf,
     },
     /// All notices together exceed the supported input bound.
@@ -1045,7 +994,7 @@ mod tests {
     }
 
     #[test]
-    fn summary_reader_rejects_more_bytes_than_the_limit() {
+    fn a_file_with_more_bytes_than_the_limit_is_rejected() {
         let root = tempdir().unwrap();
         let path = root.path().join(SUMMARY_FILE);
         fs::write(&path, b"12345").unwrap();
@@ -1053,7 +1002,7 @@ mod tests {
 
         assert!(matches!(
             read_verified_file(&directory, SUMMARY_FILE.as_ref(), &path, 4),
-            Err(StaticPhpCliLicenseError::SummaryTooLarge { limit: 4, .. })
+            Err(StaticPhpCliLicenseError::FileTooLarge { limit: 4, .. })
         ));
     }
 

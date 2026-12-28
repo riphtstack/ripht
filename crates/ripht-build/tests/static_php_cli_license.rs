@@ -165,6 +165,36 @@ fn import_binds_sorted_artifacts_and_copies_only_verified_notices() {
 }
 
 #[test]
+fn several_notices_of_one_artifact_are_joined_in_index_order() {
+    let fixture = Fixture::new();
+    fixture.write_valid_export();
+    fs::remove_file(fixture.provider().join("zlib_LICENSE.txt")).unwrap();
+    let texts = (0..11).map(|index| format!("license {index}\n"));
+    for (index, text) in texts.clone().enumerate() {
+        fs::write(
+            fixture.provider().join(format!("zlib_LICENSE_{index}.txt")),
+            text,
+        )
+        .unwrap();
+    }
+
+    let manifest = static_php_cli::ingest_licenses(
+        &fixture.build_lock,
+        &fixture.profile,
+        &fixture.provider(),
+        &fixture.destination(),
+    )
+    .unwrap();
+
+    let notice = manifest.artifacts()[1].notice().as_str();
+    assert_eq!(notice, "zlib_LICENSE.txt");
+    assert_eq!(
+        fs::read_to_string(fixture.destination().join(notice)).unwrap(),
+        texts.collect::<Vec<_>>().join("\n")
+    );
+}
+
+#[test]
 fn import_rejects_missing_unexpected_and_duplicate_summary_artifacts() {
     let missing = Fixture::new();
     write_summary(
@@ -221,7 +251,7 @@ fn import_rejects_missing_unexpected_and_duplicate_summary_artifacts() {
 }
 
 #[test]
-fn import_rejects_empty_stale_and_multiple_notice_files() {
+fn import_rejects_missing_empty_and_stale_notice_files() {
     let missing = Fixture::new();
     missing.write_valid_export();
     fs::remove_file(missing.provider().join("zlib_LICENSE.txt")).unwrap();
@@ -264,23 +294,39 @@ fn import_rejects_empty_stale_and_multiple_notice_files() {
         static_php_cli::LicenseError::UnexpectedProviderFile { .. }
     ));
 
-    let multiple = Fixture::new();
-    multiple.write_valid_export();
-    fs::remove_file(multiple.provider().join("zlib_LICENSE.txt")).unwrap();
-    fs::write(
-        multiple.provider().join("zlib_LICENSE_0.txt"),
-        b"first license",
+    // static-php-cli numbers the files only when an artifact has several.
+    let incomplete = Fixture::new();
+    incomplete.write_valid_export();
+    fs::rename(
+        incomplete.provider().join("zlib_LICENSE.txt"),
+        incomplete.provider().join("zlib_LICENSE_0.txt"),
     )
     .unwrap();
     assert!(matches!(
         static_php_cli::ingest_licenses(
-            &multiple.build_lock,
-            &multiple.profile,
-            &multiple.provider(),
-            &multiple.destination(),
+            &incomplete.build_lock,
+            &incomplete.profile,
+            &incomplete.provider(),
+            &incomplete.destination(),
         )
         .unwrap_err(),
-        static_php_cli::LicenseError::MultipleNoticesUnsupported { .. }
+        static_php_cli::LicenseError::MissingNotice { path }
+            if path.ends_with("zlib_LICENSE_1.txt")
+    ));
+
+    let repeated = Fixture::new();
+    repeated.write_valid_export();
+    fs::write(repeated.provider().join("zlib_LICENSE_0.txt"), b"stale").unwrap();
+    assert!(matches!(
+        static_php_cli::ingest_licenses(
+            &repeated.build_lock,
+            &repeated.profile,
+            &repeated.provider(),
+            &repeated.destination(),
+        )
+        .unwrap_err(),
+        static_php_cli::LicenseError::UnexpectedProviderFile { path }
+            if path.ends_with("zlib_LICENSE_0.txt")
     ));
 }
 

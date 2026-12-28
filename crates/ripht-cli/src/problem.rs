@@ -338,6 +338,10 @@ impl Problem {
         if let Some(error) = error.downcast_ref::<BuildStoreError<PhpBuildError>>() {
             problem = Self::store(error);
         }
+        #[cfg(unix)]
+        if let Some(BuildTreeError::Licenses(source)) = error.downcast_ref::<BuildTreeError>() {
+            problem = problem.external(Source::Ripht, source);
+        }
         if let Some(bundle) = error.downcast_ref::<PhpBuildError>() {
             match bundle {
                 PhpBuildError::Io { path, source } => {
@@ -766,6 +770,19 @@ mod tests {
              unsupported publication intent schema\n  \
              next: rm -r /store/transactions/.txn-1-1\n"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_library_without_a_license_is_named() {
+        let error =
+            BuildTreeError::Licenses(ripht_build::static_php_cli::LicenseError::MissingArtifact {
+                artifact: "libuv".to_owned(),
+            });
+        let problem = Problem::from_library(&error).unwrap();
+
+        assert_eq!(problem.code(), "license_invalid");
+        assert!(problem.log_message().contains("\"libuv\""), "{problem:?}");
     }
 
     #[test]
