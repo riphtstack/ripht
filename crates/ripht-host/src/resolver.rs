@@ -1097,12 +1097,16 @@ impl ServeResolver {
     /// mounted Kubernetes volume.
     fn is_hidden(&self, canonical: &Path, requested: &Path) -> bool {
         self.hidden_files == HiddenFiles::Deny
-            && self.below_root(canonical).components().any(|segment| {
-                let name = segment.as_os_str().as_encoded_bytes();
+            && self
+                .below_root(canonical)
+                .components()
+                .enumerate()
+                .any(|(depth, segment)| {
+                    let name = segment.as_os_str().as_encoded_bytes();
 
-                name.starts_with(b".")
-                    && !(name.starts_with(b"..") && self.has_symlink_component(requested))
-            })
+                    is_hidden_name(depth, name)
+                        && !(name.starts_with(b"..") && self.has_symlink_component(requested))
+                })
     }
 
     fn precompressed_variant(
@@ -1457,7 +1461,14 @@ fn static_method_allowed(method: &str) -> bool {
 fn has_hidden_segment(segments: &[String]) -> bool {
     segments
         .iter()
-        .any(|segment| segment.starts_with('.') && segment != "." && segment != "..")
+        .enumerate()
+        .any(|(depth, segment)| is_hidden_name(depth, segment.as_bytes()))
+}
+
+/// RFC 8615 reserves `/.well-known/` for public files such as certificate
+/// challenges.
+fn is_hidden_name(depth: usize, name: &[u8]) -> bool {
+    name.starts_with(b".") && !(depth == 0 && name == b".well-known")
 }
 
 /// The path a request names below the public root, or `None` when a segment
@@ -1696,6 +1707,13 @@ mod tests {
         std::os::windows::fs::symlink_file(target.replace('/', r"\"), link).expect("file link");
     }
 
+    fn link_folder(target: &str, link: &Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).expect("folder link");
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_dir(target.replace('/', r"\"), link).expect("folder link");
+    }
+
     const MODES: [ServeMode; 3] = [
         ServeMode::FrontController,
         ServeMode::ScriptFile,
@@ -1841,29 +1859,12 @@ mod tests {
         fs::write(storage.join("run.php"), "<?php").expect("script");
         fs::write(temp.path().join("outside-secret.txt"), "secret").expect("outside");
 
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::symlink;
-            symlink("../storage/app/public", public.join("storage")).expect("storage link");
-            symlink("../outside-secret.txt", public.join("secret.txt")).expect("file link");
-            symlink(
-                "../../storage/app/public/run.php",
-                public.join("docs/index.php"),
-            )
-            .expect("index link");
-        }
-        #[cfg(windows)]
-        {
-            // Windows fails to follow a relative link target written with `/`.
-            use std::os::windows::fs::{symlink_dir, symlink_file};
-            symlink_dir(r"..\storage\app\public", public.join("storage")).expect("storage link");
-            symlink_file(r"..\outside-secret.txt", public.join("secret.txt")).expect("file link");
-            symlink_file(
-                r"..\..\storage\app\public\run.php",
-                public.join("docs/index.php"),
-            )
-            .expect("index link");
-        }
+        link_folder("../storage/app/public", &public.join("storage"));
+        link_file("../outside-secret.txt", &public.join("secret.txt"));
+        link_file(
+            "../../storage/app/public/run.php",
+            &public.join("docs/index.php"),
+        );
 
         let config = ResolverConfig {
             mode: ServeMode::DevelopmentServer,
@@ -1943,10 +1944,7 @@ mod tests {
     fn deny_refuses_a_link_inside_the_root_in_development_mode() {
         let (temp, _public, resolver) = linked_development(SymlinkPolicy::Deny);
         fs::write(temp.path().join("public/docs/index.html"), "<h1>docs</h1>").expect("index");
-        #[cfg(unix)]
-        std::os::unix::fs::symlink("docs", temp.path().join("public/inside")).expect("link");
-        #[cfg(windows)]
-        std::os::windows::fs::symlink_dir("docs", temp.path().join("public/inside")).expect("link");
+        link_folder("docs", &temp.path().join("public/inside"));
 
         // The linked `index.php` is passed over for the plain `index.html`.
         let ServePlan::StaticFile(plan) = resolver.resolve(&ServeRequest::get("/docs/")) else {
@@ -2440,6 +2438,74 @@ mod tests {
     }
 
     #[test]
+    fn only_a_first_segment_may_be_well_known() {
+        for mode in [ServeMode::FrontController, ServeMode::ScriptFile] {
+            let fixture = Fixture::in_mode(mode);
+            let public = fixture.public();
+            fs::create_dir_all(public.join(".well-known/.private")).expect("folder");
+            fs::create_dir_all(public.join("docs/.well-known")).expect("folder");
+            for file in [
+                ".well-known/security.txt",
+                ".well-known/.env",
+                ".well-known/.private/key",
+                "docs/.well-known/page.txt",
+            ] {
+                fs::write(public.join(file), "content").expect("file");
+            }
+            link_file("../.env", &public.join(".well-known/env.txt"));
+            link_file(".well-known/security.txt", &public.join("security.txt"));
+
+            for uri in [
+                "/.well-known/security.txt",
+                "/%2Ewell-known/security.txt",
+                "/security.txt",
+            ] {
+                assert!(
+                    matches!(fixture.get(uri), ServePlan::StaticFile(_)),
+                    "{mode:?} {uri}"
+                );
+            }
+            for uri in [
+                "/.well-known/.env",
+                "/.well-known/.private/key",
+                "/.well-known/.absent",
+                "/.well-known/env.txt",
+                "/docs/.well-known/page.txt",
+                "/.well-known%5C.env",
+                "/.Well-Known/security.txt",
+                "/.well-known.txt",
+                "/.well-knowns/security.txt",
+            ] {
+                assert_eq!(
+                    fixture.get(uri),
+                    ServePlan::Forbidden(HIDDEN_PATH.to_string()),
+                    "{mode:?} {uri}"
+                );
+            }
+            assert!(matches!(
+                fixture.get("/.well-known/../.env"),
+                ServePlan::BadRequest(_)
+            ));
+        }
+
+        let fixture = Fixture::front_controller();
+        for uri in ["/.well-known/acme-challenge/token", "/.well-known"] {
+            assert!(
+                matches!(fixture.get(uri), ServePlan::PhpFrontController(_)),
+                "{uri}"
+            );
+        }
+
+        fs::create_dir(fixture.public().join(".git")).expect("folder");
+        fs::write(fixture.public().join(".git/config"), "[core]").expect("file");
+        link_folder(".git", &fixture.public().join(".well-known"));
+        assert_eq!(
+            fixture.get("/.well-known/config"),
+            ServePlan::Forbidden(HIDDEN_PATH.to_string())
+        );
+    }
+
+    #[test]
     fn php_files_run_in_any_letter_case() {
         for mode in MODES {
             let fixture = Fixture::in_mode(mode);
@@ -2551,10 +2617,7 @@ mod tests {
             fs::write(public.join("foo/.draft.html"), "draft").expect("hidden page");
             link_file(".env", &public.join("note.txt"));
             link_file(".draft.html", &public.join("foo/index.html"));
-            #[cfg(unix)]
-            std::os::unix::fs::symlink(".git", public.join("history")).expect("folder link");
-            #[cfg(windows)]
-            std::os::windows::fs::symlink_dir(".git", public.join("history")).expect("folder link");
+            link_folder(".git", &public.join("history"));
 
             for (uri, hidden) in [
                 ("/note.txt", "/.env"),

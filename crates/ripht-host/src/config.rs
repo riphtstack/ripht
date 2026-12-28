@@ -147,7 +147,8 @@ pub enum ServeMode {
 pub enum HiddenFiles {
     /// Reject with `403 Forbidden` any request that names a hidden path segment,
     /// or that leads to a file or folder with a hidden segment in its path
-    /// inside `public_root`. A link to the [`ResolverConfig::front_controller`] script runs
+    /// inside `public_root`. `/.well-known/` is not hidden, though hidden names
+    /// below it are. A link to the [`ResolverConfig::front_controller`] script runs
     /// it, wherever the script is, and a link may lead to a file or folder whose
     /// name starts with `..`, as in a mounted Kubernetes volume.
     Deny,
