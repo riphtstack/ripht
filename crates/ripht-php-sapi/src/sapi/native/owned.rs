@@ -359,9 +359,14 @@ fn bind_owned_natives() {
         .raw_functions
         .iter()
         .map(|(name, handler)| (None, *name, *handler));
-    let raw_methods = super::raw_methods()
+    let raw_methods = resolved
+        .native_classes
         .iter()
-        .map(|method| (Some(method.class), method.name, method.handler));
+        .flat_map(|class| {
+            class
+                .handlers()
+                .map(|(name, handler)| (Some(class.name), name, handler))
+        });
 
     for (class, name, handler) in raw_functions.chain(raw_methods) {
         let (class_name, class_len) = class

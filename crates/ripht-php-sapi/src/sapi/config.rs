@@ -15,7 +15,9 @@ use super::compile_transform::{CompileTransform, CompileTransforms};
 use super::ffi::{self, zend_function_entry};
 use super::native::Callback;
 use super::native::Function as NativeFunction;
-use super::native::{OwnedClass, OwnedFunction, php_name_problem};
+use super::native::{
+    Class, OwnedClass, OwnedFunction, RawClass, php_name_problem,
+};
 use super::native_functions;
 
 const DEFAULT_SAPI_NAME: &str = "embed";
@@ -251,6 +253,7 @@ pub struct SapiConfig {
     compile_transforms: CompileTransforms,
     native_functions: Vec<zend_function_entry>,
     owned_functions: Vec<OwnedFunction>,
+    native_classes: &'static [Class],
     owned_classes: Vec<OwnedClass>,
 }
 
@@ -285,6 +288,7 @@ impl Default for SapiConfig {
             compile_transforms: CompileTransforms::default(),
             native_functions: Vec::new(),
             owned_functions: Vec::new(),
+            native_classes: &[],
             owned_classes: Vec::new(),
         }
     }
@@ -532,6 +536,14 @@ impl SapiConfig {
         self
     }
 
+    pub(crate) fn with_native_classes(
+        mut self,
+        classes: &'static [Class],
+    ) -> Self {
+        self.native_classes = classes;
+        self
+    }
+
     pub(crate) fn with_owned_classes(
         mut self,
         classes: Vec<OwnedClass>,
@@ -717,6 +729,17 @@ impl SapiConfig {
             self.owned_classes
                 .into_boxed_slice(),
         );
+        let classes = Box::leak(
+            self.native_classes
+                .iter()
+                .map(Class::raw)
+                .chain(
+                    owned_classes
+                        .iter()
+                        .map(OwnedClass::raw),
+                )
+                .collect::<Box<[_]>>(),
+        );
 
         Ok(ResolvedConfig {
             sapi_name,
@@ -744,7 +767,9 @@ impl SapiConfig {
             native_functions,
             raw_functions,
             owned_functions,
+            native_classes: self.native_classes,
             owned_classes,
+            classes,
         })
     }
 }
@@ -753,11 +778,10 @@ impl ResolvedConfig {
     /// Raw and owned natives find their handlers through one reserved slot.
     pub(crate) fn wants_native_slot(&self) -> bool {
         !self.raw_functions.is_empty()
-            || !super::native::raw_methods().is_empty()
             || !self
                 .owned_functions
                 .is_empty()
-            || !self.owned_classes.is_empty()
+            || !self.classes.is_empty()
     }
 }
 
@@ -836,7 +860,10 @@ pub(crate) struct ResolvedConfig {
     /// Each raw native's name and the Rust handler its trampoline calls.
     pub raw_functions: &'static [(&'static CStr, Callback)],
     pub owned_functions: &'static [OwnedFunction],
+    pub native_classes: &'static [Class],
     pub owned_classes: &'static [OwnedClass],
+    /// Every native and owned class, as MINIT registers them.
+    pub classes: &'static [RawClass],
 }
 
 #[cfg(test)]
@@ -1372,6 +1399,33 @@ mod tests {
 
             TABLE
         }};
+    }
+
+    #[test]
+    fn resolve_carries_the_native_classes() {
+        const METHODS: &[NativeFunction] = &[
+            // SAFETY: the name is a literal, the handler uses PHP's calling
+            // convention, and resolving calls neither.
+            unsafe {
+                NativeFunction::static_method_unchecked(
+                    c"noop".as_ptr(),
+                    fake_handler,
+                    std::ptr::null(),
+                    0,
+                )
+            },
+            NativeFunction::end(),
+        ];
+        let resolved = SapiConfig::new()
+            .with_native_classes(&[Class {
+                name: c"Ripht\\Configured",
+                methods: METHODS,
+            }])
+            .resolve()
+            .expect("a valid class table");
+
+        assert_eq!(resolved.classes.len(), 1);
+        assert!(resolved.wants_native_slot());
     }
 
     fn collision_name(result: Result<ResolvedConfig, SapiError>) -> String {

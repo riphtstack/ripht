@@ -61,7 +61,7 @@ mod name;
 mod owned;
 mod startup;
 
-pub(crate) use class::raw_methods;
+pub(crate) use class::RawClass;
 pub(super) use class::refused_class;
 pub use class::{Class, OwnedClass, class_name_problem};
 pub use exception::{PhpException, PhpResult};
@@ -156,26 +156,15 @@ impl Registrations {
         self,
         config: crate::SapiConfig,
     ) -> Result<(), crate::SapiError> {
-        if !self.classes.is_empty() {
-            class::ensure_valid(self.classes)?;
-        }
-
-        if crate::sapi::engine_init_attempted() {
-            return Err(crate::SapiError::AlreadyInitialized);
-        }
+        class::ensure_valid(self.classes)?;
 
         crate::Engine::configure(
             config
                 .with_native_functions(self.functions)
                 .with_owned_functions(self.owned_functions)
+                .with_native_classes(self.classes)
                 .with_owned_classes(self.owned_classes),
-        )?;
-
-        if !self.classes.is_empty() {
-            class::install_validated_classes(self.classes);
-        }
-
-        Ok(())
+        )
     }
 }
 
