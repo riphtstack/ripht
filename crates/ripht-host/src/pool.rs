@@ -625,16 +625,9 @@ impl<T> WorkerPool<T> {
             ShutdownPhase::Draining => has_queued_jobs && slot.restarts == 0,
             ShutdownPhase::Canceling | ShutdownPhase::Forced | ShutdownPhase::Stopped => false,
         };
-        let should_restart = may_restart
-            && match (exit, restart) {
-                (WorkerExit::Retired, _) => false,
-                (WorkerExit::Recycled, _) | (_, RestartPolicy::Always) => true,
-                (WorkerExit::Crash, RestartPolicy::OnCrash) => true,
-                (WorkerExit::Clean | WorkerExit::Crash, RestartPolicy::Never)
-                | (WorkerExit::Clean, RestartPolicy::OnCrash) => false,
-            };
+        let is_replaced = exit == WorkerExit::Recycled || restart != RestartPolicy::Never;
 
-        if should_restart {
+        if may_restart && is_replaced {
             slot.restart()
         } else {
             slot.status.state = WorkerState::Dead;
@@ -1597,16 +1590,27 @@ mod tests {
     }
 
     #[test]
-    fn crash_policy_restarts_only_unexpected_exits() {
-        let mut pool = WorkerPool::from_fixed(config(10)).expect("fixed pool");
-        let identity = ready(&mut pool);
+    fn a_worker_that_exits_on_its_own_is_replaced_unless_the_policy_is_never() {
+        for (policy, action) in [
+            (RestartPolicy::Never, ExitAction::Stop),
+            (RestartPolicy::OnCrash, restart(2)),
+            (RestartPolicy::Always, restart(2)),
+        ] {
+            for exit in [WorkerExit::Clean, WorkerExit::Crash] {
+                let config = config_builder(10)
+                    .restart(policy)
+                    .build()
+                    .expect("pool config");
+                let mut pool = WorkerPool::from_fixed(config).expect("fixed pool");
+                let identity = ready(&mut pool);
 
-        assert_eq!(
-            pool.worker_exited(identity, WorkerExit::Crash),
-            Ok(ExitAction::Restart {
-                generation: NonZeroU64::new(2).expect("generation")
-            })
-        );
+                assert_eq!(
+                    pool.worker_exited(identity, exit),
+                    Ok(action),
+                    "{exit:?} under {policy:?}"
+                );
+            }
+        }
     }
 
     #[test]

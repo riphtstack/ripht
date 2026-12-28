@@ -741,27 +741,26 @@ async fn hermetic_environment_survives_recycle_generation() {
 }
 
 #[tokio::test]
-async fn idle_crash_is_observed_and_restarted() {
-    let temp = TempDir::new().expect("tempdir");
-    let marker = temp.path().join("pids");
-    let runtime = HostRuntime::<TestInit, TestRequest>::start(
-        config(1, 1, 10, Duration::from_secs(1), Duration::from_secs(1)),
-        vec![command("exit-once", &marker)],
-        init("idle crash"),
-        resolver(&temp),
-    )
-    .await
-    .expect("runtime");
+async fn an_idle_worker_that_exits_is_replaced_whatever_its_exit_code() {
+    for mode in ["exit-once", "finish-once"] {
+        let temp = TempDir::new().expect("tempdir");
+        let marker = temp.path().join("pids");
+        let runtime = HostRuntime::<TestInit, TestRequest>::start(
+            config(1, 1, 10, Duration::from_secs(1), Duration::from_secs(1)),
+            vec![command(mode, &marker)],
+            init("idle exit"),
+            resolver(&temp),
+        )
+        .await
+        .expect("runtime");
 
-    wait_for_generation_or_dead(&runtime, 2).await;
-    assert_eq!(
-        runtime.snapshot().expect("host snapshot").workers()[0]
-            .generation
-            .get(),
-        2
-    );
-    stop(&runtime).await;
-    assert_all_reaped(&marker);
+        wait_for_workers(&runtime, mode, |workers| {
+            workers[0].generation.get() == 2 && workers[0].state == WorkerState::Idle
+        })
+        .await;
+        stop(&runtime).await;
+        assert_all_reaped(&marker);
+    }
 }
 
 #[tokio::test]

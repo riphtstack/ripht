@@ -339,6 +339,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(42);
     }
 
+    if mode == "finish-once" && spawn_count == 1 {
+        return Ok(());
+    }
+
     let mut trace_revision = None;
     let mut trace_patterns = None;
     let mut trace_refusal = None;

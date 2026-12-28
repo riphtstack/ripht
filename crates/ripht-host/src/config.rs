@@ -577,14 +577,14 @@ impl Default for ProcessModel {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-/// Whether the pool spawns a replacement when a worker process exits.
+/// Whether the pool replaces a worker that exits on its own, whatever its exit
+/// status. A worker the host recycles is replaced under every policy.
 pub enum RestartPolicy {
-    /// Never spawn a replacement after a worker exits.
+    /// Leave the slot without a worker.
     Never,
-    /// Spawn a replacement only after an unexpected crash (such as a fatal
-    /// signal, segfault, or non-zero exit). Intentional recycles still restart.
+    /// Replace the worker.
     OnCrash,
-    /// Spawn a replacement after both clean exits and crashes.
+    /// Replace the worker, exactly as [`Self::OnCrash`] does.
     Always,
 }
 
