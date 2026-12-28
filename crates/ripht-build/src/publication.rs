@@ -113,7 +113,7 @@ impl PathSequence {
     }
 }
 
-/// Whether publishing a new PHP generation may replace an already-active `current`
+/// Whether publishing a new PHP build may replace an already-active `current`
 /// pointer.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BuildActivationMode {

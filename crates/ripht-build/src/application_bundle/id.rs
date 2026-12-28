@@ -8,8 +8,8 @@ use thiserror::Error;
 /// Lowercase 64-character SHA-256 hash of an uncompressed application bundle archive.
 ///
 /// Kept as a separate type from [`BuildId`](crate::BuildId) (which identifies
-/// a PHP runtime generation) so application bundles and PHP runtimes cannot be
-/// confused at compile time.
+/// a PHP build) so application bundles and PHP builds cannot be confused at
+/// compile time.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct ApplicationBundleId(String);
 

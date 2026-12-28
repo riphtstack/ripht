@@ -1,4 +1,4 @@
-//! Installing and activating PHP generations through [`BuildStore`](super::store::BuildStore).
+//! Installing and activating PHP builds through [`BuildStore`](super::store::BuildStore).
 //!
 //! Wraps [`BuildPublisher`](super::BuildPublisher) with the store's validator:
 //! first the caller's structural check, then the canonical `tree_sha256` hash
