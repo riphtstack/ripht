@@ -126,7 +126,7 @@ fn development_server(
                 .map_err(|_| RequestProjectionError::NonUtf8ScriptFilename)?;
             Ok(PhpRequestRouter {
                 script,
-                runs_script_on_decline: runs_script_on_decline,
+                runs_script_on_decline,
                 target_found: router.target_found,
             })
         })
