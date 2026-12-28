@@ -2,8 +2,17 @@
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking:** Worker protocol 12: the host refuses a worker or template from
+  protocol 11.
+- **Breaking:** `PhpResponseEvent::ResponseEnd` has no fields.
+
 ### Removed
 
+- `PhpShutdownState`, and the `shutdown` field of `PhpResponseEvent::Head`,
+  `ResponseEnd` and `RequestDone`. `ServerControl::snapshot` reports a shutdown's
+  phase.
 - `ExtensionPreset`. List the extensions in `ExtensionInputs::baseline`.
 - `RuntimeError::NoQueuedRequest` and `RuntimeError::StartupCleanup`, which
   nothing returned. `RuntimeError::Cleanup` reports a worker that could not be

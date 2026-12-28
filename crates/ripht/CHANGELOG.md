@@ -73,6 +73,10 @@
   `ExtensionDescriptor::targeting_registry_api` and
   `ExtensionError::IncompatibleRegistryApi`. Error codes:
   `extension.unsupported_capability` and `extension.incompatible_registry_api`.
+- `ripht::host::PhpShutdownState` and
+  `ripht::advanced::serve::worker::ShutdownRelay`, with
+  `PhpWorker::shutdown_relay_source` and the `shutdown` fields of
+  `PhpResponseEvent`. `ServerControl::snapshot` reports a shutdown's phase.
 - From `ripht::advanced::extension`: `ForkBoot::autoload_path` and
   `CapabilityEvent`.
 - From `ripht::advanced::serve`: `WorkerPool`, `Job`, `Lease`,

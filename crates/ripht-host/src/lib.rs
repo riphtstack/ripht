@@ -222,8 +222,8 @@ pub use forwarded::{ForwardedHeader, ProxyNetwork, ProxyNetworkError, TrustedPro
 #[cfg(feature = "http")]
 pub use host::{
     HostRuntime, PhpAbortReason, PhpExecutionMessage, PhpExecutionReport, PhpMessageLevel,
-    PhpResponseEvent, PhpShutdownState, PhpTrace, PhpTraceNode, RuntimeAdapter, ServerControl,
-    SharedHostRuntime, ShutdownOutcome, TraceSelection,
+    PhpResponseEvent, PhpTrace, PhpTraceNode, RuntimeAdapter, ServerControl, SharedHostRuntime,
+    ShutdownOutcome, TraceSelection,
 };
 #[cfg(feature = "http")]
 pub use host_call::{HostCall, HostCalls};

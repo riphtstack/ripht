@@ -644,10 +644,10 @@ pub mod host {
     pub use ripht_host::{
         ControlSnapshot, FactReceiveError, FactSubscriber, HostFact, HostSnapshot,
         HostSnapshotChange, HostSnapshotCursor, HostSnapshotState, HostSnapshotUnavailable,
-        PhpAbortReason, PhpExecutionMessage, PhpExecutionReport, PhpMessageLevel, PhpShutdownState,
-        PhpTrace, PhpTraceNode, RequestCompletion, RequestId, RequestOutcome, RequestRoute,
-        RequestTrace, TraceFunctionTypes, TraceTypeSet, TraceValueKind, WorkerExit, WorkerIdentity,
-        WorkerState, WorkerStatus,
+        PhpAbortReason, PhpExecutionMessage, PhpExecutionReport, PhpMessageLevel, PhpTrace,
+        PhpTraceNode, RequestCompletion, RequestId, RequestOutcome, RequestRoute, RequestTrace,
+        TraceFunctionTypes, TraceTypeSet, TraceValueKind, WorkerExit, WorkerIdentity, WorkerState,
+        WorkerStatus,
     };
 
     #[cfg(unix)]
@@ -984,9 +984,8 @@ pub mod advanced {
         /// Ordinary PHP worker bootstrap.
         pub mod worker {
             pub use ripht_php_worker::{
-                DEFAULT_RESPONSE_BUFFER_LIMIT, PhpWorker, ShutdownRelay, WORKER_ENV, WORKER_TOKEN,
-                WorkerEngine, WorkerError, WorkerInputError, WorkerResponseError,
-                trace_observer_requested,
+                DEFAULT_RESPONSE_BUFFER_LIMIT, PhpWorker, WORKER_ENV, WORKER_TOKEN, WorkerEngine,
+                WorkerError, WorkerInputError, WorkerResponseError, trace_observer_requested,
             };
         }
     }

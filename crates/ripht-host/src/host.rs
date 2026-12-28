@@ -36,23 +36,6 @@ use ripht_php_protocol::{
     validate_worker_request_size_with_limit,
 };
 
-/// Shutdown progress reported by a PHP worker while a request is finishing.
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
-pub struct PhpShutdownState {
-    /// Human-readable reason for the shutdown, if supplied.
-    pub reason: Option<String>,
-    /// Origin of the shutdown notice reported by the worker.
-    pub source: Option<String>,
-    /// Remaining nanoseconds until graceful cancellation begins.
-    pub graceful_remaining_ns: Option<u64>,
-    /// Remaining nanoseconds until forced termination begins.
-    pub hard_remaining_ns: Option<u64>,
-    /// `true` when active PHP execution is being cancelled.
-    pub cancel: bool,
-    /// `true` when the worker must terminate immediately.
-    pub force: bool,
-}
-
 /// Reason a PHP response stopped before finishing normally.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[non_exhaustive]
@@ -344,8 +327,6 @@ pub enum PhpResponseEvent {
         status: u16,
         /// Response headers in the order PHP emitted them.
         headers: Vec<(String, String)>,
-        /// Shutdown notice relayed by the worker, if any.
-        shutdown: Option<PhpShutdownState>,
     },
     /// One chunk of response body bytes written by PHP.
     Body {
@@ -355,10 +336,7 @@ pub enum PhpResponseEvent {
     /// Flush barrier triggered by PHP `flush()` on a streamed response.
     Flush,
     /// End of the HTTP response body (PHP may continue running after `fastcgi_finish_request()`).
-    ResponseEnd {
-        /// Shutdown notice relayed by the worker, if any.
-        shutdown: Option<PhpShutdownState>,
-    },
+    ResponseEnd,
     /// A development-server router script returned `false`, asking the host to
     /// serve the target file or error page directly.
     RouterDeclined,
@@ -378,8 +356,6 @@ pub enum PhpResponseEvent {
     RequestDone {
         /// Execution summary for the request.
         report: PhpExecutionReport,
-        /// Shutdown notice relayed by the worker, if any.
-        shutdown: Option<PhpShutdownState>,
     },
 }
 
@@ -399,22 +375,16 @@ impl PhpResponseEvent {
                 return Err(ProtocolError::UnsupportedFrame { kind: frame.kind() });
             }
             WorkerResponseFrame::Head {
-                status,
-                headers,
-                shutdown,
-                ..
+                status, headers, ..
             } => Self::Head {
                 status: *status,
                 headers: headers.clone(),
-                shutdown: shutdown.as_ref().map(PhpShutdownState::from_wire),
             },
             WorkerResponseFrame::Body { bytes, .. } => Self::Body {
                 bytes: bytes.clone(),
             },
             WorkerResponseFrame::Flush { .. } => Self::Flush,
-            WorkerResponseFrame::ResponseEnd { shutdown, .. } => Self::ResponseEnd {
-                shutdown: shutdown.as_ref().map(PhpShutdownState::from_wire),
-            },
+            WorkerResponseFrame::ResponseEnd { .. } => Self::ResponseEnd,
             WorkerResponseFrame::RouterDeclined { .. } => Self::RouterDeclined,
             WorkerResponseFrame::ResponseAbort { reason, .. } => Self::ResponseAbort {
                 reason: PhpAbortReason::from_wire(*reason),
@@ -446,26 +416,10 @@ impl PhpResponseEvent {
                     types: types.clone(),
                 },
             },
-            WorkerResponseFrame::RequestDone {
-                report, shutdown, ..
-            } => Self::RequestDone {
+            WorkerResponseFrame::RequestDone { report, .. } => Self::RequestDone {
                 report: PhpExecutionReport::from_wire(report),
-                shutdown: shutdown.as_ref().map(PhpShutdownState::from_wire),
             },
         })
-    }
-}
-
-impl PhpShutdownState {
-    pub(crate) fn from_wire(value: &ripht_php_protocol::ShutdownRelay) -> Self {
-        Self {
-            reason: value.reason.clone(),
-            source: value.source.clone(),
-            graceful_remaining_ns: value.graceful_remaining_ns,
-            hard_remaining_ns: value.hard_remaining_ns,
-            cancel: value.cancel,
-            force: value.force,
-        }
     }
 }
 

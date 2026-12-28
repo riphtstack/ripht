@@ -3399,18 +3399,15 @@ mod tests {
                 identity,
                 status: 200,
                 headers: Vec::new(),
-                shutdown: None,
             },
             WorkerResponseFrame::ResponseEnd {
                 request_id,
                 identity,
-                shutdown: None,
             },
             WorkerResponseFrame::RequestDone {
                 request_id,
                 identity,
                 report: ripht_php_protocol::WorkerExecutionReport::success(200),
-                shutdown: None,
             },
         ] {
             ripht_php_protocol::write_frame(&mut script, &frame).expect("scripted frame");

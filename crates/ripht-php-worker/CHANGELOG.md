@@ -1,5 +1,20 @@
 # Changelog
 
+## [Unreleased]
+
+### Changed
+
+- **Breaking:** Protocol 12: `WORKER_TOKEN` is `worker-v12`, so a worker needs a
+  host from the same release.
+
+### Removed
+
+- `PhpWorker::shutdown_relay_source`,
+  `WorkerResponseSession::with_shutdown_relay_source`, `ShutdownRelay`, and
+  `WorkerResponseError::ShutdownRelaySource` and `ShutdownRelaySourceAfterSink`.
+  To stop the host from a worker, call `HostPort::request` with
+  `HostRequestKind::Drain`.
+
 ## [0.4.0-beta.13] - 2026-12-28
 
 ### Changed

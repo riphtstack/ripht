@@ -94,7 +94,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 identity,
                 status,
                 headers: vec![("content-type".to_string(), "text/plain".to_string())],
-                shutdown: None,
             },
         )?;
         write_frame(
@@ -110,7 +109,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             &WorkerResponseFrame::ResponseEnd {
                 request_id,
                 identity,
-                shutdown: None,
             },
         )?;
         let report_status = if path == "/status-mismatch" {
@@ -124,7 +122,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 request_id,
                 identity,
                 report: WorkerExecutionReport::success(report_status),
-                shutdown: None,
             },
         )?;
         output.flush()?;

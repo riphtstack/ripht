@@ -133,8 +133,8 @@ use serde::{Deserialize, Serialize};
 use crate::host_call::HostCallResult;
 use crate::host_request::{HostDecision, HostRequestKind};
 
-/// Current worker protocol version (`11`).
-pub const PROTOCOL_VERSION: u32 = 11;
+/// Current worker protocol version (`12`).
+pub const PROTOCOL_VERSION: u32 = 12;
 /// Maximum encoded JSON frame size accepted by [`read_frame`] and
 /// [`write_frame`] (128 MiB).
 pub const DEFAULT_FRAME_LIMIT: usize = 128 * 1024 * 1024;
@@ -150,8 +150,8 @@ pub const DEFAULT_RESPONSE_BUFFER_LIMIT: usize = DEFAULT_FRAME_LIMIT;
 /// Environment variable set by `ripht-host` to launch a binary in worker mode
 /// (`RIPHT_WORKER`).
 pub const WORKER_ENV: &str = "RIPHT_WORKER";
-/// Expected value of [`WORKER_ENV`] for protocol v11 (`"worker-v11"`).
-pub const WORKER_TOKEN: &str = "worker-v11";
+/// Expected value of [`WORKER_ENV`] for protocol v12 (`"worker-v12"`).
+pub const WORKER_TOKEN: &str = "worker-v12";
 /// Environment variable enabling PHP function-call trace observer registration
 /// inside a worker (`RIPHT_WORKER_FUNCTION_TRACING`).
 pub const WORKER_TRACE_ENV: &str = "RIPHT_WORKER_FUNCTION_TRACING";
@@ -958,26 +958,6 @@ pub fn validate_worker_request_size_with_limit<T: Serialize + ?Sized>(
     validate_frame_size_with_limit(&request, limit)
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
-/// Shutdown countdown and flags relayed from a worker back to the host using
-/// relative nanosecond durations (avoiding cross-process monotonic clock
-/// mismatch).
-pub struct ShutdownRelay {
-    /// Human-readable shutdown reason, if provided.
-    pub reason: Option<String>,
-    /// Origin identifier reported by the worker, if set.
-    #[serde(default)]
-    pub source: Option<String>,
-    /// Remaining nanoseconds until active requests are cancelled.
-    pub graceful_remaining_ns: Option<u64>,
-    /// Remaining nanoseconds until forced termination.
-    pub hard_remaining_ns: Option<u64>,
-    /// Whether active execution should be cancelled.
-    pub cancel: bool,
-    /// Whether the process should stop immediately.
-    pub force: bool,
-}
-
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 /// Reason response streaming or PHP execution was aborted before normal
@@ -1230,8 +1210,6 @@ pub enum WorkerResponseFrame {
         status: u16,
         /// Ordered HTTP response headers.
         headers: Vec<(String, String)>,
-        /// Optional shutdown state observed by the worker.
-        shutdown: Option<ShutdownRelay>,
     },
     /// Carries one response-body chunk.
     Body {
@@ -1255,8 +1233,6 @@ pub enum WorkerResponseFrame {
         request_id: u64,
         /// Worker generation emitting the frame.
         identity: WorkerIdentity,
-        /// Optional shutdown state observed by the worker.
-        shutdown: Option<ShutdownRelay>,
     },
     /// A router declined the request before any response began: the host
     /// answers it itself (php's development server serves the file). Ends
@@ -1327,8 +1303,6 @@ pub enum WorkerResponseFrame {
         identity: WorkerIdentity,
         /// Serializable execution outcome produced after PHP cleanup.
         report: WorkerExecutionReport,
-        /// Optional shutdown state observed by the worker.
-        shutdown: Option<ShutdownRelay>,
     },
 }
 
@@ -1962,8 +1936,8 @@ mod tests {
 
     #[test]
     fn the_version_and_the_worker_token_move_together() {
-        assert_eq!(PROTOCOL_VERSION, 11);
-        assert_eq!(WORKER_TOKEN, "worker-v11");
+        assert_eq!(PROTOCOL_VERSION, 12);
+        assert_eq!(WORKER_TOKEN, "worker-v12");
         assert_eq!(WORKER_TOKEN, format!("worker-v{PROTOCOL_VERSION}"));
     }
 
@@ -1971,11 +1945,11 @@ mod tests {
     /// middle of a request: its handshake is refused first.
     #[test]
     fn a_ready_from_the_previous_protocol_is_refused_by_version() {
-        for protocol in [6, 10] {
+        for protocol in [6, 11] {
             assert!(matches!(
                 validate_ready(&ready(protocol, "")),
                 Err(ProtocolError::Version {
-                    expected: 11,
+                    expected: 12,
                     actual,
                 }) if actual == protocol
             ));
@@ -2004,7 +1978,7 @@ mod tests {
         assert!(matches!(
             validate_ready(&decoded),
             Err(ProtocolError::Version {
-                expected: 11,
+                expected: 12,
                 actual: 6,
             })
         ));
@@ -2088,7 +2062,7 @@ mod tests {
         assert_eq!(
             serde_json::to_value(ready(PROTOCOL_VERSION, "a@1")).expect("encode ready"),
             serde_json::json!({
-                "protocol": 11,
+                "protocol": 12,
                 "identity": {"slot_id": 1, "generation": 3, "pid": 42},
                 "runtime": {
                     "fingerprint": "sha256:test",
@@ -2225,14 +2199,6 @@ mod tests {
 
     #[test]
     fn frames_round_trip_without_losing_identity() {
-        let relay = ShutdownRelay {
-            reason: Some("maintenance".to_string()),
-            source: Some("php-worker:77".to_string()),
-            graceful_remaining_ns: Some(10),
-            hard_remaining_ns: Some(20),
-            cancel: false,
-            force: false,
-        };
         let frame = WorkerResponseFrame::ResponseEnd {
             request_id: 9,
             identity: WorkerIdentity::new(
@@ -2240,7 +2206,6 @@ mod tests {
                 NonZeroU64::new(5).expect("generation"),
                 NonZeroU32::new(77).expect("pid"),
             ),
-            shutdown: Some(relay.clone()),
         };
         let mut bytes = Vec::new();
 
@@ -2252,43 +2217,7 @@ mod tests {
 
         assert_eq!(decoded.request_id(), 9);
         assert_eq!(decoded.identity().pid().get(), 77);
-        assert!(matches!(
-            decoded,
-            WorkerResponseFrame::ResponseEnd {
-                shutdown: Some(decoded),
-                ..
-            } if decoded == relay
-        ));
-    }
-
-    #[test]
-    fn shutdown_relay_decodes_payloads_without_source() {
-        let old = serde_json::json!({
-            "kind": "response_end",
-            "request_id": 9,
-            "identity": {
-                "slot_id": 2,
-                "generation": 5,
-                "pid": 77,
-            },
-            "shutdown": {
-                "reason": "maintenance",
-                "graceful_remaining_ns": 10,
-                "hard_remaining_ns": 20,
-                "cancel": false,
-                "force": false,
-            },
-        });
-
-        let decoded: WorkerResponseFrame = serde_json::from_value(old).expect("old response frame");
-
-        assert!(matches!(
-            decoded,
-            WorkerResponseFrame::ResponseEnd {
-                shutdown: Some(ShutdownRelay { source: None, .. }),
-                ..
-            }
-        ));
+        assert_eq!(decoded.kind(), "response_end");
     }
 
     #[test]
@@ -2363,7 +2292,6 @@ mod tests {
                 NonZeroU32::new(77).expect("pid"),
             ),
             report: report.clone(),
-            shutdown: None,
         };
         let mut bytes = Vec::new();
 

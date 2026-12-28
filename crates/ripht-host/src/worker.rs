@@ -200,7 +200,6 @@ mod tests {
             identity: identity(),
             status: 200,
             headers: Vec::new(),
-            shutdown: None,
         }
     }
 
@@ -226,7 +225,6 @@ mod tests {
         WorkerResponseFrame::ResponseEnd {
             request_id,
             identity: identity(),
-            shutdown: None,
         }
     }
 
@@ -243,7 +241,6 @@ mod tests {
             request_id,
             identity: identity(),
             report: WorkerExecutionReport::success(200),
-            shutdown: None,
         }
     }
 
@@ -438,7 +435,6 @@ mod tests {
             .accept(&WorkerResponseFrame::ResponseEnd {
                 request_id: 7,
                 identity: identity(),
-                shutdown: None,
             })
             .expect("response end");
 
@@ -449,7 +445,6 @@ mod tests {
                 request_id: 7,
                 identity: identity(),
                 report: WorkerExecutionReport::success(200),
-                shutdown: None,
             })
             .expect("request done");
 
@@ -474,7 +469,6 @@ mod tests {
             ),
             status: 200,
             headers: Vec::new(),
-            shutdown: None,
         };
 
         assert!(matches!(
@@ -525,7 +519,6 @@ mod tests {
                 request_id: 7,
                 identity: identity(),
                 report: WorkerExecutionReport::success(200),
-                shutdown: None,
             })
             .expect_err("request is not complete");
 
@@ -576,7 +569,6 @@ mod tests {
                     request_id: 7,
                     identity: identity(),
                     report: WorkerExecutionReport::success(500),
-                    shutdown: None,
                 })
                 .expect("request done");
             assert!(sequence.is_reusable());
@@ -640,7 +632,6 @@ mod tests {
                 WorkerResponseFrame::ResponseEnd {
                     request_id: 7,
                     identity: identity(),
-                    shutdown: None,
                 }
             };
             let terminal_phase = sequence.accept(&terminal).expect("terminal frame");
@@ -665,7 +656,6 @@ mod tests {
                     request_id: 7,
                     identity: identity(),
                     report: WorkerExecutionReport::success(200),
-                    shutdown: None,
                 })
                 .expect("request done still follows");
 

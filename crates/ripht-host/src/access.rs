@@ -152,7 +152,7 @@ impl AccessObserver {
             }
             PhpResponseEvent::Body { .. }
             | PhpResponseEvent::Flush
-            | PhpResponseEvent::ResponseEnd { .. }
+            | PhpResponseEvent::ResponseEnd
             | PhpResponseEvent::RouterDeclined => {}
         }
     }
@@ -535,7 +535,6 @@ mod tests {
                 abort_reason: Some(PhpAbortReason::SinkFailure),
                 messages: Vec::new(),
             },
-            shutdown: None,
         });
         observer.mark_php_terminal();
 
@@ -561,7 +560,6 @@ mod tests {
                 abort_reason: Some(PhpAbortReason::ClientClosed),
                 messages: Vec::new(),
             },
-            shutdown: None,
         });
 
         let completion = observer.completion();
@@ -597,7 +595,6 @@ mod tests {
         observer.observe_php_event(&PhpResponseEvent::Head {
             status: 201,
             headers: Vec::new(),
-            shutdown: None,
         });
         observer.observe_php_event(&PhpResponseEvent::RequestDone {
             report: PhpExecutionReport {
@@ -615,7 +612,6 @@ mod tests {
                     message: "secret=do-not-log".to_string(),
                 }],
             },
-            shutdown: None,
         });
         observer.mark_php_terminal();
         observer.set_status(201);
@@ -653,7 +649,6 @@ mod tests {
                 abort_reason: None,
                 messages: Vec::new(),
             },
-            shutdown: None,
         });
         observer.mark_php_terminal();
         observer.mark_response_finalized();

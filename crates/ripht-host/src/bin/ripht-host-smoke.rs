@@ -90,7 +90,6 @@ fn host_call(
         identity,
         status: 200,
         headers: vec![("content-type".to_string(), content_type.to_string())],
-        shutdown: None,
     };
     let body = |bytes: Vec<u8>| WorkerResponseFrame::Body {
         request_id,
@@ -184,7 +183,6 @@ fn host_call(
         &WorkerResponseFrame::ResponseEnd {
             request_id,
             identity,
-            shutdown: None,
         },
     )?;
     write_frame(
@@ -193,7 +191,6 @@ fn host_call(
             request_id,
             identity,
             report: WorkerExecutionReport::success(200),
-            shutdown: None,
         },
     )?;
 
@@ -526,7 +523,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     identity,
                     status: 200,
                     headers: vec![("content-type".to_string(), "application/json".to_string())],
-                    shutdown: None,
                 },
             )?;
             write_frame(
@@ -542,7 +538,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &WorkerResponseFrame::ResponseEnd {
                     request_id,
                     identity,
-                    shutdown: None,
                 },
             )?;
             write_frame(
@@ -551,7 +546,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     request_id,
                     identity,
                     report: WorkerExecutionReport::success(200),
-                    shutdown: None,
                 },
             )?;
 
@@ -565,7 +559,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     request_id,
                     identity,
                     report: WorkerExecutionReport::success(500),
-                    shutdown: None,
                 },
             )?;
 
@@ -590,7 +583,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     request_id,
                     identity,
                     report,
-                    shutdown: None,
                 },
             )?;
             continue;
@@ -644,7 +636,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         identity,
                         status: 200,
                         headers: vec![("content-type".to_string(), "text/plain".to_string())],
-                        shutdown: None,
                     },
                 )?;
                 write_frame(
@@ -660,7 +651,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     &WorkerResponseFrame::ResponseEnd {
                         request_id,
                         identity,
-                        shutdown: None,
                     },
                 )?;
             }
@@ -689,7 +679,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     request_id,
                     identity,
                     report,
-                    shutdown: None,
                 },
             )?;
 
@@ -719,7 +708,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     identity,
                     status,
                     headers,
-                    shutdown: None,
                 },
             )?;
             if path == "/sse-head-flush" {
@@ -744,7 +732,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &WorkerResponseFrame::ResponseEnd {
                     request_id,
                     identity,
-                    shutdown: None,
                 },
             )?;
             write_frame(
@@ -753,7 +740,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     request_id,
                     identity,
                     report: WorkerExecutionReport::success(status),
-                    shutdown: None,
                 },
             )?;
             continue;
@@ -779,7 +765,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         ("content-type".to_string(), "text/event-stream".to_string()),
                         ("ripht-stream".to_string(), channel.to_string()),
                     ],
-                    shutdown: None,
                 },
             )?;
             write_frame(
@@ -806,7 +791,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &WorkerResponseFrame::ResponseEnd {
                     request_id,
                     identity,
-                    shutdown: None,
                 },
             )?;
             write_frame(
@@ -815,7 +799,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     request_id,
                     identity,
                     report: WorkerExecutionReport::success(200),
-                    shutdown: None,
                 },
             )?;
             continue;
@@ -829,7 +812,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     identity,
                     status: 200,
                     headers: vec![("content-type".to_string(), "text/plain".to_string())],
-                    shutdown: None,
                 },
             )?;
             write_frame(
@@ -844,7 +826,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &WorkerResponseFrame::ResponseEnd {
                     request_id,
                     identity,
-                    shutdown: None,
                 },
             )?;
             write_frame(
@@ -853,7 +834,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     request_id,
                     identity,
                     report: WorkerExecutionReport::success(200),
-                    shutdown: None,
                 },
             )?;
             continue;
@@ -870,7 +850,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     identity,
                     status: 200,
                     headers: vec![("content-type".to_string(), "text/event-stream".to_string())],
-                    shutdown: None,
                 },
             )?;
             write_frame(
@@ -935,7 +914,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &WorkerResponseFrame::ResponseEnd {
                     request_id,
                     identity,
-                    shutdown: None,
                 },
             )?;
             let mut report = WorkerExecutionReport::success(200);
@@ -951,7 +929,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     request_id,
                     identity,
                     report,
-                    shutdown: None,
                 },
             )?;
             continue;
@@ -969,7 +946,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             "content-type".to_string(),
                             "text/event-stream".to_string(),
                         )],
-                        shutdown: None,
                     },
                 )?;
             }
@@ -984,7 +960,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     identity,
                     status: 200,
                     headers: vec![("content-type".to_string(), "text/event-stream".to_string())],
-                    shutdown: None,
                 },
             )?;
             write_frame(
@@ -1026,7 +1001,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     request_id,
                     identity,
                     report,
-                    shutdown: None,
                 },
             )?;
             continue;
@@ -1044,7 +1018,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         "content-type".to_string(),
                         "application/octet-stream".to_string(),
                     )],
-                    shutdown: None,
                 },
             )?;
             for _ in 0..4 {
@@ -1062,7 +1035,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &WorkerResponseFrame::ResponseEnd {
                     request_id,
                     identity,
-                    shutdown: None,
                 },
             )?;
             marker_event(marker.as_ref(), "ordinary_response_end")?;
@@ -1090,7 +1062,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     request_id,
                     identity,
                     report,
-                    shutdown: None,
                 },
             )?;
             continue;
@@ -1184,7 +1155,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 identity,
                 status,
                 headers,
-                shutdown: None,
             },
         )?;
         if emit_body {
@@ -1206,7 +1176,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             &WorkerResponseFrame::ResponseEnd {
                 request_id,
                 identity,
-                shutdown: None,
             },
         )?;
         if path == "/response-end-barrier" {
@@ -1224,7 +1193,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 request_id,
                 identity,
                 report: WorkerExecutionReport::success(report_status),
-                shutdown: None,
             },
         )?;
         if mode == "hold-response-no-read" && path == "/hold" {

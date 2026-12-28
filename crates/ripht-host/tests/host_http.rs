@@ -2354,7 +2354,7 @@ impl RuntimeAdapter<&'static str> for EventLog {
                 "body"
             }
             PhpResponseEvent::Flush => "flush",
-            PhpResponseEvent::ResponseEnd { .. } => "response_end",
+            PhpResponseEvent::ResponseEnd => "response_end",
             PhpResponseEvent::RouterDeclined => "router_declined",
             PhpResponseEvent::ResponseAbort { .. } => "response_abort",
             PhpResponseEvent::Trace { .. } => "trace",
