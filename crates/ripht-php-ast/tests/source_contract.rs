@@ -90,6 +90,42 @@ fn declarations_keep_qualified_identity_and_member_context() {
 }
 
 #[test]
+fn class_names_resolve_as_in_php() {
+    let payload = engine().parse(
+        br#"<?php
+        namespace App\Http;
+        use App\Foo;
+        use App\{Mark, Tag as Label};
+        class A extends foo {}
+        class B extends namespace\Base {}
+        class C extends NAMESPACE\Base {}
+        class D extends \App\Base {}
+        #[LABEL]
+        class E implements mark {}
+        "#,
+        Some("names.php"),
+    );
+    let parents = payload
+        .types
+        .iter()
+        .flat_map(|record| &record.extends)
+        .collect::<Vec<_>>();
+    let last = payload.types.last().expect("class E");
+
+    assert_eq!(
+        parents,
+        [
+            "App\\Foo",
+            "App\\Http\\Base",
+            "App\\Http\\Base",
+            "App\\Base"
+        ]
+    );
+    assert_eq!(last.implements, ["App\\Mark"]);
+    assert_eq!(last.attributes, ["App\\Tag"]);
+}
+
+#[test]
 fn projection_records_calls_accesses_and_receivers() {
     let payload = engine().parse(
         br#"namespace App;

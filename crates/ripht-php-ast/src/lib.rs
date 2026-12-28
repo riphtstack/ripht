@@ -125,15 +125,15 @@
 //!   when wrapping REPL input to `return` its last value).
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::path::Path;
 
 use mago_allocator::LocalArena;
 use mago_database::file::File;
 use mago_span::{HasSpan, Span};
 use mago_syntax::cst::{
-    ClassLikeMember, Constant, Enum, Function, Identifier, LocalIdentifier, Method, Modifier,
-    Namespace, Program, Property, PropertyItem, Statement, Trait, UseItem, UseItems,
+    ClassLikeMember, Constant, Enum, Function, Method, Modifier, Namespace, Program, Property,
+    PropertyItem, Statement, Trait,
 };
 use mago_syntax::lexer::Lexer;
 use mago_syntax::parser::parse_file;
@@ -144,6 +144,7 @@ use serde::Serialize;
 mod engine;
 mod error;
 mod inline;
+mod names;
 mod policy;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod project;
@@ -174,6 +175,8 @@ pub use request::{
     TypeQuery,
 };
 
+use names::{Names, identifier_name, local_name, member_name};
+
 const INLINE_PREFIX: &str = "<?php\n";
 const DEFAULT_INLINE_NAME: &str = "ripht://source.php";
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -195,12 +198,6 @@ struct SourceMap {
 struct DeclarationContext {
     namespace: Option<String>,
     declaring_type: Option<String>,
-}
-
-#[derive(Clone, Default)]
-struct TypeContext {
-    namespace: Option<String>,
-    imports: BTreeMap<String, String>,
 }
 
 fn parse_source_bytes(
@@ -637,10 +634,7 @@ fn collect_types(source: &AnalysisSource, program: &Program<'_>) -> Vec<TypeReco
     let mut types = Vec::new();
     collect_statement_types(
         source,
-        &TypeContext {
-            namespace: None,
-            imports: collect_imports(program.statements.as_slice()),
-        },
+        &Names::new(None, program.statements.as_slice()),
         program.statements.as_slice(),
         &mut types,
     );
@@ -649,7 +643,7 @@ fn collect_types(source: &AnalysisSource, program: &Program<'_>) -> Vec<TypeReco
 
 fn collect_statement_types(
     source: &AnalysisSource,
-    context: &TypeContext,
+    context: &Names,
     statements: &[Statement<'_>],
     types: &mut Vec<TypeRecord>,
 ) {
@@ -677,7 +671,7 @@ fn collect_statement_types(
                             extends
                                 .types
                                 .iter()
-                                .map(|name| resolve_type_name(context, &identifier_name(name)))
+                                .map(|name| context.class(name))
                                 .collect()
                         })
                         .unwrap_or_default(),
@@ -688,7 +682,7 @@ fn collect_statement_types(
                             implements
                                 .types
                                 .iter()
-                                .map(|name| resolve_type_name(context, &identifier_name(name)))
+                                .map(|name| context.class(name))
                                 .collect()
                         })
                         .unwrap_or_default(),
@@ -720,7 +714,7 @@ fn collect_statement_types(
                             extends
                                 .types
                                 .iter()
-                                .map(|name| resolve_type_name(context, &identifier_name(name)))
+                                .map(|name| context.class(name))
                                 .collect()
                         })
                         .unwrap_or_default(),
@@ -789,10 +783,10 @@ fn collect_namespace_types(
     types: &mut Vec<TypeRecord>,
 ) {
     let statements = namespace.statements();
-    let context = TypeContext {
-        namespace: namespace.name.as_ref().map(identifier_name),
-        imports: collect_imports(statements.as_slice()),
-    };
+    let context = Names::new(
+        namespace.name.as_ref().map(identifier_name),
+        statements.as_slice(),
+    );
 
     collect_statement_types(source, &context, statements.as_slice(), types);
 }
@@ -805,18 +799,15 @@ struct TypeMembers {
     constants: Vec<String>,
 }
 
-fn collect_type_members(context: &TypeContext, members: &[ClassLikeMember<'_>]) -> TypeMembers {
+fn collect_type_members(context: &Names, members: &[ClassLikeMember<'_>]) -> TypeMembers {
     let mut collected = TypeMembers::default();
 
     for member in members {
         match member {
             ClassLikeMember::TraitUse(trait_use) => {
-                collected.traits.extend(
-                    trait_use
-                        .trait_names
-                        .iter()
-                        .map(|name| resolve_type_name(context, &identifier_name(name))),
-                );
+                collected
+                    .traits
+                    .extend(trait_use.trait_names.iter().map(|name| context.class(name)));
             }
             ClassLikeMember::Method(method) => {
                 collected.methods.push(local_name(&method.name));
@@ -861,102 +852,17 @@ fn type_property_item_name(item: &PropertyItem<'_>) -> String {
     String::from_utf8_lossy(variable.name).into_owned()
 }
 
-fn collect_imports(statements: &[Statement<'_>]) -> BTreeMap<String, String> {
-    let mut imports = BTreeMap::new();
-
-    for statement in statements {
-        let Statement::Use(use_statement) = statement else {
-            continue;
-        };
-
-        match &use_statement.items {
-            UseItems::Sequence(sequence) => {
-                for item in sequence.items.iter() {
-                    collect_use_item(&mut imports, None, item);
-                }
-            }
-            UseItems::MixedList(list) => {
-                let prefix = identifier_name(&list.namespace);
-                for item in list.items.iter() {
-                    if item
-                        .r#type
-                        .as_ref()
-                        .is_some_and(|r#type| r#type.is_function() || r#type.is_const())
-                    {
-                        continue;
-                    }
-
-                    collect_use_item(&mut imports, Some(&prefix), &item.item);
-                }
-            }
-            UseItems::TypedSequence(sequence)
-                if sequence.r#type.is_function() || sequence.r#type.is_const() => {}
-            UseItems::TypedList(list) if list.r#type.is_function() || list.r#type.is_const() => {}
-            UseItems::TypedSequence(sequence) => {
-                for item in sequence.items.iter() {
-                    collect_use_item(&mut imports, None, item);
-                }
-            }
-            UseItems::TypedList(list) => {
-                let prefix = identifier_name(&list.namespace);
-                for item in list.items.iter() {
-                    collect_use_item(&mut imports, Some(&prefix), item);
-                }
-            }
-        }
-    }
-
-    imports
-}
-
-fn collect_use_item(
-    imports: &mut BTreeMap<String, String>,
-    prefix: Option<&str>,
-    item: &UseItem<'_>,
-) {
-    let name = identifier_name(&item.name);
-    let fqn = prefix
-        .map(|prefix| format!("{prefix}\\{name}"))
-        .unwrap_or(name)
-        .trim_start_matches('\\')
-        .to_string();
-    let alias = item
-        .alias
-        .as_ref()
-        .map(|alias| local_name(&alias.identifier))
-        .unwrap_or_else(|| fqn.rsplit('\\').next().unwrap_or(&fqn).to_string());
-
-    imports.insert(alias, fqn);
-}
-
 fn collect_attribute_names(
-    context: &TypeContext,
+    context: &Names,
     attribute_lists: &[mago_syntax::cst::AttributeList<'_>],
 ) -> Vec<String> {
     let mut attributes = attribute_lists
         .iter()
         .flat_map(|list| list.attributes.iter())
-        .map(|attribute| resolve_type_name(context, &identifier_name(&attribute.name)))
+        .map(|attribute| context.class(&attribute.name))
         .collect::<Vec<_>>();
     attributes.sort();
     attributes
-}
-
-fn resolve_type_name(context: &TypeContext, name: &str) -> String {
-    if let Some(name) = name.strip_prefix('\\') {
-        return name.to_string();
-    }
-
-    let (head, tail) = name.split_once('\\').unwrap_or((name, ""));
-    if let Some(imported) = context.imports.get(head) {
-        return if tail.is_empty() {
-            imported.clone()
-        } else {
-            format!("{imported}\\{tail}")
-        };
-    }
-
-    qualified_name(context.namespace.as_deref(), name)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1228,23 +1134,11 @@ fn declaration(
     }
 }
 
-fn local_name(identifier: &LocalIdentifier<'_>) -> String {
-    String::from_utf8_lossy(identifier.value).into_owned()
-}
-
-fn identifier_name(identifier: &Identifier<'_>) -> String {
-    String::from_utf8_lossy(identifier.value()).into_owned()
-}
-
 fn qualified_name(namespace: Option<&str>, name: &str) -> String {
     match namespace {
         Some(namespace) if !namespace.is_empty() => format!("{namespace}\\{name}"),
         _ => name.to_string(),
     }
-}
-
-fn member_name(declaring_type: &str, name: &str) -> String {
-    format!("{declaring_type}::{name}")
 }
 
 impl DeclarationContext {
