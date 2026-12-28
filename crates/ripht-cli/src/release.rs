@@ -13,7 +13,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 use http::Uri;
-use ripht_runtime_manifest::{PHP_SECURITY_FLOOR, PhpRelease};
+use ripht_runtime_manifest::{PHP_SECURITY_FLOOR, PhpRelease, is_sha256};
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 use toml_edit::DocumentMut;
@@ -158,8 +158,7 @@ impl Release {
             .next()
             .ok_or_else(|| invalid("The release does not list a checksum for this download."))?;
         if found.next().is_some()
-            || checksum.len() != 64
-            || !checksum.bytes().all(|byte| byte.is_ascii_hexdigit())
+            || !is_sha256(checksum)
         {
             return Err(invalid(
                 "The release lists an invalid or repeated checksum for this download.",

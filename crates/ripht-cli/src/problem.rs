@@ -323,7 +323,6 @@ pub(crate) enum CliProblemCode {
     DoctorFailed,
     DownloadPhpMismatch,
     DownloadsUnavailable,
-    ExternalFailed,
     GitMissing,
     GlobalBuildStoreConflict,
     HandoffTestPauseFailed,
@@ -412,7 +411,6 @@ impl CliProblemCode {
             Self::DoctorFailed => "doctor_failed",
             Self::DownloadPhpMismatch => "download_php_mismatch",
             Self::DownloadsUnavailable => "downloads_unavailable",
-            Self::ExternalFailed => "external_failed",
             Self::GitMissing => "git_missing",
             Self::GlobalBuildStoreConflict => "global_build_store_conflict",
             Self::HandoffTestPauseFailed => "handoff_test_pause_failed",
@@ -501,7 +499,6 @@ impl CliProblemCode {
         Self::DoctorFailed,
         Self::DownloadPhpMismatch,
         Self::DownloadsUnavailable,
-        Self::ExternalFailed,
         Self::GitMissing,
         Self::GlobalBuildStoreConflict,
         Self::HandoffTestPauseFailed,
@@ -789,7 +786,7 @@ impl Problem {
         arguments: impl IntoIterator<Item = impl Into<String>>,
     ) -> Self {
         if cfg!(windows) {
-            self.why = Some("Run `ripht setup --from <release-dir>` with the folder this Ripht was installed from.".to_owned());
+            self.why = Some("Run `ripht setup --from <release-dir>` with the directory this Ripht was installed from.".to_owned());
             return self;
         }
         self.next(arguments)
@@ -832,9 +829,6 @@ impl Problem {
             | BuildStoreError::BuildMissing { .. } => problem.next_build(["ripht", "builds"]),
             BuildStoreError::BuildChanged { name } => {
                 problem.next_build(["ripht", "use", name.as_str()])
-            }
-            BuildStoreError::BuildIsDefault { .. } => {
-                problem.next_build(["ripht", "use", "<name>", "--global"])
             }
             BuildStoreError::Storage(BuildPublicationStoreError::TransactionRetained {
                 path,
@@ -1092,7 +1086,7 @@ mod tests {
         if cfg!(windows) {
             assert_eq!(
                 problem.message(),
-                "PHP build '8.5' is not installed. Run `ripht setup --from <release-dir>` with the folder this Ripht was installed from."
+                "PHP build '8.5' is not installed. Run `ripht setup --from <release-dir>` with the directory this Ripht was installed from."
             );
             assert!(problem.next.is_none());
         } else {
@@ -1102,7 +1096,7 @@ mod tests {
     }
 
     #[test]
-    fn an_unfinished_change_names_its_folder_and_the_command_that_removes_it() {
+    fn an_unfinished_change_names_its_directory_and_the_command_that_removes_it() {
         let error = BuildStoreError::<PhpBuildError>::Storage(
             BuildPublicationStoreError::TransactionRetained {
                 path: "/store/transactions/.txn-1-1".into(),
@@ -1171,7 +1165,7 @@ mod tests {
             Source::Cargo,
         ] {
             let mut problem =
-                Problem::reported(CliProblemCode::ExternalFailed, "The command stopped.");
+                Problem::reported(CliProblemCode::PhpBuildFailed, "The command stopped.");
             problem.source = source;
             problem.detail = Some("first line\nsecond  line".into());
             let mut output = Vec::new();

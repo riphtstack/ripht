@@ -70,7 +70,7 @@ pub(crate) fn lock_project(path: &Path, write: bool) -> io::Result<File> {
         .ok_or_else(|| io::Error::other("Cannot find your home directory. Set RIPHT_HOME."))?;
     let locks = home.join("locks");
     fs::create_dir_all(&locks)?;
-    // The folder exists before the settings file does, so every writer names it alike.
+    // The directory exists before the settings file does, so every writer names it alike.
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::other("the file has no parent directory"))?;

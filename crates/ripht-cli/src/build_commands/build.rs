@@ -522,7 +522,7 @@ async fn end_on_cancel(cancel: CancellationToken) {
     exit_by_signal(ObservedSignal::Interrupt)
 }
 
-/// Installs the build at `source`, a folder in `scratch`, as `name`. `None` when
+/// Installs the build at `source`, a directory in `scratch`, as `name`. `None` when
 /// `cancel` ended it first.
 ///
 /// An install that waits for another command has written nothing, so it is left
@@ -762,13 +762,13 @@ mod tests {
         lock
     }
 
-    fn entries(folder: &Path) -> usize {
-        fs::read_dir(folder).unwrap().count()
+    fn entries(directory: &Path) -> usize {
+        fs::read_dir(directory).unwrap().count()
     }
 
     fn assert_holds_only_the_first_build(store: &BuildStore<Validator>) {
-        for (folder, expected) in [("generations", 1), ("staging", 0), ("transactions", 0)] {
-            assert_eq!(entries(&store.root().join(folder)), expected, "{folder}");
+        for (directory, expected) in [("generations", 1), ("staging", 0), ("transactions", 0)] {
+            assert_eq!(entries(&store.root().join(directory)), expected, "{directory}");
         }
         assert!(
             store

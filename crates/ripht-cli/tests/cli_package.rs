@@ -155,7 +155,7 @@ fn json_command_load_failures_use_the_versioned_error_envelope() {
     // Windows serves from its own store, which `ripht use` never fills.
     #[cfg(windows)]
     let (message, next, next_line) = (
-        "No PHP build is ready to use. Run `ripht setup --from <release-dir>` with the folder this Ripht was installed from.",
+        "No PHP build is ready to use. Run `ripht setup --from <release-dir>` with the directory this Ripht was installed from.",
         serde_json::Value::Null,
         String::new(),
     );

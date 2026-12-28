@@ -243,7 +243,7 @@ fn a_checkout_git_refuses_to_read_shows_what_git_says() {
 }
 
 #[test]
-fn a_repository_around_the_folder_is_not_taken_for_the_checkout() {
+fn a_repository_around_the_directory_is_not_taken_for_the_checkout() {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path();
     let git = with_real_git(root);
