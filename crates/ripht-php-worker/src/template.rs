@@ -40,7 +40,7 @@ use serde::de::DeserializeOwned;
 
 use crate::WorkerEngine;
 use crate::threads::spawn_masked;
-use crate::worker::{WorkerError, check_protocol, request_stream};
+use crate::worker::{WorkerError, ensure_protocol, request_stream};
 
 /// A worker this template forked, with what its request loop needs.
 pub(crate) struct ForkedWorker {
@@ -57,7 +57,7 @@ pub(crate) fn requested() -> Result<bool, WorkerError> {
         return Ok(false);
     }
 
-    single_threaded().map_err(template_error)?;
+    ensure_single_threaded().map_err(template_error)?;
     // SAFETY: the process runs this one thread, checked above.
     unsafe { std::env::remove_var(WORKER_TEMPLATE_ENV) };
 
@@ -81,7 +81,7 @@ where
         .map_err(WorkerError::Init)?
         .ok_or(WorkerError::MissingInit)?;
 
-    check_protocol(init.protocol)?;
+    ensure_protocol(init.protocol)?;
 
     let engine = match bootstrap(init.payload) {
         Ok(engine) => engine,
@@ -418,7 +418,7 @@ impl Template {
         identity: WorkerIdentity,
         descriptors: [OwnedFd; FORK_DESCRIPTORS],
     ) -> io::Result<Option<[OwnedFd; FORK_DESCRIPTORS]>> {
-        single_threaded()?;
+        ensure_single_threaded()?;
 
         // SAFETY: this process runs one thread, checked above, so the child
         // starts holding no lock that another thread owned.
@@ -576,7 +576,7 @@ fn template_error(error: io::Error) -> WorkerError {
 
 /// A thread that just ended is still counted until the kernel releases it, so
 /// a count above one is read again for a short while before it refuses.
-fn single_threaded() -> io::Result<()> {
+fn ensure_single_threaded() -> io::Result<()> {
     const SETTLE: Duration = Duration::from_millis(100);
 
     let started = Instant::now();

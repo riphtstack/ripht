@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use ripht_php_sapi::native::{self, ArgInfo, Call, Function, NativeType, PhpValue, ReturnValue};
 use ripht_php_worker::{
-    DEFAULT_HOST_CALL_TIMEOUT, HostCallOutcome, HostDecision, HostPort, HostRequestKind,
+    DEFAULT_HOST_CALL_TIMEOUT, HostDecision, HostOutcome, HostPort, HostRequestKind,
     HostStatusFacts,
 };
 
@@ -237,9 +237,9 @@ pub(super) fn call_timeout(wait: Duration, remaining: Option<Duration>) -> Optio
 }
 
 /// Projects how one call ended onto what PHP sees.
-fn answer(kind: HostRequestKind, outcome: HostCallOutcome) -> PhpValue {
+fn answer(kind: HostRequestKind, outcome: HostOutcome) -> PhpValue {
     match outcome {
-        HostCallOutcome::Reply(decision) => decision_value(kind, decision),
+        HostOutcome::Reply(decision) => decision_value(kind, decision),
         other => unavailable(other.code()),
     }
 }
@@ -555,14 +555,14 @@ mod tests {
     #[test]
     fn a_call_that_ends_without_a_reply_is_unavailable_with_its_code() {
         for outcome in [
-            HostCallOutcome::TimedOut,
-            HostCallOutcome::HostAbort,
-            HostCallOutcome::ClientClosed,
-            HostCallOutcome::DeadlineExceeded,
-            HostCallOutcome::Shutdown,
-            HostCallOutcome::WriteFailed,
-            HostCallOutcome::Busy,
-            HostCallOutcome::Unavailable,
+            HostOutcome::TimedOut,
+            HostOutcome::HostAbort,
+            HostOutcome::ClientClosed,
+            HostOutcome::DeadlineExceeded,
+            HostOutcome::Shutdown,
+            HostOutcome::WriteFailed,
+            HostOutcome::Busy,
+            HostOutcome::Unavailable,
         ] {
             for kind in KINDS {
                 assert_eq!(
@@ -579,7 +579,7 @@ mod tests {
         assert_eq!(
             answer(
                 HostRequestKind::Drain,
-                HostCallOutcome::Reply(HostDecision::Accepted)
+                HostOutcome::Reply(HostDecision::Accepted)
             ),
             decision_value(HostRequestKind::Drain, HostDecision::Accepted)
         );
@@ -626,7 +626,7 @@ mod tests {
             .next_request()
             .expect("read request")
             .expect("request")
-            .with_host_writer(session.host_request_writer());
+            .with_host_writer(session.host_writer());
         let port = execution.host_port().expect("port").clone();
 
         Wire {

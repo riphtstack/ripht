@@ -87,15 +87,15 @@ use ripht_php_sapi::{ExecutionContext, ScriptRouter, WebRequest, WebRequestError
 use thiserror::Error;
 
 pub use host_port::{
-    DEFAULT_HOST_CALL_TIMEOUT, HostCallOutcome, HostPort, HostRequestWriter, MAX_HOST_CALL_TIMEOUT,
+    DEFAULT_HOST_CALL_TIMEOUT, HostOutcome, HostPort, HostWriter, MAX_HOST_CALL_TIMEOUT,
 };
 pub use ripht_php_protocol::*;
 pub use worker::{
     PhpWorker, WORKER_APPLICATION_STDOUT_FD, WORKER_ENV, WORKER_TOKEN, WorkerEngine, WorkerError,
-    is_worker_process, trace_observer_requested,
+    is_trace_observer_requested, is_worker_process,
 };
 pub use worker_input::{
-    CompletedRequest, TraceSelection, WorkerExecution, WorkerInput, WorkerInputError,
+    CompletedRequest, TraceUpdate, WorkerExecution, WorkerInput, WorkerInputError,
 };
 pub use worker_response::{
     DEFAULT_RESPONSE_BUFFER_LIMIT, WorkerResponseError, WorkerResponseSession, WorkerResponseSink,
@@ -286,7 +286,7 @@ fn project_headers(
     let flavor = http_flavor(frame.protocol());
     let authority = request_authority(frame, &fields, flavor, tls)?;
     let excluded = excluded_headers(&fields, flavor)?;
-    reject_cgi_collisions(&fields, &excluded)?;
+    ensure_no_cgi_collisions(&fields, &excluded)?;
 
     let mut headers = http::HeaderMap::with_capacity(fields.len());
     for field in fields {
@@ -295,7 +295,7 @@ fn project_headers(
         }
 
         if field.name == CONTENT_LENGTH {
-            validate_content_length(&field.values, body_length)?;
+            ensure_content_length(&field.values, body_length)?;
             headers.insert(
                 CONTENT_LENGTH,
                 HeaderValue::from_str(&body_length.to_string())?,
@@ -362,11 +362,7 @@ fn request_authority(
                 .as_ref()
                 .ok_or(RequestMapError::MissingAuthority)?;
             let received_authority = host_authority(field(fields, &HOST))?;
-            reject_authority_disagreement(
-                target,
-                received_authority.as_ref(),
-                frame.target_scheme(),
-            )?;
+            ensure_authority_matches(target, received_authority.as_ref(), frame.target_scheme())?;
             Some(target.clone())
         }
         HttpFlavor::Http3 => {
@@ -376,7 +372,7 @@ fn request_authority(
                 .or(received_authority.clone())
                 .ok_or(RequestMapError::MissingAuthorityOrHost)?;
             if let Some(target) = &target_authority {
-                reject_authority_disagreement(
+                ensure_authority_matches(
                     target,
                     received_authority.as_ref(),
                     frame.target_scheme(),
@@ -393,7 +389,7 @@ fn request_authority(
         }
     };
 
-    validate_scheme(
+    ensure_scheme(
         flavor,
         frame.target_scheme(),
         target_authority.as_ref(),
@@ -419,7 +415,7 @@ fn target_authority(
         .map_err(RequestMapError::Authority)
 }
 
-fn reject_authority_disagreement(
+fn ensure_authority_matches(
     target: &http::uri::Authority,
     received: Option<&http::uri::Authority>,
     scheme: Option<&str>,
@@ -431,7 +427,7 @@ fn reject_authority_disagreement(
     Ok(())
 }
 
-fn validate_scheme(
+fn ensure_scheme(
     flavor: HttpFlavor,
     scheme: Option<&str>,
     target_authority: Option<&http::uri::Authority>,
@@ -633,7 +629,7 @@ fn is_protected_connection_option(name: &HeaderName) -> bool {
     )
 }
 
-fn reject_cgi_collisions(
+fn ensure_no_cgi_collisions(
     fields: &[FieldLines],
     excluded: &[HeaderName],
 ) -> Result<(), RequestMapError> {
@@ -676,7 +672,7 @@ fn cgi_name(name: &HeaderName) -> String {
     }
 }
 
-fn validate_content_length(values: &[String], body_length: usize) -> Result<(), RequestMapError> {
+fn ensure_content_length(values: &[String], body_length: usize) -> Result<(), RequestMapError> {
     let mut declared = None;
     for value in values {
         for member in value.split(',').map(str::trim) {
@@ -905,7 +901,7 @@ impl RequestMapError {
             | Self::ContentLengthMismatch { .. }
             | Self::CgiHeaderNameCollision { .. }
             | Self::ReservedCgiHeaderName { .. } => RequestMapErrorClass::BadRequest,
-            Self::Frame(error) if frame_error_is_bad_request(error) => {
+            Self::Frame(error) if is_bad_request_frame_error(error) => {
                 RequestMapErrorClass::BadRequest
             }
             Self::Frame(_)
@@ -921,7 +917,7 @@ impl RequestMapError {
     }
 }
 
-fn frame_error_is_bad_request(error: &PhpRequestFrameError) -> bool {
+fn is_bad_request_frame_error(error: &PhpRequestFrameError) -> bool {
     matches!(
         error,
         PhpRequestFrameError::InvalidMethod

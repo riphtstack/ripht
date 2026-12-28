@@ -973,7 +973,7 @@ pub mod advanced {
         pub mod worker {
             pub use ripht_php_worker::{
                 DEFAULT_RESPONSE_BUFFER_LIMIT, PhpWorker, WORKER_ENV, WORKER_TOKEN, WorkerEngine,
-                WorkerError, WorkerInputError, WorkerResponseError, trace_observer_requested,
+                WorkerError, WorkerInputError, WorkerResponseError, is_trace_observer_requested,
             };
         }
     }

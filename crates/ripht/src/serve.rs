@@ -976,7 +976,7 @@ pub(super) struct WorkerSettings {
 
 fn take_worker_markers() -> Result<WorkerSettings, ApplicationWorkerError> {
     let settings = WorkerSettings {
-        function_tracing: ripht_php_worker::trace_observer_requested(),
+        function_tracing: ripht_php_worker::is_trace_observer_requested(),
         app_server: std::env::var_os(APP_SERVER_WORKER_ENV).is_some_and(|value| value == "1"),
         drain_on_signal: std::env::var_os(DRAIN_WORKER_ON_SIGNAL_ENV)
             .is_some_and(|value| value == "1"),

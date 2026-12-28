@@ -15,12 +15,12 @@ use std::time::{Duration, Instant};
 use ripht_php_protocol::{
     ProtocolError, WorkerControlAction, WorkerIdentity, WorkerInputFrame, read_frame,
 };
-use ripht_php_sapi::{ExecutionControl, ExecutionOptions};
+use ripht_php_sapi::{ExecutionControl, ExecutionOptions, TracePatterns};
 use serde::de::DeserializeOwned;
 use thiserror::Error;
 
 use crate::host_mailbox::{Mailbox, Reply};
-use crate::host_port::{HostPort, HostRequestWriter};
+use crate::host_port::{HostPort, HostWriter};
 use crate::threads::spawn_masked;
 
 struct ActiveRequest {
@@ -40,7 +40,7 @@ struct RequestRegistry {
     /// is pinned to one thread, which is not this reader. The execution side
     /// takes it before running a request, which is also exactly the documented
     /// semantics — a selection change takes effect on the next request.
-    pending_trace: Option<TraceSelection>,
+    pending_trace: Option<TraceUpdate>,
     /// The newest generation seen, whether or not it is still pending.
     ///
     /// Separate from `pending_trace` because taking the selection must not
@@ -54,21 +54,17 @@ struct RequestRegistry {
     /// cost is that a selection, once applied, can never be re-applied at the
     /// same or a lower generation — deliberate, and invisible to the host,
     /// which sees `Ok(())` either way.
-    trace_generation: Option<u64>,
+    trace_revision: Option<u64>,
 }
 
 /// Function-tracing pattern update sent by the host and applied on the PHP
 /// thread before the next request starts.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct TraceSelection {
-    /// Monotonic host generation that selected these patterns.
-    pub generation: u64,
+#[derive(Clone, Debug, Default)]
+pub struct TraceUpdate {
+    /// Monotonic host revision that selected these patterns.
+    pub revision: u64,
     /// Patterns selecting functions to observe.
-    pub include: Vec<String>,
-    /// Patterns overriding `include`.
-    pub exclude: Vec<String>,
-    /// Whether traces record argument and return types.
-    pub capture_types: bool,
+    pub patterns: TracePatterns,
 }
 
 #[derive(Debug)]
@@ -129,7 +125,7 @@ impl<T> WorkerExecution<T> {
     /// Without this call, [`host_port`](Self::host_port) returns `None` and
     /// native functions find no [`HostPort`] in request state.
     #[must_use]
-    pub fn with_host_writer(mut self, writer: HostRequestWriter) -> Self {
+    pub fn with_host_writer(mut self, writer: HostWriter) -> Self {
         self.host_port = Some(HostPort::new(
             self.request_id,
             self.identity,
@@ -225,7 +221,7 @@ where
     /// Call on the PHP execution thread right before running a request.
     /// Returning `Ok(None)` means no update arrived and the engine's current
     /// trace patterns stay unchanged.
-    pub fn take_trace_selection(&self) -> Result<Option<TraceSelection>, WorkerInputError> {
+    pub fn take_trace_update(&self) -> Result<Option<TraceUpdate>, WorkerInputError> {
         let mut registry = lock_registry(&self.registry)?;
 
         Ok(registry.pending_trace.take())
@@ -244,7 +240,7 @@ where
         request_id: u64,
         identity: WorkerIdentity,
     ) -> Result<CompletedRequest, WorkerInputError> {
-        validate_identity(self.identity, identity)?;
+        ensure_identity(self.identity, identity)?;
 
         let mut registry = lock_registry(&self.registry)?;
         let current = registry
@@ -341,7 +337,7 @@ fn apply_frame<T>(
         frame,
         WorkerInputFrame::HostReply { .. } | WorkerInputFrame::HostCallReply { .. }
     ) {
-        validate_identity(identity, frame.identity())?;
+        ensure_identity(identity, frame.identity())?;
     }
 
     match frame {
@@ -396,16 +392,18 @@ fn apply_frame<T>(
             // roll the selection backwards. Compared against the watermark, not
             // against what is still pending: an applied selection is no longer
             // pending, and forgetting it would make every generation look new.
-            if registry
-                .trace_generation
-                .is_none_or(|seen| generation > seen)
-            {
-                registry.trace_generation = Some(generation);
-                registry.pending_trace = Some(TraceSelection {
-                    generation,
-                    include,
-                    exclude,
-                    capture_types,
+            if registry.trace_revision.is_none_or(|seen| generation > seen) {
+                let mut patterns = TracePatterns::new().capture_types(capture_types);
+                for pattern in include {
+                    patterns = patterns.include(pattern);
+                }
+                for pattern in exclude {
+                    patterns = patterns.exclude(pattern);
+                }
+                registry.trace_revision = Some(generation);
+                registry.pending_trace = Some(TraceUpdate {
+                    revision: generation,
+                    patterns,
                 });
             }
             Ok(())
@@ -528,7 +526,7 @@ fn apply_control(control: &ExecutionControl, action: WorkerControlAction) {
     }
 }
 
-fn validate_identity(
+fn ensure_identity(
     expected: WorkerIdentity,
     actual: WorkerIdentity,
 ) -> Result<(), WorkerInputError> {
@@ -985,11 +983,11 @@ mod tests {
         write_frame(&mut writer, &configure(5, "App\\*")).expect("generation 5");
         barrier(&mut writer, 11);
         let applied = input
-            .take_trace_selection()
+            .take_trace_update()
             .expect("take")
             .expect("generation 5 is pending");
 
-        assert_eq!(applied.include, vec!["App\\*".to_string()]);
+        assert_eq!(applied.patterns.includes(), &["App\\*".to_string()]);
 
         // Generation 3 is a resend of something older. It must not win.
         write_frame(&mut writer, &configure(3, "Stale\\*")).expect("generation 3");
@@ -997,7 +995,7 @@ mod tests {
 
         assert!(
             input
-                .take_trace_selection()
+                .take_trace_update()
                 .expect("take after the stale resend")
                 .is_none(),
             "an older generation rolled the selection backwards"
@@ -1007,11 +1005,11 @@ mod tests {
         write_frame(&mut writer, &configure(6, "Fresh\\*")).expect("generation 6");
         barrier(&mut writer, 13);
         let fresh = input
-            .take_trace_selection()
+            .take_trace_update()
             .expect("take")
             .expect("generation 6 is pending");
 
-        assert_eq!(fresh.include, vec!["Fresh\\*".to_string()]);
+        assert_eq!(fresh.patterns.includes(), &["Fresh\\*".to_string()]);
 
         drop(writer);
         assert!(input.next_request().expect("clean eof").is_none());

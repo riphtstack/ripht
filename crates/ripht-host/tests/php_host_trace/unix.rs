@@ -12,7 +12,7 @@ use ripht_host::{
 use ripht_php_sapi::{Engine, SapiConfig};
 use ripht_php_worker::{
     PhpWorker, WorkerEngine, WorkerRuntimeIdentity, WorkerRuntimeIdentityError,
-    trace_observer_requested,
+    is_trace_observer_requested,
 };
 use serde::{Deserialize, Serialize};
 use tempfile::tempdir;
@@ -113,7 +113,7 @@ fn worker() -> Result<(), Box<dyn std::error::Error>> {
     Engine::configure(
         SapiConfig::new()
             .sapi_name("embed")
-            .function_tracing(trace_observer_requested()),
+            .function_tracing(is_trace_observer_requested()),
     )?;
     PhpWorker::new(|_init: TestInit| {
         Engine::start().expect("engine failed to start");

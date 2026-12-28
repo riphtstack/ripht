@@ -533,7 +533,7 @@ impl WorkerCommand {
     /// Requests function-observer registration before the worker starts PHP.
     ///
     /// The worker bootstrap must honor
-    /// `ripht_php_worker::trace_observer_requested` while constructing its
+    /// `ripht_php_worker::is_trace_observer_requested` while constructing its
     /// `ripht_php_sapi::SapiConfig`. A worker that does not honor the request
     /// stays serviceable and reports a typed refusal when it receives a trace
     /// selection.

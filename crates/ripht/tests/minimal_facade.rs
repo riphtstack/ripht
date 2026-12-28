@@ -117,7 +117,7 @@ fn serving_and_worker_types_are_available_from_the_facade() {
 
     fn worker_sapi_config() -> ripht::advanced::execution::SapiConfig {
         ripht::advanced::execution::SapiConfig::new()
-            .function_tracing(ripht::advanced::serve::worker::trace_observer_requested())
+            .function_tracing(ripht::advanced::serve::worker::is_trace_observer_requested())
     }
     fn accepts_host(_: ripht::host::HostSnapshot) {}
     fn accepts_host_query(

@@ -53,7 +53,7 @@ mod private_php_worker {
     use ripht_php_sapi::{Engine, SapiConfig, SapiError};
     use ripht_php_worker::{
         PhpWorker, WorkerEngine, WorkerRuntimeIdentity, WorkerRuntimeIdentityError,
-        trace_observer_requested,
+        is_trace_observer_requested,
     };
 
     #[derive(Debug)]
@@ -100,7 +100,7 @@ mod private_php_worker {
         Engine::configure(
             SapiConfig::new()
                 .sapi_name("embed")
-                .function_tracing(trace_observer_requested()),
+                .function_tracing(is_trace_observer_requested()),
         )?;
         // The bootstrap owns engine startup, so a worker that cannot start its
         // engine never announces itself ready.
