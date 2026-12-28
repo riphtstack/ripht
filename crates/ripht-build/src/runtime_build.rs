@@ -6,9 +6,8 @@
 //! manifests (`ripht-recipe.json`, `ripht-build-lock.json`, `ripht-runtime.json`,
 //! and `ripht-licenses.json`).
 //!
-//! [`BuildAssembly::assemble`] builds that directory from a finished
-//! `static-php-cli` run, while [`BuildTree::from_prefix_artifact`] builds it
-//! from a pre-staged prefix artifact (the only path on Windows).
+//! [`BuildTree::from_prefix_artifact`] builds that directory from a staged
+//! prefix artifact.
 //!
 //! All assembly happens in a private scratch directory outside [`BuildStore`](crate::BuildStore),
 //! without taking the store lock. That way long-running prefix probes do not
@@ -19,10 +18,9 @@
 //!
 //! The caller supplies the `worker` executable because it must already be
 //! linked against the same `libphp.a` that ships in the generation. Assembly
-//! checks that the worker is a non-empty regular executable file and records
-//! its SHA-256 in `ripht-runtime.json`. [`BuildTree::from_prefix_artifact`]
-//! also runs the copied worker to confirm its PHP version and loaded
-//! extensions.
+//! checks that the worker is a non-empty regular executable file, records its
+//! SHA-256 in `ripht-runtime.json`, and runs the copied worker to confirm its
+//! PHP version and loaded extensions.
 //!
 //! # Runtime fingerprint
 //!
@@ -53,19 +51,14 @@ use thiserror::Error;
 use crate::spc_prefix::{copy_staged_prefix, read_verified, validate_ripht_worker};
 #[cfg(windows)]
 use crate::tree_identity::TreeIdentityError;
-#[cfg(unix)]
 use crate::{
-    BuildStoreError, StaticPhpCliPlatformInputs, StaticPhpCliPrefix, StaticPhpCliPrefixError,
-    StaticPhpCliPrefixIdentity, StaticPhpCliProbeExecution, StaticPhpCliProvider,
-    materialize_static_php_cli_prefix_with_execution, read_static_php_cli_output,
-};
-use crate::{
-    ProviderOutputError, RuntimeBuildLock, RuntimeBuildLockJsonError, RuntimeBuildLockProfileError,
-    RuntimeRecipe, RuntimeRecipeError, RuntimeRecipeJsonError, StaticPhpCliLicenseError,
-    StaticPhpCliOutputReadError, ingest_static_php_cli_licenses,
+    RuntimeBuildLock, RuntimeBuildLockJsonError, RuntimeBuildLockProfileError, RuntimeRecipe,
+    RuntimeRecipeJsonError, StaticPhpCliLicenseError, ingest_static_php_cli_licenses,
 };
 #[cfg(windows)]
 use crate::{RuntimeBuildLockRecipeError, RuntimeProbeError};
+#[cfg(unix)]
+use crate::{StaticPhpCliPrefix, StaticPhpCliPrefixError, StaticPhpCliPrefixIdentity};
 
 /// The scratch directory name prefix.
 const SCRATCH_PREFIX: &str = ".ripht-build-";
@@ -107,44 +100,6 @@ struct StageMetadata<'a> {
     identity: StaticPhpCliPrefixIdentity,
     #[serde(borrow)]
     build_lock: &'a RawValue,
-}
-
-/// Inputs needed to assemble one PHP runtime generation from a finished
-/// `static-php-cli` build.
-///
-/// Every input path must already exist and is treated as read-only:
-/// [`Self::assemble`] reads `provider_output`, `license_export`, and `worker`,
-/// and writes only inside a fresh `.ripht-build-*` scratch directory under
-/// `scratch`.
-#[cfg(unix)]
-#[derive(Clone, Copy, Debug)]
-pub struct BuildAssembly<'a> {
-    /// Recipe the `static-php-cli` run was built from.
-    pub recipe: &'a RuntimeRecipe,
-
-    /// Pinned `static-php-cli` executable that produced the output.
-    pub provider: &'a StaticPhpCliProvider,
-
-    /// Compiler, SDK, and runtime archive digests used during the build.
-    pub platform: &'a StaticPhpCliPlatformInputs,
-
-    /// Workspace directory written by `static-php-cli` (`buildroot/`,
-    /// `downloads/`, and `source/php-src/`).
-    pub provider_output: &'a Path,
-
-    /// Directory written by `static-php-cli dump-license`.
-    pub license_export: &'a Path,
-
-    /// Pre-built Ripht worker executable linked against this PHP build.
-    pub worker: &'a Path,
-
-    /// Existing scratch directory outside the store. Assembly creates a
-    /// temporary `.ripht-build-*` subdirectory here and deletes it when the
-    /// returned [`BuildTree`] drops or if assembly fails.
-    pub scratch: &'a Path,
-
-    /// Timeout and output limits for probing the staged `bin/php` binary.
-    pub probe: StaticPhpCliProbeExecution,
 }
 
 /// An assembled PHP runtime generation sitting in temporary scratch storage,
@@ -299,23 +254,9 @@ impl BuildTree {
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum RuntimeAssemblyError {
-    /// The recipe is invalid.
-    #[error(transparent)]
-    Recipe(#[from] RuntimeRecipeError),
-
     /// The recipe could not be read as JSON or serialized.
     #[error(transparent)]
     RecipeJson(#[from] RuntimeRecipeJsonError),
-
-    /// The provider output is malformed, tampered with, or belongs to another
-    /// recipe.
-    #[error(transparent)]
-    ProviderOutput(#[from] StaticPhpCliOutputReadError),
-
-    /// The provider output cannot be bound into a build lock for this provider
-    /// and recipe.
-    #[error(transparent)]
-    BuildLock(#[from] ProviderOutputError),
 
     /// The build lock could not be serialized.
     #[error(transparent)]
@@ -332,8 +273,8 @@ pub enum RuntimeAssemblyError {
         source: serde_json::Error,
     },
 
-    /// The prefix could not be materialized, or the staged PHP failed its probe,
-    /// for example by loading an extension outside the build lock's closure.
+    /// The staged prefix could not be copied, differs from its recorded identity,
+    /// or its PHP failed the probe.
     #[cfg(unix)]
     #[error(transparent)]
     Prefix(#[from] StaticPhpCliPrefixError),
@@ -483,26 +424,11 @@ pub enum RuntimeAssemblyError {
     },
 }
 
-/// Errors returned by [`BuildStore::build`](crate::BuildStore::build).
-#[cfg(unix)]
-#[derive(Debug, Error)]
-#[non_exhaustive]
-pub enum RuntimeBuildError<E> {
-    /// Assembly failed before touching the store.
-    #[error(transparent)]
-    Assembly(#[from] RuntimeAssemblyError),
-
-    /// The assembled tree was rejected or could not be installed into the store.
-    #[error(transparent)]
-    Store(#[from] BuildStoreError<E>),
-}
-
 impl RuntimeAssemblyError {
     /// All stable `error.code` values that [`Self::code`] can return.
     pub const ALL_CODES: &[&'static str] = &[
         "license_invalid",
         "prefix_invalid",
-        "provider_output_invalid",
         "recipe_invalid",
         "runtime_build_failed",
         "worker_invalid",
@@ -511,8 +437,7 @@ impl RuntimeAssemblyError {
     /// Returns the stable `snake_case` error code emitted by `ripht` as `error.code`.
     pub fn code(&self) -> &'static str {
         match self {
-            Self::Recipe(_) | Self::RecipeJson(_) => "recipe_invalid",
-            Self::ProviderOutput(_) | Self::BuildLock(_) => "provider_output_invalid",
+            Self::RecipeJson(_) => "recipe_invalid",
             #[cfg(unix)]
             Self::Prefix(_) | Self::StageMetadata { .. } => "prefix_invalid",
             #[cfg(windows)]
@@ -535,65 +460,6 @@ impl RuntimeAssemblyError {
             | Self::BuildLockProfile(_)
             | Self::Io { .. } => "runtime_build_failed",
         }
-    }
-}
-
-#[cfg(unix)]
-impl<E> RuntimeBuildError<E> {
-    /// Returns the stable `snake_case` error code of the underlying assembly or
-    /// store failure.
-    pub fn code(&self) -> &'static str {
-        match self {
-            Self::Assembly(error) => error.code(),
-            Self::Store(error) => error.code(),
-        }
-    }
-}
-
-#[cfg(unix)]
-impl BuildAssembly<'_> {
-    /// Assembles the runtime generation tree inside a private scratch directory.
-    ///
-    /// Validates the worker executable and `static-php-cli` output, creates the
-    /// [`RuntimeBuildLock`], materializes and probes the static PHP prefix,
-    /// copies `bin/php` and `worker`, ingests license notices, and writes the
-    /// recipe, build lock, runtime profile, and license manifest. Any error
-    /// deletes the scratch directory.
-    pub fn assemble(&self) -> Result<BuildTree, RuntimeAssemblyError> {
-        let worker = read_worker(self.worker)?;
-
-        self.recipe.validate()?;
-
-        let output = read_static_php_cli_output(self.recipe, self.provider_output)?;
-        let build_lock = self.provider.build_lock(self.recipe, output)?;
-        let (scratch, tree) = scratch_tree(self.scratch)?;
-        let materialized = scratch.path().join("materialized");
-        fs::create_dir(&materialized).map_err(io_error("create", &materialized))?;
-
-        // Materialization leaves its lock beside the prefix, outside the generation.
-        let prefix = materialize_static_php_cli_prefix_with_execution(
-            self.recipe,
-            &build_lock,
-            self.provider_output,
-            &materialized.join(PREFIX_DIRECTORY),
-            self.platform,
-            &self.probe,
-        )?;
-        let prefix_destination = tree.join(PREFIX_DIRECTORY);
-
-        fs::rename(prefix.path(), &prefix_destination)
-            .map_err(io_error("move the prefix to", &prefix_destination))?;
-
-        finish_generation(
-            self.recipe,
-            &build_lock,
-            prefix.patched_files_sha256(),
-            prefix.link_plan_sha256(),
-            self.license_export,
-            &worker,
-            scratch,
-            tree,
-        )
     }
 }
 

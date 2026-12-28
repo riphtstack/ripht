@@ -1,5 +1,12 @@
 # Changelog
 
+## [Unreleased]
+
+### Removed
+
+- The `provider_output_invalid` error code. `ripht build` reports a failed PHP
+  build as `php_build_failed`.
+
 ## [0.4.0-beta.13] - 2026-12-28
 
 ### Changed

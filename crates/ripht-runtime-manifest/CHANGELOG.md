@@ -1,5 +1,16 @@
 # Changelog
 
+## [Unreleased]
+
+### Removed
+
+- Extension presets: `ExtensionPreset` and `ExtensionInputs::from_preset`. List
+  the extensions in `ExtensionInputs::baseline`.
+- `propagating_directive`. Use `propagating_directive_for_target`, which takes
+  the target's operating system.
+- `ProviderPin::execution_target`. The JSON of a license manifest or a build
+  lock holds the field.
+
 ## [0.4.0-beta.13] - 2026-12-28
 
 ### Changed

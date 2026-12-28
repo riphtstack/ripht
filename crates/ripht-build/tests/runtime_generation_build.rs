@@ -1,8 +1,7 @@
-//! `BuildStore::build` against a fake provider run.
+//! Generations assembled from a staged prefix artifact and installed in a store.
 //!
-//! The provider output is a fixture directory in the shape Static PHP CLI
-//! writes, and the "provider" is a shell script whose digest is pinned. Nothing
-//! here runs SPC, Docker, or the network.
+//! The artifact is staged from a fixture directory in the shape Static PHP CLI
+//! writes. Nothing here runs SPC, Docker, or the network.
 
 #![cfg(all(unix, any(target_os = "linux", target_os = "macos")))]
 
@@ -10,16 +9,13 @@ use std::fs;
 use std::io::{self, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::thread;
-use std::time::{Duration, Instant};
 
 use ripht_build::{
-    BuildAssembly, BuildSapi, BuildSelector, BuildState, BuildStore, BuildTree, BuildVerification,
-    CurrentBuild, PackageSourcePolicy, RuntimeActivationMode, RuntimeAssemblyError,
-    RuntimeBuildError, RuntimeBuildLock, RuntimeGcOptions, RuntimePublicationDisposition,
-    RuntimeRecipe, RuntimeSelectDisposition, RuntimeVerification, StaticPhpCliOutputReadError,
-    StaticPhpCliPlatformInputs, StaticPhpCliPrefixError, StaticPhpCliProbeExecution,
-    StaticPhpCliProvider, materialize_static_php_cli_prefix, read_static_php_cli_output,
+    BuildSapi, BuildState, BuildStore, BuildTree, BuildVerification, CurrentBuild,
+    PackageSourcePolicy, RuntimeActivationMode, RuntimeAssemblyError, RuntimeBuildLock,
+    RuntimePublicationDisposition, RuntimePublicationOutcome, RuntimeRecipe, RuntimeVerification,
+    StaticPhpCliPlatformInputs, StaticPhpCliPrefixError, materialize_static_php_cli_prefix,
+    read_static_php_cli_output, source_build_lock,
 };
 use ripht_runtime_manifest::{
     ExtensionInputs, ProviderPin, REQUIRED_PHP_HEADERS, RuntimeProfileMetadata, RuntimeTargetTriple,
@@ -50,52 +46,185 @@ const CORE_EXTENSIONS: [&str; 12] = [
 
 type Validator = fn(&Path) -> io::Result<()>;
 type Store = BuildStore<Validator>;
-type BuildError = RuntimeBuildError<io::Error>;
 
 #[test]
-fn a_relocated_prefix_artifact_builds_the_same_unselected_generation() {
+fn an_artifact_is_installed_under_its_content_and_left_unselected() {
     let fixture = Fixture::new();
-    fixture.set_worker(
-        ripht_worker_script(PHP_VERSION, &["igbinary", "ripht"], &["Zend OPcache"]).as_bytes(),
-    );
     let store = fixture.store();
-    let existing = fixture.build_into(&store, None).unwrap();
-    let artifact = fixture.prefix_artifact();
-    let tree =
-        BuildTree::from_prefix_artifact(&artifact, &fixture.worker(), &fixture.scratch()).unwrap();
-    let staged = store.install(tree.path(), None).unwrap();
 
-    assert_eq!(staged.build_id, existing.build_id);
-    assert_eq!(staged.disposition, RuntimePublicationDisposition::Reused);
-    assert!(!fixture.store_root().join("current").exists());
-    assert!(artifact.join("php/bin/php").is_file());
+    let outcome = fixture.install(&store);
+
+    assert_eq!(
+        outcome.disposition,
+        RuntimePublicationDisposition::Published
+    );
+    assert_eq!(outcome.previous, None);
+
+    let listing = store.list(RuntimeVerification::Full).unwrap();
+
+    assert_eq!(listing.current, CurrentBuild::Absent);
+
+    let [entry] = listing.builds.as_slice() else {
+        panic!("expected exactly one generation: {:?}", listing.builds);
+    };
+
+    assert_eq!(entry.id, outcome.build_id);
+    assert_eq!(entry.state, BuildState::Ready);
+    assert_eq!(entry.verification, Some(BuildVerification::Verified));
+    assert!(!entry.selected);
+    assert_eq!(fixture.scratch_entries(), Vec::<String>::new());
+
+    for name in [
+        "prefix/lib/libphp.a",
+        "prefix/lib/ripht-link-plan.json",
+        "php",
+        "worker",
+        "notices/php-src_LICENSE.txt",
+        "ripht-recipe.json",
+        "ripht-build-lock.json",
+        "ripht-runtime.json",
+        "ripht-licenses.json",
+    ] {
+        assert!(entry.path.join(name).is_file(), "{name} is missing");
+    }
+
+    assert_eq!(
+        fs::read(entry.path.join("worker")).unwrap(),
+        fs::read(fixture.worker()).unwrap()
+    );
+    assert!(fixture.artifact().join("php/bin/php").is_file());
 }
 
 #[test]
-fn a_prefix_artifact_with_a_changed_tree_is_refused() {
+fn the_profile_records_the_worker_the_lock_and_the_typed_extension_records() {
     let fixture = Fixture::new();
-    let artifact = fixture.prefix_artifact();
-    fs::write(artifact.join("php/changed"), b"not staged").unwrap();
-    let result = BuildTree::from_prefix_artifact(&artifact, &fixture.worker(), &fixture.scratch());
+    let store = fixture.store();
+    let root = store.generation_path(&fixture.install(&store).build_id);
+    let profile = RuntimeProfileMetadata::from_json(
+        &fs::read_to_string(root.join("ripht-runtime.json")).unwrap(),
+    )
+    .unwrap();
+    let lock = RuntimeBuildLock::from_json(
+        &fs::read_to_string(root.join("ripht-build-lock.json")).unwrap(),
+    )
+    .unwrap();
 
-    assert!(matches!(
-        result,
-        Err(RuntimeAssemblyError::Prefix(
-            StaticPhpCliPrefixError::IdentityMismatch { .. }
-        ))
-    ));
-    fixture.assert_untouched();
+    assert_eq!(
+        profile.runtime_fingerprint(),
+        format!("sha256:{}", lock.sha256().unwrap())
+    );
+    assert_eq!(profile.build_lock_sha256(), lock.sha256().unwrap());
+    assert_eq!(profile.php_version(), PHP_VERSION);
+    assert_eq!(profile.artifacts().prefix().as_str(), "prefix");
+    assert_eq!(profile.artifacts().worker().as_str(), "worker");
+    assert_eq!(profile.artifacts().php().as_str(), "php");
+    assert_eq!(
+        profile.artifact_digests().worker(),
+        sha256(&fs::read(fixture.worker()).unwrap())
+    );
+    assert_eq!(profile.extensions(), lock.resolved_extensions());
+    assert!(
+        profile
+            .extensions()
+            .iter()
+            .any(|extension| extension.name().as_str() == "igbinary")
+    );
+    assert_eq!(
+        profile.provenance().provider_version(),
+        Some(lock.provider().version())
+    );
+    assert!(profile.provenance().link_plan_digest().is_some());
+    assert!(profile.provenance().source_digest().is_some());
+}
+
+#[test]
+fn installing_one_artifact_twice_reuses_its_generation() {
+    let fixture = Fixture::new();
+    let store = fixture.store();
+
+    let first = fixture.install(&store);
+    let second = fixture.install(&store);
+
+    assert_eq!(second.build_id, first.build_id);
+    assert_eq!(second.disposition, RuntimePublicationDisposition::Reused);
+    assert_eq!(fixture.scratch_entries(), Vec::<String>::new());
+}
+
+#[test]
+fn a_different_worker_is_a_different_generation() {
+    let fixture = Fixture::new();
+    let store = fixture.store();
+    let first = fixture.install(&store);
+    let mut worker = fs::read(fixture.worker()).unwrap();
+
+    worker.extend_from_slice(b"# rebuilt\n");
+    fixture.set_worker(&worker);
+
+    let second = fixture.install(&store);
+
+    assert_ne!(first.build_id, second.build_id);
+    assert_eq!(second.disposition, RuntimePublicationDisposition::Published);
+}
+
+#[test]
+fn an_assembled_tree_is_complete_and_disappears_with_its_owner() {
+    let fixture = Fixture::new();
+
+    let tree = fixture.assemble().unwrap();
+    let path = tree.path().to_path_buf();
+
+    validate_generation(&path).unwrap();
+    assert_eq!(
+        tree.build_lock_sha256(),
+        RuntimeBuildLock::from_json(
+            &fs::read_to_string(path.join("ripht-build-lock.json")).unwrap()
+        )
+        .unwrap()
+        .sha256()
+        .unwrap()
+    );
+    assert_eq!(fixture.scratch_entries().len(), 1);
+
+    drop(tree);
+
+    assert!(!path.exists());
+    assert_eq!(fixture.scratch_entries(), Vec::<String>::new());
+}
+
+#[test]
+fn an_artifact_with_a_changed_tree_is_refused() {
+    let fixture = Fixture::new();
+
+    fs::write(fixture.artifact().join("php/changed"), b"not staged").unwrap();
+
+    fixture.assert_refused(|error| {
+        matches!(
+            error,
+            RuntimeAssemblyError::Prefix(StaticPhpCliPrefixError::IdentityMismatch { .. })
+        )
+    });
+}
+
+#[test]
+fn a_license_export_without_its_summary_is_refused() {
+    let fixture = Fixture::new();
+
+    fs::remove_file(fixture.artifact().join("provider-licenses/SUMMARY.json")).unwrap();
+
+    fixture.assert_refused(|error| matches!(error, RuntimeAssemblyError::Licenses(_)));
 }
 
 #[test]
 fn a_staged_worker_mismatch_preserves_the_selected_generation() {
     let fixture = Fixture::new();
     let store = fixture.store();
-    let selected = fixture
-        .build_into(&store, Some(RuntimeActivationMode::Initialize))
+    let selected = store
+        .install(
+            fixture.assemble().unwrap().path(),
+            Some(RuntimeActivationMode::Initialize),
+        )
         .unwrap()
         .build_id;
-    let artifact = fixture.prefix_artifact();
 
     for (version, modules, zend_modules, message) in [
         (PHP_VERSION, &["ripht"][..], &[][..], "igbinary"),
@@ -109,9 +238,7 @@ fn a_staged_worker_mismatch_preserves_the_selected_generation() {
     ] {
         fixture.set_worker(ripht_worker_script(version, modules, zend_modules).as_bytes());
 
-        let error =
-            BuildTree::from_prefix_artifact(&artifact, &fixture.worker(), &fixture.scratch())
-                .unwrap_err();
+        let error = fixture.assemble().unwrap_err();
 
         assert_eq!(error.code(), "worker_invalid");
         assert!(error.to_string().contains(message), "{error}");
@@ -122,26 +249,53 @@ fn a_staged_worker_mismatch_preserves_the_selected_generation() {
     }
 }
 
-/// A pinned fake provider, its finished output, and everything else a build needs.
+#[test]
+fn a_missing_worker_is_refused() {
+    let fixture = Fixture::new();
+
+    fs::remove_file(fixture.worker()).unwrap();
+
+    fixture.assert_refused(|error| matches!(error, RuntimeAssemblyError::WorkerMissing { .. }));
+}
+
+#[test]
+fn a_worker_without_execute_permission_is_refused() {
+    let fixture = Fixture::new();
+
+    fs::set_permissions(fixture.worker(), fs::Permissions::from_mode(0o644)).unwrap();
+
+    fixture
+        .assert_refused(|error| matches!(error, RuntimeAssemblyError::WorkerNotExecutable { .. }));
+}
+
+#[test]
+fn a_worker_that_is_a_directory_is_refused() {
+    let fixture = Fixture::new();
+
+    fs::remove_file(fixture.worker()).unwrap();
+    fs::create_dir(fixture.worker()).unwrap();
+
+    fixture.assert_refused(|error| matches!(error, RuntimeAssemblyError::WorkerNotRegular { .. }));
+}
+
+#[test]
+fn an_empty_worker_is_refused() {
+    let fixture = Fixture::new();
+
+    fixture.set_worker(b"");
+
+    fixture.assert_refused(|error| matches!(error, RuntimeAssemblyError::WorkerEmpty { .. }));
+}
+
+/// A staged prefix artifact, moved after staging, beside a worker that matches it.
 struct Fixture {
     root: TestDirectory,
-    recipe: RuntimeRecipe,
-    provider: StaticPhpCliProvider,
-    platform: StaticPhpCliPlatformInputs,
-    probe: StaticPhpCliProbeExecution,
 }
 
 impl Fixture {
     fn new() -> Self {
-        Self::with_extensions(&["igbinary"], &["igbinary"])
-    }
-
-    /// A fixture whose recipe requests `baseline` and whose staged `bin/php`
-    /// reports `reported` beside the core set.
-    fn with_extensions(baseline: &[&str], reported: &[&str]) -> Self {
-        let php = php_script(reported);
         let root = TestDirectory::new("runtime-build");
-        let workspace = root.path().join("workspace");
+        let workspace = root.join("workspace");
 
         for directory in [
             workspace.join("buildroot/bin"),
@@ -150,174 +304,117 @@ impl Fixture {
             workspace.join("buildroot/lib"),
             workspace.join("downloads"),
             workspace.join("source/php-src/main"),
-            root.path().join("scratch"),
+            root.join("scratch"),
+            root.join("staged"),
         ] {
             fs::create_dir_all(directory).unwrap();
         }
 
-        let extensions = ExtensionInputs {
-            baseline: baseline.iter().map(|name| name.to_string()).collect(),
-            ..ExtensionInputs::new()
-        }
-        .resolve()
-        .unwrap();
-        let recipe = RuntimeRecipe::builder(
-            PHP_VERSION,
-            RuntimeTargetTriple::new(runtime_target()).unwrap(),
-            extensions,
-        )
-        .sapi(BuildSapi::Cli)
-        .sapi(BuildSapi::Embed)
-        .package_source_policy(PackageSourcePolicy::SourceOnly)
-        .build()
-        .unwrap();
-
         write_provider_output(&workspace);
-        write_buildroot(&workspace, &php);
-        write_license_export(&root.path().join("license-export"));
-        write_executable(&root.path().join("worker"), b"#!/bin/sh\nexit 0\n");
+        write_buildroot(&workspace);
+        stage_artifact(root.path(), &workspace, &root.join("staged"));
+        fs::rename(root.join("staged"), root.join("artifact")).unwrap();
 
-        let executable = root.path().join("spc");
-        let executable_bytes = b"#!/bin/sh\nexit 0\n";
+        let fixture = Self { root };
 
-        write_executable(&executable, executable_bytes);
-
-        let pin = ProviderPin::new(
-            "static-php-cli",
-            PROVIDER_VERSION,
-            RuntimeTargetTriple::new(execution_target()).unwrap(),
-            sha256(executable_bytes),
-        )
-        .unwrap();
-        let provider = StaticPhpCliProvider::open(&executable, pin).unwrap();
-        let platform = platform_inputs(root.path());
-
-        Self {
-            root,
-            recipe,
-            provider,
-            platform,
-            probe: StaticPhpCliProbeExecution::default(),
-        }
+        fixture.set_worker(
+            ripht_worker_script(PHP_VERSION, &["igbinary", "ripht"], &["Zend OPcache"]).as_bytes(),
+        );
+        fixture
     }
 
-    fn prefix_artifact(&self) -> PathBuf {
-        let artifact = self.root.path().join("artifact");
-        fs::create_dir(&artifact).unwrap();
-        let workspace = self.workspace();
-        let output = read_static_php_cli_output(&self.recipe, &workspace).unwrap();
-        let lock = self.provider.build_lock(&self.recipe, output).unwrap();
-        let prefix = materialize_static_php_cli_prefix(
-            &self.recipe,
-            &lock,
-            &workspace,
-            &artifact.join("php"),
-            &self.platform,
-        )
-        .unwrap();
-
-        fs::write(
-            artifact.join("ripht-recipe.json"),
-            self.recipe.to_json().unwrap(),
-        )
-        .unwrap();
-        fs::write(
-            artifact.join("stage.json"),
-            serde_json::to_vec(&json!({
-                "prefix": prefix.path(),
-                "identity": prefix.identity(),
-                "build_lock": lock,
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        write_license_export(&artifact.join("provider-licenses"));
-
-        let relocated = self.root.path().join("relocated-artifact");
-        fs::rename(&artifact, &relocated).unwrap();
-        relocated
-    }
-
-    fn workspace(&self) -> PathBuf {
-        self.root.path().join("workspace")
-    }
-
-    fn scratch(&self) -> PathBuf {
-        self.root.path().join("scratch")
+    fn artifact(&self) -> PathBuf {
+        self.root.join("artifact")
     }
 
     fn worker(&self) -> PathBuf {
-        self.root.path().join("worker")
-    }
-
-    fn license_export(&self) -> PathBuf {
-        self.root.path().join("license-export")
-    }
-
-    fn store_root(&self) -> PathBuf {
-        self.root.path().join("runtime-store")
-    }
-
-    fn store(&self) -> Store {
-        let validator: Validator = validate_generation;
-
-        BuildStore::open(self.store_root(), validator).unwrap()
-    }
-
-    /// Runs `build` with paths this fixture owns.
-    fn run<T>(&self, with: impl FnOnce(&BuildAssembly<'_>) -> T) -> T {
-        let workspace = self.workspace();
-        let license_export = self.license_export();
-        let worker = self.worker();
-        let scratch = self.scratch();
-
-        with(&BuildAssembly {
-            recipe: &self.recipe,
-            provider: &self.provider,
-            platform: &self.platform,
-            provider_output: &workspace,
-            license_export: &license_export,
-            worker: &worker,
-            scratch: &scratch,
-            probe: self.probe,
-        })
-    }
-
-    fn build_into(
-        &self,
-        store: &Store,
-        activation: Option<RuntimeActivationMode>,
-    ) -> Result<ripht_build::RuntimePublicationOutcome, BuildError> {
-        self.run(|build| store.build(build, activation))
+        self.root.join("worker")
     }
 
     fn set_worker(&self, bytes: &[u8]) {
         write_executable(&self.worker(), bytes);
     }
 
+    fn store(&self) -> Store {
+        let validator: Validator = validate_generation;
+
+        BuildStore::open(self.root.join("runtime-store"), validator).unwrap()
+    }
+
+    fn assemble(&self) -> Result<BuildTree, RuntimeAssemblyError> {
+        BuildTree::from_prefix_artifact(
+            &self.artifact(),
+            &self.worker(),
+            &self.root.join("scratch"),
+        )
+    }
+
+    fn install(&self, store: &Store) -> RuntimePublicationOutcome {
+        store
+            .install(self.assemble().unwrap().path(), None)
+            .unwrap()
+    }
+
     fn scratch_entries(&self) -> Vec<String> {
-        fs::read_dir(self.scratch())
+        fs::read_dir(self.root.join("scratch"))
             .unwrap()
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
             .collect()
     }
 
-    fn rewrite(&self, relative: &str, from: &str, to: &str) {
-        let path = self.workspace().join(relative);
-        let text = fs::read_to_string(&path).unwrap();
+    /// Asserts that assembly fails as `expected` says and leaves nothing behind.
+    fn assert_refused(&self, expected: impl FnOnce(&RuntimeAssemblyError) -> bool) {
+        let error = self.assemble().unwrap_err();
 
-        assert!(text.contains(from), "{relative} does not contain {from}");
-        fs::write(path, text.replace(from, to)).unwrap();
-    }
-
-    /// Asserts that the last build published nothing and left nothing behind.
-    fn assert_untouched(&self) {
-        assert!(
-            !self.store_root().exists(),
-            "a failed build created the store"
-        );
+        assert!(expected(&error), "unexpected refusal: {error:?}");
         assert_eq!(self.scratch_entries(), Vec::<String>::new());
     }
+}
+
+/// Stages `workspace` into `artifact` the way `ripht-prefix stage` lays it out.
+fn stage_artifact(root: &Path, workspace: &Path, artifact: &Path) {
+    let extensions = ExtensionInputs {
+        baseline: vec!["igbinary".to_string()],
+        ..ExtensionInputs::new()
+    }
+    .resolve()
+    .unwrap();
+    let target = RuntimeTargetTriple::new(runtime_target()).unwrap();
+    let recipe = RuntimeRecipe::builder(PHP_VERSION, target.clone(), extensions)
+        .sapi(BuildSapi::Cli)
+        .sapi(BuildSapi::Embed)
+        .package_source_policy(PackageSourcePolicy::SourceOnly)
+        .build()
+        .unwrap();
+    let provider =
+        ProviderPin::new("static-php-cli", PROVIDER_VERSION, target, "e".repeat(64)).unwrap();
+    let output = read_static_php_cli_output(&recipe, workspace).unwrap();
+    let lock = source_build_lock(&recipe, output, provider).unwrap();
+    let prefix = materialize_static_php_cli_prefix(
+        &recipe,
+        &lock,
+        workspace,
+        &artifact.join("php"),
+        &platform_inputs(root),
+    )
+    .unwrap();
+
+    fs::write(
+        artifact.join("ripht-recipe.json"),
+        recipe.to_json().unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        artifact.join("stage.json"),
+        serde_json::to_vec(&json!({
+            "prefix": prefix.path(),
+            "identity": prefix.identity(),
+            "build_lock": lock,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    write_license_export(&artifact.join("provider-licenses"));
 }
 
 /// The structural check a consumer would supply: the profile, lock, and both
@@ -353,11 +450,6 @@ fn validate_generation(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// A `bin/php` that reports `extensions` (plus the core set) and exits.
-fn php_script(extensions: &[&str]) -> String {
-    format!("#!/bin/sh\nprintf '%s' '{}'\n", probe_json(extensions))
-}
-
 /// A `ripht` worker that reports its linked PHP when probed through `run`.
 fn ripht_worker_script(version: &str, extensions: &[&str], zend_extensions: &[&str]) -> String {
     let mut profile: serde_json::Value = serde_json::from_str(&probe_json(extensions)).unwrap();
@@ -369,16 +461,6 @@ fn ripht_worker_script(version: &str, extensions: &[&str], zend_extensions: &[&s
 [ "$1" = run ] && [ "$2" = -n ] && [ "$3" = -r ] || exit 2
 printf '%s' '{profile}'
 "#
-    )
-}
-
-/// A `bin/php` that creates `started`, waits for `release`, then reports.
-fn gated_php_script(started: &Path, release: &Path) -> String {
-    format!(
-        "#!/bin/sh\n: > '{}'\nwhile [ ! -e '{}' ]; do /bin/sleep 0.05; done\nprintf '%s' '{}'\n",
-        started.display(),
-        release.display(),
-        probe_json(&["igbinary"]),
     )
 }
 
@@ -445,8 +527,9 @@ fn write_provider_output(workspace: &Path) {
     .unwrap();
 }
 
-fn write_buildroot(workspace: &Path, php: &str) {
+fn write_buildroot(workspace: &Path) {
     let buildroot = workspace.join("buildroot");
+    let php = format!("#!/bin/sh\nprintf '%s' '{}'\n", probe_json(&["igbinary"]));
 
     write_executable(&buildroot.join("bin/php"), php.as_bytes());
 
@@ -552,22 +635,6 @@ fn sha256(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
-fn execution_target() -> &'static str {
-    match (
-        std::env::consts::ARCH,
-        std::env::consts::OS,
-        cfg!(target_env = "musl"),
-    ) {
-        ("aarch64", "macos", _) => "aarch64-apple-darwin",
-        ("x86_64", "macos", _) => "x86_64-apple-darwin",
-        ("aarch64", "linux", true) => "aarch64-unknown-linux-musl",
-        ("x86_64", "linux", true) => "x86_64-unknown-linux-musl",
-        ("aarch64", "linux", false) => "aarch64-unknown-linux-gnu",
-        ("x86_64", "linux", false) => "x86_64-unknown-linux-gnu",
-        _ => panic!("unsupported test target"),
-    }
-}
-
 fn runtime_target() -> &'static str {
     match (std::env::consts::ARCH, std::env::consts::OS) {
         ("aarch64", "macos") => "aarch64-apple-darwin",
@@ -586,475 +653,4 @@ fn provider_platform() -> &'static str {
         ("x86_64", "linux") => "linux-x86_64",
         _ => panic!("unsupported test target"),
     }
-}
-
-fn wait_for(path: &Path) {
-    let deadline = Instant::now() + Duration::from_secs(60);
-
-    while !path.exists() {
-        assert!(
-            Instant::now() < deadline,
-            "{} never appeared",
-            path.display()
-        );
-        thread::sleep(Duration::from_millis(20));
-    }
-}
-
-/// Runs `during` while a build of `fixture` is blocked inside its `bin/php`
-/// probe, which is the middle of source preparation, then releases the build.
-fn while_a_build_prepares<T>(
-    fixture: &Fixture,
-    store: &Store,
-    during: impl FnOnce() -> T,
-) -> (ripht_build::RuntimePublicationOutcome, T) {
-    let started = fixture.root.path().join("probe-started");
-    let release = fixture.root.path().join("probe-release");
-
-    // The gated script replaces the fixture's fast one, so the buildroot is
-    // rewritten before the build reads it.
-    write_executable(
-        &fixture.workspace().join("buildroot/bin/php"),
-        gated_php_script(&started, &release).as_bytes(),
-    );
-
-    thread::scope(|scope| {
-        let build = scope.spawn(|| fixture.build_into(store, None));
-
-        wait_for(&started);
-
-        let observed = during();
-
-        fs::write(&release, b"").unwrap();
-
-        (build.join().unwrap().unwrap(), observed)
-    })
-}
-
-#[test]
-fn a_build_publishes_a_generation_named_by_its_content_and_leaves_current_alone() {
-    let fixture = Fixture::new();
-    let store = fixture.store();
-
-    let outcome = fixture.build_into(&store, None).unwrap();
-
-    assert_eq!(
-        outcome.disposition,
-        RuntimePublicationDisposition::Published
-    );
-    assert_eq!(outcome.previous, None);
-
-    let listing = store.list(RuntimeVerification::Full).unwrap();
-
-    assert_eq!(listing.current, CurrentBuild::Absent);
-
-    let [entry] = listing.builds.as_slice() else {
-        panic!("expected exactly one generation: {:?}", listing.builds);
-    };
-
-    assert_eq!(entry.id, outcome.build_id);
-    assert_eq!(entry.state, BuildState::Ready);
-    assert_eq!(entry.verification, Some(BuildVerification::Verified));
-    assert!(!entry.selected);
-    assert_eq!(fixture.scratch_entries(), Vec::<String>::new());
-
-    for name in [
-        "prefix/lib/libphp.a",
-        "prefix/lib/ripht-link-plan.json",
-        "php",
-        "worker",
-        "notices/php-src_LICENSE.txt",
-        "ripht-recipe.json",
-        "ripht-build-lock.json",
-        "ripht-runtime.json",
-        "ripht-licenses.json",
-    ] {
-        assert!(entry.path.join(name).is_file(), "{name} is missing");
-    }
-
-    assert_eq!(
-        fs::read(entry.path.join("worker")).unwrap(),
-        fs::read(fixture.worker()).unwrap()
-    );
-}
-
-#[test]
-fn the_profile_records_the_worker_the_lock_and_the_typed_extension_records() {
-    let fixture = Fixture::new();
-    let store = fixture.store();
-    let outcome = fixture.build_into(&store, None).unwrap();
-    let root = store
-        .root()
-        .join("generations")
-        .join(outcome.build_id.as_str());
-    let profile = RuntimeProfileMetadata::from_json(
-        &fs::read_to_string(root.join("ripht-runtime.json")).unwrap(),
-    )
-    .unwrap();
-    let lock = RuntimeBuildLock::from_json(
-        &fs::read_to_string(root.join("ripht-build-lock.json")).unwrap(),
-    )
-    .unwrap();
-
-    assert_eq!(
-        profile.runtime_fingerprint(),
-        format!("sha256:{}", lock.sha256().unwrap())
-    );
-    assert_eq!(profile.build_lock_sha256(), lock.sha256().unwrap());
-    assert_eq!(profile.php_version(), PHP_VERSION);
-    assert_eq!(profile.artifacts().prefix().as_str(), "prefix");
-    assert_eq!(profile.artifacts().worker().as_str(), "worker");
-    assert_eq!(profile.artifacts().php().as_str(), "php");
-    assert_eq!(
-        profile.artifact_digests().worker(),
-        sha256(&fs::read(fixture.worker()).unwrap())
-    );
-    assert_eq!(profile.extensions(), lock.resolved_extensions());
-    assert!(
-        profile
-            .extensions()
-            .iter()
-            .any(|extension| extension.name().as_str() == "igbinary")
-    );
-    assert_eq!(
-        profile.provenance().provider_version(),
-        Some(lock.provider().version())
-    );
-    assert!(profile.provenance().link_plan_digest().is_some());
-    assert!(profile.provenance().source_digest().is_some());
-}
-
-#[test]
-fn identical_builds_share_a_generation_id_and_the_second_reports_reuse() {
-    let fixture = Fixture::new();
-    let store = fixture.store();
-
-    let first = fixture.build_into(&store, None).unwrap();
-    let second = fixture.build_into(&store, None).unwrap();
-
-    assert_eq!(first.build_id, second.build_id);
-    assert_eq!(first.disposition, RuntimePublicationDisposition::Published);
-    assert_eq!(second.disposition, RuntimePublicationDisposition::Reused);
-    assert_eq!(
-        store
-            .list(RuntimeVerification::Structural)
-            .unwrap()
-            .builds
-            .len(),
-        1
-    );
-    assert_eq!(fixture.scratch_entries(), Vec::<String>::new());
-}
-
-#[test]
-fn a_different_worker_is_a_different_generation() {
-    let fixture = Fixture::new();
-    let store = fixture.store();
-
-    let first = fixture.build_into(&store, None).unwrap();
-
-    fixture.set_worker(b"#!/bin/sh\nexit 1\n");
-
-    let second = fixture.build_into(&store, None).unwrap();
-
-    assert_ne!(first.build_id, second.build_id);
-    assert_eq!(second.disposition, RuntimePublicationDisposition::Published);
-    assert_eq!(
-        store
-            .list(RuntimeVerification::Structural)
-            .unwrap()
-            .builds
-            .len(),
-        2
-    );
-}
-
-#[test]
-fn an_activating_build_selects_the_generation_it_publishes() {
-    let fixture = Fixture::new();
-    let store = fixture.store();
-
-    let outcome = fixture
-        .build_into(&store, Some(RuntimeActivationMode::Initialize))
-        .unwrap();
-    let listing = store.list(RuntimeVerification::Structural).unwrap();
-
-    assert_eq!(
-        listing.current,
-        CurrentBuild::Selected(outcome.build_id.clone())
-    );
-    assert!(listing.builds[0].selected);
-}
-
-#[test]
-fn store_operations_succeed_while_a_build_prepares_its_source() {
-    let fixture = Fixture::new();
-    let store = fixture.store();
-
-    let first = fixture.build_into(&store, None).unwrap().build_id;
-
-    fixture.set_worker(b"#!/bin/sh\nexit 2\n");
-
-    let second = fixture
-        .build_into(&store, Some(RuntimeActivationMode::Initialize))
-        .unwrap()
-        .build_id;
-
-    fixture.set_worker(b"#!/bin/sh\nexit 3\n");
-
-    let (third, observed) = while_a_build_prepares(&fixture, &store, || {
-        let listing = store.list(RuntimeVerification::Structural).unwrap();
-        let selected = store.select(&BuildSelector::from(&first)).unwrap();
-        let collected = store.gc(RuntimeGcOptions::default()).unwrap();
-        let entries = fs::read_dir(store.root().join("staging")).unwrap().count();
-
-        (listing, selected, collected, entries)
-    });
-    let (listing, selected, collected, staging_entries) = observed;
-
-    assert_eq!(listing.builds.len(), 2);
-    assert_eq!(listing.current, CurrentBuild::Selected(second.clone()));
-    assert_eq!(selected.disposition, RuntimeSelectDisposition::Switched);
-    assert_eq!(selected.build_id, first);
-    assert_eq!(collected.retired, vec![second]);
-    assert_eq!(staging_entries, 0);
-    assert_ne!(third.build_id, first);
-    assert_eq!(third.disposition, RuntimePublicationDisposition::Published);
-
-    let listing = store.list(RuntimeVerification::Full).unwrap();
-    let ids = listing
-        .builds
-        .iter()
-        .map(|entry| entry.id.clone())
-        .collect::<Vec<_>>();
-
-    assert_eq!(listing.current, CurrentBuild::Selected(first.clone()));
-    assert!(ids.contains(&first) && ids.contains(&third.build_id));
-    assert_eq!(ids.len(), 2);
-}
-
-#[test]
-fn a_build_creates_neither_the_store_nor_its_directories_while_it_prepares() {
-    let fixture = Fixture::new();
-    let store = fixture.store();
-
-    let (outcome, existed) =
-        while_a_build_prepares(&fixture, &store, || fixture.store_root().exists());
-
-    assert!(!existed, "the store root existed during preparation");
-    assert_eq!(
-        outcome.disposition,
-        RuntimePublicationDisposition::Published
-    );
-    assert!(fixture.store_root().join("generations").is_dir());
-}
-
-#[test]
-fn an_assembled_tree_is_complete_and_disappears_with_its_owner() {
-    let fixture = Fixture::new();
-
-    let tree = fixture.run(|build| build.assemble()).unwrap();
-    let path = tree.path().to_path_buf();
-
-    assert!(path.join("ripht-runtime.json").is_file());
-    validate_generation(&path).unwrap();
-    assert_eq!(
-        tree.build_lock_sha256(),
-        RuntimeBuildLock::from_json(
-            &fs::read_to_string(path.join("ripht-build-lock.json")).unwrap()
-        )
-        .unwrap()
-        .sha256()
-        .unwrap()
-    );
-    assert_eq!(fixture.scratch_entries().len(), 1);
-    assert!(!fixture.store_root().exists());
-
-    drop(tree);
-
-    assert!(!path.exists());
-    assert_eq!(fixture.scratch_entries(), Vec::<String>::new());
-}
-
-fn assert_assembly_refused(
-    fixture: &Fixture,
-    expected: impl FnOnce(&RuntimeAssemblyError) -> bool,
-) {
-    let store = fixture.store();
-
-    match fixture.build_into(&store, None) {
-        Err(RuntimeBuildError::Assembly(error)) => {
-            assert!(expected(&error), "unexpected refusal: {error:?}");
-        }
-        other => panic!("expected an assembly refusal, got {other:?}"),
-    }
-
-    fixture.assert_untouched();
-}
-
-#[test]
-fn a_missing_worker_is_refused() {
-    let fixture = Fixture::new();
-
-    fs::remove_file(fixture.worker()).unwrap();
-
-    assert_assembly_refused(&fixture, |error| {
-        matches!(error, RuntimeAssemblyError::WorkerMissing { .. })
-    });
-}
-
-#[test]
-fn a_worker_without_execute_permission_is_refused() {
-    let fixture = Fixture::new();
-
-    fs::set_permissions(fixture.worker(), fs::Permissions::from_mode(0o644)).unwrap();
-
-    assert_assembly_refused(&fixture, |error| {
-        matches!(error, RuntimeAssemblyError::WorkerNotExecutable { .. })
-    });
-}
-
-#[test]
-fn a_worker_that_is_a_directory_is_refused() {
-    let fixture = Fixture::new();
-
-    fs::remove_file(fixture.worker()).unwrap();
-    fs::create_dir(fixture.worker()).unwrap();
-
-    assert_assembly_refused(&fixture, |error| {
-        matches!(error, RuntimeAssemblyError::WorkerNotRegular { .. })
-    });
-}
-
-#[test]
-fn an_empty_worker_is_refused() {
-    let fixture = Fixture::new();
-
-    fixture.set_worker(b"");
-
-    assert_assembly_refused(&fixture, |error| {
-        matches!(error, RuntimeAssemblyError::WorkerEmpty { .. })
-    });
-}
-
-#[test]
-fn tampered_provider_output_is_refused() {
-    let fixture = Fixture::new();
-
-    fixture.rewrite(
-        "buildroot/build-manifest.json",
-        "\"schema-version\": 1",
-        "\"schema-version\": 2",
-    );
-
-    assert_assembly_refused(&fixture, |error| {
-        matches!(
-            error,
-            RuntimeAssemblyError::ProviderOutput(
-                StaticPhpCliOutputReadError::UnsupportedManifestSchema { .. }
-            )
-        )
-    });
-}
-
-#[test]
-fn provider_output_that_lacks_a_recipe_extension_is_refused() {
-    let fixture = Fixture::with_extensions(&["igbinary", "mbstring"], &["igbinary"]);
-
-    assert_assembly_refused(&fixture, |error| {
-        matches!(error, RuntimeAssemblyError::ProviderOutput(_))
-    });
-}
-
-#[test]
-fn provider_output_from_another_provider_release_is_refused() {
-    let fixture = Fixture::new();
-
-    fixture.rewrite(
-        "buildroot/build-manifest.json",
-        "\"spc-version\": \"3.0.0-alpha1\"",
-        "\"spc-version\": \"9.9.9\"",
-    );
-
-    assert_assembly_refused(&fixture, |error| {
-        matches!(error, RuntimeAssemblyError::BuildLock(_))
-    });
-}
-
-#[test]
-fn a_prefix_that_loads_an_unlisted_extension_is_refused() {
-    let fixture = Fixture::with_extensions(&["igbinary"], &["igbinary", "bcmath"]);
-
-    assert_assembly_refused(&fixture, |error| {
-        matches!(
-            error,
-            RuntimeAssemblyError::Prefix(StaticPhpCliPrefixError::UnexpectedRuntimeExtension {
-                extension
-            }) if extension == "bcmath"
-        )
-    });
-}
-
-#[test]
-fn a_prefix_that_omits_a_listed_extension_is_refused() {
-    let fixture = Fixture::with_extensions(&["igbinary"], &[]);
-
-    assert_assembly_refused(&fixture, |error| {
-        matches!(
-            error,
-            RuntimeAssemblyError::Prefix(StaticPhpCliPrefixError::MissingRuntimeExtension {
-                extension
-            }) if extension == "igbinary"
-        )
-    });
-}
-
-#[test]
-fn a_license_export_without_its_summary_is_refused_after_the_prefix_exists() {
-    let fixture = Fixture::new();
-
-    fs::remove_file(fixture.license_export().join("SUMMARY.json")).unwrap();
-
-    assert_assembly_refused(&fixture, |error| {
-        matches!(error, RuntimeAssemblyError::Licenses(_))
-    });
-}
-
-#[test]
-fn a_build_interrupted_during_the_probe_leaves_nothing_visible_or_behind() {
-    let mut fixture = Fixture::new();
-    let store = fixture.store();
-    let started = fixture.root.path().join("probe-started");
-    let release = fixture.root.path().join("probe-release");
-
-    write_executable(
-        &fixture.workspace().join("buildroot/bin/php"),
-        gated_php_script(&started, &release).as_bytes(),
-    );
-
-    fixture.probe = StaticPhpCliProbeExecution::new(
-        Duration::from_millis(300),
-        Duration::from_millis(100),
-        1024 * 1024,
-    )
-    .unwrap();
-
-    let result = fixture.build_into(&store, None);
-
-    fs::write(&release, b"").unwrap();
-
-    // The release exists only after the build returns, so the deadline always
-    // ends the probe, whether or not the script reached its first line: the
-    // first exec of the probe's fresh copy can outlast the deadline on a loaded
-    // macOS host.
-    assert!(
-        matches!(
-            &result,
-            Err(RuntimeBuildError::Assembly(RuntimeAssemblyError::Prefix(
-                StaticPhpCliPrefixError::InvalidRuntimeProbe { detail }
-            ))) if detail.ends_with("timed_out")
-        ),
-        "{result:?}"
-    );
-    fixture.assert_untouched();
 }

@@ -23,6 +23,8 @@ use super::{
     read_directory_names,
 };
 
+mod publisher;
+
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
 type Validator = fn(&Path) -> io::Result<()>;

@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 
 use ripht_build::{
     BuildSapi, ResolvedArtifact, ResolvedArtifactKind, RuntimeBuildLock, RuntimeRecipe,
-    StaticPhpCliPlatformInputs, StaticPhpCliPrefix, StaticPhpCliPrefixActivationError,
-    StaticPhpCliPrefixError, activate_static_php_cli_prefix, materialize_static_php_cli_prefix,
+    StaticPhpCliPlatformInputs, StaticPhpCliPrefix, StaticPhpCliPrefixError,
+    materialize_static_php_cli_prefix,
 };
 use ripht_runtime_manifest::{
     BuiltExtension, BuiltExtensions, ExtensionInputs, LINK_PLAN_SCHEMA_VERSION, ProviderPin,
@@ -1054,147 +1054,29 @@ fn reopens_the_complete_selected_prefix_and_rejects_tree_changes() {
 }
 
 #[test]
-fn activates_clean_prefix_and_retires_previous_prefix_explicitly() {
+fn reopening_rejects_a_symlinked_prefix_and_hard_linked_files() {
     let fixture = Fixture::new("-Lplaceholder -lphp -lz");
-    let stage = materialized_linux_prefix(&fixture, "stage");
-    let destination = fixture.destination("selected");
+    let prefix = materialized_linux_prefix(&fixture, "prefix");
+    let recipe = recipe("x86_64-unknown-linux-musl");
+    let lock = build_lock(&recipe);
+    let identity = prefix.identity();
+    let link = fixture.destination("link");
+    symlink(prefix.path(), &link).unwrap();
 
-    let activation = activate_static_php_cli_prefix(stage, &destination).unwrap();
-
-    assert_eq!(activation.prefix().path(), destination);
-    assert!(activation.previous().is_none());
-    assert!(destination.join("bin/php").is_file());
-    let selected = activation.retire_previous().unwrap();
-    assert_eq!(selected.path(), destination);
-}
-
-#[test]
-fn activation_retains_then_retires_the_exact_previous_prefix() {
-    let fixture = Fixture::new("-Lplaceholder -lphp -lz");
-    let stage = materialized_linux_prefix(&fixture, "stage");
-    let destination = fixture.destination("selected");
-    fs::create_dir(&destination).unwrap();
-    fs::write(destination.join("old"), b"old").unwrap();
-
-    let activation = activate_static_php_cli_prefix(stage, &destination).unwrap();
-    let backup = activation.previous().unwrap().path().to_path_buf();
-
-    assert_eq!(fs::read(backup.join("old")).unwrap(), b"old");
-    assert!(destination.join("bin/php").is_file());
-    activation.retire_previous().unwrap();
-    assert!(!backup.exists());
-}
-
-#[test]
-fn activation_rejects_replaced_symlinked_and_hard_linked_stages() {
-    let fixture = Fixture::new("-Lplaceholder -lphp -lz");
-    let stage = materialized_linux_prefix(&fixture, "stage");
-    let staged_path = stage.path().to_path_buf();
-    let moved = fixture.destination("moved-stage");
-    fs::rename(&staged_path, &moved).unwrap();
-    fs::create_dir(&staged_path).unwrap();
     assert!(matches!(
-        activate_static_php_cli_prefix(stage, fixture.destination("selected")),
-        Err(StaticPhpCliPrefixActivationError::UnsafePath { .. })
+        StaticPhpCliPrefix::open(&recipe, &lock, &link, &identity),
+        Err(StaticPhpCliPrefixError::UnverifiedTree(_))
     ));
-    assert!(staged_path.is_dir());
 
-    let fixture = Fixture::new("-Lplaceholder -lphp -lz");
-    let stage = materialized_linux_prefix(&fixture, "stage");
-    let destination = fixture.destination("selected");
-    let outside = fixture.destination("outside");
-    fs::create_dir(&outside).unwrap();
-    symlink(&outside, &destination).unwrap();
-    assert!(matches!(
-        activate_static_php_cli_prefix(stage, &destination),
-        Err(StaticPhpCliPrefixActivationError::UnsafePath { .. })
-    ));
-    assert_eq!(fs::read_link(destination).unwrap(), outside);
-
-    let fixture = Fixture::new("-Lplaceholder -lphp -lz");
-    let stage = materialized_linux_prefix(&fixture, "stage");
     fs::hard_link(
-        stage.path().join("bin/php"),
-        stage.path().join("bin/php-alias"),
+        prefix.path().join("bin/php"),
+        prefix.path().join("bin/php-alias"),
     )
     .unwrap();
     assert!(matches!(
-        activate_static_php_cli_prefix(stage, fixture.destination("selected")),
-        Err(StaticPhpCliPrefixActivationError::UnsafePath { .. })
+        StaticPhpCliPrefix::open(&recipe, &lock, prefix.path(), &identity),
+        Err(StaticPhpCliPrefixError::UnverifiedTree(_))
     ));
-
-    let fixture = Fixture::new("-Lplaceholder -lphp -lz");
-    let stage = materialized_linux_prefix(&fixture, "stage");
-    fs::write(
-        stage.path().join("lib/libphp.a"),
-        b"changed after validation",
-    )
-    .unwrap();
-    assert!(matches!(
-        activate_static_php_cli_prefix(stage, fixture.destination("selected")),
-        Err(StaticPhpCliPrefixActivationError::UnsafePath { .. })
-    ));
-}
-
-#[test]
-fn uncommitted_activation_restores_the_previous_selection_on_drop() {
-    let fixture = Fixture::new("-Lplaceholder -lphp -lz");
-    let stage = materialized_linux_prefix(&fixture, "stage");
-    let stage_path = stage.path().to_path_buf();
-    let destination = fixture.destination("selected");
-    fs::create_dir(&destination).unwrap();
-    fs::write(destination.join("old"), b"old").unwrap();
-
-    let activation = activate_static_php_cli_prefix(stage, &destination).unwrap();
-    assert!(destination.join("bin/php").is_file());
-    drop(activation);
-
-    assert_eq!(fs::read(destination.join("old")).unwrap(), b"old");
-    assert!(stage_path.join("bin/php").is_file());
-}
-
-#[test]
-fn explicit_abort_returns_the_prefix_to_its_stage_path() {
-    let fixture = Fixture::new("-Lplaceholder -lphp -lz");
-    let stage = materialized_linux_prefix(&fixture, "stage");
-    let stage_path = stage.path().to_path_buf();
-    let destination = fixture.destination("selected");
-
-    let staged = activate_static_php_cli_prefix(stage, &destination)
-        .unwrap()
-        .abort()
-        .unwrap();
-
-    assert_eq!(staged.path(), stage_path);
-    assert!(!destination.exists());
-    assert!(stage_path.join("bin/php").is_file());
-}
-
-#[test]
-fn retirement_preserves_a_replacement_at_the_backup_path() {
-    let fixture = Fixture::new("-Lplaceholder -lphp -lz");
-    let stage = materialized_linux_prefix(&fixture, "stage");
-    let destination = fixture.destination("selected");
-    fs::create_dir(&destination).unwrap();
-    fs::write(destination.join("old"), b"old").unwrap();
-    let activation = activate_static_php_cli_prefix(stage, &destination).unwrap();
-    let backup = activation.previous().unwrap().path().to_path_buf();
-    let displaced = fixture.destination("displaced-backup");
-    fs::rename(&backup, &displaced).unwrap();
-    fs::create_dir(&backup).unwrap();
-    fs::write(backup.join("replacement"), b"replacement").unwrap();
-
-    assert!(matches!(
-        activation.retire_previous(),
-        Err(StaticPhpCliPrefixActivationError::UnsafePath { .. })
-            | Err(StaticPhpCliPrefixActivationError::Io { .. })
-    ));
-    assert_eq!(
-        fs::read(backup.join("replacement")).unwrap(),
-        b"replacement"
-    );
-    assert_eq!(fs::read(displaced.join("old")).unwrap(), b"old");
-    assert!(destination.join("bin/php").is_file());
 }
 
 const RELATIVE_CHILD: &str = "RIPHT_BUILD_RELATIVE_PREFIX_CHILD";
@@ -1202,12 +1084,12 @@ const RELATIVE_CHILD: &str = "RIPHT_BUILD_RELATIVE_PREFIX_CHILD";
 /// A prefix named relative to the working directory, one level down, as a
 /// workflow's `--out out/php` names it.
 #[test]
-fn materializes_and_activates_prefixes_named_relative_to_the_working_directory() {
+fn materializes_a_prefix_named_relative_to_the_working_directory() {
     if std::env::var_os(RELATIVE_CHILD).is_none() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "materializes_and_activates_prefixes_named_relative_to_the_working_directory",
+                "materializes_a_prefix_named_relative_to_the_working_directory",
                 "--test-threads=1",
             ])
             .env(RELATIVE_CHILD, "1")
@@ -1255,8 +1137,5 @@ fn materializes_and_activates_prefixes_named_relative_to_the_working_directory()
     )
     .unwrap();
     assert_eq!(prefix.path(), root.join("out/stage"));
-
-    let activation = activate_static_php_cli_prefix(prefix, "selected").unwrap();
-    assert_eq!(activation.prefix().path(), root.join("selected"));
-    assert!(root.join("selected/bin/php").is_file());
+    assert!(root.join("out/stage/bin/php").is_file());
 }

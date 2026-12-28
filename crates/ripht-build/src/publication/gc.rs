@@ -109,7 +109,7 @@ where
 
         Some(
             store
-                .try_publisher_with(
+                .try_publisher(
                     identity_validator(validator),
                     Acquisition::Lenient,
                     LockWait::Immediate,

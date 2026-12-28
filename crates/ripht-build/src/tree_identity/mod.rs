@@ -6,7 +6,8 @@
 //! - `spc_output::hash_directory_files` resolves symlinks and hashes file
 //!   contents only; used when locking downloaded `static-php-cli` sources.
 //! - `spc_prefix::sync_cap_tree` hashes full permission bits (so it changes
-//!   when a prefix is frozen read-only); used for prefix activation checks.
+//!   when a prefix is frozen read-only); used to refuse a prefix that changes
+//!   while it is checked.
 //! - This module hashes directories and the executable bit only, so the digest
 //!   stays identical across read-only freezing and different `umask` settings.
 //!
@@ -38,9 +39,9 @@
 //! into a prefix (at most 155 bytes) and name (at most 100 bytes); paths that
 //! cannot split are rejected.
 //!
-//! An optional leading member (used for `ripht-bundle.json`) is written before
-//! the tree entries, excluded from `tree_sha256`, and returned directly to the
-//! caller during extraction rather than written into the destination directory.
+//! A leading member (`ripht-bundle.json`) is written before the tree entries,
+//! excluded from `tree_sha256`, and returned directly to the caller during
+//! extraction rather than written into the destination directory.
 //!
 //! # Safety refusals
 //!
@@ -65,24 +66,15 @@ mod scanned;
 mod tests;
 
 use std::io;
-#[cfg(test)]
-use std::io::Write;
 use std::path::Path;
 
 use cap_std::fs::Dir;
 
 pub(crate) use archive::LeadingMember;
-#[cfg(test)]
-pub(crate) use archive::TreeArchiveIdentity;
 pub(crate) use copy::copy_tree;
 pub use error::{PathRefusal, TreeIdentityError, TreeLimit, UnarchivableReason, UnsupportedKind};
 #[cfg(unix)]
-#[cfg(test)]
-pub(crate) use extract::{ExtractedTree, extract_archive, extract_archive_expecting};
-#[cfg(unix)]
-pub(crate) use extract::{LeadingSpec, extract_archive_with_leading, read_leading_member};
-#[cfg(test)]
-pub(crate) use path::{EntryKind, TreeEntry};
+pub(crate) use extract::{LeadingSpec, extract_archive, read_leading_member};
 pub(crate) use scanned::ScannedTree;
 
 /// Bounds enforced while scanning a directory or extracting an archive.
@@ -175,23 +167,4 @@ pub(super) fn digest_directory(
     let entries = scan::scan_tree(root, limits)?;
 
     archive::emit_tree::<io::Sink>(root, &entries, None)
-}
-
-/// Writes the deterministic archive of the tree rooted at `root` to `out`.
-///
-/// Returns the archive digest, the canonical tree digest, and the entry
-/// count. Both digests are computed from the same bytes that were read.
-///
-/// Production callers hold a [`ScannedTree`] and write through it; this is the
-/// one-call form the tests use.
-#[cfg(test)]
-pub(crate) fn write_archive<W: Write>(
-    root: &Path,
-    limits: &TreeLimits,
-    out: W,
-) -> Result<TreeArchiveIdentity, TreeIdentityError> {
-    let root = scan::open_directory(root)?;
-    let entries = scan::scan_tree(&root, limits)?;
-
-    archive::write_entries(&root, &entries, out)
 }

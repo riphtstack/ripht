@@ -4,9 +4,8 @@ use std::fs;
 use std::path::Path;
 
 use ripht_build::{
-    BuildSapi, PackageSourcePolicy, ProviderOutputError, ResolvedArtifactKind,
-    ResolvedArtifactRepresentation, RuntimeRecipe, StaticPhpCliOutputReadError,
-    read_static_php_cli_output, source_build_lock,
+    BuildSapi, PackageSourcePolicy, ProviderOutputError, ResolvedArtifactKind, RuntimeRecipe,
+    StaticPhpCliOutputReadError, read_static_php_cli_output, source_build_lock,
 };
 use ripht_runtime_manifest::{ExtensionInputs, ProviderPin, RuntimeTargetTriple};
 use serde_json::{Map, Value, json};
@@ -512,14 +511,11 @@ fn directory_backed_output_records_stable_tree_and_replay_archive_identities() {
         .find(|artifact| artifact.name() == "zlib")
         .unwrap();
 
+    assert_eq!(first, second);
     assert_eq!(
-        first.representation(),
-        ResolvedArtifactRepresentation::Directory
+        serde_json::to_value(first).unwrap()["representation"],
+        "directory"
     );
-    assert_eq!(first.sha256(), second.sha256());
-    assert_eq!(first.replay_sha256(), second.replay_sha256());
-    assert_eq!(first.sha256().len(), 64);
-    assert_eq!(first.replay_sha256().unwrap().len(), 64);
 }
 
 #[test]
@@ -555,6 +551,21 @@ fn source_override_restores_declared_provenance_after_local_staging() {
     assert!(matches!(
         read_static_php_cli_output(&recipe, workspace.path()).unwrap_err(),
         StaticPhpCliOutputReadError::SourceOverrideDigestMismatch { .. }
+    ));
+}
+
+#[test]
+fn output_of_another_manifest_schema_is_refused() {
+    let workspace = tempdir().unwrap();
+    fixture(workspace.path(), false);
+    let manifest_path = workspace.path().join("buildroot/build-manifest.json");
+    let mut manifest: Value = serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+    manifest["schema-version"] = json!(2);
+    fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+
+    assert!(matches!(
+        read_static_php_cli_output(&recipe(PackageSourcePolicy::PreferBinary), workspace.path()),
+        Err(StaticPhpCliOutputReadError::UnsupportedManifestSchema { found: 2, .. })
     ));
 }
 
@@ -874,8 +885,7 @@ fn output_normalizes_a_relative_in_tree_file_symlink() {
         .find(|artifact| artifact.name() == "zlib")
         .unwrap();
 
-    assert_eq!(linked.sha256(), materialized.sha256());
-    assert_eq!(linked.replay_sha256(), materialized.replay_sha256());
+    assert_eq!(linked, materialized);
 }
 
 #[cfg(unix)]

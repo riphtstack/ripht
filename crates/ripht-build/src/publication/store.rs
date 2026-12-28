@@ -32,8 +32,6 @@ pub use ripht_runtime_manifest::{BuildName, BuildNameError, BuildSelection};
 
 #[cfg(any(unix, windows))]
 use crate::tree_identity::{TreeIdentityError, TreeLimits};
-#[cfg(unix)]
-use crate::{BuildAssembly, RuntimeBuildError};
 
 use super::{
     BuildId, BuildIdError, RuntimeActivationMode, RuntimePublicationOutcome,
@@ -573,10 +571,6 @@ pub enum BuildStoreError<E> {
     #[error(transparent)]
     Digest(#[from] BuildIdError),
 
-    /// A selector is malformed.
-    #[error(transparent)]
-    Selector(#[from] BuildSelectorError),
-
     /// No generation matches the selector.
     #[error("no runtime generation matches `{selector}`")]
     NotFound {
@@ -716,7 +710,6 @@ impl<E> BuildStoreError<E> {
         "runtime_not_ready",
         "runtime_tree_invalid",
         "selector_ambiguous",
-        "selector_invalid",
         "store_busy",
         "store_failed",
         "store_unsupported",
@@ -730,7 +723,6 @@ impl<E> BuildStoreError<E> {
             #[cfg(any(unix, windows))]
             Self::Identity { .. } => "runtime_tree_invalid",
             Self::Digest(_) => "runtime_tree_invalid",
-            Self::Selector(_) => "selector_invalid",
             Self::NotFound { .. } | Self::BuildMissing { .. } => "runtime_not_found",
             Self::BuildNotFound { .. } => "build_not_found",
             Self::BuildNameReserved { .. } => "build_name_reserved",
@@ -809,9 +801,9 @@ impl<E> BuildStoreError<E> {
 ///
 /// The store computes each generation's [`BuildId`] from the canonical tree
 /// digest (`tree_sha256`) of the complete tree in lowercase hex. A generation
-/// published directly through [`BuildPublisher`] with a different id is
-/// flagged as [`BuildVerification::IdentityMismatch`] under
-/// [`RuntimeVerification::Full`] and rejected by [`Self::select`].
+/// whose directory carries a different id is flagged as
+/// [`BuildVerification::IdentityMismatch`] under [`RuntimeVerification::Full`]
+/// and rejected by [`Self::select`].
 ///
 /// # Windows differences
 ///
@@ -840,8 +832,6 @@ impl<E> BuildStoreError<E> {
 /// - A worker that outlives its leasing host, for example after `SIGKILL` of
 ///   the host, runs without a lease, and a later collection can retire the
 ///   generation it was started from.
-///
-/// [`BuildPublisher`]: super::BuildPublisher
 pub struct BuildStore<V> {
     root: PathBuf,
     validator: V,
@@ -978,31 +968,6 @@ where
         name: &BuildName,
     ) -> Result<RuntimePublicationOutcome, BuildStoreError<E>> {
         publishing::install_with_name(&self.root, &self.validator, source, None, Some(name))
-    }
-
-    /// Builds the generation `build` describes and publishes it as
-    /// [`BuildStore::install`] does.
-    ///
-    /// The generation tree is assembled first, in a scratch directory outside the
-    /// store, without the publisher lock and without creating the store root.
-    /// Only then is the finished tree copied into the store under the lock, so
-    /// [`BuildStore::select`], [`BuildStore::gc`], and [`BuildStore::list`]
-    /// are not held up while the provider output is validated and the prefix is
-    /// probed. A build that fails before the copy publishes nothing and leaves the
-    /// store as it was. Building the same inputs again reuses the generation.
-    ///
-    /// The store never runs a provider. `build.provider_output` is the directory a
-    /// finished provider run wrote, and `build.worker` is an executable the
-    /// caller supplies; see [`BuildAssembly`].
-    #[cfg(unix)]
-    pub fn build(
-        &self,
-        build: &BuildAssembly<'_>,
-        activation: Option<RuntimeActivationMode>,
-    ) -> Result<RuntimePublicationOutcome, RuntimeBuildError<E>> {
-        let tree = build.assemble()?;
-
-        Ok(self.install(tree.path(), activation)?)
     }
 
     /// Points `current` at the generation `selector` names.

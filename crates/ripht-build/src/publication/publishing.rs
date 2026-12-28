@@ -101,7 +101,7 @@ where
     // converge on one `Published` and one `Reused`, not a losing caller
     // failing at once with a busy store.
     let mut publisher = store
-        .try_publisher_with(
+        .try_publisher(
             identity_validator(validator),
             acquisition,
             LockWait::Bounded,
@@ -158,12 +158,12 @@ where
     };
     let generation = reader::resolve(&reader::generation_ids(&root_dir, root)?, selector)?;
     let store = BuildPublicationStore::open(root)?;
-    // `select` runs the same `try_publisher_with` machinery as `install` and
-    // gets the same bounded backoff, for the same reason: two callers racing
+    // `select` acquires the publisher the way `install` does and gets the
+    // same bounded backoff, for the same reason: two callers racing
     // to activate the same generation should converge on one `Switched` and
     // one `AlreadyCurrent`, not a losing caller failing at once.
     let mut publisher = store
-        .try_publisher_with(
+        .try_publisher(
             identity_validator(validator),
             Acquisition::Lenient,
             LockWait::Bounded,

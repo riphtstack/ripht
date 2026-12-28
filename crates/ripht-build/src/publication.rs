@@ -83,7 +83,6 @@ pub use store::{
 };
 
 const PUBLICATION_INTENT_SCHEMA_VERSION: u32 = 2;
-const IMPLICIT_ACTIVATE_INTENT_SCHEMA_VERSION: u32 = 1;
 const CURRENT_POINTER: &str = "current";
 const GENERATIONS_DIRECTORY: &str = "generations";
 const LOCK_FILE: &str = ".publication.lock";
@@ -333,28 +332,19 @@ impl RuntimePublicationStoreError {
 
 /// A publication failure, preserving the caller's validation error type.
 #[derive(Debug, Error)]
-#[non_exhaustive]
-pub enum RuntimePublicationError<E> {
-    /// Publication storage or recovery failed.
+enum RuntimePublicationError<E> {
     #[error(transparent)]
     Store(#[from] RuntimePublicationStoreError),
 
-    /// The caller-supplied validator rejected a stage or generation.
     #[error("runtime generation validation failed for {path}: {source}")]
-    Validation {
-        /// The runtime tree supplied to the validator.
-        path: PathBuf,
-
-        /// The caller's exact validation failure.
-        source: E,
-    },
+    Validation { path: PathBuf, source: E },
 }
 
-/// Low-level handle for transactional publication into a runtime store.
+/// A runtime store opened for transactional publication.
 ///
-/// Most callers should use [`BuildStore`] instead, which layers reading,
-/// naming, leasing, and garbage collection on top of this type.
-pub struct BuildPublicationStore {
+/// [`BuildStore`] layers reading, naming, leasing, and garbage collection on
+/// top of this type.
+struct BuildPublicationStore {
     directory: Dir,
     root: PathBuf,
 }
@@ -370,9 +360,7 @@ impl fmt::Debug for BuildPublicationStore {
 
 impl BuildPublicationStore {
     /// Opens or creates a generation store without following a symlink at its root.
-    pub fn open(root: impl AsRef<Path>) -> Result<Self, RuntimePublicationStoreError> {
-        let root = root.as_ref();
-
+    fn open(root: &Path) -> Result<Self, RuntimePublicationStoreError> {
         match fs::symlink_metadata(root) {
             Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
                 return Err(unsafe_path(
@@ -419,33 +407,17 @@ impl BuildPublicationStore {
         Ok(Self { directory, root })
     }
 
-    /// Returns the resolved generation-store root.
-    pub fn root(&self) -> &Path {
-        &self.root
-    }
-
     /// Acquires exclusive publication authority and recovers durable transactions.
     ///
     /// The validator must return the content identity of the complete runtime tree.
     /// Recovery compares that result with the transaction identity before activation.
-    pub fn try_publisher<V, E>(
-        &self,
-        validator: V,
-    ) -> Result<BuildPublisher<V>, RuntimePublicationError<E>>
-    where
-        V: FnMut(&Path) -> Result<BuildId, E>,
-    {
-        self.try_publisher_with(validator, Acquisition::Strict, LockWait::Immediate)
-    }
-
-    /// Acquires publication authority, optionally without validating `current`.
     ///
     /// [`Acquisition::Lenient`] skips the revalidation of the current generation
     /// after recovery, so a damaged `current` does not block the operations that
     /// repair or collect around it. `lock_wait` decides how long a contended
     /// publication lock is retried before reporting
     /// [`RuntimePublicationStoreError::PublisherBusy`]; see [`LockWait`].
-    fn try_publisher_with<V, E>(
+    fn try_publisher<V, E>(
         &self,
         validator: V,
         acquisition: Acquisition,
@@ -497,7 +469,7 @@ impl BuildPublicationStore {
 /// in the same store. Use [`Self::create_stage`] to allocate a staging
 /// directory and [`Self::publish`] or [`Self::publish_without_activation`] to
 /// freeze and move it into `generations/`.
-pub struct BuildPublisher<V> {
+struct BuildPublisher<V> {
     directory: Dir,
     root: PathBuf,
     validator: V,
@@ -518,8 +490,8 @@ enum Acquisition {
     Lenient,
 }
 
-/// How long [`BuildPublicationStore::try_publisher_with`] waits for a
-/// contended publication lock before reporting
+/// How long [`BuildPublicationStore::try_publisher`] waits for a contended
+/// publication lock before reporting
 /// [`RuntimePublicationStoreError::PublisherBusy`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum LockWait {
@@ -642,7 +614,7 @@ impl<V> fmt::Debug for BuildPublisher<V> {
 
 impl<V> BuildPublisher<V> {
     /// Creates a uniquely owned staging directory on the store filesystem.
-    pub fn create_stage(&self) -> Result<BuildStage, RuntimePublicationStoreError> {
+    fn create_stage(&self) -> Result<BuildStage, RuntimePublicationStoreError> {
         let staging = self.root.join(STAGING_DIRECTORY);
         let staging_directory =
             open_child_directory(&self.directory, STAGING_DIRECTORY.as_ref(), &staging)?;
@@ -684,13 +656,8 @@ impl<V, E> BuildPublisher<V>
 where
     V: FnMut(&Path) -> Result<BuildId, E>,
 {
-    /// Returns the current generation after revalidating its complete runtime tree.
-    pub fn current(&mut self) -> Result<Option<BuildId>, RuntimePublicationError<E>> {
-        self.current_generation()
-    }
-
     /// Validates, durably publishes, and atomically activates a runtime stage.
-    pub fn publish(
+    fn publish(
         &mut self,
         stage: BuildStage,
         mode: RuntimeActivationMode,
@@ -704,7 +671,7 @@ where
     /// can activate. Publishing content that already exists as a valid generation
     /// reuses it. The current pointer is not read, so the outcome's `previous` is
     /// always `None`.
-    pub fn publish_without_activation(
+    fn publish_without_activation(
         &mut self,
         stage: BuildStage,
     ) -> Result<RuntimePublicationOutcome, RuntimePublicationError<E>> {
@@ -786,7 +753,7 @@ where
             generation: generation.as_str().to_owned(),
             previous: previous.as_ref().map(|value| value.as_str().to_owned()),
             replace_current: mode == Some(RuntimeActivationMode::ReplaceCurrent),
-            activate: Some(mode.is_some()),
+            activate: mode.is_some(),
         };
 
         let intent_binding = transaction.record(&intent)?;
@@ -863,7 +830,7 @@ where
             generation: generation.as_str().to_owned(),
             previous: previous.generation().map(|value| value.as_str().to_owned()),
             replace_current: true,
-            activate: Some(true),
+            activate: true,
         };
         let intent_binding = transaction.record(&intent)?;
 
@@ -972,7 +939,7 @@ where
             .into());
         }
 
-        if !intent.activates() && (previous.is_some() || intent.replace_current) {
+        if !intent.activate && (previous.is_some() || intent.replace_current) {
             return Err(RuntimePublicationStoreError::TransactionRetained {
                 path: transaction.path.clone(),
                 reason: "non-activating transaction declares a current switch".to_owned(),
@@ -1059,7 +1026,7 @@ where
 
         intent_binding.verify(&transaction.directory)?;
 
-        if intent.activates() {
+        if intent.activate {
             self.activate_generation(
                 transaction,
                 &generation,
@@ -1117,6 +1084,7 @@ where
         Ok(())
     }
 
+    /// Returns the current generation after revalidating its complete runtime tree.
     fn current_generation(&mut self) -> Result<Option<BuildId>, RuntimePublicationError<E>> {
         self.verify_lock_binding()?;
         let current = self.root.join(CURRENT_POINTER);
@@ -1375,7 +1343,7 @@ where
 /// [`BuildPublisher::publish_without_activation`]. Dropping an unpublished
 /// stage removes its directory automatically.
 #[derive(Debug)]
-pub struct BuildStage {
+struct BuildStage {
     directory: Dir,
     parent: Dir,
     name: OsString,
@@ -1386,7 +1354,7 @@ pub struct BuildStage {
 
 impl BuildStage {
     /// Returns the directory where the caller writes the complete runtime tree.
-    pub fn path(&self) -> &Path {
+    fn path(&self) -> &Path {
         &self.path
     }
 
@@ -1417,11 +1385,9 @@ impl Drop for BuildStage {
 
 /// The durable record of one publication or selection.
 ///
-/// Schema 2 carries `activate`, which is `false` for a publication that leaves
-/// `current` untouched. A schema 1 intent has no `activate` field and is read as
-/// activating, the only kind schema 1 expresses; the field must be absent in a
-/// schema 1 intent and present in a schema 2 intent. Any other schema is refused
-/// as a retained transaction.
+/// `activate` is `false` for a publication that leaves `current` untouched. An
+/// intent of any schema but [`PUBLICATION_INTENT_SCHEMA_VERSION`] is refused as a
+/// retained transaction.
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct PublicationIntent {
@@ -1429,14 +1395,7 @@ struct PublicationIntent {
     generation: String,
     previous: Option<String>,
     replace_current: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    activate: Option<bool>,
-}
-
-impl PublicationIntent {
-    fn activates(&self) -> bool {
-        self.activate.unwrap_or(true)
-    }
+    activate: bool,
 }
 
 /// The `current` pointer read as text, without validating its generation.
@@ -1703,13 +1662,7 @@ fn read_intent(
         }
     })?;
 
-    let schema_matches_fields = match intent.schema_version {
-        IMPLICIT_ACTIVATE_INTENT_SCHEMA_VERSION => intent.activate.is_none(),
-        PUBLICATION_INTENT_SCHEMA_VERSION => intent.activate.is_some(),
-        _ => false,
-    };
-
-    if !schema_matches_fields {
+    if intent.schema_version != PUBLICATION_INTENT_SCHEMA_VERSION {
         return Err(unsafe_path(path, "unsupported publication intent schema"));
     }
 

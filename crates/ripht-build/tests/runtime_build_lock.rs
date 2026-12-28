@@ -1,8 +1,7 @@
 use ripht_build::{
-    BuildSapi, PackageSourcePolicy, ResolvedArtifact, ResolvedArtifactKind,
-    ResolvedArtifactRepresentation, RuntimeBuildLock, RuntimeBuildLockCreateError,
-    RuntimeBuildLockError, RuntimeBuildLockJsonError, RuntimeBuildLockProfileError,
-    RuntimeBuildLockRecipeError, RuntimeRecipe,
+    BuildSapi, PackageSourcePolicy, ResolvedArtifact, ResolvedArtifactKind, RuntimeBuildLock,
+    RuntimeBuildLockCreateError, RuntimeBuildLockError, RuntimeBuildLockJsonError,
+    RuntimeBuildLockProfileError, RuntimeBuildLockRecipeError, RuntimeRecipe,
 };
 use ripht_runtime_manifest::{
     BuiltExtension, BuiltExtensions, ExtensionInputs, ExtensionSource, PhpExtensionName,
@@ -230,7 +229,7 @@ fn lock_records_directory_tree_and_replay_archive_identities() {
         provider(),
         vec![
             artifact("php", ResolvedArtifactKind::Source, '1'),
-            directory,
+            directory.clone(),
         ],
     )
     .unwrap();
@@ -240,12 +239,7 @@ fn lock_records_directory_tree_and_replay_archive_identities() {
         .find(|artifact| artifact.name() == "ext-zstd")
         .unwrap();
 
-    assert_eq!(
-        artifact.representation(),
-        ResolvedArtifactRepresentation::Directory
-    );
-    assert_eq!(artifact.sha256(), "3".repeat(64));
-    assert_eq!(artifact.replay_sha256(), Some("4".repeat(64).as_str()));
+    assert_eq!(artifact, &directory);
     assert_eq!(
         RuntimeBuildLock::from_json(&build_lock.to_json().unwrap()).unwrap(),
         build_lock

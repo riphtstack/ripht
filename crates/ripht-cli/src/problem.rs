@@ -17,9 +17,9 @@ use clap::error::{ContextKind, ErrorKind};
 use serde::Serialize;
 
 use ripht::PhpBuildError;
-use ripht::advanced::build::{BuildStoreError, PhpRelease, RuntimePublicationStoreError};
 #[cfg(unix)]
-use ripht::advanced::build::{RuntimeAssemblyError, RuntimeBuildError};
+use ripht::advanced::build::RuntimeAssemblyError;
+use ripht::advanced::build::{BuildStoreError, PhpRelease, RuntimePublicationStoreError};
 use ripht::config::{ConfigError, ConfigKey};
 
 use crate::Cli;
@@ -85,7 +85,6 @@ fn catalog_message(code: &str) -> Option<&'static str> {
         "selector_invalid" => "Enter a PHP version or a valid build name.",
         "store_busy" => "This PHP build is in use. Try again after it has been released.",
         "store_failed" => "Ripht couldn't read or save your PHP builds.",
-        "provider_output_invalid" => "The PHP build output is incomplete or invalid.",
         "recipe_invalid" => "The PHP build settings are invalid.",
         "runtime_build_failed" => "Ripht couldn't finish building PHP.",
         _ => return None,
@@ -105,10 +104,6 @@ fn library_code(error: &(dyn Error + 'static)) -> Option<&'static str> {
     }
     #[cfg(unix)]
     if let Some(error) = error.downcast_ref::<RuntimeAssemblyError>() {
-        return Some(error.code());
-    }
-    #[cfg(unix)]
-    if let Some(error) = error.downcast_ref::<RuntimeBuildError<PhpBuildError>>() {
         return Some(error.code());
     }
     if let Some(error) = error.downcast_ref::<RuntimePublicationStoreError>() {

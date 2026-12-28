@@ -138,13 +138,7 @@ pub(crate) fn locate(executable: &Path) -> Result<Option<PathBuf>, Box<Problem>>
         return Ok(None);
     };
     let runtime = release.join("runtime");
-    if !present(&runtime)? {
-        return Ok(None);
-    }
-    if !present(&runtime.join("ripht-runtime.json"))? && runtime.join("default").is_dir() {
-        return Ok(None);
-    }
-    Ok(Some(runtime))
+    Ok(present(&runtime)?.then_some(runtime))
 }
 
 pub(crate) fn verify(

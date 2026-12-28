@@ -538,7 +538,7 @@ pub mod runtime {
 
     pub use ripht_runtime_manifest::{
         ArtifactReference, ArtifactReferenceError, BuiltExtension, BuiltExtensions,
-        ExtensionArtifact, ExtensionInputs, ExtensionNameError, ExtensionOrigin, ExtensionPreset,
+        ExtensionArtifact, ExtensionInputs, ExtensionNameError, ExtensionOrigin,
         ExtensionResolutionError, ExtensionSource, LicenseBundleError, LicenseManifestCreateError,
         LicenseManifestError, LicenseManifestJsonError, LicenseManifestProfileError,
         PhpExtensionName, PhpExtensionNameError, ProviderPin,
@@ -576,16 +576,12 @@ pub mod build {
         BuildId, BuildIdError, BuildName, BuildNameError, BuildSapi, BuildSelection, BuildSelector,
         BuildSelectorError, BuildState, BuildStoreListing, BuildVerification, CurrentBuild,
         PackageSourcePolicy, PhpConfigurationLayout, RESOLVED_BUILD_LOCK_SCHEMA_VERSION,
-        RUNTIME_RECIPE_SCHEMA_VERSION, ResolvedArtifact, ResolvedArtifactKind,
-        ResolvedArtifactRepresentation, ReviewedProviderAcquisitionTools, ReviewedProviderCache,
-        ReviewedProviderError, ReviewedStaticPhpCliProvider, RuntimeBuildLock,
+        RUNTIME_RECIPE_SCHEMA_VERSION, ResolvedArtifact, ResolvedArtifactKind, RuntimeBuildLock,
         RuntimeBuildLockCreateError, RuntimeBuildLockError, RuntimeBuildLockJsonError,
         RuntimeBuildLockProfileError, RuntimeBuildLockRecipeError, RuntimeGcKeepReason,
         RuntimeGcKept, RuntimeGcLeftover, RuntimeGcLeftoverOutcome, RuntimeGcReport, RuntimeRecipe,
         RuntimeRecipeBuilder, RuntimeRecipeError, RuntimeRecipeJsonError, RuntimeSelectDisposition,
-        RuntimeSelectOutcome, SourceOverride, StaticPhpCliBootstrapError,
-        StaticPhpCliBootstrapExecution, StaticPhpCliBootstrapOutput,
-        acquire_reviewed_static_php_cli_provider, reviewed_static_php_cli_provider,
+        RuntimeSelectOutcome, SourceOverride,
     };
 }
 
@@ -881,33 +877,20 @@ pub mod advanced {
         pub use ripht_build::{RuntimeGcOptions, RuntimeVerification};
 
         #[cfg(all(feature = "build", unix))]
-        pub use ripht_build::{BuildAssembly, RuntimeAssemblyError, RuntimeBuildError};
+        pub use ripht_build::RuntimeAssemblyError;
 
         #[cfg(feature = "build")]
         pub use ripht_build::{
-            BuildPublicationStore, BuildPublisher, BuildStage, CapturedBuildTool,
-            ProviderCommandCancellation, ProviderCommandExecution, ProviderCommandExecutionError,
-            ProviderCommandOutcome, ProviderCommandOutput, ProviderCommandPlan,
-            ProviderExecutableDisposition, ProviderExecutableError, ProviderExecutablePublication,
-            ProviderOutputError, ProviderPlanError, RuntimeActivationMode,
-            RuntimePublicationDisposition, RuntimePublicationError, RuntimePublicationInputsError,
-            StaticPhpCliBootstrapCancellation, StaticPhpCliBootstrapInputs,
-            StaticPhpCliBootstrapTools, StaticPhpCliBuildPlan, StaticPhpCliCommandFailure,
-            StaticPhpCliLicenseError, StaticPhpCliOutput, StaticPhpCliOutputReadError,
-            StaticPhpCliPlatformCommandFailure, StaticPhpCliPlatformError,
-            StaticPhpCliPlatformExecution, StaticPhpCliPlatformInputs, StaticPhpCliPlatformTools,
-            StaticPhpCliPrefix, StaticPhpCliPrefixActivation, StaticPhpCliPrefixActivationError,
-            StaticPhpCliPrefixBackup, StaticPhpCliPrefixError, StaticPhpCliPrefixIdentity,
-            StaticPhpCliProbeExecution, StaticPhpCliProvider, activate_static_php_cli_prefix,
-            bootstrap_reviewed_static_php_cli_provider, collect_static_php_cli_platform_inputs,
+            ProviderExecutableError, ProviderOutputError, ProviderPlanError, RuntimeActivationMode,
+            RuntimePublicationDisposition, RuntimePublicationInputsError, StaticPhpCliLicenseError,
+            StaticPhpCliOutput, StaticPhpCliOutputReadError, StaticPhpCliPlatformCommandFailure,
+            StaticPhpCliPlatformError, StaticPhpCliPlatformExecution, StaticPhpCliPlatformInputs,
+            StaticPhpCliPlatformTools, StaticPhpCliPrefix, StaticPhpCliPrefixError,
+            StaticPhpCliPrefixIdentity, collect_static_php_cli_platform_inputs,
             ingest_static_php_cli_licenses, materialize_static_php_cli_prefix,
-            materialize_static_php_cli_prefix_with_execution, read_static_php_cli_output,
-            render_static_php_cli_craft, reuse_reviewed_static_php_cli_provider, source_build_lock,
+            read_static_php_cli_output, render_static_php_cli_craft, source_build_lock,
             static_php_cli_execution_target, validate_runtime_publication_inputs,
         };
-
-        #[cfg(all(feature = "build", target_os = "macos"))]
-        pub use ripht_build::resolve_macos_developer_tool;
 
         #[cfg(any(feature = "build-contract", feature = "runtime-bundle"))]
         pub use ripht_runtime_manifest::{
@@ -923,9 +906,9 @@ pub mod advanced {
             complete_generated_platform_directives, derive_link_plan, docs_rs_enabled,
             fallback_prefixes, generate_link_plan, inspect_link_plan, inspect_link_plan_from_bytes,
             invalid_prefix_message, link_plan_input, link_plan_schema, missing_prefix_message,
-            php_include_dir, php_version, prefix_candidates, propagating_directive, query_libs,
-            sapi_shim_defines, security_floor, select_php_prefix, selected_prefix_message,
-            staged_link_plan, staged_link_plan_entry, validate_runtime_prefix,
+            php_include_dir, php_version, prefix_candidates, query_libs, sapi_shim_defines,
+            security_floor, select_php_prefix, selected_prefix_message, staged_link_plan,
+            staged_link_plan_entry, validate_runtime_prefix,
         };
     }
 

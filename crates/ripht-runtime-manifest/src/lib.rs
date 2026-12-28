@@ -15,10 +15,10 @@
 //!   [`check_prefix_release`], [`PhpRelease`]): accepts only non-thread-safe
 //!   PHP builds on supported branches at or above their security floor
 //!   (`8.4.29`, `8.5.14`, `8.6.1`).
-//! - **Extension resolution** ([`ExtensionInputs`], [`ExtensionPreset`],
-//!   [`PhpExtensionName`], [`BuiltExtension`], [`BuiltExtensions`]): normalizes
-//!   and merges extensions requested by presets, Composer `ext-*` entries, and
-//!   explicit config into a deterministic sorted list.
+//! - **Extension resolution** ([`ExtensionInputs`], [`PhpExtensionName`],
+//!   [`BuiltExtension`], [`BuiltExtensions`]): normalizes and merges extensions
+//!   requested by a baseline, Composer `ext-*` entries, and explicit config into
+//!   a deterministic sorted list.
 //! - **Static PHP prefixes and link plans** ([`select_php_prefix`],
 //!   [`validate_runtime_prefix`], [`inspect_link_plan`], [`LINK_PLAN`],
 //!   [`LINK_PLAN_SCHEMA_VERSION`]): checks `lib/libphp.a` (or
@@ -78,7 +78,7 @@ pub use build_contract::{
     complete_generated_platform_directives, derive_link_plan, docs_rs_enabled, fallback_prefixes,
     inspect_link_plan, inspect_link_plan_from_bytes, invalid_prefix_message,
     libphp_archives_cli_sapi, link_plan_input, link_plan_schema, missing_prefix_message,
-    php_include_dir, php_static_library, php_version_id, prefix_candidates, propagating_directive,
+    php_include_dir, php_static_library, php_version_id, prefix_candidates,
     propagating_directive_for_target, sapi_shim_defines, select_php_prefix,
     selected_prefix_message, staged_link_plan, staged_link_plan_entry, validate_runtime_prefix,
     windows_crt_static_required,
@@ -108,9 +108,8 @@ pub use runtime_license::{
 };
 pub use runtime_profile::{
     ArtifactReference, ArtifactReferenceError, ExtensionInputs, ExtensionNameError,
-    ExtensionPreset, ExtensionResolutionError, ExtensionSource,
-    RUNTIME_PROFILE_METADATA_SCHEMA_VERSION, ResolvedExtension, ResolvedExtensions,
-    RuntimeArtifactDigests, RuntimeArtifacts, RuntimeProfileError, RuntimeProfileJsonError,
-    RuntimeProfileMetadata, RuntimeProvenance, RuntimeSapi, RuntimeTargetTriple,
-    RuntimeTargetTripleError, ThreadModel,
+    ExtensionResolutionError, ExtensionSource, RUNTIME_PROFILE_METADATA_SCHEMA_VERSION,
+    ResolvedExtension, ResolvedExtensions, RuntimeArtifactDigests, RuntimeArtifacts,
+    RuntimeProfileError, RuntimeProfileJsonError, RuntimeProfileMetadata, RuntimeProvenance,
+    RuntimeSapi, RuntimeTargetTriple, RuntimeTargetTripleError, ThreadModel,
 };

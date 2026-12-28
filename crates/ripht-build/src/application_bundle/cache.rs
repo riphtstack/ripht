@@ -406,13 +406,13 @@ impl ApplicationCache {
         archive: R,
         expected: Option<&ApplicationBundleId>,
     ) -> Result<(ApplicationBundleId, ApplicationManifest), ApplicationBundleError> {
-        use crate::tree_identity::{LeadingSpec, extract_archive_with_leading};
+        use crate::tree_identity::{LeadingSpec, extract_archive};
 
         use super::manifest::{APPLICATION_MANIFEST_MEMBER, MAX_MANIFEST_BYTES};
         use super::stage::DigestReader;
 
         let mut reader = DigestReader::new(archive);
-        let (manifest_bytes, tree) = extract_archive_with_leading(
+        let (manifest_bytes, tree) = extract_archive(
             &mut reader,
             stage.path(),
             &self.limits.tree_limits(),

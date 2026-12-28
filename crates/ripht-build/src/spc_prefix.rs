@@ -1,13 +1,11 @@
-//! Materializing, verifying, and activating a static PHP install prefix from
-//! a `static-php-cli` buildroot.
+//! Materializing and verifying a static PHP install prefix from a
+//! `static-php-cli` buildroot.
 //!
 //! [`materialize_static_php_cli_prefix`] copies `bin/php`, `include/php`, and
 //! static `.a` archives from `workspace/buildroot` into a clean prefix
 //! directory, rewrites `bin/php-config` to be relocatable, probes `bin/php` to
 //! confirm the exact PHP version and loaded extensions, merges dependency
 //! archives as needed, and writes the validated `lib/ripht-link-plan.json`.
-//! [`activate_static_php_cli_prefix`] atomically swaps a materialized prefix
-//! into its target path with rollback support.
 
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
@@ -51,9 +49,11 @@ const STATIC_PHP_CLI_PREFIX_IDENTITY_SCHEMA_VERSION: u32 = 1;
 const MAX_PREFIX_TREE_DEPTH: usize = 256;
 const MAX_PREFIX_TREE_ENTRIES: usize = 250_000;
 const MAX_PREFIX_METADATA_BYTES: u64 = 8 * 1024 * 1024;
-const DEFAULT_RUNTIME_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
-const DEFAULT_RUNTIME_PROBE_SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
-const DEFAULT_RUNTIME_PROBE_OUTPUT_LIMIT_BYTES: usize = 1024 * 1024;
+const RUNTIME_PROBE_LIMITS: ProbeLimits = ProbeLimits {
+    timeout: Duration::from_secs(15),
+    shutdown_grace: Duration::from_secs(2),
+    output_bytes: 1024 * 1024,
+};
 
 /// Platform toolchain digests recorded in `lib/ripht-link-plan.json` that
 /// cannot be read from the `static-php-cli` buildroot alone.
@@ -77,66 +77,11 @@ pub enum StaticPhpCliPlatformInputs {
     },
 }
 
-/// Timeout, shutdown grace, and captured-output byte limit for probing the
-/// staged `bin/php` binary.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct StaticPhpCliProbeExecution {
+/// Bounds on running a staged executable to probe it.
+struct ProbeLimits {
     timeout: Duration,
     shutdown_grace: Duration,
-    output_limit_bytes: usize,
-}
-
-impl StaticPhpCliProbeExecution {
-    /// Creates a bounded execution policy for running the staged `bin/php` probe.
-    pub fn new(
-        timeout: Duration,
-        shutdown_grace: Duration,
-        output_limit_bytes: usize,
-    ) -> Result<Self, StaticPhpCliPrefixError> {
-        if timeout.is_zero()
-            || timeout > Duration::from_secs(i64::MAX as u64)
-            || shutdown_grace.is_zero()
-            || shutdown_grace > Duration::from_secs(i64::MAX as u64)
-            || output_limit_bytes == 0
-        {
-            return Err(StaticPhpCliPrefixError::InvalidProbeExecution {
-                timeout,
-                shutdown_grace,
-                output_limit_bytes,
-            });
-        }
-
-        Ok(Self {
-            timeout,
-            shutdown_grace,
-            output_limit_bytes,
-        })
-    }
-
-    /// Returns the maximum wall-clock duration allowed for the `bin/php` probe.
-    pub fn timeout(self) -> Duration {
-        self.timeout
-    }
-
-    /// Returns how long to wait after `SIGTERM` before sending `SIGKILL`.
-    pub fn shutdown_grace(self) -> Duration {
-        self.shutdown_grace
-    }
-
-    /// Returns the maximum stdout and stderr bytes retained from the probe.
-    pub fn output_limit_bytes(self) -> usize {
-        self.output_limit_bytes
-    }
-}
-
-impl Default for StaticPhpCliProbeExecution {
-    fn default() -> Self {
-        Self {
-            timeout: DEFAULT_RUNTIME_PROBE_TIMEOUT,
-            shutdown_grace: DEFAULT_RUNTIME_PROBE_SHUTDOWN_GRACE,
-            output_limit_bytes: DEFAULT_RUNTIME_PROBE_OUTPUT_LIMIT_BYTES,
-        }
-    }
+    output_bytes: usize,
 }
 
 /// A verified static PHP prefix directory (`bin/`, `include/`, `lib/`) along
@@ -144,7 +89,6 @@ impl Default for StaticPhpCliProbeExecution {
 #[derive(Debug, Eq, PartialEq)]
 pub struct StaticPhpCliPrefix {
     path: PathBuf,
-    identity: PrefixDirectoryIdentity,
     recipe_sha256: String,
     build_lock_sha256: String,
     tree_sha256: String,
@@ -197,24 +141,7 @@ impl StaticPhpCliPrefix {
         path: impl AsRef<Path>,
         expected: &StaticPhpCliPrefixIdentity,
     ) -> Result<Self, StaticPhpCliPrefixError> {
-        Self::open_with_execution(
-            recipe,
-            build_lock,
-            path,
-            expected,
-            &StaticPhpCliProbeExecution::default(),
-        )
-    }
-
-    /// Reopens and validates a prefix with caller-supplied runtime-probe bounds.
-    pub fn open_with_execution(
-        recipe: &RuntimeRecipe,
-        build_lock: &RuntimeBuildLock,
-        path: impl AsRef<Path>,
-        expected: &StaticPhpCliPrefixIdentity,
-        execution: &StaticPhpCliProbeExecution,
-    ) -> Result<Self, StaticPhpCliPrefixError> {
-        open_static_php_cli_prefix(recipe, build_lock, path.as_ref(), expected, execution)
+        open_static_php_cli_prefix(recipe, build_lock, path.as_ref(), expected)
     }
 
     /// Returns the new prefix path.
@@ -313,7 +240,6 @@ fn open_static_php_cli_prefix(
     build_lock: &RuntimeBuildLock,
     path: &Path,
     expected: &StaticPhpCliPrefixIdentity,
-    execution: &StaticPhpCliProbeExecution,
 ) -> Result<StaticPhpCliPrefix, StaticPhpCliPrefixError> {
     recipe.validate()?;
     build_lock.validate_recipe(recipe)?;
@@ -330,7 +256,7 @@ fn open_static_php_cli_prefix(
     }
 
     let (identity, tree_sha256) = capture_prefix_tree(path)
-        .map_err(|error| StaticPhpCliPrefixError::InvalidActivationIdentity(error.to_string()))?;
+        .map_err(|error| StaticPhpCliPrefixError::UnverifiedTree(error.to_string()))?;
     if tree_sha256 != expected.tree_sha256 {
         return Err(StaticPhpCliPrefixError::IdentityMismatch {
             path: path.to_path_buf(),
@@ -384,11 +310,11 @@ fn open_static_php_cli_prefix(
         });
     }
     let loaded_extensions =
-        validate_runtime_executable(recipe, build_lock, path, Some(&php_sha256), execution)?;
+        validate_runtime_executable(recipe, build_lock, path, Some(&php_sha256))?;
     validate_configuration_layout(recipe, path)?;
 
     let (final_identity, final_tree_sha256) = capture_prefix_tree(path)
-        .map_err(|error| StaticPhpCliPrefixError::InvalidActivationIdentity(error.to_string()))?;
+        .map_err(|error| StaticPhpCliPrefixError::UnverifiedTree(error.to_string()))?;
     if final_identity != identity || final_tree_sha256 != tree_sha256 {
         return Err(StaticPhpCliPrefixError::IdentityMismatch {
             path: path.to_path_buf(),
@@ -397,7 +323,6 @@ fn open_static_php_cli_prefix(
 
     Ok(StaticPhpCliPrefix {
         path: path.to_path_buf(),
-        identity,
         recipe_sha256,
         build_lock_sha256,
         tree_sha256,
@@ -422,26 +347,6 @@ pub fn materialize_static_php_cli_prefix(
     workspace: &Path,
     destination: &Path,
     platform: &StaticPhpCliPlatformInputs,
-) -> Result<StaticPhpCliPrefix, StaticPhpCliPrefixError> {
-    materialize_static_php_cli_prefix_with_execution(
-        recipe,
-        build_lock,
-        workspace,
-        destination,
-        platform,
-        &StaticPhpCliProbeExecution::default(),
-    )
-}
-
-/// Same as [`materialize_static_php_cli_prefix`], using custom timeout and
-/// output bounds for the `bin/php` runtime probe.
-pub fn materialize_static_php_cli_prefix_with_execution(
-    recipe: &RuntimeRecipe,
-    build_lock: &RuntimeBuildLock,
-    workspace: &Path,
-    destination: &Path,
-    platform: &StaticPhpCliPlatformInputs,
-    execution: &StaticPhpCliProbeExecution,
 ) -> Result<StaticPhpCliPrefix, StaticPhpCliPrefixError> {
     recipe.validate()?;
     build_lock.validate_recipe(recipe)?;
@@ -526,8 +431,7 @@ pub fn materialize_static_php_cli_prefix_with_execution(
             found: php_version,
         });
     }
-    let loaded_extensions =
-        validate_runtime_executable(recipe, build_lock, prefix, None, execution)?;
+    let loaded_extensions = validate_runtime_executable(recipe, build_lock, prefix, None)?;
     validate_configuration_layout(recipe, prefix)?;
 
     let php_source = build_lock
@@ -596,7 +500,7 @@ pub fn materialize_static_php_cli_prefix_with_execution(
 
     directory_sync::sync_tree(prefix).map_err(directory_sync_error)?;
     let (identity, tree_sha256) = capture_prefix_tree(prefix)
-        .map_err(|error| StaticPhpCliPrefixError::InvalidActivationIdentity(error.to_string()))?;
+        .map_err(|error| StaticPhpCliPrefixError::UnverifiedTree(error.to_string()))?;
     publish_materialized_prefix(
         stage.path(),
         destination,
@@ -608,7 +512,6 @@ pub fn materialize_static_php_cli_prefix_with_execution(
 
     Ok(StaticPhpCliPrefix {
         path: destination.to_path_buf(),
-        identity,
         recipe_sha256,
         build_lock_sha256,
         tree_sha256,
@@ -620,586 +523,6 @@ pub fn materialize_static_php_cli_prefix_with_execution(
     })
 }
 
-/// Handle for an uncommitted atomic swap of a static PHP prefix into its
-/// destination path.
-///
-/// Verify the newly selected prefix with [`Self::validate_selected`], then
-/// call [`Self::retire_previous`] to commit and delete the old prefix backup.
-/// Calling [`Self::abort`] (or dropping this value uncommitted) restores the
-/// previous prefix and moves the new prefix back to its staging path.
-#[must_use = "the activation must be committed or explicitly aborted"]
-#[derive(Debug)]
-pub struct StaticPhpCliPrefixActivation {
-    prefix: Option<StaticPhpCliPrefix>,
-    previous: Option<StaticPhpCliPrefixBackup>,
-    rollback: Option<StaticPhpCliPrefixRollback>,
-}
-
-impl StaticPhpCliPrefixActivation {
-    /// Returns the newly selected prefix.
-    pub fn prefix(&self) -> &StaticPhpCliPrefix {
-        self.prefix
-            .as_ref()
-            .expect("a live activation retains its prefix")
-    }
-
-    /// Returns the previous prefix retained for explicit retirement.
-    pub fn previous(&self) -> Option<&StaticPhpCliPrefixBackup> {
-        self.previous.as_ref()
-    }
-
-    /// Revalidates the selected path, complete tree, PHP executable, and link plan.
-    pub fn validate_selected(&self) -> Result<(), StaticPhpCliPrefixActivationError> {
-        let prefix = self
-            .prefix
-            .as_ref()
-            .expect("a live activation retains its prefix");
-        let rollback = self
-            .rollback
-            .as_ref()
-            .expect("a live activation retains its rollback capability");
-
-        verify_cap_directory_binding(
-            &rollback.destination_parent,
-            &rollback.destination_name,
-            &rollback.destination_path,
-            &rollback.directory,
-            rollback.identity,
-        )?;
-        let tree_sha256 = sync_cap_tree(&rollback.directory, &rollback.destination_path)?;
-        if tree_sha256 != prefix.tree_sha256 {
-            return Err(activation_unsafe(
-                &rollback.destination_path,
-                "selected prefix tree changed after activation",
-            ));
-        }
-        verify_prefix_content(prefix)
-    }
-
-    /// Commits the activation and retires the previous prefix.
-    ///
-    /// Call this only after post-activation validation succeeds.
-    pub fn retire_previous(
-        mut self,
-    ) -> Result<StaticPhpCliPrefix, StaticPhpCliPrefixActivationError> {
-        self.rollback = None;
-        if let Some(previous) = self.previous.take() {
-            previous.retire()?;
-        }
-
-        Ok(self
-            .prefix
-            .take()
-            .expect("a live activation retains its prefix"))
-    }
-
-    /// Restores the prior selection and returns the materialized prefix to its stage path.
-    pub fn abort(mut self) -> Result<StaticPhpCliPrefix, StaticPhpCliPrefixActivationError> {
-        let rollback = self
-            .rollback
-            .take()
-            .expect("an uncommitted activation has rollback state");
-        restore_published_prefix(&rollback, self.previous.as_ref())?;
-        self.previous = None;
-        self.prefix
-            .as_mut()
-            .expect("a live activation retains its prefix")
-            .path = rollback.stage_path;
-
-        Ok(self
-            .prefix
-            .take()
-            .expect("a live activation retains its prefix"))
-    }
-}
-
-impl Drop for StaticPhpCliPrefixActivation {
-    fn drop(&mut self) {
-        if let Some(rollback) = self.rollback.take() {
-            let _ = restore_published_prefix(&rollback, self.previous.as_ref());
-        }
-    }
-}
-
-struct StaticPhpCliPrefixRollback {
-    stage_parent: Dir,
-    stage_name: OsString,
-    stage_path: PathBuf,
-    destination_parent: Dir,
-    destination_name: OsString,
-    destination_path: PathBuf,
-    directory: Dir,
-    identity: PrefixDirectoryIdentity,
-}
-
-impl std::fmt::Debug for StaticPhpCliPrefixRollback {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("StaticPhpCliPrefixRollback")
-            .field("stage_path", &self.stage_path)
-            .field("destination_path", &self.destination_path)
-            .finish_non_exhaustive()
-    }
-}
-
-/// Previous selected prefix held under a unique sibling path.
-pub struct StaticPhpCliPrefixBackup {
-    parent: Dir,
-    directory: Dir,
-    name: OsString,
-    path: PathBuf,
-    identity: PrefixDirectoryIdentity,
-}
-
-impl std::fmt::Debug for StaticPhpCliPrefixBackup {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("StaticPhpCliPrefixBackup")
-            .field("path", &self.path)
-            .finish_non_exhaustive()
-    }
-}
-
-impl StaticPhpCliPrefixBackup {
-    /// Returns the retained previous-prefix path.
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
-    /// Deletes this exact retained prefix without following a replacement path.
-    pub fn retire(self) -> Result<(), StaticPhpCliPrefixActivationError> {
-        verify_cap_directory_binding(
-            &self.parent,
-            &self.name,
-            &self.path,
-            &self.directory,
-            self.identity,
-        )?;
-
-        let retired_name = unique_sibling_name(&self.parent, &self.name, "retiring", &self.path)?;
-        let retired_path = self.path.with_file_name(&retired_name);
-        self.parent
-            .rename(&self.name, &self.parent, &retired_name)
-            .map_err(|source| activation_io("isolate previous prefix", &self.path, source))?;
-        sync_cap_directory(
-            &self.parent,
-            self.path.parent().expect("backup has a parent"),
-        )?;
-        verify_cap_directory_binding(
-            &self.parent,
-            &retired_name,
-            &retired_path,
-            &self.directory,
-            self.identity,
-        )?;
-        self.directory
-            .remove_open_dir_all()
-            .map_err(|source| activation_io("retire previous prefix", &retired_path, source))?;
-        sync_cap_directory(
-            &self.parent,
-            self.path.parent().expect("backup has a parent"),
-        )
-    }
-}
-
-/// Atomically moves a materialized [`StaticPhpCliPrefix`] into `destination`.
-///
-/// Consumes `prefix` so its directory identity cannot be activated twice. If a
-/// prefix already exists at `destination`, it is moved aside into a
-/// [`StaticPhpCliPrefixBackup`] inside the returned
-/// [`StaticPhpCliPrefixActivation`] until you commit with
-/// [`StaticPhpCliPrefixActivation::retire_previous`].
-pub fn activate_static_php_cli_prefix(
-    prefix: StaticPhpCliPrefix,
-    destination: impl AsRef<Path>,
-) -> Result<StaticPhpCliPrefixActivation, StaticPhpCliPrefixActivationError> {
-    let destination = destination.as_ref();
-    let destination = std::path::absolute(destination)
-        .map_err(|source| activation_io("resolve prefix destination", destination, source))?;
-    activate_static_php_cli_prefix_with(prefix, &destination, || Ok(()), || Ok(()))
-}
-
-fn activate_static_php_cli_prefix_with<F, G>(
-    mut prefix: StaticPhpCliPrefix,
-    destination: &Path,
-    after_backup: F,
-    after_publish: G,
-) -> Result<StaticPhpCliPrefixActivation, StaticPhpCliPrefixActivationError>
-where
-    F: FnOnce() -> io::Result<()>,
-    G: FnOnce() -> io::Result<()>,
-{
-    let stage_path = prefix.path.clone();
-    let (stage_parent, stage_name, stage_parent_path) = open_prefix_parent(prefix.path())?;
-    let stage_directory = open_bound_directory(
-        &stage_parent,
-        &stage_name,
-        prefix.path(),
-        Some(prefix.identity),
-    )?;
-    let tree_sha256 = sync_cap_tree(&stage_directory, prefix.path())?;
-    if tree_sha256 != prefix.tree_sha256 {
-        return Err(activation_unsafe(
-            prefix.path(),
-            "prefix tree changed after materialization",
-        ));
-    }
-    verify_prefix_content(&prefix)?;
-    sync_cap_directory(&stage_parent, &stage_parent_path)?;
-
-    let (destination_parent, destination_name, destination_parent_path) =
-        open_prefix_parent(destination)?;
-    let previous = match destination_parent.symlink_metadata(&destination_name) {
-        Ok(_) => {
-            let directory =
-                open_bound_directory(&destination_parent, &destination_name, destination, None)?;
-            let identity = cap_directory_identity(&directory, destination)?;
-            let backup_parent = destination_parent.try_clone().map_err(|source| {
-                activation_io(
-                    "clone selected-prefix parent",
-                    &destination_parent_path,
-                    source,
-                )
-            })?;
-            let backup_name = unique_sibling_name(
-                &destination_parent,
-                &destination_name,
-                "previous",
-                destination,
-            )?;
-            let backup_path = destination.with_file_name(&backup_name);
-            destination_parent
-                .rename(&destination_name, &destination_parent, &backup_name)
-                .map_err(|source| activation_io("retain selected prefix", destination, source))?;
-            let previous = StaticPhpCliPrefixBackup {
-                parent: backup_parent,
-                directory,
-                name: backup_name,
-                path: backup_path,
-                identity,
-            };
-            if let Err(error) = sync_cap_directory(&destination_parent, &destination_parent_path)
-                .and_then(|()| {
-                    verify_cap_directory_binding(
-                        &previous.parent,
-                        &previous.name,
-                        &previous.path,
-                        &previous.directory,
-                        previous.identity,
-                    )
-                })
-            {
-                return rollback_prefix_activation(
-                    Some(previous),
-                    &destination_parent,
-                    &destination_name,
-                    destination,
-                    &destination_parent_path,
-                    io::Error::other(error),
-                );
-            }
-
-            Some(previous)
-        }
-        Err(source) if source.kind() == io::ErrorKind::NotFound => None,
-        Err(source) => {
-            return Err(activation_io(
-                "inspect selected prefix",
-                destination,
-                source,
-            ));
-        }
-    };
-
-    let publish = after_backup().and_then(|()| {
-        verify_cap_directory_binding(
-            &stage_parent,
-            &stage_name,
-            prefix.path(),
-            &stage_directory,
-            prefix.identity,
-        )
-        .map_err(io::Error::other)?;
-        let tree_sha256 =
-            sync_cap_tree(&stage_directory, prefix.path()).map_err(io::Error::other)?;
-        if tree_sha256 != prefix.tree_sha256 {
-            return Err(io::Error::other("prefix tree changed before activation"));
-        }
-        stage_parent.rename(&stage_name, &destination_parent, &destination_name)
-    });
-
-    if let Err(source) = publish {
-        return rollback_prefix_activation(
-            previous,
-            &destination_parent,
-            &destination_name,
-            destination,
-            &destination_parent_path,
-            source,
-        );
-    }
-
-    if let Err(source) = after_publish() {
-        return rollback_published_prefix(
-            &stage_parent,
-            &stage_name,
-            prefix.path(),
-            &destination_parent,
-            &destination_name,
-            destination,
-            &stage_directory,
-            prefix.identity,
-            previous,
-            source,
-        );
-    }
-
-    if let Err(error) = sync_cap_directory(&destination_parent, &destination_parent_path)
-        .and_then(|()| {
-            verify_cap_directory_binding(
-                &destination_parent,
-                &destination_name,
-                destination,
-                &stage_directory,
-                prefix.identity,
-            )
-        })
-        .and_then(|()| {
-            let tree_sha256 = sync_cap_tree(&stage_directory, destination)?;
-            if tree_sha256 == prefix.tree_sha256 {
-                Ok(())
-            } else {
-                Err(activation_unsafe(
-                    destination,
-                    "selected prefix tree changed during activation",
-                ))
-            }
-        })
-    {
-        return rollback_published_prefix(
-            &stage_parent,
-            &stage_name,
-            prefix.path(),
-            &destination_parent,
-            &destination_name,
-            destination,
-            &stage_directory,
-            prefix.identity,
-            previous,
-            io::Error::other(error),
-        );
-    }
-    prefix.path = destination.to_path_buf();
-    let identity = prefix.identity;
-
-    Ok(StaticPhpCliPrefixActivation {
-        prefix: Some(prefix),
-        previous,
-        rollback: Some(StaticPhpCliPrefixRollback {
-            stage_parent,
-            stage_name,
-            stage_path,
-            destination_parent,
-            destination_name,
-            destination_path: destination.to_path_buf(),
-            directory: stage_directory,
-            identity,
-        }),
-    })
-}
-
-fn rollback_prefix_activation(
-    previous: Option<StaticPhpCliPrefixBackup>,
-    destination_parent: &Dir,
-    destination_name: &OsStr,
-    destination: &Path,
-    destination_parent_path: &Path,
-    publish: io::Error,
-) -> Result<StaticPhpCliPrefixActivation, StaticPhpCliPrefixActivationError> {
-    let Some(previous) = previous else {
-        return Err(StaticPhpCliPrefixActivationError::Publish { source: publish });
-    };
-
-    if let Ok(metadata) = destination_parent.symlink_metadata(destination_name) {
-        let reason = if metadata.file_type().is_symlink() {
-            "selected path became a symbolic link"
-        } else {
-            "selected path became occupied"
-        };
-
-        return Err(StaticPhpCliPrefixActivationError::RollbackFailed {
-            backup: previous.path,
-            publish,
-            rollback: reason.to_string(),
-        });
-    }
-
-    if let Err(error) = verify_cap_directory_binding(
-        &previous.parent,
-        &previous.name,
-        &previous.path,
-        &previous.directory,
-        previous.identity,
-    ) {
-        return Err(StaticPhpCliPrefixActivationError::RollbackFailed {
-            backup: previous.path,
-            publish,
-            rollback: error.to_string(),
-        });
-    }
-
-    if let Err(source) =
-        previous
-            .parent
-            .rename(&previous.name, destination_parent, destination_name)
-    {
-        return Err(StaticPhpCliPrefixActivationError::RollbackFailed {
-            backup: previous.path,
-            publish,
-            rollback: source.to_string(),
-        });
-    }
-
-    if let Err(error) = sync_cap_directory(destination_parent, destination_parent_path) {
-        return Err(StaticPhpCliPrefixActivationError::RollbackFailed {
-            backup: destination.to_path_buf(),
-            publish,
-            rollback: error.to_string(),
-        });
-    }
-
-    Err(StaticPhpCliPrefixActivationError::PublishRolledBack { source: publish })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn rollback_published_prefix(
-    stage_parent: &Dir,
-    stage_name: &OsStr,
-    stage_path: &Path,
-    destination_parent: &Dir,
-    destination_name: &OsStr,
-    destination_path: &Path,
-    directory: &Dir,
-    identity: PrefixDirectoryIdentity,
-    previous: Option<StaticPhpCliPrefixBackup>,
-    publish: io::Error,
-) -> Result<StaticPhpCliPrefixActivation, StaticPhpCliPrefixActivationError> {
-    if let Err(error) = restore_published_parts(
-        stage_parent,
-        stage_name,
-        stage_path,
-        destination_parent,
-        destination_name,
-        destination_path,
-        directory,
-        identity,
-        previous.as_ref(),
-    ) {
-        return Err(StaticPhpCliPrefixActivationError::RollbackFailed {
-            backup: previous
-                .map(|previous| previous.path)
-                .unwrap_or_else(|| stage_path.to_path_buf()),
-            publish,
-            rollback: error.to_string(),
-        });
-    }
-
-    Err(StaticPhpCliPrefixActivationError::PublishRolledBack { source: publish })
-}
-
-fn restore_published_prefix(
-    rollback: &StaticPhpCliPrefixRollback,
-    previous: Option<&StaticPhpCliPrefixBackup>,
-) -> Result<(), StaticPhpCliPrefixActivationError> {
-    restore_published_parts(
-        &rollback.stage_parent,
-        &rollback.stage_name,
-        &rollback.stage_path,
-        &rollback.destination_parent,
-        &rollback.destination_name,
-        &rollback.destination_path,
-        &rollback.directory,
-        rollback.identity,
-        previous,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn restore_published_parts(
-    stage_parent: &Dir,
-    stage_name: &OsStr,
-    stage_path: &Path,
-    destination_parent: &Dir,
-    destination_name: &OsStr,
-    destination_path: &Path,
-    directory: &Dir,
-    identity: PrefixDirectoryIdentity,
-    previous: Option<&StaticPhpCliPrefixBackup>,
-) -> Result<(), StaticPhpCliPrefixActivationError> {
-    if let Some(previous) = previous {
-        verify_cap_directory_binding(
-            &previous.parent,
-            &previous.name,
-            &previous.path,
-            &previous.directory,
-            previous.identity,
-        )?;
-    }
-
-    verify_cap_directory_binding(
-        destination_parent,
-        destination_name,
-        destination_path,
-        directory,
-        identity,
-    )?;
-
-    match stage_parent.symlink_metadata(stage_name) {
-        Err(source) if source.kind() == io::ErrorKind::NotFound => {}
-        Ok(_) => {
-            return Err(activation_unsafe(
-                stage_path,
-                "stage path became occupied before rollback",
-            ));
-        }
-        Err(source) => {
-            return Err(activation_io("inspect rollback stage", stage_path, source));
-        }
-    }
-
-    destination_parent
-        .rename(destination_name, stage_parent, stage_name)
-        .map_err(|source| {
-            activation_io("return selected prefix to stage", destination_path, source)
-        })?;
-    sync_cap_directory(
-        destination_parent,
-        destination_path.parent().expect("prefix has parent"),
-    )?;
-    sync_cap_directory(stage_parent, stage_path.parent().expect("stage has parent"))?;
-    verify_cap_directory_binding(stage_parent, stage_name, stage_path, directory, identity)?;
-
-    if let Some(previous) = previous {
-        previous
-            .parent
-            .rename(&previous.name, destination_parent, destination_name)
-            .map_err(|source| activation_io("restore previous prefix", &previous.path, source))?;
-        sync_cap_directory(
-            destination_parent,
-            destination_path.parent().expect("prefix has parent"),
-        )?;
-        verify_cap_directory_binding(
-            destination_parent,
-            destination_name,
-            destination_path,
-            &previous.directory,
-            previous.identity,
-        )?;
-    }
-
-    Ok(())
-}
-
 /// A relative path's parent can be empty, which no directory open accepts.
 fn absolute_path(path: &Path) -> Result<PathBuf, StaticPhpCliPrefixError> {
     std::path::absolute(path).map_err(|source| StaticPhpCliPrefixError::Io {
@@ -1208,13 +531,11 @@ fn absolute_path(path: &Path) -> Result<PathBuf, StaticPhpCliPrefixError> {
     })
 }
 
-fn open_prefix_parent(
-    path: &Path,
-) -> Result<(Dir, OsString, PathBuf), StaticPhpCliPrefixActivationError> {
+fn open_prefix_parent(path: &Path) -> Result<(Dir, OsString, PathBuf), PrefixTreeError> {
     let name = match path.components().next_back() {
         Some(Component::Normal(name)) => name.to_os_string(),
         _ => {
-            return Err(activation_unsafe(
+            return Err(unsafe_tree(
                 path,
                 "prefix path must end with one normal component",
             ));
@@ -1222,31 +543,31 @@ fn open_prefix_parent(
     };
     let parent_path = path
         .parent()
-        .ok_or_else(|| activation_unsafe(path, "prefix path must have a parent directory"))?;
+        .ok_or_else(|| unsafe_tree(path, "prefix path must have a parent directory"))?;
     let before = fs::symlink_metadata(parent_path)
-        .map_err(|source| activation_io("inspect prefix parent", parent_path, source))?;
+        .map_err(|source| tree_io("inspect prefix parent", parent_path, source))?;
 
     if before.file_type().is_symlink() || !before.is_dir() {
-        return Err(activation_unsafe(
+        return Err(unsafe_tree(
             parent_path,
             "prefix parent must be a non-symlink directory",
         ));
     }
 
     let directory = Dir::open_ambient_dir(parent_path, ambient_authority())
-        .map_err(|source| activation_io("open prefix parent", parent_path, source))?;
+        .map_err(|source| tree_io("open prefix parent", parent_path, source))?;
     let opened = directory
         .dir_metadata()
-        .map_err(|source| activation_io("inspect opened prefix parent", parent_path, source))?;
+        .map_err(|source| tree_io("inspect opened prefix parent", parent_path, source))?;
     let after = fs::symlink_metadata(parent_path)
-        .map_err(|source| activation_io("inspect prefix parent", parent_path, source))?;
+        .map_err(|source| tree_io("inspect prefix parent", parent_path, source))?;
 
     if after.file_type().is_symlink()
         || !after.is_dir()
         || std_directory_identity(&before) != cap_directory_identity_from_metadata(&opened)
         || cap_directory_identity_from_metadata(&opened) != std_directory_identity(&after)
     {
-        return Err(activation_unsafe(
+        return Err(unsafe_tree(
             parent_path,
             "prefix parent changed while opening",
         ));
@@ -1260,24 +581,21 @@ fn open_bound_directory(
     name: &OsStr,
     path: &Path,
     expected: Option<PrefixDirectoryIdentity>,
-) -> Result<Dir, StaticPhpCliPrefixActivationError> {
+) -> Result<Dir, PrefixTreeError> {
     let metadata = parent
         .symlink_metadata(name)
-        .map_err(|source| activation_io("inspect prefix directory", path, source))?;
+        .map_err(|source| tree_io("inspect prefix directory", path, source))?;
 
     if metadata.file_type().is_symlink() || !metadata.is_dir() {
-        return Err(activation_unsafe(
-            path,
-            "prefix must be a non-symlink directory",
-        ));
+        return Err(unsafe_tree(path, "prefix must be a non-symlink directory"));
     }
 
     let directory = parent
         .open_dir_nofollow(name)
-        .map_err(|source| activation_io("open prefix directory", path, source))?;
+        .map_err(|source| tree_io("open prefix directory", path, source))?;
     let identity = cap_directory_identity(&directory, path)?;
     if expected.is_some_and(|expected| identity != expected) {
-        return Err(activation_unsafe(
+        return Err(unsafe_tree(
             path,
             "materialized prefix directory was replaced",
         ));
@@ -1293,31 +611,28 @@ fn verify_cap_directory_binding(
     path: &Path,
     directory: &Dir,
     expected: PrefixDirectoryIdentity,
-) -> Result<(), StaticPhpCliPrefixActivationError> {
+) -> Result<(), PrefixTreeError> {
     let opened = cap_directory_identity(directory, path)?;
     let current = parent
         .symlink_metadata(name)
-        .map_err(|source| activation_io("inspect prefix binding", path, source))?;
+        .map_err(|source| tree_io("inspect prefix binding", path, source))?;
 
     if current.file_type().is_symlink()
         || !current.is_dir()
         || opened != expected
         || cap_directory_identity_from_metadata(&current) != expected
     {
-        return Err(activation_unsafe(path, "prefix directory binding changed"));
+        return Err(unsafe_tree(path, "prefix directory binding changed"));
     }
 
     Ok(())
 }
 
-fn sync_cap_tree(
-    directory: &Dir,
-    path: &Path,
-) -> Result<String, StaticPhpCliPrefixActivationError> {
+fn sync_cap_tree(directory: &Dir, path: &Path) -> Result<String, PrefixTreeError> {
     let mut digest = Sha256::new();
     let root = directory
         .dir_metadata()
-        .map_err(|source| activation_io("inspect prefix root", path, source))?;
+        .map_err(|source| tree_io("inspect prefix root", path, source))?;
     digest.update(b"d");
     digest.update(root.mode().to_be_bytes());
     let mut budget = PrefixTraversalBudget::new();
@@ -1332,25 +647,22 @@ fn digest_cap_tree(
     digest: &mut Sha256,
     depth: usize,
     budget: &mut PrefixTraversalBudget,
-) -> Result<(), StaticPhpCliPrefixActivationError> {
+) -> Result<(), PrefixTreeError> {
     if depth > MAX_PREFIX_TREE_DEPTH {
-        return Err(activation_unsafe(
-            path,
-            "prefix tree exceeds the depth limit",
-        ));
+        return Err(unsafe_tree(path, "prefix tree exceeds the depth limit"));
     }
     let directory_before = directory
         .dir_metadata()
         .map(|metadata| cap_source_snapshot(&metadata))
-        .map_err(|source| activation_io("inspect prefix directory", path, source))?;
+        .map_err(|source| tree_io("inspect prefix directory", path, source))?;
     let mut entries = directory
         .entries()
-        .map_err(|source| activation_io("read prefix directory", path, source))?
+        .map_err(|source| tree_io("read prefix directory", path, source))?
         .map(|entry| {
-            budget.take_activation(path)?;
+            budget.take_tree(path)?;
             entry
                 .map(|entry| entry.file_name())
-                .map_err(|source| activation_io("read prefix directory entry", path, source))
+                .map_err(|source| tree_io("read prefix directory entry", path, source))
         })
         .collect::<Result<Vec<_>, _>>()?;
     entries.sort();
@@ -1359,10 +671,10 @@ fn digest_cap_tree(
         let entry_path = path.join(&name);
         let metadata = directory
             .symlink_metadata(&name)
-            .map_err(|source| activation_io("inspect prefix entry", &entry_path, source))?;
+            .map_err(|source| tree_io("inspect prefix entry", &entry_path, source))?;
 
         if metadata.file_type().is_symlink() {
-            return Err(activation_unsafe(
+            return Err(unsafe_tree(
                 &entry_path,
                 "prefix tree must not contain symbolic links",
             ));
@@ -1392,13 +704,13 @@ fn digest_cap_tree(
             let file = directory
                 .open_with(&name, &options)
                 .map(cap_std::fs::File::into_std)
-                .map_err(|source| activation_io("open prefix file", &entry_path, source))?;
-            let opened = file.metadata().map_err(|source| {
-                activation_io("inspect opened prefix file", &entry_path, source)
-            })?;
+                .map_err(|source| tree_io("open prefix file", &entry_path, source))?;
+            let opened = file
+                .metadata()
+                .map_err(|source| tree_io("inspect opened prefix file", &entry_path, source))?;
             let current = directory
                 .symlink_metadata(&name)
-                .map_err(|source| activation_io("inspect prefix file", &entry_path, source))?;
+                .map_err(|source| tree_io("inspect prefix file", &entry_path, source))?;
             if !opened.is_file()
                 || current.file_type().is_symlink()
                 || !current.is_file()
@@ -1406,7 +718,7 @@ fn digest_cap_tree(
                 || source_snapshot(&opened) != expected
                 || cap_source_snapshot(&current) != expected
             {
-                return Err(activation_unsafe(
+                return Err(unsafe_tree(
                     &entry_path,
                     "prefix file changed while opening",
                 ));
@@ -1416,33 +728,33 @@ fn digest_cap_tree(
             loop {
                 let read = file
                     .read(&mut buffer)
-                    .map_err(|source| activation_io("read prefix file", &entry_path, source))?;
+                    .map_err(|source| tree_io("read prefix file", &entry_path, source))?;
                 if read == 0 {
                     break;
                 }
                 digest.update(&buffer[..read]);
             }
             file.sync_all()
-                .map_err(|source| activation_io("sync prefix file", &entry_path, source))?;
-            let opened = file.metadata().map_err(|source| {
-                activation_io("reinspect opened prefix file", &entry_path, source)
-            })?;
+                .map_err(|source| tree_io("sync prefix file", &entry_path, source))?;
+            let opened = file
+                .metadata()
+                .map_err(|source| tree_io("reinspect opened prefix file", &entry_path, source))?;
             let current = directory
                 .symlink_metadata(&name)
-                .map_err(|source| activation_io("reinspect prefix file", &entry_path, source))?;
+                .map_err(|source| tree_io("reinspect prefix file", &entry_path, source))?;
             if current.file_type().is_symlink()
                 || !current.is_file()
                 || current.nlink() != 1
                 || source_snapshot(&opened) != expected
                 || cap_source_snapshot(&current) != expected
             {
-                return Err(activation_unsafe(
+                return Err(unsafe_tree(
                     &entry_path,
                     "prefix file changed while reading",
                 ));
             }
         } else {
-            return Err(activation_unsafe(
+            return Err(unsafe_tree(
                 &entry_path,
                 "prefix entries must be uniquely linked regular files or directories",
             ));
@@ -1453,19 +765,14 @@ fn digest_cap_tree(
     let directory_after = directory
         .dir_metadata()
         .map(|metadata| cap_source_snapshot(&metadata))
-        .map_err(|source| activation_io("reinspect prefix directory", path, source))?;
+        .map_err(|source| tree_io("reinspect prefix directory", path, source))?;
     if directory_after != directory_before {
-        return Err(activation_unsafe(
-            path,
-            "prefix directory changed while reading",
-        ));
+        return Err(unsafe_tree(path, "prefix directory changed while reading"));
     }
     sync_cap_directory(directory, path)
 }
 
-fn capture_prefix_tree(
-    path: &Path,
-) -> Result<(PrefixDirectoryIdentity, String), StaticPhpCliPrefixActivationError> {
+fn capture_prefix_tree(path: &Path) -> Result<(PrefixDirectoryIdentity, String), PrefixTreeError> {
     let (parent, name, _) = open_prefix_parent(path)?;
     let directory = open_bound_directory(&parent, &name, path, None)?;
     let identity = cap_directory_identity(&directory, path)?;
@@ -1481,22 +788,19 @@ fn verify_cap_directory_snapshot(
     path: &Path,
     directory: &Dir,
     expected: SourceSnapshot,
-) -> Result<(), StaticPhpCliPrefixActivationError> {
+) -> Result<(), PrefixTreeError> {
     let opened = directory
         .dir_metadata()
-        .map_err(|source| activation_io("inspect opened prefix directory", path, source))?;
+        .map_err(|source| tree_io("inspect opened prefix directory", path, source))?;
     let current = parent
         .symlink_metadata(name)
-        .map_err(|source| activation_io("inspect prefix directory", path, source))?;
+        .map_err(|source| tree_io("inspect prefix directory", path, source))?;
     if current.file_type().is_symlink()
         || !current.is_dir()
         || cap_source_snapshot(&opened) != expected
         || cap_source_snapshot(&current) != expected
     {
-        return Err(activation_unsafe(
-            path,
-            "prefix directory changed while reading",
-        ));
+        return Err(unsafe_tree(path, "prefix directory changed while reading"));
     }
 
     Ok(())
@@ -1504,7 +808,7 @@ fn verify_cap_directory_snapshot(
 
 fn acquire_materialization_lock(destination: &Path) -> Result<File, StaticPhpCliPrefixError> {
     let (parent, destination_name, parent_path) = open_prefix_parent(destination)
-        .map_err(|error| StaticPhpCliPrefixError::InvalidActivationIdentity(error.to_string()))?;
+        .map_err(|error| StaticPhpCliPrefixError::UnverifiedTree(error.to_string()))?;
     let mut lock_name = Vec::with_capacity(destination_name.as_bytes().len() + 20);
     lock_name.extend_from_slice(b".");
     lock_name.extend_from_slice(destination_name.as_bytes());
@@ -1527,9 +831,8 @@ fn acquire_materialization_lock(destination: &Path) -> Result<File, StaticPhpCli
                     path: lock_path.clone(),
                     source,
                 })?;
-            sync_cap_directory(&parent, &parent_path).map_err(|error| {
-                StaticPhpCliPrefixError::InvalidActivationIdentity(error.to_string())
-            })?;
+            sync_cap_directory(&parent, &parent_path)
+                .map_err(|error| StaticPhpCliPrefixError::UnverifiedTree(error.to_string()))?;
             file
         }
         Err(source) if source.kind() == io::ErrorKind::AlreadyExists => {
@@ -1644,9 +947,9 @@ fn finalize_materialized_prefix(
 ) -> Result<(), StaticPhpCliPrefixError> {
     sync_directory(parent)?;
     let (identity, tree_sha256) = capture_prefix_tree(destination)
-        .map_err(|error| StaticPhpCliPrefixError::InvalidActivationIdentity(error.to_string()))?;
+        .map_err(|error| StaticPhpCliPrefixError::UnverifiedTree(error.to_string()))?;
     if identity != expected_identity || tree_sha256 != expected_tree_sha256 {
-        return Err(StaticPhpCliPrefixError::InvalidActivationIdentity(
+        return Err(StaticPhpCliPrefixError::UnverifiedTree(
             "materialized prefix changed during publication".to_string(),
         ));
     }
@@ -1657,7 +960,7 @@ fn restore_failed_materialization(
     stage: &Path,
     destination: &Path,
     expected_identity: PrefixDirectoryIdentity,
-) -> Result<(), StaticPhpCliPrefixActivationError> {
+) -> Result<(), PrefixTreeError> {
     let (stage_parent, stage_name, stage_parent_path) = open_prefix_parent(stage)?;
     let (destination_parent, destination_name, destination_parent_path) =
         open_prefix_parent(destination)?;
@@ -1670,22 +973,18 @@ fn restore_failed_materialization(
     match stage_parent.symlink_metadata(&stage_name) {
         Err(source) if source.kind() == io::ErrorKind::NotFound => {}
         Ok(_) => {
-            return Err(activation_unsafe(
+            return Err(unsafe_tree(
                 stage,
                 "materialization stage became occupied before rollback",
             ));
         }
         Err(source) => {
-            return Err(activation_io(
-                "inspect materialization stage",
-                stage,
-                source,
-            ));
+            return Err(tree_io("inspect materialization stage", stage, source));
         }
     }
     destination_parent
         .rename(&destination_name, &stage_parent, &stage_name)
-        .map_err(|source| activation_io("restore materialization stage", destination, source))?;
+        .map_err(|source| tree_io("restore materialization stage", destination, source))?;
     sync_cap_directory(&destination_parent, &destination_parent_path)?;
     if stage_parent_path != destination_parent_path {
         sync_cap_directory(&stage_parent, &stage_parent_path)?;
@@ -1699,70 +998,14 @@ fn restore_failed_materialization(
     )
 }
 
-fn unique_sibling_name(
-    parent: &Dir,
-    name: &OsStr,
-    label: &str,
-    path: &Path,
-) -> Result<OsString, StaticPhpCliPrefixActivationError> {
-    let stem = name.to_string_lossy();
-
-    for sequence in 1..=128 {
-        let candidate =
-            OsString::from(format!(".{stem}.{label}-{}-{sequence}", std::process::id()));
-        match parent.symlink_metadata(&candidate) {
-            Err(source) if source.kind() == io::ErrorKind::NotFound => return Ok(candidate),
-            Ok(_) => continue,
-            Err(source) => {
-                return Err(activation_io("inspect sibling prefix path", path, source));
-            }
-        }
-    }
-
-    Err(activation_unsafe(
-        path,
-        "could not allocate a unique sibling prefix path",
-    ))
-}
-
-fn verify_prefix_content(
-    prefix: &StaticPhpCliPrefix,
-) -> Result<(), StaticPhpCliPrefixActivationError> {
-    let php = prefix.path.join("bin/php");
-    let php_sha256 = sha256_file(&php)
-        .map_err(|error| activation_unsafe(&php, format!("cannot verify PHP identity: {error}")))?;
-    if php_sha256 != prefix.php_sha256 {
-        return Err(activation_unsafe(
-            &php,
-            "PHP executable content changed after materialization",
-        ));
-    }
-
-    let link_plan = prefix.path.join("lib").join(LINK_PLAN);
-    let link_plan_sha256 = sha256_file(&link_plan).map_err(|error| {
-        activation_unsafe(
-            &link_plan,
-            format!("cannot verify link-plan identity: {error}"),
-        )
-    })?;
-    if link_plan_sha256 != prefix.link_plan_sha256 {
-        return Err(activation_unsafe(
-            &link_plan,
-            "link-plan content changed after materialization",
-        ));
-    }
-
-    Ok(())
-}
-
 fn cap_directory_identity(
     directory: &Dir,
     path: &Path,
-) -> Result<PrefixDirectoryIdentity, StaticPhpCliPrefixActivationError> {
+) -> Result<PrefixDirectoryIdentity, PrefixTreeError> {
     directory
         .dir_metadata()
         .map(|metadata| cap_directory_identity_from_metadata(&metadata))
-        .map_err(|source| activation_io("inspect opened prefix directory", path, source))
+        .map_err(|source| tree_io("inspect opened prefix directory", path, source))
 }
 
 fn std_directory_identity(metadata: &Metadata) -> PrefixDirectoryIdentity {
@@ -1779,35 +1022,26 @@ fn cap_directory_identity_from_metadata(metadata: &CapMetadata) -> PrefixDirecto
     }
 }
 
-fn sync_cap_directory(
-    directory: &Dir,
-    path: &Path,
-) -> Result<(), StaticPhpCliPrefixActivationError> {
+fn sync_cap_directory(directory: &Dir, path: &Path) -> Result<(), PrefixTreeError> {
     directory_sync::sync_directory(directory, path).map_err(|error| match error {
-        directory_sync::DirectorySyncError::Unsafe { path, reason } => {
-            activation_unsafe(&path, reason)
-        }
+        directory_sync::DirectorySyncError::Unsafe { path, reason } => unsafe_tree(&path, reason),
         directory_sync::DirectorySyncError::Io {
             operation,
             path,
             source,
-        } => activation_io(operation, &path, source),
+        } => tree_io(operation, &path, source),
     })
 }
 
-fn activation_unsafe(path: &Path, reason: impl Into<String>) -> StaticPhpCliPrefixActivationError {
-    StaticPhpCliPrefixActivationError::UnsafePath {
+fn unsafe_tree(path: &Path, reason: &'static str) -> PrefixTreeError {
+    PrefixTreeError::Unsafe {
         path: path.to_path_buf(),
-        reason: reason.into(),
+        reason,
     }
 }
 
-fn activation_io(
-    operation: &'static str,
-    path: &Path,
-    source: io::Error,
-) -> StaticPhpCliPrefixActivationError {
-    StaticPhpCliPrefixActivationError::Io {
+fn tree_io(operation: &'static str, path: &Path, source: io::Error) -> PrefixTreeError {
+    PrefixTreeError::Io {
         operation,
         path: path.to_path_buf(),
         source,
@@ -2462,12 +1696,9 @@ impl PrefixTraversalBudget {
         Ok(())
     }
 
-    fn take_activation(&mut self, path: &Path) -> Result<(), StaticPhpCliPrefixActivationError> {
+    fn take_tree(&mut self, path: &Path) -> Result<(), PrefixTreeError> {
         if self.remaining_entries == 0 {
-            return Err(activation_unsafe(
-                path,
-                "prefix tree exceeds the entry limit",
-            ));
+            return Err(unsafe_tree(path, "prefix tree exceeds the entry limit"));
         }
         self.remaining_entries -= 1;
         Ok(())
@@ -2798,11 +2029,10 @@ fn validate_runtime_executable(
     build_lock: &RuntimeBuildLock,
     prefix: &Path,
     expected_sha256: Option<&str>,
-    execution: &StaticPhpCliProbeExecution,
 ) -> Result<BTreeSet<String>, StaticPhpCliPrefixError> {
     let php = PrivateExecutable::capture(&prefix.join("bin/php"), expected_sha256)?;
 
-    validate_runtime_probe(recipe, build_lock, &php, ProbeKind::StockPhp, execution)
+    validate_runtime_probe(recipe, build_lock, &php, ProbeKind::StockPhp)
 }
 
 pub(crate) fn validate_ripht_worker(
@@ -2812,15 +2042,8 @@ pub(crate) fn validate_ripht_worker(
 ) -> Result<(), StaticPhpCliPrefixError> {
     // Ripht selects php-cli argument parsing when its executable name is php.
     let worker = PrivateExecutable::capture_as(worker, None, "ripht")?;
-    let execution = StaticPhpCliProbeExecution::default();
 
-    validate_runtime_probe(
-        recipe,
-        build_lock,
-        &worker,
-        ProbeKind::RiphtWorker,
-        &execution,
-    )?;
+    validate_runtime_probe(recipe, build_lock, &worker, ProbeKind::RiphtWorker)?;
 
     Ok(())
 }
@@ -2830,10 +2053,13 @@ fn validate_runtime_probe(
     build_lock: &RuntimeBuildLock,
     executable: &PrivateExecutable,
     kind: ProbeKind,
-    execution: &StaticPhpCliProbeExecution,
 ) -> Result<BTreeSet<String>, StaticPhpCliPrefixError> {
-    let output =
-        run_private_executable(executable, kind.arguments(), kind.environment(), execution)?;
+    let output = run_private_executable(
+        executable,
+        kind.arguments(),
+        kind.environment(),
+        &RUNTIME_PROBE_LIMITS,
+    )?;
 
     validate_probe_output(recipe, build_lock, &output, kind).map_err(StaticPhpCliPrefixError::from)
 }
@@ -2842,7 +2068,7 @@ fn run_private_executable(
     executable: &PrivateExecutable,
     arguments: &[&str],
     environment: &[(&str, &str)],
-    execution: &StaticPhpCliProbeExecution,
+    limits: &ProbeLimits,
 ) -> Result<Vec<u8>, StaticPhpCliPrefixError> {
     executable.validate()?;
     let result = std::thread::scope(|scope| {
@@ -2858,11 +2084,10 @@ fn run_private_executable(
                         .env_clear()
                         .envs(environment.iter().copied())
                         .args(arguments)
-                        .timeout(execution.timeout)
-                        .timeout_grace(execution.shutdown_grace)
+                        .timeout(limits.timeout)
+                        .timeout_grace(limits.shutdown_grace)
                         .output_buffer(
-                            OutputBufferPolicy::unbounded()
-                                .with_max_bytes(execution.output_limit_bytes),
+                            OutputBufferPolicy::unbounded().with_max_bytes(limits.output_bytes),
                         );
                     JobRunner::new()
                         .output_bytes(&command)
@@ -2876,7 +2101,7 @@ fn run_private_executable(
     executable.validate()?;
     if result.truncated() {
         return Err(StaticPhpCliPrefixError::RuntimeProbeOutputTooLarge {
-            limit: execution.output_limit_bytes,
+            limit: limits.output_bytes,
         });
     }
     if !result.is_success() {
@@ -3487,55 +2712,17 @@ fn io_error(path: &Path, source: io::Error) -> StaticPhpCliPrefixError {
     }
 }
 
-/// Errors returned when activating, rolling back, or retiring a static PHP prefix.
+/// A prefix directory that couldn't be opened, read, or synced as one unchanged tree.
 #[derive(Debug, Error)]
-#[non_exhaustive]
-pub enum StaticPhpCliPrefixActivationError {
-    /// A prefix path or tree violates the activation contract.
+enum PrefixTreeError {
     #[error("unsafe static PHP prefix path {}: {reason}", path.display())]
-    UnsafePath {
-        /// Rejected path.
-        path: PathBuf,
-        /// Violated invariant.
-        reason: String,
-    },
-    /// A filesystem operation failed.
+    Unsafe { path: PathBuf, reason: &'static str },
     #[error("failed to {operation} {}: {source}", path.display())]
     Io {
-        /// Attempted operation.
         operation: &'static str,
-        /// Affected path.
         path: PathBuf,
-        /// Operating-system failure.
         #[source]
         source: io::Error,
-    },
-    /// Publication failed before a previous prefix needed restoration.
-    #[error("failed to publish static PHP prefix: {source}")]
-    Publish {
-        /// Atomic rename failure.
-        #[source]
-        source: io::Error,
-    },
-    /// Publication failed and the previous prefix was restored.
-    #[error("failed to publish static PHP prefix; the previous prefix was restored: {source}")]
-    PublishRolledBack {
-        /// Atomic rename failure.
-        #[source]
-        source: io::Error,
-    },
-    /// Publication and restoration both failed; the retained prefix remains at `backup`.
-    #[error(
-        "failed to publish static PHP prefix ({publish}); failed to restore {}: {rollback}",
-        backup.display()
-    )]
-    RollbackFailed {
-        /// Retained previous-prefix path.
-        backup: PathBuf,
-        /// Atomic publication failure.
-        publish: io::Error,
-        /// Restoration failure.
-        rollback: String,
     },
 }
 
@@ -3664,18 +2851,6 @@ pub enum StaticPhpCliPrefixError {
     /// Generated plan validation failed.
     #[error("generated static PHP link plan is invalid: {0}")]
     InvalidLinkPlan(String),
-    /// Runtime-probe bounds are zero or cannot be represented by the process runner.
-    #[error(
-        "invalid runtime-probe execution policy: timeout={timeout:?}, shutdown_grace={shutdown_grace:?}, output_limit_bytes={output_limit_bytes}"
-    )]
-    InvalidProbeExecution {
-        /// Maximum runtime-probe duration.
-        timeout: Duration,
-        /// TERM-to-KILL grace period.
-        shutdown_grace: Duration,
-        /// Maximum retained output bytes.
-        output_limit_bytes: usize,
-    },
     /// The staged PHP executable could not be invoked for structural proof.
     #[error("failed to execute staged PHP runtime probe: {source}")]
     RuntimeProbeIo {
@@ -3715,9 +2890,9 @@ pub enum StaticPhpCliPrefixError {
         /// Unexpected canonical extension name.
         extension: String,
     },
-    /// The materialized tree cannot be bound to an activation identity.
-    #[error("cannot bind materialized prefix activation identity: {0}")]
-    InvalidActivationIdentity(String),
+    /// The prefix tree could not be opened, read, or synced unchanged.
+    #[error("cannot verify static PHP prefix tree: {0}")]
+    UnverifiedTree(String),
     /// An existing prefix does not match its recorded identity.
     #[error("static PHP prefix identity does not match {}", path.display())]
     IdentityMismatch {
@@ -3763,31 +2938,16 @@ impl From<io::Error> for StaticPhpCliPrefixError {
 }
 
 #[cfg(test)]
-mod activation_tests {
+mod tests {
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     use super::*;
 
-    fn prefix_at(path: &Path) -> StaticPhpCliPrefix {
+    fn prefix_at(path: &Path) -> (PrefixDirectoryIdentity, String) {
         fs::create_dir_all(path.join("bin")).unwrap();
-        fs::create_dir(path.join("lib")).unwrap();
         fs::write(path.join("bin/php"), b"new").unwrap();
-        fs::write(path.join("lib").join(LINK_PLAN), b"plan").unwrap();
 
-        let (identity, tree_sha256) = capture_prefix_tree(path).unwrap();
-
-        StaticPhpCliPrefix {
-            path: path.to_path_buf(),
-            identity,
-            recipe_sha256: String::new(),
-            build_lock_sha256: String::new(),
-            tree_sha256,
-            php_sha256: sha256_file(&path.join("bin/php")).unwrap(),
-            link_plan_sha256: sha256_file(&path.join("lib").join(LINK_PLAN)).unwrap(),
-            directives_sha256: String::new(),
-            patched_files_sha256: String::new(),
-            loaded_extensions: BTreeSet::new(),
-        }
+        capture_prefix_tree(path).unwrap()
     }
 
     /// Runs a captured executable once, outside any deadline: macOS scans each
@@ -3858,18 +3018,6 @@ mod activation_tests {
     }
 
     #[test]
-    fn runtime_probe_policy_rejects_zero_and_unbounded_durations() {
-        assert!(matches!(
-            StaticPhpCliProbeExecution::new(Duration::ZERO, Duration::from_secs(1), 1),
-            Err(StaticPhpCliPrefixError::InvalidProbeExecution { .. })
-        ));
-        assert!(matches!(
-            StaticPhpCliProbeExecution::new(Duration::from_secs(1), Duration::MAX, 1,),
-            Err(StaticPhpCliPrefixError::InvalidProbeExecution { .. })
-        ));
-    }
-
-    #[test]
     fn private_probe_enforces_deadline_and_output_limit() {
         let root = tempfile::tempdir().unwrap();
         let sleeper = root.path().join("sleeper");
@@ -3877,12 +3025,11 @@ mod activation_tests {
         fs::set_permissions(&sleeper, fs::Permissions::from_mode(0o500)).unwrap();
         let sleeper = PrivateExecutable::capture(&sleeper, None).unwrap();
         first_exec(&sleeper, "0");
-        let bounded = StaticPhpCliProbeExecution::new(
-            Duration::from_millis(50),
-            Duration::from_millis(50),
-            64,
-        )
-        .unwrap();
+        let bounded = ProbeLimits {
+            timeout: Duration::from_millis(50),
+            shutdown_grace: Duration::from_millis(50),
+            output_bytes: 64,
+        };
         let started = std::time::Instant::now();
 
         assert!(matches!(
@@ -3900,9 +3047,11 @@ mod activation_tests {
         fs::set_permissions(&noisy, fs::Permissions::from_mode(0o500)).unwrap();
         let noisy = PrivateExecutable::capture(&noisy, None).unwrap();
         first_exec(&noisy, "");
-        let output_bounded =
-            StaticPhpCliProbeExecution::new(Duration::from_secs(2), Duration::from_millis(50), 64)
-                .unwrap();
+        let output_bounded = ProbeLimits {
+            timeout: Duration::from_secs(2),
+            shutdown_grace: Duration::from_millis(50),
+            output_bytes: 64,
+        };
 
         let result = run_private_executable(&noisy, &[], &[], &output_bounded);
         assert!(
@@ -3926,26 +3075,7 @@ mod activation_tests {
 
         let error = sync_cap_directory(&directory, &path).unwrap_err();
 
-        assert!(matches!(
-            error,
-            StaticPhpCliPrefixActivationError::UnsafePath { .. }
-        ));
-    }
-
-    #[test]
-    fn selected_validation_rejects_an_added_file() {
-        let root = tempfile::tempdir().unwrap();
-        let stage = root.path().join("stage");
-        let selected = root.path().join("selected");
-        let prefix = prefix_at(&stage);
-        let activation = activate_static_php_cli_prefix(prefix, &selected).unwrap();
-        fs::write(selected.join("unexpected"), b"replacement").unwrap();
-
-        assert!(matches!(
-            activation.validate_selected(),
-            Err(StaticPhpCliPrefixActivationError::UnsafePath { .. })
-        ));
-        activation.abort().unwrap();
+        assert!(matches!(error, PrefixTreeError::Unsafe { .. }));
     }
 
     #[test]
@@ -3982,7 +3112,7 @@ mod activation_tests {
                 .arg(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
-                    "spc_prefix::activation_tests::staged_prefix_copy_retains_file_permissions_under_a_restrictive_umask",
+                    "spc_prefix::tests::staged_prefix_copy_retains_file_permissions_under_a_restrictive_umask",
                 ])
                 .env(CHILD, "1")
                 .output()
@@ -4085,16 +3215,16 @@ mod activation_tests {
         let root = tempfile::tempdir().unwrap();
         let stage = root.path().join("stage");
         let destination = root.path().join("selected");
-        let prefix = prefix_at(&stage);
+        let (identity, tree_sha256) = prefix_at(&stage);
 
         let result = publish_materialized_prefix(
             &stage,
             &destination,
             root.path(),
-            prefix.identity,
-            &prefix.tree_sha256,
+            identity,
+            &tree_sha256,
             |destination, _, _, _| {
-                Err(StaticPhpCliPrefixError::InvalidActivationIdentity(format!(
+                Err(StaticPhpCliPrefixError::UnverifiedTree(format!(
                     "injected failure after publishing {}",
                     destination.display()
                 )))
@@ -4103,7 +3233,7 @@ mod activation_tests {
 
         assert!(matches!(
             result,
-            Err(StaticPhpCliPrefixError::InvalidActivationIdentity(_))
+            Err(StaticPhpCliPrefixError::UnverifiedTree(_))
         ));
         assert!(!destination.exists());
         assert_eq!(fs::read(stage.join("bin/php")).unwrap(), b"new");
@@ -4114,15 +3244,15 @@ mod activation_tests {
         let root = tempfile::tempdir().unwrap();
         let stage = root.path().join("stage");
         let destination = root.path().join("selected");
-        let prefix = prefix_at(&stage);
+        let (identity, tree_sha256) = prefix_at(&stage);
         fs::create_dir(&destination).unwrap();
 
         let result = publish_materialized_prefix(
             &stage,
             &destination,
             root.path(),
-            prefix.identity,
-            &prefix.tree_sha256,
+            identity,
+            &tree_sha256,
             finalize_materialized_prefix,
         );
 
@@ -4148,75 +3278,5 @@ mod activation_tests {
         ));
         drop(first);
         acquire_materialization_lock(&destination).unwrap();
-    }
-
-    #[test]
-    fn publish_interruption_restores_previous_prefix() {
-        let root = tempfile::tempdir().unwrap();
-        let stage = root.path().join("stage");
-        let selected = root.path().join("selected");
-        fs::create_dir(&selected).unwrap();
-        fs::write(selected.join("old"), b"old").unwrap();
-        let prefix = prefix_at(&stage);
-
-        let result = activate_static_php_cli_prefix_with(
-            prefix,
-            &selected,
-            || Err(io::Error::other("injected publish interruption")),
-            || Ok(()),
-        );
-
-        assert!(matches!(
-            result,
-            Err(StaticPhpCliPrefixActivationError::PublishRolledBack { .. })
-        ));
-        assert_eq!(fs::read(selected.join("old")).unwrap(), b"old");
-        assert_eq!(fs::read(stage.join("bin/php")).unwrap(), b"new");
-    }
-
-    #[test]
-    fn publish_interruption_without_previous_prefix_leaves_stage_available() {
-        let root = tempfile::tempdir().unwrap();
-        let stage = root.path().join("stage");
-        let selected = root.path().join("selected");
-        let prefix = prefix_at(&stage);
-
-        let result = activate_static_php_cli_prefix_with(
-            prefix,
-            &selected,
-            || Err(io::Error::other("injected publish interruption")),
-            || Ok(()),
-        );
-
-        assert!(matches!(
-            result,
-            Err(StaticPhpCliPrefixActivationError::Publish { .. })
-        ));
-        assert!(!selected.exists());
-        assert_eq!(fs::read(stage.join("bin/php")).unwrap(), b"new");
-    }
-
-    #[test]
-    fn post_publish_failure_restores_previous_prefix_and_stage() {
-        let root = tempfile::tempdir().unwrap();
-        let stage = root.path().join("stage");
-        let selected = root.path().join("selected");
-        fs::create_dir(&selected).unwrap();
-        fs::write(selected.join("old"), b"old").unwrap();
-        let prefix = prefix_at(&stage);
-
-        let result = activate_static_php_cli_prefix_with(
-            prefix,
-            &selected,
-            || Ok(()),
-            || Err(io::Error::other("injected post-publish failure")),
-        );
-
-        assert!(matches!(
-            result,
-            Err(StaticPhpCliPrefixActivationError::PublishRolledBack { .. })
-        ));
-        assert_eq!(fs::read(selected.join("old")).unwrap(), b"old");
-        assert_eq!(fs::read(stage.join("bin/php")).unwrap(), b"new");
     }
 }

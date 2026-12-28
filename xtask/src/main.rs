@@ -25,8 +25,6 @@ mod nginx_proxy;
 mod php_security_floor;
 mod prefix_check;
 #[cfg(unix)]
-mod provider_rebuild;
-#[cfg(unix)]
 mod release_check;
 mod release_package;
 
@@ -89,9 +87,6 @@ enum Task {
     PackageRelease(release_package::PackageRelease),
     /// Package a built Windows `ripht.exe` and its PHP prefix as release zips.
     PackageWindowsRelease(release_package::PackageWindowsRelease),
-    /// Rebuild one reviewed Static PHP CLI provider executable.
-    #[cfg(unix)]
-    RebuildStaticPhpCliProvider(provider_rebuild::RebuildStaticPhpCliProvider),
     /// Exercise and benchmark the real HTTP response-sink path.
     SinkHttpLatency(SinkHttpLatency),
 }
@@ -242,8 +237,6 @@ fn run(cli: Cli) -> DynResult<()> {
         #[cfg(unix)]
         Task::PackageRelease(args) => release_package::run(args),
         Task::PackageWindowsRelease(args) => release_package::run_windows(args),
-        #[cfg(unix)]
-        Task::RebuildStaticPhpCliProvider(args) => provider_rebuild::run(args),
         Task::SinkHttpLatency(args) => run_sink_http_latency(args),
     }
 }

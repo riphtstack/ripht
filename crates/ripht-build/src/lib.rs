@@ -68,9 +68,6 @@ mod exec_descriptor;
 mod platform;
 #[cfg(unix)]
 mod provider;
-#[cfg(unix)]
-mod provider_bootstrap;
-mod provider_catalog;
 #[cfg(any(unix, windows))]
 mod provider_output;
 // Windows has no `current` link, so the code that selects through it is
@@ -118,49 +115,30 @@ pub use application_bundle::{
     ExtractedApplication, ExtractionDisposition,
 };
 pub use build_lock::{
-    RESOLVED_BUILD_LOCK_SCHEMA_VERSION, ResolvedArtifact, ResolvedArtifactKind,
-    ResolvedArtifactRepresentation, RuntimeBuildLock, RuntimeBuildLockCreateError,
-    RuntimeBuildLockError, RuntimeBuildLockJsonError, RuntimeBuildLockProfileError,
-    RuntimeBuildLockRecipeError,
+    RESOLVED_BUILD_LOCK_SCHEMA_VERSION, ResolvedArtifact, ResolvedArtifactKind, RuntimeBuildLock,
+    RuntimeBuildLockCreateError, RuntimeBuildLockError, RuntimeBuildLockJsonError,
+    RuntimeBuildLockProfileError, RuntimeBuildLockRecipeError,
 };
 #[cfg(feature = "custom-build")]
 pub use craft::{CraftImportError, ImportedCraft, import_static_php_cli_craft};
-#[cfg(target_os = "macos")]
-pub use platform::resolve_macos_developer_tool;
 #[cfg(unix)]
 pub use platform::{
-    CapturedBuildTool, StaticPhpCliPlatformCommandFailure, StaticPhpCliPlatformError,
-    StaticPhpCliPlatformExecution, StaticPhpCliPlatformTools,
-    collect_static_php_cli_platform_inputs,
+    StaticPhpCliPlatformCommandFailure, StaticPhpCliPlatformError, StaticPhpCliPlatformExecution,
+    StaticPhpCliPlatformTools, collect_static_php_cli_platform_inputs,
 };
 #[cfg(unix)]
 pub use provider::{
-    ProviderCommandCancellation, ProviderCommandExecution, ProviderCommandExecutionError,
-    ProviderCommandOutcome, ProviderCommandOutput, ProviderCommandPlan, ProviderExecutableError,
-    ProviderPlanError, StaticPhpCliBuildPlan, StaticPhpCliProvider, render_static_php_cli_craft,
+    ProviderExecutableError, ProviderPlanError, render_static_php_cli_craft,
     static_php_cli_execution_target,
-};
-#[cfg(unix)]
-pub use provider_bootstrap::{
-    ProviderExecutableDisposition, ProviderExecutablePublication, ReviewedProviderAcquisitionTools,
-    ReviewedProviderCache, StaticPhpCliBootstrapCancellation, StaticPhpCliBootstrapError,
-    StaticPhpCliBootstrapExecution, StaticPhpCliBootstrapInputs, StaticPhpCliBootstrapOutput,
-    StaticPhpCliBootstrapTools, StaticPhpCliCommandFailure,
-    acquire_reviewed_static_php_cli_provider, bootstrap_reviewed_static_php_cli_provider,
-    reuse_reviewed_static_php_cli_provider,
-};
-pub use provider_catalog::{
-    ReviewedProviderError, ReviewedStaticPhpCliProvider, reviewed_static_php_cli_provider,
 };
 #[cfg(any(unix, windows))]
 pub use provider_output::{ProviderOutputError, StaticPhpCliOutput, source_build_lock};
 pub use publication::{
-    BuildEntry, BuildId, BuildIdError, BuildLease, BuildName, BuildNameError,
-    BuildPublicationStore, BuildPublisher, BuildSelection, BuildSelector, BuildSelectorError,
-    BuildStage, BuildState, BuildStore, BuildStoreError, BuildStoreListing, BuildVerification,
-    CurrentBuild, RuntimeActivationMode, RuntimeGcKeepReason, RuntimeGcKept, RuntimeGcLeftover,
-    RuntimeGcLeftoverOutcome, RuntimeGcOptions, RuntimeGcReport, RuntimePublicationDisposition,
-    RuntimePublicationError, RuntimePublicationInputsError, RuntimePublicationOutcome,
+    BuildEntry, BuildId, BuildIdError, BuildLease, BuildName, BuildNameError, BuildSelection,
+    BuildSelector, BuildSelectorError, BuildState, BuildStore, BuildStoreError, BuildStoreListing,
+    BuildVerification, CurrentBuild, RuntimeActivationMode, RuntimeGcKeepReason, RuntimeGcKept,
+    RuntimeGcLeftover, RuntimeGcLeftoverOutcome, RuntimeGcOptions, RuntimeGcReport,
+    RuntimePublicationDisposition, RuntimePublicationInputsError, RuntimePublicationOutcome,
     RuntimePublicationStoreError, RuntimeSelectDisposition, RuntimeSelectOutcome,
     RuntimeVerification, validate_runtime_publication_inputs,
 };
@@ -169,8 +147,6 @@ pub use recipe::{
     RuntimeRecipe, RuntimeRecipeBuilder, RuntimeRecipeError, RuntimeRecipeJsonError,
     SourceOverride,
 };
-#[cfg(unix)]
-pub use runtime_build::{BuildAssembly, RuntimeBuildError};
 #[cfg(any(unix, windows))]
 pub use runtime_build::{BuildTree, RuntimeAssemblyError};
 #[cfg(windows)]
@@ -183,10 +159,8 @@ pub use spc_license::{StaticPhpCliLicenseError, ingest_static_php_cli_licenses};
 pub use spc_output::{StaticPhpCliOutputReadError, read_static_php_cli_output};
 #[cfg(unix)]
 pub use spc_prefix::{
-    StaticPhpCliPlatformInputs, StaticPhpCliPrefix, StaticPhpCliPrefixActivation,
-    StaticPhpCliPrefixActivationError, StaticPhpCliPrefixBackup, StaticPhpCliPrefixError,
-    StaticPhpCliPrefixIdentity, StaticPhpCliProbeExecution, activate_static_php_cli_prefix,
-    materialize_static_php_cli_prefix, materialize_static_php_cli_prefix_with_execution,
+    StaticPhpCliPlatformInputs, StaticPhpCliPrefix, StaticPhpCliPrefixError,
+    StaticPhpCliPrefixIdentity, materialize_static_php_cli_prefix,
 };
 #[cfg(all(unix, feature = "custom-build"))]
 pub use spc_source::{StaticPhpCliSource, StaticPhpCliSourceError, static_php_cli_source_commit};

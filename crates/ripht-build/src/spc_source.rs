@@ -232,7 +232,7 @@ pub enum StaticPhpCliSourceError {
     /// The checkout is at a different commit.
     #[error("The StaticPHP checkout is at commit {0}.")]
     Commit(String),
-    /// The checkout export does not match the reviewed Git archive.
+    /// The checkout export does not match the pinned Git archive.
     #[error("The StaticPHP source archive differs from the one used by Ripht.")]
     Digest,
     /// The checkout's Composer dependencies do not match its lock file.

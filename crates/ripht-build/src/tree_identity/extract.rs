@@ -83,13 +83,13 @@ impl<R: Read> Read for CappedReader<'_, R> {
 }
 
 /// The most bytes an archive may hold under `limits`.
-fn archive_byte_cap(limits: &TreeLimits, leading: Option<&LeadingSpec<'_>>) -> u64 {
+fn archive_byte_cap(limits: &TreeLimits, leading: &LeadingSpec<'_>) -> u64 {
     let framed_entries = (limits.max_entries as u64).saturating_add(1);
 
     limits
         .max_total_bytes
         .saturating_add(framed_entries.saturating_mul(ENTRY_FRAMING_BYTES))
-        .saturating_add(leading.map_or(0, |spec| spec.max_bytes))
+        .saturating_add(leading.max_bytes)
         .saturating_add(MAX_TRAILING_BYTES)
         .saturating_add(2 * BLOCK_BYTES as u64)
 }
@@ -108,9 +108,7 @@ fn archive_cap_error(cap: u64) -> TreeIdentityError {
 pub(crate) struct ExtractedTree {
     /// Canonical digest of the destination directory after extraction.
     pub(crate) tree_sha256: String,
-    /// Directories plus files extracted, not counting a leading member.
-    pub(crate) entries: u64,
-    /// Regular files extracted, not counting a leading member.
+    /// Regular files extracted, not counting the leading member.
     pub(crate) files: u64,
 }
 
@@ -124,9 +122,8 @@ pub(crate) struct LeadingSpec<'a> {
 
 /// What the entries of an archive contributed.
 struct Unpacked {
-    entries: u64,
     files: u64,
-    leading: Option<Vec<u8>>,
+    leading: Vec<u8>,
 }
 
 impl ExtractedTree {
@@ -144,57 +141,35 @@ impl ExtractedTree {
     }
 }
 
-/// Extracts `archive` into the empty directory `destination`.
-///
-/// The result carries the canonical digest of what was written. On any
-/// failure everything written into `destination` is removed and the typed
-/// error is returned.
-#[cfg(test)]
-pub(crate) fn extract_archive<R: Read>(
-    archive: R,
-    destination: &Path,
-    limits: &TreeLimits,
-) -> Result<ExtractedTree, TreeIdentityError> {
-    extract(archive, destination, limits, None, None).map(|(_, tree)| tree)
-}
-
-/// Extracts `archive` into the empty directory `destination`, for an archive
-/// that starts with `leading`.
+/// Extracts `archive`, which starts with `leading`, into the empty directory
+/// `destination`.
 ///
 /// The leading member's content is returned and is never written into
 /// `destination` or counted in the extracted tree. Its path stays reserved, so
 /// a later entry with the same path, or the same path in another case, is
 /// refused. An archive whose first entry is anything else fails with
-/// [`TreeIdentityError::LeadingMemberMissing`].
-pub(crate) fn extract_archive_with_leading<R: Read>(
+/// [`TreeIdentityError::LeadingMemberMissing`]. On any failure everything
+/// written into `destination` is removed.
+pub(crate) fn extract_archive<R: Read>(
     archive: R,
     destination: &Path,
     limits: &TreeLimits,
     leading: &LeadingSpec<'_>,
 ) -> Result<(Vec<u8>, ExtractedTree), TreeIdentityError> {
-    let (bytes, tree) = extract(archive, destination, limits, Some(leading), None)?;
+    let root = open_directory(destination)?;
 
-    Ok((bytes.unwrap_or_default(), tree))
-}
+    require_empty(&root, destination)?;
 
-/// Like [`extract_archive`], and also removes the output and returns
-/// [`TreeIdentityError::DigestMismatch`] when the written tree does not have
-/// the `expected` canonical digest.
-#[cfg(test)]
-pub(crate) fn extract_archive_expecting<R: Read>(
-    archive: R,
-    destination: &Path,
-    limits: &TreeLimits,
-    expected_tree_sha256: &str,
-) -> Result<ExtractedTree, TreeIdentityError> {
-    extract(
-        archive,
-        destination,
-        limits,
-        None,
-        Some(expected_tree_sha256),
-    )
-    .map(|(_, tree)| tree)
+    match extract_into(archive, &root, destination, limits, leading) {
+        Ok(tree) => Ok(tree),
+        Err(cause) => match clear_directory(&root) {
+            Ok(()) => Err(cause),
+            Err(cleanup) => Err(TreeIdentityError::CleanupFailed {
+                cause: Box::new(cause),
+                cleanup,
+            }),
+        },
+    }
 }
 
 /// Reads only the leading member of `archive`, without extracting anything.
@@ -263,47 +238,18 @@ fn read_leading_bytes<R: Read>(
     Ok(bytes)
 }
 
-fn extract<R: Read>(
-    archive: R,
-    destination: &Path,
-    limits: &TreeLimits,
-    leading: Option<&LeadingSpec<'_>>,
-    expected: Option<&str>,
-) -> Result<(Option<Vec<u8>>, ExtractedTree), TreeIdentityError> {
-    let root = open_directory(destination)?;
-
-    require_empty(&root, destination)?;
-
-    match extract_into(archive, &root, destination, limits, leading, expected) {
-        Ok(tree) => Ok(tree),
-        Err(cause) => match clear_directory(&root) {
-            Ok(()) => Err(cause),
-            Err(cleanup) => Err(TreeIdentityError::CleanupFailed {
-                cause: Box::new(cause),
-                cleanup,
-            }),
-        },
-    }
-}
-
 fn extract_into<R: Read>(
     archive: R,
     root: &Dir,
     destination: &Path,
     limits: &TreeLimits,
-    leading: Option<&LeadingSpec<'_>>,
-    expected: Option<&str>,
-) -> Result<(Option<Vec<u8>>, ExtractedTree), TreeIdentityError> {
+    leading: &LeadingSpec<'_>,
+) -> Result<(Vec<u8>, ExtractedTree), TreeIdentityError> {
     let unpacked = unpack_entries(archive, root, destination, limits, leading)?;
     let tree = ExtractedTree {
         tree_sha256: digest_directory(root, limits)?,
-        entries: unpacked.entries,
         files: unpacked.files,
     };
-
-    if let Some(expected) = expected {
-        tree.require_tree_sha256(expected)?;
-    }
 
     Ok((unpacked.leading, tree))
 }
@@ -343,7 +289,7 @@ fn unpack_entries<R: Read>(
     root: &Dir,
     destination: &Path,
     limits: &TreeLimits,
-    leading: Option<&LeadingSpec<'_>>,
+    leading: &LeadingSpec<'_>,
 ) -> Result<Unpacked, TreeIdentityError> {
     let cap = archive_byte_cap(limits, leading);
     let exceeded = Cell::new(false);
@@ -369,7 +315,7 @@ fn unpack_capped<R: Read>(
     root: &Dir,
     destination: &Path,
     limits: &TreeLimits,
-    leading: Option<&LeadingSpec<'_>>,
+    leading: &LeadingSpec<'_>,
 ) -> Result<Unpacked, TreeIdentityError> {
     let mut unpacker = Unpacker {
         parents: ParentDirectory::under(root),
@@ -377,39 +323,29 @@ fn unpack_capped<R: Read>(
         registry: PathRegistry::new(),
         budget: Budget::new(limits),
         buffer: vec![0_u8; COPY_BUFFER_BYTES],
-        count: 0,
         files: 0,
     };
     let mut archive = Archive::new(reader);
-    let mut leading_bytes = None;
+    let leading_bytes = {
+        let mut entries = archive.entries().map_err(TreeIdentityError::ArchiveRead)?;
+        let mut first = entries
+            .next()
+            .ok_or_else(|| TreeIdentityError::LeadingMemberMissing {
+                name: leading.name.to_owned(),
+            })?
+            .map_err(TreeIdentityError::ArchiveRead)?;
+        let bytes = unpacker.take_leading(&mut first, leading)?;
 
-    {
-        let entries = archive.entries().map_err(TreeIdentityError::ArchiveRead)?;
-
-        for (index, entry) in entries.enumerate() {
-            let mut entry = entry.map_err(TreeIdentityError::ArchiveRead)?;
-
-            match leading {
-                Some(spec) if index == 0 => {
-                    leading_bytes = Some(unpacker.take_leading(&mut entry, spec)?);
-                }
-                _ => unpacker.unpack(&mut entry)?,
-            }
+        for entry in entries {
+            unpacker.unpack(&mut entry.map_err(TreeIdentityError::ArchiveRead)?)?;
         }
-    }
 
-    if let Some(spec) = leading
-        && leading_bytes.is_none()
-    {
-        return Err(TreeIdentityError::LeadingMemberMissing {
-            name: spec.name.to_owned(),
-        });
-    }
+        bytes
+    };
 
     require_terminator(archive.into_inner())?;
 
     Ok(Unpacked {
-        entries: unpacker.count,
         files: unpacker.files,
         leading: leading_bytes,
     })
@@ -481,7 +417,6 @@ struct Unpacker<'a> {
     registry: PathRegistry,
     budget: Budget<'a>,
     buffer: Vec<u8>,
-    count: u64,
     files: u64,
 }
 
@@ -546,8 +481,6 @@ impl Unpacker<'_> {
                 self.files += 1;
             }
         }
-
-        self.count += 1;
 
         Ok(())
     }
