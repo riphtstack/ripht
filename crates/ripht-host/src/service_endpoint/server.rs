@@ -519,6 +519,9 @@ async fn handle_connection(mut stream: TcpStream, context: ConnectionContext) {
         let response = wait_for_revision(controller, request, revision);
         tokio::pin!(response);
         let response = tokio::select! {
+            // A client that has only closed its sending side still gets an
+            // answer that is ready.
+            biased;
             response = &mut response => response,
             _ = shutdown.changed() => return,
             // An observer sends nothing while it waits: this is its socket
