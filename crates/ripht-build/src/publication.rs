@@ -688,9 +688,12 @@ where
                 "generation must be a non-symlink directory",
             )?;
             validate_tree_shape(&generation_path)?;
-            validate_tree_frozen(&generation_path)?;
 
-            let actual = self.validate(&generation_path)?;
+            let mut actual = self.validate(&generation_path)?;
+
+            if actual == generation && validate_tree_frozen(&generation_path).is_err() {
+                actual = self.freeze_generation(&generation)?;
+            }
 
             if actual != generation {
                 return Err(unsafe_path(
@@ -927,24 +930,6 @@ where
                 &generation_path,
                 "generation must be a non-symlink directory",
             )?;
-            freeze_child_tree(
-                &generations_directory,
-                generation.as_str().as_ref(),
-                &generation_path,
-            )?;
-            validate_tree_shape(&generation_path)?;
-            validate_tree_frozen(&generation_path)?;
-
-            let actual = self.validate(&generation_path)?;
-
-            if actual != generation {
-                return Err(BuildPublicationStoreError::TransactionRetained {
-                    path: transaction.path.clone(),
-                    reason: "published generation content does not match the transaction identity"
-                        .to_owned(),
-                }
-                .into());
-            }
         } else {
             ensure_directory(&stage, "transaction stage must be a non-symlink directory")?;
             validate_tree_shape(&stage)?;
@@ -967,25 +952,14 @@ where
                 .map_err(|source| io_error("publish PHP build", &generation_path, source))?;
             sync_cap_directory(&generations_directory, &generations)?;
             sync_cap_directory(&transaction.directory, transaction.path())?;
+        }
 
-            freeze_child_tree(
-                &generations_directory,
-                generation.as_str().as_ref(),
-                &generation_path,
-            )?;
-            validate_tree_shape(&generation_path)?;
-            validate_tree_frozen(&generation_path)?;
-
-            let actual = self.validate(&generation_path)?;
-
-            if actual != generation {
-                return Err(BuildPublicationStoreError::TransactionRetained {
-                    path: transaction.path.clone(),
-                    reason: "frozen generation content does not match the transaction identity"
-                        .to_owned(),
-                }
-                .into());
+        if self.freeze_generation(&generation)? != generation {
+            return Err(BuildPublicationStoreError::TransactionRetained {
+                path: transaction.path.clone(),
+                reason: "generation content does not match the transaction identity".to_owned(),
             }
+            .into());
         }
 
         intent_binding.verify(&transaction.directory)?;
@@ -1003,6 +977,25 @@ where
         transaction.remove("finalize publication transaction")?;
 
         Ok(())
+    }
+
+    /// Makes `generations/<id>` read-only and returns the identity of its content.
+    fn freeze_generation(
+        &mut self,
+        generation: &BuildId,
+    ) -> Result<BuildId, BuildPublicationError<E>> {
+        let generations = open_child_directory(
+            &self.directory,
+            GENERATIONS_DIRECTORY.as_ref(),
+            &self.root.join(GENERATIONS_DIRECTORY),
+        )?;
+        let path = self.build_path(generation);
+
+        freeze_child_tree(&generations, generation.as_str().as_ref(), &path)?;
+        validate_tree_shape(&path)?;
+        validate_tree_frozen(&path)?;
+
+        self.validate(&path)
     }
 
     /// Points `current` at `generation` when the pointer is where the intent expects.

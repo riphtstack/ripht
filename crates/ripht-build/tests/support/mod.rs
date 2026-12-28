@@ -75,7 +75,7 @@ pub fn make_tree_writable(path: &Path) -> io::Result<()> {
     let mut permissions = metadata.permissions();
 
     #[cfg(unix)]
-    permissions.set_mode(permissions.mode() | 0o700);
+    permissions.set_mode(permissions.mode() | if metadata.is_dir() { 0o700 } else { 0o600 });
     #[cfg(windows)]
     #[expect(
         clippy::permissions_set_readonly_false,

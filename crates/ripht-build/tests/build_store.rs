@@ -546,6 +546,45 @@ fn the_store_computes_the_canonical_digest_and_uses_it_as_the_generation_id() {
 }
 
 #[test]
+fn installing_a_build_again_makes_its_writable_directory_read_only() {
+    let scratch = TestDirectory::new("writable");
+    let store = store(&scratch.path().join("store"));
+    let build = source(&scratch, "cedar");
+    let id = install_unselected(&store, &build);
+    let state = || {
+        store
+            .list(BuildVerificationMode::Full)
+            .unwrap()
+            .builds
+            .remove(0)
+            .state
+    };
+    make_tree_writable(&store.build_path(&id)).unwrap();
+    assert_eq!(state(), BuildState::Publishing);
+
+    let outcome = store.install(&build).unwrap();
+
+    assert_eq!(outcome.disposition, BuildPublicationDisposition::Reused);
+    assert_eq!(state(), BuildState::Ready);
+}
+
+#[test]
+fn a_writable_directory_with_other_content_is_not_reused() {
+    let scratch = TestDirectory::new("writable-tampered");
+    let store = store(&scratch.path().join("store"));
+    let build = source(&scratch, "cedar");
+    let path = store.build_path(&install_unselected(&store, &build));
+    make_tree_writable(&path).unwrap();
+    fs::write(path.join("prefix/lib/libphp.a"), "tampered").unwrap();
+
+    assert!(matches!(
+        store.install(&build).unwrap_err(),
+        BuildStoreError::Storage(BuildPublicationStoreError::UnsafePath { path: refused, reason })
+            if refused.ends_with(path.file_name().unwrap()) && reason.contains("content")
+    ));
+}
+
+#[test]
 fn installing_identical_content_reuses_the_generation() {
     let scratch = TestDirectory::new("reuse");
     let store = store(&scratch.path().join("store"));

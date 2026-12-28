@@ -947,12 +947,12 @@ where
     /// Publishes the runtime tree at `source` as a generation named by its digest.
     ///
     /// The tree is copied into a store-owned stage under the publisher lock,
-    /// hashed, validated, frozen, and moved into `generations/`. `activation` is
-    /// `None` to leave `current` untouched, so a later [`BuildStore::select`]
-    /// decides. Publishing content that already exists reuses the generation.
-    /// The source must be a complete tree of regular files and directories; a
-    /// symbolic link, hard link, device, or non-ASCII name is refused before
-    /// anything is published.
+    /// hashed, validated, frozen, and moved into `generations/`. `current` stays
+    /// as it is until [`BuildStore::select`] changes it. Publishing content that
+    /// already exists reuses the generation, and makes it read-only again if it
+    /// is writable. The source must be a complete tree of regular files and
+    /// directories; a symbolic link, hard link, device, or non-ASCII name is
+    /// refused before anything is published.
     ///
     /// The lock is taken here, after the source exists, and released on return.
     /// While another process writes to the store, this call waits for it.
