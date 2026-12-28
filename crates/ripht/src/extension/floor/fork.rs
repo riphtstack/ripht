@@ -17,7 +17,7 @@
 //! TCP socket on Windows. Children inherit only stdin (`null`), stdout, stderr,
 //! and their single control socket (`fork/unix.rs`, `fork/windows.rs`).
 //!
-//! The binary preamble (`[u32-BE len]["RPF"][version=6][autoload][bootstrap][entry][secret][InheritedIni]`)
+//! The binary preamble (`[u32-BE len]["RPF"][version=7][autoload][bootstrap][entry][u32-BE max_active][secret][InheritedIni]`)
 //! transfers boot paths, HMAC secret, and startup INI settings without exposing
 //! them in `argv` or environment variables. Children read the exact preamble
 //! bytes so any subsequent PHP task frame stays intact on the socket. Invalid
@@ -72,7 +72,7 @@ pub(crate) const FORK_EMBEDDED_CACHE: &str = "RIPHT_CHILD_EMBEDDED_CACHE";
 const MAGIC: &[u8; 3] = b"RPF";
 
 /// The preamble layout this build writes and accepts.
-const VERSION: u8 = 6;
+const VERSION: u8 = 7;
 
 /// The longest autoload path a preamble carries, in bytes.
 pub(crate) const MAX_AUTOLOAD_LENGTH: usize = 4096;
@@ -92,8 +92,8 @@ pub(crate) const MAX_INI_LENGTH: usize = 2048;
 /// The longest fully qualified child entry, including the static method name.
 const MAX_ENTRY_LENGTH: usize = 256;
 
-/// Magic, version, and four length prefixes.
-const FIXED_BODY_LENGTH: usize = MAGIC.len() + 1 + 4 * 4 + MIN_INI_LENGTH;
+/// Magic, version, four length prefixes, and the limit on running children.
+const FIXED_BODY_LENGTH: usize = MAGIC.len() + 1 + 4 * 4 + 4 + MIN_INI_LENGTH;
 
 /// The smallest INI section: flags, five empty strings, and two zero counts.
 const MIN_INI_LENGTH: usize = 1 + 5 * 4 + 4 + 4;
@@ -138,17 +138,16 @@ pub(crate) const BOOT_REFUSED: i32 = 98;
 /// The child's exit status when its PHP could not be executed at all.
 const EXECUTION_FAILED: i32 = 97;
 
-/// Set once `EngineProcess::enter` has installed the endpoint table in this
-/// process. Until then `ripht_process_run` refuses `child_entry_unwired`.
-/// It moves with the process-facts row.
+/// What this process starts its PHP children with.
 #[derive(Default)]
 pub(crate) struct ForkState {
     environment: OnceLock<std::sync::Arc<Environment>>,
     embedded_cache: OnceLock<PathBuf>,
+    /// Set once `EngineProcess::enter` has installed the endpoint table. Until
+    /// then `ripht_process_run` refuses `child_entry_unwired`.
     entry_wired: AtomicBool,
     boot: OnceLock<Program>,
     ini: OnceLock<InheritedIni>,
-    max_active: OnceLock<usize>,
     #[cfg(feature = "serve")]
     spares: OnceLock<spares::Pool>,
 }
@@ -194,6 +193,9 @@ struct Program {
     autoload: Vec<u8>,
     bootstrap: Vec<u8>,
     entry: String,
+    /// How many children may run at once, here and in each child. `None` sets no
+    /// limit.
+    max_active: Option<usize>,
 }
 
 pub(super) fn valid_entry(entry: &str) -> bool {
@@ -218,11 +220,11 @@ pub(crate) fn set_boot(state: &ForkState, boot: process::ChildBoot) -> bool {
         autoload: bytes(&boot.autoload),
         bootstrap: boot.bootstrap.as_deref().map(bytes).unwrap_or_default(),
         entry: boot.entry,
+        max_active: boot.max_active,
     };
     if state.boot.set(program).is_err() {
         return false;
     }
-    let _ = state.max_active.set(boot.max_active);
     if let Some(cache) = boot.embedded_cache {
         let _ = state.embedded_cache.set(cache);
     }
@@ -265,7 +267,10 @@ pub(crate) fn spawn_child(
         return Err("child_boot_unavailable".to_string());
     };
 
-    if children::active() >= state.max_active.get().copied().unwrap_or(8) {
+    if program
+        .max_active
+        .is_some_and(|limit| children::active() >= limit)
+    {
         return Err("child_capacity".to_owned());
     }
     reactor.open()?;
@@ -671,6 +676,7 @@ fn encode_program(
         autoload,
         bootstrap,
         entry,
+        max_active,
     } = program;
     if autoload.len() + bootstrap.len() > MAX_AUTOLOAD_LENGTH
         || entry.len() > MAX_ENTRY_LENGTH
@@ -696,6 +702,7 @@ fn encode_program(
     frame.extend_from_slice(bootstrap);
     frame.extend_from_slice(&length_prefix(entry.len()));
     frame.extend_from_slice(entry.as_bytes());
+    frame.extend_from_slice(&length_prefix(max_active.unwrap_or(0)));
     frame.extend_from_slice(&length_prefix(secret.len()));
     frame.extend_from_slice(secret);
     ini.encode(&mut frame)?;
@@ -784,6 +791,8 @@ fn parse_body(body: &[u8]) -> Result<Preamble, PreambleError> {
     if !valid_entry(&entry) {
         return Err(PreambleError::Layout);
     }
+    let (max_active, rest) = rest.split_first_chunk::<4>().ok_or(PreambleError::Layout)?;
+    let max_active = u32::from_be_bytes(*max_active) as usize;
     let (secret, rest) = take_field(rest, MAX_SECRET_LENGTH)?;
     let (ini, rest) = InheritedIni::parse(rest)?;
 
@@ -796,6 +805,7 @@ fn parse_body(body: &[u8]) -> Result<Preamble, PreambleError> {
             autoload: autoload.to_vec(),
             bootstrap: bootstrap.to_vec(),
             entry,
+            max_active: (max_active != 0).then_some(max_active),
         },
         secret: (!secret.is_empty()).then(|| secret.to_vec()),
         ini,
@@ -951,7 +961,7 @@ fn boot_child(
         floor.ok_or_else(|| ChildBootError::Reactor("the set has no runtime floor".to_string()))?;
     let facts = floor.facts();
 
-    // Allow nested children to inherit the same boot program and INI.
+    // A nested child gets the same program, limit and INI.
     floor.install(registered);
     wire_entry(&facts.fork);
     let _ = facts.fork.boot.set(preamble.program.clone());
@@ -1458,6 +1468,7 @@ mod tests {
             autoload: vec![b'a'; MAX_AUTOLOAD_LENGTH - 1],
             bootstrap: vec![b'b'],
             entry: format!("Task::{}", "x".repeat(MAX_ENTRY_LENGTH - 6)),
+            max_active: Some(8),
         };
         let frame = encode_program(&program, Some(&[1; MAX_SECRET_LENGTH]), &ini)
             .expect("every field at its bound");

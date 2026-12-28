@@ -41,7 +41,7 @@ use serde_json::Value;
 const CASE_ENV: &str = "RIPHT_TEST_FLOOR_CASE";
 
 /// The preamble layout version this build speaks (`floor/fork.rs` `VERSION`).
-const PREAMBLE_VERSION: u8 = 6;
+const PREAMBLE_VERSION: u8 = 7;
 
 /// Names the file the duplex handler writes when its peer closes.
 const MARKER_ENV: &str = "RIPHT_TEST_FLOOR_MARKER";
@@ -205,6 +205,14 @@ const CASES: &[Case] = &[
     (
         "a_child_that_ended_frees_its_place_before_it_is_reaped",
         a_child_that_ended_frees_its_place_before_it_is_reaped,
+    ),
+    (
+        "a_nested_child_has_its_parents_limit",
+        a_nested_child_has_its_parents_limit,
+    ),
+    (
+        "any_number_of_children_run_without_a_limit",
+        any_number_of_children_run_without_a_limit,
     ),
 ];
 
@@ -644,7 +652,8 @@ fn preamble_rejects_bad_version_before_engine_start(_process: EngineProcess) -> 
     let entry = b"TestChild\\Entry::main";
     body.extend_from_slice(&u32::try_from(entry.len())?.to_be_bytes());
     body.extend_from_slice(entry);
-    body.extend_from_slice(&[0; 4]);
+    // No limit, and no secret.
+    body.extend_from_slice(&[0; 8]);
 
     let mut frame = u32::try_from(body.len())?.to_be_bytes().to_vec();
 
@@ -690,7 +699,8 @@ fn crafted_preamble(autoload: &Path, entries: &[(&str, &str)]) -> Result<Vec<u8>
     let entry = b"TestChild\\Entry::main";
     body.extend_from_slice(&u32::try_from(entry.len())?.to_be_bytes());
     body.extend_from_slice(entry);
-    body.extend_from_slice(&[0; 4]);
+    // No limit, and no secret.
+    body.extend_from_slice(&[0; 8]);
     // Flags, then five empty strings (ini_path, executable_location, pretty_name,
     // server_software, the compile transforms), then the entries.
     body.push(0);
@@ -1616,4 +1626,36 @@ fn a_child_that_ended_frees_its_place_before_it_is_reaped(process: EngineProcess
         value == serde_json::json!({"refused": "child_capacity", "second": true}),
         || format!("unexpected answers: {value}"),
     )
+}
+
+fn a_nested_child_has_its_parents_limit(process: EngineProcess) -> CaseResult {
+    process.child_boot(tasks_boot().max_active(2))?;
+    process.start(cli_config())?;
+
+    let started = run_json(&format!("{TASKS_PHP} echo reply(start('nested count'));"))?;
+
+    ensure(started == 2, || {
+        format!("a child limited to 2 started {started} children")
+    })
+}
+
+/// A process without a limit runs more children than the default of 8, and so do
+/// its children.
+fn any_number_of_children_run_without_a_limit(process: EngineProcess) -> CaseResult {
+    process.child_boot(tasks_boot().unlimited())?;
+    process.start(cli_config())?;
+
+    let started = run_json(&format!(
+        r#"{TASKS_PHP}
+        $running = [];
+        while (count($running) < 9 && isset(($run = start('wait'))['handle'])) {{
+            $running[] = $run;
+        }}
+        echo json_encode([count($running), (int) reply(start('nested count'))]);
+        "#
+    ))?;
+
+    ensure(started == serde_json::json!([9, 9]), || {
+        format!("started {started} children")
+    })
 }

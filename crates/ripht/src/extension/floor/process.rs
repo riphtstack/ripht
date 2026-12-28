@@ -471,13 +471,16 @@ impl Drop for EngineProcess {
     }
 }
 
-/// Boot configuration for single-use PHP child processes spawned via
-/// `ripht_process_run`.
+/// The most children [`ChildBoot::max_active`] and [`ChildBoot::prespawn`] accept.
+const MAX_CHILDREN: usize = 256;
+
+/// How PHP children started by `ripht_process_run` boot, and how many run at once.
 ///
-/// Specifies the Composer autoloader path, an optional PHP bootstrap file, an
-/// optional static PHP entry method (`Namespace\Class::method`; defaults to
-/// optional pre-warmed spare children (`prespawn`).
-/// optional pre-warmed spare children (`prespawn`).
+/// Every child loads the Composer autoload file, then an optional PHP bootstrap
+/// file, and calls one public static PHP method. It serves one task and ends.
+///
+/// Children still running when their request or script ends are ended with it.
+/// A child that starts children passes this configuration on, its limit included.
 ///
 /// Paths are resolved against the application root (or current working
 /// directory for standalone [`EngineProcess::child_boot`]); combined path length
@@ -487,7 +490,8 @@ pub struct ChildBoot {
     pub(super) autoload: PathBuf,
     pub(super) bootstrap: Option<PathBuf>,
     pub(super) entry: String,
-    pub(super) max_active: usize,
+    /// `None` sets no limit.
+    pub(super) max_active: Option<usize>,
     pub(super) prespawn: usize,
     /// The directory the parent unpacked its embedded application under.
     pub(crate) embedded_cache: Option<PathBuf>,
@@ -503,7 +507,7 @@ impl ChildBoot {
             autoload: autoload.into(),
             bootstrap: None,
             entry: entry.into(),
-            max_active: 8,
+            max_active: Some(8),
             prespawn: 0,
             embedded_cache: None,
         }
@@ -525,18 +529,29 @@ impl ChildBoot {
     }
 
     /// Keeps `count` pre-booted single-use child processes warm in each linked
-    /// worker (default: `0`). Cannot exceed `max_active`.
+    /// worker (default: `0`). Cannot exceed `max_active`, or 256 without a limit.
     #[must_use]
     pub fn prespawn(mut self, count: usize) -> Self {
         self.prespawn = count;
         self
     }
 
-    /// Sets the maximum number of concurrent child tasks per worker (1–256,
-    /// default: `8`).
+    /// Sets how many children one process may run at once (1–256, default: `8`).
+    ///
+    /// Past the limit `ripht_process_run` answers `child_capacity`. A child that
+    /// ended no longer counts, even before PHP calls `ripht_process_reap`.
     #[must_use]
     pub fn max_active(mut self, limit: usize) -> Self {
-        self.max_active = limit;
+        self.max_active = Some(limit);
+        self
+    }
+
+    /// Lets one process run any number of children at once, for a command whose
+    /// user chose the script. A server keeps a limit, because any visitor can
+    /// make it start a child.
+    #[must_use]
+    pub fn unlimited(mut self) -> Self {
+        self.max_active = None;
         self
     }
 
@@ -558,11 +573,15 @@ impl ChildBoot {
         if length > fork::MAX_AUTOLOAD_LENGTH {
             return Err(invalid("combined paths longer than 4096 bytes"));
         }
-        if self.max_active == 0 || self.max_active > 256 {
+        if self
+            .max_active
+            .is_some_and(|limit| !(1..=MAX_CHILDREN).contains(&limit))
+        {
             return Err(invalid("max_active must be between 1 and 256"));
         }
-        if self.prespawn > self.max_active {
-            return Err(invalid("prespawn cannot exceed max_active"));
+        let most = self.max_active.unwrap_or(MAX_CHILDREN);
+        if self.prespawn > most {
+            return Err(invalid(&format!("prespawn must be at most {most}")));
         }
         if !fork::valid_entry(&self.entry) {
             return Err(invalid("expected Class::method"));
@@ -582,7 +601,7 @@ impl ChildBoot {
         }
         hash.update([0]);
         hash.update(self.entry.as_bytes());
-        hash.update(self.max_active.to_be_bytes());
+        hash.update(self.max_active.unwrap_or(0).to_be_bytes());
         hash.update(self.prespawn.to_be_bytes());
         format!("children:{:x}", hash.finalize())
     }
