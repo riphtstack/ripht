@@ -1396,6 +1396,7 @@ mod tests {
                 .is_null()
         );
     }
+
     #[test]
     fn resolve_registers_php_clis_functions_only_when_asked() {
         let names = |config: SapiConfig, cli_functions: bool| {
