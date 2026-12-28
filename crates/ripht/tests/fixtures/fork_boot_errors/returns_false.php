@@ -2,10 +2,10 @@
 
 declare(strict_types=1);
 
-namespace Ripht\Runtime;
+namespace TestChild;
 
 /** A fork-child entry that only proves it ran, by its exit status. */
-final class ForkChild
+final class Entry
 {
     public static function main(): int
     {

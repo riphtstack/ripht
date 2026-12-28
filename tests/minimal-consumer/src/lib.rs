@@ -753,7 +753,7 @@ pub fn accepts_consumer_contract(
     _: ripht::advanced::extension::EngineProcess,
     _: ripht::advanced::extension::EngineProcessError,
     _: ripht::advanced::extension::FingerprintSecret,
-    _: ripht::advanced::extension::ForkBoot,
+    _: ripht::advanced::extension::ChildBoot,
     _: ripht::advanced::extension::RuntimeFloorExtension,
     _: ripht::advanced::extension::SignalShutdown,
     _: ripht::advanced::extension::SignalStop,

@@ -102,7 +102,7 @@ pub struct App {
     #[cfg(feature = "serve")]
     pub(crate) extensions: Option<Extensions>,
     #[cfg(all(feature = "serve", feature = "native"))]
-    pub(crate) children: Option<crate::extension::floor::ForkBoot>,
+    pub(crate) children: Option<crate::extension::floor::ChildBoot>,
     /// Whether the files were unpacked from this executable.
     pub(crate) embedded: bool,
 }
@@ -372,7 +372,7 @@ impl App {
     /// track child exit status without racing PID reuse.
     #[cfg(all(feature = "serve", feature = "native"))]
     #[must_use]
-    pub fn children(mut self, boot: crate::extension::floor::ForkBoot) -> Self {
+    pub fn children(mut self, boot: crate::extension::floor::ChildBoot) -> Self {
         self.children = Some(boot);
         self
     }

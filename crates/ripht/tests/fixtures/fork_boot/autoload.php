@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-namespace Ripht\Runtime;
+namespace TestChild;
 
 // Recorded while this file loads, so a test can tell whether the host's
 // auto_prepend_file ran before the autoload file was required.
@@ -13,11 +13,11 @@ $GLOBALS['ripht_autoload_saw_prepend'] = defined('RIPHT_TEST_PREPENDED');
  * tested without that library. It reads one length-prefixed init frame from the
  * inherited handle and replies with one JSON frame describing what the child saw.
  */
-final class ForkChild
+final class Entry
 {
     public static function main(): int
     {
-        $handle = getenv('RIPHT_FORK_CHILD_HANDLE');
+        $handle = getenv('RIPHT_CHILD_HANDLE');
 
         if ($handle === false) {
             return 96;
@@ -34,8 +34,8 @@ final class ForkChild
         $wire = json_decode($init, true, 8, JSON_THROW_ON_ERROR);
         $reply = json_encode([
             'init' => base64_encode($init),
-            'marker_absent' => getenv('RIPHT_FORK_CHILD') === false,
-            'fd_absent' => getenv('RIPHT_FORK_CHILD_FD') === false,
+            'marker_absent' => getenv('RIPHT_CHILD_PROCESS') === false,
+            'fd_absent' => getenv('RIPHT_CHILD_FD') === false,
             'secret_env_absent' => getenv('RIPHT_FP_SECRET') === false,
             'needle_in_environ' => self::environContains($wire['needle']),
             'stdin_is_dev_null' => self::stdinIsDevNull(),

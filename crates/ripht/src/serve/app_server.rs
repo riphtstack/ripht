@@ -1338,7 +1338,7 @@ fn extension_worker(
         .map_err(ApplicationWorkerError::configure)?;
     if let Some(boot) = registration.children {
         process
-            .fork_boot(boot)
+            .child_boot(boot)
             .map_err(ApplicationWorkerError::configure)?;
     }
     let engine = &process;
@@ -1417,7 +1417,7 @@ fn linked_start_error(error: ripht_host::ServeError) -> ServeError {
 struct LinkedRegistration {
     fingerprint: String,
     #[cfg(feature = "native")]
-    children: Option<crate::extension::floor::ForkBoot>,
+    children: Option<crate::extension::floor::ChildBoot>,
 }
 
 fn linked_registration(

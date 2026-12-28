@@ -13,7 +13,7 @@ use std::time::Duration;
 use ripht::EnvVars;
 use ripht::PhpValue;
 use ripht::advanced::execution::native::{self, ArgInfo, Function, NativeType, ReturnValue};
-use ripht::advanced::extension::{EngineProcess, ForkBoot, RuntimeFloorExtension};
+use ripht::advanced::extension::{ChildBoot, EngineProcess, RuntimeFloorExtension};
 use ripht::advanced::serve::{PoolConfig, WorkerCount};
 use ripht::app::RuntimeIdentity;
 use ripht::extension::{
@@ -216,7 +216,7 @@ pub(super) fn main() -> ExitCode {
 /// `SIGPIPE` case proves the worker's own startup ignores it.
 fn run_worker(process: &EngineProcess) -> Result<(), Box<dyn Error>> {
     if let Some(autoload) = env::var_os(FORK_BOOT_ENV) {
-        process.fork_boot(ForkBoot::autoload(autoload))?;
+        process.child_boot(ChildBoot::new(autoload, "TestChild\\Entry::main"))?;
     }
 
     // SAFETY: `signal` only sets this process's SIGPIPE disposition; no thread

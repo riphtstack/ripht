@@ -504,6 +504,7 @@ pub(crate) fn run_doctor(
         &resolver_config,
         extensions,
         args.probe_path.as_str(),
+        args.child_entry.as_deref(),
     );
     let worker_error = probe
         .as_ref()
@@ -711,7 +712,17 @@ fn run_serve(
     if let Some(timeout) = config.write_timeout() {
         server = server.write_timeout(timeout);
     }
-    check_fork_ini(&app, &server, worker, bundle.metadata().php_version())?;
+    if let Some(entry) = args.child_entry.as_deref() {
+        ensure_child_autoload(&app, entry)?;
+        server = server.child_entry(entry);
+    }
+    check_fork_ini(
+        &app,
+        &server,
+        worker,
+        bundle.metadata().php_version(),
+        args.child_entry.as_deref(),
+    )?;
     let traced = !config.trace_includes().is_empty() || !config.trace_excludes().is_empty();
     server = server.function_tracing(traced);
     if traced {
@@ -911,16 +922,33 @@ fn application_server(
         ))
 }
 
+fn ensure_child_autoload(app: &Path, entry: &str) -> Result<(), Box<Problem>> {
+    if crate::run::directory_child_boot(app, entry).is_some() {
+        return Ok(());
+    }
+    Err(Box::new(
+        Problem::reported(
+            "child_autoload_missing",
+            format!("No vendor/autoload.php was found for --child-entry {entry}."),
+        )
+        .next(["composer", "install"]),
+    ))
+}
+
 /// Verifies on Unix that `[php.ini]` entries fit within the 2,048-byte limit
-/// passed to forked PHP children when the app has a Composer autoload boot.
+/// passed to forked PHP children when `--child-entry` is set.
 #[cfg(unix)]
 fn check_fork_ini(
     app: &Path,
     server: &PhpBuildServer,
     worker: Option<&Worker>,
     selected: &str,
+    child_entry: Option<&str>,
 ) -> Result<(), Box<Problem>> {
-    if crate::run::directory_fork_boot(app).is_none() {
+    let Some(entry) = child_entry else {
+        return Ok(());
+    };
+    if crate::run::directory_child_boot(app, entry).is_none() {
         return Ok(());
     }
     match server.fits_child_ini(worker.and_then(Worker::php_binary)) {
@@ -939,6 +967,7 @@ fn check_fork_ini(
     _server: &PhpBuildServer,
     _worker: Option<&Worker>,
     _selected: &str,
+    _child_entry: Option<&str>,
 ) -> Result<(), Box<Problem>> {
     Ok(())
 }
@@ -969,6 +998,7 @@ fn probe_application(
     resolver_config: &ResolverConfig,
     extensions: &RegisteredExtensions,
     probe_path: &str,
+    child_entry: Option<&str>,
 ) -> Result<ProbeOutcome, ProbeFailure> {
     let resolver = ServeResolver::new(app, resolver_config).map_err(|error| {
         ProbeFailure::new(
@@ -995,7 +1025,7 @@ fn probe_application(
         )
         .debug(error)
     })?;
-    let server = application_server(
+    let mut server = application_server(
         app,
         bundle,
         app_config,
@@ -1004,8 +1034,19 @@ fn probe_application(
         extensions,
     )
     .bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)));
-    check_fork_ini(app, &server, worker, bundle.metadata().php_version())
-        .map_err(|problem| ProbeFailure::new(ProbePhase::WorkerCommand, problem.to_string()))?;
+    if let Some(entry) = child_entry {
+        ensure_child_autoload(app, entry)
+            .map_err(|problem| ProbeFailure::new(ProbePhase::WorkerCommand, problem.to_string()))?;
+        server = server.child_entry(entry);
+    }
+    check_fork_ini(
+        app,
+        &server,
+        worker,
+        bundle.metadata().php_version(),
+        child_entry,
+    )
+    .map_err(|problem| ProbeFailure::new(ProbePhase::WorkerCommand, problem.to_string()))?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

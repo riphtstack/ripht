@@ -171,7 +171,7 @@ mod worker_extensions {
 
 fn main() -> Result<(), Box<dyn Error>> {
     #[cfg(feature = "native")]
-    if std::env::var_os("RIPHT_FORK_CHILD").is_some() {
+    if std::env::var_os("RIPHT_CHILD_PROCESS").is_some() {
         return child("floor", "");
     }
     let args = std::env::args().collect::<Vec<_>>();
@@ -246,7 +246,7 @@ final class Task
 
     public static function run(): int
     {
-        $fd = (int) getenv('RIPHT_FORK_CHILD_HANDLE');
+        $fd = (int) getenv('RIPHT_CHILD_HANDLE');
         if (defined('RECORD_PID')) {
             file_put_contents(__DIR__.'/entered', getmypid());
         }
@@ -286,7 +286,7 @@ final class Task
     let mut plain = spawn(project, "unwired", &address)?;
     assert_eq!(
         get(&address, "/refused", &mut plain.0)?,
-        "fork_entry_unwired"
+        "child_entry_unwired"
     );
     plain.stop()?;
     for kind in ["child-limit", "child-program", "children-mismatch"] {
@@ -590,17 +590,16 @@ fn child(kind: &str, address: &str) -> Result<(), Box<dyn Error>> {
         } else {
             2
         };
-        let boot = ripht::advanced::extension::ForkBoot::autoload(root.join("autoload.php"))
+        let boot = ripht::advanced::extension::ChildBoot::new(root.join("autoload.php"), entry)
             .bootstrap(root.join("boot.php"));
         app.children(
-            boot.entry(entry)
-                .max_active(max_active)
+            boot.max_active(max_active)
                 .prespawn(usize::from(kind == "spares")),
         )
     } else {
         app
     };
-    if std::env::var_os("RIPHT_FORK_SPARE").as_deref() == Some(std::ffi::OsStr::new("1")) {
+    if std::env::var_os("RIPHT_CHILD_SPARE").as_deref() == Some(std::ffi::OsStr::new("1")) {
         return app.serve(address).run().map_err(Into::into);
     }
     if ripht::worker::dispatch_with(&app)? {

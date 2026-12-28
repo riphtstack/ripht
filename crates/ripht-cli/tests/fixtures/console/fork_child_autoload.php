@@ -2,18 +2,18 @@
 
 declare(strict_types=1);
 
-namespace Ripht\Runtime;
+namespace TestChild;
 
 /**
  * A stand-in for the runtime library's fork-child entry, installed as the test application's
  * `vendor/autoload.php`. The child reads the parent's init frame, opens the console the way any script
  * would, and replies with what the handler answered.
  */
-final class ForkChild
+final class Entry
 {
     public static function main(): int
     {
-        $handle = (int) getenv('RIPHT_FORK_CHILD_HANDLE');
+        $handle = (int) getenv('RIPHT_CHILD_HANDLE');
         $prefix = ripht_fd_read($handle, 4);
         if (($prefix['ok'] ?? false) !== true || strlen($prefix['data']) !== 4) {
             return 95;

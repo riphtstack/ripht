@@ -787,9 +787,9 @@ pub mod advanced {
         /// observation with the `"signals"` endpoint.
         #[cfg(all(feature = "native", any(target_os = "linux", target_os = "macos")))]
         pub use crate::extension::floor::{
-            CapabilityError, CapabilityScope, EngineProcess, EngineProcessError, FingerprintSecret,
-            ForkBoot, RuntimeFloorExtension, SecretError, SignalEndpointExtension, SignalShutdown,
-            SignalShutdownWatch, SignalStop, SignalWatch, exit_by_signal,
+            CapabilityError, CapabilityScope, ChildBoot, EngineProcess, EngineProcessError,
+            FingerprintSecret, RuntimeFloorExtension, SecretError, SignalEndpointExtension,
+            SignalShutdown, SignalShutdownWatch, SignalStop, SignalWatch, exit_by_signal,
         };
 
         /// The offload job registry handle and the job type it registers.
@@ -801,7 +801,7 @@ pub mod advanced {
         /// the floor's fork, offload jobs, and secret.
         #[cfg(all(feature = "native", windows))]
         pub use crate::extension::floor::{
-            EngineProcess, EngineProcessError, FingerprintSecret, ForkBoot, RuntimeFloorExtension,
+            ChildBoot, EngineProcess, EngineProcessError, FingerprintSecret, RuntimeFloorExtension,
             SecretError, SignalShutdown, SignalStop,
         };
 
@@ -894,7 +894,7 @@ pub mod advanced {
         pub use crate::serve::{
             ApplicationWorkerInit, ConfiguredPhpBuildServer, DevelopmentServer,
             DevelopmentWorkerInit, PhpBuildServer, is_development_worker, run_application_worker,
-            run_application_worker_with, serve, serve_directory,
+            run_application_worker_with, serve, serve_directory, take_worker_child_entry,
         };
         #[doc(hidden)]
         pub use crate::serve::{RollSignal, StopSignal, StopSignals};

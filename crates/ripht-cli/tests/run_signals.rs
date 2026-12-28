@@ -916,9 +916,9 @@ fn a_process_run_child_gets_no_live_signal_subscription() {
         application.path().join("vendor/autoload.php"),
         format!(
             r#"<?php
-                namespace Ripht\Runtime;
+                namespace TestChild;
 
-                final class ForkChild
+                final class Entry
                 {{
                     public static function main(): int
                     {{
@@ -935,6 +935,8 @@ fn a_process_run_child_gets_no_live_signal_subscription() {
     .expect("write vendor/autoload.php");
 
     let output = ripht_run(application.path())
+        .arg("--child-entry")
+        .arg("TestChild\\Entry::main")
         .stdin(Stdio::null())
         .output()
         .expect("ripht run runs");

@@ -115,6 +115,7 @@ pub struct PhpBuildServer {
     app_server: bool,
     drain_workers_on_signal: bool,
     write_timeout: Option<Duration>,
+    child_entry: Option<String>,
 }
 
 impl PhpBuildServer {
@@ -162,6 +163,7 @@ impl PhpBuildServer {
             app_server: false,
             drain_workers_on_signal: false,
             write_timeout,
+            child_entry: None,
         }
     }
 
@@ -298,6 +300,17 @@ impl PhpBuildServer {
     #[must_use]
     pub fn write_timeout(mut self, timeout: Duration) -> Self {
         self.write_timeout = Some(timeout);
+        self
+    }
+
+    /// Configures the static PHP method (`Class::method` or
+    /// `Namespace\Class::method`) that `ripht_process_run` children call.
+    ///
+    /// When omitted, workers do not inherit any `RIPHT_WORKER_CHILD_ENTRY`
+    /// from the parent environment.
+    #[must_use]
+    pub fn child_entry(mut self, entry: impl Into<String>) -> Self {
+        self.child_entry = Some(entry.into());
         self
     }
 
@@ -656,6 +669,7 @@ pub struct DevelopmentServer {
     server_name: Option<String>,
     workers: NonZeroU32,
     linked_natives: LinkedNatives,
+    child_entry: Option<String>,
     init: DevelopmentWorkerInit,
 }
 
@@ -679,6 +693,7 @@ impl DevelopmentServer {
             server_name: None,
             workers: NonZeroU32::MIN,
             linked_natives: LinkedNatives::new(),
+            child_entry: None,
             init: DevelopmentWorkerInit {
                 startup: crate::command::CommandStartup {
                     trace: None,
@@ -716,6 +731,14 @@ impl DevelopmentServer {
     #[must_use]
     pub fn server_name(mut self, host: impl Into<String>) -> Self {
         self.server_name = Some(host.into());
+        self
+    }
+
+    /// Configures the static PHP method (`Class::method` or
+    /// `Namespace\Class::method`) that `ripht_process_run` children call.
+    #[must_use]
+    pub fn child_entry(mut self, entry: impl Into<String>) -> Self {
+        self.child_entry = Some(entry.into());
         self
     }
 
@@ -761,12 +784,18 @@ impl DevelopmentServer {
             let mut command = ripht_host::WorkerCommand::new(executable.clone())
                 .map_err(ServeError::host_runtime)?;
             for (name, value) in std::env::vars_os() {
-                command = command.env(name, value);
+                if name != WORKER_CHILD_ENTRY_ENV {
+                    command = command.env(name, value);
+                }
             }
             commands.push(
                 command
                     .env(ripht_php_worker::WORKER_ENV, ripht_php_worker::WORKER_TOKEN)
                     .env(DEVELOPMENT_WORKER_ENV, "1")
+                    .env(
+                        WORKER_CHILD_ENTRY_ENV,
+                        self.child_entry.as_deref().unwrap_or(""),
+                    )
                     .function_tracing(false)
                     .extension_fingerprint(&extension_fingerprint),
             );
@@ -974,8 +1003,26 @@ pub(crate) fn serving_sapi_config() -> ripht_php_sapi::SapiConfig {
 
 const APP_SERVER_WORKER_ENV: &str = "RIPHT_APP_SERVER_WORKER";
 const DRAIN_WORKER_ON_SIGNAL_ENV: &str = "RIPHT_WORKER_DRAIN_ON_SIGNAL";
+const WORKER_CHILD_ENTRY_ENV: &str = "RIPHT_WORKER_CHILD_ENTRY";
 #[cfg(windows)]
 const SERVER_INSTANCE_ENV: &str = "RIPHT_SERVER_INSTANCE";
+
+/// Reads and removes the host-supplied child entry method from the worker
+/// process environment before PHP starts.
+///
+/// Returns `Ok(None)` when unset or empty.
+///
+/// # Errors
+///
+/// Returns [`ApplicationWorkerError`] if another thread is already running.
+pub fn take_worker_child_entry() -> Result<Option<String>, ApplicationWorkerError> {
+    let entry = std::env::var(WORKER_CHILD_ENTRY_ENV)
+        .ok()
+        .filter(|value| !value.is_empty());
+    crate::process_env::remove_while_single_threaded(&[WORKER_CHILD_ENTRY_ENV])
+        .map_err(ApplicationWorkerError::environment)?;
+    Ok(entry)
+}
 
 pub(super) struct WorkerSettings {
     function_tracing: bool,
@@ -1006,6 +1053,7 @@ fn take_worker_markers() -> Result<WorkerSettings, ApplicationWorkerError> {
         ripht_php_worker::WORKER_TRACE_ENV,
         APP_SERVER_WORKER_ENV,
         DRAIN_WORKER_ON_SIGNAL_ENV,
+        WORKER_CHILD_ENTRY_ENV,
     ])
     .map_err(ApplicationWorkerError::environment)?;
     #[cfg(windows)]
@@ -1096,6 +1144,7 @@ where
             app_server,
             drain_workers_on_signal,
             write_timeout,
+            child_entry,
         } = self.builder;
 
         PhpVersionMismatch::ensure_match(runtime.metadata().php_version())
@@ -1119,6 +1168,7 @@ where
             &pool,
             &fingerprint,
             function_tracing,
+            child_entry.as_deref(),
         )?;
         tracing::info!(
             target: "ripht::worker",
@@ -1574,12 +1624,14 @@ fn worker_commands(
     pool: &PoolConfig,
     extension_fingerprint: &str,
     function_tracing: bool,
+    child_entry: Option<&str>,
 ) -> Result<Vec<ripht_host::WorkerCommand>, ServeError> {
     worker_commands_with(
         application,
         pool,
         extension_fingerprint,
         function_tracing,
+        child_entry,
         || {
             runtime
                 .worker_command(ripht_php_sapi::php_path(application.root()))
@@ -1593,19 +1645,23 @@ fn worker_commands_with(
     pool: &PoolConfig,
     extension_fingerprint: &str,
     function_tracing: bool,
+    child_entry: Option<&str>,
     command: impl FnOnce() -> Result<ripht_host::WorkerCommand, ServeError>,
 ) -> Result<Vec<ripht_host::WorkerCommand>, ServeError> {
     let command_count = worker_count(pool.workers())?;
     let mut command = command()?;
     if let ServeApplication::Plan(plan) = application {
         for entry in plan.env_vars().entries() {
-            if entry.key().as_os_str() != DRAIN_WORKER_ON_SIGNAL_ENV {
+            if entry.key().as_os_str() != DRAIN_WORKER_ON_SIGNAL_ENV
+                && entry.key().as_os_str() != WORKER_CHILD_ENTRY_ENV
+            {
                 command = command.env(entry.key().as_os_str(), entry.value().as_os_str());
             }
         }
     }
     let command = command
         .env(ripht_php_worker::WORKER_ENV, ripht_php_worker::WORKER_TOKEN)
+        .env(WORKER_CHILD_ENTRY_ENV, child_entry.unwrap_or(""))
         .function_tracing(function_tracing)
         .extension_fingerprint(extension_fingerprint);
 
@@ -2280,6 +2336,7 @@ mod tests {
             &pool,
             "",
             true,
+            None,
             || ripht_host::WorkerCommand::new(executable.clone()).map_err(ServeError::host_runtime),
         )
         .expect("derived commands");
@@ -2369,7 +2426,7 @@ mod tests {
             .expect("pool policy");
         let executable = std::env::current_exe().expect("test executable");
         let application = ServeApplication::Directory(PathBuf::from("application"));
-        let commands = worker_commands_with(&application, &pool, "hello@1.0.0", true, || {
+        let commands = worker_commands_with(&application, &pool, "hello@1.0.0", true, None, || {
             ripht_host::WorkerCommand::new(executable.clone()).map_err(ServeError::host_runtime)
         })
         .expect("derived commands");
@@ -2424,6 +2481,7 @@ mod tests {
             &pool,
             "hello@1.0.0",
             true,
+            None,
             || {
                 built += 1;
                 ripht_host::WorkerCommand::new(executable.clone()).map_err(ServeError::host_runtime)

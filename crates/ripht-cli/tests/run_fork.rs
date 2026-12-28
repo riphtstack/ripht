@@ -4,7 +4,7 @@
 //!
 //! Each test builds a Composer-free application in a temporary directory: a
 //! `composer.json` of `{}` and a hand-written `vendor/autoload.php` whose fake
-//! `Ripht\Runtime\ForkChild` answers one init frame. The floor exists on Linux
+//! `TestChild\Entry` answers one init frame. The floor exists on Linux
 //! and macOS only.
 
 #![cfg(any(target_os = "linux", target_os = "macos"))]
@@ -147,7 +147,11 @@ fn child_reply(round_trip: &Value) -> &Value {
 #[test]
 fn ripht_run_forks_a_child_with_the_secret_out_of_band() {
     let application = application(FORK_ROUND_TRIP, true);
-    let round_trip = run_bounded(&[], application.path()).json();
+    let round_trip = run_bounded(
+        &["--child-entry", "TestChild\\Entry::main"],
+        application.path(),
+    )
+    .json();
     let reply = child_reply(&round_trip);
 
     assert_eq!(
@@ -163,7 +167,12 @@ fn ripht_run_forks_a_child_with_the_secret_out_of_band() {
 #[test]
 fn a_child_starts_with_a_define_php_cannot_read_as_its_parent_does() {
     let application = application(FORK_ROUND_TRIP, true);
-    let options = ["-d", "user_agent=Mozilla (x)"];
+    let options = [
+        "--child-entry",
+        "TestChild\\Entry::main",
+        "-d",
+        "user_agent=Mozilla (x)",
+    ];
 
     child_reply(&run_bounded(&options, application.path()).json());
 }
@@ -171,7 +180,11 @@ fn a_child_starts_with_a_define_php_cannot_read_as_its_parent_does() {
 #[test]
 fn child_environment_has_no_secret_and_no_markers() {
     let application = application(FORK_ROUND_TRIP, true);
-    let round_trip = run_bounded(&[], application.path()).json();
+    let round_trip = run_bounded(
+        &["--child-entry", "TestChild\\Entry::main"],
+        application.path(),
+    )
+    .json();
     let reply = child_reply(&round_trip);
 
     for field in ["secret_env_absent", "marker_absent", "fd_absent"] {
@@ -243,16 +256,16 @@ fn shipped_ripht_refuses_echo_as_unknown_endpoint() {
 }
 
 #[test]
-fn a_script_without_composer_refuses_fork_boot_unavailable() {
+fn a_script_without_composer_refuses_child_boot_unavailable() {
     let application = application("<?php echo json_encode(ripht_process_run());", false);
     let run = run_bounded(&[], application.path()).json();
 
     assert_eq!(run["kind"], "refused", "the fork ran: {run}");
-    assert_eq!(run["reason"], "fork_boot_unavailable", "{run}");
+    assert_eq!(run["reason"], "child_boot_unavailable", "{run}");
 }
 
 #[test]
-fn a_malformed_composer_json_still_runs_and_refuses_fork_boot_unavailable() {
+fn a_malformed_composer_json_still_runs_and_refuses_child_boot_unavailable() {
     let application = application("<?php echo json_encode(ripht_process_run());", false);
 
     fs::write(application.path().join("composer.json"), "{ not json")
@@ -261,11 +274,11 @@ fn a_malformed_composer_json_still_runs_and_refuses_fork_boot_unavailable() {
     let run = run_bounded(&[], application.path()).json();
 
     assert_eq!(run["kind"], "refused", "the fork ran: {run}");
-    assert_eq!(run["reason"], "fork_boot_unavailable", "{run}");
+    assert_eq!(run["reason"], "child_boot_unavailable", "{run}");
 }
 
 #[test]
-fn a_project_without_its_autoload_file_refuses_fork_boot_unavailable() {
+fn a_project_without_its_autoload_file_refuses_child_boot_unavailable() {
     let application = application("<?php echo json_encode(ripht_process_run());", false);
 
     fs::write(application.path().join("composer.json"), "{}").expect("write composer.json");
@@ -273,7 +286,7 @@ fn a_project_without_its_autoload_file_refuses_fork_boot_unavailable() {
     let run = run_bounded(&[], application.path()).json();
 
     assert_eq!(run["kind"], "refused", "the fork ran: {run}");
-    assert_eq!(run["reason"], "fork_boot_unavailable", "{run}");
+    assert_eq!(run["reason"], "child_boot_unavailable", "{run}");
 }
 
 fn open_file_flags(fd: &impl AsRawFd) -> io::Result<i32> {

@@ -178,7 +178,7 @@ impl StaticPhpCliSourceBuild<'_> {
             .args(["run", "-n"])
             .current_dir(workspace)
             .env("RIPHT_PHP_BUILD", self.php_build)
-            .env_remove("RIPHT_FORK_CHILD")
+            .env_remove("RIPHT_CHILD_PROCESS")
             .env_remove("RIPHT_LEASE_FD")
             .timeout_grace(SHUTDOWN_GRACE)
             .cancel_grace(SHUTDOWN_GRACE)

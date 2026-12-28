@@ -21,7 +21,7 @@ use std::{
 #[cfg(unix)]
 use ripht::{
     App, EnvVars,
-    advanced::extension::{ForkBoot, RuntimeFloorExtension},
+    advanced::extension::{ChildBoot, RuntimeFloorExtension},
     app::EmbeddedApp,
     extension::ExtensionSet,
 };
@@ -73,7 +73,7 @@ fn serve(archive: &Path) -> Result<(), Box<dyn Error>> {
         .load_config()?
         .env_vars(EnvVars::builder().values("app", [("HOME", "/")]).build()?)
         .extensions(|| ExtensionSet::default().add(RuntimeFloorExtension).build())
-        .children(ForkBoot::autoload("Task.php").entry("Task::run"))
+        .children(ChildBoot::new("Task.php", "Task::run"))
         .serve(address)
         .workers(1)
         .run()?;
@@ -174,8 +174,8 @@ final class Task
 {
     public static function run(): int
     {
-        $names = preg_grep('/^RIPHT_FORK_(?!CHILD_HANDLE$)/', array_keys(getenv()));
-        ripht_fd_write((int) getenv('RIPHT_FORK_CHILD_HANDLE'), json_encode(array_values($names)));
+        $names = preg_grep('/^RIPHT_CHILD_(?!CHILD_HANDLE$)/', array_keys(getenv()));
+        ripht_fd_write((int) getenv('RIPHT_CHILD_HANDLE'), json_encode(array_values($names)));
         return 0;
     }
 }

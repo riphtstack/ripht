@@ -52,7 +52,7 @@ mod sys;
 
 pub use endpoint::{DuplexReadHalf, DuplexSocket, DuplexStdStream, DuplexStream, DuplexWriteHalf};
 pub use mac::{FingerprintSecret, SecretError};
-pub use process::{EngineProcess, EngineProcessError, ForkBoot, SignalShutdown, SignalStop};
+pub use process::{ChildBoot, EngineProcess, EngineProcessError, SignalShutdown, SignalStop};
 #[cfg(unix)]
 pub use ripht_host::process::capabilities::{CapabilityError, CapabilityScope};
 #[cfg(unix)]
@@ -301,7 +301,7 @@ mod tests {
                 None,
                 None
             ),
-            Err("fork_entry_unwired".to_string())
+            Err("child_entry_unwired".to_string())
         );
     }
 

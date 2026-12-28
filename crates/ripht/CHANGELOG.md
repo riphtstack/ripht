@@ -4,6 +4,54 @@
 
 ### Changed
 
+- Ripht facade, extension, child-boot, server, command, and PHP-surface renames:
+  - Cargo features: `native-functions` -> `native`; added standalone `embed`
+    feature (`app`, `run`, `dep:ripht-build`) decoupling `EmbeddedApp` from
+    `php-build` (enabled by `serve` and `full`).
+  - `EmbedApp` -> `AppEmbedder`; `EmbedAppError` -> `EmbedError`;
+    `AppRequestError` -> `RequestError`.
+  - `PhpFunctionError` -> `PhpNativeError` (variants: `InvalidFunction`,
+    `InvalidNamespace`, `InvalidParameter`, `ParameterCountMismatch`,
+    `DuplicateFunction`, `InvalidClass`, `InvalidMethod`);
+    `php_function::Handler` -> `Callable`; added `PhpClass::new`,
+    `PhpClass::namespace`, and `PhpNamespace::name`.
+  - `EngineExtension` -> `Extension`; added `ExtensionSet::new()`;
+    `ExtensionSet::extension` -> `add`; `ExtensionRegistry::declared` ->
+    `capabilities`; `HostCallRegistry::handler`, `DuplexRegistry::endpoint`,
+    and `OffloadRegistry::job` -> `register`; `PhpRegistry::functions` ->
+    `register_functions` and `PhpRegistry::function` -> `register_function`;
+    `SignalEndpoint` -> `SignalEndpointExtension`; `"held-streams"` ->
+    `"ripht-held-streams"`.
+  - `Error::code()` and `ExtensionError::code()` use `snake_case`.
+  - `ForkBoot` -> `ChildBoot` with `ChildBoot::new(autoload, entry)` (required
+    `entry`) and `ChildBoot::is_valid_entry`; removed the
+    `\Ripht\Runtime\ForkChild` fallback; `EngineProcess::fork_boot` ->
+    `child_boot`; `EngineProcessError::{AutoloadPath -> InvalidChildBoot,
+    ForkBootAlreadySet -> ChildBootAlreadySet, ForkIniBound ->
+    ChildIniTooLarge, ForkCompileTransforms -> ChildCompileTransforms}`.
+  - Child environment variables and refusal codes: `RIPHT_FORK_CHILD_HANDLE` ->
+    `RIPHT_CHILD_HANDLE`, `RIPHT_FORK_CHILD` -> `RIPHT_CHILD_PROCESS`,
+    `RIPHT_FORK_CHILD_FD` -> `RIPHT_CHILD_FD`, `RIPHT_FORK_EMBEDDED_CACHE` ->
+    `RIPHT_CHILD_EMBEDDED_CACHE`, `RIPHT_FORK_OWNER` -> `RIPHT_CHILD_OWNER`,
+    `RIPHT_FORK_SPARE` -> `RIPHT_CHILD_SPARE`; `"fork_entry_unwired"` ->
+    `"child_entry_unwired"`, `"fork_boot_unavailable"` ->
+    `"child_boot_unavailable"`, `"fork_ini_unavailable"` ->
+    `"child_ini_unavailable"`, `"fork_ini_bound"` -> `"child_ini_too_large"`,
+    `"fork_preamble_bound"` -> `"child_preamble_too_large"`.
+  - `ServerControl` -> `HostControl` (`set_trace_selection` ->
+    `set_trace_patterns`); `ServeBuilder` -> `PhpBuildServer` (added `new` and
+    `directory`, `router` -> `router_config`, `trace_selection` ->
+    `trace_patterns`, `fork_ini_fits` -> `fits_child_ini`, added
+    `child_entry`); `ConfiguredServeBuilder` -> `ConfiguredPhpBuildServer`;
+    `AppServer::router` -> `router_transform`; `DevelopmentServer::router` ->
+    `router_script` (added `child_entry`); `ServeErrorKind::RuntimePathNotUtf8`
+    -> `PhpBuildPathNotUtf8`; `is_worker_process` is exported once at
+    `ripht::advanced::serve::worker::is_worker_process`; added
+    `ripht::advanced::serve::take_worker_child_entry`.
+  - `CommandAction::Serve::router` -> `router_script`;
+    `CommandTraceSelection` -> `CommandTracePatterns`;
+    `CommandParseError::NonUnicodeTracePattern` -> `NonUtf8TracePattern`;
+    `OptionError::char` -> `column`.
 - App, AST, console, and terminal renames:
   - `ripht_app::App` and `ProjectDescriptor` merged into `ripht_app::Project`;
     `RiphtConfig` -> `Config`; `ConfigOverrides::runtime_store` ->
@@ -40,8 +88,7 @@
     `TimedOut`; plain-word `TerminalInputError::InvalidState` Display.
 - `App::discover` takes a path of only spaces as a directory with that name, not
   as the current directory. An empty path is still the current directory.
-- Host, control, resolver, service, endpoint, and watch renames (keeping
-  `ripht::ServerControl` for `RunningServer::control()`):
+- Host, control, resolver, service, endpoint, and watch renames:
   - Cargo feature `runtime-bundle` -> `php-build`.
   - `TraceSelection` -> `TracePatterns` (`new()` builder plus `from_lists()`);
     `set_trace_selection` -> `set_trace_patterns`; `trace_selection` ->

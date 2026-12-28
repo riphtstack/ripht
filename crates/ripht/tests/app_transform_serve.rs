@@ -9,7 +9,7 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-use ripht::advanced::extension::{ForkBoot, RuntimeFloorExtension};
+use ripht::advanced::extension::{ChildBoot, RuntimeFloorExtension};
 use ripht::extension::{ExtensionError, ExtensionSet, RegisteredExtensions};
 use ripht::{
     App, AppServer, Edit, PhpBuild, PhpFunction, PhpNativeError, ProcessModel, Rejection,
@@ -55,7 +55,7 @@ impl Transform for Greet {
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
-    if std::env::var_os("RIPHT_FORK_CHILD").is_some() {
+    if std::env::var_os("RIPHT_CHILD_PROCESS").is_some() {
         let greeting = match std::env::var_os(OTHER_CHILD) {
             Some(_) => "goodbye",
             None => "hello",
@@ -213,7 +213,7 @@ fn app_with_children(transform: Greet) -> Result<App, Box<dyn Error>> {
     Ok(app()?
         .transform(transform)
         .extensions(floor)
-        .children(ForkBoot::autoload("Task.php").entry("Task::run")))
+        .children(ChildBoot::new("Task.php", "Task::run")))
 }
 
 fn floor() -> Result<RegisteredExtensions, ExtensionError> {
@@ -286,7 +286,7 @@ final class Task
 {
     public static function run(): int
     {
-        ripht_fd_write((int) getenv('RIPHT_FORK_CHILD_HANDLE'), 'ORIGINAL from a child');
+        ripht_fd_write((int) getenv('RIPHT_CHILD_HANDLE'), 'ORIGINAL from a child');
         return 0;
     }
 }
