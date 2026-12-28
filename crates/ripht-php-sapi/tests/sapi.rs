@@ -1288,6 +1288,50 @@ fn post_request_works() {
     assert_eq!(json["method"], "POST");
 }
 
+fn utf8_arrives_intact_in_a_query_a_form_and_json() {
+    Engine::start().expect("engine failed to start");
+
+    let text = "naïve 日本語 🦀";
+    let encoded = "q=na%C3%AFve%20%E6%97%A5%E6%9C%AC%E8%AA%9E%20%F0%9F%A6%80";
+    let json = serde_json::json!({ "q": text }).to_string();
+    let requests = [
+        (
+            "get_params.php",
+            "/get_params/q",
+            WebRequest::get().uri(format!("/?{encoded}")),
+        ),
+        (
+            "post_form.php",
+            "/post_data/q",
+            WebRequest::post()
+                .content_type("application/x-www-form-urlencoded")
+                .body(encoded),
+        ),
+        (
+            "post_json.php",
+            "/json_decoded/q",
+            WebRequest::post()
+                .content_type("application/json")
+                .body(json),
+        ),
+    ];
+
+    for (script, received, request) in requests {
+        let exec = request
+            .build(php_script_path(script))
+            .expect("failed to build WebRequest");
+        let result = Engine::execute(exec).expect("request execution failed");
+        let response: serde_json::Value = serde_json::from_slice(result.body())
+            .expect("failed to parse response body as JSON");
+
+        assert_eq!(
+            response.pointer(received),
+            Some(&text.into()),
+            "{script}: {response}"
+        );
+    }
+}
+
 fn cli_request_populates_argv_and_argc_like_php_cli() {
     Engine::start().expect("engine failed to start");
     let script_path = php_script_path("cli_argv.php");
@@ -3448,6 +3492,10 @@ static ENGINE_CASES: &[support::Case] = &[
     ),
     ("post_request_works", post_request_works),
     (
+        "utf8_arrives_intact_in_a_query_a_form_and_json",
+        utf8_arrives_intact_in_a_query_a_form_and_json,
+    ),
+    (
         "cli_request_populates_argv_and_argc_like_php_cli",
         cli_request_populates_argv_and_argc_like_php_cli,
     ),
@@ -3662,5 +3710,5 @@ static ENGINE_CASES: &[support::Case] = &[
 
 #[test]
 fn sapi_cases_run_in_order() {
-    support::run_cases("sapi", ENGINE_CASES, 93, || {});
+    support::run_cases("sapi", ENGINE_CASES, 94, || {});
 }
