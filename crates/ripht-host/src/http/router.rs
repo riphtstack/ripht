@@ -271,7 +271,7 @@ where
                 Ok(body) => body,
                 Err(error) => {
                     observer.record_failure(error.outcome());
-                    observer.mark_dispatch_terminal(None);
+                    observer.mark_not_running();
                     return finalize_response(is_head, error.response(), observer);
                 }
             };
@@ -279,7 +279,7 @@ where
                 Ok(reservation) => reservation,
                 Err(error) => {
                     observer.mark_runtime_error(&error);
-                    observer.mark_dispatch_terminal(None);
+                    observer.mark_not_running();
                     return finalize_response(is_head, runtime_error_response(error), observer);
                 }
             };
@@ -324,7 +324,7 @@ where
                 .await
                 .map_err(|error| {
                     observer.mark_runtime_error(&error);
-                    observer.mark_dispatch_terminal(None);
+                    observer.mark_not_running();
                     runtime_error_response(error)
                 });
             // A worker has the body now.

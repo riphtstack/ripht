@@ -3075,11 +3075,17 @@ async fn production_router_maps_overload_and_drain_to_service_unavailable() {
     );
     let (address, shutdown, task) = server(Arc::clone(&runtime)).await;
     let oversized = vec![b'x'; 1024 * 1024 + 1];
-    let rejected = request_body(address, "POST", "/upload", &oversized).await;
+    let rejected = request_body(address, "POST", "/oversized", &oversized).await;
     assert!(rejected.starts_with("HTTP/1.1 413"));
     assert!(rejected.ends_with("request body too large\n"));
     assert_has_date(&rejected);
     assert_eq!(runtime.snapshot().expect("host snapshot").queued(), 0);
+    let malformed = raw_request(
+        address,
+        "POST /broken-chunk HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n",
+    )
+    .await;
+    assert!(malformed.starts_with("HTTP/1.1 400"), "{malformed}");
     let head_rejected = request_body(address, "HEAD", "/upload", &oversized).await;
     assert!(head_rejected.starts_with("HTTP/1.1 413"));
     assert!(head_rejected.contains("content-length: 23"));
@@ -3134,6 +3140,14 @@ async fn production_router_maps_overload_and_drain_to_service_unavailable() {
     assert_eq!(status.phase(), ripht_host::ShutdownPhase::Stopped);
     assert_eq!(status.queued(), 0);
     assert!(status.workers().iter().all(|worker| worker.pid.is_none()));
+    for path in ["/oversized", "/broken-chunk", "/excess", "/after-drain"] {
+        let refused = wait_for_completion(path, |_| true).await;
+        assert_eq!(
+            refused.outcome,
+            ripht_host::RequestOutcome::Rejected,
+            "{refused:?}"
+        );
+    }
 
     shutdown.send(()).expect("server shutdown");
     task.await.expect("server task").expect("server");

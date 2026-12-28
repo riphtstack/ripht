@@ -180,7 +180,9 @@ impl AccessObserver {
             RuntimeError::Cleanup { .. }
             | RuntimeError::StopFailures(_)
             | RuntimeError::SpawnCleanup(_) => RequestOutcome::CleanupError,
-            RuntimeError::Admission(_) => RequestOutcome::Rejected,
+            RuntimeError::Admission(_) | RuntimeError::RequestPayloadTooLarge { .. } => {
+                RequestOutcome::Rejected
+            }
             _ => RequestOutcome::WorkerError,
         };
         self.record_failure(failure);
@@ -230,6 +232,12 @@ impl AccessObserver {
         }
         self.0.dispatch_terminal.store(true, Ordering::Release);
         self.try_emit();
+    }
+
+    /// No worker runs this PHP request, or none does any more.
+    pub(crate) fn mark_not_running(&self) {
+        self.mark_php_terminal();
+        self.mark_dispatch_terminal(None);
     }
 
     pub(crate) fn mark_response_finalized(&self) {
@@ -481,6 +489,18 @@ mod tests {
             RequestOutcome::ResponseBufferExhausted.rank(),
             RequestOutcome::ServerError.rank()
         );
+    }
+
+    #[test]
+    fn a_request_too_large_for_a_worker_is_rejected() {
+        let (observer, _subscriber) = observer(request_id(15), "POST", "/upload");
+
+        observer.mark_runtime_error(&RuntimeError::RequestPayloadTooLarge {
+            length: 2,
+            limit: 1,
+        });
+
+        assert_eq!(*lock(&observer.0.failure), Some(RequestOutcome::Rejected));
     }
 
     #[test]
