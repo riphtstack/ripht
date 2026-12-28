@@ -99,7 +99,7 @@ mod requirement;
 use std::io;
 use std::path::{Path, PathBuf};
 
-pub use composer::{ComposerAutoload, ComposerProject, Psr0Root, Psr4Root, parse_composer};
+pub use composer::{ComposerAutoload, ComposerProject, PsrRoot, parse_composer};
 pub use config::{
     Config, ConfigBuilder, ConfigDirectory, ConfigError, ConfigKey, ConfigOrigin, ConfigOverrides,
     ConfigSource, ConfigSourceSite, PhpSelection, SourceLocation, parse_duration,

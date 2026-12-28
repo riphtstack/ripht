@@ -777,7 +777,7 @@ fn paths_scripts_and_address_are_checked_before_consumption() {
 }
 
 #[test]
-fn explicit_file_and_runtime_override_use_the_correct_directories() {
+fn relative_file_and_build_store_use_the_invocation_directory() {
     let root = tempfile::tempdir().expect("root");
     let invocation = tempfile::tempdir().expect("invocation");
     fs::write(

@@ -1098,7 +1098,8 @@ impl Settings {
                     self.set_front_controller(PathBuf::from(value), site)?
                 }
                 ConfigKey::BuildStore => self.set_build_store(PathBuf::from(value), site)?,
-                ConfigKey::PhpBuild => unreachable!("PHP selection resolves its own override"),
+                // `PhpSelection::resolve` reads this variable.
+                ConfigKey::PhpBuild => {}
                 ConfigKey::Address => {
                     self.set_address(&os_string(value, ConfigKey::Address, &site)?, site)?
                 }
@@ -1385,7 +1386,14 @@ fn parse_section(
                     location,
                     name: "[serve.trace]".to_string(),
                 })?;
-            parse_trace_section(trace, contents, path, settings)?;
+            parse_section(
+                "serve.trace",
+                trace,
+                contents,
+                path,
+                php_selection_only,
+                settings,
+            )?;
             continue;
         }
         if section == "php" && name == "ini" {
@@ -1402,14 +1410,42 @@ fn parse_section(
             continue;
         }
 
-        let key = match (section, name) {
-            ("app", "public") => ConfigKey::PublicRoot,
-            ("app", "front_controller") => ConfigKey::FrontController,
-            ("build", "store") => ConfigKey::BuildStore,
-            ("php", "build") => ConfigKey::PhpBuild,
-            ("serve", "address") => ConfigKey::Address,
-            ("serve", "workers") => ConfigKey::Workers,
-            ("serve", "write_timeout") => ConfigKey::WriteTimeout,
+        let source = ConfigSourceSite::file(path, location);
+        let value = match (section, name) {
+            ("app", "public") => {
+                FileValue::Public(string_item(item, ConfigKey::PublicRoot, &source)?.into())
+            }
+            ("app", "front_controller") => FileValue::FrontController(
+                string_item(item, ConfigKey::FrontController, &source)?.into(),
+            ),
+            ("build", "store") => {
+                FileValue::BuildStore(string_item(item, ConfigKey::BuildStore, &source)?.into())
+            }
+            ("php", "build") => {
+                let build = string_item(item, ConfigKey::PhpBuild, &source)?;
+                if build.trim().is_empty() || build == "builtin" {
+                    return Err(invalid(ConfigKey::PhpBuild, &source));
+                }
+                FileValue::PhpBuild(build.to_owned())
+            }
+            ("serve", "address") => {
+                FileValue::Address(string_item(item, ConfigKey::Address, &source)?.to_owned())
+            }
+            ("serve", "workers") => FileValue::Workers(
+                item.as_integer()
+                    .and_then(|number| u32::try_from(number).ok())
+                    .ok_or_else(|| invalid(ConfigKey::Workers, &source))?,
+            ),
+            ("serve", "write_timeout") => FileValue::WriteTimeout(
+                parse_duration(string_item(item, ConfigKey::WriteTimeout, &source)?)
+                    .ok_or_else(|| invalid(ConfigKey::WriteTimeout, &source))?,
+            ),
+            ("serve.trace", "include") => {
+                FileValue::TraceInclude(string_array_item(item, ConfigKey::TraceInclude, &source)?)
+            }
+            ("serve.trace", "exclude") => {
+                FileValue::TraceExclude(string_array_item(item, ConfigKey::TraceExclude, &source)?)
+            }
             _ => {
                 return Err(ConfigError::UnknownKey {
                     file: path.to_path_buf(),
@@ -1417,72 +1453,6 @@ fn parse_section(
                     name: format!("[{section}] {name}"),
                 });
             }
-        };
-        let source = ConfigSourceSite::file(path, location);
-        let value = match key {
-            ConfigKey::PublicRoot => {
-                FileValue::Public(PathBuf::from(string_item(item, key, &source)?))
-            }
-            ConfigKey::FrontController => {
-                FileValue::FrontController(PathBuf::from(string_item(item, key, &source)?))
-            }
-            ConfigKey::BuildStore => {
-                FileValue::BuildStore(PathBuf::from(string_item(item, key, &source)?))
-            }
-            ConfigKey::PhpBuild => {
-                let build = string_item(item, key, &source)?;
-                if build.trim().is_empty() || build == "builtin" {
-                    return Err(invalid(key, &source));
-                }
-                FileValue::PhpBuild(build.to_owned())
-            }
-            ConfigKey::Address => FileValue::Address(string_item(item, key, &source)?.to_owned()),
-            ConfigKey::Workers => {
-                let number = item.as_integer().ok_or_else(|| invalid(key, &source))?;
-                FileValue::Workers(u32::try_from(number).map_err(|_| invalid(key, &source))?)
-            }
-            ConfigKey::WriteTimeout => FileValue::WriteTimeout(
-                parse_duration(string_item(item, key, &source)?)
-                    .ok_or_else(|| invalid(key, &source))?,
-            ),
-            ConfigKey::TraceInclude | ConfigKey::TraceExclude => {
-                unreachable!("trace patterns are parsed from the nested trace table")
-            }
-        };
-        settings.push(FileSetting { value, location });
-    }
-
-    Ok(())
-}
-
-fn parse_trace_section(
-    table: &dyn TableLike,
-    contents: &str,
-    path: &Path,
-    settings: &mut Vec<FileSetting>,
-) -> Result<(), ConfigError> {
-    for (name, item) in table.iter() {
-        let location = item
-            .span()
-            .or_else(|| table.get_key_value(name).and_then(|(key, _)| key.span()))
-            .map(|span| locate(contents, span.start));
-        let key = match name {
-            "include" => ConfigKey::TraceInclude,
-            "exclude" => ConfigKey::TraceExclude,
-            _ => {
-                return Err(ConfigError::UnknownKey {
-                    file: path.to_path_buf(),
-                    location: key_location(table, name, contents),
-                    name: format!("[serve.trace] {name}"),
-                });
-            }
-        };
-        let source = ConfigSourceSite::file(path, location);
-        let value = string_array_item(item, key, &source)?;
-        let value = match key {
-            ConfigKey::TraceInclude => FileValue::TraceInclude(value),
-            ConfigKey::TraceExclude => FileValue::TraceExclude(value),
-            _ => unreachable!("trace table accepts only trace pattern keys"),
         };
         settings.push(FileSetting { value, location });
     }
@@ -1602,6 +1572,7 @@ fn environment_key(name: &OsStr) -> Option<ConfigKey> {
         "RIPHT_APP_PUBLIC" => Some(ConfigKey::PublicRoot),
         "RIPHT_APP_FRONT_CONTROLLER" => Some(ConfigKey::FrontController),
         "RIPHT_BUILD_STORE" => Some(ConfigKey::BuildStore),
+        "RIPHT_PHP_BUILD" => Some(ConfigKey::PhpBuild),
         "RIPHT_SERVE_ADDRESS" => Some(ConfigKey::Address),
         "RIPHT_SERVE_WORKERS" => Some(ConfigKey::Workers),
         "RIPHT_SERVE_TRACE_INCLUDE" => Some(ConfigKey::TraceInclude),
@@ -1611,11 +1582,10 @@ fn environment_key(name: &OsStr) -> Option<ConfigKey> {
     }
 }
 
-/// Variables with a setting's prefix that Ripht reads outside [`Config`]: the
-/// PHP build selection, the build scripts and the app server's workers.
-const OTHER_VARIABLES: [&str; 6] = [
+/// Variables with a setting's prefix that Ripht reads and that set no
+/// [`ConfigKey`].
+const OTHER_VARIABLES: [&str; 5] = [
     "RIPHT_APP_SERVER_WORKER",
-    "RIPHT_PHP_BUILD",
     "RIPHT_PHP_PROJECT",
     "RIPHT_PHP_SAPI_LINK_OWNER",
     "RIPHT_PHP_SAPI_PREFIX",

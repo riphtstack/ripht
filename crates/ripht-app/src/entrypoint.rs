@@ -20,7 +20,8 @@ const PUBLIC_ROOT_CANDIDATES: &[&str] = &["public", "web", "htdocs", "www"];
 ///
 /// The first matching entry in each list wins. A candidate console file matches
 /// if it ends in `.php` in any letter case, begins with `<?php`, or starts with
-/// a `#!` shebang containing `php`. Symlinks that resolve outside the project root are ignored.
+/// a `#!` shebang containing `php`. Symlinks that resolve outside the project
+/// root are ignored.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EntrypointPolicy {
     console_candidates: Vec<PathBuf>,

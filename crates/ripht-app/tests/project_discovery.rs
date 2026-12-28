@@ -467,7 +467,7 @@ fn extensionless_console_links_require_php_content_from_the_resolved_target() {
 
 #[cfg(unix)]
 #[test]
-fn descriptors_retain_resolved_entrypoint_targets_after_link_changes() {
+fn projects_keep_resolved_entrypoint_targets_after_link_changes() {
     use std::os::unix::fs::symlink;
 
     let parent = tempfile::tempdir().expect("parent");
@@ -482,9 +482,8 @@ fn descriptors_retain_resolved_entrypoint_targets_after_link_changes() {
     symlink(&inside, &declared).expect("inside link");
 
     let app = Project::discover(&root).expect("app");
-    let descriptor = app;
-    let entrypoint = descriptor.entrypoints().console().expect("console");
-    let fingerprint = descriptor.fingerprint().clone();
+    let entrypoint = app.entrypoints().console().expect("console");
+    let fingerprint = app.fingerprint().clone();
 
     fs::remove_file(&declared).expect("remove inside link");
     symlink(&outside, &declared).expect("outside link");
@@ -494,7 +493,7 @@ fn descriptors_retain_resolved_entrypoint_targets_after_link_changes() {
         entrypoint.script().absolute(),
         inside.canonicalize().expect("inside")
     );
-    assert_eq!(descriptor.fingerprint(), &fingerprint);
+    assert_eq!(app.fingerprint(), &fingerprint);
     assert_ne!(
         entrypoint.script().absolute(),
         declared.canonicalize().expect("outside")
