@@ -22,6 +22,7 @@ use crate::theme::{Glyphs, Theme};
 /// Columns held back for the rule and its padding.
 const GUTTER: &str = "  ";
 const RULE_WIDTH: usize = 5;
+/// The tone glyph and its gap, before a status or a message.
 const STATUS_PREFIX_WIDTH: usize = 3;
 const UNMEASURED_CHILD_ROOM: usize = 88;
 /// The fewest columns a body folds into. With less room, folding stacks a word a few letters per
@@ -924,7 +925,11 @@ fn write_message(out: &mut String, tone: Tone, text: &str, hint: Option<&str>, v
     let style = tone_style(tone, viewport);
     let glyph = tone_glyph(tone, viewport.theme);
 
-    let (lines, cut) = body_spans(text, body_room(viewport, 4), theme.ellipsis());
+    let (lines, cut) = body_spans(
+        text,
+        body_room(viewport, STATUS_PREFIX_WIDTH),
+        theme.ellipsis(),
+    );
     for (line, (start, end)) in lines.into_iter().enumerate() {
         if line == 0 {
             let _ = write!(
@@ -936,7 +941,7 @@ fn write_message(out: &mut String, tone: Tone, text: &str, hint: Option<&str>, v
             let _ = write!(
                 out,
                 "{}{}",
-                " ".repeat(GUTTER.width() + 4),
+                " ".repeat(GUTTER.width() + STATUS_PREFIX_WIDTH),
                 &text[start..end]
             );
         }
@@ -1624,6 +1629,16 @@ mod tests {
         assert!(rendered.contains("ripht build --from-source"), "{rendered}");
     }
 
+    #[test]
+    fn a_folded_message_lines_up_with_its_first_line() {
+        let message = Element::message(Tone::Info, "alpha bravo charlie").with_hint("ripht doctor");
+
+        assert_eq!(
+            laid_out_in(&[message], narrow(18)),
+            "  -  alpha bravo\n     charlie\n     ripht doctor\n"
+        );
+    }
+
     /// The two tones the engine carries beyond the conventional four still
     /// render: a muted status reads as a quiet note, a prompt status as the
     /// brand accent with its directional mark.
@@ -2049,7 +2064,7 @@ mod tests {
             ("facts value", Element::facts(None, [("k", long)]), 11),
             ("status", Element::status(Tone::Warn, long), 11),
             ("rule status", Element::status_rule(Tone::Warn, long), 17),
-            ("message", Element::message(Tone::Info, long), 12),
+            ("message", Element::message(Tone::Info, long), 11),
         ];
 
         for (name, element, width) in cases {
