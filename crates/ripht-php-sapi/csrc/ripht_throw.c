@@ -20,9 +20,9 @@
  * the engine would drop a new exception (Zend/zend_exceptions.c), so these
  * functions throw nothing and say so.
  *
- * Each returns a `RIPHT_THROW_*` status, mirrored in `src/sapi/ffi.rs`. Messages arrive as pointer and length and are
- * formatted with `%.*s`, so Rust never allocates a C string; PHP's formatter
- * stops at an embedded nul. */
+ * Each returns a `RIPHT_THROW_*` status, mirrored in `src/sapi/ffi.rs`.
+ * Messages arrive as pointer and length and are formatted with `%.*s`, so Rust
+ * never allocates a C string; PHP's formatter stops at an embedded nul. */
 
 #include <main/php.h>
 #include <Zend/zend_exceptions.h>

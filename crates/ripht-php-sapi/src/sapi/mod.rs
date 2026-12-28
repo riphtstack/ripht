@@ -400,8 +400,9 @@ pub(crate) enum EntryKind {
 /// # Errors
 ///
 /// [`SapiError::WrongThread`] when another thread is inside engine code or
-/// runs PHP, and for an [`EntryKind::Outer`] entry while PHP runs; [`SapiError::ReentrantCall`] for an [`EntryKind::Outer`]
-/// entry made from inside this thread's own span, such as a hook or a native.
+/// runs PHP, and for an [`EntryKind::Outer`] entry while PHP runs;
+/// [`SapiError::ReentrantCall`] for an [`EntryKind::Outer`] entry made from
+/// inside this thread's own span, such as a hook or a native.
 pub(crate) fn enter_engine(kind: EntryKind) -> Result<EngineEntry, SapiError> {
     let current = std::thread::current().id();
     let mut state = occupancy();
