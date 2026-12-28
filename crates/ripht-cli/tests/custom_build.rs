@@ -150,6 +150,95 @@ fn standalone_spc_reports_its_version_and_checkout_setup() {
     assert!(!root.join("home/builds").exists());
 }
 
+#[test]
+fn a_checkout_git_refuses_to_read_shows_what_git_says() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    let git = with_real_git(root);
+    git(&["init", "--quiet", "static-php-cli"]);
+    let output = ripht(root)
+        .args(["build", "craft.yml", "--spc", "static-php-cli", "--json"])
+        .env("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1")
+        .output()
+        .unwrap();
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let error = &report["error"];
+    assert_eq!(error["code"], "spc_source_invalid", "{report}");
+    assert_eq!(error["source"], "git");
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("Git couldn't read the static-php-cli checkout at '"),
+        "{report}"
+    );
+    assert!(
+        error["detail"].as_str().unwrap().contains("safe.directory"),
+        "{report}"
+    );
+    assert!(error["next"].is_null(), "{report}");
+}
+
+#[test]
+fn a_repository_around_the_folder_is_not_taken_for_the_checkout() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    let git = with_real_git(root);
+    git(&["init", "--quiet"]);
+    git(&[
+        "-c",
+        "user.name=Ana Ames",
+        "-c",
+        "user.email=ana@example.com",
+        "commit",
+        "--quiet",
+        "--allow-empty",
+        "--message=app",
+    ]);
+    fs::create_dir_all(root.join("static-php-cli/.git")).unwrap();
+    let output = ripht(root)
+        .args(["build", "craft.yml", "--spc", "static-php-cli", "--json"])
+        .output()
+        .unwrap();
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(
+        report["error"]["message"]
+            .as_str()
+            .unwrap()
+            .ends_with("is not a static-php-cli source checkout."),
+        "{report}"
+    );
+}
+
+/// Writes a craft file and the build tools to `root`, and returns a call to the
+/// Git on the test's own `PATH`, which `ripht` uses too.
+fn with_real_git(root: &Path) -> impl Fn(&[&str]) {
+    fs::write(root.join("craft.yml"), "php-version: 8.5.14\n").unwrap();
+    let bin = fake_build_tools(root, "echo 'cargo 1.96.0'");
+    let git = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|directory| directory.join("git"))
+        .find(|file| file.is_file())
+        .unwrap();
+    write_script(
+        &bin.join("git"),
+        &format!("exec '{}' \"$@\"", git.display()),
+    );
+
+    move |arguments| {
+        let status = Command::new(bin.join("git"))
+            .args(arguments)
+            .current_dir(bin.parent().unwrap())
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+}
+
+fn write_script(path: &Path, script: &str) {
+    fs::write(path, format!("#!/bin/sh\n{script}\n")).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
 /// Puts a Cargo running `cargo`, a failing compiler and Git, and a StaticPHP 3.0.0
 /// `spc.phar` in `root/bin`, the only directory on the test's `PATH`.
 fn fake_build_tools(root: &Path, cargo: &str) -> std::path::PathBuf {
@@ -166,9 +255,7 @@ fn fake_build_tools(root: &Path, cargo: &str) -> std::path::PathBuf {
         ("git", "exit 1"),
         ("spc.phar", "echo 'StaticPHP 3.0.0'"),
     ] {
-        let file = bin.join(name);
-        fs::write(&file, format!("#!/bin/sh\n{script}\n")).unwrap();
-        fs::set_permissions(file, fs::Permissions::from_mode(0o755)).unwrap();
+        write_script(&bin.join(name), script);
     }
     bin
 }

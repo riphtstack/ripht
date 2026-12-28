@@ -508,6 +508,12 @@ fn source_problem(
         None => error.to_string(),
     };
     let mut problem = Problem::reported("spc_source_invalid", message);
+    if let static_php_cli::SourceError::Git { source, .. } = error {
+        problem = match source.stderr().map(str::trim) {
+            Some(text) if !text.is_empty() => problem.external(Source::Git, text),
+            _ => problem.external(Source::Git, source),
+        };
+    }
     if let Some(next) = error.next_command(
         StaticPhpSettings::default().repository,
         &craft.to_string_lossy(),

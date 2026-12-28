@@ -135,6 +135,7 @@ pub(crate) enum Source {
         reason = "Cargo diagnostic source in the CLI response contract"
     )]
     Cargo,
+    Git,
 }
 
 impl Source {
@@ -146,6 +147,7 @@ impl Source {
             Self::Spc => "spc",
             Self::Composer => "composer",
             Self::Cargo => "cargo",
+            Self::Git => "git",
         }
     }
 }

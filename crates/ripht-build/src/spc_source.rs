@@ -14,7 +14,9 @@ use std::io::{self, Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use processkit::{Command, JobRunner, Outcome, OutputBufferPolicy, ProcessRunner};
+use processkit::{
+    Command, JobRunner, OutputBufferPolicy, OverflowMode, ProcessResult, ProcessRunner,
+};
 use ripht_runtime_manifest::{LicenseManifestError, ProviderPin};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -24,6 +26,7 @@ use crate::static_php_cli::{HostTargetError, execution_target};
 use crate::tree_identity::{TreeIdentityError, TreeLimits, copy_tree};
 
 const SOURCE_SHA256: &str = "18c953328f77e63813ac02147f851057079fa54febb0bdfcb65e4c136da6b3c1";
+const GIT_OUTPUT_LIMIT: usize = 16 * 1024 * 1024;
 const METADATA_LIMIT: u64 = 4 * 1024 * 1024;
 const VENDOR_LIMITS: TreeLimits = TreeLimits {
     max_entries: 50_000,
@@ -78,8 +81,7 @@ impl StaticPhpCliSource {
         if !checkout.join(".git").exists() {
             return Err(StaticPhpCliSourceError::Checkout(checkout.to_path_buf()));
         }
-        let commit =
-            git_output(checkout, &["rev-parse", "--verify", "HEAD^{commit}"], 1024).await?;
+        let commit = git_output(checkout, &["rev-parse", "--verify", "HEAD^{commit}"]).await?;
         let found = String::from_utf8_lossy(&commit);
         if found.trim() != static_php_cli_source_commit() {
             return Err(StaticPhpCliSourceError::Commit(found.trim().to_owned()));
@@ -93,7 +95,6 @@ impl StaticPhpCliSource {
                 "--format=tar",
                 static_php_cli_source_commit(),
             ],
-            16 * 1024 * 1024,
         )
         .await?;
         if hex_digest(&archive) != SOURCE_SHA256 {
@@ -140,23 +141,46 @@ impl StaticPhpCliSource {
     }
 }
 
+/// Runs Git on the repository in `checkout` itself, never on one around it.
 async fn git_output(
     checkout: &Path,
     arguments: &[&str],
-    limit: usize,
 ) -> Result<Vec<u8>, StaticPhpCliSourceError> {
     let command = Command::new("git")
         .current_dir(checkout)
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
+        .env(
+            "GIT_CEILING_DIRECTORIES",
+            checkout.parent().unwrap_or(checkout),
+        )
+        .env("LC_ALL", "C")
         .args(arguments)
         .timeout(Duration::from_secs(3))
-        .output_buffer(OutputBufferPolicy::unbounded().with_max_bytes(limit));
-    let result = JobRunner::new().output_bytes(&command).await?;
-    if result.outcome() != Outcome::Exited(0) || result.truncated() {
-        return Err(StaticPhpCliSourceError::Checkout(checkout.to_path_buf()));
+        .output_buffer(
+            OutputBufferPolicy::unbounded()
+                .with_max_bytes(GIT_OUTPUT_LIMIT)
+                .with_overflow(OverflowMode::Error),
+        );
+    let output = JobRunner::new()
+        .output_bytes(&command)
+        .await
+        .and_then(ProcessResult::ensure_success);
+
+    match output {
+        Ok(output) => Ok(output.into_stdout()),
+        Err(error)
+            if error
+                .stderr()
+                .is_some_and(|text| text.contains("not a git repository")) =>
+        {
+            Err(StaticPhpCliSourceError::Checkout(checkout.to_path_buf()))
+        }
+        Err(source) => Err(StaticPhpCliSourceError::Git {
+            checkout: checkout.to_path_buf(),
+            source,
+        }),
     }
-    Ok(result.stdout().clone())
 }
 
 fn ensure_vendor(
@@ -244,9 +268,14 @@ pub enum StaticPhpCliSourceError {
     /// The checkout could not be read or copied.
     #[error(transparent)]
     Io(#[from] io::Error),
-    /// Running Git failed.
-    #[error(transparent)]
-    Git(#[from] processkit::Error),
+    /// Git could not read the checkout.
+    #[error("Git couldn't read the static-php-cli checkout at '{}'.", .checkout.display())]
+    Git {
+        /// The checkout's root directory.
+        checkout: PathBuf,
+        /// How the Git command ended, with what it wrote to stderr.
+        source: processkit::Error,
+    },
     /// The Composer vendor tree cannot be snapshotted.
     #[error(transparent)]
     Copy(#[from] TreeIdentityError),
