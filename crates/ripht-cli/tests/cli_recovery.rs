@@ -260,6 +260,60 @@ fn cargo_doctor_uses_the_invocation_directory_without_loading_an_app() {
 }
 
 #[test]
+fn cargo_doctor_names_the_settings_that_ask_for_different_php_versions() {
+    let root = tempdir().unwrap();
+    let app = root.path().join("app");
+    fs::create_dir_all(app.join("src")).unwrap();
+    fs::write(app.join("src/lib.rs"), "").unwrap();
+    fs::write(
+        app.join("Cargo.toml"),
+        "[package]\nname = \"cedar-web\"\nversion = \"0.0.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    let prefix = std::env::var("RIPHT_PHP_SAPI_PREFIX").unwrap();
+    let store = root.path().join("builds");
+    let id = "a".repeat(64);
+    let build = store.join("generations").join(&id);
+    fs::create_dir_all(&build).unwrap();
+    std::os::unix::fs::symlink(&prefix, build.join("prefix")).unwrap();
+    let requested = if PHP_VERSION.starts_with("8.4.") {
+        "8.5"
+    } else {
+        "8.4"
+    };
+    let doctor = |settings: &[(&str, &str)]| {
+        let output = ripht_command(&app)
+            .env_remove("RIPHT_PHP_SAPI_PREFIX")
+            .env("RIPHT_PHP_VERSION", requested)
+            .envs(settings.iter().copied())
+            .args(["doctor", "--cargo", "--json"])
+            .output()
+            .unwrap();
+        let report = json_report(&output, "doctor", false);
+
+        report["error"]["message"].as_str().unwrap().to_owned()
+    };
+
+    let explicit = doctor(&[("RIPHT_PHP_SAPI_PREFIX", &prefix)]);
+    assert!(
+        explicit.contains(&format!(
+            "RIPHT_PHP_SAPI_PREFIX selects this prefix. Unset RIPHT_PHP_VERSION to link PHP {PHP_VERSION}, or set RIPHT_PHP_SAPI_PREFIX to a PHP {requested} prefix."
+        )),
+        "{explicit}"
+    );
+    let named = doctor(&[
+        ("RIPHT_BUILD_STORE", store.to_str().unwrap()),
+        ("RIPHT_PHP_BUILD", &id),
+    ]);
+    assert!(
+        named.contains(&format!(
+            "RIPHT_PHP_BUILD selects this build. Unset RIPHT_PHP_VERSION to link PHP {PHP_VERSION}, or set RIPHT_PHP_BUILD to a PHP {requested} build."
+        )),
+        "{named}"
+    );
+}
+
+#[test]
 fn a_same_schema_release_upgrade_refreshes_the_installed_worker() {
     let root = tempdir().unwrap();
     let home = root.path().join("home");

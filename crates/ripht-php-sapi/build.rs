@@ -16,17 +16,20 @@
 //! `-C target-feature=+crt-static`.
 //!
 //! Configure which PHP build to use via environment variables:
-//! - `RIPHT_PHP_SAPI_PREFIX` - Path to PHP build root; wins over any selector
-//! - `RIPHT_PHP_VERSION` - `8.4` links `~/.ripht/php84` and `8.6` links
+//! - `RIPHT_PHP_SAPI_PREFIX` - Path to PHP build root; wins over the build that
+//!   `RIPHT_PHP_BUILD` or `ripht use` selects
+//! - `RIPHT_PHP_VERSION` - the PHP branch to link: `8.4`, `8.5` or `8.6`; any
+//!   other value fails, and so does a build of another branch selected above.
+//!   With no build selected, `8.4` links `~/.ripht/php84` and `8.6` links
 //!   `~/.ripht/php86`, failing when that prefix is unusable; `8.5` searches the
 //!   fallbacks below for PHP 8.5 and skips the other branches; unset searches
-//!   them for any supported branch; any other value fails
+//!   them for any supported branch
 //!
 //! Every prefix must declare a supported PHP release (8.4, 8.5 or 8.6) at or
 //! above its branch's security floor (`PHP_SECURITY_FLOOR` in
 //! `ripht-runtime-manifest`), built non-thread-safe.
 //!
-//! If neither names a prefix, the build script checks these fallback locations
+//! If none of these names a prefix, the build script checks these fallback locations
 //! (`~` is the home directory `std::env::home_dir` reports: `HOME` on macOS and
 //! Linux, `%USERPROFILE%` on Windows):
 //! - `~/.ripht/php` (project-recommended location)
@@ -70,7 +73,7 @@ use std::env;
 use std::path::{Path, PathBuf};
 
 use ripht_runtime_manifest::cargo_selection::{
-    self as selection, CargoPrefixOrigin, managed_php_prefix,
+    self as selection, CargoPhpSource, CargoPrefixOrigin, managed_php_prefix,
     prefix_diagnostic, selection_diagnostic,
 };
 use ripht_runtime_manifest::{
@@ -319,7 +322,15 @@ fn find_php_prefix(
         .map_err(|error| selection_diagnostic(&error, target_os))?;
         match managed {
             Some(selection) => {
-                (Some(selection.prefix), CargoPrefixOrigin::Managed)
+                let origin = match selection.source {
+                    CargoPhpSource::Environment => {
+                        CargoPrefixOrigin::Environment
+                    }
+                    CargoPhpSource::Project(_) | CargoPhpSource::Default => {
+                        CargoPrefixOrigin::Managed
+                    }
+                };
+                (Some(selection.prefix), origin)
             }
             None => (None, CargoPrefixOrigin::Fallback),
         }
@@ -328,8 +339,13 @@ fn find_php_prefix(
     let version = version
         .as_deref()
         .map(std::ffi::OsStr::to_string_lossy);
-    let candidates = prefix_candidates(home.as_deref().and_then(Path::to_str), version.as_deref(), explicit.as_deref())
-        .map_err(|error| format!("{error}\nCorrect {PHP_VERSION_ENV} or set {PHP_PREFIX_ENV} to a supported static PHP prefix."))?;
+    let candidates = prefix_candidates(
+        home.as_deref()
+            .and_then(Path::to_str),
+        version.as_deref(),
+        explicit.as_deref(),
+    )
+    .map_err(|error| format!("{error}\nCorrect or unset {PHP_VERSION_ENV}."))?;
 
     select_php_prefix(
         target_os,
