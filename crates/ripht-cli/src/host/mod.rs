@@ -307,13 +307,13 @@ pub(super) fn serve_problem(error: &ServeError, selected: &str) -> Problem {
                 missing_dir,
                 source,
             } => {
-                let folder = missing_dir
+                let place = missing_dir
                     .as_ref()
-                    .map(|folder| format!(" in {}", folder.display()))
+                    .map(|directory| format!(" in {}", directory.display()))
                     .unwrap_or_default();
 
                 Some(format!(
-                    "Ripht couldn't start PHP worker {}{folder}: {source}.",
+                    "Ripht couldn't start PHP worker {}{place}: {source}.",
                     program.display()
                 ))
             }

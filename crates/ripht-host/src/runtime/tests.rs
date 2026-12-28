@@ -1066,10 +1066,10 @@ async fn a_host_reply_reaches_only_the_active_request() {
 }
 
 #[tokio::test]
-async fn a_start_that_fails_names_the_missing_program_or_folder() {
+async fn a_start_that_fails_names_the_missing_program_or_directory() {
     let missing = "No such file or directory (os error 2)";
     let program = WorkerCommand::new(PathBuf::from("/ripht/missing-worker")).expect("command");
-    let folder = WorkerCommand::new(PathBuf::from("/bin/sleep"))
+    let directory = WorkerCommand::new(PathBuf::from("/bin/sleep"))
         .expect("command")
         .current_dir(PathBuf::from("/ripht/missing-app"));
     let forked = program
@@ -1079,7 +1079,7 @@ async fn a_start_that_fails_names_the_missing_program_or_folder() {
     for (command, expected) in [
         (program, "cannot run /ripht/missing-worker: "),
         (forked, "cannot run /ripht/missing-worker: "),
-        (folder, "cannot run /bin/sleep in /ripht/missing-app: "),
+        (directory, "cannot run /bin/sleep in /ripht/missing-app: "),
     ] {
         let started = ChildWorker::spawn(
             &command,

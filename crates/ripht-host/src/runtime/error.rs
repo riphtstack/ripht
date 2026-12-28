@@ -17,7 +17,7 @@ pub enum RuntimeError {
     WorkerNotStarted {
         /// Worker executable path.
         program: PathBuf,
-        /// The folder the worker runs in, if it is missing.
+        /// The directory the worker runs in, if it is missing.
         missing_dir: Option<PathBuf>,
         /// Why the system refused the start.
         source: std::io::Error,
