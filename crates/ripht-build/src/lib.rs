@@ -154,8 +154,6 @@ pub use recipe::{
     RuntimeRecipe, RuntimeRecipeBuilder, RuntimeRecipeError, RuntimeRecipeJsonError,
     SourceOverride,
 };
-#[cfg(unix)]
-pub use runtime_build::{BuildAssembly, RuntimeBuildError};
 #[cfg(any(unix, windows))]
 pub use runtime_build::{BuildTree, RuntimeAssemblyError};
 #[cfg(windows)]

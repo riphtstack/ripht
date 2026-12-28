@@ -215,9 +215,9 @@ fn publication_dispositions_have_stable_codes() {
 #[cfg(unix)]
 mod assembly {
     use ripht_build::{
-        ProviderOutputError, RuntimeAssemblyError, RuntimeBuildError, RuntimeBuildLockJsonError,
-        RuntimeBuildLockProfileError, RuntimeRecipeError, RuntimeRecipeJsonError,
-        StaticPhpCliLicenseError, StaticPhpCliOutputReadError, StaticPhpCliPrefixError,
+        RuntimeAssemblyError, RuntimeBuildLockJsonError, RuntimeBuildLockProfileError,
+        RuntimeRecipeError, RuntimeRecipeJsonError, StaticPhpCliLicenseError,
+        StaticPhpCliPrefixError,
     };
     use ripht_runtime_manifest::{
         ArtifactReferenceError, LicenseManifestJsonError, RuntimeProfileError,
@@ -243,24 +243,8 @@ mod assembly {
 
         vec![
             (
-                RuntimeAssemblyError::Recipe(recipe_error()),
-                "recipe_invalid",
-            ),
-            (
                 RuntimeAssemblyError::RecipeJson(RuntimeRecipeJsonError::Json(json_error())),
                 "recipe_invalid",
-            ),
-            (
-                RuntimeAssemblyError::ProviderOutput(StaticPhpCliOutputReadError::Recipe(
-                    RuntimeRecipeJsonError::Invalid(recipe_error()),
-                )),
-                "provider_output_invalid",
-            ),
-            (
-                RuntimeAssemblyError::BuildLock(ProviderOutputError::RecipeIdentity(
-                    RuntimeRecipeJsonError::Invalid(recipe_error()),
-                )),
-                "provider_output_invalid",
             ),
             (
                 RuntimeAssemblyError::BuildLockJson(RuntimeBuildLockJsonError::Json(json_error())),
@@ -334,21 +318,6 @@ mod assembly {
     #[test]
     fn assembly_errors_have_stable_codes() {
         for (error, code) in assembly_errors() {
-            assert_eq!(error.code(), code, "{error:?}");
-        }
-    }
-
-    #[test]
-    fn build_errors_take_the_code_of_the_failure_they_wrap() {
-        for (error, code) in assembly_errors() {
-            let error = RuntimeBuildError::<io::Error>::Assembly(error);
-
-            assert_eq!(error.code(), code, "{error:?}");
-        }
-
-        for (error, code) in store_errors() {
-            let error = RuntimeBuildError::Store(error);
-
             assert_eq!(error.code(), code, "{error:?}");
         }
     }

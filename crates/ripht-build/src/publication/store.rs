@@ -32,8 +32,6 @@ pub use ripht_runtime_manifest::{BuildName, BuildNameError, BuildSelection};
 
 #[cfg(any(unix, windows))]
 use crate::tree_identity::{TreeIdentityError, TreeLimits};
-#[cfg(unix)]
-use crate::{BuildAssembly, RuntimeBuildError};
 
 use super::{
     BuildId, BuildIdError, RuntimeActivationMode, RuntimePublicationOutcome,
@@ -978,31 +976,6 @@ where
         name: &BuildName,
     ) -> Result<RuntimePublicationOutcome, BuildStoreError<E>> {
         publishing::install_with_name(&self.root, &self.validator, source, None, Some(name))
-    }
-
-    /// Builds the generation `build` describes and publishes it as
-    /// [`BuildStore::install`] does.
-    ///
-    /// The generation tree is assembled first, in a scratch directory outside the
-    /// store, without the publisher lock and without creating the store root.
-    /// Only then is the finished tree copied into the store under the lock, so
-    /// [`BuildStore::select`], [`BuildStore::gc`], and [`BuildStore::list`]
-    /// are not held up while the provider output is validated and the prefix is
-    /// probed. A build that fails before the copy publishes nothing and leaves the
-    /// store as it was. Building the same inputs again reuses the generation.
-    ///
-    /// The store never runs a provider. `build.provider_output` is the directory a
-    /// finished provider run wrote, and `build.worker` is an executable the
-    /// caller supplies; see [`BuildAssembly`].
-    #[cfg(unix)]
-    pub fn build(
-        &self,
-        build: &BuildAssembly<'_>,
-        activation: Option<RuntimeActivationMode>,
-    ) -> Result<RuntimePublicationOutcome, RuntimeBuildError<E>> {
-        let tree = build.assemble()?;
-
-        Ok(self.install(tree.path(), activation)?)
     }
 
     /// Points `current` at the generation `selector` names.

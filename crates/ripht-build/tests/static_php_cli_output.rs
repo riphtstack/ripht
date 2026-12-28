@@ -559,6 +559,21 @@ fn source_override_restores_declared_provenance_after_local_staging() {
 }
 
 #[test]
+fn output_of_another_manifest_schema_is_refused() {
+    let workspace = tempdir().unwrap();
+    fixture(workspace.path(), false);
+    let manifest_path = workspace.path().join("buildroot/build-manifest.json");
+    let mut manifest: Value = serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+    manifest["schema-version"] = json!(2);
+    fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+
+    assert!(matches!(
+        read_static_php_cli_output(&recipe(PackageSourcePolicy::PreferBinary), workspace.path()),
+        Err(StaticPhpCliOutputReadError::UnsupportedManifestSchema { found: 2, .. })
+    ));
+}
+
+#[test]
 fn output_rejects_target_duplicates_and_missing_cache_entries() {
     let workspace = tempdir().unwrap();
     fixture(workspace.path(), false);

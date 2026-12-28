@@ -878,7 +878,7 @@ pub mod advanced {
         pub use ripht_build::{RuntimeGcOptions, RuntimeVerification};
 
         #[cfg(all(feature = "build", unix))]
-        pub use ripht_build::{BuildAssembly, RuntimeAssemblyError, RuntimeBuildError};
+        pub use ripht_build::RuntimeAssemblyError;
 
         #[cfg(feature = "build")]
         pub use ripht_build::{
