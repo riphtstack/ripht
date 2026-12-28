@@ -84,45 +84,60 @@ jobs:
           name: php-releases
           path: ${{ runner.temp }}
 
-      # Without --force, a branch pushed in the meantime refuses this one.
+      # Without --force, a branch pushed in the meantime refuses this one. The
+      # ref spells out ci/php-, so no answer from the compare job reaches main.
       - name: Push the branch
         env:
           GH_TOKEN: ${{ github.token }}
           BRANCH: ${{ needs.compare.outputs.branch }}
         run: |
+          releases=${BRANCH#ci/php-}
           git apply --index "$RUNNER_TEMP/php-releases.patch"
-          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit --quiet -m "Raise PHP to ${BRANCH#ci/php-}"
-          git -c credential.helper='!gh auth git-credential' push origin "HEAD:refs/heads/$BRANCH"
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit --quiet -m "Raise PHP to $releases"
+          git -c credential.helper='!gh auth git-credential' push origin "HEAD:refs/heads/ci/php-$releases"
 
+  # One job per workflow: "Re-run failed jobs" starts a build again only when
+  # that build did not start.
   build:
-    name: Start the builds
+    name: Start ${{ matrix.workflow }}
     needs: [compare, raise]
     # `raise` is skipped unless PHP has a newer release.
     if: >-
-      ${{ !cancelled() && !inputs.dry_run && needs.compare.result == 'success' && needs.raise.result != 'failure' &&
-      (needs.compare.outputs.unix == 'true' || needs.compare.outputs.windows == 'true' || needs.compare.outputs.stuck != '') }}
+      ${{ !cancelled() && !inputs.dry_run && needs.compare.result == 'success' &&
+      (needs.raise.result == 'success' || needs.raise.result == 'skipped') &&
+      (needs.compare.outputs.unix == 'true' || needs.compare.outputs.windows == 'true') }}
     runs-on: ubuntu-22.04
     timeout-minutes: 10
     permissions:
       actions: write
-    env:
-      GH_TOKEN: ${{ github.token }}
-      REF: ${{ needs.compare.outputs.branch || 'main' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: unix
+            workflow: php-prefix.yml
+          - platform: windows
+            workflow: windows-php-prefix.yml
     steps:
-      - name: Start the Linux and macOS build
-        if: needs.compare.outputs.unix == 'true'
+      - name: Start the build
+        if: needs.compare.outputs[matrix.platform] == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WORKFLOW: ${{ matrix.workflow }}
+          REF: ${{ needs.compare.outputs.branch || 'main' }}
         run: |
-          gh workflow run php-prefix.yml --repo "$GITHUB_REPOSITORY" --ref "$REF"
-          echo "Started php-prefix.yml on $REF." | tee -a "$GITHUB_STEP_SUMMARY"
+          gh workflow run "$WORKFLOW" --repo "$GITHUB_REPOSITORY" --ref "$REF"
+          echo "Started $WORKFLOW on $REF." | tee -a "$GITHUB_STEP_SUMMARY"
 
-      - name: Start the Windows build
-        if: needs.compare.outputs.windows == 'true'
-        run: |
-          gh workflow run windows-php-prefix.yml --repo "$GITHUB_REPOSITORY" --ref "$REF"
-          echo "Started windows-php-prefix.yml on $REF." | tee -a "$GITHUB_STEP_SUMMARY"
-
+  stuck:
+    name: Report builds that failed twice
+    needs: compare
+    if: ${{ !inputs.dry_run && needs.compare.outputs.stuck != '' }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
       - name: Refuse a third build of failing inputs
-        if: ${{ !cancelled() && needs.compare.outputs.stuck != '' }}
         env:
           STUCK: ${{ needs.compare.outputs.stuck }}
         run: |
