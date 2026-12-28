@@ -120,7 +120,7 @@ pub enum HostFact {
     WorkerExited {
         /// Slot, generation, and OS PID of the ended worker.
         identity: WorkerIdentity,
-        /// Why the host stopped it; `None` when it ended on its own.
+        /// Why the host stopped the worker, or `None` if it exited on its own.
         reason: Option<WorkerStopReason>,
     },
     /// Host shutdown moved to a new [`ShutdownPhase`].

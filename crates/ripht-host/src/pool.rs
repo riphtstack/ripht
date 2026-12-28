@@ -313,34 +313,34 @@ impl ExitAction {
 #[non_exhaustive]
 #[serde(rename_all = "snake_case")]
 pub enum WorkerStopReason {
-    /// Its request ran past the request timeout.
+    /// The worker's request exceeded the request timeout.
     RequestTimeout,
-    /// The client closed the request before it completed.
+    /// The client closed the connection before the request completed.
     ClientClosed,
-    /// The host couldn't send its response on.
+    /// The host could not forward the worker's response.
     ResponseRefused,
-    /// It sent something the worker protocol doesn't allow.
+    /// The worker sent an invalid protocol frame.
     ProtocolError,
-    /// It ran as many requests as one worker may.
+    /// The worker reached the configured `max_requests` limit.
     MaxRequests,
-    /// It used more memory than one worker may.
+    /// The worker exceeded the configured resident-memory limit.
     MemoryLimit {
-        /// Resident memory it used, in bytes.
+        /// Observed resident memory usage, in bytes.
         rss_bytes: u64,
-        /// Resident memory it may use, in bytes.
+        /// Configured resident-memory limit, in bytes.
         limit_bytes: u64,
     },
-    /// It waited longer for a request than one worker may.
+    /// The worker exceeded the configured `idle_timeout` without handling a request.
     IdleTimeout,
-    /// Its own request asked for a new worker.
+    /// The PHP script requested a fresh worker.
     RequestedByPhp,
-    /// It didn't confirm the trace patterns.
+    /// The worker failed to apply the trace patterns.
     TraceSelectionFailed,
-    /// Its process ran, but its start failed.
+    /// The worker process started, but initialization failed.
     StartFailed,
-    /// A roll replaces it.
+    /// A worker roll replaced the worker.
     Roll,
-    /// The host shuts down.
+    /// The host is shutting down.
     Shutdown,
 }
 
