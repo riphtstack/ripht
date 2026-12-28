@@ -137,6 +137,13 @@ pub(crate) enum Source {
         reason = "Cargo diagnostic source in the CLI response contract"
     )]
     Cargo,
+    #[cfg_attr(
+        windows,
+        expect(
+            dead_code,
+            reason = "only `ripht build` runs Git, and it isn't available on Windows"
+        )
+    )]
     Git,
 }
 
