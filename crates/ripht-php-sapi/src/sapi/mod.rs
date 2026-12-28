@@ -956,7 +956,7 @@ impl Engine {
                     Some(ffi::ripht_sapi_register_server_variables_entry);
 
                 ffi::sapi_module.log_message =
-                    Some(callbacks::ripht_sapi_log_message);
+                    Some(ffi::ripht_sapi_log_message_entry);
                 ffi::sapi_module.get_request_time =
                     Some(callbacks::ripht_sapi_get_request_time);
                 ffi::sapi_module.getenv = Some(callbacks::ripht_sapi_getenv);

@@ -1031,6 +1031,10 @@ unsafe extern "C" {
     /// latched, not raised.
     pub fn ripht_sapi_import_environment(track_vars_array: *mut zval);
     pub fn ripht_sapi_flush_entry(server_context: *mut c_void);
+    pub fn ripht_sapi_log_message_entry(
+        message: *const c_char,
+        syslog_type: c_int,
+    );
     pub fn ripht_sapi_send_headers_entry(
         sapi_headers: *mut sapi_headers_struct,
     ) -> c_int;

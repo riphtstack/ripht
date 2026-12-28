@@ -496,7 +496,8 @@ pub unsafe extern "C" fn ripht_sapi_apply_ini_defaults(
     }
 }
 
-/// Log message callback (errors, warnings, notices).
+/// Log message callback (errors, warnings, notices), called by
+/// `ripht_sapi_log_message_entry`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ripht_sapi_log_message(
     message: *const c_char,

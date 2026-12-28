@@ -44,6 +44,7 @@ void ripht_bailout_resume(void) {
 size_t ripht_sapi_ub_write(const char *str, size_t str_length);
 size_t ripht_cli_shell_write(const char *str, size_t str_length);
 void ripht_sapi_flush(void *server_context);
+void ripht_sapi_log_message(const char *message, int syslog_type);
 int ripht_sapi_send_headers(sapi_headers_struct *sapi_headers);
 void ripht_sapi_register_server_variables(zval *track_vars_array);
 int ripht_sapi_finish_request_begin(void);
@@ -133,6 +134,12 @@ int ripht_sapi_send_headers_entry(sapi_headers_struct *sapi_headers) {
     int sent = ripht_sapi_send_headers(sapi_headers);
     ripht_bailout_resume();
     return sent;
+}
+
+/* The registered `log_message`. */
+void ripht_sapi_log_message_entry(const char *message, int syslog_type) {
+    ripht_sapi_log_message(message, syslog_type);
+    ripht_bailout_resume();
 }
 
 /* Registers one variable for Rust; nothing once a bailout is latched. */
