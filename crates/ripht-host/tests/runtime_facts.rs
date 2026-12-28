@@ -101,7 +101,7 @@ fn worker_and_lifecycle_facts_preserve_exact_identity() {
         "state": "idle",
         "request_count": 12,
         "last_request_id": 9,
-        "prespawned": 2
+        "prespawned_children": 2
     });
     let status: WorkerStatus =
         serde_json::from_value(status_value.clone()).expect("deserialize worker status");

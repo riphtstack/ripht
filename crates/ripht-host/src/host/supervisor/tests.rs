@@ -2326,7 +2326,7 @@ async fn begin_roll(
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_roll_starts_a_waiting_slot_at_once_and_ends_when_that_start_fails() {
+async fn a_roll_starts_a_retrying_slot_at_once_and_ends_when_that_start_fails() {
     let (mut runtime, _senders, mut commands) = crashed_runtime().await;
     let mut spawn = sent_spawn(&mut commands).expect("first replacement");
     for pause in [100, 200].map(Duration::from_millis) {

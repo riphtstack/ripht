@@ -3472,7 +3472,7 @@ async fn production_router_maps_unavailable_worker_to_service_unavailable() {
     assert!(crash.starts_with("HTTP/1.1 502"));
     tokio::time::timeout(Duration::from_secs(10), async {
         while runtime.snapshot().expect("host snapshot").workers()[0].state
-            != ripht_host::WorkerState::Waiting
+            != ripht_host::WorkerState::Retrying
         {
             tokio::task::yield_now().await;
         }

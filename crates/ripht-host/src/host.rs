@@ -1024,7 +1024,7 @@ where
         if snapshot.workers().iter().all(|worker| {
             matches!(
                 worker.state,
-                WorkerState::Dead | WorkerState::Unavailable | WorkerState::Waiting
+                WorkerState::Dead | WorkerState::Unavailable | WorkerState::Retrying
             )
         }) {
             return Err(RuntimeError::WorkerUnavailable);

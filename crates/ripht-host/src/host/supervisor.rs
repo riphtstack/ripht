@@ -338,7 +338,7 @@ struct ActiveRoll {
 enum RollEnd {
     Complete(RollTally),
     NotRunning,
-    DocumentRoot(Arc<ResolverBuildError>),
+    PublicRoot(Arc<ResolverBuildError>),
     Failed {
         slot: Option<u32>,
         source: RuntimeError,
@@ -413,7 +413,7 @@ impl Rolls {
             let prepare = async {
                 let resolver = resolver
                     .reopen()
-                    .map_err(|error| RollEnd::DocumentRoot(Arc::new(error)))?;
+                    .map_err(|error| RollEnd::PublicRoot(Arc::new(error)))?;
                 #[cfg(unix)]
                 let templates = prepare_templates(&templates, init.as_ref(), timeout, epoch)
                     .await
@@ -1083,7 +1083,7 @@ where
             let answer = match &end {
                 RollEnd::Complete(tally) => Ok(roll_outcome(*tally, started)),
                 RollEnd::NotRunning => Err(RollError::NotRunning),
-                RollEnd::DocumentRoot(source) => Err(RollError::DocumentRoot(Arc::clone(source))),
+                RollEnd::PublicRoot(source) => Err(RollError::PublicRoot(Arc::clone(source))),
                 RollEnd::Failed { slot, source } => Err(RollError::ReplacementFailed {
                     slot: *slot,
                     source: RuntimeError::WorkerStartupFailed(source.to_string()),
@@ -1095,7 +1095,7 @@ where
             let _ = waiter.send(match end {
                 RollEnd::Complete(tally) => Ok(roll_outcome(tally, started)),
                 RollEnd::NotRunning => Err(RollError::NotRunning),
-                RollEnd::DocumentRoot(source) => Err(RollError::DocumentRoot(source)),
+                RollEnd::PublicRoot(source) => Err(RollError::PublicRoot(source)),
                 RollEnd::Failed { slot, source } => {
                     Err(RollError::ReplacementFailed { slot, source })
                 }
@@ -2906,7 +2906,7 @@ fn flush_pending_spawns<P>(
         }
         intent.due = None;
 
-        pool.start_waiting(*slot_id).is_ok()
+        pool.start_retry(*slot_id).is_ok()
     });
 
     let ready = pending

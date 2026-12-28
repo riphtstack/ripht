@@ -44,7 +44,7 @@ pub enum WorkerState {
     Unavailable,
     /// No worker process is running; the host starts another after a pause,
     /// because workers in this slot keep ending before they take a request.
-    Waiting,
+    Retrying,
     /// No worker process is running in this slot and none is due to start.
     Dead,
 }
@@ -60,7 +60,7 @@ impl WorkerState {
             Self::Draining => "draining",
             Self::Stopping => "stopping",
             Self::Unavailable => "unavailable",
-            Self::Waiting => "waiting",
+            Self::Retrying => "retrying",
             Self::Dead => "dead",
         }
     }
@@ -85,7 +85,7 @@ pub struct WorkerStatus {
     /// How many PHP children the current worker had booted when it first held
     /// every child it starts ahead of requests; `0` until then, and for a
     /// worker that starts none.
-    pub prespawned: u32,
+    pub prespawned_children: u32,
 }
 
 struct WorkerSlot {
@@ -120,7 +120,7 @@ impl WorkerSlot {
             | WorkerState::Leased
             | WorkerState::Draining
             | WorkerState::Stopping => true,
-            WorkerState::Unavailable | WorkerState::Waiting | WorkerState::Dead => false,
+            WorkerState::Unavailable | WorkerState::Retrying | WorkerState::Dead => false,
         }
     }
 
@@ -142,7 +142,7 @@ impl WorkerSlot {
             return Ok(ExitAction::Restart { generation });
         }
 
-        self.status.state = WorkerState::Waiting;
+        self.status.state = WorkerState::Retrying;
         Ok(ExitAction::Retry {
             generation,
             after: FIRST_RESTART_PAUSE
@@ -308,7 +308,7 @@ pub(crate) enum ExitAction {
         generation: NonZeroU64,
     },
     /// Spawn a new worker process assigned `generation` after a pause, during
-    /// which the slot is [`WorkerState::Waiting`].
+    /// which the slot is [`WorkerState::Retrying`].
     Retry {
         /// Next monotonic generation number for this slot.
         generation: NonZeroU64,
@@ -397,7 +397,7 @@ impl<T> WorkerPool<T> {
                     state: WorkerState::Starting,
                     request_count: 0,
                     last_request_id: None,
-                    prespawned: 0,
+                    prespawned_children: 0,
                 },
                 requests_in_generation: 0,
                 active_request: None,
@@ -499,7 +499,7 @@ impl<T> WorkerPool<T> {
             && slot.status.generation == worker.generation()
             && slot.status.pid == Some(worker.pid().get())
         {
-            slot.status.prespawned = count;
+            slot.status.prespawned_children = count;
         }
     }
 
@@ -629,7 +629,7 @@ impl<T> WorkerPool<T> {
         }
 
         slot.status.pid = None;
-        slot.status.prespawned = 0;
+        slot.status.prespawned_children = 0;
         slot.active_request = None;
         slot.requests_in_generation = 0;
         slot.memory_recycle_pending = None;
@@ -771,10 +771,10 @@ impl<T> WorkerPool<T> {
         self.control.snapshot().admits_work() && self.config.restart() != RestartPolicy::Never
     }
 
-    /// Starts a waiting slot's next generation once its pause has ended.
-    pub(crate) fn start_waiting(&mut self, slot_id: u32) -> Result<(), PoolError> {
+    /// Starts a retrying slot's next generation once its pause has ended.
+    pub(crate) fn start_retry(&mut self, slot_id: u32) -> Result<(), PoolError> {
         let slot = self.slot_mut(slot_id)?;
-        if slot.status.state != WorkerState::Waiting {
+        if slot.status.state != WorkerState::Retrying {
             return Err(PoolError::InvalidState);
         }
         slot.status.state = WorkerState::Starting;
@@ -857,7 +857,7 @@ impl<T> WorkerPool<T> {
         for slot in &mut self.slots {
             match slot.status.state {
                 WorkerState::Idle => slot.status.state = WorkerState::Draining,
-                WorkerState::Waiting => slot.status.state = WorkerState::Dead,
+                WorkerState::Retrying => slot.status.state = WorkerState::Dead,
                 WorkerState::Starting
                 | WorkerState::Leased
                 | WorkerState::Draining
@@ -1066,7 +1066,7 @@ impl<T> WorkerPool<T> {
             .iter_mut()
             .filter(|slot| {
                 slot.epoch < epoch
-                    && matches!(slot.status.state, WorkerState::Waiting | WorkerState::Dead)
+                    && matches!(slot.status.state, WorkerState::Retrying | WorkerState::Dead)
             })
             .filter_map(|slot| {
                 slot.restarts = 0;
@@ -1213,7 +1213,7 @@ impl<T> WorkerPool<T> {
 
         for slot in &mut self.slots {
             slot.status.pid = None;
-            slot.status.prespawned = 0;
+            slot.status.prespawned_children = 0;
             slot.status.state = WorkerState::Dead;
             slot.active_request = None;
         }
@@ -1277,7 +1277,7 @@ impl<T> WorkerPool<T> {
             .filter(|slot| {
                 matches!(
                     slot.status.state,
-                    WorkerState::Dead | WorkerState::Unavailable | WorkerState::Waiting
+                    WorkerState::Dead | WorkerState::Unavailable | WorkerState::Retrying
                 )
             })
             .count()
@@ -2160,8 +2160,8 @@ mod tests {
                 fail_start(&mut pool, generation),
                 retry(generation + 1, Duration::from_millis(pause))
             );
-            assert_eq!(state(&pool, 0), WorkerState::Waiting);
-            pool.start_waiting(0).expect("start after the pause");
+            assert_eq!(state(&pool, 0), WorkerState::Retrying);
+            pool.start_retry(0).expect("start after the pause");
             assert_eq!(state(&pool, 0), WorkerState::Starting);
         }
     }
@@ -2174,7 +2174,7 @@ mod tests {
             .expect("crash");
         for generation in 2..5 {
             fail_start(&mut pool, generation);
-            pool.start_waiting(0).expect("start after the pause");
+            pool.start_retry(0).expect("start after the pause");
         }
         let replacement = WorkerIdentity::new(
             0,
@@ -2214,7 +2214,7 @@ mod tests {
     }
 
     #[test]
-    fn a_waiting_slot_neither_serves_nor_owns_a_process() {
+    fn a_retrying_slot_neither_serves_nor_owns_a_process() {
         let mut pool = WorkerPool::from_fixed(config(10)).expect("fixed pool");
         let identity = ready(&mut pool);
         pool.worker_exited(identity, WorkerExit::Crash)
@@ -2230,7 +2230,7 @@ mod tests {
         assert!(!pool.has_owned_workers());
         assert_eq!(pool.unavailable_workers(), 1);
 
-        pool.start_waiting(0).expect("start after the pause");
+        pool.start_retry(0).expect("start after the pause");
 
         assert!(
             !pool.has_serviceable_workers(),
@@ -2240,7 +2240,7 @@ mod tests {
     }
 
     #[test]
-    fn a_shutdown_starts_no_waiting_slot() {
+    fn a_shutdown_starts_no_retrying_slot() {
         let mut pool = WorkerPool::from_fixed(config(10)).expect("fixed pool");
         let identity = ready(&mut pool);
         pool.worker_exited(identity, WorkerExit::Crash)
@@ -2254,7 +2254,7 @@ mod tests {
         .expect("shutdown");
 
         assert_eq!(state(&pool, 0), WorkerState::Dead);
-        assert_eq!(pool.start_waiting(0), Err(PoolError::InvalidState));
+        assert_eq!(pool.start_retry(0), Err(PoolError::InvalidState));
     }
 
     #[test]

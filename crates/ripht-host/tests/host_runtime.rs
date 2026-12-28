@@ -876,7 +876,7 @@ async fn the_status_shows_how_many_children_a_worker_prespawned() {
     )
     .await
     .expect("runtime");
-    let prespawned = |workers: &[WorkerStatus]| workers[0].prespawned == 3;
+    let prespawned = |workers: &[WorkerStatus]| workers[0].prespawned_children == 3;
     wait_for_workers(&runtime, "the report", prespawned).await;
 
     runtime
@@ -886,7 +886,7 @@ async fn the_status_shows_how_many_children_a_worker_prespawned() {
 
     assert!(prespawned(&workers(&runtime)));
     stop(&runtime).await;
-    assert_eq!(workers(&runtime)[0].prespawned, 0);
+    assert_eq!(workers(&runtime)[0].prespawned_children, 0);
     assert_all_reaped(&marker);
 }
 
@@ -1281,7 +1281,7 @@ async fn a_roll_whose_document_root_is_broken_stops_no_worker() {
     let rolled = runtime.control().roll_workers(RollRequest::default()).await;
 
     assert!(
-        matches!(rolled, Err(RollError::DocumentRoot(_))),
+        matches!(rolled, Err(RollError::PublicRoot(_))),
         "{rolled:?}"
     );
     assert_eq!(workers(&runtime), before);
