@@ -1,12 +1,16 @@
 <?php
 
-// Fills the tracer's node arena while an outer frame is still open.
-//
-// This is the corruption case the depth cap cannot reach. Once the arena is
-// full, `leaf()` begins are dropped but their ends still fire — and an end that
-// pops without checking identity closes the *outer* node while its children are
-// still running. The tree then contains a parent that finished before its own
-// child, which is precisely what the containment assertion is for.
+declare(strict_types=1);
+
+/**
+ * Fills the tracer's node arena while an outer frame is still open.
+ *
+ * This is the corruption case the depth cap cannot reach. Once the arena is
+ * full, `leaf()` begins are dropped but their ends still fire — and an end that
+ * pops without checking identity closes the *outer* node while its children are
+ * still running. The tree then contains a parent that finished before its own
+ * child, which is precisely what the containment assertion is for.
+ */
 
 namespace Flood;
 

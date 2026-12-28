@@ -1,5 +1,7 @@
 <?php
 
+declare(strict_types=1);
+
 $label = ripht_state_label();
 $unrelated = ripht_state_unrelated();
 $dropsDuring = ripht_state_drops();

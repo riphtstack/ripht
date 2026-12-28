@@ -1,7 +1,10 @@
 <?php
+
+declare(strict_types=1);
+
 /**
  * File upload test script.
- * 
+ *
  * Tests $_FILES superglobal population for multipart/form-data uploads.
  */
 
@@ -15,11 +18,11 @@ $response = [
     'file_count' => count($_FILES),
 ];
 
-if (!empty($_FILES)) {
+if ($_FILES !== []) {
     foreach ($_FILES as $key => $file) {
         $response['files'][$key]['uploaded'] = is_uploaded_file($file['tmp_name']);
-        
-        if (isset($file['tmp_name']) && !empty($file['tmp_name'])) {
+
+        if (isset($file['tmp_name']) && $file['tmp_name'] !== '') {
             $tmp_name = $file['tmp_name'];
             $response['files'][$key]['tmp_exists'] = file_exists($tmp_name);
             $response['files'][$key]['tmp_readable'] = is_readable($tmp_name);

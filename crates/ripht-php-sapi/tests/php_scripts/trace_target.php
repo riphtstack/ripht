@@ -1,11 +1,17 @@
 <?php
 
-// Fixture for the tracer. Shaped so the tree has properties worth asserting
-// rather than merely being non-empty.
+declare(strict_types=1);
 
-// A namespace the include pattern will NOT match, so "only selected functions
-// appear" is a real assertion. Declaring this inside `Traced` would make that
-// check vacuous: the function would match, appear in the tree, and pass.
+/**
+ * Fixture for the tracer. Shaped so the tree has properties worth asserting
+ * rather than merely being non-empty.
+ */
+
+/**
+ * A namespace the include pattern will NOT match, so "only selected functions
+ * appear" is a real assertion. Declaring this inside `Traced` would make that
+ * check vacuous: the function would match, appear in the tree, and pass.
+ */
 namespace Other;
 
 function untraced_helper(int $n): int
@@ -17,8 +23,6 @@ namespace Traced;
 
 class Inner
 {
-    // Called from two different parents, so a name-keyed tracer would collapse
-    // these into one node and the nesting assertions would not notice.
     public function leaf(int $n): int
     {
         $total = 0;
