@@ -1295,6 +1295,37 @@ async fn a_roll_serves_the_release_its_root_link_names() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn a_roll_serves_the_next_release_once_a_new_worker_is_ready() {
+    let temp = TempDir::new().expect("tempdir");
+    let marker = temp.path().join("pids");
+    let events = temp.path().join("pids.events");
+    let releases = Releases::create(&temp);
+    let runtime = HostRuntime::<TestInit, TestRequest>::start(
+        config(1, 1, 10, Duration::from_secs(10), Duration::from_secs(10)),
+        vec![command("blocked-replacement-ready", &marker)],
+        init("release once ready"),
+        releases.resolver(),
+    )
+    .await
+    .expect("runtime");
+
+    releases.link_second();
+    let rolled = request_roll(&runtime).await;
+    wait_for_workers(&runtime, "the new worker to start", |_| {
+        std::fs::read_to_string(&events).is_ok_and(|events| events.contains("replacement_waiting"))
+    })
+    .await;
+    assert_eq!(served_entry(&runtime), releases.entries[0]);
+
+    std::fs::write(temp.path().join("pids.ready"), "").expect("ready signal");
+    rolled.await.expect("roll");
+    assert_eq!(served_entry(&runtime), releases.entries[1]);
+    stop(&runtime).await;
+    assert_all_reaped(&marker);
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn a_failed_roll_leaves_the_release_until_the_next_one() {
     let temp = TempDir::new().expect("tempdir");
     let marker = temp.path().join("pids");

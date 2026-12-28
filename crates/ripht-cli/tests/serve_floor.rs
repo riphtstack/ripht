@@ -251,13 +251,17 @@ impl Server {
 
     /// Starts `ripht serve` with `flags` after the log and address flags.
     fn start_with(fixture: &Fixture, flags: &[&str]) -> Self {
-        let mut server = Self::spawn(fixture, flags);
+        Self::spawn(fixture, flags).ready()
+    }
+
+    /// Waits until the server reports its listener.
+    fn ready(mut self) -> Self {
         let deadline = Instant::now() + READY_BOUND;
         let mut seen = Vec::new();
 
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
-            let Ok(line) = server.stderr.recv_timeout(remaining) else {
+            let Ok(line) = self.stderr.recv_timeout(remaining) else {
                 panic!(
                     "ripht serve reported no listener; stderr:\n{}",
                     seen.join("\n")
@@ -269,16 +273,20 @@ impl Server {
             if event["event"] == "server.ready"
                 && let Some(address) = event["address"].as_str()
             {
-                server.address = address.to_owned();
-                return server;
+                self.address = address.to_owned();
+                return self;
             }
         }
     }
 
     fn spawn(fixture: &Fixture, flags: &[&str]) -> Self {
         let flags = [&["--log-format", "json", "--address", "127.0.0.1:0"], flags].concat();
-        let mut child = fixture
-            .ripht("serve", &flags)
+
+        Self::run(fixture.ripht("serve", &flags))
+    }
+
+    fn run(mut serve: Command) -> Self {
+        let mut child = serve
             .process_group(0)
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -789,6 +797,92 @@ fn serve_forces_on_a_second_group_signal_and_reports_abandoned_requests() {
         count.is_some_and(|count| (1..=64).contains(&count)),
         "{error}"
     );
+}
+
+/// The replacement worker never gets ready, and a queued request makes the
+/// drain wait for it.
+#[test]
+fn serve_ends_a_start_in_progress_on_a_second_signal() {
+    let scratch = tempdir().expect("worker fixture directory");
+    let worker = scratch.path().join("worker");
+    fs::write(
+        &worker,
+        format!(
+            r#"#!/bin/sh
+if [ "$1" = --version ]; then '{worker}' --version; exit 0; fi
+if [ ! -e first-worker ]; then
+    printf '%s\n' "$$" > first-worker
+    export RIPHT_SMOKE_RUNTIME_FINGERPRINT=sha256:runtime RIPHT_SMOKE_RUNTIME_PHP_VERSION={PHP_VERSION}
+    exec '{worker}' --worker
+fi
+printf '%s\n' "$$" > worker-pid
+/bin/mv worker-pid second-worker
+exec /bin/sleep 30
+"#,
+            worker = env!("CARGO_BIN_EXE_ripht-cli-test-worker")
+        ),
+    )
+    .expect("write worker");
+    let fixture = Fixture::with_worker(&worker, PHP_VERSION);
+    let worker_pid = |name: &str| {
+        fs::read_to_string(fixture.app.join(name))
+            .expect("worker pid")
+            .trim()
+            .parse::<libc::pid_t>()
+            .expect("valid worker pid")
+    };
+    let flags = [
+        "--log-format",
+        "json",
+        "--address",
+        "127.0.0.1:0",
+        "--workers",
+        "1",
+    ];
+    let mut serve = fixture.ripht("serve", &flags);
+    serve.env("RIPHT_TEST_EXEC_WORKERS", "1");
+    let mut server = Server::run(serve).ready();
+    // SAFETY: the server has not reaped this worker, which it started.
+    assert_eq!(
+        unsafe { libc::kill(worker_pid("first-worker"), libc::SIGKILL) },
+        0
+    );
+    wait_for_marker(&fixture.app.join("second-worker"));
+    let _queued = server.request("/");
+    thread::sleep(Duration::from_millis(300));
+
+    assert_eq!(server.signal(false, libc::SIGTERM), 0);
+    server.wait_for_listener_to_close(Instant::now() + Duration::from_secs(4));
+    assert!(
+        server.child.try_wait().expect("poll ripht serve").is_none(),
+        "the queued request keeps the drain waiting"
+    );
+    let forced = Instant::now();
+    assert_eq!(server.signal(false, libc::SIGTERM), 0);
+    wait_bounded(&mut server.child).expect("ripht serve exits");
+
+    assert!(
+        forced.elapsed() < WORKER_STARTUP_TIMEOUT / 3,
+        "ripht serve waited {:?} for the start",
+        forced.elapsed()
+    );
+    // SAFETY: signal zero only checks whether the fixture worker's PID exists.
+    assert_eq!(unsafe { libc::kill(worker_pid("second-worker"), 0) }, -1);
+}
+
+#[test]
+fn serve_replaces_a_worker_after_500_requests() {
+    let fixture = Fixture::new();
+    let server = Server::start_with(&fixture, &["--workers", "1"]);
+
+    let workers = (0..501)
+        .map(|_| server.get("/?case=pid"))
+        .collect::<Vec<_>>();
+
+    assert_eq!(workers[0].0, 200);
+    assert!(workers[..500].iter().all(|worker| *worker == workers[0]));
+    assert_ne!(workers[500], workers[0]);
+    server.stop();
 }
 
 /// Waits for `child` within [`EXIT_BOUND`], reading its piped stdout and stderr.

@@ -2236,6 +2236,33 @@ mod tests {
     }
 
     #[test]
+    fn a_drain_replaces_no_unused_worker_whose_replacement_needs_a_pause() {
+        let mut pool = WorkerPool::from_fixed(config(10)).expect("fixed pool");
+        let identity = ready(&mut pool);
+        assert_eq!(
+            pool.worker_exited(identity, WorkerExit::Crash),
+            Ok(restart(2))
+        );
+        let replacement = ready_replacement(&mut pool, 2);
+        pool.admit_reserved(Job {
+            request_id: 7,
+            payload: "queued",
+        })
+        .expect("queued job");
+        pool.request_shutdown_at(
+            ShutdownRequest::graceful().build().expect("shutdown"),
+            Instant::now(),
+        )
+        .expect("shutdown");
+
+        assert_eq!(
+            pool.worker_exited(replacement, WorkerExit::Crash),
+            Ok(ExitAction::Stop)
+        );
+        assert_eq!(state(&pool, 0), WorkerState::Dead);
+    }
+
+    #[test]
     fn a_failed_start_stays_dead_when_the_policy_never_restarts() {
         let config = config_builder(10)
             .restart(RestartPolicy::Never)

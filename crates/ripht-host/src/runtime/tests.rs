@@ -889,6 +889,30 @@ async fn a_response_frame_from_an_idle_worker_is_a_protocol_error() {
 }
 
 #[tokio::test]
+async fn a_children_report_that_names_another_worker_is_a_protocol_error() {
+    let (mut worker, mut output) = scripted_worker();
+    let identity = worker.identity();
+    let other = WorkerIdentity::new(
+        identity.slot_id() + 1,
+        identity.generation(),
+        identity.pid(),
+    );
+    let report = WorkerResponseFrame::ChildrenReady {
+        identity: other,
+        count: 3,
+    };
+    output
+        .write_all(&framed(&serde_json::to_vec(&report).expect("report JSON")))
+        .await
+        .expect("report");
+
+    assert!(matches!(
+        worker.next_event().await,
+        Err(RuntimeError::Protocol(_))
+    ));
+}
+
+#[tokio::test]
 async fn an_idle_worker_that_closed_its_output_is_waited_for() {
     let (mut worker, output) = scripted_worker();
     drop(output);
