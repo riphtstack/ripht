@@ -1,5 +1,58 @@
 # Changelog
 
+## [Unreleased]
+
+### Removed
+
+- Downloading static-php-cli: `acquire_reviewed_static_php_cli_provider`,
+  `bootstrap_reviewed_static_php_cli_provider`,
+  `reuse_reviewed_static_php_cli_provider`, `reviewed_static_php_cli_provider`,
+  `ReviewedStaticPhpCliProvider`, `ReviewedProviderAcquisitionTools`,
+  `ReviewedProviderCache`, `ReviewedProviderError`,
+  `ProviderExecutableDisposition`, `ProviderExecutablePublication`,
+  `StaticPhpCliBootstrapCancellation`, `StaticPhpCliBootstrapError`,
+  `StaticPhpCliBootstrapExecution`, `StaticPhpCliBootstrapInputs`,
+  `StaticPhpCliBootstrapOutput`, `StaticPhpCliBootstrapTools` and
+  `StaticPhpCliCommandFailure`. `StaticPhpCliSourceBuild`, with the
+  `custom-build` feature, builds PHP from a static-php-cli checkout.
+- Running a static-php-cli executable: `StaticPhpCliProvider`,
+  `StaticPhpCliBuildPlan`, `ProviderCommandPlan`, `ProviderCommandCancellation`,
+  `ProviderCommandExecution`, `ProviderCommandExecutionError`,
+  `ProviderCommandOutcome`, `ProviderCommandOutput`, `CapturedBuildTool` and
+  `resolve_macos_developer_tool`. Use `StaticPhpCliSourceBuild`.
+- Assembling a build from static-php-cli's output: `BuildAssembly`,
+  `BuildStore::build` and `RuntimeBuildError`. Use
+  `BuildTree::from_prefix_artifact`, then `BuildStore::install`.
+- Publishing into a store without `BuildStore`: `BuildPublicationStore`,
+  `BuildPublisher`, `BuildStage` and `RuntimePublicationError`. Use
+  `BuildStore::install`.
+- Activating a prefix: `activate_static_php_cli_prefix`,
+  `StaticPhpCliPrefixActivation`, `StaticPhpCliPrefixActivationError` and
+  `StaticPhpCliPrefixBackup`. `BuildStore::select` sets the default build.
+- Custom limits for running a prefix's PHP: `StaticPhpCliProbeExecution`,
+  `StaticPhpCliPrefix::open_with_execution` and
+  `materialize_static_php_cli_prefix_with_execution`. Use
+  `StaticPhpCliPrefix::open` and `materialize_static_php_cli_prefix`, which
+  allow 15 seconds and 1 MiB of output.
+- `ResolvedArtifact::representation`, `ResolvedArtifact::replay_sha256` and
+  `ResolvedArtifactRepresentation`. A build lock's JSON holds both fields.
+- Error variants:
+  - `BuildStoreError::Selector`. `BuildSelector::parse` returns
+    `BuildSelectorError`.
+  - `StaticPhpCliPrefixError::{InvalidActivationIdentity,
+    InvalidProbeExecution}`. A prefix tree that can't be verified is
+    `UnverifiedTree`.
+  - `RuntimeAssemblyError::{BuildLock, ProviderOutput, Recipe}`.
+  - `ProviderOutputError::{Plan, ReplayMismatch}`.
+  - Every `ProviderExecutableError` but `UnsupportedHost`.
+  - `ProviderPlanError::{BuildLockProviderMismatch, CraftManifestIo, Executable,
+    InvalidProviderName, MissingReplayArtifact, RecipeTargetMismatch,
+    ReplayArtifactDigestMismatch, ReplayArtifactRead,
+    ReplayDirectoryDigestMismatch, ReplayRecipe, SourceOverridesRequireStaging,
+    UnexpectedReplayArtifact, UnsupportedBuildTarget, WorkingDirectory}`.
+- Error codes: `provider_output_invalid` from `RuntimeAssemblyError`, and
+  `selector_invalid` from `BuildStoreError`.
+
 ## [0.4.0-beta.12] - 2026-12-27
 
 ### Changed

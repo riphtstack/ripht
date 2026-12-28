@@ -1,5 +1,57 @@
 # Changelog
 
+## [Unreleased]
+
+### Removed
+
+- Downloading static-php-cli. From `ripht::build`:
+  `acquire_reviewed_static_php_cli_provider`,
+  `reviewed_static_php_cli_provider`, `ReviewedStaticPhpCliProvider`,
+  `ReviewedProviderAcquisitionTools`, `ReviewedProviderCache`,
+  `ReviewedProviderError`, `StaticPhpCliBootstrapError`,
+  `StaticPhpCliBootstrapExecution` and `StaticPhpCliBootstrapOutput`. From
+  `ripht::advanced::build`: `bootstrap_reviewed_static_php_cli_provider`,
+  `reuse_reviewed_static_php_cli_provider`, `ProviderExecutableDisposition`,
+  `ProviderExecutablePublication`, `StaticPhpCliBootstrapCancellation`,
+  `StaticPhpCliBootstrapInputs`, `StaticPhpCliBootstrapTools` and
+  `StaticPhpCliCommandFailure`. `ripht build craft.yml --spc <checkout>` builds
+  PHP from a static-php-cli checkout.
+- Running a static-php-cli executable, from `ripht::advanced::build`:
+  `StaticPhpCliProvider`, `StaticPhpCliBuildPlan`, `ProviderCommandPlan`,
+  `ProviderCommandCancellation`, `ProviderCommandExecution`,
+  `ProviderCommandExecutionError`, `ProviderCommandOutcome`,
+  `ProviderCommandOutput`, `CapturedBuildTool` and
+  `resolve_macos_developer_tool`. Use `ripht build`.
+- Assembling a build from static-php-cli's output, from
+  `ripht::advanced::build`: `BuildAssembly`, `BuildStore::build` and
+  `RuntimeBuildError`. Use `ripht::build::BuildTree::from_prefix_artifact`, then
+  `BuildStore::install`.
+- Publishing into a store without `BuildStore`, from `ripht::advanced::build`:
+  `BuildPublicationStore`, `BuildPublisher`, `BuildStage` and
+  `RuntimePublicationError`. Use `BuildStore::install`.
+- Activating a prefix, from `ripht::advanced::build`:
+  `activate_static_php_cli_prefix`, `StaticPhpCliPrefixActivation`,
+  `StaticPhpCliPrefixActivationError` and `StaticPhpCliPrefixBackup`.
+  `BuildStore::select` sets the default build.
+- Custom limits for running a prefix's PHP, from `ripht::advanced::build`:
+  `StaticPhpCliProbeExecution`, `StaticPhpCliPrefix::open_with_execution` and
+  `materialize_static_php_cli_prefix_with_execution`. Use
+  `StaticPhpCliPrefix::open` and `materialize_static_php_cli_prefix`.
+- Extension presets, from `ripht::runtime`: `ExtensionPreset` and
+  `ExtensionInputs::from_preset`. List the extensions in
+  `ExtensionInputs::baseline`.
+- `ripht::build::ResolvedArtifactRepresentation`,
+  `ResolvedArtifact::representation`, `ResolvedArtifact::replay_sha256` and
+  `ripht::runtime::ProviderPin::execution_target`. A build lock's JSON holds all
+  three fields.
+- `ripht::advanced::build::propagating_directive`. Use
+  `ripht_runtime_manifest::propagating_directive_for_target`.
+- `BuildStoreError::Selector`, and variants of `ProviderExecutableError`,
+  `ProviderOutputError`, `ProviderPlanError`, `RuntimeAssemblyError` and
+  `StaticPhpCliPrefixError` that `ripht-build`'s changelog lists.
+- Error codes: `provider_output_invalid` from `RuntimeAssemblyError`, and
+  `selector_invalid` from `BuildStoreError`.
+
 ## [0.4.0-beta.12] - 2026-12-27
 
 ### Removed
