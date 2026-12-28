@@ -266,47 +266,6 @@ where
     })
 }
 
-/// Shows the generation `selector` names without changing the store.
-pub(super) fn show<V, E>(
-    root: &Path,
-    validator: &V,
-    selector: &BuildSelector,
-    verification: BuildVerificationMode,
-) -> Result<BuildEntry, BuildStoreError<E>>
-where
-    V: Fn(&Path) -> Result<(), E>,
-    E: fmt::Display,
-{
-    let not_found = || BuildStoreError::NotFound {
-        selector: selector.to_string(),
-    };
-    let Some(root_dir) = open_root(root)? else {
-        return Err(not_found());
-    };
-    let id = resolve(&generation_ids(&root_dir, root)?, selector)?;
-    let generations_path = root.join(GENERATIONS_DIRECTORY);
-    let path = generations_path.join(id.as_str());
-    let generations =
-        open_child_directory(&root_dir, GENERATIONS_DIRECTORY.as_ref(), &generations_path)?;
-    let Some(state) = classify_generation(&generations, id.as_str().as_ref(), &path)? else {
-        return Err(not_found());
-    };
-    let verification = match (&state, verification) {
-        (BuildState::Ready, BuildVerificationMode::Full) => {
-            Some(verify(&generations, &id, &path, validator)?)
-        }
-        _ => None,
-    };
-
-    Ok(BuildEntry {
-        selected: read_current_pointer(&root_dir, root)?.names(&id),
-        id,
-        path,
-        state,
-        verification,
-    })
-}
-
 /// Runs the validator and re-hashes one ready generation under a shared lock.
 ///
 /// The lock keeps a collection from deleting the tree while it is read.

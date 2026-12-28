@@ -119,7 +119,7 @@ pub(crate) fn validate_probe_output(
     build_lock: &RuntimeBuildLock,
     output: &[u8],
     kind: ProbeKind,
-) -> Result<BTreeSet<String>, RuntimeProbeError> {
+) -> Result<(), RuntimeProbeError> {
     let probe: RuntimeProbe =
         serde_json::from_slice(output).map_err(|source| RuntimeProbeError::Invalid {
             detail: source.to_string(),
@@ -178,7 +178,7 @@ pub(crate) fn validate_probe_output(
             extension: unexpected.clone(),
         });
     }
-    Ok(loaded)
+    Ok(())
 }
 
 /// How long the Windows worker probe may run, and the grace before it is ended.
@@ -239,7 +239,7 @@ pub(crate) fn probe_ripht_worker(
         });
     }
 
-    validate_probe_output(recipe, build_lock, result.stdout(), kind).map(|_| ())
+    validate_probe_output(recipe, build_lock, result.stdout(), kind)
 }
 
 /// Extensions the staged `bin/php` reports beyond the static closure, for every

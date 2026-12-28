@@ -64,11 +64,6 @@ impl ApplicationManifest {
         &self.entrypoint
     }
 
-    /// PHP extensions the application requires, sorted by name.
-    pub fn php_extensions(&self) -> &BTreeSet<PhpExtensionName> {
-        &self.php_extensions
-    }
-
     #[cfg(unix)]
     pub(super) fn new(
         tree_sha256: String,

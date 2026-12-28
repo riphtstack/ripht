@@ -127,21 +127,6 @@ impl StaticPhpCliPlatformExecution {
             output_limit_bytes,
         })
     }
-
-    /// Returns the maximum wall-clock duration allowed per tool command.
-    pub fn timeout(&self) -> Duration {
-        self.timeout
-    }
-
-    /// Returns how long to wait after `SIGTERM` before sending `SIGKILL`.
-    pub fn shutdown_grace(&self) -> Duration {
-        self.shutdown_grace
-    }
-
-    /// Returns the maximum stdout and stderr bytes retained per tool command.
-    pub fn output_limit_bytes(&self) -> usize {
-        self.output_limit_bytes
-    }
 }
 
 /// How a host build-tool command (`clang` or `xcrun`) failed.

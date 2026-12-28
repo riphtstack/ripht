@@ -6,6 +6,10 @@ use ripht_build::{BuildSapi, RuntimeRecipe};
 use ripht_runtime_manifest::{ExtensionInputs, RuntimeTargetTriple};
 use tempfile::tempdir;
 
+mod support;
+
+use support::with_source;
+
 fn recipe(version: &str) -> String {
     RuntimeRecipe::builder(
         version,
@@ -69,20 +73,20 @@ fn craft_stages_a_source_given_as_name_and_path() {
     let root = tempdir().unwrap();
     let archive = root.path().join("igbinary.tar.gz");
     std::fs::write(&archive, b"igbinary").unwrap();
-    let json = RuntimeRecipe::builder(
+    let recipe = RuntimeRecipe::builder(
         "8.5.14",
         RuntimeTargetTriple::new("aarch64-apple-darwin").unwrap(),
         ExtensionInputs::new().resolve().unwrap(),
     )
     .sapi(BuildSapi::Embed)
-    .source_override(
+    .build()
+    .unwrap();
+    let json = with_source(
+        &recipe,
         "ext-igbinary",
         "https://example.com/igbinary.tar.gz",
-        format!("{:x}", Sha256::digest(b"igbinary")),
+        &format!("{:x}", Sha256::digest(b"igbinary")),
     )
-    .unwrap()
-    .build()
-    .unwrap()
     .to_json()
     .unwrap();
     let recipe = root.path().join("recipe.json");

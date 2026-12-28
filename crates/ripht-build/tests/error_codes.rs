@@ -174,9 +174,6 @@ fn generation_states_have_stable_codes() {
     assert_eq!(BuildState::Ready.code(), "ready");
     assert_eq!(BuildState::Publishing.code(), "publishing");
     assert_eq!(damaged.code(), "damaged");
-    assert!(BuildState::Ready.is_ready());
-    assert!(!BuildState::Publishing.is_ready());
-    assert!(!damaged.is_ready());
     assert_eq!(BuildState::Ready.reason(), None);
     assert_eq!(BuildState::Publishing.reason(), None);
     assert_eq!(damaged.reason(), Some("symlink"));

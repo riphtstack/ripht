@@ -85,7 +85,7 @@ struct ProbeLimits {
 }
 
 /// A verified static PHP prefix directory (`bin/`, `include/`, `lib/`) along
-/// with its content digests and probed extension list.
+/// with its content digests.
 #[derive(Debug, Eq, PartialEq)]
 pub struct StaticPhpCliPrefix {
     path: PathBuf,
@@ -96,7 +96,6 @@ pub struct StaticPhpCliPrefix {
     link_plan_sha256: String,
     directives_sha256: String,
     patched_files_sha256: String,
-    loaded_extensions: BTreeSet<String>,
 }
 
 /// Serializable digest snapshot used to reopen and verify a
@@ -149,33 +148,14 @@ impl StaticPhpCliPrefix {
         &self.path
     }
 
-    /// Returns the installed PHP executable digest.
-    pub fn php_sha256(&self) -> &str {
-        &self.php_sha256
-    }
-
     /// Returns the complete link-plan digest.
     pub fn link_plan_sha256(&self) -> &str {
         &self.link_plan_sha256
     }
 
-    /// Returns the digest of the ordered linker directives.
-    pub fn directives_sha256(&self) -> &str {
-        &self.directives_sha256
-    }
-
     /// Returns the digest of the PHP files targeted by provider patches.
     pub fn patched_files_sha256(&self) -> &str {
         &self.patched_files_sha256
-    }
-
-    /// Returns the extension names the staged `bin/php` reported when probed.
-    ///
-    /// Names are lowercase with any `Zend ` prefix removed. The probe requires
-    /// this set to equal the build lock's static closure plus the core
-    /// extensions PHP itself registers.
-    pub fn loaded_extensions(&self) -> &BTreeSet<String> {
-        &self.loaded_extensions
     }
 
     /// Returns the portable identity needed to reopen this exact prefix.
@@ -190,48 +170,6 @@ impl StaticPhpCliPrefix {
             directives_sha256: self.directives_sha256.clone(),
             patched_files_sha256: self.patched_files_sha256.clone(),
         }
-    }
-}
-
-impl StaticPhpCliPrefixIdentity {
-    /// Returns the portable identity schema version.
-    pub fn schema_version(&self) -> u32 {
-        self.schema_version
-    }
-
-    /// Returns the canonical runtime recipe digest.
-    pub fn recipe_sha256(&self) -> &str {
-        &self.recipe_sha256
-    }
-
-    /// Returns the canonical resolved build-lock digest.
-    pub fn build_lock_sha256(&self) -> &str {
-        &self.build_lock_sha256
-    }
-
-    /// Returns the complete prefix-tree digest.
-    pub fn tree_sha256(&self) -> &str {
-        &self.tree_sha256
-    }
-
-    /// Returns the installed PHP executable digest.
-    pub fn php_sha256(&self) -> &str {
-        &self.php_sha256
-    }
-
-    /// Returns the complete link-plan digest.
-    pub fn link_plan_sha256(&self) -> &str {
-        &self.link_plan_sha256
-    }
-
-    /// Returns the digest of the ordered linker directives.
-    pub fn directives_sha256(&self) -> &str {
-        &self.directives_sha256
-    }
-
-    /// Returns the digest of the PHP files targeted by provider patches.
-    pub fn patched_files_sha256(&self) -> &str {
-        &self.patched_files_sha256
     }
 }
 
@@ -309,8 +247,7 @@ fn open_static_php_cli_prefix(
             found: php_version,
         });
     }
-    let loaded_extensions =
-        validate_runtime_executable(recipe, build_lock, path, Some(&php_sha256))?;
+    validate_runtime_executable(recipe, build_lock, path, Some(&php_sha256))?;
     validate_configuration_layout(recipe, path)?;
 
     let (final_identity, final_tree_sha256) = capture_prefix_tree(path)
@@ -330,7 +267,6 @@ fn open_static_php_cli_prefix(
         link_plan_sha256,
         directives_sha256,
         patched_files_sha256,
-        loaded_extensions,
     })
 }
 
@@ -431,7 +367,7 @@ pub fn materialize_static_php_cli_prefix(
             found: php_version,
         });
     }
-    let loaded_extensions = validate_runtime_executable(recipe, build_lock, prefix, None)?;
+    validate_runtime_executable(recipe, build_lock, prefix, None)?;
     validate_configuration_layout(recipe, prefix)?;
 
     let php_source = build_lock
@@ -519,7 +455,6 @@ pub fn materialize_static_php_cli_prefix(
         link_plan_sha256,
         directives_sha256,
         patched_files_sha256,
-        loaded_extensions,
     })
 }
 
@@ -2024,7 +1959,7 @@ fn validate_runtime_executable(
     build_lock: &RuntimeBuildLock,
     prefix: &Path,
     expected_sha256: Option<&str>,
-) -> Result<BTreeSet<String>, StaticPhpCliPrefixError> {
+) -> Result<(), StaticPhpCliPrefixError> {
     let php = PrivateExecutable::capture(&prefix.join("bin/php"), expected_sha256)?;
 
     validate_runtime_probe(recipe, build_lock, &php, ProbeKind::StockPhp)
@@ -2038,9 +1973,7 @@ pub(crate) fn validate_ripht_worker(
     // Ripht selects php-cli argument parsing when its executable name is php.
     let worker = PrivateExecutable::capture_as(worker, None, "ripht")?;
 
-    validate_runtime_probe(recipe, build_lock, &worker, ProbeKind::RiphtWorker)?;
-
-    Ok(())
+    validate_runtime_probe(recipe, build_lock, &worker, ProbeKind::RiphtWorker)
 }
 
 fn validate_runtime_probe(
@@ -2048,7 +1981,7 @@ fn validate_runtime_probe(
     build_lock: &RuntimeBuildLock,
     executable: &PrivateExecutable,
     kind: ProbeKind,
-) -> Result<BTreeSet<String>, StaticPhpCliPrefixError> {
+) -> Result<(), StaticPhpCliPrefixError> {
     let output = run_private_executable(
         executable,
         kind.arguments(),

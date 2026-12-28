@@ -90,6 +90,17 @@ fn id(text: &str) -> BuildId {
     BuildId::parse(text.to_owned()).unwrap()
 }
 
+/// What the listing says about build `id`.
+fn entry(store: &Store, id: &BuildId, verification: BuildVerificationMode) -> BuildEntry {
+    store
+        .list(verification)
+        .unwrap()
+        .builds
+        .into_iter()
+        .find(|entry| &entry.id == id)
+        .unwrap()
+}
+
 fn install_current(store: &Store, source: &Path) -> BuildId {
     store
         .install_and_activate(source, BuildActivationMode::ReplaceCurrent)
@@ -662,7 +673,7 @@ fn install_without_activation_leaves_current_alone_until_select() {
 }
 
 #[test]
-fn list_show_and_lease_work_while_a_publisher_holds_the_lock() {
+fn listing_and_leasing_work_while_a_publisher_holds_the_lock() {
     let scratch = TestDirectory::new("read-while-locked");
     let root = scratch.path().join("store");
     let store = store(&root);
@@ -681,12 +692,6 @@ fn list_show_and_lease_work_while_a_publisher_holds_the_lock() {
     );
     assert_eq!(listing.current, CurrentBuild::Selected(current.clone()));
 
-    let shown = store
-        .show(&selector(&other), BuildVerificationMode::Structural)
-        .unwrap();
-
-    assert_eq!(shown.id, other);
-    assert!(!shown.selected);
     assert_eq!(store.lease_current().unwrap().build_id(), &current);
 
     let dry_run = store.clean(BuildCleanMode::DryRun).unwrap();
@@ -704,15 +709,6 @@ fn reading_never_creates_recovers_or_deletes_anything() {
     assert!(listing.builds.is_empty());
     assert_eq!(listing.current, CurrentBuild::Absent);
     assert!(!root.exists());
-    assert!(matches!(
-        store
-            .show(
-                &BuildSelector::parse("a".repeat(12)).unwrap(),
-                BuildVerificationMode::Structural,
-            )
-            .unwrap_err(),
-        BuildStoreError::NotFound { .. }
-    ));
     assert!(matches!(
         store.select(&BuildSelector::parse("a".repeat(12)).unwrap()),
         Err(BuildStoreError::NotFound { .. })
@@ -766,14 +762,14 @@ fn prefixes_resolve_uniquely_and_report_ambiguity() {
         fabricate(&root, name, label);
     }
 
-    let show = |text: &str| {
-        store.show(
-            &BuildSelector::parse(text).unwrap(),
-            BuildVerificationMode::Structural,
-        )
+    // The fabricated names are not digests, so the refusal names the build that was found.
+    let find = |text: &str| match store.select(&BuildSelector::parse(text).unwrap()) {
+        Err(BuildStoreError::IdentityMismatch { build_id, .. }) => Ok(build_id),
+        Err(error) => Err(error),
+        Ok(outcome) => panic!("{outcome:?}"),
     };
 
-    let ambiguous = show("aaaaaaaaaaaa").unwrap_err();
+    let ambiguous = find("aaaaaaaaaaaa").unwrap_err();
 
     assert_eq!(
         ambiguous.to_string(),
@@ -791,11 +787,11 @@ fn prefixes_resolve_uniquely_and_report_ambiguity() {
         other => panic!("{other:?}"),
     }
 
-    assert_eq!(show("aaaaaaaaaaaa0").unwrap().id.as_str(), first);
-    assert_eq!(show("bbbbbbbbbbbb").unwrap().id.as_str(), third);
-    assert_eq!(show(&second).unwrap().id.as_str(), second);
+    assert_eq!(find("aaaaaaaaaaaa0").unwrap().as_str(), first);
+    assert_eq!(find("bbbbbbbbbbbb").unwrap().as_str(), third);
+    assert_eq!(find(&second).unwrap().as_str(), second);
     assert!(matches!(
-        show("cccccccccccc").unwrap_err(),
+        find("cccccccccccc").unwrap_err(),
         BuildStoreError::NotFound { .. }
     ));
 }
@@ -818,7 +814,6 @@ fn malformed_selectors_are_typed_errors() {
         BuildSelector::parse("ghijklmnopqr").unwrap_err(),
         BuildSelectorError::NotLowercaseHex { .. }
     ));
-    assert_eq!(BuildSelector::MINIMUM_LENGTH, 12);
     assert!(BuildSelector::parse("a".repeat(12)).is_ok());
     assert!(BuildSelector::parse("a".repeat(64)).is_ok());
 }
@@ -891,10 +886,7 @@ fn a_non_activating_transaction_publishes_without_touching_current() {
     );
     assert!(listing_ids(&store).contains(&interrupted.as_str().to_owned()));
     assert_eq!(
-        store
-            .show(&selector(&interrupted), BuildVerificationMode::Full)
-            .unwrap()
-            .verification,
+        entry(&store, &interrupted, BuildVerificationMode::Full).verification,
         Some(BuildVerification::Verified)
     );
 }
@@ -1174,18 +1166,12 @@ fn a_tampered_generation_is_reported_and_refused() {
         "swapped bytes",
     );
 
-    let cheap = store
-        .show(&selector(&bad), BuildVerificationMode::Structural)
-        .unwrap();
+    let cheap = entry(&store, &bad, BuildVerificationMode::Structural);
 
     assert_eq!(cheap.state, BuildState::Ready);
     assert_eq!(cheap.verification, None);
 
-    match store
-        .show(&selector(&bad), BuildVerificationMode::Full)
-        .unwrap()
-        .verification
-    {
+    match entry(&store, &bad, BuildVerificationMode::Full).verification {
         Some(BuildVerification::IdentityMismatch { actual }) => {
             assert_eq!(
                 actual.as_str(),
@@ -1216,12 +1202,8 @@ fn a_generation_whose_name_is_not_its_digest_is_never_selectable() {
 
     fabricate(&root, &foreign, "foreign");
 
-    let shown = store
-        .show(&selector(&id(&foreign)), BuildVerificationMode::Full)
-        .unwrap();
-
     assert!(matches!(
-        shown.verification,
+        entry(&store, &id(&foreign), BuildVerificationMode::Full).verification,
         Some(BuildVerification::IdentityMismatch { .. })
     ));
     assert!(matches!(
@@ -1243,11 +1225,7 @@ fn the_validator_rejects_structure_and_the_listing_reports_it() {
     fs::write(path.join("prefix/other"), b"no archive").unwrap();
     make_tree_read_only(&path).unwrap();
 
-    match store
-        .show(&selector(&id(&name)), BuildVerificationMode::Full)
-        .unwrap()
-        .verification
-    {
+    match entry(&store, &id(&name), BuildVerificationMode::Full).verification {
         Some(BuildVerification::Invalid { reason }) => {
             assert!(reason.contains("libphp.a"), "{reason}");
         }
@@ -1359,16 +1337,6 @@ fn unfrozen_and_damaged_entries_are_classified_and_never_selectable() {
             "{error:?}"
         );
     }
-
-    assert!(matches!(
-        store
-            .show(
-                &BuildSelector::parse("ffff".repeat(3)).unwrap(),
-                BuildVerificationMode::Structural
-            )
-            .unwrap_err(),
-        BuildStoreError::NotFound { .. }
-    ));
 }
 
 #[test]
@@ -1744,7 +1712,7 @@ fn an_interrupted_retirement_is_finished_by_the_next_collection() {
                 .is_empty()
         );
         assert!(matches!(
-            store.show(&selector(&stale), BuildVerificationMode::Structural),
+            store.select(&selector(&stale)),
             Err(BuildStoreError::NotFound { .. })
         ));
 
@@ -1821,10 +1789,7 @@ fn reinstalling_a_collected_generation_publishes_it_again() {
     assert_eq!(outcome.build_id, stale);
     assert_eq!(outcome.disposition, BuildPublicationDisposition::Published);
     assert_eq!(
-        store
-            .show(&selector(&stale), BuildVerificationMode::Full)
-            .unwrap()
-            .verification,
+        entry(&store, &stale, BuildVerificationMode::Full).verification,
         Some(BuildVerification::Verified)
     );
 }

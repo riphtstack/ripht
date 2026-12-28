@@ -66,8 +66,7 @@ pub(crate) const IDENTITY_LIMITS: TreeLimits = TreeLimits {
 const SELECTOR_MINIMUM_LENGTH: usize = 12;
 
 /// A full 64-character [`BuildId`] or a unique prefix (at least 12 lowercase
-/// hex characters) used to pick a generation in [`BuildStore::show`] or
-/// [`BuildStore::select`].
+/// hex characters) used to pick a generation in [`BuildStore::select`].
 ///
 /// # Example
 ///
@@ -88,9 +87,6 @@ const SELECTOR_MINIMUM_LENGTH: usize = 12;
 pub struct BuildSelector(String);
 
 impl BuildSelector {
-    /// The fewest hex characters a selector may have.
-    pub const MINIMUM_LENGTH: usize = SELECTOR_MINIMUM_LENGTH;
-
     /// Parses 12 to 64 lowercase hex characters.
     pub fn parse(value: impl AsRef<str>) -> Result<Self, BuildSelectorError> {
         let value = value.as_ref();
@@ -111,11 +107,6 @@ impl BuildSelector {
         }
 
         Ok(Self(value.to_owned()))
-    }
-
-    /// Returns the selector text.
-    pub fn as_str(&self) -> &str {
-        &self.0
     }
 
     /// Whether `generation` starts with this selector.
@@ -195,11 +186,6 @@ impl BuildState {
             Self::Publishing => "publishing",
             Self::Damaged { .. } => "damaged",
         }
-    }
-
-    /// Whether the tree is well-formed and frozen.
-    pub fn is_ready(&self) -> bool {
-        matches!(self, Self::Ready)
     }
 
     /// What violates the tree contract, when the tree is damaged.
@@ -922,25 +908,6 @@ where
         #[cfg(not(any(unix, windows)))]
         {
             let _ = verification;
-
-            Err(unsupported())
-        }
-    }
-
-    /// Shows the one generation `selector` names, without changing the store.
-    pub fn show(
-        &self,
-        selector: &BuildSelector,
-        verification: BuildVerificationMode,
-    ) -> Result<BuildEntry, BuildStoreError<E>> {
-        #[cfg(any(unix, windows))]
-        {
-            reader::show(&self.root, &self.validator, selector, verification)
-        }
-
-        #[cfg(not(any(unix, windows)))]
-        {
-            let _ = (selector, verification);
 
             Err(unsupported())
         }

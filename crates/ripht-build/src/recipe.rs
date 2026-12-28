@@ -312,7 +312,6 @@ impl RuntimeRecipe {
             packages: BTreeSet::new(),
             package_source_policy: PackageSourcePolicy::SourceOnly,
             php_configuration: PhpConfigurationLayout::default(),
-            source_overrides: BTreeMap::new(),
         }
     }
 
@@ -580,7 +579,6 @@ pub struct RuntimeRecipeBuilder {
     packages: BTreeSet<String>,
     package_source_policy: PackageSourcePolicy,
     php_configuration: PhpConfigurationLayout,
-    source_overrides: BTreeMap<String, SourceOverride>,
 }
 
 impl RuntimeRecipeBuilder {
@@ -636,25 +634,6 @@ impl RuntimeRecipeBuilder {
         Ok(self)
     }
 
-    /// Pins a custom source archive URL or path and SHA-256 digest for one
-    /// artifact in the build.
-    pub fn source_override(
-        mut self,
-        artifact: impl Into<String>,
-        location: impl Into<String>,
-        sha256: impl Into<String>,
-    ) -> Result<Self, RuntimeRecipeError> {
-        let artifact = artifact.into();
-        validate_name("source_overrides", &artifact)?;
-        let source = SourceOverride::new(location, sha256)?;
-        if self.source_overrides.insert(artifact, source).is_some() {
-            return Err(RuntimeRecipeError::DuplicateSetting {
-                field: "source_overrides",
-            });
-        }
-        Ok(self)
-    }
-
     /// Validates all fields and returns the finished [`RuntimeRecipe`].
     pub fn build(self) -> Result<RuntimeRecipe, RuntimeRecipeError> {
         let recipe = RuntimeRecipe {
@@ -667,7 +646,7 @@ impl RuntimeRecipeBuilder {
             packages: self.packages.into_iter().collect(),
             package_source_policy: self.package_source_policy,
             php_configuration: self.php_configuration,
-            source_overrides: self.source_overrides,
+            source_overrides: BTreeMap::new(),
         };
         recipe.ensure_valid()?;
         Ok(recipe)

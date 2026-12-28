@@ -1,5 +1,5 @@
-//! The temporary directory and the child process shared by the `ripht-build`
-//! integration tests.
+//! The temporary directory, the recipe source and the child process shared by
+//! the `ripht-build` integration tests.
 
 #![allow(
     dead_code,
@@ -15,6 +15,8 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
+
+use ripht_build::RuntimeRecipe;
 
 /// A temporary directory removed on drop, even after it held read-only content.
 ///
@@ -91,6 +93,20 @@ pub fn make_tree_writable(path: &Path) -> io::Result<()> {
     }
 
     Ok(())
+}
+
+/// `recipe` with the source archive of `artifact` pinned, as a recipe file pins it.
+pub fn with_source(
+    recipe: &RuntimeRecipe,
+    artifact: &str,
+    location: &str,
+    sha256: &str,
+) -> RuntimeRecipe {
+    let mut json = serde_json::to_value(recipe).unwrap();
+    json["source_overrides"][artifact] =
+        serde_json::json!({ "location": location, "sha256": sha256 });
+
+    RuntimeRecipe::from_json(&json.to_string()).unwrap()
 }
 
 /// How long a child process may take to answer before its test fails.

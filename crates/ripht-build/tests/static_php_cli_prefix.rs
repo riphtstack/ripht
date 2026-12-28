@@ -300,7 +300,6 @@ fn materializes_macos_prefix_with_relocatable_config_and_source_identity() {
     .unwrap();
 
     assert_eq!(result.path(), destination);
-    assert_eq!(result.php_sha256().len(), 64);
     assert_eq!(result.link_plan_sha256().len(), 64);
     let generated = plan(&destination, "aarch64-apple-darwin");
     let directives = generated["directives"].as_array().unwrap();

@@ -142,6 +142,7 @@ fn install_publishes_a_frozen_read_only_generation_named_by_its_windows_digest()
     assert_eq!(listing.builds.len(), 1);
     assert_eq!(listing.builds[0].id, outcome.build_id);
     assert_eq!(listing.builds[0].state, BuildState::Ready);
+    assert!(!listing.builds[0].selected);
     assert_eq!(
         listing.builds[0].verification,
         Some(BuildVerification::Verified)
@@ -155,16 +156,6 @@ fn install_publishes_a_frozen_read_only_generation_named_by_its_windows_digest()
             "{managed}"
         );
     }
-
-    let shown = store
-        .show(
-            &BuildSelector::parse(&outcome.build_id.as_str()[..12]).unwrap(),
-            BuildVerificationMode::Structural,
-        )
-        .unwrap();
-    assert_eq!(shown.id, outcome.build_id);
-    assert_eq!(shown.state, BuildState::Ready);
-    assert!(!shown.selected);
 }
 
 #[test]

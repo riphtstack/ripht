@@ -1,10 +1,15 @@
 use ripht_build::{
     BuildSapi, PackageSourcePolicy, RuntimeRecipe, RuntimeRecipeError, RuntimeRecipeJsonError,
+    SourceOverride,
 };
 use ripht_runtime_manifest::{ExtensionInputs, RuntimeTargetTriple};
 
+mod support;
+
+use support::with_source;
+
 fn recipe() -> RuntimeRecipe {
-    RuntimeRecipe::builder(
+    let recipe = RuntimeRecipe::builder(
         "8.5.14",
         RuntimeTargetTriple::new("aarch64-apple-darwin").unwrap(),
         ExtensionInputs {
@@ -22,14 +27,19 @@ fn recipe() -> RuntimeRecipe {
     .package_source_policy(PackageSourcePolicy::PreferBinary)
     .configuration_file_path("/etc/example/php")
     .unwrap()
-    .source_override(
+    .build()
+    .unwrap();
+
+    with_openssl_source(&recipe)
+}
+
+fn with_openssl_source(recipe: &RuntimeRecipe) -> RuntimeRecipe {
+    with_source(
+        recipe,
         "openssl",
         "https://example.com/openssl.tar.gz",
-        "a".repeat(64),
+        &"a".repeat(64),
     )
-    .unwrap()
-    .build()
-    .unwrap()
 }
 
 #[test]
@@ -45,16 +55,11 @@ fn recipe_is_canonical_and_has_a_stable_identity() {
     .package_source_policy(PackageSourcePolicy::PreferBinary)
     .sapi(BuildSapi::Embed)
     .sapi(BuildSapi::Cli)
-    .source_override(
-        "openssl",
-        "https://example.com/openssl.tar.gz",
-        "a".repeat(64),
-    )
-    .unwrap()
     .configuration_file_path("/etc/example/php")
     .unwrap()
     .build()
     .unwrap();
+    let second = with_openssl_source(&second);
 
     assert_eq!(first, second);
     assert_eq!(first.sha256().unwrap(), second.sha256().unwrap());
@@ -176,15 +181,10 @@ fn malformed_or_noncanonical_recipe_is_refused() {
         "https://example.com/source ",
         "https://example.com/source\nheader",
     ] {
-        let error = RuntimeRecipe::builder(
-            "8.5.14",
-            RuntimeTargetTriple::new("x86_64-unknown-linux-musl").unwrap(),
-            ExtensionInputs::new().resolve().unwrap(),
-        )
-        .sapi(BuildSapi::Embed)
-        .source_override("openssl", value, "a".repeat(64))
-        .unwrap_err();
-        assert!(matches!(error, RuntimeRecipeError::InvalidValue { .. }));
+        assert!(matches!(
+            SourceOverride::new(value, "a".repeat(64)),
+            Err(RuntimeRecipeError::InvalidValue { .. })
+        ));
     }
 
     for version in ["8.6.1", "8.6.2", "8.5.14"] {
@@ -229,15 +229,10 @@ fn malformed_or_noncanonical_recipe_is_refused() {
         ));
     }
 
-    let error = RuntimeRecipe::builder(
-        "8.5.14",
-        RuntimeTargetTriple::new("x86_64-unknown-linux-musl").unwrap(),
-        ExtensionInputs::new().resolve().unwrap(),
-    )
-    .sapi(BuildSapi::Embed)
-    .source_override("openssl", "https://example.com/source", "A".repeat(64))
-    .unwrap_err();
-    assert!(matches!(error, RuntimeRecipeError::InvalidSha256 { .. }));
+    assert!(matches!(
+        SourceOverride::new("https://example.com/source", "A".repeat(64)),
+        Err(RuntimeRecipeError::InvalidSha256 { .. })
+    ));
 }
 
 #[test]
@@ -339,23 +334,6 @@ fn builder_rejects_duplicate_single_value_settings() {
         builder.configuration_file_path("/opt/php").unwrap_err(),
         RuntimeRecipeError::DuplicateSetting {
             field: "php_configuration.file_path"
-        }
-    ));
-
-    let builder = RuntimeRecipe::builder(
-        "8.5.14",
-        RuntimeTargetTriple::new("aarch64-apple-darwin").unwrap(),
-        ExtensionInputs::new().resolve().unwrap(),
-    )
-    .sapi(BuildSapi::Embed)
-    .source_override("php", "https://example.com/php.tar.gz", "a".repeat(64))
-    .unwrap();
-    assert!(matches!(
-        builder
-            .source_override("php", "https://example.com/php-2.tar.gz", "b".repeat(64))
-            .unwrap_err(),
-        RuntimeRecipeError::DuplicateSetting {
-            field: "source_overrides"
         }
     ));
 }

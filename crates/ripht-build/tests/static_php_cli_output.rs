@@ -11,6 +11,10 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use tempfile::tempdir;
 
+mod support;
+
+use support::with_source;
+
 const WINDOWS_TARGET: &str = "x86_64-pc-windows-msvc";
 const SPC_COMMIT: &str = "47643b0d7cb79e875d82b77706671ea1cdfcc3c4";
 
@@ -529,14 +533,14 @@ fn source_override_restores_declared_provenance_after_local_staging() {
     )
     .sapi(BuildSapi::Embed)
     .package_source_policy(PackageSourcePolicy::SourceOnly)
-    .source_override(
-        "zlib",
-        "https://example.com/reviewed-zlib.tar.gz",
-        format!("{:x}", Sha256::digest(source)),
-    )
-    .unwrap()
     .build()
     .unwrap();
+    let recipe = with_source(
+        &recipe,
+        "zlib",
+        "https://example.com/reviewed-zlib.tar.gz",
+        &format!("{:x}", Sha256::digest(source)),
+    );
 
     let output = static_php_cli::read_output(&recipe, workspace.path()).unwrap();
     let zlib = output
