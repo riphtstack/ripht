@@ -335,6 +335,40 @@ fn a_service_stops_while_the_blocking_pool_is_full() {
 }
 
 #[test]
+fn a_service_launches_on_a_runtime_that_is_not_running_yet() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let handle = runtime.handle().clone();
+    let (launched, launch) = std::sync::mpsc::channel();
+
+    // Only `Runtime::block_on` would run the runtime's tasks.
+    std::thread::spawn(move || {
+        launched.send(handle.block_on(Service::launch(configuration("exec sleep 30"))))
+    });
+
+    let service = launch
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the launch answers")
+        .expect("launch managed service");
+
+    let completion = runtime.block_on(async {
+        service
+            .control
+            .request_stop(Stop::Forced)
+            .await
+            .expect("stop managed service");
+        service
+            .completion
+            .await
+            .expect("managed service completion")
+    });
+
+    assert_eq!(completion.status.phase, Phase::Stopped);
+}
+
+#[test]
 fn a_stopped_runtime_refuses_to_launch() {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()

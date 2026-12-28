@@ -8,6 +8,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use tokio::signal::unix::{Signal, SignalKind};
+use tokio::sync::oneshot::error::TryRecvError;
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::process::{
@@ -301,7 +302,7 @@ impl Service {
             commands_open: true,
         };
 
-        let (started, runs) = oneshot::channel();
+        let (started, mut runs) = oneshot::channel();
 
         tokio::spawn(async move {
             let _ = started.send(());
@@ -309,7 +310,11 @@ impl Service {
             actor.run().await;
         });
 
-        runs.await.map_err(|_| LaunchError::RuntimeStopped)?;
+        // A stopped runtime has dropped the supervisor by now. Any other runs it
+        // when it gets to it.
+        if matches!(runs.try_recv(), Err(TryRecvError::Closed)) {
+            return Err(LaunchError::RuntimeStopped);
+        }
 
         Ok(Self {
             control,
