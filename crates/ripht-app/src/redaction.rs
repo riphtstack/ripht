@@ -1,6 +1,7 @@
 //! Secret detection and redaction for environment variable names, URLs, HTTP
 //! headers, and diagnostic log lines.
 
+use std::borrow::Cow;
 use std::ffi::OsStr;
 use std::fmt;
 
@@ -68,8 +69,8 @@ impl Redactor {
     /// the digits at its end, ends in `password` (as in `PGPASSWORD`) or is
     /// `key`, `apikey`, `token`, `tokens`, `secret`, `secrets`, `pass`,
     /// `passwd`, `passwords`, `passphrase`, `pwd`, `dsn`, `credential`,
-    /// `credentials`, `private`, `signature`, `auth`, `authorization`, or
-    /// `cookie`.
+    /// `credentials`, `private`, `signature`, `auth`, `authorization`, `cookie`,
+    /// or `cookies`.
     pub fn is_sensitive_key(&self, key: impl AsRef<OsStr>) -> bool {
         key.as_ref()
             .as_encoded_bytes()
@@ -86,13 +87,24 @@ impl Redactor {
     /// 2. **Values of sensitive names**: the value in `name=value`,
     ///    `name: value`, and `name => value` when
     ///    [`is_sensitive_key`](Self::is_sensitive_key) is `true` for the name.
-    ///    This covers JSON members, HTTP headers, and query strings, with
-    ///    bracketed or percent-encoded names such as `user[password]=...`.
+    ///    This covers JSON members, HTTP headers, query strings, and PHP
+    ///    comparisons, with bracketed or percent-encoded names such as
+    ///    `user[password]=...`.
     ///
-    /// A quoted value is hidden up to its closing quote. The value of an
-    /// `Authorization`, `Cookie`, or `X-Api-Key` header, an object, and an
-    /// array are hidden to the end of the line. Any other value ends at
-    /// whitespace, `&`, `;`, or `,`.
+    /// A quoted value is hidden up to its closing quote, or to the end of the
+    /// line when the quote closes on a later one. An `Authorization`, `Cookie`,
+    /// or `X-Api-Key` header, a value that starts with `Bearer` or `Basic`, an
+    /// object, and an array are hidden to the end of the line. Any other value
+    /// ends at whitespace, `&`, `;`, or `,`. When it assigns a second sensitive
+    /// name, as in `DB_PASSWORD= token=...`, that name and its value are hidden
+    /// too.
+    ///
+    /// These secrets are **not** hidden:
+    /// - a value on a later line than its name, as in `var_dump` output,
+    ///   pretty-printed JSON objects and arrays, and keys that span lines
+    /// - PHP `serialize` output
+    /// - a name and a value listed side by side, as in
+    ///   `["Authorization", "Bearer ..."]` or `--password ...`
     pub fn redact(&self, value: &str) -> String {
         let mut output = String::with_capacity(value.len());
 
@@ -105,95 +117,115 @@ impl Redactor {
                 (line, "")
             };
 
-            output.push_str(&self.redact_line(content));
+            let content = self.redact_url_credentials(content);
+
+            output.push_str(&self.redact_assignments(&content));
             output.push_str(ending);
         }
 
         output
     }
 
-    fn redact_line(&self, line: &str) -> String {
-        let line = self.redact_url_credentials(line);
+    fn redact_url_credentials(&self, line: &str) -> String {
+        let mut output = String::with_capacity(line.len());
+        let mut rest = line;
 
-        self.redact_assignments(&line)
+        while let Some(colon) = rest.find(':') {
+            let (scheme, after_colon) = rest.split_at(colon + 1);
+            let Some(authority) = after_slashes(after_colon) else {
+                output.push_str(scheme);
+                rest = after_colon;
+
+                continue;
+            };
+
+            output.push_str(&rest[..rest.len() - authority.len()]);
+            rest = authority;
+
+            if let Some(at) = authority[..authority_length(authority)].rfind('@') {
+                output.push_str(&self.replacement);
+                rest = &authority[at..];
+            }
+        }
+
+        output.push_str(rest);
+
+        output
     }
 
     fn redact_assignments(&self, line: &str) -> String {
         let mut output = String::with_capacity(line.len());
-        let mut copied_through = 0;
-        let mut index = 0;
+        let mut rest = line;
 
-        while let Some(offset) = line[index..].find(is_name_character) {
-            let start = index + offset;
-            index = name_end(line, start);
+        while let Some(start) = rest.find(is_name_character) {
+            let name = Name::read(rest, start);
+            let Some(value) = self.sensitive_value(&name) else {
+                output.push_str(&rest[..rest.len() - name.after.len()]);
+                rest = name.after;
 
-            let name =
-                percent_encoding::percent_decode_str(&line[start..index]).decode_utf8_lossy();
-
-            if !self.is_sensitive_key(&*name) {
-                continue;
-            }
-
-            let Some(value) = assigned_value(&line[index..]) else {
                 continue;
             };
             let quote = opening_quote(value);
             let secret = &value[quote.len()..];
-            let secret_length = if !quote.is_empty() {
-                quoted_length(secret, quote)
-            } else if secret.starts_with(['{', '[']) || is_credential_header(&name) {
-                secret.len()
-            } else {
-                secret
-                    .find(|character: char| {
-                        character.is_ascii_whitespace() || matches!(character, '&' | ';' | ',')
-                    })
-                    .unwrap_or(secret.len())
-            };
-            let secret_start = line.len() - secret.len();
 
-            output.push_str(&line[copied_through..secret_start]);
+            output.push_str(&rest[..rest.len() - secret.len()]);
             output.push_str(&self.replacement);
-            copied_through = secret_start + secret_length;
-            index = copied_through;
+            rest = if quote.is_empty() {
+                self.after_unquoted(name, value)
+            } else {
+                from_closing_quote(secret, quote)
+            };
         }
 
-        output.push_str(&line[copied_through..]);
+        output.push_str(rest);
 
         output
     }
 
-    fn redact_url_credentials(&self, line: &str) -> String {
-        let mut output = String::with_capacity(line.len());
-        let mut copied_through = 0;
-        let mut index = 0;
+    /// The value `name` is assigned, when the name is sensitive.
+    fn sensitive_value<'line>(&self, name: &Name<'line>) -> Option<&'line str> {
+        let value = assigned_value(name.after)?;
+        let sensitive =
+            self.is_sensitive_key(&*name.text) || self.is_sensitive_key(name.without_escape());
 
-        while let Some(scheme_offset) = line[index..].find("://") {
-            let scheme = index + scheme_offset;
-            let authority_start = scheme + 3;
-            let authority_end = line[authority_start..]
-                .find(|character: char| {
-                    character.is_ascii_whitespace() || matches!(character, '/' | '?' | '#')
-                })
-                .map(|offset| authority_start + offset)
-                .unwrap_or(line.len());
-            let authority = &line[authority_start..authority_end];
-            let Some(at) = authority.rfind('@') else {
-                index = authority_end;
+        sensitive.then_some(value)
+    }
 
-                continue;
+    /// The text after the unquoted `value` of the sensitive `name`.
+    fn after_unquoted<'line>(&self, mut name: Name<'line>, mut value: &'line str) -> &'line str {
+        while !name.is_credential_header() && !has_several_words(value) {
+            // In `DB_PASSWORD= Authorization: Bearer x`, the secret ends where
+            // the value of the second name ends.
+            let Some((inner_name, inner_value)) = self.assignment_in(value) else {
+                return from_word_end(value);
             };
+            let quote = opening_quote(inner_value);
 
-            output.push_str(&line[copied_through..authority_start]);
-            output.push_str(&self.replacement);
-            output.push('@');
-            copied_through = authority_start + at + 1;
-            index = authority_end;
+            if !quote.is_empty() {
+                let closing = from_closing_quote(&inner_value[quote.len()..], quote);
+
+                return closing.strip_prefix(quote).unwrap_or(closing);
+            }
+
+            (name, value) = (inner_name, inner_value);
         }
 
-        output.push_str(&line[copied_through..]);
+        ""
+    }
 
-        output
+    /// The sensitive name `value` starts with, as in `$token = 'x'`, and the
+    /// value of that name.
+    fn assignment_in<'line>(&self, value: &'line str) -> Option<(Name<'line>, &'line str)> {
+        let variable = value.trim_start_matches('$');
+
+        if !variable.starts_with(is_name_character) {
+            return None;
+        }
+
+        let name = Name::read(variable, 0);
+        let value = self.sensitive_value(&name)?;
+
+        Some((name, value))
     }
 }
 
@@ -239,6 +271,7 @@ fn is_sensitive_word(word: &[u8]) -> bool {
             b"auth",
             b"authorization",
             b"cookie",
+            b"cookies",
         ]
         .iter()
         .any(|sensitive| word.eq_ignore_ascii_case(sensitive))
@@ -263,59 +296,130 @@ fn camel_case_words(part: &[u8]) -> impl Iterator<Item = &[u8]> {
         })
 }
 
-fn is_name_character(character: char) -> bool {
-    character.is_ascii_alphanumeric() || matches!(character, '%' | '_' | '-')
+/// The text after `//`, which PHP's `json_encode` writes as `\/\/`.
+fn after_slashes(text: &str) -> Option<&str> {
+    text.trim_start_matches('\\')
+        .strip_prefix('/')?
+        .trim_start_matches('\\')
+        .strip_prefix('/')
 }
 
-/// Where the name starting at `start` ends, with any text in brackets after it.
-fn name_end(line: &str, start: usize) -> usize {
-    let name = &line[start..];
+/// How long the `user:password@host:port` part of a URL is.
+fn authority_length(authority: &str) -> usize {
+    authority
+        .find(|character: char| {
+            character.is_ascii_whitespace() || matches!(character, '/' | '?' | '#' | '"')
+        })
+        .unwrap_or(authority.len())
+}
+
+/// A name in a line, and the text after it.
+struct Name<'line> {
+    /// Percent-decoded, with the brackets of `user[password]`.
+    text: Cow<'line, str>,
+    after_backslash: bool,
+    after: &'line str,
+}
+
+impl<'line> Name<'line> {
+    fn read(line: &'line str, start: usize) -> Self {
+        let (before, name) = line.split_at(start);
+        let (name, after) = name.split_at(name_length(name));
+
+        Self {
+            text: percent_encoding::percent_decode_str(name).decode_utf8_lossy(),
+            after_backslash: before.ends_with('\\'),
+            after: after_visibility(after).unwrap_or(after),
+        }
+    }
+
+    /// `token` for the `ntoken` in `a=b\ntoken=x`, where the backslash and the
+    /// first letters are an escape such as `\n` or `\u0026`.
+    fn without_escape(&self) -> &str {
+        let escape = match self.text.as_bytes() {
+            [b'n' | b'r' | b't', ..] => 1,
+            [b'u', a, b, c, d, ..] if [a, b, c, d].iter().all(|byte| byte.is_ascii_hexdigit()) => 5,
+            _ => 0,
+        };
+
+        &self.text[if self.after_backslash { escape } else { 0 }..]
+    }
+
+    /// Whether the name holds an `Authorization`, `Cookie`, or `X-Api-Key`
+    /// header, as `Set-Cookie` and `$_SERVER['HTTP_AUTHORIZATION']` do.
+    fn is_credential_header(&self) -> bool {
+        let name = self.text.to_ascii_lowercase();
+
+        ["authorization", "cookie", "x-api-key"]
+            .iter()
+            .any(|header| name.contains(header))
+    }
+}
+
+fn is_name_character(character: char) -> bool {
+    character.is_alphanumeric() || matches!(character, '%' | '_' | '-')
+}
+
+/// How long the name at the start of `text` is, with any brackets after it.
+fn name_length(text: &str) -> usize {
     let mut depth = 0_usize;
 
-    name.char_indices()
-        .find(|(offset, character)| {
-            let encoded = name[*offset..].get(..3);
+    for (index, character) in text.char_indices() {
+        let is_bracket = |bracket: char, encoded: &str| {
+            character == bracket
+                || text[index..]
+                    .get(..3)
+                    .is_some_and(|start| start.eq_ignore_ascii_case(encoded))
+        };
 
-            if *offset > 0
-                && (*character == '['
-                    || encoded.is_some_and(|value| value.eq_ignore_ascii_case("%5b")))
-            {
-                depth += 1;
+        if index > 0 && is_bracket('[', "%5b") {
+            depth += 1;
+        } else if depth > 0 && is_bracket(']', "%5d") {
+            depth -= 1;
+        } else if depth > 0 && matches!(character, '=' | '&' | ';' | ':')
+            || depth == 0 && !is_name_character(character)
+        {
+            return index;
+        }
+    }
 
-                return false;
-            }
-
-            if depth > 0
-                && (*character == ']'
-                    || encoded.is_some_and(|value| value.eq_ignore_ascii_case("%5d")))
-            {
-                depth -= 1;
-
-                return false;
-            }
-
-            if depth > 0 {
-                return matches!(character, '=' | '&' | ';' | ':');
-            }
-
-            !is_name_character(*character)
-        })
-        .map_or(line.len(), |(offset, _)| start + offset)
+    text.len()
 }
 
-/// The value a name is assigned, read from the text after the name.
+/// The text after what `print_r` writes behind the name of a property that
+/// isn't public: `[password:protected]` or `[password:App\User:private]`.
+fn after_visibility(after_name: &str) -> Option<&str> {
+    let visibility = after_name.strip_prefix(':')?;
+    let after = visibility.strip_prefix("protected]").or_else(|| {
+        let (class, private) = visibility.split_once(':')?;
+
+        private
+            .strip_prefix("private]")
+            .filter(|_| !class.contains(char::is_whitespace))
+    })?;
+
+    after.starts_with(" =>").then_some(after)
+}
+
+/// The value a name is assigned or compared to, read from the text after the
+/// name.
 fn assigned_value(after_name: &str) -> Option<&str> {
-    let separator = after_name
-        .trim_start_matches(['\\', '"', '\'', ']'])
-        .trim_start();
-    let value = separator
-        .strip_prefix("=>")
-        .or_else(|| separator.strip_prefix('='))
-        .or_else(|| separator.strip_prefix(':'))?
+    let operator = after_name
+        .trim_start_matches(['\\', '"', '\'', '`', ']'])
         .trim_start();
 
     // `Auth::user()` is a PHP static call.
-    (!value.is_empty() && !separator.starts_with("::")).then_some(value)
+    if operator.starts_with("::") {
+        return None;
+    }
+
+    let value = operator
+        .trim_start_matches(['!', '?', '.'])
+        .strip_prefix(['=', ':'])?
+        .trim_start_matches(['=', '>'])
+        .trim_start();
+
+    (!value.is_empty()).then_some(value)
 }
 
 /// The quote `value` opens with, or an empty string. JSON inside a JSON string
@@ -330,9 +434,8 @@ fn opening_quote(value: &str) -> &str {
     }
 }
 
-/// How much of `text`, which follows an opening `quote`, comes before the
-/// closing one.
-fn quoted_length(text: &str, quote: &str) -> usize {
+/// The rest of `text`, which follows an opening `quote`, from the closing one.
+fn from_closing_quote<'line>(text: &'line str, quote: &str) -> &'line str {
     let escapes = quote.len() - 1;
     let mut backslashes = 0;
 
@@ -351,22 +454,32 @@ fn quoted_length(text: &str, quote: &str) -> usize {
                 .starts_with(|next: char| next.is_alphanumeric() || next == char::from(byte));
 
             if !escaped && !continues {
-                return index - backslashes.min(escapes);
+                return &text[index - backslashes.min(escapes)..];
             }
         }
 
         backslashes = 0;
     }
 
-    text.len()
+    ""
 }
 
-/// Whether `name` is an `Authorization`, `Cookie`, or `X-Api-Key` header,
-/// including `Proxy-Authorization`, `Set-Cookie`, and PHP's `HTTP_COOKIE`.
-fn is_credential_header(name: &str) -> bool {
-    let name = name.trim_end_matches(']').to_ascii_lowercase();
-
-    ["authorization", "cookie", "x-api-key"]
+/// Whether the words after the first one of an unquoted `value` belong to it,
+/// as in an array, an object, or `Bearer x`.
+fn has_several_words(value: &str) -> bool {
+    ["{", "[", "(", "array", "basic ", "bearer "]
         .iter()
-        .any(|header| name.ends_with(header))
+        .any(|start| {
+            value
+                .get(..start.len())
+                .is_some_and(|text| text.eq_ignore_ascii_case(start))
+        })
+}
+
+fn from_word_end(value: &str) -> &str {
+    let end = value.find(|character: char| {
+        character.is_ascii_whitespace() || matches!(character, '&' | ';' | ',')
+    });
+
+    &value[end.unwrap_or(value.len())..]
 }
