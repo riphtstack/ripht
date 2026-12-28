@@ -296,7 +296,7 @@ impl fmt::Debug for ExecutionContext {
 }
 
 /// The name in each `(name, value)` pair, for debug output.
-pub(crate) fn names(pairs: &[(String, String)]) -> Vec<&str> {
+pub(crate) fn names<V>(pairs: &[(String, V)]) -> Vec<&str> {
     pairs
         .iter()
         .map(|(name, _)| name.as_str())

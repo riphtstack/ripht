@@ -155,7 +155,7 @@ pub struct WebRequest {
     server_protocol: String,
     script_name: Option<String>,
     path_info: Option<String>,
-    headers: Vec<(String, String)>,
+    headers: Vec<(String, Vec<u8>)>,
     cookies: Vec<(String, String)>,
     document_root: Option<PathBuf>,
     env_vars: Vec<(String, String)>,
@@ -270,15 +270,18 @@ impl WebRequest {
     /// Adds a request header, exposed to PHP as `$_SERVER['HTTP_<NAME>']`.
     ///
     /// `Content-Type` and `Content-Length` map to `CONTENT_TYPE` and
-    /// `CONTENT_LENGTH` following CGI/1.1 rules.
+    /// `CONTENT_LENGTH` following CGI/1.1 rules, and the last value set for
+    /// either counts. The values of any other repeated header are joined, with
+    /// `; ` for `Cookie` and `, ` otherwise. PHP receives each value's bytes
+    /// unchanged.
     #[must_use]
     pub fn header(
         mut self,
         name: impl Into<String>,
-        value: impl Into<String>,
+        value: impl AsRef<[u8]>,
     ) -> Self {
         self.headers
-            .push((name.into(), value.into()));
+            .push((name.into(), value.as_ref().to_vec()));
         self
     }
 
@@ -289,17 +292,17 @@ impl WebRequest {
     where
         I: IntoIterator<Item = (K, V)>,
         K: Into<String>,
-        V: Into<String>,
+        V: AsRef<[u8]>,
     {
         self.headers.extend(
             iter.into_iter()
-                .map(|(k, v)| (k.into(), v.into())),
+                .map(|(k, v)| (k.into(), v.as_ref().to_vec())),
         );
         self
     }
 
     /// Adds a cookie delivered to PHP through the `Cookie` header and
-    /// `$_COOKIE`.
+    /// `$_COOKIE`, ahead of any `Cookie` [`header`](Self::header).
     #[must_use]
     pub fn cookie(
         mut self,
@@ -341,7 +344,7 @@ impl WebRequest {
     /// [`WebRequest::header`].
     #[must_use]
     pub fn content_type(self, ct: impl Into<String>) -> Self {
-        self.header("Content-Type", ct)
+        self.header("Content-Type", ct.into())
     }
 
     /// Sets `$_SERVER['SERVER_NAME']` (default: `"localhost"`).
@@ -622,8 +625,8 @@ impl WebRequest {
     /// Preserves arbitrary HTTP methods (including extension methods such as
     /// `PROPFIND`) and lets you chain further overrides such as
     /// [`script_name`](Self::script_name) or [`env`](Self::env) before calling
-    /// [`build`](Self::build). Header values that are not valid UTF-8 text are
-    /// skipped.
+    /// [`build`](Self::build). Header values keep their bytes, as described in
+    /// [`header`](Self::header).
     #[must_use]
     pub fn from_http_parts(parts: http::request::Parts, body: Vec<u8>) -> Self {
         let mut request = Self::with_method(
@@ -635,15 +638,12 @@ impl WebRequest {
         request.uri = Some(parts.uri.to_string());
         request.body = body;
 
-        for (name, value) in &parts.headers {
-            if let Ok(value) = value.to_str() {
-                request
-                    .headers
-                    .push((name.as_str().to_string(), value.to_string()));
-            }
-        }
-
-        request
+        request.headers(
+            parts
+                .headers
+                .iter()
+                .map(|(name, value)| (name.as_str(), value)),
+        )
     }
 }
 
@@ -683,8 +683,9 @@ mod http_compat {
     ///
     /// Maps the HTTP method (including extension methods like `PROPFIND`) to
     /// `REQUEST_METHOD`, the URI and query to `REQUEST_URI` and `QUERY_STRING`,
-    /// text headers to `HTTP_*` server variables (non-UTF-8 header values are
-    /// skipped), and the body to `php://input`.
+    /// headers to `HTTP_*` server variables with their bytes unchanged, and the
+    /// body to `php://input`. Repeated headers are joined as in
+    /// [`WebRequest::header`].
     ///
     /// # Errors
     ///
@@ -807,6 +808,79 @@ pub(crate) mod tests {
             Some("request-7")
         );
         assert_eq!(context.input, b"request body");
+    }
+
+    #[test]
+    fn repeated_headers_join_into_one_variable() {
+        let context = WebRequest::get()
+            .cookie("theme", "dark")
+            .header("Cookie", "sid=1")
+            .header("cookie", "lang=en")
+            .header("X-Forwarded-For", "192.0.2.1")
+            .header("X-Forwarded-For", "192.0.2.2")
+            .header("Content-Type", "text/plain")
+            .content_type("application/json")
+            .build(php_script_path("hello.php"))
+            .expect("web execution context");
+
+        for (name, value) in [
+            ("HTTP_COOKIE", "theme=dark; sid=1; lang=en"),
+            ("HTTP_X_FORWARDED_FOR", "192.0.2.1, 192.0.2.2"),
+        ] {
+            let values: Vec<_> = context
+                .server_vars()
+                .filter(|(key, _)| *key == name)
+                .collect();
+            assert_eq!(values, [(name, value.as_bytes())]);
+        }
+        assert_eq!(
+            context
+                .server_vars
+                .get_cookie(),
+            Some(b"theme=dark; sid=1; lang=en".as_slice())
+        );
+        assert_eq!(
+            context
+                .server_vars
+                .get_content_type(),
+            Some(b"application/json".as_slice())
+        );
+    }
+
+    #[cfg(feature = "http")]
+    #[test]
+    fn http_header_values_keep_their_bytes() {
+        let mut request = http::Request::new(());
+        for (name, value) in [
+            ("referer", "https://example.test/café".as_bytes()),
+            ("x-file", b"r\xe9sum\xe9.pdf"),
+            ("cookie", b"a=1"),
+            ("cookie", b"b=\xff"),
+        ] {
+            request.headers_mut().append(
+                name,
+                http::HeaderValue::from_bytes(value).expect("header value"),
+            );
+        }
+
+        let context = from_http_request(
+            request.map(|()| Vec::new()),
+            php_script_path("hello.php"),
+        )
+        .expect("context from request");
+
+        for (name, value) in [
+            ("HTTP_REFERER", "https://example.test/café".as_bytes()),
+            ("HTTP_X_FILE", b"r\xe9sum\xe9.pdf"),
+            ("HTTP_COOKIE", b"a=1; b=\xff"),
+        ] {
+            assert!(
+                context
+                    .server_vars()
+                    .any(|variable| variable == (name, value)),
+                "{name}"
+            );
+        }
     }
 
     #[cfg(feature = "http")]

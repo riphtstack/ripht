@@ -320,17 +320,32 @@ impl ServerVars {
     /// Uppercases `name` and replaces `-` with `_`. `Content-Type` and
     /// `Content-Length` are stored directly as `CONTENT_TYPE` and
     /// `CONTENT_LENGTH`; all other headers are prefixed with `HTTP_` (for
-    /// example `X-Request-Id` becomes `$_SERVER['HTTP_X_REQUEST_ID']`).
-    pub fn http_header(&mut self, name: &str, value: &str) -> &mut Self {
-        let upper = name
-            .to_uppercase()
+    /// example `X-Request-Id` becomes `$_SERVER['HTTP_X_REQUEST_ID']`), and a
+    /// value for a variable already set is appended to it, after `; ` for
+    /// `Cookie` and `, ` for the rest.
+    pub fn http_header(&mut self, name: &str, value: &[u8]) -> &mut Self {
+        let name = name
+            .to_ascii_uppercase()
             .replace('-', "_");
-
-        match upper.as_str() {
-            "CONTENT_TYPE" => self.set("CONTENT_TYPE", value),
-            "CONTENT_LENGTH" => self.set("CONTENT_LENGTH", value),
-            _ => self.set(format!("HTTP_{}", upper), value),
+        if matches!(name.as_str(), "CONTENT_TYPE" | "CONTENT_LENGTH") {
+            return self.set(name, value);
         }
+
+        let name = format!("HTTP_{name}");
+        let Some((_, joined)) = self
+            .vars
+            .iter_mut()
+            .find(|(key, _)| *key == name)
+        else {
+            return self.set(name, value);
+        };
+        let is_cookie = name == "HTTP_COOKIE";
+        joined.extend_from_slice(if is_cookie { b"; " } else { b", " });
+        joined.extend_from_slice(value);
+        if is_cookie {
+            self.cookie = Some(joined.clone());
+        }
+        self
     }
 
     /// Sets `$_SERVER['CONTENT_TYPE']` and PHP's request content-type metadata
@@ -622,10 +637,10 @@ mod tests {
     #[test]
     fn test_http_header_transformation() {
         let mut vars = ServerVars::new();
-        vars.http_header("Content-Type", "text/html")
-            .http_header("Content-Length", "100")
-            .http_header("X-Custom-Header", "value")
-            .http_header("Accept-Encoding", "gzip");
+        vars.http_header("Content-Type", b"text/html")
+            .http_header("Content-Length", b"100")
+            .http_header("X-Custom-Header", b"value")
+            .http_header("Accept-Encoding", b"gzip");
 
         let vec = vars.into_vec();
         let map: std::collections::HashMap<_, _> = vec.into_iter().collect();
