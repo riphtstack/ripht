@@ -396,7 +396,7 @@ impl std::error::Error for ControlError {}
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum WaitError {
-    /// The supervisor task was cancelled or panicked before publishing its
+    /// The supervisor task was canceled or panicked before publishing its
     /// [`Completion`].
     ActorDropped,
 }
