@@ -1350,6 +1350,10 @@ unsafe extern "C" {
     pub fn ripht_sapi_capture_process_title() -> bool;
     #[doc(hidden)]
     pub fn ripht_sapi_signal_startup();
+    /// Whether `session.upload_progress.enabled` is on; false without the
+    /// session extension. Call once PHP has started.
+    #[doc(hidden)]
+    pub fn ripht_sapi_session_upload_progress_enabled() -> bool;
     /// Whether PHP reads `line`, one `name=value` startup entry of `length`
     /// bytes, and then the entry after it; call once PHP has started.
     #[doc(hidden)]

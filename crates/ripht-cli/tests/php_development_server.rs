@@ -566,6 +566,36 @@ fn a_define_php_cannot_read_stops_the_server() {
     );
 }
 
+/// A section in an entry's value takes in the entries after it, the one that
+/// turns upload progress off among them.
+#[test]
+fn the_server_never_starts_with_upload_progress_on() {
+    let directory = fixture();
+    std::fs::write(
+        directory.path().join("on.ini"),
+        "session.upload_progress.enabled=1\n",
+    )
+    .expect("write on.ini");
+    let ripht = output_within_deadline(
+        isolated_command(ripht(), &directory.path().join(".ripht-test-home"))
+            .args([
+                "run",
+                "-c",
+                "on.ini",
+                "-d",
+                "user_agent=''\t[PATH=/x]",
+                "-S",
+            ])
+            .arg(format!("127.0.0.1:{}", free_port()))
+            .args(["-t", "root"])
+            .current_dir(directory.path()),
+    );
+    let stderr = String::from_utf8_lossy(&ripht.stderr);
+
+    assert_eq!(ripht.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("Failed to listen on"), "{stderr}");
+}
+
 #[test]
 fn the_engine_takes_php_defaults_and_the_command_line_ini() {
     let directory = fixture();

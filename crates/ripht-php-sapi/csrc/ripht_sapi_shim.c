@@ -553,6 +553,11 @@ int ripht_sapi_crt_setenv(const wchar_t *name, const wchar_t *value) {
 }
 #endif
 
+/* False without the session extension. */
+bool ripht_sapi_session_upload_progress_enabled(void) {
+    return zend_ini_long(ZEND_STRL("session.upload_progress.enabled"), 0) != 0;
+}
+
 static void ripht_ini_entry_read(zval *name, zval *value, zval *offset, int kind, void *next_read) {
     (void) offset;
     (void) kind;

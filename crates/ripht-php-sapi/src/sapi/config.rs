@@ -233,7 +233,8 @@ pub struct SapiConfig {
     ///
     /// Disabled by default to mitigate CVE-2026-115560: unless this is `true`,
     /// Ripht forces `session.upload_progress.enabled=0` after all other
-    /// startup entries. With [`ignore_ini_errors`](Self::ignore_ini_errors) the
+    /// startup entries and fails startup if the directive is still on. With
+    /// [`ignore_ini_errors`](Self::ignore_ini_errors) startup goes on, and the
     /// line is also written before the other entries, so an unreadable entry
     /// can't skip it. Only an entry that sets it to `1` before the unreadable
     /// one can then turn it on.
@@ -725,6 +726,7 @@ impl SapiConfig {
             server_software,
             ini_entries,
             ini_defaults,
+            session_upload_progress: self.session_upload_progress,
             cli_functions: self.cli_functions,
             extended_info: self.extended_info,
             compile_transform_identity: self
@@ -818,6 +820,7 @@ pub(crate) struct ResolvedConfig {
     pub server_software: &'static str,
     pub ini_entries: &'static [u8],
     pub ini_defaults: &'static [(CString, CString)],
+    pub session_upload_progress: bool,
     pub cli_functions: bool,
     pub extended_info: bool,
     pub compile_transforms: CompileTransforms,

@@ -1035,6 +1035,18 @@ impl Engine {
                     ffi::sapi_shutdown();
 
                     Err(SapiError::UnreadableIniDirective(directive))
+                } else if !resolved.ignore_ini_errors
+                    && !resolved.session_upload_progress
+                    && ffi::ripht_sapi_session_upload_progress_enabled()
+                {
+                    ffi::php_module_shutdown();
+                    ffi::sapi_shutdown();
+
+                    Err(SapiError::InitializationFailed(
+                        "session.upload_progress.enabled is on after startup \
+                         (CVE-2026-115560)"
+                            .to_string(),
+                    ))
                 } else if ffi::ripht_sapi_minit_calls() != 1 {
                     // A module can be rejected without `php_module_startup`
                     // failing — a duplicate name is the documented case — and the
