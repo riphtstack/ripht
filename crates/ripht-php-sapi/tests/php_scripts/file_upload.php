@@ -13,7 +13,6 @@ $response = [
     'files' => $_FILES,
     'post_data' => $_POST,
     'file_count' => count($_FILES),
-    'upload_tmp_dir' => ini_get('upload_tmp_dir') ?: sys_get_temp_dir(),
 ];
 
 if (!empty($_FILES)) {
