@@ -15,7 +15,7 @@ fn name(value: &str) -> PhpExtensionName {
 fn minimal_metadata() -> RuntimeProfile {
     RuntimeProfile::new(RuntimeProfileInput {
         runtime_fingerprint: "sha256:runtime".into(),
-        build_lock_sha256: "4".repeat(64).into(),
+        build_lock_sha256: "4".repeat(64),
         php_version: "8.5.0".into(),
         sapi: RuntimeSapi::Embed,
         thread_model: ThreadModel::Nts,
@@ -173,19 +173,19 @@ fn metadata_json_round_trips_without_absolute_paths() {
         .unwrap();
     let metadata = RuntimeProfile::new(RuntimeProfileInput {
         runtime_fingerprint: "sha256:runtime".into(),
-        build_lock_sha256: "4".repeat(64).into(),
+        build_lock_sha256: "4".repeat(64),
         php_version: "8.5.0".into(),
         sapi: RuntimeSapi::Embed,
         thread_model: ThreadModel::Nts,
         target: RuntimeTargetTriple::new("x86_64-unknown-linux-musl").unwrap(),
-        extensions: extensions,
-        artifacts: artifacts,
+        extensions,
+        artifacts,
         artifact_digests: RuntimeArtifactDigests::new(
             "306c6ca7407560340797866e077e053627ad409277d1b9da58106fce4cf717cb",
             "306c6ca7407560340797866e077e053627ad409277d1b9da58106fce4cf717cb",
         )
         .unwrap(),
-        provenance: provenance,
+        provenance,
     })
     .unwrap();
 
@@ -640,7 +640,7 @@ fn requested_extensions_refuse_the_provider_only_dependency_source() {
 fn profile_json_reports_the_index_of_an_invalid_extension() {
     let metadata = RuntimeProfile::new(RuntimeProfileInput {
         runtime_fingerprint: "sha256:runtime".into(),
-        build_lock_sha256: "4".repeat(64).into(),
+        build_lock_sha256: "4".repeat(64),
         php_version: "8.5.0".into(),
         sapi: RuntimeSapi::Embed,
         thread_model: ThreadModel::Nts,

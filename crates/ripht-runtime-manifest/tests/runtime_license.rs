@@ -41,7 +41,7 @@ fn entry(name: &str, contents: &[u8]) -> RuntimeLicenseEntry {
 fn profile(fingerprint: &str) -> RuntimeProfile {
     RuntimeProfile::new(RuntimeProfileInput {
         runtime_fingerprint: fingerprint.into(),
-        build_lock_sha256: "4".repeat(64).into(),
+        build_lock_sha256: "4".repeat(64),
         php_version: "8.5.14".into(),
         sapi: RuntimeSapi::Embed,
         thread_model: ThreadModel::Nts,

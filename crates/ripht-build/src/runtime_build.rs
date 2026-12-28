@@ -500,7 +500,7 @@ fn finish_generation(
     write_file(&tree.join(WORKER_FILE), worker, 0o755)?;
 
     let metadata = RuntimeProfile::new(RuntimeProfileInput {
-        runtime_fingerprint: runtime_fingerprint(&build_lock_sha256).into(),
+        runtime_fingerprint: runtime_fingerprint(&build_lock_sha256),
         build_lock_sha256: (&build_lock_sha256).into(),
         php_version: recipe.php_version().into(),
         sapi: RuntimeSapi::Embed,
