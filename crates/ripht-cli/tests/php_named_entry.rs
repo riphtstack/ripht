@@ -340,7 +340,7 @@ fn ripht_trace_options_are_unknown_under_a_php_name() {
 }
 
 #[test]
-fn setup_preserves_an_unmanaged_dangling_link() {
+fn setup_keeps_a_php_link_whose_target_is_gone_and_says_so() {
     let directory = tempfile::tempdir().expect("directory");
     let php = directory.path().join("php");
     let existing = directory.path().join("unmanaged/php");
@@ -351,6 +351,14 @@ fn setup_preserves_an_unmanaged_dangling_link() {
         directory.path(),
     );
     assert!(!output.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        format!(
+            "error: '{}' links to '{}', which does not exist. Delete that link or choose a directory with --bin.\n",
+            php.display(),
+            existing.display()
+        )
+    );
     assert_eq!(std::fs::read_link(php).unwrap(), existing);
 }
 

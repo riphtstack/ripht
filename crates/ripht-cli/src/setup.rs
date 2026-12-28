@@ -262,7 +262,14 @@ fn install_launcher(
         write_stdout(|stdout| {
             writeln!(stdout, "Ripht is installed at '{}'.", destination.display())?;
             write_outcome(stdout, &name, replaced, kept_existing)?;
-            if !managed_php {
+            if let Some(target) = missing_target(&php) {
+                writeln!(
+                    stdout,
+                    "'{}' links to '{}', which does not exist. Delete that link and run this command again to use 'php' from Ripht.",
+                    php.display(),
+                    target.display()
+                )?;
+            } else if !managed_php {
                 writeln!(
                     stdout,
                     "'{}' already runs another PHP. Use 'ripht run' for PHP managed by Ripht.",
@@ -413,6 +420,15 @@ fn ensure_php_link(link: &Path, launcher: &Path) -> io::Result<bool> {
         }
         Err(error) => Err(error),
     }
+}
+
+/// Where `link` points when nothing is there.
+#[cfg(unix)]
+pub(crate) fn missing_target(link: &Path) -> Option<PathBuf> {
+    let target = fs::read_link(link).ok()?;
+    let error = fs::metadata(link).err()?;
+
+    (error.kind() == io::ErrorKind::NotFound).then_some(target)
 }
 
 fn file_problem(json: bool, path: &Path, error: &io::Error) -> Box<dyn Error> {

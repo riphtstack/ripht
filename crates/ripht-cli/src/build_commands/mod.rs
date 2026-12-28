@@ -171,12 +171,20 @@ fn link_php(json: bool, label: CommandName, directory: &Path) -> Result<(), Box<
     let created = match std::fs::symlink_metadata(&link) {
         Ok(_) if std::fs::canonicalize(&link).is_ok_and(|resolved| resolved == target) => false,
         Ok(_) => {
-            return Err(failed(Problem::reported(
-                CliProblemCode::LinkExists,
-                format!(
+            let message = match crate::setup::missing_target(&link) {
+                Some(target) => format!(
+                    "'{}' links to '{}', which does not exist. Delete that link or choose a directory with --bin.",
+                    link.display(),
+                    target.display()
+                ),
+                None => format!(
                     "'{}' already runs another PHP. Choose a directory with --bin.",
                     link.display()
                 ),
+            };
+            return Err(failed(Problem::reported(
+                CliProblemCode::LinkExists,
+                message,
             )));
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {

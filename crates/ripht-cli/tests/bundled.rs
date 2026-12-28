@@ -335,6 +335,30 @@ fn setup_reinstalls_a_named_build_whose_files_are_gone() {
 }
 
 #[test]
+fn setup_names_a_php_link_whose_target_is_gone() {
+    let release = Release::new(true);
+    let bin = release.root.path().join("commands");
+    fs::create_dir(&bin).unwrap();
+    std::os::unix::fs::symlink("moved-ripht", bin.join("php")).unwrap();
+    let args = [
+        "setup",
+        "--from",
+        release.root.path().to_str().unwrap(),
+        "--bin",
+        bin.to_str().unwrap(),
+    ];
+
+    let setup = release.run(&args);
+
+    assert!(setup.status.success());
+    let stdout = String::from_utf8_lossy(&setup.stdout);
+    assert!(
+        stdout.contains("commands/php' links to 'moved-ripht', which does not exist. Delete that link and run this command again"),
+        "{stdout}"
+    );
+}
+
+#[test]
 fn setup_keeps_the_selected_build_and_an_unmanaged_php_command() {
     let release = Release::new(true);
     assert!(release.run(&["ext", "list"]).status.success());
