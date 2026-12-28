@@ -691,6 +691,46 @@ fn redaction_hides_secrets_and_keeps_the_rest_of_the_line() {
 }
 
 #[test]
+fn redaction_hides_a_signed_in_users_whole_name_password_and_digest() {
+    let redactor = Redactor::default();
+    let digest = r#"username="ana", realm="r", response="hunter2""#;
+    let lines = [
+        ("PHP_AUTH_USER=Ana Ames".to_string(), "PHP_AUTH_USER="),
+        ("PHP_AUTH_PW=two hunter2".to_string(), "PHP_AUTH_PW="),
+        (format!("PHP_AUTH_DIGEST={digest}"), "PHP_AUTH_DIGEST="),
+        (
+            format!("[PHP_AUTH_DIGEST] => {digest}"),
+            "[PHP_AUTH_DIGEST] => ",
+        ),
+        (
+            "$_SERVER['PHP_AUTH_PW'] => a, b; c & hunter2".to_string(),
+            "$_SERVER['PHP_AUTH_PW'] => ",
+        ),
+        (
+            "REDIRECT_PHP_AUTH_PW: two hunter2".to_string(),
+            "REDIRECT_PHP_AUTH_PW: ",
+        ),
+        (
+            "DB_PASSWORD= PHP_AUTH_PW=two hunter2".to_string(),
+            "DB_PASSWORD= ",
+        ),
+    ];
+
+    assert_eq!(
+        lines.each_ref().map(|(line, _)| redactor.redact(line)),
+        lines
+            .each_ref()
+            .map(|(_, shown)| format!("{shown}<redacted>"))
+    );
+    assert_eq!(
+        redactor.redact(&format!(
+            r#"{{"PHP_AUTH_DIGEST":{digest:?},"PHP_SELF":"/index.php"}}"#
+        )),
+        r#"{"PHP_AUTH_DIGEST":"<redacted>","PHP_SELF":"/index.php"}"#
+    );
+}
+
+#[test]
 fn redaction_leaves_ordinary_text_unchanged() {
     let redactor = Redactor::default();
     let lines = [
