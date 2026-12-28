@@ -10,7 +10,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let document_root = PathBuf::from(args.next().ok_or("missing document-root argument")?);
     let script = PathBuf::from(args.next().ok_or("missing script argument")?);
     let frame: PhpRequestFrame = serde_json::from_value(json!({
-        "version": 2,
+        "version": ripht_php_worker::PHP_REQUEST_FRAME_VERSION,
         "method": "GET",
         "protocol": "HTTP/1.1",
         "request_uri": "/status?full=1",
