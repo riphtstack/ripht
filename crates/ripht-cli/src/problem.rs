@@ -81,7 +81,9 @@ fn catalog_message(code: &str) -> Option<&'static str> {
         "build_not_ready" => "This PHP build is still being prepared or is incomplete.",
         "selector_ambiguous" => "More than one PHP build matches that value.",
         "selector_invalid" => "Enter a PHP version or a valid build name.",
-        "store_busy" => "This PHP build is in use. Try again after it has been released.",
+        "store_busy" => {
+            "Another Ripht command is changing your PHP builds. Try again when it ends."
+        }
         "store_failed" => "Ripht couldn't read or save your PHP builds.",
         "recipe_invalid" => "The PHP build settings are invalid.",
         "build_failed" => "Ripht couldn't finish building PHP.",
@@ -833,12 +835,6 @@ impl Problem {
             }
             BuildStoreError::BuildIsDefault { .. } => {
                 problem.next_build(["ripht", "use", "<name>", "--global"])
-            }
-            BuildStoreError::Storage(BuildPublicationStoreError::PublisherBusy { .. }) => {
-                Self::reported(
-                    ProblemCode::Library(code),
-                    "Another Ripht command is changing your PHP builds. Try again when it ends.",
-                )
             }
             BuildStoreError::Storage(BuildPublicationStoreError::TransactionRetained {
                 path,
