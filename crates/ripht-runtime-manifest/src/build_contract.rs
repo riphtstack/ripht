@@ -469,8 +469,8 @@ pub enum PrefixValidationError {
     /// non-thread-safe status cannot be verified.
     MissingWindowsConfigHeader,
     /// The prefix's PHP version is unreadable, unsupported, below
-    /// [`PHP_SECURITY_FLOOR`], inconsistent with `PHP_VERSION_ID`, or built
-    /// with `ZTS`.
+    /// [`PHP_SECURITY_FLOOR`](crate::PHP_SECURITY_FLOOR), inconsistent with
+    /// `PHP_VERSION_ID`, or built with `ZTS`.
     PhpRelease(PrefixReleaseError),
     /// The prefix holds a PHP branch other than the one [`PHP_VERSION_ENV`]
     /// names.
@@ -1338,8 +1338,8 @@ pub fn complete_generated_platform_directives(target_os: &str, directives: &mut 
 
 /// Validates that `prefix` satisfies every static-PHP requirement for
 /// `target_os`/`target_arch`/`target_env`: static library, required headers,
-/// non-thread-safe PHP at or above [`PHP_SECURITY_FLOOR`], and a valid link
-/// plan.
+/// non-thread-safe PHP at or above
+/// [`PHP_SECURITY_FLOOR`](crate::PHP_SECURITY_FLOOR), and a valid link plan.
 ///
 /// `query_libs` runs `bin/php-config --libs` for a macOS prefix without a
 /// staged `lib/ripht-link-plan.json` (as in [`select_php_prefix`]).
