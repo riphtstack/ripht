@@ -95,14 +95,19 @@ impl Redactor {
     /// Scrubs secrets from every line of `value`, preserving `\n` and `\r\n`
     /// line endings.
     ///
-    /// Redacts three patterns:
+    /// Hides two things, one line at a time:
     /// 1. **URL credentials**: `scheme://user:pass@host` becomes
     ///    `scheme://<replacement>@host`.
-    /// 2. **Sensitive HTTP headers**: `Authorization`, `Proxy-Authorization`,
-    ///    `X-Api-Key`, `Cookie`, and `Set-Cookie`.
-    /// 3. **Key-value assignments**: `key=value` and `key: value` pairs (both
-    ///    quoted and unquoted, including PHP-style bracketed or percent-encoded
-    ///    keys such as `token[0]=...`) for common secret key names.
+    /// 2. **Values of sensitive names**: the value in `name=value`,
+    ///    `name: value`, and `name => value` when
+    ///    [`is_sensitive_key`](Self::is_sensitive_key) is `true` for the name.
+    ///    This covers JSON members, HTTP headers, and query strings, with
+    ///    bracketed or percent-encoded names such as `user[password]=...`.
+    ///
+    /// A quoted value is hidden up to its closing quote. The value of an
+    /// `Authorization`, `Cookie`, or `X-Api-Key` header, an object, and an
+    /// array are hidden to the end of the line. Any other value ends at
+    /// whitespace, `&`, `;`, or `,`.
     pub fn redact(&self, value: &str) -> String {
         let mut output = String::with_capacity(value.len());
 
@@ -124,129 +129,48 @@ impl Redactor {
 
     fn redact_line(&self, line: &str) -> String {
         let line = self.redact_url_credentials(line);
-        let line = self.redact_headers(&line);
 
         self.redact_assignments(&line)
     }
 
-    fn redact_headers(&self, line: &str) -> String {
-        const NAMES: &[&str] = &[
-            "proxy-authorization",
-            "authorization",
-            "x-api-key",
-            "set-cookie",
-            "cookie",
-        ];
-        let lower = line.to_ascii_lowercase();
-        let mut headers = Vec::new();
-
-        for name in NAMES {
-            let prefix = format!("{name}:");
-            let mut search_from = 0;
-
-            while let Some(offset) = lower[search_from..].find(&prefix) {
-                let index = search_from + offset;
-
-                if is_secret_boundary_before(line.as_bytes(), index) {
-                    headers.push((index, *name));
-                }
-
-                search_from = index + name.len();
-            }
-        }
-
-        headers.sort_unstable_by_key(|(index, _)| *index);
-        headers.dedup_by_key(|(index, _)| *index);
-        if headers.is_empty() {
-            return line.to_owned();
-        }
-
-        let mut output = String::with_capacity(line.len());
-        let mut copied_through = 0;
-
-        for (position, (index, name)) in headers.iter().enumerate() {
-            let mut value_start = index + name.len() + 1;
-
-            while line
-                .as_bytes()
-                .get(value_start)
-                .is_some_and(u8::is_ascii_whitespace)
-            {
-                value_start += 1;
-            }
-
-            let value_end = headers
-                .get(position + 1)
-                .map(|(next, _)| *next)
-                .unwrap_or(line.len());
-
-            output.push_str(&line[copied_through..value_start]);
-            output.push_str(&self.replacement);
-            copied_through = value_end;
-        }
-
-        output.push_str(&line[copied_through..]);
-
-        output
-    }
-
     fn redact_assignments(&self, line: &str) -> String {
-        let bytes = line.as_bytes();
         let mut output = String::with_capacity(line.len());
         let mut copied_through = 0;
         let mut index = 0;
 
-        while index < bytes.len() {
-            if !is_secret_boundary_before(bytes, index) {
-                index = next_char_boundary(line, index);
+        while let Some(offset) = line[index..].find(is_name_character) {
+            let start = index + offset;
+            index = name_end(line, start);
 
+            let name =
+                percent_encoding::percent_decode_str(&line[start..index]).decode_utf8_lossy();
+
+            if !self.is_sensitive_key(&*name) {
                 continue;
             }
 
-            let key_end = assignment_key_end(line, index);
-
-            if key_end == index {
-                index = next_char_boundary(line, index);
-
+            let Some(value) = assigned_value(&line[index..]) else {
                 continue;
-            }
+            };
+            let quote = opening_quote(value);
+            let secret = &value[quote.len()..];
+            let secret_length = if !quote.is_empty() {
+                quoted_length(secret, quote)
+            } else if secret.starts_with(['{', '[']) || is_credential_header(&name) {
+                secret.len()
+            } else {
+                secret
+                    .find(|character: char| {
+                        character.is_ascii_whitespace() || matches!(character, '&' | ';' | ',')
+                    })
+                    .unwrap_or(secret.len())
+            };
+            let secret_start = line.len() - secret.len();
 
-            if !is_secret_assignment(&line[index..key_end]) {
-                index = key_end;
-
-                continue;
-            }
-
-            let mut separator = key_end;
-
-            while separator < bytes.len() && bytes[separator].is_ascii_whitespace() {
-                separator += 1;
-            }
-
-            if !matches!(bytes.get(separator), Some(b'=' | b':')) {
-                index = key_end;
-
-                continue;
-            }
-
-            let mut value_start = separator + 1;
-
-            while value_start < bytes.len() && bytes[value_start].is_ascii_whitespace() {
-                value_start += 1;
-            }
-
-            if value_start == bytes.len() {
-                index = value_start;
-
-                continue;
-            }
-
-            let value_end = secret_value_end(line, value_start);
-
-            output.push_str(&line[copied_through..value_start]);
+            output.push_str(&line[copied_through..secret_start]);
             output.push_str(&self.replacement);
-            copied_through = value_end;
-            index = value_end;
+            copied_through = secret_start + secret_length;
+            index = copied_through;
         }
 
         output.push_str(&line[copied_through..]);
@@ -300,119 +224,110 @@ impl Default for Redactor {
     }
 }
 
-fn assignment_key_end(line: &str, start: usize) -> usize {
-    let key = &line[start..];
+fn is_name_character(character: char) -> bool {
+    character.is_ascii_alphanumeric() || matches!(character, '%' | '_' | '-')
+}
+
+/// Where the name starting at `start` ends, with any text in brackets after it.
+fn name_end(line: &str, start: usize) -> usize {
+    let name = &line[start..];
     let mut depth = 0_usize;
 
-    key.char_indices()
+    name.char_indices()
         .find(|(offset, character)| {
-            let encoded = key[*offset..].get(..3);
+            let encoded = name[*offset..].get(..3);
 
-            if *character == '[' || encoded.is_some_and(|value| value.eq_ignore_ascii_case("%5b")) {
+            if *offset > 0
+                && (*character == '['
+                    || encoded.is_some_and(|value| value.eq_ignore_ascii_case("%5b")))
+            {
                 depth += 1;
 
                 return false;
             }
 
-            if *character == ']' || encoded.is_some_and(|value| value.eq_ignore_ascii_case("%5d")) {
-                depth = depth.saturating_sub(1);
+            if depth > 0
+                && (*character == ']'
+                    || encoded.is_some_and(|value| value.eq_ignore_ascii_case("%5d")))
+            {
+                depth -= 1;
 
                 return false;
             }
 
-            if depth > 0 && !matches!(character, '=' | '&' | ';') {
-                return false;
+            if depth > 0 {
+                return matches!(character, '=' | '&' | ';' | ':');
             }
 
-            !character.is_ascii_alphanumeric() && !matches!(character, '%' | '_' | '-')
+            !is_name_character(*character)
         })
         .map_or(line.len(), |(offset, _)| start + offset)
 }
 
-fn is_secret_assignment(key: &str) -> bool {
-    const KEYS: &[&str] = &[
-        "auth",
-        "token",
-        "access_token",
-        "refresh_token",
-        "api_key",
-        "apikey",
-        "secret",
-        "client_secret",
-        "password",
-        "pass",
-        "pwd",
-        "db_password",
-        "private_key",
-        "signature",
-        "credential",
-        "credentials",
-        "dsn",
-        "authorization",
-        "cookie",
-        "x-api-key",
-        "proxy-authorization",
-    ];
-    let Ok(key) = percent_encoding::percent_decode_str(key).decode_utf8() else {
-        return false;
-    };
-    let (name, mut indices) = key.split_at(key.find('[').unwrap_or(key.len()));
+/// The value a name is assigned, read from the text after the name.
+fn assigned_value(after_name: &str) -> Option<&str> {
+    let separator = after_name
+        .trim_start_matches(['\\', '"', '\'', ']'])
+        .trim_start();
+    let value = separator
+        .strip_prefix("=>")
+        .or_else(|| separator.strip_prefix('='))
+        .or_else(|| separator.strip_prefix(':'))?
+        .trim_start();
 
-    if !KEYS
+    // `Auth::user()` is a PHP static call.
+    (!value.is_empty() && !separator.starts_with("::")).then_some(value)
+}
+
+/// The quote `value` opens with, or an empty string. JSON inside a JSON string
+/// opens with `\"`, so the quote includes the backslashes before it.
+fn opening_quote(value: &str) -> &str {
+    let unescaped = value.trim_start_matches('\\');
+
+    if unescaped.starts_with(['"', '\'']) {
+        &value[..=value.len() - unescaped.len()]
+    } else {
+        ""
+    }
+}
+
+/// How much of `text`, which follows an opening `quote`, comes before the
+/// closing one.
+fn quoted_length(text: &str, quote: &str) -> usize {
+    let escapes = quote.len() - 1;
+    let mut backslashes = 0;
+
+    for (index, byte) in text.bytes().enumerate() {
+        if byte == b'\\' {
+            backslashes += 1;
+
+            continue;
+        }
+
+        if byte == quote.as_bytes()[escapes] {
+            // Each level of nesting doubles the backslashes of the text inside it.
+            let escaped = backslashes > escapes && (backslashes - escapes) / (escapes + 1) % 2 == 1;
+            // SQL and CSV double a quote inside a value: `'it''s'`.
+            let continues = text[index + 1..]
+                .starts_with(|next: char| next.is_alphanumeric() || next == char::from(byte));
+
+            if !escaped && !continues {
+                return index - backslashes.min(escapes);
+            }
+        }
+
+        backslashes = 0;
+    }
+
+    text.len()
+}
+
+/// Whether `name` is an `Authorization`, `Cookie`, or `X-Api-Key` header,
+/// including `Proxy-Authorization`, `Set-Cookie`, and PHP's `HTTP_COOKIE`.
+fn is_credential_header(name: &str) -> bool {
+    let name = name.trim_end_matches(']').to_ascii_lowercase();
+
+    ["authorization", "cookie", "x-api-key"]
         .iter()
-        .any(|candidate| name.eq_ignore_ascii_case(candidate))
-    {
-        return false;
-    }
-
-    while let Some(index) = indices.strip_prefix('[') {
-        let Some((_, rest)) = index.split_once(']') else {
-            return false;
-        };
-
-        indices = rest;
-    }
-
-    indices.is_empty()
-}
-
-fn is_secret_boundary_before(bytes: &[u8], index: usize) -> bool {
-    index == 0
-        || !matches!(
-            bytes[index - 1],
-            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'-'
-        )
-}
-
-fn next_char_boundary(value: &str, index: usize) -> usize {
-    index
-        + value[index..]
-            .chars()
-            .next()
-            .expect("index is in bounds")
-            .len_utf8()
-}
-
-fn secret_value_end(value: &str, start: usize) -> usize {
-    let bytes = value.as_bytes();
-    let quote = matches!(bytes[start], b'\'' | b'\"').then_some(bytes[start]);
-    let mut index = if quote.is_some() { start + 1 } else { start };
-
-    while index < bytes.len() {
-        if quote.is_some_and(|quote| bytes[index] == quote) {
-            return index + 1;
-        }
-        if quote.is_none()
-            && matches!(
-                bytes[index],
-                b'&' | b';' | b',' | b' ' | b'\t' | b'\r' | b'\n'
-            )
-        {
-            return index;
-        }
-
-        index = next_char_boundary(value, index);
-    }
-
-    value.len()
+        .any(|header| name.ends_with(header))
 }

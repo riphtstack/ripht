@@ -418,7 +418,7 @@ fn generic_redaction_handles_nested_and_encoded_assignments_idempotently() {
         ),
         (
             "auth[bad=value&auth[]=opaque&safe=yes",
-            "auth[bad=value&auth[]=<redacted>&safe=yes",
+            "auth[bad=<redacted>&auth[]=<redacted>&safe=yes",
         ),
     ] {
         let redacted = redactor.redact(value);
@@ -426,6 +426,163 @@ fn generic_redaction_handles_nested_and_encoded_assignments_idempotently() {
         assert_eq!(redacted, expected, "input: {value}");
         assert_eq!(redactor.redact(&redacted), expected, "second pass: {value}");
     }
+}
+
+#[test]
+fn redaction_hides_the_value_of_every_sensitive_name() {
+    let redactor = Redactor::default();
+
+    for (value, expected) in [
+        ("REDIS_PASSWORD=x", "REDIS_PASSWORD=<redacted>"),
+        ("APP_KEY=base64:c2VjcmV0", "APP_KEY=<redacted>"),
+        (
+            "AWS_SECRET_ACCESS_KEY=abc/def+1 AWS_REGION=us-east-1",
+            "AWS_SECRET_ACCESS_KEY=<redacted> AWS_REGION=us-east-1",
+        ),
+        (
+            "GET /reset?token=x&a=b HTTP/1.1",
+            "GET /reset?token=<redacted>&a=b HTTP/1.1",
+        ),
+        (
+            "user[name]=ana&user[password]=x&a=b",
+            "user[name]=ana&user[password]=<redacted>&a=b",
+        ),
+        (
+            "CACHE_URL=redis://user:pass@cache:6379/0",
+            "CACHE_URL=redis://<redacted>@cache:6379/0",
+        ),
+        ("password='two words' a=b", "password='<redacted>' a=b"),
+        ("password='日本 語' a=b", "password='<redacted>' a=b"),
+        ("password=\"no closing quote", "password=\"<redacted>"),
+        (
+            "SET password = 'it''s here', name = 'ana'",
+            "SET password = '<redacted>', name = 'ana'",
+        ),
+        (
+            "['password' => 'two words', 'a' => 'b']",
+            "['password' => '<redacted>', 'a' => 'b']",
+        ),
+        (
+            "[password] => x [a] => b",
+            "[password] => <redacted> [a] => b",
+        ),
+    ] {
+        let redacted = redactor.redact(value);
+
+        assert_eq!(redacted, expected, "input: {value}");
+        assert_eq!(redactor.redact(&redacted), expected, "second pass: {value}");
+    }
+}
+
+#[test]
+fn redaction_hides_sensitive_json_members() {
+    let redactor = Redactor::default();
+
+    for (value, expected) in [
+        (
+            r#"{"password":"x","a":1}"#,
+            r#"{"password":"<redacted>","a":1}"#,
+        ),
+        (
+            r#"{ "password" : "two words, and more", "a" : 1 }"#,
+            r#"{ "password" : "<redacted>", "a" : 1 }"#,
+        ),
+        (
+            r#"{"password":"a\"b, c\\","a":1}"#,
+            r#"{"password":"<redacted>","a":1}"#,
+        ),
+        (
+            r#"[{"id":1},{"db":{"host":"h","password":"x"},"a":1}]"#,
+            r#"[{"id":1},{"db":{"host":"h","password":"<redacted>"},"a":1}]"#,
+        ),
+        (
+            r#"{"a":1,"credentials":{"user":"ana","code":"x y"}}"#,
+            r#"{"a":1,"credentials":<redacted>"#,
+        ),
+        (
+            r#"{"authorization":"Bearer abc","a":1}"#,
+            r#"{"authorization":"<redacted>","a":1}"#,
+        ),
+        (
+            r#"{"body":"{\"password\":\"a\\\"b, c\\\\\",\"a\":1}"}"#,
+            r#"{"body":"{\"password\":\"<redacted>\",\"a\":1}"}"#,
+        ),
+        (
+            r#"{"body":"password=\"cut short","a":1}"#,
+            r#"{"body":"password=\"<redacted>","a":1}"#,
+        ),
+    ] {
+        let redacted = redactor.redact(value);
+
+        assert_eq!(redacted, expected, "input: {value}");
+        assert_eq!(redactor.redact(&redacted), expected, "second pass: {value}");
+    }
+}
+
+#[test]
+fn redaction_hides_authorization_and_cookies_to_the_end_of_the_line() {
+    let redactor = Redactor::default();
+
+    for (value, expected) in [
+        (
+            "Authorization: Bearer abc\nHost: example.test",
+            "Authorization: <redacted>\nHost: example.test",
+        ),
+        ("authorization=Bearer abc", "authorization=<redacted>"),
+        (
+            "Proxy-Authorization: Digest username=\"ana\", response=\"x\"",
+            "Proxy-Authorization: <redacted>",
+        ),
+        (
+            "[HTTP_AUTHORIZATION] => Basic abc",
+            "[HTTP_AUTHORIZATION] => <redacted>",
+        ),
+        ("X-Api-Key: abc,def", "X-Api-Key: <redacted>"),
+        ("Cookie: sid=abc; theme=dark", "Cookie: <redacted>"),
+        (
+            "Set-Cookie: sid=abc; Path=/; HttpOnly",
+            "Set-Cookie: <redacted>",
+        ),
+        ("HTTP_COOKIE=sid=abc; theme=dark", "HTTP_COOKIE=<redacted>"),
+    ] {
+        assert_eq!(redactor.redact(value), expected, "input: {value}");
+    }
+}
+
+#[test]
+fn redaction_leaves_ordinary_text_unchanged() {
+    let redactor = Redactor::default();
+
+    for value in [
+        "KEYBOARD=us",
+        "monkey=1",
+        "tokenizer=on",
+        "Your password was changed.",
+        "Enter the password:",
+        r#"Undefined array key "password" in login.php:12"#,
+        "Auth::user() and Token::create() returned null",
+        r#"{"author":"ana","keys":[1,2]}"#,
+        "https://example.test/a@b?page=2",
+    ] {
+        assert_eq!(redactor.redact(value), value);
+    }
+}
+
+#[test]
+fn redaction_stays_fast_on_a_long_line() {
+    let redactor = Redactor::default();
+
+    // Reading any of these lines more than once per character takes minutes.
+    for piece in ["a[", "\\", "[", "key ", "key\\", "key[", "://", "key=\"\\"] {
+        redactor.redact(&piece.repeat(200_000));
+    }
+
+    let line = "token=x&page=2&".repeat(100_000);
+
+    assert_eq!(
+        redactor.redact(&line),
+        "token=<redacted>&page=2&".repeat(100_000)
+    );
 }
 
 #[cfg(windows)]
