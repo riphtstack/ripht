@@ -287,11 +287,22 @@ fn a_process_folder_renamed_during_a_request_stays_the_processs_folder() {
 #[cfg(unix)]
 #[test]
 fn a_process_folder_no_path_leads_to_stays_the_processs_folder() {
+    // SAFETY: takes no argument.
+    if unsafe { libc::geteuid() } == 0 {
+        return; // A superuser may enter every folder.
+    }
     let long_name = "d".repeat(200);
+    // Linux still names a folder below one the process may not enter, and PHP
+    // opens a relative script by that name.
+    let below_a_closed_folder = if cfg!(target_os = "linux") {
+        "Failed opening required 'public/index.php'"
+    } else {
+        "relative"
+    };
 
-    for (mode, folders) in [
-        (0o000, vec!["start"]),
-        (0o755, vec![long_name.as_str(); 25]),
+    for (mode, folders, answer) in [
+        (0o000, vec!["start"], below_a_closed_folder),
+        (0o755, vec![long_name.as_str(); 25], "relative"),
     ] {
         let application = Application::new("echo include './part.php';");
         let above = application
@@ -313,7 +324,8 @@ fn a_process_folder_no_path_leads_to_stays_the_processs_folder() {
             let relative = WebRequest::get()
                 .build("public/index.php")
                 .expect("a web request");
-            assert_eq!(printed(relative), "relative");
+            let text = printed(relative);
+            assert!(text.contains(answer), "{text}");
             assert_eq!(process_folder_inode(), start);
 
             assert_eq!(printed(application.web_request()), "part");
