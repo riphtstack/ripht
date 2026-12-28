@@ -88,19 +88,42 @@ pub(super) fn finalize_response(
     observer: AccessObserver,
 ) -> Response {
     insert_date_header(&mut response);
-    let status = response.status().as_u16();
-    let mut response = suppress_head_body(is_head, response);
-    observer.set_status(status);
+    if !sends_body(is_head, response.status()) {
+        *response.body_mut() = Body::new(HeadersOnly);
+    }
+    observer.set_status(response.status().as_u16());
     observer.mark_response_finalized();
-    let body = std::mem::replace(response.body_mut(), Body::empty());
-    *response.body_mut() = Body::new(ObservedBody::new(body, observer));
-    response
+
+    response.map(|body| Body::new(ObservedBody::new(body, observer)))
 }
 
-fn suppress_head_body(is_head: bool, mut response: Response) -> Response {
-    if is_head {
-        *response.body_mut() = Body::empty();
+/// Whether HTTP lets the response carry a body (RFC 9110, sections 9.3.2,
+/// 15.3.5, 15.3.6 and 15.4.5).
+pub(super) fn sends_body(is_head: bool, status: StatusCode) -> bool {
+    !is_head
+        && !matches!(
+            status,
+            StatusCode::NO_CONTENT | StatusCode::RESET_CONTENT | StatusCode::NOT_MODIFIED
+        )
+}
+
+/// The end of a response that has no body. Its length is unknown, because axum
+/// writes a known length of 0 as `Content-Length: 0`, which RFC 9110, section
+/// 8.6, forbids where it isn't the length `GET` would send.
+struct HeadersOnly;
+
+impl HttpBody for HeadersOnly {
+    type Data = Bytes;
+    type Error = std::convert::Infallible;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        _context: &mut Context<'_>,
+    ) -> Poll<Option<Result<HttpFrame<Self::Data>, Self::Error>>> {
+        Poll::Ready(None)
     }
 
-    response
+    fn is_end_stream(&self) -> bool {
+        true
+    }
 }

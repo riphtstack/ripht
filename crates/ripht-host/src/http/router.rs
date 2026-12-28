@@ -526,20 +526,12 @@ where
         )
         .await;
     };
-    let mut head = match project_response_head(status, headers) {
+    let head = match project_response_head(status, headers) {
         Ok(head) => head,
         Err(error) => return finalize_failed_dispatch(dispatch, error).await,
     };
 
-    if head.streaming
-        && !is_head
-        && !matches!(
-            head.status,
-            StatusCode::NO_CONTENT | StatusCode::RESET_CONTENT | StatusCode::NOT_MODIFIED
-        )
-    {
-        head.headers.remove(CONTENT_LENGTH);
-        head.content_length = None;
+    if head.streaming && sends_body(is_head, head.status) {
         let hold = match granted_channel(&head, is_head).and_then(|channel| streams.hold(&channel))
         {
             Some(HoldAttempt::Held(hold, permit)) => Some((hold, permit)),
@@ -564,7 +556,7 @@ where
 
 async fn prepare_buffered_response<A>(
     mut dispatch: OwnedDispatch<DynamicRequest, A>,
-    head: ProjectedHead,
+    mut head: ProjectedHead,
     is_head: bool,
     response_buffer_limit: usize,
     response_buffer_budget: Arc<ResponseBufferBudget>,
@@ -595,27 +587,25 @@ where
         };
     }
 
-    if let Err(error) = validate_buffered_body(&head, &body) {
-        return finalize_failed_dispatch(dispatch, error).await;
-    }
-
-    let mut head = head;
-    set_buffered_content_length(&mut head, body.len());
-    let suppress_body = is_head
-        || matches!(
-            head.status,
-            StatusCode::NO_CONTENT | StatusCode::RESET_CONTENT | StatusCode::NOT_MODIFIED
-        );
-    let response_body = if suppress_body {
-        drop(buffer_lease);
+    if !sends_body(is_head, head.status) {
         tokio::spawn(complete_background_dispatch(dispatch, None));
-        Body::empty()
-    } else {
-        let (body, incomplete) = OrdinaryResponseBody::with_lease(Bytes::from(body), buffer_lease);
-        tokio::spawn(complete_background_dispatch(dispatch, Some(incomplete)));
-        Body::new(body)
-    };
-    response_from_head(head, response_body)
+        return response_from_head(head, Body::empty());
+    }
+    match head.content_length {
+        Some(length) if length != body.len() => {
+            let error = projection_error("response content-length does not match buffered body");
+            return finalize_failed_dispatch(dispatch, error).await;
+        }
+        Some(_) => {}
+        None => {
+            head.headers
+                .insert(CONTENT_LENGTH, HeaderValue::from(body.len()));
+        }
+    }
+    let (body, incomplete) = OrdinaryResponseBody::with_lease(Bytes::from(body), buffer_lease);
+    tokio::spawn(complete_background_dispatch(dispatch, Some(incomplete)));
+
+    response_from_head(head, Body::new(body))
 }
 
 async fn collect_buffered_body<A>(
@@ -681,41 +671,6 @@ where
                 )));
             }
         }
-    }
-}
-
-fn validate_buffered_body(head: &ProjectedHead, body: &[u8]) -> Result<(), RuntimeError> {
-    if head.status != StatusCode::NOT_MODIFIED
-        && let Some(length) = head.content_length
-        && length != body.len()
-    {
-        return Err(projection_error(
-            "response content-length does not match buffered body",
-        ));
-    }
-    if matches!(
-        head.status,
-        StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED | StatusCode::RESET_CONTENT
-    ) && !body.is_empty()
-    {
-        return Err(projection_error(
-            "body is forbidden for this response status",
-        ));
-    }
-    Ok(())
-}
-
-fn set_buffered_content_length(head: &mut ProjectedHead, body_length: usize) {
-    if head.content_length.is_none()
-        && !matches!(
-            head.status,
-            StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED
-        )
-    {
-        head.headers.insert(
-            CONTENT_LENGTH,
-            HeaderValue::from_str(&body_length.to_string()).expect("response length"),
-        );
     }
 }
 
@@ -979,16 +934,10 @@ pub(super) fn project_response_head(
         .and_then(|value| value.split(';').next())
         .map(str::trim)
         .is_some_and(|value| value.eq_ignore_ascii_case("text/event-stream"));
-    match status {
-        StatusCode::NO_CONTENT if content_length.is_some() => {
-            return Err(projection_error(
-                "204 response cannot declare content-length",
-            ));
-        }
-        StatusCode::RESET_CONTENT if content_length.is_some_and(|length| length != 0) => {
-            return Err(projection_error("205 response content-length must be zero"));
-        }
-        _ => {}
+    if status == StatusCode::RESET_CONTENT {
+        headers.insert(CONTENT_LENGTH, HeaderValue::from(0));
+    } else if status == StatusCode::NO_CONTENT || streaming {
+        headers.remove(CONTENT_LENGTH);
     }
 
     Ok(ProjectedHead {

@@ -933,7 +933,7 @@ async fn the_development_server_serves_through_a_link_out_of_the_root_only_under
 }
 
 #[tokio::test]
-async fn dynamic_http_projects_buffered_headers_lengths_and_no_body_statuses() {
+async fn dynamic_http_projects_buffered_headers_and_lengths() {
     let temp = TempDir::new().expect("tempdir");
     let marker = temp.path().join("pids");
     let runtime = Arc::new(
@@ -962,30 +962,7 @@ async fn dynamic_http_projects_buffered_headers_lengths_and_no_body_statuses() {
     assert!(head.contains("content-length: 8"));
     assert!(head.ends_with("\r\n\r\n"));
 
-    for (path, status, length) in [
-        ("/status-204-empty", "204", None),
-        ("/status-205-empty", "205", Some("0")),
-        ("/status-304-empty", "304", None),
-    ] {
-        let response = request(address, path).await;
-        assert!(response.starts_with(&format!("HTTP/1.1 {status}")));
-        if let Some(length) = length {
-            assert!(
-                response.contains(&format!("content-length: {length}")),
-                "{path}: {response}"
-            );
-        } else {
-            assert!(!response.contains("content-length:"));
-        }
-        assert!(response.ends_with("\r\n\r\n"));
-    }
-
-    for path in [
-        "/content-length-mismatch",
-        "/status-204-body",
-        "/status-205-body",
-        "/status-304-body",
-    ] {
+    for path in ["/content-length-mismatch", "/transfer-encoding"] {
         let response = request(address, path).await;
         assert!(response.starts_with("HTTP/1.1 502"), "{path}: {response}");
         wait_for_worker_idle(runtime.as_ref()).await;
@@ -1200,7 +1177,7 @@ async fn held_semantic_streams_ignore_flush_without_permitting_no_body_bytes() {
 
     let head = request_method(address, "HEAD", "/sse-head-flush").await;
     assert!(head.starts_with("HTTP/1.1 200"));
-    assert!(head.contains("content-length: 12"));
+    assert!(!head.contains("content-length"), "{head}");
     assert!(head.ends_with("\r\n\r\n"));
     for (path, status) in [
         ("/sse-204-flush", "204"),
@@ -3811,29 +3788,101 @@ async fn keep_alive_request(stream: &mut tokio::net::TcpStream, path: &str) -> S
         .write_all(format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes())
         .await
         .expect("request");
-    let head = read_until(stream, b"\r\n\r\n").await;
-    let split = head
-        .windows(4)
-        .position(|window| window == b"\r\n\r\n")
-        .expect("head end")
-        + 4;
-    let text = String::from_utf8_lossy(&head[..split]).to_ascii_lowercase();
-    assert!(text.starts_with("http/1.1 200"), "{text}");
-    let length: usize = text
-        .lines()
-        .find_map(|line| line.strip_prefix("content-length: "))
-        .expect("content length")
-        .trim()
-        .parse()
-        .expect("numeric content length");
-    let mut body = head[split..].to_vec();
-    body.resize(length, 0);
+    let (head, mut body) = read_head(stream).await;
+    assert!(head.starts_with("http/1.1 200"), "{head}");
+    let received = body.len();
+    body.resize(content_length(&head).expect("content length"), 0);
     stream
-        .read_exact(&mut body[head.len() - split..])
+        .read_exact(&mut body[received..])
         .await
         .expect("response body");
 
     String::from_utf8(body).expect("body text")
+}
+
+/// The next response's status line and headers in lower case, and the bytes
+/// received after them.
+async fn read_head(stream: &mut tokio::net::TcpStream) -> (String, Vec<u8>) {
+    let mut head = read_until(stream, b"\r\n\r\n").await;
+    let end = head
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .expect("head end")
+        + 4;
+    let rest = head.split_off(end);
+
+    (String::from_utf8_lossy(&head).to_lowercase(), rest)
+}
+
+fn content_length(head: &str) -> Option<usize> {
+    head.lines()
+        .find_map(|line| line.strip_prefix("content-length: "))
+        .map(|length| length.parse().expect("numeric content length"))
+}
+
+/// The next request on the connection is answered by the bytes right after the
+/// first response, so a response that sends a body it may not, or a length
+/// that isn't its own, fails here.
+#[tokio::test]
+async fn every_response_leaves_its_connection_ready_for_the_next_request() {
+    let temp = TempDir::new().expect("tempdir");
+    let marker = temp.path().join("pids");
+    let runtime = Arc::new(
+        start_runtime(
+            config(1, 1, Duration::from_secs(5)),
+            vec![command(&marker)],
+            TestInit {
+                application: "http",
+            },
+            resolver(&temp),
+        )
+        .await
+        .expect("runtime"),
+    );
+    let (address, shutdown, task) = server(Arc::clone(&runtime)).await;
+
+    for (method, path, status, length) in [
+        ("HEAD", "/ordinary", 201, Some(8)),
+        ("HEAD", "/undeclared-length", 200, None),
+        ("HEAD", "/asset.txt", 200, Some(11)),
+        ("HEAD", "/status-204", 204, None),
+        ("GET", "/status-204", 204, None),
+        ("GET", "/status-205", 205, Some(0)),
+        ("GET", "/status-304", 304, None),
+        ("GET", "/sse-204-flush", 204, None),
+    ] {
+        let mut stream = tokio::net::TcpStream::connect(address)
+            .await
+            .expect("connect");
+        stream
+            .write_all(format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes())
+            .await
+            .expect("request");
+        let (head, rest) = read_head(&mut stream).await;
+
+        assert!(
+            head.starts_with(&format!("http/1.1 {status}")),
+            "{path}: {head}"
+        );
+        assert_eq!(content_length(&head), length, "{method} {path}: {head}");
+        assert!(!head.contains("transfer-encoding"), "{path}: {head}");
+        assert!(rest.is_empty(), "{path}: {rest:?}");
+        wait_for_worker_idle(runtime.as_ref()).await;
+        assert!(
+            keep_alive_request(&mut stream, "/follow-up")
+                .await
+                .ends_with(":/follow-up"),
+            "{method} {path}"
+        );
+        wait_for_worker_idle(runtime.as_ref()).await;
+    }
+
+    shutdown.send(()).expect("server shutdown");
+    task.await.expect("server task").expect("server");
+    runtime
+        .shutdown(ShutdownRequest::forced(Some("test".to_string())))
+        .await
+        .expect("runtime shutdown");
 }
 
 /// The stalled client holds its stream's permit only until the timeout: the

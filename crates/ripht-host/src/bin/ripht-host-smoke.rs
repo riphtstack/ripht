@@ -1100,7 +1100,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             },
         };
 
-        let (status, headers, emit_body) = match path {
+        let (status, headers) = match path {
             "/ordinary" => (
                 201,
                 vec![
@@ -1109,38 +1109,37 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     ("set-cookie".to_string(), "one=1".to_string()),
                     ("set-cookie".to_string(), "two=2".to_string()),
                 ],
-                true,
             ),
-            "/content-length-mismatch" => (
+            "/connection-headers" => (
                 200,
-                vec![("content-length".to_string(), "1".to_string())],
-                true,
+                [
+                    ("Connection", "close"),
+                    ("Keep-Alive", "timeout=5"),
+                    ("Proxy-Connection", "close"),
+                    ("TE", "trailers"),
+                    ("Trailer", "X-Sum"),
+                    ("Upgrade", "h2c"),
+                    ("X-Name", "caf\u{e9}"),
+                ]
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .to_vec(),
             ),
-            "/status-204-empty" => (204, Vec::new(), false),
-            "/status-204-body" => (204, Vec::new(), true),
-            "/status-205-empty" => (
-                205,
-                vec![("content-length".to_string(), "0".to_string())],
-                false,
+            "/content-length-mismatch" => {
+                (200, vec![("content-length".to_string(), "1".to_string())])
+            }
+            "/transfer-encoding" => (
+                200,
+                vec![("transfer-encoding".to_string(), "chunked".to_string())],
             ),
-            "/status-205-body" => (205, Vec::new(), true),
-            "/status-304-empty" => (
-                304,
-                vec![("content-length".to_string(), "42".to_string())],
-                false,
-            ),
-            "/status-304-body" => (
-                304,
-                vec![("content-length".to_string(), "42".to_string())],
-                true,
-            ),
-            "/status-404" => (404, Vec::new(), true),
-            "/status-500" => (500, Vec::new(), true),
-            "/status-mismatch" => (200, Vec::new(), true),
+            "/status-204" => (204, vec![("content-length".to_string(), "0".to_string())]),
+            "/status-205" => (205, vec![("content-length".to_string(), "9".to_string())]),
+            "/status-304" => (304, vec![("content-length".to_string(), "42".to_string())]),
+            "/status-404" => (404, Vec::new()),
+            "/status-500" => (500, Vec::new()),
+            "/status-mismatch" => (200, Vec::new()),
             _ => (
                 200,
                 vec![("content-type".to_string(), "text/plain".to_string())],
-                true,
             ),
         };
         let body = match path {
@@ -1157,16 +1156,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 headers,
             },
         )?;
-        if emit_body {
-            write_frame(
-                &mut output,
-                &WorkerResponseFrame::Body {
-                    request_id,
-                    identity,
-                    bytes: body,
-                },
-            )?;
-        }
+        write_frame(
+            &mut output,
+            &WorkerResponseFrame::Body {
+                request_id,
+                identity,
+                bytes: body,
+            },
+        )?;
         if path == "/ordinary-barrier" {
             marker_event(marker.as_ref(), "ordinary_body")?;
             wait_for_signal(marker.as_ref(), "ordinary_end")?;

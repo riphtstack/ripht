@@ -179,38 +179,30 @@ fn response_head_rejects_unsafe_final_metadata() {
 }
 
 #[test]
-fn response_head_applies_streaming_and_no_body_length_rules() {
-    let streaming = project_response_head(
-        200,
-        vec![
-            (
-                "content-type".to_string(),
-                "text/event-stream; charset=utf-8".to_string(),
-            ),
-            ("content-length".to_string(), "12".to_string()),
-        ],
-    )
-    .expect("streaming head");
-    assert!(streaming.streaming);
-    assert_eq!(streaming.content_length, Some(12));
-    assert_eq!(streaming.headers[CONTENT_LENGTH], "12");
-
-    assert!(
-        project_response_head(
-            204,
+fn response_head_keeps_a_declared_length_only_where_it_describes_the_response() {
+    for (status, content_type, sent) in [
+        (200, "text/plain", Some("42")),
+        (200, "text/event-stream; charset=utf-8", None),
+        (204, "text/plain", None),
+        (205, "text/plain", Some("0")),
+        (304, "text/plain", Some("42")),
+    ] {
+        let head = project_response_head(
+            status,
             vec![
-                ("content-type".to_string(), "text/event-stream".to_string()),
-                ("content-length".to_string(), "0".to_string()),
+                ("content-type".to_string(), content_type.to_string()),
+                ("content-length".to_string(), "42".to_string()),
             ],
         )
-        .is_err()
-    );
-    assert!(
-        project_response_head(205, vec![("content-length".to_string(), "1".to_string())],).is_err()
-    );
-    assert!(
-        project_response_head(304, vec![("content-length".to_string(), "42".to_string())],).is_ok()
-    );
+        .expect("response head");
+        let length = head.headers.get(CONTENT_LENGTH);
+
+        assert_eq!(
+            length.map(|length| length.to_str().expect("length text")),
+            sent,
+            "{status} {content_type}"
+        );
+    }
 }
 
 fn granted(status: u16, extra: &[(&str, &str)], is_head: bool) -> (ProjectedHead, Option<String>) {
