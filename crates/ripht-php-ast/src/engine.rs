@@ -18,9 +18,9 @@ use super::project::ProjectIndexCache;
 use super::records::{
     DeclarationQueryPayload, NodeQueryPayload, ProjectIndexPayload, ReferenceQueryPayload,
     SourceFactQueryPayload, TokenQueryPayload, TypeQueryFilter, TypeQueryPayload,
-    TypeQueryWarningRecord,
+    TypeQueryWarningRecord, VendorScope,
 };
-use super::records::{ErrorPayload, ParsePayload, SourceMetadata, VendorScope};
+use super::records::{ErrorPayload, ParsePayload, SourceMetadata};
 use super::request::SourceRequest;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use super::request::{
@@ -103,7 +103,7 @@ impl SourceEngine {
     /// # Example
     ///
     /// ```rust
-    /// use ripht_php_ast::SourceEngine;
+    /// use ripht_php_ast::{ReferenceKind, SourceEngine};
     ///
     /// let engine = SourceEngine::builder().build()?;
     ///
@@ -112,7 +112,9 @@ impl SourceEngine {
     ///
     /// assert!(!parsed.has_errors);
     /// assert!(parsed.file.wrapped);
-    /// assert!(parsed.references.iter().any(|r| r.kind == "function" && r.name == "computeTotal"));
+    /// assert!(parsed.references.iter().any(|reference| {
+    ///     reference.kind == ReferenceKind::Function && reference.name == "computeTotal"
+    /// }));
     /// # Ok::<(), ripht_php_ast::SourceError>(())
     /// ```
     pub fn parse(&self, source: &[u8], name: Option<&str>) -> ParsePayload {
