@@ -1,5 +1,6 @@
 use std::ffi::OsString;
 use std::fs;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -29,7 +30,7 @@ fn defaults_and_file_discovery_keep_path_bases_distinct() {
     assert_eq!(defaults.public_root(), Path::new("public"));
     assert_eq!(defaults.front_controller(), Path::new("public/index.php"));
     assert_eq!(defaults.build_store(), None);
-    assert_eq!(defaults.address(), "127.0.0.1:8747");
+    assert_eq!(defaults.address(), SocketAddr::from(([127, 0, 0, 1], 8747)));
     assert_eq!(defaults.workers().get(), 1);
     assert!(defaults.trace_includes().is_empty());
     assert!(defaults.trace_excludes().is_empty());
@@ -506,6 +507,11 @@ fn an_error_names_the_setting_and_where_its_value_came_from() {
             "[build] store from the environment variable RIPHT_BUILD_STORE must be the path of a folder",
         ),
         (
+            "RIPHT_SERVE_ADDRESS",
+            "app.example.com:80",
+            "[serve] address from the environment variable RIPHT_SERVE_ADDRESS must be an IP address or \"localhost\" with a port, such as \"127.0.0.1:8747\"",
+        ),
+        (
             "RIPHT_SERVE_WORKERS",
             "abc",
             "[serve] workers from the environment variable RIPHT_SERVE_WORKERS must be a whole number, 1 or higher",
@@ -674,7 +680,7 @@ fn paths_scripts_and_address_are_checked_before_consumption() {
         .build()
         .expect("CLI values");
     assert_eq!(config.front_controller(), Path::new("web/start.php"));
-    assert_eq!(config.address(), "localhost:0");
+    assert_eq!(config.address(), SocketAddr::from(([127, 0, 0, 1], 0)));
 
     let root_public = ConfigBuilder::new(root.path(), root.path())
         .cli(overrides(|set| set.public_root = Some(PathBuf::from("."))))
@@ -696,7 +702,15 @@ fn paths_scripts_and_address_are_checked_before_consumption() {
             })
         ));
     }
-    for address in [":8080", "localhost:65536", "localhost:invalid"] {
+    for address in [
+        ":8080",
+        "localhost",
+        "localhost:65536",
+        "localhost:invalid",
+        "app.example.com:8080",
+        "[localhost]:8080",
+        "::1:8080:9090:x",
+    ] {
         assert!(matches!(
             ConfigBuilder::new(root.path(), root.path())
                 .overrides(overrides(|set| set.address = Some(String::from(address))))

@@ -6,6 +6,7 @@ use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs;
 use std::io;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::num::NonZeroU32;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
@@ -42,7 +43,7 @@ pub enum ConfigKey {
     /// `[php] build` — PHP build pinned by the project (default: none;
     /// overridden via `RIPHT_PHP_BUILD` in [`PhpSelection::resolve`]).
     PhpBuild,
-    /// `[serve] address` — HTTP listening `host:port`
+    /// `[serve] address` — IP address and port the HTTP server listens on
     /// (default: `127.0.0.1:8747`, env override: `RIPHT_SERVE_ADDRESS`).
     Address,
     /// `[serve] workers` — number of PHP worker processes (default: `1`,
@@ -263,7 +264,7 @@ pub struct ConfigOverrides {
     /// Runtime build store directory (relative to the invocation directory
     /// unless absolute).
     pub build_store: Option<PathBuf>,
-    /// Listener `host:port` (for example, `"127.0.0.1:8747"`).
+    /// IP address or `localhost`, with a port (for example, `"127.0.0.1:8747"`).
     pub address: Option<String>,
     /// Number of PHP worker processes (must be at least `1`).
     pub workers: Option<u32>,
@@ -469,7 +470,9 @@ impl ConfigKey {
             Self::PhpBuild => {
                 r#"the name of a PHP build; "builtin" is reserved for the PHP inside the program"#
             }
-            Self::Address => r#"an address and a port, such as "127.0.0.1:8747""#,
+            Self::Address => {
+                r#"an IP address or "localhost" with a port, such as "127.0.0.1:8747""#
+            }
             Self::Workers => "a whole number, 1 or higher",
             Self::TraceInclude | Self::TraceExclude => {
                 r#"a list of names in quotes, such as ["strlen"]"#
@@ -521,7 +524,7 @@ pub enum ConfigDirectory {
 /// | `[php] build` | none | `RIPHT_PHP_BUILD` (via [`PhpSelection::resolve`]) | Pinned PHP build name or ID |
 /// | `[php.ini]` | none | — | Startup PHP INI directives (all values must be TOML strings) |
 /// | `[build] store` | none | `RIPHT_BUILD_STORE` | Directory holding project PHP runtime builds |
-/// | `[serve] address` | `127.0.0.1:8747` | `RIPHT_SERVE_ADDRESS` | Listener `host:port` |
+/// | `[serve] address` | `127.0.0.1:8747` | `RIPHT_SERVE_ADDRESS` | IP address and port to listen on; `localhost` is `127.0.0.1` |
 /// | `[serve] workers` | `1` | `RIPHT_SERVE_WORKERS` | Number of PHP workers (must be >= 1) |
 /// | `[serve] write_timeout` | unset | `RIPHT_SERVE_WRITE_TIMEOUT` | Stalled connection write timeout (for example, `"30s"`) |
 /// | `[serve.trace] include` | `[]` | `RIPHT_SERVE_TRACE_INCLUDE` (JSON array) | Ordered function patterns included in request traces |
@@ -605,7 +608,7 @@ pub struct Config {
     build_store: Setting<Option<PathBuf>>,
     php_build: Setting<Option<String>>,
     build_store_path: Option<PathBuf>,
-    address: Setting<String>,
+    address: Setting<SocketAddr>,
     workers: Setting<NonZeroU32>,
     trace_include: Setting<Vec<String>>,
     trace_exclude: Setting<Vec<String>>,
@@ -696,10 +699,10 @@ impl Config {
         self.build_store_path.as_deref()
     }
 
-    /// Returns the HTTP listener `host:port` string (default:
-    /// `"127.0.0.1:8747"`).
-    pub fn address(&self) -> &str {
-        &self.address.value
+    /// Returns the address and port the HTTP server listens on (default:
+    /// `127.0.0.1:8747`).
+    pub fn address(&self) -> SocketAddr {
+        self.address.value
     }
 
     /// Returns the validated, nonzero PHP worker count (default: `1`).
@@ -797,7 +800,7 @@ impl Config {
 ///     .overrides(overrides)
 ///     .build()?;
 ///
-/// assert_eq!(config.address(), "0.0.0.0:9000");
+/// assert_eq!(config.address().to_string(), "0.0.0.0:9000");
 /// assert_eq!(config.workers().get(), 8);
 /// assert_eq!(config.origin(ConfigKey::Address).winner().source, ConfigSource::Builder);
 /// assert_eq!(config.origin(ConfigKey::PublicRoot).winner().source, ConfigSource::Default);
@@ -1005,7 +1008,7 @@ struct Settings {
     front_controller: Setting<PathBuf>,
     build_store: Setting<Option<PathBuf>>,
     php_build: Setting<Option<String>>,
-    address: Setting<String>,
+    address: Setting<SocketAddr>,
     workers: Setting<NonZeroU32>,
     trace_include: Setting<Vec<String>>,
     trace_exclude: Setting<Vec<String>>,
@@ -1020,7 +1023,7 @@ impl Default for Settings {
             front_controller: Setting::new(PathBuf::from("public/index.php")),
             build_store: Setting::new(None),
             php_build: Setting::new(None),
-            address: Setting::new(String::from("127.0.0.1:8747")),
+            address: Setting::new(SocketAddr::from((Ipv4Addr::LOCALHOST, 8747))),
             workers: Setting::new(NonZeroU32::MIN),
             trace_include: Setting::new(Vec::new()),
             trace_exclude: Setting::new(Vec::new()),
@@ -1039,7 +1042,7 @@ impl Settings {
                 FileValue::FrontController(value) => self.set_front_controller(value, site)?,
                 FileValue::BuildStore(value) => self.set_build_store(value, site)?,
                 FileValue::PhpBuild(value) => self.php_build.replace(Some(value), site),
-                FileValue::Address(value) => self.set_address(value, site)?,
+                FileValue::Address(value) => self.set_address(&value, site)?,
                 FileValue::Workers(value) => self.set_workers(value, site)?,
                 FileValue::TraceInclude(value) => self.set_trace_include(value, site)?,
                 FileValue::TraceExclude(value) => self.set_trace_exclude(value, site)?,
@@ -1078,7 +1081,7 @@ impl Settings {
                 ConfigKey::BuildStore => self.set_build_store(PathBuf::from(value), site)?,
                 ConfigKey::PhpBuild => unreachable!("PHP selection resolves its own override"),
                 ConfigKey::Address => {
-                    self.set_address(os_string(value, ConfigKey::Address, &site)?, site)?
+                    self.set_address(&os_string(value, ConfigKey::Address, &site)?, site)?
                 }
                 ConfigKey::Workers => {
                     let workers = os_string(value, ConfigKey::Workers, &site)?
@@ -1121,7 +1124,7 @@ impl Settings {
             self.set_build_store(value, site.clone())?;
         }
         if let Some(value) = overrides.address {
-            self.set_address(value, site.clone())?;
+            self.set_address(&value, site.clone())?;
         }
         if let Some(value) = overrides.workers {
             self.set_workers(value, site.clone())?;
@@ -1188,11 +1191,9 @@ impl Settings {
         Ok(())
     }
 
-    fn set_address(&mut self, value: String, site: ConfigSourceSite) -> Result<(), ConfigError> {
-        if !is_valid_address(&value) {
-            return Err(invalid(ConfigKey::Address, &site));
-        }
-        self.address.replace(value, site);
+    fn set_address(&mut self, value: &str, site: ConfigSourceSite) -> Result<(), ConfigError> {
+        let address = parse_address(value).ok_or_else(|| invalid(ConfigKey::Address, &site))?;
+        self.address.replace(address, site);
         Ok(())
     }
 
@@ -1670,23 +1671,12 @@ fn normalized_relative_path(path: &Path) -> PathBuf {
     }
 }
 
-fn is_valid_address(address: &str) -> bool {
-    let Some((host, port)) = address.rsplit_once(':') else {
-        return false;
-    };
-    let host = if host.starts_with('[') && host.ends_with(']') {
-        &host[1..host.len() - 1]
-    } else if host.contains([':', '[', ']']) {
-        return false;
-    } else {
-        host
-    };
-
-    !host.is_empty()
-        && !host.chars().any(char::is_whitespace)
-        && !port.is_empty()
-        && port.bytes().all(|byte| byte.is_ascii_digit())
-        && port.parse::<u16>().is_ok()
+/// Reads `localhost` as the IPv4 loopback address, so no name is looked up.
+fn parse_address(value: &str) -> Option<SocketAddr> {
+    match value.strip_prefix("localhost:") {
+        Some(port) => format!("{}:{port}", Ipv4Addr::LOCALHOST).parse().ok(),
+        None => value.parse().ok(),
+    }
 }
 
 fn has_windows_drive_prefix(bytes: &[u8]) -> bool {
