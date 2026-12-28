@@ -95,9 +95,9 @@ pub fn app_error_source(
 #[cfg(feature = "app")]
 /// Accepts lower-level application discovery controls.
 pub fn accepts_app_discovery(
-    _: ripht::app::ProjectDiscovery,
+    _: ripht::app::ProjectDescriptor,
     _: ripht::advanced::app::EntrypointPolicy,
-    _: ripht::advanced::app::ComposerManifestMatch,
+    _: ripht::advanced::app::ComposerLocation,
 ) {
 }
 

@@ -8,16 +8,9 @@ use std::path::PathBuf;
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum DiscoveryError {
-    /// The working directory passed to discovery (or [`std::env::current_dir`])
-    /// could not be resolved on disk.
-    #[error("failed to resolve current directory {path}: {source}")]
-    ResolveCurrentDirectory {
-        /// The working directory path that failed to resolve.
-        path: PathBuf,
-        /// The underlying I/O error.
-        #[source]
-        source: io::Error,
-    },
+    /// [`std::env::current_dir`] failed while resolving a relative path.
+    #[error("failed to resolve the current directory: {0}")]
+    ResolveCurrentDirectory(#[source] io::Error),
 
     /// The target project path does not exist or could not be canonicalized.
     #[error("failed to resolve project path {path}: {source}")]
@@ -27,14 +20,6 @@ pub enum DiscoveryError {
         /// The underlying I/O error.
         #[source]
         source: io::Error,
-    },
-
-    /// The working directory path exists, but it is a file rather than a
-    /// directory.
-    #[error("current directory is not a directory: {path}")]
-    CurrentDirectoryNotDirectory {
-        /// The resolved path that was not a directory.
-        path: PathBuf,
     },
 
     /// The requested project path exists, but it is a file rather than a

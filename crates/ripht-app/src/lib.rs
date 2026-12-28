@@ -9,7 +9,7 @@
 //!
 //! | Need | Start here | What it does |
 //! |---|---|---|
-//! | Inspect a Composer project | [`App::discover`], [`discover_from`] | Walks up to `composer.json`, parses PSR-4 / PSR-0 / classmap / files autoload rules and requirements, detects web (`public/index.php`) and console (`artisan`, `bin/console`) entrypoints, and computes a [`DiscoveryFingerprint`]. |
+//! | Inspect a Composer project | [`App::discover`] | Walks up to `composer.json`, parses PSR-4 / PSR-0 / classmap / files autoload rules and requirements, detects web (`public/index.php`) and console (`artisan`, `bin/console`) entrypoints, and computes a [`DiscoveryFingerprint`]. |
 //! | Load `ripht.toml` settings | [`RiphtConfig`], [`ConfigBuilder`] | Merges defaults, `ripht.toml`, `RIPHT_*` env vars, CLI flags, and Rust overrides, plus `[php.ini]` startup directives—recording which layer won (`origin(key).winner()`) and every layer it replaced. |
 //! | Layer `.env` variables | [`EnvVars`], [`EnvVarsBuilder`] | Stacks `.env` files and named in-memory layers without modifying the parent process environment. Tracks override history, reports dotenv lint warnings, filters views for child processes ([`EnvVarsView`]), and redacts values in `Debug`. |
 //! | Scrub secrets from logs | [`Redactor`] | Flags sensitive variable names (`DB_PASSWORD`, `API_KEY`, ...) and redacts credentials in URLs, HTTP headers, and `key=value` lines. |
@@ -117,10 +117,7 @@ pub use env_vars::{
 pub use error::DiscoveryError;
 pub use fingerprint::DiscoveryFingerprint;
 pub use plan::{ApplicationPlan, PlanError, RuntimeIdentity, SourceIdentity};
-pub use project::{
-    ComposerLocation, ComposerManifestMatch, ProjectCandidate, ProjectDiscovery, ProjectRoot,
-    ProjectSelection, discover_from, locate_composer_from,
-};
+pub use project::{ComposerLocation, ProjectRoot, locate_composer_from};
 pub use project_path::ProjectPath;
 pub use redaction::Redactor;
 pub use requirement::{Requirement, RequirementScope};
@@ -142,9 +139,6 @@ impl App {
     /// Walks upward from `path` until it finds a `composer.json` file. When
     /// `path` is relative, it is resolved against [`std::env::current_dir`];
     /// when `path` is absolute, the process working directory is not queried.
-    ///
-    /// If you want to handle "no project found" without an error—or list
-    /// Composer projects in immediate subdirectories—use [`discover_from`].
     ///
     /// # Examples
     ///
@@ -205,24 +199,15 @@ impl App {
         path: &Path,
         current_directory: impl FnOnce() -> io::Result<PathBuf>,
     ) -> Result<Self, DiscoveryError> {
-        let discovery = if path.is_absolute() {
-            project::discover_absolute(path)?
+        let path = if path.is_absolute() {
+            path.to_path_buf()
         } else {
-            let current_directory =
-                current_directory().map_err(|source| DiscoveryError::ResolveCurrentDirectory {
-                    path: Path::new(".").to_path_buf(),
-                    source,
-                })?;
-            discover_from(&current_directory, Some(path))?
+            current_directory()
+                .map_err(DiscoveryError::ResolveCurrentDirectory)?
+                .join(path)
         };
-        let search_directory = discovery.search_directory().to_path_buf();
-        let descriptor = discovery
-            .into_project()
-            .ok_or(DiscoveryError::ProjectNotFound {
-                path: search_directory,
-            })?;
 
-        Ok(Self { descriptor })
+        project::read_project_from(&path).map(|descriptor| Self { descriptor })
     }
 
     /// Returns the immutable [`ProjectDescriptor`] captured at discovery time
@@ -260,6 +245,22 @@ mod tests {
             app.descriptor().root().path(),
             project.path().canonicalize().expect("canonical project")
         );
+    }
+
+    #[test]
+    fn relative_paths_resolve_against_the_current_directory() {
+        let parent = tempfile::tempdir().expect("parent");
+        let root = parent.path().join("project");
+        std::fs::create_dir(&root).expect("project");
+        std::fs::write(root.join("composer.json"), "{}").expect("manifest");
+        let expected = root.canonicalize().expect("canonical project");
+
+        for (current, path) in [(parent.path(), "project"), (root.as_path(), "")] {
+            let app =
+                App::discover_with(Path::new(path), || Ok(current.to_path_buf())).expect("app");
+
+            assert_eq!(app.descriptor().root().path(), expected);
+        }
     }
 
     #[test]

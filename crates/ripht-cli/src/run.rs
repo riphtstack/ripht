@@ -25,7 +25,7 @@ use std::process::ExitCode;
 
 use clap::Args;
 use ripht::Engine;
-use ripht::advanced::app::{ComposerManifestMatch, locate_composer_from, parse_composer};
+use ripht::advanced::app::{locate_composer_from, parse_composer};
 use ripht::advanced::execution::SapiConfig;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use ripht::advanced::extension::SignalStop;
@@ -596,7 +596,7 @@ fn script_fork_boot(script: &Path) -> Option<ForkBoot> {
 /// Discovers the Composer `vendor/autoload.php` governing `directory` for
 /// forked PHP children under the same rules as [`script_fork_boot`].
 pub(super) fn directory_fork_boot(directory: &Path) -> Option<ForkBoot> {
-    let location = locate_composer_from(directory, ComposerManifestMatch::File).ok()??;
+    let location = locate_composer_from(directory).ok()??;
     let project = parse_composer(&location).ok()?;
     let autoload = project.vendor_directory().join("autoload.php");
 

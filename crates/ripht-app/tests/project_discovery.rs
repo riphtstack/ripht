@@ -2,8 +2,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use ripht_app::{
-    App, ComposerManifestMatch, DiscoveryError, EntrypointPolicy, ProjectSelection,
-    RequirementScope, discover_entrypoints, discover_from, locate_composer_from, parse_composer,
+    App, DiscoveryError, DiscoveryFingerprint, EntrypointPolicy, RequirementScope,
+    discover_entrypoints, locate_composer_from, parse_composer,
 };
 use tempfile::TempDir;
 
@@ -27,32 +27,27 @@ fn project(composer: &str) -> TempDir {
     project
 }
 
+fn fingerprint(root: &Path) -> DiscoveryFingerprint {
+    let app = App::discover(root).expect("app");
+
+    app.descriptor().fingerprint().clone()
+}
+
 #[test]
-fn discovers_current_ancestor_and_explicit_project_paths() {
+fn discovery_walks_up_to_the_project_root() {
     let parent = tempfile::tempdir().expect("parent");
     let root = parent.path().join("project");
     let nested = root.join("src/Feature");
     directory(&nested);
     file(&root, "composer.json", r#"{"name":"acme/app"}"#);
 
-    let ancestor = discover_from(&nested, None).expect("ancestor discovery");
-    assert_eq!(ancestor.selection(), ProjectSelection::Ancestor);
+    let app = App::discover(&nested).expect("app");
+
     assert_eq!(
-        ancestor.project().expect("project").root().path(),
+        app.descriptor().root().path(),
         root.canonicalize().expect("canonical root")
     );
-
-    let relative =
-        discover_from(parent.path(), Some(Path::new("project/src"))).expect("relative discovery");
-    assert_eq!(relative.selection(), ProjectSelection::Explicit);
-    assert_eq!(
-        relative.project().expect("project").composer().package(),
-        Some("acme/app")
-    );
-
-    let absolute = discover_from(parent.path(), Some(&nested)).expect("absolute discovery");
-    assert_eq!(absolute.selection(), ProjectSelection::Explicit);
-    assert!(absolute.candidates().is_empty());
+    assert_eq!(app.descriptor().composer().package(), Some("acme/app"));
 }
 
 #[test]
@@ -73,78 +68,27 @@ fn a_project_read_at_its_root_is_never_the_one_above() {
 }
 
 #[test]
-fn empty_input_uses_the_current_directory_search() {
-    let root = project("{}");
-
-    for input in [Path::new(""), Path::new("  \t")] {
-        let discovery = discover_from(root.path(), Some(input)).expect("discovery");
-        assert_eq!(discovery.selection(), ProjectSelection::Ancestor);
-        assert!(discovery.project().is_some());
-    }
-}
-
-#[test]
-fn high_level_discovery_requires_a_project() {
-    let root = project("{}");
-    let app = App::discover(root.path()).expect("app");
-
-    assert_eq!(
-        app.descriptor().root().path(),
-        root.path().canonicalize().expect("canonical root")
-    );
-
+fn discovery_requires_a_project() {
     let missing = tempfile::tempdir().expect("missing project");
+
     assert!(matches!(
         App::discover(missing.path()),
-        Err(DiscoveryError::ProjectNotFound { .. })
+        Err(DiscoveryError::ProjectNotFound { path })
+            if path == missing.path().canonicalize().expect("canonical directory")
     ));
 }
 
 #[test]
-fn invalid_project_paths_return_typed_failures() {
+fn a_file_is_not_a_project_path() {
     let root = tempfile::tempdir().expect("root");
-    let absent = root.path().join("absent");
-
-    assert!(matches!(
-        discover_from(root.path(), Some(&absent)),
-        Err(DiscoveryError::ResolveProjectPath { path, .. }) if path == absent
-    ));
-
+    file(root.path(), "ordinary-file", "contents");
     let ordinary_file = root.path().join("ordinary-file");
-    fs::write(&ordinary_file, "contents").expect("ordinary file");
-    assert!(matches!(
-        discover_from(root.path(), Some(&ordinary_file)),
-        Err(DiscoveryError::ProjectPathNotDirectory { path }) if path == ordinary_file.canonicalize().expect("canonical file")
-    ));
 
-    let error = discover_from(&ordinary_file, None).expect_err("current directory file");
     assert!(matches!(
-        &error,
-        DiscoveryError::CurrentDirectoryNotDirectory { path }
-            if path == &ordinary_file.canonicalize().expect("canonical file")
+        App::discover(&ordinary_file),
+        Err(DiscoveryError::ProjectPathNotDirectory { path })
+            if path == ordinary_file.canonicalize().expect("canonical file")
     ));
-    assert_eq!(
-        error.to_string(),
-        format!(
-            "current directory is not a directory: {}",
-            ordinary_file
-                .canonicalize()
-                .expect("canonical file")
-                .display()
-        )
-    );
-
-    let error = discover_from(root.path(), Some(&ordinary_file)).expect_err("project path file");
-    assert_eq!(
-        error.to_string(),
-        format!(
-            "project path is not a directory: {}",
-            ordinary_file
-                .canonicalize()
-                .expect("canonical file")
-                .display()
-        )
-    );
 }
 
 #[cfg(unix)]
@@ -153,11 +97,10 @@ fn nul_project_path_returns_a_typed_failure() {
     use std::ffi::OsString;
     use std::os::unix::ffi::OsStringExt;
 
-    let root = tempfile::tempdir().expect("root");
-    let invalid = PathBuf::from(OsString::from_vec(b"bad\0path".to_vec()));
+    let invalid = PathBuf::from(OsString::from_vec(b"/bad\0path".to_vec()));
 
     assert!(matches!(
-        discover_from(root.path(), Some(&invalid)),
+        App::discover(&invalid),
         Err(DiscoveryError::PathContainsNul { path }) if path == invalid
     ));
 }
@@ -165,7 +108,7 @@ fn nul_project_path_returns_a_typed_failure() {
 #[test]
 fn invalid_composer_json_preserves_the_parse_source() {
     let root = project("{");
-    let error = discover_from(root.path(), None).expect_err("invalid manifest");
+    let error = App::discover(root.path()).expect_err("invalid manifest");
 
     assert!(matches!(error, DiscoveryError::InvalidComposer { .. }));
     assert!(std::error::Error::source(&error).is_some());
@@ -175,7 +118,7 @@ fn invalid_composer_json_preserves_the_parse_source() {
 fn invalid_utf8_composer_json_is_a_read_failure() {
     let root = project("{}");
     file(root.path(), "composer.json", b"{\"name\":\"\xff\"}");
-    let error = discover_from(root.path(), None).expect_err("invalid UTF-8 manifest");
+    let error = App::discover(root.path()).expect_err("invalid UTF-8 manifest");
 
     assert!(matches!(error, DiscoveryError::ReadComposer { .. }));
     assert!(std::error::Error::source(&error).is_some());
@@ -184,7 +127,7 @@ fn invalid_utf8_composer_json_is_a_read_failure() {
 #[test]
 fn removed_composer_json_preserves_the_read_source() {
     let root = project("{}");
-    let location = locate_composer_from(root.path(), ComposerManifestMatch::File)
+    let location = locate_composer_from(root.path())
         .expect("lookup")
         .expect("location");
     fs::remove_file(location.path()).expect("remove manifest");
@@ -193,39 +136,6 @@ fn removed_composer_json_preserves_the_read_source() {
 
     assert!(matches!(error, DiscoveryError::ReadComposer { .. }));
     assert!(std::error::Error::source(&error).is_some());
-}
-
-#[test]
-fn no_project_reports_only_sorted_immediate_candidates() {
-    let root = tempfile::tempdir().expect("root");
-    file(root.path(), "zeta/composer.json", "{}");
-    file(root.path(), "alpha/composer.json", "{}");
-    file(root.path(), "ordinary/child/composer.json", "{}");
-
-    let discovery = discover_from(root.path(), None).expect("no-project discovery");
-    let names = discovery
-        .candidates()
-        .iter()
-        .map(|candidate| {
-            candidate
-                .root()
-                .path()
-                .file_name()
-                .expect("candidate name")
-                .to_string_lossy()
-                .into_owned()
-        })
-        .collect::<Vec<_>>();
-
-    assert_eq!(discovery.selection(), ProjectSelection::None);
-    assert!(discovery.project().is_none());
-    assert_eq!(names, ["alpha", "zeta"]);
-    assert!(
-        discovery
-            .candidates()
-            .iter()
-            .all(|candidate| candidate.composer_path().is_absolute())
-    );
 }
 
 #[test]
@@ -250,8 +160,8 @@ fn package_and_vendor_metadata_preserve_composer_path_semantics() {
         ),
     ] {
         file(&root, "composer.json", manifest);
-        let discovery = discover_from(&root, None).expect("metadata discovery");
-        let composer = discovery.project().expect("project").composer();
+        let app = App::discover(&root).expect("app");
+        let composer = app.descriptor().composer();
 
         assert_eq!(composer.package(), expected_package);
         assert_eq!(composer.vendor_directory(), expected_vendor);
@@ -266,13 +176,9 @@ fn package_and_vendor_metadata_preserve_composer_path_semantics() {
             serde_json::to_string(&absolute_vendor).expect("path json")
         ),
     );
-    let discovery = discover_from(&root, None).expect("absolute vendor discovery");
+    let app = App::discover(&root).expect("app");
     assert_eq!(
-        discovery
-            .project()
-            .expect("project")
-            .composer()
-            .vendor_directory(),
+        app.descriptor().composer().vendor_directory(),
         absolute_vendor
     );
 }
@@ -297,8 +203,8 @@ fn composer_source_maps_and_requirements_are_typed() {
         }"#,
     );
 
-    let discovery = discover_from(root.path(), None).expect("discovery");
-    let composer = discovery.project().expect("project").composer();
+    let app = App::discover(root.path()).expect("app");
+    let composer = app.descriptor().composer();
     let psr0 = composer.autoload().psr0();
     let psr4 = composer.autoload().psr4();
 
@@ -364,8 +270,8 @@ fn malformed_optional_composer_shapes_are_ignored() {
         }"#,
     );
 
-    let discovery = discover_from(root.path(), None).expect("discovery");
-    let composer = discovery.project().expect("project").composer();
+    let app = App::discover(root.path()).expect("app");
+    let composer = app.descriptor().composer();
 
     assert_eq!(composer.package(), None);
     assert_eq!(
@@ -579,33 +485,13 @@ fn discovery_fingerprint_tracks_only_discovery_inputs() {
     file(root.path(), "bin/console", "<?php echo 1;");
     file(root.path(), "src/Unrelated.php", "<?php class Unrelated {}");
 
-    let first = discover_from(root.path(), None)
-        .expect("first discovery")
-        .project()
-        .expect("project")
-        .fingerprint()
-        .clone();
+    let first = fingerprint(root.path());
     file(root.path(), "src/Unrelated.php", "<?php class Changed {}");
-    let unrelated = discover_from(root.path(), None)
-        .expect("unrelated discovery")
-        .project()
-        .expect("project")
-        .fingerprint()
-        .clone();
+    let unrelated = fingerprint(root.path());
     file(root.path(), "bin/console", "<?php echo 2;");
-    let entrypoint = discover_from(root.path(), None)
-        .expect("entrypoint discovery")
-        .project()
-        .expect("project")
-        .fingerprint()
-        .clone();
+    let entrypoint = fingerprint(root.path());
     file(root.path(), "composer.json", r#"{"name":"acme/changed"}"#);
-    let composer = discover_from(root.path(), None)
-        .expect("composer discovery")
-        .project()
-        .expect("project")
-        .fingerprint()
-        .clone();
+    let composer = fingerprint(root.path());
 
     assert_eq!(first, unrelated);
     assert_ne!(unrelated, entrypoint);
@@ -618,15 +504,9 @@ fn discovery_fingerprint_has_a_platform_independent_fixed_vector() {
     let root = project("{}");
     file(root.path(), "bin/console", "<?php echo 1;");
     file(root.path(), "public/index.php", "<?php echo 2;");
-    let fingerprint = discover_from(root.path(), None)
-        .expect("discovery")
-        .project()
-        .expect("project")
-        .fingerprint()
-        .clone();
 
     assert_eq!(
-        fingerprint.as_str(),
+        fingerprint(root.path()).as_str(),
         "315f44db489a3dd7927dc9d666edc59db1443bbdd99c393347382e897a143967"
     );
 }
@@ -640,16 +520,8 @@ fn discovery_fingerprint_is_independent_of_the_project_location() {
         file(root, "public/index.php", "<?php echo 2;");
     }
 
-    let first = App::discover(first.path())
-        .expect("first app")
-        .descriptor()
-        .fingerprint()
-        .clone();
-    let second = App::discover(second.path())
-        .expect("second app")
-        .descriptor()
-        .fingerprint()
-        .clone();
+    let first = fingerprint(first.path());
+    let second = fingerprint(second.path());
 
     assert_eq!(first, second);
 }
@@ -665,19 +537,11 @@ fn console_target_reselection_changes_the_discovery_fingerprint() {
     directory(&root.path().join("bin"));
     let declared = root.path().join("bin/console");
     symlink(root.path().join("inside/first"), &declared).expect("first link");
-    let first = App::discover(root.path())
-        .expect("first app")
-        .descriptor()
-        .fingerprint()
-        .clone();
+    let first = fingerprint(root.path());
 
     fs::remove_file(&declared).expect("remove first link");
     symlink(root.path().join("inside/second"), &declared).expect("second link");
-    let second = App::discover(root.path())
-        .expect("second app")
-        .descriptor()
-        .fingerprint()
-        .clone();
+    let second = fingerprint(root.path());
 
     assert_ne!(first, second);
 }
@@ -692,19 +556,11 @@ fn web_target_reselection_changes_the_discovery_fingerprint() {
     file(root.path(), "sites/second/index.php", "<?php echo 'same';");
     let declared = root.path().join("public");
     symlink(root.path().join("sites/first"), &declared).expect("first link");
-    let first = App::discover(root.path())
-        .expect("first app")
-        .descriptor()
-        .fingerprint()
-        .clone();
+    let first = fingerprint(root.path());
 
     fs::remove_file(&declared).expect("remove first link");
     symlink(root.path().join("sites/second"), &declared).expect("second link");
-    let second = App::discover(root.path())
-        .expect("second app")
-        .descriptor()
-        .fingerprint()
-        .clone();
+    let second = fingerprint(root.path());
 
     assert_ne!(first, second);
 }
@@ -716,56 +572,25 @@ fn discovery_fingerprint_streams_complete_large_entrypoints() {
     console[..5].copy_from_slice(b"<?php");
     file(root.path(), "bin/console", &console);
 
-    let first = discover_from(root.path(), None)
-        .expect("first discovery")
-        .project()
-        .expect("project")
-        .fingerprint()
-        .clone();
-    let second = discover_from(root.path(), None)
-        .expect("second discovery")
-        .project()
-        .expect("project")
-        .fingerprint()
-        .clone();
+    let first = fingerprint(root.path());
+    let second = fingerprint(root.path());
 
     console[4 * 1024 * 1024 - 1] = b'y';
     file(root.path(), "bin/console", &console);
-    let changed = discover_from(root.path(), None)
-        .expect("changed discovery")
-        .project()
-        .expect("project")
-        .fingerprint()
-        .clone();
+    let changed = fingerprint(root.path());
 
     assert_eq!(first, second);
     assert_ne!(second, changed);
 }
 
 #[test]
-fn lower_level_location_can_select_the_first_existing_manifest_path() {
+fn a_directory_named_composer_json_is_not_a_manifest() {
     let root = tempfile::tempdir().expect("root");
     let nested = root.path().join("nested");
     directory(&nested);
     directory(&root.path().join("composer.json"));
 
-    assert!(
-        locate_composer_from(&nested, ComposerManifestMatch::File)
-            .expect("file lookup")
-            .is_none()
-    );
-
-    let location = locate_composer_from(&nested, ComposerManifestMatch::ExistingPath)
-        .expect("existing lookup")
-        .expect("location");
-    assert_eq!(
-        location.root().path(),
-        root.path().canonicalize().expect("root")
-    );
-    assert!(matches!(
-        parse_composer(&location),
-        Err(DiscoveryError::ReadComposer { .. })
-    ));
+    assert!(locate_composer_from(&nested).expect("lookup").is_none());
 }
 
 #[test]
@@ -780,7 +605,7 @@ fn composer_locations_make_relative_lookup_results_absolute() {
         .strip_prefix(parent.path())
         .expect("relative root")
         .join("nested");
-    let location = locate_composer_from(&parent.path().join(relative), ComposerManifestMatch::File)
+    let location = locate_composer_from(&parent.path().join(relative))
         .expect("lookup")
         .expect("location");
     let composer = parse_composer(&location).expect("composer");
@@ -805,7 +630,7 @@ fn located_composer_symlinks_remain_metadata_inputs() {
     )
     .expect("composer symlink");
 
-    let location = locate_composer_from(&root, ComposerManifestMatch::File)
+    let location = locate_composer_from(&root)
         .expect("lookup")
         .expect("location");
     let composer = parse_composer(&location).expect("composer");

@@ -719,8 +719,8 @@ pub mod advanced {
         }
 
         pub use ripht_app::{
-            ComposerLocation, ComposerManifestMatch, EntrypointPolicy, discover_entrypoints,
-            discover_from, locate_composer_from, parse_composer,
+            ComposerLocation, EntrypointPolicy, discover_entrypoints, locate_composer_from,
+            parse_composer,
         };
     }
 
