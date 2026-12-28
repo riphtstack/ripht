@@ -322,6 +322,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
     )?;
 
+    if mode == "prespawned" {
+        write_frame(
+            &mut output,
+            &WorkerResponseFrame::Prespawned {
+                identity,
+                children: 3,
+            },
+        )?;
+    }
+
     if mode == "no-read-request"
         || (matches!(mode.as_str(), "no-read-once" | "no-read-once-hold") && spawn_count == 1)
     {

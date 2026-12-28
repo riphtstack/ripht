@@ -98,6 +98,8 @@ pub(crate) struct ChildWorker {
     pub(super) input: WorkerInputWriter,
     pub(super) input_owner: Option<tokio::task::JoinHandle<()>>,
     pub(super) stdout: WorkerStdout,
+    /// What a canceled [`next_event`](Self::next_event) read of a frame.
+    pub(super) partial_frame: PartialFrame,
     /// How the process ended; `None` until it is reaped.
     pub(super) exit_status: Option<ExitStatus>,
     pub(super) process_faults: ProcessFaults,
@@ -464,14 +466,23 @@ impl WorkerRequestControl {
     }
 }
 
+/// What an idle worker does next.
+pub(crate) enum IdleEvent {
+    Exited(ExitStatus),
+    /// Every PHP child it starts ahead of requests has booted, this many.
+    Prespawned(u32),
+}
+
 /// Where [`ChildWorker::execute`] delivers what a request's worker produces.
-pub(crate) struct RequestSinks<'a> {
+pub(crate) struct RequestSinks<'a, R> {
     /// Receives each validated response frame.
     pub(crate) frames: mpsc::Sender<WorkerResponseFrame>,
     /// Receives the request-bound control handle once the request is written.
     pub(crate) control: Option<oneshot::Sender<WorkerRequestControl>>,
     /// Answers the worker's host requests; `None` refuses them as unsupported.
     pub(crate) host_port: Option<&'a HostRequestPort>,
+    /// Called with the number of prespawned PHP children the worker reports.
+    pub(crate) prespawned: R,
 }
 
 pub(crate) struct SpawnFailure {
@@ -546,6 +557,7 @@ impl ChildWorker {
             input,
             input_owner: Some(input_owner),
             stdout: Box::new(stdout),
+            partial_frame: PartialFrame::default(),
             exit_status: None,
             process_faults: command.process_faults.clone(),
             descendants,
@@ -793,6 +805,7 @@ impl ChildWorker {
             input,
             input_owner: Some(input_owner),
             stdout,
+            partial_frame: PartialFrame::default(),
             exit_status: None,
             process_faults: command.process_faults.clone(),
             descendants,
@@ -878,19 +891,25 @@ impl ChildWorker {
     /// either: its handler runs while the worker's output is still read (see
     /// [`host_call_exchange`]). Reading stays in this loop, so every wait is
     /// inside the request deadline and the cancellation select.
-    pub(crate) async fn execute<T: Serialize + Sync + ?Sized>(
+    pub(crate) async fn execute<T, R, F>(
         &mut self,
         request_id: u64,
         payload: &T,
         trace: bool,
         deadline: tokio::time::Instant,
         mut cancelled: watch::Receiver<bool>,
-        sinks: RequestSinks<'_>,
-    ) -> Result<(), RuntimeError> {
+        sinks: RequestSinks<'_, R>,
+    ) -> Result<(), RuntimeError>
+    where
+        T: Serialize + Sync + ?Sized,
+        R: Fn(u32) -> F,
+        F: Future<Output = ()>,
+    {
         let RequestSinks {
             frames,
             control,
             host_port,
+            prespawned,
         } = sinks;
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         let request =
@@ -918,8 +937,19 @@ impl ChildWorker {
             while !sequence.is_reusable() {
                 let frame = match read_during_call.pop_front() {
                     Some(frame) => frame,
-                    None => read_response_frame(&mut self.stdout).await?,
+                    None => {
+                        decode_response_frame(&self.partial_frame.read(&mut self.stdout).await?)?
+                    }
                 };
+
+                if let WorkerResponseFrame::Prespawned { identity, children } = frame
+                    && identity == self.identity
+                {
+                    prespawned(children).await;
+
+                    continue;
+                }
+
                 sequence
                     .accept(&frame)
                     .map_err(RuntimeError::from_wire_protocol)?;
@@ -981,6 +1011,7 @@ impl ChildWorker {
                             identity: self.identity,
                             call_id,
                         },
+                        &prespawned,
                     )
                     .await?;
 
@@ -1048,6 +1079,44 @@ impl ChildWorker {
                     cleanup: Box::new(cleanup),
                 }),
             },
+        }
+    }
+
+    /// Waits until this idle child exits or reports its prespawned PHP
+    /// children. Canceling the wait loses neither.
+    ///
+    /// # Errors
+    ///
+    /// [`RuntimeError::Protocol`] when the child writes any other frame.
+    pub(crate) async fn next_event(&mut self) -> Result<IdleEvent, RuntimeError> {
+        let frame = tokio::select! {
+            biased;
+            status = self.process_faults.wait(&mut self.child) => {
+                let status = status?;
+                self.exited(status);
+
+                return Ok(IdleEvent::Exited(status));
+            }
+            frame = self.partial_frame.read(&mut self.stdout) => frame,
+        };
+
+        match frame.and_then(|bytes| decode_response_frame(&bytes)) {
+            Ok(WorkerResponseFrame::Prespawned { identity, children })
+                if identity == self.identity =>
+            {
+                Ok(IdleEvent::Prespawned(children))
+            }
+            Ok(frame) => Err(RuntimeError::from_wire_protocol(
+                ProtocolError::FrameOrder {
+                    expected: "prespawned",
+                    actual: frame.kind(),
+                },
+            )),
+            // A child that closed its output is exiting.
+            Err(RuntimeError::UnexpectedEof | RuntimeError::Io(_)) => {
+                self.wait().await.map(IdleEvent::Exited)
+            }
+            Err(error) => Err(error),
         }
     }
 

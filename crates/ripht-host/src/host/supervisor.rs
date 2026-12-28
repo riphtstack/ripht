@@ -2324,6 +2324,9 @@ async fn apply_slot_event<P: Serialize + Send + Sync + 'static>(
                 operations,
             },
         ),
+        SlotEvent::Prespawned { identity, children } => {
+            pool.children_prespawned(identity, children);
+        }
         SlotEvent::StopRejected {
             operation,
             expected,

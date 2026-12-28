@@ -180,7 +180,7 @@ impl Floor {
         &self,
     ) -> impl FnOnce(ripht_php_worker::WorkerReporter) + Send + Sync + 'static {
         let facts = self.facts();
-        move |_| fork::ready(&facts)
+        move |reporter| fork::ready(&facts, reporter)
     }
 
     /// The serve worker's after-request hook: [`reset`](Self::reset), so no

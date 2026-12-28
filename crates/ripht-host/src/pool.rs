@@ -82,6 +82,10 @@ pub struct WorkerStatus {
     pub request_count: u64,
     /// ID of the most recent request leased to this slot, if any.
     pub last_request_id: Option<u64>,
+    /// How many PHP children the current worker had booted when it first held
+    /// every child it starts ahead of requests; `0` until then, and for a
+    /// worker that starts none.
+    pub prespawned: u32,
 }
 
 struct WorkerSlot {
@@ -393,6 +397,7 @@ impl<T> WorkerPool<T> {
                     state: WorkerState::Starting,
                     request_count: 0,
                     last_request_id: None,
+                    prespawned: 0,
                 },
                 requests_in_generation: 0,
                 active_request: None,
@@ -485,6 +490,17 @@ impl<T> WorkerPool<T> {
         slot.epoch = epoch;
 
         Ok(())
+    }
+
+    /// Records that `worker` has booted all PHP children it starts ahead of
+    /// requests.
+    pub(crate) fn children_prespawned(&mut self, worker: WorkerIdentity, children: u32) {
+        if let Ok(slot) = self.slot_mut(worker.slot_id())
+            && slot.status.generation == worker.generation()
+            && slot.status.pid == Some(worker.pid().get())
+        {
+            slot.status.prespawned = children;
+        }
     }
 
     /// Leases the oldest admitted job to an idle worker slot.
@@ -613,6 +629,7 @@ impl<T> WorkerPool<T> {
         }
 
         slot.status.pid = None;
+        slot.status.prespawned = 0;
         slot.active_request = None;
         slot.requests_in_generation = 0;
         slot.memory_recycle_pending = None;
@@ -1196,6 +1213,7 @@ impl<T> WorkerPool<T> {
 
         for slot in &mut self.slots {
             slot.status.pid = None;
+            slot.status.prespawned = 0;
             slot.status.state = WorkerState::Dead;
             slot.active_request = None;
         }

@@ -438,6 +438,7 @@ mod tests {
             state,
             request_count: 11,
             last_request_id: Some(5),
+            prespawned: 0,
         }
     }
 

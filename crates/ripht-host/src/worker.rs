@@ -71,7 +71,7 @@ impl ResponseSequence {
     ///   worker generation.
     /// - [`ProtocolError::FrameOrder`] — the frame kind is not valid at the
     ///   current sequence phase, including a host request after the request
-    ///   is complete.
+    ///   is complete, or belongs to no request.
     /// - [`ProtocolError::HostCallId`] — a host request carries a call id of
     ///   zero or above [`MAX_HOST_CALL_ID`], which no worker issues.
     pub(crate) fn accept(

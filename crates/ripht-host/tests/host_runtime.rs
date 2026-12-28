@@ -883,6 +883,34 @@ async fn a_roll_restarts_a_worker_stopped_for_memory() {
 }
 
 #[tokio::test]
+async fn the_status_shows_how_many_children_a_worker_prespawned() {
+    let temp = TempDir::new().expect("tempdir");
+    let marker = temp.path().join("pids");
+    let runtime = HostRuntime::<TestInit, TestRequest>::start(
+        config_builder(1, 1, 10, Duration::from_secs(5), Duration::from_secs(5))
+            .build()
+            .expect("pool config"),
+        vec![command("prespawned", &marker)],
+        init("prespawned children"),
+        resolver(&temp),
+    )
+    .await
+    .expect("runtime");
+    let prespawned = |workers: &[WorkerStatus]| workers[0].prespawned == 3;
+    wait_for_workers(&runtime, "the report", prespawned).await;
+
+    runtime
+        .dispatch("/after-report".to_string(), TextAdapter::new())
+        .await
+        .expect("a request after the report");
+
+    assert!(prespawned(&workers(&runtime)));
+    stop(&runtime).await;
+    assert_eq!(workers(&runtime)[0].prespawned, 0);
+    assert_all_reaped(&marker);
+}
+
+#[tokio::test]
 async fn active_worker_rss_breach_waits_for_request_done() {
     let temp = TempDir::new().expect("tempdir");
     let marker = temp.path().join("pids");

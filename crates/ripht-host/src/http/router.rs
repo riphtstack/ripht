@@ -109,6 +109,7 @@ where
                         "state": worker.state.as_str(),
                         "request_count": worker.request_count,
                         "last_request_id": worker.last_request_id,
+                        "prespawned": worker.prespawned,
                     })).collect::<Vec<_>>(),
                 }),
             };

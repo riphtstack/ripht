@@ -75,7 +75,9 @@ pub use command::WorkerCommand;
 pub use error::RuntimeError;
 pub use serve::serve_router;
 
-pub(crate) use child::{ChildWorker, FailedSpawnChild, RequestSinks, WorkerTraceConfigurator};
+pub(crate) use child::{
+    ChildWorker, FailedSpawnChild, IdleEvent, RequestSinks, WorkerTraceConfigurator,
+};
 #[cfg(all(test, unix))]
 pub(crate) use command::ProcessFaultControl;
 pub(crate) use serve::{NoDelayTcpListener, serve_tcp, serve_with_acceptor};
@@ -117,14 +119,16 @@ struct HostCallReplyTo {
 /// handler. A trace or trace-selection refusal is not that proof, so the read
 /// continues past one; a request carries at most one of each
 /// ([`ResponseSequence`]), so a third such frame ends the request as a protocol
-/// error instead of growing the queue. When the handler answers first, the
+/// error instead of growing the queue. A report of prespawned children belongs
+/// to no request and goes to `prespawned`. When the handler answers first, the
 /// reply is written and the read already in flight is finished, never
 /// restarted: a read cut short after its length prefix would split a frame.
-async fn host_call_exchange(
+async fn host_call_exchange<F: Future<Output = ()>>(
     call: impl Future<Output = HostCallResult>,
     stdout: &mut WorkerStdout,
     input: &WorkerInputWriter,
     reply_to: HostCallReplyTo,
+    prespawned: &impl Fn(u32) -> F,
 ) -> Result<VecDeque<WorkerResponseFrame>, RuntimeError> {
     let HostCallReplyTo {
         request_id,
@@ -152,6 +156,15 @@ async fn host_call_exchange(
             }
             frame = &mut next => {
                 let frame = frame?;
+
+                if let WorkerResponseFrame::Prespawned { identity: worker, children } = frame
+                    && worker == identity
+                {
+                    prespawned(children).await;
+
+                    continue;
+                }
+
                 let still_waiting = frame.request_id() == Some(request_id)
                     && frame.identity() == identity
                     && matches!(
@@ -250,8 +263,11 @@ async fn write_encoded_frame<W: AsyncWrite + Unpin>(
 async fn read_response_frame<R: AsyncRead + Unpin>(
     reader: &mut R,
 ) -> Result<WorkerResponseFrame, RuntimeError> {
-    let bytes = read_frame_bytes(reader).await?;
-    let frame: WorkerResponseFrame = decode_frame(&bytes)?;
+    decode_response_frame(&read_frame_bytes(reader).await?)
+}
+
+fn decode_response_frame(bytes: &[u8]) -> Result<WorkerResponseFrame, RuntimeError> {
+    let frame: WorkerResponseFrame = decode_frame(bytes)?;
     let limit = match frame {
         WorkerResponseFrame::HostRequest { .. } => HOST_REQUEST_FRAME_LIMIT,
         WorkerResponseFrame::HostCall { .. } => HOST_CALL_FRAME_LIMIT,
@@ -273,33 +289,68 @@ async fn read_response_frame<R: AsyncRead + Unpin>(
 pub(crate) async fn read_frame_bytes<R: AsyncRead + Unpin>(
     reader: &mut R,
 ) -> Result<Vec<u8>, RuntimeError> {
-    let mut length = [0_u8; 4];
-    reader
-        .read_exact(&mut length)
-        .await
-        .map_err(|error| match error.kind() {
+    PartialFrame::default().read(reader).await
+}
+
+/// The part of a frame read so far. A canceled read keeps it for the next one.
+#[derive(Default)]
+struct PartialFrame {
+    length: Vec<u8>,
+    body: Vec<u8>,
+}
+
+impl PartialFrame {
+    /// Reads the rest of the frame.
+    async fn read<R: AsyncRead + Unpin>(
+        &mut self,
+        reader: &mut R,
+    ) -> Result<Vec<u8>, RuntimeError> {
+        read_up_to(reader, &mut self.length, size_of::<u32>()).await?;
+        let length = self
+            .length
+            .first_chunk()
+            .map_or(0, |length| u32::from_be_bytes(*length)) as usize;
+
+        if length > DEFAULT_FRAME_LIMIT {
+            return Err(RuntimeError::from_wire_protocol(
+                ProtocolError::FrameTooLarge {
+                    length,
+                    limit: DEFAULT_FRAME_LIMIT,
+                },
+            ));
+        }
+
+        read_up_to(reader, &mut self.body, length).await?;
+        self.length.clear();
+
+        Ok(std::mem::take(&mut self.body))
+    }
+}
+
+/// Appends to `bytes` until it holds `length` of them.
+async fn read_up_to<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    bytes: &mut Vec<u8>,
+    length: usize,
+) -> Result<(), RuntimeError> {
+    bytes.reserve_exact(length - bytes.len());
+
+    while bytes.len() < length {
+        let missing = (length - bytes.len()) as u64;
+
+        match (&mut *reader).take(missing).read_buf(bytes).await {
+            Ok(0) => return Err(RuntimeError::UnexpectedEof),
+            Ok(_) => {}
             // Linux ends a Unix socket whose peer closed with input unread
             // with a reset, once the frames the peer sent have been read.
-            std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset => {
-                RuntimeError::UnexpectedEof
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {
+                return Err(RuntimeError::UnexpectedEof);
             }
-            _ => RuntimeError::Io(error),
-        })?;
-    let length = u32::from_be_bytes(length) as usize;
-
-    if length > DEFAULT_FRAME_LIMIT {
-        return Err(RuntimeError::from_wire_protocol(
-            ProtocolError::FrameTooLarge {
-                length,
-                limit: DEFAULT_FRAME_LIMIT,
-            },
-        ));
+            Err(error) => return Err(RuntimeError::Io(error)),
+        }
     }
 
-    let mut bytes = vec![0_u8; length];
-    reader.read_exact(&mut bytes).await?;
-
-    Ok(bytes)
+    Ok(())
 }
 
 /// How long a start that failed on a closed stream waits for the status of a

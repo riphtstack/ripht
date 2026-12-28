@@ -641,6 +641,7 @@ async fn a_host_request_without_a_port_is_refused_as_not_supported() {
                 frames,
                 control: None,
                 host_port: None,
+                prespawned: |_| std::future::ready(()),
             },
         )
         .await
@@ -687,6 +688,157 @@ async fn a_host_request_without_a_port_is_refused_as_not_supported() {
             }
         )]
     );
+}
+
+/// A live worker, and the output the test writes for it.
+fn scripted_worker() -> (ChildWorker, tokio::io::DuplexStream) {
+    let child = Command::new("/bin/sleep")
+        .arg("30")
+        .kill_on_drop(true)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("sleep process");
+    let command = WorkerCommand::new(PathBuf::from("/bin/sleep")).expect("absolute command");
+    let mut worker =
+        ChildWorker::from_test_child(child, 0, NonZeroU64::MIN, &command).expect("worker");
+    let (output, stdout) = tokio::io::duplex(64 * 1024);
+    worker.stdout = Box::new(stdout);
+
+    (worker, output)
+}
+
+fn prespawned_frame(worker: &ChildWorker, children: u32) -> Vec<u8> {
+    let report = WorkerResponseFrame::Prespawned {
+        identity: worker.identity(),
+        children,
+    };
+
+    framed(&serde_json::to_vec(&report).expect("report JSON"))
+}
+
+/// Polls for the worker's next event once, and cancels the wait.
+async fn cancel_next_event(worker: &mut ChildWorker) {
+    tokio::select! {
+        biased;
+        _ = worker.next_event() => panic!("no event is due"),
+        () = std::future::ready(()) => {}
+    }
+}
+
+#[tokio::test]
+async fn a_canceled_wait_keeps_the_part_of_a_report_it_read() {
+    let (mut worker, mut output) = scripted_worker();
+
+    for (children, cut) in [(1, 2), (2, 4), (3, 20)] {
+        let report = prespawned_frame(&worker, children);
+        output.write_all(&report[..cut]).await.expect("first part");
+        cancel_next_event(&mut worker).await;
+        output.write_all(&report[cut..]).await.expect("the rest");
+
+        assert!(matches!(
+            worker.next_event().await.expect("the report"),
+            IdleEvent::Prespawned(reported) if reported == children
+        ));
+    }
+}
+
+/// The report starts while the worker is idle and ends during its request.
+#[tokio::test]
+async fn a_request_delivers_a_report_that_a_canceled_wait_began_to_read() {
+    let (mut worker, mut output) = scripted_worker();
+    let (request_id, identity) = (7, worker.identity());
+    let report = prespawned_frame(&worker, 3);
+    output.write_all(&report[..10]).await.expect("first part");
+    cancel_next_event(&mut worker).await;
+    let mut rest = report[10..].to_vec();
+    for frame in [
+        WorkerResponseFrame::Head {
+            request_id,
+            identity,
+            status: 200,
+            headers: Vec::new(),
+        },
+        WorkerResponseFrame::ResponseEnd {
+            request_id,
+            identity,
+        },
+        WorkerResponseFrame::RequestDone {
+            request_id,
+            identity,
+            report: ripht_php_protocol::WorkerExecutionReport::success(200),
+        },
+    ] {
+        ripht_php_protocol::write_frame(&mut rest, &frame).expect("scripted frame");
+    }
+    output.write_all(&rest).await.expect("the rest");
+
+    let (frames, mut forwarded) = mpsc::channel(8);
+    let (_cancel, cancelled) = watch::channel(false);
+    let reported = std::sync::Mutex::new(Vec::new());
+    worker
+        .execute(
+            request_id,
+            &(),
+            true,
+            tokio::time::Instant::now() + Duration::from_secs(5),
+            cancelled,
+            RequestSinks {
+                frames,
+                control: None,
+                host_port: None,
+                prespawned: |children| {
+                    reported.lock().expect("reports").push(children);
+                    std::future::ready(())
+                },
+            },
+        )
+        .await
+        .expect("the request completes");
+
+    assert_eq!(*reported.lock().expect("reports"), [3]);
+    let mut kinds = Vec::new();
+    while let Some(frame) = forwarded.recv().await {
+        kinds.push(frame.kind());
+    }
+    assert_eq!(kinds, ["head", "response_end", "request_done"]);
+}
+
+#[tokio::test]
+async fn a_response_frame_from_an_idle_worker_is_a_protocol_error() {
+    let (mut worker, mut output) = scripted_worker();
+    let flush = WorkerResponseFrame::Flush {
+        request_id: 7,
+        identity: worker.identity(),
+    };
+    output
+        .write_all(&framed(&serde_json::to_vec(&flush).expect("flush JSON")))
+        .await
+        .expect("flush");
+
+    assert!(matches!(
+        worker.next_event().await,
+        Err(RuntimeError::Protocol(ProtocolError::FrameOrder {
+            expected: "prespawned",
+            actual: "flush",
+        }))
+    ));
+}
+
+#[tokio::test]
+async fn an_idle_worker_that_closed_its_output_is_waited_for() {
+    let (mut worker, output) = scripted_worker();
+    drop(output);
+    cancel_next_event(&mut worker).await;
+    let WorkerProcess::Exec(child) = &mut worker.child else {
+        unreachable!("the scripted worker is executed");
+    };
+    child.start_kill().expect("end the worker");
+
+    assert!(matches!(
+        worker.next_event().await.expect("the exit"),
+        IdleEvent::Exited(status) if !status.success()
+    ));
 }
 
 #[test]
@@ -902,6 +1054,7 @@ async fn parked_input_worker(faults: &ProcessFaultControl) -> (ChildWorker, ones
             input,
             input_owner: Some(input_owner),
             stdout: Box::new(stdout),
+            partial_frame: PartialFrame::default(),
             exit_status: None,
             process_faults: faults.0.clone(),
             descendants: WorkerDescendants::default(),
@@ -984,6 +1137,7 @@ fn forking_worker() -> ChildWorker {
         input,
         input_owner: Some(input_owner),
         stdout: Box::new(stdout),
+        partial_frame: PartialFrame::default(),
         exit_status: None,
         process_faults: ProcessFaults::default(),
         descendants: WorkerDescendants::default(),

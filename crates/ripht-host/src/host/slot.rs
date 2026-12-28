@@ -22,7 +22,7 @@ use crate::WorkerExit;
 use crate::access::AccessObserver;
 use crate::pool::{Job, Lease};
 use crate::runtime::{
-    ChildWorker, FailedSpawnChild, RequestSinks, RuntimeError, WorkerCommand,
+    ChildWorker, FailedSpawnChild, IdleEvent, RequestSinks, RuntimeError, WorkerCommand,
     WorkerTraceConfigurator,
 };
 #[cfg(windows)]
@@ -104,6 +104,11 @@ pub(super) enum SlotEvent<P> {
         identity: WorkerIdentity,
         exit: WorkerExit,
         status: ExitStatus,
+    },
+    /// Every PHP child the worker starts ahead of requests has booted.
+    Prespawned {
+        identity: WorkerIdentity,
+        children: u32,
     },
     StopRejected {
         operation: OperationId,
@@ -203,7 +208,7 @@ struct SlotActor<I, P> {
 
 enum SlotWake<P> {
     Command(Option<SlotCommand<P>>),
-    ChildExited(Result<ExitStatus, RuntimeError>),
+    Child(Result<IdleEvent, RuntimeError>),
     RetryChildWait,
 }
 
@@ -287,7 +292,7 @@ where
                         tokio::select! {
                             biased;
                             command = self.commands.recv() => SlotWake::Command(command),
-                            result = current.wait() => SlotWake::ChildExited(result),
+                            event = current.next_event() => SlotWake::Child(event),
                         }
                     }
                 }
@@ -297,7 +302,7 @@ where
             let flow = match wake {
                 SlotWake::Command(Some(command)) => self.handle_command(command, child).await,
                 SlotWake::Command(None) => SlotFlow::Break,
-                SlotWake::ChildExited(result) => self.handle_child_exit(result, child).await,
+                SlotWake::Child(event) => self.handle_child_event(event, child).await,
                 SlotWake::RetryChildWait => {
                     self.child_wait_retry_at = None;
                     SlotFlow::Continue
@@ -389,6 +394,7 @@ where
                 })
                 .await;
         };
+        let events = &self.events;
         let result = current
             .execute(
                 request_id,
@@ -400,6 +406,11 @@ where
                     frames,
                     control: worker_control,
                     host_port: host_port.as_ref(),
+                    prespawned: |children| async move {
+                        let _ = events
+                            .send(SlotEvent::Prespawned { identity, children })
+                            .await;
+                    },
                 },
             )
             .await;
@@ -639,17 +650,21 @@ where
         .await
     }
 
-    async fn handle_child_exit(
+    async fn handle_child_event(
         &mut self,
-        result: Result<ExitStatus, RuntimeError>,
+        event: Result<IdleEvent, RuntimeError>,
         child: &mut Option<OwnedChild>,
     ) -> SlotFlow {
         let Some(OwnedChild::Ready(current)) = child.as_mut() else {
             return SlotFlow::Continue;
         };
         let identity = current.identity();
-        match result {
-            Ok(status) => {
+        match event {
+            Ok(IdleEvent::Prespawned(children)) => {
+                self.send(SlotEvent::Prespawned { identity, children })
+                    .await
+            }
+            Ok(IdleEvent::Exited(status)) => {
                 let exit = if status.success() {
                     WorkerExit::Clean
                 } else {
