@@ -14,7 +14,7 @@
 
 | Goal | Use |
 | --- | --- |
-| Styled output, tables, trees, spinners, prompts, and `--json` | [`ripht-console`](https://github.com/riphtstack/ripht/tree/main/crates/ripht-console) |
+| Styled output, tables, trees, spinners, and prompts | [`ripht-console`](https://github.com/riphtstack/ripht/tree/main/crates/ripht-console) |
 | Low-level terminal facts, raw mode, alt screen, and key/mouse input | `ripht-terminal` (this crate) |
 
 ---

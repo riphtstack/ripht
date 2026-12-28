@@ -111,7 +111,7 @@ Register every function and class before PHP first runs in the process: before t
 
 ## Lower level
 
-Code that needs PHP's own registration structures can use `ripht::advanced::execution::native`. It registers functions from static tables, final classes whose public static methods are Rust (`configure_classes`), and classes of owned closures (`OwnedClass`). The [`native_bridge` example](https://github.com/riphtstack/ripht/blob/main/crates/ripht-php-sapi/examples/native_bridge.rs) shows that layer.
+Code that needs PHP's own registration structures can use `ripht::advanced::execution::native`. It registers functions from static tables, final classes whose public static methods are Rust (`configure_classes`), and classes of owned closures (`OwnedClass`). The [`native_function` example](https://github.com/riphtstack/ripht/blob/main/crates/ripht-php-sapi/examples/native_function.rs) shows that layer.
 
 ## Related
 

@@ -152,7 +152,7 @@ Tests and examples run serially because PHP is non-ZTS (`-- --test-threads=1`).
 | [`streaming_output.rs`](https://github.com/riphtstack/ripht/blob/main/crates/ripht-php-sapi/examples/streaming_output.rs) | Chunk-by-chunk output streaming |
 | [`native_function.rs`](https://github.com/riphtstack/ripht/blob/main/crates/ripht-php-sapi/examples/native_function.rs) | Low-level Rust function callable from PHP |
 | [`sink_and_control.rs`](https://github.com/riphtstack/ripht/blob/main/crates/ripht-php-sapi/examples/sink_and_control.rs) | Response sinks, deadlines, and cancellation |
-| [`post_json.rs`](https://github.com/riphtstack/ripht/blob/main/crates/ripht-php-sapi/examples/post_json.rs) · [`file_upload.rs`](https://github.com/riphtstack/ripht/blob/main/crates/ripht-php-sapi/examples/file_upload.rs) · [`session_handling.rs`](https://github.com/riphtstack/ripht/blob/main/crates/ripht-php-sapi/examples/session_handling.rs) | JSON payloads, multipart uploads, and PHP sessions |
+| [`post_json.rs`](https://github.com/riphtstack/ripht/blob/main/crates/ripht-php-sapi/examples/post_json.rs) | JSON payloads |
 
 ---
 
