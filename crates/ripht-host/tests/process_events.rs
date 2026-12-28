@@ -671,6 +671,7 @@ mod native {
             move |mut waiter, _control| {
                 // SAFETY: pthread_self only names the calling thread.
                 let waiting = unsafe { libc::pthread_self() } as usize;
+                let deadline = deadline_after(Duration::from_millis(600))?;
                 let returned = Arc::new(AtomicBool::new(false));
                 let interruptions = std::thread::spawn({
                     let returned = Arc::clone(&returned);
@@ -686,13 +687,14 @@ mod native {
                         }
                     }
                 });
-                let deadline = deadline_after(Duration::from_millis(600))?;
                 // A wait that started over after each signal would never return.
-                let batch = waiter.wait_until(Some(deadline)).map_err(text)?;
+                let waited = waiter.wait_until(Some(deadline));
                 let early = Instant::now() < deadline;
 
                 returned.store(true, Ordering::Release);
                 interruptions.join().map_err(panic_text)?;
+
+                let batch = waited.map_err(text)?;
 
                 if batch.as_slice() != [ProcessEvent::DeadlineReached] {
                     return Err(format!(
