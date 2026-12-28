@@ -971,7 +971,7 @@ impl ServeResolver {
         }
 
         if path.is_dir() {
-            if self.is_hidden(Path::new(path.interop_path())) {
+            if self.is_hidden(Path::new(path.interop_path()), &relative) {
                 return Some(ServePlan::Forbidden(HIDDEN_PATH.to_string()));
             }
 
@@ -1103,7 +1103,7 @@ impl ServeResolver {
             return FileAccess::Denied("path goes through too many symlinks");
         }
 
-        if self.is_hidden(canonical) {
+        if self.is_hidden(canonical, &segments_to_relative(segments)) {
             return FileAccess::Denied(HIDDEN_PATH);
         }
 
@@ -1130,15 +1130,17 @@ impl ServeResolver {
         }
     }
 
-    /// Whether `canonical` has a hidden segment below the public root. The root
-    /// itself may lie inside a hidden folder, and a segment that starts with
-    /// `..` belongs to a mounted Kubernetes volume.
-    fn is_hidden(&self, canonical: &Path) -> bool {
+    /// Whether `canonical`, which a request reached as `requested`, has a hidden
+    /// segment below the public root. The root itself may lie inside a hidden
+    /// folder, and a link may lead to a name that starts with `..`, as in a
+    /// mounted Kubernetes volume.
+    fn is_hidden(&self, canonical: &Path, requested: &Path) -> bool {
         self.hidden_files == HiddenFiles::Deny
             && self.below_root(canonical).components().any(|segment| {
                 let name = segment.as_os_str().as_encoded_bytes();
 
-                name.starts_with(b".") && !name.starts_with(b"..")
+                name.starts_with(b".")
+                    && !(name.starts_with(b"..") && self.has_symlink_component(requested))
             })
     }
 
@@ -2655,12 +2657,17 @@ mod tests {
         let public = fixture.public();
         fs::write(public.join(".settings.local"), "hidden").expect("hidden file");
         fs::write(public.join("configuration.php"), "<?php").expect("script");
+        fs::create_dir(public.join("..mounted_volume")).expect("mounted folder");
+        fs::write(public.join("..mounted_volume/env.js"), "content").expect("mounted file");
 
         let hidden = fixture.get("/SETTIN~1.LOC");
+        let mounted = fixture.get("/MOUNTE~1/env.js");
         let script = fixture.get("/CONFIG~1.PHP");
 
         if public.join("SETTIN~1.LOC").exists() {
             assert_eq!(hidden, fixture.get("/.settings.local"));
+            assert!(public.join("MOUNTE~1").exists());
+            assert_eq!(mounted, fixture.get("/.settings.local"));
             let script = php(script);
             assert!(
                 script
