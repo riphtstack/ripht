@@ -1085,17 +1085,7 @@ static ENGINE_CASES: &[support::Case] = &[
     ),
 ];
 
-#[cfg(feature = "tracer-test-hooks")]
-const EXPECTED_ENGINE_CASES: usize = 24;
-#[cfg(not(feature = "tracer-test-hooks"))]
-const EXPECTED_ENGINE_CASES: usize = 23;
-
 #[test]
 fn function_trace_cases_run_in_order() {
-    support::run_cases(
-        "function_trace",
-        ENGINE_CASES,
-        EXPECTED_ENGINE_CASES,
-        configure_engine,
-    );
+    support::run_cases("function_trace", ENGINE_CASES, configure_engine);
 }

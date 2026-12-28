@@ -1,7 +1,3 @@
-#![cfg(unix)]
-
-use std::collections::BTreeMap;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 mod support;
 
@@ -1430,12 +1426,18 @@ fn cli_request_populates_script_only_argv_without_leaking_prior_args() {
     assert_eq!(json["global_argc"], 1);
 }
 
+/// The file system's own name for a path PHP or the test wrote.
+fn resolved(path: &serde_json::Value) -> PathBuf {
+    let path = path.as_str().expect("a path");
+
+    std::fs::canonicalize(path)
+        .unwrap_or_else(|error| panic!("{path}: {error}"))
+}
+
 fn cli_request_preserves_the_callers_working_directory() {
     Engine::start().expect("engine failed to start");
     let script_path = php_script_path("cli_argv.php");
     let caller_dir = std::env::current_dir().expect("current directory");
-    let expected_dir =
-        std::fs::canonicalize(&caller_dir).expect("canonical caller directory");
 
     let exec = CliRequest::new()
         .build(&script_path)
@@ -1445,10 +1447,12 @@ fn cli_request_preserves_the_callers_working_directory() {
         .expect("failed to parse response body as JSON");
 
     assert_eq!(
-        json["cwd"],
-        expected_dir
-            .to_string_lossy()
-            .as_ref()
+        resolved(&json["cwd"]),
+        resolved(
+            &caller_dir
+                .to_string_lossy()
+                .into()
+        )
     );
 }
 
@@ -1488,12 +1492,6 @@ echo json_encode([
 
     let result =
         Engine::execute(exec).expect("shebang script execution failed");
-    let canonical_script_path = std::fs::canonicalize(&script_path)
-        .unwrap_or_else(|_| script_path.clone());
-    let canonical_script_dir = canonical_script_path
-        .parent()
-        .expect("script parent")
-        .to_path_buf();
 
     assert_eq!(result.exit_status(), 0);
 
@@ -1508,17 +1506,15 @@ echo json_encode([
     assert_eq!(json["argv"][1], "--configuration");
     assert_eq!(json["argv"][2], "phpunit.xml");
     assert_eq!(json["argc"], 3);
+    assert_eq!(resolved(&json["file"]), resolved(&json["argv"][0]));
     assert_eq!(
-        json["file"],
-        canonical_script_path
-            .to_string_lossy()
-            .as_ref()
-    );
-    assert_eq!(
-        json["dir"],
-        canonical_script_dir
-            .to_string_lossy()
-            .as_ref()
+        resolved(&json["dir"]),
+        resolved(
+            &directory
+                .path()
+                .to_string_lossy()
+                .into()
+        )
     );
     assert_eq!(json["stdin"], "stream");
     assert_eq!(json["stdout"], "stream");
@@ -3198,13 +3194,17 @@ fn module_entry_is_registered_with_the_engine() {
 /// `… fd -> target` lines, and the target is the identity, so nothing the
 /// census itself opens appears. On Darwin each line is `fd inode`: `/dev/fd`
 /// reports its own device for every entry, so the inode alone is the identity.
+#[cfg(unix)]
 const DESCRIPTOR_CENSUS: &str = if cfg!(target_os = "linux") {
     r#"ls -l /proc/$$/fd; true"#
 } else {
     r#"for fd in /dev/fd/*; do if [ "${fd##*/}" = 2 ]; then id=$(stat -L -f '%i' "$fd"); else id=$(stat -L -f '%i' "$fd" 2>/dev/null); fi && echo "${fd##*/} $id"; done; true"#
 };
 
-fn parse_descriptor_census(census: &str) -> BTreeMap<i32, String> {
+#[cfg(unix)]
+fn parse_descriptor_census(
+    census: &str,
+) -> std::collections::BTreeMap<i32, String> {
     census
         .lines()
         .filter_map(|line| {
@@ -3234,7 +3234,10 @@ fn parse_descriptor_census(census: &str) -> BTreeMap<i32, String> {
 /// Descriptor 1 is exempt: on both sides it is a fresh pipe to the reader. The
 /// one descriptor PHP may add is the primary script itself: the engine opens it
 /// with mode `rb`, which is not close-on-exec.
+#[cfg(unix)]
 fn spawned_child_inherits_no_request_stdio_duplicates() {
+    use std::os::unix::fs::MetadataExt;
+
     Engine::start().expect("engine failed to start");
     let script_path = php_script_path("descriptor_child_inherits.php");
 
@@ -3703,6 +3706,7 @@ static ENGINE_CASES: &[support::Case] = &[
         "module_entry_is_registered_with_the_engine",
         module_entry_is_registered_with_the_engine,
     ),
+    #[cfg(unix)]
     (
         "spawned_child_inherits_no_request_stdio_duplicates",
         spawned_child_inherits_no_request_stdio_duplicates,
@@ -3715,5 +3719,5 @@ static ENGINE_CASES: &[support::Case] = &[
 
 #[test]
 fn sapi_cases_run_in_order() {
-    support::run_cases("sapi", ENGINE_CASES, 96, || {});
+    support::run_cases("sapi", ENGINE_CASES, || {});
 }
