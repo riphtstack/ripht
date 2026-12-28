@@ -313,15 +313,13 @@ fn owned_natives_run_their_own_closures() {
 fn malformed_arginfo_is_refused_before_startup() {
     static EMPTY: [ArgInfo; 0] = [];
 
-    // SAFETY (each call below): the tables are statics holding only
-    // `ArgInfo::return_type` rows, and the checks refuse each call before
-    // anything reads them.
     let invalid = |result: Result<OwnedFunction, SapiError>| match result {
         Err(SapiError::InvalidNativeFunction { reason, .. }) => reason,
         other => panic!("expected InvalidNativeFunction, got {other:?}"),
     };
 
     assert_eq!(
+        // SAFETY: the empty static table is refused before anything reads it.
         invalid(unsafe {
             OwnedFunction::new(c"x", &EMPTY, 0, PhpValue::Null, |_| {
                 Ok(PhpValue::Null)
@@ -330,12 +328,14 @@ fn malformed_arginfo_is_refused_before_startup() {
         "arg_info has no return-type row"
     );
     assert_eq!(
+        // SAFETY: `NO_ARGS` is a static holding one `ArgInfo::return_type` row.
         invalid(unsafe {
             OwnedFunction::throwing(c"x", &NO_ARGS, 1, |_| Ok(PhpValue::Null))
         }),
         "num_args exceeds the parameter rows arg_info holds"
     );
     assert_eq!(
+        // SAFETY: as above.
         invalid(unsafe {
             OwnedFunction::throwing(c"", &NO_ARGS, 0, |_| Ok(PhpValue::Null))
         }),

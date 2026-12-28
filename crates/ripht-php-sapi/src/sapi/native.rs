@@ -1689,19 +1689,20 @@ where
 fn write_fallback(return_value: *mut ReturnValue, fallback: &PhpValue) {
     debug_assert!(super::current_thread_holds_engine());
 
-    // SAFETY (both calls): `return_value` is null or the slot PHP passed for
-    // this call, and the callback holds the engine entry.
     let written = forget_panic_or_else(
-        catch_unwind(AssertUnwindSafe(|| unsafe {
-            set_value(return_value, fallback)
+        catch_unwind(AssertUnwindSafe(|| {
+            // SAFETY: `return_value` is null or the slot PHP passed for this
+            // call, and the callback holds the engine entry.
+            unsafe { set_value(return_value, fallback) }
         })),
         || Err(NativeError::Panic),
     );
 
     if written.is_err() {
         forget_panic_or_else(
-            catch_unwind(AssertUnwindSafe(|| unsafe {
-                set_null(return_value);
+            catch_unwind(AssertUnwindSafe(|| {
+                // SAFETY: as above.
+                unsafe { set_null(return_value) };
             })),
             || (),
         );
