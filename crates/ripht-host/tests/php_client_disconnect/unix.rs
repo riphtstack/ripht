@@ -331,6 +331,12 @@ impl Cycle {
             .await
             .map_err(|_| "timed out waiting for the script's socket")??;
         read_until(&mut client, b"data: 1\n\n").await?;
+        // A close during the script's first `flush()` ends it there.
+        wait_for(
+            || data.join("record.jsonl").exists(),
+            "the script to hold its resources",
+        )
+        .await?;
         drop(client);
 
         wait_for(
