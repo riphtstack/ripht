@@ -94,6 +94,12 @@ if (($_GET['case'] ?? '') === 'hold') {
     return;
 }
 
+if (($_GET['case'] ?? '') === 'ini-strings') {
+    echo implode('|', array_map('ini_get', ['user_agent', 'docref_root', 'docref_ext', 'error_prepend_string', 'error_append_string', 'from']));
+
+    return;
+}
+
 if (($_GET['case'] ?? '') === 'ini') {
     echo ini_get('memory_limit'), '|', ini_get('max_input_vars');
 
@@ -1161,8 +1167,8 @@ fn serve_refuses_an_ini_entry_php_does_not_know_or_cannot_read() {
         r#"PHP does not know the INI directive \"memory_limt\" from command line"#,
     );
     for define in [
-        "user_agent=/logs/a~1",
-        "user_agent=/logs/a(1)",
+        "user_agent=a~1",
+        "user_agent=a(1)",
         "user_agent=\"open",
         "user_agent=${",
     ] {
@@ -1184,6 +1190,42 @@ fn serve_refuses_an_ini_entry_php_does_not_know_or_cannot_read() {
 
     let server = Server::start_with(&fixture, &["-d", "user_agent='/logs/a~1'"]);
     assert_eq!(server.get("/?case=ini"), (200, b"64M|3000".to_vec()));
+    server.stop();
+}
+
+/// `php -d` puts a value in quotes unless it starts with a letter, a digit or a
+/// quote, and `[php.ini]` takes each value as `php.ini` does.
+#[test]
+fn serve_reads_a_define_as_php_does() {
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.app.join("ripht.toml"),
+        "[php.ini]\nuser_agent = \"/toml/a;b\"\nfrom = \"/toml/a;b\"\n",
+    )
+    .expect("write ripht.toml");
+
+    let server = Server::start_with(
+        &fixture,
+        &[
+            "-d",
+            "user_agent=/logs/a~1",
+            "-d",
+            "docref_root=/logs/a(1)",
+            "-d",
+            "docref_ext=/logs/a;b",
+            "-d",
+            "error_prepend_string=^/usr/x",
+            "-d",
+            "error_append_string='/logs/a~1'",
+        ],
+    );
+    assert_eq!(
+        server.get("/?case=ini-strings"),
+        (
+            200,
+            b"/logs/a~1|/logs/a(1)|/logs/a;b|^/usr/x|/logs/a~1|/toml/a".to_vec()
+        )
+    );
     server.stop();
 }
 

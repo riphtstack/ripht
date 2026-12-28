@@ -850,7 +850,8 @@ impl ConfigBuilder {
     /// Standard settings in `cli` override `ripht.toml` and `RIPHT_*`
     /// environment variables, and are themselves overridden by
     /// [`overrides`](Self::overrides). `cli.php_ini` entries (corresponding to
-    /// `-d NAME=VALUE`) override both `ripht.toml` and Rust builder entries.
+    /// `-d NAME=VALUE`) override both `ripht.toml` and Rust builder entries, and
+    /// PHP reads their values as it reads those of `php -d`.
     pub fn cli(mut self, overrides: ConfigOverrides) -> Self {
         self.cli = overrides;
         self
