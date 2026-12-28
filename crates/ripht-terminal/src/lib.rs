@@ -26,9 +26,9 @@
 //!   only need raw terminal capabilities: TTY checks, window size, raw mode,
 //!   alternate screen, or raw key/mouse/resize events.
 //! - Use **`ripht-console`** when you want styled CLI output, themes, tables,
-//!   progress bars, interactive prompts, `--json` output, or live-updating
-//!   status cards. `ripht-console` sits on top of `ripht-terminal` and handles
-//!   layout, color fallback, and pipe-safe output for you.
+//!   progress bars, or interactive prompts. `ripht-console` sits on top of
+//!   `ripht-terminal` and handles layout, color fallback, and pipe-safe output
+//!   for you.
 //!
 //! # Quick start
 //!

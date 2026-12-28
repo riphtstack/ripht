@@ -1,12 +1,11 @@
 //! Rendering for the interactive-widget elements.
 //!
 //! These are the prompt widgets — spinners, input fields, choice lists, progress bars, trees. The
-//! division of labor is the point: a PHP prompt over the reactor emits only **reified state** (a
-//! message, a frame counter, a cursor position, an active index), and this module owns **everything
-//! visual** — the glyph sets, their ASCII fallbacks, cursor placement, animation frames, bar fills,
-//! highlighting, width. No glyph or layout decision ever lives in the caller; PHP says *what*, Rust
-//! draws *how*. Every function here is pure `state -> String` (via [`Viewport`]), so each widget is
-//! golden-testable without a terminal, exactly like the report renderer.
+//! caller supplies only state (a message, a frame counter, a cursor position, an active index), and
+//! this module decides everything visual: the glyph sets, their ASCII fallbacks, cursor placement,
+//! animation frames, bar fills, highlighting, width. Every function here is pure `state -> String` (via
+//! [`Viewport`]), so each widget is golden-testable without a terminal, exactly like the report
+//! renderer.
 
 use std::fmt::Write;
 
@@ -118,10 +117,7 @@ pub(crate) fn render_input(
     let marker = theme.prompt_glyph();
     let cursor_glyph = theme.cursor_glyph();
 
-    // The cursor is a CODE-POINT index, matching the PHP reducer (`mb_str_split` — the runtime has
-    // mbstring, not intl, so there are no grapheme functions on the PHP side; a code-point cursor keeps
-    // both sides in exact agreement). A combining sequence can therefore split at the cursor — a
-    // documented limitation, liftable to grapheme clusters only once the PHP side has `intl`.
+    // The cursor counts code points, so it can fall inside a combining sequence and draw it split.
     let chars: Vec<char> = value.chars().collect();
     let at = cursor.min(chars.len());
     let mut shown = String::new();
@@ -672,8 +668,7 @@ mod tests {
         assert_eq!(out, "  > pass  ******_\n");
     }
 
-    /// The cursor is a code-point index, matching the PHP reducer (mbstring, no intl). A multi-byte
-    /// code point is placed atomically; the cursor lands between code points.
+    /// A multi-byte code point counts once and is never split.
     #[test]
     fn an_input_cursor_is_code_point_indexed() {
         let mut out = String::new();
