@@ -641,7 +641,7 @@ async fn a_host_request_without_a_port_is_refused_as_not_supported() {
                 frames,
                 control: None,
                 host_port: None,
-                prespawned: |_| std::future::ready(()),
+                children_ready: |_| std::future::ready(()),
             },
         )
         .await
@@ -708,10 +708,10 @@ fn scripted_worker() -> (ChildWorker, tokio::io::DuplexStream) {
     (worker, output)
 }
 
-fn prespawned_frame(worker: &ChildWorker, children: u32) -> Vec<u8> {
-    let report = WorkerResponseFrame::Prespawned {
+fn children_ready_frame(worker: &ChildWorker, count: u32) -> Vec<u8> {
+    let report = WorkerResponseFrame::ChildrenReady {
         identity: worker.identity(),
-        children,
+        count,
     };
 
     framed(&serde_json::to_vec(&report).expect("report JSON"))
@@ -731,14 +731,14 @@ async fn a_canceled_wait_keeps_the_part_of_a_report_it_read() {
     let (mut worker, mut output) = scripted_worker();
 
     for (children, cut) in [(1, 2), (2, 4), (3, 20)] {
-        let report = prespawned_frame(&worker, children);
+        let report = children_ready_frame(&worker, children);
         output.write_all(&report[..cut]).await.expect("first part");
         cancel_next_event(&mut worker).await;
         output.write_all(&report[cut..]).await.expect("the rest");
 
         assert!(matches!(
             worker.next_event().await.expect("the report"),
-            IdleEvent::Prespawned(reported) if reported == children
+            IdleEvent::ChildrenReady(reported) if reported == children
         ));
     }
 }
@@ -748,7 +748,7 @@ async fn a_canceled_wait_keeps_the_part_of_a_report_it_read() {
 async fn a_request_delivers_a_report_that_a_canceled_wait_began_to_read() {
     let (mut worker, mut output) = scripted_worker();
     let (request_id, identity) = (7, worker.identity());
-    let report = prespawned_frame(&worker, 3);
+    let report = children_ready_frame(&worker, 3);
     output.write_all(&report[..10]).await.expect("first part");
     cancel_next_event(&mut worker).await;
     let mut rest = report[10..].to_vec();
@@ -787,7 +787,7 @@ async fn a_request_delivers_a_report_that_a_canceled_wait_began_to_read() {
                 frames,
                 control: None,
                 host_port: None,
-                prespawned: |children| {
+                children_ready: |children| {
                     reported.lock().expect("reports").push(children);
                     std::future::ready(())
                 },
@@ -828,7 +828,7 @@ async fn a_report_during_a_host_call_is_delivered_at_once() {
         identity,
     };
     output
-        .write_all(&prespawned_frame(&worker, 3))
+        .write_all(&children_ready_frame(&worker, 3))
         .await
         .expect("report");
     let delivered = tokio::sync::Notify::new();
@@ -882,7 +882,7 @@ async fn a_response_frame_from_an_idle_worker_is_a_protocol_error() {
     assert!(matches!(
         worker.next_event().await,
         Err(RuntimeError::Protocol(ProtocolError::FrameOrder {
-            expected: "prespawned",
+            expected: "children_ready",
             actual: "flush",
         }))
     ));

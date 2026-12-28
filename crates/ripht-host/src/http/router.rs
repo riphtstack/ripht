@@ -676,7 +676,7 @@ where
             | WorkerResponseFrame::RouterDeclined { .. }
             | WorkerResponseFrame::HostRequest { .. }
             | WorkerResponseFrame::HostCall { .. }
-            | WorkerResponseFrame::Prespawned { .. }
+            | WorkerResponseFrame::ChildrenReady { .. }
             | WorkerResponseFrame::RequestDone { .. } => {
                 return Err(BufferedResponseError::Projection(projection_error(
                     "worker response sequence is invalid",
@@ -893,7 +893,7 @@ async fn pump_streaming_response<A>(
             | WorkerResponseFrame::RouterDeclined { .. }
             | WorkerResponseFrame::HostRequest { .. }
             | WorkerResponseFrame::HostCall { .. }
-            | WorkerResponseFrame::Prespawned { .. }
+            | WorkerResponseFrame::ChildrenReady { .. }
             | WorkerResponseFrame::RequestDone { .. } => {
                 send_control(dispatch.control(), WorkerControlAction::HostAbort).await;
                 host_abort_sent = true;

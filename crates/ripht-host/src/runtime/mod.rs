@@ -120,15 +120,15 @@ struct HostCallReplyTo {
 /// continues past one; a request carries at most one of each
 /// ([`ResponseSequence`]), so a third such frame ends the request as a protocol
 /// error instead of growing the queue. A report of prespawned children belongs
-/// to no request and goes to `prespawned`. When the handler answers first, the
-/// reply is written and the read already in flight is finished, never
+/// to no request and goes to `children_ready`. When the handler answers first,
+/// the reply is written and the read already in flight is finished, never
 /// restarted: a read cut short after its length prefix would split a frame.
 async fn host_call_exchange<F: Future<Output = ()>>(
     call: impl Future<Output = HostCallResult>,
     stdout: &mut WorkerStdout,
     input: &WorkerInputWriter,
     reply_to: HostCallReplyTo,
-    prespawned: &impl Fn(u32) -> F,
+    children_ready: &impl Fn(u32) -> F,
 ) -> Result<VecDeque<WorkerResponseFrame>, RuntimeError> {
     let HostCallReplyTo {
         request_id,
@@ -157,10 +157,10 @@ async fn host_call_exchange<F: Future<Output = ()>>(
             frame = &mut next => {
                 let frame = frame?;
 
-                if let WorkerResponseFrame::Prespawned { identity: worker, children } = frame
+                if let WorkerResponseFrame::ChildrenReady { identity: worker, count } = frame
                     && worker == identity
                 {
-                    prespawned(children).await;
+                    children_ready(count).await;
 
                     continue;
                 }

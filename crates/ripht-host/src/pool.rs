@@ -494,12 +494,12 @@ impl<T> WorkerPool<T> {
 
     /// Records that `worker` has booted all PHP children it starts ahead of
     /// requests.
-    pub(crate) fn children_prespawned(&mut self, worker: WorkerIdentity, children: u32) {
+    pub(crate) fn children_ready(&mut self, worker: WorkerIdentity, count: u32) {
         if let Ok(slot) = self.slot_mut(worker.slot_id())
             && slot.status.generation == worker.generation()
             && slot.status.pid == Some(worker.pid().get())
         {
-            slot.status.prespawned = children;
+            slot.status.prespawned = count;
         }
     }
 

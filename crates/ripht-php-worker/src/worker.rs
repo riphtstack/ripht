@@ -904,7 +904,7 @@ pub struct WorkerReporter {
 
 impl WorkerReporter {
     /// Reports that every PHP child this worker starts ahead of requests has
-    /// booted, `children` of them. The host shows the number in the worker's
+    /// booted, `count` of them. The host shows the number in the worker's
     /// status.
     ///
     /// Waits while another thread writes a frame, so the caller holds no lock
@@ -913,12 +913,12 @@ impl WorkerReporter {
     /// # Errors
     ///
     /// [`ProtocolError::Io`] when the host has closed the response pipe.
-    pub fn prespawned(&self, children: u32) -> Result<(), ProtocolError> {
+    pub fn children_ready(&self, count: u32) -> Result<(), ProtocolError> {
         write_frame(
             &mut self.output.clone(),
-            &WorkerResponseFrame::Prespawned {
+            &WorkerResponseFrame::ChildrenReady {
                 identity: self.identity,
-                children,
+                count,
             },
         )
     }

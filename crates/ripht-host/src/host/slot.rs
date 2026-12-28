@@ -106,9 +106,9 @@ pub(super) enum SlotEvent<P> {
         status: ExitStatus,
     },
     /// Every PHP child the worker starts ahead of requests has booted.
-    Prespawned {
+    ChildrenReady {
         identity: WorkerIdentity,
-        children: u32,
+        count: u32,
     },
     StopRejected {
         operation: OperationId,
@@ -406,9 +406,9 @@ where
                     frames,
                     control: worker_control,
                     host_port: host_port.as_ref(),
-                    prespawned: |children| async move {
+                    children_ready: |count| async move {
                         let _ = events
-                            .send(SlotEvent::Prespawned { identity, children })
+                            .send(SlotEvent::ChildrenReady { identity, count })
                             .await;
                     },
                 },
@@ -660,8 +660,8 @@ where
         };
         let identity = current.identity();
         match event {
-            Ok(IdleEvent::Prespawned(children)) => {
-                self.send(SlotEvent::Prespawned { identity, children })
+            Ok(IdleEvent::ChildrenReady(count)) => {
+                self.send(SlotEvent::ChildrenReady { identity, count })
                     .await
             }
             Ok(IdleEvent::Exited(status)) => {

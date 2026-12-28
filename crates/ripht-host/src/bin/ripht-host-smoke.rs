@@ -322,13 +322,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
     )?;
 
-    if mode == "prespawned" {
+    if mode == "children-ready" {
         write_frame(
             &mut output,
-            &WorkerResponseFrame::Prespawned {
-                identity,
-                children: 3,
-            },
+            &WorkerResponseFrame::ChildrenReady { identity, count: 3 },
         )?;
     }
 

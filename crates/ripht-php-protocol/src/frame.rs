@@ -11,7 +11,7 @@
 //!   `host_reply`, `host_call_reply`.
 //! - Worker -> host (`WorkerResponseFrame`): `trace_selection_refused`, `head`,
 //!   `body`, `flush`, `response_end`, `router_declined`, `response_abort`,
-//!   `trace`, `host_request`, `host_call`, `request_done`, `prespawned`.
+//!   `trace`, `host_request`, `host_call`, `request_done`, `children_ready`.
 //!
 //! Two details matter when writing or debugging a protocol peer:
 //!
@@ -53,7 +53,7 @@
 //! host → worker   WorkerInputFrame::HostCallReply { request_id, identity,    (stdin)
 //!                                                   call_id, result }
 //!
-//! worker → host   WorkerResponseFrame::Prespawned { identity, children }?    (any time after
+//! worker → host   WorkerResponseFrame::ChildrenReady { identity, count }?    (any time after
 //!                                                                            WorkerReady)
 //! ```
 //!
@@ -63,7 +63,7 @@
 //! `TraceSelectionRefused? -> Head -> (Body | Flush)* -> ResponseEnd -> Trace? -> RequestDone`
 //! (`RouterDeclined` replaces `Head..ResponseEnd` when a `php -S` router
 //! declines a request, and `ResponseAbort` terminates the response tail on
-//! failure). `Prespawned` belongs to no request and arrives in any of these
+//! failure). `ChildrenReady` belongs to no request and arrives in any of these
 //! places, between requests too.
 //!
 //! [`WorkerReady::extension_fingerprint`] carries an opaque fingerprint of Ripht engine
@@ -1306,17 +1306,17 @@ pub enum WorkerResponseFrame {
     },
     /// Reports that every PHP child the worker starts ahead of requests has
     /// booted.
-    Prespawned {
+    ChildrenReady {
         /// Worker generation whose children are ready.
         identity: WorkerIdentity,
         /// How many children it holds.
-        children: u32,
+        count: u32,
     },
 }
 
 impl WorkerResponseFrame {
     /// Returns the request identifier carried by the frame, or `None` for
-    /// [`Prespawned`](Self::Prespawned), which belongs to the worker.
+    /// [`ChildrenReady`](Self::ChildrenReady), which belongs to the worker.
     pub fn request_id(&self) -> Option<u64> {
         match self {
             Self::TraceSelectionRefused { request_id, .. }
@@ -1330,7 +1330,7 @@ impl WorkerResponseFrame {
             | Self::HostRequest { request_id, .. }
             | Self::HostCall { request_id, .. }
             | Self::RequestDone { request_id, .. } => Some(*request_id),
-            Self::Prespawned { .. } => None,
+            Self::ChildrenReady { .. } => None,
         }
     }
 
@@ -1348,7 +1348,7 @@ impl WorkerResponseFrame {
             | Self::HostRequest { identity, .. }
             | Self::HostCall { identity, .. }
             | Self::RequestDone { identity, .. }
-            | Self::Prespawned { identity, .. } => *identity,
+            | Self::ChildrenReady { identity, .. } => *identity,
         }
     }
 
@@ -1366,7 +1366,7 @@ impl WorkerResponseFrame {
             Self::HostRequest { .. } => "host_request",
             Self::HostCall { .. } => "host_call",
             Self::RequestDone { .. } => "request_done",
-            Self::Prespawned { .. } => "prespawned",
+            Self::ChildrenReady { .. } => "children_ready",
         }
     }
 }
@@ -1927,24 +1927,24 @@ mod trace_frame_tests {
 
     #[test]
     fn a_report_of_prespawned_children_names_no_request() {
-        let report = WorkerResponseFrame::Prespawned {
+        let report = WorkerResponseFrame::ChildrenReady {
             identity: identity(),
-            children: 3,
+            count: 3,
         };
         let encoded = serde_json::to_value(&report).expect("encode");
 
         assert_eq!(
             encoded,
             serde_json::json!({
-                "kind": "prespawned",
+                "kind": "children_ready",
                 "identity": {"slot_id": 1, "generation": 1, "pid": 77},
-                "children": 3,
+                "count": 3,
             })
         );
         let decoded: WorkerResponseFrame = serde_json::from_value(encoded).expect("decode");
         assert_eq!(decoded.request_id(), None);
         assert_eq!(decoded.identity(), identity());
-        assert_eq!(decoded.kind(), "prespawned");
+        assert_eq!(decoded.kind(), "children_ready");
     }
 
     #[test]

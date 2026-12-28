@@ -389,7 +389,7 @@ impl PhpResponseEvent {
             WorkerResponseFrame::TraceSelectionRefused { .. }
             | WorkerResponseFrame::HostRequest { .. }
             | WorkerResponseFrame::HostCall { .. }
-            | WorkerResponseFrame::Prespawned { .. } => {
+            | WorkerResponseFrame::ChildrenReady { .. } => {
                 return Err(ProtocolError::UnsupportedFrame { kind: frame.kind() });
             }
             WorkerResponseFrame::Head {

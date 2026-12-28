@@ -870,7 +870,7 @@ async fn the_status_shows_how_many_children_a_worker_prespawned() {
         config_builder(1, 1, 10, Duration::from_secs(5), Duration::from_secs(5))
             .build()
             .expect("pool config"),
-        vec![command("prespawned", &marker)],
+        vec![command("children-ready", &marker)],
         init("prespawned children"),
         resolver(&temp),
     )

@@ -470,7 +470,7 @@ impl WorkerRequestControl {
 pub(crate) enum IdleEvent {
     Exited(ExitStatus),
     /// Every PHP child it starts ahead of requests has booted, this many.
-    Prespawned(u32),
+    ChildrenReady(u32),
 }
 
 /// Where [`ChildWorker::execute`] delivers what a request's worker produces.
@@ -482,7 +482,7 @@ pub(crate) struct RequestSinks<'a, R> {
     /// Answers the worker's host requests; `None` refuses them as unsupported.
     pub(crate) host_port: Option<&'a HostRequestPort>,
     /// Called with the number of prespawned PHP children the worker reports.
-    pub(crate) prespawned: R,
+    pub(crate) children_ready: R,
 }
 
 pub(crate) struct SpawnFailure {
@@ -911,7 +911,7 @@ impl ChildWorker {
             frames,
             control,
             host_port,
-            prespawned,
+            children_ready,
         } = sinks;
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         let request =
@@ -944,10 +944,10 @@ impl ChildWorker {
                     }
                 };
 
-                if let WorkerResponseFrame::Prespawned { identity, children } = frame
+                if let WorkerResponseFrame::ChildrenReady { identity, count } = frame
                     && identity == self.identity
                 {
-                    prespawned(children).await;
+                    children_ready(count).await;
 
                     continue;
                 }
@@ -1013,7 +1013,7 @@ impl ChildWorker {
                             identity: self.identity,
                             call_id,
                         },
-                        &prespawned,
+                        &children_ready,
                     )
                     .await?;
 
@@ -1103,14 +1103,14 @@ impl ChildWorker {
         };
 
         match frame.and_then(|bytes| decode_response_frame(&bytes)) {
-            Ok(WorkerResponseFrame::Prespawned { identity, children })
+            Ok(WorkerResponseFrame::ChildrenReady { identity, count })
                 if identity == self.identity =>
             {
-                Ok(IdleEvent::Prespawned(children))
+                Ok(IdleEvent::ChildrenReady(count))
             }
             Ok(frame) => Err(RuntimeError::from_wire_protocol(
                 ProtocolError::FrameOrder {
-                    expected: "prespawned",
+                    expected: "children_ready",
                     actual: frame.kind(),
                 },
             )),

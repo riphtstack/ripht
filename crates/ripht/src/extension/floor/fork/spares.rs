@@ -162,7 +162,7 @@ fn refill(
             drop(state);
             if let Some(reporter) = reporter {
                 // A closed pipe means the host is stopping this worker.
-                let _ = reporter.prespawned(u32::try_from(ready).unwrap_or(u32::MAX));
+                let _ = reporter.children_ready(u32::try_from(ready).unwrap_or(u32::MAX));
             }
             return;
         }
