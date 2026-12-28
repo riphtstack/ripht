@@ -641,17 +641,24 @@ fn a_config_header_with_text_that_is_not_utf_8_is_still_checked_for_zts() {
 #[test]
 fn prefix_validation_refuses_a_release_that_disagrees_with_its_version_id() {
     let (_prefix_dir, prefix) = prefix("version-id-mismatch");
-    fs::write(
-        prefix.join("include/php/main/php_version.h"),
-        b"#define PHP_VERSION \"8.5.14\"\n#define PHP_VERSION_ID 80428\n",
-    )
-    .expect("php_version.h");
-    let error = ensure_php_prefix(&prefix, "macos", "aarch64", "", query_libs)
-        .expect_err("the layout selector must match the release");
-    assert!(
-        error.starts_with("RIPHT_PHP_VERSION_ID_MISMATCH"),
-        "{error}"
-    );
+    for (declared, found) in [
+        ("#define PHP_VERSION_ID 80428", "80428"),
+        ("", "no PHP_VERSION_ID"),
+    ] {
+        fs::write(
+            prefix.join("include/php/main/php_version.h"),
+            format!("#define PHP_VERSION \"8.5.14\"\n{declared}\n"),
+        )
+        .expect("php_version.h");
+        let error = ensure_php_prefix(&prefix, "macos", "aarch64", "", query_libs)
+            .expect_err("the layout selector must match the release");
+        assert_eq!(
+            error,
+            format!(
+                "RIPHT_PHP_VERSION_ID_MISMATCH: PHP_VERSION 8.5.14 requires PHP_VERSION_ID 80514, found {found}"
+            )
+        );
+    }
 }
 
 #[test]
@@ -1051,7 +1058,7 @@ fn explicit_prefix_with_an_unusable_derived_plan_fails_immediately() {
             cause: PrefixValidationError::LinkPlanSource(detail),
         } if prefix == explicit
             && detail.contains("RIPHT_LINK_PLAN_REQUIRED")
-            && detail.contains("exactly one is required")
+            && detail.contains("needs exactly one")
     ));
 }
 
@@ -1311,11 +1318,13 @@ fn generation_refuses_a_php_config_naming_no_libraries() {
     let error = generate("macos", "aarch64", "", &prefix, &php_config_libs(&prefix))
         .expect_err("empty --libs must be refused");
 
-    assert!(
-        matches!(&error, LinkPlanGenerateError::NoLibs(_)),
-        "expected a refusal naming the prefix: {error}"
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "php-config --libs names no libraries for the PHP prefix at {}. Rebuild the prefix with this Ripht",
+            prefix.display()
+        )
     );
-    assert!(error.to_string().contains(&prefix.display().to_string()));
 }
 
 #[cfg(unix)]

@@ -324,12 +324,18 @@ impl fmt::Display for PrefixReleaseError {
             Self::VersionIdMismatch {
                 release,
                 version_id,
-            } => write!(
-                formatter,
-                "RIPHT_PHP_VERSION_ID_MISMATCH: PHP_VERSION {release} requires PHP_VERSION_ID {}, \
-                 found {version_id:?}",
-                release.version_id()
-            ),
+            } => {
+                write!(
+                    formatter,
+                    "RIPHT_PHP_VERSION_ID_MISMATCH: PHP_VERSION {release} requires PHP_VERSION_ID {}, found ",
+                    release.version_id()
+                )?;
+
+                match version_id {
+                    Some(version_id) => version_id.fmt(formatter),
+                    None => formatter.write_str("no PHP_VERSION_ID"),
+                }
+            }
         }
     }
 }

@@ -14,8 +14,8 @@ use std::path::Path;
 use std::path::PathBuf;
 
 use ripht_runtime_manifest::{
-    LINK_PLAN, LINK_PLAN_SCHEMA_VERSION, LinkPlanGenerateError, WINDOWS_REQUIRED_LINK_DIRECTIVES,
-    cargo_plan_from_bytes, generate_link_plan, generate_windows_link_plan,
+    LINK_PLAN, LINK_PLAN_SCHEMA_VERSION, WINDOWS_REQUIRED_LINK_DIRECTIVES, cargo_plan_from_bytes,
+    generate_link_plan, generate_windows_link_plan,
 };
 
 #[cfg(target_os = "macos")]
@@ -330,16 +330,22 @@ fn windows_generation_refuses_what_it_cannot_map() {
             &format!("php8embed.lib {token}"),
         )
         .expect_err("an unmapped token is refused");
-        assert!(
-            matches!(&error, LinkPlanGenerateError::UnknownToken(found) if found == token),
-            "{token}: {error}"
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "spc spc-config --libs names '{token}', which Ripht can't link. Rebuild the prefix with this Ripht"
+            )
         );
     }
 
-    assert!(matches!(
-        generate_windows_link_plan("x86_64", "msvc", &prefix, "  "),
-        Err(LinkPlanGenerateError::NoLibs(_))
-    ));
+    let error = generate_windows_link_plan("x86_64", "msvc", &prefix, "  ")
+        .expect_err("an empty list is refused");
+    assert!(
+        error
+            .to_string()
+            .starts_with("spc spc-config --libs names no libraries"),
+        "{error}"
+    );
     let error = generate_windows_link_plan("x86_64", "msvc", &prefix, "libssl.lib kernel32.lib")
         .expect_err("a list without the embed library is refused");
     assert!(error.to_string().contains("php8embed.lib"), "{error}");
