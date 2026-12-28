@@ -481,7 +481,8 @@ pub enum PhpNativeError {
         /// The extension that already registers the same name.
         extension: String,
     },
-    /// The PHP class name is invalid or contains a namespace separator.
+    /// The PHP class name is invalid, or holds a `\` where only a short name fits
+    /// (`PhpNamespace::class`).
     #[error("invalid PHP class name {0:?}")]
     InvalidClass(String),
     /// The PHP method name is invalid, starts with `__` (reserved for PHP magic

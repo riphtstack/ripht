@@ -114,8 +114,9 @@
 //! | `env` | — | Source-tracked `EnvVars` and `.env` loading. Links no PHP. |
 //! | `run` | — | Static PHP engine (`Engine`), in-process web/CLI requests, PHP CLI parsing (`Command`), and function tracing. |
 //! | `runtime` | — | PHP runtime identity, extension records, and license manifests. |
-//! | `serve` | `app`, `run`, `runtime`, `process`, `php-build`, `extension` | Multi-process HTTP server (`App::serve`, `AppServer`), worker pools, static files, Tower service, and held SSE streams. |
+//! | `serve` | `app`, `run`, `runtime`, `process`, `php-build`, `embed`, `extension` | Multi-process HTTP server (`App::serve`, `AppServer`), worker pools, static files, Tower service, and held SSE streams. |
 //! | `native` | `run`, `extension`, `process` | Typed `PhpFunction` / `PhpClass` / `PhpNamespace` closures (with `app`), `PhpValue`, `PhpException`, and the `ripht_*` runtime floor. |
+//! | `embed` | `app`, `run` | An app packed inside your executable, unpacked and opened (`EmbeddedApp`). macOS and Linux only. |
 //! | `transform` | `app`, `run` | Edits to PHP files as PHP compiles them (`App::transform`). |
 //! | `build` | `runtime` | An app inside your executable (`embed_app`), static PHP build recipes, build locks, build store, and application bundles. macOS and Linux only. |
 //! | `terminal` | — | Raw terminal input, key/mouse events, and automatic terminal restoration. |
@@ -783,7 +784,7 @@ pub mod advanced {
 
         /// The PHP-runtime floor's native functions, the secret its operation
         /// fingerprint is keyed with, the engine process entry that wires the
-        /// floor's fork, endpoints, and secret, and its SIGINT/SIGTERM
+        /// floor's PHP children, endpoints, and secret, and its SIGINT/SIGTERM
         /// observation with the `"signals"` endpoint.
         #[cfg(all(feature = "native", any(target_os = "linux", target_os = "macos")))]
         pub use crate::extension::floor::{
@@ -798,7 +799,7 @@ pub mod advanced {
 
         /// The PHP-runtime floor's native functions, the secret its operation
         /// fingerprint is keyed with, and the engine process entry that wires
-        /// the floor's fork, offload jobs, and secret.
+        /// the floor's PHP children, offload jobs, and secret.
         #[cfg(all(feature = "native", windows))]
         pub use crate::extension::floor::{
             ChildBoot, EngineProcess, EngineProcessError, FingerprintSecret, RuntimeFloorExtension,

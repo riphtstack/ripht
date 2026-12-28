@@ -101,7 +101,7 @@ pub enum Error {
 }
 
 impl Error {
-    /// Returns a stable, dotted machine-readable reason code for this error
+    /// Returns a stable machine-readable reason code for this error
     /// category (for example, `"discovery_failed"`, `"request_invalid"`, or
     /// `"execution_concurrent_entry"`).
     pub const fn code(&self) -> &'static str {
