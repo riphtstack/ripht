@@ -1,0 +1,145 @@
+name: PHP packages nightly
+
+# Starts the PHP prefix and Windows PHP prefix builds when main needs them: a
+# staging input or dependency changed, the packages expire within 30 days, or
+# PHP has a newer release, which is raised on a new ci/php-<version> branch and
+# built there. A person selects a finished build; this workflow never does.
+
+on:
+  schedule:
+    # GitHub runs a schedule only from the default branch, and turns it off
+    # after 60 days without activity in a public repository.
+    - cron: "43 8 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Compare and report without pushing or starting anything
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}
+
+jobs:
+  compare:
+    name: Compare with the newest builds
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      commit: ${{ steps.compare.outputs.commit }}
+      branch: ${{ steps.compare.outputs.branch }}
+      unix: ${{ steps.compare.outputs.unix }}
+      windows: ${{ steps.compare.outputs.windows }}
+      stuck: ${{ steps.compare.outputs.stuck }}
+    steps:
+      # Every branch's history, since a run on any branch counts.
+      - name: Check out main
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install Rust 1.96
+        run: rustup toolchain install 1.96.0 --profile minimal && rustup default 1.96.0
+
+      - name: Compare
+        id: compare
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: .github/scripts/php-packages-nightly.sh
+
+      - name: Upload the raised PHP releases
+        if: steps.compare.outputs.branch != ''
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: php-releases
+          path: ${{ runner.temp }}/php-releases.patch
+          if-no-files-found: error
+
+  raise:
+    name: Push the raised PHP releases
+    needs: compare
+    if: ${{ !inputs.dry_run && needs.compare.outputs.branch != '' }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Check out the compared commit
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ needs.compare.outputs.commit }}
+          persist-credentials: false
+
+      - name: Download the raised PHP releases
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: php-releases
+          path: ${{ runner.temp }}
+
+      # Without --force, a branch pushed in the meantime refuses this one. The
+      # ref spells out ci/php-, so no answer from the compare job reaches main.
+      - name: Push the branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ needs.compare.outputs.branch }}
+        run: |
+          releases=${BRANCH#ci/php-}
+          git apply --index "$RUNNER_TEMP/php-releases.patch"
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit --quiet -m "Raise PHP to $releases"
+          git -c credential.helper='!gh auth git-credential' push origin "HEAD:refs/heads/ci/php-$releases"
+
+  # One job per workflow: "Re-run failed jobs" starts a build again only when
+  # that build did not start.
+  build:
+    name: Start ${{ matrix.workflow }}
+    needs: [compare, raise]
+    # `raise` is skipped unless PHP has a newer release.
+    if: >-
+      ${{ !cancelled() && !inputs.dry_run && needs.compare.result == 'success' &&
+      (needs.raise.result == 'success' || needs.raise.result == 'skipped') &&
+      (needs.compare.outputs.unix == 'true' || needs.compare.outputs.windows == 'true') }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    permissions:
+      actions: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: unix
+            workflow: php-prefix.yml
+          - platform: windows
+            workflow: windows-php-prefix.yml
+    steps:
+      - name: Start the build
+        if: needs.compare.outputs[matrix.platform] == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WORKFLOW: ${{ matrix.workflow }}
+          REF: ${{ needs.compare.outputs.branch || 'main' }}
+        run: |
+          gh workflow run "$WORKFLOW" --repo "$GITHUB_REPOSITORY" --ref "$REF"
+          echo "Started $WORKFLOW on $REF." | tee -a "$GITHUB_STEP_SUMMARY"
+
+  stuck:
+    name: Report builds that failed twice
+    needs: compare
+    if: ${{ !inputs.dry_run && needs.compare.outputs.stuck != '' }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Refuse a third build of failing inputs
+        env:
+          STUCK: ${{ needs.compare.outputs.stuck }}
+        run: |
+          echo "::error::$STUCK failed twice on the same inputs and was not started again. The compare job's summary names the runs."
+          exit 1
