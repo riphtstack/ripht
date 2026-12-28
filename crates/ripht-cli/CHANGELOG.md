@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `ripht use` waits up to 30 seconds for a new PHP build's first start, since
+  macOS checks a new program before it runs.
+
 ### Removed
 
 - The `provider_output_invalid` error code. `ripht build` reports a failed PHP
