@@ -237,12 +237,6 @@ pub fn accepts_runtime_build(
         ripht::advanced::build::StaticPhpCliPrefixActivationError,
     >,
 ) {
-    let _: fn(
-        &ripht::runtime::RuntimeTargetTriple,
-    ) -> Result<
-        ripht::build::ReviewedStaticPhpCliProvider,
-        ripht::build::ReviewedProviderError,
-    > = ripht::build::reviewed_static_php_cli_provider;
     let _ = (
         ripht::build::RUNTIME_RECIPE_SCHEMA_VERSION,
         ripht::build::RESOLVED_BUILD_LOCK_SCHEMA_VERSION,
@@ -294,16 +288,6 @@ const _: fn(
     Vec<ripht::build::ResolvedArtifact>,
 ) -> Result<ripht::build::RuntimeBuildLock, ripht::build::RuntimeBuildLockCreateError> =
     ripht::build::RuntimeBuildLock::new_with_resolved_extensions;
-
-#[cfg(feature = "build")]
-/// Accepts the reviewed provider bootstrap without a direct process dependency.
-pub fn accepts_provider_bootstrap(
-    _: ripht::advanced::build::StaticPhpCliBootstrapCancellation,
-    _: ripht::build::StaticPhpCliBootstrapExecution,
-    _: ripht::advanced::build::StaticPhpCliBootstrapInputs,
-    _: ripht::advanced::build::StaticPhpCliBootstrapTools,
-) {
-}
 
 #[cfg(feature = "build")]
 /// Accepts application bundle values and the extractor through facade-owned paths.

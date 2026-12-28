@@ -68,9 +68,6 @@ mod exec_descriptor;
 mod platform;
 #[cfg(unix)]
 mod provider;
-#[cfg(unix)]
-mod provider_bootstrap;
-mod provider_catalog;
 #[cfg(any(unix, windows))]
 mod provider_output;
 // Windows has no `current` link, so the code that selects through it is
@@ -139,18 +136,6 @@ pub use provider::{
     ProviderCommandOutcome, ProviderCommandOutput, ProviderCommandPlan, ProviderExecutableError,
     ProviderPlanError, StaticPhpCliBuildPlan, StaticPhpCliProvider, render_static_php_cli_craft,
     static_php_cli_execution_target,
-};
-#[cfg(unix)]
-pub use provider_bootstrap::{
-    ProviderExecutableDisposition, ProviderExecutablePublication, ReviewedProviderAcquisitionTools,
-    ReviewedProviderCache, StaticPhpCliBootstrapCancellation, StaticPhpCliBootstrapError,
-    StaticPhpCliBootstrapExecution, StaticPhpCliBootstrapInputs, StaticPhpCliBootstrapOutput,
-    StaticPhpCliBootstrapTools, StaticPhpCliCommandFailure,
-    acquire_reviewed_static_php_cli_provider, bootstrap_reviewed_static_php_cli_provider,
-    reuse_reviewed_static_php_cli_provider,
-};
-pub use provider_catalog::{
-    ReviewedProviderError, ReviewedStaticPhpCliProvider, reviewed_static_php_cli_provider,
 };
 #[cfg(any(unix, windows))]
 pub use provider_output::{ProviderOutputError, StaticPhpCliOutput, source_build_lock};
