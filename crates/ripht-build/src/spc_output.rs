@@ -21,7 +21,7 @@ use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::ambient_authority;
 #[cfg(unix)]
 use cap_std::fs::MetadataExt;
-use cap_std::fs::{Dir, OpenOptions as CapOpenOptions};
+use cap_std::fs::{Dir, Metadata as CapMetadata, OpenOptions as CapOpenOptions};
 use ripht_runtime_manifest::{
     BuiltExtension, BuiltExtensions, ExtensionArtifact, ExtensionSource, PhpExtensionName,
     RuntimeProfileError,
@@ -52,11 +52,19 @@ pub fn read_static_php_cli_output(
 ) -> Result<StaticPhpCliOutput, StaticPhpCliOutputReadError> {
     let (workspace_directory, workspace_snapshot) = open_ambient_directory(workspace)?;
     let buildroot_path = workspace.join("buildroot");
-    let (buildroot, buildroot_snapshot) =
-        open_verified_directory(&workspace_directory, "buildroot".as_ref(), &buildroot_path)?;
+    let (buildroot, buildroot_snapshot) = open_verified_directory(
+        &workspace_directory,
+        "buildroot".as_ref(),
+        &buildroot_path,
+        workspace_folder_snapshot,
+    )?;
     let downloads_path = workspace.join("downloads");
-    let (downloads, downloads_snapshot) =
-        open_verified_directory(&workspace_directory, "downloads".as_ref(), &downloads_path)?;
+    let (downloads, downloads_snapshot) = open_verified_directory(
+        &workspace_directory,
+        "downloads".as_ref(),
+        &downloads_path,
+        workspace_folder_snapshot,
+    )?;
     let manifest_path = workspace.join("buildroot/build-manifest.json");
     let cache_path = workspace.join("downloads/.cache.json");
     let manifest = read_json(&buildroot, "build-manifest.json".as_ref(), &manifest_path)?;
@@ -273,6 +281,7 @@ pub fn read_static_php_cli_output(
         &buildroot_path,
         &buildroot,
         &buildroot_snapshot,
+        workspace_folder_snapshot,
     )?;
     verify_opened_directory(
         &workspace_directory,
@@ -280,6 +289,7 @@ pub fn read_static_php_cli_output(
         &downloads_path,
         &downloads,
         &downloads_snapshot,
+        workspace_folder_snapshot,
     )?;
     verify_ambient_directory(workspace, &workspace_directory, &workspace_snapshot)?;
 
@@ -638,9 +648,9 @@ fn hash_directory(
     name: &OsStr,
     path: &Path,
 ) -> Result<DirectoryArtifactIdentity, StaticPhpCliOutputReadError> {
-    let (directory, snapshot) = open_verified_directory(parent, name, path)?;
+    let (directory, snapshot) = open_verified_directory(parent, name, path, cap_snapshot)?;
     let identity = archive_directory(&directory, path)?;
-    verify_opened_directory(parent, name, path, &directory, &snapshot)?;
+    verify_opened_directory(parent, name, path, &directory, &snapshot, cap_snapshot)?;
     Ok(identity)
 }
 
@@ -718,7 +728,7 @@ fn hash_directory_files(
                     })?;
         } else if metadata.is_dir() {
             let (child_directory, child_snapshot) =
-                open_verified_directory(directory, &name, &child)?;
+                open_verified_directory(directory, &name, &child, cap_snapshot)?;
             files = files
                 .checked_add(hash_directory_files(
                     root_directory,
@@ -731,7 +741,14 @@ fn hash_directory_files(
                 .ok_or_else(|| StaticPhpCliOutputReadError::UnsafePath {
                     path: root.to_path_buf(),
                 })?;
-            verify_opened_directory(directory, &name, &child, &child_directory, &child_snapshot)?;
+            verify_opened_directory(
+                directory,
+                &name,
+                &child,
+                &child_directory,
+                &child_snapshot,
+                cap_snapshot,
+            )?;
         } else if metadata.is_file() {
             let bytes = read_regular_file(directory, &name, &child)?;
             append_directory_file(&child_relative, &child, &bytes, digest, archive)?;
@@ -830,7 +847,8 @@ fn read_resolved_file_components(
         return Err(StaticPhpCliOutputReadError::UnsafePath { path: child });
     }
 
-    let (child_directory, child_snapshot) = open_verified_directory(directory, name, &child)?;
+    let (child_directory, child_snapshot) =
+        open_verified_directory(directory, name, &child, cap_snapshot)?;
     let bytes = read_resolved_file_components(
         root_directory,
         &child_directory,
@@ -839,7 +857,14 @@ fn read_resolved_file_components(
         remaining,
         resolving,
     )?;
-    verify_opened_directory(directory, name, &child, &child_directory, &child_snapshot)?;
+    verify_opened_directory(
+        directory,
+        name,
+        &child,
+        &child_directory,
+        &child_snapshot,
+        cap_snapshot,
+    )?;
     Ok(bytes)
 }
 
@@ -952,6 +977,13 @@ struct DirectoryArtifactIdentity {
     replay_sha256: String,
 }
 
+/// The snapshot of the workspace, `buildroot` or `downloads`. They stay open while
+/// every download is hashed, and a backup that puts back the times of a folder it
+/// has read moves the change time.
+fn workspace_folder_snapshot(metadata: &CapMetadata) -> FileSnapshot {
+    cap_snapshot(metadata).without_change_time()
+}
+
 fn open_ambient_directory(path: &Path) -> Result<(Dir, FileSnapshot), StaticPhpCliOutputReadError> {
     let before = symlink_metadata(path).map_err(|source| io_error("inspect", path, source))?;
     if before.file_type().is_symlink() || !before.is_dir() {
@@ -961,7 +993,7 @@ fn open_ambient_directory(path: &Path) -> Result<(Dir, FileSnapshot), StaticPhpC
     }
     let directory = Dir::open_ambient_dir(path, ambient_authority())
         .map_err(|source| io_error("open", path, source))?;
-    let expected = snapshot(&before);
+    let expected = snapshot(&before).without_change_time();
     verify_ambient_directory(path, &directory, &expected)?;
     Ok((directory, expected))
 }
@@ -977,8 +1009,8 @@ fn verify_ambient_directory(
     let current = symlink_metadata(path).map_err(|source| io_error("inspect", path, source))?;
     if current.file_type().is_symlink()
         || !current.is_dir()
-        || cap_snapshot(&opened) != *expected
-        || snapshot(&current) != *expected
+        || workspace_folder_snapshot(&opened) != *expected
+        || snapshot(&current).without_change_time() != *expected
     {
         return Err(StaticPhpCliOutputReadError::UnsafePath {
             path: path.to_path_buf(),
@@ -991,6 +1023,7 @@ fn open_verified_directory(
     parent: &Dir,
     name: &OsStr,
     path: &Path,
+    snapshot_of: fn(&CapMetadata) -> FileSnapshot,
 ) -> Result<(Dir, FileSnapshot), StaticPhpCliOutputReadError> {
     let before = parent
         .symlink_metadata(name)
@@ -1003,8 +1036,8 @@ fn open_verified_directory(
     let directory = parent
         .open_dir_nofollow(name)
         .map_err(|source| io_error("open", path, source))?;
-    let expected = cap_snapshot(&before);
-    verify_opened_directory(parent, name, path, &directory, &expected)?;
+    let expected = snapshot_of(&before);
+    verify_opened_directory(parent, name, path, &directory, &expected, snapshot_of)?;
     Ok((directory, expected))
 }
 
@@ -1014,6 +1047,7 @@ fn verify_opened_directory(
     path: &Path,
     directory: &Dir,
     expected: &FileSnapshot,
+    snapshot_of: fn(&CapMetadata) -> FileSnapshot,
 ) -> Result<(), StaticPhpCliOutputReadError> {
     let opened = directory
         .dir_metadata()
@@ -1023,8 +1057,8 @@ fn verify_opened_directory(
         .map_err(|source| io_error("inspect", path, source))?;
     if current.file_type().is_symlink()
         || !current.is_dir()
-        || cap_snapshot(&opened) != *expected
-        || cap_snapshot(&current) != *expected
+        || snapshot_of(&opened) != *expected
+        || snapshot_of(&current) != *expected
     {
         return Err(StaticPhpCliOutputReadError::UnsafePath {
             path: path.to_path_buf(),

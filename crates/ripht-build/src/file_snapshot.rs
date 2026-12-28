@@ -30,6 +30,15 @@ impl FileSnapshot {
     pub(crate) fn is_same_file(&self, other: &Self) -> bool {
         self.device == other.device && self.inode == other.inode
     }
+
+    /// The snapshot for a comparison in which the change time doesn't count.
+    pub(crate) fn without_change_time(self) -> Self {
+        Self {
+            changed_seconds: 0,
+            changed_nanoseconds: 0,
+            ..self
+        }
+    }
 }
 
 #[cfg(unix)]
