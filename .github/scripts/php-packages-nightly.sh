@@ -18,8 +18,9 @@ set -euo pipefail
 
 api=repos/$GITHUB_REPOSITORY
 runs_url=https://github.com/$GITHUB_REPOSITORY/actions/runs
-# GitHub may report a job that hit its time limit as cancelled.
-cancelled_as_failure_minutes=150
+# GitHub may report a job that hit its time limit as cancelled. The Windows
+# smoke has the shortest limit in either workflow.
+cancelled_as_failure_minutes=60
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
@@ -151,16 +152,17 @@ compare() {
       overran | failure | timed_out | startup_failure)
         built=true
         # A failed smoke of another run's packages says nothing about building
-        # them. No smoke lasts long enough to overrun.
-        [ "$state" = overran ] || built=$(gh api "$api/actions/runs/$id/jobs?per_page=100" \
-          --jq 'any(.jobs[]; (.name | startswith("smoke") | not) and .conclusion != "skipped")')
+        # them. Only a run that never started has no jobs.
+        [ "$state" = startup_failure ] || built=$(gh api "$api/actions/runs/$id/jobs?per_page=100" --jq '
+          if .jobs == [] then "none"
+          else any(.jobs[]; (.name | startswith("smoke") | not) and .conclusion != "skipped") end') || built=unreadable
         case $built in
           true)
             failures=$((failures + 1))
             failed="$failed [$id]($runs_url/$id)"
             ;;
           false) ;;
-          *) fail "GitHub's answer about the jobs of run $id can't be read." ;;
+          *) fail "GitHub's list of the jobs of run $id is empty or can't be read." ;;
         esac
         ;;
       cancelled) ;;
@@ -189,7 +191,8 @@ branch='' unix=false windows=false stuck=''
 
 say '## PHP packages' '' "Compared $(git log -1 --format='%h (%s)')."
 
-cargo xtask php-security-floor --update "$@" > "$work/releases"
+cargo xtask php-security-floor --update "$@" > "$work/releases" ||
+  fail "The recipes can't be compared with PHP's newest releases. This step's log says why."
 raised=$(git diff --name-only -- '.github/*/recipe.*.json')
 # GITHUB_TOKEN may not push a change to a workflow file.
 git diff -- . ':!.github/workflows' > "$RUNNER_TEMP/php-releases.patch"
@@ -202,7 +205,7 @@ git restore .
 say '' '### PHP releases' '```' "$(cat "$work/releases")" '```'
 
 if [ -n "$branch" ]; then
-  existing=$(gh api "$api/git/matching-refs/heads/$branch" --jq "map(.ref == \"refs/heads/$branch\") | any")
+  existing=$(gh api "$api/git/matching-refs/heads/$branch" --jq "map(.ref == \"refs/heads/$branch\") | any") || existing=unreadable
   case $existing in
     true)
       say "The recipes name an older PHP, and branch \`$branch\` already raises it. Nothing to start. Its builds:"
@@ -210,7 +213,8 @@ if [ -n "$branch" ]; then
       for workflow in php-prefix.yml windows-php-prefix.yml; do
         run=$(gh api "$api/actions/workflows/$workflow/runs?branch=$branch&per_page=100" --jq '
           [.workflow_runs[] | select(.status != "completed" or .conclusion == "success")]
-          | if . == [] then "" else .[0] | "- [\(.name) \(.id)](\(.html_url)): \(.conclusion // .status)" end')
+          | if . == [] then "" else .[0] | "- [\(.name) \(.id)](\(.html_url)): \(.conclusion // .status)" end') ||
+          fail "GitHub's answer about the runs of $workflow on branch $branch can't be read."
         if [ -n "$run" ]; then say "$run"; else missing="$missing $workflow"; fi
       done
       [ -z "$missing" ] ||
