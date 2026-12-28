@@ -740,18 +740,14 @@ impl ServeResolver {
     /// The development server's candidate for `segments`, as php stats the
     /// root joined with the path. Under [`SymlinkPolicy::Allow`] a link is
     /// followed wherever it leads; otherwise the path stays inside the root,
-    /// and [`SymlinkPolicy::Deny`] refuses any link. A segment that is not one
-    /// file name, such as a Windows drive, fails as php's stat of it would.
+    /// and [`SymlinkPolicy::Deny`] refuses any link.
     fn development_path(&self, segments: &[String]) -> Option<Located> {
-        if !segments.iter().all(|segment| is_file_name(segment)) {
-            return None;
-        }
+        let relative = requested_path(segments)?;
         if self.symlinks == SymlinkPolicy::Allow {
-            let mut path = boundary_path_buf(&self.public_root);
-            path.extend(segments);
-            return Some(Located::Linked(path));
+            return Some(Located::Linked(
+                boundary_path_buf(&self.public_root).join(relative),
+            ));
         }
-        let relative = segments_to_relative(segments);
         if self.refuses_link(&relative) {
             return None;
         }
@@ -875,7 +871,9 @@ impl ServeResolver {
                 continue;
             }
 
-            let relative = segments_to_relative(script_segments);
+            let Some(relative) = requested_path(script_segments) else {
+                break;
+            };
             let script = match self.strict_existing(&relative) {
                 Ok(Some(path)) if path.is_file() => path,
                 Ok(_) => continue,
@@ -916,13 +914,10 @@ impl ServeResolver {
         request: &ServeRequest,
         directory_form: bool,
     ) -> Option<ServePlan> {
-        let relative = if directory_form {
-            let mut relative = segments_to_relative(segments);
+        let mut relative = requested_path(segments)?;
+        if directory_form {
             relative.push(".");
-            relative
-        } else {
-            segments_to_relative(segments)
-        };
+        }
 
         let path = match self.strict_existing(&relative) {
             Ok(Some(path)) => path,
@@ -1169,20 +1164,15 @@ impl ServeResolver {
         &self,
         relative: &Path,
     ) -> Result<Option<StrictPath<PublicRoot>>, Box<ServePlan>> {
-        // On Windows a colon starts a drive or a stream name, never a file's.
-        if cfg!(windows) && relative.as_os_str().as_encoded_bytes().contains(&b':') {
-            return Ok(None);
-        }
-
         match strict_public_path(&self.public_root, relative) {
             Ok(path) => Ok(Some(path)),
-            Err(error) if is_missing_path(&error) => Ok(None),
             Err(error) if is_boundary_escape(&error) => Err(Box::new(ServePlan::Forbidden(
                 format!("path escapes public-root: {error}"),
             ))),
-            Err(error) => Err(Box::new(ServePlan::BadRequest(format!(
-                "path could not be resolved: {error}"
-            )))),
+            Err(error) if is_permission_denied(&error) => Err(Box::new(ServePlan::Forbidden(
+                format!("path could not be read: {error}"),
+            ))),
+            Err(_) => Ok(None),
         }
     }
 
@@ -1393,9 +1383,7 @@ fn parse_request_uri(uri: &str) -> Result<RequestPath, String> {
 
     validate_percent_encoding(raw_path)?;
 
-    let decoded = percent_decode_str(raw_path)
-        .decode_utf8()
-        .map_err(|_| "request URI path must be valid UTF-8 after percent decoding".to_string())?;
+    let decoded = percent_decode_str(raw_path).decode_utf8_lossy();
 
     validate_decoded_path(&decoded)?;
 
@@ -1445,18 +1433,8 @@ fn validate_decoded_path(path: &str) -> Result<(), String> {
         return Err("request URI path contains a null byte".to_string());
     }
 
-    if path.contains('\\') {
-        return Err("request URI path must not contain backslashes".to_string());
-    }
-
-    for segment in path.split('/').filter(|segment| !segment.is_empty()) {
-        if segment == "." || segment == ".." {
-            return Err("request URI path contains traversal segments".to_string());
-        }
-
-        if is_windows_drive_segment(segment) {
-            return Err("request URI path contains a Windows drive prefix".to_string());
-        }
+    if path.split('/').any(|segment| matches!(segment, "." | "..")) {
+        return Err("request URI path contains traversal segments".to_string());
     }
 
     Ok(())
@@ -1472,12 +1450,6 @@ fn is_file_name(segment: &str) -> bool {
         && components.next().is_none()
 }
 
-fn is_windows_drive_segment(segment: &str) -> bool {
-    let bytes = segment.as_bytes();
-
-    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
-}
-
 fn static_method_allowed(method: &str) -> bool {
     matches!(method, "GET" | "HEAD")
 }
@@ -1486,6 +1458,15 @@ fn has_hidden_segment(segments: &[String]) -> bool {
     segments
         .iter()
         .any(|segment| segment.starts_with('.') && segment != "." && segment != "..")
+}
+
+/// The path a request names below the public root, or `None` when a segment
+/// can't be a file's name on this platform.
+fn requested_path(segments: &[String]) -> Option<PathBuf> {
+    segments
+        .iter()
+        .all(|segment| is_file_name(segment))
+        .then(|| segments_to_relative(segments))
 }
 
 fn segments_to_relative(segments: &[String]) -> PathBuf {
@@ -1622,14 +1603,12 @@ fn encoding_representation(encoding: PrecompressedEncoding) -> EncodingRepresent
     }
 }
 
-fn is_missing_path(error: &StrictPathError) -> bool {
-    match error {
-        StrictPathError::InvalidRestriction { .. }
-        | StrictPathError::PathEscapesBoundary { .. } => false,
-        StrictPathError::PathResolutionError { source, .. } => {
-            source.kind() == std::io::ErrorKind::NotFound
-        }
-    }
+fn is_permission_denied(error: &StrictPathError) -> bool {
+    matches!(
+        error,
+        StrictPathError::PathResolutionError { source, .. }
+            if source.kind() == std::io::ErrorKind::PermissionDenied
+    )
 }
 
 fn is_boundary_escape(error: &StrictPathError) -> bool {
@@ -2226,7 +2205,8 @@ mod tests {
             );
         }
 
-        for uri in ["/\\docs", "//\\docs", "/%5Cdocs", "/%5cdocs"] {
+        // Browsers read `/\` as `//`.
+        for uri in ["/\\docs", "//\\docs"] {
             assert!(
                 matches!(fixture.get(uri), ServePlan::BadRequest(_)),
                 "{uri}"
@@ -2389,13 +2369,64 @@ mod tests {
             ServePlan::BadRequest(_)
         ));
         assert!(matches!(
-            fixture.resolver.resolve(&ServeRequest::get("/C:/secret")),
+            fixture.resolver.resolve(&ServeRequest::get("/a%00.css")),
             ServePlan::BadRequest(_)
         ));
         assert!(matches!(
             fixture.resolver.resolve(&ServeRequest::get("/foo\\bar")),
             ServePlan::BadRequest(_)
         ));
+    }
+
+    #[test]
+    fn a_path_that_names_no_file_reaches_the_app() {
+        let long = format!("/{}", "a".repeat(300));
+        let fixture = Fixture::front_controller();
+        for uri in [
+            "/tags/c:drive",
+            "/C:/secret",
+            "/search/a%5Cb",
+            "/assets%5Capp.css",
+            "/caf%E9",
+            "/why%3F",
+            "/%23top",
+            &long,
+        ] {
+            let ServePlan::PhpFrontController(plan) = fixture.get(uri) else {
+                panic!("{uri}: {:?}", fixture.get(uri));
+            };
+            assert_eq!(plan.request_uri, uri);
+        }
+
+        let fixture = Fixture::script_file();
+        for (uri, path_info) in [
+            ("/foo/bar.php/c:drive", "/c:drive"),
+            ("/foo/bar.php/a%5Cb", "/a\\b"),
+            ("/foo/bar.php/why%3F", "/why?"),
+            ("/foo/bar.php/%23top", "/#top"),
+        ] {
+            assert_eq!(php(fixture.get(uri)).path_info, path_info, "{uri}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_path_below_an_unreadable_folder_is_forbidden() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fixture = Fixture::front_controller();
+        let docs = fixture.public().join("docs");
+        fs::set_permissions(&docs, fs::Permissions::from_mode(0o000)).expect("close the folder");
+        // Root reads it anyway.
+        let readable = docs.join("index.html").exists();
+        let plan = fixture.get("/docs/index.html");
+        fs::set_permissions(&docs, fs::Permissions::from_mode(0o755)).expect("open the folder");
+
+        match plan {
+            ServePlan::Forbidden(_) => {}
+            ServePlan::StaticFile(_) if readable => {}
+            plan => panic!("{plan:?}"),
+        }
     }
 
     #[test]
