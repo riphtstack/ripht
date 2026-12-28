@@ -241,7 +241,7 @@ async fn encoded_request_size_is_rejected_before_queue_or_worker_use() {
     };
     let host_port = server_control.host_request_port(Duration::from_secs(1), HostCalls::default());
     let runtime = HostRuntime {
-        resolver,
+        resolver: watch::channel(Arc::new(resolver)).1,
         admission,
         server_control,
         host_port,

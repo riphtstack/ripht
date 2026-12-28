@@ -92,6 +92,8 @@ async fn verify(root: &Path) -> Outcome {
         ProcessModel::Exec,
     ] {
         cached_code_changes_only_with_a_roll(root, model).await?;
+        #[cfg(unix)]
+        a_roll_serves_the_release_its_link_names(model).await?;
     }
     a_change_under_a_watched_path_rolls_every_worker(root).await?;
     a_pool_behind_a_caller_owned_server_rolls(root).await?;
@@ -140,7 +142,7 @@ struct Reply {
     cached: bool,
 }
 
-async fn get(address: SocketAddr, target: &str) -> Outcome<Reply> {
+async fn body(address: SocketAddr, target: &str) -> Outcome<String> {
     let mut stream = TcpStream::connect(address).await?;
     stream
         .write_all(format!("GET {target} HTTP/1.0\r\nHost: localhost\r\n\r\n").as_bytes())
@@ -153,6 +155,12 @@ async fn get(address: SocketAddr, target: &str) -> Outcome<Reply> {
     if !head.starts_with("HTTP/1.0 200") && !head.starts_with("HTTP/1.1 200") {
         return Err(format!("{target}: {response}").into());
     }
+
+    Ok(body.to_owned())
+}
+
+async fn get(address: SocketAddr, target: &str) -> Outcome<Reply> {
+    let body = body(address, target).await?;
     let fields = body.split('|').collect::<Vec<_>>();
     let [pid, version, precision, memory_limit, cached] = fields[..] else {
         return Err(format!("{target}: {body}").into());
@@ -458,6 +466,56 @@ async fn cached_code_changes_only_with_a_roll(root: &Path, model: ProcessModel) 
 
     server.shutdown(ShutdownRequest::forced(None)).await?;
     write_version(root, "v1")
+}
+
+/// An app opened through a link to its release: the document root, the script
+/// and the directory PHP runs in all follow the link at the next roll.
+#[cfg(unix)]
+async fn a_roll_serves_the_release_its_link_names(model: ProcessModel) -> Outcome {
+    let project = tempfile::tempdir()?;
+    let root = project.path().canonicalize()?;
+    let current = root.join("current");
+    for release in ["release-a", "release-b"] {
+        fs::create_dir_all(root.join(release).join("public"))?;
+        fs::write(root.join(release).join("composer.json"), "{}")?;
+        fs::write(
+            root.join(release).join("public/index.php"),
+            "<?php echo implode('|', [$_SERVER['DOCUMENT_ROOT'], __DIR__, getcwd()]);",
+        )?;
+    }
+    std::os::unix::fs::symlink(root.join("release-a"), &current)?;
+    let server = App::discover(&current)?
+        .serve("127.0.0.1:0")
+        .workers(2)
+        .process_model(model)
+        .start()
+        .await?;
+    let answer = |release: &str| {
+        let (release, public) = (root.join(release), root.join(release).join("public"));
+        format!("{0}|{0}|{1}", public.display(), release.display())
+    };
+    assert_eq!(
+        body(server.local_address(), "/").await?,
+        answer("release-a")
+    );
+
+    let next = root.join("next");
+    std::os::unix::fs::symlink(root.join("release-b"), &next)?;
+    fs::rename(&next, &current)?;
+    fs::remove_dir_all(root.join("release-a"))?;
+    server
+        .control()
+        .roll_workers(RollRequest::default())
+        .await?;
+
+    for _ in 0..4 {
+        assert_eq!(
+            body(server.local_address(), "/").await?,
+            answer("release-b")
+        );
+    }
+    server.shutdown(ShutdownRequest::forced(None)).await?;
+    Ok(())
 }
 
 async fn a_change_under_a_watched_path_rolls_every_worker(root: &Path) -> Outcome {

@@ -78,9 +78,10 @@ enum ServeApplication {
 }
 
 impl ServeApplication {
+    /// The configured root, whose links each reload follows anew.
     fn root(&self) -> &Path {
         match self {
-            Self::Plan(plan) => plan.root(),
+            Self::Plan(plan) => plan.project().root().declared(),
             Self::Directory(root) => root,
         }
     }
@@ -1347,8 +1348,9 @@ impl ServerControl {
     /// process boots PHP first; if that fails, no existing worker is stopped.
     ///
     /// A roll picks up fresh `PHPRC` / `php.ini` files, a fresh OPcache
-    /// (including preloading on macOS/Linux), and a fresh realpath cache (for
-    /// swapped deploy symlinks). It does **not** reload `App::php_ini`,
+    /// (including preloading on macOS/Linux), a fresh realpath cache, and the
+    /// release that a link in the application's path names now. It also starts
+    /// workers that had stopped. It does **not** reload `App::php_ini`,
     /// `[php.ini]` from `ripht.toml`, or a newly compiled Rust executable—those
     /// require restarting the server.
     ///

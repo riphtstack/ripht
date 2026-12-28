@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
+use std::path::Path;
 use std::process::ExitStatus;
 use std::sync::Arc;
 use std::time::Duration;
@@ -30,8 +31,9 @@ use crate::traced_slots::TracedSlots;
 use crate::worker_memory::WorkerMemoryProbe;
 use crate::{
     FactPublisher, HostSnapshot, HostSnapshotCursor, HostSnapshotUnavailable, PoolConfig,
-    PoolConfigBuilder, RestartPolicy, RollError, RollOutcome, RollRequest, ShutdownPhase,
-    ShutdownRequest, WorkerCount, WorkerExit, WorkerMemoryPolicy, WorkerState, fact_channel,
+    PoolConfigBuilder, ResolverConfig, RestartPolicy, RollError, RollOutcome, RollRequest,
+    ServeMode, ServeResolver, ShutdownPhase, ShutdownRequest, WorkerCount, WorkerExit,
+    WorkerMemoryPolicy, WorkerState, fact_channel,
 };
 use ripht_php_protocol::{HostDecision, HostRefusal, WorkerIdentity};
 #[cfg(unix)]
@@ -54,6 +56,18 @@ fn test_fact_publisher() -> FactPublisher {
 fn test_background_failures() -> BackgroundFailures {
     let (maintenance, _receiver) = MaintenanceWake::channel();
     BackgroundFailures::new(maintenance)
+}
+
+fn test_resolver() -> watch::Sender<Arc<ServeResolver>> {
+    let config = ResolverConfig {
+        public_root: "src".into(),
+        mode: ServeMode::DevelopmentServer,
+        ..ResolverConfig::default()
+    };
+    let resolver =
+        ServeResolver::new(Path::new(env!("CARGO_MANIFEST_DIR")), &config).expect("resolver");
+
+    watch::channel(Arc::new(resolver)).0
 }
 
 fn test_streams() -> StreamHub {
@@ -350,7 +364,7 @@ fn deadline_runtime(
         config,
         pool,
         init: Arc::new(()),
-        rolls: Rolls::new(&BTreeMap::new()),
+        rolls: Rolls::new(&BTreeMap::new(), test_resolver()),
         admission_rx,
         maintenance_rx,
         control_rx,
@@ -642,6 +656,7 @@ async fn startup_error_is_prompt_while_supervisor_retains_cleanup_ownership() {
     let supervisor = Supervisor {
         config,
         pool,
+        resolver_tx: test_resolver(),
         commands: BTreeMap::from([(0, command)]),
         init: Arc::new(()),
         admission_rx,
@@ -718,6 +733,7 @@ async fn dropped_ready_receiver_uses_runtime_transition_and_reaps_with_channels_
     let supervisor = Supervisor {
         config,
         pool,
+        resolver_tx: test_resolver(),
         commands: BTreeMap::from([(0, command)]),
         init: Arc::new(()),
         admission_rx,

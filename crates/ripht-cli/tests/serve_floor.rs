@@ -691,6 +691,45 @@ fn serve_rolls_its_workers_on_sighup_and_drains_on_sigterm_mid_roll() {
     );
 }
 
+/// The application path is a link to a release. After the link is pointed at
+/// another one, SIGHUP moves PHP's script and working directory there.
+#[test]
+fn serve_moves_to_the_release_its_link_names_on_sighup() {
+    let fixture = Fixture::new();
+    let temp = fixture.temp.path().canonicalize().expect("temp");
+    let releases = ["release-a", "release-b"].map(|name| temp.join(name));
+    fs::rename(&fixture.app, &releases[0]).expect("move the application");
+    fs::create_dir_all(releases[1].join("public")).expect("create public");
+    fs::create_dir_all(releases[1].join("vendor")).expect("create vendor");
+    for file in ["composer.json", "composer.lock", "vendor/autoload.php"] {
+        fs::copy(releases[0].join(file), releases[1].join(file)).expect("copy to the release");
+    }
+    for release in &releases {
+        fs::write(
+            release.join("public/index.php"),
+            "<?php echo __DIR__, '|', getcwd();",
+        )
+        .expect("write index.php");
+    }
+    let answer = |release: &Path| {
+        format!("{}|{}", release.join("public").display(), release.display()).into_bytes()
+    };
+    std::os::unix::fs::symlink(&releases[0], &fixture.app).expect("link");
+    let server = Server::start(&fixture);
+    assert_eq!(server.get("/"), (200, answer(&releases[0])));
+
+    let next = temp.join("next");
+    std::os::unix::fs::symlink(&releases[1], &next).expect("next link");
+    fs::rename(&next, &fixture.app).expect("swap the link");
+    assert_eq!(server.signal(false, libc::SIGHUP), 0);
+
+    let deadline = Instant::now() + READY_BOUND;
+    while server.get("/") != (200, answer(&releases[1])) {
+        assert!(Instant::now() < deadline, "SIGHUP kept the earlier release");
+    }
+    server.stop();
+}
+
 #[test]
 fn serve_forces_on_a_second_group_signal_and_reports_abandoned_requests() {
     let fixture = Fixture::new();

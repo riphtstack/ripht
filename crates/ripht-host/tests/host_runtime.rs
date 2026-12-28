@@ -6,9 +6,9 @@ use std::time::Duration;
 use ripht_host::{
     AdmissionError, HostFact, HostRuntime, HostSnapshotChange, PhpResponseEvent, PoolConfig,
     PoolConfigBuilder, ProcessModel, ResolverConfig, RestartPolicy, RollError, RollRequest,
-    RuntimeAdapter, RuntimeError, ServeResolver, ShutdownPhase, ShutdownRequest, WorkerCommand,
-    WorkerControlAction, WorkerCount, WorkerMemoryPolicy, WorkerRequestControl,
-    WorkerRuntimeIdentity, WorkerState, WorkerStatus,
+    RuntimeAdapter, RuntimeError, ServePlan, ServeRequest, ServeResolver, ShutdownPhase,
+    ShutdownRequest, WorkerCommand, WorkerControlAction, WorkerCount, WorkerMemoryPolicy,
+    WorkerRequestControl, WorkerRuntimeIdentity, WorkerState, WorkerStatus,
 };
 use serde::Serialize;
 use sysinfo::{Pid as SystemPid, ProcessesToUpdate, System};
@@ -1193,6 +1193,74 @@ async fn a_roll_replaces_a_busy_worker_after_its_request() {
         assert_eq!(new.generation.get(), 2, "{after:?}");
         assert_ne!(new.pid, old.pid, "{after:?}");
     }
+    stop(&runtime).await;
+    assert_all_reaped(&marker);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_roll_serves_the_release_its_root_link_names() {
+    let temp = TempDir::new().expect("tempdir");
+    let marker = temp.path().join("pids");
+    let releases = ["release-a", "release-b"].map(|name| {
+        let release = temp.path().join(name);
+        std::fs::create_dir_all(release.join("public")).expect("public root");
+        std::fs::write(release.join("public/index.php"), "<?php").expect("entry");
+        release.canonicalize().expect("release")
+    });
+    let current = temp.path().join("current");
+    std::os::unix::fs::symlink(&releases[0], &current).expect("link");
+    let runtime = HostRuntime::<TestInit, TestRequest>::start(
+        config(2, 1, 10, Duration::from_secs(5), Duration::from_secs(5)),
+        vec![command("normal", &marker), command("normal", &marker)],
+        init("release link"),
+        ServeResolver::new(&current, &ResolverConfig::default()).expect("resolver"),
+    )
+    .await
+    .expect("runtime");
+    let script = || match runtime.resolve(&ServeRequest::get("/")) {
+        ServePlan::PhpScriptFile(plan) => plan.script_filename.as_path().to_owned(),
+        other => panic!("not a PHP request: {other:?}"),
+    };
+
+    let next = temp.path().join("next");
+    std::os::unix::fs::symlink(&releases[1], &next).expect("next link");
+    std::fs::rename(&next, &current).expect("swap the link");
+    assert_eq!(script(), releases[0].join("public/index.php"));
+
+    runtime
+        .control()
+        .roll_workers(RollRequest::default())
+        .await
+        .expect("roll");
+
+    assert_eq!(script(), releases[1].join("public/index.php"));
+    stop(&runtime).await;
+    assert_all_reaped(&marker);
+}
+
+#[tokio::test]
+async fn a_roll_whose_document_root_is_broken_stops_no_worker() {
+    let temp = TempDir::new().expect("tempdir");
+    let marker = temp.path().join("pids");
+    let runtime = HostRuntime::<TestInit, TestRequest>::start(
+        config(2, 1, 10, Duration::from_secs(5), Duration::from_secs(5)),
+        vec![command("normal", &marker), command("normal", &marker)],
+        init("broken document root"),
+        resolver(&temp),
+    )
+    .await
+    .expect("runtime");
+    let before = workers(&runtime);
+    std::fs::remove_file(temp.path().join("public/index.php")).expect("remove the entry");
+
+    let rolled = runtime.control().roll_workers(RollRequest::default()).await;
+
+    assert!(
+        matches!(rolled, Err(RollError::DocumentRoot(_))),
+        "{rolled:?}"
+    );
+    assert_eq!(workers(&runtime), before);
     stop(&runtime).await;
     assert_all_reaped(&marker);
 }

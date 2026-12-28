@@ -1027,6 +1027,14 @@ impl<T> WorkerPool<T> {
         self.roll.start_epoch = self.roll.epoch;
     }
 
+    /// Whether a worker started in `epoch` or later can run requests.
+    pub(crate) fn has_ready_worker_since(&self, epoch: u64) -> bool {
+        self.slots.iter().any(|slot| {
+            slot.epoch >= epoch
+                && matches!(slot.status.state, WorkerState::Idle | WorkerState::Leased)
+        })
+    }
+
     /// Whether a roll runs and may replace workers.
     pub(crate) fn is_replacing(&self) -> bool {
         self.roll.max_unavailable.is_some() && self.roll.start_epoch == self.roll.epoch

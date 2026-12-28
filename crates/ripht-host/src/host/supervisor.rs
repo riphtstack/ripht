@@ -57,7 +57,8 @@ use crate::worker_memory::{
 use crate::worker_template::WorkerTemplate;
 use crate::{
     FactPublisher, HostFact, HostSnapshot, HostSnapshotCursor, HostSnapshotUnavailable, PoolConfig,
-    PoolError, ShutdownPhase, ShutdownRequest, ShutdownSnapshot, WorkerExit, WorkerState,
+    PoolError, ResolverBuildError, ServeResolver, ShutdownPhase, ShutdownRequest, ShutdownSnapshot,
+    WorkerExit, WorkerState,
 };
 use ripht_php_protocol::{HostDecision, HostRefusal, WorkerIdentity};
 
@@ -311,16 +312,18 @@ type PreparedTemplates = Vec<crate::worker_template::PreparedTemplate>;
 #[cfg(not(unix))]
 type PreparedTemplates = Vec<std::convert::Infallible>;
 
-/// Rolls in progress, the templates they renew, and the one preparation of
-/// new templates in flight.
+/// Rolls in progress, the templates and resolver they renew, and the one
+/// preparation of new ones in flight.
 pub(super) struct Rolls {
     #[cfg(unix)]
     templates: Templates,
+    /// Resolves every request.
+    resolver: watch::Sender<Arc<ServeResolver>>,
+    /// Takes over once a worker of its epoch is ready.
+    next_resolver: Option<(u64, Arc<ServeResolver>)>,
     active: Option<ActiveRoll>,
-    /// The epoch being prepared and the task starting its templates.
+    /// The epoch being prepared and the task preparing it.
     preparing: Option<(u64, tokio::task::AbortHandle)>,
-    /// Only Unix templates send on it; holding it keeps `prepared_rx` open.
-    #[cfg_attr(not(unix), expect(dead_code))]
     prepared_tx: mpsc::UnboundedSender<Prepared>,
     prepared_rx: mpsc::UnboundedReceiver<Prepared>,
 }
@@ -335,21 +338,24 @@ struct ActiveRoll {
 enum RollEnd {
     Complete(RollTally),
     NotRunning,
+    DocumentRoot(Arc<ResolverBuildError>),
     Failed {
         slot: Option<u32>,
         source: RuntimeError,
     },
 }
 
-/// New templates for one epoch, every one started and ready, or the first
-/// failure.
+/// What the workers of one epoch start with, or why the roll ends.
 struct Prepared {
     epoch: u64,
-    result: Result<PreparedTemplates, RuntimeError>,
+    result: Result<(Arc<ServeResolver>, PreparedTemplates), RollEnd>,
 }
 
 impl Rolls {
-    pub(super) fn new(commands: &BTreeMap<u32, WorkerCommand>) -> Self {
+    pub(super) fn new(
+        commands: &BTreeMap<u32, WorkerCommand>,
+        resolver: watch::Sender<Arc<ServeResolver>>,
+    ) -> Self {
         let (prepared_tx, prepared_rx) = mpsc::unbounded_channel();
         #[cfg(unix)]
         let mut templates: Templates = Vec::new();
@@ -369,6 +375,8 @@ impl Rolls {
         Self {
             #[cfg(unix)]
             templates,
+            resolver,
+            next_resolver: None,
             active: None,
             preparing: None,
             prepared_tx,
@@ -387,34 +395,38 @@ impl Rolls {
         0
     }
 
-    /// Starts a new template for every command in a task of its own, in
-    /// place of any preparation still in flight. Returns `false` when workers
-    /// start without templates.
-    fn prepare<I>(&mut self, init: &Arc<I>, timeout: Duration, epoch: u64) -> bool
+    /// Reads the document root again and starts a new template for every
+    /// command in a task of its own, in place of any preparation still in
+    /// flight.
+    fn prepare<I>(&mut self, init: &Arc<I>, timeout: Duration, epoch: u64)
     where
         I: Serialize + Send + Sync + 'static,
     {
         self.cancel();
+        let resolver = Arc::clone(&self.resolver.borrow());
         #[cfg(unix)]
-        {
-            if self.templates.is_empty() {
-                return false;
-            }
-            let templates = self.templates.clone();
-            let init = Arc::clone(init);
-            let prepared = self.prepared_tx.clone();
-            let task = tokio::spawn(async move {
-                let result = prepare_templates(&templates, init.as_ref(), timeout, epoch).await;
-                let _ = prepared.send(Prepared { epoch, result });
-            });
-            self.preparing = Some((epoch, task.abort_handle()));
-            true
-        }
+        let (templates, init) = (self.templates.clone(), Arc::clone(init));
         #[cfg(not(unix))]
-        {
-            let _ = (init, timeout, epoch);
-            false
-        }
+        let _ = (init, timeout);
+        let prepared = self.prepared_tx.clone();
+        let task = tokio::spawn(async move {
+            let prepare = async {
+                let resolver = resolver
+                    .reopen()
+                    .map_err(|error| RollEnd::DocumentRoot(Arc::new(error)))?;
+                #[cfg(unix)]
+                let templates = prepare_templates(&templates, init.as_ref(), timeout, epoch)
+                    .await
+                    .map_err(|source| RollEnd::Failed { slot: None, source })?;
+                #[cfg(not(unix))]
+                let templates = PreparedTemplates::new();
+
+                Ok((Arc::new(resolver), templates))
+            };
+            let result = prepare.await;
+            let _ = prepared.send(Prepared { epoch, result });
+        });
+        self.preparing = Some((epoch, task.abort_handle()));
     }
 
     /// Stops the preparation in flight; templates it started end with it.
@@ -472,6 +484,7 @@ pub(super) struct Supervisor<I, P> {
     pub(super) config: PoolConfig,
     pub(super) pool: WorkerPool<Work<P>>,
     pub(super) commands: BTreeMap<u32, WorkerCommand>,
+    pub(super) resolver_tx: watch::Sender<Arc<ServeResolver>>,
     pub(super) init: Arc<I>,
     pub(super) admission_rx: mpsc::UnboundedReceiver<AdmissionCommand<P>>,
     pub(super) maintenance_rx: mpsc::Receiver<()>,
@@ -705,7 +718,7 @@ where
             .map(|slot_id| (*slot_id, tokio::time::Instant::now()))
             .collect::<BTreeMap<_, _>>();
         let traced_slots = TracedSlots::new(&self.commands);
-        let rolls = Rolls::new(&self.commands);
+        let rolls = Rolls::new(&self.commands, self.resolver_tx);
         let mut runtime = SupervisorRuntime {
             config: self.config,
             pool: self.pool,
@@ -958,12 +971,8 @@ where
                 return;
             }
         };
-        if !self
-            .rolls
-            .prepare(&self.init, self.config.startup_timeout(), epoch)
-        {
-            self.pool.roll_prepared();
-        }
+        self.rolls
+            .prepare(&self.init, self.config.startup_timeout(), epoch);
         let losses = self.rolls.template_losses();
         let roll = self.rolls.active.get_or_insert_with(|| ActiveRoll {
             waiters: Vec::new(),
@@ -972,8 +981,9 @@ where
         roll.waiters.push((tokio::time::Instant::now(), result));
     }
 
-    /// Publishes the templates prepared for the latest epoch while its roll
-    /// runs and the host is running; otherwise drops them, which ends them.
+    /// Lets workers start with what was prepared for the latest epoch while its
+    /// roll runs and the host is running; otherwise drops it, which ends its
+    /// templates.
     fn handle_prepared(&mut self, prepared: Prepared) {
         if !self.rolls.answer(&prepared)
             || self.rolls.active.is_none()
@@ -982,11 +992,24 @@ where
             return;
         }
         match prepared.result {
-            Ok(templates) => {
+            Ok((resolver, templates)) => {
                 self.rolls.publish(templates);
+                self.rolls.next_resolver = Some((prepared.epoch, resolver));
                 self.pool.roll_prepared();
             }
-            Err(source) => self.end_roll(RollEnd::Failed { slot: None, source }),
+            Err(end) => self.end_roll(end),
+        }
+    }
+
+    /// Resolves requests with the document root a roll read again once one of
+    /// its workers can run them.
+    fn serve_next_document_root(&mut self) {
+        if let Some((_, resolver)) = self
+            .rolls
+            .next_resolver
+            .take_if(|(epoch, _)| self.pool.has_ready_worker_since(*epoch))
+        {
+            self.rolls.resolver.send_replace(resolver);
         }
     }
 
@@ -1060,6 +1083,7 @@ where
             let answer = match &end {
                 RollEnd::Complete(tally) => Ok(roll_outcome(*tally, started)),
                 RollEnd::NotRunning => Err(RollError::NotRunning),
+                RollEnd::DocumentRoot(source) => Err(RollError::DocumentRoot(Arc::clone(source))),
                 RollEnd::Failed { slot, source } => Err(RollError::ReplacementFailed {
                     slot: *slot,
                     source: RuntimeError::WorkerStartupFailed(source.to_string()),
@@ -1071,6 +1095,7 @@ where
             let _ = waiter.send(match end {
                 RollEnd::Complete(tally) => Ok(roll_outcome(tally, started)),
                 RollEnd::NotRunning => Err(RollError::NotRunning),
+                RollEnd::DocumentRoot(source) => Err(RollError::DocumentRoot(source)),
                 RollEnd::Failed { slot, source } => {
                     Err(RollError::ReplacementFailed { slot, source })
                 }
@@ -1278,6 +1303,7 @@ where
             self.force_shutdown();
         }
         self.advance_shutdown();
+        self.serve_next_document_root();
         self.start_missing_workers();
         prune_queued(&mut self.pool);
         if !self.pool.has_serviceable_workers() {

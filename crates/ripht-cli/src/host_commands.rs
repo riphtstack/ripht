@@ -692,8 +692,11 @@ fn run_serve(
         )
     })?;
     let workers = config.workers();
+    // The path as given: a reload follows its links again.
+    let root = std::path::absolute(&args.app)
+        .map_err(|error| Box::new(application_problem(&args.app, &error)))?;
     let mut server = application_server(
-        &app,
+        &root,
         &bundle,
         &config,
         resolver_config,

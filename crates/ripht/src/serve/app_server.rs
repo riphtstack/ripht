@@ -881,7 +881,8 @@ fn linked_builder(
     settings: &PoolSettings,
 ) -> Result<LinkedBuilder> {
     let config = project_resolver_config(app.config.as_ref(), app.web())?;
-    let resolver = ServeResolver::new(app.root(), &config).map_err(ServeError::resolver)?;
+    let root = app.project().root().declared();
+    let resolver = ServeResolver::new(root, &config).map_err(ServeError::resolver)?;
     let env_vars = app.env_vars.as_ref().map(|env_vars| {
         env_vars
             .entries()
@@ -894,7 +895,7 @@ fn linked_builder(
             .collect()
     });
     let init = LinkedWorkerInit {
-        root: app.root().to_owned(),
+        root: root.to_owned(),
         environment: env_vars,
         php_ini: php_ini::entries(app.config.as_ref(), &app.php_ini),
     };
@@ -1442,7 +1443,7 @@ fn linked_registration(
             if app.embedded {
                 boot.embedded_cache = app.root().parent().map(Into::into);
             }
-            parts.push(boot.fingerprint());
+            parts.push(boot.fingerprint(app.root()));
             Some(boot)
         } else {
             None

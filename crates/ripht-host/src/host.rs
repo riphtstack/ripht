@@ -585,7 +585,7 @@ pub struct ShutdownOutcome {
 /// and reaped cleanly; dropping the last runtime and [`HostControl`] handle
 /// triggers best-effort forced cleanup on Tokio instead.
 pub struct HostRuntime<I, P> {
-    resolver: ServeResolver,
+    resolver: watch::Receiver<Arc<ServeResolver>>,
     admission: mpsc::UnboundedSender<AdmissionCommand<P>>,
     server_control: HostControl,
     host_port: HostRequestPort,
@@ -880,12 +880,14 @@ where
         let streams = StreamHub::new(maintenance.clone());
         let (control, control_rx) = mpsc::channel(8);
         let (ready_tx, ready_rx) = oneshot::channel();
+        let (resolver_tx, resolver) = watch::channel(Arc::new(resolver));
 
         tokio::spawn(run_supervisor(
             Supervisor {
                 config,
                 pool,
                 commands,
+                resolver_tx,
                 init: Arc::clone(&init),
                 admission_rx,
                 maintenance_rx,
@@ -955,12 +957,14 @@ where
 
     /// Resolves a request without executing PHP or reading a static body.
     pub fn resolve(&self, request: &ServeRequest) -> ServePlan {
-        self.resolver.resolve(request)
+        let resolver = Arc::clone(&self.resolver.borrow());
+
+        resolver.resolve(request)
     }
 
     /// Whether requests are served as php's development server serves them.
     pub fn is_development_server(&self) -> bool {
-        self.resolver.is_development_server()
+        self.resolver.borrow().is_development_server()
     }
 
     /// Projects, admits, dispatches, and completes one dynamic request.

@@ -9,8 +9,10 @@
 //! - Changes to `php.ini` files loaded through `PHPRC` or PHP's scan directory.
 //! - A fresh OPcache (including preloading), so deploying with
 //!   `opcache.validate_timestamps = 0` picks up new code.
-//! - A fresh realpath cache, so swapping a deployment symlink into place takes
-//!   effect immediately.
+//! - The document root, read again from its configured path. When that path
+//!   holds a link, requests go to the directory the link names now, from the
+//!   moment the first new worker is ready.
+//! - A fresh realpath cache.
 //!
 //! A roll also starts every slot that has no worker: one that waits to retry a
 //! failed start, and one stopped by the memory limit or its restart policy.
@@ -24,9 +26,10 @@
 //! and [`RollError::ReplacementFailed`] is returned.
 
 use std::num::NonZeroU32;
+use std::sync::Arc;
 use std::time::Duration;
 
-use crate::RuntimeError;
+use crate::{ResolverBuildError, RuntimeError};
 
 /// Options for a rolling worker reload passed to
 /// [`HostControl::roll_workers`](crate::HostControl::roll_workers).
@@ -124,6 +127,10 @@ impl RollOutcome {
 pub enum RollError {
     /// The host is already draining or stopped, so no workers were rolled.
     NotRunning,
+    /// The configured document root can't be served as it is now.
+    ///
+    /// No worker is stopped, and requests still go to the earlier root.
+    DocumentRoot(Arc<ResolverBuildError>),
     /// A replacement worker or fresh fork template failed to start.
     ///
     /// No further workers are stopped; remaining healthy workers keep serving.
@@ -146,6 +153,7 @@ impl std::fmt::Display for RollError {
             Self::NotRunning => {
                 formatter.write_str("the host is not running, so workers do not roll")
             }
+            Self::DocumentRoot(source) => write!(formatter, "no worker was replaced: {source}"),
             Self::ReplacementFailed {
                 slot: Some(slot),
                 source,
@@ -165,6 +173,7 @@ impl std::error::Error for RollError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::NotRunning => None,
+            Self::DocumentRoot(source) => Some(&**source),
             Self::ReplacementFailed { source, .. } | Self::Runtime(source) => Some(source),
         }
     }
