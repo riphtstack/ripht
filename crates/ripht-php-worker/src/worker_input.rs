@@ -172,7 +172,7 @@ pub struct WorkerInput<T> {
     identity: WorkerIdentity,
     registry: Arc<Mutex<RequestRegistry>>,
     requests: Receiver<Result<WorkerExecution<T>, WorkerInputError>>,
-    reader: Option<JoinHandle<()>>,
+    reader: JoinHandle<()>,
 }
 
 impl<T> WorkerInput<T>
@@ -201,7 +201,7 @@ where
             identity,
             registry,
             requests: receiver,
-            reader: Some(reader),
+            reader,
         })
     }
 
@@ -276,12 +276,10 @@ where
 
     /// Waits for the background reader thread to exit after the input pipe
     /// reaches EOF or fails.
-    pub fn join(mut self) -> Result<(), WorkerInputError> {
-        let reader = self
-            .reader
-            .take()
-            .expect("worker input reader is joined at most once");
-        reader.join().map_err(|_| WorkerInputError::ReaderPanicked)
+    pub fn join(self) -> Result<(), WorkerInputError> {
+        self.reader
+            .join()
+            .map_err(|_| WorkerInputError::ReaderPanicked)
     }
 }
 
