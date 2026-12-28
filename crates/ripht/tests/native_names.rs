@@ -1,8 +1,8 @@
-#![cfg(all(feature = "native-functions", feature = "app"))]
+#![cfg(all(feature = "native", feature = "app"))]
 
 use std::fs;
 
-use ripht::{App, PhpFunction, PhpFunctionError, PhpNamespace, PhpValue};
+use ripht::{App, PhpFunction, PhpNamespace, PhpNativeError, PhpValue};
 
 #[test]
 fn names_php_could_not_declare_are_refused() {
@@ -16,7 +16,7 @@ fn names_php_could_not_declare_are_refused() {
         assert!(
             matches!(
                 PhpFunction::new(name, [], || ()),
-                Err(PhpFunctionError::Name(refused)) if refused == name
+                Err(PhpNativeError::InvalidFunction(refused)) if refused == name
             ),
             "{name}"
         );
@@ -24,7 +24,7 @@ fn names_php_could_not_declare_are_refused() {
 }
 
 #[test]
-fn one_leading_separator_is_dropped() -> Result<(), PhpFunctionError> {
+fn one_leading_separator_is_dropped() -> Result<(), PhpNativeError> {
     let function = PhpFunction::new("\\Acme\\f", [], || ())?;
 
     assert_eq!(function.name(), "Acme\\f");
@@ -35,14 +35,14 @@ fn one_leading_separator_is_dropped() -> Result<(), PhpFunctionError> {
 }
 
 #[test]
-fn parameter_names_follow_php_variable_names() -> Result<(), PhpFunctionError> {
+fn parameter_names_follow_php_variable_names() -> Result<(), PhpNativeError> {
     PhpFunction::new("f", ["ñame", "class", "This"], |_: i64, _: i64, _: i64| ())?;
 
     for name in ["a\\b", "2nd", "", "this"] {
         assert!(
             matches!(
                 PhpFunction::new("f", [name], |_: i64| ()),
-                Err(PhpFunctionError::Parameter(refused)) if refused == name
+                Err(PhpNativeError::InvalidParameter(refused)) if refused == name
             ),
             "{name}"
         );
@@ -51,7 +51,7 @@ fn parameter_names_follow_php_variable_names() -> Result<(), PhpFunctionError> {
 }
 
 #[test]
-fn a_namespace_prefixes_its_functions() -> Result<(), PhpFunctionError> {
+fn a_namespace_prefixes_its_functions() -> Result<(), PhpNativeError> {
     let php = PhpNamespace::new("\\Pine\\Pumps\\Native")?;
     let slugify = php.function("slugify", ["text"], |text: &str| text.to_lowercase())?;
 
@@ -59,18 +59,18 @@ fn a_namespace_prefixes_its_functions() -> Result<(), PhpFunctionError> {
     assert_eq!(slugify.namespace(), Some("Pine\\Pumps\\Native"));
     assert!(matches!(
         php.function("a\\b", [], || ()),
-        Err(PhpFunctionError::Name(_))
+        Err(PhpNativeError::InvalidFunction(_))
     ));
     assert!(matches!(
         PhpNamespace::new("Pine\\"),
-        Err(PhpFunctionError::Namespace(_))
+        Err(PhpNativeError::InvalidNamespace(_))
     ));
     PhpNamespace::new("Pine\\List")?;
     Ok(())
 }
 
 #[test]
-fn the_declaration_reads_as_a_php_stub() -> Result<(), PhpFunctionError> {
+fn the_declaration_reads_as_a_php_stub() -> Result<(), PhpNativeError> {
     let format = PhpFunction::new(
         "Cedar\\Cable\\format",
         ["label", "count", "weight"],
@@ -110,7 +110,7 @@ fn functions_stop_at_the_first_refusal() -> Result<(), Box<dyn std::error::Error
 
     assert!(matches!(
         added,
-        Err(PhpFunctionError::Duplicate(name)) if name == "Maple\\Metal\\WEIGH"
+        Err(PhpNativeError::DuplicateFunction(name)) if name == "Maple\\Metal\\WEIGH"
     ));
     Ok(())
 }

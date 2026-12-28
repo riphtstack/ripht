@@ -1,6 +1,6 @@
 # Extending the server
 
-Your server is a Rust program, so it can do things a PHP server can't: answer some routes in Rust on the same listener, run Rust jobs that PHP hands work to, and open byte channels between PHP and Rust code. These come as extensions, registered on the `App` with `App::extensions`. Routes need the `serve` feature; jobs and channels also need `native-functions`.
+Your server is a Rust program, so it can do things a PHP server can't: answer some routes in Rust on the same listener, run Rust jobs that PHP hands work to, and open byte channels between PHP and Rust code. These come as extensions, registered on the `App` with `App::extensions`. Routes need the `serve` feature; jobs and channels also need `native`.
 
 ## Rust routes beside PHP
 
@@ -11,13 +11,13 @@ use ripht::App;
 use ripht::advanced::extension::{Router, routing};
 use ripht::advanced::serve::MountPrefix;
 use ripht::extension::{
-    Capability, EngineExtension, ExtensionDescriptor, ExtensionError, ExtensionName,
+    Capability, Extension, ExtensionDescriptor, ExtensionError, ExtensionName,
     ExtensionRegistry, ExtensionSet, ExtensionVersion,
 };
 
 struct Health;
 
-impl EngineExtension for Health {
+impl Extension for Health {
     fn descriptor(&self) -> ExtensionDescriptor {
         let name = ExtensionName::new("health").expect("a valid name");
         ExtensionDescriptor::new(name, ExtensionVersion::new(1, 0, 0)).declares(Capability::Host)
@@ -30,7 +30,7 @@ impl EngineExtension for Health {
 }
 
 fn main() -> ripht::Result<()> {
-    let app = App::discover("hello")?.extensions(|| ExtensionSet::default().extension(Health).build());
+    let app = App::discover("hello")?.extensions(|| ExtensionSet::new().add(Health).build());
     app.serve("127.0.0.1:8747").workers(4).run()
 }
 ```
@@ -61,7 +61,7 @@ fn main() -> ripht::Result<()> {
     let app = App::discover("hello")?;
     app.serve("127.0.0.1:8747")
         .workers(4)
-        .router(|php| php.route("/healthz", routing::get(|| async { "ok" })))
+        .router_transform(|php| php.route("/healthz", routing::get(|| async { "ok" })))
         .run()
 }
 ```
@@ -134,7 +134,7 @@ One extension can register both an offload job, a Rust function PHP calls by nam
 use ripht::App;
 use ripht::advanced::extension::{DuplexSocket, RuntimeFloorExtension};
 use ripht::extension::{
-    Capability, EngineExtension, ExtensionDescriptor, ExtensionError, ExtensionName,
+    Capability, Extension, ExtensionDescriptor, ExtensionError, ExtensionName,
     ExtensionRegistry, ExtensionSet, ExtensionVersion,
 };
 
@@ -153,7 +153,7 @@ fn echo(socket: DuplexSocket) {
 
 struct Tools;
 
-impl EngineExtension for Tools {
+impl Extension for Tools {
     fn descriptor(&self) -> ExtensionDescriptor {
         let name = ExtensionName::new("tools").expect("a valid name");
         ExtensionDescriptor::new(name, ExtensionVersion::new(1, 0, 0))
@@ -162,14 +162,14 @@ impl EngineExtension for Tools {
     }
 
     fn register(&self, registry: &mut ExtensionRegistry<'_>) -> Result<(), ExtensionError> {
-        registry.offload()?.job("shout", shout)?;
-        registry.duplex()?.endpoint("echo", echo)
+        registry.offload()?.register("shout", shout)?;
+        registry.duplex()?.register("echo", echo)
     }
 }
 
 fn main() -> ripht::Result<()> {
     let app = App::discover("hello")?.extensions(|| {
-        ExtensionSet::default().extension(RuntimeFloorExtension).extension(Tools).build()
+        ExtensionSet::new().add(RuntimeFloorExtension).add(Tools).build()
     });
     app.serve("127.0.0.1:8747").workers(4).run()
 }
@@ -256,7 +256,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use ripht::App;
 use ripht::advanced::extension::{Bytes, HostCall};
 use ripht::extension::{
-    Capability, EngineExtension, ExtensionDescriptor, ExtensionError, ExtensionName,
+    Capability, Extension, ExtensionDescriptor, ExtensionError, ExtensionName,
     ExtensionRegistry, ExtensionSet, ExtensionVersion,
 };
 
@@ -264,14 +264,14 @@ static VISITS: AtomicU64 = AtomicU64::new(0);
 
 struct Visits;
 
-impl EngineExtension for Visits {
+impl Extension for Visits {
     fn descriptor(&self) -> ExtensionDescriptor {
         let name = ExtensionName::new("visits").expect("a valid name");
         ExtensionDescriptor::new(name, ExtensionVersion::new(1, 0, 0)).declares(Capability::HostCall)
     }
 
     fn register(&self, registry: &mut ExtensionRegistry<'_>) -> Result<(), ExtensionError> {
-        registry.host_calls()?.handler("visits", |_call: HostCall| async {
+        registry.host_calls()?.register("visits", |_call: HostCall| async {
             let count = VISITS.fetch_add(1, Ordering::Relaxed) + 1;
             Ok(Bytes::from(count.to_string()))
         })
@@ -279,7 +279,7 @@ impl EngineExtension for Visits {
 }
 
 fn main() -> ripht::Result<()> {
-    let app = App::discover("hello")?.extensions(|| ExtensionSet::default().extension(Visits).build());
+    let app = App::discover("hello")?.extensions(|| ExtensionSet::new().add(Visits).build());
     app.serve("127.0.0.1:8747").workers(4).run()
 }
 ```
@@ -379,8 +379,8 @@ PHP host runtime failed: worker extension mismatch: expected "ripht-runtime-floo
 
 Outside the server, the function runs before Tokio, before the app's `env_vars` apply and before PHP starts, so it must start no threads, write nothing to stdout, and not depend on the app's environment variables.
 
-Extensions apply to the served app: `send()` and `output()` on an app with extensions return `AppRequestError::ExtensionsNeedServe`.
+Extensions apply to the served app: `send()` and `output()` on an app with extensions return `RequestError::ExtensionsNeedServe`.
 
 ## Your own worker binary
 
-Some hosts ship PHP separately from the server. `ripht::advanced::serve::ServeBuilder` serves a PHP build bundle whose worker is a separate executable, with its own extension set. It's the path for hosts that ship PHP separately from the server; most apps want `App::serve`. `HostControlExtension`, which lets PHP read the server's status, drain it or recycle its worker, is tested on this path; register it only where you trust all the PHP the server runs. The [`serve_application` example](https://github.com/riphtstack/ripht/blob/main/crates/ripht/examples/serve_application.rs) shows the bundle path, and the [`engine_host_control` test](https://github.com/riphtstack/ripht/blob/main/crates/ripht/tests/engine_host_control.rs) registers `HostControlExtension`.
+Some hosts ship PHP separately from the server. `ripht::advanced::serve::PhpBuildServer` serves a PHP build whose worker is a separate executable, with its own extension set. It's the path for hosts that ship PHP separately from the server; most apps want `App::serve`. `HostControlExtension`, which lets PHP read the server's status, drain it or recycle its worker, is tested on this path; register it only where you trust all the PHP the server runs. The [`serve_application` example](https://github.com/riphtstack/ripht/blob/main/crates/ripht/examples/serve_application.rs) shows the standalone PHP build path, and the [`engine_host_control` test](https://github.com/riphtstack/ripht/blob/main/crates/ripht/tests/engine_host_control.rs) registers `HostControlExtension`.

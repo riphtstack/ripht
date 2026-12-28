@@ -2,8 +2,20 @@
 
 ## [Unreleased]
 
+### Added
+
+- `ripht run`, `ripht serve`, and `ripht doctor` accept
+  `--child-entry <CLASS::METHOD>` to enable `ripht_process_run` children using
+  the project's `vendor/autoload.php`. Without the flag, no child boot is
+  attached and `ripht_process_run` answers `child_boot_unavailable`. Invalid
+  entry names and missing autoload files are refused before PHP or workers
+  start.
+
 ### Changed
 
+- **Breaking:** `--entry-script` is relative to the application root (for
+  example, `public/index.php`), not the document root; a bare value like
+  `index.php` is refused when the public directory is `public`.
 - **Breaking:** `RIPHT_RUNTIME_STORE` -> `RIPHT_BUILD_STORE` and `[runtime]
   store` -> `[build] store`.
 - **Breaking:** JSON and log field/value renames: `request_trace` ->

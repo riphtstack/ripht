@@ -25,10 +25,10 @@ use std::time::{Duration, Instant};
 use ripht::advanced::build::BuildStoreError;
 use ripht::advanced::extension::SignalStop;
 use ripht::advanced::runtime::RuntimeError;
-use ripht::advanced::serve::ServeBuilder;
+use ripht::advanced::serve::PhpBuildServer;
 use ripht::advanced::serve::{
     HostRouterConfig, PoolConfig, ResolverConfig, RestartPolicy, RollSignal, ServePlan,
-    ServeRequest, ServeResolver, StopSignal, StopSignals, WorkerCount, serve_directory,
+    ServeRequest, ServeResolver, StopSignal, StopSignals, WorkerCount,
 };
 use ripht::config::ConfigOverrides;
 use ripht::extension::RegisteredExtensions;
@@ -36,8 +36,8 @@ use ripht::host::{FactReceiveError, FactSubscriber, HostFact, RequestCompletion}
 use ripht::process::ObservedSignal;
 use ripht::runtime::{BuiltExtensions, RuntimeProfile};
 use ripht::{Config, RollRequest, ShutdownOutcome, ShutdownRequest, TracePatterns};
+use ripht::{HostControl, ServeError, ServeErrorKind};
 use ripht::{PhpBuild, PhpBuildError};
-use ripht::{ServeError, ServeErrorKind, ServerControl};
 use serde::Serialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tracing_subscriber::EnvFilter;
@@ -496,15 +496,16 @@ pub(crate) fn run_doctor(
             .map_err(|error| failed("resolver", *error))?;
     let builds = DoctorBuilds::inspect(&config, config_file, &bundle, worker);
     let composer = composer::check(&app, &bundle, args.composer_bin.as_deref(), args.dev);
-    let probe = probe_application(
-        &app,
-        &bundle,
+    let probe = probe_application(ProbeRequest {
+        app: &app,
+        bundle: &bundle,
         worker,
-        &config,
-        &resolver_config,
+        app_config: &config,
+        resolver_config: &resolver_config,
         extensions,
-        args.probe_path.as_str(),
-    );
+        probe_path: args.probe_path.as_str(),
+        child_entry: args.child_entry.as_deref(),
+    });
     let worker_error = probe
         .as_ref()
         .err()
@@ -711,7 +712,17 @@ fn run_serve(
     if let Some(timeout) = config.write_timeout() {
         server = server.write_timeout(timeout);
     }
-    check_fork_ini(&app, &server, worker, bundle.metadata().php_version())?;
+    if let Some(entry) = args.child_entry.as_deref() {
+        ensure_child_autoload(&app, entry)?;
+        server = server.child_entry(entry);
+    }
+    check_fork_ini(
+        &app,
+        &server,
+        worker,
+        bundle.metadata().php_version(),
+        args.child_entry.as_deref(),
+    )?;
     let traced = !config.trace_includes().is_empty() || !config.trace_excludes().is_empty();
     server = server.function_tracing(traced);
     if traced {
@@ -864,7 +875,7 @@ fn run_serve(
 
 /// Replaces workers one at a time in a background task so a `SIGINT` or
 /// `SIGTERM` during a rolling reload still drains cleanly.
-fn roll_workers_in_background(control: &ServerControl) {
+fn roll_workers_in_background(control: &HostControl) {
     let control = control.clone();
     tokio::spawn(async move {
         match control.roll_workers(RollRequest::default()).await {
@@ -888,7 +899,7 @@ fn roll_workers_in_background(control: &ServerControl) {
     });
 }
 
-/// Builds the [`ServeBuilder`] shared by `ripht serve` and `ripht doctor`.
+/// Builds the [`PhpBuildServer`] shared by `ripht serve` and `ripht doctor`.
 ///
 /// Requires workers to announce `extensions` so only a matching worker binary
 /// starts. Clones `bundle` for the builder while the caller keeps the original
@@ -900,30 +911,49 @@ fn application_server(
     resolver: ResolverConfig,
     pool: PoolConfig,
     extensions: &RegisteredExtensions,
-) -> ServeBuilder {
-    serve_directory(app, bundle.clone())
+) -> PhpBuildServer {
+    PhpBuildServer::directory(app, bundle.clone())
         .php_ini(config)
         .pool(pool)
         .extensions(extensions)
         .resolver(resolver)
-        .router(HostRouterConfig::new(
+        .router_config(HostRouterConfig::new(
             NonZeroUsize::new(REQUEST_BODY_LIMIT).expect("nonzero body limit"),
         ))
 }
 
+fn ensure_child_autoload(app: &Path, entry: &str) -> Result<(), Box<Problem>> {
+    if crate::run::directory_child_boot(app, entry).is_some() {
+        return Ok(());
+    }
+    Err(Box::new(
+        Problem::reported(
+            "child_autoload_missing",
+            format!(
+                "No vendor/autoload.php was found for --child-entry {entry}. Run composer install first."
+            ),
+        )
+        .next(["composer", "install"]),
+    ))
+}
+
 /// Verifies on Unix that `[php.ini]` entries fit within the 2,048-byte limit
-/// passed to forked PHP children when the app has a Composer autoload boot.
+/// passed to forked PHP children when `--child-entry` is set.
 #[cfg(unix)]
 fn check_fork_ini(
     app: &Path,
-    server: &ServeBuilder,
+    server: &PhpBuildServer,
     worker: Option<&Worker>,
     selected: &str,
+    child_entry: Option<&str>,
 ) -> Result<(), Box<Problem>> {
-    if crate::run::directory_fork_boot(app).is_none() {
+    let Some(entry) = child_entry else {
+        return Ok(());
+    };
+    if crate::run::directory_child_boot(app, entry).is_none() {
         return Ok(());
     }
-    match server.fork_ini_fits(worker.and_then(Worker::php_binary)) {
+    match server.fits_child_ini(worker.and_then(Worker::php_binary)) {
         Ok(true) => Ok(()),
         Ok(false) => Err(Box::new(Problem::reported(
             "serve_php_ini_too_long",
@@ -936,9 +966,10 @@ fn check_fork_ini(
 #[cfg(windows)]
 fn check_fork_ini(
     _app: &Path,
-    _server: &ServeBuilder,
+    _server: &PhpBuildServer,
     _worker: Option<&Worker>,
     _selected: &str,
+    _child_entry: Option<&str>,
 ) -> Result<(), Box<Problem>> {
     Ok(())
 }
@@ -961,15 +992,28 @@ fn host_pool_config(workers: NonZeroU32) -> Result<PoolConfig, Box<dyn Error>> {
     Ok(builder.build()?)
 }
 
-fn probe_application(
-    app: &Path,
-    bundle: &PhpBuild,
-    worker: Option<&Worker>,
-    app_config: &Config,
-    resolver_config: &ResolverConfig,
-    extensions: &RegisteredExtensions,
-    probe_path: &str,
-) -> Result<ProbeOutcome, ProbeFailure> {
+struct ProbeRequest<'a> {
+    app: &'a Path,
+    bundle: &'a PhpBuild,
+    worker: Option<&'a Worker>,
+    app_config: &'a Config,
+    resolver_config: &'a ResolverConfig,
+    extensions: &'a RegisteredExtensions,
+    probe_path: &'a str,
+    child_entry: Option<&'a str>,
+}
+
+fn probe_application(request: ProbeRequest<'_>) -> Result<ProbeOutcome, ProbeFailure> {
+    let ProbeRequest {
+        app,
+        bundle,
+        worker,
+        app_config,
+        resolver_config,
+        extensions,
+        probe_path,
+        child_entry,
+    } = request;
     let resolver = ServeResolver::new(app, resolver_config).map_err(|error| {
         ProbeFailure::new(
             ProbePhase::Resolver,
@@ -995,7 +1039,7 @@ fn probe_application(
         )
         .debug(error)
     })?;
-    let server = application_server(
+    let mut server = application_server(
         app,
         bundle,
         app_config,
@@ -1004,8 +1048,19 @@ fn probe_application(
         extensions,
     )
     .bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)));
-    check_fork_ini(app, &server, worker, bundle.metadata().php_version())
-        .map_err(|problem| ProbeFailure::new(ProbePhase::WorkerCommand, problem.to_string()))?;
+    if let Some(entry) = child_entry {
+        ensure_child_autoload(app, entry)
+            .map_err(|problem| ProbeFailure::new(ProbePhase::WorkerCommand, problem.to_string()))?;
+        server = server.child_entry(entry);
+    }
+    check_fork_ini(
+        app,
+        &server,
+        worker,
+        bundle.metadata().php_version(),
+        child_entry,
+    )
+    .map_err(|problem| ProbeFailure::new(ProbePhase::WorkerCommand, problem.to_string()))?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -1126,7 +1181,7 @@ fn serve_problem(error: &ServeError, selected: &str) -> Problem {
             "serve_resolver_invalid",
             "Check the public directory and the PHP entry script.",
         ),
-        ServeErrorKind::PhpBuild | ServeErrorKind::RuntimePathNotUtf8 => (
+        ServeErrorKind::PhpBuild | ServeErrorKind::PhpBuildPathNotUtf8 => (
             "serve_worker_unavailable",
             "Ripht couldn't open the executable for the selected PHP build.",
         ),
@@ -1333,7 +1388,7 @@ impl ProbeCleanup {
     }
 }
 
-async fn cleanup_probe_server(control: &ServerControl) -> Result<ProbeCleanup, String> {
+async fn cleanup_probe_server(control: &HostControl) -> Result<ProbeCleanup, String> {
     let started = tokio::time::Instant::now();
     let forced = ShutdownRequest::forced(Some("runtime doctor probe".to_string()));
 

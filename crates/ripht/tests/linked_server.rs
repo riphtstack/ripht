@@ -65,7 +65,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             file_exists('composer.json') ? getcwd() : 'composer.json not found in ' . getcwd()]);"#,
     )?;
 
-    let reported = if cfg!(feature = "native-functions") {
+    let reported = if cfg!(feature = "native") {
         "PRODUCTION x2"
     } else {
         "production"
@@ -211,7 +211,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         assert!(error.contains("stdout"), "{error}");
     }
 
-    #[cfg(feature = "native-functions")]
+    #[cfg(feature = "native")]
     {
         let output = command(project.path(), unused_address()?, "mismatch").output()?;
         assert!(!output.status.success());
@@ -222,7 +222,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-#[cfg(feature = "native-functions")]
+#[cfg(feature = "native")]
 struct Visits {
     mode: String,
     count: i64,
@@ -250,13 +250,14 @@ fn child_main(args: &[String]) -> Result<(), Box<dyn Error>> {
         app
     };
     let serves_async = matches!(args[4].as_str(), "async" | "trace");
-    #[cfg(feature = "native-functions")]
+    #[cfg(feature = "native")]
     let app = {
-        let parameter = if args[4] == "mismatch" && ripht::advanced::serve::is_worker_process() {
-            "environment"
-        } else {
-            "mode"
-        };
+        let parameter =
+            if args[4] == "mismatch" && ripht::advanced::serve::worker::is_worker_process() {
+                "environment"
+            } else {
+                "mode"
+            };
         let visits = ripht::PhpNamespace::new("Greeter")?
             .class::<Visits>("Visits")?
             .constructor(["mode"], |mode: &str| Visits {
@@ -279,9 +280,9 @@ fn child_main(args: &[String]) -> Result<(), Box<dyn Error>> {
         assert_eq!(app.get("/").send()?.status(), 200);
     }
     if serves_async {
-        #[cfg(feature = "native-functions")]
+        #[cfg(feature = "native")]
         let dispatched = ripht::worker::dispatch_with(&app)?;
-        #[cfg(not(feature = "native-functions"))]
+        #[cfg(not(feature = "native"))]
         let dispatched = ripht::worker::dispatch()?;
         if dispatched {
             return Ok(());

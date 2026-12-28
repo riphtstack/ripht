@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-namespace Ripht\Runtime;
+namespace TestChild;
 
 /**
  * A stand-in for the runtime library's fork-child entry, spawned from a serve
@@ -12,13 +12,13 @@ namespace Ripht\Runtime;
  * pipe: the worker's response transport is a pipe, so it appears here only when
  * it leaked across exec.
  */
-final class ForkChild
+final class Entry
 {
     public const string ECHO_LINE = "floor-serve-child-echo\n";
 
     public static function main(): int
     {
-        $handle = getenv('RIPHT_FORK_CHILD_HANDLE');
+        $handle = getenv('RIPHT_CHILD_HANDLE');
 
         if ($handle === false) {
             return 96;

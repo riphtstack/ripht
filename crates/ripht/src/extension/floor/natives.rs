@@ -427,7 +427,7 @@ fn optional_int(call: &Call<'_>, n: usize) -> native::NativeResult<Option<i64>> 
 /// Registers the floor's natives on `php`: the plain [`FUNCTIONS`], then the owned
 /// natives, each closure capturing the exact part or process fact it uses.
 pub(super) fn register(php: &mut PhpRegistry<'_>, floor: &Floor) -> Result<(), ExtensionError> {
-    php.functions(&FUNCTIONS)?;
+    php.register_functions(&FUNCTIONS)?;
 
     let reactor = floor.reactor();
     let facts = floor.facts();
@@ -726,7 +726,7 @@ unsafe fn owned(
     // SAFETY: the caller guarantees `arginfo` meets the contract; `parameters` is
     // its parameter-row count, so PHP reads no row past the table.
     unsafe {
-        php.function(
+        php.register_function(
             name,
             arginfo,
             parameters,
@@ -1347,8 +1347,8 @@ mod tests {
     /// expected canonical order and cover all 27 runtime-floor functions.
     #[test]
     fn natives_register_in_contract_order() {
-        let registered = ExtensionSet::default()
-            .extension(RuntimeFloorExtension)
+        let registered = ExtensionSet::new()
+            .add(RuntimeFloorExtension)
             .build()
             .expect("the floor builds");
         let plain: Vec<&str> = FUNCTIONS

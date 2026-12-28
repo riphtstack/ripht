@@ -295,7 +295,7 @@ It waits for 150 ms without a further change, or at most a second, and then repl
 
 ## Worker memory
 
-A PHP worker that leaks memory is replaced after `max_requests`. `App::serve` keeps the default restart policy and sets no memory ceiling. A ceiling that replaces a worker whose resident memory grows past a limit, and restart policies, are on `ripht::advanced::serve::ServeBuilder` through `PoolConfig`; the [`pool_policy` example](https://github.com/riphtstack/ripht/blob/main/crates/ripht/examples/pool_policy.rs) shows them.
+A PHP worker that leaks memory is replaced after `max_requests`. `App::serve` keeps the default restart policy and sets no memory ceiling. A ceiling that replaces a worker whose resident memory grows past a limit, and restart policies, are on `ripht::advanced::serve::PhpBuildServer` through `PoolConfig`; the [`pool_policy` example](https://github.com/riphtstack/ripht/blob/main/crates/ripht/examples/pool_policy.rs) shows them.
 
 ## Related
 

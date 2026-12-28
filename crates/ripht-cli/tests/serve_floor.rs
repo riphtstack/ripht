@@ -5,7 +5,7 @@
 //! arguments, and a `ripht_process_run` inside a request re-executes it as a fork
 //! child. The application is Composer-shaped without Composer: a `composer.json`,
 //! a `composer.lock`, a hand-written `vendor/autoload.php` whose fake
-//! `Ripht\Runtime\ForkChild` answers one init frame, and an executable that
+//! `TestChild\Entry` answers one init frame, and an executable that
 //! stands in for Composer's platform check. The bundle records the PHP release
 //! `ripht` links, except where a test records another to see it refused. The
 //! floor exists on Linux and macOS only.
@@ -126,6 +126,7 @@ echo json_encode([
     'worker' => getenv('RIPHT_WORKER'),
     'tracing' => getenv('RIPHT_WORKER_FUNCTION_TRACING'),
     'drain' => getenv('RIPHT_WORKER_DRAIN_ON_SIGNAL'),
+    'child_entry' => getenv('RIPHT_WORKER_CHILD_ENTRY'),
     'version' => is_string($version) ? trim($version) : null,
 ]);
 "#;
@@ -982,7 +983,7 @@ fn serve_logs_each_startup_step_in_order() {
 #[test]
 fn serve_runs_floor_natives_in_a_ripht_worker() {
     let fixture = Fixture::new();
-    let server = Server::start(&fixture);
+    let server = Server::start_with(&fixture, &["--child-entry", "TestChild\\Entry::main"]);
 
     let first = server.get_json("/");
 
@@ -1249,9 +1250,19 @@ fn serve_and_doctor_refuse_php_ini_too_long_for_a_forking_worker() {
     for (command, flags) in [
         (
             "serve",
-            vec!["--log-format", "json", "--addr", "127.0.0.1:0"],
+            vec![
+                "--log-format",
+                "json",
+                "--addr",
+                "127.0.0.1:0",
+                "--child-entry",
+                "TestChild\\Entry::main",
+            ],
         ),
-        ("doctor", vec!["--json"]),
+        (
+            "doctor",
+            vec!["--json", "--child-entry", "TestChild\\Entry::main"],
+        ),
     ] {
         let started = Instant::now();
         let output = finish_bounded(
@@ -1305,6 +1316,145 @@ fn doctor_probes_a_ripht_worker() {
     assert_eq!(report["data"]["worker_startup"], "ok");
     assert_eq!(report["data"]["application_probe"]["outcome"], "ok");
     assert_eq!(report["data"]["application_probe"]["status"], 200);
+}
+
+/// Without `--child-entry`, `ripht serve` ignores any `RIPHT_WORKER_CHILD_ENTRY`
+/// in the parent environment, never leaks it into PHP, and `ripht_process_run`
+/// answers `child_boot_unavailable`.
+#[test]
+fn serve_without_child_entry_refuses_child_boot_unavailable_and_ignores_env() {
+    let fixture = Fixture::new();
+    let mut command = fixture.ripht("serve", &["--log-format", "json", "--addr", "127.0.0.1:0"]);
+    command
+        .env("RIPHT_WORKER_CHILD_ENTRY", "TestChild\\Entry::main")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().expect("ripht serve starts");
+    let stderr = child.stderr.take().expect("stderr pipe");
+    let (etx, erx) = mpsc::channel();
+    thread::spawn(move || {
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            if etx.send(line).is_err() {
+                return;
+            }
+        }
+    });
+    let deadline = Instant::now() + READY_BOUND;
+    let mut seen = Vec::new();
+    let address = loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let Ok(line) = erx.recv_timeout(remaining) else {
+            panic!(
+                "ripht serve reported no listener; stderr:\n{}",
+                seen.join("\n")
+            );
+        };
+        let event = serde_json::from_str::<Value>(&line).unwrap_or(Value::Null);
+        seen.push(line);
+        if event["event"] == "server.ready"
+            && let Some(addr) = event["address"].as_str()
+        {
+            break addr.to_owned();
+        }
+    };
+    let server = Server {
+        child,
+        address,
+        stderr: erx,
+    };
+
+    let report = server.get_json("/?case=child");
+    assert_eq!(report["child_entry"], false, "{report}");
+
+    let run = server.get_json("/?case=fork");
+    assert_eq!(run["run"]["kind"], "refused", "{run}");
+    assert_eq!(run["run"]["reason"], "child_boot_unavailable", "{run}");
+
+    server.stop();
+}
+
+/// Invalid `--child-entry` values fail before workers start and show the
+/// expected `Class::method` form.
+#[test]
+fn serve_and_doctor_refuse_invalid_child_entry() {
+    let fixture = Fixture::new();
+
+    for (command, flags) in [
+        (
+            "serve",
+            vec![
+                "--log-format",
+                "json",
+                "--addr",
+                "127.0.0.1:0",
+                "--child-entry",
+                "not-a-method",
+            ],
+        ),
+        ("doctor", vec!["--json", "--child-entry", "not-a-method"]),
+    ] {
+        let started = Instant::now();
+        let output = finish_bounded(
+            fixture
+                .ripht(command, &flags)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("ripht starts"),
+        );
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!output.status.success(), "{command}: {text}");
+        assert!(text.contains("Class::method"), "{command}: {text}");
+        assert!(started.elapsed() < WORKER_STARTUP_TIMEOUT);
+    }
+}
+
+/// Passing `--child-entry` when `vendor/autoload.php` is absent refuses to
+/// start and names `composer install`.
+#[test]
+fn serve_and_doctor_refuse_child_entry_without_autoload() {
+    let fixture = Fixture::new();
+    fs::remove_file(fixture.app.join("vendor/autoload.php")).expect("remove autoload.php");
+
+    for (command, flags) in [
+        (
+            "serve",
+            vec![
+                "--log-format",
+                "json",
+                "--addr",
+                "127.0.0.1:0",
+                "--child-entry",
+                "TestChild\\Entry::main",
+            ],
+        ),
+        (
+            "doctor",
+            vec!["--json", "--child-entry", "TestChild\\Entry::main"],
+        ),
+    ] {
+        let started = Instant::now();
+        let output = finish_bounded(
+            fixture
+                .ripht(command, &flags)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("ripht starts"),
+        );
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!output.status.success(), "{command}: {text}");
+        assert!(text.contains("composer install"), "{command}: {text}");
+        assert!(started.elapsed() < WORKER_STARTUP_TIMEOUT);
+    }
 }
 
 /// `ripht serve` refuses a runtime bundle that records another PHP release

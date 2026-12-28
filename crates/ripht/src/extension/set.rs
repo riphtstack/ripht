@@ -2,29 +2,29 @@ use std::collections::BTreeSet;
 use std::fmt;
 
 use super::descriptor::{Capability, CapabilitySet, ExtensionDescriptor, ExtensionName};
-#[cfg(feature = "native-functions")]
+#[cfg(feature = "native")]
 use super::duplex::DuplexRegistrations;
 use super::error::ExtensionError;
-#[cfg(feature = "native-functions")]
+#[cfg(feature = "native")]
 use super::floor::Floor;
-#[cfg(all(unix, feature = "native-functions"))]
+#[cfg(all(unix, feature = "native"))]
 use super::floor::SignalSubscribers;
 #[cfg(feature = "serve")]
 use super::host::HostRegistrations;
 #[cfg(feature = "serve")]
 use super::host_call::HostCallRegistrations;
-#[cfg(feature = "native-functions")]
+#[cfg(feature = "native")]
 use super::offload::OffloadRegistrations;
-#[cfg(feature = "native-functions")]
+#[cfg(feature = "native")]
 use super::php::PhpRegistrations;
 
 /// A statically linked Rust extension that contributes routes, host calls,
 /// background jobs, duplex channels, or native PHP functions to a Ripht server.
 ///
 /// Implement this trait and register your extension via
-/// [`ExtensionSet::extension`]. Your code runs directly in the host and/or
+/// [`ExtensionSet::add`]. Your code runs directly in the host and/or
 /// worker process that links it, with that process's privileges.
-pub trait EngineExtension: Send + Sync + 'static {
+pub trait Extension: Send + Sync + 'static {
     /// Returns the extension's name, version, declared capabilities, and
     /// dependencies. Called once during [`ExtensionSet::build`].
     fn descriptor(&self) -> ExtensionDescriptor;
@@ -39,7 +39,7 @@ pub trait EngineExtension: Send + Sync + 'static {
     fn register(&self, registry: &mut ExtensionRegistry<'_>) -> Result<(), ExtensionError>;
 }
 
-impl<T: EngineExtension + ?Sized> EngineExtension for Box<T> {
+impl<T: Extension + ?Sized> Extension for Box<T> {
     fn descriptor(&self) -> ExtensionDescriptor {
         (**self).descriptor()
     }
@@ -49,7 +49,7 @@ impl<T: EngineExtension + ?Sized> EngineExtension for Box<T> {
     }
 }
 
-/// Scoped registration handle passed to [`EngineExtension::register`].
+/// Scoped registration handle passed to [`Extension::register`].
 ///
 /// Access each declared capability through its accessor method (`host()`,
 /// `host_calls()`, `php()`, `offload()`, `duplex()`). Each accessor borrows the
@@ -59,10 +59,7 @@ impl<T: EngineExtension + ?Sized> EngineExtension for Box<T> {
 pub struct ExtensionRegistry<'registration> {
     extension: &'registration ExtensionName,
     declared: &'registration CapabilitySet,
-    #[cfg_attr(
-        not(any(feature = "serve", feature = "native-functions")),
-        allow(dead_code)
-    )]
+    #[cfg_attr(not(any(feature = "serve", feature = "native")), allow(dead_code))]
     registrations: &'registration mut Registrations,
 }
 
@@ -85,13 +82,13 @@ impl ExtensionRegistry<'_> {
 
     /// Returns the set of capabilities declared by the current extension.
     #[must_use]
-    pub fn declared(&self) -> &CapabilitySet {
+    pub fn capabilities(&self) -> &CapabilitySet {
         self.declared
     }
 
     /// Fails unless the extension declared `capability`.
-    #[cfg(any(feature = "serve", feature = "native-functions"))]
-    pub(super) fn require(&self, capability: Capability) -> Result<(), ExtensionError> {
+    #[cfg(any(feature = "serve", feature = "native"))]
+    pub(super) fn ensure_declared(&self, capability: Capability) -> Result<(), ExtensionError> {
         if self.declared.contains(capability) {
             return Ok(());
         }
@@ -110,17 +107,17 @@ pub(super) struct Registrations {
     host: HostRegistrations,
     #[cfg(feature = "serve")]
     host_calls: HostCallRegistrations,
-    #[cfg(feature = "native-functions")]
+    #[cfg(feature = "native")]
     php: PhpRegistrations,
-    #[cfg(feature = "native-functions")]
+    #[cfg(feature = "native")]
     duplex: DuplexRegistrations,
-    #[cfg(feature = "native-functions")]
+    #[cfg(feature = "native")]
     offload: OffloadRegistrations,
     /// The runtime floor's parts, handed over by the floor extension and taken by
     /// the engine entry.
-    #[cfg(feature = "native-functions")]
+    #[cfg(feature = "native")]
     floor: Option<Floor>,
-    #[cfg(all(unix, feature = "native-functions"))]
+    #[cfg(all(unix, feature = "native"))]
     signal_subscribers: Option<std::sync::Arc<SignalSubscribers>>,
 }
 
@@ -149,49 +146,49 @@ impl ExtensionRegistry<'_> {
     }
 }
 
-#[cfg(feature = "native-functions")]
+#[cfg(feature = "native")]
 impl ExtensionRegistry<'_> {
     pub(super) fn php_parts(&mut self) -> (&ExtensionName, &mut PhpRegistrations) {
         (self.extension, &mut self.registrations.php)
     }
 }
 
-#[cfg(feature = "native-functions")]
+#[cfg(feature = "native")]
 impl RegisteredExtensions {
     pub(super) fn php_registrations(&self) -> &PhpRegistrations {
         &self.registrations.php
     }
 }
 
-#[cfg(feature = "native-functions")]
+#[cfg(feature = "native")]
 impl ExtensionRegistry<'_> {
     pub(super) fn duplex_parts(&mut self) -> (&ExtensionName, &mut DuplexRegistrations) {
         (self.extension, &mut self.registrations.duplex)
     }
 }
 
-#[cfg(feature = "native-functions")]
+#[cfg(feature = "native")]
 impl RegisteredExtensions {
     pub(super) fn duplex_registrations(&self) -> &DuplexRegistrations {
         &self.registrations.duplex
     }
 }
 
-#[cfg(feature = "native-functions")]
+#[cfg(feature = "native")]
 impl ExtensionRegistry<'_> {
     pub(super) fn offload_parts(&mut self) -> (&ExtensionName, &mut OffloadRegistrations) {
         (self.extension, &mut self.registrations.offload)
     }
 }
 
-#[cfg(feature = "native-functions")]
+#[cfg(feature = "native")]
 impl RegisteredExtensions {
     pub(super) fn offload_registrations(&self) -> &OffloadRegistrations {
         &self.registrations.offload
     }
 }
 
-#[cfg(feature = "native-functions")]
+#[cfg(feature = "native")]
 impl ExtensionRegistry<'_> {
     pub(super) fn hand_floor(&mut self, floor: Floor) {
         self.registrations.floor = Some(floor);
@@ -206,7 +203,7 @@ impl ExtensionRegistry<'_> {
     }
 }
 
-#[cfg(feature = "native-functions")]
+#[cfg(feature = "native")]
 impl RegisteredExtensions {
     #[cfg(feature = "serve")]
     pub(crate) fn has_floor(&self) -> bool {
@@ -232,10 +229,7 @@ impl RegisteredExtensions {
 #[derive(Default)]
 pub struct RegisteredExtensions {
     descriptors: Vec<ExtensionDescriptor>,
-    #[cfg_attr(
-        not(any(feature = "serve", feature = "native-functions")),
-        allow(dead_code)
-    )]
+    #[cfg_attr(not(any(feature = "serve", feature = "native")), allow(dead_code))]
     registrations: Registrations,
 }
 
@@ -265,17 +259,17 @@ impl RegisteredExtensions {
     }
 }
 
-/// Builder that collects [`EngineExtension`]s, validates their descriptors and
+/// Builder that collects [`Extension`]s, validates their descriptors and
 /// dependencies, and registers them into a [`RegisteredExtensions`].
 ///
 /// ```
 /// use ripht::extension::{
-///     EngineExtension, ExtensionDescriptor, ExtensionError, ExtensionName,
+///     Extension, ExtensionDescriptor, ExtensionError, ExtensionName,
 ///     ExtensionRegistry, ExtensionSet, ExtensionVersion,
 /// };
 ///
 /// struct Base;
-/// impl EngineExtension for Base {
+/// impl Extension for Base {
 ///     fn descriptor(&self) -> ExtensionDescriptor {
 ///         ExtensionDescriptor::new(
 ///             ExtensionName::new("base").expect("valid name"),
@@ -288,7 +282,7 @@ impl RegisteredExtensions {
 /// }
 ///
 /// struct Feature;
-/// impl EngineExtension for Feature {
+/// impl Extension for Feature {
 ///     fn descriptor(&self) -> ExtensionDescriptor {
 ///         ExtensionDescriptor::new(
 ///             ExtensionName::new("feature").expect("valid name"),
@@ -305,8 +299,8 @@ impl RegisteredExtensions {
 /// }
 ///
 /// let registered = ExtensionSet::default()
-///     .extension(Feature)
-///     .extension(Base)
+///     .add(Feature)
+///     .add(Base)
 ///     .build()?;
 ///
 /// let names: Vec<_> = registered.descriptors().iter().map(|d| d.name().as_str()).collect();
@@ -315,7 +309,7 @@ impl RegisteredExtensions {
 /// ```
 #[derive(Default)]
 pub struct ExtensionSet {
-    extensions: Vec<Box<dyn EngineExtension>>,
+    extensions: Vec<Box<dyn Extension>>,
 }
 
 impl fmt::Debug for ExtensionSet {
@@ -328,20 +322,27 @@ impl fmt::Debug for ExtensionSet {
 }
 
 impl ExtensionSet {
+    /// Creates an empty extension set.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
     /// Adds an extension to the set.
     ///
     /// Order of calls does not affect validation or registration order:
     /// [`build`](Self::build) sorts by dependency order, breaking ties
     /// alphabetically by extension name.
+    #[allow(clippy::should_implement_trait)]
     #[must_use]
-    pub fn extension(mut self, extension: impl EngineExtension) -> Self {
+    pub fn add(mut self, extension: impl Extension) -> Self {
         self.extensions.push(Box::new(extension));
 
         self
     }
 
     /// Validates all descriptors and dependency relationships, then runs each
-    /// extension's [`EngineExtension::register`] in dependency order.
+    /// extension's [`Extension::register`] in dependency order.
     ///
     /// No extension runs `register` unless every descriptor in the set passes
     /// validation first.
@@ -366,15 +367,15 @@ impl ExtensionSet {
 
         entries.sort_by(|left, right| left.descriptor.name().cmp(right.descriptor.name()));
 
-        check_unique_names(&entries)?;
+        ensure_unique_names(&entries)?;
 
         for entry in &entries {
-            check_descriptor(&entry.descriptor)?;
+            ensure_valid_descriptor(&entry.descriptor)?;
         }
 
         let providers = dependency_providers(&entries)?;
 
-        check_versions(&entries, &providers)?;
+        ensure_compatible_versions(&entries, &providers)?;
 
         let order = registration_order(&entries, &providers)?;
 
@@ -384,10 +385,10 @@ impl ExtensionSet {
 
 struct Entry {
     descriptor: ExtensionDescriptor,
-    extension: Box<dyn EngineExtension>,
+    extension: Box<dyn Extension>,
 }
 
-fn check_unique_names(entries: &[Entry]) -> Result<(), ExtensionError> {
+fn ensure_unique_names(entries: &[Entry]) -> Result<(), ExtensionError> {
     for pair in entries.windows(2) {
         if pair[0].descriptor.name() == pair[1].descriptor.name() {
             return Err(ExtensionError::DuplicateName {
@@ -399,23 +400,23 @@ fn check_unique_names(entries: &[Entry]) -> Result<(), ExtensionError> {
     Ok(())
 }
 
-fn check_descriptor(descriptor: &ExtensionDescriptor) -> Result<(), ExtensionError> {
+fn ensure_valid_descriptor(descriptor: &ExtensionDescriptor) -> Result<(), ExtensionError> {
     for capability in descriptor.capabilities().iter() {
-        check_capability(descriptor.name(), capability)?;
+        ensure_capability_available(descriptor.name(), capability)?;
     }
 
     Ok(())
 }
 
-fn check_capability(
+fn ensure_capability_available(
     extension: &ExtensionName,
     capability: Capability,
 ) -> Result<(), ExtensionError> {
     let compiled = match capability {
         Capability::Host => cfg!(feature = "serve"),
-        Capability::PhpNative => cfg!(feature = "native-functions"),
-        Capability::Duplex => cfg!(feature = "native-functions"),
-        Capability::Offload => cfg!(feature = "native-functions"),
+        Capability::PhpNative => cfg!(feature = "native"),
+        Capability::Duplex => cfg!(feature = "native"),
+        Capability::Offload => cfg!(feature = "native"),
         Capability::HostCall => cfg!(feature = "serve"),
     };
 
@@ -460,7 +461,10 @@ fn dependency_providers(entries: &[Entry]) -> Result<Vec<Vec<usize>>, ExtensionE
 }
 
 /// Fails when a provider's version does not satisfy the requirement on it.
-fn check_versions(entries: &[Entry], providers: &[Vec<usize>]) -> Result<(), ExtensionError> {
+fn ensure_compatible_versions(
+    entries: &[Entry],
+    providers: &[Vec<usize>],
+) -> Result<(), ExtensionError> {
     for (entry, entry_providers) in entries.iter().zip(providers) {
         let requirements = entry.descriptor.requirements();
 
@@ -597,10 +601,10 @@ fn register_in_order(
 impl RegisteredExtensions {
     /// Registers `extension` after the extensions already here, as a set
     /// whose last extension it was would have.
-    #[cfg(all(feature = "serve", feature = "native-functions"))]
+    #[cfg(all(feature = "serve", feature = "native"))]
     pub(crate) fn with_builtin(
         mut self,
-        extension: impl EngineExtension,
+        extension: impl Extension,
     ) -> Result<Self, ExtensionError> {
         let descriptor = extension.descriptor();
 
@@ -614,7 +618,7 @@ impl RegisteredExtensions {
             });
         }
 
-        check_descriptor(&descriptor)?;
+        ensure_valid_descriptor(&descriptor)?;
         self.register(Entry {
             descriptor,
             extension: Box::new(extension),
@@ -632,7 +636,7 @@ impl RegisteredExtensions {
 
         // The first extension that declares host calls brings the one native
         // they all share, before it registers anything of its own.
-        #[cfg(all(feature = "serve", feature = "native-functions"))]
+        #[cfg(all(feature = "serve", feature = "native"))]
         if entry
             .descriptor
             .capabilities()

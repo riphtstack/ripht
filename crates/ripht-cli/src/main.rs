@@ -194,7 +194,7 @@ struct ServeArgs {
     /// Document root relative to the application root.
     #[arg(long, value_name = "DIR", value_parser = OsStringValueParser::new().map(slash_separated))]
     document_root: Option<PathBuf>,
-    /// Front-controller script relative to the document root.
+    /// Front-controller script relative to the application root (for example, public/index.php).
     #[arg(long, value_name = "FILE", value_parser = OsStringValueParser::new().map(slash_separated))]
     entry_script: Option<PathBuf>,
     /// Runtime store containing `current`.
@@ -209,6 +209,9 @@ struct ServeArgs {
     /// Close a connection whose writes stay stuck this long, such as 30s.
     #[arg(long, value_name = "DURATION", value_parser = write_timeout)]
     write_timeout: Option<std::time::Duration>,
+    /// Static method called in PHP child processes (for example, App\Task::run).
+    #[arg(long, value_name = "CLASS::METHOD", value_parser = child_entry)]
+    child_entry: Option<String>,
     /// Function pattern to include in request traces; repeat for more patterns.
     #[arg(long = "trace", value_name = "PATTERN")]
     trace: Vec<String>,
@@ -230,6 +233,16 @@ struct ServeArgs {
     /// Tracing filter directive, overriding `RUST_LOG` when provided.
     #[arg(long, value_name = "DIRECTIVE")]
     log_level: Option<String>,
+}
+
+fn child_entry(value: &str) -> Result<String, String> {
+    if ripht::advanced::extension::ChildBoot::is_valid_entry(value) {
+        Ok(value.to_owned())
+    } else {
+        Err(format!(
+            "invalid --child-entry `{value}`: expected Class::method or Namespace\\Class::method"
+        ))
+    }
 }
 
 /// A path inside the application, whose configuration takes only `/`.
@@ -310,7 +323,7 @@ enum ExtCommand {
 #[derive(Debug, Args)]
 struct DoctorArgs {
     /// Check the native PHP build Cargo will link from this directory.
-    #[arg(long, conflicts_with_all = ["app", "document_root", "entry_script", "probe_path", "runtime_store", "dev", "composer_bin"])]
+    #[arg(long, conflicts_with_all = ["app", "document_root", "entry_script", "probe_path", "runtime_store", "dev", "composer_bin", "child_entry"])]
     cargo: bool,
     /// Cargo manifest to check. Cargo configuration is read from the working directory.
     #[arg(long, requires = "cargo", value_name = "PATH")]
@@ -321,7 +334,7 @@ struct DoctorArgs {
     /// Document root relative to the application root.
     #[arg(long, value_name = "DIR", value_parser = OsStringValueParser::new().map(slash_separated))]
     document_root: Option<PathBuf>,
-    /// Front-controller script relative to the document root.
+    /// Front-controller script relative to the application root (for example, public/index.php).
     #[arg(long, value_name = "FILE", value_parser = OsStringValueParser::new().map(slash_separated))]
     entry_script: Option<PathBuf>,
     /// Origin-form path used for the application probe.
@@ -336,6 +349,9 @@ struct DoctorArgs {
     /// Composer executable or PHAR used for the application platform check.
     #[arg(long = "composer-bin", value_name = "PATH")]
     composer_bin: Option<PathBuf>,
+    /// Static method called in PHP child processes (for example, App\Task::run).
+    #[arg(long, value_name = "CLASS::METHOD", value_parser = child_entry)]
+    child_entry: Option<String>,
     /// Emit machine-readable output.
     #[arg(long)]
     json: bool,
@@ -382,8 +398,8 @@ impl Error for JsonAlreadyRendered {}
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn main() -> ExitCode {
     let arguments: Vec<_> = std::env::args_os().collect();
-    if !ripht::advanced::serve::is_worker_process()
-        && std::env::var_os("RIPHT_FORK_CHILD").is_none_or(|value| value != "1")
+    if !ripht::advanced::serve::worker::is_worker_process()
+        && std::env::var_os("RIPHT_CHILD_PROCESS").is_none_or(|value| value != "1")
         && arguments
             .first()
             .is_some_and(|argv0| !run::named_php(argv0))
@@ -400,8 +416,8 @@ fn main() -> ExitCode {
         Ok(worker) => worker,
         Err(problem) => return preflight_failed(&arguments, *problem),
     };
-    if !ripht::advanced::serve::is_worker_process()
-        && std::env::var_os("RIPHT_FORK_CHILD").is_none_or(|value| value != "1")
+    if !ripht::advanced::serve::worker::is_worker_process()
+        && std::env::var_os("RIPHT_CHILD_PROCESS").is_none_or(|value| value != "1")
     {
         if let Some(arguments) = spc::arguments(&arguments) {
             return exit_code(spc::execute(arguments).map_err(|problem| problem as Box<dyn Error>));
@@ -434,7 +450,7 @@ fn main() -> ExitCode {
         }
     };
 
-    if ripht::advanced::serve::is_worker_process() {
+    if ripht::advanced::serve::worker::is_worker_process() {
         let code = exit_code(
             serve_as_worker(
                 &process,
@@ -493,7 +509,7 @@ fn main() -> ExitCode {
         }
     };
 
-    if ripht::advanced::serve::is_worker_process() {
+    if ripht::advanced::serve::worker::is_worker_process() {
         let code = exit_code(
             serve_as_worker(&process, None)
                 .map(|()| ExitCode::SUCCESS)
@@ -548,14 +564,17 @@ fn preflight_failed(arguments: &[std::ffi::OsString], problem: Problem) -> ExitC
 ///
 /// Because the host starts the worker in the application root, any child
 /// process spawned via `ripht_process_run` boots with the app's Composer
-/// `vendor/autoload.php` when present. Mints a per-worker ephemeral
-/// [`FingerprintSecret`] inherited by forked children out of band.
+/// `vendor/autoload.php` and the `--child-entry` method supplied by the host.
+/// Mints a per-worker ephemeral [`FingerprintSecret`] inherited by forked
+/// children out of band.
 fn serve_as_worker(
     process: &EngineProcess,
     php_binary: Option<&std::path::Path>,
 ) -> Result<(), Box<dyn Error>> {
-    if let Some(boot) = run::directory_fork_boot(&std::env::current_dir()?) {
-        process.fork_boot(boot)?;
+    if let Some(entry) = ripht::advanced::serve::take_worker_child_entry()?
+        && let Some(boot) = run::directory_child_boot(&std::env::current_dir()?, &entry)
+    {
+        process.child_boot(boot)?;
     }
 
     process.fingerprint_secret(FingerprintSecret::ephemeral()?)?;

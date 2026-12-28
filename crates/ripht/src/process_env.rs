@@ -58,12 +58,12 @@ pub(crate) fn remove_while_single_threaded(names: &[&str]) -> Result<(), OtherTh
 
 /// Runs `change` when this process runs only the calling thread.
 pub(crate) fn while_single_threaded<T>(change: impl FnOnce() -> T) -> Result<T, OtherThreads> {
-    single_threaded()?;
+    ensure_single_threaded()?;
     Ok(change())
 }
 
 #[cfg(windows)]
-fn single_threaded() -> Result<(), OtherThreads> {
+fn ensure_single_threaded() -> Result<(), OtherThreads> {
     Ok(())
 }
 
@@ -72,7 +72,7 @@ fn single_threaded() -> Result<(), OtherThreads> {
 /// exiting thread leaves `/proc/self/stat`. A count above one is read again
 /// for a short while before it refuses.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn single_threaded() -> Result<(), OtherThreads> {
+fn ensure_single_threaded() -> Result<(), OtherThreads> {
     const SETTLE: Duration = Duration::from_millis(100);
 
     let started = Instant::now();
@@ -81,18 +81,18 @@ fn single_threaded() -> Result<(), OtherThreads> {
             Some(threads) if threads > 1 && started.elapsed() < SETTLE => {
                 std::thread::sleep(Duration::from_millis(1));
             }
-            threads => return single(threads),
+            threads => return ensure_one_thread(threads),
         }
     }
 }
 
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
-fn single_threaded() -> Result<(), OtherThreads> {
+fn ensure_single_threaded() -> Result<(), OtherThreads> {
     Err(OtherThreads::Unknown)
 }
 
 #[cfg(not(windows))]
-fn single(threads: Option<usize>) -> Result<(), OtherThreads> {
+fn ensure_one_thread(threads: Option<usize>) -> Result<(), OtherThreads> {
     match threads {
         Some(1) => Ok(()),
         Some(threads) => Err(OtherThreads::Running(threads)),
@@ -174,8 +174,14 @@ mod tests {
     #[cfg(not(windows))]
     #[test]
     fn only_one_thread_allows_removal() {
-        assert!(single(Some(1)).is_ok());
-        assert!(matches!(single(Some(2)), Err(OtherThreads::Running(2))));
-        assert!(matches!(single(None), Err(OtherThreads::Unknown)));
+        assert!(ensure_one_thread(Some(1)).is_ok());
+        assert!(matches!(
+            ensure_one_thread(Some(2)),
+            Err(OtherThreads::Running(2))
+        ));
+        assert!(matches!(
+            ensure_one_thread(None),
+            Err(OtherThreads::Unknown)
+        ));
     }
 }

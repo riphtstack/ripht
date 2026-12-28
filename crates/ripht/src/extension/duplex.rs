@@ -24,7 +24,7 @@ use super::floor::DuplexSocket;
 use super::set::ExtensionRegistry;
 
 /// A registered endpoint handler, shared by every endpoint opened with it.
-pub(crate) type DuplexHandler = Arc<dyn Fn(DuplexSocket) + Send + Sync + 'static>;
+pub(crate) type DuplexEndpoint = Arc<dyn Fn(DuplexSocket) + Send + Sync + 'static>;
 
 /// Registry handle for registering named duplex byte-channel endpoints that PHP
 /// can open with `ripht_duplex_open`.
@@ -39,7 +39,7 @@ pub(crate) type DuplexHandler = Arc<dyn Fn(DuplexSocket) + Send + Sync + 'static
 ///
 /// use ripht::advanced::extension::{DuplexSocket, RuntimeFloorExtension};
 /// use ripht::extension::{
-///     Capability, EngineExtension, ExtensionDescriptor, ExtensionError, ExtensionName,
+///     Capability, Extension, ExtensionDescriptor, ExtensionError, ExtensionName,
 ///     ExtensionRegistry, ExtensionSet, ExtensionVersion,
 /// };
 ///
@@ -53,7 +53,7 @@ pub(crate) type DuplexHandler = Arc<dyn Fn(DuplexSocket) + Send + Sync + 'static
 ///
 /// struct Echo;
 ///
-/// impl EngineExtension for Echo {
+/// impl Extension for Echo {
 ///     fn descriptor(&self) -> ExtensionDescriptor {
 ///         let name = ExtensionName::new("echo").expect("valid name");
 ///         ExtensionDescriptor::new(name, ExtensionVersion::new(1, 0, 0))
@@ -61,13 +61,13 @@ pub(crate) type DuplexHandler = Arc<dyn Fn(DuplexSocket) + Send + Sync + 'static
 ///     }
 ///
 ///     fn register(&self, registry: &mut ExtensionRegistry<'_>) -> Result<(), ExtensionError> {
-///         registry.duplex()?.endpoint("echo", echo)
+///         registry.duplex()?.register("echo", echo)
 ///     }
 /// }
 ///
 /// let registered = ExtensionSet::default()
-///     .extension(RuntimeFloorExtension)
-///     .extension(Echo)
+///     .add(RuntimeFloorExtension)
+///     .add(Echo)
 ///     .build()?;
 /// assert_eq!(registered.descriptors().len(), 2);
 /// # Ok::<(), ExtensionError>(())
@@ -134,7 +134,7 @@ impl DuplexRegistry<'_> {
     /// Returns [`ExtensionError::InvalidRegistration`] if `name` breaks the
     /// extension-name rule, or [`ExtensionError::RegistrationConflict`] if any
     /// extension (including this one) already registered `name`.
-    pub fn endpoint(
+    pub fn register(
         &mut self,
         name: &str,
         handler: impl Fn(DuplexSocket) + Send + Sync + 'static,
@@ -168,12 +168,12 @@ impl DuplexRegistry<'_> {
 /// Duplex endpoints contributed by every registered extension, keyed by name.
 #[derive(Default)]
 pub(super) struct DuplexRegistrations {
-    endpoints: BTreeMap<String, (ExtensionName, DuplexHandler)>,
+    endpoints: BTreeMap<String, (ExtensionName, DuplexEndpoint)>,
 }
 
 impl DuplexRegistrations {
     /// Returns every registered handler by name, sharing each handler.
-    pub(crate) fn table(&self) -> BTreeMap<String, DuplexHandler> {
+    pub(crate) fn table(&self) -> BTreeMap<String, DuplexEndpoint> {
         self.endpoints
             .iter()
             .map(|(name, (_, handler))| (name.clone(), Arc::clone(handler)))
@@ -190,7 +190,7 @@ impl ExtensionRegistry<'_> {
     /// Returns [`ExtensionError::UndeclaredCapability`] unless the extension
     /// declared [`Capability::Duplex`].
     pub fn duplex(&mut self) -> Result<DuplexRegistry<'_>, ExtensionError> {
-        self.require(Capability::Duplex)?;
+        self.ensure_declared(Capability::Duplex)?;
 
         let (extension, registrations) = self.duplex_parts();
 

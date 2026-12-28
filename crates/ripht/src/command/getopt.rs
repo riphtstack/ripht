@@ -128,7 +128,7 @@ pub struct OptionError {
     /// 1-based argument index (counting the executable name as `0`).
     pub argument: usize,
     /// 1-based byte offset of the offending option character within the argument.
-    pub char: usize,
+    pub column: usize,
     /// Why `php` rejected the option.
     pub kind: OptionErrorKind,
 }
@@ -139,8 +139,11 @@ impl OptionError {
     /// byte even if it is not valid UTF-8.
     #[must_use]
     pub fn message(&self) -> Vec<u8> {
-        let mut message =
-            format!("Error in argument {}, char {}: ", self.argument, self.char).into_bytes();
+        let mut message = format!(
+            "Error in argument {}, char {}: ",
+            self.argument, self.column
+        )
+        .into_bytes();
         match self.kind {
             OptionErrorKind::NotFound(byte) => {
                 message.extend_from_slice(b"option not found ");
@@ -244,10 +247,10 @@ impl<'a> Getopt<'a> {
         self.arg(optind).get(index).copied().unwrap_or(0)
     }
 
-    fn error(&self, argument: usize, char: usize, kind: OptionErrorKind) -> Scanned {
+    fn error(&self, argument: usize, column: usize, kind: OptionErrorKind) -> Scanned {
         Scanned::Invalid(OptionError {
             argument,
-            char: char + 1,
+            column: column + 1,
             kind,
         })
     }
@@ -402,7 +405,7 @@ mod tests {
                 }
                 Scanned::Invalid(error) => steps.push(format!(
                     "error@{}:{}:{:?}",
-                    error.argument, error.char, error.kind
+                    error.argument, error.column, error.kind
                 )),
                 Scanned::Option { code, operand } => steps.push(match operand {
                     Some(operand) => format!("{}={}", label(code), operand.to_string_lossy()),

@@ -67,7 +67,7 @@ ripht run --trace='App\*' --trace='PDO*' script.php
 **Or add Ripht to a Rust project:**
 
 ```sh
-cargo add ripht --features serve,native-functions
+cargo add ripht --features serve,native
 ripht use 8.5
 ```
 
@@ -113,7 +113,7 @@ fn invoice_endpoint_returns_json() -> ripht::Result<()> {
 
 ### 2. Hand PHP a real Rust class
 
-Expose a Rust struct with typed constructors, methods, and static methods (`native-functions`). PHP calls `new Quote(...)`, `php_declaration()` returns a stub for your IDE, and Rust drops each value when PHP frees its object, at the end of the request at the latest.
+Expose a Rust struct with typed constructors, methods, and static methods (`native`). PHP calls `new Quote(...)`, `php_declaration()` returns a stub for your IDE, and Rust drops each value when PHP frees its object, at the end of the request at the latest.
 
 ```rust,no_run
 use ripht::{App, PhpNamespace};
@@ -158,7 +158,7 @@ Need a standalone function instead of a class? You can expose individual Rust cl
 
 ### 3. Move routes from PHP to Rust, one at a time
 
-One port, one binary, zero reverse-proxy rules. `.workers(4)` runs a fixed pool of isolated PHP worker processes that share OPcache and automatically replace a crashed worker. `.router(...)` lets you mount async Rust handlers or middleware right in front of that pool (`serve`).
+One port, one binary, zero reverse-proxy rules. `.workers(4)` runs a fixed pool of isolated PHP worker processes that share OPcache and automatically replace a crashed worker. `.router_transform(...)` lets you mount async Rust handlers or middleware right in front of that pool (`serve`).
 
 ```mermaid
 flowchart LR
@@ -176,7 +176,7 @@ fn main() -> ripht::Result<()> {
         .serve("127.0.0.1:8747")
         .workers(4)
         // Intercept /api/search in Rust; every other path falls through to the PHP worker pool.
-        .router(|router| router.route("/api/search", routing::get(|| async { "fast path" })))
+        .router_transform(|router| router.route("/api/search", routing::get(|| async { "fast path" })))
         .run()
 }
 ```
@@ -187,7 +187,7 @@ Already running your own Axum server? You can mount Ripht's worker pool as a fal
 
 ### 4. Persistent, non-blocking SSE streams
 
-With held streams (`serve`, `native-functions`), PHP authorizes the connection, names a channel, and returns immediately. The Rust host holds the persistent stream open without tying up a PHP worker—so any PHP worker (or Rust task) can emit events to that established connection whenever work happens, without maintaining the stream itself. Both `.workers(n)` and stream limits (`HeldStreams::default()`, 10,000 concurrent streams by default) are configurable.
+With held streams (`serve`, `native`), PHP authorizes the connection, names a channel, and returns immediately. The Rust host holds the persistent stream open without tying up a PHP worker—so any PHP worker (or Rust task) can emit events to that established connection whenever work happens, without maintaining the stream itself. Both `.workers(n)` and stream limits (`HeldStreams::default()`, 10,000 concurrent streams by default) are configurable.
 
 ```mermaid
 sequenceDiagram
@@ -266,14 +266,14 @@ fn main() -> Result<(), Box<dyn Error>> {
 
 ### 5. Share pools, caches, and secrets across every worker
 
-PHP workers stay isolated per process. A `Capability::HostCall` handler runs once in the Rust host process on Tokio (`serve`, `native-functions`), so every worker shares one connection pool, counter, or signing key PHP never reads.
+PHP workers stay isolated per process. A `Capability::HostCall` handler runs once in the Rust host process on Tokio (`serve`, `native`), so every worker shares one connection pool, counter, or signing key PHP never reads.
 
 ```rust,no_run
 use std::sync::atomic::{AtomicU64, Ordering};
 use ripht::App;
 use ripht::advanced::extension::{Bytes, HostCall};
 use ripht::extension::{
-    Capability, EngineExtension, ExtensionDescriptor, ExtensionError, ExtensionName,
+    Capability, Extension, ExtensionDescriptor, ExtensionError, ExtensionName,
     ExtensionRegistry, ExtensionSet, ExtensionVersion,
 };
 
@@ -283,7 +283,7 @@ static VISITS: AtomicU64 = AtomicU64::new(0);
 
 struct Visits;
 
-impl EngineExtension for Visits {
+impl Extension for Visits {
     fn descriptor(&self) -> ExtensionDescriptor {
         let name = ExtensionName::new("visits").expect("valid name");
         // Declaring HostCall tells Ripht to wire the worker-to-host RPC bridge.
@@ -292,7 +292,7 @@ impl EngineExtension for Visits {
 
     fn register(&self, registry: &mut ExtensionRegistry<'_>) -> Result<(), ExtensionError> {
         // Runs asynchronously in the host process whenever PHP invokes call('visits').
-        registry.host_calls()?.handler("visits", |_call: HostCall| async {
+        registry.host_calls()?.register("visits", |_call: HostCall| async {
             let count = VISITS.fetch_add(1, Ordering::Relaxed) + 1;
             Ok(Bytes::from(count.to_string()))
         })
@@ -301,7 +301,7 @@ impl EngineExtension for Visits {
 
 fn main() -> ripht::Result<()> {
     // Register the same extension closure before run() so the host and every worker agree.
-    let app = App::discover("app")?.extensions(|| ExtensionSet::default().extension(Visits).build());
+    let app = App::discover("app")?.extensions(|| ExtensionSet::new().add(Visits).build());
     app.serve("127.0.0.1:8747").workers(4).run()
 }
 ```
@@ -396,7 +396,7 @@ Depend on `ripht`; it re-exports everything an application needs behind feature 
 |---|---|
 | `app`, `ast`, `env`, `run`, `runtime` *(default)* | Discovery, source indexing, layered env vars, embedded PHP execution |
 | `serve` | HTTP host, worker pool, static files, held SSE, Rust routes beside PHP |
-| `native-functions` | Rust functions & classes in PHP, offload jobs, duplex sockets, host calls (with `serve`) |
+| `native` | Rust functions & classes in PHP, offload jobs, duplex sockets, host calls (with `serve`) |
 | `transform` | Edits to PHP files as PHP compiles them (`App::transform`) |
 | `build` | The PHP app inside your executable (`embed_app`), PHP build recipes, app bundles (macOS and Linux) |
 | `full` | All public capabilities (macOS and Linux) |
