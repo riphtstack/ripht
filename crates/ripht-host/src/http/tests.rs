@@ -97,6 +97,79 @@ fn each_byte_budget_defaults_to_four_times_its_limit() {
     );
 }
 
+/// An upload read against `limits`, and the sender of its chunks.
+fn upload(
+    limits: &RequestBodyLimits,
+) -> (
+    tokio::sync::mpsc::Sender<io::Result<Bytes>>,
+    tokio::task::JoinHandle<Result<usize, RequestBodyError>>,
+) {
+    let (chunks, received) = tokio::sync::mpsc::channel(1);
+    let body = Body::from_stream(ReceiverStream::new(received));
+    let limits = limits.clone();
+    let read = tokio::spawn(async move {
+        read_request_body(body, &HeaderMap::new(), &limits)
+            .await
+            .map(|body| body.bytes.len())
+    });
+
+    (chunks, read)
+}
+
+/// The clock is paused: it moves only while every task waits.
+#[tokio::test(start_paused = true)]
+async fn a_slow_upload_ends_only_when_another_needs_its_bytes() {
+    let bytes = |count| NonZeroUsize::new(count).expect("byte count");
+    let limits = HostRouterConfig::new(bytes(1000))
+        .request_body_budget(bytes(1000))
+        .request_body_timeout(Duration::from_secs(60))
+        .request_body_limits();
+    let chunk = || Ok(Bytes::from_static(&[b'x'; 100]));
+    let refused_upload = async || {
+        let (chunks, read) = upload(&limits);
+        for _ in 0..8 {
+            chunks.send(chunk()).await.expect("chunk");
+        }
+        assert!(matches!(
+            read.await.expect("upload"),
+            Err(RequestBodyError::BudgetExhausted)
+        ));
+    };
+
+    let (chunks, read) = upload(&limits);
+    for _ in 0..8 {
+        chunks.send(chunk()).await.expect("chunk");
+        tokio::time::sleep(Duration::from_secs(50)).await;
+    }
+    drop(chunks);
+    assert_eq!(read.await.expect("upload").expect("a slow upload"), 800);
+
+    let (chunks, read) = upload(&limits);
+    for second in (0..350).step_by(50) {
+        chunks.send(chunk()).await.expect("chunk");
+        if second == 200 {
+            refused_upload().await;
+        }
+        tokio::time::sleep(Duration::from_secs(50)).await;
+    }
+    assert!(!read.is_finished(), "no upload was refused since 300 s");
+
+    let refused_at = tokio::time::Instant::now();
+    refused_upload().await;
+    assert!(matches!(
+        read.await.expect("upload"),
+        Err(RequestBodyError::TimedOut)
+    ));
+    assert_eq!(refused_at.elapsed(), Duration::ZERO);
+
+    let (chunks, read) = upload(&limits);
+    for _ in 0..8 {
+        chunks.send(chunk()).await.expect("chunk");
+    }
+    drop(chunks);
+    assert_eq!(read.await.expect("upload").expect("the next upload"), 800);
+}
+
 #[test]
 fn response_buffer_budget_rejects_oversubscription_and_releases() {
     let budget = Arc::new(ByteBudget::new(4));

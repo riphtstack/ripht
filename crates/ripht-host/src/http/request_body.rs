@@ -1,5 +1,11 @@
+use tokio::sync::watch;
+use tokio::time::Instant;
+
 use super::*;
 
+/// How many body timeouts an upload may run before it has to make room for
+/// others.
+const SLOW_AFTER_TIMEOUTS: u32 = 5;
 /// How long the rest of an unread body is still taken off the connection.
 const DISCARD_TIME: Duration = Duration::from_secs(30);
 /// How long that waits for the client's next bytes.
@@ -12,6 +18,8 @@ pub(super) struct RequestBodyLimits {
     /// The longest wait for the client's next bytes.
     pub(super) timeout: Duration,
     pub(super) budget: Arc<ByteBudget>,
+    /// Signals each upload refused because the budget is used up.
+    pub(super) refusals: watch::Sender<()>,
 }
 
 /// A request body in memory, counted in the server's budget until dropped.
@@ -77,8 +85,19 @@ pub(super) async fn read_request_body(
 
     let mut bytes = Vec::new();
     let mut lease = ByteLease::new(limits.budget.clone());
+    let slow_after = limits.timeout.saturating_mul(SLOW_AFTER_TIMEOUTS);
+    let started = Instant::now();
+    let mut refusals = limits.refusals.subscribe();
     loop {
-        let frame = match tokio::time::timeout(limits.timeout, body.frame()).await {
+        let read = tokio::select! {
+            biased;
+            () = refusal_after(&mut refusals, started, slow_after) => {
+                discard_body(body);
+                return Err(RequestBodyError::TimedOut);
+            }
+            read = tokio::time::timeout(limits.timeout, body.frame()) => read,
+        };
+        let frame = match read {
             Ok(Some(Ok(frame))) => frame,
             Ok(Some(Err(_))) => return Err(RequestBodyError::Read),
             Ok(None) => break,
@@ -93,6 +112,7 @@ pub(super) async fn read_request_body(
         let refusal = if chunk.len() > limits.size - bytes.len() {
             RequestBodyError::TooLarge
         } else if !lease.try_reserve(chunk.len()) {
+            limits.refusals.send_replace(());
             RequestBodyError::BudgetExhausted
         } else {
             bytes.extend_from_slice(&chunk);
@@ -106,6 +126,19 @@ pub(super) async fn read_request_body(
         bytes: Bytes::from(bytes),
         lease,
     })
+}
+
+/// Waits for the first refusal more than `age` after `started`.
+async fn refusal_after(refusals: &mut watch::Receiver<()>, started: Instant, age: Duration) {
+    loop {
+        refusals
+            .changed()
+            .await
+            .expect("the limits keep the sender");
+        if started.elapsed() > age {
+            return;
+        }
+    }
 }
 
 /// Discards a body nothing has read from yet.
