@@ -494,6 +494,56 @@ fn json_requests_name_an_unknown_field_and_list_the_known_ones() {
 }
 
 #[test]
+fn a_whole_file_parses_the_same_from_memory_and_from_disk() {
+    let engine = engine();
+    let folder = TempDir::new().expect("folder");
+    let file = folder.path().join("page.php");
+    let whole_files = [
+        "\u{feff}<?php function page() {}",
+        "#!/usr/bin/env php\n<?php function page() {}",
+        "\u{feff}#!/usr/bin/env php\n<?php function page() {}",
+        "<?PHP function page() {}",
+        "<?\nfunction page() {}",
+        "\n  <?php function page() {}",
+        "<!doctype html>\n<p><?php function page() {} ?></p>",
+        "<p><?php function page() {} ?></p>",
+    ];
+    let snippets = [
+        "function page() {}",
+        "<<<TEXT\nhello\nTEXT; function page() {}",
+        "#! a comment\nfunction page() {}",
+        "# a comment\nfunction page() {}",
+    ];
+
+    for source in whole_files {
+        fs::write(&file, source).expect("write source");
+
+        let from_disk = engine.parse_file(&file).expect("parse file");
+        let from_memory = engine.parse(source.as_bytes(), None);
+
+        assert!(!from_memory.file.wrapped, "{source:?}");
+        assert!(
+            !from_memory.has_errors,
+            "{source:?}: {:?}",
+            from_memory.errors
+        );
+        assert_eq!(from_memory.declarations.len(), 1, "{source:?}");
+        assert_eq!(
+            format!("{:?}", from_memory.declarations),
+            format!("{:?}", from_disk.declarations)
+        );
+    }
+
+    for source in snippets {
+        let parsed = engine.parse(source.as_bytes(), None);
+
+        assert!(parsed.file.wrapped, "{source:?}");
+        assert!(!parsed.has_errors, "{source:?}: {:?}", parsed.errors);
+        assert_eq!(parsed.declarations.len(), 1, "{source:?}");
+    }
+}
+
+#[test]
 fn projection_records_calls_accesses_and_receivers() {
     let payload = engine().parse(
         br#"namespace App;

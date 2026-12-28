@@ -91,10 +91,12 @@ impl SourceEngine {
     /// Parses PHP source bytes without PHP installed and returns declarations, types,
     /// references, tokens, syntax nodes, source facts, and any parse errors.
     ///
-    /// If `source` does not start with a PHP opening tag (`<?php`, `<?=`, or `<? `), the engine
-    /// prepends `<?php\n` internally before parsing, sets
+    /// `source` can be a whole file or PHP code without an opening tag. It is read as a whole file
+    /// when it starts with an opening tag or other markup, after an optional byte order mark and
+    /// `#!` line. Otherwise the engine prepends `<?php\n` internally before parsing, sets
     /// [`SourceFileRecord::wrapped`](crate::SourceFileRecord::wrapped) to `true`, and maps every
-    /// byte offset and line/column span back to the original bytes in `source`.
+    /// byte offset and line/column span back to the original bytes in `source`. A template that
+    /// starts with plain text looks like code; read it with [`parse_file`](Self::parse_file).
     ///
     /// When `name` is `None` or blank, the engine uses the configured
     /// [`default_source_name`](SourceEngineBuilder::default_source_name)

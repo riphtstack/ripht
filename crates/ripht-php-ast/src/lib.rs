@@ -338,11 +338,7 @@ where
 
 impl SourceMap {
     fn inline(source: &[u8]) -> (Vec<u8>, Self) {
-        let trimmed = trim_start_ascii(source);
-        if trimmed.starts_with(b"<?php")
-            || trimmed.starts_with(b"<?=")
-            || trimmed.starts_with(b"<? ")
-        {
+        if is_whole_file(source) {
             return (source.to_vec(), Self::new(source.to_vec(), 0, false));
         }
 
@@ -434,13 +430,17 @@ impl SourceMap {
     }
 }
 
-fn trim_start_ascii(source: &[u8]) -> &[u8] {
-    let first_non_space = source
-        .iter()
-        .position(|byte| !byte.is_ascii_whitespace())
-        .unwrap_or(source.len());
+/// Whether `source` starts outside PHP code, as a file does. The only PHP code that starts with
+/// `<` is a heredoc.
+fn is_whole_file(source: &[u8]) -> bool {
+    let source = source.strip_prefix(b"\xef\xbb\xbf").unwrap_or(source);
+    let after_shebang = match source.strip_prefix(b"#!") {
+        Some(line) => line.splitn(2, |byte| *byte == b'\n').nth(1).unwrap_or(b""),
+        None => source,
+    };
+    let start = after_shebang.trim_ascii_start();
 
-    &source[first_non_space..]
+    start.starts_with(b"<") && !start.starts_with(b"<<<")
 }
 
 fn dedupe_errors(errors: Vec<ParseErrorRecord>) -> Vec<ParseErrorRecord> {
