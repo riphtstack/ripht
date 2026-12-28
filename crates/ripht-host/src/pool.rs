@@ -99,7 +99,7 @@ struct WorkerSlot {
     host_recycle_pending: bool,
     memory_recycle_streak: u8,
     memory_recycle_triggered: bool,
-    /// Replacements started since this slot last took a request.
+    /// Replacements started since this slot last completed a request.
     restarts: u32,
     /// Roll epoch the current generation was started in.
     epoch: u64,
@@ -125,7 +125,7 @@ impl WorkerSlot {
     }
 
     /// Moves to the next generation: at once for the first replacement since
-    /// the slot last took a request, after a growing pause for later ones.
+    /// the slot last completed a request, after a growing pause for later ones.
     fn restart(&mut self) -> Result<ExitAction, PoolError> {
         let generation = self
             .status
@@ -534,7 +534,6 @@ impl<T> WorkerPool<T> {
         slot.status.state = WorkerState::Leased;
         slot.status.last_request_id = Some(request_id);
         slot.active_request = Some(request_id);
-        slot.restarts = 0;
 
         Ok(Some(Lease { worker, job }))
     }
@@ -563,6 +562,7 @@ impl<T> WorkerPool<T> {
 
         let roll_pending = std::mem::take(&mut slot.roll_pending);
         slot.active_request = None;
+        slot.restarts = 0;
         slot.status.request_count = slot.status.request_count.saturating_add(1);
         slot.requests_in_generation = slot.requests_in_generation.saturating_add(1);
 
@@ -2167,7 +2167,7 @@ mod tests {
     }
 
     #[test]
-    fn a_request_ends_the_pauses() {
+    fn a_completed_request_ends_the_pauses() {
         let mut pool = WorkerPool::from_fixed(config(10)).expect("fixed pool");
         let identity = ready(&mut pool);
         pool.worker_exited(identity, WorkerExit::Crash)
@@ -2196,7 +2196,7 @@ mod tests {
     }
 
     #[test]
-    fn a_worker_that_crashes_before_any_request_pauses_like_a_failed_start() {
+    fn a_worker_that_crashes_before_completing_a_request_pauses_like_a_failed_start() {
         let mut pool = WorkerPool::from_fixed(config(10)).expect("fixed pool");
         let identity = ready(&mut pool);
         pool.worker_exited(identity, WorkerExit::Crash)
@@ -2207,6 +2207,7 @@ mod tests {
             NonZeroU32::new(43).expect("pid"),
         );
         pool.mark_ready(replacement).expect("replacement ready");
+        lease(&mut pool, 7);
 
         assert_eq!(
             pool.worker_exited(replacement, WorkerExit::Crash),
