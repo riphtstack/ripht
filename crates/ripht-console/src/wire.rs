@@ -4,8 +4,7 @@
 //! This is the Rust half of the wire contract — PHP `Ripht\Console\Render\Wire` is the encoder, and the
 //! field names here match it 1:1. Each element is read destructively and any leftover key is refused, so
 //! a wire the engine does not understand becomes an `Err(String)`, never a panic: the caller renders the
-//! reason as a diagnostic rather than dying inside a foreign frame. The console session and the
-//! `ripht-console-render` binary both decode through here.
+//! reason as a diagnostic rather than dying inside a foreign frame.
 
 use serde_json::{Map, Value};
 
