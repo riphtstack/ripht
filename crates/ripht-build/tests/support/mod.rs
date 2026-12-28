@@ -263,18 +263,18 @@ impl ChildTest {
     }
 
     pub fn next_reply(&self) -> String {
-        match self.replies.recv_timeout(REPLY_DEADLINE) {
-            Ok(reply) => reply,
-            Err(RecvTimeoutError::Timeout) => {
-                panic!("the child process gave no reply within {REPLY_DEADLINE:?}")
-            }
-            Err(RecvTimeoutError::Disconnected) => panic!("the child process exited"),
-        }
+        self.reply_within(REPLY_DEADLINE)
+            .unwrap_or_else(|| panic!("the child process gave no reply within {REPLY_DEADLINE:?}"))
     }
 
-    /// The reply that arrives within `wait`, if one does.
+    /// The reply that arrives within `wait`, if one does. Panics when the child
+    /// process ended, because none can arrive then.
     pub fn reply_within(&self, wait: Duration) -> Option<String> {
-        self.replies.recv_timeout(wait).ok()
+        match self.replies.recv_timeout(wait) {
+            Ok(reply) => Some(reply),
+            Err(RecvTimeoutError::Timeout) => None,
+            Err(RecvTimeoutError::Disconnected) => panic!("the child process exited"),
+        }
     }
 
     /// Kills the process where it stands.

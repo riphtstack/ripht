@@ -6,7 +6,7 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ripht_build::{
     BuildCleanMode, BuildId, BuildKeepReason, BuildName, BuildState, BuildStore, BuildVerification,
@@ -22,6 +22,9 @@ const SOURCE: &str = "RIPHT_TEST_SOURCE";
 
 /// Longer than anything but a running install keeps the store locked.
 const STILL_WAITING: Duration = Duration::from_millis(600);
+
+/// How long a child process may take to replace the build in every round.
+const REPLACE_DEADLINE: Duration = Duration::from_secs(120);
 
 type Store = BuildStore<fn(&Path) -> io::Result<()>>;
 
@@ -301,9 +304,11 @@ fn lookups_succeed_while_another_process_replaces_and_cleans_builds() {
         "replace_process",
         &[(STORE, &root), (SOURCE, fixture.path())],
     );
+    let started = Instant::now();
     let mut lookups = 0;
 
     while replacing.reply_within(Duration::ZERO).is_none() {
+        assert!(started.elapsed() < REPLACE_DEADLINE);
         let named = store.lease_named(&name).unwrap();
         let default = store.lease_default_worker().unwrap().unwrap();
 
