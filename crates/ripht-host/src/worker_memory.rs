@@ -1,4 +1,4 @@
-//! Direct-worker RSS observation for the host supervisor.
+//! Worker RSS observation for the host supervisor.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
@@ -26,7 +26,6 @@ pub(crate) enum WorkerMemoryObservation {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum WorkerMemoryUnavailableReason {
     RegistrationMissing,
-    RegistrationEvidenceUnavailable,
     GenerationNotRegistered,
     IdentityUnavailableBefore,
     IdentityChangedBefore,
@@ -42,8 +41,6 @@ impl fmt::Display for WorkerMemoryUnavailableReason {
             Self::RegistrationMissing => {
                 formatter.write_str("worker process identity was not registered")
             }
-            Self::RegistrationEvidenceUnavailable => formatter
-                .write_str("worker process identity evidence was unavailable at registration"),
             Self::GenerationNotRegistered => {
                 formatter.write_str("worker generation was not registered for this slot")
             }
@@ -66,38 +63,21 @@ impl fmt::Display for WorkerMemoryUnavailableReason {
 pub(crate) trait WorkerMemoryProbe {
     fn register(&mut self, _workers: &[WorkerIdentity]) {}
 
-    fn retry_missing_registration(&mut self, workers: &[WorkerIdentity]) {
-        self.register(workers);
-    }
-
     fn observe(&mut self, workers: &[WorkerIdentity]) -> Vec<WorkerMemoryObservation>;
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct ProcessEvidence {
-    parent: u32,
-    start_token: u64,
+/// Reads a process's start token, which tells it from a later one with its PID.
+trait StartTokenReader {
+    fn read(&mut self, pid: u32) -> Result<Option<u64>, String>;
 }
 
-trait ProcessIdentityReader {
-    fn read(&mut self, pid: u32) -> Result<Option<ProcessEvidence>, String>;
-}
+struct SystemStartTokenReader;
 
-struct ExactProcessIdentityReader;
-
-impl ProcessIdentityReader for ExactProcessIdentityReader {
-    fn read(&mut self, pid: u32) -> Result<Option<ProcessEvidence>, String> {
-        let Some(identity) = ProcessIdentity::read(pid).map_err(|error| error.to_string())? else {
-            return Ok(None);
-        };
-        let Some(parent) = identity.parent() else {
-            return Ok(None);
-        };
-
-        Ok(Some(ProcessEvidence {
-            parent: parent.get(),
-            start_token: identity.start_token(),
-        }))
+impl StartTokenReader for SystemStartTokenReader {
+    fn read(&mut self, pid: u32) -> Result<Option<u64>, String> {
+        ProcessIdentity::read(pid)
+            .map(|identity| identity.map(|identity| identity.start_token()))
+            .map_err(|error| error.to_string())
     }
 }
 
@@ -127,16 +107,12 @@ impl ProcessMemoryReader for SysinfoMemoryReader {
 #[derive(Clone, Copy)]
 struct RegisteredWorker {
     identity: WorkerIdentity,
-    evidence: ProcessEvidence,
+    start_token: u64,
 }
 
 #[derive(Clone)]
 enum RegistrationState {
     Registered(RegisteredWorker),
-    Unavailable {
-        identity: WorkerIdentity,
-        reason: WorkerMemoryUnavailableReason,
-    },
     Quarantined {
         identity: WorkerIdentity,
         reason: WorkerMemoryUnavailableReason,
@@ -144,18 +120,16 @@ enum RegistrationState {
 }
 
 pub(crate) struct SystemWorkerMemoryProbe {
-    identity_reader: Box<dyn ProcessIdentityReader + Send>,
+    start_tokens: Box<dyn StartTokenReader + Send>,
     memory_reader: Box<dyn ProcessMemoryReader + Send>,
-    host_pid: u32,
     registrations: HashMap<u32, RegistrationState>,
 }
 
 impl Default for SystemWorkerMemoryProbe {
     fn default() -> Self {
         Self {
-            identity_reader: Box::new(ExactProcessIdentityReader),
+            start_tokens: Box::new(SystemStartTokenReader),
             memory_reader: Box::new(SysinfoMemoryReader),
-            host_pid: std::process::id(),
             registrations: HashMap::new(),
         }
     }
@@ -163,43 +137,33 @@ impl Default for SystemWorkerMemoryProbe {
 
 impl SystemWorkerMemoryProbe {
     #[cfg(test)]
-    fn with_readers<I, M>(host_pid: u32, identity_reader: I, memory_reader: M) -> Self
+    fn with_readers<T, M>(start_tokens: T, memory_reader: M) -> Self
     where
-        I: ProcessIdentityReader + Send + 'static,
+        T: StartTokenReader + Send + 'static,
         M: ProcessMemoryReader + Send + 'static,
     {
         Self {
-            identity_reader: Box::new(identity_reader),
+            start_tokens: Box::new(start_tokens),
             memory_reader: Box::new(memory_reader),
-            host_pid,
             registrations: HashMap::new(),
         }
     }
 
+    /// Registers a worker, or leaves it unregistered when its start token
+    /// can't be read, so the next sample registers it again.
     fn register_one(&mut self, identity: WorkerIdentity) {
-        let Ok(Some(evidence)) = self.identity_reader.read(identity.pid().get()) else {
-            self.registrations.insert(
-                identity.slot_id(),
-                RegistrationState::Unavailable {
-                    identity,
-                    reason: WorkerMemoryUnavailableReason::RegistrationEvidenceUnavailable,
-                },
-            );
+        let slot_id = identity.slot_id();
+        let Ok(Some(start_token)) = self.start_tokens.read(identity.pid().get()) else {
+            self.registrations.remove(&slot_id);
             return;
         };
-        if evidence.parent != self.host_pid {
-            self.registrations.insert(
-                identity.slot_id(),
-                RegistrationState::Unavailable {
-                    identity,
-                    reason: WorkerMemoryUnavailableReason::RegistrationEvidenceUnavailable,
-                },
-            );
-            return;
-        }
+
         self.registrations.insert(
-            identity.slot_id(),
-            RegistrationState::Registered(RegisteredWorker { identity, evidence }),
+            slot_id,
+            RegistrationState::Registered(RegisteredWorker {
+                identity,
+                start_token,
+            }),
         );
     }
 }
@@ -207,26 +171,6 @@ impl SystemWorkerMemoryProbe {
 impl WorkerMemoryProbe for SystemWorkerMemoryProbe {
     fn register(&mut self, workers: &[WorkerIdentity]) {
         for identity in workers.iter().copied() {
-            self.register_one(identity);
-        }
-    }
-
-    fn retry_missing_registration(&mut self, workers: &[WorkerIdentity]) {
-        let retry = workers
-            .iter()
-            .copied()
-            .filter(
-                |identity| match self.registrations.get(&identity.slot_id()) {
-                    None => true,
-                    Some(
-                        RegistrationState::Registered(_)
-                        | RegistrationState::Unavailable { .. }
-                        | RegistrationState::Quarantined { .. },
-                    ) => false,
-                },
-            )
-            .collect::<Vec<_>>();
-        for identity in retry {
             self.register_one(identity);
         }
     }
@@ -253,31 +197,13 @@ impl WorkerMemoryProbe for SystemWorkerMemoryProbe {
                     RegistrationState::Registered(expected) if expected.identity == identity => {
                         expected
                     }
-                    RegistrationState::Registered(_) => {
-                        return WorkerMemoryObservation::Unavailable {
-                            identity,
-                            reason: WorkerMemoryUnavailableReason::GenerationNotRegistered,
-                        };
-                    }
-                    RegistrationState::Unavailable {
-                        identity: previous,
-                        reason,
-                    } if previous == identity => {
-                        return WorkerMemoryObservation::Unavailable { identity, reason };
-                    }
-                    RegistrationState::Unavailable { .. } => {
-                        return WorkerMemoryObservation::Unavailable {
-                            identity,
-                            reason: WorkerMemoryUnavailableReason::GenerationNotRegistered,
-                        };
-                    }
                     RegistrationState::Quarantined {
                         identity: previous,
                         reason,
                     } if previous == identity => {
                         return WorkerMemoryObservation::Unavailable { identity, reason };
                     }
-                    RegistrationState::Quarantined { .. } => {
+                    RegistrationState::Registered(_) | RegistrationState::Quarantined { .. } => {
                         return WorkerMemoryObservation::Unavailable {
                             identity,
                             reason: WorkerMemoryUnavailableReason::GenerationNotRegistered,
@@ -285,13 +211,13 @@ impl WorkerMemoryProbe for SystemWorkerMemoryProbe {
                     }
                 };
 
-                let Ok(Some(before)) = self.identity_reader.read(identity.pid().get()) else {
+                let Ok(Some(before)) = self.start_tokens.read(identity.pid().get()) else {
                     return WorkerMemoryObservation::Unavailable {
                         identity,
                         reason: WorkerMemoryUnavailableReason::IdentityUnavailableBefore,
                     };
                 };
-                if before != expected.evidence {
+                if before != expected.start_token {
                     let reason = WorkerMemoryUnavailableReason::IdentityChangedBefore;
                     self.registrations.insert(
                         identity.slot_id(),
@@ -319,13 +245,13 @@ impl WorkerMemoryProbe for SystemWorkerMemoryProbe {
                     };
                 }
 
-                let Ok(Some(after)) = self.identity_reader.read(identity.pid().get()) else {
+                let Ok(Some(after)) = self.start_tokens.read(identity.pid().get()) else {
                     return WorkerMemoryObservation::Unavailable {
                         identity,
                         reason: WorkerMemoryUnavailableReason::IdentityUnavailableAfter,
                     };
                 };
-                if after != expected.evidence {
+                if after != expected.start_token {
                     let reason = WorkerMemoryUnavailableReason::IdentityChangedAfter;
                     self.registrations.insert(
                         identity.slot_id(),
@@ -441,7 +367,7 @@ impl MemorySampler {
                                     _ => None,
                                 })
                                 .collect::<Vec<_>>();
-                            probe.retry_missing_registration(&retry);
+                            probe.register(&retry);
                             (probe, observations)
                         })
                         .await;
@@ -618,10 +544,7 @@ mod tests {
                 worker.slot_id(),
                 RegistrationState::Registered(RegisteredWorker {
                     identity: worker,
-                    evidence: ProcessEvidence {
-                        parent: 1,
-                        start_token: generation,
-                    },
+                    start_token: generation,
                 }),
             );
         }
@@ -631,10 +554,7 @@ mod tests {
             8,
             RegistrationState::Registered(RegisteredWorker {
                 identity: identity(8, 1, 101),
-                evidence: ProcessEvidence {
-                    parent: 1,
-                    start_token: 1,
-                },
+                start_token: 1,
             }),
         );
         probe.observe(&[identity(7, 100, 100)]);
@@ -643,25 +563,23 @@ mod tests {
         assert!(probe.registrations.contains_key(&7));
     }
 
-    struct ScriptedIdentityReader {
-        responses: VecDeque<Result<Option<ProcessEvidence>, String>>,
+    struct ScriptedStartTokens {
+        responses: VecDeque<Result<Option<u64>, String>>,
     }
 
-    impl ScriptedIdentityReader {
-        fn new(
-            responses: impl IntoIterator<Item = Result<Option<ProcessEvidence>, String>>,
-        ) -> Self {
+    impl ScriptedStartTokens {
+        fn new(responses: impl IntoIterator<Item = Result<Option<u64>, String>>) -> Self {
             Self {
                 responses: responses.into_iter().collect(),
             }
         }
     }
 
-    impl ProcessIdentityReader for ScriptedIdentityReader {
-        fn read(&mut self, _pid: u32) -> Result<Option<ProcessEvidence>, String> {
+    impl StartTokenReader for ScriptedStartTokens {
+        fn read(&mut self, _pid: u32) -> Result<Option<u64>, String> {
             self.responses
                 .pop_front()
-                .unwrap_or_else(|| Err("identity script exhausted".to_string()))
+                .unwrap_or_else(|| Err("start token script exhausted".to_string()))
         }
     }
 
@@ -675,39 +593,39 @@ mod tests {
         }
     }
 
-    fn evidence(parent: u32, start_token: u64) -> ProcessEvidence {
-        ProcessEvidence {
-            parent,
-            start_token,
-        }
-    }
-
-    #[test]
-    fn registration_requires_parent_and_platform_token() {
+    #[tokio::test]
+    async fn a_worker_whose_identity_could_not_be_read_is_registered_by_the_next_sample() {
         let worker = identity(0, 1, 42);
-        let identity_reader = ScriptedIdentityReader::new([Ok(None)]);
-        let memory_reader = ScriptedMemoryReader { result: Ok(1) };
-        let mut probe = SystemWorkerMemoryProbe::with_readers(7, identity_reader, memory_reader);
+        let known = || Ok(Some(100));
+        let probe = SystemWorkerMemoryProbe::with_readers(
+            ScriptedStartTokens::new([Err("busy".to_string()), known(), known(), known()]),
+            ScriptedMemoryReader { result: Ok(123) },
+        );
+        let mut sampler = MemorySampler::spawn(Box::new(probe));
 
-        probe.register(&[worker]);
-
+        sampler.register(&[worker]);
+        sampler.request_sample(&[worker]);
         assert!(matches!(
-            probe.registrations.get(&0),
-            Some(RegistrationState::Unavailable { identity: current, .. }) if *current == worker
+            receive_sample(&mut sampler).await.as_slice(),
+            [WorkerMemoryObservation::Unavailable { .. }]
+        ));
+
+        sampler.request_sample(&[worker]);
+        assert!(matches!(
+            receive_sample(&mut sampler).await.as_slice(),
+            [WorkerMemoryObservation::Measured { rss_bytes: 123, .. }]
         ));
     }
 
     #[test]
     fn same_pid_with_a_new_token_is_quarantined_without_rebinding() {
         let worker = identity(0, 1, 42);
-        let identity_reader =
-            ScriptedIdentityReader::new([Ok(Some(evidence(7, 100))), Ok(Some(evidence(7, 101)))]);
+        let start_tokens = ScriptedStartTokens::new([Ok(Some(100)), Ok(Some(101))]);
         let memory_reader = ScriptedMemoryReader { result: Ok(1) };
-        let mut probe = SystemWorkerMemoryProbe::with_readers(7, identity_reader, memory_reader);
+        let mut probe = SystemWorkerMemoryProbe::with_readers(start_tokens, memory_reader);
 
         probe.register(&[worker]);
         let observations = probe.observe(&[worker]);
-        probe.retry_missing_registration(&[worker]);
 
         assert!(matches!(
             observations.as_slice(),
@@ -725,13 +643,9 @@ mod tests {
     #[test]
     fn token_change_during_memory_read_is_quarantined() {
         let worker = identity(0, 1, 42);
-        let identity_reader = ScriptedIdentityReader::new([
-            Ok(Some(evidence(7, 100))),
-            Ok(Some(evidence(7, 100))),
-            Ok(Some(evidence(7, 101))),
-        ]);
+        let start_tokens = ScriptedStartTokens::new([Ok(Some(100)), Ok(Some(100)), Ok(Some(101))]);
         let memory_reader = ScriptedMemoryReader { result: Ok(1) };
-        let mut probe = SystemWorkerMemoryProbe::with_readers(7, identity_reader, memory_reader);
+        let mut probe = SystemWorkerMemoryProbe::with_readers(start_tokens, memory_reader);
 
         probe.register(&[worker]);
         let observations = probe.observe(&[worker]);
@@ -752,13 +666,9 @@ mod tests {
     #[test]
     fn zero_memory_is_unavailable() {
         let worker = identity(0, 1, 42);
-        let identity_reader = ScriptedIdentityReader::new([
-            Ok(Some(evidence(7, 100))),
-            Ok(Some(evidence(7, 100))),
-            Ok(Some(evidence(7, 100))),
-        ]);
+        let start_tokens = ScriptedStartTokens::new([Ok(Some(100)), Ok(Some(100)), Ok(Some(100))]);
         let memory_reader = ScriptedMemoryReader { result: Ok(0) };
-        let mut probe = SystemWorkerMemoryProbe::with_readers(7, identity_reader, memory_reader);
+        let mut probe = SystemWorkerMemoryProbe::with_readers(start_tokens, memory_reader);
 
         probe.register(&[worker]);
         let observations = probe.observe(&[worker]);
@@ -775,13 +685,9 @@ mod tests {
     #[test]
     fn matching_identity_before_and_after_allows_measurement() {
         let worker = identity(0, 1, 42);
-        let identity_reader = ScriptedIdentityReader::new([
-            Ok(Some(evidence(7, 100))),
-            Ok(Some(evidence(7, 100))),
-            Ok(Some(evidence(7, 100))),
-        ]);
+        let start_tokens = ScriptedStartTokens::new([Ok(Some(100)), Ok(Some(100)), Ok(Some(100))]);
         let memory_reader = ScriptedMemoryReader { result: Ok(123) };
-        let mut probe = SystemWorkerMemoryProbe::with_readers(7, identity_reader, memory_reader);
+        let mut probe = SystemWorkerMemoryProbe::with_readers(start_tokens, memory_reader);
 
         probe.register(&[worker]);
         let observations = probe.observe(&[worker]);

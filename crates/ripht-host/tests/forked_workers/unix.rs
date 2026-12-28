@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 use std::error::Error;
-use std::num::{NonZeroU32, NonZeroUsize};
+use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 use ripht_host::{
     DynamicRequest, HostRouterConfig, HostRuntime, PhpRequestPayload, PhpResponseEvent, PoolConfig,
     ProcessModel, ResolverConfig, RestartPolicy, RollError, RollRequest, RuntimeAdapter,
-    RuntimeError, ServeResolver, ShutdownRequest, WorkerCommand, WorkerCount, WorkerState,
-    WorkerStatus, host_router, project_request, serve_router,
+    RuntimeError, ServeResolver, ShutdownRequest, WorkerCommand, WorkerCount, WorkerMemoryPolicy,
+    WorkerState, WorkerStatus, host_router, project_request, serve_router,
 };
 use ripht_php_sapi::{Engine, SapiConfig};
 use ripht_php_worker::{
@@ -103,6 +103,7 @@ struct Pool {
     fail_while: Option<PathBuf>,
     /// The last slot's command waits to start while this file exists.
     slow_while: Option<PathBuf>,
+    memory: Option<WorkerMemoryPolicy>,
 }
 
 impl Pool {
@@ -116,6 +117,7 @@ impl Pool {
             two_templates: false,
             fail_while: None,
             slow_while: None,
+            memory: None,
         }
     }
 
@@ -150,7 +152,11 @@ impl Pool {
         .startup_timeout(Duration::from_secs(10))
         .shutdown_grace(Duration::from_millis(50))
         .restart(RestartPolicy::OnCrash)
-        .process_model(self.process_model)
+        .process_model(self.process_model);
+        let config = match self.memory {
+            Some(policy) => config.worker_memory(policy),
+            None => config,
+        }
         .build()?;
         let resolver = ServeResolver::new(root, &ResolverConfig::default())?;
         let mut commands = vec![first; self.workers as usize - 1];
@@ -340,6 +346,7 @@ async fn prove_forked_workers() -> Outcome {
     a_replacement_worker_compiles_nothing(root.path()).await?;
     exec_workers_are_the_hosts_children_and_forked_ones_are_not(root.path()).await?;
     a_pool_whose_template_fails_answers_again_once_one_starts(root.path()).await?;
+    a_forked_worker_over_its_memory_limit_is_replaced(root.path()).await?;
     a_kill_reaches_only_the_worker_it_names(root.path()).await?;
     a_lost_template_takes_its_workers_and_a_new_one_serves_new_code(root.path()).await?;
     workers_killed_while_compiling_leave_the_cache_whole(root.path()).await?;
@@ -483,6 +490,26 @@ async fn a_pool_whose_template_fails_answers_again_once_one_starts(root: &Path) 
     std::fs::remove_file(&refuse)?;
     served.idle_pids(&before).await?;
     assert_eq!(served.get("/index.php").await?.0, 200);
+
+    served.stop().await
+}
+
+async fn a_forked_worker_over_its_memory_limit_is_replaced(root: &Path) -> Outcome {
+    let served = Pool {
+        memory: Some(WorkerMemoryPolicy::new(
+            NonZeroU64::MIN,
+            Duration::from_millis(10),
+        )?),
+        ..Pool::forked(1)
+    }
+    .start(root)
+    .await?;
+
+    served
+        .wait_for_workers("a replacement for the worker", |workers| {
+            workers[0].generation.get() >= 2
+        })
+        .await?;
 
     served.stop().await
 }
