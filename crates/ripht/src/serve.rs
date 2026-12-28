@@ -180,7 +180,7 @@ impl PhpBuildServer {
 
     /// Checks whether the worker's PHP INI entries and identity strings (with
     /// optional `php_binary` as `PHP_BINARY`) fit within the 2,048-byte limit
-    /// passed to forked PHP children via `ripht_process_run`. A worker over the
+    /// passed to PHP children via `ripht_process_run`. A worker over the
     /// limit refuses to start.
     ///
     /// # Errors
@@ -197,7 +197,7 @@ impl PhpBuildServer {
         let config =
             bundled_worker_config(self.runtime.root(), &settings, php_binary, &self.php_ini)
                 .map_err(|_| ServeError::runtime_path_not_utf8())?;
-        Ok(crate::extension::floor::fork_ini_fits(&config))
+        Ok(crate::extension::floor::child_ini_fits(&config))
     }
 
     /// Configures workers to finish their in-flight request when `SIGINT` or
@@ -303,11 +303,13 @@ impl PhpBuildServer {
         self
     }
 
-    /// Configures the static PHP method (`Class::method` or
+    /// Hands workers the static PHP method (`Class::method` or
     /// `Namespace\Class::method`) that `ripht_process_run` children call.
     ///
-    /// When omitted, workers do not inherit any `RIPHT_WORKER_CHILD_ENTRY`
-    /// from the parent environment.
+    /// The worker program reads it with [`take_worker_child_entry`] and passes it
+    /// to `EngineProcess::child_boot` (feature `native`).
+    /// A worker program that doesn't starts no children. When omitted, workers get
+    /// no entry, whatever `RIPHT_WORKER_CHILD_ENTRY` this process has.
     #[must_use]
     pub fn child_entry(mut self, entry: impl Into<String>) -> Self {
         self.child_entry = Some(entry.into());
@@ -526,11 +528,11 @@ pub fn run_application_worker_with(
 
 /// Runs a standalone php-build worker inside an entered
 /// [`EngineProcess`](crate::advanced::extension::EngineProcess) with runtime
-/// floor support (offload jobs, duplex channels, and forked PHP children).
+/// floor support (offload jobs, duplex channels, and PHP children).
 ///
 /// Enter `EngineProcess::enter` at the very start of `main`—before checking
-/// [`ripht_php_worker::is_worker_process`] and before spawning any threads—so forked PHP children
-/// are dispatched before worker mode is entered. Configure any fork boot and
+/// [`ripht_php_worker::is_worker_process`] and before spawning any threads—so PHP children
+/// are dispatched before worker mode is entered. Configure any child boot and
 /// fingerprint secret on `process` before calling this.
 ///
 /// After every HTTP request, all runtime-floor handles opened during that
@@ -734,8 +736,12 @@ impl DevelopmentServer {
         self
     }
 
-    /// Configures the static PHP method (`Class::method` or
+    /// Hands workers the static PHP method (`Class::method` or
     /// `Namespace\Class::method`) that `ripht_process_run` children call.
+    ///
+    /// The worker program reads it with [`take_worker_child_entry`] and passes it
+    /// to `EngineProcess::child_boot` (feature `native`).
+    /// A worker program that doesn't starts no children.
     #[must_use]
     pub fn child_entry(mut self, entry: impl Into<String>) -> Self {
         self.child_entry = Some(entry.into());

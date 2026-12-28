@@ -36,12 +36,9 @@ use super::sys::{self, Owned};
 /// The floor's fd reactor: one per [`Floor`](super::Floor), shared by the natives
 /// that reach it and by the reset paths.
 ///
-/// Cross-fork invariant: a forked child MUST NOT touch this reactor and must
-/// `_exit`/be SIGKILLed rather than unwind. Never run the `OwnedFd` destructors on
-/// fds inherited by the child — closing them would corrupt the parent's
-/// connections. The parent's fd table and this memory stay consistent across the
-/// fork because of copy-on-write and the child's separate fd table; the child
-/// simply abandons both.
+/// A process PHP code forks itself (`pcntl_fork`) shares every connection here with
+/// its parent, so it must not use this reactor, and must end without unwinding.
+/// `ripht_process_run` starts a new program, which inherits none of these handles.
 pub(crate) struct Reactor {
     handles: Mutex<Option<Handles>>,
 }
@@ -330,7 +327,7 @@ impl Reactor {
 
     /// Mints a connected stream pair ([`sys::pair`]); returns opaque
     /// `(read_id, write_id)` handles. Both ends are `CLOEXEC` (non-inheritable on
-    /// Windows) so a concurrent `ripht_process_run` fork+exec never inherits a live
+    /// Windows) so a concurrent `ripht_process_run` child never inherits a live
     /// reactor handle.
     pub fn socketpair(&self) -> Result<(u64, u64), String> {
         let (a, b) = sys::pair("socketpair", false)?;
@@ -348,13 +345,13 @@ impl Reactor {
 
     /// Mints an offload socketpair: the READ side is registered in the reactor and
     /// returned as an opaque handle for PHP to arm with [`arm`](Self::arm); the WRITE side is
-    /// handed back as an owned handle for a worker thread or forked child to signal
+    /// handed back as an owned handle for a worker thread to signal
     /// completion on. Only the read side is reactor state — the write
     /// fd travels to the worker, which touches nothing in the reactor.
     ///
     /// Both ends are `CLOEXEC` (see [`sys::pair`]): the worker is an in-process
     /// thread that never `execve`s, so the flag is invisible to it and simply prevents
-    /// either end leaking into a concurrent `ripht_process_run` fork+exec.
+    /// either end leaking into a concurrent `ripht_process_run` child.
     pub fn offload_pair(&self) -> Result<(u64, Owned), String> {
         let (read_fd, write_fd) = sys::pair("offload_socketpair", false)?;
 
@@ -519,11 +516,11 @@ impl Reactor {
         })
     }
 
-    /// Mints the pair for a Rust-owned fork ([`sys::pair`]) and writes `preamble` into
+    /// Mints the pair for a PHP child ([`sys::pair`]) and writes `preamble` into
     /// it.
     ///
     /// Neither end is inheritable, so neither leaks into a process anything else in
-    /// this host spawns; the fork's spawn hands the CHILD end to its child alone. The
+    /// this host spawns; [`spawn_child`](super::fork::spawn_child) hands the CHILD end to its child alone. The
     /// parent end receives `preamble` before the caller can register it in the
     /// reactor as a handle for PHP, so anything PHP later writes follows the
     /// preamble in the stream. The caller drops its copy of the child end right after
@@ -544,10 +541,10 @@ impl Reactor {
 
         while !unwritten.is_empty() {
             match sys::send(&parent_end, unwritten, false) {
-                Ok(0) => return Err("fork_preamble: write returned zero".to_string()),
+                Ok(0) => return Err("child_preamble: write returned zero".to_string()),
                 Ok(written) => unwritten = &unwritten[written..],
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(error) => return Err(format!("fork_preamble: {error}")),
+                Err(error) => return Err(format!("child_preamble: {error}")),
             }
         }
 
@@ -560,7 +557,7 @@ impl Reactor {
     /// endpoint's handler thread owns. Both ends stay in-process (the php_end in the
     /// reactor, the endpoint end on a Rust handler thread) and neither crosses an
     /// `execve` of its own — but neither is inheritable, so an unrelated concurrent
-    /// `ripht_process_run` fork+exec cannot inherit them.
+    /// `ripht_process_run` child cannot inherit them.
     pub fn duplex_pair(&self) -> Result<(u64, DuplexSocket), String> {
         // The php_end is non-blocking so the single-owner loop's one-step write
         // parks-and-resumes on a full socket instead of blocking the PHP thread
@@ -576,7 +573,7 @@ impl Reactor {
         })
     }
 
-    /// Adopts the socket a fork child inherited and returns its opaque handle, so the
+    /// Adopts the socket a PHP child inherited and returns its opaque handle, so the
     /// child's PHP reads the init frame and writes its reply through the same
     /// `ripht_fd_*` surface every other handle uses. No process this child spawns in
     /// turn inherits it: on Unix the end is made `CLOEXEC` here, and on Windows the
@@ -738,7 +735,7 @@ mod tests {
     fn connect_through(reactor: &Reactor, addresses: &[SocketAddr]) -> (u64, Result<(), String>) {
         reactor.open().expect("open");
         let id = reactor
-            .connect_to(addresses.to_vec().into_iter())
+            .connect_to(Vec::from(addresses).into_iter())
             .expect("an attempt");
         assert_eq!(reactor.connect_result(id), Err("connect_pending".into()));
         reactor.arm(id, false, true).expect("arm");
@@ -848,7 +845,7 @@ mod tests {
         assert!(php_fd_flags >= 0, "F_GETFD on the php_end failed");
         assert!(
             php_fd_flags & libc::FD_CLOEXEC != 0,
-            "I-1: the duplex php_end must carry FD_CLOEXEC",
+            "the duplex php_end must carry FD_CLOEXEC",
         );
 
         let php_fl = reactor
@@ -863,14 +860,14 @@ mod tests {
         assert!(php_fl >= 0, "F_GETFL on the php_end failed");
         assert!(
             php_fl & libc::O_NONBLOCK != 0,
-            "I-2: the duplex php_end must be non-blocking",
+            "the duplex php_end must be non-blocking",
         );
 
         let endpoint_fd_flags = descriptor_flags_of(&endpoint_end.0);
         assert!(endpoint_fd_flags >= 0, "F_GETFD on the endpoint_end failed");
         assert!(
             endpoint_fd_flags & libc::FD_CLOEXEC != 0,
-            "I-1: the duplex endpoint_end must carry FD_CLOEXEC",
+            "the duplex endpoint_end must carry FD_CLOEXEC",
         );
 
         reactor.close(php_id).expect("close php_end");

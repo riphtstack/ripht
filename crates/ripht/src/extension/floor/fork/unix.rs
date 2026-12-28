@@ -12,7 +12,7 @@ use std::path::Path;
 use std::time::Instant;
 
 use super::{
-    ChildBootError, Environment, FORK_CHILD_FD, PREAMBLE_TIMEOUT, Preamble, read_preamble,
+    CHILD_SOCKET_ENV, ChildBootError, Environment, PREAMBLE_TIMEOUT, Preamble, read_preamble,
 };
 
 /// Where the macOS child finds its socket: the first descriptor after stderr.
@@ -36,7 +36,7 @@ pub(super) fn child_descriptor(child_end: &OwnedFd) -> RawFd {
 }
 
 /// Spawns `program` with `args` in `directory` (the parent's own when `None`), with
-/// the environment `inherited` plus `env` and [`FORK_CHILD_FD`], and returns its
+/// the environment `inherited` plus `env` and [`CHILD_SOCKET_ENV`], and returns its
 /// pid.
 ///
 /// The child holds exactly four descriptors: stdin on `/dev/null`, the parent's
@@ -109,7 +109,7 @@ pub(super) fn spawn(
     Ok(pid.unsigned_abs())
 }
 
-/// The parent's environment with `overrides` and `FORK_CHILD_FD=<descriptor>`
+/// The parent's environment with `overrides` and `CHILD_SOCKET_ENV=<descriptor>`
 /// set, each a `KEY=VALUE` string. An entry that holds a NUL byte cannot cross an
 /// `execve` and is left out.
 #[cfg(target_os = "macos")]
@@ -123,7 +123,7 @@ fn environment(
     let overrides: Vec<(&str, &str)> = overrides
         .iter()
         .copied()
-        .chain(std::iter::once((FORK_CHILD_FD, descriptor)))
+        .chain(std::iter::once((CHILD_SOCKET_ENV, descriptor)))
         .collect();
     let entry = |key: &[u8], value: &[u8]| {
         let mut entry = Vec::with_capacity(key.len() + 1 + value.len());
@@ -325,7 +325,7 @@ fn is_open(fd: RawFd) -> bool {
 }
 
 /// Spawns `program` with `args` in `directory` (the parent's own when `None`), with
-/// the environment `inherited` plus `env` and [`FORK_CHILD_FD`], and returns its
+/// the environment `inherited` plus `env` and [`CHILD_SOCKET_ENV`], and returns its
 /// pid.
 ///
 /// The child holds exactly four descriptors: stdin on `/dev/null`, the parent's
@@ -359,7 +359,7 @@ pub(super) fn spawn(
         .env_clear()
         .envs(inherited.iter().map(|(key, value)| (key, value)))
         .envs(env.iter().copied())
-        .env(FORK_CHILD_FD, child_descriptor(child_end).to_string());
+        .env(CHILD_SOCKET_ENV, child_descriptor(child_end).to_string());
     if let Some(directory) = directory {
         command.current_dir(directory);
     }
@@ -454,7 +454,7 @@ pub(super) fn inherited_socket(named: Option<&OsStr>) -> Result<OwnedFd, ChildBo
         .and_then(|value| value.parse::<RawFd>().ok())
         .filter(|fd| *fd > 2)
         .ok_or_else(|| {
-            ChildBootError::Descriptor(format!("{FORK_CHILD_FD} is not a descriptor"))
+            ChildBootError::Descriptor(format!("{CHILD_SOCKET_ENV} is not a descriptor"))
         })?;
 
     // SAFETY: an all-zero `stat` is a valid value for `fstat` to fill.

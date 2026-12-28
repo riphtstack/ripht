@@ -4,7 +4,7 @@
 //! driver: it runs every case in a fresh subprocess of itself, because the engine
 //! starts once per process, and exits nonzero when any case fails. A case process
 //! calls `EngineProcess::enter` first — except the one case that proves what an
-//! unwired process does — so a fork child it spawns (this same binary) boots from
+//! unwired process does — so a PHP child it spawns (this same binary) boots from
 //! inside `enter` and never reaches the case code.
 
 use std::env;
@@ -62,7 +62,7 @@ const CASE_BOUND: Duration = Duration::from_secs(60);
 /// How long `shutdown` waits for duplex handlers.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
-/// A key file secret longer than HMAC's block size, so the fork transfers it as
+/// A key file secret longer than HMAC's block size, so a child receives it as
 /// its digest.
 #[cfg(unix)]
 const LONG_KEY: &[u8] =
@@ -94,13 +94,13 @@ const CASES: &[Case] = &[
     #[cfg(unix)]
     ("child_stdin_is_dev_null", child_stdin_is_dev_null),
     (
-        "child_environ_has_no_fork_markers",
-        child_environ_has_no_fork_markers,
+        "child_environ_has_no_child_markers",
+        child_environ_has_no_child_markers,
     ),
     #[cfg(unix)]
     (
-        "child_environ_has_no_fork_markers_and_no_secret",
-        child_environ_has_no_fork_markers_and_no_secret,
+        "child_environ_has_no_child_markers_and_no_secret",
+        child_environ_has_no_child_markers_and_no_secret,
     ),
     (
         "the_secret_crosses_out_of_band",
@@ -147,16 +147,16 @@ const CASES: &[Case] = &[
         oversized_ini_refuses_at_start,
     ),
     (
-        "oversized_ini_refuses_a_later_fork_boot",
-        oversized_ini_refuses_a_later_fork_boot,
+        "oversized_ini_refuses_a_later_child_boot",
+        oversized_ini_refuses_a_later_child_boot,
     ),
     (
         "compile_transforms_refuse_at_start",
         compile_transforms_refuse_at_start,
     ),
     (
-        "compile_transforms_refuse_a_later_fork_boot",
-        compile_transforms_refuse_a_later_fork_boot,
+        "compile_transforms_refuse_a_later_child_boot",
+        compile_transforms_refuse_a_later_child_boot,
     ),
     (
         "grandchild_inherits_the_same_ini",
@@ -405,7 +405,7 @@ fn drive() -> ExitCode {
 
 fn run_case_process(name: &str) -> Result<(), String> {
     let exe = env::current_exe().map_err(|error| error.to_string())?;
-    // A piped stdin, held open until the case ends, so a fork child that inherited
+    // A piped stdin, held open until the case ends, so a PHP child that inherited
     // it instead of `/dev/null` is caught.
     let child = Command::new(exe)
         .env(CASE_ENV, name)
@@ -459,12 +459,12 @@ fn wait_bounded(mut child: Child, bound: Duration) -> Result<Finished, String> {
 }
 
 fn fixture_autoload() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fork_boot/autoload.php")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/child_boot/autoload.php")
 }
 
 fn boot_error_fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/fork_boot_errors")
+        .join("tests/fixtures/child_boot_errors")
         .join(name)
 }
 
@@ -484,13 +484,13 @@ fn run_json(code: &str) -> Result<Value, Box<dyn Error>> {
 
 /// The parent side of one fork: run, send one init frame, read one reply, reap.
 /// `needle` is sent in the init frame for the child's environment scan.
-fn fork_round_trip(needle: &str) -> Result<Value, Box<dyn Error>> {
-    fork_round_trip_with(needle, false, "")
+fn child_round_trip(needle: &str) -> Result<Value, Box<dyn Error>> {
+    child_round_trip_with(needle, false, "")
 }
 
-/// [`fork_round_trip`] with the child asked to fork one grandchild when `nested`,
+/// [`child_round_trip`] with the child asked to start one of its own when `nested`,
 /// and `pre` run as PHP in the parent first.
-fn fork_round_trip_with(needle: &str, nested: bool, pre: &str) -> Result<Value, Box<dyn Error>> {
+fn child_round_trip_with(needle: &str, nested: bool, pre: &str) -> Result<Value, Box<dyn Error>> {
     let code = r#"
         PRE_CODE
         function floor_read_exact(int $h, int $n): ?string {
@@ -560,13 +560,13 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-/// Starts a forking engine: fork boot, `secret`, and a `cli` engine.
-fn start_forking(process: &EngineProcess, secret: FingerprintSecret) -> CaseResult {
-    start_forking_with(process, secret, cli_config())
+/// Starts an engine that can start PHP children: child boot, `secret`, and a `cli` engine.
+fn start_with_children(process: &EngineProcess, secret: FingerprintSecret) -> CaseResult {
+    start_with_children_and(process, secret, cli_config())
 }
 
-/// Starts a forking engine whose host configuration is `config`.
-fn start_forking_with(
+/// Starts an engine that can start PHP children, and whose host configuration is `config`.
+fn start_with_children_and(
     process: &EngineProcess,
     secret: FingerprintSecret,
     config: SapiConfig,
@@ -606,7 +606,7 @@ fn ensure(condition: bool, message: impl FnOnce() -> String) -> CaseResult {
 // ---------------------------------------------------------------------------
 
 /// A process that starts the engine with the floor's natives but never entered
-/// `EngineProcess` must refuse to fork.
+/// `EngineProcess` starts no PHP child.
 fn process_run_refuses_when_the_entry_is_not_wired() -> CaseResult {
     let set = extensions();
 
@@ -642,9 +642,9 @@ fn process_run_refuses_without_a_child_boot(process: EngineProcess) -> CaseResul
 /// The child's first frame is byte-for-byte the parent's init frame: the preamble
 /// ahead of it on the same stream was consumed by the child's Rust, exactly.
 fn preamble_is_consumed_before_php_reads(process: EngineProcess) -> CaseResult {
-    start_forking(&process, FingerprintSecret::ephemeral()?)?;
+    start_with_children(&process, FingerprintSecret::ephemeral()?)?;
 
-    let round_trip = fork_round_trip("")?;
+    let round_trip = child_round_trip("")?;
     let reply = child_reply(&round_trip)?;
 
     ensure(reply["init"] == round_trip["init"], || {
@@ -745,7 +745,7 @@ fn crafted_preamble(autoload: &Path, entries: &[(&str, &str)]) -> Result<Vec<u8>
     Ok(frame)
 }
 
-/// Spawns this binary as a fork child over a socketpair carrying `preamble`, then
+/// Spawns this binary as a PHP child over a socketpair carrying `preamble`, then
 /// closes the parent end so the child sees EOF after it.
 #[cfg(unix)]
 fn spawn_crafted_child(preamble: &[u8]) -> Result<Finished, Box<dyn Error>> {
@@ -770,7 +770,7 @@ fn spawn_crafted_child(preamble: &[u8]) -> Result<Finished, Box<dyn Error>> {
     Ok(wait_bounded(child, CASE_BOUND)?)
 }
 
-/// Spawns this binary as a fork child over a loopback pair carrying `preamble`,
+/// Spawns this binary as a PHP child over a loopback pair carrying `preamble`,
 /// then closes the parent end so the child sees EOF after it. The child end is
 /// made inheritable for `Command`, which inherits every inheritable handle.
 #[cfg(windows)]
@@ -833,9 +833,9 @@ fn clear_cloexec(stream: &UnixStream) -> CaseResult {
 
 #[cfg(unix)]
 fn child_stdin_is_dev_null(process: EngineProcess) -> CaseResult {
-    start_forking(&process, FingerprintSecret::ephemeral()?)?;
+    start_with_children(&process, FingerprintSecret::ephemeral()?)?;
 
-    let round_trip = fork_round_trip("")?;
+    let round_trip = child_round_trip("")?;
     let reply = child_reply(&round_trip)?;
 
     ensure(reply["stdin_is_dev_null"] == true, || {
@@ -843,12 +843,12 @@ fn child_stdin_is_dev_null(process: EngineProcess) -> CaseResult {
     })
 }
 
-/// Neither fork marker survives into the child's environment, and the root sees
+/// No child marker survives into the child's environment, and the root sees
 /// no secret variable.
-fn child_environ_has_no_fork_markers(process: EngineProcess) -> CaseResult {
-    start_forking(&process, FingerprintSecret::ephemeral()?)?;
+fn child_environ_has_no_child_markers(process: EngineProcess) -> CaseResult {
+    start_with_children(&process, FingerprintSecret::ephemeral()?)?;
 
-    let round_trip = fork_round_trip("")?;
+    let round_trip = child_round_trip("")?;
     let reply = child_reply(&round_trip)?;
 
     for field in ["marker_absent", "fd_absent", "secret_env_absent"] {
@@ -862,11 +862,11 @@ fn child_environ_has_no_fork_markers(process: EngineProcess) -> CaseResult {
     })
 }
 
-/// Neither fork marker survives into the child's environment, and the key — a
+/// No child marker survives into the child's environment, and the key — a
 /// known key-file secret here — appears in no name or value of it, nor in the
 /// root's.
 #[cfg(unix)]
-fn child_environ_has_no_fork_markers_and_no_secret(process: EngineProcess) -> CaseResult {
+fn child_environ_has_no_child_markers_and_no_secret(process: EngineProcess) -> CaseResult {
     let directory = tempfile::tempdir()?;
     let key_path = directory.path().join("fingerprint.key");
 
@@ -875,10 +875,10 @@ fn child_environ_has_no_fork_markers_and_no_secret(process: EngineProcess) -> Ca
 
     let secret = FingerprintSecret::from_key_file(&key_path)?.ok_or("key file missing")?;
 
-    start_forking(&process, secret)?;
+    start_with_children(&process, secret)?;
 
     let needle = std::str::from_utf8(LONG_KEY)?;
-    let round_trip = fork_round_trip(needle)?;
+    let round_trip = child_round_trip(needle)?;
     let reply = child_reply(&round_trip)?;
 
     for field in ["marker_absent", "fd_absent", "secret_env_absent"] {
@@ -914,9 +914,9 @@ fn child_environ_has_no_fork_markers_and_no_secret(process: EngineProcess) -> Ca
 /// A wire minted in the parent under an ephemeral secret verifies in the child,
 /// and the child mints the identical fingerprint.
 fn the_secret_crosses_out_of_band(process: EngineProcess) -> CaseResult {
-    start_forking(&process, FingerprintSecret::ephemeral()?)?;
+    start_with_children(&process, FingerprintSecret::ephemeral()?)?;
 
-    let round_trip = fork_round_trip("")?;
+    let round_trip = child_round_trip("")?;
     let reply = child_reply(&round_trip)?;
 
     ensure(reply["verify"]["ok"] == true, || {
@@ -928,13 +928,13 @@ fn the_secret_crosses_out_of_band(process: EngineProcess) -> CaseResult {
     )
 }
 
-/// A fork child builds its own extension set, so its closure native is bound to the
+/// A PHP child builds its own extension set, so its closure native is bound to the
 /// closure the child built, not to the parent's.
 fn a_child_binds_its_own_closure_native(process: EngineProcess) -> CaseResult {
-    start_forking(&process, FingerprintSecret::ephemeral()?)?;
+    start_with_children(&process, FingerprintSecret::ephemeral()?)?;
 
     let parent = run_json("echo json_encode(floor_test_owned());")?;
-    let round_trip = fork_round_trip("")?;
+    let round_trip = child_round_trip("")?;
     let reply = child_reply(&round_trip)?;
     let child_pid = &reply["pid"];
 
@@ -1155,9 +1155,9 @@ fn host_config() -> SapiConfig {
 /// the parent, and the same `PHP_BINARY`, Server API name and `SERVER_SOFTWARE`. It
 /// stays the `cli` SAPI.
 fn child_inherits_the_host_ini(process: EngineProcess) -> CaseResult {
-    start_forking_with(&process, FingerprintSecret::ephemeral()?, host_config())?;
+    start_with_children_and(&process, FingerprintSecret::ephemeral()?, host_config())?;
 
-    let round_trip = fork_round_trip("")?;
+    let round_trip = child_round_trip("")?;
     let reply = child_reply(&round_trip)?;
     let child = child_ini(reply);
 
@@ -1194,12 +1194,12 @@ fn child_inherits_the_host_ini(process: EngineProcess) -> CaseResult {
     })
 }
 
-/// A child that forks again passes the same INI on: its own record comes from its
+/// A child that starts a child passes the same INI on: its own record comes from its
 /// preamble, so a grandchild is not left with the defaults.
 fn grandchild_inherits_the_same_ini(process: EngineProcess) -> CaseResult {
-    start_forking_with(&process, FingerprintSecret::ephemeral()?, host_config())?;
+    start_with_children_and(&process, FingerprintSecret::ephemeral()?, host_config())?;
 
-    let round_trip = fork_round_trip_with("", true, "")?;
+    let round_trip = child_round_trip_with("", true, "")?;
     let reply = child_reply(&round_trip)?;
     let grandchild = &reply["grandchild"];
 
@@ -1232,7 +1232,7 @@ fn child_runs_a_prepend_that_php_ini_set(process: EngineProcess) -> CaseResult {
         format!("allow_url_include=1\nauto_prepend_file=\"{VIRTUAL_PREPEND}\"\n"),
     )?;
 
-    start_forking_with(
+    start_with_children_and(
         &process,
         FingerprintSecret::ephemeral()?,
         cli_config()
@@ -1240,7 +1240,7 @@ fn child_runs_a_prepend_that_php_ini_set(process: EngineProcess) -> CaseResult {
             .ini_path(directory.path().to_string_lossy().into_owned()),
     )?;
 
-    let round_trip = fork_round_trip("")?;
+    let round_trip = child_round_trip("")?;
     let reply = child_reply(&round_trip)?;
 
     ensure(
@@ -1262,13 +1262,13 @@ fn child_loads_the_working_directory_php_ini_when_the_host_does(
     fs::write(directory.path().join("php.ini"), "memory_limit=77M\n")?;
     env::set_current_dir(directory.path())?;
 
-    start_forking_with(
+    start_with_children_and(
         &process,
         FingerprintSecret::ephemeral()?,
         cli_config().ignore_php_ini(false).ignore_cwd_ini(false),
     )?;
 
-    let round_trip = fork_round_trip("")?;
+    let round_trip = child_round_trip("")?;
     let reply = child_reply(&round_trip)?;
 
     ensure(round_trip["parent_ini"]["memory_limit"] == "77M", || {
@@ -1282,7 +1282,7 @@ fn child_loads_the_working_directory_php_ini_when_the_host_does(
 /// The boot snippet leaves no variable in the global scope: a prepend sees no `$p`
 /// before it runs and keeps the `$p` it defines.
 fn prepend_keeps_its_own_global_p(process: EngineProcess) -> CaseResult {
-    start_forking_with(
+    start_with_children_and(
         &process,
         FingerprintSecret::ephemeral()?,
         cli_config()
@@ -1290,7 +1290,7 @@ fn prepend_keeps_its_own_global_p(process: EngineProcess) -> CaseResult {
             .ini_entry("auto_prepend_file", GLOBAL_P_PREPEND),
     )?;
 
-    let round_trip = fork_round_trip("")?;
+    let round_trip = child_round_trip("")?;
     let reply = child_reply(&round_trip)?;
 
     ensure(reply["prepend_saw_p"] == "clean", || {
@@ -1304,13 +1304,13 @@ fn prepend_keeps_its_own_global_p(process: EngineProcess) -> CaseResult {
 /// A value a script changed with `ini_set` is request state: the child starts with
 /// the host's startup value.
 fn child_does_not_inherit_ini_set(process: EngineProcess) -> CaseResult {
-    start_forking_with(
+    start_with_children_and(
         &process,
         FingerprintSecret::ephemeral()?,
         cli_config().ini_entry("memory_limit", "192M"),
     )?;
 
-    let round_trip = fork_round_trip_with("", false, "ini_set('memory_limit', '77M');")?;
+    let round_trip = child_round_trip_with("", false, "ini_set('memory_limit', '77M');")?;
     let reply = child_reply(&round_trip)?;
 
     ensure(round_trip["parent_ini"]["memory_limit"] == "77M", || {
@@ -1324,13 +1324,13 @@ fn child_does_not_inherit_ini_set(process: EngineProcess) -> CaseResult {
 /// A prepend PHP cannot open is fatal in the child, as it is for a primary script:
 /// the child exits 255 before the child entry runs, so no reply frame is sent.
 fn child_with_a_missing_prepend_exits_fatal(process: EngineProcess) -> CaseResult {
-    start_forking_with(
+    start_with_children_and(
         &process,
         FingerprintSecret::ephemeral()?,
         cli_config().ini_entry("auto_prepend_file", "/nonexistent/ripht-prepend.php"),
     )?;
 
-    let round_trip = fork_round_trip("")?;
+    let round_trip = child_round_trip("")?;
 
     ensure(round_trip["child_exit"] == 255, || {
         format!("expected the child to exit 255: {round_trip}")
@@ -1437,7 +1437,7 @@ fn a_child_without_its_entry_sends_no_reply(process: EngineProcess) -> CaseResul
     process.fingerprint_secret(FingerprintSecret::ephemeral()?)?;
     process.start(cli_config())?;
 
-    let round_trip = fork_round_trip("")?;
+    let round_trip = child_round_trip("")?;
 
     ensure(round_trip["child_exit"] == 98, || {
         format!("expected the child to exit 98: {round_trip}")
@@ -1450,13 +1450,13 @@ fn a_child_without_its_entry_sends_no_reply(process: EngineProcess) -> CaseResul
 /// A host that set no INI of its own: the child gets the Ripht defaults, and no time
 /// limit.
 fn child_of_a_host_with_no_ini_gets_the_defaults(process: EngineProcess) -> CaseResult {
-    start_forking_with(
+    start_with_children_and(
         &process,
         FingerprintSecret::ephemeral()?,
         SapiConfig::new().sapi_name("cli"),
     )?;
 
-    let round_trip = fork_round_trip("")?;
+    let round_trip = child_round_trip("")?;
     let reply = child_reply(&round_trip)?;
     let child = child_ini(reply);
 
@@ -1481,7 +1481,7 @@ fn child_of_a_host_with_no_ini_gets_the_defaults(process: EngineProcess) -> Case
 
 /// An explicit host `max_execution_time` stands in the child.
 fn child_keeps_a_host_time_limit(process: EngineProcess) -> CaseResult {
-    start_forking_with(
+    start_with_children_and(
         &process,
         FingerprintSecret::ephemeral()?,
         SapiConfig::new()
@@ -1489,7 +1489,7 @@ fn child_keeps_a_host_time_limit(process: EngineProcess) -> CaseResult {
             .ini_entry("max_execution_time", "7"),
     )?;
 
-    let round_trip = fork_round_trip("")?;
+    let round_trip = child_round_trip("")?;
     let reply = child_reply(&round_trip)?;
 
     ensure(
@@ -1524,13 +1524,13 @@ fn child_refuses_ini_php_cannot_hold(_process: EngineProcess) -> CaseResult {
 }
 
 /// INI too large for the preamble is an error at `start`, not a refusal at the first
-/// crossing, when a fork boot is set.
+/// crossing, when a child boot is set.
 fn oversized_ini_refuses_at_start(process: EngineProcess) -> CaseResult {
     process.child_boot(ChildBoot::new(fixture_autoload(), "TestChild\\Entry::main"))?;
 
     let error = process
         .start(cli_config().ini_entry("auto_prepend_file", "x".repeat(4096)))
-        .expect_err("an oversized INI must not start a forking engine");
+        .expect_err("an oversized INI must not start an engine with a child boot");
 
     ensure(error.to_string().contains("child_ini_too_large"), || {
         format!("expected child_ini_too_large, got {error}")
@@ -1560,7 +1560,7 @@ fn compile_transforms_refuse_at_start(process: EngineProcess) -> CaseResult {
 
     let error = process
         .start(cli_config().compile_transform(Untouched))
-        .expect_err("a forking engine must not start with transforms its children lack");
+        .expect_err("an engine must not start with transforms its children lack");
 
     ensure(
         matches!(error, EngineProcessError::ChildCompileTransforms),
@@ -1569,7 +1569,7 @@ fn compile_transforms_refuse_at_start(process: EngineProcess) -> CaseResult {
 }
 
 /// The same check when the child boot is set after the engine has started.
-fn compile_transforms_refuse_a_later_fork_boot(process: EngineProcess) -> CaseResult {
+fn compile_transforms_refuse_a_later_child_boot(process: EngineProcess) -> CaseResult {
     process.start(cli_config().compile_transform(Untouched))?;
 
     let error = process
@@ -1583,7 +1583,7 @@ fn compile_transforms_refuse_a_later_fork_boot(process: EngineProcess) -> CaseRe
 }
 
 /// The same check when the child boot is set after the engine has started.
-fn oversized_ini_refuses_a_later_fork_boot(process: EngineProcess) -> CaseResult {
+fn oversized_ini_refuses_a_later_child_boot(process: EngineProcess) -> CaseResult {
     process.start(cli_config().ini_entry("auto_prepend_file", "x".repeat(4096)))?;
 
     let error = process

@@ -1181,7 +1181,7 @@ fn linked_command(function_tracing: bool, fingerprint: &str) -> Result<WorkerCom
 fn is_child() -> bool {
     #[cfg(feature = "native")]
     {
-        crate::extension::floor::is_fork_child()
+        crate::extension::floor::is_php_child()
     }
     #[cfg(not(feature = "native"))]
     {

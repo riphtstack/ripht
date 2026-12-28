@@ -1,5 +1,5 @@
 //! Low-level native PHP runtime floor (`ripht_*` functions) for non-blocking
-//! I/O, worker-local offload jobs, duplex byte channels, forked PHP children,
+//! I/O, worker-local offload jobs, duplex byte channels, PHP children,
 //! HMAC message fingerprinting, process memory inspection, and Unix signals.
 //!
 //! [`RuntimeFloorExtension`] registers all 27 `ripht_*` functions through the
@@ -19,7 +19,7 @@
 //! fork       ripht_process_run child spawn, preamble transfer, and child boot
 //! children   spawned child tracking table: kill, reap, timeouts, and hard exit
 //! signals    Unix SIGINT/SIGTERM watcher, forced exit, and "signals" duplex endpoint
-//! process    EngineProcess: process-wide startup, fork dispatch, and shutdown handle
+//! process    EngineProcess: process-wide startup, child dispatch, and shutdown handle
 //! sys        OS-specific socket, standard-stream, and thread-mask wrappers
 //! ```
 //!
@@ -36,9 +36,9 @@ mod duplex;
 mod endpoint;
 mod fork;
 #[cfg(all(feature = "serve", any(target_os = "linux", target_os = "macos")))]
-pub(crate) use fork::FORK_EMBEDDED_CACHE;
+pub(crate) use fork::CHILD_EMBEDDED_CACHE_ENV;
 #[cfg(feature = "serve")]
-pub(crate) use fork::is_fork_child;
+pub(crate) use fork::is_php_child;
 mod mac;
 mod memory;
 mod natives;
@@ -71,10 +71,10 @@ use duplex::DuplexEndpoints;
 use offload::OffloadPool;
 use reactor::Reactor;
 
-/// Whether `config`'s INI entries and identity strings fit what a fork child
+/// Whether `config`'s INI entries and identity strings fit what a PHP child
 /// is handed.
 #[cfg(all(feature = "serve", any(target_os = "linux", target_os = "macos")))]
-pub(crate) fn fork_ini_fits(config: &ripht_php_sapi::SapiConfig) -> bool {
+pub(crate) fn child_ini_fits(config: &ripht_php_sapi::SapiConfig) -> bool {
     fork::InheritedIni::of(config).fits()
 }
 
@@ -155,7 +155,7 @@ impl Floor {
 
     /// Ends the request-scoped floor state: wakes any thread parked in the
     /// reactor's poll, closes every reactor handle, and restores the standard
-    /// descriptors' original flags. Idempotent. Runs at shutdown, before a fork
+    /// descriptors' original flags. Idempotent. Runs at shutdown, before a PHP
     /// child exits, and after every request a serve worker runs.
     pub(crate) fn reset(&self) {
         #[cfg(feature = "serve")]
@@ -207,7 +207,7 @@ impl Floor {
 /// functions in PHP workers.
 ///
 /// Required in your [`ExtensionSet`](crate::extension::ExtensionSet) whenever
-/// you use [`Capability::Offload`], [`Capability::Duplex`], forked PHP children
+/// you use [`Capability::Offload`], [`Capability::Duplex`], PHP children
 /// (`App::children`), or PHP libraries built on Ripht's non-blocking I/O
 /// primitives. Named `ripht-runtime-floor` (version `1.1.0`), declaring
 /// [`Capability::PhpNative`].

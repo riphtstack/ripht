@@ -77,7 +77,7 @@ pub(crate) fn connect_tcp(addr: SocketAddr) -> Result<OwnedFd, String> {
         SocketAddr::V6(_) => AddressFamily::Inet6,
     };
     // `CLOEXEC` so an in-flight outbound connection is never inherited by a
-    // concurrent `ripht_process_run` fork+exec: set atomically at creation on Linux
+    // concurrent `ripht_process_run` child: set atomically at creation on Linux
     // (no create→fcntl window), via `set_cloexec` on macOS/Darwin where nix cfg-gates
     // `SOCK_CLOEXEC` off.
     #[cfg(target_os = "linux")]

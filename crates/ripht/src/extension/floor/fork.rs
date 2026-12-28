@@ -6,7 +6,7 @@
 //!         -> spawn current_exe with stdin=null, RIPHT_CHILD_PROCESS=1, RIPHT_CHILD_FD=<fd>
 //!         -> return (handle, pid) to PHP
 //! child   EngineProcess::enter / worker dispatch sees RIPHT_CHILD_PROCESS=1
-//!         -> strip fork markers from environment
+//!         -> remove these variables from the environment
 //!         -> validate inherited socket & read exact preamble (5 s timeout)
 //!         -> install floor tables, HMAC secret, and inherited PHP INI; start PHP
 //!         -> require auto_prepend_file (if set), autoloader, and optional bootstrap
@@ -54,20 +54,28 @@ mod windows;
 #[cfg(windows)]
 use windows as platform;
 
-/// Set to `1` on a spawned fork child, so its `EngineProcess::enter` boots the
+/// Set to `1` on a spawned PHP child, so its `EngineProcess::enter` boots the
 /// child instead of returning. Stripped from the child's environment at once.
-pub(crate) const FORK_CHILD_MARKER: &str = "RIPHT_CHILD_PROCESS";
+pub(crate) const CHILD_PROCESS_ENV: &str = "RIPHT_CHILD_PROCESS";
 
 /// The inherited socket's descriptor number (Unix) or `SOCKET` value (Windows), for
 /// the child's Rust only. Stripped from the child's environment at once.
-pub(crate) const FORK_CHILD_FD: &str = "RIPHT_CHILD_FD";
+pub(crate) const CHILD_SOCKET_ENV: &str = "RIPHT_CHILD_FD";
 
 /// The child's opaque reactor handle, passed to its PHP as request environment.
-pub(crate) const FORK_CHILD_HANDLE: &str = "RIPHT_CHILD_HANDLE";
+pub(crate) const CHILD_HANDLE_ENV: &str = "RIPHT_CHILD_HANDLE";
 
 /// The directory the parent unpacked its embedded application under, for the child's
 /// Rust only. Stripped from the child's environment at once.
-pub(crate) const FORK_EMBEDDED_CACHE: &str = "RIPHT_CHILD_EMBEDDED_CACHE";
+pub(crate) const CHILD_EMBEDDED_CACHE_ENV: &str = "RIPHT_CHILD_EMBEDDED_CACHE";
+
+/// The parent's process id: a Unix child ends once another process is its parent.
+/// Stripped from the child's environment at once.
+const CHILD_OWNER_ENV: &str = "RIPHT_CHILD_OWNER";
+
+/// `1` on a child started ahead of its task. Stripped from the child's environment at
+/// once.
+const CHILD_SPARE_ENV: &str = "RIPHT_CHILD_SPARE";
 
 /// The preamble's leading bytes.
 const MAGIC: &[u8; 3] = b"RPF";
@@ -164,7 +172,7 @@ impl fmt::Debug for ForkState {
     }
 }
 
-/// Whether a fork boot is set.
+/// Whether a child boot is set.
 pub(crate) fn boot_is_set(state: &ForkState) -> bool {
     state.boot.get().is_some()
 }
@@ -296,16 +304,15 @@ pub(crate) fn set_boot(state: &ForkState, boot: process::ChildBoot) -> bool {
 }
 
 /// Whether this process was spawned by [`spawn_child`].
-pub(crate) fn is_fork_child() -> bool {
-    env::var_os(FORK_CHILD_MARKER).is_some_and(|marker| marker == "1")
+pub(crate) fn is_php_child() -> bool {
+    env::var_os(CHILD_PROCESS_ENV).is_some_and(|marker| marker == "1")
 }
 
 /// Spawns the child behind `ripht_process_run` and returns its parent-end handle
 /// and pid, or a refusal reason.
 ///
 /// Refuses `child_entry_unwired` until `EngineProcess::enter` ran and
-/// `child_boot_unavailable` until a fork boot is set: an unwired process never
-/// forks. The child is this same executable, so it links the same static PHP and
+/// `child_boot_unavailable` until a child boot is set. The child is this same executable, so it links the same static PHP and
 /// extensions. It holds exactly stdin on `/dev/null`, the inherited stdout and
 /// stderr, and its socket: no other descriptor reaches it, even one another thread
 /// opened without `CLOEXEC` during the spawn. The pid is recorded in the children
@@ -424,10 +431,10 @@ fn environment(state: &ForkState) -> Environment {
     let cache = state
         .embedded_cache
         .get()
-        .map(|cache| (FORK_EMBEDDED_CACHE.into(), cache.into()));
+        .map(|cache| (CHILD_EMBEDDED_CACHE_ENV.into(), cache.into()));
 
     env::vars_os()
-        .filter(|(name, _)| name != FORK_EMBEDDED_CACHE)
+        .filter(|(name, _)| name != CHILD_EMBEDDED_CACHE_ENV)
         .chain(cache)
         .collect()
 }
@@ -458,9 +465,9 @@ fn launch(
         directory,
         inherited,
         &[
-            (FORK_CHILD_MARKER, "1"),
-            ("RIPHT_CHILD_OWNER", &owner),
-            ("RIPHT_CHILD_SPARE", if spare { "1" } else { "0" }),
+            (CHILD_PROCESS_ENV, "1"),
+            (CHILD_OWNER_ENV, &owner),
+            (CHILD_SPARE_ENV, if spare { "1" } else { "0" }),
         ],
         &child_end,
     );
@@ -496,7 +503,7 @@ fn launch(
     Ok(Child { pid, socket })
 }
 
-/// The parts of the host's `SapiConfig` a fork child starts with.
+/// The parts of the host's `SapiConfig` a PHP child starts with.
 ///
 /// A child is a new process, so nothing of the parent's engine reaches it unless it
 /// is sent. Inherited: every entry of `SapiConfig::ini_entries` and
@@ -936,7 +943,7 @@ impl fmt::Display for ChildBootError {
     }
 }
 
-/// Boots this fork child and exits with its PHP's status. Never returns.
+/// Boots this PHP child and exits with its PHP's status. Never returns.
 ///
 /// The engine entry or linked dispatch calls this before starting a runtime. The child
 /// refuses to boot when another thread already runs, since it removes its
@@ -950,20 +957,22 @@ pub(crate) fn run_child(
     functions: Vec<ripht_php_sapi::native::OwnedFunction>,
     classes: Vec<ripht_php_sapi::native::OwnedClass>,
 ) -> ! {
-    let named = env::var_os(FORK_CHILD_FD);
-    let embedded_cache = env::var_os(FORK_EMBEDDED_CACHE).map(PathBuf::from);
-    let spare = env::var_os("RIPHT_CHILD_SPARE").is_some_and(|v| v == "1");
+    let told = ChildEnv {
+        socket: env::var_os(CHILD_SOCKET_ENV),
+        embedded_cache: env::var_os(CHILD_EMBEDDED_CACHE_ENV).map(PathBuf::from),
+        spare: env::var_os(CHILD_SPARE_ENV).is_some_and(|v| v == "1"),
+    };
     #[cfg(unix)]
-    let owner = env::var("RIPHT_CHILD_OWNER")
+    let owner = env::var(CHILD_OWNER_ENV)
         .ok()
         .and_then(|pid| pid.parse::<u32>().ok());
 
     let booted = crate::process_env::remove_while_single_threaded(&[
-        FORK_CHILD_MARKER,
-        FORK_CHILD_FD,
-        FORK_EMBEDDED_CACHE,
-        "RIPHT_CHILD_OWNER",
-        "RIPHT_CHILD_SPARE",
+        CHILD_PROCESS_ENV,
+        CHILD_SOCKET_ENV,
+        CHILD_EMBEDDED_CACHE_ENV,
+        CHILD_OWNER_ENV,
+        CHILD_SPARE_ENV,
     ])
     .map(|()| {
         // For `cli_set_process_title()` in a host that registers it.
@@ -989,20 +998,21 @@ pub(crate) fn run_child(
             .map_err(|error| ChildBootError::Reactor(error.to_string()))?;
         }
         boot_child(
-            named.as_deref(),
-            embedded_cache,
+            told,
             &registered,
             floor.as_ref(),
             config,
             functions,
             classes,
-            spare,
         )
     });
     let status = match booted {
         Ok(status) => status,
         Err(error) => {
-            let _ = writeln!(io::stderr(), "ripht fork child refused to boot: {error}");
+            let _ = writeln!(
+                io::stderr(),
+                "ripht: the PHP child refused to boot: {error}"
+            );
 
             BOOT_REFUSED
         }
@@ -1015,17 +1025,22 @@ pub(crate) fn run_child(
     std::process::exit(status);
 }
 
-fn boot_child(
-    named: Option<&std::ffi::OsStr>,
+/// What this child's environment said before its variables were removed.
+struct ChildEnv {
+    socket: Option<std::ffi::OsString>,
     embedded_cache: Option<PathBuf>,
+    spare: bool,
+}
+
+fn boot_child(
+    told: ChildEnv,
     registered: &RegisteredExtensions,
     floor: Option<&Floor>,
     config: SapiConfig,
     functions: Vec<ripht_php_sapi::native::OwnedFunction>,
     classes: Vec<ripht_php_sapi::native::OwnedClass>,
-    spare: bool,
 ) -> Result<i32, ChildBootError> {
-    let socket = platform::inherited_socket(named)?;
+    let socket = platform::inherited_socket(told.socket.as_deref())?;
     let (socket, preamble) = platform::consume_preamble(socket)?;
     let transforms = config.compile_transform_identity().unwrap_or_default();
     if transforms != preamble.ini.compile_transforms {
@@ -1042,7 +1057,7 @@ fn boot_child(
     floor.install(registered);
     wire_entry(&facts.fork);
     let _ = facts.fork.boot.set(preamble.program.clone());
-    if let Some(cache) = embedded_cache {
+    if let Some(cache) = told.embedded_cache {
         let _ = facts.fork.embedded_cache.set(cache);
     }
 
@@ -1075,7 +1090,7 @@ fn boot_child(
         .enter()
         .map_err(|error| ChildBootError::Capabilities(error.to_string()))?;
 
-    Ok(run_boot_php(&preamble.program, handle, spare))
+    Ok(run_boot_php(&preamble.program, handle, told.spare))
 }
 
 /// Runs the boot PHP and returns the process exit status. PHP output goes straight
@@ -1083,7 +1098,7 @@ fn boot_child(
 /// process without returning.
 fn run_boot_php(program: &Program, handle: u64, spare: bool) -> i32 {
     let command = CliRequest::new()
-        .env(FORK_CHILD_HANDLE, handle.to_string())
+        .env(CHILD_HANDLE_ENV, handle.to_string())
         .build_inline(boot_code(program, spare));
 
     let executed = Engine::execute_cli_streaming(command, |chunk| {
@@ -1096,7 +1111,10 @@ fn run_boot_php(program: &Program, handle: u64, spare: bool) -> i32 {
     match executed {
         Ok(result) => i32::from(crate::command::exit_code(&result)),
         Err(error) => {
-            let _ = writeln!(io::stderr(), "ripht fork child could not run PHP: {error}");
+            let _ = writeln!(
+                io::stderr(),
+                "ripht: the PHP child could not run PHP: {error}"
+            );
 
             EXECUTION_FAILED
         }

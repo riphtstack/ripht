@@ -49,11 +49,11 @@ use windows_sys::Win32::System::Threading::{
 };
 
 use super::{
-    ChildBootError, Environment, FORK_CHILD_FD, PREAMBLE_TIMEOUT, Preamble, read_preamble,
+    CHILD_SOCKET_ENV, ChildBootError, Environment, PREAMBLE_TIMEOUT, Preamble, read_preamble,
 };
 
 /// Spawns `program` with `args` in `directory` (the parent's own when `None`), with
-/// the environment `inherited` plus `env` and [`FORK_CHILD_FD`] naming
+/// the environment `inherited` plus `env` and [`CHILD_SOCKET_ENV`] naming
 /// `child_end`'s `SOCKET` value, and returns its pid and process handle.
 ///
 /// The child inherits exactly four handles: stdin on `NUL`, duplicates of the
@@ -365,14 +365,14 @@ fn command_line(program: &OsStr, args: &[&OsStr]) -> io::Result<Vec<u16>> {
     Ok(line)
 }
 
-/// The parent's environment with `overrides` and `FORK_CHILD_FD=<socket>` set, as
+/// The parent's environment with `overrides` and `CHILD_SOCKET_ENV=<socket>` set, as
 /// a sorted, double-NUL-terminated UTF-16 block. Names compare case-insensitively,
 /// as Windows compares them.
 fn environment(inherited: &Environment, overrides: &[(&str, &str)], socket: &str) -> Vec<u16> {
     let overrides: Vec<(OsString, OsString)> = overrides
         .iter()
         .copied()
-        .chain(std::iter::once((FORK_CHILD_FD, socket)))
+        .chain(std::iter::once((CHILD_SOCKET_ENV, socket)))
         .map(|(key, value)| (OsString::from(key), OsString::from(value)))
         .collect();
     let folded = |key: &OsStr| key.to_string_lossy().to_uppercase();
@@ -416,7 +416,7 @@ pub(super) fn inherited_socket(named: Option<&OsStr>) -> Result<OwnedSocket, Chi
         .and_then(|value| value.to_str())
         .and_then(|value| value.parse::<u64>().ok())
         .filter(|value| *value != 0)
-        .ok_or_else(|| ChildBootError::Descriptor(format!("{FORK_CHILD_FD} is not a socket")))?;
+        .ok_or_else(|| ChildBootError::Descriptor(format!("{CHILD_SOCKET_ENV} is not a socket")))?;
 
     start_winsock().map_err(|error| ChildBootError::Descriptor(error.to_string()))?;
 

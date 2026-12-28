@@ -101,7 +101,7 @@ const LINKED_ONLY: &str = "serve this app with a linked worker to run its transf
 const ADDED_AFTER_SEND: &str = "PHP host runtime failed: PHP worker failed to start: PHP in this \
      process compiles files with no transforms, and this app has the transform greet@hello; run apps \
      with different transforms in separate processes";
-const CHILD_MISMATCH: &str = "ripht fork child refused to boot: compile transforms: this child has \
+const CHILD_MISMATCH: &str = "ripht: the PHP child refused to boot: compile transforms: this child has \
      [greet@goodbye], and the process that started it [greet@hello]";
 const MISMATCH: &str = "PHP host runtime failed: worker extension mismatch: expected \
      \"transforms:greet@hello\", reported \"transforms:greet@goodbye\". Register the same App::function, \

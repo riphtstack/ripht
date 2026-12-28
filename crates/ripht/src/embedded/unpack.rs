@@ -191,8 +191,8 @@ impl App {
 fn parent_cache() -> Option<PathBuf> {
     use crate::extension::floor;
 
-    floor::is_fork_child()
-        .then(|| env::var_os(floor::FORK_EMBEDDED_CACHE))?
+    floor::is_php_child()
+        .then(|| env::var_os(floor::CHILD_EMBEDDED_CACHE_ENV))?
         .map(PathBuf::from)
 }
 

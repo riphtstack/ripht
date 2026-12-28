@@ -10,7 +10,7 @@
 //!   non-blocking TCP connect resolved through the reactor.
 //! - **process-events reactor** (`ripht_reactor_*`): Unix process-event waits
 //!   using opaque string tokens bound to the creating OS thread.
-//! - **forked PHP children** (`ripht_process_run`): re-executes the current
+//! - **PHP children** (`ripht_process_run`): re-executes the current
 //!   binary as a child PHP process over an inherited socket (`{ok, handle, pid}`).
 //! - **child control** (`ripht_process_kill`, `ripht_process_reap`,
 //!   `ripht_process_hard_exit`): kill/reap tracked children and immediate
@@ -156,7 +156,7 @@ static NET_CONNECT_RESULT_ARGINFO: [ArgInfo; 2] = [
     ArgInfo::required(c"handle".as_ptr(), NativeType::Int),
 ];
 
-// --- Rust-owned forking arginfo (no args: PHP builds the init frame and writes
+// --- PHP child arginfo (no args: PHP builds the init frame and writes
 //     it over the returned handle) ---
 static PROCESS_RUN_ARGINFO: [ArgInfo; 2] = [
     ArgInfo::return_type(NativeType::Array, 0),
@@ -621,7 +621,7 @@ pub(super) fn register(php: &mut PhpRegistry<'_>, floor: &Floor) -> Result<(), E
             with(&reactor, net_connect_result),
         )
     }?;
-    // --- Rust-owned forking, and the self-kill that closes the reactor first on
+    // --- PHP children, and the self-kill that closes the reactor first on
     //     Windows ---
     // SAFETY: `PROCESS_RUN_ARGINFO` is a static of this module built only from
     // `ArgInfo::return_type`, `ArgInfo::required` and `ArgInfo::nullable` rows.

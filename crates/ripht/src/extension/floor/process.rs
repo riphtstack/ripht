@@ -5,7 +5,7 @@
 //!
 //! ```text
 //! main
-//! -> EngineProcess::enter(registered)    call first; forked PHP children boot and exit here
+//! -> EngineProcess::enter(registered)    call first; PHP children boot and exit here
 //! -> child_boot / fingerprint_secret     optional host policy (set once each)
 //! -> start(config)                       register natives, start PHP, ignore SIGPIPE on Unix
 //! -> observe_signals*()                  optional Unix SIGINT/SIGTERM delivery to PHP
@@ -67,7 +67,7 @@ pub struct SignalShutdown {
 static ENTERED: AtomicBool = AtomicBool::new(false);
 
 /// Owns process-wide runtime floor state (handle reactor, offload pool, duplex
-/// endpoints, fork boot config, and HMAC secret) for a binary running PHP.
+/// endpoints, child boot config, and HMAC secret) for a binary running PHP.
 ///
 /// Call [`EngineProcess::enter`] at the very start of `main`, before spawning
 /// any threads: child processes launched by `ripht_process_run` re-execute this
@@ -90,7 +90,7 @@ impl EngineProcess {
     /// Call this at the top of `main` before spawning any threads. If this
     /// process was spawned as a PHP child by `ripht_process_run`, `enter` runs
     /// the child script and exits the process without returning. The child
-    /// removes its fork markers from the process environment here, and with
+    /// removes its `RIPHT_CHILD_*` variables from the process environment here, and with
     /// another thread already running it refuses to boot and exits. Otherwise it
     /// installs the duplex endpoints and offload jobs from `registered` and
     /// enables `ripht_process_run`.
@@ -124,7 +124,7 @@ impl EngineProcess {
 
     fn enter_with(
         mut registered: RegisteredExtensions,
-        wire_fork: bool,
+        wire_children: bool,
     ) -> Result<Self, EngineProcessError> {
         let floor = registered.take_floor();
         let facts = floor
@@ -136,7 +136,7 @@ impl EngineProcess {
             .take_signal_subscribers()
             .unwrap_or_else(|| Arc::new(SignalSubscribers::default()));
 
-        if wire_fork && fork::is_fork_child() {
+        if wire_children && fork::is_php_child() {
             fork::run_child(registered, floor, SapiConfig::new(), Vec::new(), Vec::new());
         }
 
@@ -148,7 +148,7 @@ impl EngineProcess {
             floor.install(&registered);
         }
 
-        if wire_fork {
+        if wire_children {
             fork::wire_entry(&facts.fork);
         }
 
@@ -196,7 +196,7 @@ impl EngineProcess {
     /// `ripht_fingerprint_verify`.
     ///
     /// Until a secret is installed, both PHP functions fail closed with
-    /// `secret_unavailable`. Forked children receive the key over their private
+    /// `secret_unavailable`. PHP children receive the key over their private
     /// socket preamble rather than through environment variables.
     ///
     /// # Errors

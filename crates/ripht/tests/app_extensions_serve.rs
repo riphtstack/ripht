@@ -226,7 +226,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     assert!(stdout.contains(in_use), "{stdout}");
     assert!(stdout.contains("retry served: ok from rust"), "{stdout}");
 
-    // The worker scenarios fork children and probe them by pid.
+    // The worker scenarios start PHP children and probe them by pid.
     #[cfg(all(feature = "native", unix))]
     worker_scenarios(project.path())?;
 
@@ -332,8 +332,8 @@ final class Task
     let (probe_pid, read) = probe.split_once(' ').expect("pid and read");
     assert_eq!(leak_pid, probe_pid, "the probe reached another worker");
     assert!(read.contains("unknown_handle"), "{probe}");
-    let fork = get(&address, "/fork", &mut server.0)?;
-    assert_eq!(fork, "child-process:0");
+    let child = get(&address, "/child", &mut server.0)?;
+    assert_eq!(child, "child-process:0");
     assert_eq!(get(&address, "/capacity", &mut server.0)?, "child_capacity");
     let start = Instant::now();
     assert_eq!(get(&address, "/timeout", &mut server.0)?, "timed out");
@@ -342,7 +342,7 @@ final class Task
     let pid = abandoned.parse::<i32>()?;
     assert!(pid > 0);
 
-    assert_eq!(get(&address, "/fork", &mut server.0)?, "child-process:0");
+    assert_eq!(get(&address, "/child", &mut server.0)?, "child-process:0");
     // SAFETY: signal 0 checks the child pid without delivering a signal.
     assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
     assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
@@ -364,7 +364,7 @@ final class Task
     };
     drop(client);
     assert_exited(streaming_child);
-    assert_eq!(get(&address, "/fork", &mut server.0)?, "child-process:0");
+    assert_eq!(get(&address, "/child", &mut server.0)?, "child-process:0");
     let _ = http_get(address.parse()?, "/owner");
     let orphan = fs::read_to_string(root.join("orphan"))?.parse::<i32>()?;
     assert_exited(orphan);
@@ -435,7 +435,7 @@ final class Task
     }
     assert_exited(fs::read_to_string(root.join("failed-pid"))?.parse()?);
     assert_eq!(
-        get(&address, "/fork", &mut broken.0)?,
+        get(&address, "/child", &mut broken.0)?,
         ":255",
         "the request's own child runs the bootstrap file"
     );
@@ -658,7 +658,7 @@ fn child(kind: &str, address: &str) -> Result<(), Box<dyn Error>> {
             let response = pool
                 .service()
                 .oneshot(
-                    Request::get("/fork")
+                    Request::get("/child")
                         .header("host", "localhost")
                         .extension(axum::extract::ConnectInfo(ripht::tower::Connection::new(
                             "127.0.0.1:1234".parse()?,
@@ -850,7 +850,7 @@ if ($path === '/refused') {
     echo ripht_process_run()['reason'];
     exit;
 }
-if ($path === '/spare' || $path === '/fork') {
+if ($path === '/spare' || $path === '/child') {
     putenv('RIPHT_REQUEST_LOCAL=request');
 }
 if ($path === '/spare') {
@@ -871,7 +871,7 @@ if ($path === '/directories') {
     echo implode(' ', $directories);
     exit;
 }
-if ($path === '/fork') {
+if ($path === '/child') {
     $run = ripht_process_run();
     if (!$run['ok']) {
         echo json_encode($run);
