@@ -1296,7 +1296,7 @@ impl fmt::Display for PhpBuildError {
                 "runtime artifact is not executable: {}",
                 path.display()
             ),
-            Self::Lease(error) => write!(formatter, "runtime current generation: {error}"),
+            Self::Lease(error) => write!(formatter, "PHP build could not be leased: {error}"),
             Self::BuildChanged(path) => write!(
                 formatter,
                 "PHP build changed after validation: {}",
