@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-function exhaust_memory(): never
+function exhaustMemory(): never
 {
     ini_set('memory_limit', '32M');
     $hoard = [];
@@ -12,7 +12,7 @@ function exhaust_memory(): never
     }
 }
 
-function wait_for(string $path): void
+function waitFor(string $path): void
 {
     $until = microtime(true) + 10;
 
@@ -22,7 +22,7 @@ function wait_for(string $path): void
     }
 }
 
-function redeclare_builtin(): void
+function redeclareBuiltin(): void
 {
     function strlen(): int
     {
@@ -30,7 +30,7 @@ function redeclare_builtin(): void
     }
 }
 
-function finish_then_work(): void
+function finishThenWork(): void
 {
     fastcgi_finish_request();
     usleep(20_000);
@@ -39,7 +39,7 @@ function finish_then_work(): void
 function finish_and_wait(string $path): void
 {
     fastcgi_finish_request();
-    wait_for($path);
+    waitFor($path);
 }
 
 $dir = $_GET['dir'];
@@ -84,9 +84,9 @@ match ($end) {
     'exit' => exit(),
     'exception' => throw new RuntimeException('Pine Pumps ledger is unavailable'),
     'fatal' => undefined_vendor_lookup(),
-    'redeclare' => redeclare_builtin(),
-    'memory' => exhaust_memory(),
-    'deadline', 'cancel' => wait_for("{$dir}/release"),
-    'finish' => finish_then_work(),
+    'redeclare' => redeclareBuiltin(),
+    'memory' => exhaustMemory(),
+    'deadline', 'cancel' => waitFor("{$dir}/release"),
+    'finish' => finishThenWork(),
     'finish_and_wait' => finish_and_wait("{$dir}/release"),
 };
