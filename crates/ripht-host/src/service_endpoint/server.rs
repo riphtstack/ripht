@@ -498,12 +498,7 @@ async fn handle_connection(mut stream: TcpStream, context: ConnectionContext) {
         tokio::pin!(response);
         let response = tokio::select! {
             response = &mut response => response,
-            changed = shutdown.changed() => {
-                if changed.is_err() || *shutdown.borrow() {
-                    return;
-                }
-                return;
-            }
+            _ = shutdown.changed() => return,
         };
         let _ = tokio::time::timeout(io_timeout, write_response(&mut stream, &response)).await;
         return;

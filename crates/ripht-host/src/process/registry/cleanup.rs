@@ -93,12 +93,7 @@ pub(super) fn retire_group(leader: u32, deadline: Instant) -> io::Result<()> {
         // Recheck after every observed exit set: a producer could have forked
         // between the initial census and SIGKILL. Exited identities are kept
         // until the leader is reaped, without collecting descendant statuses.
-        if Instant::now() >= deadline {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "owned cleanup census exceeded its deadline",
-            ));
-        }
+        require_budget(deadline)?;
     }
 }
 
