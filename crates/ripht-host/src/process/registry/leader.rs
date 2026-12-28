@@ -289,59 +289,56 @@ fn prepare_child(command: &mut Command) {
     }
 }
 
-/// Spawns on one thread that lasts as long as the process, because Linux sends
-/// the parent-death signal when the thread that forked ends.
+/// Forks from a thread that lasts as long as the child, because Linux sends the
+/// parent-death signal when the thread that forked ends. The main thread lasts
+/// as long as the program; any other caller gets a thread for its child.
 #[cfg(target_os = "linux")]
-fn spawn_from_lasting_thread(command: Command) -> io::Result<Child> {
-    use std::sync::mpsc;
-
-    type Request = (Command, mpsc::Sender<io::Result<Child>>);
-
-    struct Spawner {
-        process: u32,
-        requests: mpsc::Sender<Request>,
+fn spawn_from_lasting_thread(mut command: Command) -> io::Result<Child> {
+    // SAFETY: both calls only read the caller's identity.
+    if unsafe { libc::gettid() == libc::getpid() } {
+        return command.spawn();
     }
 
-    // It mirrors the kernel's record of which thread forked each child.
-    static SPAWNER: Mutex<Option<Spawner>> = Mutex::new(None);
+    let (started, child) = std::sync::mpsc::channel();
 
-    let (started, child) = mpsc::channel();
+    thread::Builder::new()
+        .name("owned-launch".to_owned())
+        .spawn(move || {
+            let launched = command.spawn();
+            let pid = launched.as_ref().ok().map(Child::id);
+            let _ = started.send(launched);
 
-    {
-        let mut spawner = SPAWNER.lock().unwrap_or_else(|error| error.into_inner());
-
-        // A forked process inherits the value without the thread.
-        if spawner
-            .as_ref()
-            .is_none_or(|spawner| spawner.process != std::process::id())
-        {
-            let (requests, received) = mpsc::channel::<Request>();
-
-            thread::Builder::new()
-                .name("owned-launch".to_owned())
-                .spawn(move || {
-                    for (mut command, started) in received {
-                        let _ = started.send(command.spawn());
-                    }
-                })?;
-
-            *spawner = Some(Spawner {
-                process: std::process::id(),
-                requests,
-            });
-        }
-
-        let spawner = spawner.as_ref().expect("started above");
-
-        spawner
-            .requests
-            .send((command, started))
-            .map_err(|_| io::Error::other("the launch thread ended"))?;
-    }
+            if let Some(pid) = pid {
+                wait_for_exit(pid);
+            }
+        })?;
 
     child
         .recv()
         .map_err(|_| io::Error::other("the launch thread ended"))?
+}
+
+/// Waits until the child `pid` has exited, and leaves it unreaped.
+#[cfg(target_os = "linux")]
+fn wait_for_exit(pid: u32) {
+    let mut information = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+
+    loop {
+        // SAFETY: `information` is writable, and `WNOWAIT` leaves the child to
+        // be reaped by its owner.
+        let result = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid,
+                information.as_mut_ptr(),
+                libc::WEXITED | libc::WNOWAIT,
+            )
+        };
+
+        if result == 0 || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+            return;
+        }
+    }
 }
 
 /// Whether the child `pid` has exited, leaving it unreaped.

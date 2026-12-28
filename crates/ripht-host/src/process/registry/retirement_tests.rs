@@ -318,6 +318,45 @@ fn a_cleanup_failure_names_the_program_once() {
     );
 }
 
+#[test]
+fn a_launch_that_hangs_holds_up_no_other_launch() {
+    use std::io::Write;
+    use std::os::unix::net::UnixStream;
+    use std::os::unix::process::CommandExt;
+
+    let (mut child, mut parent) = UnixStream::pair().unwrap();
+    let mut hanging = Command::new("sleep");
+
+    hanging.arg("30");
+
+    // SAFETY: before it runs the program, the child only writes to and reads
+    // from its socket.
+    unsafe {
+        hanging.pre_exec(move || {
+            child.write_all(b"1")?;
+            child.read_exact(&mut [0])
+        });
+    }
+
+    let hung = thread::spawn(move || Leader::spawn(hanging));
+
+    parent.read_exact(&mut [0]).unwrap();
+
+    let (launched, launch) = mpsc::channel();
+
+    thread::spawn(move || launched.send(sleeping()));
+
+    let other = launch.recv_timeout(Duration::from_secs(10));
+
+    parent.write_all(b"1").unwrap();
+
+    for mut child in [hung.join().unwrap().unwrap(), other.unwrap()] {
+        child
+            .retire(cleanup::deadline(), cleanup::retire_group)
+            .unwrap();
+    }
+}
+
 /// Linux sends the parent-death signal when the thread that forked ends.
 #[cfg(target_os = "linux")]
 #[test]
