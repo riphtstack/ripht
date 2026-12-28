@@ -1,24 +1,27 @@
 //! Rendering for the interactive-widget elements.
 //!
 //! These are the prompt widgets — spinners, input fields, choice lists, progress bars, trees. The
-//! division of labor is the point: a PHP prompt over the reactor emits only **reified state** (a
-//! message, a frame counter, a cursor position, an active index), and this module owns **everything
-//! visual** — the glyph sets, their ASCII fallbacks, cursor placement, animation frames, bar fills,
-//! highlighting, width. No glyph or layout decision ever lives in the caller; PHP says *what*, Rust
-//! draws *how*. Every function here is pure `state -> String` (via [`Viewport`]), so each widget is
-//! golden-testable without a terminal, exactly like the report renderer.
+//! caller supplies only state (a message, a frame counter, a cursor position, an active index), and
+//! this module decides everything visual: the glyph sets, their ASCII fallbacks, cursor placement,
+//! animation frames, bar fills, highlighting, width. Every function here is pure `state -> String` (via
+//! [`Viewport`]), so each widget is golden-testable without a terminal, exactly like the report
+//! renderer.
 
 use std::fmt::Write;
 
 use crate::element::MAX_TREE_DEPTH;
+use crate::layout;
 use crate::terminal::Viewport;
 use crate::theme::Glyphs;
 
 /// Columns held back on the left, matching the report renderer's gutter.
 const GUTTER: &str = "  ";
 
-/// The default width of a progress bar's track, in cells, when the stream is unmeasured.
+/// The width of a progress bar's track, in cells, where the line has room for it.
 const BAR_WIDTH: usize = 24;
+
+/// The narrowest track before the message is cut: one cell for what is done, one for what is left.
+const MIN_BAR_WIDTH: usize = 2;
 
 /// The progress-bar fill and track glyphs — a solid block over a light shade, ASCII `#` over `-`.
 const BAR_FILLED: (&str, &str) = ("\u{2588}", "#");
@@ -50,27 +53,35 @@ pub(crate) fn render_spinner(out: &mut String, message: &str, frame: usize, view
     let _ = writeln!(out, "{GUTTER}{accent}{glyph}{accent:#}  {message}");
 }
 
-/// A determinate progress bar: `message [████░░░░]  42%`.
+/// A determinate progress bar: `message [████░░░░]   42%`.
 ///
-/// The caller gives only a ratio; the engine clamps it to `0..=1`, sizes the track to the stream
-/// width (capped at [`BAR_WIDTH`]), picks the fill/track glyphs for the resolved [`Glyphs`], accents
-/// the filled run, and appends the rounded percentage. The fill is rounded so a non-zero ratio always
-/// shows at least one cell and a ratio below full never shows a completely filled track.
+/// The caller gives only a ratio; the engine clamps it to `0..=1`, sizes the track to the columns the
+/// message leaves (from [`MIN_BAR_WIDTH`] to [`BAR_WIDTH`]), picks the fill/track glyphs for the
+/// resolved [`Glyphs`], accents the filled run, and appends the rounded percentage, right-aligned so
+/// that the line is as wide at `5%` as at `100%`. A message that leaves less than the narrowest track
+/// is cut. The fill is rounded so a non-zero ratio always shows at least one cell and a ratio below
+/// full never shows a completely filled track.
 pub(crate) fn render_progress(out: &mut String, message: &str, ratio: f64, viewport: Viewport) {
     let ratio = ratio.clamp(0.0, 1.0);
-    let width = viewport
-        .width
-        .map_or(BAR_WIDTH, |width| {
-            BAR_WIDTH.min(width.saturating_sub(GUTTER.len() + 8))
-        })
-        .max(1);
-    let mut filled = (ratio * width as f64).round() as usize;
-    if ratio > 0.0 && filled == 0 {
-        filled = 1;
+    let mut message = message.to_owned();
+    let mut cells = BAR_WIDTH;
+    if let Some(width) = viewport.width {
+        // The gutter, the gaps around the track, and the percentage.
+        let room = width.saturating_sub(GUTTER.len() + 8);
+        cells = room
+            .saturating_sub(layout::visible_width(&message))
+            .clamp(MIN_BAR_WIDTH.min(room), BAR_WIDTH);
+        message = layout::fitted_lines(message, room - cells, viewport.theme.ellipsis());
     }
-    if ratio < 1.0 && filled >= width {
-        filled = width - 1;
+
+    let mut filled = (ratio * cells as f64).round() as usize;
+    if ratio > 0.0 {
+        filled = filled.max(1);
     }
+    if ratio < 1.0 {
+        filled = filled.min(cells.saturating_sub(1));
+    }
+    let filled = filled.min(cells);
 
     let (fill, track) = match viewport.theme.glyphs {
         Glyphs::Unicode => (BAR_FILLED.0, BAR_TRACK.0),
@@ -82,9 +93,9 @@ pub(crate) fn render_progress(out: &mut String, message: &str, ratio: f64, viewp
 
     let _ = writeln!(
         out,
-        "{GUTTER}{message}  {accent}{}{accent:#}{muted}{}{muted:#}  {percent}%",
+        "{GUTTER}{message}  {accent}{}{accent:#}{muted}{}{muted:#}  {percent:>3}%",
         fill.repeat(filled),
-        track.repeat(width - filled),
+        track.repeat(cells - filled),
     );
 }
 
@@ -107,10 +118,7 @@ pub(crate) fn render_input(
     let marker = theme.prompt_glyph();
     let cursor_glyph = theme.cursor_glyph();
 
-    // The cursor is a CODE-POINT index, matching the PHP reducer (`mb_str_split` — the runtime has
-    // mbstring, not intl, so there are no grapheme functions on the PHP side; a code-point cursor keeps
-    // both sides in exact agreement). A combining sequence can therefore split at the cursor — a
-    // documented limitation, liftable to grapheme clusters only once the PHP side has `intl`.
+    // The cursor counts code points, so it can fall inside a combining sequence and draw it split.
     let chars: Vec<char> = value.chars().collect();
     let at = cursor.min(chars.len());
     let mut shown = String::new();
@@ -337,6 +345,11 @@ pub(crate) fn render_multi_choice_list(
     window.below(out, items.len(), viewport);
 }
 
+/// The signs in a number field's bounds hint.
+const RANGE: (&str, &str) = ("\u{2013}", "-");
+const AT_LEAST: (&str, &str) = ("\u{2265}", ">=");
+const AT_MOST: (&str, &str) = ("\u{2264}", "<=");
+
 /// A number field: `> label  value  (min–max, step N)` — the bounds hint is muted and only shows the
 /// bounds that are set.
 pub(crate) fn render_number(
@@ -355,9 +368,18 @@ pub(crate) fn render_number(
 
     let mut hint = String::new();
     match (min, max) {
-        (Some(lo), Some(hi)) => hint.push_str(&format!("{lo}\u{2013}{hi}")),
-        (Some(lo), None) => hint.push_str(&format!("\u{2265}{lo}")),
-        (None, Some(hi)) => hint.push_str(&format!("\u{2264}{hi}")),
+        (Some(lo), Some(hi)) => {
+            let to = pick(viewport, RANGE.0, RANGE.1);
+            hint.push_str(&format!("{lo}{to}{hi}"));
+        }
+        (Some(lo), None) => {
+            let at_least = pick(viewport, AT_LEAST.0, AT_LEAST.1);
+            hint.push_str(&format!("{at_least}{lo}"));
+        }
+        (None, Some(hi)) => {
+            let at_most = pick(viewport, AT_MOST.0, AT_MOST.1);
+            hint.push_str(&format!("{at_most}{hi}"));
+        }
         (None, None) => {}
     }
     if let Some(step) = step {
@@ -436,6 +458,7 @@ pub(crate) fn render_tree(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::element::{Direction, Element, Size};
     use crate::theme::{Brand, Depth, Ground, Theme};
 
     fn viewport(glyphs: Glyphs, color: bool) -> Viewport {
@@ -521,17 +544,81 @@ mod tests {
     #[test]
     fn a_progress_bar_fills_proportionally_with_a_percentage() {
         let mut out = String::new();
-        // width 24, ratio 0.5 → 12 filled, 12 track, 50%.
-        render_progress(&mut out, "downloading", 0.5, narrow(Glyphs::Unicode, 40));
+        // 24 cells, ratio 0.5 → 12 filled, 12 track, 50%.
+        render_progress(&mut out, "downloading", 0.5, narrow(Glyphs::Unicode, 80));
 
         assert_eq!(
             out,
             format!(
-                "  downloading  {}{}  50%\n",
+                "  downloading  {}{}   50%\n",
                 "\u{2588}".repeat(12),
                 "\u{2591}".repeat(12)
             ),
         );
+    }
+
+    /// Every width the message, the track and the percentage share, through the pass that cuts a line
+    /// at the terminal's edge.
+    #[test]
+    fn a_progress_bar_keeps_its_percentage_at_every_width() {
+        let bar = |message: &str, ratio: f64, width: usize| {
+            let elements = [Element::progress(message, ratio)];
+
+            crate::human::render(&elements, narrow(Glyphs::Ascii, width))
+        };
+        let long = "m".repeat(50);
+
+        assert_eq!(
+            bar(&long, 0.5, 80),
+            format!("  {long}  {}{}   50%\n", "#".repeat(10), "-".repeat(10)),
+            "the track takes the columns the message leaves"
+        );
+        assert_eq!(
+            bar("downloading", 1.0, 40),
+            format!("  downloading  {}  100%\n", "#".repeat(19)),
+            "a full bar ends at the terminal's edge"
+        );
+        assert_eq!(
+            bar(&long, 0.5, 40),
+            format!("  {}...  #-   50%\n", "m".repeat(25)),
+            "a message too long for the line is cut before the track is"
+        );
+        assert_eq!(bar("x", 0.5, 10), "       50%\n");
+    }
+
+    #[test]
+    fn a_progress_bar_in_a_fitting_box_keeps_its_width_while_it_runs() {
+        let beside = |bar: Element| {
+            let children = vec![(Size::Fit, bar), (Size::Grow(1), Element::line("| next"))];
+            let row = Element::Layout {
+                direction: Direction::Row,
+                gap: 1,
+                children,
+            };
+
+            crate::human::render(&[row], narrow(Glyphs::Ascii, 80))
+        };
+
+        for (ratio, track, percent) in [
+            (0.05, format!("#{}", "-".repeat(23)), "  5%"),
+            (0.5, format!("{}{}", "#".repeat(12), "-".repeat(12)), " 50%"),
+            (1.0, "#".repeat(24), "100%"),
+        ] {
+            let bar = Element::progress("copying", ratio);
+            let nested = Element::Layout {
+                direction: Direction::Column,
+                gap: 0,
+                children: vec![(Size::Fit, bar.clone())],
+            };
+
+            for drawn in [beside(bar), beside(nested)] {
+                assert!(
+                    drawn.starts_with(&format!("  copying  {track}  {percent} ")),
+                    "{drawn:?}"
+                );
+                assert_eq!(drawn.find("| next"), Some(42), "{drawn:?}");
+            }
+        }
     }
 
     /// The ratio is clamped, and the fill never lies: a non-zero ratio shows at least one cell, and
@@ -617,8 +704,7 @@ mod tests {
         assert_eq!(out, "  > pass  ******_\n");
     }
 
-    /// The cursor is a code-point index, matching the PHP reducer (mbstring, no intl). A multi-byte
-    /// code point is placed atomically; the cursor lands between code points.
+    /// A multi-byte code point counts once and is never split.
     #[test]
     fn an_input_cursor_is_code_point_indexed() {
         let mut out = String::new();
@@ -733,7 +819,7 @@ mod tests {
             Some(1.0),
             viewport(Glyphs::Ascii, false),
         );
-        assert_eq!(out, "  > count  5  (0\u{2013}10, step 1)\n");
+        assert_eq!(out, "  > count  5  (0-10, step 1)\n");
 
         let mut bare = String::new();
         render_number(
@@ -746,6 +832,22 @@ mod tests {
             viewport(Glyphs::Ascii, false),
         );
         assert_eq!(bare, "  > n  42\n");
+    }
+
+    #[test]
+    fn a_bounds_hint_uses_the_terminals_glyph_set() {
+        for (min, max, unicode, ascii) in [
+            (Some(1.0), Some(9.0), "1\u{2013}9", "1-9"),
+            (Some(1.0), None, "\u{2265}1", ">=1"),
+            (None, Some(9.0), "\u{2264}9", "<=9"),
+        ] {
+            for (glyphs, hint) in [(Glyphs::Unicode, unicode), (Glyphs::Ascii, ascii)] {
+                let mut out = String::new();
+                render_number(&mut out, "n", "5", min, max, None, viewport(glyphs, false));
+
+                assert!(out.ends_with(&format!("  5  ({hint})\n")), "{out:?}");
+            }
+        }
     }
 
     #[test]

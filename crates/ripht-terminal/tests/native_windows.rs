@@ -14,8 +14,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use ripht_terminal::{
-    KeyboardEnhancementFlags, RawMode, TerminalEvent, TerminalFacts, TerminalInput,
-    TerminalInputConfig, TerminalInputError, TerminalInputModes, TerminalInputWait,
+    ColorCapability, KeyboardEnhancementFlags, RawMode, TerminalEvent, TerminalFacts,
+    TerminalInput, TerminalInputConfig, TerminalInputError, TerminalInputModes, TerminalInputWait,
     TerminalKeyCode, TerminalKeyEventKind, TerminalKeyModifiers, TerminalMouseButton,
     TerminalMouseEventKind, UnsupportedInputMode, inspect_terminal,
 };
@@ -183,7 +183,9 @@ fn prove_terminal_facts(handles: &support::windows::ConsoleHandles) -> io::Resul
 
     assert!(input.is_terminal());
     assert_eq!(input.size(), None);
+    assert_eq!(input.color(), ColorCapability::Ansi16);
     assert!(output.is_terminal());
+    assert_eq!(output.color(), ColorCapability::Ansi256);
     assert_eq!(
         output.size().map(|size| (size.columns(), size.rows())),
         Some((columns, rows))
@@ -306,6 +308,18 @@ fn prove_input_events_and_resize(
         TerminalEvent::Key(key) => assert_eq!(key.kind(), TerminalKeyEventKind::Release),
         event => panic!("expected key release, got {event:?}"),
     }
+
+    write_input(&handles.input, &[key_record(true)])?;
+    assert!(matches!(
+        input.wait(Some(Instant::now())).map_err(io::Error::other)?,
+        TerminalInputWait::Event(TerminalEvent::Key(_))
+    ));
+    input.waker().wake().map_err(io::Error::other)?;
+    input.waker().wake().map_err(io::Error::other)?;
+    assert_eq!(
+        input.wait(Some(Instant::now())).map_err(io::Error::other)?,
+        TerminalInputWait::Woken
+    );
 
     let mouse_row = buffer.srWindow.Top + 3;
     write_input(&handles.input, &[mouse_record(mouse_row)])?;

@@ -1,10 +1,10 @@
-//! Turns the versioned `{v, elements}` JSON envelope that PHP's `Wire::encode` produces
-//! back into an [`Element`](crate::element::Element) tree the engine renders.
+//! Turns the versioned `{v, elements}` JSON envelope a PHP script sends into an
+//! [`Element`](crate::element::Element) tree the engine renders.
 //!
-//! This is the Rust half of the wire contract — PHP `Ripht\Console\Render\Wire` is the encoder, and the
-//! field names here match it 1:1. Each element is read destructively and any leftover key is refused, so
-//! a wire the engine does not understand becomes an `Err(String)`, never a panic: the caller renders the
-//! reason as a diagnostic rather than dying inside a foreign frame.
+//! Each element is an object whose `kind` names it and whose other keys are its fields. An element is
+//! read destructively and any leftover key is refused, so a wire the engine does not understand becomes
+//! an `Err(String)`, never a panic: the caller renders the reason as a diagnostic rather than dying
+//! inside a foreign frame.
 
 use serde_json::{Map, Value};
 
@@ -13,7 +13,7 @@ use crate::element::{
     RuleStatus, Size, StatusEmphasis, Text, Tone, TreeNode, layout_depth_error,
 };
 
-/// The wire envelope version this decoder accepts, matching PHP `Wire::VERSION`.
+/// The wire envelope version this decoder accepts, sent as `v` in every frame.
 pub const VERSION: u64 = 3;
 
 /// Decodes a `{v, elements}` envelope into an [`Element`] tree.
@@ -516,8 +516,7 @@ mod tests {
 
     #[test]
     fn decodes_every_widget_kind() {
-        // One of each widget variant, so a field-name drift between the PHP encoder and this decoder
-        // fails here rather than silently at render time.
+        // One of each widget variant, so a field renamed only in the decoder fails here.
         let json = r#"{"v":3,"elements":[
             {"kind":"spinner","message":"m"},
             {"kind":"progress","message":"m","ratio":0.42},
