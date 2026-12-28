@@ -13,9 +13,10 @@
 //! the reader's choice, and a tool that overrides it is unreadable on half the
 //! terminals in the world.
 
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 
 use anstyle::{AnsiColor, Color, RgbColor, Style};
+use ripht_terminal::{ColorCapability, resolve_color};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -487,32 +488,14 @@ pub(crate) fn depth_from(
         return Depth::Basic;
     }
 
-    if is_truecolor(colorterm.as_deref()) {
-        return Depth::Full;
+    // Forced color on a `dumb` terminal still takes its depth from `COLORTERM`.
+    let term = term.filter(|term| term != "dumb");
+
+    match resolve_color(term.as_deref(), colorterm.as_deref(), false) {
+        ColorCapability::TrueColor => Depth::Full,
+        ColorCapability::Ansi256 => Depth::Indexed,
+        _ => Depth::Basic,
     }
-
-    let term = term
-        .unwrap_or_default()
-        .to_string_lossy()
-        .to_ascii_lowercase();
-
-    if term.contains("direct") {
-        Depth::Full
-    } else if term.contains("256") {
-        Depth::Indexed
-    } else {
-        Depth::Basic
-    }
-}
-
-/// Whether the terminal reports twenty-four bit color, compared without case.
-fn is_truecolor(declared: Option<&OsStr>) -> bool {
-    let Some(declared) = declared else {
-        return false;
-    };
-    let declared = declared.to_string_lossy().to_ascii_lowercase();
-
-    declared == "truecolor" || declared == "24bit"
 }
 
 /// Which way the terminal's background runs. An explicit declaration outranks
@@ -629,6 +612,15 @@ mod tests {
         assert_eq!(
             depth_from(false, true, None, Some(OsString::from("xterm-256color"))),
             Depth::Indexed,
+        );
+        assert_eq!(
+            depth_from(
+                false,
+                true,
+                Some(OsString::from("truecolor")),
+                Some(OsString::from("dumb")),
+            ),
+            Depth::Full,
         );
     }
 
