@@ -33,7 +33,7 @@
 //! [`EngineProcess`]; on Windows it enters [`EngineProcess`] and worker mode
 //! first, then leases the selected PHP build via [`handoff::enter`].
 
-#![deny(clippy::disallowed_macros)]
+#![deny(clippy::disallowed_macros, clippy::print_stdout)]
 
 use std::error::Error;
 use std::ffi::OsString;

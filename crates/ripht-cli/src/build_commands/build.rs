@@ -867,7 +867,7 @@ mod tests {
         let cancel = runtime.block_on(async { cancel_on_interrupt() }).unwrap();
         let scratch = TempDir::new_in(scratch).unwrap();
         let source = source(scratch.path(), "pine");
-        println!("listening");
+        writeln!(io::stdout(), "listening").unwrap();
 
         let outcome = runtime.block_on(install(
             store.as_ref(),
@@ -905,7 +905,7 @@ mod tests {
         let runtime = runtime();
         let cancel = runtime.block_on(async { cancel_on_interrupt() }).unwrap();
         runtime.spawn(end_on_cancel(cancel));
-        println!("listening");
+        writeln!(io::stdout(), "listening").unwrap();
 
         let selection = store.select_named(&name, lease.build_id());
 

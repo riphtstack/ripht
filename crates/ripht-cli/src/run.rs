@@ -17,8 +17,7 @@
 
 use std::error::Error;
 use std::ffi::{OsStr, OsString};
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-use std::fmt;
+use std::fmt::{self, Display};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -201,6 +200,21 @@ fn lint_each(
     ))
 }
 
+/// php's exit status when nobody reads what it prints as script output.
+const UNREAD: u8 = 255;
+
+/// Writes `text` to stdout.
+fn show(text: impl Display) -> io::Result<()> {
+    let mut stdout = io::stdout().lock();
+    write!(stdout, "{text}")?;
+    stdout.flush()
+}
+
+/// Writes `line` to stderr. php goes on when nobody reads it.
+fn report(line: impl Display) {
+    let _ = writeln!(io::stderr().lock(), "{line}");
+}
+
 /// Prints PHP CLI's standard `"Could not open input file: <name>"` message to
 /// `stderr` and returns exit code `1`.
 fn could_not_open(name: &[u8]) -> ExitCode {
@@ -241,17 +255,16 @@ pub(super) fn execute_arguments(
                     remaining = rest;
                 }
                 Err(message) => {
-                    let _ = writeln!(io::stderr(), "{message}");
+                    report(message);
                     return Ok(ExitCode::from(1));
                 }
             }
             if let Some(entry) = child_entry.as_deref()
                 && !ChildBoot::is_valid_entry(entry)
             {
-                let _ = writeln!(
-                    io::stderr(),
+                report(format_args!(
                     "Invalid --child-entry `{entry}`: expected Class::method or Namespace\\Class::method."
-                );
+                ));
                 return Ok(ExitCode::from(1));
             }
             Command::parse_with_trace(&remaining)
@@ -268,17 +281,17 @@ pub(super) fn execute_arguments(
             let mut stderr = io::stderr().lock();
             let _ = stderr.write_all(&error.message());
             let _ = stderr.write_all(b"\n");
-            print!("{}", command::usage(&program));
+            let _ = show(command::usage(&program));
             return Ok(ExitCode::from(1));
         }
         Err(CommandParseError::Parameter(message)) => {
-            println!("{message}");
-            return Ok(ExitCode::from(1));
+            let shown = show(format_args!("{message}\n"));
+            return Ok(ExitCode::from(shown.map_or(UNREAD, |()| 1)));
         }
         Err(error) => return Err(error.into()),
     };
     if command.action == CommandAction::Help {
-        print!("{}", command::usage(&program));
+        let _ = show(command::usage(&program));
         return Ok(ExitCode::SUCCESS);
     }
     let Command {
@@ -328,10 +341,9 @@ pub(super) fn execute_arguments(
         match directory_child_boot(base, entry) {
             Some(boot) => Some(boot),
             None => {
-                let _ = writeln!(
-                    io::stderr(),
+                report(format_args!(
                     "No vendor/autoload.php was found for --child-entry {entry}. Run `composer install` first."
-                );
+                ));
                 return Ok(ExitCode::from(1));
             }
         }
@@ -362,11 +374,12 @@ pub(super) fn execute_arguments(
     // announces the shell before it opens any script.
     if interactive {
         if !Engine::has_interactive_shell() {
-            println!("Interactive shell (-a) requires the readline extension.");
+            let _ = show("Interactive shell (-a) requires the readline extension.\n");
             return Ok(ExitCode::from(1));
         }
-        print!("Interactive shell\n\n");
-        io::stdout().flush()?;
+        if show("Interactive shell\n\n").is_err() {
+            return Ok(ExitCode::from(UNREAD));
+        }
     }
     if let Some(path) = &checked_script
         && std::fs::File::open(working_dir.join(path)).is_err()
@@ -434,10 +447,6 @@ pub(super) fn execute_arguments(
 ///
 /// Validates the document root, bind address, and optional router script in
 /// the same order and with the same error messages as stock `php -S`.
-#[allow(
-    clippy::disallowed_macros,
-    reason = "The development server writes PHP-compatible diagnostics"
-)]
 fn serve_development(
     address: &OsStr,
     document_root: Option<&OsStr>,
@@ -454,11 +463,11 @@ fn serve_development(
             let named = root.to_string_lossy();
             match std::fs::metadata(root) {
                 Err(_) => {
-                    eprintln!("Directory {named} does not exist.");
+                    report(format_args!("Directory {named} does not exist."));
                     return Ok(ExitCode::from(1));
                 }
                 Ok(metadata) if !metadata.is_dir() => {
-                    eprintln!("{named} is not a directory.");
+                    report(format_args!("{named} is not a directory."));
                     return Ok(ExitCode::from(1));
                 }
                 Ok(_) => std::fs::canonicalize(root)?,
@@ -468,7 +477,7 @@ fn serve_development(
     };
     let given = address.to_string_lossy();
     let Some((host, port)) = server_address(&given) else {
-        eprintln!("Invalid address: {given}");
+        report(format_args!("Invalid address: {given}"));
         return Ok(ExitCode::from(1));
     };
     let shown = if host.contains(':') {
@@ -481,10 +490,10 @@ fn serve_development(
         .ok()
         .and_then(|mut addresses| addresses.next())
     else {
-        eprintln!(
+        report(format_args!(
             "[{}] Failed to listen on {shown}:{port} (reason: no such host)",
             ripht::advanced::serve::DevelopmentServer::log_time()
-        );
+        ));
         return Ok(ExitCode::from(1));
     };
     // php reads `PHP_CLI_SERVER_WORKERS` with `atol` and forks only above one.
@@ -508,9 +517,9 @@ fn serve_development(
             .extensions(process.registered());
     if let Some(entry) = child_entry {
         if directory_child_boot(&document_root, entry).is_none() {
-            eprintln!(
+            report(format_args!(
                 "No vendor/autoload.php was found for --child-entry {entry}. Run `composer install` first."
-            );
+            ));
             return Ok(ExitCode::from(1));
         }
         server = server.child_entry(entry);
@@ -534,19 +543,19 @@ fn serve_development(
         let running = match server.start().await {
             Ok(running) => running,
             Err(error) => {
-                eprintln!(
+                report(format_args!(
                     "[{}] Failed to listen on {shown}:{port} (reason: {error})",
                     ripht::advanced::serve::DevelopmentServer::log_time()
-                );
+                ));
                 return Ok(ExitCode::from(1));
             }
         };
-        eprintln!(
+        report(format_args!(
             "[{}] PHP {} Development Server (http://{shown}:{}) started",
             ripht::advanced::serve::DevelopmentServer::log_time(),
             ripht::execution::PHP_VERSION,
             running.local_address().port()
-        );
+        ));
         let control = running.control();
         let completion = running.wait();
         tokio::pin!(completion);

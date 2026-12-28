@@ -1,17 +1,18 @@
-//! `ripht run` stops when its stdout reader goes away, as `php` does under
-//! `| head -1`: exit status 255 and nothing on stderr.
+//! `ripht run` with nobody reading its output ends as `php` does. Under
+//! `| head -1` that is exit status 255 and nothing on stderr.
 
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
 mod support;
 
 use std::io::{BufRead, BufReader, pipe};
+use std::path::Path;
 use std::process::Stdio;
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
-use support::{finish_within, isolated_command};
+use support::{exit_within, finish_within, isolated_command, stock_php};
 
 const DEADLINE: Duration = Duration::from_secs(30);
 
@@ -73,4 +74,41 @@ fn a_script_ignoring_the_abort_exits_with_its_own_status() {
     assert_eq!(first_line, "first\n");
     assert_eq!(code, Some(3));
     assert_eq!(stderr, "");
+}
+
+/// What `ripht run` prints itself ends as php's own text does.
+#[test]
+fn text_nobody_reads_ends_with_php_s_status() {
+    for arguments in [
+        &["-h"][..],
+        &["-x"],
+        &["-r", "1;", "-f", "main.php"],
+        &["-a"],
+        &["-S", "nonsense"],
+        &["-S", "127.0.0.1:0", "-t", "missing"],
+    ] {
+        let stock = run_unread(&stock_php(), arguments);
+        let ripht = run_unread(
+            Path::new(env!("CARGO_BIN_EXE_ripht")),
+            &[&["run"], arguments].concat(),
+        );
+
+        assert_eq!(ripht, stock, "{arguments:?}");
+    }
+}
+
+/// `program`'s exit code when nobody reads its stdout or its stderr.
+fn run_unread(program: &Path, arguments: &[&str]) -> Option<i32> {
+    let root = tempfile::tempdir().expect("working directory");
+    let unread = || pipe().expect("a pipe without its reader").1;
+    let mut child = isolated_command(program, &root.path().join("home"))
+        .args(arguments)
+        .current_dir(root.path())
+        .stdin(Stdio::null())
+        .stdout(unread())
+        .stderr(unread())
+        .spawn()
+        .expect("the command starts");
+
+    exit_within(&mut child, DEADLINE).code()
 }
