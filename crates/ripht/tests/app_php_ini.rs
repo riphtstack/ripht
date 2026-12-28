@@ -68,6 +68,30 @@ fn main() -> Result<(), Box<dyn Error>> {
         ("php-already-started", &["error: PHP initialization"]),
         ("linked-unknown", &["memory_limt", "App::php_ini"]),
         (
+            "unreadable",
+            &["can't read", "\"error_log\" from App::php_ini"],
+        ),
+        (
+            "unreadable-config",
+            &["can't read", "\"error_log\" from ripht.toml line 2"],
+        ),
+        (
+            "traced-unreadable",
+            &["can't read", "\"error_log\" from ripht.toml line 2"],
+        ),
+        (
+            "linked-unreadable",
+            &["can't read", "\"error_log\" from ripht.toml line 2"],
+        ),
+        (
+            "extension-unreadable",
+            &["can't read", "\"error_log\" from ripht.toml line 2"],
+        ),
+        (
+            "bundled-unreadable",
+            &["can't read", "\"error_log\" from ripht.toml line 2"],
+        ),
+        (
             "linked-with-other-ini-after-send",
             &["other INI entries", "\"memory_limit\""],
         ),
@@ -110,10 +134,20 @@ fn run(project: &Path, name: &str) -> Result<String, Box<dyn Error>> {
 
 fn scenario(name: &str) -> Result<String, Box<dyn Error>> {
     let app = App::discover("app")?;
+    let unreadable = App::discover("unreadable")?;
     match name {
         "in-process" | "phprc" => Ok(body(&app.load_config()?)?),
         "rust-override" => body(&app.php_ini("memory_limit", "96M").load_config()?),
         "unknown" => body(&app.php_ini("memory_limt", "1G")),
+        "unreadable" => body(&app.php_ini("error_log", "/logs/a(1)")),
+        "unreadable-config" => body(&unreadable.load_config()?),
+        "traced-unreadable" => body(
+            &unreadable
+                .load_config()?
+                .trace(ripht::execution::TracePatterns::new().include("strlen")),
+        ),
+        "linked-unreadable" => serve(unreadable.load_config()?),
+        "extension-unreadable" => serve(unreadable.load_config()?.extensions(jobs)),
         "php-already-started" => {
             ripht::Engine::start()?;
             let app = app.load_config()?;
@@ -161,12 +195,15 @@ fn scenario(name: &str) -> Result<String, Box<dyn Error>> {
             )?;
             Ok("planned".to_owned())
         }
-        "bundled" | "earlier-bundle" => {
+        "bundled" | "bundled-unreadable" | "earlier-bundle" => {
             let runtime = Path::new("runtime");
             if !runtime.is_dir() {
                 write_runtime_bundle(runtime, &std::env::current_exe()?)?;
             }
-            let mut app = app.load_config()?;
+            let mut app = match name {
+                "bundled-unreadable" => unreadable.load_config()?,
+                _ => app.load_config()?,
+            };
             if name == "earlier-bundle" {
                 app = app.env_vars(
                     ripht::EnvVars::builder()
@@ -249,17 +286,22 @@ fn chain(error: &dyn Error) -> String {
 }
 
 fn write_app(project: &Path) -> std::io::Result<()> {
-    let root = project.join("app");
-    fs::create_dir_all(root.join("public"))?;
-    fs::write(root.join("composer.json"), "{}")?;
-    fs::write(
-        root.join("public/index.php"),
-        "<?php echo ini_get('memory_limit'), '|', ini_get('max_input_vars');",
-    )?;
-    fs::write(
-        root.join("ripht.toml"),
-        "[php.ini]\nmemory_limit = \"64M\"\n",
-    )?;
+    for (app, entries) in [
+        ("app", "memory_limit = \"64M\"\n"),
+        (
+            "unreadable",
+            "error_log = '/logs/a~1'\nmemory_limit = \"64M\"\n",
+        ),
+    ] {
+        let root = project.join(app);
+        fs::create_dir_all(root.join("public"))?;
+        fs::write(root.join("composer.json"), "{}")?;
+        fs::write(
+            root.join("public/index.php"),
+            "<?php echo ini_get('memory_limit'), '|', ini_get('max_input_vars');",
+        )?;
+        fs::write(root.join("ripht.toml"), format!("[php.ini]\n{entries}"))?;
+    }
     fs::write(
         project.join("php.ini"),
         "memory_limit=32M\nmax_input_vars=1234\n",

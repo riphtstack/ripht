@@ -1133,32 +1133,58 @@ fn serve_starts_workers_with_php_ini_and_defines_win() {
     let server = Server::start_with(&fixture, &["--dev", "-d", "memory_limit=96M"]);
     assert_eq!(server.get("/?case=ini"), (200, b"96M|3000".to_vec()));
     server.stop();
+}
 
-    let output = finish_bounded(
-        fixture
-            .ripht(
-                "serve",
-                &[
-                    "--log-format",
-                    "json",
-                    "--addr",
-                    "127.0.0.1:0",
-                    "-d",
-                    "memory_limt=1G",
-                ],
-            )
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("ripht serve starts"),
-    );
-    let stderr = String::from_utf8_lossy(&output.stderr);
+/// A worker that can't start with an INI entry ends `ripht serve`, which names
+/// the entry and where it was set.
+#[test]
+fn serve_refuses_an_ini_entry_php_does_not_know_or_cannot_read() {
+    let fixture = Fixture::new();
+    let refused = |flags: &[&str], error: &str| {
+        let output = finish_bounded(
+            fixture
+                .ripht("serve", &["--log-format", "json", "--addr", "127.0.0.1:0"])
+                .args(flags)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("ripht serve starts"),
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
 
-    assert!(!output.status.success(), "{stderr}");
-    assert!(
-        stderr.contains(r#"PHP does not know the INI directive \"memory_limt\" from command line"#),
-        "{stderr}"
+        assert!(!output.status.success(), "{flags:?}: {stderr}");
+        assert!(stderr.contains(error), "{flags:?}: {stderr}");
+    };
+
+    refused(
+        &["-d", "memory_limt=1G"],
+        r#"PHP does not know the INI directive \"memory_limt\" from command line"#,
     );
+    for define in [
+        "user_agent=/logs/a~1",
+        "user_agent=/logs/a(1)",
+        "user_agent=\"open",
+        "user_agent=${",
+    ] {
+        refused(
+            &["-d", define, "-d", "memory_limit=96M"],
+            r#"PHP can't read the value of the INI directive \"user_agent\" from command line"#,
+        );
+    }
+
+    fs::write(
+        fixture.app.join("ripht.toml"),
+        "[php.ini]\nuser_agent = '/logs/a~1'\nmemory_limit = \"64M\"\nmax_input_vars = \"3000\"\n",
+    )
+    .expect("write ripht.toml");
+    refused(
+        &[],
+        r#"PHP can't read the value of the INI directive \"user_agent\" from ripht.toml line 2"#,
+    );
+
+    let server = Server::start_with(&fixture, &["-d", "user_agent='/logs/a~1'"]);
+    assert_eq!(server.get("/?case=ini"), (200, b"64M|3000".to_vec()));
+    server.stop();
 }
 
 /// An application with a Composer autoload has workers whose PHP forks children

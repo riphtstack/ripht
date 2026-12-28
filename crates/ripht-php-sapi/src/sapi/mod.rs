@@ -545,6 +545,33 @@ unsafe fn foreign_native_function(
     None
 }
 
+/// The first directive in `entries`, the startup INI text PHP parsed, whose
+/// value PHP can't read, or `None` when it read every entry.
+///
+/// # Safety
+///
+/// As for [`foreign_native_function`].
+unsafe fn unreadable_ini_directive(entries: &[u8]) -> Option<String> {
+    entries
+        .split(|byte| matches!(byte, b'\n' | b'\0'))
+        .filter(|line| !line.is_empty())
+        .find(|line| {
+            // SAFETY: the pointer is valid for the given length, and the
+            // caller guarantees a started engine no other thread uses.
+            unsafe {
+                !ffi::ripht_sapi_reads_ini_entry(
+                    line.as_ptr().cast(),
+                    line.len(),
+                )
+            }
+        })
+        .and_then(|line| {
+            line.split(|byte| *byte == b'=')
+                .next()
+        })
+        .map(|directive| String::from_utf8_lossy(directive).into_owned())
+}
+
 /// Errors returned when configuring, starting, or tuning the PHP engine.
 #[derive(Debug, Clone, Error)]
 #[non_exhaustive]
@@ -593,6 +620,15 @@ pub enum SapiError {
     /// ([`validate_ini_directive`]).
     #[error(transparent)]
     InvalidIniDirective(#[from] IniDirectiveError),
+
+    /// PHP can't read the value of the named startup INI directive
+    /// ([`SapiConfig::ini_entries`]) as `php.ini` text, and would start without
+    /// the entries after it.
+    #[error(
+        "PHP can't read the value of the INI directive {0:?}: write it as in \
+         php.ini, with characters such as ~ and ( in quotes"
+    )]
+    UnreadableIniDirective(String),
 
     /// Configured [`SapiConfig::ini_path`] contains a NUL byte.
     #[error("INI path contains null byte")]
@@ -986,21 +1022,18 @@ impl Engine {
                     Err(SapiError::InitializationFailed(
                         "SAPI module initialization failed".to_string(),
                     ))
-                } else if !resolved.session_upload_progress
-                    && ffi::ripht_sapi_session_upload_progress_enabled() != 0
+                } else if let Some(directive) =
+                    // SAFETY: module startup succeeded, and `_entry` holds the
+                    // engine for this whole initialization.
+                    unreadable_ini_directive(resolved.ini_entries)
                 {
-                    // An unbalanced quote or `${` in an earlier startup entry
-                    // makes PHP's INI scanner swallow the forced line, and PHP
-                    // ignores the parse error. Refuse rather than serve with
-                    // upload progress on.
+                    // PHP ignores the syntax error and starts without the
+                    // entries after it, `disable_functions` or Ripht's own
+                    // `session.upload_progress.enabled=0` among them.
                     ffi::php_module_shutdown();
                     ffi::sapi_shutdown();
 
-                    Err(SapiError::InitializationFailed(
-                        "session.upload_progress.enabled is on after startup (CVE-2026-115560); \
-                         an earlier INI entry left a quote or `${` open"
-                            .to_string(),
-                    ))
+                    Err(SapiError::UnreadableIniDirective(directive))
                 } else if ffi::ripht_sapi_minit_calls() != 1 {
                     // A module can be rejected without `php_module_startup`
                     // failing — a duplicate name is the documented case — and the
