@@ -2057,6 +2057,34 @@ async fn failed_spawn_cleanup_success_resolves_only_its_operation() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_recycled_worker_that_a_shutdown_does_not_replace_is_reported_as_retired() {
+    let config = test_config();
+    let mut pool = WorkerPool::from_fixed(config.clone()).expect("fixed pool");
+    let identity = WorkerIdentity::new(0, NonZeroU64::MIN, NonZeroU32::MIN);
+    pool.mark_ready(identity).expect("ready");
+    let (mut runtime, _senders) = deadline_runtime(config, pool);
+    let mut facts = runtime.facts.subscribe();
+    let _ = runtime.transition_shutdown(ShutdownRequest::forced(None));
+
+    runtime
+        .handle_slot_event(SlotEvent::Stopped {
+            operation: None,
+            identity,
+            exit: WorkerExit::Recycled,
+            result: Ok(()),
+            status: Some(exit_status(0)),
+        })
+        .await;
+
+    let exit = loop {
+        if let crate::HostFact::WorkerExited { exit, .. } = facts.receive().await.expect("a fact") {
+            break exit;
+        }
+    };
+    assert_eq!(exit, WorkerExit::Retired);
+}
+
 #[tokio::test]
 async fn full_stop_channel_remains_retryable() {
     let identity = WorkerIdentity::new(0, NonZeroU64::MIN, NonZeroU32::MIN);

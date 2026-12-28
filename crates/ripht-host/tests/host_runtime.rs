@@ -7,8 +7,8 @@ use ripht_host::{
     AdmissionError, HostFact, HostRuntime, HostSnapshotChange, PhpResponseEvent, PoolConfig,
     PoolConfigBuilder, ProcessModel, ResolverConfig, RestartPolicy, RollError, RollRequest,
     RuntimeAdapter, RuntimeError, ServePlan, ServeRequest, ServeResolver, ShutdownPhase,
-    ShutdownRequest, WorkerCommand, WorkerControlAction, WorkerCount, WorkerMemoryPolicy,
-    WorkerRequestControl, WorkerRuntimeIdentity, WorkerState, WorkerStatus,
+    ShutdownRequest, WorkerCommand, WorkerControlAction, WorkerCount, WorkerExit,
+    WorkerMemoryPolicy, WorkerRequestControl, WorkerRuntimeIdentity, WorkerState, WorkerStatus,
 };
 use serde::Serialize;
 use sysinfo::{Pid as SystemPid, ProcessesToUpdate, System};
@@ -1448,6 +1448,32 @@ async fn a_drain_answers_the_requests_queued_behind_its_only_worker() {
         assert!(answer.is_ok(), "{answer:?}");
     }
     stop(&runtime).await;
+    assert_all_reaped(&marker);
+}
+
+#[tokio::test]
+async fn a_shutdown_reports_its_workers_as_retired() {
+    let temp = TempDir::new().expect("tempdir");
+    let (runtime, marker) = start_holding(&temp, 2).await;
+    let mut facts = runtime.control().subscribe_facts();
+    let (held, _) = hold(&runtime, &marker).await;
+
+    runtime
+        .control()
+        .request_shutdown(drain())
+        .await
+        .expect("drain");
+    release(&marker);
+    assert!(held.await.expect("request task").is_ok());
+    stop(&runtime).await;
+
+    let mut exits = Vec::new();
+    while exits.len() < 2 {
+        if let HostFact::WorkerExited { exit, .. } = facts.receive().await.expect("a fact") {
+            exits.push(exit);
+        }
+    }
+    assert_eq!(exits, [WorkerExit::Retired; 2]);
     assert_all_reaped(&marker);
 }
 

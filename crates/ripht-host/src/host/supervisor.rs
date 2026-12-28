@@ -1857,6 +1857,14 @@ where
         if let Some((identity, exit, status)) = observed_exit
             && !pool_has_identity(&self.pool, identity)
         {
+            let replaced = self.pool.status().any(|worker| {
+                worker.slot_id == identity.slot_id() && worker.state != WorkerState::Dead
+            });
+            // A shutdown stops workers without replacing them.
+            let exit = match exit {
+                WorkerExit::Recycled if !replaced => WorkerExit::Retired,
+                exit => exit,
+            };
             report_exit(&self.facts, identity, exit, Some(status));
         }
         if let Some(identity) = retired {
